@@ -1691,6 +1691,55 @@ static int test_popen_exit_status(int use_fclose, int kind) {
     return status != expected[kind] || !reaped;
 }
 
+/* A library may create its pipe with the host provider and return the FILE
+ * to an interposed caller. Verify that close uses the provider which owns
+ * the child, even when the native process-stream registry is empty. */
+static int test_host_popen_close(int active_native, int use_fclose, int already_reaped) {
+    void *host = dlopen("libc.so.6", RTLD_NOW | RTLD_LOCAL);
+    if (!host) return 1;
+    FILE *(*host_popen)(const char *, const char *) = dlsym(host, "popen");
+    Dl_info provider = {0};
+    if (!host_popen || !dladdr((void *)host_popen, &provider) || !provider.dli_fname) {
+        dlclose(host);
+        return 1;
+    }
+    const char *base = strrchr(provider.dli_fname, '/');
+    if (strcmp(base ? base + 1 : provider.dli_fname, "libc.so.6")) {
+        dlclose(host);
+        return 1;
+    }
+    FILE *native = active_native ? popen("exit 3", "re") : NULL;
+    if (active_native && !native) { dlclose(host); return 1; }
+    FILE *stream = host_popen("echo $$; exit 7", "r");
+    if (!stream) {
+        if (native) pclose(native);
+        dlclose(host);
+        return 1;
+    }
+    char line[32];
+    pid_t pid = fgets(line, sizeof(line), stream) ? (pid_t)strtol(line, NULL, 10) : -1;
+    int fd = fileno(stream), failed = pid <= 0 || fd < 0;
+    if (already_reaped && pid > 0) {
+        int status = 0;
+        pid_t waited;
+        do waited = waitpid(pid, &status, 0); while (waited < 0 && errno == EINTR);
+        failed |= waited != pid || status != (7 << 8);
+    }
+    errno = 0;
+    int rc = use_fclose ? popen_fclose(stream) : pclose(stream);
+    int error = rc == EOF ? errno : 0;
+    int closed = fd >= 0 && fcntl(fd, F_GETFD) < 0 && errno == EBADF;
+    int reaped = pid > 0 && popen_child_reaped(pid);
+    failed |= rc != (already_reaped ? EOF : (7 << 8)) ||
+              error != (already_reaped ? ECHILD : 0) || !closed || !reaped;
+    if (native) failed |= pclose(native) != (3 << 8);
+    dlclose(host);
+    printf("popen-host:active=%d close=%s waited=%d status=%d errno=%d closed=%d reaped=%d\n",
+           active_native, use_fclose ? "fclose" : "pclose", already_reaped,
+           rc, error, closed, reaped);
+    return failed;
+}
+
 static int test_popen_flush_error(int use_fclose) {
     int ready[2];
     if (pipe(ready)) return 1;
@@ -1842,6 +1891,12 @@ static int test_popen_lifecycle(void) {
             failed += test_popen_inheritance(modes[i], read_modes[j]);
             ++cases;
         }
+    for (int active = 0; active <= 1; ++active)
+        for (int use_fclose = 0; use_fclose <= 1; ++use_fclose)
+            for (int waited = 0; waited <= 1; ++waited) {
+                failed += test_host_popen_close(active, use_fclose, waited);
+                ++cases;
+            }
     failed += test_popen_independent_eof(); ++cases;
     for (int use_fclose = 0; use_fclose <= 1; ++use_fclose) {
         for (int kind = 0; kind < 3; ++kind) {

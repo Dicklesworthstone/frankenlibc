@@ -6016,6 +6016,24 @@ fn try_fclose_fast_static_fmemopen(stream: *mut c_void) -> Option<c_int> {
     Some(0)
 }
 
+// GNU fclose uses the FILE's owning vtable to close a process pipe and return
+// its wait status. A foreign pipe is absent from our native PID table.
+#[cfg(not(feature = "standalone"))]
+unsafe fn close_host_stream(stream: *mut c_void, id: usize) -> Option<c_int> {
+    if !may_delegate_to_host(stream, id) {
+        return None;
+    }
+    let close = unsafe { host_fclose_fn() }?;
+    // Even a flush or wait failure consumes the FILE. Forget the old
+    // association before the host can free this address for another thread.
+    unregister_host_stream(stream);
+    let rc = unsafe { close(stream) };
+    if rc == libc::EOF {
+        unsafe { sync_host_errno(errno::EBADF) };
+    }
+    Some(rc)
+}
+
 pub(crate) unsafe fn fclose_for_caller(stream: *mut c_void, caller: usize) -> c_int {
     if !stream.is_null()
         && let Some(rc) = try_fclose_fast_static_fmemopen(stream)
@@ -6026,17 +6044,8 @@ pub(crate) unsafe fn fclose_for_caller(stream: *mut c_void, caller: usize) -> c_
     if id == 0 {
         return libc::EOF;
     }
-    // Host delegation path - not available in standalone mode
     #[cfg(not(feature = "standalone"))]
-    if may_delegate_to_host(stream, id)
-        && let Some(host_fclose) = unsafe { host_fclose_fn() }
-    {
-        let rc = unsafe { host_fclose(stream) };
-        if rc != 0 {
-            unsafe { sync_host_errno(errno::EBADF) };
-        } else {
-            unregister_host_stream(stream);
-        }
+    if let Some(rc) = unsafe { close_host_stream(stream, id) } {
         return rc;
     }
 
@@ -20152,12 +20161,16 @@ pub unsafe extern "C-unwind" fn popen(command: *const c_char, typ: *const c_char
 /// Returns the child's exit status, or -1 on error.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn pclose(stream: *mut c_void) -> c_int {
-    if stream.is_null() || ACTIVE_POPEN_COUNT.load(Ordering::Acquire) == 0 {
+    if stream.is_null() {
         unsafe { set_abi_errno(errno::EINVAL) };
         return -1;
     }
 
     let id = canonical_stream_id(stream);
+    #[cfg(not(feature = "standalone"))]
+    if let Some(rc) = unsafe { close_host_stream(stream, id) } {
+        return rc;
+    }
     let is_process_stream = {
         let pids = lock_popen_pids();
         pids.contains_key(id)
