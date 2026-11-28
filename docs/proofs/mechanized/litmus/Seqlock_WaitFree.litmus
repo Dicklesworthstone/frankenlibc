@@ -1,0 +1,14 @@
+AArch64 Seqlock_WaitFree
+(* FrankenLibC async-signal-safe wait-free seqlock idiom:
+   arena.rs (SignalShadowSlot::write_locked + probe_waitfree). *)
+{ 0:X1=seq; 0:X3=payload; 1:X1=seq; 1:X3=payload; }
+ P0           | P1           ;
+ MOV W0,#1    | LDAR W0,[X1] ;
+ STLR W0,[X1] | LDR W2,[X3]  ;
+ DMB ISH      | DMB ISHLD    ;
+ MOV W2,#1    | LDR W4,[X1]  ;
+ STR W2,[X3]  |              ;
+ MOV W4,#2    |              ;
+ STLR W4,[X1] |              ;
+exists (1:X0=2 /\ 1:X4=2 /\ 1:X2=0) \/ (1:X0=0 /\ 1:X4=0 /\ 1:X2=1)
+(* Expected on x86_64-TSO and AArch64-ARMv8: Never (Forbidden) *)

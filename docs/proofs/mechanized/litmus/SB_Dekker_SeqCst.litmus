@@ -1,0 +1,12 @@
+AArch64 SB_Dekker_SeqCst
+(* FrankenLibC Dekker store-buffering SeqCst idiom:
+   arena.rs (StripedShardLock writer_active / reader_active),
+   tls_cache.rs (NATIVE_THREADS_MAY_SHARE_COMPILER_TLS). *)
+{ 0:X1=x; 0:X3=y; 1:X1=y; 1:X3=x; }
+ P0           | P1           ;
+ MOV W0,#1    | MOV W0,#1    ;
+ STLR W0,[X1] | STLR W0,[X1] ;
+ DMB ISH      | DMB ISH      ;
+ LDAR W2,[X3] | LDAR W2,[X3] ;
+exists (0:X2=0 /\ 1:X2=0)
+(* Expected on x86_64-TSO and AArch64-ARMv8: Never (Forbidden) *)

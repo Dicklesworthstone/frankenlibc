@@ -110,6 +110,8 @@ Security decisions are supposed to be observable, not implicit.
   Paired strict vs hardened evidence for adversarial security scenarios.
 - `tests/cve_arena/results/libarchive_qualification_v1/`
   Portable clean-room 4-arm `(H, S, F, P)` counterfactual qualification bundle (`libarchive-confined-archive-worker-v1`), independently verifiable via `bash tests/cve_arena/report.sh --qualification tests/cve_arena/results/libarchive_qualification_v1 --verify`.
+- `tests/cve_arena/results/zlib_qualification_v1/`
+  Second independent real upstream C codebase portable clean-room 4-arm `(H, S, F, P)` counterfactual qualification bundle (`zlib-confined-gzip-worker-v1`, `madler/zlib` `CVE-2022-37434`), independently verifiable via `bash tests/cve_arena/report.sh --qualification tests/cve_arena/results/zlib_qualification_v1 --verify`.
 
 ### Bounded Application Security Qualification (`libarchive-confined-archive-worker-v1`)
 
@@ -120,13 +122,29 @@ The repository ships a reproducible, confined 4-arm `(H, S, F, P)` real-applicat
   - `S14_rar_lzss_64_oob_read` (`libarchive v3.7.9`, commit `8a7a9cc527fd`, `CVE-2025-5915` / `GHSA-6vpf-5947-22g5` RAR LZSS window heap over-read): hardware read/write watchpoint confirmed out-of-bounds read across a neighbor guard block in `H` and `S`, while `F` (`2` watchpoints armed, `watchpoint_triggered=false`, `synthetic_marker_disclosed=false`) contained the read and rejected the malformed archive (`safe_rejection_in_tested_case` / per-case `profile_accepted`).
 - **Benign Corpus (`S10`), Lifecycle (`S16–S17`), Holdouts (`S23`) & Tamper Revocation (`S18–S19, S24`):**
   - `5/5` multi-format benign archive conversions passed independent stock-glibc `v3.8.8` validation (`S10`), `6/6` supervisor crash/timeout/quota/symlink/hardlink/validator-rejection controls exposed `0` published outputs (`S17`), `5/5` adversarial holdouts behaved deterministically (`S23`), clean-room bundle relocation passed with zero machine-local paths (`S18–S19`), and 1-byte bundle/manifest edits fail closed as `revoked` or `superseded` (`S24`).
-- **Integrated `S22` Disposition (`not_qualified` on `S15` CI95 Upper Bound):**
-  - Across `30` randomized paired blocks (`S15`), `F/H` wall-time ratio measured **`1.512x`** point (`strict/stock` `1.2751x`) with 95% bootstrap CI **`[1.1393, 2.1116]`**. Because the 95% CI upper bound (`2.1116x`) exceeded the manifest's `<= 2.0x` operator gate (`S15=false`, `14/15` acceptance keys `true`), the integrated `S22` profile disposition in `s22_disposition.json` is recorded honestly as **`not_qualified`**.
+- **Integrated `S22` Disposition (`profile_accepted_bounded` — `16/16` Acceptance Keys Pass, `S15=true`):**
+  - Across `30` randomized paired blocks (`S15`) on fresh `target/release/libfrankenlibc_abi.so` (`sha256=d3af63cd84b36cac73e9175d491ac64f7498e94b382c65138e4f51d15b17de03`), `F/H` wall-time ratio measured **`1.3023x`** point (`strict/stock` `1.3243x`, 95% CI `[1.2084, 1.476]`) with 95% bootstrap CI **`[1.1434, 1.4922]`** — comfortably inside the manifest's unchanged `<= 2.0x` operator gate (`S15=true`, `16/16` acceptance keys `true`, `conjunction_satisfied=true`), so the integrated `S22` profile disposition in `s22_disposition.json` is **`profile_accepted_bounded`**.
 - **Explicit Scope Exclusions:**
   - `strict` mode (`FRANKENLIBC_MODE=strict`) exhibited baseline memory harm in both `S09` and `S14` (`observed_harm` / `detected_after_harm`).
   - Compiler-inlined direct pointer writes that never cross a libc symbol (`S23_holdout_boundary_inlined_direct_write_bypass`) trigger the hardware watchpoint and are classified **`unsupported`**.
   - Clamped overlong archive writes (`S11`) produce structurally truncated outputs that **require** external supervisor staging validation and non-publication.
-  - Both primary CVEs exercise `libarchive` (write vs read boundaries); cross-application claims require separate qualification.
+  - Both primary CVEs in `libarchive_qualification_v1` exercise `libarchive` (write vs read boundaries); a second independent upstream C codebase (`zlib`) is qualified separately below.
+
+### Second Independent Application Security Qualification (`zlib-confined-gzip-worker-v1`)
+
+To establish cross-application evidence beyond `libarchive`, the repository also ships a portable, confined 4-arm `(H, S, F, P)` counterfactual bundle under `tests/cve_arena/results/zlib_qualification_v1/` (`tests/cve_arena/zlib_qualification_manifest.v1.json`) against unmodified upstream `madler/zlib` revisions compiled at ordinary `-O2` (dynamically linked to `malloc`, `free`, `memcpy`, `memmove`, `memset`):
+
+- **Primary & Secondary Cells (`S09`, `S14` — `CVE-2022-37434` / `GHSA-cfmr-vrgj-vqwv`, CVSS `9.8`, `zlib v1.2.12` commit `21767c654d31` vs patched `v1.2.13` commit `04f42ceca40f`):**
+  - `S09_zlib_inflate_extra_512_overflow` (`extra_max=512, offset=+2`) and `S14_zlib_inflate_extra_768_plus_one_overflow` (`extra_max=768, offset=+1`): chunked gzip `FEXTRA` headers trigger `inflate.c`'s unsigned underflow (`extra_max - len` wrapping to `~4 GiB`) in `zmemcpy`/`memcpy`. `H` (`stock glibc`) crashes fatally with `SIGSEGV` (`signal=11`, glibc AVX2 `memcpy` faults reading `~4 GiB` past `src` before storing `dst`), `S` (`FRANKENLIBC_MODE=strict`) triggers BOTH the external x86_64 `DR0` hardware write watchpoint (`hit_count=1`) AND `SIGSEGV`, while `F` (`FRANKENLIBC_MODE=hardened`, `armed_count=1`, `watchpoint_triggered=false`, `ClampSize` clamps to `0` bytes) completes cleanly (`rc=0`) and emits decompressed output byte-identical to patched `v1.2.13` (`P` and `PF`, independently verified out-of-process under stock glibc `v1.2.13`).
+- **Benign Corpus (`S10`), Corrupt-Stream Quarantine (`S11`), Lifecycle (`S17`), Holdouts (`S23`) & Tamper Revocation (`S18–S19, S24`):**
+  - `5/5` benign gzip corpus cells passed independent stock-glibc `v1.2.13` validation (`S10`), truncated/corrupt gzip input failed closed unpublished (`S11`), `6/6` supervisor failure/escape controls exposed `0` published outputs (`S17`), `5/5` adversarial holdouts behaved deterministically (`S23`), clean-room relocation passed with `0` machine-local paths (`S18–S19`), and 1-byte `.so`/manifest/bundle mutations or wrong-provider substitution (`libm.so.6`) fail closed (`superseded` / `revoked`, `S24`).
+- **Integrated `S22` Disposition (`profile_accepted_bounded` — `16/16` Acceptance Keys Pass, `S15=true`):**
+  - Across `30` randomized paired blocks (`S15`) on `target/release/libfrankenlibc_abi.so` (`sha256=8a891ecbbbb24ca94b3ad231aa54b3e527d557d0175da3dc15bea0cbe2029ad1`), `F/H` wall-time ratio measured **`1.3482x`** point (`strict/stock` `1.1446x`, 95% CI `[1.0873, 1.1988]`) with 95% bootstrap CI **`[1.3035, 1.3943]`** — well inside the `<= 2.0x` operator gate (`S15=true`, `16/16` acceptance keys `true`, `conjunction_satisfied=true`), yielding `s22_disposition.json` = **`profile_accepted_bounded`**.
+- **Explicit Honest Non-Coverage Boundaries:**
+  - `strict` mode (`FRANKENLIBC_MODE=strict`) exhibited baseline memory harm (`DR0` watchpoint + `SIGSEGV`) across all overflow cells.
+  - Far-offset pointer arithmetic jumping completely past the managed allocation slot/trailing canary (`S23_holdout_boundary_zlib_far_offset_foreign_dst`, `dst = extra + 1024` on `malloc(512)`) appears foreign to provenance-free C libc validation (`memcpy` clamps only `src`), triggering `DR0` in `F` (`armed=1, hits=1` vs `PF` `armed=1, hits=0`) and is honestly classified **`unsupported`**.
+  - Compiler-inlined direct pointer stores bypassing libc symbols (`S23_holdout_boundary_inlined_direct_write_bypass`) trigger `DR0` and are honestly classified **`unsupported`**.
+  - Qualification applies to dynamically linked ordinary `-O2` `zlib` paths under confinement; static binaries and custom non-malloc arenas remain out of scope.
 
 ### Expected Structured Fields
 

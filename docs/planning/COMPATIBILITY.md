@@ -2,11 +2,11 @@
 
 > **Evidence source**: `tests/conformance/ld_preload_smoke_summary.v1.json`
 >
-> **Guide reconciled**: 2026-11-17. The committed workload run is November 17, 2026 (`run_id`: `20261117T074800Z-fec80ccf6`) at `fec80ccf63466a06a6459bd38dd122a4444fbeca`.
+> **Guide reconciled**: 2026-11-26. The committed workload run is November 26, 2026 (`run_id`: `20261126T060600Z-a981c3c1`) at `a981c3c1a28d995edfca573d69ca134e7124c5d2`.
 
 FrankenLibC currently declares **L1 hardened interposition over host glibc**. This guide describes the committed workload snapshot and its limitations. A recorded pass on the curated battery does not establish that an arbitrary later commit or unqualified workload passes.
 
-## Recorded Smoke Status — November 17, 2026
+## Recorded Smoke Status — November 26, 2026
 
 | Mode | Pass | Fail | Skip | Xfail |
 |------|------|------|------|-------|
@@ -14,7 +14,7 @@ FrankenLibC currently declares **L1 hardened interposition over host glibc**. Th
 | **Hardened** | 182 | 0 | 2 | 0 |
 | **Total** | 360 | 0 | 4 | 0 |
 
-These mode assignments come from `tests/conformance/ld_preload_smoke_summary.v1.json` (`run_id`: `20261117T074800Z-fec80ccf6`, source commit `fec80ccf…`). Historical snapshots (June 3 and September 24) covered smaller batteries and are superseded by this recorded corpus.
+These mode assignments come from `tests/conformance/ld_preload_smoke_summary.v1.json` (`run_id`: `20261126T060600Z-a981c3c1`, source commit `a981c3c1…`). Historical snapshots (June 3 and September 24) covered smaller batteries and are superseded by this recorded corpus.
 
 The 4 skips are the optional `redis-cli --version` and `nginx -v` probes (2 per mode), skipped only when those binaries are not installed. They are tracked separately from failures.
 
@@ -38,7 +38,7 @@ The structured snapshot records 182 hardened-mode passes (`0` failures, `2` opti
 
 ### Signature Guard Failures (0 cases in the checked run)
 
-No signature-guard failures are recorded in the November 17 artifact (`20261117T074800Z-fec80ccf6`). This is a statement about that run, not a blanket guarantee for unverified commits.
+No signature-guard failures are recorded in the November 26 artifact (`20261126T060600Z-a981c3c1`). This is a statement about that run, not a blanket guarantee for unverified commits.
 
 ### Performance Failures (0 cases in the checked run)
 

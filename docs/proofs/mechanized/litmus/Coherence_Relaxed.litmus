@@ -1,0 +1,11 @@
+AArch64 Coherence_Relaxed
+(* FrankenLibC single-location Relaxed telemetry/counter coherence idiom (CoRR):
+   metrics.rs, arena.rs quarantine totals, ebr.rs total_retired/total_reclaimed. *)
+{ 0:X1=cnt; 1:X1=cnt; }
+ P0           | P1           ;
+ MOV W0,#1    | LDR W0,[X1]  ;
+ STR W0,[X1]  | LDR W2,[X1]  ;
+ MOV W2,#2    |              ;
+ STR W2,[X1]  |              ;
+exists (1:X0=2 /\ 1:X2=1)
+(* Expected on x86_64-TSO and AArch64-ARMv8: Never (Forbidden — SC-per-location) *)
