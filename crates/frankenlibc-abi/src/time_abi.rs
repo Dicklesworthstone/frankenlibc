@@ -3203,7 +3203,6 @@ pub unsafe extern "C" fn strptime(
                     | b'M'
                     | b'S'
                     | b'j'
-                    | b's'
                     | b'U'
                     | b'W'
                     | b'V'
@@ -3513,76 +3512,16 @@ pub unsafe extern "C" fn strptime(
                     }
                 }
                 b's' => {
-                    // Seconds since epoch (GNU extension, also in POSIX 2024).
-                    // Parse digits and convert to broken-down time.
+                    // GNU consumes unsigned decimal digits directly into time_t,
+                    // then uses localtime_r, including its DST and zone fields.
                     let start = si;
-                    let mut epoch: i64 = 0;
-                    let negative = input.get(si).copied() == Some(b'-');
-                    if negative {
+                    let mut epoch = 0i64;
+                    while let Some(digit @ b'0'..=b'9') = input.get(si).copied() {
+                        epoch = epoch.wrapping_mul(10).wrapping_add(i64::from(digit - b'0'));
                         si += 1;
                     }
-                    while si < input.len() && input[si].is_ascii_digit() {
-                        epoch = epoch
-                            .saturating_mul(10)
-                            .saturating_add((input[si] - b'0') as i64);
-                        si += 1;
-                    }
-                    if si == start || (negative && si == start + 1) {
+                    if si == start || unsafe { localtime_r(&epoch, tm) }.is_null() {
                         return std::ptr::null_mut();
-                    }
-                    if negative {
-                        // glibc rejects negative epoch
-                        return std::ptr::null_mut();
-                    }
-                    // Convert epoch to tm (UTC)
-                    let secs_per_min = 60i64;
-                    let secs_per_hour = 3600i64;
-                    let secs_per_day = 86400i64;
-                    let mut days = epoch / secs_per_day;
-                    let mut rem = epoch % secs_per_day;
-                    unsafe {
-                        (*tm).tm_hour = (rem / secs_per_hour) as i32;
-                        rem %= secs_per_hour;
-                        (*tm).tm_min = (rem / secs_per_min) as i32;
-                        (*tm).tm_sec = (rem % secs_per_min) as i32;
-                    }
-                    // Days since 1970-01-01
-                    let mut year = 1970i32;
-                    loop {
-                        let days_in_year = if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-                        {
-                            366
-                        } else {
-                            365
-                        };
-                        if days < days_in_year as i64 {
-                            break;
-                        }
-                        days -= days_in_year as i64;
-                        year += 1;
-                    }
-                    unsafe {
-                        (*tm).tm_year = year - 1900;
-                        (*tm).tm_yday = days as i32;
-                    }
-                    // Convert yday to mon/mday
-                    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-                    let mdays: [i32; 12] = if leap {
-                        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-                    } else {
-                        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-                    };
-                    let mut yday_rem = days as i32;
-                    let mut mon = 0;
-                    while mon < 12 && yday_rem >= mdays[mon] {
-                        yday_rem -= mdays[mon];
-                        mon += 1;
-                    }
-                    unsafe {
-                        (*tm).tm_mon = mon as i32;
-                        (*tm).tm_mday = yday_rem + 1;
-                        // wday: 1970-01-01 was Thursday (4)
-                        (*tm).tm_wday = ((epoch / secs_per_day + 4) % 7) as i32;
                     }
                 }
                 b'U' => {
