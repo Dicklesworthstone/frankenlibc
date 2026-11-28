@@ -13712,12 +13712,13 @@ struct GlobT {
 const GLOB_ALTDIRFUNC: c_int = 0x200;
 
 /// A [`GlobFs`](frankenlibc_core::string::glob::GlobFs) backed by a caller's
-/// `GLOB_ALTDIRFUNC` callbacks (`gl_opendir`/`gl_readdir`/`gl_closedir`/`gl_stat`).
+/// `GLOB_ALTDIRFUNC` callbacks, including separate stat and lstat operations.
 struct AltDirGlobFs {
     opendir: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
     readdir: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     closedir: Option<unsafe extern "C" fn(*mut c_void)>,
     stat: Option<unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int>,
+    lstat: Option<unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int>,
 }
 
 struct ActiveGlobLocale;
@@ -13850,6 +13851,19 @@ impl frankenlibc_core::string::glob::GlobFs for AltDirGlobFs {
         }
         Some(st.st_mode & libc::S_IFMT == libc::S_IFDIR)
     }
+
+    fn path_exists(&self, path: &[u8]) -> bool {
+        let Ok(cpath) = std::ffi::CString::new(path.to_vec()) else {
+            return false;
+        };
+        let Some(lstat_fn) = self.lstat else {
+            return false;
+        };
+        // SAFETY: the caller supplied a GNU lstat callback; st is an aligned
+        // writable stat object and cpath stays live throughout the call.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        unsafe { lstat_fn(cpath.as_ptr(), (&raw mut st).cast()) == 0 }
+    }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -13931,8 +13945,8 @@ pub unsafe extern "C" fn glob(
         }
     };
 
-    // GLOB_ALTDIRFUNC routes every directory/stat operation through the caller's
-    // gl_opendir/gl_readdir/gl_closedir/gl_stat callbacks; otherwise use std::fs.
+    // GLOB_ALTDIRFUNC routes every filesystem operation through the caller's
+    // directory, stat and lstat callbacks; otherwise use std::fs.
     let alt;
     let fs: &dyn glob_core::GlobFs = if flags & GLOB_ALTDIRFUNC != 0 {
         alt = AltDirGlobFs {
@@ -13940,6 +13954,7 @@ pub unsafe extern "C" fn glob(
             readdir: unsafe { (*gt).gl_readdir },
             closedir: unsafe { (*gt).gl_closedir },
             stat: unsafe { (*gt).gl_stat },
+            lstat: unsafe { (*gt).gl_lstat },
         };
         &alt
     } else {

@@ -21,6 +21,8 @@ on:
       - 'crates/frankenlibc-abi/tests/conformance_diff_fnmatch_collation.rs'
       - 'crates/frankenlibc-core/src/string/glob.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_glob_locale.rs'
+      - 'crates/frankenlibc-abi/tests/conformance_diff_glob_altdirfunc.rs'
+      - 'crates/frankenlibc-abi/tests/conformance_diff_glob_flags.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_timegm_normalize.rs'
       - 'crates/frankenlibc-core/src/stdio/scanf.rs'
       - 'crates/frankenlibc-core/src/stdio/file.rs'
@@ -102,7 +104,8 @@ jobs:
         run: |
           for mode in strict hardened; do
             FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi \
-              --test conformance_diff_glob_locale --test conformance_diff_fnmatch_collation \
+              --test conformance_diff_glob_locale --test conformance_diff_glob_altdirfunc \
+              --test conformance_diff_glob_flags --test conformance_diff_fnmatch_collation \
               --test conformance_diff_timegm_normalize
           done
       - name: Compare explicit wide locales, case folding, and thread isolation

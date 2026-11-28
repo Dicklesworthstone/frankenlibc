@@ -149,7 +149,7 @@ impl GlobLocale for PosixLocale {}
 /// Directory/stat operations the glob walker needs. The default [`StdGlobFs`]
 /// uses `std::fs`; the ABI layer supplies a `GLOB_ALTDIRFUNC`-backed
 /// implementation that routes through the caller-provided
-/// `gl_opendir`/`gl_readdir`/`gl_closedir`/`gl_stat` function pointers.
+/// directory callbacks plus `gl_stat` and `gl_lstat` function pointers.
 pub trait GlobFs {
     /// List the entry names in `dir_path`, EXCLUDING `.` and `..` (the engine
     /// re-introduces those itself). An empty `dir_path` means the current
@@ -162,6 +162,13 @@ pub trait GlobFs {
     /// `Some(true)` = directory, `Some(false)` = non-directory. (Mirrors the
     /// engine's `std::fs::metadata().is_dir()` symlink-following semantics.)
     fn stat_is_dir(&self, path: &[u8]) -> Option<bool>;
+
+    /// Check existence without following the final symlink. Directory marking
+    /// and traversal still use stat_is_dir. Backends without symlinks can use
+    /// the default; filesystem backends must preserve dangling symlink names.
+    fn path_exists(&self, path: &[u8]) -> bool {
+        self.stat_is_dir(path).is_some()
+    }
 }
 
 /// Default `std::fs`-backed [`GlobFs`] — the filesystem the engine uses unless
@@ -189,6 +196,10 @@ impl GlobFs for StdGlobFs {
         std::fs::metadata(Path::new(OsStr::from_bytes(path)))
             .map(|m| m.is_dir())
             .ok()
+    }
+
+    fn path_exists(&self, path: &[u8]) -> bool {
+        std::fs::symlink_metadata(Path::new(OsStr::from_bytes(path))).is_ok()
     }
 }
 
@@ -450,9 +461,12 @@ pub fn glob_expand_with_locale(
         // slash-stripped name: glibc matches `BAR/` to the regular file `BAR`
         // (returned WITHOUT the slash) and `d/` to the directory `d` (WITH the
         // slash) — append `/` only when the entry is a directory (or GLOB_MARK).
-        if let Some(is_dir) = fs.stat_is_dir(pat) {
+        if fs.path_exists(pat) {
             let mut p = pat.to_vec();
-            if (flags & GLOB_MARK != 0 || trailing_slash) && is_dir && !p.ends_with(b"/") {
+            if (flags & GLOB_MARK != 0 || trailing_slash)
+                && fs.stat_is_dir(pat) == Some(true)
+                && !p.ends_with(b"/")
+            {
                 p.push(b'/');
             }
             return Ok(GlobResult { paths: vec![p] });
@@ -538,7 +552,9 @@ fn glob_recursive(
         let mut full_path = Vec::with_capacity(resolved_prefix.len() + stripped.len() + 1);
         full_path.extend_from_slice(resolved_prefix);
         full_path.extend_from_slice(stripped);
-        if let Some(is_dir) = fs.stat_is_dir(&full_path) {
+        if fs.path_exists(&full_path) {
+            let needs_directory_type = flags & (GLOB_ONLYDIR | GLOB_MARK) != 0 || trailing_slash;
+            let is_dir = needs_directory_type && fs.stat_is_dir(&full_path) == Some(true);
             if (flags & GLOB_ONLYDIR != 0 || trailing_slash) && !is_dir {
                 return Ok(());
             }
