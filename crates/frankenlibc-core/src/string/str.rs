@@ -1205,6 +1205,22 @@ pub fn strcasecmp(s1: &[u8], s2: &[u8]) -> i32 {
     }
 }
 
+/// Compare byte strings using a caller-selected, immutable lowercase mapping.
+/// NUL and the end of either slice terminate that operand before case folding,
+/// retaining the implicit-NUL contract used for bounded membrane repairs.
+pub fn strcasecmp_with_byte_fold(s1: &[u8], s2: &[u8], fold: impl Fn(u8) -> u8) -> i32 {
+    let mut i = 0;
+    loop {
+        let a = s1.get(i).copied().unwrap_or(0);
+        let b = s2.get(i).copied().unwrap_or(0);
+        let difference = i32::from(fold(a)) - i32::from(fold(b));
+        if difference != 0 || a == 0 || b == 0 {
+            return difference;
+        }
+        i += 1;
+    }
+}
+
 /// Case-insensitive comparison of at most `n` bytes of two NUL-terminated strings.
 ///
 /// Equivalent to POSIX `strncasecmp`.
@@ -1528,6 +1544,26 @@ pub fn strcasestr(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     }
 
     None
+}
+
+/// Find the first byte-string match using a caller-selected lowercase mapping.
+/// Both inputs end at their first NUL or slice boundary. Two-Way comparison
+/// applies the same mapping throughout, preserving O(n + m) time and constant
+/// auxiliary space even when a locale changes ASCII letters or high bytes.
+pub fn strcasestr_with_byte_fold(
+    haystack: &[u8],
+    needle: &[u8],
+    fold: impl Fn(u8) -> u8,
+) -> Option<usize> {
+    let n_len = strlen(needle);
+    if n_len == 0 {
+        return Some(0);
+    }
+    let h_len = strlen(haystack);
+    if n_len > h_len {
+        return None;
+    }
+    super::mem::two_way_search_by(&haystack[..h_len], &needle[..n_len], fold)
 }
 
 /// Duplicates a NUL-terminated string into a new `Vec<u8>`.
@@ -2988,6 +3024,103 @@ mod tests {
                     n
                 );
             }
+        }
+    }
+
+    #[test]
+    fn byte_fold_comparison_retains_nul_and_slice_boundaries() {
+        let fold = |byte: u8| match byte {
+            b'I' => 0xfd,
+            0xc9 => 0xe9,
+            _ => byte.to_ascii_lowercase(),
+        };
+        assert_eq!(strcasecmp_with_byte_fold(b"I", &[0xfd], fold), 0);
+        assert!(strcasecmp_with_byte_fold(b"I", b"i", fold) > 0);
+        assert_eq!(
+            strcasecmp_with_byte_fold(&[0xc9, 0, b'X'], &[0xe9], fold),
+            0
+        );
+        assert!(strcasecmp_with_byte_fold(b"", b"A", fold) < 0);
+        assert!(strcasecmp_with_byte_fold(&[0xc9], &[0xe9, b'B'], fold) < 0);
+    }
+
+    #[test]
+    fn strcasestr_byte_fold_matches_independent_search() {
+        let fold = |byte: u8| match byte {
+            b'I' => 0xfd,
+            0xc9 => 0xe9,
+            _ => byte.to_ascii_lowercase(),
+        };
+        let oracle = |hay: &[u8], needle: &[u8]| {
+            // Materialize folded strings only in the oracle. Production must
+            // not allocate proportional to either input's size.
+            let hay: Vec<u8> = hay
+                .iter()
+                .copied()
+                .take_while(|&b| b != 0)
+                .map(fold)
+                .collect();
+            let needle: Vec<u8> = needle
+                .iter()
+                .copied()
+                .take_while(|&b| b != 0)
+                .map(fold)
+                .collect();
+            if needle.is_empty() {
+                Some(0)
+            } else {
+                hay.windows(needle.len())
+                    .position(|window| window == needle)
+            }
+        };
+        let alphabet = [b'a', b'A', b'I', b'i', 0xfd, 0xc9, 0xe9, b'z', 0];
+        let mut seed = 0x4d59_5df4_d0f3_3173u64;
+        for case in 0..2400 {
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                alphabet[(seed as usize) % alphabet.len()]
+            };
+            let hay: Vec<u8> = (0..case % 257).map(|_| next()).collect();
+            let needle: Vec<u8> = (0..case % 39).map(|_| next()).collect();
+            assert_eq!(
+                strcasestr_with_byte_fold(&hay, &needle, fold),
+                oracle(&hay, &needle),
+                "hay={hay:?}, needle={needle:?}"
+            );
+        }
+        for (hay, needle) in [
+            (b"I-i-I".as_slice(), b"i".as_slice()),
+            (&[0xc9, b'A', 0xe9, b'a', 0], &[0xe9, b'a', 0]),
+            (&[0xc9, 0, 0xe9, b'z'], &[0xe9, b'z']),
+            (b"", b""),
+        ] {
+            assert_eq!(
+                strcasestr_with_byte_fold(hay, needle, fold),
+                oracle(hay, needle)
+            );
+        }
+    }
+
+    #[test]
+    fn strcasestr_byte_fold_bounds_repetitive_search_work() {
+        use core::cell::Cell;
+        for needle_len in [32, 257, 2048] {
+            let mut hay = vec![0xc9; 65536];
+            let mut needle = vec![0xe9; needle_len];
+            needle[needle_len / 2] = b'!';
+            let calls = Cell::new(0usize);
+            let fold = |byte: u8| {
+                calls.set(calls.get() + 1);
+                if byte == 0xc9 { 0xe9 } else { byte }
+            };
+            assert_eq!(strcasestr_with_byte_fold(&hay, &needle, fold), None);
+            assert!(calls.get() <= 16 * (hay.len() + needle.len()));
+            hay.extend_from_slice(&needle);
+            calls.set(0);
+            assert_eq!(strcasestr_with_byte_fold(&hay, &needle, fold), Some(65536));
+            assert!(calls.get() <= 16 * (hay.len() + needle.len()));
         }
     }
 

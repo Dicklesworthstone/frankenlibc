@@ -4874,6 +4874,34 @@ unsafe fn scan_strcasecmp<const BOUNDED: bool>(
     }
 }
 
+/// Keep the fused C-locale scanner when its byte mapping applies. Named
+/// LC_CTYPE tables are immutable and retained for the process lifetime, so one
+/// snapshot suffices for the entire comparison without per-byte locale access.
+/// A scalar mapped scan stops at the first NUL/difference and never reads past
+/// `bound`; this also keeps locale-specific comparisons safe at guard pages.
+unsafe fn scan_strcasecmp_in<const BOUNDED: bool>(
+    s1: *const c_char,
+    s2: *const c_char,
+    bound: usize,
+    ctype: Option<&crate::locale_abi::ByteCtype>,
+) -> (c_int, usize) {
+    let Some(ctype) = ctype else {
+        return unsafe { scan_strcasecmp::<BOUNDED>(s1, s2, bound) };
+    };
+    let mut i = 0;
+    while !BOUNDED || i < bound {
+        // SAFETY: both caller-provided strings remain readable through their
+        // first NUL; bounded callers additionally restrict each read to bound.
+        let (a, b) = unsafe { (*s1.cast::<u8>().add(i), *s2.cast::<u8>().add(i)) };
+        let difference = ctype.tolower[usize::from(a) + 128] - ctype.tolower[usize::from(b) + 128];
+        if difference != 0 || a == 0 || b == 0 {
+            return (difference, i + 1);
+        }
+        i += 1;
+    }
+    (0, bound)
+}
+
 unsafe fn read_c_string_bytes(ptr: *const c_char) -> Option<Vec<u8>> {
     if ptr.is_null() {
         return None;
@@ -9915,6 +9943,15 @@ pub unsafe extern "C" fn strtok_r(
 /// Caller must ensure both `s1` and `s2` point to valid null-terminated strings.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn strcasecmp(s1: *const c_char, s2: *const c_char) -> c_int {
+    unsafe { strcasecmp_in(s1, s2, crate::locale_abi::thread_byte_ctype()) }
+}
+
+#[inline]
+unsafe fn strcasecmp_in(
+    s1: *const c_char,
+    s2: *const c_char,
+    ctype: Option<&crate::locale_abi::ByteCtype>,
+) -> c_int {
     // Strict-mode fast path (DEFAULT deployed): strict passthrough has no membrane
     // bound, byte-identical to the strict common branch — the fused SWAR
     // case-compare `scan_strcasecmp(.., usize::MAX)`. Skips stage_context + decide +
@@ -9923,19 +9960,23 @@ pub unsafe extern "C" fn strcasecmp(s1: *const c_char, s2: *const c_char) -> c_i
         if s1.is_null() || s2.is_null() {
             return 0;
         }
-        return unsafe { scan_strcasecmp::<false>(s1, s2, usize::MAX) }.0;
+        return unsafe { scan_strcasecmp_in::<false>(s1, s2, usize::MAX, ctype) }.0;
     }
 
     // Cold tail in its own frame. This entry rented
     // `push rbp/r15/r14/r13/r12/rbx; sub $0x98,%rsp` -- 152 bytes -- from the
     // validating path below, on every strict call. Nothing between the strict gate
     // and here is a re-entrancy bypass, so the cut is at the gate.
-    unsafe { strcasecmp_validating(s1, s2) }
+    unsafe { strcasecmp_validating(s1, s2, ctype) }
 }
 
 #[cold]
 #[inline(never)]
-unsafe fn strcasecmp_validating(s1: *const c_char, s2: *const c_char) -> c_int {
+unsafe fn strcasecmp_validating(
+    s1: *const c_char,
+    s2: *const c_char,
+    ctype: Option<&crate::locale_abi::ByteCtype>,
+) -> c_int {
     let (aligned, recent_page, ordering) = stage_context_two(s1 as usize, s2 as usize);
     if s1.is_null() || s2.is_null() {
         record_string_stage_outcome(
@@ -9983,7 +10024,7 @@ unsafe fn strcasecmp_validating(s1: *const c_char, s2: *const c_char) -> c_int {
         if lhs_bound.is_none() && rhs_bound.is_none() {
             // Common path: one fused SWAR case-compare with early exit, instead of
             // two full length scans plus a separate compare pass.
-            scan_strcasecmp::<false>(s1, s2, usize::MAX)
+            scan_strcasecmp_in::<false>(s1, s2, usize::MAX, ctype)
         } else {
             // Repair path: preserve the exact clamped-slice semantics (out-of-bound
             // bytes treated as NUL by the core comparator).
@@ -9993,7 +10034,14 @@ unsafe fn strcasecmp_validating(s1: *const c_char, s2: *const c_char) -> c_int {
             let s2_slice_len = if s2_term { s2_len + 1 } else { s2_len };
             let s1_slice = std::slice::from_raw_parts(s1.cast::<u8>(), s1_slice_len);
             let s2_slice = std::slice::from_raw_parts(s2.cast::<u8>(), s2_slice_len);
-            let r = frankenlibc_core::string::str::strcasecmp(s1_slice, s2_slice);
+            let r = match ctype {
+                Some(tables) => frankenlibc_core::string::str::strcasecmp_with_byte_fold(
+                    s1_slice,
+                    s2_slice,
+                    |byte| tables.tolower[usize::from(byte) + 128] as u8,
+                ),
+                None => frankenlibc_core::string::str::strcasecmp(s1_slice, s2_slice),
+            };
             (r, s1_len.max(s2_len))
         }
     };
@@ -10027,6 +10075,19 @@ pub unsafe extern "C" fn strncasecmp(s1: *const c_char, s2: *const c_char, n: us
     if n == 0 {
         return 0;
     }
+    unsafe { strncasecmp_in(s1, s2, n, crate::locale_abi::thread_byte_ctype()) }
+}
+
+#[inline]
+unsafe fn strncasecmp_in(
+    s1: *const c_char,
+    s2: *const c_char,
+    n: usize,
+    ctype: Option<&crate::locale_abi::ByteCtype>,
+) -> c_int {
+    if n == 0 {
+        return 0;
+    }
 
     // Strict-mode fast path (DEFAULT deployed): strict passthrough has no membrane
     // clamp (`cmp_limit == n`, not adverse), byte-identical to the strict full path —
@@ -10035,7 +10096,7 @@ pub unsafe extern "C" fn strncasecmp(s1: *const c_char, s2: *const c_char, n: us
         if s1.is_null() || s2.is_null() {
             return 0;
         }
-        return unsafe { scan_strcasecmp::<true>(s1, s2, n) }.0;
+        return unsafe { scan_strcasecmp_in::<true>(s1, s2, n, ctype) }.0;
     }
 
     let (aligned, recent_page, ordering) = stage_context_two(s1 as usize, s2 as usize);
@@ -10088,7 +10149,7 @@ pub unsafe extern "C" fn strncasecmp(s1: *const c_char, s2: *const c_char, n: us
     // SAFETY: bounded compare within cmp_limit.
     // Fused SWAR case-compare (shared scan_strcasecmp), byte-identical to the old
     // scalar tolower loop; bounded by cmp_limit and page-cross guarded.
-    let (result, span) = unsafe { scan_strcasecmp::<true>(s1, s2, cmp_limit) };
+    let (result, span) = unsafe { scan_strcasecmp_in::<true>(s1, s2, cmp_limit, ctype) };
     // Repaired only if the compare ran into the clamp: equal through all
     // `cmp_limit` bytes with no NUL among them (a NUL at the last byte also
     // reports `span == cmp_limit`, so look at it). As in strncmp.
@@ -11262,6 +11323,7 @@ unsafe extern "C" fn strcasestr_strict(
     needle: *const c_char,
 ) -> *mut c_char {
     unsafe {
+        let ctype = crate::locale_abi::thread_byte_ctype();
         let hay_bound = known_remaining(haystack as usize);
         let needle_bound = known_remaining(needle as usize);
         let (needle_len, needle_terminated) = scan_c_string(needle, needle_bound);
@@ -11270,7 +11332,11 @@ unsafe extern "C" fn strcasestr_strict(
         // core `strcasestr` matcher `strlen`s each window (no interior NUL before
         // its end) and searches case-insensitively. Tracked buffers / large needles
         // keep the bounded path (preserves the unterminated-tracked-buffer bound).
-        if hay_bound.is_none() && needle_terminated && (2..=256).contains(&needle_len) {
+        if ctype.is_none()
+            && hay_bound.is_none()
+            && needle_terminated
+            && (2..=256).contains(&needle_len)
+        {
             return strcasestr_fused_firstbyte(haystack, needle.cast::<u8>(), needle_len);
         }
         let (hay_len, hay_terminated) = scan_c_string(haystack, hay_bound);
@@ -11282,10 +11348,25 @@ unsafe extern "C" fn strcasestr_strict(
         };
         let h_slice = std::slice::from_raw_parts(haystack.cast::<u8>(), h_slice_len);
         let n_slice = std::slice::from_raw_parts(needle.cast::<u8>(), n_slice_len);
-        match frankenlibc_core::string::str::strcasestr(h_slice, n_slice) {
+        match strcasestr_in_slices(h_slice, n_slice, ctype) {
             Some(idx) => haystack.add(idx) as *mut c_char,
             None => std::ptr::null_mut(),
         }
+    }
+}
+
+fn strcasestr_in_slices(
+    haystack: &[u8],
+    needle: &[u8],
+    ctype: Option<&crate::locale_abi::ByteCtype>,
+) -> Option<usize> {
+    match ctype {
+        Some(tables) => {
+            frankenlibc_core::string::str::strcasestr_with_byte_fold(haystack, needle, |byte| {
+                tables.tolower[usize::from(byte) + 128] as u8
+            })
+        }
+        None => frankenlibc_core::string::str::strcasestr(haystack, needle),
     }
 }
 
@@ -11377,7 +11458,7 @@ unsafe extern "C" fn strcasestr_validating(
         };
         let h_slice = std::slice::from_raw_parts(haystack.cast::<u8>(), h_slice_len);
         let n_slice = std::slice::from_raw_parts(needle.cast::<u8>(), n_slice_len);
-        match frankenlibc_core::string::str::strcasestr(h_slice, n_slice) {
+        match strcasestr_in_slices(h_slice, n_slice, crate::locale_abi::thread_byte_ctype()) {
             Some(idx) => (
                 haystack.add(idx) as *mut c_char,
                 hay_len,
@@ -16418,16 +16499,16 @@ pub unsafe extern "C" fn __memcmpeq(s1: *const c_void, s2: *const c_void, n: usi
     unsafe { memcmp_validating(s1, s2, n) }
 }
 
-// ── Locale aliases (ignore locale, forward to base) ─────────────────────────
+// ── Explicit-locale comparisons and aliases ───────────────────────────────
 
 /// `strcasecmp_l` — locale-aware case-insensitive string compare.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn strcasecmp_l(
     s1: *const c_char,
     s2: *const c_char,
-    _locale: *mut c_void,
+    locale: *mut c_void,
 ) -> c_int {
-    unsafe { strcasecmp(s1, s2) }
+    unsafe { strcasecmp_in(s1, s2, crate::locale_abi::handle_byte_ctype(locale)) }
 }
 
 /// `strncasecmp_l` — locale-aware case-insensitive string compare with length.
@@ -16436,9 +16517,12 @@ pub unsafe extern "C" fn strncasecmp_l(
     s1: *const c_char,
     s2: *const c_char,
     n: usize,
-    _locale: *mut c_void,
+    locale: *mut c_void,
 ) -> c_int {
-    unsafe { strncasecmp(s1, s2, n) }
+    if n == 0 {
+        return 0;
+    }
+    unsafe { strncasecmp_in(s1, s2, n, crate::locale_abi::handle_byte_ctype(locale)) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]

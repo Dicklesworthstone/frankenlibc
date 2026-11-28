@@ -1260,7 +1260,7 @@ fn fold_case<const ICASE: bool>(b: u8) -> u8 {
 }
 
 fn two_way_search(hay: &[u8], ndl: &[u8]) -> Option<usize> {
-    two_way_search_impl::<false>(hay, ndl)
+    two_way_search_by(hay, ndl, fold_case::<false>)
 }
 
 /// Case-insensitive (ASCII) Two-Way search. Folds every needle and haystack
@@ -1268,10 +1268,14 @@ fn two_way_search(hay: &[u8], ndl: &[u8]) -> Option<usize> {
 /// case-insensitive match — used by `strcasestr` to bound its O(n*m) probe
 /// pathology to O(n+m), exactly as `memmem` does for `strstr`.
 pub(crate) fn two_way_search_icase(hay: &[u8], ndl: &[u8]) -> Option<usize> {
-    two_way_search_impl::<true>(hay, ndl)
+    two_way_search_by(hay, ndl, fold_case::<true>)
 }
 
-fn two_way_search_impl<const ICASE: bool>(hay: &[u8], ndl: &[u8]) -> Option<usize> {
+/// Search after applying one immutable byte mapping to both operands. Every
+/// factorization, period, membership and shift decision uses that same mapping;
+/// in particular, an ASCII prefilter is not valid for a locale-specific fold.
+/// The non-empty needle must be no longer than the haystack.
+pub(crate) fn two_way_search_by(hay: &[u8], ndl: &[u8], fold: impl Fn(u8) -> u8) -> Option<usize> {
     let l = ndl.len();
     let li = l as isize;
 
@@ -1279,7 +1283,7 @@ fn two_way_search_impl<const ICASE: bool>(hay: &[u8], ndl: &[u8]) -> Option<usiz
     let mut byteset = [0u64; 4];
     let mut shift = [0usize; 256];
     for (i, &raw) in ndl.iter().enumerate() {
-        let b = fold_case::<ICASE>(raw);
+        let b = fold(raw);
         byteset[(b >> 6) as usize] |= 1u64 << (b & 63);
         shift[b as usize] = i + 1;
     }
@@ -1293,8 +1297,8 @@ fn two_way_search_impl<const ICASE: bool>(hay: &[u8], ndl: &[u8]) -> Option<usiz
         let mut k: isize = 1;
         let mut p: isize = 1;
         while jp + k < li {
-            let a = fold_case::<ICASE>(ndl[(ip + k) as usize]);
-            let b = fold_case::<ICASE>(ndl[(jp + k) as usize]);
+            let a = fold(ndl[(ip + k) as usize]);
+            let b = fold(ndl[(jp + k) as usize]);
             let take = if reverse { a < b } else { a > b };
             if a == b {
                 if k == p {
@@ -1330,9 +1334,8 @@ fn two_way_search_impl<const ICASE: bool>(hay: &[u8], ndl: &[u8]) -> Option<usiz
     // unreachable) bound is exceeded we conservatively treat it as the
     // general, non-periodic case, which Two-Way handles correctly.
     let suffix = (ms + 1) as usize;
-    let periodic = (0..suffix).all(|i| {
-        ndl.get(p as usize + i).map(|&b| fold_case::<ICASE>(b)) == Some(fold_case::<ICASE>(ndl[i]))
-    });
+    let periodic =
+        (0..suffix).all(|i| ndl.get(p as usize + i).map(|&b| fold(b)) == Some(fold(ndl[i])));
     let mem0: isize = if periodic {
         li - p
     } else {
@@ -1350,7 +1353,7 @@ fn two_way_search_impl<const ICASE: bool>(hay: &[u8], ndl: &[u8]) -> Option<usiz
         // Boyer–Moore–Horspool: examine the window's last byte first. If it
         // is absent from the needle, skip a whole needle length; otherwise
         // shift so that byte aligns with its last needle occurrence.
-        let last = fold_case::<ICASE>(hay[pos + l - 1]);
+        let last = fold(hay[pos + l - 1]);
         if !in_needle(last) {
             pos += l;
             mem = 0;
@@ -1369,7 +1372,7 @@ fn two_way_search_impl<const ICASE: bool>(hay: &[u8], ndl: &[u8]) -> Option<usiz
 
         // Right factor: compare from the critical position rightward.
         let mut k = (ms + 1) as usize;
-        while k < l && fold_case::<ICASE>(ndl[k]) == fold_case::<ICASE>(hay[pos + k]) {
+        while k < l && fold(ndl[k]) == fold(hay[pos + k]) {
             k += 1;
         }
         if k < l {
@@ -1381,10 +1384,7 @@ fn two_way_search_impl<const ICASE: bool>(hay: &[u8], ndl: &[u8]) -> Option<usiz
 
         // Left factor: compare the head down to the remembered prefix.
         let mut j = ms + 1;
-        while j > mem
-            && fold_case::<ICASE>(ndl[(j - 1) as usize])
-                == fold_case::<ICASE>(hay[pos + (j - 1) as usize])
-        {
+        while j > mem && fold(ndl[(j - 1) as usize]) == fold(hay[pos + (j - 1) as usize]) {
             j -= 1;
         }
         if j <= mem {
