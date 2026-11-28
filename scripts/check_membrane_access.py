@@ -235,11 +235,200 @@ def deployed_benchmark(args, library, source, executable, output, env) -> int:
     return 0 if not failures else 1
 
 
+def parse_strace_syscall_counts(stderr_text: str) -> dict[str, int]:
+    """Parse `strace -f -c` summary table into `{syscall_name: call_count}`."""
+    counts: dict[str, int] = {}
+    for line in stderr_text.splitlines():
+        parts = line.split()
+        # Format: % time   seconds  usecs/call  calls  [errors]  syscall
+        if len(parts) in (5, 6) and parts[3].isdigit():
+            name = parts[-1]
+            if name != "total":
+                counts[name] = int(parts[3])
+    return counts
+
+
+def multithread_sort_gate(args, library: Path, output: Path, env: dict[str, str]) -> int:
+    """Same-invocation multithreaded sort100k latency + gettid syscall ceiling gate.
+
+    Restores full multi-CPU affinity so GNU `sort --parallel=N` exercises concurrent
+    threads calling hardened `memcpy`/`memcmp`/`strlen`/`malloc` while sibling threads
+    hold validation guards (catching cross-thread `SYS_gettid` storms that single-CPU
+    pinning hides).
+    """
+    if sys.platform != "linux":
+        raise ValueError("multithread sort gate requires Linux/GNU libc")
+    sort = shutil.which("sort")
+    strace = shutil.which("strace")
+    if not sort:
+        raise ValueError("sort executable is required")
+    if not strace:
+        raise ValueError("strace executable is required for gettid syscall ceiling")
+    if args.mt_samples < 1:
+        raise ValueError("--mt-samples must be >= 1")
+    allowed = sorted(os.sched_getaffinity(0))
+    parallel = max(2, min(4, len(allowed)))
+    env = dict(env, LC_ALL="C")
+    env.pop("LD_DEBUG", None)
+    env.pop("LD_AUDIT", None)
+
+    rng = random.Random(20261022)
+    corpus = output / "sort100k_mt.txt"
+    corpus.write_text("".join(f"{rng.uniform(-1e6, 1e6):.17g}\n" for _ in range(100_000)))
+
+    ref = subprocess.run([sort, f"--parallel={parallel}", str(corpus)], env=env, capture_output=True, timeout=30)
+    if ref.returncode or ref.stderr:
+        raise ValueError(f"host multithread sort failed: {ref}")
+    ref_sha = hashlib.sha256(ref.stdout).hexdigest()
+
+    arms: list[tuple[str, Path | None, str]] = [
+        ("glibc", None, "strict"),
+        ("strict", library, "strict"),
+        ("hardened", library, "hardened"),
+    ]
+    if args.incumbent:
+        inc = args.incumbent.resolve(strict=True)
+        if not inc.is_file():
+            raise ValueError("incumbent library must be a regular file")
+        arms.extend((("incumbent-strict", inc, "strict"), ("incumbent-hardened", inc, "hardened")))
+
+    def arm_env(path: Path | None, mode: str) -> dict[str, str]:
+        child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH="on")
+        if path is not None:
+            child_env["LD_PRELOAD"] = str(path)
+        return child_env
+
+    bindings: dict[str, dict[str, str]] = {}
+    samples_ms: dict[str, list[float]] = {arm: [] for arm, _, _ in arms}
+    for round_idx in range(-1, args.mt_samples):
+        order = arms[round_idx % len(arms):] + arms[:round_idx % len(arms)]
+        for arm, path, mode in order:
+            child_env = arm_env(path, mode)
+            verify_bindings = round_idx == -1 and path is not None
+            if verify_bindings:
+                child_env["LD_DEBUG"] = "bindings"
+            t0 = time.perf_counter_ns()
+            res = subprocess.run(
+                [sort, f"--parallel={parallel}", str(corpus)],
+                env=child_env,
+                capture_output=True,
+                timeout=30,
+            )
+            dt_ms = (time.perf_counter_ns() - t0) / 1e6
+            if res.returncode != 0 or res.stdout != ref.stdout:
+                raise ValueError(f"multithread sort parity failed ({arm}): rc={res.returncode} stderr={res.stderr[:200]!r}")
+            if verify_bindings:
+                assert path is not None
+                found: dict[str, str] = {}
+                for line in res.stderr.decode(errors="replace").splitlines():
+                    match = re.search(
+                        r"binding file (.*?) \[.*?\] to (.*?) \[.*?\]: normal symbol `([^']+)'",
+                        line,
+                    )
+                    if match and Path(match[1]).name == Path(sort).name and match[3] in (
+                        "malloc", "free", "memcmp", "strlen", "memcpy",
+                    ):
+                        provider = Path(match[2]).resolve(strict=True)
+                        if not provider.samefile(path):
+                            raise ValueError(f"multithread sort provider mismatch ({arm}): {line}")
+                        found[match[3]] = str(provider)
+                if not {"malloc", "free"} <= found.keys():
+                    raise ValueError(f"multithread sort allocation bindings not observed ({arm}): {found}")
+                bindings[arm] = found
+            elif res.stderr:
+                raise ValueError(f"unexpected multithread sort stderr ({arm}): {res.stderr[:200]!r}")
+            if round_idx >= 0:
+                samples_ms[arm].append(dt_ms)
+
+    strace_counts: dict[str, dict[str, int]] = {}
+    for arm, path, mode in arms:
+        if arm not in ("glibc", "strict", "hardened", "incumbent-hardened"):
+            continue
+        res = subprocess.run(
+            [strace, "-f", "-c", "-e", "trace=gettid,futex", sort, f"--parallel={parallel}", str(corpus)],
+            env=arm_env(path, mode),
+            capture_output=True,
+            timeout=60,
+        )
+        if res.returncode != 0 or res.stdout != ref.stdout:
+            raise ValueError(f"strace multithread sort failed ({arm}): rc={res.returncode}")
+        strace_counts[arm] = parse_strace_syscall_counts(res.stderr.decode(errors="replace"))
+
+    medians = {arm: statistics.median(vals) for arm, vals in samples_ms.items()}
+    if medians["glibc"] <= 0:
+        raise ValueError(f"non-positive glibc median latency: {medians['glibc']}")
+    strict_ratio = medians["strict"] / medians["glibc"]
+    hardened_ratio = medians["hardened"] / medians["glibc"]
+    hardened_gettid = strace_counts["hardened"].get("gettid", 0)
+    hardened_futex = strace_counts["hardened"].get("futex", 0)
+
+    failures = []
+    if strict_ratio > args.max_strict_ratio:
+        failures.append(dict(metric="strict_over_glibc", observed=round(strict_ratio, 4), limit=args.max_strict_ratio))
+    if hardened_ratio > args.max_hardened_ratio:
+        failures.append(dict(metric="hardened_over_glibc", observed=round(hardened_ratio, 4), limit=args.max_hardened_ratio))
+    if hardened_gettid > args.max_gettid:
+        failures.append(dict(metric="hardened_gettid_calls", observed=hardened_gettid, limit=args.max_gettid))
+
+    root = Path(__file__).resolve().parent.parent
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True, stderr=subprocess.DEVNULL).strip()
+    except OSError:
+        commit = "unknown"
+
+    record = dict(
+        schema="frankenlibc.hardened_reentry_perf_gate.v1",
+        source_commit=commit,
+        lib_path=str(library),
+        lib_sha256=sha256(library),
+        corpus_rows=100_000,
+        output_sha256=ref_sha,
+        parallel_threads=parallel,
+        samples=args.mt_samples,
+        glibc_ms=round(medians["glibc"], 3),
+        strict_ms=round(medians["strict"], 3),
+        hardened_ms=round(medians["hardened"], 3),
+        strict_ratio=round(strict_ratio, 4),
+        hardened_ratio=round(hardened_ratio, 4),
+        gettid_calls=hardened_gettid,
+        futex_calls=hardened_futex,
+        strict_gettid_calls=strace_counts["strict"].get("gettid", 0),
+        glibc_gettid_calls=strace_counts["glibc"].get("gettid", 0),
+        samples_ms={arm: [round(v, 3) for v in vals] for arm, vals in samples_ms.items()},
+        bindings=bindings,
+        strace_counts=strace_counts,
+        failures=failures,
+        verdict="pass" if not failures else "fail",
+    )
+    if args.incumbent:
+        record["incumbent_hardened_ms"] = round(medians["incumbent-hardened"], 3)
+        record["incumbent_hardened_ratio"] = round(medians["incumbent-hardened"] / medians["glibc"], 4)
+        record["incumbent_hardened_gettid_calls"] = strace_counts["incumbent-hardened"].get("gettid", 0)
+        if medians["hardened"] > 0:
+            record["hardened_speedup_vs_incumbent"] = round(medians["incumbent-hardened"] / medians["hardened"], 4)
+
+    log_path = args.jsonl_log.resolve()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+    (output / "multithread_sort_gate.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    print(json.dumps(record, indent=2, sort_keys=True), flush=True)
+    return 0 if not failures else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=Path)
     parser.add_argument("--output", type=Path, default=Path("target/membrane-access"))
     parser.add_argument("--benchmark", action="store_true", help="enforce deployed short-call and sort100k budgets")
+    parser.add_argument("--multithread-sort-gate", action="store_true",
+                        help="enforce multithreaded sort100k latency and gettid syscall ceiling")
+    parser.add_argument("--mt-samples", type=int, default=5)
+    parser.add_argument("--max-strict-ratio", type=float, default=1.5)
+    parser.add_argument("--max-hardened-ratio", type=float, default=2.2)
+    parser.add_argument("--max-gettid", type=int, default=1000)
+    parser.add_argument("--jsonl-log", type=Path,
+                        default=Path("target/conformance/hardened_reentry_perf_gate.log.jsonl"))
     parser.add_argument("--samples", type=int, default=9)
     parser.add_argument("--iterations", type=int, default=200_000)
     parser.add_argument("--incumbent", type=Path, help="optional same-invocation comparison artifact")
@@ -258,6 +447,8 @@ def main() -> int:
     env.pop("LD_PRELOAD", None)
     env.pop("FRANKENLIBC_LOG", None)
     env.pop("FRANKENLIBC_INTEGRITY_BOUNDS_CHILD", None)
+    if args.multithread_sort_gate:
+        return multithread_sort_gate(args, library, output, env)
     build = subprocess.run(
         ["cc", "-std=c11", "-O2", "-fno-builtin", "-Wall", "-Wextra", "-Werror", str(source), "-ldl", "-o", str(executable)],
         env=env, capture_output=True, text=True, timeout=120,

@@ -202,19 +202,29 @@
         "target_dir_policy": "isolated CARGO_TARGET_DIR per bead"
       },
       "host_baseline": {
-        "capture_state": "pending_membrane_baseline_refresh",
-        "baseline_value_ns": null,
-        "throughput_ops_per_sec": null,
+        "capture_state": "current",
+        "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+        "baseline_value_ns": 11.637,
+        "p95_ns": 55.5,
+        "p99_ns": 160.756,
+        "samples": 126,
+        "throughput_ops_per_sec": 52936206.308,
         "artifact_refs": [
+          "scripts/perf_baseline.json",
           "tests/conformance/membrane_overhead_baseline.v1.json",
           "tests/conformance/hot_path_profile_report.v1.json"
         ]
       },
       "current_result": {
-        "capture_state": "pending_membrane_benchmark_refresh",
-        "actual_value_ns": null,
-        "throughput_ops_per_sec": null,
+        "capture_state": "current",
+        "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+        "actual_value_ns": 11.637,
+        "p95_ns": 55.5,
+        "p99_ns": 160.756,
+        "samples": 126,
+        "throughput_ops_per_sec": 52936206.308,
         "artifact_refs": [
+          "scripts/perf_baseline.json",
           "tests/conformance/membrane_overhead_baseline.v1.json",
           "tests/conformance/hot_path_profile_report.v1.json",
           "target/conformance/benchmark_gate.report.json"
@@ -226,7 +236,7 @@
         "max_coefficient_of_variation_pct": 15,
         "required_stable_samples": 5
       },
-      "sample_count": 10,
+      "sample_count": 126,
       "warmup_policy": {
         "warmup_runs": 5,
         "discard_first_run": true,
@@ -237,6 +247,7 @@
       "regression_severity": "blocking",
       "benchmark_script": "scripts/check_benchmark_gate.sh",
       "artifact_refs": [
+        "scripts/perf_baseline.json",
         "tests/conformance/membrane_overhead_baseline.v1.json",
         "tests/conformance/hot_path_profile_report.v1.json",
         "scripts/check_benchmark_gate.sh",
@@ -253,15 +264,19 @@
         "stable variance sample set",
         "current support semantic overlay"
       ],
-      "present_evidence": ["budget threshold", "benchmark script binding", "artifact inventory"],
-      "missing_evidence": [
+      "present_evidence": [
+        "budget threshold",
+        "benchmark script binding",
+        "artifact inventory",
         "current membrane baseline sample",
         "strict-mode membrane timing",
-        "stable variance sample set"
+        "stable variance sample set",
+        "current support semantic overlay"
       ],
+      "missing_evidence": [],
       "blocking_decision": "claim_blocked",
-      "decision": "claim_blocked",
-      "failure_signature": "membrane_perf_missing_current_baseline"
+      "decision": "pass",
+      "failure_signature": "none"
     }
   ],
   "performance_claim_blocking_tests": [
@@ -314,10 +329,10 @@
     }
   ],
   "current_assessment": {
-    "total_symbols": 4119,
+    "total_symbols": 4736,
     "strict_hotpath_count": 152,
     "hardened_hotpath_count": 0,
-    "coldpath_count": 2156,
+    "coldpath_count": 2773,
     "strict_hotpath_by_module": {
       "c11threads_abi": 6,
       "ctype_abi": 14,
@@ -333,8 +348,8 @@
       "wchar_abi": 22
     },
     "strict_hotpath_by_status": {
-      "Implemented": 116,
-      "WrapsHostLibc": 36
+      "Implemented": 117,
+      "WrapsHostLibc": 35
     },
     "benchmark_coverage": {
       "internal_benches": ["runtime_math_bench", "membrane_bench", "runtime_math_kernels_bench"],
@@ -755,7 +770,7 @@
       {
         "symbol": "pthread_self",
         "module": "pthread_abi",
-        "status": "Implemented"
+        "status": "WrapsHostLibc"
       },
       {
         "symbol": "putc",
@@ -840,7 +855,7 @@
       {
         "symbol": "strdup",
         "module": "string_abi",
-        "status": "WrapsHostLibc"
+        "status": "Implemented"
       },
       {
         "symbol": "strerrordesc_np",
@@ -905,7 +920,7 @@
       {
         "symbol": "strndup",
         "module": "string_abi",
-        "status": "WrapsHostLibc"
+        "status": "Implemented"
       },
       {
         "symbol": "strnlen",

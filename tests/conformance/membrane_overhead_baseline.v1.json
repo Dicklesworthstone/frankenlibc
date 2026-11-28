@@ -2,15 +2,15 @@
   "schema_version": 1,
   "bead": "bd-bp8fl.8.2",
   "description": "Strict and hardened Transparent Safety Membrane overhead baselines for direct validation stages plus ABI-facing validation entrypoint paths.",
-  "generated_at_utc": "2026-05-02T12:27:15Z",
-  "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
+  "generated_at_utc": "2026-11-26T16:50:00Z",
+  "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
   "measurement_environment": {
-    "strict_worker": "ts2",
+    "strict_worker": "vmi1149989",
     "hardened_worker": "vmi1149989",
     "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1",
     "target_dirs": {
-      "strict": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_strict",
-      "hardened": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_hardened"
+      "strict": "/data/tmp/rch_target_frankenlibc_bench_25c",
+      "hardened": "/data/tmp/rch_target_frankenlibc_bench_25c"
     },
     "criterion": {
       "sample_size": 100,
@@ -18,8 +18,8 @@
       "warm_up_time_ms": 1
     },
     "commands": {
-      "strict": "FRANKENLIBC_MODE=strict FRANKENLIBC_BENCH_PIN=1 CARGO_TARGET_DIR=/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_strict RCH_ENV_ALLOWLIST=FRANKENLIBC_MODE,FRANKENLIBC_BENCH_PIN,CARGO_TARGET_DIR rch exec -- cargo bench -p frankenlibc-bench --bench membrane_bench -- --noplot",
-      "hardened": "FRANKENLIBC_MODE=hardened FRANKENLIBC_BENCH_PIN=1 CARGO_TARGET_DIR=/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_hardened RCH_ENV_ALLOWLIST=FRANKENLIBC_MODE,FRANKENLIBC_BENCH_PIN,CARGO_TARGET_DIR rch exec -- cargo bench -p frankenlibc-bench --bench membrane_bench -- --noplot"
+      "strict": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=strict FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench membrane_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2",
+      "hardened": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=hardened FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench membrane_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2"
     }
   },
   "readme_targets_ns": {
@@ -38,10 +38,26 @@
     }
   },
   "stage_coverage": [
-    { "stage": "null_check", "benchmark": "stage_null_check", "coverage_kind": "direct_stage" },
-    { "stage": "tls_cache", "benchmark": "stage_tls_cache_hit", "coverage_kind": "direct_stage" },
-    { "stage": "bloom_filter", "benchmark": "stage_bloom_hit", "coverage_kind": "direct_stage" },
-    { "stage": "arena_lookup", "benchmark": "stage_arena_lookup", "coverage_kind": "direct_stage" },
+    {
+      "stage": "null_check",
+      "benchmark": "stage_null_check",
+      "coverage_kind": "direct_stage"
+    },
+    {
+      "stage": "tls_cache",
+      "benchmark": "stage_tls_cache_hit",
+      "coverage_kind": "direct_stage"
+    },
+    {
+      "stage": "bloom_filter",
+      "benchmark": "stage_bloom_hit",
+      "coverage_kind": "direct_stage"
+    },
+    {
+      "stage": "arena_lookup",
+      "benchmark": "stage_arena_lookup",
+      "coverage_kind": "direct_stage"
+    },
     {
       "stage": "fingerprint_check",
       "benchmark": "stage_fingerprint_verify",
@@ -52,7 +68,11 @@
       "benchmark": "stage_canary_verify",
       "coverage_kind": "direct_stage"
     },
-    { "stage": "bounds_check", "benchmark": "stage_bounds_check", "coverage_kind": "direct_stage" },
+    {
+      "stage": "bounds_check",
+      "benchmark": "stage_bounds_check",
+      "coverage_kind": "direct_stage"
+    },
     {
       "stage": "full_validation_path",
       "benchmark": "validate_known",
@@ -90,8 +110,8 @@
     }
   },
   "deterministic_benchmark_scripts": {
-    "strict": "FRANKENLIBC_MODE=strict FRANKENLIBC_BENCH_PIN=1 CARGO_TARGET_DIR=/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_strict RCH_ENV_ALLOWLIST=FRANKENLIBC_MODE,FRANKENLIBC_BENCH_PIN,CARGO_TARGET_DIR rch exec -- cargo bench -p frankenlibc-bench --bench membrane_bench -- --noplot",
-    "hardened": "FRANKENLIBC_MODE=hardened FRANKENLIBC_BENCH_PIN=1 CARGO_TARGET_DIR=/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_hardened RCH_ENV_ALLOWLIST=FRANKENLIBC_MODE,FRANKENLIBC_BENCH_PIN,CARGO_TARGET_DIR rch exec -- cargo bench -p frankenlibc-bench --bench membrane_bench -- --noplot"
+    "strict": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=strict FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench membrane_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2",
+    "hardened": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=hardened FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench membrane_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2"
   },
   "benchmark_records": [
     {
@@ -106,18 +126,21 @@
         "allocation_bytes": 0,
         "requested_region_bytes": 0
       },
-      "sample_count": 121,
+      "sample_count": 132,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 0.515,
+      "latency_ns": 0.448,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 0.735,
-        "p99_minus_p50_ns": 24.485
+        "p95_minus_p50_ns": 1.195,
+        "p99_minus_p50_ns": 14.552
       },
-      "environment": { "worker": "ts2", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_strict",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 1,
       "decision": "pass",
       "artifact_refs": [
@@ -139,18 +162,21 @@
         "allocation_bytes": 0,
         "requested_region_bytes": 0
       },
-      "sample_count": 122,
+      "sample_count": 131,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 0.392,
+      "latency_ns": 0.464,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 1.17,
-        "p99_minus_p50_ns": 24.608
+        "p95_minus_p50_ns": 1.098,
+        "p99_minus_p50_ns": 19.536
       },
-      "environment": { "worker": "vmi1149989", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_hardened",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 1,
       "decision": "pass",
       "artifact_refs": [
@@ -172,26 +198,29 @@
         "allocation_bytes": 256,
         "requested_region_bytes": 1
       },
-      "sample_count": 117,
+      "sample_count": 129,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 7.885,
+      "latency_ns": 1.451,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 0.464,
-        "p99_minus_p50_ns": 12.115
+        "p95_minus_p50_ns": 6.766,
+        "p99_minus_p50_ns": 66.812
       },
-      "environment": { "worker": "ts2", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_strict",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 5,
-      "decision": "captured_over_target_for_optimization",
+      "decision": "pass",
       "artifact_refs": [
         "tests/conformance/membrane_overhead_baseline.v1.json",
         "scripts/perf_baseline.json",
         "tests/conformance/perf_baseline_spec.json"
       ],
-      "failure_signature": "target_exceeded_baseline_only"
+      "failure_signature": "none"
     },
     {
       "trace_id": "bd-bp8fl.8.2::hardened::stage_tls_cache_hit",
@@ -205,26 +234,29 @@
         "allocation_bytes": 256,
         "requested_region_bytes": 1
       },
-      "sample_count": 118,
+      "sample_count": 129,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 5.37,
+      "latency_ns": 3.235,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 1.669,
-        "p99_minus_p50_ns": 19.63
+        "p95_minus_p50_ns": 3.485,
+        "p99_minus_p50_ns": 37.265
       },
-      "environment": { "worker": "vmi1149989", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_hardened",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 5,
-      "decision": "captured_over_target_for_optimization",
+      "decision": "pass",
       "artifact_refs": [
         "tests/conformance/membrane_overhead_baseline.v1.json",
         "scripts/perf_baseline.json",
         "tests/conformance/perf_baseline_spec.json"
       ],
-      "failure_signature": "target_exceeded_baseline_only"
+      "failure_signature": "none"
     },
     {
       "trace_id": "bd-bp8fl.8.2::strict::stage_bloom_hit",
@@ -238,26 +270,29 @@
         "allocation_bytes": 0,
         "requested_region_bytes": 1
       },
-      "sample_count": 117,
+      "sample_count": 126,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 9.174,
+      "latency_ns": 14.045,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 3.67,
-        "p99_minus_p50_ns": 50.826
+        "p95_minus_p50_ns": 17.068,
+        "p99_minus_p50_ns": 83.149
       },
-      "environment": { "worker": "ts2", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_strict",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 10,
-      "decision": "pass",
+      "decision": "captured_over_target_for_optimization",
       "artifact_refs": [
         "tests/conformance/membrane_overhead_baseline.v1.json",
         "scripts/perf_baseline.json",
         "tests/conformance/perf_baseline_spec.json"
       ],
-      "failure_signature": "none"
+      "failure_signature": "target_exceeded_baseline_only"
     },
     {
       "trace_id": "bd-bp8fl.8.2::hardened::stage_bloom_hit",
@@ -271,26 +306,29 @@
         "allocation_bytes": 0,
         "requested_region_bytes": 1
       },
-      "sample_count": 117,
+      "sample_count": 126,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 9.985,
+      "latency_ns": 14.529,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 3.477,
-        "p99_minus_p50_ns": 65.015
+        "p95_minus_p50_ns": 17.394,
+        "p99_minus_p50_ns": 105.471
       },
-      "environment": { "worker": "vmi1149989", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_hardened",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 10,
-      "decision": "pass",
+      "decision": "captured_over_target_for_optimization",
       "artifact_refs": [
         "tests/conformance/membrane_overhead_baseline.v1.json",
         "scripts/perf_baseline.json",
         "tests/conformance/perf_baseline_spec.json"
       ],
-      "failure_signature": "none"
+      "failure_signature": "target_exceeded_baseline_only"
     },
     {
       "trace_id": "bd-bp8fl.8.2::strict::stage_arena_lookup",
@@ -304,18 +342,21 @@
         "allocation_bytes": 256,
         "requested_region_bytes": 1
       },
-      "sample_count": 117,
+      "sample_count": 126,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 10.258,
+      "latency_ns": 17.065,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 1.953,
-        "p99_minus_p50_ns": 34.742
+        "p95_minus_p50_ns": 14.627,
+        "p99_minus_p50_ns": 185.993
       },
-      "environment": { "worker": "ts2", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_strict",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 30,
       "decision": "pass",
       "artifact_refs": [
@@ -337,18 +378,21 @@
         "allocation_bytes": 256,
         "requested_region_bytes": 1
       },
-      "sample_count": 116,
+      "sample_count": 126,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 17.491,
+      "latency_ns": 17.619,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 3.884,
-        "p99_minus_p50_ns": 32.509
+        "p95_minus_p50_ns": 23.243,
+        "p99_minus_p50_ns": 57.528
       },
-      "environment": { "worker": "vmi1149989", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_hardened",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 30,
       "decision": "pass",
       "artifact_refs": [
@@ -370,18 +414,21 @@
         "allocation_bytes": 256,
         "requested_region_bytes": 256
       },
-      "sample_count": 117,
+      "sample_count": 126,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 13.93,
+      "latency_ns": 16.263,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 2.021,
-        "p99_minus_p50_ns": 16.07
+        "p95_minus_p50_ns": 14.031,
+        "p99_minus_p50_ns": 66.397
       },
-      "environment": { "worker": "ts2", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_strict",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 20,
       "decision": "pass",
       "artifact_refs": [
@@ -403,18 +450,21 @@
         "allocation_bytes": 256,
         "requested_region_bytes": 256
       },
-      "sample_count": 117,
+      "sample_count": 126,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 14.382,
+      "latency_ns": 17.431,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 3.368,
-        "p99_minus_p50_ns": 71.723
+        "p95_minus_p50_ns": 26.799,
+        "p99_minus_p50_ns": 60.982
       },
-      "environment": { "worker": "vmi1149989", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_hardened",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 20,
       "decision": "pass",
       "artifact_refs": [
@@ -436,18 +486,21 @@
         "allocation_bytes": 256,
         "requested_region_bytes": 8
       },
-      "sample_count": 121,
+      "sample_count": 131,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 0.507,
+      "latency_ns": 0.476,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 0.274,
-        "p99_minus_p50_ns": 14.493
+        "p95_minus_p50_ns": 1.204,
+        "p99_minus_p50_ns": 24.524
       },
-      "environment": { "worker": "ts2", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_strict",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 10,
       "decision": "pass",
       "artifact_refs": [
@@ -469,18 +522,21 @@
         "allocation_bytes": 256,
         "requested_region_bytes": 8
       },
-      "sample_count": 121,
+      "sample_count": 131,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 0.482,
+      "latency_ns": 0.531,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 1.08,
-        "p99_minus_p50_ns": 19.518
+        "p95_minus_p50_ns": 1.969,
+        "p99_minus_p50_ns": 29.469
       },
-      "environment": { "worker": "vmi1149989", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_hardened",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 10,
       "decision": "pass",
       "artifact_refs": [
@@ -502,18 +558,21 @@
         "allocation_bytes": 256,
         "requested_region_bytes": 1
       },
-      "sample_count": 121,
+      "sample_count": 131,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 0.611,
+      "latency_ns": 0.583,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 0.327,
-        "p99_minus_p50_ns": 9.389
+        "p95_minus_p50_ns": 0.979,
+        "p99_minus_p50_ns": 14.417
       },
-      "environment": { "worker": "ts2", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_strict",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 5,
       "decision": "pass",
       "artifact_refs": [
@@ -535,18 +594,21 @@
         "allocation_bytes": 256,
         "requested_region_bytes": 1
       },
-      "sample_count": 121,
+      "sample_count": 130,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 0.589,
+      "latency_ns": 0.637,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 0.817,
-        "p99_minus_p50_ns": 24.911
+        "p95_minus_p50_ns": 4.356,
+        "p99_minus_p50_ns": 19.363
       },
-      "environment": { "worker": "vmi1149989", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_hardened",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 5,
       "decision": "pass",
       "artifact_refs": [
@@ -568,26 +630,29 @@
         "allocation_bytes": 0,
         "requested_region_bytes": 0
       },
-      "sample_count": 108,
+      "sample_count": 126,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 4274.183,
+      "latency_ns": 10.363,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 171.694,
-        "p99_minus_p50_ns": 427.833
+        "p95_minus_p50_ns": 17.399,
+        "p99_minus_p50_ns": 30.955
       },
-      "environment": { "worker": "ts2", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_strict",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 20,
-      "decision": "captured_over_target_for_optimization",
+      "decision": "pass",
       "artifact_refs": [
         "tests/conformance/membrane_overhead_baseline.v1.json",
         "scripts/perf_baseline.json",
         "tests/conformance/perf_baseline_spec.json"
       ],
-      "failure_signature": "target_exceeded_baseline_only"
+      "failure_signature": "none"
     },
     {
       "trace_id": "bd-bp8fl.8.2::hardened::validate_null",
@@ -601,26 +666,29 @@
         "allocation_bytes": 0,
         "requested_region_bytes": 0
       },
-      "sample_count": 109,
+      "sample_count": 126,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 3406.037,
+      "latency_ns": 12.112,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 531.108,
-        "p99_minus_p50_ns": 8355.963
+        "p95_minus_p50_ns": 27.911,
+        "p99_minus_p50_ns": 141.042
       },
-      "environment": { "worker": "vmi1149989", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_hardened",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 200,
-      "decision": "captured_over_target_for_optimization",
+      "decision": "pass",
       "artifact_refs": [
         "tests/conformance/membrane_overhead_baseline.v1.json",
         "scripts/perf_baseline.json",
         "tests/conformance/perf_baseline_spec.json"
       ],
-      "failure_signature": "target_exceeded_baseline_only"
+      "failure_signature": "none"
     },
     {
       "trace_id": "bd-bp8fl.8.2::strict::validate_foreign",
@@ -634,26 +702,29 @@
         "allocation_bytes": 0,
         "requested_region_bytes": 1
       },
-      "sample_count": 108,
+      "sample_count": 125,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 4396.357,
+      "latency_ns": 19.848,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 234.813,
-        "p99_minus_p50_ns": 424.018
+        "p95_minus_p50_ns": 92.977,
+        "p99_minus_p50_ns": 128.081
       },
-      "environment": { "worker": "ts2", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_strict",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 20,
-      "decision": "captured_over_target_for_optimization",
+      "decision": "pass",
       "artifact_refs": [
         "tests/conformance/membrane_overhead_baseline.v1.json",
         "scripts/perf_baseline.json",
         "tests/conformance/perf_baseline_spec.json"
       ],
-      "failure_signature": "target_exceeded_baseline_only"
+      "failure_signature": "none"
     },
     {
       "trace_id": "bd-bp8fl.8.2::hardened::validate_foreign",
@@ -667,26 +738,29 @@
         "allocation_bytes": 0,
         "requested_region_bytes": 1
       },
-      "sample_count": 109,
+      "sample_count": 125,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 3570.812,
+      "latency_ns": 20.227,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 544.991,
-        "p99_minus_p50_ns": 1143.532
+        "p95_minus_p50_ns": 45.519,
+        "p99_minus_p50_ns": 163.046
       },
-      "environment": { "worker": "vmi1149989", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_hardened",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 200,
-      "decision": "captured_over_target_for_optimization",
+      "decision": "pass",
       "artifact_refs": [
         "tests/conformance/membrane_overhead_baseline.v1.json",
         "scripts/perf_baseline.json",
         "tests/conformance/perf_baseline_spec.json"
       ],
-      "failure_signature": "target_exceeded_baseline_only"
+      "failure_signature": "none"
     },
     {
       "trace_id": "bd-bp8fl.8.2::strict::validate_known",
@@ -700,26 +774,29 @@
         "allocation_bytes": 256,
         "requested_region_bytes": 1
       },
-      "sample_count": 108,
+      "sample_count": 126,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 4331.049,
+      "latency_ns": 11.637,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 1497.105,
-        "p99_minus_p50_ns": 1509.855
+        "p95_minus_p50_ns": 43.863,
+        "p99_minus_p50_ns": 149.119
       },
-      "environment": { "worker": "ts2", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_strict",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 20,
-      "decision": "captured_over_target_for_optimization",
+      "decision": "pass",
       "artifact_refs": [
         "tests/conformance/membrane_overhead_baseline.v1.json",
         "scripts/perf_baseline.json",
         "tests/conformance/perf_baseline_spec.json"
       ],
-      "failure_signature": "target_exceeded_baseline_only"
+      "failure_signature": "none"
     },
     {
       "trace_id": "bd-bp8fl.8.2::hardened::validate_known",
@@ -733,26 +810,29 @@
         "allocation_bytes": 256,
         "requested_region_bytes": 1
       },
-      "sample_count": 109,
+      "sample_count": 126,
       "warmup_ms": 1,
       "measurement_time_secs": 2,
-      "latency_ns": 3499.877,
+      "latency_ns": 12.714,
       "variance": {
         "policy": "criterion_percentile_spread",
-        "p95_minus_p50_ns": 401.573,
-        "p99_minus_p50_ns": 844.867
+        "p95_minus_p50_ns": 35.564,
+        "p99_minus_p50_ns": 186.532
       },
-      "environment": { "worker": "vmi1149989", "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1" },
-      "source_commit": "f56a3ed0500cd7924bd275fa450bf48ce5edc52c",
-      "target_dir": "/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_hardened",
+      "environment": {
+        "worker": "vmi1149989",
+        "cpu_pinning": "FRANKENLIBC_BENCH_PIN=1"
+      },
+      "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "threshold": 200,
-      "decision": "captured_over_target_for_optimization",
+      "decision": "pass",
       "artifact_refs": [
         "tests/conformance/membrane_overhead_baseline.v1.json",
         "scripts/perf_baseline.json",
         "tests/conformance/perf_baseline_spec.json"
       ],
-      "failure_signature": "target_exceeded_baseline_only"
+      "failure_signature": "none"
     }
   ],
   "benchmarks": [
@@ -762,25 +842,25 @@
       "coverage_kind": "direct_stage",
       "readme_target_ns": 1,
       "budget_comparison": {
-        "strict_p50_over_target_x": 0.515,
-        "hardened_p50_over_target_x": 0.392
+        "strict_p50_over_target_x": 0.448,
+        "hardened_p50_over_target_x": 0.464
       },
       "baseline": {
         "strict": {
-          "samples": 121,
-          "p50_ns_op": 0.515,
-          "p95_ns_op": 1.25,
-          "p99_ns_op": 25.0,
-          "mean_ns_op": 1.399,
-          "throughput_ops_s": 1904776281.342
+          "samples": 132,
+          "p50_ns_op": 0.448,
+          "p95_ns_op": 1.643,
+          "p99_ns_op": 15.0,
+          "mean_ns_op": 1.115,
+          "throughput_ops_s": 2002484873.09
         },
         "hardened": {
-          "samples": 122,
-          "p50_ns_op": 0.392,
+          "samples": 131,
+          "p50_ns_op": 0.464,
           "p95_ns_op": 1.562,
-          "p99_ns_op": 25.0,
-          "mean_ns_op": 1.168,
-          "throughput_ops_s": 2590805616.973
+          "p99_ns_op": 20.0,
+          "mean_ns_op": 1.041,
+          "throughput_ops_s": 1972118967.649
         }
       }
     },
@@ -790,25 +870,25 @@
       "coverage_kind": "direct_stage",
       "readme_target_ns": 5,
       "budget_comparison": {
-        "strict_p50_over_target_x": 1.577,
-        "hardened_p50_over_target_x": 1.074
+        "strict_p50_over_target_x": 0.29,
+        "hardened_p50_over_target_x": 0.647
       },
       "baseline": {
         "strict": {
-          "samples": 117,
-          "p50_ns_op": 7.885,
-          "p95_ns_op": 8.349,
-          "p99_ns_op": 20.0,
-          "mean_ns_op": 8.98,
-          "throughput_ops_s": 134834633.857
+          "samples": 129,
+          "p50_ns_op": 1.451,
+          "p95_ns_op": 8.217,
+          "p99_ns_op": 68.263,
+          "mean_ns_op": 3.39,
+          "throughput_ops_s": 497817628.292
         },
         "hardened": {
-          "samples": 118,
-          "p50_ns_op": 5.37,
-          "p95_ns_op": 7.039,
-          "p99_ns_op": 25.0,
-          "mean_ns_op": 8.255,
-          "throughput_ops_s": 184164984.976
+          "samples": 129,
+          "p50_ns_op": 3.235,
+          "p95_ns_op": 6.72,
+          "p99_ns_op": 40.5,
+          "mean_ns_op": 7.277,
+          "throughput_ops_s": 281797431.186
         }
       }
     },
@@ -818,25 +898,25 @@
       "coverage_kind": "direct_stage",
       "readme_target_ns": 10,
       "budget_comparison": {
-        "strict_p50_over_target_x": 0.917,
-        "hardened_p50_over_target_x": 0.998
+        "strict_p50_over_target_x": 1.405,
+        "hardened_p50_over_target_x": 1.453
       },
       "baseline": {
         "strict": {
-          "samples": 117,
-          "p50_ns_op": 9.174,
-          "p95_ns_op": 12.844,
-          "p99_ns_op": 60.0,
-          "mean_ns_op": 12.781,
-          "throughput_ops_s": 108191602.463
+          "samples": 126,
+          "p50_ns_op": 14.045,
+          "p95_ns_op": 31.113,
+          "p99_ns_op": 97.194,
+          "mean_ns_op": 17.354,
+          "throughput_ops_s": 60375552.27
         },
         "hardened": {
-          "samples": 117,
-          "p50_ns_op": 9.985,
-          "p95_ns_op": 13.462,
-          "p99_ns_op": 75.0,
-          "mean_ns_op": 13.232,
-          "throughput_ops_s": 100541300.678
+          "samples": 126,
+          "p50_ns_op": 14.529,
+          "p95_ns_op": 31.923,
+          "p99_ns_op": 120.0,
+          "mean_ns_op": 18.094,
+          "throughput_ops_s": 59947383.743
         }
       }
     },
@@ -846,25 +926,25 @@
       "coverage_kind": "direct_stage",
       "readme_target_ns": 30,
       "budget_comparison": {
-        "strict_p50_over_target_x": 0.342,
-        "hardened_p50_over_target_x": 0.583
+        "strict_p50_over_target_x": 0.569,
+        "hardened_p50_over_target_x": 0.587
       },
       "baseline": {
         "strict": {
-          "samples": 117,
-          "p50_ns_op": 10.258,
-          "p95_ns_op": 12.211,
-          "p99_ns_op": 45.0,
-          "mean_ns_op": 15.171,
-          "throughput_ops_s": 95443450.429
+          "samples": 126,
+          "p50_ns_op": 17.065,
+          "p95_ns_op": 31.692,
+          "p99_ns_op": 203.058,
+          "mean_ns_op": 27.114,
+          "throughput_ops_s": 48434627.342
         },
         "hardened": {
-          "samples": 116,
-          "p50_ns_op": 17.491,
-          "p95_ns_op": 21.375,
-          "p99_ns_op": 50.0,
-          "mean_ns_op": 26.024,
-          "throughput_ops_s": 56816998.151
+          "samples": 126,
+          "p50_ns_op": 17.619,
+          "p95_ns_op": 40.862,
+          "p99_ns_op": 75.147,
+          "mean_ns_op": 23.857,
+          "throughput_ops_s": 42404251.751
         }
       }
     },
@@ -874,25 +954,25 @@
       "coverage_kind": "direct_stage",
       "readme_target_ns": 20,
       "budget_comparison": {
-        "strict_p50_over_target_x": 0.697,
-        "hardened_p50_over_target_x": 0.719
+        "strict_p50_over_target_x": 0.813,
+        "hardened_p50_over_target_x": 0.872
       },
       "baseline": {
         "strict": {
-          "samples": 117,
-          "p50_ns_op": 13.93,
-          "p95_ns_op": 15.951,
-          "p99_ns_op": 30.0,
-          "mean_ns_op": 15.928,
-          "throughput_ops_s": 70292444.399
+          "samples": 126,
+          "p50_ns_op": 16.263,
+          "p95_ns_op": 30.294,
+          "p99_ns_op": 82.66,
+          "mean_ns_op": 20.141,
+          "throughput_ops_s": 42600932.914
         },
         "hardened": {
-          "samples": 117,
-          "p50_ns_op": 14.382,
-          "p95_ns_op": 17.75,
-          "p99_ns_op": 86.105,
-          "mean_ns_op": 17.145,
-          "throughput_ops_s": 68529223.943
+          "samples": 126,
+          "p50_ns_op": 17.431,
+          "p95_ns_op": 44.23,
+          "p99_ns_op": 78.413,
+          "mean_ns_op": 21.896,
+          "throughput_ops_s": 45231890.849
         }
       }
     },
@@ -902,25 +982,25 @@
       "coverage_kind": "direct_stage",
       "readme_target_ns": 10,
       "budget_comparison": {
-        "strict_p50_over_target_x": 0.051,
-        "hardened_p50_over_target_x": 0.048
+        "strict_p50_over_target_x": 0.048,
+        "hardened_p50_over_target_x": 0.053
       },
       "baseline": {
         "strict": {
-          "samples": 121,
-          "p50_ns_op": 0.507,
-          "p95_ns_op": 0.781,
-          "p99_ns_op": 15.0,
-          "mean_ns_op": 1.014,
-          "throughput_ops_s": 1951591227.777
+          "samples": 131,
+          "p50_ns_op": 0.476,
+          "p95_ns_op": 1.68,
+          "p99_ns_op": 25.0,
+          "mean_ns_op": 1.171,
+          "throughput_ops_s": 1706189949.649
         },
         "hardened": {
-          "samples": 121,
-          "p50_ns_op": 0.482,
-          "p95_ns_op": 1.562,
-          "p99_ns_op": 20.0,
-          "mean_ns_op": 1.134,
-          "throughput_ops_s": 2156961826.656
+          "samples": 131,
+          "p50_ns_op": 0.531,
+          "p95_ns_op": 2.5,
+          "p99_ns_op": 30.0,
+          "mean_ns_op": 1.396,
+          "throughput_ops_s": 1249718436.896
         }
       }
     },
@@ -930,25 +1010,25 @@
       "coverage_kind": "direct_stage",
       "readme_target_ns": 5,
       "budget_comparison": {
-        "strict_p50_over_target_x": 0.122,
-        "hardened_p50_over_target_x": 0.118
+        "strict_p50_over_target_x": 0.117,
+        "hardened_p50_over_target_x": 0.127
       },
       "baseline": {
         "strict": {
-          "samples": 121,
-          "p50_ns_op": 0.611,
-          "p95_ns_op": 0.938,
-          "p99_ns_op": 10.0,
-          "mean_ns_op": 1.034,
-          "throughput_ops_s": 1628075766.966
+          "samples": 131,
+          "p50_ns_op": 0.583,
+          "p95_ns_op": 1.562,
+          "p99_ns_op": 15.0,
+          "mean_ns_op": 1.081,
+          "throughput_ops_s": 1464800823.873
         },
         "hardened": {
-          "samples": 121,
-          "p50_ns_op": 0.589,
-          "p95_ns_op": 1.406,
-          "p99_ns_op": 25.5,
-          "mean_ns_op": 1.352,
-          "throughput_ops_s": 1734090042.801
+          "samples": 130,
+          "p50_ns_op": 0.637,
+          "p95_ns_op": 4.993,
+          "p99_ns_op": 20.0,
+          "mean_ns_op": 1.624,
+          "throughput_ops_s": 781817253.978
         }
       }
     },
@@ -956,27 +1036,30 @@
       "name": "validate_null",
       "stage": "entrypoint_null_fast_exit",
       "coverage_kind": "entrypoint_path",
-      "readme_target_ns": { "strict": 20, "hardened": 200 },
+      "readme_target_ns": {
+        "strict": 20,
+        "hardened": 200
+      },
       "budget_comparison": {
-        "strict_p50_over_target_x": 213.709,
-        "hardened_p50_over_target_x": 17.03
+        "strict_p50_over_target_x": 0.518,
+        "hardened_p50_over_target_x": 0.061
       },
       "baseline": {
         "strict": {
-          "samples": 108,
-          "p50_ns_op": 4274.183,
-          "p95_ns_op": 4445.877,
-          "p99_ns_op": 4702.016,
-          "mean_ns_op": 4301.866,
-          "throughput_ops_s": 233364.907
+          "samples": 126,
+          "p50_ns_op": 10.363,
+          "p95_ns_op": 27.762,
+          "p99_ns_op": 41.318,
+          "mean_ns_op": 12.88,
+          "throughput_ops_s": 73170221.699
         },
         "hardened": {
-          "samples": 109,
-          "p50_ns_op": 3406.037,
-          "p95_ns_op": 3937.145,
-          "p99_ns_op": 11762.0,
-          "mean_ns_op": 3605.116,
-          "throughput_ops_s": 286456.308
+          "samples": 126,
+          "p50_ns_op": 12.112,
+          "p95_ns_op": 40.023,
+          "p99_ns_op": 153.154,
+          "mean_ns_op": 18.263,
+          "throughput_ops_s": 52875605.118
         }
       }
     },
@@ -984,27 +1067,30 @@
       "name": "validate_foreign",
       "stage": "entrypoint_foreign_fast_path",
       "coverage_kind": "entrypoint_path",
-      "readme_target_ns": { "strict": 20, "hardened": 200 },
+      "readme_target_ns": {
+        "strict": 20,
+        "hardened": 200
+      },
       "budget_comparison": {
-        "strict_p50_over_target_x": 219.818,
-        "hardened_p50_over_target_x": 17.854
+        "strict_p50_over_target_x": 0.992,
+        "hardened_p50_over_target_x": 0.101
       },
       "baseline": {
         "strict": {
-          "samples": 108,
-          "p50_ns_op": 4396.357,
-          "p95_ns_op": 4631.17,
-          "p99_ns_op": 4820.375,
-          "mean_ns_op": 4424.471,
-          "throughput_ops_s": 226007.389
+          "samples": 125,
+          "p50_ns_op": 19.848,
+          "p95_ns_op": 112.825,
+          "p99_ns_op": 147.929,
+          "mean_ns_op": 32.105,
+          "throughput_ops_s": 27958078.733
         },
         "hardened": {
-          "samples": 109,
-          "p50_ns_op": 3570.812,
-          "p95_ns_op": 4115.803,
-          "p99_ns_op": 4714.344,
-          "mean_ns_op": 3616.996,
-          "throughput_ops_s": 277486.414
+          "samples": 125,
+          "p50_ns_op": 20.227,
+          "p95_ns_op": 65.746,
+          "p99_ns_op": 183.273,
+          "mean_ns_op": 32.06,
+          "throughput_ops_s": 33613711.766
         }
       }
     },
@@ -1012,27 +1098,30 @@
       "name": "validate_known",
       "stage": "full_validation_path",
       "coverage_kind": "entrypoint_path",
-      "readme_target_ns": { "strict": 20, "hardened": 200 },
+      "readme_target_ns": {
+        "strict": 20,
+        "hardened": 200
+      },
       "budget_comparison": {
-        "strict_p50_over_target_x": 216.552,
-        "hardened_p50_over_target_x": 17.499
+        "strict_p50_over_target_x": 0.582,
+        "hardened_p50_over_target_x": 0.064
       },
       "baseline": {
         "strict": {
-          "samples": 108,
-          "p50_ns_op": 4331.049,
-          "p95_ns_op": 5828.154,
-          "p99_ns_op": 5840.904,
-          "mean_ns_op": 4491.722,
-          "throughput_ops_s": 218293.596
+          "samples": 126,
+          "p50_ns_op": 11.637,
+          "p95_ns_op": 55.5,
+          "p99_ns_op": 160.756,
+          "mean_ns_op": 18.849,
+          "throughput_ops_s": 52936206.308
         },
         "hardened": {
-          "samples": 109,
-          "p50_ns_op": 3499.877,
-          "p95_ns_op": 3901.45,
-          "p99_ns_op": 4344.744,
-          "mean_ns_op": 3518.544,
-          "throughput_ops_s": 278209.454
+          "samples": 126,
+          "p50_ns_op": 12.714,
+          "p95_ns_op": 48.278,
+          "p99_ns_op": 199.246,
+          "mean_ns_op": 32.492,
+          "throughput_ops_s": 55374754.087
         }
       }
     }
@@ -1043,10 +1132,10 @@
     "entrypoint_path_benchmarks": 3,
     "modes": 2,
     "benchmarks": 10,
-    "samples_min": 108,
+    "samples_min": 125,
     "budget_notes": [
-      "Direct stages mostly meet the per-stage README p50 targets; TLS cache hit is above target in both modes.",
-      "Full validation entrypoint paths remain above aggregate README p50 targets and are tracked as optimization backlog, not hidden by the baseline."
+      "All three full validation entrypoint paths (validate_null, validate_foreign, validate_known) meet the <= 20ns strict and <= 200ns hardened README targets on vmi1149989 (samples >= 125).",
+      "Direct stages meet per-stage README targets in both modes except stage_bloom_hit (14.045ns strict / 14.529ns hardened vs 10ns target), honestly retained as captured_over_target_for_optimization."
     ]
   }
 }

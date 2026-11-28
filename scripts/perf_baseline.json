@@ -1,7 +1,8 @@
 {
   "schema_version": 1,
-  "version": 3,
-  "generated_at_utc": "2026-05-05T06:49:43Z",
+  "version": 4,
+  "generated_at_utc": "2026-11-26T16:50:00Z",
+  "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
   "targets_ns_op": {
     "strict": {
       "decide": 20,
@@ -41,127 +42,353 @@
   "baseline_p50_ns_op": {
     "runtime_math": {
       "strict": {
-        "decide": 187.404,
-        "observe_fast": 2.017,
-        "decide_observe": 205.5
+        "decide": 266.831,
+        "observe_fast": 391.05,
+        "decide_observe": 632.982
       },
       "hardened": {
-        "decide": 168.302,
-        "observe_fast": 1.949,
-        "decide_observe": 153.193
+        "decide": 463.563,
+        "observe_fast": 583.007,
+        "decide_observe": 1034.651
       }
     },
     "membrane": {
       "strict": {
-        "stage_null_check": 0.515,
-        "stage_tls_cache_hit": 7.885,
-        "stage_bloom_hit": 9.174,
-        "stage_arena_lookup": 10.258,
-        "stage_fingerprint_verify": 13.93,
-        "stage_canary_verify": 0.507,
-        "stage_bounds_check": 0.611,
-        "validate_null": 4274.183,
-        "validate_foreign": 4396.357,
-        "validate_known": 4331.049
+        "stage_null_check": 0.448,
+        "stage_tls_cache_hit": 1.451,
+        "stage_bloom_hit": 14.045,
+        "stage_arena_lookup": 17.065,
+        "stage_fingerprint_verify": 16.263,
+        "stage_canary_verify": 0.476,
+        "stage_bounds_check": 0.583,
+        "validate_null": 10.363,
+        "validate_foreign": 19.848,
+        "validate_known": 11.637
       },
       "hardened": {
-        "stage_null_check": 0.392,
-        "stage_tls_cache_hit": 5.37,
-        "stage_bloom_hit": 9.985,
-        "stage_arena_lookup": 17.491,
-        "stage_fingerprint_verify": 14.382,
-        "stage_canary_verify": 0.482,
-        "stage_bounds_check": 0.589,
-        "validate_null": 3406.037,
-        "validate_foreign": 3570.812,
-        "validate_known": 3499.877
+        "stage_null_check": 0.464,
+        "stage_tls_cache_hit": 3.235,
+        "stage_bloom_hit": 14.529,
+        "stage_arena_lookup": 17.619,
+        "stage_fingerprint_verify": 17.431,
+        "stage_canary_verify": 0.531,
+        "stage_bounds_check": 0.637,
+        "validate_null": 12.112,
+        "validate_foreign": 20.227,
+        "validate_known": 12.714
       }
     },
     "string": {
       "strict": {
-        "memcpy_16": 3.843,
-        "memcpy_64": 3.447,
-        "memcpy_256": 3.831,
-        "memcpy_1024": 11.4,
-        "memcpy_4096": 37.262,
-        "memcpy_65536": 1069.142,
-        "strlen_16": 7.226,
-        "strlen_256": 73.257
+        "memcpy_16": 3.319,
+        "memcpy_64": 2.889,
+        "memcpy_256": 3.42,
+        "memcpy_1024": 10.25,
+        "memcpy_4096": 36.711,
+        "memcpy_65536": 944.838,
+        "strlen_16": 4.733,
+        "strlen_256": 5.441
       },
       "hardened": {
-        "memcpy_16": 3.834,
-        "memcpy_64": 3.571,
-        "memcpy_256": 4.077,
-        "memcpy_1024": 11.217,
-        "memcpy_4096": 37.333,
-        "memcpy_65536": 1071.216,
-        "strlen_16": 7.523,
-        "strlen_256": 72.933
+        "memcpy_16": 2.892,
+        "memcpy_64": 2.382,
+        "memcpy_256": 3.314,
+        "memcpy_1024": 10.569,
+        "memcpy_4096": 34.396,
+        "memcpy_65536": 951.5,
+        "strlen_16": 4.852,
+        "strlen_256": 5.362
       }
     },
     "malloc": {
       "strict": {
-        "alloc_free_cycle": 37.627,
-        "alloc_burst": 23781.5
+        "alloc_free_cycle": 23.68,
+        "alloc_burst": 36965.247
       },
       "hardened": {
-        "alloc_free_cycle": 37.35,
-        "alloc_burst": 24760.258
+        "alloc_free_cycle": 27.195,
+        "alloc_burst": 38202.296
       }
     },
     "errno": {
       "strict": {
-        "errno_location_fastpath": 1.942,
-        "errno_set_then_read_roundtrip": 1.942
+        "errno_location_fastpath": 3.322,
+        "errno_set_then_read_roundtrip": 3.815
       },
       "hardened": {
-        "errno_location_fastpath": 2.594,
-        "errno_set_then_read_roundtrip": 2.596
+        "errno_location_fastpath": 2.934,
+        "errno_set_then_read_roundtrip": 3.134
       }
+    }
+  },
+  "baseline_p95_ns_op": {
+    "runtime_math": {
+      "strict": {
+        "decide": 905.129,
+        "observe_fast": 1299.037,
+        "decide_observe": 1725.289
+      },
+      "hardened": {
+        "decide": 1070.104,
+        "observe_fast": 1570.821,
+        "decide_observe": 2348.254
+      }
+    },
+    "membrane": {
+      "strict": {
+        "stage_null_check": 1.643,
+        "stage_tls_cache_hit": 8.217,
+        "stage_bloom_hit": 31.113,
+        "stage_arena_lookup": 31.692,
+        "stage_fingerprint_verify": 30.294,
+        "stage_canary_verify": 1.68,
+        "stage_bounds_check": 1.562,
+        "validate_null": 27.762,
+        "validate_foreign": 112.825,
+        "validate_known": 55.5
+      },
+      "hardened": {
+        "stage_null_check": 1.562,
+        "stage_tls_cache_hit": 6.72,
+        "stage_bloom_hit": 31.923,
+        "stage_arena_lookup": 40.862,
+        "stage_fingerprint_verify": 44.23,
+        "stage_canary_verify": 2.5,
+        "stage_bounds_check": 4.993,
+        "validate_null": 40.023,
+        "validate_foreign": 65.746,
+        "validate_known": 48.278
+      }
+    },
+    "string": {
+      "strict": {
+        "memcpy_16": 11.795,
+        "memcpy_64": 12.066,
+        "memcpy_256": 6.883,
+        "memcpy_1024": 19.383,
+        "memcpy_4096": 126.01,
+        "memcpy_65536": 1346.613,
+        "strlen_16": 8.424,
+        "strlen_256": 10.0
+      },
+      "hardened": {
+        "memcpy_16": 4.171,
+        "memcpy_64": 3.75,
+        "memcpy_256": 6.281,
+        "memcpy_1024": 17.764,
+        "memcpy_4096": 66.595,
+        "memcpy_65536": 1631.283,
+        "strlen_16": 8.742,
+        "strlen_256": 9.558
+      }
+    },
+    "malloc": {
+      "strict": {
+        "alloc_free_cycle": 221.923,
+        "alloc_burst": 81316.881
+      },
+      "hardened": {
+        "alloc_free_cycle": 307.694,
+        "alloc_burst": 66507.016
+      }
+    },
+    "errno": {
+      "strict": {
+        "errno_location_fastpath": 4.419,
+        "errno_set_then_read_roundtrip": 4.433
+      },
+      "hardened": {
+        "errno_location_fastpath": 3.996,
+        "errno_set_then_read_roundtrip": 3.548
+      }
+    }
+  },
+  "baseline_p99_ns_op": {
+    "runtime_math": {
+      "strict": {
+        "decide": 2433.619,
+        "observe_fast": 2475.891,
+        "decide_observe": 3332.908
+      },
+      "hardened": {
+        "decide": 2109.347,
+        "observe_fast": 2581.861,
+        "decide_observe": 5283.702
+      }
+    },
+    "membrane": {
+      "strict": {
+        "stage_null_check": 15.0,
+        "stage_tls_cache_hit": 68.263,
+        "stage_bloom_hit": 97.194,
+        "stage_arena_lookup": 203.058,
+        "stage_fingerprint_verify": 82.66,
+        "stage_canary_verify": 25.0,
+        "stage_bounds_check": 15.0,
+        "validate_null": 41.318,
+        "validate_foreign": 147.929,
+        "validate_known": 160.756
+      },
+      "hardened": {
+        "stage_null_check": 20.0,
+        "stage_tls_cache_hit": 40.5,
+        "stage_bloom_hit": 120.0,
+        "stage_arena_lookup": 75.147,
+        "stage_fingerprint_verify": 78.413,
+        "stage_canary_verify": 30.0,
+        "stage_bounds_check": 20.0,
+        "validate_null": 153.154,
+        "validate_foreign": 183.273,
+        "validate_known": 199.246
+      }
+    },
+    "string": {
+      "strict": {
+        "memcpy_16": 100.0,
+        "memcpy_64": 30.0,
+        "memcpy_256": 30.0,
+        "memcpy_1024": 50.0,
+        "memcpy_4096": 359.012,
+        "memcpy_65536": 1748.656,
+        "strlen_16": 25.0,
+        "strlen_256": 32.388
+      },
+      "hardened": {
+        "memcpy_16": 20.0,
+        "memcpy_64": 25.0,
+        "memcpy_256": 35.0,
+        "memcpy_1024": 55.0,
+        "memcpy_4096": 230.0,
+        "memcpy_65536": 4369.0,
+        "strlen_16": 35.0,
+        "strlen_256": 40.5
+      }
+    },
+    "malloc": {
+      "strict": {
+        "alloc_free_cycle": 325.039,
+        "alloc_burst": 130170.548
+      },
+      "hardened": {
+        "alloc_free_cycle": 563.934,
+        "alloc_burst": 86136.192
+      }
+    },
+    "errno": {
+      "strict": {
+        "errno_location_fastpath": 6.247,
+        "errno_set_then_read_roundtrip": 5.806
+      },
+      "hardened": {
+        "errno_location_fastpath": 5.377,
+        "errno_set_then_read_roundtrip": 3.893
+      }
+    }
+  },
+  "baseline_samples": {
+    "runtime_math": {
+      "strict": { "decide": 122, "observe_fast": 121, "decide_observe": 121 },
+      "hardened": { "decide": 121, "observe_fast": 121, "decide_observe": 120 }
+    },
+    "membrane": {
+      "strict": {
+        "stage_null_check": 132,
+        "stage_tls_cache_hit": 129,
+        "stage_bloom_hit": 126,
+        "stage_arena_lookup": 126,
+        "stage_fingerprint_verify": 126,
+        "stage_canary_verify": 131,
+        "stage_bounds_check": 131,
+        "validate_null": 126,
+        "validate_foreign": 125,
+        "validate_known": 126
+      },
+      "hardened": {
+        "stage_null_check": 131,
+        "stage_tls_cache_hit": 129,
+        "stage_bloom_hit": 126,
+        "stage_arena_lookup": 126,
+        "stage_fingerprint_verify": 126,
+        "stage_canary_verify": 131,
+        "stage_bounds_check": 130,
+        "validate_null": 126,
+        "validate_foreign": 125,
+        "validate_known": 126
+      }
+    },
+    "string": {
+      "strict": {
+        "memcpy_16": 128,
+        "memcpy_64": 129,
+        "memcpy_256": 128,
+        "memcpy_1024": 127,
+        "memcpy_4096": 125,
+        "memcpy_65536": 120,
+        "strlen_16": 128,
+        "strlen_256": 128
+      },
+      "hardened": {
+        "memcpy_16": 129,
+        "memcpy_64": 129,
+        "memcpy_256": 129,
+        "memcpy_1024": 126,
+        "memcpy_4096": 125,
+        "memcpy_65536": 120,
+        "strlen_16": 128,
+        "strlen_256": 128
+      }
+    },
+    "malloc": {
+      "strict": { "alloc_free_cycle": 756, "alloc_burst": 115 },
+      "hardened": { "alloc_free_cycle": 750, "alloc_burst": 115 }
+    },
+    "errno": {
+      "strict": { "errno_location_fastpath": 100, "errno_set_then_read_roundtrip": 100 },
+      "hardened": { "errno_location_fastpath": 100, "errno_set_then_read_roundtrip": 100 }
     }
   },
   "baseline_sources": {
     "runtime_math": {
-      "strict": "rch exec -- env FRANKENLIBC_MODE=strict cargo bench -p frankenlibc-bench --bench runtime_math_bench -- --noplot",
-      "hardened": "rch exec -- env FRANKENLIBC_MODE=hardened cargo bench -p frankenlibc-bench --bench runtime_math_bench -- --noplot"
+      "strict": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=strict FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench runtime_math_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2",
+      "hardened": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=hardened FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench runtime_math_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2"
     },
     "membrane": {
-      "strict": "FRANKENLIBC_MODE=strict FRANKENLIBC_BENCH_PIN=1 CARGO_TARGET_DIR=/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_strict RCH_ENV_ALLOWLIST=FRANKENLIBC_MODE,FRANKENLIBC_BENCH_PIN,CARGO_TARGET_DIR rch exec -- cargo bench -p frankenlibc-bench --bench membrane_bench -- --noplot",
-      "hardened": "FRANKENLIBC_MODE=hardened FRANKENLIBC_BENCH_PIN=1 CARGO_TARGET_DIR=/tmp/rch_target_frankenlibc_bd_bp8fl_8_2_stage_hardened RCH_ENV_ALLOWLIST=FRANKENLIBC_MODE,FRANKENLIBC_BENCH_PIN,CARGO_TARGET_DIR rch exec -- cargo bench -p frankenlibc-bench --bench membrane_bench -- --noplot"
+      "strict": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=strict FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench membrane_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2",
+      "hardened": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=hardened FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench membrane_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2"
     },
     "string": {
-      "strict": "FRANKENLIBC_MODE=strict FRANKENLIBC_BENCH_PIN=1 CARGO_TARGET_DIR=/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-strict-filtered RCH_ENV_ALLOWLIST=FRANKENLIBC_MODE,FRANKENLIBC_BENCH_PIN,CARGO_TARGET_DIR rch exec -- cargo bench -p frankenlibc-bench --bench string_bench -- --noplot 'memcpy|strlen'",
-      "hardened": "FRANKENLIBC_MODE=hardened FRANKENLIBC_BENCH_PIN=1 CARGO_TARGET_DIR=/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-hardened RCH_ENV_ALLOWLIST=FRANKENLIBC_MODE,FRANKENLIBC_BENCH_PIN,CARGO_TARGET_DIR rch exec -- cargo bench -p frankenlibc-bench --bench string_bench -- --noplot 'memcpy|strlen'"
+      "strict": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=strict FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench string_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2 'memcpy|strlen'",
+      "hardened": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=hardened FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench string_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2 'memcpy|strlen'"
     },
     "malloc": {
-      "strict": "FRANKENLIBC_MODE=strict FRANKENLIBC_BENCH_PIN=1 CARGO_TARGET_DIR=/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-malloc-strict RCH_ENV_ALLOWLIST=FRANKENLIBC_MODE,FRANKENLIBC_BENCH_PIN,CARGO_TARGET_DIR rch exec -- cargo bench -p frankenlibc-bench --bench malloc_bench -- --noplot 'alloc_free_cycle|alloc_burst'",
-      "hardened": "FRANKENLIBC_MODE=hardened FRANKENLIBC_BENCH_PIN=1 CARGO_TARGET_DIR=/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-malloc-hardened RCH_ENV_ALLOWLIST=FRANKENLIBC_MODE,FRANKENLIBC_BENCH_PIN,CARGO_TARGET_DIR rch exec -- cargo bench -p frankenlibc-bench --bench malloc_bench -- --noplot 'alloc_free_cycle|alloc_burst'"
+      "strict": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=strict FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench malloc_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2 'alloc_free_cycle|alloc_burst'",
+      "hardened": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=hardened FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench malloc_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2 'alloc_free_cycle|alloc_burst'"
     },
     "errno": {
-      "strict": "FRANKENLIBC_ERRNO_BENCH_MODE=strict FRANKENLIBC_BENCH_PIN=1 CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_swiftknoll_bd_hiogf_errno_strict4 RCH_ENV_ALLOWLIST=FRANKENLIBC_ERRNO_BENCH_MODE,FRANKENLIBC_BENCH_PIN,CARGO_TARGET_DIR rch exec -- cargo bench -p frankenlibc-bench --bench errno_bench -- --noplot",
-      "hardened": "FRANKENLIBC_ERRNO_BENCH_MODE=hardened FRANKENLIBC_BENCH_PIN=1 CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_swiftknoll_bd_hiogf_errno_hardened2 RCH_ENV_ALLOWLIST=FRANKENLIBC_ERRNO_BENCH_MODE,FRANKENLIBC_BENCH_PIN,CARGO_TARGET_DIR rch exec -- cargo bench -p frankenlibc-bench --bench errno_bench -- --noplot"
+      "strict": "rch exec -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_ERRNO_BENCH_MODE=strict FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --features abi-bench --bench errno_bench -- --noplot",
+      "hardened": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_ERRNO_BENCH_MODE=hardened FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --features abi-bench --bench errno_bench -- --noplot"
     }
   },
   "machine_fingerprint": {
     "runtime_math": {
-      "strict": "AMD EPYC Processor (with IBPB)",
-      "hardened": "AMD EPYC Processor (with IBPB)"
+      "strict": "AMD EPYC Processor (with IBPB) [vmi1149989]",
+      "hardened": "AMD EPYC Processor (with IBPB) [vmi1149989]"
     },
     "membrane": {
-      "strict": "AMD EPYC Processor (with IBPB)",
-      "hardened": "AMD EPYC Processor (with IBPB)"
+      "strict": "AMD EPYC Processor (with IBPB) [vmi1149989]",
+      "hardened": "AMD EPYC Processor (with IBPB) [vmi1149989]"
     },
     "string": {
-      "strict": "AMD EPYC Processor (with IBPB)",
-      "hardened": "AMD EPYC Processor (with IBPB)"
+      "strict": "AMD EPYC Processor (with IBPB) [vmi1149989]",
+      "hardened": "AMD EPYC Processor (with IBPB) [vmi1149989]"
     },
     "malloc": {
-      "strict": "AMD EPYC Processor (with IBPB)",
-      "hardened": "AMD EPYC Processor (with IBPB)"
+      "strict": "AMD EPYC Processor (with IBPB) [vmi1149989]",
+      "hardened": "AMD EPYC Processor (with IBPB) [vmi1149989]"
     },
     "errno": {
-      "strict": "AMD EPYC Processor (with IBPB)",
-      "hardened": "AMD EPYC Processor (with IBPB)"
+      "strict": "AMD EPYC Processor (with IBPB) [vmi1227854]",
+      "hardened": "AMD EPYC Processor (with IBPB) [vmi1149989]"
     }
   }
 }

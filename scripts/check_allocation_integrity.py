@@ -262,10 +262,14 @@ def run(args: argparse.Namespace) -> int:
         result = execute([str(binary), "--canary-case", case_id, str(library)],
                          child_env, directory, args.timeout)
         record = {"schema_version": "v1", "event": "allocation_integrity_case",
-                  "mode": mode, "case_id": case_id, "runtime_log_configured": logging,
+                  "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                  "mode": mode, "case": f"allocation_integrity_{label}",
+                  "case_id": case_id, "runtime_log_configured": logging,
                   "returncode": result["returncode"], "timed_out": result["timed_out"],
                   "latency_ns": result["latency_ns"], "artifacts": result["artifacts"],
                   "status": "fail", "checks_executed": 0}
+        if args.run_id:
+            record["run_id"] = args.run_id
         try:
             require(result["returncode"] == 0, "fixture failed, crashed, or timed out")
             data = json.loads(result["stdout"])
@@ -310,6 +314,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True, help="fresh artifact directory")
     parser.add_argument("--timeout", type=int, default=10)
     parser.add_argument("--trace", type=Path, help="append per-case JSONL records to this trace")
+    parser.add_argument("--run-id", type=str, default="", help="optional run_id to tag trace records")
     args = parser.parse_args()
     try:
         return run(args)

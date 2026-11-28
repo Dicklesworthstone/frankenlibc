@@ -205,9 +205,14 @@ def evaluate_probe(run: dict[str, Any], case: str, mode: str, artifact: pathlib.
 
 
 def companion_result(run: dict[str, Any], suites: list[str]) -> dict[str, Any]:
-    counts = re.findall(r"test result: ok\. ([0-9]+) passed; ([0-9]+) failed;", run["stdout"])
+    # RCH streams remote cargo test output onto stderr while direct local
+    # execution writes it to stdout; inspect both and still reject any FAILED
+    # suite banner or mismatched suite count.
+    combined = (run.get("stdout") or "") + "\n" + (run.get("stderr") or "")
+    counts = re.findall(r"test result: ok\. ([0-9]+) passed; ([0-9]+) failed;", combined)
     passed = sum(int(n) for n, _ in counts)
     valid = (bool(suites) and passed > 0 and run["exit_code"] == 0 and run["executed"] and not run.get("timed_out")
+             and "test result: FAILED." not in combined
              and len(counts) == len(suites) and all(int(n) > 0 and int(f) == 0 for n, f in counts))
     return {"status": "pass" if valid else "fail", "reason": "executed_companion_tests" if valid else "companion_tests_failed_or_zero",
             "suites": suites, "passed_tests": passed, "execution": run}
@@ -258,7 +263,13 @@ def run_architecture(arch: str, artifact: pathlib.Path | None = None, artifact_r
     for case in CASES:
         modes = ["hardened"] if case == "error_handling" else ["strict", "hardened"]
         for mode in modes:
-            execution = run_cmd(runner + [str(probe), "--ws8-case", case, str(artifact)], env={"FRANKENLIBC_MODE": mode})
+            if runner:
+                cmd = runner + ["-E", f"FRANKENLIBC_MODE={mode}", "-E", f"LD_LIBRARY_PATH={artifact.parent}", str(probe), "--ws8-case", case, str(artifact)]
+                env = None
+            else:
+                cmd = [str(probe), "--ws8-case", case, str(artifact)]
+                env = {"FRANKENLIBC_MODE": mode, "LD_LIBRARY_PATH": str(artifact.parent)}
+            execution = run_cmd(cmd, env=env)
             row["cases"][case + ":" + mode] = evaluate_probe(execution, case, mode, artifact)
     row.update(status=aggregate([inspection] + list(row["cases"].values())), probe_sha256=digest(probe), probe_build=receipt)
     if digest(probe) != receipt["artifact_sha256"] or digest(artifact) != inspection["artifact_sha256"]:

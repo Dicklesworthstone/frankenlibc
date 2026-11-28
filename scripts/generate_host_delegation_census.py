@@ -13,6 +13,7 @@ from collections import deque
 from functools import lru_cache
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,10 +21,12 @@ from typing import Any
 
 SCHEMA_VERSION = "host_delegation_census.v1"
 BEAD_ID = "bd-smp21.1"
-DETECTOR_VERSION = 26
+DETECTOR_VERSION = 27
 
 PROFILE_INTERPOSE = "interpose-release-linux-x86_64"
 PROFILE_STANDALONE = "standalone-release-linux-x86_64"
+PROFILE_STANDALONE_REPLACE = "standalone-replace-release-linux-x86_64"
+PROFILE_STANDALONE_REPLACE_AARCH64 = "standalone-replace-release-linux-aarch64"
 
 REQUIRED_ANCHORS = [
     "__libc_start_main",
@@ -40,10 +43,8 @@ REQUIRED_ANCHORS = [
 THREAD_RAW_SYMBOLS = {
     "cancel": "pthread_cancel",
     "clockjoin_np": "pthread_clockjoin_np",
-    "condattr_getclock": "pthread_condattr_getclock",
     "create": "pthread_create",
     "detach": "pthread_detach",
-    "equal": "pthread_equal",
     "exit": "pthread_exit",
     "join": "pthread_join",
     "register_cancel": "__pthread_register_cancel",
@@ -179,6 +180,7 @@ STATIC_HOST_NEEDLE_RES = tuple(
         ("dlvsym_next", "dlvsym", "rtld_next_host_dlvsym"),
         ("host_dl_iterate_phdr_cached", "dl_iterate_phdr", "cached_host_loader_symbol"),
         ("host_dladdr_cached", "dladdr", "cached_host_loader_symbol"),
+        ("host_dladdr1_cached", "dladdr1", "cached_host_loader_symbol"),
         ("host_malloc_raw", "malloc", "cached_host_allocator_symbol"),
         ("host_calloc_raw", "calloc", "cached_host_allocator_symbol"),
         ("host_realloc_raw", "realloc", "cached_host_allocator_symbol"),
@@ -225,7 +227,7 @@ EXPORT_NAME_RE = re.compile(r'export_name\s*=\s*"([^"]+)"')
 BROADER_REFERENCE_RE = re.compile(
     r"resolve_host_symbol_|delegate_to_host_|resolved_thread_|host_pthread_|"
     r"host_dlsym|host_dlvsym|dlvsym_next|host_dl_iterate_phdr_cached|"
-    r"host_dladdr_cached|FallbackHost|HostDelegateUnavailable"
+    r"host_dladdr_cached|host_dladdr1_cached|FallbackHost|HostDelegateUnavailable"
 )
 LIBC_CALL_RE = re.compile(r"\blibc::([a-z_][A-Za-z0-9_]*)\s*\(")
 ATTRIBUTE_START_RE = re.compile(r"(?m)^[ \t]*#\s*\[")
@@ -325,6 +327,38 @@ CFG_PROFILES = (
         target_atomics=frozenset({"8", "16", "32", "64", "ptr"}),
         values=(
             ("target_arch", "x86_64"),
+            ("target_endian", "little"),
+            ("target_env", "gnu"),
+            ("target_family", "unix"),
+            ("target_os", "linux"),
+            ("target_pointer_width", "64"),
+            ("target_vendor", "unknown"),
+        ),
+    ),
+    CfgProfile(
+        name=PROFILE_STANDALONE_REPLACE,
+        features=frozenset({"owned-tls-cache", "owned-unwind-stub", "standalone"}),
+        flags=frozenset({"unix"}),
+        target_features=frozenset({"fxsr", "sse", "sse2", "x87"}),
+        target_atomics=frozenset({"8", "16", "32", "64", "ptr"}),
+        values=(
+            ("target_arch", "x86_64"),
+            ("target_endian", "little"),
+            ("target_env", "gnu"),
+            ("target_family", "unix"),
+            ("target_os", "linux"),
+            ("target_pointer_width", "64"),
+            ("target_vendor", "unknown"),
+        ),
+    ),
+    CfgProfile(
+        name=PROFILE_STANDALONE_REPLACE_AARCH64,
+        features=frozenset({"owned-tls-cache", "owned-unwind-stub", "standalone"}),
+        flags=frozenset({"unix"}),
+        target_features=frozenset({"neon", "outline-atomics"}),
+        target_atomics=frozenset({"8", "16", "32", "64", "128", "ptr"}),
+        values=(
+            ("target_arch", "aarch64"),
             ("target_endian", "little"),
             ("target_env", "gnu"),
             ("target_family", "unix"),
@@ -463,21 +497,100 @@ def replace_preserving_newlines(original: str, replacement: str) -> str:
     slots = sum(char != "\n" for char in original)
     if len(replacement) > slots:
         raise CfgParseError("cfg_attr expansion does not fit its source attribute")
-    pending = iter(replacement)
-    exhausted = False
-    rendered: list[str] = []
-    for char in original:
-        if char == "\n":
-            rendered.append("\n")
-        elif exhausted:
-            rendered.append(" ")
-        else:
-            try:
-                rendered.append(next(pending))
-            except StopIteration:
-                exhausted = True
-                rendered.append(" ")
-    return "".join(rendered)
+    if "\n" in original:
+        orig_lines = original.split("\n")
+        rep_lines = replacement.split("\n")
+        if len(rep_lines) <= len(orig_lines):
+            placed: list[str] = []
+            rep_idx = 0
+            for line in orig_lines:
+                if rep_idx < len(rep_lines) and len(rep_lines[rep_idx]) <= len(line):
+                    item = rep_lines[rep_idx]
+                    placed.append(item + " " * (len(line) - len(item)))
+                    rep_idx += 1
+                else:
+                    placed.append(" " * len(line))
+            if rep_idx == len(rep_lines):
+                return "\n".join(placed)
+        # Tokenize outside string literals on whitespace or safe Rust attribute
+        # punctuation boundaries (`(`, `,`, `=`) so tokens/string literals are
+        # never split mid-token across a newline.
+        chunks: list[tuple[str, bool]] = []
+        idx = 0
+        rep_len = len(replacement)
+        while idx < rep_len:
+            while idx < rep_len and replacement[idx].isspace():
+                idx += 1
+            if idx >= rep_len:
+                break
+            need_space = bool(chunks) and idx > 0 and replacement[idx - 1].isspace()
+            start = idx
+            # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+            raw_end = None
+            if replacement[idx] in ("r", "b", "c"):
+                j = idx
+                if replacement[idx] in ("b", "c") and j + 1 < rep_len and replacement[j + 1] == "r":
+                    j += 1
+                if replacement[j] == "r":
+                    k = j + 1
+                    while k < rep_len and replacement[k] == "#":
+                        k += 1
+                    if k < rep_len and replacement[k] == '"':
+                        closing = '"' + ("#" * (k - (j + 1)))
+                        found = replacement.find(closing, k + 1)
+                        raw_end = rep_len if found < 0 else found + len(closing)
+            if raw_end is not None:
+                idx = raw_end
+            elif replacement[idx] == '"' or (
+                replacement[idx] in ("b", "c")
+                and idx + 1 < rep_len
+                and replacement[idx + 1] == '"'
+            ):
+                idx += 1 if replacement[idx] == '"' else 2
+                while idx < rep_len:
+                    if replacement[idx] == "\\" and idx + 1 < rep_len:
+                        idx += 2
+                        continue
+                    if replacement[idx] == '"':
+                        idx += 1
+                        break
+                    idx += 1
+            else:
+                while idx < rep_len and not replacement[idx].isspace() and replacement[idx] != '"':
+                    ch = replacement[idx]
+                    if ch in ("b", "c") and idx + 1 < rep_len and replacement[idx + 1] == '"':
+                        break
+                    if ch in ("r", "b", "c"):
+                        j = idx + (1 if ch in ("b", "c") and idx + 1 < rep_len and replacement[idx + 1] == "r" else 0)
+                        if j < rep_len and replacement[j] == "r":
+                            k = j + 1
+                            while k < rep_len and replacement[k] == "#":
+                                k += 1
+                            if k < rep_len and replacement[k] == '"':
+                                break
+                    idx += 1
+                    if ch in (",", "(", "="):
+                        break
+            chunks.append((replacement[start:idx], need_space))
+        placed = []
+        tok_idx = 0
+        for line in orig_lines:
+            width = len(line)
+            buf = ""
+            while tok_idx < len(chunks):
+                tok, need_space = chunks[tok_idx]
+                sep = " " if (buf and need_space) else ""
+                candidate = f"{buf}{sep}{tok}"
+                if len(candidate) <= width:
+                    buf = candidate
+                    tok_idx += 1
+                else:
+                    break
+            placed.append(buf + " " * (width - len(buf)))
+        if tok_idx == len(chunks):
+            return "\n".join(placed)
+        raise CfgParseError("cfg_attr expansion cannot fit across source lines without splitting tokens")
+    return replacement + " " * (len(original) - len(replacement))
 
 
 @lru_cache(maxsize=8192)
@@ -1414,17 +1527,20 @@ def parse_generated_macro_functions(path: Path, text: str) -> list[FunctionInfo]
     functions: list[FunctionInfo] = []
 
     definition_spans: list[tuple[int, int]] = []
+    definition_bodies: dict[str, str] = {}
     definition_re = re.compile(
-        r"\bmacro_rules\s*!\s*[A-Za-z_][A-Za-z0-9_]*\s*([({\[])"
+        r"\bmacro_rules\s*!\s*([A-Za-z_][A-Za-z0-9_]*)\s*([({\[])"
     )
     for definition in definition_re.finditer(mask):
-        opening = definition.start(1)
-        delimiter = definition.group(1)
+        def_name = definition.group(1)
+        opening = definition.start(2)
+        delimiter = definition.group(2)
         end = matching_delimiter(
             mask, opening, delimiter, closing_delimiters[delimiter]
         )
         if end is not None:
             definition_spans.append((definition.start(), end))
+            definition_bodies[def_name] = text[opening:end]
 
     def inside_definition(position: int) -> bool:
         return any(start <= position < end for start, end in definition_spans)
@@ -1435,6 +1551,7 @@ def parse_generated_macro_functions(path: Path, text: str) -> list[FunctionInfo]
         body: str,
         *,
         exported: bool,
+        attr_text: str | None = None,
     ) -> None:
         signature = (
             f'pub unsafe extern "C" fn {name}() {{ {body} }}'
@@ -1445,6 +1562,11 @@ def parse_generated_macro_functions(path: Path, text: str) -> list[FunctionInfo]
             (line_no + offset, sig_line)
             for offset, sig_line in enumerate(signature.split("\n"))
         ]
+        resolved_attr = (
+            attr_text
+            if attr_text is not None
+            else ("#[unsafe(no_mangle)]" if exported else "")
+        )
         functions.append(
             FunctionInfo(
                 name=name,
@@ -1452,7 +1574,7 @@ def parse_generated_macro_functions(path: Path, text: str) -> list[FunctionInfo]
                 start_line=line_no,
                 body_start_line=line_no,
                 signature=signature,
-                attr_text="#[unsafe(no_mangle)]" if exported else "",
+                attr_text=resolved_attr,
                 lines=sig_lines,
             )
         )
@@ -1480,15 +1602,17 @@ def parse_generated_macro_functions(path: Path, text: str) -> list[FunctionInfo]
         "fromfp": r"([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*->\s*.+?=\s*([A-Za-z_:][A-Za-z0-9_:]*)",
         "complex_unary": r"([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_:][A-Za-z0-9_:]*)",
     }
-    math_helper_macros = {"ptr_in", "ptr_and_ld", "real_shim"}
+    math_helper_macros = {"ptr_in", "ptr_and_ld", "real_shim", "f128_to_x87"}
     math_target_macros = {"ptr_pair"}
     finite_macros = {
         "finite_unary_f64",
         "finite_unary_f32",
         "finite_unary_f128",
+        "finite_unary_ld_fallback",
         "finite_binary_f64",
         "finite_binary_f32",
         "finite_binary_f128",
+        "finite_binary_ld_fallback",
     }
     rpc_macros = {"rpc_stub", "xdr_i32_prim", "xdr_narrow_prim", "xdr_i64_prim"}
     rpc_svc_macros = {"failure_export"}
@@ -1638,11 +1762,16 @@ def parse_generated_macro_functions(path: Path, text: str) -> list[FunctionInfo]
             target_match = require_match(
                 r"([A-Za-z_:][A-Za-z0-9_:]*)", parts[1], macro_name, line_no
             )
+            is_exported = (
+                "no_mangle" in definition_bodies.get(macro_name, "")
+                if macro_name in {"finite_unary_ld_fallback", "finite_binary_ld_fallback"}
+                else True
+            )
             add_function(
                 name_match.group(1),
                 line_no,
                 f"{target_match.group(1)}();",
-                exported=True,
+                exported=is_exported,
             )
             continue
 
@@ -1862,6 +1991,22 @@ def parse_functions(path: Path, text: str | None = None) -> list[FunctionInfo]:
             if prev.startswith("#[") or prev.startswith("///") or prev == "":
                 attr_start -= 1
                 continue
+            prev_mask = mask_rows[attr_start - 1].strip()
+            if prev_mask.endswith("]"):
+                scan = attr_start - 1
+                depth = 0
+                found_attr = False
+                while scan >= 0:
+                    m_line = mask_rows[scan]
+                    depth += m_line.count("]") - m_line.count("[")
+                    if depth <= 0:
+                        if rows[scan].lstrip().startswith("#["):
+                            found_attr = True
+                        break
+                    scan -= 1
+                if found_attr:
+                    attr_start = scan
+                    continue
             break
         attrs = "\n".join(rows[attr_start:idx])
         signature_lines: list[str] = []
@@ -4444,34 +4589,61 @@ def profile_source_view(
     )
 
 
+def support_matrix_row_active_for_profile(
+    row: dict[str, Any],
+    profile: CfgProfile | None,
+) -> bool:
+    """Return True when a support_matrix row applies to the given cfg profile."""
+    if profile is None:
+        return True
+    req_features = row.get("requires_features")
+    if req_features is not None:
+        if not isinstance(req_features, list) or not all(
+            isinstance(item, str) and item for item in req_features
+        ):
+            return False
+        if not set(req_features).issubset(profile.features):
+            return False
+    req_arch = row.get("requires_target_arch")
+    if req_arch is not None:
+        if not isinstance(req_arch, str) or not req_arch:
+            return False
+        if profile.value_map.get("target_arch") != req_arch:
+            return False
+    return True
+
+
 def support_matrix_coverage(
     root: Path,
     exported_functions: list[FunctionInfo],
     exported_data_symbols: list[str] | tuple[str, ...] = (),
+    profile: CfgProfile | None = None,
 ) -> dict[str, Any]:
     matrix_path = root / "support_matrix.json"
     matrix_symbols: list[str] = []
+    expected_matrix_symbols: list[str] = []
     if matrix_path.is_file():
         matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
         rows = matrix.get("symbols", []) if isinstance(matrix, dict) else []
-        matrix_symbols = [
-            row["symbol"]
-            for row in rows
-            if isinstance(row, dict) and isinstance(row.get("symbol"), str)
-        ]
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("symbol"), str):
+                matrix_symbols.append(row["symbol"])
+                if support_matrix_row_active_for_profile(row, profile):
+                    expected_matrix_symbols.append(row["symbol"])
     source_symbols = [function.exported_symbol for function in exported_functions] + list(
         exported_data_symbols
     )
     source_set = set(source_symbols)
     matrix_set = set(matrix_symbols)
+    expected_matrix_set = set(expected_matrix_symbols)
     duplicate_source_symbols = sorted(
         symbol for symbol in source_set if source_symbols.count(symbol) > 1
     )
     duplicate_matrix_symbols = sorted(
         symbol for symbol in matrix_set if matrix_symbols.count(symbol) > 1
     )
-    missing_from_source = sorted(matrix_set - source_set)
-    missing_from_matrix = sorted(source_set - matrix_set)
+    missing_from_source = sorted(expected_matrix_set - source_set)
+    missing_from_matrix = sorted(source_set - expected_matrix_set)
     complete = bool(matrix_symbols) and not (
         duplicate_source_symbols
         or duplicate_matrix_symbols
@@ -4485,6 +4657,7 @@ def support_matrix_coverage(
         ),
         "support_matrix_row_count": len(matrix_symbols),
         "support_matrix_unique_symbol_count": len(matrix_set),
+        "support_matrix_profile_symbol_count": len(expected_matrix_set),
         "source_export_function_count": len(exported_functions),
         "source_export_data_count": len(exported_data_symbols),
         "source_unique_export_symbol_count": len(source_set),
@@ -4578,7 +4751,7 @@ def build_profile_census(
         host_statics_by_module=host_statics_by_module,
     )
     coverage = support_matrix_coverage(
-        root, analysis["exported_functions"], exported_data_symbols
+        root, analysis["exported_functions"], exported_data_symbols, profile=profile
     )
     host_dependencies_by_symbol = {
         row["symbol"]: row["host_symbols"] for row in analysis["symbol_rows"]
@@ -4816,7 +4989,81 @@ def build_semantic_export_surface(
         raise ValueError("duplicate support symbols in semantic export inputs")
     declared = sorted(set(raw_modules) | set(versions) | set(support_by_symbol))
     contracts = inventory.get("entries", [])
+
+    # Optional executed strict+hardened differential promotion receipts.
+    # Presence of declarations alone NEVER promotes a symbol; only an explicit,
+    # validated strict+hardened receipt with 0 failures, 0 active blockers,
+    # non-host-delegated status, non-hard-parts-WrapsHostLibc status, active
+    # function profile, and Implemented/RawSyscall classification can establish
+    # full_semantics.
+    receipts_override = os.environ.get("FLC_SEMANTIC_PROMOTION_RECEIPTS", "").strip()
+    if receipts_override:
+        p_ov = Path(receipts_override)
+        receipts_path = p_ov if p_ov.is_absolute() else (root / p_ov)
+        if not receipts_path.is_file():
+            raise ValueError(
+                f"FLC_SEMANTIC_PROMOTION_RECEIPTS points to missing file: {receipts_path}"
+            )
+    else:
+        receipts_path = root / "tests" / "conformance" / "semantic_promotion_receipts.v1.json"
+
+    def _is_hex40(val: Any) -> bool:
+        return isinstance(val, str) and len(val) == 40 and all(c in "0123456789abcdef" for c in val)
+
+    verified_receipts: dict[str, dict[str, Any]] = {}
+    receipts_sha256: str | None = None
+    direct_host_census: set[str] = set()
+    hard_parts_wraps: set[str] = set()
+    if receipts_path.is_file():
+        receipts_doc = json.loads(receipts_path.read_text(encoding="utf-8"))
+        if not isinstance(receipts_doc, dict) or receipts_doc.get("schema_version") != "semantic_promotion_receipts.v1":
+            raise ValueError("semantic promotion receipts must declare schema_version=semantic_promotion_receipts.v1")
+        raw_receipts = receipts_doc.get("receipts")
+        if not isinstance(raw_receipts, dict):
+            raise ValueError("semantic promotion receipts must provide a receipts object")
+        receipts_sha256 = file_sha256(receipts_path)
+        for sym_name, rec in raw_receipts.items():
+            if not isinstance(rec, dict):
+                continue
+            sp = rec.get("strict_passed")
+            hp = rec.get("hardened_passed")
+            sf = rec.get("strict_failed")
+            hf = rec.get("hardened_failed")
+            fid = rec.get("fixture_id")
+            sc = rec.get("source_commit")
+            if (
+                type(sp) is int and sp > 0
+                and type(hp) is int and hp > 0
+                and type(sf) is int and sf == 0
+                and type(hf) is int and hf == 0
+                and isinstance(fid, str) and bool(fid.strip())
+                and _is_hex40(sc)
+            ):
+                verified_receipts[sym_name] = rec
+        census_path = root / "tests" / "conformance" / "host_delegation_census.v1.json"
+        if not census_path.is_file():
+            raise ValueError(f"host_delegation_census.v1.json required when receipts are present: {census_path}")
+        census_doc = json.loads(census_path.read_text(encoding="utf-8"))
+        if not isinstance(census_doc, dict) or not isinstance(census_doc.get("symbol_census"), list):
+            raise ValueError("malformed host_delegation_census.v1.json: missing symbol_census list")
+        direct_host_census = {
+            row["symbol"]
+            for row in census_doc["symbol_census"]
+            if isinstance(row, dict) and isinstance(row.get("symbol"), str)
+        }
+        hp_path = root / "tests" / "conformance" / "hard_parts_truth_table.v1.json"
+        if not hp_path.is_file():
+            raise ValueError(f"hard_parts_truth_table.v1.json required when receipts are present: {hp_path}")
+        hp_doc = json.loads(hp_path.read_text(encoding="utf-8"))
+        hard_parts_wraps = {
+            req["symbol"]
+            for sub in hp_doc.get("subsystems", [])
+            for req in sub.get("support_expectations", {}).get("required_symbols", [])
+            if req.get("status") == "WrapsHostLibc" and isinstance(req.get("symbol"), str)
+        }
+
     grouped: dict[str, dict[str, Any]] = {}
+    full_semantics_count = 0
     for symbol in declared:
         matching_contracts = sorted(
             row["id"]
@@ -4828,38 +5075,60 @@ def build_semantic_export_surface(
         )
         modules = sorted(raw_modules.get(symbol, set()))
         profiles = sorted(memberships.get(symbol, set()))
+        fn_profiles = sorted(function_memberships.get(symbol, set()))
+        support_status = support_by_symbol.get(symbol, {}).get("status", "not_listed")
+        is_full_semantics = (
+            symbol in verified_receipts
+            and not matching_contracts
+            and bool(fn_profiles)
+            and support_status in ("Implemented", "RawSyscall")
+            and symbol not in direct_host_census
+            and symbol not in hard_parts_wraps
+        )
+        if is_full_semantics:
+            full_semantics_count += 1
         context = {
             "profiles": profiles,
-            "function_profiles": sorted(function_memberships.get(symbol, set())),
+            "function_profiles": fn_profiles,
             "declaration_kinds": sorted(declaration_kinds.get(symbol, set())),
             "source_modules": modules,
             "version_nodes": versions.get(symbol, []),
-            "support_status": support_by_symbol.get(symbol, {}).get("status", "not_listed"),
+            "support_status": support_status,
             "contract_ids": matching_contracts,
-            "semantic_status": "unknown",
-            "backend_review": "unreviewed",
+            "semantic_status": "full_semantics" if is_full_semantics else "unknown",
+            "backend_review": (
+                "differential_verified_strict_hardened" if is_full_semantics else "unreviewed"
+            ),
         }
         key = json.dumps(context, sort_keys=True)
         if key not in grouped:
-            action = (
-                "Review each named symbol against its ISO C/POSIX/GNU contract and existing "
-                "family differential cases in both modes; record measured behavior gaps in "
-                "bd-reality-202609-lx578q.7."
-            )
-            if not profiles:
+            if is_full_semantics:
                 action = (
-                    "Resolve the data/assembly/inactive-module or target/feature declaration "
-                    "before claiming a provider; then review behavior under "
+                    "Retain strict+hardened differential receipt coverage in "
+                    "tests/conformance/semantic_promotion_receipts.v1.json and re-verify on ABI source changes."
+                )
+                id_prefix = "full-"
+            else:
+                action = (
+                    "Review each named symbol against its ISO C/POSIX/GNU contract and existing "
+                    "family differential cases in both modes; record measured behavior gaps in "
                     "bd-reality-202609-lx578q.7."
                 )
-            if context["support_status"] == "Stub":
-                action = (
-                    "Confirm the current fallback against source and a real provider; link "
-                    "printf registration to bd-rc0923-epic-eeuy4f.33 or RPC to .35, and "
-                    "other measured runtime defects to bd-reality-202609-lx578q.7."
-                )
+                if not profiles:
+                    action = (
+                        "Resolve the data/assembly/inactive-module or target/feature declaration "
+                        "before claiming a provider; then review behavior under "
+                        "bd-reality-202609-lx578q.7."
+                    )
+                if context["support_status"] == "Stub":
+                    action = (
+                        "Confirm the current fallback against source and a real provider; link "
+                        "printf registration to bd-rc0923-epic-eeuy4f.33 or RPC to .35, and "
+                        "other measured runtime defects to bd-reality-202609-lx578q.7."
+                    )
+                id_prefix = "unknown-"
             grouped[key] = {
-                "id": "unknown-" + hashlib.sha256(key.encode()).hexdigest()[:16],
+                "id": id_prefix + hashlib.sha256(key.encode()).hexdigest()[:16],
                 **context,
                 "symbols": [],
                 "next_action": action,
@@ -4868,8 +5137,8 @@ def build_semantic_export_surface(
     groups = sorted(grouped.values(), key=lambda row: row["id"])
     if len({row["id"] for row in groups}) != len(groups):
         raise ValueError("semantic export group identity collision")
-    return {
-        "scope": "Declared function/data candidates, version-script globals and support rows. Unresolved assembly or uncovered configurations stay unqualified; not a dynamic-symbol or behavioral proof.",
+    result = {
+        "scope": "Declared function/data candidates, version-script globals and support rows. Unresolved assembly or uncovered configurations stay unqualified; full_semantics requires an executed strict+hardened differential receipt with zero failures and zero active blockers.",
         "inventory_complete": True,
         "semantic_review_complete": False,
         "profiles": {profile.name: profile.to_json() for profile in CFG_PROFILES},
@@ -4889,12 +5158,15 @@ def build_semantic_export_surface(
             "version_script_symbol_count": len(versions),
             "support_symbol_count": len(support_by_symbol),
             "group_count": len(groups),
-            "unknown_semantics_count": len(declared),
-            "full_semantics_count": 0,
+            "unknown_semantics_count": len(declared) - full_semantics_count,
+            "full_semantics_count": full_semantics_count,
             "unqualified_configuration_count": sum(not memberships.get(s) for s in declared),
         },
         "groups": groups,
     }
+    if receipts_sha256 is not None:
+        result["promotion_receipts_sha256"] = receipts_sha256
+    return result
 
 
 def build_payload(root: Path, abi_source_dir: Path) -> dict[str, Any]:
@@ -4980,6 +5252,7 @@ def build_payload(root: Path, abi_source_dir: Path) -> dict[str, Any]:
                 "host_dlvsym",
                 "host_dl_iterate_phdr_cached",
                 "host_dladdr_cached",
+                "host_dladdr1_cached",
             ],
             "call_resolution": {
                 "unqualified": "Resolve only to one function with the same name in the caller's module.",
@@ -6541,6 +6814,35 @@ pub extern "C" fn exported_comparison_only(a: i32, b: i32, c: i32) -> bool {
         and v26_imp_syms.get("v26_libc_val_ref") == {"getgid"}
         and v26_imp_syms.get("v26_static_ref") == {"getuid"},
         f"v26 imported/glob/libc-val/static host detection failed: {v26_imp_syms}",
+    )
+    # 5. Profile-aware support_matrix_row_active_for_profile enforces exact feature/arch gates.
+    require(
+        support_matrix_row_active_for_profile({"symbol": "common"}, profiles[PROFILE_INTERPOSE])
+        and not support_matrix_row_active_for_profile(
+            {"symbol": "__tls_get_addr", "requires_features": ["standalone"]},
+            profiles[PROFILE_INTERPOSE],
+        )
+        and support_matrix_row_active_for_profile(
+            {"symbol": "__tls_get_addr", "requires_features": ["standalone"]},
+            profiles[PROFILE_STANDALONE],
+        )
+        and not support_matrix_row_active_for_profile(
+            {"symbol": "_Unwind_Resume", "requires_features": ["owned-unwind-stub"]},
+            profiles[PROFILE_STANDALONE],
+        )
+        and support_matrix_row_active_for_profile(
+            {"symbol": "_Unwind_Resume", "requires_features": ["owned-unwind-stub"]},
+            profiles[PROFILE_STANDALONE_REPLACE],
+        )
+        and not support_matrix_row_active_for_profile(
+            {"symbol": "__frankenlibc_pointer_guard", "requires_target_arch": "aarch64"},
+            profiles[PROFILE_STANDALONE_REPLACE],
+        )
+        and support_matrix_row_active_for_profile(
+            {"symbol": "__frankenlibc_pointer_guard", "requires_target_arch": "aarch64"},
+            profiles[PROFILE_STANDALONE_REPLACE_AARCH64],
+        ),
+        "profile-aware support_matrix_row_active_for_profile failed",
     )
     print(f"PASS: cfg/profile scanner self-test ({checks} checks)")
     return 0

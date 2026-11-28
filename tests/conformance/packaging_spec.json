@@ -61,11 +61,11 @@
       "guarantee": "All exported symbols are self-contained. Zero host glibc dependency. Every symbol either runs native Rust code or issues raw Linux syscalls.",
       "status": "blocked_by_host_backed_rows",
       "blockers": {
-        "total_symbols_to_migrate": 1169,
+        "total_symbols_to_migrate": 1188,
         "WrapsHostLibc_remaining": {
           "c11threads_abi": 5,
           "dirent_abi": 5,
-          "dlfcn_abi": 6,
+          "dlfcn_abi": 9,
           "glibc_internal_abi": 205,
           "grp_abi": 3,
           "inet_abi": 8,
@@ -75,19 +75,19 @@
           "malloc_abi": 11,
           "math_abi": 507,
           "process_abi": 2,
-          "pthread_abi": 33,
+          "pthread_abi": 43,
           "pwd_abi": 8,
-          "resolv_abi": 5,
+          "resolv_abi": 7,
           "rpc_abi": 27,
           "search_abi": 1,
           "setjmp_abi": 4,
           "signal_abi": 1,
           "startup_abi": 3,
-          "stdio_abi": 104,
+          "stdio_abi": 107,
           "stdlib_abi": 58,
           "string_abi": 1,
           "unistd_abi": 64,
-          "wchar_abi": 41
+          "wchar_abi": 42
         },
         "GlibcCallThrough_remaining": {},
         "Stub_remaining": {},
@@ -132,19 +132,19 @@
     }
   },
   "current_assessment": {
-    "total_symbols": 4119,
-    "interpose_ready": 4119,
-    "replace_ready": 2950,
-    "replace_blocked": 1169,
+    "total_symbols": 4736,
+    "interpose_ready": 4736,
+    "replace_ready": 3548,
+    "replace_blocked": 1188,
     "symbol_distribution": {
-      "Implemented": 2542,
+      "Implemented": 3140,
       "RawSyscall": 408,
-      "WrapsHostLibc": 1169,
+      "WrapsHostLibc": 1188,
       "GlibcCallThrough": 0,
       "Stub": 0
     },
     "interpose_pct": 100,
-    "replace_pct": 71.6
+    "replace_pct": 74.9
   },
   "naming_convention": {
     "interpose": {

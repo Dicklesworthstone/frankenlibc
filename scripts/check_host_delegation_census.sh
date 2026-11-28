@@ -46,7 +46,7 @@ if artifact.get("schema_version") != "host_delegation_census.v1":
     errors.append("schema_version_mismatch")
 if artifact.get("bead") != "bd-smp21.1":
     errors.append("bead_mismatch")
-if artifact.get("detector", {}).get("version") != 26:
+if artifact.get("detector", {}).get("version") != 27:
     errors.append("detector_version_mismatch")
 
 summary = artifact.get("summary", {})
@@ -65,6 +65,8 @@ if summary.get("required_anchor_present_count") != len([row for row in anchors i
 expected_profiles = {
     "interpose-release-linux-x86_64",
     "standalone-release-linux-x86_64",
+    "standalone-replace-release-linux-x86_64",
+    "standalone-replace-release-linux-aarch64",
 }
 if not isinstance(profiles, dict) or set(profiles) != expected_profiles:
     errors.append("profile_census_shape_mismatch")

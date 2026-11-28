@@ -63,13 +63,13 @@
     "rows_where_taxonomy_status_is_not_parity": 19,
     "semantic_parity_blocker_count": 19,
     "source_missing_exact_symbol_count": 0,
-    "support_matrix_missing_exact_symbol_count": 6,
+    "support_matrix_missing_exact_symbol_count": 0,
     "symbol_bearing_entry_count": 18,
     "symbol_reference_count": 88,
     "symbolless_contract_count": 1,
     "version_script_missing_exact_symbol_count": 2,
     "wildcard_source_expansion_count": 69,
-    "wildcard_support_matrix_expansion_count": 0,
+    "wildcard_support_matrix_expansion_count": 69,
     "wildcard_version_script_expansion_count": 19
   },
   "entries": [
@@ -150,22 +150,22 @@
       "expected_pattern_expansion_counts": {
         "_nss_files_end*": {
           "source": 12,
-          "support_matrix": 0,
+          "support_matrix": 12,
           "version_script": 3
         },
         "_nss_files_set*": {
           "source": 12,
-          "support_matrix": 0,
+          "support_matrix": 12,
           "version_script": 3
         },
         "_nss_files_get*_r": {
           "source": 36,
-          "support_matrix": 0,
+          "support_matrix": 36,
           "version_script": 13
         },
         "_nss_files_parse_*": {
           "source": 9,
-          "support_matrix": 0,
+          "support_matrix": 9,
           "version_script": 0
         }
       },
@@ -186,10 +186,7 @@
         "__nss_lookup_function"
       ],
       "expected_missing_source_symbols": [],
-      "expected_missing_support_matrix_symbols": [
-        "__nss_next2",
-        "__nss_lookup_function"
-      ],
+      "expected_missing_support_matrix_symbols": [],
       "expected_missing_version_script_symbols": [
         "__nss_next2",
         "__nss_lookup_function"
@@ -449,12 +446,7 @@
         "__cxa_call_unexpected"
       ],
       "expected_missing_source_symbols": [],
-      "expected_missing_support_matrix_symbols": [
-        "__cxa_pure_virtual",
-        "__cxa_deleted_virtual",
-        "__cxa_throw_bad_array_new_length",
-        "__cxa_call_unexpected"
-      ],
+      "expected_missing_support_matrix_symbols": [],
       "expected_missing_version_script_symbols": [],
       "expected_pattern_expansion_counts": {},
       "claim_effect": "blocks_full_replacement_claim_until_semantic_followup_closes"

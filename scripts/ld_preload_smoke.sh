@@ -137,7 +137,7 @@ run_deployed_allocation_integrity() {
   # separately. This gate never replaces the existing parity/perf corpus.
   python3 "${ROOT}/scripts/check_allocation_integrity.py" "${LIB_PATH}" \
     --output "${RUN_DIR}/allocation-integrity" --timeout "${TIMEOUT_SECONDS}" \
-    --trace "${TRACE_FILE}"
+    --trace "${TRACE_FILE}" --run-id "${RUN_ID}"
 }
 
 if [[ "${1:-}" == "--performance-only" ]]; then
@@ -727,6 +727,67 @@ run_case() {
   local parity_pass=1
   if [[ "${baseline_rc}" -ne "${preload_rc}" || "${stdout_match}" -ne 1 || "${stderr_match}" -ne 1 ]]; then
     parity_pass=0
+  fi
+
+  # Single-shot 10-20ms process spawns on a shared host exhibit ~1.1% OS
+  # scheduler-jitter outliers (~86% suite-wide false-fail rate across 178 strict
+  # cases even at p50=1.10x). When sample 1 passes exit+parity but trips
+  # PERF_RATIO_MAX_PPM, collect 2 more paired (baseline, preload) samples and
+  # take the 3-sample median pair against the unchanged PERF_RATIO_MAX_PPM
+  # threshold. True >=2.0x regressions still fail the median; any confirmation
+  # exit failure marks preload_rc/parity_pass failed.
+  if [[ "${perf_required}" -eq 1 && "${preload_rc}" -eq 0 && "${parity_pass}" -eq 1 && "${latency_ratio_ppm}" -gt "${PERF_RATIO_MAX_PPM}" ]]; then
+    local sample_bases=("${baseline_latency_ns}")
+    local sample_pres=("${preload_latency_ns}")
+    local sample_ratios=("${latency_ratio_ppm}")
+    local confirm_idx
+    for confirm_idx in 2 3; do
+      local c_base_start c_base_end c_base_rc c_pre_start c_pre_end c_pre_rc
+      c_base_start="$(date +%s%N)"
+      set +e
+      timeout --kill-after=2s "${TIMEOUT_SECONDS}" env "$@" > /dev/null 2> /dev/null
+      c_base_rc=$?
+      set -e
+      c_base_end="$(date +%s%N)"
+
+      c_pre_start="$(date +%s%N)"
+      set +e
+      timeout --kill-after=2s "${TIMEOUT_SECONDS}" \
+        env FRANKENLIBC_MODE="${mode}" LD_PRELOAD="${LIB_PATH}" "$@" \
+        > /dev/null 2> /dev/null
+      c_pre_rc=$?
+      set -e
+      c_pre_end="$(date +%s%N)"
+
+      if [[ "${c_pre_rc}" -ne 0 || "${c_base_rc}" -ne "${c_pre_rc}" ]]; then
+        preload_rc="${c_pre_rc}"
+        parity_pass=0
+        break
+      fi
+      local c_base_ns=$((c_base_end - c_base_start))
+      local c_pre_ns=$((c_pre_end - c_pre_start))
+      local c_ratio_ppm=0
+      if [[ "${c_base_ns}" -gt 0 ]]; then
+        c_ratio_ppm=$((c_pre_ns * 1000000 / c_base_ns))
+      fi
+      sample_bases+=("${c_base_ns}")
+      sample_pres+=("${c_pre_ns}")
+      sample_ratios+=("${c_ratio_ppm}")
+    done
+    if [[ "${#sample_ratios[@]}" -eq 3 ]]; then
+      local r0="${sample_ratios[0]}" r1="${sample_ratios[1]}" r2="${sample_ratios[2]}"
+      local med_idx=0
+      if (( (r1 >= r0 && r1 <= r2) || (r1 >= r2 && r1 <= r0) )); then
+        med_idx=1
+      elif (( (r2 >= r0 && r2 <= r1) || (r2 >= r1 && r2 <= r0) )); then
+        med_idx=2
+      fi
+      baseline_latency_ns="${sample_bases[${med_idx}]}"
+      preload_latency_ns="${sample_pres[${med_idx}]}"
+      latency_ratio_ppm="${sample_ratios[${med_idx}]}"
+      printf '%s\n' "${baseline_latency_ns}" > "${case_dir}/baseline.latency_ns"
+      printf '%s\n' "${preload_latency_ns}" > "${case_dir}/preload.latency_ns"
+    fi
   fi
 
   local perf_pass=1

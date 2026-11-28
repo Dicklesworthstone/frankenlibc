@@ -71,10 +71,11 @@ def file_sha256(path):
         return None
 
 def git_head():
-    declared = os.environ.get("RCH_BUILD_SOURCE", "").removesuffix("-dirty")
-    if declared:
-        if len(declared) == 40 and all(c in "0123456789abcdef" for c in declared):
-            return declared
+    raw = os.environ.get("RCH_BUILD_SOURCE", "")
+    if raw:
+        m = re.fullmatch(r"([0-9a-f]{40})(?:-dirty|-overlay-[0-9a-f]{64})?", raw)
+        if m:
+            return m.group(1)
         raise ValueError("RCH_BUILD_SOURCE must be a full source object ID")
     try:
         return subprocess.check_output(
@@ -215,10 +216,225 @@ try:
     if inventory.get("export_surface") != surface:
         raise ValueError("declared exports/profile membership/unknown contracts differ")
     checks["exhaustive_export_surface"] = "pass"
-    event("exhaustive_export_surface", expected_contract="complete explicit-unknown export inventory", actual_contract=str(surface["summary"]))
+    event("exhaustive_export_surface", expected_contract="complete receipt-backed export inventory", actual_contract=str(surface["summary"]))
 except Exception as exc:
     checks["exhaustive_export_surface"] = "fail"
     fail("exhaustive_export_surface", str(exc), failure_signature="stale_semantic_export_surface")
+
+# Fail-closed anti-inflation check (bd-reality-202609-lx578q.30):
+# Cross-check every full_semantics symbol & WrapsHostLibc->Implemented promotion
+# directly against ground-truth support_matrix.json, inventory entries,
+# host_delegation_census.v1.json, hard_parts_truth_table.v1.json, and executed
+# strict+hardened differential receipts.
+receipts_override = os.environ.get("FLC_SEMANTIC_PROMOTION_RECEIPTS", "").strip()
+receipts_path = (
+    resolve_path(receipts_override)
+    if receipts_override
+    else (root / "tests" / "conformance" / "semantic_promotion_receipts.v1.json")
+)
+
+def _is_hex40(val):
+    return isinstance(val, str) and len(val) == 40 and all(c in "0123456789abcdef" for c in val)
+
+receipt_violations = 0
+receipts_doc = None
+receipts_map = {}
+if receipts_override and not receipts_path.is_file():
+    receipt_violations += 1
+    fail(
+        "promotion_receipt_anti_inflation",
+        f"FLC_SEMANTIC_PROMOTION_RECEIPTS override not found: {receipts_path}",
+        expected_contract="readable semantic_promotion_receipts.v1 artifact",
+        actual_contract="missing override path",
+        failure_signature="missing_promotion_receipts",
+    )
+elif receipts_path.is_file():
+    try:
+        r_doc = json.loads(receipts_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        r_doc = None
+        receipt_violations += 1
+        fail(
+            "promotion_receipt_anti_inflation",
+            f"semantic_promotion_receipts JSON parse error: {exc}",
+            expected_contract="valid semantic_promotion_receipts.v1 JSON",
+            actual_contract="malformed JSON",
+            failure_signature="malformed_promotion_receipts",
+        )
+    if isinstance(r_doc, dict) and r_doc.get("schema_version") == "semantic_promotion_receipts.v1" and isinstance(r_doc.get("receipts"), dict):
+        receipts_doc = r_doc
+        receipts_map = r_doc["receipts"]
+    elif r_doc is not None:
+        receipt_violations += 1
+        fail(
+            "promotion_receipt_anti_inflation",
+            "semantic_promotion_receipts missing schema_version=semantic_promotion_receipts.v1 or receipts dict",
+            expected_contract="schema_version=semantic_promotion_receipts.v1 + receipts object",
+            actual_contract=str(type(r_doc).__name__),
+            failure_signature="malformed_promotion_receipts",
+        )
+
+census_doc_for_receipts = load_json(root / "tests" / "conformance" / "host_delegation_census.v1.json", "host_delegation_census")
+if not isinstance(census_doc_for_receipts, dict) or not isinstance(census_doc_for_receipts.get("symbol_census"), list):
+    receipt_violations += 1
+    fail(
+        "promotion_receipt_anti_inflation",
+        "host_delegation_census.v1.json missing symbol_census list",
+        expected_contract="valid host_delegation_census.v1.json",
+        actual_contract="malformed census",
+        failure_signature="malformed_host_census",
+    )
+    direct_host_syms = set()
+else:
+    direct_host_syms = {
+        row["symbol"]
+        for row in census_doc_for_receipts["symbol_census"]
+        if isinstance(row, dict) and isinstance(row.get("symbol"), str)
+    }
+
+hp_doc_for_receipts = load_json(root / "tests" / "conformance" / "hard_parts_truth_table.v1.json", "hard_parts_truth_table")
+if not isinstance(hp_doc_for_receipts, dict) or not isinstance(hp_doc_for_receipts.get("subsystems"), list):
+    receipt_violations += 1
+    fail(
+        "promotion_receipt_anti_inflation",
+        "hard_parts_truth_table.v1.json missing subsystems list",
+        expected_contract="valid hard_parts_truth_table.v1.json",
+        actual_contract="malformed hard_parts truth table",
+        failure_signature="malformed_hard_parts_truth_table",
+    )
+    hard_parts_wraps_syms = set()
+else:
+    hard_parts_wraps_syms = {
+        req["symbol"]
+        for sub in hp_doc_for_receipts["subsystems"]
+        if isinstance(sub, dict)
+        for req in (sub.get("support_expectations", {}).get("required_symbols", []) if isinstance(sub.get("support_expectations"), dict) else [])
+        if isinstance(req, dict) and req.get("status") == "WrapsHostLibc" and isinstance(req.get("symbol"), str)
+    }
+
+support_status_map = {
+    row["symbol"]: row.get("status")
+    for row in (support.get("symbols", []) if isinstance(support, dict) and isinstance(support.get("symbols"), list) else [])
+    if isinstance(row, dict) and isinstance(row.get("symbol"), str)
+}
+blocker_patterns_all = [
+    pat
+    for row in inventory_entries
+    if isinstance(row, dict)
+    for pat in (row.get("symbols", []) if isinstance(row.get("symbols"), list) else [])
+    if isinstance(pat, str)
+]
+
+def _drift_valid_receipt(sym):
+    rec = receipts_map.get(sym) if isinstance(receipts_map, dict) else None
+    return (
+        sym not in direct_host_syms
+        and sym not in hard_parts_wraps_syms
+        and isinstance(rec, dict)
+        and type(rec.get("strict_passed")) is int and rec["strict_passed"] > 0
+        and type(rec.get("hardened_passed")) is int and rec["hardened_passed"] > 0
+        and type(rec.get("strict_failed")) is int and rec["strict_failed"] == 0
+        and type(rec.get("hardened_failed")) is int and rec["hardened_failed"] == 0
+        and isinstance(rec.get("fixture_id"), str) and bool(rec["fixture_id"].strip())
+        and _is_hex40(rec.get("source_commit"))
+    )
+
+exp_groups = (
+    inventory.get("export_surface", {}).get("groups", [])
+    if isinstance(inventory, dict) and isinstance(inventory.get("export_surface"), dict)
+    else []
+)
+if not isinstance(exp_groups, list):
+    receipt_violations += 1
+    exp_groups = []
+full_sem_checked = 0
+for grp in exp_groups:
+    if not isinstance(grp, dict) or grp.get("semantic_status") != "full_semantics":
+        continue
+    fn_profs = grp.get("function_profiles")
+    if (
+        grp.get("backend_review") != "differential_verified_strict_hardened"
+        or grp.get("support_status") not in ("Implemented", "RawSyscall")
+        or grp.get("contract_ids")
+        or not isinstance(fn_profs, list)
+        or not fn_profs
+    ):
+        receipt_violations += 1
+        fail(
+            "promotion_receipt_anti_inflation",
+            f"{grp.get('id')}: invalid full_semantics group review={grp.get('backend_review')} status={grp.get('support_status')} contracts={grp.get('contract_ids')}",
+            expected_contract="differential_verified_strict_hardened + Implemented/RawSyscall + function_profiles + 0 active blockers",
+            actual_contract=f"review={grp.get('backend_review')} status={grp.get('support_status')} contracts={grp.get('contract_ids')}",
+            failure_signature="unbacked_full_semantics_promotion",
+        )
+        continue
+    grp_syms = grp.get("symbols")
+    if not isinstance(grp_syms, list):
+        receipt_violations += 1
+        continue
+    for sym in grp_syms:
+        full_sem_checked += 1
+        has_blocker = any(re.fullmatch(re.escape(p).replace(r"\*", ".*"), sym) for p in blocker_patterns_all)
+        ok_rec = (
+            _drift_valid_receipt(sym)
+            and support_status_map.get(sym) in ("Implemented", "RawSyscall")
+            and not has_blocker
+        )
+        if not ok_rec:
+            receipt_violations += 1
+            if receipt_violations <= 10:
+                fail(
+                    "promotion_receipt_anti_inflation",
+                    f"{sym}: promoted to full_semantics without valid executed strict+hardened differential receipt or ground-truth status",
+                    symbol=sym,
+                    file_path=rel(inventory_path),
+                    expected_contract="executed strict+hardened receipt (passed>0, failed==0, hex40 commit, non-host, non-hard-parts, native status)",
+                    actual_contract="missing or invalid receipt/status",
+                    failure_signature="unbacked_full_semantics_promotion",
+                )
+if isinstance(receipts_doc, dict):
+    wraps_syms = receipts_doc.get("wraps_host_promoted_symbols", [])
+    if not isinstance(wraps_syms, list):
+        receipt_violations += 1
+        fail(
+            "promotion_receipt_anti_inflation",
+            "wraps_host_promoted_symbols must be a list",
+            expected_contract="list of promoted symbol names",
+            actual_contract=type(wraps_syms).__name__,
+            failure_signature="malformed_promotion_receipts",
+        )
+    else:
+        for sym in wraps_syms:
+            rec = receipts_map.get(sym) if isinstance(receipts_map, dict) else None
+            has_blocker = any(
+                re.fullmatch(re.escape(p).replace(r"\*", ".*"), sym)
+                for p in blocker_patterns_all
+            )
+            if not (
+                _drift_valid_receipt(sym)
+                and isinstance(rec, dict)
+                and rec.get("dladdr_verified") is True
+                and not has_blocker
+                and support_status_map.get(sym) in ("Implemented", "WrapsHostLibc")
+            ):
+                receipt_violations += 1
+                if receipt_violations <= 10:
+                    fail(
+                        "promotion_receipt_anti_inflation",
+                        f"{sym}: WrapsHostLibc -> Implemented promotion lacks valid strict+hardened differential receipt or violates hard_parts/census",
+                        symbol=sym,
+                        file_path="support_matrix.json",
+                        expected_contract="executed strict+hardened differential receipt (passed>0, failed==0, fixture_id, hex40 source_commit)",
+                        actual_contract="missing or invalid receipt",
+                        failure_signature="unbacked_wraps_host_promotion",
+                    )
+checks["promotion_receipt_anti_inflation"] = "pass" if receipt_violations == 0 else "fail"
+if receipt_violations == 0:
+    event(
+        "promotion_receipt_anti_inflation",
+        expected_contract="every full_semantics & WrapsHostLibc->Implemented promotion backed by executed strict+hardened receipt",
+        actual_contract=f"verified {full_sem_checked} full_semantics symbols, 0 unbacked promotions",
+    )
 
 if version_script_path.exists() and join_path.exists():
     checks["abi_export_input_presence"] = "pass"
@@ -444,6 +660,147 @@ support_stub_count = None
 if isinstance(support, dict):
     support_stub_count = sum(row.get("status") == "Stub" for row in support.get("symbols", []))
 
+def _advance_rust_literal(text, i):
+    n = len(text)
+    ch = text[i]
+    # Raw string literals: r"...", r#"..."#, br#"..."#, cr#"..."#
+    if ch in ("r", "b", "c"):
+        j = i
+        if ch in ("b", "c") and j + 1 < n and text[j + 1] == "r":
+            j += 1
+        if text[j] == "r":
+            k = j + 1
+            while k < n and text[k] == "#":
+                k += 1
+            if k < n and text[k] == '"':
+                hashes = k - (j + 1)
+                closing = '"' + ("#" * hashes)
+                end = text.find(closing, k + 1)
+                return n if end < 0 else end + len(closing)
+    if ch == '"':
+        i += 1
+        while i < n:
+            if text[i] == "\\":
+                i += 2
+                continue
+            if text[i] == '"':
+                return i + 1
+            i += 1
+        return i
+    if ch == "'":
+        # Char literal like '"', '\'', '\x22', '\u{22}' (distinguished from lifetimes `'a` / `'static`)
+        if i + 2 < n and text[i + 1] != "\\" and text[i + 2] == "'":
+            return i + 3
+        if i + 1 < n and text[i + 1] == "\\":
+            if i + 3 < n and text[i + 3] == "'":
+                return i + 4
+            if i + 5 < n and text[i + 2] == "x" and text[i + 5] == "'":
+                return i + 6
+            if i + 3 < n and text[i + 2] == "u" and text[i + 3] == "{":
+                close = text.find("}'", i + 4)
+                if close != -1 and close - (i + 4) <= 8:
+                    return close + 2
+    return None
+
+def _split_cfg_args(expr):
+    parts = []
+    depth = 0
+    start = 0
+    idx = 0
+    while idx < len(expr):
+        lit_end = _advance_rust_literal(expr, idx)
+        if lit_end is not None:
+            idx = lit_end
+            continue
+        ch = expr[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            part = expr[start:idx].strip()
+            if part:
+                parts.append(part)
+            start = idx + 1
+        idx += 1
+    tail = expr[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+def _cfg_requires_debug_assertions(pred, negated=False):
+    pred = pred.strip()
+    if pred in ("debug_assertions", "test"):
+        return not negated
+    if pred.startswith("not(") and pred.endswith(")"):
+        return _cfg_requires_debug_assertions(pred[4:-1], not negated)
+    if pred.startswith("all(") and pred.endswith(")"):
+        args = _split_cfg_args(pred[4:-1])
+        if not negated:
+            return any(_cfg_requires_debug_assertions(p, False) for p in args)
+        return bool(args) and all(_cfg_requires_debug_assertions(p, True) for p in args)
+    if pred.startswith("any(") and pred.endswith(")"):
+        args = _split_cfg_args(pred[4:-1])
+        if not negated:
+            return bool(args) and all(_cfg_requires_debug_assertions(p, False) for p in args)
+        return any(_cfg_requires_debug_assertions(p, True) for p in args)
+    return False
+
+def _strip_line_comment(line):
+    i = 0
+    while i < len(line):
+        lit_end = _advance_rust_literal(line, i)
+        if lit_end is not None:
+            i = lit_end
+            continue
+        if line[i] == "/" and i + 1 < len(line) and line[i + 1] == "/":
+            return line[:i].rstrip()
+        i += 1
+    return line.rstrip()
+
+def _extract_balanced_parens(text, start):
+    depth = 1
+    cur = start
+    while cur < len(text) and depth > 0:
+        lit_end = _advance_rust_literal(text, cur)
+        if lit_end is not None:
+            cur = lit_end
+            continue
+        ch = text[cur]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        cur += 1
+    if depth == 0:
+        return text[start : cur - 1], cur
+    return None, cur
+
+def _attrs_require_debug_assertions(attrs_compact):
+    idx = 0
+    needle = "#[cfg("
+    while True:
+        pos = attrs_compact.find(needle, idx)
+        if pos < 0:
+            break
+        pred, cur = _extract_balanced_parens(attrs_compact, pos + len(needle))
+        if pred is not None and _cfg_requires_debug_assertions(pred):
+            return True
+        idx = cur
+    idx = 0
+    ca_needle = "#[cfg_attr("
+    while True:
+        pos = attrs_compact.find(ca_needle, idx)
+        if pos < 0:
+            return False
+        body, cur = _extract_balanced_parens(attrs_compact, pos + len(ca_needle))
+        if body is not None:
+            parts = _split_cfg_args(body)
+            if len(parts) >= 2 and any("no_mangle" in p or "export_name" in p for p in parts[1:]):
+                if _cfg_requires_debug_assertions(parts[0]):
+                    return True
+        idx = cur
+
 def find_debug_only_abi_symbols(text):
     debug_gated = set()
     release_exported = set()
@@ -452,8 +809,8 @@ def find_debug_only_abi_symbols(text):
         r'^(?:pub\s+(?:unsafe\s+)?extern\s+"C(?:-unwind)?"\s+fn|pub\s+static(?:\s+mut)?)\s+([A-Za-z_]\w*)\b'
     )
     for raw in text.splitlines():
-        trimmed = raw.strip()
-        if not trimmed or trimmed.startswith("//"):
+        trimmed = _strip_line_comment(raw.strip())
+        if not trimmed:
             continue
         if trimmed.startswith("#[") or (pending_attrs and not pending_attrs[-1].endswith("]")):
             pending_attrs.append(trimmed)
@@ -462,26 +819,36 @@ def find_debug_only_abi_symbols(text):
         if m:
             sym = m.group(1)
             compact = re.sub(r"\s+", "", "".join(pending_attrs))
-            has_pos_debug = "cfg(debug_assertions)" in compact or (
-                "debug_assertions" in compact and "not(debug_assertions)" not in compact
-            )
-            if has_pos_debug:
+            if _attrs_require_debug_assertions(compact):
                 debug_gated.add(sym)
             else:
                 release_exported.add(sym)
         pending_attrs = []
     return debug_gated - release_exported
 
+_expected_synthetic = {
+    "_IO_2_1_stdout_",
+    "debug_all_sym",
+    "debug_all_trailing_sym",
+    "debug_double_neg_sym",
+    "debug_cfg_attr_no_mangle_sym",
+}
 _synthetic_probe = find_debug_only_abi_symbols(
-    "#[cfg(debug_assertions)]\npub static mut _IO_2_1_stdout_: usize = 0;\n"
+    "#[cfg(debug_assertions)] // trailing comment\npub static mut _IO_2_1_stdout_: usize = 0;\n"
+    "#[cfg(all(debug_assertions, feature = \"owned-unwind-stub\"))]\npub unsafe extern \"C\" fn debug_all_sym() {}\n"
+    "#[cfg(all(target_arch = \"x86_64\", debug_assertions))]\npub unsafe extern \"C\" fn debug_all_trailing_sym() {}\n"
+    "#[cfg(not(not(debug_assertions)))]\npub unsafe extern \"C\" fn debug_double_neg_sym() {}\n"
+    "#[cfg_attr(debug_assertions, unsafe(no_mangle))]\npub unsafe extern \"C\" fn debug_cfg_attr_no_mangle_sym() {}\n"
+    "#[cfg(any(debug_assertions, feature = \"owned-unwind-stub\"))]\npub unsafe extern \"C\" fn release_feature_sym() {}\n"
+    "#[cfg(any(feature = \"a\", debug_assertions, feature = \"b\"))]\npub unsafe extern \"C\" fn release_any_middle_sym() {}\n"
     "#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]\npub unsafe extern \"C\" fn ok_sym() {}\n"
 )
-if _synthetic_probe != {"_IO_2_1_stdout_"}:
+if _synthetic_probe != _expected_synthetic:
     fail(
         "release_abi_export_presence",
         f"debug_assertions-only detector self-test failed: got {_synthetic_probe}",
-        expected_contract="{'_IO_2_1_stdout_'}",
-        actual_contract=str(_synthetic_probe),
+        expected_contract=str(sorted(_expected_synthetic)),
+        actual_contract=str(sorted(_synthetic_probe)),
         failure_signature="broken_debug_only_detector",
     )
 
@@ -517,7 +884,7 @@ if isinstance(support, dict):
                 failure_signature="debug_assertions_only_implemented_symbol",
             )
 
-if not debug_only_violations and _synthetic_probe == {"_IO_2_1_stdout_"}:
+if not debug_only_violations and _synthetic_probe == _expected_synthetic:
     checks["release_abi_export_presence"] = "pass"
     event(
         "release_abi_export_presence",

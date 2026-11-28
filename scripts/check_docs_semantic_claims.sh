@@ -156,6 +156,7 @@ replacement_path = env_path("FLC_DOCS_SEMANTIC_REPLACEMENT_LEVELS", "replacement
 plan_path = resolve_path(os.environ.get("FLC_DOCS_SEMANTIC_PLAN", "PLAN_TO_PORT_GLIBC_TO_RUST.md"))
 core_lib_path = resolve_path(os.environ.get("FLC_DOCS_SEMANTIC_CORE_LIB_RS", "crates/frankenlibc-core/src/lib.rs"))
 core_src_dir = resolve_path(os.environ.get("FLC_DOCS_SEMANTIC_CORE_SRC_DIR", "crates/frankenlibc-core/src"))
+agents_path = resolve_path(os.environ.get("FLC_DOCS_SEMANTIC_AGENTS", "AGENTS.md"))
 beads_jsonl_override = os.environ.get("FLC_DOCS_SEMANTIC_BEADS_JSONL")
 beads_jsonl_path = resolve_path(beads_jsonl_override) if beads_jsonl_override else resolve_path(".beads/issues.jsonl")
 reality_report_path = resolve_path(os.environ.get("FLC_DOCS_SEMANTIC_REALITY_REPORT", "tests/conformance/reality_report.v1.json"))
@@ -234,6 +235,7 @@ extended_docs = {
 readme_text = docs["README"][1]
 feature_text = docs["FEATURE_PARITY"][1]
 parity_coverage_text = operator_docs["PARITY_COVERAGE"][1]
+agents_text = read_text(agents_path, "AGENTS")
 
 def count_lines(path):
     try:
@@ -952,10 +954,12 @@ else:
                 generated_claim=f"{total_unsafe_attrs} attrs / {len(observed_unsafe_files)} files",
                 failure_signature="unapproved_core_unsafe_allow",
             )
+    matched_readme_unsafe = 0
     for m_readme in re.finditer(
         r"`(\d+)`\s+`#\[allow\(unsafe_code\)\]`\s*/\s*`#!\[allow\(unsafe_code\)\]`\s+attributes\s+across\s+`(\d+)`",
         readme_text,
     ):
+        matched_readme_unsafe += 1
         rm_attrs, rm_files = int(m_readme.group(1)), int(m_readme.group(2))
         if (rm_attrs, rm_files) != (total_unsafe_attrs, len(observed_unsafe_files)):
             core_unsafe_ok = False
@@ -968,12 +972,152 @@ else:
                 generated_claim=f"`{total_unsafe_attrs}` attributes across `{len(observed_unsafe_files)}` files",
                 failure_signature="unapproved_core_unsafe_allow",
             )
+    if matched_readme_unsafe == 0:
+        core_unsafe_ok = False
+        fail(
+            "core_unsafe_allow_budget",
+            "README: missing frankenlibc-core #[allow(unsafe_code)] attribute count declaration",
+            doc_surface="README",
+            symbol_or_section="frankenlibc-core unsafe policy",
+            generated_claim=f"`{total_unsafe_attrs}` attributes across `{len(observed_unsafe_files)}` files",
+            failure_signature="unapproved_core_unsafe_allow",
+        )
+    matched_agents_unsafe = 0
+    for m_agents in re.finditer(
+        r"`(\d+)`\s+`#\[allow\(unsafe_code\)\]`\s*/\s*`#!\[allow\(unsafe_code\)\]`\s+attributes\s+across\s+`(\d+)`",
+        agents_text,
+    ):
+        matched_agents_unsafe += 1
+        ag_attrs, ag_files = int(m_agents.group(1)), int(m_agents.group(2))
+        if (ag_attrs, ag_files) != (total_unsafe_attrs, len(observed_unsafe_files)):
+            core_unsafe_ok = False
+            fail(
+                "core_unsafe_allow_budget",
+                f"AGENTS: core unsafe attribute count ({ag_attrs} across {ag_files}) != observed ({total_unsafe_attrs} across {len(observed_unsafe_files)})",
+                doc_surface="AGENTS",
+                symbol_or_section="frankenlibc-core unsafe policy",
+                previous_claim=m_agents.group(0),
+                generated_claim=f"`{total_unsafe_attrs}` attributes across `{len(observed_unsafe_files)}` files",
+                failure_signature="agents_core_unsafe_drift",
+            )
+    if matched_agents_unsafe == 0:
+        core_unsafe_ok = False
+        fail(
+            "core_unsafe_allow_budget",
+            "AGENTS: missing frankenlibc-core #[allow(unsafe_code)] attribute count declaration",
+            doc_surface="AGENTS",
+            symbol_or_section="frankenlibc-core unsafe policy",
+            generated_claim=f"`{total_unsafe_attrs}` attributes across `{len(observed_unsafe_files)}` files",
+            failure_signature="agents_core_unsafe_drift",
+        )
 checks["core_unsafe_allow_budget"] = "pass" if core_unsafe_ok else "fail"
 if core_unsafe_ok:
     event(
         "core_unsafe_allow_budget",
         doc_surface="CORE_LIB_RS",
         generated_claim=f"{sum(observed_unsafe_files.values())} #[allow(unsafe_code)] attributes confined to {len(observed_unsafe_files)} approved boundary files",
+    )
+
+# (d2) Cross-section README/AGENTS factual anti-drift checks (bd-reality-202609-lx578q.20)
+cross_section_ok = True
+integration_count_patterns = [
+    ("tests/integration/ prose", re.compile(r"`tests/integration/`\s+contains\s+(\d+)\s+C\s+source\s+fixtures")),
+    ("tests/integration/**/*.c", re.compile(r"`tests/integration/\*\*/\*\.c`\s*\((\d+)\s+source\s+fixtures")),
+    ("check_c_fixture_suite.sh", re.compile(r"`check_c_fixture_suite\.sh`[^\n]*?\((\d+)\s+`\.c`\s+files\s+exist")),
+    ("C integration fixtures table", re.compile(r"\|\s*C\s+integration\s+fixtures\s*\|\s*(\d+)\s*\|")),
+]
+matched_integration_patterns = set()
+for line_no, line in enumerate(readme_text.splitlines(), start=1):
+    if is_dated_historical_line(line):
+        continue
+    for label, pat in integration_count_patterns:
+        for m in pat.finditer(line):
+            matched_integration_patterns.add(label)
+            obs_ct = int(m.group(1))
+            if obs_ct != integration_c_count:
+                cross_section_ok = False
+                fail(
+                    "cross_section_doc_consistency",
+                    f"README:{line_no}: C integration fixture count {obs_ct} != observed {integration_c_count}",
+                    doc_surface="README",
+                    symbol_or_section="tests/integration_c_fixtures",
+                    previous_claim=m.group(0),
+                    generated_claim=f"{integration_c_count} C integration fixtures",
+                    failure_signature="stale_integration_fixture_count",
+                )
+for label, _ in integration_count_patterns:
+    if label not in matched_integration_patterns:
+        cross_section_ok = False
+        fail(
+            "cross_section_doc_consistency",
+            f"README: missing C integration fixture count anchor ({label})",
+            doc_surface="README",
+            symbol_or_section="tests/integration_c_fixtures",
+            generated_claim=f"{integration_c_count} C integration fixtures ({label})",
+            failure_signature="stale_integration_fixture_count",
+        )
+
+owned_unwind_path = root / "crates/frankenlibc-abi/src/owned_unwind_abi.rs"
+if owned_unwind_path.is_file():
+    actual_unwind_kb = owned_unwind_path.stat().st_size / 1024.0
+    unwind_size_re = re.compile(r"\|\s*`owned_unwind_abi\.rs`\s*\|\s*~(\d+(?:\.\d+)?)\s*KB\s*\|")
+    matched_unwind_size = 0
+    for line_no, line in enumerate(readme_text.splitlines(), start=1):
+        for m in unwind_size_re.finditer(line):
+            matched_unwind_size += 1
+            claimed_kb = float(m.group(1))
+            if abs(claimed_kb - actual_unwind_kb) > max(15.0, actual_unwind_kb * 0.25):
+                cross_section_ok = False
+                fail(
+                    "cross_section_doc_consistency",
+                    f"README:{line_no}: owned_unwind_abi.rs size ~{claimed_kb:g} KB contradicts actual {actual_unwind_kb:.1f} KB",
+                    doc_surface="README",
+                    symbol_or_section="owned_unwind_abi.rs",
+                    previous_claim=m.group(0),
+                    generated_claim=f"~{round(actual_unwind_kb)} KB",
+                    failure_signature="stale_module_size_claim",
+                )
+    if matched_unwind_size == 0:
+        cross_section_ok = False
+        fail(
+            "cross_section_doc_consistency",
+            "README: missing owned_unwind_abi.rs module size row",
+            doc_surface="README",
+            symbol_or_section="owned_unwind_abi.rs",
+            generated_claim=f"~{round(actual_unwind_kb)} KB",
+            failure_signature="stale_module_size_claim",
+        )
+
+if re.search(r"\|\s*`libc`\s*\|[^\n]*(?:\*\*)?Never(?:\*\*)?\s+for\s+function\s+calls", readme_text, flags=re.IGNORECASE):
+    cross_section_ok = False
+    fail(
+        "cross_section_doc_consistency",
+        "README: `libc` dependency row falsely claims 'Never for function calls' despite explicit interpose/test callsites",
+        doc_surface="README",
+        symbol_or_section="Workspace Dependencies/libc",
+        previous_claim="Never for function calls",
+        generated_claim="distinguish native syscall paths from explicit interpose/test host-bridge callsites",
+        failure_signature="false_never_libc_call_claim",
+    )
+
+if "small static bump arena" in readme_text.lower():
+    cross_section_ok = False
+    fail(
+        "cross_section_doc_consistency",
+        "README: bootstrap section claims 'small static bump arena' contradicting lazy PROT_NONE+MAP_NORESERVE bump arena",
+        doc_surface="README",
+        symbol_or_section="Layer 1: Pre-TLS Bump Allocator",
+        previous_claim="small static bump arena",
+        generated_claim="lazy PROT_NONE + MAP_NORESERVE bump arena",
+        failure_signature="stale_bump_arena_prose",
+    )
+
+checks["cross_section_doc_consistency"] = "pass" if cross_section_ok else "fail"
+if cross_section_ok:
+    event(
+        "cross_section_doc_consistency",
+        doc_surface="README",
+        generated_claim=f"all cross-section README/AGENTS counts and prose invariants match working tree ({integration_c_count} C fixtures, owned_unwind_abi.rs size, libc row, bump arena)",
     )
 
 # (e) source_commit SHA provenance in FEATURE_PARITY.md and canonical JSON artifacts
@@ -1044,6 +1188,7 @@ verify_git_objects = (
         and git_blob_exists(root, root / "tests/conformance/semantic_contract_inventory.v1.json")
     )
 )
+smoke_commit_distance = None
 if verify_git_objects:
     git_repo = resolve_path(os.environ.get("FLC_DOCS_SEMANTIC_GIT_REPO", str(root)))
     commits_to_verify = [
@@ -1075,6 +1220,40 @@ if verify_git_objects:
                 generated_claim="existing git commit object",
                 failure_signature="orphaned_source_commit_sha",
             )
+    if smoke_full_commit and provenance_ok:
+        head_chk = subprocess.run(
+            ["git", "-C", str(git_repo), "rev-parse", "--verify", "HEAD"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if head_chk.returncode == 0:
+            anc = subprocess.run(
+                ["git", "-C", str(git_repo), "merge-base", "--is-ancestor", smoke_full_commit, "HEAD"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if anc.returncode != 0:
+                provenance_ok = False
+                fail(
+                    "source_commit_provenance",
+                    f"ld_preload_smoke_summary: source_commit {smoke_full_commit} is not an ancestor of HEAD",
+                    doc_surface="ld_preload_smoke_summary",
+                    symbol_or_section="source_commit",
+                    previous_claim=smoke_full_commit,
+                    generated_claim="ancestor of HEAD",
+                    failure_signature="non_ancestor_smoke_commit",
+                )
+            else:
+                dist = subprocess.run(
+                    ["git", "-C", str(git_repo), "rev-list", "--count", f"{smoke_full_commit}..HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if dist.returncode == 0 and dist.stdout.strip().isdigit():
+                    smoke_commit_distance = int(dist.stdout.strip())
 checks["source_commit_provenance"] = "pass" if provenance_ok else "fail"
 if provenance_ok:
     event(
@@ -1161,6 +1340,7 @@ summary = {
     "numeric_claim_count": len(numeric_claims),
     "missing_claim_field_count": len(missing_fields),
     "missing_evidence_phrase_count": len(missing_phrases),
+    "smoke_commit_distance": smoke_commit_distance,
 }
 
 status = "pass" if all(value == "pass" for value in checks.values()) and not errors else "fail"

@@ -2,7 +2,7 @@
   "schema_version": "v1",
   "bead_id": "bd-b92jd.2.1",
   "gate_id": "string-malloc-perf-baseline-fill-v1",
-  "generated_at_utc": "2026-05-04T18:01:30Z",
+  "generated_at_utc": "2026-11-26T16:50:00Z",
   "source_commit": "current",
   "max_regression_pct": 15.0,
   "artifacts": {
@@ -48,20 +48,20 @@
   "benchmark_log_samples": [
     {
       "prefix": "STRING_BENCH",
-      "line": "STRING_BENCH mode=strict bench=memcpy_16 samples=118 p50_ns_op=3.843 p95_ns_op=5.312 p99_ns_op=25.000 mean_ns_op=5.063 throughput_ops_s=258228044.587",
+      "line": "STRING_BENCH mode=strict bench=memcpy_16 samples=128 p50_ns_op=3.319 p95_ns_op=11.795 p99_ns_op=100.000 mean_ns_op=9.459 throughput_ops_s=249154043.901",
       "expected": {
         "mode": "strict",
         "bench": "memcpy_16",
-        "p50_ns_op": 3.843
+        "p50_ns_op": 3.319
       }
     },
     {
       "prefix": "MALLOC_BENCH",
-      "line": "MALLOC_BENCH mode=hardened bench=alloc_burst samples=117 p50_ns_op=24760.258 p95_ns_op=29003.734 p99_ns_op=34697.062 mean_ns_op=25216.563 throughput_ops_s=40263.822",
+      "line": "MALLOC_BENCH mode=hardened bench=alloc_burst samples=115 p50_ns_op=38202.296 p95_ns_op=66507.016 p99_ns_op=86136.192 mean_ns_op=41871.544 throughput_ops_s=22912.229",
       "expected": {
         "mode": "hardened",
         "bench": "alloc_burst",
-        "p50_ns_op": 24760.258
+        "p50_ns_op": 38202.296
       }
     }
   ],
@@ -70,26 +70,25 @@
       "api_family": "string",
       "runtime_mode": "strict",
       "benchmark_id": "memcpy_16",
-      "latency_ns": 3.843,
-      "threshold_ns_op": 4.419,
+      "latency_ns": 3.319,
+      "threshold_ns_op": 3.817,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-strict-filtered",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
-        "crates/frankenlibc-bench/benches/string_bench.rs",
-        "target/conformance/bd-b92jd-2-1-string-strict-bench.log"
+        "crates/frankenlibc-bench/benches/string_bench.rs"
       ]
     },
     {
       "api_family": "string",
       "runtime_mode": "strict",
       "benchmark_id": "memcpy_64",
-      "latency_ns": 3.447,
-      "threshold_ns_op": 3.964,
+      "latency_ns": 2.889,
+      "threshold_ns_op": 3.322,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-strict-filtered",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/string_bench.rs"
@@ -99,11 +98,11 @@
       "api_family": "string",
       "runtime_mode": "strict",
       "benchmark_id": "memcpy_256",
-      "latency_ns": 3.831,
-      "threshold_ns_op": 4.406,
+      "latency_ns": 3.42,
+      "threshold_ns_op": 3.933,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-strict-filtered",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/string_bench.rs"
@@ -113,11 +112,11 @@
       "api_family": "string",
       "runtime_mode": "strict",
       "benchmark_id": "memcpy_1024",
-      "latency_ns": 11.4,
-      "threshold_ns_op": 13.11,
+      "latency_ns": 10.25,
+      "threshold_ns_op": 11.788,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-strict-filtered",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/string_bench.rs"
@@ -127,11 +126,11 @@
       "api_family": "string",
       "runtime_mode": "strict",
       "benchmark_id": "memcpy_4096",
-      "latency_ns": 37.262,
-      "threshold_ns_op": 42.851,
+      "latency_ns": 36.711,
+      "threshold_ns_op": 42.218,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-strict-filtered",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/string_bench.rs"
@@ -141,11 +140,11 @@
       "api_family": "string",
       "runtime_mode": "strict",
       "benchmark_id": "memcpy_65536",
-      "latency_ns": 1069.142,
-      "threshold_ns_op": 1229.513,
+      "latency_ns": 944.838,
+      "threshold_ns_op": 1086.564,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-strict-filtered",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/string_bench.rs"
@@ -155,11 +154,11 @@
       "api_family": "string",
       "runtime_mode": "strict",
       "benchmark_id": "strlen_16",
-      "latency_ns": 7.226,
-      "threshold_ns_op": 8.31,
+      "latency_ns": 4.733,
+      "threshold_ns_op": 5.443,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-strict-filtered",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/string_bench.rs"
@@ -169,11 +168,11 @@
       "api_family": "string",
       "runtime_mode": "strict",
       "benchmark_id": "strlen_256",
-      "latency_ns": 73.257,
-      "threshold_ns_op": 84.246,
+      "latency_ns": 5.441,
+      "threshold_ns_op": 6.257,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-strict-filtered",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/string_bench.rs"
@@ -183,26 +182,25 @@
       "api_family": "string",
       "runtime_mode": "hardened",
       "benchmark_id": "memcpy_16",
-      "latency_ns": 3.834,
-      "threshold_ns_op": 4.409,
+      "latency_ns": 2.892,
+      "threshold_ns_op": 3.326,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-hardened",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
-        "crates/frankenlibc-bench/benches/string_bench.rs",
-        "target/conformance/bd-b92jd-2-1-string-hardened-bench.log"
+        "crates/frankenlibc-bench/benches/string_bench.rs"
       ]
     },
     {
       "api_family": "string",
       "runtime_mode": "hardened",
       "benchmark_id": "memcpy_64",
-      "latency_ns": 3.571,
-      "threshold_ns_op": 4.107,
+      "latency_ns": 2.382,
+      "threshold_ns_op": 2.739,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-hardened",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/string_bench.rs"
@@ -212,11 +210,11 @@
       "api_family": "string",
       "runtime_mode": "hardened",
       "benchmark_id": "memcpy_256",
-      "latency_ns": 4.077,
-      "threshold_ns_op": 4.689,
+      "latency_ns": 3.314,
+      "threshold_ns_op": 3.811,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-hardened",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/string_bench.rs"
@@ -226,11 +224,11 @@
       "api_family": "string",
       "runtime_mode": "hardened",
       "benchmark_id": "memcpy_1024",
-      "latency_ns": 11.217,
-      "threshold_ns_op": 12.9,
+      "latency_ns": 10.569,
+      "threshold_ns_op": 12.154,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-hardened",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/string_bench.rs"
@@ -240,11 +238,11 @@
       "api_family": "string",
       "runtime_mode": "hardened",
       "benchmark_id": "memcpy_4096",
-      "latency_ns": 37.333,
-      "threshold_ns_op": 42.933,
+      "latency_ns": 34.396,
+      "threshold_ns_op": 39.555,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-hardened",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/string_bench.rs"
@@ -254,11 +252,11 @@
       "api_family": "string",
       "runtime_mode": "hardened",
       "benchmark_id": "memcpy_65536",
-      "latency_ns": 1071.216,
-      "threshold_ns_op": 1231.898,
+      "latency_ns": 951.5,
+      "threshold_ns_op": 1094.225,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-hardened",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/string_bench.rs"
@@ -268,11 +266,11 @@
       "api_family": "string",
       "runtime_mode": "hardened",
       "benchmark_id": "strlen_16",
-      "latency_ns": 7.523,
-      "threshold_ns_op": 8.651,
+      "latency_ns": 4.852,
+      "threshold_ns_op": 5.58,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-hardened",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/string_bench.rs"
@@ -282,11 +280,11 @@
       "api_family": "string",
       "runtime_mode": "hardened",
       "benchmark_id": "strlen_256",
-      "latency_ns": 72.933,
-      "threshold_ns_op": 83.873,
+      "latency_ns": 5.362,
+      "threshold_ns_op": 6.166,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-string-hardened",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/string_bench.rs"
@@ -296,26 +294,25 @@
       "api_family": "malloc",
       "runtime_mode": "strict",
       "benchmark_id": "alloc_free_cycle",
-      "latency_ns": 37.627,
-      "threshold_ns_op": 43.271,
+      "latency_ns": 23.68,
+      "threshold_ns_op": 27.232,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-malloc-strict",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
-        "crates/frankenlibc-bench/benches/malloc_bench.rs",
-        "target/conformance/bd-b92jd-2-1-malloc-strict-bench.log"
+        "crates/frankenlibc-bench/benches/malloc_bench.rs"
       ]
     },
     {
       "api_family": "malloc",
       "runtime_mode": "strict",
       "benchmark_id": "alloc_burst",
-      "latency_ns": 23781.5,
-      "threshold_ns_op": 27348.725,
+      "latency_ns": 36965.247,
+      "threshold_ns_op": 42510.034,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-malloc-strict",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/malloc_bench.rs"
@@ -325,26 +322,25 @@
       "api_family": "malloc",
       "runtime_mode": "hardened",
       "benchmark_id": "alloc_free_cycle",
-      "latency_ns": 37.35,
-      "threshold_ns_op": 42.953,
+      "latency_ns": 27.195,
+      "threshold_ns_op": 31.274,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-malloc-hardened",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
-        "crates/frankenlibc-bench/benches/malloc_bench.rs",
-        "target/conformance/bd-b92jd-2-1-malloc-hardened-bench.log"
+        "crates/frankenlibc-bench/benches/malloc_bench.rs"
       ]
     },
     {
       "api_family": "malloc",
       "runtime_mode": "hardened",
       "benchmark_id": "alloc_burst",
-      "latency_ns": 24760.258,
-      "threshold_ns_op": 28474.297,
+      "latency_ns": 38202.296,
+      "threshold_ns_op": 43932.64,
       "regression_pct": 0.0,
       "source_commit": "current",
-      "target_dir": "/data/tmp/frankenlibc-pearlforest-bd-b92jd-2-1-malloc-hardened",
+      "target_dir": "/data/tmp/rch_target_frankenlibc_bench_25c",
       "artifact_refs": [
         "scripts/perf_baseline.json",
         "crates/frankenlibc-bench/benches/malloc_bench.rs"

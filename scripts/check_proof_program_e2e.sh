@@ -133,14 +133,25 @@ require(
     "binder resolution_policy decision_artifact mismatch",
 )
 require(len(obligations) >= int(required_binder.get("minimum_obligations", 0)), "binder obligation count below minimum")
+discharged_with_artifacts = 0
 for obligation in obligations:
     oid = obligation.get("id", "?")
     status = obligation.get("status")
     require(status in allowed_statuses, f"{oid}: status {status!r} is not an allowed final status")
-    require(status == expected_reframe_status, f"{oid}: reframe mode requires status {expected_reframe_status!r}")
-    require(obligation.get("target_bead") == target_bead, f"{oid}: deferred target_bead mismatch")
-    require(bool(str(obligation.get("deferred_reason", "")).strip()), f"{oid}: missing deferred_reason")
-    require(bool(str(obligation.get("target_resolution", "")).strip()), f"{oid}: missing target_resolution")
+    if status == "discharged":
+        mp = obligation.get("mechanized_proof")
+        require(
+            isinstance(mp, dict) and bool(as_list(mp.get("artifacts"))),
+            f"{oid}: discharged status requires committed mechanized_proof.artifacts",
+        )
+        for art in as_list(mp.get("artifacts")) if isinstance(mp, dict) else []:
+            require(rel_path(art.get("path", "")).is_file(), f"{oid}: missing mechanized proof artifact {art.get('path')}")
+        discharged_with_artifacts += 1
+    else:
+        require(status == expected_reframe_status, f"{oid}: reframe mode requires status {expected_reframe_status!r}")
+        require(obligation.get("target_bead") == target_bead, f"{oid}: deferred target_bead mismatch")
+        require(bool(str(obligation.get("deferred_reason", "")).strip()), f"{oid}: missing deferred_reason")
+        require(bool(str(obligation.get("target_resolution", "")).strip()), f"{oid}: missing target_resolution")
 
 emit(
     "proof_program_binder_validated",
