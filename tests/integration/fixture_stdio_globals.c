@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <wchar.h>
 
 /* These symbols contain FILE followed by its vtable, not FILE * variables.
  * The same objects must back both direct references and public pointer cells. */
@@ -33,15 +34,16 @@ static int check_provider(void) {
     const char *symbols[] = {
         "fileno", "setvbuf", "fprintf", "fflush", "fmemopen", "fclose",
         "printf", "puts", "getchar", "fgetc", "ungetc", "feof", "ferror",
-        "clearerr", "stdin", "stdout", "stderr"
+        "clearerr", "perror", "tmpfile", "open_wmemstream", "fwide",
+        "stdin", "stdout", "stderr"
     };
-    for (size_t i = 0; i < sizeof(symbols) / sizeof(symbols[0]); ++i) {
+    size_t functions = sizeof(symbols) / sizeof(symbols[0]) - 3;
+    for (size_t i = 0; i < functions; ++i) {
         void *symbol = dlsym(RTLD_DEFAULT, symbols[i]);
         Dl_info info;
         /* Data symbols can be copy-relocated into this executable. Verify
          * their definitions through the explicitly opened provider below. */
-        if (i < 14 && (symbol == NULL || dladdr(symbol, &info) == 0 ||
-                       !same_file(info.dli_fname, expected))) {
+        if (symbol == NULL || dladdr(symbol, &info) == 0 || !same_file(info.dli_fname, expected)) {
             fprintf(stderr, "FAIL: wrong stdio provider for %s\n", symbols[i]);
             return 1;
         }
@@ -53,7 +55,7 @@ static int check_provider(void) {
     }
     FILE **visible_cells[] = {&stdin, &stdout, &stderr};
     for (size_t i = 0; i < 3; ++i) {
-        FILE **cell = (FILE **)dlsym(handle, symbols[14 + i]);
+        FILE **cell = (FILE **)dlsym(handle, symbols[functions + i]);
         Dl_info info;
         const ElfW(Sym) *entry = NULL;
         /* With R_*_COPY, the provider's original cell is superseded by the
@@ -61,9 +63,9 @@ static int check_provider(void) {
         if (cell == NULL || dladdr1(cell, &info, (void **)&entry, RTLD_DL_SYMENT) == 0 ||
             entry == NULL || entry->st_size != sizeof(FILE *) ||
             !same_file(info.dli_fname, expected) ||
-            dlsym(RTLD_DEFAULT, symbols[14 + i]) != visible_cells[i]) {
+            dlsym(RTLD_DEFAULT, symbols[functions + i]) != visible_cells[i]) {
             fprintf(stderr, "FAIL: wrong provider/global pointer cell for %s\n",
-                    symbols[14 + i]);
+                    symbols[functions + i]);
             dlclose(handle);
             return 1;
         }
@@ -112,6 +114,8 @@ static int check_redirected_globals(void) {
     int failed = printf("redirect:%d\n", 7) != 11;
     failed |= puts("puts") < 0;
     failed |= fprintf(stderr, "redirect-error\n") != 15;
+    errno = EACCES;
+    perror("redirect");
     failed |= getchar() != 'r';
     failed |= ungetc('r', stdin) != 'r';
     failed |= fgetc(stdin) != 'r';
@@ -128,8 +132,83 @@ static int check_redirected_globals(void) {
     failed |= fclose(out) != 0;
     failed |= fclose(err) != 0;
     failed |= strcmp(output, "redirect:7\nputs\n") != 0;
-    failed |= strcmp(errors, "redirect-error\n") != 0;
+    failed |= strcmp(errors, "redirect-error\nredirect: Permission denied\n") != 0;
     if (failed) fprintf(stderr, "FAIL: redirected globals/output/input/status\n");
+    return failed;
+}
+
+static int check_perror_position(FILE *stream, int orientation) {
+    static const char message[] = "path%: No such file or directory\n";
+    if (!stream) return 1;
+    FILE *saved = stderr;
+    stderr = stream;
+    int before = fwide(stream, orientation);
+    errno = ENOENT;
+    perror("path%");
+    int error = errno;
+    stderr = saved;
+    int after = fwide(stream, 0);
+    char bytes[sizeof(message)] = {0};
+    int fd = fileno(stream);
+    ssize_t visible = pread(fd, bytes, sizeof(bytes), 0);
+    int failed = before != orientation || after != orientation || error != ENOENT ||
+                 ferror(stream) || visible != (orientation ? 0 : (ssize_t)sizeof(message) - 1);
+    failed |= fflush(stream) != 0;
+    failed |= pread(fd, bytes, sizeof(bytes), 0) != (ssize_t)sizeof(message) - 1 ||
+              memcmp(bytes, message, sizeof(message) - 1) != 0;
+    failed |= fclose(stream) != 0;
+    if (failed) fprintf(stderr, "FAIL: perror orientation=%d/%d errno=%d visible=%zd\n",
+                        before, after, error, visible);
+    return failed;
+}
+
+static int check_perror_streams(void) {
+    void *host = dlopen("libc.so.6", RTLD_NOW | RTLD_LOCAL);
+    if (!host) return 1;
+    FILE *(*host_tmpfile)(void) = dlsym(host, "tmpfile");
+    Dl_info info;
+    const char *base;
+    if (!host_tmpfile || !dladdr((void *)host_tmpfile, &info) || !info.dli_fname ||
+        !(base = strrchr(info.dli_fname, '/')) || strcmp(base + 1, "libc.so.6")) {
+        dlclose(host);
+        return 1;
+    }
+    int failed = 0;
+    for (int orientation = -1; orientation <= 1; ++orientation) {
+        failed |= check_perror_position(tmpfile(), orientation);
+        failed |= check_perror_position(host_tmpfile(), orientation);
+    }
+    dlclose(host);
+
+    wchar_t *output = NULL;
+    size_t size = 0;
+    FILE *wide = open_wmemstream(&output, &size), *saved = stderr;
+    if (!wide) return 1;
+    stderr = wide;
+    // In the initial C locale an invalid multibyte prefix must produce no
+    // partial wide output; the next diagnostic can use the same stream.
+    errno = ENOENT;
+    perror("bad\xff");
+    failed |= errno != EILSEQ;
+    errno = ENOENT;
+    perror(NULL);
+    stderr = saved;
+    failed |= fclose(wide) != 0;
+    static const wchar_t expected[] = L"No such file or directory\n";
+    failed |= !output || size != sizeof(expected) / sizeof(*expected) - 1 ||
+              wcscmp(output, expected);
+    free(output);
+
+    FILE *read_only = fopen("/dev/null", "r");
+    if (!read_only) return 1;
+    stderr = read_only;
+    errno = ENOENT;
+    perror("");
+    int error = errno;
+    stderr = saved;
+    failed |= error != EBADF || !ferror(read_only) || fwide(read_only, 0) >= 0;
+    failed |= fclose(read_only) != 0;
+    if (failed) fprintf(stderr, "FAIL: perror stream destination, orientation or error\n");
     return failed;
 }
 
@@ -240,7 +319,7 @@ int main(void) {
 
     if (check_buffering(&_IO_2_1_stdout_, STDOUT_FILENO, 0) != 0 ||
         check_buffering(&_IO_2_1_stderr_, STDERR_FILENO, 1) != 0) return 1;
-    if (check_redirected_globals() != 0) return 1;
+    if (check_perror_streams() != 0 || check_redirected_globals() != 0) return 1;
     if (fprintf(stdout, "fixture_stdio_globals: PASS\n") < 0 || fflush(stdout) != 0) {
         return 1;
     }

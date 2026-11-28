@@ -9214,35 +9214,72 @@ pub unsafe extern "C-unwind" fn getchar() -> c_int {
 
 /// POSIX `perror`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn perror(s: *const c_char) {
+pub unsafe extern "C-unwind" fn perror(s: *const c_char) {
+    // Formatting and stream acquisition can change errno. The diagnostic must
+    // always describe the error that the caller supplied.
+    let entry_errno = unsafe { *super::errno_abi::__errno_location() };
     let (_, decision) = runtime_policy::decide(ApiFamily::Stdio, 0, 0, false, false, 0);
     if matches!(decision.action, MembraneAction::Deny) {
         runtime_policy::observe(ApiFamily::Stdio, decision.profile, 10, true);
         return;
     }
 
-    // Get current errno and map to message via the SHARED renderer (the
-    // complete, glibc-exact strerrordesc_np table, including "Unknown error <N>"
-    // for unknown codes). The previous inline table covered only ~22 common
-    // errnos and rendered everything else — EAGAIN, the high/socket errnos, and
-    // truly unknown codes — as a numberless "Unknown error".
-    let err = unsafe { *super::errno_abi::__errno_location() };
-    let (rendered, _) = crate::string_abi::rendered_strerror_message(err);
-    let msg: &[u8] = rendered.as_bytes();
+    let (description, _) = crate::string_abi::rendered_strerror_message(entry_errno);
+    let mut message = Vec::new();
+    if !s.is_null()
+        && let Some(prefix) = unsafe { bounded_c_str_bytes(s) }
+        && !prefix.is_empty()
+    {
+        message.extend_from_slice(prefix);
+        message.extend_from_slice(b": ");
+    }
+    message.extend_from_slice(description.as_bytes());
+    message.push(b'\n');
 
-    if !s.is_null() {
-        let prefix = unsafe { bounded_c_str_bytes(s) }.unwrap_or(&[]);
-        if !prefix.is_empty() {
-            let _ =
-                unsafe { sys_write_fd(libc::STDERR_FILENO, prefix.as_ptr().cast(), prefix.len()) };
-            let _ = unsafe { sys_write_fd(libc::STDERR_FILENO, b": ".as_ptr().cast(), 2) };
+    let stream = active_stderr_stream();
+    let lock = unsafe { StdioLockGuard::acquire(stream) };
+    let orientation = unsafe { crate::glibc_internal_abi::fwide(stream, 0) };
+    unsafe { set_abi_errno(entry_errno) };
+    let mut temporary = TemporaryStdioStream(std::ptr::null_mut());
+    if orientation == 0 {
+        // GNU preserves an unoriented FILE when a duplicate can be opened for
+        // update. A write-only descriptor or a failed duplication instead uses
+        // the original stream, including its buffering and error indicator.
+        let fd = unsafe { fileno(stream) };
+        match unsafe { raw_syscall::sys_fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) } {
+            Ok(copy) => {
+                temporary.0 = unsafe { fdopen(copy, c"w+".as_ptr()) };
+                if temporary.0.is_null() {
+                    let _ = raw_syscall::sys_close(copy);
+                }
+            }
+            Err(error) => unsafe { set_abi_errno(error) },
         }
     }
-
-    let _ = unsafe { sys_write_fd(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len()) };
-    let _ = unsafe { sys_write_fd(libc::STDERR_FILENO, b"\n".as_ptr().cast(), 1) };
-
-    runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, false);
+    let output = if temporary.0.is_null() {
+        stream
+    } else {
+        temporary.0
+    };
+    let written = if orientation > 0 {
+        // %s in a wide format decodes the multibyte prefix in the caller's
+        // locale, then writes through the FILE's retained wide conversion.
+        const FORMAT: [libc::wchar_t; 3] = [b'%' as _, b's' as _, 0];
+        message.push(0);
+        unsafe { crate::wchar_abi::fwprintf(output, FORMAT.as_ptr(), message.as_ptr()) >= 0 }
+    } else {
+        unsafe { fwrite(message.as_ptr().cast(), 1, message.len(), output) == message.len() }
+    };
+    if !temporary.0.is_null() && unsafe { ferror(temporary.0) } != 0 {
+        unsafe { set_stream_error(stream) };
+    }
+    let closed = unsafe { temporary.close() } == 0;
+    let saved_errno = unsafe { *super::errno_abi::__errno_location() };
+    drop(lock);
+    drop(message);
+    drop(description);
+    runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, !written || !closed);
+    unsafe { set_abi_errno(saved_errno) };
 }
 
 // ---------------------------------------------------------------------------
@@ -11341,9 +11378,9 @@ fn extension_descriptor_writer(stream: *mut c_void) -> Option<*mut DescriptorPri
     registry.as_ref()?.get(&id).and_then(writer)
 }
 
-struct ExtensionSnprintfStream(*mut c_void);
+struct TemporaryStdioStream(*mut c_void);
 
-impl ExtensionSnprintfStream {
+impl TemporaryStdioStream {
     unsafe fn close(&mut self) -> c_int {
         let stream = std::mem::replace(&mut self.0, std::ptr::null_mut());
         if stream.is_null() {
@@ -11354,10 +11391,9 @@ impl ExtensionSnprintfStream {
     }
 }
 
-impl Drop for ExtensionSnprintfStream {
+impl Drop for TemporaryStdioStream {
     fn drop(&mut self) {
-        // A callback may unwind. Retire its FILE before the stack-owned cookie
-        // disappears, including when normal formatting never reaches close.
+        // Formatting or a callback can unwind before normal close.
         unsafe { self.close() };
     }
 }
@@ -11420,7 +11456,7 @@ unsafe fn registered_snprintf(
     if stream.is_null() {
         return -1;
     }
-    let mut stream = ExtensionSnprintfStream(stream);
+    let mut stream = TemporaryStdioStream(stream);
     if unsafe {
         setvbuf(stream.0, std::ptr::null_mut(), 2 /* _IONBF */, 0)
     } != 0
@@ -11496,7 +11532,7 @@ unsafe fn streaming_dprintf(
     };
     let mut descriptor = DescriptorPrintfOutput::new(fd, caller);
     let descriptor_ptr = std::ptr::from_mut(&mut descriptor);
-    let mut stream = ExtensionSnprintfStream(std::ptr::null_mut());
+    let mut stream = TemporaryStdioStream(std::ptr::null_mut());
     if extensions
         .conversions
         .iter()
