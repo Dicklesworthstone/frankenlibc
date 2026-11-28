@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fnmatch.h>
@@ -213,6 +214,11 @@ static void named(void) {
     CHECK(strcmp(out, "lundi") == 0);
     CHECK(strcoll_l("\xc3\xa4", "z", de) < 0);
     CHECK(uselocale(de) == LC_GLOBAL_LOCALE);
+    struct dirent apple = {.d_name = "äpfel"}, zebra = {.d_name = "Zebra"};
+    const struct dirent *a = &apple, *z = &zebra;
+    CHECK(alphasort(&a, &z) < 0 && alphasort(&z, &a) > 0);
+    CHECK(rpmatch("ja") == 1 && rpmatch("Nein") == 0 && rpmatch("oui") == -1);
+    CHECK(rpmatch("1") == 1 && rpmatch("0") == 0 && rpmatch("") == -1);
     CHECK(strcmp(localeconv()->decimal_point, ",") == 0);
     CHECK(strcmp(nl_langinfo(DAY_2), "Montag") == 0);
     CHECK(strftime(out, sizeof out, "%A", &tm) == 6);
@@ -221,6 +227,10 @@ static void named(void) {
     CHECK(strcmp(nl_langinfo_l(DAY_2, fr), "lundi") == 0);
     CHECK(uselocale((locale_t)0) == de); /* _l calls must not leak a switch */
     CHECK(uselocale(LC_GLOBAL_LOCALE) == de);
+    CHECK(alphasort(&a, &z) > 0 && rpmatch("ja") == -1 && rpmatch("1") == -1);
+    CHECK(uselocale(fr) == LC_GLOBAL_LOCALE);
+    CHECK(rpmatch("oui") == 1 && rpmatch("Non") == 0 && rpmatch("ja") == -1);
+    CHECK(uselocale(LC_GLOBAL_LOCALE) == fr);
     locale_t mixed = newlocale(LC_TIME_MASK, "fr_FR.UTF-8", duplocale(de));
     CHECK(mixed);
     CHECK(strcmp(nl_langinfo_l(DAY_2, mixed), "lundi") == 0);

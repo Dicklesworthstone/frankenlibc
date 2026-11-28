@@ -12770,6 +12770,19 @@ fn regex_locale_cflags() -> c_int {
     }
 }
 
+/// Compile a POSIX expression using the calling thread's LC_CTYPE and
+/// LC_COLLATE. This also serves libc consumers of locale-provided patterns.
+pub(crate) fn compile_posix_regex(
+    pattern: &[u8],
+    cflags: c_int,
+) -> Result<Box<frankenlibc_core::string::regex::CompiledRegex>, c_int> {
+    use frankenlibc_core::string::regex;
+    let flags = (cflags
+        & (regex::REG_EXTENDED | regex::REG_ICASE | regex::REG_NEWLINE | regex::REG_NOSUB))
+        | regex_locale_cflags();
+    regex::regex_compile_bytes_collated(pattern, flags, regex_collation_for(pattern))
+}
+
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn regcomp(
     preg: *mut c_void,
@@ -12791,21 +12804,12 @@ pub unsafe extern "C" fn regcomp(
         return regex::REG_BADPAT;
     };
 
-    // Only the POSIX cflags reach the engine: its higher bits are fl-internal
-    // GNU-syntax selectors, and glibc ignores undefined regcomp flags.
-    let posix_cflags = (cflags
-        & (regex::REG_EXTENDED | regex::REG_ICASE | regex::REG_NEWLINE | regex::REG_NOSUB))
-        | regex_locale_cflags();
     let pat_len = pat_bytes
         .iter()
         .position(|&b| b == 0)
         .unwrap_or(pat_bytes.len());
     let pat_bytes = &pat_bytes[..pat_len];
-    match regex::regex_compile_bytes_collated(
-        pat_bytes,
-        posix_cflags,
-        regex_collation_for(pat_bytes),
-    ) {
+    match compile_posix_regex(pat_bytes, cflags) {
         Ok(compiled) => {
             let re_nsub = compiled.num_regs().saturating_sub(1);
             let raw_ptr = Box::into_raw(compiled);

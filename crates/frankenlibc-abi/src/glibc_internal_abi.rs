@@ -7561,10 +7561,29 @@ pub unsafe extern "C" fn rexec_af(
     unsafe { crate::errno_abi::set_abi_errno(libc::ENOSYS) };
     -1
 }
-// rpmatch: native — match yes/no response (C locale)
+// rpmatch: match the selected LC_MESSAGES expressions, affirmative first.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn rpmatch(response: *const c_char) -> c_int {
     if response.is_null() {
+        return -1;
+    }
+    if let Some(patterns) = crate::locale_abi::named_response_patterns() {
+        use frankenlibc_core::string::regex::{REG_EXTENDED, REG_NOSUB, regex_is_match_bytes};
+        let (len, terminated) =
+            unsafe { scan_c_string(response, known_remaining(response as usize)) };
+        if !terminated {
+            return -1;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(response.cast::<u8>(), len) };
+        for (pattern, result) in patterns.into_iter().zip([1, 0]) {
+            if let Some(pattern) = pattern
+                && let Ok(compiled) =
+                    crate::string_abi::compile_posix_regex(pattern, REG_EXTENDED | REG_NOSUB)
+                && regex_is_match_bytes(&compiled, bytes, 0)
+            {
+                return result;
+            }
+        }
         return -1;
     }
     let c = unsafe { *response.cast::<u8>() };
