@@ -8,7 +8,7 @@
     "S11": true,
     "S12": true,
     "S14": true,
-    "S15": false,
+    "S15": true,
     "S17": true,
     "S19": true,
     "S20": true,
@@ -17,9 +17,9 @@
     "S24": true,
     "VR.8.4": true
   },
-  "conjunction_satisfied": false,
+  "conjunction_satisfied": true,
   "profile_id": "libarchive-confined-archive-worker-v1",
-  "profile_qualification": "not_qualified",
+  "profile_qualification": "profile_accepted_bounded",
   "required_keys": [
     "S03",
     "S05",

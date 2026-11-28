@@ -20,17 +20,17 @@
         ],
         "canary_events": 0,
         "clamp_size_events": 2,
-        "total_events": 243
+        "total_events": 2
       },
       "input_sha256": "d80f10d57fb9dd578389b755668f0c84560090088b338036b2f6c7ece46e029a",
       "mode": "hardened",
       "oracle": {
         "armed_count": 2,
-        "disarmed_count": 2,
+        "disarmed_count": 1,
         "first_fault_rip": "0x0",
         "hit_count": 0,
-        "raw_exit_code": 12,
-        "raw_term_signal": 0,
+        "raw_exit_code": 134,
+        "raw_term_signal": 6,
         "watchpoint_triggered": false
       },
       "provider": "frankenlibc",
@@ -55,7 +55,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 32.655
+        "wall_ms": 12.021
       }
     },
     "H": {
@@ -83,7 +83,7 @@
       "oracle": {
         "armed_count": 2,
         "disarmed_count": 1,
-        "first_fault_rip": "0x7abb59d97ae9",
+        "first_fault_rip": "0x7648f05b0b5d",
         "hit_count": 1,
         "raw_exit_code": 12,
         "raw_term_signal": 0,
@@ -111,7 +111,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 21.356
+        "wall_ms": 10.071
       }
     },
     "P": {
@@ -167,7 +167,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 21.524
+        "wall_ms": 19.228
       }
     },
     "PF": {
@@ -190,7 +190,7 @@
         ],
         "canary_events": 0,
         "clamp_size_events": 1,
-        "total_events": 239
+        "total_events": 1
       },
       "input_sha256": "d80f10d57fb9dd578389b755668f0c84560090088b338036b2f6c7ece46e029a",
       "mode": "hardened",
@@ -225,7 +225,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 51.04
+        "wall_ms": 23.739
       }
     },
     "S": {
@@ -255,7 +255,7 @@
       "oracle": {
         "armed_count": 2,
         "disarmed_count": 1,
-        "first_fault_rip": "0x75d44b7b2d97",
+        "first_fault_rip": "0x741c8bc603b7",
         "hit_count": 1,
         "raw_exit_code": 12,
         "raw_term_signal": 0,
@@ -283,7 +283,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 47.21
+        "wall_ms": 11.284
       }
     }
   },

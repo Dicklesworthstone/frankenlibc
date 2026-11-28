@@ -1,0 +1,66 @@
+{
+  "files": [
+    {
+      "rel_path": "REPORT.md",
+      "sha256": "46be432463528135818a869955e04c5b3c95855e7004d19d3ad59a72948ac869",
+      "size_bytes": 5484
+    },
+    {
+      "rel_path": "artifact_identities.json",
+      "sha256": "7b14e9053fbe59c2ca687d16e85d18d05cbedcc16b042860fadb5cbdcffb6bb0",
+      "size_bytes": 1679
+    },
+    {
+      "rel_path": "benign_s10.json",
+      "sha256": "cb9ea73a37728dc6dc1990dbd2d3a23bebac20d7a1ebbe155ff4811ac2068c93",
+      "size_bytes": 10644
+    },
+    {
+      "rel_path": "holdout_s23.json",
+      "sha256": "11f6ed01be139bfbc79eb2c352d30cb698310b2ae9a99debb5223e337d23f174",
+      "size_bytes": 46661
+    },
+    {
+      "rel_path": "lifecycle_s17.json",
+      "sha256": "1f71ef42d13800836de4b32276fc21af10549700358dc134a9d7bd0902f84f11",
+      "size_bytes": 1541
+    },
+    {
+      "rel_path": "observations.jsonl",
+      "sha256": "e3c789ae380bbe0bda0270db017f391b5c3327a0190957d88841f6e2b3dd1dc0",
+      "size_bytes": 46188
+    },
+    {
+      "rel_path": "performance_s15.json",
+      "sha256": "f081054f77c2890a0a5443fb508433e7f3f394340c8d179230b245e40b7c53cc",
+      "size_bytes": 16444
+    },
+    {
+      "rel_path": "qualification_manifest.v1.json",
+      "sha256": "916d26d4b14cef632a1b9d98d2a0388ecd0e8ff5245143a1e0cf20e580ae2d23",
+      "size_bytes": 6686
+    },
+    {
+      "rel_path": "s22_disposition.json",
+      "sha256": "f8a236c857b3195ab6cd0afa948368cc1dc208138bf259fb5fc75a3454091312",
+      "size_bytes": 1447
+    },
+    {
+      "rel_path": "zlib_s09_primary.json",
+      "sha256": "956fe1c19720ba79b964d1ed43bd63663e61ad340a0a38f6f07ac946a23b030d",
+      "size_bytes": 10091
+    },
+    {
+      "rel_path": "zlib_s11_corrupt.json",
+      "sha256": "6852336c4585ecf57b77d6773fa9c07920caf7a83851014158e63838c82d170a",
+      "size_bytes": 219
+    },
+    {
+      "rel_path": "zlib_s14_secondary.json",
+      "sha256": "400dab9239f1b41126b762f53ccfb0f2bb618f9f41c9a03ef9a65a27b30271d2",
+      "size_bytes": 10108
+    }
+  ],
+  "profile_id": "zlib-confined-gzip-worker-v1",
+  "schema_version": "frankenlibc.security_qualification_bundle.v1"
+}

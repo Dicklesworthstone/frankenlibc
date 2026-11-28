@@ -43,7 +43,7 @@
       "detail": {
         "signal": 9,
         "timed_out": true,
-        "wall_ms": 506.051
+        "wall_ms": 503.319
       },
       "passed": true
     },

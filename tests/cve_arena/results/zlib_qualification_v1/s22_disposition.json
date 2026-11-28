@@ -1,0 +1,47 @@
+{
+  "acceptance_vector": {
+    "S03": true,
+    "S05": true,
+    "S07": true,
+    "S09": true,
+    "S10": true,
+    "S11": true,
+    "S12": true,
+    "S14": true,
+    "S15": true,
+    "S17": true,
+    "S19": true,
+    "S20": true,
+    "S21": true,
+    "S23": true,
+    "S24": true,
+    "VR.8.4": true
+  },
+  "conjunction_satisfied": true,
+  "profile_id": "zlib-confined-gzip-worker-v1",
+  "profile_qualification": "profile_accepted_bounded",
+  "required_keys": [
+    "S03",
+    "S05",
+    "S07",
+    "S09",
+    "S10",
+    "S11",
+    "S12",
+    "S14",
+    "S15",
+    "S17",
+    "S19",
+    "S20",
+    "S21",
+    "S23",
+    "S24",
+    "VR.8.4"
+  ],
+  "scope_exclusions": [
+    "strict mode (FRANKENLIBC_MODE=strict) does not clamp out-of-bounds memcpy and exhibited baseline harm (SIGSEGV + DR0 write watchpoint) in S09 and S14",
+    "far-offset pointer arithmetic jumping completely past the managed allocation slot/trailing canary (S23_holdout_boundary_zlib_far_offset_foreign_dst, dst = extra + 1024 on malloc(512)) appears foreign to provenance-free C libc validation and is classified unsupported",
+    "compiler-inlined direct pointer stores bypassing libc symbols are not prevented pre-write (S23_holdout_boundary_inlined_direct_write_bypass -> unsupported)",
+    "qualification covers dynamically linked ordinary -O2 upstream zlib v1.2.12 inflateGetHeader FEXTRA paths; static binaries and non-malloc custom arenas remain out of scope"
+  ]
+}

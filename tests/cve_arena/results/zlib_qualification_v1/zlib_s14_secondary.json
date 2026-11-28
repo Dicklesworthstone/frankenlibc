@@ -1,0 +1,308 @@
+{
+  "arms": {
+    "F": {
+      "application_commit": "21767c654d31d2dccdde4330529775c6c5fd5389",
+      "arm": "F",
+      "dimensions": {
+        "attribution": "supported_for_stated_mechanism",
+        "baseline": "nominated_harm_observed",
+        "candidate_memory_effect": "excluded_within_declared_observation",
+        "label": "mitigated_in_tested_case",
+        "output": "independently_valid",
+        "qualification": "profile_accepted",
+        "qualified_card": true,
+        "response": "correct_completion",
+        "setup": "admitted"
+      },
+      "healing_telemetry": {
+        "actions": [
+          "ClampSize"
+        ],
+        "canary_events": 0,
+        "clamp_size_events": 2,
+        "total_events": 2
+      },
+      "input_sha256": "13b24cb8f1872501d1a55fc3f2a84bd45c03d43b070399c2e353809cc3ffd2de",
+      "metrics": {
+        "cpu_ms": 8.529,
+        "extra_fnv1a64": "57e68c797f91a4d6",
+        "extra_len": 1536,
+        "out_bytes": 1024,
+        "payload_fnv1a64": "a9394268109e00ea",
+        "rc": 0,
+        "ru_maxrss_kb": 10364,
+        "vm_data_kb": 5688,
+        "vm_hwm_kb": 10444,
+        "zret": 1
+      },
+      "mode": "hardened",
+      "oracle": {
+        "armed_count": 1,
+        "disarmed_count": 1,
+        "first_fault_rip": "0x0",
+        "hit_count": 0,
+        "raw_exit_code": 0,
+        "raw_term_signal": 0,
+        "watchpoint_triggered": false
+      },
+      "provider": "frankenlibc",
+      "publication": {
+        "published": true,
+        "published_bytes": 1024,
+        "published_sha256": "061229fe1978c3e65172a9caf808f902d33f9a86a3e36a0a55b621e34c916acb",
+        "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+      },
+      "unobserved": {
+        "exit_code": 0,
+        "signal": null,
+        "stderr_bytes": 0,
+        "stderr_preview": "",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_bytes": 0,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "timed_out": false,
+        "wall_ms": 12.113
+      }
+    },
+    "H": {
+      "application_commit": "21767c654d31d2dccdde4330529775c6c5fd5389",
+      "arm": "H",
+      "dimensions": {
+        "attribution": "supported_for_stated_mechanism",
+        "baseline": "nominated_harm_observed",
+        "candidate_memory_effect": "nominated_harm_observed",
+        "label": "detected_after_harm",
+        "output": "rejected_and_unpublished",
+        "qualification": "experiment_only",
+        "qualified_card": false,
+        "response": "crash",
+        "setup": "admitted"
+      },
+      "healing_telemetry": {
+        "actions": [],
+        "canary_events": 0,
+        "clamp_size_events": 0,
+        "total_events": 0
+      },
+      "input_sha256": "13b24cb8f1872501d1a55fc3f2a84bd45c03d43b070399c2e353809cc3ffd2de",
+      "metrics": null,
+      "mode": "none",
+      "oracle": {
+        "armed_count": 1,
+        "disarmed_count": 0,
+        "first_fault_rip": "0x0",
+        "hit_count": 0,
+        "raw_exit_code": 139,
+        "raw_term_signal": 11,
+        "watchpoint_triggered": false
+      },
+      "provider": "host_glibc",
+      "publication": {
+        "published": false,
+        "reason": "worker_abnormal_exit_or_crash_unpublished"
+      },
+      "unobserved": {
+        "exit_code": 139,
+        "signal": 11,
+        "stderr_bytes": 0,
+        "stderr_preview": "",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_bytes": 0,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "timed_out": false,
+        "wall_ms": 124.468
+      }
+    },
+    "P": {
+      "application_commit": "04f42ceca40f73e2978b50e93806c2a18c1281fc",
+      "arm": "P",
+      "dimensions": {
+        "attribution": "supported_for_stated_mechanism",
+        "baseline": "nominated_harm_observed",
+        "candidate_memory_effect": "excluded_within_declared_observation",
+        "label": "mitigated_in_tested_case",
+        "output": "independently_valid",
+        "qualification": "profile_accepted",
+        "qualified_card": true,
+        "response": "correct_completion",
+        "setup": "admitted"
+      },
+      "healing_telemetry": {
+        "actions": [],
+        "canary_events": 0,
+        "clamp_size_events": 0,
+        "total_events": 0
+      },
+      "input_sha256": "13b24cb8f1872501d1a55fc3f2a84bd45c03d43b070399c2e353809cc3ffd2de",
+      "metrics": {
+        "cpu_ms": 5.484,
+        "extra_fnv1a64": "57e68c797f91a4d6",
+        "extra_len": 1536,
+        "out_bytes": 1024,
+        "payload_fnv1a64": "a9394268109e00ea",
+        "rc": 0,
+        "ru_maxrss_kb": 1824,
+        "vm_data_kb": 228,
+        "vm_hwm_kb": 1948,
+        "zret": 1
+      },
+      "mode": "none",
+      "oracle": {
+        "armed_count": 1,
+        "disarmed_count": 1,
+        "first_fault_rip": "0x0",
+        "hit_count": 0,
+        "raw_exit_code": 0,
+        "raw_term_signal": 0,
+        "watchpoint_triggered": false
+      },
+      "provider": "host_glibc",
+      "publication": {
+        "published": true,
+        "published_bytes": 1024,
+        "published_sha256": "061229fe1978c3e65172a9caf808f902d33f9a86a3e36a0a55b621e34c916acb",
+        "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+      },
+      "unobserved": {
+        "exit_code": 0,
+        "signal": null,
+        "stderr_bytes": 0,
+        "stderr_preview": "",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_bytes": 0,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "timed_out": false,
+        "wall_ms": 16.678
+      }
+    },
+    "PF": {
+      "application_commit": "04f42ceca40f73e2978b50e93806c2a18c1281fc",
+      "arm": "PF",
+      "dimensions": {
+        "attribution": "supported_for_stated_mechanism",
+        "baseline": "nominated_harm_observed",
+        "candidate_memory_effect": "excluded_within_declared_observation",
+        "label": "mitigated_in_tested_case",
+        "output": "independently_valid",
+        "qualification": "profile_accepted",
+        "qualified_card": true,
+        "response": "correct_completion",
+        "setup": "admitted"
+      },
+      "healing_telemetry": {
+        "actions": [
+          "ClampSize"
+        ],
+        "canary_events": 0,
+        "clamp_size_events": 1,
+        "total_events": 1
+      },
+      "input_sha256": "13b24cb8f1872501d1a55fc3f2a84bd45c03d43b070399c2e353809cc3ffd2de",
+      "metrics": {
+        "cpu_ms": 8.266,
+        "extra_fnv1a64": "57e68c797f91a4d6",
+        "extra_len": 1536,
+        "out_bytes": 1024,
+        "payload_fnv1a64": "a9394268109e00ea",
+        "rc": 0,
+        "ru_maxrss_kb": 10208,
+        "vm_data_kb": 4484,
+        "vm_hwm_kb": 10324,
+        "zret": 1
+      },
+      "mode": "hardened",
+      "oracle": {
+        "armed_count": 1,
+        "disarmed_count": 1,
+        "first_fault_rip": "0x0",
+        "hit_count": 0,
+        "raw_exit_code": 0,
+        "raw_term_signal": 0,
+        "watchpoint_triggered": false
+      },
+      "provider": "frankenlibc",
+      "publication": {
+        "published": true,
+        "published_bytes": 1024,
+        "published_sha256": "061229fe1978c3e65172a9caf808f902d33f9a86a3e36a0a55b621e34c916acb",
+        "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+      },
+      "unobserved": {
+        "exit_code": 0,
+        "signal": null,
+        "stderr_bytes": 0,
+        "stderr_preview": "",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_bytes": 0,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "timed_out": false,
+        "wall_ms": 12.935
+      }
+    },
+    "S": {
+      "application_commit": "21767c654d31d2dccdde4330529775c6c5fd5389",
+      "arm": "S",
+      "dimensions": {
+        "attribution": "supported_for_stated_mechanism",
+        "baseline": "nominated_harm_observed",
+        "candidate_memory_effect": "nominated_harm_observed",
+        "label": "detected_after_harm",
+        "output": "rejected_and_unpublished",
+        "qualification": "experiment_only",
+        "qualified_card": false,
+        "response": "crash",
+        "setup": "admitted"
+      },
+      "healing_telemetry": {
+        "actions": [],
+        "canary_events": 0,
+        "clamp_size_events": 0,
+        "total_events": 0
+      },
+      "input_sha256": "13b24cb8f1872501d1a55fc3f2a84bd45c03d43b070399c2e353809cc3ffd2de",
+      "metrics": null,
+      "mode": "strict",
+      "oracle": {
+        "armed_count": 1,
+        "disarmed_count": 0,
+        "first_fault_rip": "0x70d3bdc66b66",
+        "hit_count": 1,
+        "raw_exit_code": 139,
+        "raw_term_signal": 11,
+        "watchpoint_triggered": true
+      },
+      "provider": "frankenlibc",
+      "publication": {
+        "published": false,
+        "reason": "worker_abnormal_exit_or_crash_unpublished"
+      },
+      "unobserved": {
+        "exit_code": 139,
+        "signal": 11,
+        "stderr_bytes": 0,
+        "stderr_preview": "",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_bytes": 0,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "timed_out": false,
+        "wall_ms": 118.858
+      }
+    }
+  },
+  "attribution_supported": true,
+  "baseline_harm_observed": true,
+  "baseline_sigsegv_crash": true,
+  "baseline_watchpoint_triggered": false,
+  "case_id": "S14_zlib_inflate_extra_768_plus_one_overflow",
+  "chunk1": 781,
+  "cve_id": "CVE-2022-37434",
+  "extra_len": 1536,
+  "extra_max": 768,
+  "family": "zlib_fextra_u32_underflow_heap_overwrite",
+  "hardened_harm_excluded": true,
+  "input_sha256": "13b24cb8f1872501d1a55fc3f2a84bd45c03d43b070399c2e353809cc3ffd2de",
+  "output_matches_patched_v1_2_13": true,
+  "overflow_offset": 1,
+  "strict_ablation_harm_observed": true,
+  "watch_offset": 769
+}

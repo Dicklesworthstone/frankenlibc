@@ -19,8 +19,8 @@
           "ClampSize"
         ],
         "canary_events": 0,
-        "clamp_size_events": 1,
-        "total_events": 9522
+        "clamp_size_events": 3,
+        "total_events": 3
       },
       "input_sha256": "797accb0d17061035c341aeaf5cf407f0fcff6566040f26be82e463e15fa2b98",
       "mode": "hardened",
@@ -48,7 +48,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 8660.558
+        "wall_ms": 14.784
       }
     },
     "H": {
@@ -76,7 +76,7 @@
       "oracle": {
         "armed_count": 5,
         "disarmed_count": 1,
-        "first_fault_rip": "0x74e585397bca",
+        "first_fault_rip": "0x79c1003b0c7d",
         "hit_count": 1,
         "raw_exit_code": 134,
         "raw_term_signal": 6,
@@ -96,7 +96,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 1014.182
+        "wall_ms": 172.966
       }
     },
     "P": {
@@ -146,7 +146,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 34.832
+        "wall_ms": 18.761
       }
     },
     "PF": {
@@ -169,7 +169,7 @@
         ],
         "canary_events": 0,
         "clamp_size_events": 1,
-        "total_events": 7169
+        "total_events": 1
       },
       "input_sha256": "797accb0d17061035c341aeaf5cf407f0fcff6566040f26be82e463e15fa2b98",
       "mode": "hardened",
@@ -198,7 +198,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 6497.34
+        "wall_ms": 30.746
       }
     },
     "S": {
@@ -226,7 +226,7 @@
       "oracle": {
         "armed_count": 5,
         "disarmed_count": 1,
-        "first_fault_rip": "0x7d082adb0fed",
+        "first_fault_rip": "0x7a1dc485f8f7",
         "hit_count": 1,
         "raw_exit_code": 134,
         "raw_term_signal": 6,
@@ -246,7 +246,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 511.476
+        "wall_ms": 119.495
       }
     }
   },

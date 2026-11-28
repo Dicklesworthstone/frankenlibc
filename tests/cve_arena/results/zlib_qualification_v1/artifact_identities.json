@@ -1,0 +1,50 @@
+{
+  "candidate_libc": {
+    "filename": "libfrankenlibc_abi.so",
+    "role": "release_candidate_libc",
+    "sha256": "8a891ecbbbb24ca94b3ad231aa54b3e527d557d0175da3dc15bea0cbe2029ad1",
+    "size_bytes": 18066160
+  },
+  "diagnostic_helpers": {
+    "hw_watchpoint_tracer_sha256": "b7f2b270ab27bb91baf24e5d974a17502cd25a8a74cffac17a11561198883380",
+    "libwatch_alloc_notify_sha256": "3fa9595a06a3629d917ed40692bf68950cabb476d8ba6d21f5ab6130e753f514",
+    "zlib_worker_sha256": "7559f451bca6baa1b7723b98ed0eedf629034d83513c4413582491616ef5b8f3"
+  },
+  "environment_stratum": {
+    "arch": "x86_64",
+    "c_compiler": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+    "host_libc": "ldd (Ubuntu GLIBC 2.43-2ubuntu2.7) 2.43",
+    "kernel": "7.0.0-30-generic"
+  },
+  "manifest_sha256": "916d26d4b14cef632a1b9d98d2a0388ecd0e8ff5245143a1e0cf20e580ae2d23",
+  "upstream_builds": {
+    "gzip_extra_vulnerable": {
+      "dynamic_undef_verified": [
+        "free",
+        "malloc",
+        "memcpy",
+        "memmove",
+        "memset"
+      ],
+      "filename": "libz.so.1.2.12",
+      "sha256": "2b12eef4361ee9961a201b326c2cca3038f171c6f5ed27ca335144997a31e5a3",
+      "size_bytes": 305136,
+      "source_commit": "21767c654d31d2dccdde4330529775c6c5fd5389",
+      "tag": "v1.2.12"
+    },
+    "patched_reference": {
+      "dynamic_undef_verified": [
+        "free",
+        "malloc",
+        "memcpy",
+        "memmove",
+        "memset"
+      ],
+      "filename": "libz.so.1.2.13",
+      "sha256": "2afa7819a7137094046235a1281d17756f898fc7c58463ee0ea6702c2ad26e51",
+      "size_bytes": 305584,
+      "source_commit": "04f42ceca40f73e2978b50e93806c2a18c1281fc",
+      "tag": "v1.2.13"
+    }
+  }
+}

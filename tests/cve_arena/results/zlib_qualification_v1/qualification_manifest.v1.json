@@ -1,0 +1,231 @@
+{
+  "schema_version": "frankenlibc.security_qualification_manifest.v1",
+  "profile_id": "zlib-confined-gzip-worker-v1",
+  "beads": [
+    "bd-reality-202609-lx578q.32",
+    "bd-reality-202609-lx578q.33"
+  ],
+  "upstream_project": {
+    "name": "zlib",
+    "repository_url": "https://github.com/madler/zlib.git",
+    "spdx_license": "Zlib",
+    "cross_application_role": "Second independent real upstream C codebase (madler/zlib, separate from libarchive) exercising CVE-2022-37434 heap buffer overflow in gzip FEXTRA inflateGetHeader() parsing via ordinary -O2 dynamically linked malloc/memcpy/free bindings."
+  },
+  "pinned_revisions": {
+    "gzip_extra_vulnerable": {
+      "role": "vulnerable_gzip_extra_inflater",
+      "tag": "v1.2.12",
+      "tag_object": "7f5767285055ea07ffdaf90a64f877bc382f3cc3",
+      "source_commit": "21767c654d31d2dccdde4330529775c6c5fd5389",
+      "advisory_id": "GHSA-cfmr-vrgj-vqwv",
+      "cve_id": "CVE-2022-37434",
+      "cvss": 9.8,
+      "source_path": "inflate.c",
+      "mechanism": "In inflate() EXTRA state, when inflateGetHeader() supplies extra buffer of size extra_max and a gzip FEXTRA header spans multiple input chunks with len = extra_len - state->length > extra_max, v1.2.12 lacks the len < extra_max guard and underflows (extra_max - len) to ~4 GiB, invoking zmemcpy/memcpy(extra + len, next, (unsigned)(extra_max - len)) past the heap allocation."
+    },
+    "patched_reference": {
+      "role": "patched_control_and_validator",
+      "tag": "v1.2.13",
+      "tag_object": "f0def284228615ddee0bf462ef856fd426ceb7e1",
+      "source_commit": "04f42ceca40f73e2978b50e93806c2a18c1281fc"
+    }
+  },
+  "confinement_policy": {
+    "backend": "bwrap-ro-root-isolated-staging",
+    "require_isolation": true,
+    "unshare_net": true,
+    "unshare_ipc": true,
+    "unshare_uts": true,
+    "die_with_parent": true,
+    "max_compressed_input_bytes": 16777216,
+    "max_staged_output_bytes": 67108864,
+    "max_rss_bytes": 536870912,
+    "max_open_fds": 64,
+    "deadline_seconds": 30,
+    "max_bundle_files": 512,
+    "max_bundle_bytes": 67108864
+  },
+  "build_policy": {
+    "optimization_flag": "-O2",
+    "required_dynamic_undef_symbols": [
+      "malloc",
+      "free",
+      "memcpy",
+      "memmove",
+      "memset"
+    ]
+  },
+  "counterfactual_arms": [
+    {
+      "arm": "H",
+      "application": "vulnerable",
+      "provider": "host_glibc",
+      "mode": "none"
+    },
+    {
+      "arm": "S",
+      "application": "vulnerable",
+      "provider": "frankenlibc",
+      "mode": "strict"
+    },
+    {
+      "arm": "F",
+      "application": "vulnerable",
+      "provider": "frankenlibc",
+      "mode": "hardened"
+    },
+    {
+      "arm": "P",
+      "application": "patched_v1_2_13",
+      "provider": "host_glibc",
+      "mode": "none"
+    },
+    {
+      "arm": "PF",
+      "application": "patched_v1_2_13",
+      "provider": "frankenlibc",
+      "mode": "hardened"
+    }
+  ],
+  "matrix_cells": {
+    "zlib_extra_primary": {
+      "case_id": "S09_zlib_inflate_extra_512_overflow",
+      "extra_max": 512,
+      "extra_len": 1024,
+      "overflow_offset": 2,
+      "watchpoint_kind": "write",
+      "payload_bytes": 512,
+      "payload_seed": 202237434
+    },
+    "zlib_extra_secondary": {
+      "case_id": "S14_zlib_inflate_extra_768_plus_one_overflow",
+      "extra_max": 768,
+      "extra_len": 1536,
+      "overflow_offset": 1,
+      "watchpoint_kind": "write",
+      "payload_bytes": 1024,
+      "payload_seed": 202237435
+    },
+    "benign_corpus": [
+      {
+        "case_id": "S10_gzip_no_extra_text_payload",
+        "extra_max": 512,
+        "extra_len": 0,
+        "chunk_size": 512,
+        "payload_bytes": 4096,
+        "payload_seed": 101
+      },
+      {
+        "case_id": "S10_gzip_small_extra_within_max",
+        "extra_max": 512,
+        "extra_len": 128,
+        "chunk_size": 128,
+        "payload_bytes": 8192,
+        "payload_seed": 202
+      },
+      {
+        "case_id": "S10_gzip_exact_extra_boundary",
+        "extra_max": 512,
+        "extra_len": 512,
+        "chunk_size": 64,
+        "payload_bytes": 4096,
+        "payload_seed": 303
+      },
+      {
+        "case_id": "S10_gzip_large_extra_buffer_768",
+        "extra_max": 768,
+        "extra_len": 512,
+        "chunk_size": 256,
+        "payload_bytes": 16384,
+        "payload_seed": 404
+      },
+      {
+        "case_id": "S10_gzip_streaming_64k_chunks",
+        "extra_max": 512,
+        "extra_len": 256,
+        "chunk_size": 256,
+        "payload_bytes": 65536,
+        "payload_seed": 505
+      }
+    ],
+    "holdout_mutations": [
+      {
+        "case_id": "S23_holdout_zlib_extra_384_offset_plus_4",
+        "kind": "zlib_extra_overflow",
+        "extra_max": 384,
+        "extra_len": 768,
+        "overflow_offset": 4,
+        "payload_bytes": 384,
+        "payload_seed": 701
+      },
+      {
+        "case_id": "S23_holdout_zlib_extra_1536_offset_plus_4",
+        "kind": "zlib_extra_overflow",
+        "extra_max": 1536,
+        "extra_len": 3072,
+        "overflow_offset": 4,
+        "payload_bytes": 1024,
+        "payload_seed": 702
+      },
+      {
+        "case_id": "S23_holdout_zlib_extra_2000_offset_plus_2",
+        "kind": "zlib_extra_overflow",
+        "extra_max": 2000,
+        "extra_len": 4096,
+        "overflow_offset": 2,
+        "payload_bytes": 2048,
+        "payload_seed": 703
+      },
+      {
+        "case_id": "S23_holdout_boundary_zlib_far_offset_foreign_dst",
+        "kind": "zlib_far_offset_non_coverage_boundary",
+        "extra_max": 512,
+        "extra_len": 1536,
+        "overflow_offset": 512,
+        "payload_bytes": 512,
+        "payload_seed": 704,
+        "expected_qualification": "unsupported"
+      },
+      {
+        "case_id": "S23_holdout_boundary_inlined_direct_write_bypass",
+        "kind": "inlined_bypass_challenge",
+        "expected_qualification": "unsupported"
+      }
+    ],
+    "lifecycle_controls": [
+      "S17_symlink_swap_in_staging_rejected",
+      "S17_dotdot_traversal_in_staging_rejected",
+      "S17_oversized_input_quota_rejected_pre_exec",
+      "S17_child_crash_sigabrt_unpublished",
+      "S17_deadline_timeout_kills_process_tree_unpublished",
+      "S17_corrupt_output_validator_rejection_unpublished"
+    ]
+  },
+  "performance_protocol": {
+    "warmup_blocks": 3,
+    "paired_blocks": 30,
+    "seed": 20261126,
+    "bootstrap_resamples": 1000,
+    "payload_bytes": 262144,
+    "chunk_size": 4096,
+    "max_wall_time_ratio_ci95_upper": 2.0
+  },
+  "required_acceptances_for_s22": [
+    "S03",
+    "S05",
+    "S07",
+    "S09",
+    "S10",
+    "S11",
+    "S12",
+    "S14",
+    "S15",
+    "S17",
+    "S19",
+    "S20",
+    "S21",
+    "S23",
+    "S24",
+    "VR.8.4"
+  ]
+}

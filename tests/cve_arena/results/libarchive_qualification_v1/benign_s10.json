@@ -12,7 +12,7 @@
             "published_sha256": "c5e9a5273fec3edfab270723747860a325b3ac14dab4aeace562bb7ac9df9063",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 14.263
+          "wall_ms": 10.408
         },
         "H": {
           "exit_code": 0,
@@ -23,7 +23,7 @@
             "published_sha256": "c5e9a5273fec3edfab270723747860a325b3ac14dab4aeace562bb7ac9df9063",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 17.332
+          "wall_ms": 18.346
         },
         "P": {
           "exit_code": 0,
@@ -34,7 +34,7 @@
             "published_sha256": "c5e9a5273fec3edfab270723747860a325b3ac14dab4aeace562bb7ac9df9063",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 45.783
+          "wall_ms": 8.8
         },
         "PF": {
           "exit_code": 0,
@@ -45,7 +45,7 @@
             "published_sha256": "c5e9a5273fec3edfab270723747860a325b3ac14dab4aeace562bb7ac9df9063",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 113.039
+          "wall_ms": 12.372
         },
         "S": {
           "exit_code": 0,
@@ -56,7 +56,7 @@
             "published_sha256": "c5e9a5273fec3edfab270723747860a325b3ac14dab4aeace562bb7ac9df9063",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 16.895
+          "wall_ms": 16.723
         }
       },
       "case_id": "S10_ustar_to_zip_multi_entry",
@@ -74,7 +74,7 @@
             "published_sha256": "68acca06315351a68d27e0a74370b33d38764d3727d7868dd66cf618ac4823d2",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 15.555
+          "wall_ms": 10.729
         },
         "H": {
           "exit_code": 0,
@@ -85,7 +85,7 @@
             "published_sha256": "68acca06315351a68d27e0a74370b33d38764d3727d7868dd66cf618ac4823d2",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 41.095
+          "wall_ms": 7.701
         },
         "P": {
           "exit_code": 0,
@@ -96,7 +96,7 @@
             "published_sha256": "68acca06315351a68d27e0a74370b33d38764d3727d7868dd66cf618ac4823d2",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 11.997
+          "wall_ms": 18.308
         },
         "PF": {
           "exit_code": 0,
@@ -107,7 +107,7 @@
             "published_sha256": "68acca06315351a68d27e0a74370b33d38764d3727d7868dd66cf618ac4823d2",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 31.779
+          "wall_ms": 22.599
         },
         "S": {
           "exit_code": 0,
@@ -118,7 +118,7 @@
             "published_sha256": "68acca06315351a68d27e0a74370b33d38764d3727d7868dd66cf618ac4823d2",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 35.361
+          "wall_ms": 9.667
         }
       },
       "case_id": "S10_gnutar_gzip_to_zip",
@@ -136,7 +136,7 @@
             "published_sha256": "fc0eef5a46758f528d953b470ede81557274f607a16d31ff766f1e94d4e6d169",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 37.569
+          "wall_ms": 18.519
         },
         "H": {
           "exit_code": 0,
@@ -147,7 +147,7 @@
             "published_sha256": "fc0eef5a46758f528d953b470ede81557274f607a16d31ff766f1e94d4e6d169",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 69.613
+          "wall_ms": 17.985
         },
         "P": {
           "exit_code": 0,
@@ -158,7 +158,7 @@
             "published_sha256": "fc0eef5a46758f528d953b470ede81557274f607a16d31ff766f1e94d4e6d169",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 25.474
+          "wall_ms": 13.08
         },
         "PF": {
           "exit_code": 0,
@@ -169,7 +169,7 @@
             "published_sha256": "fc0eef5a46758f528d953b470ede81557274f607a16d31ff766f1e94d4e6d169",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 44.771
+          "wall_ms": 11.757
         },
         "S": {
           "exit_code": 0,
@@ -180,7 +180,7 @@
             "published_sha256": "fc0eef5a46758f528d953b470ede81557274f607a16d31ff766f1e94d4e6d169",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 128.273
+          "wall_ms": 18.611
         }
       },
       "case_id": "S10_zip_to_gnutar_roundtrip",
@@ -198,7 +198,7 @@
             "published_sha256": "853b864afa7758afa949286e6f08c96a1cef670056f0c7e3a47b8475bbc4a9c7",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 41.356
+          "wall_ms": 16.52
         },
         "H": {
           "exit_code": 0,
@@ -209,7 +209,7 @@
             "published_sha256": "853b864afa7758afa949286e6f08c96a1cef670056f0c7e3a47b8475bbc4a9c7",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 45.776
+          "wall_ms": 17.711
         },
         "P": {
           "exit_code": 0,
@@ -220,7 +220,7 @@
             "published_sha256": "853b864afa7758afa949286e6f08c96a1cef670056f0c7e3a47b8475bbc4a9c7",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 146.011
+          "wall_ms": 13.156
         },
         "PF": {
           "exit_code": 0,
@@ -231,7 +231,7 @@
             "published_sha256": "853b864afa7758afa949286e6f08c96a1cef670056f0c7e3a47b8475bbc4a9c7",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 24.454
+          "wall_ms": 19.411
         },
         "S": {
           "exit_code": 0,
@@ -242,7 +242,7 @@
             "published_sha256": "853b864afa7758afa949286e6f08c96a1cef670056f0c7e3a47b8475bbc4a9c7",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 127.378
+          "wall_ms": 27.791
         }
       },
       "case_id": "S10_gnutar_long_valid_pathname_4096",
@@ -260,7 +260,7 @@
             "published_sha256": "7a18ccd7406bfeb2bd732030e69ae96c623463405a2a3c43602f30abc59df32c",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 179.259
+          "wall_ms": 33.529
         },
         "H": {
           "exit_code": 0,
@@ -271,7 +271,7 @@
             "published_sha256": "7a18ccd7406bfeb2bd732030e69ae96c623463405a2a3c43602f30abc59df32c",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 24.006
+          "wall_ms": 12.771
         },
         "P": {
           "exit_code": 0,
@@ -282,7 +282,7 @@
             "published_sha256": "7a18ccd7406bfeb2bd732030e69ae96c623463405a2a3c43602f30abc59df32c",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 92.443
+          "wall_ms": 12.91
         },
         "PF": {
           "exit_code": 0,
@@ -293,7 +293,7 @@
             "published_sha256": "7a18ccd7406bfeb2bd732030e69ae96c623463405a2a3c43602f30abc59df32c",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 258.766
+          "wall_ms": 17.67
         },
         "S": {
           "exit_code": 0,
@@ -304,7 +304,7 @@
             "published_sha256": "7a18ccd7406bfeb2bd732030e69ae96c623463405a2a3c43602f30abc59df32c",
             "reason": "validated_and_atomically_published"
           },
-          "wall_ms": 20.66
+          "wall_ms": 13.107
         }
       },
       "case_id": "S10_gnutar_boundary_adjacent_65000",

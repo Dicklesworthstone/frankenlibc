@@ -2,38 +2,38 @@
   "files": [
     {
       "rel_path": "REPORT.md",
-      "sha256": "9a8f5812a3fa56934585b796ce27e1db1a6cb831043bffa494ead74350602944",
-      "size_bytes": 4790
+      "sha256": "2273874f964d768d815be1341493f3b4658a48f1088f25df07119a0e8a761e5c",
+      "size_bytes": 4800
     },
     {
       "rel_path": "artifact_identities.json",
-      "sha256": "73a73aec0da43894c059b629b7ed9537417bb27067c1fdf9663c5cd7c00b28cf",
+      "sha256": "4c733326b9eac580c86bbfe58b9be827757c9618941d5e6a57bbd8ea90b9edab",
       "size_bytes": 2039
     },
     {
       "rel_path": "benign_s10.json",
-      "sha256": "45bfcab1f4841100f28111ff8c61dc92e6fa43164ea7e60837d95d896da777a0",
-      "size_bytes": 10135
+      "sha256": "bccf39599f5702f36bfb00a6e568722c0b1c2d804525caac45036713adf72637",
+      "size_bytes": 10121
     },
     {
       "rel_path": "holdout_s23.json",
-      "sha256": "cb91dc914ba548a627dd7f016b76d4a3cc39a919ee05a1ac7cc764c53d101c4f",
-      "size_bytes": 43906
+      "sha256": "5e579fc8b41e1f30c966ecc7a0489f487808592091ea353a07bc8852649eee4a",
+      "size_bytes": 43893
     },
     {
       "rel_path": "lifecycle_s17.json",
-      "sha256": "5bd6ae3ce2c2c48149f696cfd56998ac7edae059d54fc7f18a7351cef491c852",
+      "sha256": "6d01659d01a95c64df55bbfc103ef8002f05c77bf9cd84a5168cd20dc9185e8a",
       "size_bytes": 1528
     },
     {
       "rel_path": "observations.jsonl",
-      "sha256": "fe2f18a60ec591ebbb83d35b8e9cea23e4343458df995fe7f0d8ad7c63b1d22b",
-      "size_bytes": 44058
+      "sha256": "a8899de0cd19476674811598f2884981da9ba7e8359579b0dee6d9dc4cc0ccc2",
+      "size_bytes": 44024
     },
     {
       "rel_path": "performance_s15.json",
-      "sha256": "9e5f391a2c78d065c29ae06ecc7f428f736804837b48e19ddea46b6f983aff41",
-      "size_bytes": 16443
+      "sha256": "86d291322ec2977d2183dc77f917de96509c26ad6186a73e5c7e60b3e475b08c",
+      "size_bytes": 16413
     },
     {
       "rel_path": "qualification_manifest.v1.json",
@@ -42,18 +42,18 @@
     },
     {
       "rel_path": "rar_s13_s14.json",
-      "sha256": "9d454b73d2b43f767e83de7202b4489c5646e318561f42048ae1032e43da2db2",
-      "size_bytes": 9580
+      "sha256": "34d37760bafb13211efb71270e812a23a1a88ad90d7e551131f9956e034ef53d",
+      "size_bytes": 9579
     },
     {
       "rel_path": "s22_disposition.json",
-      "sha256": "84f35de276ba2e84178893bc3456d0ff738eac92de6d894830227e98d2c9bf67",
-      "size_bytes": 1196
+      "sha256": "724555d40259e0e0c8b70b5dd1e22eccd3e9dcc4c2ecf598bf4c6bb780417d52",
+      "size_bytes": 1205
     },
     {
       "rel_path": "zip_s08_s11.json",
-      "sha256": "394cd69f680c7f08c8aa250c586074c025b8ea30002bd7f5b2a85f37d4c42d48",
-      "size_bytes": 9045
+      "sha256": "4e15395c3fcb2d917d0c77b539302192a9af32bfef68d977a8e6cdb0ff410c12",
+      "size_bytes": 9035
     }
   ],
   "profile_id": "libarchive-confined-archive-worker-v1",

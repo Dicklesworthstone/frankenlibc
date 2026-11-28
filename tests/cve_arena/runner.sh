@@ -1209,8 +1209,14 @@ main() {
     fi
 
     if [[ -n "${OPT_QUALIFICATION_MANIFEST}" ]]; then
+        local qual_script="${SCRIPT_DIR}/libarchive_qualification.py"
+        local qual_proj
+        qual_proj="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("upstream_project",{}).get("name",""))' "${OPT_QUALIFICATION_MANIFEST}" 2>/dev/null || true)"
+        if [[ "${qual_proj}" == "zlib" ]]; then
+            qual_script="${SCRIPT_DIR}/zlib_qualification.py"
+        fi
         local -a qual_cmd=(
-            python3 "${SCRIPT_DIR}/libarchive_qualification.py" run
+            python3 "${qual_script}" run
             --manifest "${OPT_QUALIFICATION_MANIFEST}"
             --results-dir "${RESULTS_DIR}"
         )

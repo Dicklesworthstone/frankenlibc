@@ -1,0 +1,315 @@
+{
+  "all_passed": true,
+  "cells": [
+    {
+      "arms": {
+        "F": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 4096,
+            "published_sha256": "202bfa633563448c7b936147b637c10b939ca0d486217b175c83becf46fcc7eb",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 11.176
+        },
+        "H": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 4096,
+            "published_sha256": "202bfa633563448c7b936147b637c10b939ca0d486217b175c83becf46fcc7eb",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 10.001
+        },
+        "P": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 4096,
+            "published_sha256": "202bfa633563448c7b936147b637c10b939ca0d486217b175c83becf46fcc7eb",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 8.754
+        },
+        "PF": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 4096,
+            "published_sha256": "202bfa633563448c7b936147b637c10b939ca0d486217b175c83becf46fcc7eb",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 11.598
+        },
+        "S": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 4096,
+            "published_sha256": "202bfa633563448c7b936147b637c10b939ca0d486217b175c83becf46fcc7eb",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 12.113
+        }
+      },
+      "case_id": "S10_gzip_no_extra_text_payload",
+      "extra_len": 0,
+      "payload_bytes": 4096
+    },
+    {
+      "arms": {
+        "F": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 8192,
+            "published_sha256": "703749d4bbb61dac461301c8527e3e6ddd270b969de25e0eeddeb1778cc25d46",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 12.168
+        },
+        "H": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 8192,
+            "published_sha256": "703749d4bbb61dac461301c8527e3e6ddd270b969de25e0eeddeb1778cc25d46",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 9.075
+        },
+        "P": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 8192,
+            "published_sha256": "703749d4bbb61dac461301c8527e3e6ddd270b969de25e0eeddeb1778cc25d46",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 9.651
+        },
+        "PF": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 8192,
+            "published_sha256": "703749d4bbb61dac461301c8527e3e6ddd270b969de25e0eeddeb1778cc25d46",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 12.501
+        },
+        "S": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 8192,
+            "published_sha256": "703749d4bbb61dac461301c8527e3e6ddd270b969de25e0eeddeb1778cc25d46",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 9.796
+        }
+      },
+      "case_id": "S10_gzip_small_extra_within_max",
+      "extra_len": 128,
+      "payload_bytes": 8192
+    },
+    {
+      "arms": {
+        "F": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 4096,
+            "published_sha256": "be792cc4c1ab33195028b81def81ee1a75d987cb92b250e54861c397758aa0eb",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 10.984
+        },
+        "H": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 4096,
+            "published_sha256": "be792cc4c1ab33195028b81def81ee1a75d987cb92b250e54861c397758aa0eb",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 9.98
+        },
+        "P": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 4096,
+            "published_sha256": "be792cc4c1ab33195028b81def81ee1a75d987cb92b250e54861c397758aa0eb",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 8.052
+        },
+        "PF": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 4096,
+            "published_sha256": "be792cc4c1ab33195028b81def81ee1a75d987cb92b250e54861c397758aa0eb",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 12.754
+        },
+        "S": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 4096,
+            "published_sha256": "be792cc4c1ab33195028b81def81ee1a75d987cb92b250e54861c397758aa0eb",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 9.954
+        }
+      },
+      "case_id": "S10_gzip_exact_extra_boundary",
+      "extra_len": 512,
+      "payload_bytes": 4096
+    },
+    {
+      "arms": {
+        "F": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 16384,
+            "published_sha256": "45681f1c715daa77a199ff64e5202d25a00d49ba79369fafa5477b0938c8dddd",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 11.646
+        },
+        "H": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 16384,
+            "published_sha256": "45681f1c715daa77a199ff64e5202d25a00d49ba79369fafa5477b0938c8dddd",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 9.618
+        },
+        "P": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 16384,
+            "published_sha256": "45681f1c715daa77a199ff64e5202d25a00d49ba79369fafa5477b0938c8dddd",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 8.157
+        },
+        "PF": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 16384,
+            "published_sha256": "45681f1c715daa77a199ff64e5202d25a00d49ba79369fafa5477b0938c8dddd",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 10.617
+        },
+        "S": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 16384,
+            "published_sha256": "45681f1c715daa77a199ff64e5202d25a00d49ba79369fafa5477b0938c8dddd",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 9.668
+        }
+      },
+      "case_id": "S10_gzip_large_extra_buffer_768",
+      "extra_len": 512,
+      "payload_bytes": 16384
+    },
+    {
+      "arms": {
+        "F": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 65536,
+            "published_sha256": "71595ceaffa83ef663a3ea7d027ff3ac2c98bfbb06e84c6a710d40268b039aea",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 11.68
+        },
+        "H": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 65536,
+            "published_sha256": "71595ceaffa83ef663a3ea7d027ff3ac2c98bfbb06e84c6a710d40268b039aea",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 10.497
+        },
+        "P": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 65536,
+            "published_sha256": "71595ceaffa83ef663a3ea7d027ff3ac2c98bfbb06e84c6a710d40268b039aea",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 8.545
+        },
+        "PF": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 65536,
+            "published_sha256": "71595ceaffa83ef663a3ea7d027ff3ac2c98bfbb06e84c6a710d40268b039aea",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 12.607
+        },
+        "S": {
+          "exit_code": 0,
+          "passed": true,
+          "publication": {
+            "published": true,
+            "published_bytes": 65536,
+            "published_sha256": "71595ceaffa83ef663a3ea7d027ff3ac2c98bfbb06e84c6a710d40268b039aea",
+            "reason": "validated_by_independent_v1_2_13_and_atomically_published"
+          },
+          "wall_ms": 10.912
+        }
+      },
+      "case_id": "S10_gzip_streaming_64k_chunks",
+      "extra_len": 256,
+      "payload_bytes": 65536
+    }
+  ]
+}

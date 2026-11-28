@@ -73,11 +73,18 @@ if [[ "${1:-}" == "--qualification" || "${1:-}" == --qualification=* ]]; then
         echo "${RED}report: --qualification requires a bundle directory${RESET}" >&2
         exit 2
     fi
+    QUAL_SCRIPT="${ROOT}/tests/cve_arena/libarchive_qualification.py"
+    if [[ -f "${QUAL_BUNDLE}/bundle_index.json" ]]; then
+        QUAL_PROFILE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("profile_id",""))' "${QUAL_BUNDLE}/bundle_index.json" 2>/dev/null || true)"
+        if [[ "${QUAL_PROFILE}" == zlib-* ]]; then
+            QUAL_SCRIPT="${ROOT}/tests/cve_arena/zlib_qualification.py"
+        fi
+    fi
     if [[ "${QUAL_DEMO}" == "true" ]]; then
-        exec python3 "${ROOT}/tests/cve_arena/libarchive_qualification.py" demo --bundle-root "${QUAL_BUNDLE}"
+        exec python3 "${QUAL_SCRIPT}" demo --bundle-root "${QUAL_BUNDLE}"
     fi
     if [[ "${QUAL_VERIFY}" == "true" ]]; then
-        exec python3 "${ROOT}/tests/cve_arena/libarchive_qualification.py" verify --bundle-root "${QUAL_BUNDLE}" "${QUAL_EXTRA[@]}"
+        exec python3 "${QUAL_SCRIPT}" verify --bundle-root "${QUAL_BUNDLE}" "${QUAL_EXTRA[@]}"
     fi
     cat "${QUAL_BUNDLE}/REPORT.md"
     exit 0

@@ -1,0 +1,61 @@
+{
+  "all_passed": true,
+  "controls": [
+    {
+      "control_id": "S17_symlink_swap_in_staging_rejected",
+      "detail": {
+        "published": false,
+        "reason": "non_regular_or_symlink_rejected"
+      },
+      "passed": true
+    },
+    {
+      "control_id": "S17_dotdot_traversal_in_staging_rejected",
+      "detail": {
+        "published": false,
+        "reason": "invalid_staged_filename"
+      },
+      "passed": true
+    },
+    {
+      "control_id": "S17_oversized_input_quota_rejected_pre_exec",
+      "detail": {
+        "admitted": false,
+        "candidate_input_bytes": 16778240,
+        "max_compressed_input_bytes": 16777216
+      },
+      "passed": true
+    },
+    {
+      "control_id": "S17_child_crash_sigabrt_unpublished",
+      "detail": {
+        "publication": {
+          "published": false,
+          "reason": "child_abnormal_exit_pre_validation"
+        },
+        "raw_exit": 134,
+        "signal": 6
+      },
+      "passed": true
+    },
+    {
+      "control_id": "S17_deadline_timeout_kills_process_tree_unpublished",
+      "detail": {
+        "signal": 9,
+        "timed_out": true,
+        "wall_ms": 503.586
+      },
+      "passed": true
+    },
+    {
+      "control_id": "S17_corrupt_output_validator_rejection_unpublished",
+      "detail": {
+        "published": false,
+        "reason": "independent_v1_2_13_validator_rejected",
+        "staged_sha256": "d7f3c175995e5b0c8e86b23964c37009278ae740384f1ee94e7a803a3289b587"
+      },
+      "passed": true
+    }
+  ],
+  "published_files_after_failures": 0
+}

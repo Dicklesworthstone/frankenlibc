@@ -1,0 +1,9 @@
+{
+  "case_id": "S11_zlib_corrupt_gzip_rejected_unpublished",
+  "exit_code": 22,
+  "publication": {
+    "published": false,
+    "reason": "corrupt_gzip_inflate_error_pre_validation"
+  },
+  "unpublished_enforced": true
+}

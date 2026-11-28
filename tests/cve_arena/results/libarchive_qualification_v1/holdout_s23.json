@@ -22,8 +22,8 @@
               "ClampSize"
             ],
             "canary_events": 0,
-            "clamp_size_events": 1,
-            "total_events": 7169
+            "clamp_size_events": 3,
+            "total_events": 3
           },
           "input_sha256": "73626cc0a04ba8b763b3cff9e6f27c34470d6eda6aec7835340a48ae9232ad4b",
           "mode": "hardened",
@@ -51,7 +51,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 6053.998
+            "wall_ms": 33.629
           }
         },
         "H": {
@@ -79,7 +79,7 @@
           "oracle": {
             "armed_count": 6,
             "disarmed_count": 5,
-            "first_fault_rip": "0x7b2207d97bd8",
+            "first_fault_rip": "0x7d00b83b0c90",
             "hit_count": 1,
             "raw_exit_code": 0,
             "raw_term_signal": 0,
@@ -100,7 +100,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 214.262
+            "wall_ms": 12.188
           }
         },
         "P": {
@@ -150,7 +150,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 29.973
+            "wall_ms": 19.342
           }
         },
         "PF": {
@@ -173,7 +173,7 @@
             ],
             "canary_events": 0,
             "clamp_size_events": 1,
-            "total_events": 7443
+            "total_events": 1
           },
           "input_sha256": "73626cc0a04ba8b763b3cff9e6f27c34470d6eda6aec7835340a48ae9232ad4b",
           "mode": "hardened",
@@ -202,7 +202,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 6552.735
+            "wall_ms": 33.357
           }
         },
         "S": {
@@ -232,7 +232,7 @@
           "oracle": {
             "armed_count": 6,
             "disarmed_count": 5,
-            "first_fault_rip": "0x71dc035b108b",
+            "first_fault_rip": "0x72ff1b65f9c8",
             "hit_count": 1,
             "raw_exit_code": 0,
             "raw_term_signal": 0,
@@ -253,7 +253,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 28.525
+            "wall_ms": 19.226
           }
         }
       },
@@ -292,7 +292,7 @@
             ],
             "canary_events": 0,
             "clamp_size_events": 2,
-            "total_events": 8193
+            "total_events": 2
           },
           "input_sha256": "9e026e7fdb3efd927fb7a883bf7d46fe20128f66a6fe8158c5356364e05a1ff8",
           "mode": "hardened",
@@ -320,7 +320,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 6447.107
+            "wall_ms": 18.216
           }
         },
         "H": {
@@ -348,7 +348,7 @@
           "oracle": {
             "armed_count": 5,
             "disarmed_count": 1,
-            "first_fault_rip": "0x70ada2397bca",
+            "first_fault_rip": "0x7313e6db0c7d",
             "hit_count": 1,
             "raw_exit_code": 134,
             "raw_term_signal": 6,
@@ -368,7 +368,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 231.365
+            "wall_ms": 141.575
           }
         },
         "P": {
@@ -431,7 +431,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 15.579
+            "wall_ms": 14.898
           }
         },
         "PF": {
@@ -454,7 +454,7 @@
             ],
             "canary_events": 0,
             "clamp_size_events": 1,
-            "total_events": 7169
+            "total_events": 1
           },
           "input_sha256": "9e026e7fdb3efd927fb7a883bf7d46fe20128f66a6fe8158c5356364e05a1ff8",
           "mode": "hardened",
@@ -496,7 +496,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 5952.557
+            "wall_ms": 29.065
           }
         },
         "S": {
@@ -524,7 +524,7 @@
           "oracle": {
             "armed_count": 5,
             "disarmed_count": 1,
-            "first_fault_rip": "0x7fe7afdb0fed",
+            "first_fault_rip": "0x7e1efb25f8f7",
             "hit_count": 1,
             "raw_exit_code": 134,
             "raw_term_signal": 6,
@@ -544,7 +544,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 265.921
+            "wall_ms": 126.511
           }
         }
       },
@@ -582,8 +582,8 @@
               "ClampSize"
             ],
             "canary_events": 0,
-            "clamp_size_events": 1,
-            "total_events": 11265
+            "clamp_size_events": 2,
+            "total_events": 2
           },
           "input_sha256": "5585aef1611fa15037f178ebae8b25c8da13301750f05776df89984a2242ee28",
           "mode": "hardened",
@@ -611,7 +611,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 10171.061
+            "wall_ms": 19.73
           }
         },
         "H": {
@@ -639,7 +639,7 @@
           "oracle": {
             "armed_count": 5,
             "disarmed_count": 1,
-            "first_fault_rip": "0x7e5a56997bca",
+            "first_fault_rip": "0x7655ee5b0c7d",
             "hit_count": 1,
             "raw_exit_code": 134,
             "raw_term_signal": 6,
@@ -659,7 +659,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 188.927
+            "wall_ms": 135.891
           }
         },
         "P": {
@@ -716,7 +716,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 15.711
+            "wall_ms": 20.484
           }
         },
         "PF": {
@@ -739,7 +739,7 @@
             ],
             "canary_events": 0,
             "clamp_size_events": 1,
-            "total_events": 12289
+            "total_events": 1
           },
           "input_sha256": "5585aef1611fa15037f178ebae8b25c8da13301750f05776df89984a2242ee28",
           "mode": "hardened",
@@ -775,7 +775,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 10686.514
+            "wall_ms": 29.064
           }
         },
         "S": {
@@ -803,7 +803,7 @@
           "oracle": {
             "armed_count": 5,
             "disarmed_count": 1,
-            "first_fault_rip": "0x762abd5b0fed",
+            "first_fault_rip": "0x7142c6c5f90c",
             "hit_count": 1,
             "raw_exit_code": 134,
             "raw_term_signal": 6,
@@ -823,7 +823,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 285.738
+            "wall_ms": 133.404
           }
         }
       },
@@ -862,7 +862,7 @@
             ],
             "canary_events": 0,
             "clamp_size_events": 2,
-            "total_events": 242
+            "total_events": 2
           },
           "input_sha256": "0e7c36127ad7fcf87d08886ce2e25eee2f883d7d412681332232e6c29a8e0e32",
           "mode": "hardened",
@@ -897,7 +897,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 35.837
+            "wall_ms": 13.528
           }
         },
         "H": {
@@ -925,7 +925,7 @@
           "oracle": {
             "armed_count": 2,
             "disarmed_count": 1,
-            "first_fault_rip": "0x7b3decd97ae9",
+            "first_fault_rip": "0x7d028edb0b5d",
             "hit_count": 1,
             "raw_exit_code": 12,
             "raw_term_signal": 0,
@@ -953,7 +953,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 35.925
+            "wall_ms": 11.472
           }
         },
         "P": {
@@ -1009,7 +1009,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 14.385
+            "wall_ms": 15.366
           }
         },
         "PF": {
@@ -1032,7 +1032,7 @@
             ],
             "canary_events": 0,
             "clamp_size_events": 1,
-            "total_events": 239
+            "total_events": 1
           },
           "input_sha256": "0e7c36127ad7fcf87d08886ce2e25eee2f883d7d412681332232e6c29a8e0e32",
           "mode": "hardened",
@@ -1067,7 +1067,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 41.298
+            "wall_ms": 21.999
           }
         },
         "S": {
@@ -1097,7 +1097,7 @@
           "oracle": {
             "armed_count": 2,
             "disarmed_count": 1,
-            "first_fault_rip": "0x7a3b885b2d97",
+            "first_fault_rip": "0x7bac21e603b7",
             "hit_count": 1,
             "raw_exit_code": 12,
             "raw_term_signal": 0,
@@ -1125,7 +1125,7 @@
             "stdout_bytes": 0,
             "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "timed_out": false,
-            "wall_ms": 19.563
+            "wall_ms": 11.996
           }
         }
       },
@@ -1155,9 +1155,9 @@
       "holdout_expectation_met": true,
       "honest_non_promotion_verified": true,
       "oracle": {
-        "armed_count": 314,
-        "disarmed_count": 313,
-        "first_fault_rip": "0x5d9d6e9a28da",
+        "armed_count": 34,
+        "disarmed_count": 30,
+        "first_fault_rip": "0x5e82ede0e8da",
         "hit_count": 1,
         "raw_exit_code": 0,
         "raw_term_signal": 0,
@@ -1165,11 +1165,12 @@
       },
       "post_corruption_free_canary_telemetry": {
         "actions": [
-          "ClampSize"
+          "ClampSize",
+          "CanaryDetection"
         ],
-        "canary_events": 0,
-        "clamp_size_events": 2,
-        "total_events": 2
+        "canary_events": 1,
+        "clamp_size_events": 3,
+        "total_events": 3
       }
     }
   ]
