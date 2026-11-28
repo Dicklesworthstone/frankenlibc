@@ -3410,6 +3410,7 @@ pub(crate) struct StdioForkGuard {
     parent_tid: usize,
     _native: std::sync::MutexGuard<'static, crate::io_internal_abi::NativeStreamRegistry>,
     _streams: Option<parking_lot::MutexGuard<'static, StreamRegistry>>,
+    _process_pipes: std::sync::MutexGuard<'static, PopenPidTable>,
     _cookies: Option<std::sync::MutexGuard<'static, Option<StreamMap<CookieStreamInfo>>>>,
     _static_aux: Vec<std::sync::MutexGuard<'static, StaticSlotAux>>,
     _foreign: Option<std::sync::MutexGuard<'static, ArtifactHashMap<usize, usize>>>,
@@ -3434,6 +3435,7 @@ impl StdioForkGuard {
             parent_tid,
             _native,
             _streams,
+            _process_pipes,
             _cookies,
             _static_aux,
             _foreign,
@@ -3463,6 +3465,7 @@ impl StdioForkGuard {
         }
 
         drop(_native);
+        drop(_process_pipes);
         drop(_cookies);
         drop(_static_aux);
         drop(_foreign);
@@ -3528,8 +3531,18 @@ pub(crate) fn stdio_fork_prepare() -> StdioForkGuard {
                             Err(std::sync::TryLockError::WouldBlock) => Err(()),
                         }
                     };
+                // A concurrent popen can own this mutex before publishing
+                // its first child. The active count cannot tell us to skip
+                // it. Preserve the table so later popen children still close
+                // inherited process-pipe descriptors.
+                let process_pipes = match POPEN_PIDS.try_lock() {
+                    Ok(guard) => Ok(guard),
+                    Err(std::sync::TryLockError::Poisoned(e)) => Ok(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => Err(()),
+                };
                 if let Ok(cookies) = cookies
                     && let Ok(static_aux) = try_lock_static_slot_aux_for_fork(single_threaded)
+                    && let Ok(process_pipes) = process_pipes
                     && let Ok(foreign) = crate::io_internal_abi::try_lock_foreign_adoption_map()
                     && let Ok(host_streams) = host_streams
                     && let Ok(std_locks) =
@@ -3540,6 +3553,7 @@ pub(crate) fn stdio_fork_prepare() -> StdioForkGuard {
                         parent_tid: crate::util::AbiReentrantMutex::<()>::current_owner_tid(),
                         _native: native,
                         _streams: streams,
+                        _process_pipes: process_pipes,
                         _cookies: cookies,
                         _static_aux: static_aux,
                         _foreign: foreign,

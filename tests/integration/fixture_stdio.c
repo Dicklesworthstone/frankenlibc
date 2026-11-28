@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdio_ext.h>
 #include <stdlib.h>
@@ -1874,6 +1875,71 @@ static int test_popen_exhausted_descriptors(void) {
     return stream != NULL || saved_errno != EMFILE || !no_child || restored;
 }
 
+struct popen_fork_worker {
+    atomic_int stop;
+    int ready_fd;
+};
+
+static void *popen_during_fork(void *opaque) {
+    struct popen_fork_worker *worker = opaque;
+    int failed = 0, first = 1;
+    do {
+        FILE *file = popen("exit 4", "re");
+        failed = !file || pclose(file) != (4 << 8);
+        if (first) {
+            failed |= popen_write_byte(worker->ready_fd, failed ? 'F' : 'R');
+            first = 0;
+        }
+    } while (!failed && !atomic_load(&worker->stop));
+    return failed ? opaque : NULL;
+}
+
+static int test_popen_concurrent_fork(void) {
+    int ready[2];
+    if (pipe2(ready, O_CLOEXEC)) return 1;
+    FILE *previous = popen("exit 3", "r");
+    if (!previous) { close(ready[0]); close(ready[1]); return 1; }
+    int fd = fileno(previous), failed = 0;
+    struct stat info;
+    struct popen_fork_worker worker = {.ready_fd = ready[1]};
+    pthread_t thread;
+    if (fstat(fd, &info) || pthread_create(&thread, NULL, popen_during_fork, &worker)) {
+        close(ready[0]); close(ready[1]); pclose(previous); return 1;
+    }
+    char command[256], signal;
+    snprintf(command, sizeof(command), "exec %s popen-helper-inherit %d %llu %llu",
+             popen_executable, fd, (unsigned long long)info.st_dev,
+             (unsigned long long)info.st_ino);
+    failed = read(ready[0], &signal, 1) != 1 || signal != 'R';
+    for (int i = 0; i < 16 && !failed; ++i) {
+        pid_t child = fork();
+        if (child == 0) {
+            alarm(4);
+            // A fresh popen must close the inherited pipe in its shell child.
+            // Only our parent owns the wait status for the inherited FILE.
+            FILE *next = popen(command, "r");
+            char line[8];
+            int ok = next && fgets(line, sizeof(line), next) && !strcmp(line, "0\n");
+            if (next && pclose(next) != 0) ok = 0;
+            errno = 0;
+            if (pclose(previous) != EOF || errno != ECHILD) ok = 0;
+            _exit(ok ? 0 : 1);
+        }
+        int status;
+        pid_t waited = -1;
+        if (child > 0)
+            do waited = waitpid(child, &status, 0); while (waited < 0 && errno == EINTR);
+        failed = child < 0 || waited != child || status != 0;
+    }
+    atomic_store(&worker.stop, 1);
+    void *result = NULL;
+    failed |= pthread_join(thread, &result) != 0 || result != NULL;
+    close(ready[0]); close(ready[1]);
+    failed |= pclose(previous) != (3 << 8);
+    printf("popen-fork: %s\n", failed ? "FAIL" : "PASS");
+    return failed;
+}
+
 static int test_popen_lifecycle(void) {
     snprintf(popen_executable, sizeof(popen_executable), "/proc/%ld/exe", (long)getpid());
     struct sigaction ignore_pipe = {.sa_handler = SIG_IGN}, previous_pipe;
@@ -1911,6 +1977,7 @@ static int test_popen_lifecycle(void) {
     failed += test_popen_wait(0); ++cases;
     failed += test_popen_wait(1); ++cases;
     failed += test_popen_exhausted_descriptors(); ++cases;
+    failed += test_popen_concurrent_fork(); ++cases;
     alarm(0);
     if (sigaction(SIGPIPE, &previous_pipe, NULL) ||
         sigaction(SIGUSR1, &previous_wait, NULL)) ++failed;
@@ -3073,7 +3140,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "popen") == 0) {
         const char *symbols[] = {"popen", "pclose", "fclose", "fileno", "fgets", "fread",
                                  "fwrite", "fputs", "setvbuf", "pthread_create", "pthread_join",
-                                 "pthread_cancel"};
+                                 "pthread_cancel", "fork"};
         if (argc == 3 && check_stdio_providers(argv[2], symbols,
                                               sizeof(symbols) / sizeof(symbols[0]))) return 2;
         return test_popen_lifecycle();
