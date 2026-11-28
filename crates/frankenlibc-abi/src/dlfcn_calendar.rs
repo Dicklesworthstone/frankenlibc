@@ -17,6 +17,11 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     } else {
         "GLIBC_2.3"
     };
+    let parse_locale_version = if cfg!(target_arch = "aarch64") {
+        baseline
+    } else {
+        "GLIBC_2.3.2"
+    };
     let (address, expected_version) = match name {
         "gmtime" => (time::gmtime as *const (), baseline),
         "gmtime_r" => (time::gmtime_r as *const (), baseline),
@@ -34,6 +39,7 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "strftime" => (time::strftime as *const (), baseline),
         "strftime_l" => (unistd::strftime_l as *const (), locale_version),
         "strptime" => (time::strptime as *const (), baseline),
+        "strptime_l" => (internal::strptime_l as *const (), parse_locale_version),
         "tzname" => ((&raw mut internal::tzname) as *const (), baseline),
         "timezone" => ((&raw mut internal::timezone) as *const (), baseline),
         "daylight" => ((&raw mut internal::daylight) as *const (), baseline),

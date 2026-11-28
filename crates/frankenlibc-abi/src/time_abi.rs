@@ -2796,15 +2796,21 @@ fn skip_ws(input: &[u8], mut pos: usize) -> usize {
 
 /// Match a case-insensitive prefix from `input[pos..]` against `name`.
 /// Returns new position after the match, or `None` if no match.
-fn match_name(input: &[u8], pos: usize, name: &[u8]) -> Option<usize> {
+fn match_name(
+    input: &[u8],
+    pos: usize,
+    name: &[u8],
+    ctype: Option<&crate::locale_abi::ByteCtype>,
+) -> Option<usize> {
     let end = pos.checked_add(name.len())?;
     let candidate = input.get(pos..end)?;
-    for (&ch, &expected) in candidate.iter().zip(name) {
-        if !ch.eq_ignore_ascii_case(&expected) {
-            return None;
-        }
-    }
-    Some(end)
+    let matches = match ctype {
+        Some(table) => candidate.iter().zip(name).all(|(&a, &b)| {
+            table.tolower[128 + usize::from(a)] == table.tolower[128 + usize::from(b)]
+        }),
+        None => candidate.eq_ignore_ascii_case(name),
+    };
+    matches.then_some(end)
 }
 
 static ABBR_MONTHS: [&[u8]; 12] = [
@@ -2838,28 +2844,82 @@ static FULL_DAYS: [&[u8]; 7] = [
     b"saturday",
 ];
 
-/// Match a month/weekday name like glibc's strptime: try every full name first
-/// (longest, exact match), then every abbreviation. glibc accepts ONLY the full
-/// name or the standard abbreviation — NOT an arbitrary-length prefix — so a
-/// truncated name like "Decemb"/"FRIDA" matches only the 3-letter abbreviation,
-/// consuming 3, not the whole prefix (bd-2g7oyh.257). Returns `(index, new_pos)`.
+/// Select the longest complete name. An abbreviation can prefix a different
+/// month's full name, and LC_TIME can supply grammatical alternatives.
 fn match_name_table(
     input: &[u8],
     pos: usize,
-    full: &[&[u8]],
-    abbr: &[&[u8]],
+    tables: &[&[&[u8]]],
+    ctype: Option<&crate::locale_abi::ByteCtype>,
 ) -> Option<(usize, usize)> {
-    for (idx, name) in full.iter().enumerate() {
-        if let Some(np) = match_name(input, pos, name) {
-            return Some((idx, np));
+    let mut best = None;
+    for table in tables {
+        for (index, name) in table.iter().enumerate() {
+            if !name.is_empty()
+                && let Some(end) = match_name(input, pos, name, ctype)
+                && best.is_none_or(|(_, old)| end > old)
+            {
+                best = Some((index, end));
+            }
         }
     }
-    for (idx, name) in abbr.iter().enumerate() {
-        if let Some(np) = match_name(input, pos, name) {
-            return Some((idx, np));
+    best
+}
+
+/// GNU tries both LC_TIME and the C vocabulary until a distinctive spelling
+/// or composite format selects one for the rest of this parse.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ParseLanguage {
+    #[default]
+    Either,
+    Local,
+    C,
+}
+
+impl ParseLanguage {
+    fn name(
+        &mut self,
+        input: &[u8],
+        pos: usize,
+        local: &[&[&[u8]]],
+        english: &[&[&[u8]]],
+        ctype: Option<&crate::locale_abi::ByteCtype>,
+    ) -> Option<(usize, usize)> {
+        match self {
+            Self::C => return match_name_table(input, pos, english, ctype),
+            Self::Local => return match_name_table(input, pos, local, ctype),
+            Self::Either => {}
+        }
+        let named = match_name_table(input, pos, local, ctype);
+        let builtin = match_name_table(input, pos, english, ctype);
+        match (named, builtin) {
+            (Some(a), Some(b)) if a == b => Some(a),
+            (Some(a), b) if b.is_none_or(|(_, end)| a.1 >= end) => {
+                *self = Self::Local;
+                Some(a)
+            }
+            (_, Some(b)) => {
+                *self = Self::C;
+                Some(b)
+            }
+            _ => None,
         }
     }
-    None
+}
+
+#[derive(Clone, Copy, Default)]
+struct StrptimeFields {
+    language: ParseLanguage,
+    century: Option<i32>,
+    is_pm: Option<bool>,
+    have_12h: bool,
+    have_yday: bool,
+    have_mon: bool,
+    have_mday: bool,
+    have_year: bool,
+    have_wday: bool,
+    week_u: Option<i32>,
+    week_w: Option<i32>,
 }
 
 /// Days since 1970-01-01 for the Gregorian date `(year, month, day)`, via Howard
@@ -3122,31 +3182,32 @@ pub unsafe extern "C" fn strptime(
         }
     }
 
-    let mut si = 0usize; // position in input
-    let mut fi = 0usize; // position in format
-    let mut century: Option<i32> = None;
-    let mut is_pm: Option<bool> = None;
-    // glibc applies the AM/PM 12-hour adjustment ONLY when the hour was parsed
-    // from a 12-hour clock spec (%I/%l). With %H (24-hour) or no hour at all, a
-    // stray %p is recorded but never alters tm_hour. Tracking this avoids
-    // mangling e.g. strptime("13 PM","%H %p") (stays 13) or "%p" alone (stays 0).
-    let mut have_12h = false;
-    // glibc derives the calendar date (tm_mon/tm_mday) from a parsed day-of-year
-    // (%j) at end-of-parse when no explicit month/day was given. Track which were
-    // seen so we can mirror that (bd-2g7oyh.257).
-    let mut have_yday = false;
-    let mut have_mon = false;
-    let mut have_mday = false;
-    let mut have_year = false;
-    // Week-of-year derivation state (bd-2g7oyh.260): glibc computes tm_mon/tm_mday
-    // from a %U (Sunday-week) or %W (Monday-week) number plus a weekday and year.
-    let mut have_wday = false;
-    let mut week_u: Option<i32> = None;
-    let mut week_w: Option<i32> = None;
-    // True once a calendar date is determinate (explicit %m/%d, or derived from
-    // %j / %U+%w / %W+%w); gates the glibc end-of-parse tm_wday/tm_yday fill.
-    let mut date_determinate = false;
+    let locale = crate::locale_abi::time_parse_locale();
+    let mut fields = StrptimeFields::default();
+    let Some(si) = (unsafe { parse_time_fields(input, fmt, tm, &mut fields, locale.as_ref(), 0) })
+    else {
+        return std::ptr::null_mut();
+    };
+    unsafe { finish_time_fields(tm, fields) };
+    unsafe { input_ptr.add(si) as *mut std::ffi::c_char }
+}
 
+/// Parse directives into the caller's fields. Composite expansions participate
+/// in the same deferred weekday, century, and AM/PM calculations as their
+/// surrounding format. Bound recursion for cyclic on-disk locale data.
+unsafe fn parse_time_fields(
+    input: &[u8],
+    fmt: &[u8],
+    tm: *mut libc::tm,
+    state: &mut StrptimeFields,
+    locale: Option<&crate::locale_abi::TimeParseLocale>,
+    depth: usize,
+) -> Option<usize> {
+    if depth > 8 {
+        return None;
+    }
+    let mut si = 0;
+    let mut fi = 0;
     while fi < fmt.len() {
         let fc = fmt[fi];
         if fc == b'%' {
@@ -3159,7 +3220,7 @@ pub unsafe extern "C" fn strptime(
                 fi += 1;
             }
             let Some(&first) = fmt.get(fi) else {
-                return std::ptr::null_mut(); // trailing %
+                return None; // trailing %
             };
             fi += 1;
             // Optional `E`/`O` locale modifier. In the C locale it is a no-op on
@@ -3168,7 +3229,7 @@ pub unsafe extern "C" fn strptime(
             // mirroring glibc strptime exactly.
             let spec = if first == b'E' || first == b'O' {
                 let Some(&base) = fmt.get(fi) else {
-                    return std::ptr::null_mut();
+                    return None;
                 };
                 fi += 1;
                 const STRPTIME_E_OK: &[u8] = b"YCxXc";
@@ -3179,7 +3240,7 @@ pub unsafe extern "C" fn strptime(
                     STRPTIME_O_OK
                 };
                 if !table.contains(&base) {
-                    return std::ptr::null_mut();
+                    return None;
                 }
                 base
             } else {
@@ -3222,43 +3283,43 @@ pub unsafe extern "C" fn strptime(
                     // 4-digit year
                     if let Some((val, new_si)) = parse_digits(input, si, 4) {
                         unsafe { (*tm).tm_year = val - 1900 };
-                        have_year = true;
+                        state.have_year = true;
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'C' => {
                     // Century (first 2 digits of year)
                     if let Some((val, new_si)) = parse_digits(input, si, 2) {
-                        century = Some(val);
-                        have_year = true;
+                        state.century = Some(val);
+                        state.have_year = true;
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'y' => {
                     // 2-digit year within century
                     if let Some((val, new_si)) = parse_digits(input, si, 2) {
                         unsafe { (*tm).tm_year = val + if val < 69 { 100 } else { 0 } };
-                        have_year = true;
+                        state.have_year = true;
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'm' => {
                     // Month [01,12] — glibc rejects out-of-range numeric values.
                     if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 12) {
                         if !(1..=12).contains(&val) {
-                            return std::ptr::null_mut();
+                            return None;
                         }
                         unsafe { (*tm).tm_mon = val - 1 };
-                        have_mon = true;
+                        state.have_mon = true;
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'd' | b'e' => {
@@ -3268,13 +3329,13 @@ pub unsafe extern "C" fn strptime(
                     // glibc's get_number does. glibc rejects out-of-range values.
                     if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 31) {
                         if !(1..=31).contains(&val) {
-                            return std::ptr::null_mut();
+                            return None;
                         }
                         unsafe { (*tm).tm_mday = val };
-                        have_mday = true;
+                        state.have_mday = true;
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'H' | b'k' => {
@@ -3282,12 +3343,12 @@ pub unsafe extern "C" fn strptime(
                     // the GNU blank-padded synonym (glibc: `case 'k': case 'H'`).
                     if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 23) {
                         if !(0..=23).contains(&val) {
-                            return std::ptr::null_mut();
+                            return None;
                         }
                         unsafe { (*tm).tm_hour = val };
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'I' | b'l' => {
@@ -3299,87 +3360,109 @@ pub unsafe extern "C" fn strptime(
                     // without a special case at finalization.
                     if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 12) {
                         if !(1..=12).contains(&val) {
-                            return std::ptr::null_mut();
+                            return None;
                         }
                         unsafe { (*tm).tm_hour = val % 12 };
-                        have_12h = true;
+                        state.have_12h = true;
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'p' => {
-                    // AM/PM
-                    if let Some(new_si) = match_name(input, si, b"am") {
-                        is_pm = Some(false);
-                        si = new_si;
-                    } else if let Some(new_si) = match_name(input, si, b"pm") {
-                        is_pm = Some(true);
-                        si = new_si;
+                    // A locale may explicitly use empty AM and PM markers.
+                    let english = [b"AM".as_slice(), b"PM".as_slice()];
+                    let local = locale
+                        .filter(|_| state.language != ParseLanguage::C)
+                        .and_then(|l| {
+                            l.time.am_pm.iter().enumerate().find_map(|(i, name)| {
+                                match_name(input, si, name, l.ctype)
+                                    .map(|end| (i, end, *name != english[i]))
+                            })
+                        });
+                    let (pm, end) = if let Some((i, end, distinct)) = local {
+                        if distinct {
+                            state.language = ParseLanguage::Local;
+                        }
+                        (i == 1, end)
                     } else {
-                        return std::ptr::null_mut();
-                    }
+                        let marker = english.iter().enumerate().find_map(|(i, name)| {
+                            match_name(input, si, name, None).map(|end| (i == 1, end))
+                        })?;
+                        state.language = ParseLanguage::C;
+                        marker
+                    };
+                    state.is_pm = Some(pm);
+                    si = end;
                 }
                 b'M' => {
                     // Minute [00,59] — glibc rejects 60..=99.
                     if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 59) {
                         if val > 59 {
-                            return std::ptr::null_mut();
+                            return None;
                         }
                         unsafe { (*tm).tm_min = val };
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'S' => {
                     // Second [00,61] — glibc accepts 0-61 (60-61 for leap seconds).
                     if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 61) {
                         if val > 61 {
-                            return std::ptr::null_mut();
+                            return None;
                         }
                         unsafe { (*tm).tm_sec = val };
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'j' => {
                     // Day of year [001,366] — glibc rejects 000 and 367..=999.
                     if let Some((val, new_si)) = parse_digits_bounded(input, si, 3, 366) {
                         if !(1..=366).contains(&val) {
-                            return std::ptr::null_mut();
+                            return None;
                         }
                         unsafe { (*tm).tm_yday = val - 1 };
-                        have_yday = true;
+                        state.have_yday = true;
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'b' | b'B' | b'h' => {
-                    // Full month name or standard 3-letter abbreviation (glibc
-                    // accepts only those two forms, not an arbitrary prefix).
-                    if let Some((idx, new_si)) =
-                        match_name_table(input, si, &FULL_MONTHS, &ABBR_MONTHS)
-                    {
-                        unsafe { (*tm).tm_mon = idx as i32 };
-                        have_mon = true;
-                        si = new_si;
-                    } else {
-                        return std::ptr::null_mut();
-                    }
+                    let english: &[&[&[u8]]] = &[&FULL_MONTHS, &ABBR_MONTHS];
+                    let (idx, end) = match locale {
+                        Some(l) => state.language.name(
+                            input,
+                            si,
+                            &[&l.time.mon, &l.time.abmon, &l.altmon, &l.abaltmon],
+                            english,
+                            l.ctype,
+                        ),
+                        None => match_name_table(input, si, english, None),
+                    }?;
+                    unsafe { (*tm).tm_mon = idx as i32 };
+                    state.have_mon = true;
+                    si = end;
                 }
                 b'a' | b'A' => {
-                    // Full weekday name or standard 3-letter abbreviation.
-                    if let Some((idx, new_si)) = match_name_table(input, si, &FULL_DAYS, &ABBR_DAYS)
-                    {
-                        unsafe { (*tm).tm_wday = idx as i32 };
-                        have_wday = true;
-                        si = new_si;
-                    } else {
-                        return std::ptr::null_mut();
-                    }
+                    let english: &[&[&[u8]]] = &[&FULL_DAYS, &ABBR_DAYS];
+                    let (idx, end) = match locale {
+                        Some(l) => state.language.name(
+                            input,
+                            si,
+                            &[&l.time.day, &l.time.abday],
+                            english,
+                            l.ctype,
+                        ),
+                        None => match_name_table(input, si, english, None),
+                    }?;
+                    unsafe { (*tm).tm_wday = idx as i32 };
+                    state.have_wday = true;
+                    si = end;
                 }
                 b'n' | b't' => {
                     // Any whitespace
@@ -3388,128 +3471,48 @@ pub unsafe extern "C" fn strptime(
                 b'%' => {
                     // Literal %
                     if input.get(si).copied() != Some(b'%') {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                     si += 1;
                 }
-                // Composite specifiers
-                b'D' => {
-                    // %m/%d/%y
-                    let result = unsafe {
-                        strptime(
-                            input_ptr.add(si) as *const std::ffi::c_char,
-                            c"%m/%d/%y".as_ptr(),
-                            tm,
-                        )
+                b'D' | b'T' | b'R' | b'F' | b'c' | b'x' | b'X' | b'r' => {
+                    let builtin: &[u8] = match spec {
+                        b'D' | b'x' => b"%m/%d/%y",
+                        b'T' | b'X' => b"%H:%M:%S",
+                        b'R' => b"%H:%M",
+                        b'F' => b"%Y-%m-%d",
+                        b'c' => b"%a %b %e %H:%M:%S %Y",
+                        _ => b"%I:%M:%S %p",
                     };
-                    if result.is_null() {
-                        return std::ptr::null_mut();
+                    let localized = locale.and_then(|l| match spec {
+                        b'c' => Some(l.time.d_t_fmt),
+                        b'x' => Some(l.time.d_fmt),
+                        b'X' => Some(l.time.t_fmt),
+                        b'r' => Some(l.time.t_fmt_ampm),
+                        _ => None,
+                    });
+                    if let Some(sub) = localized.filter(|_| state.language != ParseLanguage::C) {
+                        let prior = *state;
+                        if !sub.is_empty() {
+                            if sub != builtin {
+                                state.language = ParseLanguage::Local;
+                            }
+                            if let Some(n) = unsafe {
+                                parse_time_fields(&input[si..], sub, tm, state, locale, depth + 1)
+                            } {
+                                si += n;
+                                continue;
+                            }
+                        }
+                        if prior.language == ParseLanguage::Local {
+                            return None;
+                        }
+                        *state = prior;
+                        state.language = ParseLanguage::C;
                     }
-                    let consumed =
-                        unsafe { result.offset_from(input_ptr.add(si) as *const std::ffi::c_char) };
-                    if consumed < 0 {
-                        return std::ptr::null_mut();
-                    }
-                    si = si.saturating_add(consumed as usize);
-                    if si > input.len() {
-                        return std::ptr::null_mut();
-                    }
-                }
-                b'T' => {
-                    // %H:%M:%S
-                    let result = unsafe {
-                        strptime(
-                            input_ptr.add(si) as *const std::ffi::c_char,
-                            c"%H:%M:%S".as_ptr(),
-                            tm,
-                        )
-                    };
-                    if result.is_null() {
-                        return std::ptr::null_mut();
-                    }
-                    let consumed =
-                        unsafe { result.offset_from(input_ptr.add(si) as *const std::ffi::c_char) };
-                    if consumed < 0 {
-                        return std::ptr::null_mut();
-                    }
-                    si = si.saturating_add(consumed as usize);
-                    if si > input.len() {
-                        return std::ptr::null_mut();
-                    }
-                }
-                b'R' => {
-                    // %H:%M
-                    let result = unsafe {
-                        strptime(
-                            input_ptr.add(si) as *const std::ffi::c_char,
-                            c"%H:%M".as_ptr(),
-                            tm,
-                        )
-                    };
-                    if result.is_null() {
-                        return std::ptr::null_mut();
-                    }
-                    let consumed =
-                        unsafe { result.offset_from(input_ptr.add(si) as *const std::ffi::c_char) };
-                    if consumed < 0 {
-                        return std::ptr::null_mut();
-                    }
-                    si = si.saturating_add(consumed as usize);
-                    if si > input.len() {
-                        return std::ptr::null_mut();
-                    }
-                }
-                b'F' => {
-                    // %Y-%m-%d
-                    let result = unsafe {
-                        strptime(
-                            input_ptr.add(si) as *const std::ffi::c_char,
-                            c"%Y-%m-%d".as_ptr(),
-                            tm,
-                        )
-                    };
-                    if result.is_null() {
-                        return std::ptr::null_mut();
-                    }
-                    let consumed =
-                        unsafe { result.offset_from(input_ptr.add(si) as *const std::ffi::c_char) };
-                    if consumed < 0 {
-                        return std::ptr::null_mut();
-                    }
-                    si = si.saturating_add(consumed as usize);
-                    if si > input.len() {
-                        return std::ptr::null_mut();
-                    }
-                }
-                b'c' | b'x' | b'X' | b'r' => {
-                    // Locale date/time composites (C/POSIX locale expansions):
-                    //   %c -> %a %b %e %H:%M:%S %Y   %x -> %m/%d/%y
-                    //   %X -> %H:%M:%S               %r -> %I:%M:%S %p
-                    let sub: &core::ffi::CStr = match spec {
-                        b'c' => c"%a %b %e %H:%M:%S %Y",
-                        b'x' => c"%m/%d/%y",
-                        b'X' => c"%H:%M:%S",
-                        _ => c"%I:%M:%S %p",
-                    };
-                    let result = unsafe {
-                        strptime(
-                            input_ptr.add(si) as *const std::ffi::c_char,
-                            sub.as_ptr(),
-                            tm,
-                        )
-                    };
-                    if result.is_null() {
-                        return std::ptr::null_mut();
-                    }
-                    let consumed =
-                        unsafe { result.offset_from(input_ptr.add(si) as *const std::ffi::c_char) };
-                    if consumed < 0 {
-                        return std::ptr::null_mut();
-                    }
-                    si = si.saturating_add(consumed as usize);
-                    if si > input.len() {
-                        return std::ptr::null_mut();
-                    }
+                    si += unsafe {
+                        parse_time_fields(&input[si..], builtin, tm, state, locale, depth + 1)
+                    }?;
                 }
                 b's' => {
                     // GNU consumes unsigned decimal digits directly into time_t,
@@ -3521,7 +3524,7 @@ pub unsafe extern "C" fn strptime(
                         si += 1;
                     }
                     if si == start || unsafe { localtime_r(&epoch, tm) }.is_null() {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'U' => {
@@ -3529,24 +3532,24 @@ pub unsafe extern "C" fn strptime(
                     // weekday and year, glibc derives the calendar date.
                     if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 53) {
                         if val > 53 {
-                            return std::ptr::null_mut();
+                            return None;
                         }
-                        week_u = Some(val);
+                        state.week_u = Some(val);
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'W' => {
                     // Week number (Monday-starting weeks, 00-53).
                     if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 53) {
                         if val > 53 {
-                            return std::ptr::null_mut();
+                            return None;
                         }
-                        week_w = Some(val);
+                        state.week_w = Some(val);
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'V' => {
@@ -3554,11 +3557,11 @@ pub unsafe extern "C" fn strptime(
                     // glibc, not used to derive the calendar date (bd-2g7oyh.260).
                     if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 53) {
                         if !(1..=53).contains(&val) {
-                            return std::ptr::null_mut();
+                            return None;
                         }
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'G' => {
@@ -3566,7 +3569,7 @@ pub unsafe extern "C" fn strptime(
                     if let Some((_, new_si)) = parse_digits(input, si, 4) {
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'g' => {
@@ -3574,33 +3577,33 @@ pub unsafe extern "C" fn strptime(
                     if let Some((_, new_si)) = parse_digits(input, si, 2) {
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'w' => {
                     // Weekday as a decimal number, 0-6 (Sunday = 0).
                     if let Some((val, new_si)) = parse_digits(input, si, 1) {
                         if !(0..=6).contains(&val) {
-                            return std::ptr::null_mut();
+                            return None;
                         }
                         unsafe { (*tm).tm_wday = val };
-                        have_wday = true;
+                        state.have_wday = true;
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'u' => {
                     // ISO weekday, 1-7 (Monday = 1, Sunday = 7 -> tm_wday 0).
                     if let Some((val, new_si)) = parse_digits(input, si, 1) {
                         if !(1..=7).contains(&val) {
-                            return std::ptr::null_mut();
+                            return None;
                         }
                         unsafe { (*tm).tm_wday = if val == 7 { 0 } else { val } };
-                        have_wday = true;
+                        state.have_wday = true;
                         si = new_si;
                     } else {
-                        return std::ptr::null_mut();
+                        return None;
                     }
                 }
                 b'z' => {
@@ -3624,16 +3627,16 @@ pub unsafe extern "C" fn strptime(
                         let sign: i64 = match input.get(si).copied() {
                             Some(b'+') => 1,
                             Some(b'-') => -1,
-                            _ => return std::ptr::null_mut(),
+                            _ => return None,
                         };
                         // Exactly two hour digits.
                         let (Some(h0), Some(h1)) =
                             (input.get(si + 1).copied(), input.get(si + 2).copied())
                         else {
-                            return std::ptr::null_mut();
+                            return None;
                         };
                         if !h0.is_ascii_digit() || !h1.is_ascii_digit() {
-                            return std::ptr::null_mut();
+                            return None;
                         }
                         let hh = ((h0 - b'0') as i64) * 10 + (h1 - b'0') as i64;
                         let mut end = si + 3;
@@ -3653,7 +3656,7 @@ pub unsafe extern "C" fn strptime(
                         {
                             mm = ((m0 - b'0') as i64) * 10 + (m1 - b'0') as i64;
                             if mm >= 60 {
-                                return std::ptr::null_mut();
+                                return None;
                             }
                             end = mm_start + 2;
                         }
@@ -3681,7 +3684,7 @@ pub unsafe extern "C" fn strptime(
                 }
                 _ => {
                     // Unknown specifier — fail
-                    return std::ptr::null_mut();
+                    return None;
                 }
             }
         } else if fc.is_ascii_whitespace() {
@@ -3691,12 +3694,31 @@ pub unsafe extern "C" fn strptime(
         } else {
             // Literal character match
             if input.get(si).copied() != Some(fc) {
-                return std::ptr::null_mut();
+                return None;
             }
             fi += 1;
             si += 1;
         }
     }
+
+    Some(si)
+}
+
+unsafe fn finish_time_fields(tm: *mut libc::tm, fields: StrptimeFields) {
+    let StrptimeFields {
+        century,
+        is_pm,
+        have_12h,
+        have_yday,
+        have_mon,
+        have_mday,
+        have_year,
+        have_wday,
+        week_u,
+        week_w,
+        ..
+    } = fields;
+    let mut date_determinate = false;
 
     // Post-processing: apply century override
     if let Some(c) = century {
@@ -3820,8 +3842,6 @@ pub unsafe extern "C" fn strptime(
     // fields untouched. fl matches that: %V/%G/%g are validated and consumed but
     // do not populate the broken-down date (verified by strptime_edge_differential
     // _fuzz; bd-2g7oyh.260).
-
-    unsafe { input_ptr.add(si) as *mut std::ffi::c_char }
 }
 
 // ---------------------------------------------------------------------------

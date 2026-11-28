@@ -198,6 +198,14 @@ size_t calendar_format_locale(locale_t selected, char *buffer, size_t capacity) 
     if (!gmtime_r(&stamp, &value)) return 0;
     return strftime_l(buffer, capacity, "%A %B %p %Y", &value, selected);
 }
+int calendar_parse_locale(locale_t selected, const char *input) {
+    struct tm value = {0};
+    char *end = strptime_l(input, "%d %B %Y", &value, selected);
+    CHECK(end != NULL && !strcmp(end, " tail"));
+    CHECK(value.tm_year == 124 && value.tm_mon == 1 && value.tm_mday == 29);
+    CHECK(value.tm_wday == 4 && value.tm_yday == 59);
+    return 0;
+}
 locale_t calendar_newlocale(void) { return newlocale(LC_ALL_MASK, "C", NULL); }
 void calendar_freelocale(locale_t selected) { freelocale(selected); }
 int calendar_accept_locale(locale_t selected) {
@@ -228,6 +236,7 @@ void *calendar_import(unsigned index) {
         case 16: return (void *)&tzname;
         case 17: return (void *)&timezone;
         case 18: return (void *)&daylight;
+        case 19: return (void *)strptime_l;
         default: return NULL;
     }
 }
@@ -236,7 +245,7 @@ void *calendar_dynamic(const char *name, const char *version) {
 }
 "#;
 
-fn symbols() -> [(&'static str, *const ()); 19] {
+fn symbols() -> [(&'static str, *const ()); 20] {
     [
         ("gmtime", time::gmtime as *const ()),
         ("gmtime_r", time::gmtime_r as *const ()),
@@ -257,6 +266,7 @@ fn symbols() -> [(&'static str, *const ()); 19] {
         ("tzname", (&raw mut internal::tzname) as *const ()),
         ("timezone", (&raw mut internal::timezone) as *const ()),
         ("daylight", (&raw mut internal::daylight) as *const ()),
+        ("strptime_l", internal::strptime_l as *const ()),
     ]
 }
 
@@ -494,15 +504,10 @@ fn native_calendar_versions_and_providers_match_gnu() {
                 let dynamic: Dynamic =
                     unsafe { std::mem::transmute(api.symbol(handle, c"calendar_dynamic")) };
                 for (index, (name, _)) in symbols().into_iter().enumerate() {
-                    let version = if name == "strftime_l" {
-                        c"GLIBC_2.3"
-                    } else {
-                        c"GLIBC_2.2.5"
-                    };
-                    let wrong = if name == "strftime_l" {
-                        c"GLIBC_2.2.5"
-                    } else {
-                        c"GLIBC_2.3"
+                    let (version, wrong) = match name {
+                        "strftime_l" => (c"GLIBC_2.3", c"GLIBC_2.2.5"),
+                        "strptime_l" => (c"GLIBC_2.3.2", c"GLIBC_2.3"),
+                        _ => (c"GLIBC_2.2.5", c"GLIBC_2.3"),
                     };
                     let name = CString::new(name).unwrap();
                     let expected = unsafe { imported(index as u32) };
@@ -649,6 +654,7 @@ fn native_calendar_locale_objects_cross_dso_boundaries() {
                 *mut c_void,
             ) -> usize;
             type FormatInDso = unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> usize;
+            type ParseInDso = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
             type NewInDso = unsafe extern "C" fn() -> *mut c_void;
             type AcceptInDso = unsafe extern "C" fn(*mut c_void) -> c_int;
             let new: NewLocale = if api.native {
@@ -676,6 +682,8 @@ fn native_calendar_locale_objects_cross_dso_boundaries() {
                 assert_providers(api, handle);
                 let in_dso: FormatInDso =
                     std::mem::transmute(api.symbol(handle, c"calendar_format_locale"));
+                let parse_in_dso: ParseInDso =
+                    std::mem::transmute(api.symbol(handle, c"calendar_parse_locale"));
                 let new_in_dso: NewInDso =
                     std::mem::transmute(api.symbol(handle, c"calendar_newlocale"));
                 let free_in_dso: FreeLocale =
@@ -688,6 +696,16 @@ fn native_calendar_locale_objects_cross_dso_boundaries() {
                 // C-locale text alone cannot prove a handle was accepted: an
                 // invalid-handle fallback could format with the current C locale.
                 assert_eq!(accept_in_dso(selected), 0, "DSO rejected ordinary locale");
+                assert_eq!(parse_in_dso(selected, c"29 February 2024 tail".as_ptr()), 0);
+                let german = new(
+                    libc::LC_TIME_MASK,
+                    c"de_DE.UTF-8".as_ptr(),
+                    std::ptr::null_mut(),
+                );
+                if !german.is_null() {
+                    assert_eq!(parse_in_dso(german, c"29 Februar 2024 tail".as_ptr()), 0);
+                    free(german);
+                }
                 assert_eq!(current(std::ptr::null_mut()), previous);
                 let mut output = [0xA5_u8; 80];
                 let expected = c"Thursday February PM 2024";

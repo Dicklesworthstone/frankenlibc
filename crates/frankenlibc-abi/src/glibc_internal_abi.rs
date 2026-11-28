@@ -1289,15 +1289,17 @@ pub unsafe extern "C" fn wmempcpy(dest: *mut WcharT, src: *const WcharT, n: Size
     }
     unsafe { dest.add(n) }
 }
-// strptime_l: native — forward to our strptime (locale ignored for C/POSIX)
+// Use the supplied locale for the complete parse, including composite directives.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn strptime_l(
     s: *const c_char,
     fmt: *const c_char,
     tm: *mut c_void,
-    _loc: *mut c_void,
+    loc: *mut c_void,
 ) -> *mut c_char {
-    unsafe { super::time_abi::strptime(s, fmt, tm.cast()) }
+    crate::locale_abi::with_locale(loc, || unsafe {
+        super::time_abi::strptime(s, fmt, tm.cast())
+    })
 }
 
 // ==========================================================================

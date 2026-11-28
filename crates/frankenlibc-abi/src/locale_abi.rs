@@ -1179,9 +1179,12 @@ pub(crate) fn named_collate() -> Option<frankenlibc_core::locale::collate::Colla
 /// Item indices are the LC_TIME `nl_item` offsets (ABDAY_1 = 0 ... T_FMT_AMPM = 43).
 #[allow(dead_code)]
 pub(crate) fn named_time_locale() -> Option<frankenlibc_core::time::TimeLocale<'static>> {
-    let n = named(locale_core::LC_TIME)?;
+    named(locale_core::LC_TIME).map(time_strings)
+}
+
+fn time_strings(n: &'static NamedCategory) -> frankenlibc_core::time::TimeLocale<'static> {
     let s = |i: usize| n.blob.string(i).unwrap_or(b"");
-    Some(frankenlibc_core::time::TimeLocale {
+    frankenlibc_core::time::TimeLocale {
         abday: std::array::from_fn(s),
         day: std::array::from_fn(|i| s(7 + i)),
         abmon: std::array::from_fn(|i| s(14 + i)),
@@ -1191,6 +1194,24 @@ pub(crate) fn named_time_locale() -> Option<frankenlibc_core::time::TimeLocale<'
         d_fmt: s(41),
         t_fmt: s(42),
         t_fmt_ampm: s(43),
+    }
+}
+
+/// strptime accepts both the contextual and standalone forms of month names.
+pub(crate) struct TimeParseLocale {
+    pub(crate) time: frankenlibc_core::time::TimeLocale<'static>,
+    pub(crate) altmon: [&'static [u8]; 12],
+    pub(crate) abaltmon: [&'static [u8]; 12],
+    pub(crate) ctype: Option<&'static ByteCtype>,
+}
+
+pub(crate) fn time_parse_locale() -> Option<TimeParseLocale> {
+    let n = named(locale_core::LC_TIME)?;
+    Some(TimeParseLocale {
+        time: time_strings(n),
+        altmon: std::array::from_fn(|i| n.blob.string(111 + i).unwrap_or(b"")),
+        abaltmon: std::array::from_fn(|i| n.blob.string(135 + i).unwrap_or(b"")),
+        ctype: thread_byte_ctype(),
     })
 }
 
