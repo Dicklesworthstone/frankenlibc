@@ -383,6 +383,17 @@ pub enum MemBacking {
     WideDynamic { data: Vec<u32>, pos: usize },
 }
 
+/// Make a forward seek visible to a later flush or close, even when no
+/// output follows it. Retained elements preceding the new extent survive.
+fn extend_memstream<T: Default + Copy>(data: &mut Vec<T>, extent: usize) -> Result<(), i32> {
+    if extent > data.len() {
+        data.try_reserve(extent - data.len())
+            .map_err(|_| crate::errno::ENOMEM)?;
+        data.resize(extent, T::default());
+    }
+    Ok(())
+}
+
 impl MemBacking {
     /// Write data at the current position. Returns bytes actually written.
     pub fn write(&mut self, src: &[u8]) -> usize {
@@ -489,73 +500,48 @@ impl MemBacking {
     }
 
     /// Seek to a new position. `whence`: 0=SEEK_SET, 1=SEEK_CUR, 2=SEEK_END.
-    /// Returns the new position on success, or `None` on invalid seek.
     pub fn seek(&mut self, offset: i64, whence: i32) -> Option<i64> {
-        if let MemBacking::WideDynamic { data, pos } = self {
-            // GNU wide memory streams use the current write position for
-            // SEEK_END, even when a backward seek left an older tail intact.
-            let base = match whence {
-                0 => 0,
-                1 | 2 => i64::try_from(*pos).ok()?,
-                _ => return None,
-            };
-            let next = base.checked_add(offset)?;
-            let next = usize::try_from(next).ok()?;
-            if next > data.len() {
-                data.try_reserve(next - data.len()).ok()?;
-                data.resize(next, 0);
-            }
-            *pos = next;
-            return i64::try_from(next).ok();
-        }
-        let (size, pos) = match self {
-            MemBacking::Fixed {
-                content_end, pos, ..
-            } => {
-                // bd-rv2gv6: use content_end for all whence modes. The logical
-                // extent is independent of the backing allocation size — for
-                // read-only fmemopen streams the cursor owns the content and
-                // the stream's backing may be empty.
-                (*content_end, pos)
-            }
-            MemBacking::Dynamic { data, pos } => (data.len(), pos),
-            MemBacking::WideDynamic { .. } => unreachable!(),
-        };
+        self.try_seek(offset, whence).ok()
+    }
+
+    fn try_seek(&mut self, offset: i64, whence: i32) -> Result<i64, i32> {
+        use crate::errno::EINVAL;
 
         let base = match whence {
-            0 => 0i64,        // SEEK_SET
-            1 => *pos as i64, // SEEK_CUR
-            2 => size as i64, // SEEK_END
-            _ => return None,
+            0 => 0,
+            1 => self.position(),
+            // GNU growing streams use the current output position for SEEK_END.
+            // The older tail remains in storage after a backward seek.
+            2 => match self {
+                Self::Fixed { content_end, .. } => *content_end,
+                _ => self.position(),
+            },
+            _ => return Err(EINVAL),
         };
-
-        let new_pos = base.checked_add(offset)?;
-        if new_pos < 0 {
-            return None;
-        }
-
-        let new_pos = new_pos as usize;
-        // bd-rv2gv6: clamp to content_end (the logical extent), not data.len().
-        // For read-only fmemopen the backing may be empty while content_end
-        // reflects the actual content size.
+        let position = i64::try_from(base)
+            .ok()
+            .and_then(|base| base.checked_add(offset))
+            .ok_or(EINVAL)?;
+        let next = usize::try_from(position).map_err(|_| EINVAL)?;
         match self {
-            MemBacking::Fixed { content_end, .. } => {
-                if new_pos > *content_end {
-                    return None;
+            Self::Fixed {
+                pos, content_end, ..
+            } => {
+                if next > *content_end {
+                    return Err(EINVAL);
                 }
+                *pos = next;
             }
-            MemBacking::Dynamic { .. } => {
-                // Allow seeking beyond end; open_memstream semantics grow on write.
+            Self::Dynamic { data, pos } => {
+                extend_memstream(data, next)?;
+                *pos = next;
             }
-            MemBacking::WideDynamic { .. } => unreachable!(),
+            Self::WideDynamic { data, pos } => {
+                extend_memstream(data, next)?;
+                *pos = next;
+            }
         }
-
-        match self {
-            MemBacking::Fixed { pos: p, .. } => *p = new_pos,
-            MemBacking::Dynamic { pos: p, .. } => *p = new_pos,
-            MemBacking::WideDynamic { .. } => unreachable!(),
-        }
-        Some(new_pos as i64)
+        Ok(position)
     }
 
     /// Current position.
@@ -641,6 +627,148 @@ impl WidePushback {
     }
 }
 
+/// Wide output remains in characters until a flush chooses its transliteration
+/// locale. Its encoded batch and acknowledged prefix belong to the stream, so
+/// cancellation cannot lose or replay bytes already delivered to the fd.
+///
+/// GNU wide streams retain the complete character batch on an ordinary write
+/// error, even if a prefix reached the fd. A later retry converts that batch
+/// again using its then-current locale. Cancellation instead leaves the encoded
+/// cursor intact for a cleanup handler to finish the suffix.
+#[derive(Debug, Default)]
+struct WideOutputBuffer {
+    initialized: bool,
+    user_supplied: bool,
+    characters: VecDeque<u32>,
+    encoded: Vec<u8>,
+    encoded_characters: usize,
+    consumed: usize,
+}
+
+impl WideOutputBuffer {
+    fn clear(&mut self) {
+        self.characters.clear();
+        self.retry();
+    }
+
+    fn retry(&mut self) {
+        self.encoded.clear();
+        self.encoded_characters = 0;
+        self.consumed = 0;
+    }
+
+    fn append_character(
+        destination: &mut Vec<u8>,
+        codec: crate::iconv::MultibyteCodec,
+        value: u32,
+        utf8_transliteration: bool,
+    ) -> Result<(), i32> {
+        let mut encoded = [0u8; 6];
+        if let Some(length) = codec.encode(value, &mut encoded) {
+            destination
+                .try_reserve(length)
+                .map_err(|_| crate::errno::ENOMEM)?;
+            destination.extend_from_slice(&encoded[..length]);
+            return Ok(());
+        }
+
+        let mut replacement = crate::iconv::transliteration(value, utf8_transliteration);
+        // The table supplies ASCII characters, not external bytes. Preflight
+        // the whole replacement before encoding it (notably for EBCDIC).
+        if !replacement
+            .iter()
+            .all(|&byte| codec.encode(u32::from(byte), &mut encoded).is_some())
+        {
+            replacement = b"?";
+        }
+        for &byte in replacement {
+            let length = codec
+                .encode(u32::from(byte), &mut encoded)
+                .ok_or(crate::errno::EILSEQ)?;
+            destination
+                .try_reserve(length)
+                .map_err(|_| crate::errno::ENOMEM)?;
+            destination.extend_from_slice(&encoded[..length]);
+        }
+        Ok(())
+    }
+
+    fn prepare(
+        &mut self,
+        codec: crate::iconv::MultibyteCodec,
+        utf8_transliteration: bool,
+    ) -> Result<(), i32> {
+        if self.encoded_characters != 0 || self.characters.is_empty() {
+            return Ok(());
+        }
+        for &value in &self.characters {
+            if let Err(error) =
+                Self::append_character(&mut self.encoded, codec, value, utf8_transliteration)
+            {
+                // No descriptor I/O happened: keep the original characters
+                // and discard this incomplete conversion transaction.
+                self.retry();
+                return Err(error);
+            }
+        }
+        self.encoded_characters = self.characters.len();
+        if self.encoded.is_empty() {
+            // Empty transliterations still consume their source characters.
+            self.consume(0);
+        }
+        Ok(())
+    }
+
+    fn consume(&mut self, count: usize) -> usize {
+        let acknowledged = count.min(self.encoded.len().saturating_sub(self.consumed));
+        self.consumed += acknowledged;
+        if self.consumed == self.encoded.len() && self.encoded_characters != 0 {
+            // A caller may have appended characters after staging this batch.
+            // Commit only the source prefix represented by these bytes.
+            drop(self.characters.drain(..self.encoded_characters));
+            self.retry();
+        }
+        acknowledged
+    }
+
+    fn pending_offset(
+        &self,
+        codec: crate::iconv::MultibyteCodec,
+        utf8_transliteration: bool,
+    ) -> usize {
+        let width = if let Some(width) = codec.fixed_width() {
+            self.characters.len().saturating_mul(width)
+        } else {
+            let mut encoded = [0u8; 6];
+            self.characters.iter().fold(0usize, |total, &value| {
+                let width = if let Some(length) = codec.encode(value, &mut encoded) {
+                    length
+                } else {
+                    let mut replacement =
+                        crate::iconv::transliteration(value, utf8_transliteration);
+                    // Match physical output's whole-replacement preflight,
+                    // without allocating or staging bytes during ftell.
+                    if !replacement
+                        .iter()
+                        .all(|&byte| codec.encode(u32::from(byte), &mut encoded).is_some())
+                    {
+                        replacement = b"?";
+                    }
+                    replacement.iter().fold(0usize, |length, &byte| {
+                        length.saturating_add(
+                            codec.encode(u32::from(byte), &mut encoded).unwrap_or(0),
+                        )
+                    })
+                };
+                total.saturating_add(width)
+            })
+        };
+        // offset already includes acknowledged descriptor bytes. An ordinary
+        // error resets consumed because GNU will replay the retained batch.
+        width.saturating_sub(self.consumed)
+    }
+}
+
 /// POSIX FILE stream.
 ///
 /// Holds the file descriptor, buffer, and stream state. This type lives
@@ -658,7 +786,10 @@ pub struct StdioStream {
     flags: StreamFlags,
     /// Conversion engine fixed when the ABI first orients this stream wide.
     wide_codec: Option<crate::iconv::MultibyteCodec>,
-    /// Logical file position (for seekable streams).
+    /// Deferred characters and cancellation-safe conversion state for fd output.
+    wide_output: WideOutputBuffer,
+    /// Logical file position (for seekable streams), excluding unacknowledged
+    /// wide output. Narrow buffered writes are already included.
     offset: i64,
     /// One-byte pushback for ungetc (layered on top of buffer).
     ungetc_byte: Option<u8>,
@@ -715,6 +846,7 @@ impl StdioStream {
             open_flags,
             flags: StreamFlags::default(),
             wide_codec: None,
+            wide_output: WideOutputBuffer::default(),
             offset: 0,
             ungetc_byte: None,
             read_pushback: VecDeque::new(),
@@ -734,6 +866,7 @@ impl StdioStream {
             open_flags,
             flags: StreamFlags::default(),
             wide_codec: None,
+            wide_output: WideOutputBuffer::default(),
             offset: 0,
             ungetc_byte: None,
             read_pushback: VecDeque::new(),
@@ -756,6 +889,9 @@ impl StdioStream {
             ..StreamFlags::default()
         };
         self.wide_codec = None;
+        self.wide_output.clear();
+        self.wide_output.initialized = false;
+        self.wide_output.user_supplied = false;
         self.offset = offset;
         self.ungetc_byte = None;
         self.read_pushback.clear();
@@ -781,6 +917,7 @@ impl StdioStream {
             open_flags,
             flags: StreamFlags::default(),
             wide_codec: None,
+            wide_output: WideOutputBuffer::default(),
             offset: pos as i64,
             ungetc_byte: None,
             read_pushback: VecDeque::new(),
@@ -815,6 +952,7 @@ impl StdioStream {
             open_flags,
             flags: StreamFlags::default(),
             wide_codec: None,
+            wide_output: WideOutputBuffer::default(),
             offset: pos as i64,
             ungetc_byte: None,
             read_pushback: VecDeque::new(),
@@ -883,6 +1021,7 @@ impl StdioStream {
             },
             flags: StreamFlags::default(),
             wide_codec: None,
+            wide_output: WideOutputBuffer::default(),
             offset: 0,
             ungetc_byte: None,
             read_pushback: VecDeque::new(),
@@ -918,6 +1057,7 @@ impl StdioStream {
             open_flags,
             flags: StreamFlags::default(),
             wide_codec: None,
+            wide_output: WideOutputBuffer::default(),
             offset: 0,
             ungetc_byte: None,
             read_pushback: VecDeque::new(),
@@ -1014,6 +1154,7 @@ impl StdioStream {
         let unread = self.unread_bytes_for_position() as i64;
         self.offset = self.offset - pending + unread;
         self.buffer.reset();
+        self.wide_output.clear();
         self.ungetc_byte = None;
         self.read_pushback.clear();
         self.wide_pushback.clear();
@@ -1088,6 +1229,9 @@ impl StdioStream {
     ///
     /// Must be called before any I/O. Returns false if too late.
     pub fn set_buffering(&mut self, mode: BufMode, size: usize) -> bool {
+        if self.wide_output.initialized {
+            return false;
+        }
         self.buffer.set_mode(mode, size)
     }
 
@@ -1101,18 +1245,143 @@ impl StdioStream {
             self.buffer.switch_mode_in_place(mode, size);
             return true;
         }
-        if !self.buffer.pending_write_data().is_empty() {
+        if !self.buffer.pending_write_data().is_empty()
+            || !self.wide_output.characters.is_empty()
+            || !self.wide_output.encoded.is_empty()
+        {
             return false;
         }
         let eof = self.flags.eof;
         let _ = self.prepare_seek();
         self.flags.eof = eof;
-        self.buffer.rebuild_after_sync(mode, size)
+        let accepted = self.buffer.rebuild_after_sync(mode, size);
+        if accepted {
+            self.wide_output.initialized = false;
+        }
+        accepted
     }
 
     // -----------------------------------------------------------------------
     // Write operations
     // -----------------------------------------------------------------------
+
+    /// Capacity of the independent wide buffer, in wchar_t elements.
+    /// GNU uses one wide slot per byte of owned storage, but caller-provided
+    /// storage contributes one slot per rounded-up wchar_t. Unbuffered output
+    /// still needs one character for conversion.
+    #[must_use]
+    pub fn wide_output_capacity(&self) -> usize {
+        let bytes = self.buffer.capacity();
+        if self.wide_output.user_supplied {
+            bytes.div_ceil(std::mem::size_of::<u32>()).max(1)
+        } else {
+            bytes.max(1)
+        }
+    }
+
+    /// Record ownership after a successful setvbuf buffer replacement.
+    /// A NULL-buffer mode change preserves the previous ownership.
+    pub fn set_wide_buffer_user_supplied(&mut self, user_supplied: bool) {
+        self.wide_output.user_supplied = user_supplied;
+    }
+
+    /// Whether descriptor I/O has materialized this stream's logical wide buffer.
+    #[must_use]
+    pub fn wide_output_initialized(&self) -> bool {
+        self.wide_output.initialized
+    }
+
+    /// Record primary wide-buffer initialization before descriptor input.
+    /// Wide pushback alone does not initialize this buffer.
+    pub fn mark_wide_buffer_initialized(&mut self) {
+        self.wide_output.initialized = true;
+    }
+
+    /// Number of queued wchar_t values, including a partially written batch.
+    /// GNU retains the complete batch until its descriptor write succeeds.
+    #[must_use]
+    pub fn pending_wide_output(&self) -> usize {
+        self.wide_output.characters.len()
+    }
+
+    /// Queue as many wide characters as fit without converting or flushing.
+    /// The ABI chooses line-buffer boundaries and flushes a full buffer.
+    /// None means permission failure. For nonempty input with available room,
+    /// Some(0) means allocation failure; both failures set the stream error.
+    pub fn buffer_wide_write(&mut self, data: &[u32]) -> Option<usize> {
+        if !self.open_flags.writable {
+            self.flags.error = true;
+            return None;
+        }
+        let room = self
+            .wide_output_capacity()
+            .saturating_sub(self.wide_output.characters.len());
+        let count = room.min(data.len());
+        if self.wide_output.characters.try_reserve(count).is_err() {
+            self.flags.error = true;
+            return Some(0);
+        }
+        self.wide_output
+            .characters
+            .extend(data[..count].iter().copied());
+        self.wide_output.initialized = true;
+        self.flags.io_started = true;
+        self.flags.last_write = true;
+        self.flags.eof = false;
+        // setvbuf must observe wide I/O even before external bytes exist.
+        // An empty narrow write marks use without staging or allocating bytes.
+        let _ = self.buffer.write(&[]);
+        Some(count)
+    }
+
+    /// Convert the queued batch through the FILE's immutable external codec,
+    /// selecting transliteration from the locale active at physical conversion.
+    /// An already staged suffix survives cancellation without reconversion.
+    /// Failed conversion leaves all source characters available for retry.
+    pub fn prepare_wide_flush(&mut self, utf8_transliteration: bool) -> Result<(), i32> {
+        let codec = self
+            .wide_codec
+            .unwrap_or(crate::iconv::MultibyteCodec::Ascii);
+        let result = self.wide_output.prepare(codec, utf8_transliteration);
+        if result.is_err() {
+            self.flags.error = true;
+        }
+        result
+    }
+
+    /// Remaining external bytes of the staged wide batch. The stream owns this
+    /// slice across cancellable writes, including partially written characters.
+    #[must_use]
+    pub fn pending_wide_flush(&self) -> &[u8] {
+        &self.wide_output.encoded[self.wide_output.consumed..]
+    }
+
+    /// Commit a descriptor's acknowledged prefix before another cancellation
+    /// point. Only complete batch delivery consumes its original characters.
+    pub fn consume_wide_flushed_prefix(&mut self, count: usize) {
+        let acknowledged = self.wide_output.consume(count);
+        self.advance_offset(acknowledged);
+    }
+
+    /// An ordinary GNU write error retains and later reencodes the complete
+    /// wchar batch, including any prefix the descriptor accepted. Cancellation
+    /// must not call this: cleanup resumes at the retained encoded cursor.
+    pub fn retry_wide_flush(&mut self) {
+        self.wide_output.retry();
+    }
+
+    /// Pending byte-position adjustment without flushing or materializing
+    /// conversion. GNU fixed-width streams count source wchar_t units times
+    /// their width, even when transliteration expands them. Variable-width
+    /// streams measure conversion under the current locale without staging
+    /// bytes. Acknowledged staged bytes already contribute to offset.
+    #[must_use]
+    pub fn pending_wide_offset(&self, utf8_transliteration: bool) -> usize {
+        let codec = self
+            .wide_codec
+            .unwrap_or(crate::iconv::MultibyteCodec::Ascii);
+        self.wide_output.pending_offset(codec, utf8_transliteration)
+    }
 
     /// Buffer a write and return the buffering outcome.
     ///
@@ -1611,28 +1880,38 @@ impl StdioStream {
     /// allocation) per character. Refilling fd-backed streams from the
     /// descriptor is left to the caller (signalled by [`ReadUntil::NeedRefill`]),
     /// because that path lives in the ABI layer alongside the membrane policy.
-    pub fn read_until_delim(&mut self, delim: u8, out: &mut Vec<u8>) -> ReadUntil {
+    /// On allocation failure, the bytes that did not fit remain unread.
+    pub fn read_until_delim(
+        &mut self,
+        delim: u8,
+        out: &mut Vec<u8>,
+    ) -> Result<ReadUntil, std::collections::TryReserveError> {
         if !self.open_flags.readable {
             self.flags.error = true;
-            return ReadUntil::Eof;
+            return Ok(ReadUntil::Eof);
         }
         self.flags.io_started = true;
         self.flags.last_write = false;
 
-        // A pending ungetc byte is logically first (mirrors buffered_read/mem_read).
-        if let Some(b) = self.ungetc_byte.take() {
+        // Reserve before consuming any source, including pushback: a failed
+        // allocation must not silently discard the next unread byte.
+        if let Some(b) = self.ungetc_byte {
+            out.try_reserve(1)?;
+            self.ungetc_byte = None;
             out.push(b);
             self.advance_offset(1);
             if b == delim {
-                return ReadUntil::Found;
+                return Ok(ReadUntil::Found);
             }
         }
 
-        while let Some(b) = self.read_pushback.pop_front() {
+        while let Some(&b) = self.read_pushback.front() {
+            out.try_reserve(1)?;
+            let _ = self.read_pushback.pop_front();
             out.push(b);
             self.advance_offset(1);
             if b == delim {
-                return ReadUntil::Found;
+                return Ok(ReadUntil::Found);
             }
         }
 
@@ -1640,16 +1919,18 @@ impl StdioStream {
             let rem = backing.peek();
             if rem.is_empty() {
                 self.flags.eof = true;
-                return ReadUntil::Eof;
+                return Ok(ReadUntil::Eof);
             }
             let outcome = match crate::string::mem::memchr(rem, delim, rem.len()) {
                 Some(k) => {
+                    out.try_reserve(k + 1)?;
                     out.extend_from_slice(&rem[..=k]);
                     backing.consume(k + 1);
                     ReadUntil::Found
                 }
                 None => {
                     let n = rem.len();
+                    out.try_reserve(n)?;
                     out.extend_from_slice(rem);
                     backing.consume(n);
                     // Unlike a bounded read, getdelim keeps looking until
@@ -1660,14 +1941,15 @@ impl StdioStream {
                 }
             };
             self.offset = backing.position() as i64;
-            outcome
+            Ok(outcome)
         } else {
             let buffered = self.buffer.peek();
             if buffered.is_empty() {
-                return ReadUntil::NeedRefill;
+                return Ok(ReadUntil::NeedRefill);
             }
-            match crate::string::mem::memchr(buffered, delim, buffered.len()) {
+            let outcome = match crate::string::mem::memchr(buffered, delim, buffered.len()) {
                 Some(k) => {
+                    out.try_reserve(k + 1)?;
                     out.extend_from_slice(&buffered[..=k]);
                     self.buffer.consume(k + 1);
                     self.advance_offset(k + 1);
@@ -1675,12 +1957,14 @@ impl StdioStream {
                 }
                 None => {
                     let n = buffered.len();
+                    out.try_reserve(n)?;
                     out.extend_from_slice(buffered);
                     self.buffer.consume(n);
                     self.advance_offset(n);
                     ReadUntil::NeedRefill
                 }
-            }
+            };
+            Ok(outcome)
         }
     }
 
@@ -1844,6 +2128,18 @@ impl StdioStream {
         None
     }
 
+    /// Reserve the read buffer before consuming descriptor input, leaving
+    /// buffered bytes and cursor positions unchanged.
+    pub fn try_reserve_read_buffer(&mut self) -> Result<(), std::collections::TryReserveError> {
+        self.buffer.try_reserve_storage()
+    }
+
+    /// Refill an exhausted read window in place. Descriptor callers reserve
+    /// storage first so allocation failure can be reported before any I/O.
+    pub fn refill_read_buffer_with(&mut self, read: impl FnOnce(&mut [u8]) -> isize) -> isize {
+        self.buffer.refill_with(read)
+    }
+
     /// Fill the read buffer with externally-fetched data.
     /// Returns the number of bytes actually buffered.
     pub fn fill_read_buffer(&mut self, data: &[u8]) -> usize {
@@ -1906,7 +2202,9 @@ impl StdioStream {
 
     /// Prepare for a seek: discard read buffer and flush writes.
     ///
-    /// Returns pending write data that must be flushed before the seek.
+    /// Returns pending narrow write data that must be flushed before the seek.
+    /// Wide output must be converted and drained by the ABI first; this method
+    /// deliberately retains any unresolved wide batch instead of losing it.
     pub fn prepare_seek(&mut self) -> Vec<u8> {
         let pending = self.buffer.pending_write_data().to_vec();
         self.ungetc_byte = None;
@@ -1922,7 +2220,8 @@ impl StdioStream {
     // Close
     // -----------------------------------------------------------------------
 
-    /// Prepare for close: returns pending write data.
+    /// Prepare for close: returns pending narrow write data. The ABI must
+    /// separately flush wide output; unresolved wide characters are retained.
     pub fn prepare_close(&mut self) -> Vec<u8> {
         let pending = self.buffer.pending_write_data().to_vec();
         self.buffer.mark_flushed();
@@ -2155,33 +2454,33 @@ impl StdioStream {
     /// Seek within a memory-backed stream.
     /// Returns the new position on success, or -1 on failure.
     pub fn mem_seek(&mut self, offset: i64, whence: i32) -> i64 {
+        self.try_mem_seek(offset, whence).unwrap_or(-1)
+    }
+
+    /// Preserve the cause of a failed seek for the public FILE entrypoints.
+    pub fn try_mem_seek(&mut self, offset: i64, whence: i32) -> Result<i64, i32> {
         if !self.mem_flush() {
-            return -1;
+            return Err(crate::errno::ENOSPC);
         }
         // Queued pushback precedes the backing's physical position. A relative
         // seek starts at the logical position, then discards that pushback.
         let (offset, whence) = if whence == 1 {
-            let Some(absolute) = self.offset.checked_add(offset) else {
-                return -1;
-            };
-            (absolute, 0)
+            let position = self
+                .offset
+                .checked_add(offset)
+                .ok_or(crate::errno::EINVAL)?;
+            (position, 0)
         } else {
             (offset, whence)
         };
-        if let Some(ref mut backing) = self.mem_backing {
-            if let Some(new_pos) = backing.seek(offset, whence) {
-                self.ungetc_byte = None;
-                self.read_pushback.clear();
-                self.wide_pushback.clear();
-                self.flags.eof = false;
-                self.offset = new_pos;
-                new_pos
-            } else {
-                -1
-            }
-        } else {
-            -1
-        }
+        let backing = self.mem_backing.as_mut().ok_or(crate::errno::EINVAL)?;
+        let position = backing.try_seek(offset, whence)?;
+        self.ungetc_byte = None;
+        self.read_pushback.clear();
+        self.wide_pushback.clear();
+        self.flags.eof = false;
+        self.offset = position;
+        Ok(position)
     }
 
     /// Get a reference to the memory backing data (for open_memstream sync).
@@ -2211,6 +2510,268 @@ impl StdioStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn deferred_wide_stream(codec: crate::iconv::MultibyteCodec, bytes: usize) -> StdioStream {
+        let mut stream = StdioStream::new(7, parse_mode(b"w+").unwrap());
+        assert!(stream.set_buffering(BufMode::Full, bytes));
+        stream.set_wide_buffer_user_supplied(true);
+        assert_eq!(stream.set_orientation(1), 1);
+        stream.bind_wide_codec(codec);
+        stream
+    }
+
+    #[test]
+    fn wide_output_admission_counts_characters_and_checks_permissions() {
+        let mut owned = StdioStream::new(6, parse_mode(b"w").unwrap());
+        assert_eq!(owned.wide_output_capacity(), BUFSIZ);
+        assert!(owned.set_buffering(BufMode::Full, 9));
+        assert_eq!(owned.wide_output_capacity(), 9);
+        owned.set_wide_buffer_user_supplied(true);
+        assert_eq!(owned.wide_output_capacity(), 3);
+        owned.reset_for_fmemopen(parse_mode(b"w+").unwrap(), 0, 0);
+        assert_eq!(owned.wide_output_capacity(), BUFSIZ);
+
+        let mut stream = deferred_wide_stream(crate::iconv::MultibyteCodec::Ascii, 9);
+        assert_eq!(stream.wide_output_capacity(), 3);
+        assert!(!stream.wide_output_initialized());
+        // Newlines are deliberately retained: the ABI chooses line flushes.
+        assert_eq!(
+            stream.buffer_wide_write(&[0x41, 0x0a, 0x20ac, 0x42]),
+            Some(3)
+        );
+        assert_eq!(stream.buffer_wide_write(&[0x43]), Some(0));
+        assert_eq!(stream.pending_wide_output(), 3);
+        assert!(stream.wide_output_initialized());
+        assert!(stream.last_was_write());
+        assert!(stream.pending_flush().is_empty());
+        assert_eq!(stream.offset(), 0);
+        assert!(!stream.set_buffering(BufMode::None, 0));
+
+        let mut readonly = StdioStream::new(8, parse_mode(b"r").unwrap());
+        assert_eq!(readonly.buffer_wide_write(&[0x0301]), None);
+        assert!(readonly.is_error());
+        assert!(!readonly.wide_output_initialized());
+        assert_eq!(readonly.pending_wide_output(), 0);
+        let unbuffered = StdioStream::with_mode(9, parse_mode(b"w").unwrap(), BufMode::None);
+        assert_eq!(unbuffered.wide_output_capacity(), 1);
+
+        let mut input = StdioStream::new(10, parse_mode(b"r").unwrap());
+        input.set_orientation(1);
+        assert!(input.ungetwc(0x41));
+        assert!(input.last_was_read());
+        assert!(!input.wide_output_initialized());
+        assert_eq!(input.read_wide_pushback(), Some(0x41));
+        assert!(!input.wide_output_initialized());
+        input.mark_wide_buffer_initialized();
+        assert!(input.wide_output_initialized());
+        assert!(input.rebuffer(BufMode::Full, 32, false));
+        assert!(input.last_was_read());
+        assert!(!input.wide_output_initialized());
+    }
+
+    #[test]
+    fn wide_output_conversion_uses_flush_locale_and_bound_codec() {
+        let mut stream = deferred_wide_stream(crate::iconv::MultibyteCodec::Ascii, 16);
+        assert_eq!(stream.buffer_wide_write(&[0x20ac, 0x0301, 0xa9]), Some(3));
+        assert!(stream.pending_wide_flush().is_empty());
+        assert_eq!(stream.pending_wide_offset(false), 3);
+        // GNU ASCII output: Euro and copyright expand in both C locales;
+        // the combining acute mark disappears only under C.UTF-8.
+        assert_eq!(stream.prepare_wide_flush(false), Ok(()));
+        assert_eq!(stream.pending_wide_flush(), b"EUR?(C)");
+        stream.retry_wide_flush();
+        stream.bind_wide_codec(crate::iconv::MultibyteCodec::Utf8);
+        assert_eq!(stream.prepare_wide_flush(true), Ok(()));
+        assert_eq!(stream.pending_wide_flush(), b"EUR(C)");
+        assert_eq!(stream.pending_wide_output(), 3);
+        stream.consume_wide_flushed_prefix(6);
+        assert_eq!(stream.offset(), 6);
+        assert_eq!(stream.pending_wide_output(), 0);
+    }
+
+    #[test]
+    fn wide_output_partial_acknowledgement_retains_cancellation_suffix() {
+        let mut stream = deferred_wide_stream(crate::iconv::MultibyteCodec::Utf8, 16);
+        assert_eq!(stream.buffer_wide_write(&[0x20ac, 0x41]), Some(2));
+        assert_eq!(stream.prepare_wide_flush(true), Ok(()));
+        assert_eq!(stream.pending_wide_flush(), b"\xe2\x82\xacA");
+        stream.consume_wide_flushed_prefix(1);
+        assert_eq!(stream.offset(), 1);
+        assert_eq!(stream.pending_wide_offset(false), 3);
+        assert_eq!(stream.pending_wide_output(), 2);
+        // A cleanup flush resumes mid-character without encoding it again.
+        assert_eq!(stream.prepare_wide_flush(false), Ok(()));
+        assert_eq!(stream.pending_wide_flush(), b"\x82\xacA");
+        stream.consume_wide_flushed_prefix(2);
+        assert_eq!(stream.pending_wide_flush(), b"A");
+        assert_eq!(stream.pending_wide_output(), 2);
+        stream.consume_wide_flushed_prefix(1);
+        assert_eq!(stream.offset(), 4);
+        assert_eq!(stream.pending_wide_offset(false), 0);
+        assert_eq!(stream.pending_wide_output(), 0);
+        assert!(stream.pending_wide_flush().is_empty());
+    }
+
+    #[test]
+    fn wide_output_write_error_replays_the_complete_character_batch() {
+        let mut stream = deferred_wide_stream(crate::iconv::MultibyteCodec::Ascii, 16);
+        assert_eq!(stream.buffer_wide_write(&[0x41, 0x42, 0x43]), Some(3));
+        assert_eq!(stream.prepare_wide_flush(false), Ok(()));
+        stream.consume_wide_flushed_prefix(1);
+        assert_eq!(stream.pending_wide_flush(), b"BC");
+        stream.retry_wide_flush();
+        assert_eq!(stream.offset(), 1);
+        assert_eq!(stream.pending_wide_output(), 3);
+        assert_eq!(stream.pending_wide_offset(false), 3);
+        assert_eq!(stream.prepare_wide_flush(true), Ok(()));
+        assert_eq!(stream.pending_wide_flush(), b"ABC");
+        stream.consume_wide_flushed_prefix(3);
+        assert_eq!(stream.offset(), 4);
+        assert_eq!(stream.pending_wide_output(), 0);
+    }
+
+    #[test]
+    fn wide_output_empty_transliterations_commit_without_descriptor_bytes() {
+        let mut stream = deferred_wide_stream(crate::iconv::MultibyteCodec::Ascii, 16);
+        stream.set_offset(12);
+        stream.set_eof();
+        assert_eq!(stream.buffer_wide_write(&[0x0301, 0x0301]), Some(2));
+        assert!(!stream.is_eof());
+        assert!(stream.last_was_write());
+        assert_eq!(stream.prepare_wide_flush(true), Ok(()));
+        assert_eq!(stream.pending_wide_output(), 0);
+        assert!(stream.pending_wide_flush().is_empty());
+        assert_eq!(stream.offset(), 12);
+        stream.consume_wide_flushed_prefix(usize::MAX);
+        assert_eq!(stream.offset(), 12);
+    }
+
+    #[test]
+    fn wide_output_purge_and_rebuffer_preserve_acknowledged_progress() {
+        let mut stream = deferred_wide_stream(crate::iconv::MultibyteCodec::Utf8, 16);
+        assert_eq!(stream.buffer_wide_write(&[0x20ac, 0x41]), Some(2));
+        assert!(!stream.rebuffer(BufMode::None, 0, false));
+        assert!(stream.rebuffer(BufMode::Line, 64, true));
+        assert_eq!(stream.wide_output_capacity(), 4);
+        assert_eq!(stream.prepare_wide_flush(true), Ok(()));
+        stream.consume_wide_flushed_prefix(1);
+        stream.purge();
+        assert_eq!(stream.offset(), 1);
+        assert_eq!(stream.pending_wide_output(), 0);
+        assert!(stream.pending_wide_flush().is_empty());
+        assert!(stream.wide_output_initialized());
+        assert!(stream.rebuffer(BufMode::Full, 32, false));
+        assert!(!stream.wide_output_initialized());
+        assert_eq!(stream.wide_output_capacity(), 8);
+        assert_eq!(stream.buffer_wide_write(&[0x20ac]), Some(1));
+        assert_eq!(stream.prepare_wide_flush(false), Ok(()));
+        assert_eq!(stream.pending_wide_flush(), b"\xe2\x82\xac");
+
+        stream.reset_for_fmemopen(parse_mode(b"r").unwrap(), 4, 99);
+        assert_eq!(stream.pending_wide_output(), 0);
+        assert!(stream.pending_wide_flush().is_empty());
+        assert!(!stream.wide_output_initialized());
+        assert_eq!(stream.offset(), 4);
+    }
+
+    #[test]
+    fn wide_output_appended_characters_survive_an_earlier_batch_commit() {
+        let mut stream = deferred_wide_stream(crate::iconv::MultibyteCodec::Ascii, 16);
+        assert_eq!(stream.buffer_wide_write(&[0x41]), Some(1));
+        assert_eq!(stream.prepare_wide_flush(false), Ok(()));
+        assert_eq!(stream.buffer_wide_write(&[0x42, 0x43]), Some(2));
+        assert_eq!(stream.pending_wide_flush(), b"A");
+        stream.consume_wide_flushed_prefix(1);
+        assert_eq!(stream.pending_wide_output(), 2);
+        assert_eq!(stream.offset(), 1);
+        assert_eq!(stream.prepare_wide_flush(false), Ok(()));
+        assert_eq!(stream.pending_wide_flush(), b"BC");
+        stream.consume_wide_flushed_prefix(2);
+        assert_eq!(stream.offset(), 3);
+        assert_eq!(stream.pending_wide_output(), 0);
+    }
+
+    #[test]
+    fn wide_output_position_uses_external_codec_widths_without_conversion() {
+        for (codec, characters, expected_c, expected_utf8) in [
+            (
+                crate::iconv::MultibyteCodec::Ascii,
+                vec![0x20ac, 0x0301],
+                2,
+                2,
+            ),
+            (
+                crate::iconv::MultibyteCodec::for_stream(b"ISO-8859-1").unwrap(),
+                vec![0xe9, 0x20ac, 0],
+                3,
+                3,
+            ),
+            (
+                crate::iconv::MultibyteCodec::Utf8,
+                vec![0xe9, 0x20ac, 0],
+                6,
+                6,
+            ),
+            (
+                crate::iconv::MultibyteCodec::for_stream(b"UTF-16LE").unwrap(),
+                vec![0x20ac, 0x1f642, 0],
+                8,
+                8,
+            ),
+            (
+                crate::iconv::MultibyteCodec::for_stream(b"UCS-2BE").unwrap(),
+                vec![0x20ac, 0x0301, 0x41],
+                6,
+                6,
+            ),
+            (
+                crate::iconv::MultibyteCodec::for_stream(b"UTF-32LE").unwrap(),
+                vec![0x20ac, 0x0301, 0x41],
+                12,
+                12,
+            ),
+            (
+                crate::iconv::MultibyteCodec::for_stream(b"SHIFT_JIS").unwrap(),
+                vec![0x20ac, 0x0301, 0x41],
+                5,
+                4,
+            ),
+            (
+                crate::iconv::MultibyteCodec::for_stream(b"GBK").unwrap(),
+                vec![0x20ac, 0x0301, 0x41],
+                3,
+                2,
+            ),
+        ] {
+            let mut stream = deferred_wide_stream(codec, 16);
+            assert_eq!(
+                stream.buffer_wide_write(&characters),
+                Some(characters.len())
+            );
+            assert_eq!(stream.pending_wide_offset(false), expected_c);
+            assert_eq!(stream.pending_wide_offset(true), expected_utf8);
+            assert_eq!(stream.pending_wide_offset(false), expected_c);
+            assert_eq!(stream.pending_wide_output(), characters.len());
+            assert!(stream.pending_wide_flush().is_empty());
+            assert_eq!(stream.offset(), 0);
+        }
+    }
+
+    #[test]
+    fn wide_output_seek_and_close_preparation_do_not_drop_unflushed_characters() {
+        let mut stream = deferred_wide_stream(crate::iconv::MultibyteCodec::Ascii, 16);
+        assert_eq!(stream.buffer_wide_write(&[0x41, 0x42]), Some(2));
+        assert!(stream.prepare_seek().is_empty());
+        assert_eq!(stream.pending_wide_output(), 2);
+        assert!(stream.prepare_close().is_empty());
+        assert_eq!(stream.pending_wide_output(), 2);
+        assert_eq!(stream.prepare_wide_flush(false), Ok(()));
+        assert_eq!(stream.pending_wide_flush(), b"AB");
+        stream.consume_wide_flushed_prefix(2);
+        assert!(stream.prepare_seek().is_empty());
+        assert_eq!(stream.pending_wide_output(), 0);
+        assert_eq!(stream.offset(), 2);
+    }
 
     #[test]
     fn memory_seek_cur_accounts_for_pending_pushback() {
@@ -2953,28 +3514,33 @@ mod tests {
     }
 
     #[test]
-    fn test_mem_backing_dynamic_seek_past_end_grows_on_write() {
-        let mut b = MemBacking::Dynamic {
+    fn test_mem_backing_dynamic_forward_seek_extends_before_write() {
+        let mut backing = MemBacking::Dynamic {
             data: Vec::new(),
             pos: 0,
         };
-        b.write(b"hi");
-        // Seek past end and write; gap should be zero-filled.
-        assert_eq!(b.seek(5, 0), Some(5));
-        b.write(b"!");
-        assert_eq!(b.data(), b"hi\0\0\0!");
+        backing.write(b"hi");
+        assert_eq!(backing.seek(5, 0), Some(5));
+        assert_eq!(backing.data(), b"hi\0\0\0");
+        assert_eq!(backing.write(b"!"), 1);
+        assert_eq!(backing.data(), b"hi\0\0\0!");
     }
 
     #[test]
-    fn test_mem_backing_dynamic_huge_seek_write_fails_without_panic() {
-        let mut b = MemBacking::Dynamic {
-            data: Vec::new(),
-            pos: 0,
-        };
-        assert_eq!(b.seek(i64::MAX, 0), Some(i64::MAX));
-        assert_eq!(b.write(b"!"), 0);
-        assert!(b.data().is_empty());
-        assert_eq!(b.position(), i64::MAX as usize);
+    fn test_unallocatable_memory_seek_preserves_position_and_contents() {
+        let mut byte = StdioStream::new_mem_dynamic();
+        byte.mem_write(b"abc");
+        assert_eq!(byte.try_mem_seek(i64::MAX, 0), Err(crate::errno::ENOMEM));
+        assert_eq!(byte.offset(), 3);
+        assert_eq!(byte.mem_data(), Some(b"abc".as_slice()));
+        assert_eq!(byte.mem_write(b"!"), 1);
+        assert_eq!(byte.mem_data(), Some(b"abc!".as_slice()));
+
+        let mut wide = StdioStream::new_mem_wide_dynamic();
+        wide.mem_write_wide(&[0x20ac]);
+        assert_eq!(wide.try_mem_seek(i64::MAX, 0), Err(crate::errno::ENOMEM));
+        assert_eq!(wide.offset(), 1);
+        assert_eq!(wide.mem_wide_data(), Some([0x20ac].as_slice()));
     }
 
     #[test]

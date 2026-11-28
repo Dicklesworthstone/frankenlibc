@@ -284,6 +284,815 @@ fn scratch_dir(tag: &str) -> PathBuf {
     dir
 }
 
+// Keep the provider's alignment deterministic in separate GNU/candidate processes.
+#[repr(align(16))]
+struct AccountCallerBuffer([u8; 4160]);
+
+fn account_reentrant_transcript(host: bool) -> String {
+    use frankenlibc_abi::{grp_abi as group, pwd_abi as passwd};
+
+    let mut transcript = String::new();
+    for capacity in [
+        0, 16, 23, 43, 44, 51, 52, 55, 56, 59, 63, 64, 87, 88, 94, 95, 96, 128, 4095, 4096,
+    ] {
+        for offset in [0, 1] {
+            for operation in ["pwnam", "pwuid", "grnam", "grgid", "spnam"] {
+                let mut storage = AccountCallerBuffer([0xa5; 4160]);
+                let start = 16 + offset;
+                // SAFETY: every call receives capacity writable bytes and valid
+                // output/result objects. The surrounding bytes are canaries.
+                let (rc, error, value) = unsafe {
+                    let buffer = storage.0.as_mut_ptr().add(start).cast::<c_char>();
+                    let errno = if host {
+                        libc::__errno_location()
+                    } else {
+                        frankenlibc_abi::errno_abi::__errno_location()
+                    };
+                    *errno = 619;
+                    match operation {
+                        "pwnam" | "pwuid" => {
+                            let mut entry: libc::passwd = std::mem::zeroed();
+                            let mut result = &mut entry as *mut libc::passwd;
+                            let rc = match (host, operation) {
+                                (true, "pwnam") => libc::getpwnam_r(
+                                    c"fltest1".as_ptr(),
+                                    &mut entry,
+                                    buffer,
+                                    capacity,
+                                    &mut result,
+                                ),
+                                (false, "pwnam") => passwd::getpwnam_r(
+                                    c"fltest1".as_ptr(),
+                                    &mut entry,
+                                    buffer,
+                                    capacity,
+                                    &mut result,
+                                ),
+                                (true, _) => libc::getpwuid_r(
+                                    4201,
+                                    &mut entry,
+                                    buffer,
+                                    capacity,
+                                    &mut result,
+                                ),
+                                (false, _) => passwd::getpwuid_r(
+                                    4201,
+                                    &mut entry,
+                                    buffer,
+                                    capacity,
+                                    &mut result,
+                                ),
+                            };
+                            let error = *errno;
+                            assert!(result.is_null() || (rc == 0 && std::ptr::eq(result, &entry)));
+                            (rc, error, pw_line(result))
+                        }
+                        "grnam" | "grgid" => {
+                            let mut entry: libc::group = std::mem::zeroed();
+                            let mut result = &mut entry as *mut libc::group;
+                            let rc = match (host, operation) {
+                                (true, "grnam") => libc::getgrnam_r(
+                                    c"fltestgrp".as_ptr(),
+                                    &mut entry,
+                                    buffer,
+                                    capacity,
+                                    &mut result,
+                                ),
+                                (false, "grnam") => group::getgrnam_r(
+                                    c"fltestgrp".as_ptr(),
+                                    &mut entry,
+                                    buffer,
+                                    capacity,
+                                    &mut result,
+                                ),
+                                (true, _) => libc::getgrgid_r(
+                                    4301,
+                                    &mut entry,
+                                    buffer,
+                                    capacity,
+                                    &mut result,
+                                ),
+                                (false, _) => group::getgrgid_r(
+                                    4301,
+                                    &mut entry,
+                                    buffer,
+                                    capacity,
+                                    &mut result,
+                                ),
+                            };
+                            let error = *errno;
+                            assert!(result.is_null() || (rc == 0 && std::ptr::eq(result, &entry)));
+                            (rc, error, gr_line(result))
+                        }
+                        _ => {
+                            let mut entry: libc::spwd = std::mem::zeroed();
+                            let mut result = &mut entry as *mut libc::spwd;
+                            let rc = if host {
+                                libc::getspnam_r(
+                                    c"fltest1".as_ptr(),
+                                    &mut entry,
+                                    buffer,
+                                    capacity,
+                                    &mut result,
+                                )
+                            } else {
+                                passwd::getspnam_r(
+                                    c"fltest1".as_ptr(),
+                                    std::ptr::from_mut(&mut entry).cast(),
+                                    buffer,
+                                    capacity,
+                                    std::ptr::from_mut(&mut result).cast(),
+                                )
+                            };
+                            let error = *errno;
+                            assert!(result.is_null() || (rc == 0 && std::ptr::eq(result, &entry)));
+                            (rc, error, format!("{:?}", spwd_fields(result)))
+                        }
+                    }
+                };
+                assert!(storage.0[..start].iter().all(|byte| *byte == 0xa5));
+                assert!(
+                    storage.0[start + capacity..]
+                        .iter()
+                        .all(|byte| *byte == 0xa5)
+                );
+                writeln!(
+                    transcript,
+                    "{operation}/{capacity}/{offset}={rc}:{error}:{value}"
+                )
+                .unwrap();
+            }
+        }
+    }
+    // Only nonreentrant calls own growable scratch. Do not compare their
+    // internal retry count, which is not part of the public libc contract.
+    unsafe {
+        std::env::remove_var("FLTEST_TRACE");
+        std::env::remove_var("FLTEST_ACCOUNT_ERRNO");
+    }
+    let api = if host { host_api() } else { fl_api() };
+    unsafe {
+        writeln!(
+            transcript,
+            "static-pw={}",
+            pw_line((api.getpwnam)(c"fltest1".as_ptr()))
+        )
+        .unwrap();
+        writeln!(
+            transcript,
+            "static-gr={}",
+            gr_line((api.getgrnam)(c"fltestgrp".as_ptr()))
+        )
+        .unwrap();
+        writeln!(
+            transcript,
+            "static-sp={:?}",
+            (api.getspnam)(c"fltest1".as_ptr())
+        )
+        .unwrap();
+    }
+    transcript
+}
+
+/// A module may require more scratch than its result occupies. A caller's
+/// ERANGE must be terminal even with TRYAGAIN=continue, and successful module
+/// layouts must not be repacked into a larger representation.
+#[test]
+fn accounts_reentrant_module_buffers_match_glibc() {
+    const TEST: &str = "accounts_reentrant_module_buffers_match_glibc";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let host = std::env::var("FLTEST_ACCOUNT_PROVIDER").unwrap() == "host";
+        if host {
+            unsafe extern "C" {
+                fn __nss_configure_lookup(database: *const c_char, sources: *const c_char)
+                -> c_int;
+            }
+            let accounts = CString::new(std::env::var("FLTEST_ACCOUNT_SOURCES").unwrap()).unwrap();
+            let groups = CString::new(std::env::var("FLTEST_GROUP_SOURCES").unwrap()).unwrap();
+            for (database, sources) in [
+                (c"passwd", &accounts),
+                (c"shadow", &accounts),
+                (c"group", &groups),
+            ] {
+                assert_eq!(
+                    unsafe { __nss_configure_lookup(database.as_ptr(), sources.as_ptr()) },
+                    0
+                );
+            }
+        }
+        unsafe { libc::alarm(15) };
+        let transcript = account_reentrant_transcript(host);
+        unsafe { libc::alarm(0) };
+        println!("ACCOUNT_BUFFER_BEGIN\n{transcript}ACCOUNT_BUFFER_END");
+        return;
+    }
+    let dir = scratch_dir("account-reentrant-buffers");
+    build_modules(&dir);
+    let cases = [
+        ("fltest", "fltest", false, false),
+        ("fltest", "fltest", true, false),
+        (
+            "fltest [TRYAGAIN=continue] fltestnoig",
+            "fltest [TRYAGAIN=continue] fltestnoig",
+            true,
+            false,
+        ),
+        (
+            "fltest [TRYAGAIN=return] fltestnoig",
+            "fltest [TRYAGAIN=return] fltestnoig",
+            true,
+            false,
+        ),
+        (
+            "fltest [SUCCESS=continue] fltestnoig",
+            "fltest [SUCCESS=continue] fltestnoig",
+            false,
+            false,
+        ),
+        ("fltest", "fltest [SUCCESS=merge] fltestnoig", false, false),
+        ("fltest", "fltest [SUCCESS=merge] flmissing", false, false),
+        ("fltest fltestnoig", "fltest fltestnoig", false, true),
+    ];
+    let mut compared = 0;
+    for (index, (accounts, groups, scratch, errno_probe)) in cases.into_iter().enumerate() {
+        let mut oracle = None;
+        for (provider, mode) in [("host", "strict"), ("fl", "strict"), ("fl", "hardened")] {
+            let label = format!("account-buffers-{index}-{provider}-{mode}");
+            let config = format!("passwd: {accounts}\nshadow: {accounts}\ngroup: {groups}\n");
+            let mut child = host_module_child(TEST, &dir, &config, &label);
+            child
+                .env("FLTEST_ACCOUNT_PROVIDER", provider)
+                .env("FLTEST_ACCOUNT_SOURCES", accounts)
+                .env("FLTEST_GROUP_SOURCES", groups)
+                .env("FLTEST_TRACE", "1")
+                .env("FRANKENLIBC_MODE", mode);
+            child.env("FLTEST_ACCOUNT_ERRNO", if errno_probe { "1" } else { "0" });
+            if scratch {
+                child.env("FLTEST_ACCOUNT_SCRATCH", "fltest");
+            } else {
+                child.env_remove("FLTEST_ACCOUNT_SCRATCH");
+            }
+            let result = run_child(child, &label);
+            let stdout = std::str::from_utf8(&result.stdout).unwrap();
+            let transcript = stdout
+                .split_once("ACCOUNT_BUFFER_BEGIN\n")
+                .and_then(|(_, rest)| rest.split_once("ACCOUNT_BUFFER_END"))
+                .map(|(text, _)| text)
+                .expect("account buffer transcript")
+                .to_owned();
+            assert_eq!(transcript.lines().count(), 203);
+            let trace = String::from_utf8_lossy(&result.stderr)
+                .lines()
+                .filter(|line| line.starts_with("fltest:") || line.starts_with("fltestnoig:"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if scratch {
+                assert!(transcript.contains(&format!(
+                    "pwnam/128/0={}:{}:NULL",
+                    libc::ERANGE,
+                    libc::ERANGE
+                )));
+                assert!(transcript.contains("pwnam/4096/0=0:"));
+                assert!(transcript.contains("static-pw=fltest1:x:4201:4301:"));
+            }
+            if let Some(expected) = &oracle {
+                assert_eq!(
+                    &(transcript, trace),
+                    expected,
+                    "{label}: accounts={accounts}, groups={groups}"
+                );
+                compared += 1;
+            } else {
+                oracle = Some((transcript, trace));
+            }
+        }
+    }
+    assert_eq!(compared, 16);
+    eprintln!("account buffers: {compared} GNU/candidate comparisons, all five reentrant lookups");
+}
+
+unsafe fn account_enumeration_value(database: &str, result: *mut c_void) -> Option<String> {
+    if result.is_null() {
+        return None;
+    }
+    Some(unsafe {
+        match database {
+            "passwd" => pw_line(result.cast()),
+            "group" => gr_line(result.cast()),
+            "shadow" => {
+                let (name, password, changed) = spwd_fields(result.cast()).unwrap();
+                format!("{}:{}:{changed}", s(&name), s(&password))
+            }
+            _ => unreachable!(),
+        }
+    })
+}
+
+fn account_enumeration_read(
+    host: bool,
+    database: &str,
+    capacity: Option<usize>,
+    offset: usize,
+) -> (c_int, c_int, Option<String>) {
+    use frankenlibc_abi::{grp_abi as group, pwd_abi as passwd};
+
+    let mut storage = AccountCallerBuffer([0xa5; 4160]);
+    let start = 16 + offset;
+    // Nonreentrant growth may invoke get repeatedly. Suppress only those
+    // private get traces; source-transition set/end callbacks remain visible.
+    if capacity.is_none() {
+        unsafe { std::env::set_var("FLTEST_ACCOUNT_ENUM_PRIVATE", "1") };
+    }
+    let (rc, error, value) = unsafe {
+        let errno = if host {
+            libc::__errno_location()
+        } else {
+            frankenlibc_abi::errno_abi::__errno_location()
+        };
+        let mut pw: libc::passwd = std::mem::zeroed();
+        let mut gr: libc::group = std::mem::zeroed();
+        let mut sp: libc::spwd = std::mem::zeroed();
+        let output: *mut c_void = match database {
+            "passwd" => (&raw mut pw).cast(),
+            "group" => (&raw mut gr).cast(),
+            "shadow" => (&raw mut sp).cast(),
+            _ => unreachable!(),
+        };
+        let mut result = output;
+        *errno = 619;
+        let rc = if let Some(capacity) = capacity {
+            let buffer = storage.0.as_mut_ptr().add(start).cast::<c_char>();
+            match (host, database) {
+                (true, "passwd") => {
+                    libc::getpwent_r(output.cast(), buffer, capacity, (&raw mut result).cast())
+                }
+                (false, "passwd") => {
+                    passwd::getpwent_r(output.cast(), buffer, capacity, (&raw mut result).cast())
+                }
+                (true, "group") => {
+                    libc::getgrent_r(output.cast(), buffer, capacity, (&raw mut result).cast())
+                }
+                (false, "group") => {
+                    group::getgrent_r(output.cast(), buffer, capacity, (&raw mut result).cast())
+                }
+                (true, "shadow") => {
+                    libc::getspent_r(output.cast(), buffer, capacity, (&raw mut result).cast())
+                }
+                (false, "shadow") => passwd::getspent_r(output, buffer, capacity, &mut result),
+                _ => unreachable!(),
+            }
+        } else {
+            result = match (host, database) {
+                (true, "passwd") => libc::getpwent().cast(),
+                (false, "passwd") => passwd::getpwent().cast(),
+                (true, "group") => libc::getgrent().cast(),
+                (false, "group") => group::getgrent().cast(),
+                (true, "shadow") => libc::getspent().cast(),
+                (false, "shadow") => passwd::getspent(),
+                _ => unreachable!(),
+            };
+            if result.is_null() { -1 } else { 0 }
+        };
+        let error = *errno;
+        if capacity.is_some() {
+            assert!(result.is_null() || (rc == 0 && result == output));
+        }
+        let value = account_enumeration_value(database, result);
+        (rc, error, value)
+    };
+    if let Some(capacity) = capacity {
+        assert!(storage.0[..start].iter().all(|byte| *byte == 0xa5));
+        assert!(
+            storage.0[start + capacity..]
+                .iter()
+                .all(|byte| *byte == 0xa5)
+        );
+    } else {
+        unsafe { std::env::remove_var("FLTEST_ACCOUNT_ENUM_PRIVATE") };
+    }
+    (rc, error, value)
+}
+
+fn account_enumeration_lifecycle(host: bool, database: &str, rewind: bool) -> c_int {
+    use frankenlibc_abi::{grp_abi as group, pwd_abi as passwd};
+    unsafe {
+        let errno = if host {
+            libc::__errno_location()
+        } else {
+            frankenlibc_abi::errno_abi::__errno_location()
+        };
+        *errno = 619;
+        match (host, database, rewind) {
+            (true, "passwd", true) => libc::setpwent(),
+            (false, "passwd", true) => passwd::setpwent(),
+            (true, "passwd", false) => libc::endpwent(),
+            (false, "passwd", false) => passwd::endpwent(),
+            (true, "group", true) => libc::setgrent(),
+            (false, "group", true) => group::setgrent(),
+            (true, "group", false) => libc::endgrent(),
+            (false, "group", false) => group::endgrent(),
+            (true, "shadow", true) => libc::setspent(),
+            (false, "shadow", true) => passwd::setspent(),
+            (true, "shadow", false) => libc::endspent(),
+            (false, "shadow", false) => passwd::endspent(),
+            _ => unreachable!(),
+        }
+        *errno
+    }
+}
+
+fn account_enumeration_transcript(host: bool, database: &str) -> String {
+    let mut output = String::new();
+    writeln!(
+        output,
+        "fresh-end {}",
+        account_enumeration_lifecycle(host, database, false)
+    )
+    .unwrap();
+    for capacity in [0, 1, 8] {
+        writeln!(
+            output,
+            "implicit {capacity} {:?}",
+            account_enumeration_read(host, database, Some(capacity), 1)
+        )
+        .unwrap();
+    }
+    writeln!(
+        output,
+        "static-after-range {:?}",
+        account_enumeration_read(host, database, None, 0)
+    )
+    .unwrap();
+    for (index, capacity) in [64, 4095, 4096].into_iter().enumerate() {
+        writeln!(
+            output,
+            "mixed {capacity} {:?}",
+            account_enumeration_read(host, database, Some(capacity), index % 2)
+        )
+        .unwrap();
+    }
+    for index in 0..16 {
+        let value = account_enumeration_read(host, database, Some(4096), index % 2);
+        let done = value.2.is_none();
+        writeln!(output, "drain {index} {value:?}").unwrap();
+        if done {
+            break;
+        }
+    }
+    writeln!(
+        output,
+        "repeat-eof {:?}",
+        account_enumeration_read(host, database, Some(4096), 0)
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "set {}",
+        account_enumeration_lifecycle(host, database, true)
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "rewind-small {:?}",
+        account_enumeration_read(host, database, Some(1), 0)
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "rewind-retry {:?}",
+        account_enumeration_read(host, database, Some(4096), 1)
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "static-next {:?}",
+        account_enumeration_read(host, database, None, 0)
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "end {}",
+        account_enumeration_lifecycle(host, database, false)
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "end-again {}",
+        account_enumeration_lifecycle(host, database, false)
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "after-end {:?}",
+        account_enumeration_read(host, database, Some(4096), 1)
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "final-end {}",
+        account_enumeration_lifecycle(host, database, false)
+    )
+    .unwrap();
+    output
+}
+
+/// Public account enumeration must expose the provider's real ERANGE, retain
+/// its row for retry, and share traversal between _r and nonreentrant callers.
+#[test]
+fn accounts_enumeration_matches_glibc_module_policy() {
+    const TEST: &str = "accounts_enumeration_matches_glibc_module_policy";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let host = std::env::var("FLTEST_ACCOUNT_PROVIDER").unwrap() == "host";
+        let database = std::env::var("FLTEST_ACCOUNT_DATABASE").unwrap();
+        if host {
+            unsafe extern "C" {
+                fn __nss_configure_lookup(database: *const c_char, sources: *const c_char)
+                -> c_int;
+            }
+            let name = CString::new(database.as_str()).unwrap();
+            let sources = CString::new(std::env::var("FLTEST_ACCOUNT_SOURCES").unwrap()).unwrap();
+            assert_eq!(
+                unsafe { __nss_configure_lookup(name.as_ptr(), sources.as_ptr()) },
+                0
+            );
+        }
+        unsafe { libc::alarm(15) };
+        let transcript = account_enumeration_transcript(host, &database);
+        unsafe { libc::alarm(0) };
+        println!("ACCOUNT_ENUM_BEGIN\n{transcript}ACCOUNT_ENUM_END");
+        return;
+    }
+
+    let dir = scratch_dir("account-enumeration");
+    build_modules(&dir);
+    let module = Command::new("cc")
+        .args([
+            "-O2",
+            "-fPIC",
+            "-shared",
+            "-DSERVICE=flaccountgetonly",
+            "-DNO_ACCOUNT_SET",
+            "-DNO_ACCOUNT_END",
+        ])
+        .arg(repo_root().join("tests/integration/fixture_nss_module_lib.c"))
+        .arg("-o")
+        .arg(dir.join("libnss_flaccountgetonly.so.2"))
+        .output()
+        .expect("build get-only account module");
+    assert!(
+        module.status.success(),
+        "account module build failed: {}",
+        String::from_utf8_lossy(&module.stderr)
+    );
+    let cases = [
+        ("fltest", "normal", false),
+        ("fltest fltestnoig", "normal", false),
+        ("fltest [SUCCESS=continue] fltestnoig", "normal", false),
+        ("fltest [TRYAGAIN=continue] fltestnoig", "normal", true),
+        ("fltest [TRYAGAIN=return] fltestnoig", "normal", true),
+        ("fltest [UNAVAIL=return] fltestnoig", "get-unavail", false),
+        ("fltest [UNAVAIL=continue] fltestnoig", "get-unavail", false),
+        ("fltest [TRYAGAIN=return] fltestnoig", "get-again", false),
+        ("fltest [TRYAGAIN=continue] fltestnoig", "get-again", false),
+        (
+            "fltest [TRYAGAIN=return] fltestnoig",
+            "get-quiet-again",
+            false,
+        ),
+        ("fltest [NOTFOUND=return] fltestnoig", "get-notfound", false),
+        (
+            "fltest [NOTFOUND=continue] fltestnoig",
+            "get-notfound",
+            false,
+        ),
+        ("fltest fltestnoig", "get-return", false),
+        ("fltest [!SUCCESS=continue] fltestnoig", "get-return", false),
+        ("fltest fltestnoig", "set-unavail", false),
+        ("fltest [UNAVAIL=return] fltestnoig", "set-unavail", false),
+        ("fltest [TRYAGAIN=return] fltestnoig", "set-again", false),
+        ("fltest [NOTFOUND=return] fltestnoig", "set-notfound", false),
+        ("fltest fltestnoig", "set-return", false),
+        ("flmissing fltest", "normal", false),
+        ("flmissing [UNAVAIL=return] fltestnoig", "normal", false),
+        ("flaccountgetonly", "normal", false),
+        ("flaccountgetonly fltest", "normal", false),
+        ("fltest flaccountgetonly fltestnoig", "normal", false),
+    ];
+    let mut compared = 0;
+    for database in ["passwd", "group", "shadow"] {
+        for (index, (sources, scenario, scratch)) in cases.into_iter().enumerate() {
+            let mut oracle = None;
+            for (provider, mode) in [("host", "strict"), ("fl", "strict"), ("fl", "hardened")] {
+                let label = format!("account-enum-{database}-{index}-{provider}-{mode}");
+                let mut child =
+                    host_module_child(TEST, &dir, &format!("{database}: {sources}\n"), &label);
+                child
+                    .env("FLTEST_ACCOUNT_PROVIDER", provider)
+                    .env("FLTEST_ACCOUNT_DATABASE", database)
+                    .env("FLTEST_ACCOUNT_SOURCES", sources)
+                    .env("FLTEST_ACCOUNT_ENUM", scenario)
+                    .env("FLTEST_TRACE", "1")
+                    .env("FRANKENLIBC_MODE", mode)
+                    .env_remove("FLTEST_ACCOUNT_ENUM_PRIVATE")
+                    .env_remove("FLTEST_ACCOUNT_SCRATCH")
+                    .env_remove("FLTEST_ACCOUNT_ERRNO");
+                if scratch {
+                    child.env("FLTEST_ACCOUNT_ENUM_SCRATCH", "fltest");
+                } else {
+                    child.env_remove("FLTEST_ACCOUNT_ENUM_SCRATCH");
+                }
+                let result = run_child(child, &label);
+                let stdout = std::str::from_utf8(&result.stdout).unwrap();
+                let transcript = stdout
+                    .split_once("ACCOUNT_ENUM_BEGIN\n")
+                    .and_then(|(_, rest)| rest.split_once("ACCOUNT_ENUM_END"))
+                    .map(|(text, _)| text)
+                    .expect("account enumeration transcript")
+                    .to_owned();
+                assert!(transcript.lines().count() >= 18);
+                let trace = String::from_utf8_lossy(&result.stderr)
+                    .lines()
+                    .filter(|line| {
+                        line.starts_with("fltest:")
+                            || line.starts_with("fltestnoig:")
+                            || line.starts_with("flaccountgetonly:")
+                    })
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if sources == "fltest" && scenario == "normal" {
+                    assert!(
+                        transcript.contains("static-after-range (0,"),
+                        "{label}: the first record must survive short-buffer retries"
+                    );
+                    assert!(
+                        transcript.contains("fltest1") || transcript.contains("fltestgrp"),
+                        "{label}: no provider record was observed"
+                    );
+                }
+                if let Some(expected) = &oracle {
+                    assert_eq!(
+                        &(transcript, trace),
+                        expected,
+                        "{label}: database={database}, sources={sources}, scenario={scenario}"
+                    );
+                    compared += 1;
+                } else {
+                    oracle = Some((transcript, trace));
+                }
+            }
+        }
+    }
+    assert_eq!(compared, 144);
+    eprintln!("account enumeration: {compared} independent GNU/candidate comparisons");
+}
+
+fn account_enumeration_files_read(database: &str, capacity: usize) -> (c_int, Option<String>) {
+    use frankenlibc_abi::unistd_abi as nss;
+
+    let mut storage = AccountCallerBuffer([0xa5; 4160]);
+    let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut group: libc::group = unsafe { std::mem::zeroed() };
+    let mut shadow: libc::spwd = unsafe { std::mem::zeroed() };
+    let output: *mut c_void = match database {
+        "passwd" => (&raw mut passwd).cast(),
+        "group" => (&raw mut group).cast(),
+        "shadow" => (&raw mut shadow).cast(),
+        _ => unreachable!(),
+    };
+    // SAFETY: the matching C output and the exact writable buffer are live
+    // throughout the direct files callback. Each call has independent storage.
+    let (status, value) = unsafe {
+        let mut error = 781;
+        let errno = frankenlibc_abi::errno_abi::__errno_location();
+        *errno = 619;
+        let buffer = storage.0.as_mut_ptr().add(17).cast();
+        let status = match database {
+            "passwd" => nss::_nss_files_getpwent_r(output, buffer, capacity, &mut error),
+            "group" => nss::_nss_files_getgrent_r(output, buffer, capacity, &mut error),
+            "shadow" => nss::_nss_files_getspent_r(output, buffer, capacity, &mut error),
+            _ => unreachable!(),
+        };
+        let value = if status == 1 {
+            assert_eq!((error, *errno), (781, 619));
+            account_enumeration_value(database, output)
+        } else {
+            None
+        };
+        (status, value)
+    };
+    assert!(storage.0[..17].iter().all(|byte| *byte == 0xa5));
+    assert!(storage.0[17 + capacity..].iter().all(|byte| *byte == 0xa5));
+    (status, value)
+}
+
+fn account_enumeration_files_rewind(database: &str) {
+    use frankenlibc_abi::unistd_abi as nss;
+    // SAFETY: these direct providers take only the stayopen flag.
+    let status = unsafe {
+        match database {
+            "passwd" => nss::_nss_files_setpwent(0),
+            "group" => nss::_nss_files_setgrent(0),
+            "shadow" => nss::_nss_files_setspent(0),
+            _ => unreachable!(),
+        }
+    };
+    assert_eq!(status, 1);
+}
+
+/// The public iterator and direct files provider must use the same real file
+/// cursor. A hidden pending owned record would replay stale data after a direct
+/// provider consumes the row following ERANGE.
+#[test]
+fn accounts_enumeration_shares_files_provider_cursor() {
+    const TEST: &str = "accounts_enumeration_shares_files_provider_cursor";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        unsafe { libc::alarm(15) };
+        for database in ["passwd", "group", "shadow"] {
+            let assert_public = |expected: &str, capacity| {
+                let (rc, _, record) = account_enumeration_read(false, database, capacity, 1);
+                assert_eq!(rc, 0, "{database}: {expected}");
+                let record = record.expect("public enumeration record");
+                assert!(
+                    record.starts_with(&format!("{expected}:")),
+                    "{database}: {record}"
+                );
+            };
+            let assert_direct = |expected: &str| {
+                let (status, record) = account_enumeration_files_read(database, 4096);
+                assert_eq!(status, 1, "{database}: {expected}");
+                let record = record.expect("direct files enumeration record");
+                assert!(
+                    record.starts_with(&format!("{expected}:")),
+                    "{database}: {record}"
+                );
+            };
+            account_enumeration_lifecycle(false, database, true);
+            // The ignored physical line is larger than 128 bytes even though
+            // the first returned account fits. Do not consume it privately.
+            let small = account_enumeration_read(false, database, Some(128), 1);
+            assert_eq!(small, (libc::ERANGE, libc::ERANGE, None), "{database}");
+            assert_direct("local_a");
+            assert_public("local_b", Some(4096));
+            assert_public("local_c", None);
+
+            let (first, second) = if database == "group" {
+                ("fltestgrp", "fltestgrp2")
+            } else {
+                ("fltest1", "fltest2")
+            };
+            assert_public(first, Some(4096));
+            // Rewinding only the files module must not reset public selection
+            // once the iterator has advanced to an installed module.
+            account_enumeration_files_rewind(database);
+            assert_public(second, Some(4096));
+
+            account_enumeration_lifecycle(false, database, false);
+            assert_public("local_a", Some(4096));
+            assert_direct("local_b");
+            account_enumeration_lifecycle(false, database, false);
+        }
+        unsafe { libc::alarm(0) };
+        println!("ACCOUNT_ENUM_FILES_CURSOR_OK");
+        return;
+    }
+
+    let dir = scratch_dir("account-enumeration-files");
+    build_modules(&dir);
+    let ignored = format!("#{}\n", "x".repeat(512));
+    let mut passwd = ignored.clone();
+    let mut group = ignored.clone();
+    let mut shadow = ignored;
+    for (index, name) in ["local_a", "local_b", "local_c"].into_iter().enumerate() {
+        let id = 8100 + index;
+        writeln!(passwd, "{name}:x:{id}:{id}:Local:/home/local:/bin/sh").unwrap();
+        writeln!(group, "{name}:x:{id}:member").unwrap();
+        writeln!(shadow, "{name}:x:20000:0:99999:7:::").unwrap();
+    }
+    std::fs::write(dir.join("passwd"), passwd).unwrap();
+    std::fs::write(dir.join("group"), group).unwrap();
+    std::fs::write(dir.join("shadow"), shadow).unwrap();
+    for mode in ["strict", "hardened"] {
+        let mut child = host_module_child(
+            TEST,
+            &dir,
+            "passwd: files fltest\ngroup: files fltest\nshadow: files fltest\n",
+            mode,
+        );
+        child
+            .env("FRANKENLIBC_MODE", mode)
+            .env("FRANKENLIBC_PASSWD_PATH", dir.join("passwd"))
+            .env("FRANKENLIBC_GROUP_PATH", dir.join("group"))
+            .env("FRANKENLIBC_SHADOW_PATH", dir.join("shadow"))
+            .env_remove("FLTEST_ACCOUNT_ENUM")
+            .env_remove("FLTEST_ACCOUNT_ENUM_PRIVATE")
+            .env_remove("FLTEST_ACCOUNT_ENUM_SCRATCH")
+            .env_remove("FLTEST_ACCOUNT_SCRATCH")
+            .env_remove("FLTEST_ACCOUNT_ERRNO");
+        let output = run_child(child, &format!("account files cursor {mode}"));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("ACCOUNT_ENUM_FILES_CURSOR_OK"));
+    }
+}
+
 fn build_modules(dir: &Path) {
     let source = repo_root().join("tests/integration/fixture_nss_module_lib.c");
     let variants: &[(&str, &[&str])] = &[
@@ -1240,7 +2049,228 @@ fn tuple_addresses() -> Vec<(IpAddr, u32)> {
     addresses
 }
 
+#[derive(Clone, Copy)]
+enum ReentrantModuleHost<'a> {
+    Name(&'a CStr, c_int),
+    Address(&'a [u8], c_int),
+}
+
+fn reentrant_module_host(
+    host_provider: bool,
+    query: ReentrantModuleHost<'_>,
+    capacity: usize,
+) -> (c_int, c_int, c_int, Option<HostAnswer>) {
+    unsafe extern "C" {
+        #[link_name = "gethostbyname2_r"]
+        fn host_name_r(
+            name: *const c_char,
+            family: c_int,
+            output: *mut libc::hostent,
+            buffer: *mut c_char,
+            capacity: usize,
+            result: *mut *mut libc::hostent,
+            error: *mut c_int,
+        ) -> c_int;
+        #[link_name = "gethostbyaddr_r"]
+        fn host_address_r(
+            address: *const c_void,
+            length: libc::socklen_t,
+            family: c_int,
+            output: *mut libc::hostent,
+            buffer: *mut c_char,
+            capacity: usize,
+            result: *mut *mut libc::hostent,
+            error: *mut c_int,
+        ) -> c_int;
+        #[link_name = "__h_errno_location"]
+        fn host_error() -> *mut c_int;
+    }
+    assert_ne!(
+        host_name_r as *const (),
+        frankenlibc_abi::unistd_abi::gethostbyname2_r as *const ()
+    );
+    assert_ne!(
+        host_address_r as *const (),
+        frankenlibc_abi::inet_abi::gethostbyaddr_r as *const ()
+    );
+    assert!(capacity <= 8192);
+    let mut storage = vec![0xa5u8; 8192 + 32];
+    let buffer = unsafe { storage.as_mut_ptr().add(16).cast::<c_char>() };
+    let mut output: libc::hostent = unsafe { std::mem::zeroed() };
+    let mut result = std::ptr::null_mut::<libc::hostent>();
+    let mut error = 711;
+    let errno = unsafe {
+        if host_provider {
+            libc::__errno_location()
+        } else {
+            frankenlibc_abi::errno_abi::__errno_location()
+        }
+    };
+    let canonical_error = unsafe {
+        if host_provider {
+            host_error()
+        } else {
+            frankenlibc_abi::resolv_abi::__h_errno_location()
+        }
+    };
+    unsafe {
+        *errno = 619;
+        *canonical_error = 811;
+    }
+    let rc = unsafe {
+        match (host_provider, query) {
+            (true, ReentrantModuleHost::Name(name, family)) => host_name_r(
+                name.as_ptr(),
+                family,
+                &mut output,
+                buffer,
+                capacity,
+                &mut result,
+                &mut error,
+            ),
+            (false, ReentrantModuleHost::Name(name, family)) => {
+                frankenlibc_abi::unistd_abi::gethostbyname2_r(
+                    name.as_ptr(),
+                    family,
+                    &mut output,
+                    buffer,
+                    capacity,
+                    &mut result,
+                    &mut error,
+                )
+            }
+            (true, ReentrantModuleHost::Address(address, family)) => host_address_r(
+                address.as_ptr().cast(),
+                address.len() as libc::socklen_t,
+                family,
+                &mut output,
+                buffer,
+                capacity,
+                &mut result,
+                &mut error,
+            ),
+            (false, ReentrantModuleHost::Address(address, family)) => {
+                frankenlibc_abi::inet_abi::gethostbyaddr_r(
+                    address.as_ptr().cast(),
+                    address.len() as libc::socklen_t,
+                    family,
+                    (&raw mut output).cast(),
+                    buffer,
+                    capacity,
+                    (&raw mut result).cast(),
+                    &mut error,
+                )
+            }
+        }
+    };
+    let observed_errno = unsafe { *errno };
+    assert_eq!(
+        unsafe { *canonical_error },
+        811,
+        "explicit h_errnop must stay independent"
+    );
+    assert!(
+        storage[..16]
+            .iter()
+            .chain(&storage[16 + capacity..])
+            .all(|&byte| byte == 0xa5),
+        "provider wrote outside its advertised caller buffer"
+    );
+    if !result.is_null() {
+        assert_eq!(result, &raw mut output);
+        assert_eq!(rc, 0);
+        let within = |pointer: *const c_void, width: usize| {
+            let start = buffer as usize;
+            let address = pointer as usize;
+            address >= start && address - start <= capacity && width <= capacity - (address - start)
+        };
+        let string = |pointer: *const c_char| {
+            assert!(within(pointer.cast(), 1));
+            let remaining = capacity - (pointer as usize - buffer as usize);
+            assert!(
+                unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), remaining) }.contains(&0)
+            );
+        };
+        string(output.h_name);
+        for (table, strings) in [(output.h_aliases, true), (output.h_addr_list, false)] {
+            assert!((table as usize).is_multiple_of(std::mem::align_of::<*mut c_char>()));
+            for index in 0..=capacity / std::mem::size_of::<*mut c_char>() {
+                let slot = table.wrapping_add(index);
+                assert!(within(slot.cast(), std::mem::size_of::<*mut c_char>()));
+                let pointer = unsafe { *slot };
+                if pointer.is_null() {
+                    break;
+                }
+                if strings {
+                    string(pointer);
+                } else {
+                    assert!(matches!(output.h_length, 4 | 16));
+                    assert!(within(pointer.cast(), output.h_length as usize));
+                }
+            }
+        }
+    }
+    (rc, observed_errno, error, unsafe { host_answer(result) })
+}
+
+fn nonreentrant_module_host(
+    host_provider: bool,
+    name: &CStr,
+    family: c_int,
+) -> (c_int, c_int, Option<HostAnswer>) {
+    unsafe extern "C" {
+        #[link_name = "gethostbyname2"]
+        fn host_name(name: *const c_char, family: c_int) -> *mut libc::hostent;
+        #[link_name = "__h_errno_location"]
+        fn host_error() -> *mut c_int;
+    }
+    assert_ne!(
+        host_name as *const (),
+        frankenlibc_abi::unistd_abi::gethostbyname2 as *const ()
+    );
+    let (errno, error) = unsafe {
+        if host_provider {
+            (libc::__errno_location(), host_error())
+        } else {
+            (
+                frankenlibc_abi::errno_abi::__errno_location(),
+                frankenlibc_abi::resolv_abi::__h_errno_location(),
+            )
+        }
+    };
+    unsafe {
+        *errno = 619;
+        *error = 811;
+    }
+    let result = unsafe {
+        if host_provider {
+            host_name(name.as_ptr(), family)
+        } else {
+            frankenlibc_abi::unistd_abi::gethostbyname2(name.as_ptr(), family).cast()
+        }
+    };
+    let observed_errno = unsafe { *errno };
+    let observed_error = unsafe { *error };
+    (observed_errno, observed_error, unsafe {
+        host_answer(result)
+    })
+}
+
 fn assert_module_hosts(include_ipv6: bool, has_canonp: bool) {
+    unsafe extern "C" {
+        fn __nss_configure_lookup(database: *const c_char, sources: *const c_char) -> c_int;
+    }
+    assert_ne!(
+        __nss_configure_lookup as *const (),
+        frankenlibc_abi::glibc_internal_abi::__nss_configure_lookup as *const ()
+    );
+    let service = std::env::var(CHILD_ENV).unwrap();
+    let has_name2 = service != "fltesthostlegacy";
+    let sources = CString::new(service).unwrap();
+    assert_eq!(
+        unsafe { __nss_configure_lookup(c"hosts".as_ptr(), sources.as_ptr()) },
+        0
+    );
     let v4: [IpAddr; 2] = [
         Ipv4Addr::new(192, 0, 2, 41).into(),
         Ipv4Addr::new(192, 0, 2, 42).into(),
@@ -1256,51 +2286,59 @@ fn assert_module_hosts(include_ipv6: bool, has_canonp: bool) {
         }
         for name in ["fltest-alias", "fltest-large"] {
             let name_c = CString::new(name).unwrap();
-            let answer = unsafe {
-                host_answer(
-                    frankenlibc_abi::unistd_abi::gethostbyname2(name_c.as_ptr(), family).cast(),
-                )
-            }
-            .expect("module host must be visible through gethostbyname2");
-            assert_eq!(answer.name, b"fltest-host.example");
-            assert_eq!(answer.addresses, addresses);
-            assert_eq!(
-                answer.aliases[..2],
-                [b"fltest-alias".to_vec(), b"fltest-short".to_vec()]
-            );
+            let mut aliases = vec![b"fltest-alias".to_vec(), b"fltest-short".to_vec()];
             if name == "fltest-large" {
-                assert_eq!(answer.aliases.len(), 3);
-                assert_eq!(answer.aliases[2], vec![b'a'; 3072]);
+                aliases.push(vec![b'a'; 3072]);
+            }
+            let answer = HostAnswer {
+                name: b"fltest-host.example".to_vec(),
+                aliases,
+                addresses: addresses.to_vec(),
+            };
+            let measured = nonreentrant_module_host(true, &name_c, family);
+            let actual = nonreentrant_module_host(false, &name_c, family);
+            assert_eq!(actual, measured, "gethostbyname2 {name} family={family}");
+            if !has_name2 {
+                assert_eq!(actual, (619, -1, None));
+            } else if name == "fltest-large" {
+                // This wrapper owns 1024 bytes but cannot reinterpret the
+                // provider's TRY_AGAIN as NETDB_INTERNAL buffer exhaustion.
+                assert_eq!(actual, (libc::EAGAIN, 2, None));
             } else {
-                assert_eq!(answer.aliases.len(), 2);
+                assert_eq!((actual.0, actual.1), (0, 811));
+                assert_eq!(actual.2.as_ref(), Some(&answer));
+            }
+            if family == libc::AF_INET {
+                // The independent owned-scratch legacy path still exercises
+                // large successful records and every alias byte.
+                let owned = unsafe {
+                    host_answer(frankenlibc_abi::resolv_abi::gethostbyname(name_c.as_ptr()).cast())
+                };
+                assert_eq!(owned.as_ref(), Some(&answer));
             }
             let addrinfo = named_addresses(name, family, 0).unwrap();
             assert_eq!(addrinfo.name, b"fltest-host.example");
             assert_eq!(addrinfo.addresses, addresses);
 
-            for len in [8usize, 8192] {
-                let mut host: libc::hostent = unsafe { std::mem::zeroed() };
-                let mut result = std::ptr::null_mut();
-                let mut buffer = vec![0 as c_char; len];
-                let mut h_errno = -1;
-                let rc = unsafe {
-                    frankenlibc_abi::unistd_abi::gethostbyname2_r(
-                        name_c.as_ptr(),
-                        family,
-                        &mut host,
-                        buffer.as_mut_ptr(),
-                        buffer.len(),
-                        &mut result,
-                        &mut h_errno,
-                    )
-                };
+            for len in [8usize, 1024, 8192] {
+                let query = ReentrantModuleHost::Name(&name_c, family);
+                let measured = reentrant_module_host(true, query, len);
+                let actual = reentrant_module_host(false, query, len);
+                assert_eq!(
+                    actual, measured,
+                    "forward {name} family={family} capacity={len}"
+                );
                 if len == 8 {
-                    assert_eq!(rc, libc::ERANGE);
-                    assert!(result.is_null());
+                    assert_eq!(actual, (libc::ERANGE, libc::ERANGE, -1, None));
+                } else if !has_name2 {
+                    // A public name2 operation must not silently select a
+                    // different callback from a legacy name1-only module.
+                    assert_eq!(actual, (619, 619, -1, None));
+                } else if len == 1024 && name == "fltest-large" {
+                    assert_eq!(actual, (libc::EAGAIN, libc::EAGAIN, 2, None));
                 } else {
-                    assert_eq!(rc, 0);
-                    assert_eq!(h_errno, 0);
-                    assert_eq!(unsafe { host_answer(result) }.as_ref(), Some(&answer));
+                    assert_eq!((actual.0, actual.1, actual.2), (0, 0, 0));
+                    assert_eq!(actual.3.as_ref(), Some(&answer));
                 }
             }
         }
@@ -1334,36 +2372,37 @@ fn assert_module_hosts(include_ipv6: bool, has_canonp: bool) {
             } else {
                 assert_eq!(legacy.aliases.len(), 2);
             }
-            for len in [8usize, 8192] {
-                let mut host: libc::hostent = unsafe { std::mem::zeroed() };
-                let mut result: *mut c_void = std::ptr::null_mut();
-                let mut buffer = vec![0 as c_char; len];
-                let mut h_errno = -1;
-                let rc = unsafe {
-                    frankenlibc_abi::inet_abi::gethostbyaddr_r(
-                        bytes.as_ptr().cast(),
-                        bytes.len() as libc::socklen_t,
-                        family,
-                        (&mut host as *mut libc::hostent).cast(),
-                        buffer.as_mut_ptr(),
-                        buffer.len(),
-                        &mut result,
-                        &mut h_errno,
-                    )
-                };
-                if len == 8 {
-                    assert_eq!(rc, libc::ERANGE);
-                    assert!(result.is_null());
+            for len in [8usize, 1024, 8192] {
+                let query = ReentrantModuleHost::Address(&bytes, family);
+                let measured = reentrant_module_host(true, query, len);
+                let actual = reentrant_module_host(false, query, len);
+                assert_eq!(actual, measured, "reverse {address} capacity={len}");
+                if len == 8 || (len == 1024 && address == addresses[1]) {
+                    assert_eq!(actual, (libc::EAGAIN, libc::EAGAIN, 2, None));
                 } else {
-                    assert_eq!(rc, 0);
-                    assert_eq!(h_errno, 0);
-                    assert_eq!(
-                        unsafe { host_answer(result.cast()) }.as_ref(),
-                        Some(&legacy)
-                    );
+                    assert_eq!((actual.0, actual.1, actual.2), (0, 0, 0));
+                    assert_eq!(actual.3.as_ref(), Some(&legacy));
                 }
             }
         }
+    }
+
+    for (name, family, address) in [
+        (c"127.0.0.1", libc::AF_INET, IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        (c"::1", libc::AF_INET6, IpAddr::V6(Ipv6Addr::LOCALHOST)),
+    ] {
+        let measured = nonreentrant_module_host(true, name, family);
+        let actual = nonreentrant_module_host(false, name, family);
+        assert_eq!(actual, measured, "numeric gethostbyname2 {name:?}");
+        assert_eq!((actual.0, actual.1), (619, 811));
+        assert_eq!(
+            actual.2,
+            Some(HostAnswer {
+                name: name.to_bytes().to_vec(),
+                aliases: Vec::new(),
+                addresses: vec![address],
+            })
+        );
     }
 
     let name = CString::new("fltest-host").unwrap();
@@ -1564,38 +2603,40 @@ fn assert_hosts_policy(expected: &str) {
     let name = CString::new("shared-host").unwrap();
     let legacy =
         unsafe { host_answer(frankenlibc_abi::resolv_abi::gethostbyname(name.as_ptr()).cast()) };
-    let mut host: libc::hostent = unsafe { std::mem::zeroed() };
-    let mut result = std::ptr::null_mut();
-    let mut buffer = [0 as c_char; 8192];
-    let mut h_errno = -1;
-    let rc = unsafe {
-        frankenlibc_abi::unistd_abi::gethostbyname2_r(
-            name.as_ptr(),
-            libc::AF_INET6,
-            &mut host,
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut result,
-            &mut h_errno,
-        )
-    };
     let reverse_address = [192u8, 0, 2, 41];
-    let mut reverse_host: libc::hostent = unsafe { std::mem::zeroed() };
-    let mut reverse_result: *mut c_void = std::ptr::null_mut();
-    let mut reverse_buffer = [0 as c_char; 8192];
-    let mut reverse_h_errno = -1;
-    let reverse_rc = unsafe {
-        frankenlibc_abi::inet_abi::gethostbyaddr_r(
-            reverse_address.as_ptr().cast(),
-            reverse_address.len() as libc::socklen_t,
-            libc::AF_INET,
-            (&mut reverse_host as *mut libc::hostent).cast(),
-            reverse_buffer.as_mut_ptr(),
-            reverse_buffer.len(),
-            &mut reverse_result,
-            &mut reverse_h_errno,
-        )
-    };
+    let forward_query = ReentrantModuleHost::Name(&name, libc::AF_INET6);
+    let reverse_query = ReentrantModuleHost::Address(&reverse_address, libc::AF_INET);
+    let forward_call = reentrant_module_host(false, forward_query, 8192);
+    let reverse_call = reentrant_module_host(false, reverse_query, 8192);
+    let sources = std::env::var("FLTEST_HOST_SOURCES").unwrap();
+    if expected != "files" {
+        // These cases terminate in a module answer, an explicit status action
+        // or a missing callback. GNU need not see the controlled files fixture.
+        unsafe extern "C" {
+            fn __nss_configure_lookup(database: *const c_char, sources: *const c_char) -> c_int;
+        }
+        assert_ne!(
+            __nss_configure_lookup as *const (),
+            frankenlibc_abi::glibc_internal_abi::__nss_configure_lookup as *const ()
+        );
+        let selected = CString::new(sources.as_str()).unwrap();
+        assert_eq!(
+            unsafe { __nss_configure_lookup(c"hosts".as_ptr(), selected.as_ptr()) },
+            0
+        );
+        assert_eq!(
+            forward_call,
+            reentrant_module_host(true, forward_query, 8192),
+            "forward policy {sources}"
+        );
+        assert_eq!(
+            reverse_call,
+            reentrant_module_host(true, reverse_query, 8192),
+            "reverse policy {sources}"
+        );
+    }
+    let (rc, error, h_errno, result) = forward_call;
+    let (reverse_rc, reverse_error, reverse_h_errno, reverse_result) = reverse_call;
     match expected {
         "module" => {
             let answer = forward.unwrap();
@@ -1610,15 +2651,12 @@ fn assert_hosts_policy(expected: &str) {
             assert_eq!(reverse.unwrap(), b"fltest-host.example");
             assert_eq!(reverse_rc, 0);
             assert_eq!(
-                unsafe { host_answer(reverse_result.cast()) }.unwrap().name,
+                reverse_result.as_ref().unwrap().name,
                 b"fltest-host.example"
             );
             assert_eq!(legacy.unwrap().name, b"fltest-host.example");
             assert_eq!(rc, 0);
-            assert_eq!(
-                unsafe { host_answer(result) }.unwrap().name,
-                b"fltest-host.example"
-            );
+            assert_eq!(result.as_ref().unwrap().name, b"fltest-host.example");
         }
         "files" => {
             let answer = forward.unwrap();
@@ -1629,28 +2667,50 @@ fn assert_hosts_policy(expected: &str) {
             );
             assert_eq!(reverse.unwrap(), b"files-reverse");
             assert_eq!(reverse_rc, 0);
-            assert_eq!(
-                unsafe { host_answer(reverse_result.cast()) }.unwrap().name,
-                b"files-reverse"
-            );
+            assert_eq!(reverse_result.as_ref().unwrap().name, b"files-reverse");
             assert_eq!(legacy.unwrap().name, b"files-host");
             assert_eq!(rc, 0);
-            assert_eq!(unsafe { host_answer(result) }.unwrap().name, b"files-host");
+            assert_eq!(result.as_ref().unwrap().name, b"files-host");
         }
         "none" | "temporary" => {
             assert!(legacy.is_none());
-            assert!(result.is_null());
-            assert!(reverse_result.is_null(), "discarded module result leaked");
             if expected == "temporary" {
                 assert_eq!(forward, Err(libc::EAI_AGAIN));
                 assert_eq!(reverse, Err(libc::EAI_AGAIN));
-                assert_eq!(h_errno, 2);
-                assert_eq!(reverse_h_errno, 2);
-                assert_eq!(rc, libc::EAGAIN, "forward temporary return convention");
-                assert_eq!(reverse_rc, 0, "reverse errors are reported through h_errno");
+                assert_eq!(
+                    (rc, error, h_errno, result),
+                    (libc::EAGAIN, libc::EAGAIN, 2, None)
+                );
+                assert_eq!(
+                    (reverse_rc, reverse_error, reverse_h_errno, reverse_result),
+                    (libc::EAGAIN, libc::EAGAIN, 2, None)
+                );
             } else {
                 assert!(forward.is_err());
                 assert!(reverse.is_err());
+                if sources == "fltest [SUCCESS=continue] fltestmissing" {
+                    // Skipping an absent later callback preserves a real
+                    // reentrant success; it is not a negative provider answer.
+                    assert_eq!((rc, error, h_errno), (0, 0, 0));
+                    assert_eq!((reverse_rc, reverse_error, reverse_h_errno), (0, 0, 0));
+                    assert_eq!(result.as_ref().unwrap().name, b"fltest-host.example");
+                    assert_eq!(
+                        reverse_result.as_ref().unwrap().name,
+                        b"fltest-host.example"
+                    );
+                } else {
+                    let status = std::env::var("FLTEST_STATUS").unwrap();
+                    let wanted = match status.as_str() {
+                        "notfound" => (0, 0, 1),
+                        "unavail" => (libc::ENOENT, libc::ENOENT, 3),
+                        "" => (619, 619, -1), // missing initial module
+                        value => panic!("unexpected negative provider status: {value}"),
+                    };
+                    assert_eq!((rc, error, h_errno), wanted);
+                    assert_eq!((reverse_rc, reverse_error, reverse_h_errno), wanted);
+                    assert!(result.is_none());
+                    assert!(reverse_result.is_none(), "discarded module result leaked");
+                }
             }
         }
         value => panic!("unknown hosts policy result: {value}"),
@@ -1694,6 +2754,7 @@ fn hosts_modules_policy_order_statuses_and_files_isolation() {
         );
         child
             .env("FLTEST_STATUS", status)
+            .env("FLTEST_HOST_SOURCES", config)
             .env("FLTEST_HOST_EXPECTED", expected);
         run_child(child, &format!("hosts policy {index}: {config}"));
     }
@@ -2960,12 +4021,271 @@ fn service_enumeration_native_isolation(first: &EnumeratedService) {
     unsafe { u::endservent() };
 }
 
+/// Direct provider calls share GNU's file-reader contract, not the public NSS
+/// switch. Keep each provider in a fresh process with the same private file.
+fn service_files_keyed_transcript(host: bool) -> String {
+    type ByName = unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *mut c_void,
+        *mut c_char,
+        usize,
+        *mut c_int,
+    ) -> c_int;
+    type ByPort = unsafe extern "C" fn(
+        c_int,
+        *const c_char,
+        *mut c_void,
+        *mut c_char,
+        usize,
+        *mut c_int,
+    ) -> c_int;
+    unsafe extern "C" {
+        #[link_name = "_nss_files_getservbyname_r"]
+        fn host_name(
+            name: *const c_char,
+            proto: *const c_char,
+            out: *mut c_void,
+            buf: *mut c_char,
+            len: usize,
+            error: *mut c_int,
+        ) -> c_int;
+        #[link_name = "_nss_files_getservbyport_r"]
+        fn host_port(
+            port: c_int,
+            proto: *const c_char,
+            out: *mut c_void,
+            buf: *mut c_char,
+            len: usize,
+            error: *mut c_int,
+        ) -> c_int;
+    }
+    use frankenlibc_abi::unistd_abi as u;
+    assert_ne!(
+        host_name as *const (),
+        u::_nss_files_getservbyname_r as *const ()
+    );
+    assert_ne!(
+        host_port as *const (),
+        u::_nss_files_getservbyport_r as *const ()
+    );
+    let (by_name, by_port): (ByName, ByPort) = if host {
+        (host_name, host_port)
+    } else {
+        (u::_nss_files_getservbyname_r, u::_nss_files_getservbyport_r)
+    };
+    let api = service_enumeration_api(host);
+    let mut transcript = String::new();
+    for (name, port, proto) in [
+        (c"http", None, Some(c"tcp")),
+        (c"www", None, None),
+        (c"HTTP", None, Some(c"tcp")),
+        (c"http", None, Some(c"TCP")),
+        (c"http", None, Some(c"")),
+        (c"hex", None, Some(c"tcp")),
+        (c"octal", None, None),
+        (c"negative", None, None),
+        (c"noprot", None, None),
+        (c"badnoprot", None, None),
+        (c"wrap", None, None),
+        (c"overflow", None, None),
+        (c"fltest-service", None, None),
+        (c"missing", None, None),
+        (c"", None, None),
+        (c"port80", Some(c_int::from(80u16.to_be())), Some(c"tcp")),
+        (c"port53", Some(c_int::from(53u16.to_be())), None),
+        (c"wideport", Some(c_int::from(80u16.to_be()) + 65536), None),
+        (c"negativeport", Some(-1), None),
+    ] {
+        for offset in [0, 1, 7] {
+            for capacity in [
+                0, 1, 2, 3, 16, 32, 39, 40, 47, 48, 55, 56, 63, 64, 128, 256, 4096,
+            ] {
+                for aliased_error in [false, true] {
+                    let mut storage = vec![0x5au8; capacity + 16];
+                    let buffer = unsafe { storage.as_mut_ptr().add(offset).cast::<c_char>() };
+                    let mut output: libc::servent = unsafe { std::mem::zeroed() };
+                    let mut error = 717;
+                    let errno = unsafe { (api.error)() };
+                    unsafe { *errno = 731 };
+                    let errnop = if aliased_error { errno } else { &mut error };
+                    let proto = proto.map_or(std::ptr::null(), CStr::as_ptr);
+                    let status = unsafe {
+                        if let Some(port) = port {
+                            by_port(
+                                port,
+                                proto,
+                                (&raw mut output).cast(),
+                                buffer,
+                                capacity,
+                                errnop,
+                            )
+                        } else {
+                            by_name(
+                                name.as_ptr(),
+                                proto,
+                                (&raw mut output).cast(),
+                                buffer,
+                                capacity,
+                                errnop,
+                            )
+                        }
+                    };
+                    let (global_error, provider_error) = unsafe { (*errno, *errnop) };
+                    let answer = if status == 1 {
+                        unsafe {
+                            enumerated_service(
+                                (&raw mut output).cast(),
+                                Some((buffer as usize, buffer as usize + capacity)),
+                            )
+                        }
+                    } else {
+                        None
+                    };
+                    assert!(storage[..offset].iter().all(|byte| *byte == 0x5a));
+                    assert!(
+                        storage[offset + capacity..]
+                            .iter()
+                            .all(|byte| *byte == 0x5a)
+                    );
+                    writeln!(
+                        transcript,
+                        "{name:?} {port:?} {offset} {capacity} {aliased_error}: {status} {global_error} {provider_error} {answer:?}",
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    transcript
+}
+
+/// Exercise public NSS dispatch with the same mounted files used by the
+/// direct-provider oracle. The row before a hit may decide the return code.
+fn public_files_services_transcript(host: bool) -> String {
+    unsafe extern "C" {
+        fn getservbyname_r(
+            name: *const c_char,
+            proto: *const c_char,
+            out: *mut libc::servent,
+            buf: *mut c_char,
+            len: usize,
+            result: *mut *mut libc::servent,
+        ) -> c_int;
+        fn getservbyport_r(
+            port: c_int,
+            proto: *const c_char,
+            out: *mut libc::servent,
+            buf: *mut c_char,
+            len: usize,
+            result: *mut *mut libc::servent,
+        ) -> c_int;
+        fn __nss_configure_lookup(database: *const c_char, sources: *const c_char) -> c_int;
+    }
+    use frankenlibc_abi::{glibc_internal_abi as g, inet_abi};
+    let configure = if host {
+        __nss_configure_lookup
+    } else {
+        g::__nss_configure_lookup
+    };
+    assert_eq!(
+        unsafe { configure(c"services".as_ptr(), c"files".as_ptr()) },
+        0
+    );
+    let mut transcript = String::new();
+    for (name, port, proto) in [
+        (c"http", None, c"tcp"),
+        (c"www", None, c"tcp"),
+        (c"HTTP", None, c"tcp"),
+        (c"http", None, c"TCP"),
+        (c"missing", None, c"tcp"),
+        (c"port80", Some(c_int::from(80u16.to_be())), c"tcp"),
+        (c"wide", Some(c_int::from(80u16.to_be()) + 65536), c"tcp"),
+    ] {
+        for (capacity, offset) in [(1, 0), (32, 0), (48, 1), (64, 0), (4096, 7)] {
+            let mut bytes = vec![0xabu8; capacity + 16];
+            let buf = unsafe { bytes.as_mut_ptr().add(offset).cast::<c_char>() };
+            let mut out: libc::servent = unsafe { std::mem::zeroed() };
+            let mut result: *mut libc::servent = std::ptr::dangling_mut();
+            let rc = unsafe {
+                match (host, port) {
+                    (true, Some(p)) => getservbyport_r(
+                        p,
+                        proto.as_ptr(),
+                        &mut out,
+                        buf,
+                        capacity,
+                        &mut result,
+                    ),
+                    (true, None) => getservbyname_r(
+                        name.as_ptr(),
+                        proto.as_ptr(),
+                        &mut out,
+                        buf,
+                        capacity,
+                        &mut result,
+                    ),
+                    (false, Some(p)) => inet_abi::getservbyport_r(
+                        p,
+                        proto.as_ptr(),
+                        (&raw mut out).cast(),
+                        buf,
+                        capacity,
+                        (&raw mut result).cast(),
+                    ),
+                    (false, None) => inet_abi::getservbyname_r(
+                        name.as_ptr(),
+                        proto.as_ptr(),
+                        (&raw mut out).cast(),
+                        buf,
+                        capacity,
+                        (&raw mut result).cast(),
+                    ),
+                }
+            };
+            let record = if result.is_null() {
+                None
+            } else {
+                assert_eq!(result, &raw mut out);
+                assert_eq!(rc, 0);
+                unsafe {
+                    enumerated_service(result.cast(), Some((buf as usize, buf as usize + capacity)))
+                }
+            };
+            assert!(bytes[..offset]
+                .iter()
+                .chain(&bytes[offset + capacity..])
+                .all(|&b| b == 0xab));
+            writeln!(transcript, "{name:?} {port:?} {proto:?} {capacity}/{offset} {rc} {record:?}").unwrap();
+        }
+    }
+    transcript
+}
+
 #[test]
 fn services_enumeration_files_retry_and_provider_isolation() {
     const TEST: &str = "services_enumeration_files_retry_and_provider_isolation";
     if std::env::var_os(CHILD_ENV).is_some() {
         use frankenlibc_abi::glibc_internal_abi as g;
         unsafe { libc::alarm(30) };
+        if let Some(provider) = std::env::var_os("FLTEST_SERVICES_KEYED_ORACLE") {
+            let host = provider == "host";
+            if !host {
+                assert_eq!(
+                    unsafe {
+                        g::__nss_configure_lookup(c"services".as_ptr(), c"fltest".as_ptr())
+                    },
+                    0
+                );
+            }
+            println!(
+                "FILES_SERVICES_BEGIN\n{}{}FILES_SERVICES_END",
+                service_files_keyed_transcript(host),
+                public_files_services_transcript(host)
+            );
+            unsafe { libc::alarm(0) };
+            return;
+        }
         let api = service_enumeration_api(false);
         let mut raw: libc::servent = unsafe { std::mem::zeroed() };
         let mut storage = vec![0 as c_char; 16384];
@@ -3018,7 +4338,9 @@ fn services_enumeration_files_retry_and_provider_isolation() {
         assert_eq!(unsafe { (api.files_set)(0) }, 1);
         error = 717;
         assert_eq!(
-            unsafe { (api.files_get)((&raw mut raw).cast(), storage.as_mut_ptr(), 1, &mut error) },
+            unsafe {
+                (api.files_get)((&raw mut raw).cast(), storage.as_mut_ptr(), 1, &mut error)
+            },
             -2
         );
         assert_eq!(error, libc::ERANGE);
@@ -3041,6 +4363,106 @@ fn services_enumeration_files_retry_and_provider_isolation() {
         assert_eq!(first.name.len(), 1800);
         assert_eq!(first.aliases.len(), 24);
         assert_eq!(error, 717);
+        // A direct keyed files query must bypass the configured fltest module
+        // without consuming the direct enumeration's next record.
+        for by_port in [false, true] {
+            error = 717;
+            unsafe { *(api.error)() = 731 };
+            let status = unsafe {
+                if by_port {
+                    frankenlibc_abi::unistd_abi::_nss_files_getservbyport_r(
+                        c_int::from(4501u16.to_be()),
+                        c"tcp".as_ptr(),
+                        (&raw mut raw).cast(),
+                        storage.as_mut_ptr(),
+                        storage.len(),
+                        &mut error,
+                    )
+                } else {
+                    frankenlibc_abi::unistd_abi::_nss_files_getservbyname_r(
+                        c"alias0".as_ptr(),
+                        c"tcp".as_ptr(),
+                        (&raw mut raw).cast(),
+                        storage.as_mut_ptr(),
+                        storage.len(),
+                        &mut error,
+                    )
+                }
+            };
+            assert_eq!((status, error, unsafe { *(api.error)() }), (1, 717, 731));
+            assert_eq!(
+                unsafe { enumerated_service((&raw mut raw).cast(), None) }.as_ref(),
+                Some(&first)
+            );
+        }
+        // Query arguments may point into the answer buffer that this call reuses.
+        error = 717;
+        unsafe { *(api.error)() = 731 };
+        let status = unsafe {
+            frankenlibc_abi::unistd_abi::_nss_files_getservbyname_r(
+                raw.s_name,
+                raw.s_proto,
+                (&raw mut raw).cast(),
+                storage.as_mut_ptr(),
+                storage.len(),
+                &mut error,
+            )
+        };
+        assert_eq!((status, error, unsafe { *(api.error)() }), (1, 717, 731));
+        assert_eq!(
+            unsafe { enumerated_service((&raw mut raw).cast(), None) }.as_ref(),
+            Some(&first)
+        );
+
+        // Keyed calls must leave the direct enumeration at its next record.
+        assert_eq!(
+            unsafe {
+                (api.files_get)(
+                    (&raw mut raw).cast(),
+                    storage.as_mut_ptr(),
+                    storage.len(),
+                    &mut error,
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe { enumerated_service((&raw mut raw).cast(), None) }
+                .unwrap()
+                .name,
+            b"second"
+        );
+
+        // Opening failures preserve errnop; failures while reading publish it.
+        // A zero-capacity query must still report an unavailable source first.
+        let source = PathBuf::from(std::env::var_os("FRANKENLIBC_SERVICES_PATH").unwrap());
+        let missing = source.with_file_name("services-missing");
+        for (path, capacity, expected_errno, expected_error) in [
+            (missing.as_path(), 0, libc::ENOENT, 717),
+            (missing.as_path(), storage.len(), libc::ENOENT, 717),
+            (source.parent().unwrap(), 3, libc::EISDIR, libc::EISDIR),
+        ] {
+            unsafe {
+                std::env::set_var("FRANKENLIBC_SERVICES_PATH", path);
+                *(api.error)() = 731;
+            }
+            error = 717;
+            let status = unsafe {
+                frankenlibc_abi::unistd_abi::_nss_files_getservbyname_r(
+                    c"http".as_ptr(),
+                    c"tcp".as_ptr(),
+                    (&raw mut raw).cast(),
+                    storage.as_mut_ptr(),
+                    capacity,
+                    &mut error,
+                )
+            };
+            assert_eq!(
+                (status, unsafe { *(api.error)() }, error),
+                (-1, expected_errno, expected_error)
+            );
+        }
+        unsafe { std::env::set_var("FRANKENLIBC_SERVICES_PATH", &source) };
         unsafe { (api.end)() };
         assert_eq!(
             unsafe { g::__nss_configure_lookup(c"services".as_ptr(), c"files".as_ptr()) },
@@ -3122,6 +4544,65 @@ fn services_enumeration_files_retry_and_provider_isolation() {
             .env("FLTEST_SERVICES_REPLACEMENT", &replacement)
             .env("FRANKENLIBC_MODE", mode);
         run_child(child, &format!("files service enumeration {mode}"));
+    }
+    let keyed = dir.join("services-keyed");
+    for (scenario, content) in [
+        ("grammar", "  http 80/tcp www # comment\ndns 53/udp domain\nhex 0x50/tcp aliashex\noctal 0100/tcp\nnegative -1/tcp\nnoprot 71\nbadnoprot 72 alias\nwrap 4294967296/tcp\noverflow 18446744073709551616/tcp\n".to_owned()),
+        (
+            "oversized-prefix",
+            format!(
+                "#{}\nother 12/tcp {}\nhttp 80/tcp www\n",
+                "c".repeat(1000),
+                "a".repeat(1000)
+            ),
+        ),
+        ("empty", String::new()),
+        (
+            "embedded-nul",
+            "http 80/tcp www\0ignored bytes\n".to_owned(),
+        ),
+    ] {
+        std::fs::write(&keyed, content).unwrap();
+        let mut expected: Option<String> = None;
+        for (provider, mode) in
+            [("host", "strict"), ("native", "strict"), ("native", "hardened")]
+        {
+            let mut child = sandboxed(&[("services", keyed.clone())], TEST)
+                .expect("direct services GNU oracle needs a private mount namespace");
+            child
+                .env(CHILD_ENV, "files-services")
+                .env("FLTEST_SERVICES_KEYED_ORACLE", provider)
+                .env("FRANKENLIBC_SERVICES_PATH", &keyed)
+                .env("LD_LIBRARY_PATH", &dir)
+                .env("FRANKENLIBC_MODE", mode);
+            let result = run_child(
+                child,
+                &format!("direct files services {scenario} {provider} {mode}"),
+            );
+            let stdout = String::from_utf8(result.stdout).unwrap();
+            let transcript = stdout
+                .split_once("FILES_SERVICES_BEGIN\n")
+                .unwrap()
+                .1
+                .split_once("FILES_SERVICES_END")
+                .unwrap()
+                .0;
+            if let Some(expected) = &expected {
+                let actual_rows = transcript.lines().collect::<Vec<_>>();
+                let expected_rows = expected.lines().collect::<Vec<_>>();
+                assert_eq!(actual_rows.len(), expected_rows.len());
+                for (index, (actual, expected)) in
+                    actual_rows.iter().zip(&expected_rows).enumerate()
+                {
+                    assert_eq!(
+                        actual, expected,
+                        "direct files services {scenario} {provider} {mode}, row {index}"
+                    );
+                }
+            } else {
+                expected = Some(transcript.to_owned());
+            }
+        }
     }
 }
 
@@ -3364,7 +4845,6 @@ fn protocols_lookups_match_glibc_module_policy() {
         unsafe { libc::alarm(20) };
         let api = protocol_api(host);
         let mut transcript = String::new();
-        let sources = std::env::var("FLTEST_PROTOCOL_SOURCES").unwrap();
         let queries = [
             ProtocolRequest::Name(c"tcp"),
             ProtocolRequest::Name(c"TCP"),
@@ -3389,33 +4869,15 @@ fn protocols_lookups_match_glibc_module_policy() {
             ProtocolRequest::Number(987654),
         ];
         for query in queries {
-            // Exact small-buffer behavior belongs to the selected module.
-            // Files keyed lookups retain their existing parsed index: GNU's
-            // sequential scan can exhaust a tiny buffer on an unrelated line.
-            let module_answer = match query {
-                ProtocolRequest::Name(name) => [
-                    c"tcp",
-                    c"fltest-protocol",
-                    c"fltest-proto",
-                    c"fltest-large-protocol",
-                    c"fltest-negative",
-                    c"fltest-wide",
-                    c"fltest-errno-success",
-                    c"fltest-errno-written",
-                ]
-                .contains(&name),
-                ProtocolRequest::Number(number) => matches!(number, 6 | 14501 | 14502 | -7 | 70000),
-                ProtocolRequest::Next => false,
-            };
-            let mut budgets = Vec::new();
-            if sources == "fltest" || (sources.starts_with("fltest ") && module_answer) {
-                budgets.extend([(Some(0), 0), (Some(7), 1)]);
-            }
-            if sources == "fltest" {
-                budgets.push((Some(96), 3));
-            }
-            budgets.extend([(Some(8192), 1), (None, 0)]);
-            for (capacity, offset) in budgets {
+            // An earlier files line can exhaust the buffer even on a missing
+            // key or before a later module would have supplied an answer.
+            for (capacity, offset) in [
+                (Some(0), 0),
+                (Some(7), 1),
+                (Some(96), 3),
+                (Some(8192), 1),
+                (None, 0),
+            ] {
                 writeln!(
                     transcript,
                     "{query:?} {capacity:?}/{offset} {:?}",
@@ -3466,7 +4928,7 @@ fn protocols_lookups_match_glibc_module_policy() {
                 .unwrap()
                 .0
                 .to_owned();
-            assert!((42..=105).contains(&transcript.lines().count()));
+            assert_eq!(transcript.lines().count(), 105);
             if sources == "fltest" {
                 assert!(
                     transcript.contains("number: 14501") && transcript.contains("number: 14502")
@@ -4686,6 +6148,1213 @@ fn hosts_enumeration_files_retry_provider_isolation_and_reentry() {
     }
 }
 
+#[repr(C)]
+struct NetworkRawRecord {
+    name: *mut c_char,
+    aliases: *mut *mut c_char,
+    family: c_int,
+    number: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NetworkRecord {
+    name: Vec<u8>,
+    family: c_int,
+    number: u32,
+    aliases: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NetworkRequest<'a> {
+    Name(&'a CStr),
+    Address(u32, c_int),
+    Next,
+}
+
+struct NetworkApi {
+    set: unsafe extern "C" fn(c_int),
+    end: unsafe extern "C" fn(),
+    get: unsafe extern "C" fn() -> *mut c_void,
+    get_r: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_char,
+        usize,
+        *mut *mut c_void,
+        *mut c_int,
+    ) -> c_int,
+    name: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    address: unsafe extern "C" fn(u32, c_int) -> *mut c_void,
+    name_r: unsafe extern "C" fn(
+        *const c_char,
+        *mut c_void,
+        *mut c_char,
+        usize,
+        *mut *mut c_void,
+        *mut c_int,
+    ) -> c_int,
+    address_r: unsafe extern "C" fn(
+        u32,
+        c_int,
+        *mut c_void,
+        *mut c_char,
+        usize,
+        *mut *mut c_void,
+        *mut c_int,
+    ) -> c_int,
+    error: unsafe extern "C" fn() -> *mut c_int,
+    resolver_error: unsafe extern "C" fn() -> *mut c_int,
+}
+
+fn network_api(host: bool) -> NetworkApi {
+    unsafe extern "C" {
+        #[link_name = "setnetent"]
+        fn host_set(stayopen: c_int);
+        #[link_name = "endnetent"]
+        fn host_end();
+        #[link_name = "getnetent"]
+        fn host_get() -> *mut c_void;
+        #[link_name = "getnetent_r"]
+        fn host_get_r(
+            output: *mut c_void,
+            buffer: *mut c_char,
+            capacity: usize,
+            result: *mut *mut c_void,
+            resolver_error: *mut c_int,
+        ) -> c_int;
+        #[link_name = "getnetbyname"]
+        fn host_name(name: *const c_char) -> *mut c_void;
+        #[link_name = "getnetbyaddr"]
+        fn host_address(number: u32, family: c_int) -> *mut c_void;
+        #[link_name = "getnetbyname_r"]
+        fn host_name_r(
+            name: *const c_char,
+            output: *mut c_void,
+            buffer: *mut c_char,
+            capacity: usize,
+            result: *mut *mut c_void,
+            resolver_error: *mut c_int,
+        ) -> c_int;
+        #[link_name = "getnetbyaddr_r"]
+        fn host_address_r(
+            number: u32,
+            family: c_int,
+            output: *mut c_void,
+            buffer: *mut c_char,
+            capacity: usize,
+            result: *mut *mut c_void,
+            resolver_error: *mut c_int,
+        ) -> c_int;
+        #[link_name = "__h_errno_location"]
+        fn host_resolver_error() -> *mut c_int;
+    }
+    use frankenlibc_abi::{errno_abi as e, resolv_abi as r, unistd_abi as u};
+    assert_ne!(host_name as *const (), u::getnetbyname as *const ());
+    assert_ne!(host_address_r as *const (), u::getnetbyaddr_r as *const ());
+    assert_ne!(host_get as *const (), u::getnetent as *const ());
+    assert_ne!(host_get_r as *const (), u::getnetent_r as *const ());
+    if host {
+        NetworkApi {
+            set: host_set,
+            end: host_end,
+            get: host_get,
+            get_r: host_get_r,
+            name: host_name,
+            address: host_address,
+            name_r: host_name_r,
+            address_r: host_address_r,
+            error: libc::__errno_location,
+            resolver_error: host_resolver_error,
+        }
+    } else {
+        NetworkApi {
+            set: u::setnetent,
+            end: u::endnetent,
+            get: u::getnetent,
+            get_r: u::getnetent_r,
+            name: u::getnetbyname,
+            address: u::getnetbyaddr,
+            name_r: u::getnetbyname_r,
+            address_r: u::getnetbyaddr_r,
+            error: e::__errno_location,
+            resolver_error: r::__h_errno_location,
+        }
+    }
+}
+
+unsafe fn network_record(
+    pointer: *mut c_void,
+    bounds: Option<(usize, usize)>,
+) -> Option<NetworkRecord> {
+    if pointer.is_null() {
+        return None;
+    }
+    // SAFETY: successful network calls publish the complete C netent layout.
+    let entry = unsafe { &*pointer.cast::<NetworkRawRecord>() };
+    let string = |pointer: *const c_char| {
+        assert!(!pointer.is_null());
+        if let Some((start, end)) = bounds {
+            let address = pointer as usize;
+            assert!(
+                (start..end).contains(&address),
+                "network string escaped caller buffer"
+            );
+            // SAFETY: the complete remaining range is inside the caller buffer.
+            let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), end - address) };
+            let length = bytes
+                .iter()
+                .position(|&byte| byte == 0)
+                .expect("terminated network string");
+            bytes[..length].to_vec()
+        } else {
+            // SAFETY: non-reentrant answers own terminated strings.
+            unsafe { CStr::from_ptr(pointer) }.to_bytes().to_vec()
+        }
+    };
+    assert!(!entry.aliases.is_null());
+    let mut aliases = Vec::new();
+    for index in 0..4096 {
+        let address = (entry.aliases as usize)
+            .checked_add(index * std::mem::size_of::<usize>())
+            .unwrap();
+        assert_eq!(address % std::mem::align_of::<usize>(), 0);
+        if let Some((start, end)) = bounds {
+            assert!(address >= start && address <= end);
+            assert!(std::mem::size_of::<usize>() <= end - address);
+        }
+        // SAFETY: caller-backed slots were bounded above; owned output follows
+        // the API's NULL-terminated alias-array contract.
+        let alias = unsafe { *(address as *const *const c_char) };
+        if alias.is_null() {
+            return Some(NetworkRecord {
+                name: string(entry.name),
+                family: entry.family,
+                number: entry.number,
+                aliases,
+            });
+        }
+        aliases.push(string(alias));
+    }
+    panic!("network alias array was not terminated");
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NetworkOutcome {
+    status: c_int,
+    error: c_int,
+    resolver_error: c_int,
+    global_resolver_error: c_int,
+    answer: Option<NetworkRecord>,
+}
+
+fn network_call(
+    api: &NetworkApi,
+    request: NetworkRequest<'_>,
+    capacity: Option<usize>,
+    offset: usize,
+) -> NetworkOutcome {
+    if let Some(capacity) = capacity {
+        let mut storage = RpcCallerBuffer([0x5a; 8192 + 16]);
+        assert!(offset + capacity <= storage.0.len());
+        let mut output: NetworkRawRecord = unsafe { std::mem::zeroed() };
+        let mut result = std::ptr::dangling_mut();
+        let mut resolver_error = 717;
+        let buffer = unsafe { storage.0.as_mut_ptr().add(offset).cast::<c_char>() };
+        unsafe {
+            *(api.error)() = 619;
+            *(api.resolver_error)() = 811;
+        }
+        // SAFETY: all outputs are complete, writable objects; the exact caller
+        // budget may be short or start at an unaligned byte address.
+        let status = unsafe {
+            match request {
+                NetworkRequest::Name(name) => (api.name_r)(
+                    name.as_ptr(),
+                    (&raw mut output).cast(),
+                    buffer,
+                    capacity,
+                    &mut result,
+                    &mut resolver_error,
+                ),
+                NetworkRequest::Address(number, family) => (api.address_r)(
+                    number,
+                    family,
+                    (&raw mut output).cast(),
+                    buffer,
+                    capacity,
+                    &mut result,
+                    &mut resolver_error,
+                ),
+                NetworkRequest::Next => (api.get_r)(
+                    (&raw mut output).cast(),
+                    buffer,
+                    capacity,
+                    &mut result,
+                    &mut resolver_error,
+                ),
+            }
+        };
+        let error = unsafe { *(api.error)() };
+        let global_resolver_error = unsafe { *(api.resolver_error)() };
+        assert!(
+            storage.0[..offset]
+                .iter()
+                .chain(&storage.0[offset + capacity..])
+                .all(|&byte| byte == 0x5a),
+            "network wrote outside the caller's buffer"
+        );
+        if !result.is_null() {
+            assert_eq!(result, (&raw mut output).cast());
+            assert_eq!(status, 0);
+        }
+        let answer =
+            unsafe { network_record(result, Some((buffer as usize, buffer as usize + capacity))) };
+        NetworkOutcome {
+            status,
+            error,
+            resolver_error,
+            global_resolver_error,
+            answer,
+        }
+    } else {
+        unsafe {
+            *(api.error)() = 619;
+            *(api.resolver_error)() = 811;
+        }
+        // SAFETY: names are live C strings and address keys contain scalars.
+        let result = unsafe {
+            match request {
+                NetworkRequest::Name(name) => (api.name)(name.as_ptr()),
+                NetworkRequest::Address(number, family) => (api.address)(number, family),
+                NetworkRequest::Next => (api.get)(),
+            }
+        };
+        let error = unsafe { *(api.error)() };
+        let resolver_error = unsafe { *(api.resolver_error)() };
+        NetworkOutcome {
+            status: 0,
+            error,
+            resolver_error,
+            global_resolver_error: resolver_error,
+            answer: unsafe { network_record(result, None) },
+        }
+    }
+}
+
+fn configure_networks(host: bool, sources: &CStr) {
+    unsafe extern "C" {
+        fn __nss_configure_lookup(database: *const c_char, sources: *const c_char) -> c_int;
+    }
+    let configure = if host {
+        __nss_configure_lookup
+    } else {
+        frankenlibc_abi::glibc_internal_abi::__nss_configure_lookup
+    };
+    assert_eq!(
+        unsafe { configure(c"networks".as_ptr(), sources.as_ptr()) },
+        0
+    );
+}
+
+#[test]
+fn networks_lookups_match_glibc_module_policy() {
+    const TEST: &str = "networks_lookups_match_glibc_module_policy";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let host = std::env::var("FLTEST_NETWORK_PROVIDER").unwrap() == "host";
+        let sources = std::env::var("FLTEST_NETWORK_SOURCES").unwrap();
+        configure_networks(host, &CString::new(sources.as_str()).unwrap());
+        unsafe { libc::alarm(20) };
+        let api = network_api(host);
+        let mut transcript = String::new();
+        let queries = [
+            NetworkRequest::Name(c"loopback"),
+            NetworkRequest::Name(c"LOOPBACK"),
+            NetworkRequest::Name(c"fltest-network"),
+            NetworkRequest::Name(c"fltest-net"),
+            NetworkRequest::Name(c"shared-network"),
+            NetworkRequest::Name(c"fltest-large-network"),
+            NetworkRequest::Name(c"missing-network"),
+            NetworkRequest::Name(c"fltest-again"),
+            NetworkRequest::Name(c"fltest-internal-again"),
+            NetworkRequest::Name(c"fltest-range-not-internal"),
+            NetworkRequest::Name(c"fltest-unavail"),
+            NetworkRequest::Name(c"fltest-unavail-range"),
+            NetworkRequest::Name(c"fltest-unavail-range-internal"),
+            NetworkRequest::Name(c"fltest-errno-none"),
+            NetworkRequest::Name(c"fltest-errno-again"),
+            NetworkRequest::Name(c"fltest-errno-unavail"),
+            NetworkRequest::Name(c"fltest-errno-success"),
+            NetworkRequest::Name(c"fltest-errno-written"),
+            NetworkRequest::Name(c"fltest-chain-success"),
+            NetworkRequest::Name(c"fltest-chain-notfound"),
+            NetworkRequest::Address(127, libc::AF_INET),
+            NetworkRequest::Address(0xdead_beef, libc::AF_INET),
+            NetworkRequest::Address(0xdead_beef, libc::AF_UNSPEC),
+            NetworkRequest::Address(0xfedc_ba98, libc::AF_INET),
+            NetworkRequest::Address(0xdead_beef, libc::AF_INET6),
+            NetworkRequest::Address(u32::MAX, libc::AF_INET),
+        ];
+        for query in queries {
+            let mut budgets = vec![(Some(8192), 1), (None, 0)];
+            // Native file parsers can need space for preceding unrelated
+            // lines. Compare tiny exact budgets where the module answers.
+            if sources == "fltest" {
+                budgets.splice(0..0, [(Some(0), 0), (Some(7), 1), (Some(96), 3)]);
+            }
+            for (capacity, offset) in budgets {
+                writeln!(
+                    transcript,
+                    "{query:?} {capacity:?}/{offset} {:?}",
+                    network_call(&api, query, capacity, offset)
+                )
+                .unwrap();
+            }
+        }
+        if sources == "fltest" {
+            let pointer_size = std::mem::size_of::<*mut c_char>();
+            let packed_size = 3 * pointer_size
+                + b"fltest-network\0".len()
+                + b"fltest-net\0".len()
+                + b"shared-network\0".len();
+            for offset in 0..pointer_size {
+                let needed = packed_size + (pointer_size - offset) % pointer_size;
+                let short = network_call(
+                    &api,
+                    NetworkRequest::Name(c"fltest-network"),
+                    Some(needed - 1),
+                    offset,
+                );
+                assert_eq!(
+                    (short.status, short.error, short.resolver_error),
+                    (libc::ERANGE, libc::ERANGE, -1)
+                );
+                assert!(short.answer.is_none());
+                let exact = network_call(
+                    &api,
+                    NetworkRequest::Name(c"fltest-network"),
+                    Some(needed),
+                    offset,
+                );
+                assert_eq!(
+                    (exact.status, exact.error, exact.resolver_error),
+                    (0, 0, 717)
+                );
+                assert_eq!(exact.answer.as_ref().unwrap().number, 0xdead_beef);
+                writeln!(transcript, "exact {needed}/{offset} {short:?} {exact:?}").unwrap();
+            }
+            let large = network_call(&api, NetworkRequest::Name(c"fltest-large-network"), None, 0);
+            assert_eq!(large.answer.as_ref().unwrap().aliases[2], vec![b'n'; 3072]);
+        }
+        println!("NETWORK_LOOKUP_BEGIN\n{transcript}NETWORK_LOOKUP_END");
+        unsafe { libc::alarm(0) };
+        return;
+    }
+
+    let dir = host_enumeration_scratch("network-lookups");
+    build_modules(&dir);
+    let cases = [
+        "fltest",
+        "files",
+        "fltest files",
+        "files fltest",
+        "fltest [SUCCESS=continue] files",
+        "fltest [SUCCESS=continue] fltestnoig",
+        "fltest [SUCCESS=continue] flmissing",
+        "fltest fltestnoig",
+        "fltest [SUCCESS=merge] files",
+        "fltest [NOTFOUND=return] files",
+        "fltest [TRYAGAIN=return] files",
+        "fltest [TRYAGAIN=continue] files",
+        "fltest [UNAVAIL=return] files",
+        "flmissing files",
+        "flmissing [UNAVAIL=return] files",
+        "fltest [TRYAGAIN=continue] flmissing",
+        "fltest [NOTFOUND=continue] flmissing",
+        "flmissing",
+        "compat files",
+    ];
+    let mut compared = 0;
+    for (index, sources) in cases.into_iter().enumerate() {
+        let mut oracle = None;
+        for (provider, mode) in [("host", "strict"), ("fl", "strict"), ("fl", "hardened")] {
+            let label = format!("network-lookup-{index}-{provider}-{mode}");
+            let mut child =
+                host_module_child(TEST, &dir, &format!("networks: {sources}\n"), &label);
+            child
+                .env("FLTEST_NETWORK_PROVIDER", provider)
+                .env("FLTEST_NETWORK_SOURCES", sources)
+                .env("FRANKENLIBC_MODE", mode)
+                .env_remove("FRANKENLIBC_NETWORKS_PATH")
+                .env_remove("LD_PRELOAD")
+                .env_remove("LD_AUDIT");
+            let output = run_child(child, &label);
+            let stdout = std::str::from_utf8(&output.stdout).unwrap();
+            let transcript = stdout
+                .split_once("NETWORK_LOOKUP_BEGIN\n")
+                .and_then(|(_, rest)| rest.split_once("NETWORK_LOOKUP_END"))
+                .map(|(text, _)| text)
+                .expect("executed network lookup transcript")
+                .to_owned();
+            assert!(transcript.lines().count() >= 48);
+            if sources == "fltest" {
+                assert!(
+                    transcript.contains("number: 3735928559")
+                        && transcript.contains("number: 4275878552"),
+                    "modules must preserve complete unsigned network numbers"
+                );
+            }
+            if let Some(expected) = &oracle {
+                assert_eq!(&transcript, expected, "{label}: sources={sources}");
+                compared += 1;
+            } else {
+                oracle = Some(transcript);
+            }
+        }
+    }
+    assert_eq!(compared, 38);
+    eprintln!("Network lookups: {compared} independent GNU/candidate process comparisons");
+}
+
+static NETWORK_REENTRY_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "C" fn network_lookup_reentry() -> c_int {
+    use frankenlibc_abi::unistd_abi as u;
+    NETWORK_REENTRY_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: this independent name lookup runs inside another name callback.
+    // The outer lookup must have released its mutable TLS storage borrow.
+    unsafe {
+        let result = u::getnetbyname(c"fltest-network".as_ptr()).cast::<NetworkRawRecord>();
+        if result.is_null() || (*result).number != 0xdead_beef {
+            return 1;
+        }
+    }
+    0
+}
+
+#[test]
+fn networks_runtime_policy_files_and_callback_isolation() {
+    const TEST: &str = "networks_runtime_policy_files_and_callback_isolation";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        use frankenlibc_abi::unistd_abi as u;
+        unsafe { libc::alarm(20) };
+        let api = network_api(false);
+        let files = NetworkRequest::Name(c"native-alias");
+        let initial = network_call(&api, files, Some(8192), 1);
+        assert_eq!(initial.answer.as_ref().unwrap().number, 0xabcd_ef01);
+        configure_networks(false, c"fltest");
+        assert!(network_call(&api, files, Some(8192), 1).answer.is_none());
+        assert_eq!(
+            network_call(&api, NetworkRequest::Name(c"fltest-net"), None, 0)
+                .answer
+                .as_ref()
+                .unwrap()
+                .number,
+            0xdead_beef
+        );
+
+        unsafe {
+            let previous =
+                u::getnetbyname(c"fltest-growing-key".as_ptr()).cast::<NetworkRawRecord>();
+            assert!(!previous.is_null());
+            // The key lives inside reusable output that must grow during the
+            // next lookup; it must be retained before any possible relocation.
+            let grown = u::getnetbyname((*previous).name);
+            assert_eq!(
+                network_record(grown, None).unwrap().aliases[2],
+                vec![b'n'; 3072]
+            );
+            let by_name = u::getnetbyname(c"fltest-network".as_ptr());
+            let before = network_record(by_name, None).unwrap();
+            let by_address = u::getnetbyaddr(0xfedc_ba98, libc::AF_INET);
+            assert_eq!(
+                network_record(by_address, None).unwrap().number,
+                0xfedc_ba98
+            );
+            assert_eq!(network_record(by_name, None).unwrap(), before);
+        }
+
+        let mut output: NetworkRawRecord = unsafe { std::mem::zeroed() };
+        let mut storage = RpcCallerBuffer([0x5a; 8192 + 16]);
+        let buffer = unsafe { storage.0.as_mut_ptr().add(1).cast::<c_char>() };
+        let mut error = 717;
+        let mut resolver_error = 811;
+        // Direct files providers must never inherit public module overrides.
+        unsafe {
+            *(api.error)() = 619;
+            assert_eq!(
+                u::_nss_files_getnetbyname_r(
+                    c"native-alias".as_ptr(),
+                    (&raw mut output).cast(),
+                    buffer,
+                    8192,
+                    &mut error,
+                    &mut resolver_error,
+                ),
+                1
+            );
+            assert_eq!((*(api.error)(), error, resolver_error), (619, 717, 811));
+            assert_eq!(output.number, 0xabcd_ef01);
+            let record = network_record(
+                (&raw mut output).cast(),
+                Some((buffer as usize, buffer as usize + 8192)),
+            )
+            .unwrap();
+            assert_eq!(record.name, b"native-network");
+            assert_eq!(record.aliases, [b"native-alias".to_vec()]);
+            assert_eq!(
+                u::_nss_files_getnetbyaddr_r(
+                    0xabcd_ef01,
+                    libc::AF_INET,
+                    (&raw mut output).cast(),
+                    buffer,
+                    8192,
+                    &mut error,
+                    &mut resolver_error,
+                ),
+                1
+            );
+            assert_eq!(output.number, 0xabcd_ef01);
+            assert_eq!(
+                u::_nss_files_getnetbyname_r(
+                    c"fltest-net".as_ptr(),
+                    (&raw mut output).cast(),
+                    buffer,
+                    8192,
+                    &mut error,
+                    &mut resolver_error,
+                ),
+                0
+            );
+            assert_eq!((error, resolver_error), (717, 1));
+
+            u::setnetent(0);
+            let published = u::getnetent();
+            let before = network_record(published, None).unwrap();
+            assert_eq!(before.number, 0xdead_beef);
+            assert_eq!(before.name, b"fltest-net-small");
+            let keyed = network_call(&api, NetworkRequest::Name(c"fltest-large-network"), None, 0);
+            assert_eq!(keyed.answer.as_ref().unwrap().number, 0xfedc_ba98);
+            assert_eq!(network_record(published, None).unwrap(), before);
+            u::endnetent();
+        }
+
+        configure_networks(false, c"files");
+        assert_eq!(
+            network_call(&api, files, None, 0)
+                .answer
+                .as_ref()
+                .unwrap()
+                .number,
+            0xabcd_ef01
+        );
+        configure_rpc(false, c"flmissing");
+        assert_eq!(
+            network_call(&api, files, None, 0)
+                .answer
+                .as_ref()
+                .unwrap()
+                .number,
+            0xabcd_ef01
+        );
+        configure_networks(false, c"fltest");
+        unsafe {
+            let handle = libc::dlopen(c"libnss_fltest.so.2".as_ptr(), libc::RTLD_NOW);
+            assert!(!handle.is_null());
+            let symbol = libc::dlsym(handle, c"_nss_fltest_set_network_reentry".as_ptr());
+            assert!(!symbol.is_null());
+            let install: unsafe extern "C" fn(Option<unsafe extern "C" fn() -> c_int>) =
+                std::mem::transmute(symbol);
+            install(Some(network_lookup_reentry));
+            let nested = network_call(&api, NetworkRequest::Name(c"fltest-reentry"), None, 0);
+            assert_eq!(nested.answer.as_ref().unwrap().number, 0xdead_beef);
+            assert_eq!(
+                NETWORK_REENTRY_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+            install(None);
+            assert_eq!(libc::dlclose(handle), 0);
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let workers = (0..4)
+            .map(|index| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let number = if index % 2 == 0 {
+                        0xdead_beef
+                    } else {
+                        0xfedc_ba98
+                    };
+                    // SAFETY: each thread's non-reentrant answer must remain its
+                    // own while all other threads simultaneously retain answers.
+                    let result = unsafe { u::getnetbyaddr(number, libc::AF_INET) };
+                    assert!(!result.is_null());
+                    barrier.wait();
+                    let record = unsafe { network_record(result, None) }.unwrap();
+                    assert_eq!(record.number, number);
+                    if index % 2 != 0 {
+                        assert_eq!(record.aliases[2], vec![b'n'; 3072]);
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        unsafe { libc::alarm(0) };
+        return;
+    }
+    let dir = host_enumeration_scratch("network-isolation");
+    build_modules(&dir);
+    let path = dir.join("networks");
+    std::fs::write(
+        &path,
+        "native-network 171.205.239.1 native-alias\nsecond-network 10\n",
+    )
+    .unwrap();
+    for mode in ["strict", "hardened"] {
+        let mut child = host_module_child(TEST, &dir, "networks: files\n", mode);
+        child
+            .env("FRANKENLIBC_NETWORKS_PATH", &path)
+            .env("FRANKENLIBC_MODE", mode)
+            .env_remove("LD_PRELOAD")
+            .env_remove("LD_AUDIT");
+        run_child(
+            child,
+            &format!("networks files, overrides and callback isolation {mode}"),
+        );
+    }
+}
+
+static NETWORK_ENUM_REENTRY_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "C" fn network_enumeration_reentry() -> c_int {
+    use frankenlibc_abi::{errno_abi as e, unistd_abi as u};
+    NETWORK_ENUM_REENTRY_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut output: NetworkRawRecord = unsafe { std::mem::zeroed() };
+    let mut buffer = [0 as c_char; 1024];
+    let mut result = std::ptr::dangling_mut();
+    let mut resolver_error = 717;
+    // SAFETY: recursion must fail before borrowing the active traversal, while
+    // independent keyed lookup must remain callable from a module callback.
+    unsafe {
+        u::setnetent(0);
+        if *e::__errno_location() != libc::EDEADLK {
+            return 1;
+        }
+        if !u::getnetent().is_null() || *e::__errno_location() != libc::EDEADLK {
+            return 2;
+        }
+        if u::getnetent_r(
+            (&raw mut output).cast(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut result,
+            &mut resolver_error,
+        ) != libc::EDEADLK
+            || !result.is_null()
+            || resolver_error != 717
+        {
+            return 3;
+        }
+        u::endnetent();
+        if *e::__errno_location() != libc::EDEADLK {
+            return 4;
+        }
+        let keyed = u::getnetbyname(c"fltest-net".as_ptr()).cast::<NetworkRawRecord>();
+        if keyed.is_null() || (*keyed).number != 0xdead_beef {
+            return 5;
+        }
+    }
+    0
+}
+
+#[test]
+fn networks_enumeration_files_and_callback_isolation() {
+    const TEST: &str = "networks_enumeration_files_and_callback_isolation";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let dir = host_enumeration_scratch("network-enumeration-isolation");
+        build_modules(&dir);
+        let path = dir.join("networks");
+        let aliases = (0..24)
+            .map(|index| format!("files-alias-{index}"))
+            .collect::<Vec<_>>();
+        std::fs::write(
+            &path,
+            format!(
+                "{} 171.205.239.1 local-first {}\nfiles-second 10 local-second\n",
+                "f".repeat(1800),
+                aliases.join(" ")
+            ),
+        )
+        .unwrap();
+        for mode in ["strict", "hardened"] {
+            let mut child = host_module_child(TEST, &dir, "networks: fltest\n", mode);
+            child
+                .env("FRANKENLIBC_NETWORKS_PATH", &path)
+                .env("FRANKENLIBC_MODE", mode)
+                .env_remove("FLTEST_NETWORK_ENUM")
+                .env_remove("LD_PRELOAD")
+                .env_remove("LD_AUDIT");
+            let output = run_child(child, &format!("network enumeration isolation {mode}"));
+            assert!(String::from_utf8_lossy(&output.stdout).contains(
+                "Network files, buffer ownership, shared cursor and recursive provider isolation checked"
+            ));
+        }
+        return;
+    }
+    use frankenlibc_abi::unistd_abi as u;
+    unsafe { libc::alarm(20) };
+    let api = network_api(false);
+    configure_networks(false, c"fltest");
+    let mut output: NetworkRawRecord = unsafe { std::mem::zeroed() };
+    let mut storage = RpcCallerBuffer([0x5a; 8192 + 16]);
+    let buffer = unsafe { storage.0.as_mut_ptr().add(1).cast::<c_char>() };
+    let mut error = 717;
+    let mut resolver_error = 811;
+    unsafe {
+        assert_eq!(u::_nss_files_setnetent(0), 1);
+        assert_eq!(
+            u::_nss_files_getnetent_r(
+                (&raw mut output).cast(),
+                buffer,
+                8192,
+                &mut error,
+                &mut resolver_error,
+            ),
+            1
+        );
+        assert_eq!(output.number, 0xabcd_ef01);
+        let record = network_record(
+            (&raw mut output).cast(),
+            Some((buffer as usize, buffer as usize + 8192)),
+        )
+        .unwrap();
+        assert_eq!(record.name.len(), 1800);
+        assert_eq!(record.aliases.len(), 25);
+        // Public cleanup before initialization leaves direct-files state alone.
+        (api.end)();
+        assert_eq!(
+            u::_nss_files_getnetent_r(
+                (&raw mut output).cast(),
+                buffer,
+                8192,
+                &mut error,
+                &mut resolver_error,
+            ),
+            1
+        );
+        // GNU's networks-file parser left-aligns abbreviated octets; this
+        // differs from inet_network("10"), which returns the raw value 10.
+        assert_eq!(output.number, 0x0a00_0000);
+        assert_eq!(u::_nss_files_endnetent(), 1);
+
+        (api.set)(0);
+        let published = (api.get)();
+        let before = network_record(published, None).unwrap();
+        assert_eq!(before.name, b"fltest-net-small");
+        let keyed = network_call(&api, NetworkRequest::Name(c"fltest-large-network"), None, 0);
+        assert_eq!(keyed.answer.as_ref().unwrap().aliases[2], vec![b'n'; 3072]);
+        assert_eq!(network_record(published, None).unwrap(), before);
+        // Runtime policy changes affect the next rewind, not the leased image.
+        configure_networks(false, c"files");
+        let large = network_call(&api, NetworkRequest::Next, None, 0)
+            .answer
+            .unwrap();
+        assert_eq!(large.name, b"fltest-net-large");
+        assert_eq!(large.aliases[2], vec![b'n'; 3072]);
+        configure_networks(false, c"fltest");
+        (api.end)();
+    }
+
+    // A public files retry and direct provider call use the same pending row.
+    configure_networks(false, c"files");
+    unsafe { (api.set)(0) };
+    let short = network_call(&api, NetworkRequest::Next, Some(1), 1);
+    assert_eq!(
+        (
+            short.status,
+            short.error,
+            short.resolver_error,
+            short.global_resolver_error
+        ),
+        (libc::ERANGE, libc::ERANGE, 717, -1)
+    );
+    assert!(short.answer.is_none());
+    unsafe {
+        assert_eq!(
+            u::_nss_files_getnetent_r(
+                (&raw mut output).cast(),
+                buffer,
+                8192,
+                &mut error,
+                &mut resolver_error,
+            ),
+            1
+        );
+        assert_eq!(
+            output.number, 0xabcd_ef01,
+            "ERANGE must retain the first record"
+        );
+    }
+    let keyed = network_call(&api, NetworkRequest::Name(c"local-first"), None, 0);
+    assert_eq!(keyed.answer.unwrap().number, 0xabcd_ef01);
+    assert_eq!(
+        network_call(&api, NetworkRequest::Next, Some(8192), 1)
+            .answer
+            .unwrap()
+            .number,
+        0x0a00_0000
+    );
+    std::thread::spawn(|| unsafe { assert_eq!(u::_nss_files_endnetent(), 1) })
+        .join()
+        .unwrap();
+    assert_eq!(
+        network_call(&api, NetworkRequest::Next, Some(8192), 0)
+            .answer
+            .unwrap()
+            .number,
+        0xabcd_ef01
+    );
+    unsafe { (api.end)() };
+
+    configure_networks(false, c"fltest");
+    unsafe {
+        let handle = libc::dlopen(c"libnss_fltest.so.2".as_ptr(), libc::RTLD_NOW);
+        assert!(!handle.is_null());
+        let symbol = libc::dlsym(handle, c"_nss_fltest_set_network_enum_reentry".as_ptr());
+        assert!(!symbol.is_null());
+        let install: unsafe extern "C" fn(Option<unsafe extern "C" fn() -> c_int>) =
+            std::mem::transmute(symbol);
+        install(Some(network_enumeration_reentry));
+        (api.set)(0);
+        assert_eq!(
+            network_call(&api, NetworkRequest::Next, None, 0)
+                .answer
+                .unwrap()
+                .number,
+            0xdead_beef
+        );
+        assert_eq!(
+            network_call(&api, NetworkRequest::Next, None, 0)
+                .answer
+                .unwrap()
+                .number,
+            0xfedc_ba98
+        );
+        assert!(
+            network_call(&api, NetworkRequest::Next, None, 0)
+                .answer
+                .is_none()
+        );
+        assert_eq!(
+            NETWORK_ENUM_REENTRY_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        (api.end)();
+        install(None);
+        assert_eq!(libc::dlclose(handle), 0);
+    }
+
+    // Parallel consumers must collectively see each record once, through both
+    // module transitions and the native files cursor. Each answer is caller-owned.
+    for (sources, mut expected) in [
+        (
+            c"fltest fltestnoig",
+            vec![
+                b"fltest-net-small".to_vec(),
+                b"fltest-net-large".to_vec(),
+                b"fltestnoig-net-small".to_vec(),
+                b"fltestnoig-net-large".to_vec(),
+            ],
+        ),
+        (c"files", vec![vec![b'f'; 1800], b"files-second".to_vec()]),
+    ] {
+        configure_networks(false, sources);
+        unsafe { (api.set)(0) };
+        let start = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let workers = (0..3)
+            .map(|_| {
+                let start = std::sync::Arc::clone(&start);
+                std::thread::spawn(move || {
+                    let api = network_api(false);
+                    let mut names = Vec::new();
+                    start.wait();
+                    for _ in 0..8 {
+                        let answer = network_call(&api, NetworkRequest::Next, Some(8192), 1);
+                        if answer.status == libc::ENOENT {
+                            assert!(answer.answer.is_none());
+                            assert_eq!(answer.error, 619);
+                            return names;
+                        }
+                        assert_eq!(answer.status, 0);
+                        assert_eq!(answer.resolver_error, 717);
+                        names.push(
+                            answer
+                                .answer
+                                .expect("successful enumeration needs a record")
+                                .name,
+                        );
+                    }
+                    panic!("network enumeration repeated records without reaching EOF");
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut names = workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(names, expected);
+        std::thread::spawn(|| unsafe { u::setnetent(0) })
+            .join()
+            .unwrap();
+        assert!(
+            network_call(&api, NetworkRequest::Next, Some(8192), 1)
+                .answer
+                .is_some()
+        );
+        std::thread::spawn(|| unsafe { u::endnetent() })
+            .join()
+            .unwrap();
+    }
+    unsafe { libc::alarm(0) };
+    println!(
+        "Network files, buffer ownership, shared cursor and recursive provider isolation checked"
+    );
+}
+
+fn network_enumeration_transcript(api: &NetworkApi) -> String {
+    let mut transcript = String::new();
+    unsafe { (api.end)() };
+    for capacity in [0, 1, 7] {
+        writeln!(
+            transcript,
+            "implicit {capacity} {:?}",
+            network_call(api, NetworkRequest::Next, Some(capacity), 1)
+        )
+        .unwrap();
+    }
+    for index in 0..7 {
+        let answer = network_call(api, NetworkRequest::Next, Some(8192), index % 2);
+        let done = answer.answer.is_none();
+        writeln!(transcript, "implicit record {index} {answer:?}").unwrap();
+        if done {
+            break;
+        }
+    }
+    unsafe {
+        (api.end)();
+        *(api.error)() = 619;
+        (api.set)(1);
+    }
+    writeln!(transcript, "set stayopen errno {}", unsafe {
+        *(api.error)()
+    })
+    .unwrap();
+    for index in 0..7 {
+        let answer = network_call(api, NetworkRequest::Next, None, 0);
+        let done = answer.answer.is_none();
+        writeln!(transcript, "owned record {index} {answer:?}").unwrap();
+        if done {
+            break;
+        }
+    }
+    unsafe { (api.set)(0) };
+    for (label, capacity, offset) in [("short", 1, 0), ("retry", 8192, 1)] {
+        writeln!(
+            transcript,
+            "{label} {:?}",
+            network_call(api, NetworkRequest::Next, Some(capacity), offset)
+        )
+        .unwrap();
+    }
+    unsafe {
+        (api.end)();
+        (api.set)(0);
+    }
+    writeln!(
+        transcript,
+        "early end {:?}",
+        network_call(api, NetworkRequest::Next, Some(8192), 0)
+    )
+    .unwrap();
+    unsafe {
+        (api.end)();
+        (api.end)();
+    }
+    writeln!(
+        transcript,
+        "after end {:?}",
+        network_call(api, NetworkRequest::Next, Some(8192), 1)
+    )
+    .unwrap();
+    unsafe { (api.end)() };
+    transcript
+}
+
+#[test]
+fn networks_enumeration_matches_glibc_module_policy() {
+    const TEST: &str = "networks_enumeration_matches_glibc_module_policy";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        unsafe { libc::alarm(20) };
+        let host = std::env::var("FLTEST_NETWORK_PROVIDER").unwrap() == "host";
+        let sources = CString::new(std::env::var("FLTEST_NETWORK_SOURCES").unwrap()).unwrap();
+        configure_networks(host, &sources);
+        let api = network_api(host);
+        let mut transcript = network_enumeration_transcript(&api);
+        if sources.as_bytes() == b"fltest fltestnoig"
+            && std::env::var("FLTEST_NETWORK_ENUM").unwrap() == "normal"
+        {
+            // Each sequential read is on a new thread. The policy position
+            // must remain shared when exhaustion advances to the second module.
+            unsafe { (api.set)(0) };
+            for index in 0..6 {
+                let answer = std::thread::spawn(move || {
+                    network_call(&network_api(host), NetworkRequest::Next, Some(8192), 1)
+                })
+                .join()
+                .unwrap();
+                writeln!(transcript, "thread record {index} {answer:?}").unwrap();
+            }
+            std::thread::spawn(move || unsafe { (network_api(host).set)(0) })
+                .join()
+                .unwrap();
+            writeln!(
+                transcript,
+                "thread rewind {:?}",
+                network_call(&api, NetworkRequest::Next, Some(8192), 0)
+            )
+            .unwrap();
+            unsafe { (api.end)() };
+        }
+        println!("NETWORK_ENUM_BEGIN\n{transcript}NETWORK_ENUM_END");
+        unsafe { libc::alarm(0) };
+        return;
+    }
+
+    let dir = host_enumeration_scratch("network-enumeration");
+    build_modules(&dir);
+    let module = Command::new("cc")
+        .args([
+            "-O2",
+            "-fPIC",
+            "-shared",
+            "-DSERVICE=fltestgetonly",
+            "-DNO_NETWORK_SET",
+            "-DNO_NETWORK_END",
+        ])
+        .arg(repo_root().join("tests/integration/fixture_nss_module_lib.c"))
+        .arg("-o")
+        .arg(dir.join("libnss_fltestgetonly.so.2"))
+        .output()
+        .expect("build get-only network enumeration provider");
+    assert!(
+        module.status.success(),
+        "{}",
+        String::from_utf8_lossy(&module.stderr)
+    );
+    let cases = [
+        ("fltest", "normal"),
+        ("fltest fltestnoig", "normal"),
+        ("fltest [SUCCESS=continue] fltestnoig", "normal"),
+        ("fltest [SUCCESS=merge] fltestnoig", "normal"),
+        ("fltest [TRYAGAIN=continue] fltestnoig", "normal"),
+        ("fltest [NOTFOUND=return] fltestnoig", "normal"),
+        (
+            "fltest [SUCCESS=return NOTFOUND=return UNAVAIL=return TRYAGAIN=return] fltestnoig",
+            "normal",
+        ),
+        ("fltest [UNAVAIL=return] fltestnoig", "get-unavail"),
+        ("fltest [UNAVAIL=continue] fltestnoig", "get-unavail"),
+        ("fltest [TRYAGAIN=return] fltestnoig", "get-again"),
+        ("fltest [TRYAGAIN=continue] fltestnoig", "get-again"),
+        ("fltest [TRYAGAIN=return] fltestnoig", "get-quiet-again"),
+        ("fltest fltestnoig", "get-notfound"),
+        ("fltest [NOTFOUND=return] fltestnoig", "get-notfound"),
+        ("fltest fltestnoig", "get-return"),
+        ("fltest [!SUCCESS=continue] fltestnoig", "get-return"),
+        ("fltest fltestnoig", "set-unavail"),
+        ("fltest [UNAVAIL=return] fltestnoig", "set-unavail"),
+        ("fltest [TRYAGAIN=return] fltestnoig", "set-again"),
+        ("fltest [NOTFOUND=return] fltestnoig", "set-notfound"),
+        ("fltest fltestnoig", "set-return"),
+        ("flmissing fltest", "normal"),
+        ("flmissing", "normal"),
+        ("flmissing [UNAVAIL=return] fltest", "normal"),
+        ("fltestgetonly", "normal"),
+        ("fltestgetonly fltest", "normal"),
+        ("fltestgetonly [UNAVAIL=return] fltest", "normal"),
+        ("fltest fltestgetonly fltestnoig", "normal"),
+        ("fltest flmissing [UNAVAIL=return] fltestnoig", "normal"),
+        ("fltest", "get-success-quiet"),
+        ("fltest [TRYAGAIN=return] fltestnoig", "get-nomem-internal"),
+        ("fltest [TRYAGAIN=continue] fltestnoig", "get-io-internal"),
+        (
+            "fltest [TRYAGAIN=continue] fltestnoig",
+            "get-range-internal",
+        ),
+        ("fltest [TRYAGAIN=return] fltestnoig", "get-range-again"),
+        ("fltest [TRYAGAIN=continue] fltestnoig", "get-range-again"),
+        ("files", "normal"),
+        ("fltest files", "normal"),
+    ];
+    let mut compared = 0;
+    for (index, (sources, scenario)) in cases.into_iter().enumerate() {
+        let mut oracle = None;
+        for (provider, mode) in [("host", "strict"), ("fl", "strict"), ("fl", "hardened")] {
+            let label = format!("network-enum-{index}-{provider}-{mode}");
+            let mut child =
+                host_module_child(TEST, &dir, &format!("networks: {sources}\n"), &label);
+            child
+                .env("FLTEST_NETWORK_PROVIDER", provider)
+                .env("FLTEST_NETWORK_SOURCES", sources)
+                .env("FLTEST_NETWORK_ENUM", scenario)
+                .env("FLTEST_TRACE", "1")
+                .env("FRANKENLIBC_MODE", mode)
+                .env_remove("FRANKENLIBC_NETWORKS_PATH")
+                .env_remove("LD_PRELOAD")
+                .env_remove("LD_AUDIT");
+            let output = run_child(child, &label);
+            let stdout = std::str::from_utf8(&output.stdout).unwrap();
+            let transcript = stdout
+                .split_once("NETWORK_ENUM_BEGIN\n")
+                .and_then(|(_, rest)| rest.split_once("NETWORK_ENUM_END"))
+                .map(|(text, _)| text)
+                .expect("executed network enumeration transcript")
+                .to_owned();
+            assert!(transcript.lines().count() >= 10);
+            let lifecycle = String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .filter(|line| line.contains(":setnetent(") || line.contains(":endnetent("))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if sources == "fltest" && scenario == "normal" {
+                assert!(
+                    transcript.contains("number: 3735928559")
+                        && transcript.contains("number: 4275878552"),
+                    "small and complete large module records must be observed"
+                );
+                assert!(String::from_utf8_lossy(&output.stderr).contains("fltest:getnetent_r("));
+            }
+            if let Some(expected) = &oracle {
+                assert_eq!(
+                    &(transcript, lifecycle),
+                    expected,
+                    "{label}: {sources}, {scenario}"
+                );
+                compared += 1;
+            } else {
+                oracle = Some((transcript, lifecycle));
+            }
+        }
+    }
+    assert_eq!(compared, 74);
+    eprintln!("Network enumeration: {compared} independent GNU/candidate process comparisons");
+}
+
 // RPC has the same scalar field widths as protocols, but a separate public ABI
 // and different errno rules. Keep its provider pointers and result layout
 // explicit so a host/candidate comparison cannot call the same implementation.
@@ -5647,4 +8316,106 @@ fn rpc_native_isolation(path: &Path) {
         );
         unsafe { (api.end)() };
     });
+}
+
+#[test]
+fn ethers_lookups_match_glibc_module_policy() {
+    use frankenlibc_abi::unistd_abi as fl;
+    const TEST: &str = "ethers_lookups_match_glibc_module_policy";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        unsafe extern "C" {
+            fn ether_hostton(name: *const c_char, addr: *mut c_void) -> c_int;
+            fn ether_ntohost(name: *mut c_char, addr: *const c_void) -> c_int;
+            fn __nss_configure_lookup(db: *const c_char, sources: *const c_char) -> c_int;
+        }
+        let host = std::env::var("FLTEST_ETHER_PROVIDER").unwrap() == "host";
+        let policies = [
+            "fltest",
+            "fltestnoig fltest",
+            "fltest [SUCCESS=continue] fltestnoig",
+            "fltest [SUCCESS=merge] fltestnoig",
+            "fltest [SUCCESS=continue] flmissing",
+            "fltest [TRYAGAIN=return] fltestnoig",
+            "fltest [TRYAGAIN=continue] fltestnoig",
+            "flmissing [UNAVAIL=return] fltest",
+            "flmissing fltest",
+        ];
+        let configure = if host {
+            __nss_configure_lookup
+        } else {
+            frankenlibc_abi::glibc_internal_abi::__nss_configure_lookup
+        };
+        let forward = if host { ether_hostton } else { fl::ether_hostton };
+        let reverse = if host { ether_ntohost } else { fl::ether_ntohost };
+        println!("ETHER_BEGIN");
+        for policy in policies {
+            let sources = CString::new(policy).unwrap();
+            assert_eq!(unsafe { configure(c"ethers".as_ptr(), sources.as_ptr()) }, 0);
+            for name in [c"candidate", c"absent"] {
+                let mut address = [99u8; 6];
+                let rc = unsafe { forward(name.as_ptr(), address.as_mut_ptr().cast()) };
+                println!("{policy} forward {name:?} {rc} {address:?}");
+                if policy == "fltest" && name == c"candidate" {
+                    assert_eq!((rc, address), (0, [2, 9, 8, 7, 6, 5]));
+                }
+                if rc != 0 {
+                    assert_eq!(address, [99; 6]);
+                }
+            }
+            for first in [0u8, 1, 2] {
+                let address = [first; 6];
+                let mut name = [0 as c_char; 64];
+                name[0] = b'?' as c_char;
+                let rc = unsafe { reverse(name.as_mut_ptr(), address.as_ptr().cast()) };
+                let name = unsafe { CStr::from_ptr(name.as_ptr()) };
+                println!("{policy} reverse {first} {rc} {name:?}");
+                if policy == "fltest" && first == 0 {
+                    assert_eq!((rc, name), (0, c"fltest"));
+                }
+                if rc != 0 {
+                    assert_eq!(name, c"?");
+                }
+            }
+        }
+        println!("ETHER_END");
+        if !host {
+            // Only the candidate receives the malformed module result.
+            assert_eq!(unsafe { configure(c"ethers".as_ptr(), c"fltest".as_ptr()) }, 0);
+            let address = [3u8; 6];
+            let mut name = [b'?' as c_char; 64];
+            let rc = unsafe { reverse(name.as_mut_ptr(), address.as_ptr().cast()) };
+            let error = unsafe { *frankenlibc_abi::errno_abi::__errno_location() };
+            assert_eq!((rc, error), (-1, libc::EINVAL));
+            assert_eq!(name, [b'?' as c_char; 64]);
+
+            let address = [4u8; 6];
+            let rc = unsafe { reverse(name.as_mut_ptr(), address.as_ptr().cast()) };
+            assert_eq!(rc, 0);
+            assert_eq!(unsafe { CStr::from_ptr(name.as_ptr()) }, c"static-ether");
+        }
+        return;
+    }
+
+    let dir = host_enumeration_scratch("ethers-lookups");
+    build_modules(&dir);
+    let mut oracle = None;
+    for (provider, mode) in [("host", "strict"), ("fl", "strict"), ("fl", "hardened")] {
+        let label = format!("ethers-{provider}-{mode}");
+        let mut child = host_module_child(TEST, &dir, "", &label);
+        child
+            .env("FLTEST_ETHER_PROVIDER", provider)
+            .env("FRANKENLIBC_MODE", mode)
+            .env_remove("LD_PRELOAD")
+            .env_remove("LD_AUDIT");
+        let output = run_child(child, &label);
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        let (_, tail) = stdout.split_once("ETHER_BEGIN\n").expect("ethers child ran");
+        let (observations, _) = tail.split_once("ETHER_END").unwrap();
+        assert_eq!(observations.lines().count(), 45);
+        if let Some(expected) = &oracle {
+            assert_eq!(observations, expected, "{label}");
+        } else {
+            oracle = Some(observations.to_owned());
+        }
+    }
 }

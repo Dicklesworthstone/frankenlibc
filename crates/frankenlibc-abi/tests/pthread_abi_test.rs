@@ -1882,6 +1882,70 @@ mod barrier_generations {
     }
 
     #[test]
+    fn destroy_waits_for_released_participants() {
+        if !isolated_child("barrier_generations::destroy_waits_for_released_participants") {
+            return;
+        }
+        for shared in [false, true] {
+            for delay_serial in [false, true] {
+                let mut barrier = new_barrier(shared, 2);
+                let address = (&mut *barrier as *mut libc::pthread_barrier_t) as usize;
+                let ordinary = paused_wait(address, false);
+                assert!(matches!(
+                    next_progress(&ordinary.1),
+                    Progress::Paused(PthreadBarrierTestEvent::BeforeWait { .. })
+                ));
+                let serial = paused_wait(address, true);
+                assert!(matches!(
+                    next_progress(&serial.1),
+                    Progress::Paused(PthreadBarrierTestEvent::Arrived { last: true, .. })
+                ));
+                let (released, delayed) = if delay_serial {
+                    (ordinary, serial)
+                } else {
+                    (serial, ordinary)
+                };
+                released.2.send(()).unwrap();
+                let first = released.0.join().unwrap();
+
+                // One peer returned and the other was logically released, so
+                // destroy is legal. Keep the allocation live even if a broken
+                // implementation returns early, so the test can report it.
+                let (started_tx, started_rx) = mpsc::channel();
+                let (done_tx, done_rx) = mpsc::channel();
+                let destroyer = std::thread::spawn(move || {
+                    started_tx.send(()).unwrap();
+                    let rc = unsafe { pthread_barrier_destroy(address as *mut c_void) };
+                    done_tx.send(rc).unwrap();
+                });
+                started_rx.recv().unwrap();
+                let early = done_rx.recv_timeout(Duration::from_millis(100));
+                delayed.2.send(()).unwrap();
+                let second = delayed.0.join().unwrap();
+                destroyer.join().unwrap();
+                assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+                assert_eq!(done_rx.recv().unwrap(), 0);
+                let mut results = [first, second];
+                results.sort();
+                assert_eq!(results, [libc::PTHREAD_BARRIER_SERIAL_THREAD, 0]);
+
+                // Reinitialize exactly the old storage after destroy returns.
+                unsafe {
+                    assert_eq!(
+                        pthread_barrier_init(address as *mut c_void, ptr::null(), 1),
+                        0
+                    );
+                    assert_eq!(
+                        pthread_barrier_wait(address as *mut c_void),
+                        libc::PTHREAD_BARRIER_SERIAL_THREAD
+                    );
+                    assert_eq!(pthread_barrier_destroy(address as *mut c_void), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn delayed_notifier_cannot_release_later_cohorts() {
         if !isolated_child("barrier_generations::delayed_notifier_cannot_release_later_cohorts") {
             return;
@@ -2255,6 +2319,8 @@ struct SigqueueWaitCtx {
     ready: AtomicI32,
     wait_rc: AtomicI32,
     signal_code: AtomicI32,
+    sender_pid: AtomicI32,
+    sender_uid: AtomicU32,
     value_bits: AtomicUsize,
 }
 
@@ -2274,10 +2340,18 @@ unsafe extern "C" fn sigqueue_waiting_thread(arg: *mut c_void) -> *mut c_void {
     ctx.ready.store(1, Ordering::Release);
 
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let wait_rc = unsafe { libc::sigwaitinfo(&set, &mut info) };
+    let timeout = libc::timespec {
+        tv_sec: 5,
+        tv_nsec: 0,
+    };
+    let wait_rc = unsafe { libc::sigtimedwait(&set, &mut info, &timeout) };
     ctx.wait_rc.store(wait_rc, Ordering::Release);
     if wait_rc == libc::SIGUSR1 {
         ctx.signal_code.store(info.si_code, Ordering::Release);
+        ctx.sender_pid
+            .store(unsafe { info.si_pid() }, Ordering::Release);
+        ctx.sender_uid
+            .store(unsafe { info.si_uid() }, Ordering::Release);
         let value = unsafe { info.si_value() };
         ctx.value_bits
             .store(value.sival_ptr as usize, Ordering::Release);
@@ -2292,6 +2366,8 @@ fn sigqueue_live_thread_preserves_queued_value() {
             ready: AtomicI32::new(0),
             wait_rc: AtomicI32::new(i32::MIN),
             signal_code: AtomicI32::new(0),
+            sender_pid: AtomicI32::new(-1),
+            sender_uid: AtomicU32::new(u32::MAX),
             value_bits: AtomicUsize::new(0),
         };
         let mut thr: libc::pthread_t = 0;
@@ -2317,14 +2393,24 @@ fn sigqueue_live_thread_preserves_queued_value() {
             "target thread should block SIGUSR1 before queueing"
         );
 
-        let payload = 0x1234_5678usize;
+        let payload = 0x1234_5678_90ab_cdef_u64 as usize;
         let value = libc::sigval {
             sival_ptr: payload as *mut c_void,
         };
+        let errno_ptr = frankenlibc_abi::errno_abi::__errno_location();
+        let saved_errno = *errno_ptr;
+        *errno_ptr = libc::E2BIG;
+        let send_rc = pthread_sigqueue(thr, libc::SIGUSR1, value);
+        let send_errno = *errno_ptr;
+        *errno_ptr = saved_errno;
         assert_eq!(
-            pthread_sigqueue(thr, libc::SIGUSR1, value),
-            0,
+            send_rc, 0,
             "pthread_sigqueue should succeed for a live thread"
+        );
+        assert_eq!(
+            send_errno,
+            libc::E2BIG,
+            "pthread_sigqueue must preserve errno"
         );
         assert_eq!(pthread_join(thr, ptr::null_mut()), 0);
         assert_eq!(
@@ -2336,6 +2422,16 @@ fn sigqueue_live_thread_preserves_queued_value() {
             ctx.signal_code.load(Ordering::Acquire),
             libc::SI_QUEUE,
             "queued signal should preserve SI_QUEUE metadata"
+        );
+        assert_eq!(
+            ctx.sender_pid.load(Ordering::Acquire),
+            libc::getpid(),
+            "queued signal must identify the sending process"
+        );
+        assert_eq!(
+            ctx.sender_uid.load(Ordering::Acquire),
+            libc::getuid(),
+            "queued signal must identify the sender's real UID"
         );
         assert_eq!(
             ctx.value_bits.load(Ordering::Acquire),
@@ -4644,6 +4740,134 @@ fn tryjoin_np_on_finished_thread() {
             }
         }
     }
+}
+
+#[test]
+fn tryjoin_np_finished_before_kernel_exit_is_busy() {
+    use std::time::{Duration, Instant};
+
+    const CHILD: &str = "FRANKENLIBC_TRYJOIN_EXIT_CHILD";
+    const NAME: &str = "tryjoin_np_finished_before_kernel_exit_is_busy";
+    if std::env::var(CHILD).as_deref() != Ok(NAME) {
+        for mode in ["strict", "hardened"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD, NAME)
+                .env("FRANKENLIBC_MODE", mode)
+                .env_remove("LD_PRELOAD")
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success(), "{NAME}/{mode}: {status}");
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("{NAME}/{mode}: tryjoin blocked before kernel exit");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        return;
+    }
+
+    struct Probe {
+        tid: AtomicI32,
+        release: AtomicI32,
+    }
+    unsafe extern "C" fn finish_after_identity_check(raw: *mut c_void) -> *mut c_void {
+        // SAFETY: the creator retains this context until successful reaping.
+        let probe = unsafe { &*raw.cast::<Probe>() };
+        probe
+            .tid
+            .store(frankenlibc_core::syscall::sys_gettid(), Ordering::Release);
+        while probe.release.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        0x57usize as *mut c_void
+    }
+
+    let _guard = ThreadingForceNativeGuard {
+        previous: pthread_threading_swap_force_native_for_tests(),
+    };
+    // A failed assertion may leave the worker running until this isolated
+    // child exits. Retain its heap context on every failure path; reclaim it
+    // only after the successful join proves the worker has stopped using it.
+    let probe = Box::into_raw(Box::new(Probe {
+        tid: AtomicI32::new(0),
+        release: AtomicI32::new(0),
+    }));
+    let mut thread = 0;
+    assert_eq!(
+        unsafe {
+            pthread_create(
+                &mut thread,
+                ptr::null(),
+                Some(finish_after_identity_check),
+                probe.cast(),
+            )
+        },
+        0,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let tid = loop {
+        let tid = unsafe { (*probe).tid.load(Ordering::Acquire) };
+        if tid > 0 {
+            break tid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "native worker did not publish its TID"
+        );
+        std::thread::yield_now();
+    };
+    // The live worker cannot exit yet. The core identity lookup checks native
+    // registration and handle magic before admitting any raw field access.
+    let handle = frankenlibc_core::pthread::handle_for_tid(tid)
+        .expect("forced-native worker must own a registered ThreadHandle");
+    assert_eq!(handle as usize, thread as usize);
+    unsafe { (*probe).release.store(1, Ordering::Release) };
+    while unsafe { (*handle).tid.load(Ordering::Acquire) } != 0 {
+        assert!(Instant::now() < deadline, "native worker did not exit");
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        unsafe { (*handle).state.load(Ordering::Acquire) },
+        frankenlibc_core::pthread::THREAD_FINISHED,
+    );
+
+    // Replay FINISHED-before-clear-TID in the real unjoined control block.
+    // The kernel has released the word; only this test owns the joinable
+    // handle, so these stores cannot race an owner, joiner, or detach call.
+    unsafe { (*handle).tid.store(tid, Ordering::Release) };
+    let sentinel = 0xabcdusize as *mut c_void;
+    let mut result = sentinel;
+    let status = unsafe { pthread_tryjoin_np(thread, &mut result) };
+    if status == 0 {
+        // A successful join consumes the mapping. Never dereference it even
+        // if an incorrect implementation unexpectedly reaped it here.
+        panic!("tryjoin reaped a target before kernel clear-TID");
+    }
+    // Restore the real terminal state before assertions or final reaping.
+    let pending_tid = unsafe { (*handle).tid.swap(0, Ordering::AcqRel) };
+    let state = unsafe { (*handle).state.load(Ordering::Acquire) };
+    assert_eq!(status, libc::EBUSY);
+    assert_eq!(pending_tid, tid);
+    assert_eq!(state, frankenlibc_core::pthread::THREAD_FINISHED);
+    assert_eq!(result, sentinel, "busy tryjoin must not publish a result");
+    assert_eq!(unsafe { pthread_tryjoin_np(thread, &mut result) }, 0);
+    // SAFETY: successful reaping ended the worker's context borrow, and this
+    // raw pointer uniquely retains the allocation created above.
+    unsafe { drop(Box::from_raw(probe)) };
+    // The successful call freed the handle; only the opaque name remains.
+    assert_eq!(result, 0x57usize as *mut c_void);
+    assert_eq!(
+        unsafe { pthread_tryjoin_np(thread, ptr::null_mut()) },
+        libc::ESRCH
+    );
 }
 
 #[test]

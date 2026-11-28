@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fnmatch.h>
 #include <langinfo.h>
 #include <locale.h>
 #include <pthread.h>
@@ -212,6 +214,11 @@ static void named(void) {
     CHECK(strcmp(out, "lundi") == 0);
     CHECK(strcoll_l("\xc3\xa4", "z", de) < 0);
     CHECK(uselocale(de) == LC_GLOBAL_LOCALE);
+    struct dirent apple = {.d_name = "äpfel"}, zebra = {.d_name = "Zebra"};
+    const struct dirent *a = &apple, *z = &zebra;
+    CHECK(alphasort(&a, &z) < 0 && alphasort(&z, &a) > 0);
+    CHECK(rpmatch("ja") == 1 && rpmatch("Nein") == 0 && rpmatch("oui") == -1);
+    CHECK(rpmatch("1") == 1 && rpmatch("0") == 0 && rpmatch("") == -1);
     CHECK(strcmp(localeconv()->decimal_point, ",") == 0);
     CHECK(strcmp(nl_langinfo(DAY_2), "Montag") == 0);
     CHECK(strftime(out, sizeof out, "%A", &tm) == 6);
@@ -220,6 +227,10 @@ static void named(void) {
     CHECK(strcmp(nl_langinfo_l(DAY_2, fr), "lundi") == 0);
     CHECK(uselocale((locale_t)0) == de); /* _l calls must not leak a switch */
     CHECK(uselocale(LC_GLOBAL_LOCALE) == de);
+    CHECK(alphasort(&a, &z) > 0 && rpmatch("ja") == -1 && rpmatch("1") == -1);
+    CHECK(uselocale(fr) == LC_GLOBAL_LOCALE);
+    CHECK(rpmatch("oui") == 1 && rpmatch("Non") == 0 && rpmatch("ja") == -1);
+    CHECK(uselocale(LC_GLOBAL_LOCALE) == fr);
     locale_t mixed = newlocale(LC_TIME_MASK, "fr_FR.UTF-8", duplocale(de));
     CHECK(mixed);
     CHECK(strcmp(nl_langinfo_l(DAY_2, mixed), "lundi") == 0);
@@ -264,7 +275,8 @@ static wint_t (*wide_internal_tolower)(wint_t, locale_t);
 static int (*wide_internal_compare)(const wchar_t *, const wchar_t *, locale_t);
 static int (*wide_internal_ncompare)(const wchar_t *, const wchar_t *, size_t, locale_t);
 
-static void *wide_symbol(const char *expected, const char *name, const void *address) {
+static void *locale_symbol(const char *family, const char *expected,
+                           const char *name, const void *address) {
     struct stat wanted, actual;
     Dl_info info = {0};
     CHECK(stat(expected, &wanted) == 0);
@@ -272,10 +284,14 @@ static void *wide_symbol(const char *expected, const char *name, const void *add
     if (!symbol || !dladdr(symbol, &info) || !info.dli_fname ||
         stat(info.dli_fname, &actual) != 0 || wanted.st_dev != actual.st_dev ||
         wanted.st_ino != actual.st_ino) {
-        fprintf(stderr, "locale-wide:provider-mismatch:%s\n", name);
+        fprintf(stderr, "%s:provider-mismatch:%s\n", family, name);
         exit(86);
     }
     return symbol;
+}
+
+static void *wide_symbol(const char *expected, const char *name, const void *address) {
+    return locale_symbol("locale-wide", expected, name, address);
 }
 
 static void wide_provider(const char *expected) {
@@ -516,9 +532,10 @@ struct codec_case {
     const char *name;
     const char *codeset;
     size_t width;
+    unsigned char invalid_byte;
     const struct codec_vector *vectors;
     size_t count;
-    wchar_t last;
+    wchar_t middle, last;
     const char *text;
     const char *utf8;
 };
@@ -537,16 +554,52 @@ static const struct codec_vector gb18030_vectors[] = {
     {L'A', "A", 1}, {0x3042, "\xa4\xa2", 2}, {0x4e00, "\xd2\xbb", 2},
     {0x4e02, "\x81\x40", 2}, {0x1f600, "\x94\x39\xfc\x36", 4},
 };
+static const struct codec_vector big5_vectors[] = {
+    {0x4e2d, "\xa4\xa4", 2}, {0x6587, "\xa4\xe5", 2}, {0x20ac, "\xa3\xe1", 2},
+};
+static const struct codec_vector gbk_vectors[] = {
+    {0x4e2d, "\xd6\xd0", 2}, {0x4e02, "\x81\x40", 2}, {0x20ac, "\x80", 1},
+};
+static const struct codec_vector gb2312_vectors[] = {
+    {0x4e2d, "\xd6\xd0", 2}, {0x6587, "\xce\xc4", 2},
+};
+static const struct codec_vector euckr_vectors[] = {
+    {0xac00, "\xb0\xa1", 2}, {0xd55c, "\xc7\xd1", 2}, {0x20ac, "\xa2\xe6", 2},
+};
+static const struct codec_vector cp949_vectors[] = {
+    {0xac00, "\xb0\xa1", 2}, {0xac02, "\x81\x41", 2},
+};
+static const struct codec_vector cp932_vectors[] = {
+    {0x3042, "\x82\xa0", 2}, {0x8a9e, "\x8c\xea", 2}, {0xff71, "\xb1", 1},
+};
 static const struct codec_case codec_cases[] = {
-    {"ja_JP.SJIS", "SHIFT_JIS", 2, sjis_vectors,
-     sizeof sjis_vectors / sizeof *sjis_vectors, 0x4e00,
+    {"ja_JP.SJIS", "SHIFT_JIS", 2, 0xff, sjis_vectors,
+     sizeof sjis_vectors / sizeof *sjis_vectors, 0x3042, 0x4e00,
      "A\x82\xa0\x88\xea", "A\xe3\x81\x82\xe4\xb8\x80"},
-    {"ja_JP.EUC-JP", "EUC-JP", 3, eucjp_vectors,
-     sizeof eucjp_vectors / sizeof *eucjp_vectors, 0x4e02,
+    {"ja_JP.EUC-JP", "EUC-JP", 3, 0xff, eucjp_vectors,
+     sizeof eucjp_vectors / sizeof *eucjp_vectors, 0x3042, 0x4e02,
      "A\xa4\xa2\x8f\xb0\xa1", "A\xe3\x81\x82\xe4\xb8\x82"},
-    {"zh_CN.GB18030", "GB18030", 4, gb18030_vectors,
-     sizeof gb18030_vectors / sizeof *gb18030_vectors, 0x1f600,
+    {"zh_CN.GB18030", "GB18030", 4, 0xff, gb18030_vectors,
+     sizeof gb18030_vectors / sizeof *gb18030_vectors, 0x3042, 0x1f600,
      "A\xa4\xa2\x94\x39\xfc\x36", "A\xe3\x81\x82\xf0\x9f\x98\x80"},
+    {"zh_TW.BIG5", "BIG5", 2, 0xff, big5_vectors,
+     sizeof big5_vectors / sizeof *big5_vectors, 0x4e2d, 0x6587,
+     "A\xa4\xa4\xa4\xe5", "A\xe4\xb8\xad\xe6\x96\x87"},
+    {"zh_CN.GBK", "GBK", 2, 0xff, gbk_vectors,
+     sizeof gbk_vectors / sizeof *gbk_vectors, 0x4e2d, 0x4e02,
+     "A\xd6\xd0\x81\x40", "A\xe4\xb8\xad\xe4\xb8\x82"},
+    {"zh_CN.GB2312", "GB2312", 2, 0xff, gb2312_vectors,
+     sizeof gb2312_vectors / sizeof *gb2312_vectors, 0x4e2d, 0x6587,
+     "A\xd6\xd0\xce\xc4", "A\xe4\xb8\xad\xe6\x96\x87"},
+    {"ko_KR.EUC-KR", "EUC-KR", 2, 0xa0, euckr_vectors,
+     sizeof euckr_vectors / sizeof *euckr_vectors, 0xac00, 0xd55c,
+     "A\xb0\xa1\xc7\xd1", "A\xea\xb0\x80\xed\x95\x9c"},
+    {"ko_KR.CP949", "CP949", 2, 0xff, cp949_vectors,
+     sizeof cp949_vectors / sizeof *cp949_vectors, 0xac00, 0xac02,
+     "A\xb0\xa1\x81\x41", "A\xea\xb0\x80\xea\xb0\x82"},
+    {"ja_JP.WINDOWS-31J", "WINDOWS-31J", 2, 0xff, cp932_vectors,
+     sizeof cp932_vectors / sizeof *cp932_vectors, 0x3042, 0x8a9e,
+     "A\x82\xa0\x8c\xea", "A\xe3\x81\x82\xe8\xaa\x9e"},
 };
 
 /* GNU headers contain constant-argument inlines for these two APIs. Force
@@ -603,8 +656,11 @@ static void codec_scalars(const struct codec_case *test) {
         unsigned char byte = (unsigned char)v->bytes[0];
         /* The GNU btowc ABI preserves ASCII identity even for SHIFT_JIS's
          * yen/overline bytes; mbrtowc above uses their codeset mappings. */
-        CHECK(codec_btowc(byte) ==
-              (byte < 0x80 ? (wint_t)byte : v->length == 1 ? (wint_t)v->value : WEOF));
+        wint_t expected_byte = byte < 0x80 ? (wint_t)byte :
+            v->length == 1 ? (wint_t)v->value : WEOF;
+        if (!strcmp(test->codeset, "GBK") && byte >= 0x80)
+            expected_byte = WEOF;
+        CHECK(codec_btowc(byte) == expected_byte);
         for (size_t split = 1; split < v->length; ++split) {
             memset(&state, 0, sizeof state);
             value = 0xdddd;
@@ -634,13 +690,15 @@ static void codec_scalars(const struct codec_case *test) {
     CHECK(mbrtowc(NULL, NULL, 0, &state) == 0);
     CHECK(codec_btowc(EOF) == WEOF && codec_wctob(WEOF) == EOF);
     errno = 717;
-    CHECK(mbrtowc(&value, "\xff", 1, &state) == (size_t)-1 && errno == EILSEQ);
+    char invalid_byte = (char)test->invalid_byte;
+    CHECK(mbrtowc(&value, &invalid_byte, 1, &state) == (size_t)-1 && errno == EILSEQ);
     memset(&state, 0, sizeof state);
     char encoded[16];
     errno = 717;
     CHECK(wcrtomb(encoded, 0x110000, &state) == (size_t)-1 && errno == EILSEQ);
     memset(&state, 0, sizeof state);
-    const char *invalid = test->width == 2 ? "\x82\x00" :
+    const char invalid_pair[] = {test->text[1], 0};
+    const char *invalid = test->width == 2 ? invalid_pair :
                           test->width == 3 ? "\x8f\x00" : "\x81\x30\x00\x30";
     size_t length = test->width == 4 ? 4 : 2;
     errno = 717;
@@ -711,7 +769,7 @@ static void codec_guard_pages(const struct codec_case *test) {
     mapping[page - 1] = 0;
     CHECK(mbrtowc(&value, mapping + page - 1, (size_t)-1, &state) == 0);
     CHECK(value == 0 && mbsinit(&state));
-    mapping[page - 1] = (char)0xff;
+    mapping[page - 1] = (char)test->invalid_byte;
     value = 0xdddd;
     errno = 717;
     CHECK(mbrtowc(&value, mapping + page - 1, (size_t)-1, &state) == (size_t)-1);
@@ -719,7 +777,8 @@ static void codec_guard_pages(const struct codec_case *test) {
 
     /* These prefixes become invalid at byte two; no decoder may inspect the
      * inaccessible byte three even though the caller's bound is SIZE_MAX. */
-    const char *invalid = test->width == 2 ? "\x82\x00" :
+    const char invalid_pair[] = {test->text[1], 0};
+    const char *invalid = test->width == 2 ? invalid_pair :
                           test->width == 3 ? "\x8f\x00" : "\x81\x20";
     memcpy(mapping + page - 2, invalid, 2);
     memset(&state, 0, sizeof state);
@@ -736,7 +795,7 @@ static void codec_guard_pages(const struct codec_case *test) {
 }
 
 static void codec_bulk(const struct codec_case *test) {
-    wchar_t wide[] = {L'A', 0x3042, test->last, 0};
+    wchar_t wide[] = {L'A', test->middle, test->last, 0};
     wchar_t decoded[8] = {0};
     const size_t bytes = strlen(test->text);
     mbstate_t state = {0};
@@ -775,7 +834,7 @@ static void codec_bulk(const struct codec_case *test) {
 }
 
 static void codec_streams(const struct codec_case *test, locale_t selected) {
-    wchar_t wide[] = {L'A', 0x3042, test->last, 0};
+    wchar_t wide[] = {L'A', test->middle, test->last, 0};
     size_t bytes = strlen(test->text);
     locale_t utf8 = newlocale(LC_CTYPE_MASK, "C.UTF-8", (locale_t)0);
     CHECK(utf8);
@@ -850,6 +909,17 @@ static void multibyte(unsigned index, const char *provider) {
     CHECK(uselocale(selected) == LC_GLOBAL_LOCALE);
     CHECK(MB_CUR_MAX == test->width && !strcmp(setlocale(LC_CTYPE, NULL), "C"));
     codec_scalars(test);
+    if (!strcmp(test->codeset, "GBK")) {
+        /* GNU's GBK btowc accepts only ASCII. The ordinary decoder and
+         * reverse encoder both handle the Euro extension at byte 0x80. */
+        for (int byte = 0; byte <= 0xff; ++byte)
+            CHECK(codec_btowc(byte) == (byte < 0x80 ? (wint_t)byte : WEOF));
+        mbstate_t state = {0};
+        wchar_t euro = 0;
+        CHECK(mbrtowc(&euro, "\x80", 1, &state) == 1);
+        CHECK(euro == 0x20ac && mbsinit(&state));
+        CHECK(codec_wctob(euro) == 0x80);
+    }
     codec_guard_pages(test);
     codec_bulk(test);
     codec_streams(test, selected);
@@ -857,6 +927,64 @@ static void multibyte(unsigned index, const char *provider) {
     CHECK(MB_CUR_MAX == 1);
     freelocale(selected);
     printf("multibyte-%s: ok\n", test->codeset);
+}
+
+/* The global locale stays C while the thread selects each named decoder.
+ * Let GNU supply the return codes for malformed input and extended groups. */
+static void named_fnmatch(const char *provider) {
+    static const struct { const char *name; const void *address; } functions[] = {
+        {"fnmatch", (const void *)fnmatch}, {"newlocale", (const void *)newlocale},
+        {"setlocale", (const void *)setlocale}, {"uselocale", (const void *)uselocale},
+        {"freelocale", (const void *)freelocale}, {"nl_langinfo_l", (const void *)nl_langinfo_l},
+    };
+    for (size_t i = 0; i < sizeof functions / sizeof *functions; ++i)
+        locale_symbol("locale-fnmatch", provider, functions[i].name, functions[i].address);
+    CHECK(setlocale(LC_ALL, "C"));
+    for (size_t i = 0; i < 2; ++i) {
+        const struct codec_case *test = &codec_cases[i];
+        /* The final scalar in the fixed fixture is 2 bytes in SHIFT_JIS and
+         * 3 bytes in EUC-JP. No host conversion builds either operand. */
+        const char *unit = test->text + 3;
+        size_t width = strlen(unit);
+        CHECK(width >= 2 && width <= 3);
+        CHECK(fnmatch("?", unit, 0) == FNM_NOMATCH);
+        locale_t selected = newlocale(LC_CTYPE_MASK, test->name, (locale_t)0);
+        CHECK(selected);
+        codeset(selected, test->codeset);
+        CHECK(uselocale(selected) == LC_GLOBAL_LOCALE);
+        CHECK(fnmatch("?", unit, 0) == 0);
+        CHECK(fnmatch("????", unit, 0) == FNM_NOMATCH);
+        char bracket[16], nested[32], suffix[16], malformed[16], partial[4];
+        CHECK((size_t)snprintf(bracket, sizeof bracket, "[%s]", unit) < sizeof bracket);
+        CHECK((size_t)snprintf(nested, sizeof nested, "@(@(%s|x)|z)?", unit) < sizeof nested);
+        CHECK((size_t)snprintf(suffix, sizeof suffix, "%s!", unit) < sizeof suffix);
+        memcpy(malformed, unit, width);
+        malformed[width] = (char)test->invalid_byte;
+        malformed[width + 1] = '\0';
+        memcpy(partial, unit, width - 1);
+        partial[width - 1] = '\0';
+        const struct { const char *tag, *pattern, *text; int flags; } cases[] = {
+            {"two-wildcards", "??", unit, 0},
+            {"three-wildcards", "???", unit, 0},
+            {"literal", unit, unit, 0},
+            {"bracket", bracket, unit, 0},
+            {"nested", nested, suffix, FNM_EXTMATCH},
+            {"nested-miss", nested, unit, FNM_EXTMATCH},
+            {"partial-name", "?", partial, 0},
+            {"partial-pattern", partial, partial, 0},
+            {"invalid-name", "??", malformed, 0},
+            {"invalid-pattern", malformed, unit, 0},
+            {"invalid-both", malformed, malformed, 0},
+        };
+        for (size_t j = 0; j < sizeof cases / sizeof *cases; ++j) {
+            printf("fnmatch-%s:%s:%d\n", test->codeset, cases[j].tag,
+                   fnmatch(cases[j].pattern, cases[j].text, cases[j].flags));
+        }
+        CHECK(uselocale(LC_GLOBAL_LOCALE) == selected);
+        freelocale(selected);
+        CHECK(fnmatch("?", unit, 0) == FNM_NOMATCH);
+        printf("fnmatch-%s: ok\n", test->codeset);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -867,9 +995,16 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "named")) named();
     else if (!strcmp(argv[1], "wide")) { CHECK(argc == 3); wide(argv[2]); }
     else if (!strcmp(argv[1], "wide-threads")) { CHECK(argc == 3); wide_threads(argv[2]); }
+    else if (!strcmp(argv[1], "named-fnmatch")) { CHECK(argc == 3); named_fnmatch(argv[2]); }
     else if (!strcmp(argv[1], "multibyte-sjis")) { CHECK(argc == 3); multibyte(0, argv[2]); }
     else if (!strcmp(argv[1], "multibyte-eucjp")) { CHECK(argc == 3); multibyte(1, argv[2]); }
     else if (!strcmp(argv[1], "multibyte-gb18030")) { CHECK(argc == 3); multibyte(2, argv[2]); }
+    else if (!strcmp(argv[1], "multibyte-big5")) { CHECK(argc == 3); multibyte(3, argv[2]); }
+    else if (!strcmp(argv[1], "multibyte-gbk")) { CHECK(argc == 3); multibyte(4, argv[2]); }
+    else if (!strcmp(argv[1], "multibyte-gb2312")) { CHECK(argc == 3); multibyte(5, argv[2]); }
+    else if (!strcmp(argv[1], "multibyte-euckr")) { CHECK(argc == 3); multibyte(6, argv[2]); }
+    else if (!strcmp(argv[1], "multibyte-cp949")) { CHECK(argc == 3); multibyte(7, argv[2]); }
+    else if (!strcmp(argv[1], "multibyte-cp932")) { CHECK(argc == 3); multibyte(8, argv[2]); }
     else if (!strcmp(argv[1], "provider")) {
         Dl_info info = {0};
         CHECK(dladdr((const void *)mbrtowc, &info) && info.dli_fname);

@@ -17,6 +17,59 @@ use frankenlibc_membrane::runtime_math::{ApiFamily, MembraneAction, ValidationPr
 use crate::errno_abi::set_abi_errno;
 use crate::runtime_policy;
 
+// SI_QUEUE uses the naturally aligned siginfo union, not the byte immediately
+// following its three int fields. On both supported LP64 Linux targets the
+// payload starts at byte 16: pid at 16, uid at 20, and sigval at 24.
+#[repr(C)]
+struct QueuedSignalPayload {
+    pid: libc::pid_t,
+    uid: libc::uid_t,
+    value: libc::sigval,
+}
+
+#[repr(C)]
+struct QueuedSignalInfoPrefix {
+    _signo: c_int,
+    _errno: c_int,
+    _code: c_int,
+    payload: QueuedSignalPayload,
+}
+
+const _: () = {
+    assert!(
+        std::mem::size_of::<QueuedSignalInfoPrefix>() <= std::mem::size_of::<libc::siginfo_t>()
+    );
+    assert!(
+        std::mem::align_of::<QueuedSignalInfoPrefix>() <= std::mem::align_of::<libc::siginfo_t>()
+    );
+};
+
+/// Construct Linux SI_QUEUE metadata shared by process and thread delivery.
+#[inline]
+pub(crate) fn queued_signal_info(
+    signal: c_int,
+    pid: libc::pid_t,
+    uid: libc::uid_t,
+    value: libc::sigval,
+) -> libc::siginfo_t {
+    // SAFETY: siginfo_t contains plain integer/pointer storage; zeroing also
+    // initializes every unused union byte before the kernel copies the record.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    info.si_signo = signal;
+    info.si_code = libc::SI_QUEUE;
+    let prefix = (&raw mut info).cast::<QueuedSignalInfoPrefix>();
+    // SAFETY: repr(C) supplies the Linux queue payload alignment, and the
+    // compile-time checks establish that the prefix fits the live, aligned
+    // siginfo_t. Write each field individually, leaving the zeroed header and
+    // union padding intact instead of copying uninitialized struct padding.
+    unsafe {
+        std::ptr::addr_of_mut!((*prefix).payload.pid).write(pid);
+        std::ptr::addr_of_mut!((*prefix).payload.uid).write(uid);
+        std::ptr::addr_of_mut!((*prefix).payload.value).write(value);
+    }
+    info
+}
+
 /// Highest signal number this ABI tracks per thread.
 ///
 /// 64 = `SIGRTMAX` on Linux. It was 128, and the upper half was unreachable: the kernel
@@ -918,6 +971,12 @@ static SIGNAL_DEFERRED_DELIVERIES: AtomicU64 = AtomicU64::new(0);
 static SIGNAL_FLUSHED_DELIVERIES: AtomicU64 = AtomicU64::new(0);
 static SIGNAL_IMMEDIATE_DELIVERIES: AtomicU64 = AtomicU64::new(0);
 
+// `siginterrupt` also selects the restart policy for subsequent `signal`
+// installations. Keep that process-wide preference separate from the current
+// sigaction flags: callers can replace an action without changing this choice.
+// A clear bit gives the default BSD behavior of restarting interrupted I/O.
+static SIGNAL_INTERRUPT_PREFERENCES: AtomicU64 = AtomicU64::new(0);
+
 fn signal_slot(signum: c_int) -> Option<&'static SignalHandlerSlot> {
     if (1..=MAX_TRACKED_SIGNAL as c_int).contains(&signum) {
         Some(&SIGNAL_HANDLER_SLOTS[signum as usize])
@@ -1100,39 +1159,45 @@ pub(crate) fn reset_signal_slots_in_fork_child() {
 /// Lazily install the `!SA_RESTART | SA_SIGINFO` kernel handler on signal 32
 /// (`NATIVE_SIGCANCEL`) when native cancellation is active. Never called on
 /// pure hosted paths; chains to any preexisting host handler if mixed in tests.
-pub(crate) fn ensure_native_sigcancel_installed() {
+/// A failed query or installation must reach the caller before it publishes a
+/// cancellation request or sends a reserved signal with its default disposition.
+pub(crate) fn ensure_native_sigcancel_installed() -> Result<(), c_int> {
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-        if NATIVE_SIGCANCEL_STATE.load(Ordering::Acquire) == 2 {
-            return;
-        }
-        if NATIVE_SIGCANCEL_STATE
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        loop {
+            if NATIVE_SIGCANCEL_STATE.load(Ordering::Acquire) == 2 {
+                return Ok(());
+            }
+            if NATIVE_SIGCANCEL_STATE
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
             while NATIVE_SIGCANCEL_STATE.load(Ordering::Acquire) == 1 {
                 core::hint::spin_loop();
             }
-            return;
+            // A failed installer restores zero. Retry instead of treating its
+            // failure as permission to queue or deliver a native cancellation.
         }
         let our_handler = native_sigcancel_trampoline as *const () as usize;
         let mut current = KernelSigaction::zeroed();
-        if unsafe {
+        if let Err(error) = unsafe {
             raw_syscall::sys_rt_sigaction(
                 NATIVE_SIGCANCEL,
                 std::ptr::null(),
                 std::ptr::from_mut(&mut current).cast(),
                 std::mem::size_of::<u64>(),
             )
+        } {
+            // Replacing an unknown disposition could lose a host handler.
+            NATIVE_SIGCANCEL_STATE.store(0, Ordering::Release);
+            return Err(error);
         }
-        .is_ok()
-            && current.sa_handler != 0
-            && current.sa_handler != our_handler
-            && !is_default_or_ignore_handler(current.sa_handler)
-        {
+        if current.sa_handler != our_handler {
             PREV_SIGCANCEL_FLAGS.store(current.sa_flags, Ordering::Relaxed);
             PREV_SIGCANCEL_HANDLER.store(current.sa_handler, Ordering::Release);
         }
@@ -1149,21 +1214,22 @@ pub(crate) fn ensure_native_sigcancel_installed() {
             act.sa_flags |= SA_RESTORER_FLAG as usize;
             act.sa_restorer = signal_restorer_trampoline_addr();
         }
-        if unsafe {
+        let result = unsafe {
             raw_syscall::sys_rt_sigaction(
                 NATIVE_SIGCANCEL,
                 std::ptr::from_ref(&act).cast(),
                 std::ptr::null_mut(),
                 std::mem::size_of::<u64>(),
             )
-        }
-        .is_ok()
-        {
-            NATIVE_SIGCANCEL_STATE.store(2, Ordering::Release);
-        } else {
-            NATIVE_SIGCANCEL_STATE.store(0, Ordering::Release);
-        }
+        };
+        NATIVE_SIGCANCEL_STATE.store(if result.is_ok() { 2 } else { 0 }, Ordering::Release);
+        result
     }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    Err(libc::ENOSYS)
 }
 
 /// Child waits can use bounded native cancellation only without deliverable
@@ -1915,7 +1981,7 @@ pub unsafe extern "C" fn signal(signum: c_int, handler: libc::sighandler_t) -> l
         return sig_err;
     }
 
-    if !signal_core::catchable_signal(signum) {
+    if !signal_core::catchable_signal(signum) || signal_core::glibc_reserved_signal(signum) {
         unsafe { set_abi_errno(errno::EINVAL) };
         runtime_policy::observe(ApiFamily::Signal, decision.profile, 5, true);
         return sig_err;
@@ -1923,6 +1989,13 @@ pub unsafe extern "C" fn signal(signum: c_int, handler: libc::sighandler_t) -> l
 
     let mut act = unsafe { std::mem::zeroed::<libc::sigaction>() };
     act.sa_sigaction = handler as libc::sighandler_t;
+    // SAFETY: act owns an initialized mask; the checks above establish a
+    // catchable signal in 1..=64 and exclude glibc's reserved signals.
+    unsafe { sigaddset_valid(&mut act.sa_mask, signum) };
+    let signal_bit = 1u64 << (signum - 1);
+    if SIGNAL_INTERRUPT_PREFERENCES.load(Ordering::Relaxed) & signal_bit == 0 {
+        act.sa_flags = libc::SA_RESTART;
+    }
     let mut oldact = unsafe { std::mem::zeroed::<libc::sigaction>() };
     let rc = unsafe { sigaction(signum, &act as *const libc::sigaction, &mut oldact) };
     let adverse = rc != 0;
@@ -2748,6 +2821,9 @@ pub(crate) unsafe fn sigwait_cp(set: *const libc::sigset_t, sig: *mut c_int) -> 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn siginterrupt(sig: c_int, flag: c_int) -> c_int {
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: sa is writable. Use the shared frontend to validate the signal,
+    // translate the kernel's different sigaction layout and recover any user
+    // handler behind our delivery trampoline.
     if unsafe { sigaction(sig, std::ptr::null(), &mut sa) } != 0 {
         return -1;
     }
@@ -2756,7 +2832,21 @@ pub unsafe extern "C" fn siginterrupt(sig: c_int, flag: c_int) -> c_int {
     } else {
         sa.sa_flags |= libc::SA_RESTART;
     }
-    unsafe { sigaction(sig, &sa, std::ptr::null_mut()) }
+    // SAFETY: sa came from sigaction and only its SA_RESTART bit changed. The
+    // frontend preserves the handler, mask and restorer while updating its
+    // trampoline metadata together with the kernel action.
+    if unsafe { sigaction(sig, &sa, std::ptr::null_mut()) } != 0 {
+        return -1;
+    }
+    // Successful installation established a valid catchable signal. Publish
+    // the persistent choice only after the kernel accepted the changed action.
+    let signal_bit = 1u64 << (sig - 1);
+    if flag != 0 {
+        SIGNAL_INTERRUPT_PREFERENCES.fetch_or(signal_bit, Ordering::Relaxed);
+    } else {
+        SIGNAL_INTERRUPT_PREFERENCES.fetch_and(!signal_bit, Ordering::Relaxed);
+    }
+    0
 }
 
 /// `sighold` — add signal to process signal mask (XSI obsolete).

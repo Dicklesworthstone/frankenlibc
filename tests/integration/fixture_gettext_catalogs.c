@@ -113,7 +113,20 @@ static void lookups(const char *tag) {
     }
 }
 
-int main(void) {
+static void output_charset(void) {
+    setenv("LANGUAGE", "de", 1);
+    setenv("OUTPUT_CHARSET", "UTF-8", 1);
+    show("missing before default", dgettext("fltest", "absent"));
+    setenv("OUTPUT_CHARSET", "ISO-8859-1", 1);
+    show("process default", dgettext("fltest", "Hello"));
+    setenv("OUTPUT_CHARSET", "UTF-8", 1);
+    ++_nl_msg_cat_cntr;
+    show("retained default", dgettext("fltest", "Bye"));
+    bind_textdomain_codeset("fltest", "UTF-8");
+    show("domain overrides default", dgettext("fltest", "Hello"));
+}
+
+int main(int argc, char **argv) {
     if (!setlocale(LC_ALL, "")) {
         puts("setlocale failed");
         return 1;
@@ -147,23 +160,27 @@ int main(void) {
     write_mo(root, "de", de, sizeof de / sizeof *de);
     bindtextdomain("fltest", root);
 
-    const char *languages[] = {"", "pl", "pl:ja_JP", "ja_JP.UTF-8:pl", "de", "xx:de", "C:pl", "pl_PL.UTF-8"};
-    char tag[96];
-    for (int pass = 1; pass <= 2; pass++) {
-        for (size_t i = 0; i < sizeof languages / sizeof *languages; i++) {
-            setenv("LANGUAGE", languages[i], 1);
-            if (pass == 2)
-                ++_nl_msg_cat_cntr;
-            snprintf(tag, sizeof tag, "pass%d LANGUAGE=%s", pass, languages[i]);
+    if (argc == 2 && !strcmp(argv[1], "--output-charset")) {
+        output_charset();
+    } else {
+        const char *languages[] = {"", "pl", "pl:ja_JP", "ja_JP.UTF-8:pl", "de", "xx:de", "C:pl", "pl_PL.UTF-8"};
+        char tag[96];
+        for (int pass = 1; pass <= 2; pass++) {
+            for (size_t i = 0; i < sizeof languages / sizeof *languages; i++) {
+                setenv("LANGUAGE", languages[i], 1);
+                if (pass == 2)
+                    ++_nl_msg_cat_cntr;
+                snprintf(tag, sizeof tag, "pass%d LANGUAGE=%s", pass, languages[i]);
+                lookups(tag);
+            }
+        }
+        const char *codesets[][2] = {{"pl", "ISO-8859-2"}, {"de", "UTF-8"}, {"pl", "ASCII"}, {"ja_JP", "ASCII"}};
+        for (size_t i = 0; i < sizeof codesets / sizeof *codesets; i++) {
+            setenv("LANGUAGE", codesets[i][0], 1);
+            bind_textdomain_codeset("fltest", codesets[i][1]);
+            snprintf(tag, sizeof tag, "LANGUAGE=%s codeset=%s", codesets[i][0], codesets[i][1]);
             lookups(tag);
         }
-    }
-    const char *codesets[][2] = {{"pl", "ISO-8859-2"}, {"de", "UTF-8"}, {"pl", "ASCII"}, {"ja_JP", "ASCII"}};
-    for (size_t i = 0; i < sizeof codesets / sizeof *codesets; i++) {
-        setenv("LANGUAGE", codesets[i][0], 1);
-        bind_textdomain_codeset("fltest", codesets[i][1]);
-        snprintf(tag, sizeof tag, "LANGUAGE=%s codeset=%s", codesets[i][0], codesets[i][1]);
-        lookups(tag);
     }
 
     const char *langs[] = {"pl", "ja_JP", "de"};

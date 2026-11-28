@@ -23,9 +23,13 @@ on:
       - 'crates/frankenlibc-abi/version_scripts/libc.map'
       - 'crates/frankenlibc-abi/tests/conformance_diff_stdio_printf.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_dprintf.rs'
+      - 'crates/frankenlibc-abi/tests/conformance_diff_getline.rs'
+      - 'crates/frankenlibc-core/tests/stdio_read_window_regression_test.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_fscanf_host_stream.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_swprintf.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_swscanf.rs'
+      - 'crates/frankenlibc-abi/tests/conformance_diff_scanf_malloc.rs'
+      - 'crates/frankenlibc-abi/tests/conformance_diff_isoc_sscanf_alias.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_shadow_lines.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_fgetpos.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_wide_stdio_write.rs'
@@ -85,6 +89,41 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: nightly-2026-08-31
+      - name: Compare exact-width destinations and legacy allocation conversions
+        env:
+          CACHE: ${{ matrix.cache }}
+        run: |
+          features=()
+          if [[ "$CACHE" == owned ]]; then
+            features+=(--features owned-tls-cache)
+          fi
+          for mode in strict hardened; do
+            export FRANKENLIBC_MODE="$mode"
+            cargo test -p frankenlibc-abi "${features[@]}" \
+              --test conformance_diff_isoc_sscanf_alias --test conformance_diff_swscanf bit_width \
+              -- --test-threads=1
+            cargo test -p frankenlibc-abi "${features[@]}" \
+              --test conformance_diff_scanf_malloc legacy_ -- --test-threads=1
+          done
+      - name: Admit fwrite source bounds before cached or delegated writes
+        env:
+          CACHE: ${{ matrix.cache }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/stdio-regressions
+          features=()
+          if [[ "$CACHE" == owned ]]; then
+            features+=(--features owned-tls-cache)
+          fi
+          for regression in hardened_fwrite_admits_tracked_source_before_dispatch \
+              fwrite_rejects_unrepresentable_spans_before_reading \
+              strict_hot_stdio_writes_skip_runtime_policy_gate; do
+            log="artifacts/stdio-regressions/$regression.log"
+            FRANKENLIBC_MODE=strict cargo test -p frankenlibc-abi "${features[@]}" \
+              --test stdio_abi_test "$regression" \
+              -- --exact --test-threads=1 --nocapture 2>&1 | tee "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+          done
       - name: Preserve complete shadow records and bounded float allocation
         env:
           CACHE: ${{ matrix.cache }}
@@ -131,12 +170,40 @@ jobs:
             -- --test-threads=1 --nocapture 2>&1 | tee artifacts/stdio-regressions/wide-backup-core.log
           grep -Eq '^test result: ok\. 4 passed; 0 failed; 0 ignored;' \
             artifacts/stdio-regressions/wide-backup-core.log
+          cargo test -p frankenlibc-core "${features[@]}" --lib wide_output_ \
+            -- --test-threads=1 --nocapture 2>&1 | tee artifacts/stdio-regressions/wide-output-core.log
+          grep -Eq '^test result: ok\. 9 passed; 0 failed; 0 ignored;' \
+            artifacts/stdio-regressions/wide-output-core.log
           for mode in strict hardened; do
             log="artifacts/stdio-regressions/wide-output-$mode.log"
             FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi "${features[@]}" \
               --test conformance_diff_wide_stdio_write -- --test-threads=1 --nocapture \
               2>&1 | tee "$log"
-            grep -Eq '^test result: ok\. 7 passed; 0 failed; 0 ignored;' "$log"
+            grep -Eq '^test result: ok\. 12 passed; 0 failed; 0 ignored;' "$log"
+          done
+      - name: Recover from line-input allocation failure under real memory pressure
+        if: always()
+        env:
+          CACHE: ${{ matrix.cache }}
+          FRANKENLIBC_RUNTIME_MATH: 'off'
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/stdio-regressions
+          features=()
+          if [[ "$CACHE" == owned ]]; then
+            features+=(--features owned-tls-cache)
+          fi
+          cargo test -p frankenlibc-core "${features[@]}" \
+            --test stdio_read_window_regression_test -- --test-threads=1 --nocapture \
+            2>&1 | tee artifacts/stdio-regressions/read-window.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \
+            artifacts/stdio-regressions/read-window.log
+          for mode in strict hardened; do
+            log="artifacts/stdio-regressions/getline-$mode.log"
+            FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi "${features[@]}" \
+              --test conformance_diff_getline -- --test-threads=1 --nocapture \
+              2>&1 | tee "$log"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$log"
           done
       - uses: actions/upload-artifact@v4
         if: always()
@@ -182,7 +249,43 @@ jobs:
             FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi "${features[@]}" \
               --test conformance_diff_stdio_eof input_ -- --test-threads=1 --nocapture \
               2>&1 | tee "$log"
-            grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored;' "$log"
+            grep -Eq '^test result: ok\. 4 passed; 0 failed; 0 ignored;' "$log"
+          done
+      - name: Route redirected stdout formatting through cookie callbacks
+        if: always()
+        env:
+          CACHE: ${{ matrix.cache }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/cookie-callbacks
+          features=()
+          if [[ "$CACHE" == owned ]]; then
+            features+=(--features owned-tls-cache)
+          fi
+          log=artifacts/cookie-callbacks/redirected-stdout.log
+          # The regression starts independent strict and hardened children.
+          cargo test -p frankenlibc-abi "${features[@]}" \
+            --test conformance_diff_stdio_printf \
+            redirected_stdout::printf_and_vprintf_use_cookie_stdout \
+            -- --exact --test-threads=1 --nocapture 2>&1 | tee "$log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+      - name: Preserve byte conversion across native FILE backends
+        if: always()
+        env:
+          CACHE: ${{ matrix.cache }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/cookie-callbacks
+          features=()
+          if [[ "$CACHE" == owned ]]; then
+            features+=(--features owned-tls-cache)
+          fi
+          for mode in strict hardened; do
+            log="artifacts/cookie-callbacks/character-$mode.log"
+            FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi "${features[@]}" \
+              --test conformance_diff_stdio_eof character_ \
+              -- --test-threads=1 --nocapture 2>&1 | tee "$log"
+            grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$log"
           done
       - uses: actions/upload-artifact@v4
         if: always()

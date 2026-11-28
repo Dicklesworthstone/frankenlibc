@@ -2452,46 +2452,6 @@ fn clock_gettime_checked(clockid: c_int) -> Result<libc::timespec, c_int> {
     }
 }
 
-/// Convert an absolute `timespec` deadline from `clockid` to `CLOCK_REALTIME`.
-fn clock_convert_to_realtime(
-    clockid: c_int,
-    abstime: *const libc::timespec,
-) -> Result<libc::timespec, c_int> {
-    clock_convert_between(clockid, libc::CLOCK_REALTIME, abstime)
-}
-
-fn clock_convert_between(
-    from_clockid: c_int,
-    to_clockid: c_int,
-    abstime: *const libc::timespec,
-) -> Result<libc::timespec, c_int> {
-    if from_clockid == to_clockid {
-        // SAFETY: caller supplied a valid absolute timespec pointer.
-        return Ok(unsafe { *abstime });
-    }
-    let clock_now = clock_gettime_checked(from_clockid)?;
-    let target_now = clock_gettime_checked(to_clockid)?;
-    let deadline = unsafe { &*abstime };
-    // Epoch offsets can push a valid time_t deadline outside time_t's range.
-    // Widen before every operation, then clamp the translated instant so an
-    // extreme future deadline never wraps into the past or panics in the ABI.
-    const NS_PER_SECOND: i128 = 1_000_000_000;
-    let translated = (i128::from(target_now.tv_sec) + i128::from(deadline.tv_sec)
-        - i128::from(clock_now.tv_sec))
-        * NS_PER_SECOND
-        + i128::from(target_now.tv_nsec)
-        + i128::from(deadline.tv_nsec)
-        - i128::from(clock_now.tv_nsec);
-    let translated = translated.clamp(
-        i128::from(libc::time_t::MIN) * NS_PER_SECOND,
-        i128::from(libc::time_t::MAX) * NS_PER_SECOND + NS_PER_SECOND - 1,
-    );
-    Ok(libc::timespec {
-        tv_sec: translated.div_euclid(NS_PER_SECOND) as libc::time_t,
-        tv_nsec: translated.rem_euclid(NS_PER_SECOND) as libc::c_long,
-    })
-}
-
 fn absolute_timespec_valid(abstime: *const libc::timespec) -> bool {
     if abstime.is_null() {
         return false;
@@ -2500,68 +2460,6 @@ fn absolute_timespec_valid(abstime: *const libc::timespec) -> bool {
     // Negative seconds describe an expired instant, not an invalid timespec.
     // A free mutex must still be acquired before the timeout is considered.
     (0..1_000_000_000).contains(&ts.tv_nsec)
-}
-
-/// Futex wait with an absolute CLOCK_REALTIME deadline.
-///
-/// Linux `FUTEX_WAIT` expects a relative timeout, so convert the caller's
-/// absolute pthread-style deadline to a per-call relative duration.
-#[cfg(target_os = "linux")]
-fn futex_wait_timed(
-    word: &AtomicI32,
-    expected: i32,
-    abstime: *const libc::timespec,
-    private: bool,
-) -> c_int {
-    let now = match clock_gettime_checked(libc::CLOCK_REALTIME) {
-        Ok(now) => now,
-        Err(errno) => {
-            unsafe { set_abi_errno(errno) };
-            return -1;
-        }
-    };
-    let deadline = unsafe { &*abstime };
-    // Extreme negative tv_sec values are valid expired deadlines. Use
-    // checked_sub so they produce ETIMEDOUT instead of panicking in debug or
-    // wrapping to a ~9e18-second "infinite" timeout in release. (bd-dc9mc)
-    let Some(sec_diff) = deadline.tv_sec.checked_sub(now.tv_sec) else {
-        unsafe { set_abi_errno(libc::ETIMEDOUT) };
-        return -1;
-    };
-    let mut rel = libc::timespec {
-        tv_sec: sec_diff,
-        tv_nsec: deadline.tv_nsec - now.tv_nsec,
-    };
-    if rel.tv_nsec < 0 {
-        // tv_sec may already be at i64::MIN; fail closed with ETIMEDOUT.
-        let Some(adj) = rel.tv_sec.checked_sub(1) else {
-            unsafe { set_abi_errno(libc::ETIMEDOUT) };
-            return -1;
-        };
-        rel.tv_sec = adj;
-        rel.tv_nsec += 1_000_000_000;
-    }
-    if rel.tv_sec < 0 || (rel.tv_sec == 0 && rel.tv_nsec <= 0) {
-        unsafe { set_abi_errno(libc::ETIMEDOUT) };
-        return -1;
-    }
-    let futex_op = libc::FUTEX_WAIT | if private { libc::FUTEX_PRIVATE_FLAG } else { 0 };
-    match unsafe {
-        raw_syscall::sys_futex(
-            word as *const AtomicI32 as *const u32,
-            futex_op,
-            expected as u32,
-            &rel as *const libc::timespec as usize,
-            0,
-            0,
-        )
-    } {
-        Ok(_) => 0,
-        Err(errno) => {
-            unsafe { set_abi_errno(errno) };
-            -1
-        }
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2593,7 +2491,7 @@ fn futex_wait_absolute_clock(
             0
         };
     // SAFETY: the caller's live, aligned atomic word and timespec outlive the
-    // syscall. This is not a cancellation point (rwlock acquisition is not one).
+    // syscall. Mutex and rwlock acquisition are not cancellation points.
     match unsafe {
         raw_syscall::sys_futex(
             word as *const AtomicI32 as *const u32,
@@ -2604,11 +2502,8 @@ fn futex_wait_absolute_clock(
             u32::MAX,
         )
     } {
-        Ok(_) => 0,
-        Err(errno) => {
-            unsafe { set_abi_errno(errno) };
-            -1
-        }
+        Ok(_) | Err(libc::EINTR | libc::EAGAIN) => 0,
+        Err(error) => error,
     }
 }
 
@@ -2998,7 +2893,6 @@ mod native_settls {
         }
     }
 }
-
 #[allow(unsafe_code)]
 unsafe fn native_pthread_create(
     thread_out: *mut libc::pthread_t,
@@ -4236,25 +4130,11 @@ fn mutex_owner_dead(pid: i32, tid: i32) -> bool {
             || (pid > 0 && raw_syscall::sys_tgkill(pid, tid, 0) == Err(libc::ESRCH)))
 }
 
-/// Nanoseconds from now until an absolute CLOCK_REALTIME deadline.
-fn realtime_remaining_ns(deadline: &libc::timespec) -> i64 {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: valid out-pointer for clock_gettime.
-    let _ = unsafe {
-        raw_syscall::sys_clock_gettime(
-            libc::CLOCK_REALTIME,
-            &mut now as *mut libc::timespec as *mut u8,
-        )
-    };
-    // Saturating only the seconds multiplication leaves both the preceding
-    // subtraction and the final nanoseconds addition vulnerable to overflow.
-    let remaining = (i128::from(deadline.tv_sec) - i128::from(now.tv_sec)) * 1_000_000_000
-        + i128::from(deadline.tv_nsec)
-        - i128::from(now.tv_nsec);
-    remaining.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+/// A mutex timeout retains the caller's clock through every contention retry.
+#[derive(Clone, Copy)]
+struct MutexDeadline<'a> {
+    clock: c_int,
+    time: &'a libc::timespec,
 }
 
 /// Block while `word == expected` for at most `timeout_ns` (None: forever).
@@ -4297,7 +4177,7 @@ fn ext_futex_wake(word: &AtomicI32, raw_type: i32, count: i32) {
 unsafe fn ext_mutex_lock(
     mutex: *mut libc::pthread_mutex_t,
     raw_type: i32,
-    deadline: Option<&libc::timespec>,
+    deadline: Option<MutexDeadline<'_>>,
     try_only: bool,
 ) -> c_int {
     let Some(m) = ext_mutex_fields(mutex) else {
@@ -4394,7 +4274,7 @@ fn ext_acquire(
     m: &ExtMutex<'_>,
     raw_type: i32,
     tid: i32,
-    deadline: Option<&libc::timespec>,
+    deadline: Option<MutexDeadline<'_>>,
     try_only: bool,
 ) -> c_int {
     let robust = raw_type & MUTEX_FLAG_ROBUST != 0;
@@ -4446,20 +4326,41 @@ fn ext_acquire(
         if m.word.swap(2, Ordering::Acquire) == 0 {
             return 0;
         }
-        let mut timeout = robust.then_some(ROBUST_OWNER_POLL_NS);
-        if let Some(deadline) = deadline {
-            // Free acquisition and ordinary robust recovery take precedence
-            // over timeout validation; only a blocking wait needs this field.
-            if !(0..1_000_000_000).contains(&deadline.tv_nsec) {
+        let mut poll_ns = robust.then_some(ROBUST_OWNER_POLL_NS);
+        if let Some(MutexDeadline { clock, time }) = deadline {
+            // Free acquisition and ordinary robust recovery take precedence.
+            if !(0..1_000_000_000).contains(&time.tv_nsec) {
                 return libc::EINVAL;
             }
-            let remaining = realtime_remaining_ns(deadline);
+            if !robust {
+                let rc = futex_wait_absolute_clock(
+                    m.word,
+                    2,
+                    time,
+                    clock,
+                    futex_private_bit(raw_type) != 0,
+                );
+                if rc != 0 {
+                    return rc;
+                }
+                continue;
+            }
+            // Robust owner death may require a userspace liveness probe even
+            // without a wake. Bound each polling interval by this clock's
+            // remaining budget; a clock adjustment is seen on the next probe.
+            let now = match clock_gettime_checked(clock) {
+                Ok(now) => now,
+                Err(error) => return error,
+            };
+            let remaining = (i128::from(time.tv_sec) - i128::from(now.tv_sec)) * 1_000_000_000
+                + i128::from(time.tv_nsec)
+                - i128::from(now.tv_nsec);
             if remaining <= 0 {
                 return libc::ETIMEDOUT;
             }
-            timeout = Some(timeout.map_or(remaining, |t| t.min(remaining)));
+            poll_ns = Some(remaining.min(i128::from(ROBUST_OWNER_POLL_NS)) as i64);
         }
-        ext_futex_wait(m.word, 2, raw_type, timeout);
+        ext_futex_wait(m.word, 2, raw_type, poll_ns);
     }
 }
 
@@ -4468,7 +4369,7 @@ fn ext_pi_acquire(
     m: &ExtMutex<'_>,
     raw_type: i32,
     tid: i32,
-    deadline: Option<&libc::timespec>,
+    deadline: Option<MutexDeadline<'_>>,
     try_only: bool,
 ) -> c_int {
     let robust = raw_type & MUTEX_FLAG_ROBUST != 0;
@@ -4487,7 +4388,7 @@ fn ext_pi_acquire(
         // negative deadlines before even granting dead-owner recovery. Keep
         // that ordering ahead of our userspace takeover as well as the futex.
         if deadline.is_some_and(|deadline| {
-            deadline.tv_sec < 0 || !(0..1_000_000_000).contains(&deadline.tv_nsec)
+            deadline.time.tv_sec < 0 || !(0..1_000_000_000).contains(&deadline.time.tv_nsec)
         }) {
             return libc::EINVAL;
         }
@@ -4529,32 +4430,63 @@ fn ext_pi_acquire(
         if try_only {
             return libc::EBUSY;
         }
-        // FUTEX_LOCK_PI takes an absolute CLOCK_REALTIME deadline.
-        let ts_ptr = deadline.map_or(0, |d| d as *const libc::timespec as usize);
+        // Linux FUTEX_LOCK_PI uses realtime. Its PI2 counterpart accepts an
+        // absolute monotonic deadline without sampling either clock.
+        const FUTEX_LOCK_PI2: c_int = 13;
+        let op = if deadline.is_some_and(|d| d.clock == libc::CLOCK_MONOTONIC) {
+            FUTEX_LOCK_PI2
+        } else {
+            libc::FUTEX_LOCK_PI
+        };
+        let ts_ptr = deadline.map_or(0, |d| d.time as *const libc::timespec as usize);
         // SAFETY: PI futex on the caller's lock word with a live deadline.
         let r = unsafe {
             raw_syscall::sys_futex(
                 m.word as *const AtomicI32 as *const u32,
-                libc::FUTEX_LOCK_PI | futex_private_bit(raw_type),
+                op | futex_private_bit(raw_type),
                 0,
                 ts_ptr,
                 0,
                 0,
             )
         };
-        match r {
-            Ok(_) => {
+        match (r, deadline) {
+            (Ok(_), _) => {
                 if m.word.load(Ordering::Acquire) & FUTEX_PI_OWNER_DIED != 0 {
                     m.word.fetch_and(!FUTEX_PI_OWNER_DIED, Ordering::AcqRel);
                     return libc::EOWNERDEAD;
                 }
                 return 0;
             }
-            Err(libc::ETIMEDOUT) => return libc::ETIMEDOUT,
-            Err(libc::EINTR) | Err(libc::EAGAIN) => continue,
+            (Err(libc::ETIMEDOUT), _) => return libc::ETIMEDOUT,
+            (Err(libc::EINTR | libc::EAGAIN), _) => continue,
+            // Linux before 5.14 cannot time a PI lock against CLOCK_MONOTONIC.
+            (Err(libc::ENOSYS), _) if op == FUTEX_LOCK_PI2 => return libc::EINVAL,
+            // A normal PI mutex may report a wait cycle (including self
+            // locking) or a vanished non-robust owner. Neither grants the
+            // mutex, but a timed caller must still finish at its deadline.
+            (Err(error), Some(d))
+                if error == libc::EDEADLK || (!robust && error == libc::ESRCH) =>
+            {
+                loop {
+                    // SAFETY: d.time is the caller's live absolute deadline.
+                    match unsafe {
+                        raw_syscall::sys_clock_nanosleep(
+                            d.clock,
+                            libc::TIMER_ABSTIME,
+                            (d.time as *const libc::timespec).cast(),
+                            std::ptr::null_mut(),
+                        )
+                    } {
+                        Ok(()) => return libc::ETIMEDOUT,
+                        Err(libc::EINTR) => continue,
+                        Err(error) => return error,
+                    }
+                }
+            }
             // The holder no longer exists and the mutex is not robust: glibc
             // blocks such a locker forever; so does fl.
-            Err(_) if !robust => loop {
+            (Err(_), _) if !robust => loop {
                 let forever = libc::timespec {
                     tv_sec: 3600,
                     tv_nsec: 0,
@@ -4567,7 +4499,7 @@ fn ext_pi_acquire(
                     )
                 };
             },
-            Err(_) => continue,
+            (Err(_), _) => continue,
         }
     }
 }
@@ -4878,17 +4810,9 @@ fn futex_rwlock_timed_rdlock(
         // SAFETY: the common ABI path validated this live deadline.
         let rc =
             futex_wait_absolute_clock(wait_word, expected, unsafe { &*abstime }, clockid, private);
-        if rc == 0 {
-            continue;
+        if rc != 0 {
+            return rc;
         }
-        let errno = unsafe { std::ptr::read_volatile(crate::errno_abi::__errno_location()) };
-        if errno == libc::ETIMEDOUT {
-            return libc::ETIMEDOUT;
-        }
-        if errno == libc::EINTR || errno == libc::EAGAIN {
-            continue;
-        }
-        return if errno == 0 { libc::EAGAIN } else { errno };
     }
 }
 
@@ -4917,17 +4841,9 @@ fn futex_rwlock_timed_wrlock(
         waiter.register(wpref);
         // SAFETY: the common ABI path validated this live deadline.
         let rc = futex_wait_absolute_clock(word, state, unsafe { &*abstime }, clockid, private);
-        if rc == 0 {
-            continue;
+        if rc != 0 {
+            return rc;
         }
-        let errno = unsafe { std::ptr::read_volatile(crate::errno_abi::__errno_location()) };
-        if errno == libc::ETIMEDOUT {
-            return libc::ETIMEDOUT;
-        }
-        if errno == libc::EINTR || errno == libc::EAGAIN {
-            continue;
-        }
-        return if errno == 0 { libc::EAGAIN } else { errno };
     }
 }
 
@@ -7939,7 +7855,10 @@ fn current_native_cancellation_wait() -> Option<CancellationWait> {
     if core_current_thread_handle().is_some() {
         return core_current_cancellation_wait();
     }
-    if host_cancellation_thread() {
+    // A registered native thread returning no wait descriptor is disabled or
+    // exiting. Its owned state is authoritative; inherited TLS must not create
+    // a second, unregistered wait word for the same thread.
+    if core_current_thread_handle().is_some() || host_cancellation_thread() {
         return None;
     }
     let enabled = with_pthread_tls(|tls| {
@@ -8045,9 +7964,18 @@ pub unsafe extern "C-unwind" fn pthread_cancel(thread: libc::pthread_t) -> c_int
     }
 
     let thread_key = pthread_handle_key(thread);
-    if let Some((target_tid, flags)) = core_request_cancellation_with_info(thread_key) {
+    // Prepare the reserved signal before committing a native request. The
+    // core retains its observed generation across this fallible preparation,
+    // so failure queues nothing and a retired/reused target is still rejected.
+    let native_target = match core_request_cancellation_with_info(
+        thread_key,
+        crate::signal_abi::ensure_native_sigcancel_installed,
+    ) {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    if let Some((target_tid, flags)) = native_target {
         if target_tid > 0 && native_cancel_signal_needed(flags) {
-            crate::signal_abi::ensure_native_sigcancel_installed();
             let _ = raw_syscall::sys_tgkill(
                 raw_syscall::sys_getpid(),
                 target_tid,
@@ -8094,9 +8022,12 @@ pub unsafe extern "C-unwind" fn pthread_cancel(thread: libc::pthread_t) -> c_int
         if let Err(errno) = raw_syscall::sys_tgkill(pid, target_tid, 0) {
             return errno;
         }
+        // No unregistered request may survive a failed installation either.
+        if let Err(error) = crate::signal_abi::ensure_native_sigcancel_installed() {
+            return error;
+        }
         if let Some(flags) = request_unregistered_cancellation_with_flags(target_tid) {
             if native_cancel_signal_needed(flags) {
-                crate::signal_abi::ensure_native_sigcancel_installed();
                 let _ =
                     raw_syscall::sys_tgkill(pid, target_tid, crate::signal_abi::NATIVE_SIGCANCEL);
             }
@@ -8183,8 +8114,10 @@ pub unsafe extern "C-unwind" fn pthread_setcanceltype(typ: c_int, oldtype: *mut 
     let tid = core_self_tid();
     if typ == PTHREAD_CANCEL_DEFERRED_TYPE {
         set_native_cancel_async(tid, false);
-    } else {
-        crate::signal_abi::ensure_native_sigcancel_installed();
+    } else if let Err(error) = crate::signal_abi::ensure_native_sigcancel_installed() {
+        // Keep both the prior type and the caller's oldtype output unchanged
+        // when asynchronous delivery cannot be established.
+        return error;
     }
     let previous = if let Some(handle) = native {
         // SAFETY: this is the calling thread's live, registered handle.
@@ -8612,7 +8545,11 @@ unsafe extern "C-unwind" fn cancellation_sleep_window_raw(
             && let Some(cancel) = current_native_cancellation_wait()
         {
             let tid = cancel.tid();
-            crate::signal_abi::ensure_native_sigcancel_installed();
+            // A per-thread filter may deny setup here but permit it in the
+            // cancelling thread. Every native requester installs the process-
+            // global handler before publishing/sending, so keep the guarded
+            // window even if this best-effort installation fails locally.
+            let _ = crate::signal_abi::ensure_native_sigcancel_installed();
             let mut window_guard = NativeCancelWindowGuard::enter(tid);
             if cancel.pending() {
                 drop(window_guard);
@@ -9667,7 +9604,11 @@ unsafe fn cancellation_window<R>(caller: usize, blocking_syscall: impl FnOnce() 
             && let Some(cancel) = current_native_cancellation_wait()
         {
             let tid = cancel.tid();
-            crate::signal_abi::ensure_native_sigcancel_installed();
+            // Request publication/signal delivery happens only after a native
+            // requester's successful handler preflight. A local setup denial
+            // therefore need not disable this window: another thread can still
+            // install the global handler and interrupt the parked syscall.
+            let _ = crate::signal_abi::ensure_native_sigcancel_installed();
             let mut window_guard = NativeCancelWindowGuard::enter(tid);
             if cancel.pending() {
                 drop(window_guard);
@@ -10049,6 +9990,7 @@ pub unsafe extern "C" fn pthread_spin_unlock(lock: *mut c_void) -> c_int {
 //   word 0: magic (AtomicU32, validity sentinel)
 //   word 1: count (total threads needed)
 //   word 2-3: phase_arrived (AtomicU64, phase in upper 32 bits, arrived in lower 32)
+//   word 4: active waits (low bits) and destroy notification request (high bit)
 //
 // The phase and arrival count are packed into a single AtomicU64 so that the
 // last arriving thread can reset the counter and advance the phase in one
@@ -10067,6 +10009,9 @@ pub unsafe extern "C" fn pthread_spin_unlock(lock: *mut c_void) -> c_int {
 const BARRIER_MAGIC: u32 = 0x4742_4152; // "GBAR"
 /// Magic of a `PTHREAD_PROCESS_SHARED` barrier (shared futexes).
 const BARRIER_PSHARED_MAGIC: u32 = 0x4742_4153; // "GBAS"
+
+// The number of simultaneous callers is bounded by the Linux thread limit.
+const BARRIER_DESTROY_WAITING: u32 = 1 << 31;
 
 /// PTHREAD_BARRIER_SERIAL_THREAD: returned to exactly one thread per barrier cycle.
 const PTHREAD_BARRIER_SERIAL_THREAD: c_int = -1;
@@ -10095,7 +10040,13 @@ struct BarrierData {
     count: u32,
     /// Packed: phase (upper 32) | arrived (lower 32).
     phase_arrived: AtomicU64,
+    active: AtomicU32,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<BarrierData>() <= std::mem::size_of::<libc::pthread_barrier_t>());
+    assert!(std::mem::align_of::<BarrierData>() <= std::mem::align_of::<libc::pthread_barrier_t>());
+};
 
 fn barrier_data_ptr(barrier: *mut c_void) -> Option<*mut BarrierData> {
     if barrier.is_null() {
@@ -10108,29 +10059,30 @@ fn barrier_data_ptr(barrier: *mut c_void) -> Option<*mut BarrierData> {
     Some(ptr)
 }
 
-unsafe fn futex_wait_u32(addr: *const u32, expected: u32, private: bool) -> c_int {
-    // SAFETY: Linux futex syscall with valid userspace address and null timeout.
-    match unsafe {
+// These waits retry on a wake, EINTR or a changed futex value. Internal
+// scheduling races must never overwrite a successful pthread caller's errno.
+unsafe fn futex_wait_u32(
+    addr: *const u32,
+    expected: u32,
+    private: bool,
+    timeout: Option<&libc::timespec>,
+) {
+    // SAFETY: addr is a live, aligned futex word for the duration of the wait.
+    let _ = unsafe {
         raw_syscall::sys_futex(
             addr,
             libc::FUTEX_WAIT | if private { libc::FUTEX_PRIVATE_FLAG } else { 0 },
             expected,
-            0, // null timeout
+            timeout.map_or(0, |ts| std::ptr::from_ref(ts) as usize),
             0,
             0,
         )
-    } {
-        Ok(v) => v as c_int,
-        Err(errno) => {
-            unsafe { set_abi_errno(errno) };
-            -1
-        }
-    }
+    };
 }
 
-unsafe fn futex_wake_u32(addr: *const u32, count: i32, private: bool) -> c_int {
-    // SAFETY: Linux futex syscall with valid userspace address.
-    match unsafe {
+unsafe fn futex_wake_u32(addr: *const u32, count: i32, private: bool) {
+    // SAFETY: the waiter retains its barrier until this wake completes.
+    let _ = unsafe {
         raw_syscall::sys_futex(
             addr,
             libc::FUTEX_WAKE | if private { libc::FUTEX_PRIVATE_FLAG } else { 0 },
@@ -10139,13 +10091,7 @@ unsafe fn futex_wake_u32(addr: *const u32, count: i32, private: bool) -> c_int {
             0,
             0,
         )
-    } {
-        Ok(v) => v as c_int,
-        Err(errno) => {
-            unsafe { set_abi_errno(errno) };
-            -1
-        }
-    }
+    };
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -10186,6 +10132,7 @@ pub unsafe extern "C" fn pthread_barrier_init(
             Ordering::Release,
         );
         (*data).count = count;
+        (*data).active.store(0, Ordering::Relaxed);
         (*data)
             .phase_arrived
             .store(barrier_pack(0, 0), Ordering::Release);
@@ -10198,17 +10145,35 @@ pub unsafe extern "C" fn pthread_barrier_destroy(barrier: *mut c_void) -> c_int 
     let Some(data) = barrier_data_ptr(barrier) else {
         return libc::EINVAL;
     };
-    // SAFETY: pointer is non-null and aligned; caller owns the memory.
-    unsafe {
-        // If any threads are currently blocked at the barrier, destruction is
-        // not permitted (POSIX says behaviour is undefined, but returning
-        // EBUSY is the quality-of-implementation choice made by glibc/musl).
-        let packed = (*data).phase_arrived.load(Ordering::Acquire);
-        if barrier_arrived(packed) > 0 {
-            return libc::EBUSY;
-        }
-        (*data).magic.store(0, Ordering::Release);
+    // SAFETY: the caller owns an initialized barrier and admits no new waits.
+    let bd = unsafe { &*data };
+    if barrier_arrived(bd.phase_arrived.load(Ordering::Acquire)) != 0 {
+        return libc::EBUSY;
     }
+    // A round can be logically complete while its participants are still
+    // inspecting the phase or about to wake their peers. POSIX permits a
+    // released participant to destroy the barrier. Wait for those final
+    // accesses before allowing the application to reuse the storage.
+    let private = bd.magic.load(Ordering::Relaxed) != BARRIER_PSHARED_MAGIC;
+    let previous = bd
+        .active
+        .fetch_or(BARRIER_DESTROY_WAITING, Ordering::AcqRel);
+    if previous != 0 {
+        let mut state = previous | BARRIER_DESTROY_WAITING;
+        let wake_timeout = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 50_000,
+        };
+        while state != 0 {
+            // With just the marker left, the peer may already have issued its
+            // wake but still be returning from the kernel. A short timed wait
+            // lets it finish even under single-CPU real-time scheduling.
+            let timeout = (state == BARRIER_DESTROY_WAITING).then_some(&wake_timeout);
+            unsafe { futex_wait_u32(bd.active.as_ptr(), state, private, timeout) };
+            state = bd.active.load(Ordering::Acquire);
+        }
+    }
+    bd.magic.store(0, Ordering::Release);
     0
 }
 
@@ -10267,6 +10232,9 @@ unsafe fn barrier_wait_observed(
     let bd = unsafe { &*data };
     let private = bd.magic.load(Ordering::Acquire) != BARRIER_PSHARED_MAGIC;
     let count = bd.count;
+    // Register before publishing our arrival, which may release the round
+    // and permit a peer to destroy the barrier.
+    bd.active.fetch_add(1, Ordering::Relaxed);
     // Cache the address before publishing completion. The kernel can compare
     // the phase half without creating mixed-width Rust atomic accesses. Its
     // offset is one word on little-endian targets and zero on big-endian ones.
@@ -10304,6 +10272,7 @@ unsafe fn barrier_wait_observed(
                     // SAFETY: phase_word is the aligned phase subword of the
                     // caller-owned barrier, retained until all waits return.
                     unsafe { futex_wake_u32(phase_word, i32::MAX, private) };
+                    barrier_depart(bd, private);
                     return PTHREAD_BARRIER_SERIAL_THREAD;
                 }
                 Err(actual) => {
@@ -10343,9 +10312,22 @@ unsafe fn barrier_wait_observed(
         observer(PthreadBarrierTestEvent::BeforeWait { phase: my_phase });
         // SAFETY: phase_word is aligned and live. If completion races this
         // syscall, the kernel observes the changed phase and refuses to sleep.
-        unsafe { futex_wait_u32(phase_word, my_phase, private) };
+        unsafe { futex_wait_u32(phase_word, my_phase, private, None) };
     }
+    barrier_depart(bd, private);
     0
+}
+
+#[inline]
+fn barrier_depart(bd: &BarrierData, private: bool) {
+    if bd.active.fetch_sub(1, Ordering::Release) == (BARRIER_DESTROY_WAITING | 1) {
+        // Keep even a process-shared mapping live through the kernel wake.
+        // Only clearing this bit hands ownership back to destroy. Using an
+        // RMW extends the release sequence of all participants' departures.
+        unsafe { futex_wake_u32(bd.active.as_ptr(), 1, private) };
+        bd.active
+            .fetch_and(!BARRIER_DESTROY_WAITING, Ordering::Release);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11039,19 +11021,34 @@ pub unsafe extern "C" fn pthread_attr_setaffinity_np(
     cpusetsize: usize,
     cpuset: *const libc::cpu_set_t,
 ) -> c_int {
-    if attr.is_null() || cpuset.is_null() || cpusetsize == 0 {
-        return libc::EINVAL;
-    }
     let Some(data) = managed_attr_data_ptr(attr) else {
         return libc::EINVAL;
     };
+    let key = attr as usize;
+    // GNU accepts either a null mask or zero extent to restore inherited
+    // affinity. Only this attribute is cleared; a creation signal mask and
+    // the remaining fields must survive the reset.
+    if cpuset.is_null() || cpusetsize == 0 {
+        let mut reg = match EXTENDED_ATTR_REGISTRY.lock() {
+            Ok(r) => r,
+            Err(_) => return libc::EINVAL,
+        };
+        if let Some(ext) = reg.get_mut(&key) {
+            ext.affinity = None;
+            if ext.sigmask.is_none() {
+                reg.remove(&key);
+            }
+        }
+        // SAFETY: the managed-attribute lookup validated this live overlay.
+        unsafe { (*data).flags &= !1 };
+        return 0;
+    }
     // Copy the raw bytes of the cpu_set_t.
     let mut mask_bytes = vec![0u8; cpusetsize];
     // SAFETY: cpuset points to caller-owned memory of at least cpusetsize bytes.
     unsafe {
         std::ptr::copy_nonoverlapping(cpuset.cast::<u8>(), mask_bytes.as_mut_ptr(), cpusetsize);
     }
-    let key = attr as usize;
     let mut reg = match EXTENDED_ATTR_REGISTRY.lock() {
         Ok(r) => r,
         Err(_) => return libc::EINVAL,
@@ -11677,6 +11674,14 @@ pub unsafe extern "C" fn pthread_mutex_timedlock(
     mutex: *mut libc::pthread_mutex_t,
     abstime: *const libc::timespec,
 ) -> c_int {
+    unsafe { mutex_timedlock(mutex, libc::CLOCK_REALTIME, abstime) }
+}
+
+unsafe fn mutex_timedlock(
+    mutex: *mut libc::pthread_mutex_t,
+    clock: c_int,
+    abstime: *const libc::timespec,
+) -> c_int {
     if mutex.is_null() || abstime.is_null() {
         return libc::EINVAL;
     }
@@ -11689,8 +11694,18 @@ pub unsafe extern "C" fn pthread_mutex_timedlock(
     }
     let raw_type = read_mutex_type_word(mutex);
     if raw_type & MUTEX_EXTENDED_FLAGS != 0 {
-        // SAFETY: abstime is non-null and validated above.
-        return unsafe { ext_mutex_lock(mutex, raw_type, Some(&*abstime), false) };
+        // SAFETY: abstime is a non-null caller-supplied timespec.
+        return unsafe {
+            ext_mutex_lock(
+                mutex,
+                raw_type,
+                Some(MutexDeadline {
+                    clock,
+                    time: &*abstime,
+                }),
+                false,
+            )
+        };
     }
     let Some(word_ptr) = mutex_word_ptr(mutex) else {
         return libc::EINVAL;
@@ -11718,7 +11733,7 @@ pub unsafe extern "C" fn pthread_mutex_timedlock(
                     return 0;
                 }
             }
-            let rc = timed_futex_lock_normal(word, abstime);
+            let rc = timed_futex_lock_normal(word, clock, abstime);
             if rc != 0 {
                 return rc;
             }
@@ -11743,7 +11758,7 @@ pub unsafe extern "C" fn pthread_mutex_timedlock(
                     return libc::EDEADLK;
                 }
             }
-            let rc = timed_futex_lock_normal(word, abstime);
+            let rc = timed_futex_lock_normal(word, clock, abstime);
             if rc != 0 {
                 return rc;
             }
@@ -11757,10 +11772,14 @@ pub unsafe extern "C" fn pthread_mutex_timedlock(
         _ => {}
     }
 
-    timed_futex_lock_normal(word, abstime)
+    timed_futex_lock_normal(word, clock, abstime)
 }
 
-fn timed_futex_lock_normal(word: &AtomicI32, abstime: *const libc::timespec) -> c_int {
+fn timed_futex_lock_normal(
+    word: &AtomicI32,
+    clock: c_int,
+    abstime: *const libc::timespec,
+) -> c_int {
     if word
         .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
         .is_ok()
@@ -11789,18 +11808,10 @@ fn timed_futex_lock_normal(word: &AtomicI32, abstime: *const libc::timespec) -> 
 
         #[cfg(target_os = "linux")]
         {
-            let rc = futex_wait_timed_private(word, 2, abstime);
-            if rc == 0 {
-                continue;
+            let rc = futex_wait_absolute_clock(word, 2, unsafe { &*abstime }, clock, true);
+            if rc != 0 {
+                return rc;
             }
-            let errno = unsafe { std::ptr::read_volatile(crate::errno_abi::__errno_location()) };
-            if errno == libc::ETIMEDOUT {
-                return libc::ETIMEDOUT;
-            }
-            if errno == libc::EINTR || errno == libc::EAGAIN {
-                continue;
-            }
-            return if errno == 0 { libc::EAGAIN } else { errno };
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -11948,8 +11959,7 @@ pub(crate) unsafe fn native_pthread_mutex_setprioceiling(
 
 /// GNU `pthread_mutex_clocklock` — lock with specific clock timeout.
 ///
-/// Native implementation: converts clock deadline to CLOCK_REALTIME and
-/// delegates to `pthread_mutex_timedlock`.
+/// The original absolute deadline is interpreted in the selected clock.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn pthread_mutex_clocklock(
     mutex: *mut libc::pthread_mutex_t,
@@ -11966,22 +11976,7 @@ pub unsafe extern "C" fn pthread_mutex_clocklock(
     if clockid != libc::CLOCK_REALTIME && clockid != libc::CLOCK_MONOTONIC {
         return libc::EINVAL;
     }
-    // Forward malformed nanoseconds without normalizing them: timedlock must
-    // first attempt immediate ownership transitions, then reject a blocking
-    // wait. Negative deadlines are expired on both clocks; preserve that sign
-    // for PI's EINVAL and ordinary mutexes' ETIMEDOUT without epoch arithmetic.
-    if clockid == libc::CLOCK_REALTIME
-        || !absolute_timespec_valid(abstime)
-        || unsafe { (*abstime).tv_sec } < 0
-    {
-        return unsafe { pthread_mutex_timedlock(mutex, abstime) };
-    }
-    // Convert to CLOCK_REALTIME deadline.
-    let real_deadline = match clock_convert_to_realtime(clockid, abstime) {
-        Ok(deadline) => deadline,
-        Err(err) => return err,
-    };
-    unsafe { pthread_mutex_timedlock(mutex, &real_deadline) }
+    unsafe { mutex_timedlock(mutex, clockid, abstime) }
 }
 
 /// Shared timed rwlock path: preserve the requested clock, static initializer,
@@ -12181,7 +12176,12 @@ pub unsafe extern "C" fn pthread_tryjoin_np(
                 let state = unsafe { (*handle_ptr).state.load(Ordering::Acquire) };
                 match state {
                     s if s == THREAD_FINISHED => {
-                        // Thread is done; proceed to join below.
+                        // FINISHED precedes the kernel's clear-TID store. A
+                        // try-join must not park while that final exit is still
+                        // pending, even though application cleanup has ended.
+                        if unsafe { (*handle_ptr).tid.load(Ordering::Acquire) } != 0 {
+                            return libc::EBUSY;
+                        }
                     }
                     s if s == THREAD_DETACHED || s == THREAD_JOINED => {
                         return libc::EINVAL;
@@ -12201,7 +12201,7 @@ pub unsafe extern "C" fn pthread_tryjoin_np(
         }
     }
 
-    // Thread is FINISHED. Perform a full join.
+    // FINISHED and kernel clear-TID are both observed; reaping cannot wait.
     unsafe { native_pthread_join(thread, retval, 0) }
 }
 
@@ -12275,7 +12275,7 @@ extern "C" fn pthread_kill_invalid_log_deny() -> c_int {
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn pthread_kill(thread: libc::pthread_t, sig: c_int) -> c_int {
     // Validate signal number (0 is allowed for existence check).
-    if !(0..=64).contains(&sig) {
+    if !(0..=64).contains(&sig) || frankenlibc_core::signal::glibc_reserved_signal(sig) {
         if !frankenlibc_membrane::heal::runtime_log_is_configured() {
             runtime_policy::record_semantic_deny_counter_only();
             return libc::EINVAL;
@@ -12312,27 +12312,8 @@ pub unsafe extern "C" fn pthread_sigqueue(
     match resolve_thread_tid(thread) {
         Some(tid) => {
             let pid = raw_syscall::sys_getpid();
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() }; // ubs:ignore - siginfo_t storage is zeroed before all queued-signal fields are filled.
-            info.si_signo = sig;
-            info.si_errno = 0;
-            info.si_code = libc::SI_QUEUE;
-            // Encode sender identity and queued payload using the Linux queue
-            // siginfo layout instead of hard-coded byte offsets.
-            let info_words = (&mut info as *mut libc::siginfo_t).cast::<u32>();
-            let caller_uid = raw_syscall::sys_getuid();
-            let value_bits = value.sival_ptr as usize as u64;
-            unsafe {
-                *info_words.add(3) = pid as u32;
-                *info_words.add(4) = caller_uid;
-                if std::mem::size_of::<usize>() > 4 {
-                    // Linux aligns `sigval_t` to 8 bytes inside the SI_QUEUE
-                    // payload, leaving one 32-bit hole after `si_uid`.
-                    *info_words.add(6) = value_bits as u32;
-                    *info_words.add(7) = (value_bits >> 32) as u32;
-                } else {
-                    *info_words.add(5) = value_bits as u32;
-                }
-            }
+            let info =
+                crate::signal_abi::queued_signal_info(sig, pid, raw_syscall::sys_getuid(), value);
             match unsafe {
                 raw_syscall::sys_rt_tgsigqueueinfo(
                     pid,
@@ -12607,6 +12588,14 @@ pub unsafe extern "C" fn pthread_attr_setsigmask_np(
     unsafe {
         std::ptr::copy_nonoverlapping(sigmask.cast::<u8>(), mask_bytes.as_mut_ptr(), 128);
     }
+    // GNU strips its cancellation/setxid signals when storing the attribute,
+    // so getters and copied defaults describe the mask creation will apply.
+    // Preserve the caller's set and every other bit of its stored copy.
+    let mut kernel_mask = [0u8; 8];
+    kernel_mask.copy_from_slice(&mask_bytes[..8]);
+    let kernel_mask =
+        u64::from_ne_bytes(kernel_mask) & !frankenlibc_core::signal::GLIBC_RESERVED_SIGNAL_MASK;
+    mask_bytes[..8].copy_from_slice(&kernel_mask.to_ne_bytes());
     let mut reg = match EXTENDED_ATTR_REGISTRY.lock() {
         Ok(r) => r,
         Err(_) => return libc::EINVAL,

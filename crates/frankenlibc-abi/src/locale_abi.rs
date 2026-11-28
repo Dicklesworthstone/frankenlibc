@@ -1176,13 +1176,22 @@ pub(crate) fn named_collate() -> Option<frankenlibc_core::locale::collate::Colla
         .get_or_init(|| frankenlibc_core::locale::collate::CollateTables::from_blob(&n.blob))
 }
 
+/// YESEXPR and NOEXPR from the same selected LC_MESSAGES category.
+pub(crate) fn named_response_patterns() -> Option<[Option<&'static [u8]>; 2]> {
+    let messages = named(locale_core::LC_MESSAGES)?;
+    Some([messages.blob.string(0), messages.blob.string(1)])
+}
+
 /// LC_TIME strings for `strftime` when LC_TIME is on a named locale.
 /// Item indices are the LC_TIME `nl_item` offsets (ABDAY_1 = 0 ... T_FMT_AMPM = 43).
 #[allow(dead_code)]
 pub(crate) fn named_time_locale() -> Option<frankenlibc_core::time::TimeLocale<'static>> {
-    let n = named(locale_core::LC_TIME)?;
+    named(locale_core::LC_TIME).map(time_strings)
+}
+
+fn time_strings(n: &'static NamedCategory) -> frankenlibc_core::time::TimeLocale<'static> {
     let s = |i: usize| n.blob.string(i).unwrap_or(b"");
-    Some(frankenlibc_core::time::TimeLocale {
+    frankenlibc_core::time::TimeLocale {
         abday: std::array::from_fn(s),
         day: std::array::from_fn(|i| s(7 + i)),
         abmon: std::array::from_fn(|i| s(14 + i)),
@@ -1192,6 +1201,24 @@ pub(crate) fn named_time_locale() -> Option<frankenlibc_core::time::TimeLocale<'
         d_fmt: s(41),
         t_fmt: s(42),
         t_fmt_ampm: s(43),
+    }
+}
+
+/// strptime accepts both the contextual and standalone forms of month names.
+pub(crate) struct TimeParseLocale {
+    pub(crate) time: frankenlibc_core::time::TimeLocale<'static>,
+    pub(crate) altmon: [&'static [u8]; 12],
+    pub(crate) abaltmon: [&'static [u8]; 12],
+    pub(crate) ctype: Option<&'static ByteCtype>,
+}
+
+pub(crate) fn time_parse_locale() -> Option<TimeParseLocale> {
+    let n = named(locale_core::LC_TIME)?;
+    Some(TimeParseLocale {
+        time: time_strings(n),
+        altmon: std::array::from_fn(|i| n.blob.string(111 + i).unwrap_or(b"")),
+        abaltmon: std::array::from_fn(|i| n.blob.string(135 + i).unwrap_or(b"")),
+        ctype: thread_byte_ctype(),
     })
 }
 
@@ -2182,7 +2209,7 @@ pub unsafe extern "C" fn nl_langinfo(item: libc::nl_item) -> *const c_char {
 // msgid, as glibc does. Catalogs are mapped once and never unmapped, so the
 // returned pointers stay valid; misses are cached too, like glibc's loaded-
 // domain list. A translation whose catalog charset differs from the target
-// codeset (bind_textdomain_codeset, else the LC_CTYPE codeset) is converted
+// codeset (domain binding, then OUTPUT_CHARSET, then LC_CTYPE) is converted
 // with iconv //TRANSLIT once and cached; invalid input leaves it untranslated.
 // Not implemented: locale.alias and system-dependent (<PRIu64>) strings.
 
@@ -2501,12 +2528,6 @@ fn search_catalogs(
         );
         (dir, bindings.codeset_by_domain.get(domain).map(owned))
     };
-    let target = codeset.unwrap_or_else(|| {
-        // SAFETY: the active codeset pointer is a static NUL-terminated string.
-        unsafe { CStr::from_ptr(active_codeset_ptr()) }
-            .to_bytes()
-            .to_vec()
-    });
     let language_env = std::env::var_os("LANGUAGE").filter(|v| !v.is_empty());
     let languages = language_env.as_ref().map_or(locale, |v| v.as_bytes());
 
@@ -2514,11 +2535,25 @@ fn search_catalogs(
         let Some((offset, len)) = loaded.catalog.find(msgid) else {
             continue;
         };
+        // GNU samples OUTPUT_CHARSET on the first translated message that
+        // actually needs a default target. Missing msgids and explicit domain
+        // bindings must not freeze that process-wide choice.
+        let target = codeset.as_deref().unwrap_or_else(|| {
+            static OUTPUT_CHARSET: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+            OUTPUT_CHARSET
+                .get_or_init(|| std::env::var_os("OUTPUT_CHARSET").filter(|v| !v.is_empty()))
+                .as_deref()
+                .map_or_else(
+                    // SAFETY: the active category owns a static NUL-terminated codeset.
+                    || unsafe { CStr::from_ptr(active_codeset_ptr()) }.to_bytes(),
+                    |charset| charset.as_bytes(),
+                )
+        });
         // The entry and its terminating NUL, in the caller's codeset.
-        let entry: &'static [u8] = if loaded.needs_no_conversion(&target) {
+        let entry: &'static [u8] = if loaded.needs_no_conversion(target) {
             &loaded.catalog.bytes()[offset..=offset + len]
         } else {
-            converted_entry(loaded, offset, len, &target)?
+            converted_entry(loaded, offset, len, target)?
         };
         return Some((entry, &loaded.plural));
     }

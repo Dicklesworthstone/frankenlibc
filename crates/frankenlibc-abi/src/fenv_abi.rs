@@ -410,6 +410,39 @@ pub unsafe extern "C" fn fetestexcept(excepts: c_int) -> c_int {
     }
 }
 
+/// Perform the exception-generating operation even when its value is unused.
+/// The hardware consults the thread's active masks and supplies the SIGFPE code.
+#[inline]
+#[cfg(target_arch = "x86_64")]
+unsafe fn sse_divide(numerator: f32, denominator: f32) {
+    unsafe {
+        core::arch::asm!(
+            "divss {value}, {divisor}",
+            value = inout(xmm_reg) numerator => _,
+            divisor = in(xmm_reg) denominator,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+/// Publish the result of an integer-based floating-point conversion. Range
+/// overflow and inexact underflow each carry FE_INEXACT as well.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn raise_conversion_flags(flags: u32) {
+    unsafe {
+        let mxcsr = read_mxcsr();
+        if flags & !(mxcsr >> 7) == 0 {
+            write_mxcsr(mxcsr | flags);
+        } else if flags & 0x08 != 0 {
+            sse_divide(f32::MAX, f32::MIN_POSITIVE);
+        } else if flags & 0x10 != 0 {
+            sse_divide(f32::MIN_POSITIVE, f32::MAX);
+        } else {
+            sse_divide(2.0, 3.0);
+        }
+    }
+}
+
 /// Raise the specified floating-point exceptions.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn feraiseexcept(excepts: c_int) -> c_int {
@@ -417,24 +450,43 @@ pub unsafe extern "C" fn feraiseexcept(excepts: c_int) -> c_int {
     if mask == 0 {
         return 0;
     }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        if mask & 0x01 != 0 {
+            sse_divide(0.0, 0.0);
+        }
+        if mask & 0x04 != 0 {
+            sse_divide(1.0, 0.0);
+        }
+        if mask & 0x02 != 0 {
+            // Preserve the existing extension for the raw denormal status bit.
+            write_mxcsr(read_mxcsr() | 0x02);
+        }
+
+        // Raise overflow and underflow before inexact. Injecting one x87
+        // status bit at a time avoids manufacturing an extra inexact flag
+        // for a caller that requested only a range exception. FWAIT delivers
+        // an enabled exception before returning to the caller.
+        for bit in [0x08, 0x10, 0x20] {
+            if mask & bit != 0 {
+                let mut env = zeroed_fenv();
+                store_x87_env(&mut env);
+                env.sw |= bit as u16;
+                load_x87_env(&env);
+                core::arch::asm!("fwait", options(nostack, preserves_flags));
+            }
+        }
+    }
     #[cfg(target_arch = "aarch64")]
-    {
-        unsafe {
-            let fpsr = read_fpsr();
-            write_fpsr(fpsr | mask);
-        }
-        0
+    unsafe {
+        let fpsr = read_fpsr();
+        write_fpsr(fpsr | mask);
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        unsafe {
-            // Set exception flags in MXCSR (SSE exceptions are non-trapping by default)
-            let mut mxcsr = read_mxcsr();
-            mxcsr |= mask;
-            write_mxcsr(mxcsr);
-        }
-        0
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    unsafe {
+        write_mxcsr(read_mxcsr() | mask);
     }
+    0
 }
 
 /// Get the floating-point exception flags into `*flagp`.
@@ -477,29 +529,26 @@ pub unsafe extern "C" fn fesetexceptflag(flagp: *const FexceptT, excepts: c_int)
     let mask = (excepts as u32) & HW_ALL_EXCEPT;
     let flags = unsafe { *flagp } as u32 & mask;
     #[cfg(target_arch = "aarch64")]
-    {
-        unsafe {
-            let fpsr = read_fpsr();
-            write_fpsr((fpsr & !mask) | flags);
-        }
-        0
+    unsafe {
+        let fpsr = read_fpsr();
+        write_fpsr((fpsr & !mask) | flags);
     }
     #[cfg(not(target_arch = "aarch64"))]
-    {
-        unsafe {
-            // Update x87 status via fnstenv/modify/fldenv
-            let mut env = zeroed_fenv();
-            store_x87_env(&mut env);
-            env.sw = (env.sw & !(mask as u16)) | (flags as u16);
-            load_x87_env(&env);
+    unsafe {
+        // Reported status is the union of x87 and MXCSR. Clear selected x87
+        // bits and install their requested values in MXCSR only. Setting an
+        // unmasked x87 bit with FLDENV would arm a trap on the next FWAIT.
+        // aarch64 writes FPSR directly and has no x87 trap of that form.
+        let mut env = zeroed_fenv();
+        store_x87_env(&mut env);
+        env.sw &= !(mask as u16);
+        load_x87_env(&env);
 
-            // Update MXCSR exception flags
-            let mut mxcsr = read_mxcsr();
-            mxcsr = (mxcsr & !mask) | flags;
-            write_mxcsr(mxcsr);
-        }
-        0
+        let mut mxcsr = read_mxcsr();
+        mxcsr = (mxcsr & !mask) | flags;
+        write_mxcsr(mxcsr);
     }
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -744,34 +793,20 @@ pub unsafe extern "C" fn fegetenv(envp: *mut c_void) -> c_int {
     }
 }
 
-/// Set the floating-point environment from `*envp`.
-/// Pass `FE_DFL_ENV` (pointer value -1) to reset to default environment.
+/// Set the floating-point environment from a saved object or a GNU preset.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn fesetenv(envp: *const c_void) -> c_int {
-    if envp as usize == FE_DFL_ENV_SENTINEL {
+    let preset = envp as usize;
+    if preset == FE_DFL_ENV_SENTINEL || preset == FE_NOMASK_ENV_SENTINEL {
         #[cfg(target_arch = "aarch64")]
         {
-            unsafe {
-                write_fpcr(0);
-                write_fpsr(0);
+            if preset == FE_DFL_ENV_SENTINEL {
+                unsafe {
+                    write_fpcr(0);
+                    write_fpsr(0);
+                }
+                return 0;
             }
-            return 0;
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            // Reset to default: fninit resets x87, then set default MXCSR
-            unsafe {
-                #[cfg(target_arch = "x86_64")]
-                core::arch::asm!("fninit", options(nostack));
-                write_x87_cw(X87_DEFAULT_CW);
-                write_mxcsr(MXCSR_DEFAULT);
-            }
-            return 0;
-        }
-    }
-    if envp as usize == FE_NOMASK_ENV_SENTINEL {
-        #[cfg(target_arch = "aarch64")]
-        {
             unsafe {
                 let prev_fpcr = read_fpcr();
                 let trap_bits = HW_ALL_EXCEPT << AARCH64_EXCEPT_SHIFT;
@@ -784,16 +819,38 @@ pub unsafe extern "C" fn fesetenv(envp: *const c_void) -> c_int {
             }
             return 0;
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            unsafe {
-                #[cfg(target_arch = "x86_64")]
-                core::arch::asm!("fninit", options(nostack));
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            // The GNU trapping preset enables the five standard exceptions.
+            // The x86 denormal-operand extension stays masked in both units.
+            // Preserve the live x87 stack (TOP and tag word) instead of FNINIT.
+            let masks = if preset == FE_NOMASK_ENV_SENTINEL {
+                0x02
+            } else {
+                HW_ALL_EXCEPT
+            };
+            let mut env = zeroed_fenv();
+            store_x87_env(&mut env);
+            env.cw = (env.cw & !(X87_ROUND_MASK | HW_ALL_EXCEPT as u16)) | 0x0300 | masks as u16;
+            env.sw &= !(HW_ALL_EXCEPT as u16);
+            env.eip = 0;
+            env.cs_opcode = 0;
+            env.data_off = 0;
+            env.ds_pad = 0;
+            load_x87_env(&env);
+            write_mxcsr(masks << 7);
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        unsafe {
+            if preset == FE_DFL_ENV_SENTINEL {
+                write_x87_cw(X87_DEFAULT_CW);
+                write_mxcsr(MXCSR_DEFAULT);
+            } else {
                 write_x87_cw(X87_DEFAULT_CW & !(HW_ALL_EXCEPT as u16));
                 write_mxcsr(MXCSR_DEFAULT & !MXCSR_ALL_MASKS);
             }
-            return 0;
         }
+        return 0;
     }
     if envp.is_null() {
         return -1;

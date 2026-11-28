@@ -577,7 +577,9 @@ pub(crate) use native::{
     drain_current_thread_tls_destructors, prepare_native_public_tls_destructors,
     register_native_public_tls_destructor,
 };
-pub(crate) use native::{native_address_info_extra, native_find_object, query_object_info};
+pub(crate) use native::{
+    find_native_object, native_address_info_extra, native_find_object, query_object_info,
+};
 
 #[cfg(any(feature = "standalone", feature = "conformance-testing"))]
 pub(crate) fn native_tls_address(module_id: usize, offset: usize) -> *mut c_void {

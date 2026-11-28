@@ -8043,25 +8043,56 @@ fn setnetgrent_rejects_tracked_unterminated_group() {
 }
 
 #[test]
-fn alias_lookup_missing_entry_sets_errno() {
+fn alias_lookup_missing_entry_matches_host() {
+    type HostLookup = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type HostLookupR = unsafe extern "C" fn(
+        *const c_char,
+        *mut c_void,
+        *mut c_char,
+        usize,
+        *mut *mut c_void,
+    ) -> c_int;
+    let Some(host_lookup) = (unsafe { load_host_symbol("getaliasbyname") })
+        .map(|pointer| unsafe { std::mem::transmute::<*mut c_void, HostLookup>(pointer) })
+    else {
+        return;
+    };
+    let Some(host_lookup_r) = (unsafe { load_host_symbol("getaliasbyname_r") })
+        .map(|pointer| unsafe { std::mem::transmute::<*mut c_void, HostLookupR>(pointer) })
+    else {
+        return;
+    };
     let missing = CString::new("frankenlibc-no-such-alias").unwrap();
-    unsafe { *__errno_location() = 0 };
+    unsafe { *libc::__errno_location() = 77 };
+    let host_plain = unsafe { host_lookup(missing.as_ptr()) };
+    let host_plain_errno = unsafe { *libc::__errno_location() };
+    unsafe { *__errno_location() = 77 };
     let plain = unsafe { getaliasbyname(missing.as_ptr()) };
     assert!(plain.is_null(), "missing alias should return NULL");
-    assert_eq!(unsafe { *__errno_location() }, libc::ENOENT);
+    assert_eq!(plain.is_null(), host_plain.is_null());
+    assert_eq!(unsafe { *__errno_location() }, host_plain_errno);
 
-    #[repr(C)]
-    struct AliasEnt {
-        alias_name: *mut c_char,
-        alias_members_len: usize,
-        alias_members: *mut *mut c_char,
-        alias_local: c_int,
-    }
-
+    // A missing key in a readable database clears errno and returns zero;
+    // an inaccessible database instead reports its I/O error. Use the host
+    // oracle so the assertion is valid whether /etc/aliases exists or not.
+    let mut host_ent: AliasEnt = unsafe { std::mem::zeroed() };
+    let mut host_buf = [0i8; 512];
+    let mut host_result = std::ptr::dangling_mut::<c_void>();
+    unsafe { *libc::__errno_location() = 77 };
+    let host_rc = unsafe {
+        host_lookup_r(
+            missing.as_ptr(),
+            (&mut host_ent as *mut AliasEnt).cast(),
+            host_buf.as_mut_ptr(),
+            host_buf.len(),
+            &mut host_result,
+        )
+    };
+    let host_errno = unsafe { *libc::__errno_location() };
     let mut ent: AliasEnt = unsafe { std::mem::zeroed() };
     let mut buf = [0i8; 512];
     let mut result = std::ptr::dangling_mut::<c_void>();
-    unsafe { *__errno_location() = 0 };
+    unsafe { *__errno_location() = 77 };
     let rc = unsafe {
         getaliasbyname_r(
             missing.as_ptr(),
@@ -8071,12 +8102,13 @@ fn alias_lookup_missing_entry_sets_errno() {
             &mut result,
         )
     };
-    assert_eq!(rc, libc::ENOENT);
+    assert_eq!(rc, host_rc);
     assert!(
         result.is_null(),
         "missing alias should null the result pointer"
     );
-    assert_eq!(unsafe { *__errno_location() }, libc::ENOENT);
+    assert_eq!(result.is_null(), host_result.is_null());
+    assert_eq!(unsafe { *__errno_location() }, host_errno);
 }
 
 #[test]
@@ -14735,6 +14767,23 @@ fn nss_files_set_void_matches_etc_aliases_availability() {
 }
 
 #[test]
+fn nss_files_setaliasent_matches_host_open_status() {
+    use frankenlibc_abi::unistd_abi::_nss_files_setaliasent;
+    type HostSet = unsafe extern "C" fn() -> c_int;
+    let Some(host_set) = (unsafe { load_host_symbol("_nss_files_setaliasent") })
+        .map(|pointer| unsafe { std::mem::transmute::<*mut c_void, HostSet>(pointer) })
+    else {
+        return;
+    };
+    unsafe { *libc::__errno_location() = 77 };
+    let expected = unsafe { host_set() };
+    let expected_errno = unsafe { *libc::__errno_location() };
+    unsafe { *__errno_location() = 77 };
+    assert_eq!(unsafe { _nss_files_setaliasent() }, expected);
+    assert_eq!(unsafe { *__errno_location() }, expected_errno);
+}
+
+#[test]
 fn nss_files_set_stayopen_returns_expected_status_for_both_flag_values() {
     use frankenlibc_abi::unistd_abi::{
         _nss_files_setetherent, _nss_files_setgrent, _nss_files_sethostent, _nss_files_setnetent,
@@ -15588,7 +15637,7 @@ fn nss_files_parsers_reject_null_result_without_changing_error() {
 }
 
 // ---------------------------------------------------------------------------
-// _nss_dns_* NSS DNS plugin lookup stubs
+// _nss_dns_* provider contracts
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -15615,7 +15664,7 @@ fn nss_dns_getcanonname_returns_notfound_with_h_errnop() {
 }
 
 #[test]
-fn nss_dns_gethostbyname_family_returns_notfound_and_sets_h_errnop() {
+fn nss_dns_gethostbyname_family_rejects_missing_output_objects() {
     use frankenlibc_abi::unistd_abi::{
         _nss_dns_gethostbyname_r, _nss_dns_gethostbyname2_r, _nss_dns_gethostbyname3_r,
         _nss_dns_gethostbyname4_r,
@@ -15635,9 +15684,7 @@ fn nss_dns_gethostbyname_family_returns_notfound_and_sets_h_errnop() {
             &mut h_errnop,
         )
     };
-    assert_eq!(rc, 0);
-    assert_eq!(errnop, libc::ENOENT);
-    assert_eq!(h_errnop, 1);
+    assert_eq!((rc, errnop, h_errnop), (-1, libc::EINVAL, -1));
 
     h_errnop = 0;
     let rc = unsafe {
@@ -15651,8 +15698,7 @@ fn nss_dns_gethostbyname_family_returns_notfound_and_sets_h_errnop() {
             &mut h_errnop,
         )
     };
-    assert_eq!(rc, 0);
-    assert_eq!(h_errnop, 1);
+    assert_eq!((rc, errnop, h_errnop), (-1, libc::EINVAL, -1));
 
     h_errnop = 0;
     let mut ttl: i32 = 0;
@@ -15670,15 +15716,13 @@ fn nss_dns_gethostbyname_family_returns_notfound_and_sets_h_errnop() {
             &mut canon,
         )
     };
-    assert_eq!(rc, 0);
-    assert_eq!(h_errnop, 1);
+    assert_eq!((rc, errnop, h_errnop), (-1, libc::EINVAL, -1));
 
     h_errnop = 0;
-    let mut pat: *mut c_void = std::ptr::null_mut();
     let rc = unsafe {
         _nss_dns_gethostbyname4_r(
             name.as_ptr(),
-            &mut pat,
+            std::ptr::null_mut(),
             buf.as_mut_ptr() as *mut c_char,
             buf.len(),
             &mut errnop,
@@ -15686,12 +15730,11 @@ fn nss_dns_gethostbyname_family_returns_notfound_and_sets_h_errnop() {
             &mut ttl,
         )
     };
-    assert_eq!(rc, 0);
-    assert_eq!(h_errnop, 1);
+    assert_eq!((rc, errnop, h_errnop), (-1, libc::EINVAL, -1));
 }
 
 #[test]
-fn nss_dns_gethostbyaddr_family_returns_notfound_and_sets_h_errnop() {
+fn nss_dns_gethostbyaddr_family_rejects_missing_output_objects() {
     use frankenlibc_abi::unistd_abi::{_nss_dns_gethostbyaddr_r, _nss_dns_gethostbyaddr2_r};
     let addr = [127u8, 0, 0, 1];
     let mut errnop: c_int = 0;
@@ -15710,9 +15753,7 @@ fn nss_dns_gethostbyaddr_family_returns_notfound_and_sets_h_errnop() {
             &mut h_errnop,
         )
     };
-    assert_eq!(rc, 0);
-    assert_eq!(errnop, libc::ENOENT);
-    assert_eq!(h_errnop, 1);
+    assert_eq!((rc, errnop, h_errnop), (-1, libc::EINVAL, -1));
 
     h_errnop = 0;
     let mut ttl: i32 = 0;
@@ -15729,8 +15770,7 @@ fn nss_dns_gethostbyaddr_family_returns_notfound_and_sets_h_errnop() {
             &mut ttl,
         )
     };
-    assert_eq!(rc, 0);
-    assert_eq!(h_errnop, 1);
+    assert_eq!((rc, errnop, h_errnop), (-1, libc::EINVAL, -1));
 }
 
 #[test]
@@ -15776,48 +15816,193 @@ fn nss_dns_getnet_family_returns_notfound_and_sets_h_errnop() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn internal_netgrent_iteration_returns_failure_then_success_end() {
+fn nss_host_netgroup_helpers_reject_null_arguments_before_accessing_opaque_state() {
     use frankenlibc_abi::unistd_abi::{
         __internal_endnetgrent, __internal_getnetgrent_r, __internal_setnetgrent,
     };
-    let group = CString::new("admins").unwrap();
-    let mut result = [0u8; 64];
+    // This marker is deliberately not a guessed GNU cursor layout. Every
+    // call below has a missing required argument and must reject it before
+    // touching either opaque state or any of the caller's data outputs.
+    let mut marker = 0x5ausize;
+    let state = (&raw mut marker).cast::<c_void>();
     assert_eq!(
-        unsafe { __internal_setnetgrent(group.as_ptr(), result.as_mut_ptr() as *mut c_void) },
+        unsafe { __internal_setnetgrent(std::ptr::null(), state) },
         0
     );
-    let mut errnop: c_int = 0;
-    let mut buf = [0u8; 32];
-    let mut h: *mut c_char = std::ptr::null_mut();
-    let mut u: *mut c_char = std::ptr::null_mut();
-    let mut d: *mut c_char = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
+        unsafe { __internal_setnetgrent(c"admins".as_ptr(), std::ptr::null_mut()) },
+        0
+    );
+    for missing in 0..6 {
+        let mut host = std::ptr::dangling_mut::<c_char>();
+        let mut user = host;
+        let mut domain = host;
+        let mut buffer = [0x5au8; 32];
+        let mut error = 731;
+        let rc = unsafe {
             __internal_getnetgrent_r(
-                &mut h,
-                &mut u,
-                &mut d,
-                result.as_mut_ptr() as *mut c_void,
-                buf.as_mut_ptr() as *mut c_char,
-                buf.len(),
-                &mut errnop,
+                if missing == 0 {
+                    std::ptr::null_mut()
+                } else {
+                    &mut host
+                },
+                if missing == 1 {
+                    std::ptr::null_mut()
+                } else {
+                    &mut user
+                },
+                if missing == 2 {
+                    std::ptr::null_mut()
+                } else {
+                    &mut domain
+                },
+                if missing == 3 {
+                    std::ptr::null_mut()
+                } else {
+                    state
+                },
+                if missing == 4 {
+                    std::ptr::null_mut()
+                } else {
+                    buffer.as_mut_ptr().cast()
+                },
+                buffer.len(),
+                if missing == 5 {
+                    std::ptr::null_mut()
+                } else {
+                    &mut error
+                },
             )
-        },
-        0
-    );
-    assert_eq!(errnop, libc::ENOENT);
+        };
+        assert_eq!(rc, 0, "NULL argument {missing}");
+        assert_eq!(error, if missing == 5 { 731 } else { libc::EINVAL });
+        assert_eq!(
+            (host, user, domain),
+            (
+                std::ptr::dangling_mut(),
+                std::ptr::dangling_mut(),
+                std::ptr::dangling_mut()
+            )
+        );
+        assert_eq!(buffer, [0x5a; 32]);
+        assert_eq!(marker, 0x5a);
+    }
+    let end: unsafe extern "C" fn(*mut c_void) = __internal_endnetgrent;
+    unsafe { end(std::ptr::null_mut()) };
     assert_eq!(
-        unsafe { __internal_endnetgrent(result.as_mut_ptr() as *mut c_void) },
-        1
+        unsafe { *frankenlibc_abi::errno_abi::__errno_location() },
+        libc::EINVAL
     );
 }
 
 #[test]
-fn nss_database_get_and_disable_nscd_safe() {
-    use frankenlibc_abi::unistd_abi::{__nss_database_get, __nss_disable_nscd};
-    let mut result: *mut c_void = std::ptr::null_mut();
-    assert_eq!(unsafe { __nss_database_get(0, &mut result) }, 0);
-    unsafe { __nss_disable_nscd(std::ptr::null_mut()) };
+fn nss_host_database_and_callback_reject_missing_storage() {
+    use frankenlibc_abi::glibc_internal_abi::__nss_lookup_function;
+    use frankenlibc_abi::unistd_abi::__nss_database_get;
+    assert!(!unsafe { __nss_database_get(0, std::ptr::null_mut()) });
+    let mut result = std::ptr::dangling_mut::<c_void>();
+    assert!(!unsafe { __nss_database_get(-1, &mut result) });
+    assert_eq!(result, std::ptr::dangling_mut());
+    assert!(
+        unsafe { __nss_lookup_function(std::ptr::null_mut(), c"getpwnam_r".as_ptr()) }.is_null()
+    );
+    assert!(unsafe { __nss_lookup_function(result, std::ptr::null()) }.is_null());
+    assert_eq!(
+        unsafe { *frankenlibc_abi::errno_abi::__errno_location() },
+        libc::EINVAL
+    );
+}
+
+#[cfg(not(feature = "standalone"))]
+#[test]
+fn nss_host_database_and_callback_preserve_gnu_owned_action_lists() {
+    use frankenlibc_abi::glibc_internal_abi::__nss_lookup_function;
+    use frankenlibc_abi::unistd_abi::__nss_database_get;
+    type DatabaseGet = unsafe extern "C" fn(c_int, *mut *mut c_void) -> bool;
+    type Lookup = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+    let host_database: DatabaseGet =
+        unsafe { dlsym_oracle::host_fn(c"__nss_database_get", __nss_database_get as *const ()) };
+    let host_lookup: Lookup = unsafe {
+        dlsym_oracle::host_fn(c"__nss_lookup_function", __nss_lookup_function as *const ())
+    };
+    let mut expected = std::ptr::null_mut();
+    let mut actual = std::ptr::null_mut();
+    // Zero names the first GNU database. The test neither inspects the list
+    // nor assumes that its configuration is nonempty on this machine.
+    let host_status = unsafe { host_database(0, &mut expected) };
+    assert_eq!(unsafe { __nss_database_get(0, &mut actual) }, host_status);
+    assert!(
+        host_status,
+        "the host oracle must obtain its first database"
+    );
+    assert_eq!(actual, expected, "opaque state must retain its GNU owner");
+    if !actual.is_null() {
+        // GNU's private resolver accepts its known NSS operation names;
+        // an arbitrary unknown name violates that callback's contract.
+        for name in [c"getaliasbyname_r", c"getaliasent_r"] {
+            assert_eq!(
+                unsafe { __nss_lookup_function(actual, name.as_ptr()) },
+                unsafe { host_lookup(expected, name.as_ptr()) },
+                "{name:?}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "standalone")]
+#[test]
+fn nss_host_helpers_reject_absent_owner_without_interpreting_opaque_storage() {
+    use frankenlibc_abi::glibc_internal_abi::__nss_lookup_function;
+    use frankenlibc_abi::unistd_abi::{
+        __internal_endnetgrent, __internal_getnetgrent_r, __internal_setnetgrent,
+        __nss_database_get, __nss_files_fopen,
+    };
+    // No host owns a cursor here. The bridge must fail before reading any
+    // opaque bytes, so the marker intentionally describes no GNU layout.
+    let mut marker = 0x5ausize;
+    let state = (&raw mut marker).cast::<c_void>();
+    let mut actions = state;
+    assert!(!unsafe { __nss_database_get(0, &mut actions) });
+    assert_eq!(actions, state);
+    assert!(unsafe { __nss_lookup_function(state, c"getpwnam_r".as_ptr()) }.is_null());
+    assert!(unsafe { __nss_files_fopen(c"/etc/passwd".as_ptr()) }.is_null());
+    assert_eq!(
+        unsafe { __internal_setnetgrent(c"admins".as_ptr(), state) },
+        0
+    );
+    let mut host = std::ptr::null_mut();
+    let mut user = std::ptr::null_mut();
+    let mut domain = std::ptr::null_mut();
+    let mut buffer = [0x5au8; 32];
+    let mut error = 731;
+    assert_eq!(
+        unsafe {
+            __internal_getnetgrent_r(
+                &mut host,
+                &mut user,
+                &mut domain,
+                state,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut error,
+            )
+        },
+        0
+    );
+    assert_eq!(error, libc::ENOSYS);
+    unsafe { __internal_endnetgrent(state) };
+    assert_eq!(
+        unsafe { *frankenlibc_abi::errno_abi::__errno_location() },
+        libc::ENOSYS
+    );
+    assert_eq!(marker, 0x5a);
+    assert_eq!(buffer, [0x5a; 32]);
+    assert!(host.is_null() && user.is_null() && domain.is_null());
+}
+
+#[test]
+fn nss_disable_nscd_safe() {
+    unsafe { frankenlibc_abi::unistd_abi::__nss_disable_nscd(std::ptr::null_mut()) };
 }
 
 #[test]
@@ -15854,15 +16039,44 @@ fn nss_lookup_returns_minus_one() {
 fn nss_files_data_helpers_round_trip() {
     use frankenlibc_abi::unistd_abi::{
         __nss_files_data_endent, __nss_files_data_open, __nss_files_data_put,
-        __nss_files_data_setent, __nss_files_fopen,
+        __nss_files_data_setent,
     };
     let mut kind: c_int = 0;
     assert!(unsafe { __nss_files_data_open(&mut kind as *mut c_int as *mut c_void) }.is_null());
     assert_eq!(unsafe { __nss_files_data_setent(0, 0) }, -1);
     assert_eq!(unsafe { __nss_files_data_endent(0) }, 1);
     unsafe { __nss_files_data_put(0) };
-    let path = CString::new("/etc/passwd").unwrap();
-    assert!(unsafe { __nss_files_fopen(path.as_ptr()) }.is_null());
+}
+
+#[cfg(not(feature = "standalone"))]
+#[test]
+fn nss_host_files_fopen_returns_a_usable_gnu_owned_stream() {
+    use frankenlibc_abi::unistd_abi::__nss_files_fopen;
+    type Fread = unsafe extern "C" fn(*mut c_void, usize, usize, *mut c_void) -> usize;
+    type Fclose = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type Fileno = unsafe extern "C" fn(*mut c_void) -> c_int;
+    let fread: Fread =
+        unsafe { dlsym_oracle::host_fn(c"fread", frankenlibc_abi::stdio_abi::fread as *const ()) };
+    let fclose: Fclose = unsafe {
+        dlsym_oracle::host_fn(c"fclose", frankenlibc_abi::stdio_abi::fclose as *const ())
+    };
+    let fileno: Fileno = unsafe {
+        dlsym_oracle::host_fn(c"fileno", frankenlibc_abi::stdio_abi::fileno as *const ())
+    };
+    let executable = std::env::current_exe().unwrap();
+    let path = CString::new(executable.as_os_str().as_bytes()).unwrap();
+    let stream = unsafe { __nss_files_fopen(path.as_ptr()) };
+    assert!(!stream.is_null(), "NSS must open a real backing file");
+    let fd = unsafe { fileno(stream) };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    let mut magic = [0u8; 4];
+    let count = unsafe { fread(magic.as_mut_ptr().cast(), 1, magic.len(), stream) };
+    let close_status = unsafe { fclose(stream) };
+    assert!(fd >= 0);
+    assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    assert_eq!(count, 4);
+    assert_eq!(magic, *b"\x7fELF");
+    assert_eq!(close_status, 0);
 }
 
 #[test]
@@ -16481,13 +16695,13 @@ fn res_context_mkquery_accepts_allocated_resolv_context_and_nss_alias_erange() {
             &mut errnop,
         )
     };
-    assert_eq!(status, -2); // NSS_STATUS_TRYAGAIN
-    assert_eq!(errnop, libc::ERANGE);
+    assert_eq!(status, -1); // NSS_STATUS_UNAVAIL: NULL output buffer.
+    assert_eq!(errnop, libc::EINVAL);
 
     // Also drive `files_getaliasbyname_r` with a non-null 1-byte scratch buffer
     // (must cleanly report ERANGE/NOTFOUND/UNAVAIL without UB).
     let mut tiny_buf = [0 as c_char; 1];
-    let mut tiny_errnop: c_int = 0;
+    let mut tiny_errnop: c_int = 91;
     let tiny_status = unsafe {
         _nss_files_getaliasbyname_r(
             alias_name.as_ptr(),
@@ -16501,10 +16715,12 @@ fn res_context_mkquery_accepts_allocated_resolv_context_and_nss_alias_erange() {
         matches!(tiny_status, -2..=0),
         "unexpected NSS status {tiny_status} (errnop={tiny_errnop})"
     );
-    if tiny_status != 0 {
-        assert_ne!(
-            tiny_errnop, 0,
-            "TRYAGAIN/UNAVAIL NSS lookup must populate *errnop"
+    if tiny_status == -2 {
+        assert_eq!(tiny_errnop, libc::ERANGE);
+    } else {
+        assert_eq!(
+            tiny_errnop, 91,
+            "open failures preserve the separate error cell"
         );
     }
 }
@@ -16817,122 +17033,250 @@ fn time_converters_are_identity_on_lp64() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn nss_compat_end_stubs_return_success() {
+fn nss_compat_lifecycle_matches_installed_provider() {
     use frankenlibc_abi::unistd_abi::{
-        _nss_compat_endgrent, _nss_compat_endpwent, _nss_compat_endspent,
+        _nss_compat_endgrent, _nss_compat_endpwent, _nss_compat_endspent, _nss_compat_setgrent,
+        _nss_compat_setpwent, _nss_compat_setspent,
     };
-    assert_eq!(unsafe { _nss_compat_endgrent() }, 1);
-    assert_eq!(unsafe { _nss_compat_endpwent() }, 1);
-    assert_eq!(unsafe { _nss_compat_endspent() }, 1);
-}
-
-#[test]
-fn nss_compat_set_stubs_accept_stayopen_and_return_success() {
-    use frankenlibc_abi::unistd_abi::{
-        _nss_compat_setgrent, _nss_compat_setpwent, _nss_compat_setspent,
-    };
+    // An installed GNU provider remains an independent lifecycle oracle.
+    // Native compat must also read its account files when that DSO is absent.
+    let provider = unsafe { libc::dlopen(c"libnss_compat.so.2".as_ptr(), libc::RTLD_NOW) };
     macro_rules! check {
-        ($f:ident) => {{
-            assert_eq!(unsafe { $f(0) }, 1);
-            assert_eq!(unsafe { $f(1) }, 1);
+        ($set:ident, $end:ident, $path_env:literal, $default_path:literal) => {{
+            let set_name = CString::new(stringify!($set)).unwrap();
+            let end_name = CString::new(stringify!($end)).unwrap();
+            let set_address = if provider.is_null() {
+                std::ptr::null_mut()
+            } else {
+                unsafe { libc::dlsym(provider, set_name.as_ptr()) }
+            };
+            let end_address = if provider.is_null() {
+                std::ptr::null_mut()
+            } else {
+                unsafe { libc::dlsym(provider, end_name.as_ptr()) }
+            };
+            for stayopen in [0, 1] {
+                let expected = if set_address.is_null() {
+                    let path = std::env::var_os($path_env)
+                        .filter(|path| !path.is_empty())
+                        .unwrap_or_else(|| $default_path.into());
+                    if std::fs::read(path).is_ok() {
+                        1 // Native files opened successfully.
+                    } else {
+                        -1 // NSS_STATUS_UNAVAIL: the backing file is unreadable.
+                    }
+                } else {
+                    let callback: unsafe extern "C" fn(c_int) -> c_int =
+                        unsafe { std::mem::transmute(set_address) };
+                    unsafe { callback(stayopen) }
+                };
+                assert_eq!(unsafe { $set(stayopen) }, expected, stringify!($set));
+            }
+            let expected = if end_address.is_null() {
+                1 // Native cursor cleanup does not require a GNU module.
+            } else {
+                let callback: unsafe extern "C" fn() -> c_int =
+                    unsafe { std::mem::transmute(end_address) };
+                unsafe { callback() }
+            };
+            assert_eq!(unsafe { $end() }, expected, stringify!($end));
         }};
     }
-    check!(_nss_compat_setgrent);
-    check!(_nss_compat_setpwent);
-    check!(_nss_compat_setspent);
+    check!(
+        _nss_compat_setgrent,
+        _nss_compat_endgrent,
+        "FRANKENLIBC_GROUP_PATH",
+        "/etc/group"
+    );
+    check!(
+        _nss_compat_setpwent,
+        _nss_compat_endpwent,
+        "FRANKENLIBC_PASSWD_PATH",
+        "/etc/passwd"
+    );
+    check!(
+        _nss_compat_setspent,
+        _nss_compat_endspent,
+        "FRANKENLIBC_SHADOW_PATH",
+        "/etc/shadow"
+    );
+    if !provider.is_null() {
+        unsafe { libc::dlclose(provider) };
+    }
 }
 
 #[test]
-fn nss_compat_get_ent_stubs_return_notfound_and_set_errno() {
+fn nss_compat_get_ent_rejects_null_arguments() {
     use frankenlibc_abi::unistd_abi::{
         _nss_compat_getgrent_r, _nss_compat_getpwent_r, _nss_compat_getspent_r,
     };
     macro_rules! check {
-        ($f:ident) => {{
-            let mut err = 0;
-            assert_eq!(
-                unsafe { $f(std::ptr::null_mut(), std::ptr::null_mut(), 0, &mut err) },
-                0
-            );
-            assert_eq!(err, libc::ENOENT);
+        ($f:ident, $entry:ty) => {{
+            let mut entry = std::mem::MaybeUninit::<$entry>::uninit();
+            let mut buffer = [0 as c_char; 64];
+            for missing in 0..3 {
+                let mut err = 731;
+                let rc = unsafe {
+                    $f(
+                        if missing == 0 {
+                            std::ptr::null_mut()
+                        } else {
+                            entry.as_mut_ptr()
+                        },
+                        if missing == 1 {
+                            std::ptr::null_mut()
+                        } else {
+                            buffer.as_mut_ptr()
+                        },
+                        buffer.len(),
+                        if missing == 2 {
+                            std::ptr::null_mut()
+                        } else {
+                            &mut err
+                        },
+                    )
+                };
+                assert_eq!(rc, -1, "{} null argument {missing}", stringify!($f));
+                assert_eq!(err, if missing == 2 { 731 } else { libc::EINVAL });
+            }
         }};
     }
-    check!(_nss_compat_getgrent_r);
-    check!(_nss_compat_getpwent_r);
-    check!(_nss_compat_getspent_r);
+    check!(_nss_compat_getgrent_r, libc::group);
+    check!(_nss_compat_getpwent_r, libc::passwd);
+    check!(_nss_compat_getspent_r, libc::spwd);
 }
 
 #[test]
-fn nss_compat_get_by_str_stubs_return_notfound_and_set_errno() {
+fn nss_compat_get_by_str_rejects_null_arguments() {
     use frankenlibc_abi::unistd_abi::{
         _nss_compat_getgrnam_r, _nss_compat_getpwnam_r, _nss_compat_getspnam_r,
     };
     let key = CString::new("nobody").unwrap();
     macro_rules! check {
-        ($f:ident) => {{
-            let mut err = 0;
-            assert_eq!(
-                unsafe {
+        ($f:ident, $entry:ty) => {{
+            let mut entry = std::mem::MaybeUninit::<$entry>::uninit();
+            let mut buffer = [0 as c_char; 64];
+            for missing in 0..4 {
+                let mut err = 731;
+                let rc = unsafe {
                     $f(
-                        key.as_ptr(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        0,
-                        &mut err,
+                        if missing == 0 {
+                            std::ptr::null()
+                        } else {
+                            key.as_ptr()
+                        },
+                        if missing == 1 {
+                            std::ptr::null_mut()
+                        } else {
+                            entry.as_mut_ptr()
+                        },
+                        if missing == 2 {
+                            std::ptr::null_mut()
+                        } else {
+                            buffer.as_mut_ptr()
+                        },
+                        buffer.len(),
+                        if missing == 3 {
+                            std::ptr::null_mut()
+                        } else {
+                            &mut err
+                        },
                     )
-                },
-                0
-            );
-            assert_eq!(err, libc::ENOENT);
+                };
+                assert_eq!(rc, -1, "{} null argument {missing}", stringify!($f));
+                assert_eq!(err, if missing == 3 { 731 } else { libc::EINVAL });
+            }
         }};
     }
-    check!(_nss_compat_getgrnam_r);
-    check!(_nss_compat_getpwnam_r);
-    check!(_nss_compat_getspnam_r);
+    check!(_nss_compat_getgrnam_r, libc::group);
+    check!(_nss_compat_getpwnam_r, libc::passwd);
+    check!(_nss_compat_getspnam_r, libc::spwd);
 }
 
 #[test]
-fn nss_compat_get_by_int_stubs_return_notfound_and_set_errno() {
+fn nss_compat_get_by_int_rejects_null_arguments() {
     use frankenlibc_abi::unistd_abi::{_nss_compat_getgrgid_r, _nss_compat_getpwuid_r};
-    let mut err = 0;
-    assert_eq!(
-        unsafe {
-            _nss_compat_getgrgid_r(0, std::ptr::null_mut(), std::ptr::null_mut(), 0, &mut err)
-        },
-        0
-    );
-    assert_eq!(err, libc::ENOENT);
-    err = 0;
-    assert_eq!(
-        unsafe {
-            _nss_compat_getpwuid_r(0, std::ptr::null_mut(), std::ptr::null_mut(), 0, &mut err)
-        },
-        0
-    );
-    assert_eq!(err, libc::ENOENT);
+    macro_rules! check {
+        ($f:ident, $entry:ty) => {{
+            let mut entry = std::mem::MaybeUninit::<$entry>::uninit();
+            let mut buffer = [0 as c_char; 64];
+            for missing in 0..3 {
+                let mut err = 731;
+                let rc = unsafe {
+                    $f(
+                        0,
+                        if missing == 0 {
+                            std::ptr::null_mut()
+                        } else {
+                            entry.as_mut_ptr()
+                        },
+                        if missing == 1 {
+                            std::ptr::null_mut()
+                        } else {
+                            buffer.as_mut_ptr()
+                        },
+                        buffer.len(),
+                        if missing == 2 {
+                            std::ptr::null_mut()
+                        } else {
+                            &mut err
+                        },
+                    )
+                };
+                assert_eq!(rc, -1, "{} null argument {missing}", stringify!($f));
+                assert_eq!(err, if missing == 2 { 731 } else { libc::EINVAL });
+            }
+        }};
+    }
+    check!(_nss_compat_getgrgid_r, libc::group);
+    check!(_nss_compat_getpwuid_r, libc::passwd);
 }
 
 #[test]
-fn nss_compat_initgroups_dyn_returns_notfound_and_sets_errno() {
+fn nss_compat_initgroups_dyn_rejects_null_arguments_without_mutating_storage() {
     use frankenlibc_abi::unistd_abi::_nss_compat_initgroups_dyn;
     let user = CString::new("alice").unwrap();
-    let mut err: c_int = 0;
-    let mut start: std::ffi::c_long = 0;
-    let mut size: std::ffi::c_long = 0;
-    let mut groups: *mut libc::gid_t = std::ptr::null_mut();
-    let rc = unsafe {
-        _nss_compat_initgroups_dyn(
-            user.as_ptr(),
-            0,
-            &mut start,
-            &mut size,
-            &mut groups,
-            8,
-            &mut err,
-        )
-    };
-    assert_eq!(rc, 0);
-    assert_eq!(err, libc::ENOENT);
+    for missing in 0..5 {
+        let mut err: c_int = 731;
+        let mut start: std::ffi::c_long = 0;
+        let mut size: std::ffi::c_long = 0;
+        let mut groups: *mut libc::gid_t = std::ptr::null_mut();
+        let rc = unsafe {
+            _nss_compat_initgroups_dyn(
+                if missing == 0 {
+                    std::ptr::null()
+                } else {
+                    user.as_ptr()
+                },
+                0,
+                if missing == 1 {
+                    std::ptr::null_mut()
+                } else {
+                    &mut start
+                },
+                if missing == 2 {
+                    std::ptr::null_mut()
+                } else {
+                    &mut size
+                },
+                if missing == 3 {
+                    std::ptr::null_mut()
+                } else {
+                    &mut groups
+                },
+                8,
+                if missing == 4 {
+                    std::ptr::null_mut()
+                } else {
+                    &mut err
+                },
+            )
+        };
+        assert_eq!(rc, -1, "null argument {missing}");
+        assert_eq!(err, if missing == 4 { 731 } else { libc::EINVAL });
+        assert_eq!((start, size), (0, 0));
+        assert!(groups.is_null());
+    }
 }
 
 // ---------------------------------------------------------------------------

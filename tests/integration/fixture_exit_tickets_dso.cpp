@@ -13,6 +13,8 @@ static void fork_child() { if (observer) observer(5); }
 __attribute__((constructor)) static void register_fork_handlers() {
     if (pthread_atfork(fork_prepare, fork_parent, fork_child) != 0) abort();
 }
+static void quick_callback() { if (observer) observer(9); }
+extern "C" int register_quick_callback() { return at_quick_exit(quick_callback); }
 extern "C" void exit_ticket_observer(void (*callback)(int)) { observer = callback; }
 #else
 #define _GNU_SOURCE 1
@@ -54,8 +56,12 @@ static void fork_check(const char *parent, const char *child) {
     CHECK(WIFEXITED(status) && WEXITSTATUS(status)==0);
     CHECK(!strcmp(fork_events,parent));
 }
+static void quick_observe(int id) {
+    if (id == 9) CHECK(write(1,"Q",1)==1);
+}
+static void quick_survivor() { CHECK(write(1,"S",1)==1); }
 int main(int argc, char **argv) {
-    CHECK(argc == 3 || (argc == 4 && !strcmp(argv[3],"atfork")));
+    CHECK(argc == 3 || (argc == 4 && (!strcmp(argv[3],"atfork") || !strcmp(argv[3],"quick"))));
     void *host = dlopen("libc.so.6", RTLD_NOW | RTLD_LOCAL); CHECK(host);
     auto open = reinterpret_cast<void *(*)(const char *, int)>(dlsym(host,"dlopen"));
     auto close = reinterpret_cast<int (*)(void *)>(dlsym(host,"dlclose"));
@@ -68,7 +74,7 @@ int main(int argc, char **argv) {
         CHECK(dladdr(dlsym(RTLD_DEFAULT,"__cxa_atexit"), &info));
         CHECK(stat(path,&a) == 0 && stat(info.dli_fname,&b) == 0);
         CHECK(a.st_dev == b.st_dev && a.st_ino == b.st_ino);
-        if (argc == 4) {
+        if (argc == 4 && !strcmp(argv[3],"atfork")) {
             CHECK(dladdr(dlsym(RTLD_DEFAULT,"__register_atfork"), &info));
             CHECK(stat(info.dli_fname,&b) == 0);
             CHECK(a.st_dev == b.st_dev && a.st_ino == b.st_ino);
@@ -76,6 +82,17 @@ int main(int argc, char **argv) {
             CHECK(stat(info.dli_fname,&b) == 0);
             CHECK(a.st_dev == b.st_dev && a.st_ino == b.st_ino);
         }
+    }
+    if (argc == 4 && !strcmp(argv[3],"quick")) {
+        CHECK(at_quick_exit(quick_survivor)==0);
+        for (int i=0; i<3; ++i) {
+            void *dso=open(argv[1],RTLD_NOW | RTLD_LOCAL); CHECK(dso);
+            auto set=reinterpret_cast<void (*)(void (*)(int))>(symbol(dso,"exit_ticket_observer"));
+            auto reg_quick=reinterpret_cast<int (*)()>(symbol(dso,"register_quick_callback"));
+            CHECK(set && reg_quick); set(quick_observe); CHECK(reg_quick()==0);
+            if (i<2) CHECK(close(dso)==0);
+        }
+        quick_exit(23);
     }
     if (argc == 4) {
         using register_fn = int (*)(void (*)(void),void (*)(void),void (*)(void),void *);

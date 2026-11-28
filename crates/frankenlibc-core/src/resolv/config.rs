@@ -7,14 +7,15 @@
 //! - `nameserver <ip>`: DNS server address (up to 3)
 //! - `domain <name>`: Local domain name
 //! - `search <name>...`: Search list for hostname lookup
+//! - `sortlist <network>[/<mask>]...`: IPv4 DNS result preferences
 //! - `options <opt>...`: Various options (ndots, timeout, attempts, rotate,
-//!   use-vc, trust-ad, no-aaaa, edns0)
+//!   use-vc, trust-ad, no-aaaa, edns0, no-tld-query, no-reload)
 //!
 //! # Default Behavior
 //!
 //! If no nameservers are specified, defaults to 127.0.0.1.
 
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 // ---------------------------------------------------------------------------
 // Configuration Limits
@@ -29,6 +30,48 @@ pub const MAX_NAMESERVERS: usize = 3;
 /// Modern glibc's resolver searches beyond these slots; this is not a limit
 /// on the native configuration's dynamically allocated search list.
 pub const MAX_SEARCH_DOMAINS: usize = 6;
+
+/// IPv4 network preference slots in the public resolver state.
+pub const MAX_SORT_RULES: usize = 10;
+
+/// Address and mask in the order supplied by resolv.conf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SortRule {
+    pub address: Ipv4Addr,
+    pub mask: Ipv4Addr,
+}
+
+impl SortRule {
+    fn parse(token: &[u8]) -> Option<Self> {
+        let mut fields = token.splitn(2, |&b| b == b'/' || b == b'&');
+        let address = Ipv4Addr::from(crate::inet::parse_ipv4_bsd(fields.next()?)?);
+        let mask = fields.next().and_then(crate::inet::parse_ipv4_bsd);
+        let mask = mask.unwrap_or_else(|| match address.octets()[0] {
+            0..=127 => [255, 0, 0, 0],
+            128..=191 => [255, 255, 0, 0],
+            _ => [255, 255, 255, 0],
+        });
+        Some(Self {
+            address,
+            mask: Ipv4Addr::from(mask),
+        })
+    }
+}
+
+/// Put addresses matching the earliest configured network first. DNS wire
+/// order breaks ties, including between addresses outside every listed net.
+pub fn sort_ipv4_addresses(addresses: &mut [Ipv4Addr], rules: &[SortRule]) {
+    if !rules.is_empty() && addresses.len() > 1 {
+        addresses.sort_by_key(|address| {
+            rules
+                .iter()
+                .position(|rule| {
+                    u32::from(*address) & u32::from(rule.mask) == u32::from(rule.address)
+                })
+                .unwrap_or(rules.len())
+        });
+    }
+}
 
 /// Default DNS port
 pub const DNS_PORT: u16 = 53;
@@ -60,6 +103,8 @@ pub struct ResolverConfig {
     pub domain: Option<String>,
     /// Search list for hostname lookup
     pub search: Vec<String>,
+    /// Preferred networks for IPv4 DNS results, in declared order.
+    pub sort_list: Vec<SortRule>,
     /// ndots threshold: queries with >= ndots dots are tried as absolute first
     pub ndots: u32,
     /// Timeout for each query attempt in seconds
@@ -87,6 +132,12 @@ pub struct ResolverConfig {
     /// Advertise EDNS version 0 and a bounded UDP response size. This does
     /// not request DNSSEC records or grant trust to the response's AD bit.
     pub edns0: bool,
+    /// Suppress the final bare single-label lookup after trying search domains.
+    /// None leaves the option previously selected by a legacy caller intact.
+    pub no_tld_query: Option<bool>,
+    /// Keep the initialized configuration across automatic hostname lookups.
+    /// An explicit reinitialization still reads the current configuration.
+    pub no_reload: Option<bool>,
 }
 
 impl Default for ResolverConfig {
@@ -96,6 +147,7 @@ impl Default for ResolverConfig {
             nameserver_scopes: Vec::new(),
             domain: None,
             search: Vec::new(),
+            sort_list: Vec::new(),
             ndots: DEFAULT_NDOTS,
             timeout: DEFAULT_TIMEOUT_SECS,
             attempts: DEFAULT_ATTEMPTS,
@@ -104,6 +156,8 @@ impl Default for ResolverConfig {
             trust_ad: false,
             no_aaaa: false,
             edns0: false,
+            no_tld_query: None,
+            no_reload: None,
         }
     }
 }
@@ -116,6 +170,7 @@ impl ResolverConfig {
             nameserver_scopes: Vec::new(),
             domain: None,
             search: Vec::new(),
+            sort_list: Vec::new(),
             ndots: DEFAULT_NDOTS,
             timeout: DEFAULT_TIMEOUT_SECS,
             attempts: DEFAULT_ATTEMPTS,
@@ -124,6 +179,8 @@ impl ResolverConfig {
             trust_ad: false,
             no_aaaa: false,
             edns0: false,
+            no_tld_query: None,
+            no_reload: None,
         }
     }
 
@@ -246,6 +303,19 @@ impl ResolverConfig {
                     self.search = search;
                 }
             }
+            b"sortlist" => {
+                // A semicolon ends this directive even inside a token.
+                // A hash in the list is an invalid address; later tokens
+                // on the same line remain eligible. Both match GNU res_init.
+                let items = line[keyword.len()..]
+                    .split(|&b| b == b';')
+                    .next()
+                    .unwrap_or_default();
+                self.sort_list.extend(
+                    items.split(u8::is_ascii_whitespace)
+                        .filter_map(SortRule::parse),
+                );
+            }
             b"options" => {
                 for opt in parts {
                     self.parse_option(opt);
@@ -280,12 +350,18 @@ impl ResolverConfig {
             self.use_vc = true;
         } else if opt == b"trust-ad" {
             self.trust_ad = true;
-        } else if opt.starts_with(b"no-aaaa") {
-            self.no_aaaa = true;
-        } else if opt.starts_with(b"-no-aaaa") {
-            self.no_aaaa = false;
         } else if opt.starts_with(b"edns0") {
             self.edns0 = true;
+        } else {
+            let name = opt.strip_prefix(b"-").unwrap_or(opt);
+            let enabled = name.len() == opt.len();
+            if name.starts_with(b"no-aaaa") {
+                self.no_aaaa = enabled;
+            } else if name.starts_with(b"no-tld-query") || name.starts_with(b"no_tld_query") {
+                self.no_tld_query = Some(enabled);
+            } else if name.starts_with(b"no-reload") {
+                self.no_reload = Some(enabled);
+            }
         }
         // Other options are silently ignored
     }
@@ -405,6 +481,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sortlist_parses_networks_and_stably_ranks_dns_addresses() {
+        let config = ResolverConfig::parse(
+            b"sortlist bad 10.2.0.0/255.255.0.0 10.0.0.0\nsortlist 172.16.0.0 # 192.0.2.0; 127.0.0.0\n",
+        );
+        assert_eq!(
+            config.sort_list.iter().map(|rule| rule.mask.octets()).collect::<Vec<_>>(),
+            [[255, 255, 0, 0], [255, 0, 0, 0], [255, 255, 0, 0], [255, 255, 255, 0]],
+        );
+        let mut addresses = [
+            [203, 0, 113, 3], [10, 3, 1, 1], [10, 2, 1, 9],
+            [203, 0, 113, 2], [10, 2, 1, 7], [192, 0, 2, 1],
+        ].map(Ipv4Addr::from);
+        sort_ipv4_addresses(&mut addresses, &config.sort_list);
+        assert_eq!(addresses.map(|a| a.octets()), [
+            [10, 2, 1, 9], [10, 2, 1, 7], [10, 3, 1, 1], [192, 0, 2, 1],
+            [203, 0, 113, 3], [203, 0, 113, 2],
+        ]);
+    }
+
+    #[test]
     fn test_default_config() {
         let config = ResolverConfig::default();
         assert_eq!(config.nameservers.len(), 1);
@@ -497,6 +593,18 @@ mod tests {
         assert!(config.no_aaaa);
         config.apply_overrides(None, Some(b"-no-aaaa-extra"));
         assert!(!config.no_aaaa);
+    }
+
+    #[test]
+    fn search_and_reload_options_distinguish_absent_set_and_cleared() {
+        let mut config = ResolverConfig::parse(b"options timeout:3\n");
+        assert_eq!((config.no_tld_query, config.no_reload), (None, None));
+        config.apply_overrides(None, Some(b"no_tld_query no-reload"));
+        assert_eq!(config.no_tld_query, Some(true));
+        assert_eq!(config.no_reload, Some(true));
+        config.apply_overrides(None, Some(b"-no-tld-query -no-reload"));
+        assert_eq!(config.no_tld_query, Some(false));
+        assert_eq!(config.no_reload, Some(false));
     }
 
     #[test]

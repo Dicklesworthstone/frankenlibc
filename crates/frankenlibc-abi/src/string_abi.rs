@@ -13207,6 +13207,19 @@ fn regex_locale_cflags() -> c_int {
     }
 }
 
+/// Compile a POSIX expression using the calling thread's LC_CTYPE and
+/// LC_COLLATE. This also serves libc consumers of locale-provided patterns.
+pub(crate) fn compile_posix_regex(
+    pattern: &[u8],
+    cflags: c_int,
+) -> Result<Box<frankenlibc_core::string::regex::CompiledRegex>, c_int> {
+    use frankenlibc_core::string::regex;
+    let flags = (cflags
+        & (regex::REG_EXTENDED | regex::REG_ICASE | regex::REG_NEWLINE | regex::REG_NOSUB))
+        | regex_locale_cflags();
+    regex::regex_compile_bytes_collated(pattern, flags, regex_collation_for(pattern))
+}
+
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn regcomp(
     preg: *mut c_void,
@@ -13228,21 +13241,12 @@ pub unsafe extern "C" fn regcomp(
         return regex::REG_BADPAT;
     };
 
-    // Only the POSIX cflags reach the engine: its higher bits are fl-internal
-    // GNU-syntax selectors, and glibc ignores undefined regcomp flags.
-    let posix_cflags = (cflags
-        & (regex::REG_EXTENDED | regex::REG_ICASE | regex::REG_NEWLINE | regex::REG_NOSUB))
-        | regex_locale_cflags();
     let pat_len = pat_bytes
         .iter()
         .position(|&b| b == 0)
         .unwrap_or(pat_bytes.len());
     let pat_bytes = &pat_bytes[..pat_len];
-    match regex::regex_compile_bytes_collated(
-        pat_bytes,
-        posix_cflags,
-        regex_collation_for(pat_bytes),
-    ) {
+    match compile_posix_regex(pat_bytes, cflags) {
         Ok(compiled) => {
             let re_nsub = compiled.num_regs().saturating_sub(1);
             let raw_ptr = Box::into_raw(compiled);
@@ -13408,6 +13412,18 @@ pub unsafe extern "C" fn fnmatch(
     let pat_bytes = unsafe { core::ffi::CStr::from_ptr(pattern) }.to_bytes();
     let str_bytes = unsafe { core::ffi::CStr::from_ptr(string) }.to_bytes();
     let core_flags = frankenlibc_core::string::fnmatch::FnmatchFlags::from_bits(flags as u32);
+    if locale_fnmatch(pat_bytes, str_bytes, core_flags) {
+        0
+    } else {
+        FNM_NOMATCH
+    }
+}
+
+fn locale_fnmatch(
+    pat_bytes: &[u8],
+    str_bytes: &[u8],
+    core_flags: frankenlibc_core::string::fnmatch::FnmatchFlags,
+) -> bool {
     // Under collation rules (en_US.UTF-8) equivalence classes and ranges are
     // collation-defined, even in an ASCII pattern: `[[=a=]]` matches "A" and
     // `[B-a]` is empty (B sorts after a). glibc then reads the strings both
@@ -13418,59 +13434,67 @@ pub unsafe extern "C" fn fnmatch(
     if pat_bytes.contains(&b'[')
         && (pat_bytes.windows(2).any(|w| w == b"[=") || pat_bytes.contains(&b'-'))
         && crate::locale_abi::mb_cur_max() > 1
-        && !core_flags.contains(frankenlibc_core::string::fnmatch::FnmatchFlags::EXTMATCH)
         && let Some(tables) = crate::locale_abi::named_collate()
     {
         let bytes = |b: &[u8]| b.iter().map(|&x| u32::from(x)).collect::<Vec<u32>>();
-        let matched = frankenlibc_core::string::fnmatch::fnmatch_wide(
+        return frankenlibc_core::string::fnmatch::fnmatch_wide(
             &bytes(pat_bytes),
             &bytes(str_bytes),
             core_flags,
             &ByteCollation(tables),
         ) || fnmatch_by_characters(pat_bytes, str_bytes, core_flags, Some(tables))
             == Some(true);
-        return if matched { 0 } else { FNM_NOMATCH };
     }
     if frankenlibc_core::string::fnmatch::fnmatch_match(pat_bytes, str_bytes, core_flags) {
-        return 0;
+        return true;
     }
-    // In a UTF-8 locale glibc 2.43 ALSO matches by characters: `?` and a
-    // bracket take one character and classes/case folding cover non-ASCII
-    // (gnulib test-fnmatch-3: fnmatch("x?y", "xüy") == 0). It reports a match
-    // when either reading matches -- measured: "?" and "??" both match "Ü",
-    // "???" does not; "[Ü][Ü]" matches "Ü" -- hence byte matching first and
-    // this only on a byte mismatch. Only relevant when a non-ASCII byte is
-    // present; invalid UTF-8 stays byte-only, as in glibc. Extended
-    // (FNM_EXTMATCH) patterns stay on the byte matcher.
-    if crate::locale_abi::mb_cur_max() > 1
-        && !core_flags.contains(frankenlibc_core::string::fnmatch::FnmatchFlags::EXTMATCH)
-        && (!pat_bytes.is_ascii() || !str_bytes.is_ascii())
-        && let Some(matched) = fnmatch_by_characters(pat_bytes, str_bytes, core_flags, None)
-    {
-        return if matched { 0 } else { FNM_NOMATCH };
-    }
-    FNM_NOMATCH
+    // A byte mismatch can still match when each wildcard consumes a whole
+    // locale character. An invalid or incomplete encoding keeps the byte result.
+    fnmatch_by_characters(pat_bytes, str_bytes, core_flags, None) == Some(true)
 }
 
-/// `fnmatch_wide` over the UTF-8 `pattern` and `string` in the active
-/// locale, with its collation rules `collate`; `None` when either is not
-/// valid UTF-8.
+/// Decode pattern and filename using LC_CTYPE. A named multibyte encoding
+/// may assign a different character to an ASCII byte (e.g. Shift_JIS 0x5c).
 fn fnmatch_by_characters(
     pattern: &[u8],
     string: &[u8],
     flags: frankenlibc_core::string::fnmatch::FnmatchFlags,
     collate: Option<frankenlibc_core::locale::collate::CollateTables<'static>>,
 ) -> Option<bool> {
-    let p: Vec<u32> = core::str::from_utf8(pattern)
-        .ok()?
-        .chars()
-        .map(u32::from)
-        .collect();
-    let s: Vec<u32> = core::str::from_utf8(string)
-        .ok()?
-        .chars()
-        .map(u32::from)
-        .collect();
+    use crate::locale_abi::MultibyteCodec;
+    use frankenlibc_core::string::wchar::Utf8Step;
+
+    let codec = crate::locale_abi::active_multibyte_codec();
+    if matches!(codec, MultibyteCodec::Ascii | MultibyteCodec::SingleByte(_))
+        || (collate.is_none()
+            && codec.is_ascii_compatible()
+            && pattern.is_ascii()
+            && string.is_ascii())
+    {
+        return None;
+    }
+    let decode = |mut bytes: &[u8]| -> Option<Vec<u32>> {
+        if matches!(codec, MultibyteCodec::Utf8) {
+            return Some(
+                core::str::from_utf8(bytes)
+                    .ok()?
+                    .chars()
+                    .map(u32::from)
+                    .collect(),
+            );
+        }
+        let mut units = Vec::with_capacity(bytes.len());
+        while !bytes.is_empty() {
+            let Utf8Step::Char { wc, len } = codec.decode(bytes) else {
+                return None;
+            };
+            units.push(wc);
+            bytes = &bytes[len..];
+        }
+        Some(units)
+    };
+    let p = decode(pattern)?;
+    let s = decode(string)?;
     let ctype = LocaleWideCtype { collate };
     Some(frankenlibc_core::string::fnmatch::fnmatch_wide(
         &p, &s, flags, &ctype,
@@ -13613,6 +13637,27 @@ struct AltDirGlobFs {
     readdir: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     closedir: Option<unsafe extern "C" fn(*mut c_void)>,
     stat: Option<unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int>,
+}
+
+struct ActiveGlobLocale;
+
+impl frankenlibc_core::string::glob::GlobLocale for ActiveGlobLocale {
+    fn matches_component(
+        &self,
+        pattern: &[u8],
+        name: &[u8],
+        flags: frankenlibc_core::string::fnmatch::FnmatchFlags,
+    ) -> bool {
+        locale_fnmatch(pattern, name, flags)
+    }
+
+    fn sort_paths(&self, paths: &mut [Vec<u8>]) {
+        if let Some(tables) = crate::locale_abi::named_collate() {
+            paths.sort_by(|a, b| tables.compare(a, b).cmp(&0));
+        } else {
+            paths.sort();
+        }
+    }
 }
 
 /// Supply the passwd database home directory for bare-tilde expansion when the
@@ -13807,17 +13852,25 @@ pub unsafe extern "C" fn glob(
 
     // GLOB_ALTDIRFUNC routes every directory/stat operation through the caller's
     // gl_opendir/gl_readdir/gl_closedir/gl_stat callbacks; otherwise use std::fs.
-    let result = if flags & GLOB_ALTDIRFUNC != 0 {
-        let alt = AltDirGlobFs {
+    let alt;
+    let fs: &dyn glob_core::GlobFs = if flags & GLOB_ALTDIRFUNC != 0 {
+        alt = AltDirGlobFs {
             opendir: unsafe { (*gt).gl_opendir },
             readdir: unsafe { (*gt).gl_readdir },
             closedir: unsafe { (*gt).gl_closedir },
             stat: unsafe { (*gt).gl_stat },
         };
-        glob_core::glob_expand_with_fs(effective_pattern, flags, &mut errfn, &alt)
+        &alt
     } else {
-        glob_core::glob_expand_with_fs(effective_pattern, flags, &mut errfn, &glob_core::StdGlobFs)
+        &glob_core::StdGlobFs
     };
+    let result = glob_core::glob_expand_with_locale(
+        effective_pattern,
+        flags,
+        &mut errfn,
+        fs,
+        &ActiveGlobLocale,
+    );
 
     match result {
         Ok(res) => {

@@ -6,23 +6,22 @@
 //! Returns pointers to thread-local static storage, matching glibc behavior
 //! where each call overwrites the previous result.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-use std::time::UNIX_EPOCH;
 
 use frankenlibc_core::errno;
-use frankenlibc_core::nss::{Answer, Database, Service, SourceKind, Status};
+use frankenlibc_core::nss::{Answer, Database, Service, SourceKind};
 use frankenlibc_core::syscall as raw_syscall;
 use frankenlibc_membrane::runtime_math::{ApiFamily, MembraneAction};
 
 use crate::errno_abi::set_abi_errno;
 use crate::malloc_abi::known_remaining;
-use crate::nss_module::{self, EntCursor, EntDb, EntStep};
+use crate::nss_module::{self, EntDb, FilesFingerprint as FileFingerprint};
 use crate::runtime_policy;
 use crate::util::scan_c_string;
 
@@ -69,12 +68,6 @@ fn passwd_buffer_needed(entry: &frankenlibc_core::pwd::Passwd) -> Option<usize> 
         .checked_add(1)?
         .checked_add(entry.pw_shell.len())?
         .checked_add(1)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileFingerprint {
-    len: u64,
-    modified_ns: u128,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -227,30 +220,14 @@ impl PwdStorage {
             return None;
         }
 
-        // SAFETY: libc::stat returned success, so the whole stat buffer is initialized.
+        // SAFETY: newfstatat succeeded, so the stat buffer is initialized.
         let statbuf = unsafe { statbuf.assume_init() };
-        let len = u64::try_from(statbuf.st_size).ok()?;
-        let sec = u128::try_from(statbuf.st_mtime).ok()?;
-        let nsec = u128::try_from(statbuf.st_mtime_nsec).ok()?;
-
-        Some(FileFingerprint {
-            len,
-            modified_ns: sec.saturating_mul(1_000_000_000).saturating_add(nsec),
-        })
+        FileFingerprint::from_stat(&statbuf)
     }
 
     fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
         let metadata = std::fs::metadata(path).ok()?;
-        let modified_ns = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |duration| duration.as_nanos());
-
-        Some(FileFingerprint {
-            len: metadata.len(),
-            modified_ns,
-        })
+        Some(FileFingerprint::from_metadata(&metadata))
     }
 
     fn current_file_fingerprint(&self, prefer_c_stat: bool) -> Option<FileFingerprint> {
@@ -292,19 +269,12 @@ impl PwdStorage {
 
         self.cache_metrics.misses += 1;
 
-        match std::fs::read(&self.source_path) {
-            Ok(bytes) => {
-                let next_fp = self
-                    .current_file_fingerprint(prefer_c_stat)
-                    .or(current_fp)
-                    .unwrap_or(FileFingerprint {
-                        len: bytes.len() as u64,
-                        modified_ns: 0,
-                    });
+        match nss_module::read_files_snapshot(&self.source_path) {
+            Ok((bytes, fingerprint)) => {
                 let had_cache = self.file_cache.is_some();
 
                 self.file_cache = Some(bytes);
-                self.cache_fingerprint = Some(next_fp);
+                self.cache_fingerprint = fingerprint;
                 self.cache_generation = self.cache_generation.wrapping_add(1);
                 self.cache_metrics.reloads += 1;
                 self.last_io_error = None;
@@ -643,122 +613,71 @@ fn static_passwd(
 /// # Safety
 /// As for [`fill_passwd_r`].
 unsafe fn reentrant_passwd(
-    answer: Answer<frankenlibc_core::pwd::Passwd>,
+    key: PwKey<'_>,
+    files_only: bool,
     pwd: *mut libc::passwd,
     buf: *mut c_char,
     buflen: libc::size_t,
     result: *mut *mut libc::passwd,
-    update_errno: bool,
 ) -> c_int {
-    let rc = match answer {
-        // SAFETY: forwarded caller contract.
-        Answer::Found(entry) => unsafe {
-            fill_passwd_r(&entry, pwd, buf, effective_buffer_len(buf, buflen), result)
-        },
-        Answer::NotFound => 0,
-        Answer::Unavailable(libc::ERANGE) if update_errno => libc::EINVAL,
-        Answer::Unavailable(err) | Answer::TryAgain(err) => err,
-        Answer::BufferTooSmall => libc::ERANGE,
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+    let capacity = effective_buffer_len(buf, buflen);
+    let files = || {
+        nss_module::write_account_answer(files_passwd_answer(key, Some(capacity)), |entry| {
+            let mut written = ptr::null_mut();
+            // SAFETY: retain the validated caller storage but publish its
+            // result pointer only after the source-selection policy finishes.
+            unsafe { fill_passwd_r(&entry, pwd, buf, capacity, &mut written) }
+        })
     };
-    if update_errno {
-        // glibc `nss/getXXbyYY_r.c` sets `errno = 0` on Found/NotFound and
-        // publishes the returned error on failure.
-        unsafe { set_abi_errno(rc) };
+    let answer = if files_only {
+        files()
+    } else {
+        let services = nss_module::services(Database::Passwd);
+        frankenlibc_core::nss::lookup(
+            &services,
+            |service| match service.kind() {
+                SourceKind::Files => files(),
+                // SAFETY: the callback signature matches the selected passwd
+                // key and receives the exact writable output object/buffer.
+                SourceKind::Module => unsafe {
+                    match key {
+                        PwKey::Name(name) => {
+                            nss_module::account_by_name_r(
+                                service.name(),
+                                "getpwnam_r",
+                                name,
+                                pwd,
+                                buf,
+                                capacity,
+                            )
+                            .answer
+                        }
+                        PwKey::Uid(uid) => {
+                            nss_module::account_by_id_r(
+                                service.name(),
+                                "getpwuid_r",
+                                uid,
+                                pwd,
+                                buf,
+                                capacity,
+                            )
+                            .answer
+                        }
+                    }
+                },
+            },
+            None,
+        )
+    };
+    // SAFETY: SUCCESS has already written pwd; result was validated by entry.
+    let rc = unsafe { nss_module::finish_account_r(answer, pwd, result) };
+    // Files-only NSS entry points keep the caller's errno. Public lookups
+    // still normalize errno inside finish_account_r.
+    if files_only {
+        unsafe { set_abi_errno(saved_errno) };
     }
     rc
-}
-
-impl PwdStorage {
-    /// The next entry of a files source being enumerated as one source among
-    /// several; `restart` begins a fresh snapshot.
-    fn next_files_entry(&mut self, restart: bool) -> Answer<frankenlibc_core::pwd::Passwd> {
-        self.refresh_cache();
-        if restart || self.entries_generation != self.cache_generation {
-            self.rebuild_entries();
-        }
-        if let Some(entry) = self.entries.get(self.iter_idx).cloned() {
-            self.iter_idx += 1;
-            return Answer::Found(entry);
-        }
-        match self.backend_io_error() {
-            Some(err) => Answer::Unavailable(err),
-            None => Answer::NotFound,
-        }
-    }
-}
-
-// Files buffers already have native ownership. The NSS cursor must belong
-// to the same lifecycle, rather than the creator's inherited compiler TLS.
-static PW_ENT_OWNED_TLS: crate::owned_tls_cache::OwnedTlsCache<Cell<EntCursor>> =
-    crate::owned_tls_cache::OwnedTlsCache::new(|| Cell::new(EntCursor::default()));
-
-thread_local! {
-    /// Multi-source `getpwent` position, and an entry `getpwent_r` could not
-    /// fit into the caller's buffer (returned again on the next call).
-    #[cfg(not(feature = "owned-tls-cache"))]
-    static PW_ENT: Cell<EntCursor> = const { Cell::new(EntCursor { source: 0, started: false }) };
-    static PW_PENDING: crate::util::TlsHeapCell<RefCell<Option<frankenlibc_core::pwd::Passwd>>> =
-        const { crate::util::TlsHeapCell::new() };
-}
-
-#[inline]
-fn with_pw_cursor<R>(f: impl FnOnce(&Cell<EntCursor>) -> R) -> R {
-    #[cfg(feature = "owned-tls-cache")]
-    {
-        PW_ENT_OWNED_TLS.with(|cursor| f(cursor))
-    }
-    #[cfg(not(feature = "owned-tls-cache"))]
-    {
-        if crate::owned_tls_cache::uses_owned_tls() {
-            return PW_ENT_OWNED_TLS.with(|cursor| f(cursor));
-        }
-        PW_ENT.with(f)
-    }
-}
-
-#[inline]
-fn with_pw_pending<R>(f: impl FnOnce(&RefCell<Option<frankenlibc_core::pwd::Passwd>>) -> R) -> R {
-    PW_PENDING.with(|slot| slot.with_init(|| RefCell::new(None), f))
-}
-
-/// Next entry of a multi-source enumeration: `Err(None)` at the end,
-/// `Err(Some(errno))` when a source failed and its action ends the walk.
-fn next_passwd_entry() -> Result<frankenlibc_core::pwd::Passwd, Option<c_int>> {
-    if let Some(entry) = with_pw_pending(|p| p.borrow_mut().take()) {
-        return Ok(entry);
-    }
-    loop {
-        let mut cursor = with_pw_cursor(Cell::get);
-        let (step, service) =
-            nss_module::ent_step(EntDb::Passwd, &mut cursor, nss_module::getpwent);
-        with_pw_cursor(|c| c.set(cursor));
-        let answer = match step {
-            EntStep::Done => return Err(None),
-            EntStep::Files { restart } => with_pwd_storage(|s| s.next_files_entry(restart)),
-            EntStep::Module(answer) => answer,
-        };
-        let (status, err) = match answer {
-            Answer::Found(entry) => return Ok(entry),
-            Answer::NotFound => (Status::NotFound, None),
-            Answer::TryAgain(err) => (Status::TryAgain, Some(err)),
-            Answer::Unavailable(err) => (Status::Unavailable, Some(err)),
-            Answer::BufferTooSmall => (Status::Unavailable, Some(libc::ERANGE)),
-        };
-        let Some(service) = service else {
-            return Err(None);
-        };
-        let mut cursor = with_pw_cursor(Cell::get);
-        let advanced = nss_module::ent_advance(&mut cursor, &service, status);
-        with_pw_cursor(|c| c.set(cursor));
-        if !advanced {
-            return Err(err);
-        }
-    }
-}
-
-fn reset_passwd_enumeration() {
-    with_pw_cursor(|c| c.set(EntCursor::default()));
-    with_pw_pending(|p| *p.borrow_mut() = None);
 }
 
 fn passwd_backend_io_error() -> Option<c_int> {
@@ -847,8 +766,7 @@ pub unsafe extern "C" fn getpwuid(uid: libc::uid_t) -> *mut libc::passwd {
 /// POSIX `setpwent` — rewind the passwd iteration cursor.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn setpwent() {
-    reset_passwd_enumeration();
-    let _ = files_setpwent();
+    nss_module::account_setent(EntDb::Passwd);
 }
 
 /// Rewind only the native files source, without invoking NSS modules.
@@ -863,11 +781,7 @@ pub(crate) fn files_setpwent() -> c_int {
 /// POSIX `endpwent` — close the passwd enumeration and free cached data.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn endpwent() {
-    reset_passwd_enumeration();
-    if !nss_module::is_files_only(&nss_module::services(Database::Passwd)) {
-        nss_module::ent_end(EntDb::Passwd);
-    }
-    files_endpwent();
+    nss_module::account_endent(EntDb::Passwd);
 }
 
 /// Release only the files source's snapshot and enumeration state.
@@ -891,38 +805,7 @@ pub(crate) fn files_endpwent() {
 /// POSIX `getpwent` — return the next passwd entry in iteration order.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn getpwent() -> *mut libc::passwd {
-    if !nss_module::is_files_only(&nss_module::services(Database::Passwd)) {
-        return match next_passwd_entry() {
-            Ok(entry) => fill_passwd_from_entry(&entry),
-            Err(err) => {
-                if let Some(err) = err {
-                    unsafe { set_abi_errno(err) };
-                }
-                ptr::null_mut()
-            }
-        };
-    }
-    with_pwd_storage(|storage| {
-        storage.refresh_cache();
-
-        // If entries haven't been loaded, call setpwent implicitly.
-        if (storage.entries.is_empty() && storage.iter_idx == 0)
-            || storage.entries_generation != storage.cache_generation
-        {
-            storage.rebuild_entries();
-        }
-
-        if storage.iter_idx >= storage.entries.len() {
-            if let Some(err) = storage.backend_io_error() {
-                unsafe { set_abi_errno(err) };
-            }
-            return ptr::null_mut();
-        }
-
-        let entry = storage.entries[storage.iter_idx].clone();
-        storage.iter_idx += 1;
-        storage.fill_from(&entry)
-    })
+    nss_module::account_getpwent()
 }
 
 /// POSIX `getpwnam_r` — reentrant version of `getpwnam`.
@@ -988,13 +871,7 @@ unsafe fn getpwnam_r_impl(
 
     // A miss leaves *result NULL and returns 0.
     let key = PwKey::Name(name_bytes);
-    let capacity = Some(effective_buffer_len(buf, buflen));
-    let answer = if files_only {
-        files_passwd_answer(key, capacity)
-    } else {
-        passwd_answer(key, capacity)
-    };
-    let rc = unsafe { reentrant_passwd(answer, pwd, buf, buflen, result, !files_only) };
+    let rc = unsafe { reentrant_passwd(key, files_only, pwd, buf, buflen, result) };
     runtime_policy::observe(ApiFamily::Resolver, decision.profile, 15, rc != 0);
     rc
 }
@@ -1051,13 +928,7 @@ unsafe fn getpwuid_r_impl(
         return libc::EACCES;
     }
 
-    let capacity = Some(effective_buffer_len(buf, buflen));
-    let answer = if files_only {
-        files_passwd_answer(PwKey::Uid(uid), capacity)
-    } else {
-        passwd_answer(PwKey::Uid(uid), capacity)
-    };
-    let rc = unsafe { reentrant_passwd(answer, pwd, buf, buflen, result, !files_only) };
+    let rc = unsafe { reentrant_passwd(PwKey::Uid(uid), files_only, pwd, buf, buflen, result) };
     runtime_policy::observe(ApiFamily::Resolver, decision.profile, 15, rc != 0);
     rc
 }
@@ -1224,19 +1095,13 @@ unsafe fn getpwent_r_impl(
         return libc::EINVAL;
     }
 
-    if !files_only && !nss_module::is_files_only(&nss_module::services(Database::Passwd)) {
-        return match next_passwd_entry() {
-            Ok(entry) => {
-                let rc = unsafe {
-                    fill_passwd_r(&entry, pwd, buf, effective_buffer_len(buf, buflen), result)
-                };
-                if rc == libc::ERANGE {
-                    // Hand the same entry back once the caller grows its buffer.
-                    with_pw_pending(|p| *p.borrow_mut() = Some(entry));
-                }
-                rc
-            }
-            Err(err) => err.unwrap_or(libc::ENOENT),
+    if !files_only {
+        // SAFETY: the complete passwd, result slot and effective buffer have
+        // been validated. Direct files providers take the branch below.
+        return unsafe {
+            nss_module::account_getent_r(
+                EntDb::Passwd, pwd, buf, effective_buffer_len(buf, buflen), result,
+            )
         };
     }
 
@@ -1255,7 +1120,7 @@ unsafe fn getpwent_r_impl(
             if let Some(err) = storage.backend_io_error() {
                 return err;
             }
-            return if files_only { 0 } else { libc::ENOENT };
+            return 0;
         }
 
         let entry = storage.entries[storage.iter_idx].clone();
@@ -1288,7 +1153,7 @@ fn read_shadow_file() -> std::io::Result<Vec<u8>> {
 
 /// Parsed shadow entry stored in thread-local static storage.
 #[repr(C)]
-struct SpwdEntry {
+pub(crate) struct SpwdEntry {
     sp_namp: *mut c_char, // login name
     sp_pwdp: *mut c_char, // encrypted password
     sp_lstchg: i64,       // last password change (days since epoch)
@@ -1403,7 +1268,7 @@ fn fill_shadow_parsed(
 ///
 /// # Safety
 /// `sp` must be writable `SpwdEntry` storage and `buf` writable for `buflen` bytes.
-unsafe fn fill_shadow_parsed_caller(
+pub(crate) unsafe fn fill_shadow_parsed_caller(
     parsed: &frankenlibc_core::pwd::shadow::ShadowEntry,
     sp: *mut SpwdEntry,
     buf: *mut c_char,
@@ -1554,47 +1419,54 @@ unsafe fn getspnam_r_impl(
     };
 
     let capacity = effective_buffer_len(buf, buflen);
-    let answer = if files_only {
-        files_shadow_answer(name_bytes, Some(capacity))
-    } else {
-        shadow_answer(name_bytes, Some(capacity))
+    let files = || {
+        nss_module::write_account_answer(
+            files_shadow_answer(name_bytes, Some(capacity)),
+            // SAFETY: the native writer receives the validated caller storage.
+            |entry| unsafe {
+                fill_shadow_parsed_caller(&entry, spbuf.cast::<SpwdEntry>(), buf, capacity)
+            },
+        )
     };
-    match answer {
-        Answer::Found(entry) => {
-            let rc = unsafe {
-                fill_shadow_parsed_caller(
-                    &entry,
-                    spbuf as *mut SpwdEntry,
-                    buf,
-                    effective_buffer_len(buf, buflen),
-                )
-            };
-            if rc == 0 {
-                unsafe { *result = spbuf };
-            }
-            rc
-        }
-        // glibc: a miss is 0 with *result NULL, not ENOENT.
-        Answer::NotFound => 0,
-        Answer::Unavailable(err) | Answer::TryAgain(err) => err,
-        Answer::BufferTooSmall => libc::ERANGE,
-    }
+    let answer = if files_only {
+        files()
+    } else {
+        let services = nss_module::services(Database::Shadow);
+        frankenlibc_core::nss::lookup(
+            &services,
+            |service| match service.kind() {
+                SourceKind::Files => files(),
+                // SAFETY: getspnam_r has the documented spwd by-name ABI;
+                // SpwdEntry and libc::spwd share the public C layout.
+                SourceKind::Module => unsafe {
+                    nss_module::account_by_name_r(
+                        service.name(),
+                        "getspnam_r",
+                        name_bytes,
+                        spbuf.cast::<libc::spwd>(),
+                        buf,
+                        capacity,
+                    )
+                    .answer
+                },
+            },
+            None,
+        )
+    };
+    // SAFETY: SUCCESS has already filled spbuf. A miss keeps result null.
+    unsafe { nss_module::finish_account_r(answer, spbuf, result) }
 }
 
 /// `setspent` — rewind the shadow database iterator.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub extern "C" fn setspent() {
-    reset_shadow_enumeration();
+    nss_module::account_setent(EntDb::Shadow);
 }
 
 /// `endspent` — close the shadow database.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub extern "C" fn endspent() {
-    reset_shadow_enumeration();
-    if !nss_module::is_files_only(&nss_module::services(Database::Shadow)) {
-        nss_module::ent_end(EntDb::Shadow);
-    }
-    files_endspent();
+    nss_module::account_endent(EntDb::Shadow);
 }
 
 /// Rewind only the native files source and report an unreadable backend.
@@ -1656,99 +1528,10 @@ impl ShadowTlsStorage {
     }
 }
 
-static SP_ENT_OWNED_TLS: crate::owned_tls_cache::OwnedTlsCache<Cell<EntCursor>> =
-    crate::owned_tls_cache::OwnedTlsCache::new(|| Cell::new(EntCursor::default()));
-
-thread_local! {
-    /// `getspent` position across the configured shadow sources, and an entry
-    /// `getspent_r` could not fit into the caller's buffer.
-    #[cfg(not(feature = "owned-tls-cache"))]
-    static SP_ENT: Cell<EntCursor> = const { Cell::new(EntCursor { source: 0, started: false }) };
-    static SP_PENDING: crate::util::TlsHeapCell<
-        RefCell<Option<frankenlibc_core::pwd::shadow::ShadowEntry>>,
-    > = const { crate::util::TlsHeapCell::new() };
-}
-
-#[inline]
-fn with_sp_cursor<R>(f: impl FnOnce(&Cell<EntCursor>) -> R) -> R {
-    #[cfg(feature = "owned-tls-cache")]
-    {
-        SP_ENT_OWNED_TLS.with(|cursor| f(cursor))
-    }
-    #[cfg(not(feature = "owned-tls-cache"))]
-    {
-        if crate::owned_tls_cache::uses_owned_tls() {
-            return SP_ENT_OWNED_TLS.with(|cursor| f(cursor));
-        }
-        SP_ENT.with(f)
-    }
-}
-
-#[inline]
-fn with_sp_pending<R>(
-    f: impl FnOnce(&RefCell<Option<frankenlibc_core::pwd::shadow::ShadowEntry>>) -> R,
-) -> R {
-    SP_PENDING.with(|slot| slot.with_init(|| RefCell::new(None), f))
-}
-
-/// Next shadow entry: `Err(None)` at the end, `Err(Some(errno))` when a
-/// source failed and its action ends the walk. An enumeration starts
-/// implicitly on the first call, as with glibc (no `setspent` required).
-fn next_shadow_entry() -> Result<frankenlibc_core::pwd::shadow::ShadowEntry, Option<c_int>> {
-    if let Some(entry) = with_sp_pending(|p| p.borrow_mut().take()) {
-        return Ok(entry);
-    }
-    loop {
-        let mut cursor = with_sp_cursor(Cell::get);
-        let (step, service) =
-            nss_module::ent_step(EntDb::Shadow, &mut cursor, nss_module::getspent);
-        with_sp_cursor(|c| c.set(cursor));
-        let answer = match step {
-            EntStep::Done => return Err(None),
-            EntStep::Files { restart } => {
-                with_shadow_storage(|s| s.next_files_entry(restart, None))
-            }
-            EntStep::Module(answer) => answer,
-        };
-        let (status, err) = match answer {
-            Answer::Found(entry) => return Ok(entry),
-            Answer::NotFound => (Status::NotFound, None),
-            Answer::TryAgain(err) => (Status::TryAgain, Some(err)),
-            Answer::Unavailable(err) => (Status::Unavailable, Some(err)),
-            Answer::BufferTooSmall => (Status::Unavailable, Some(libc::ERANGE)),
-        };
-        let Some(service) = service else {
-            return Err(None);
-        };
-        let mut cursor = with_sp_cursor(Cell::get);
-        let advanced = nss_module::ent_advance(&mut cursor, &service, status);
-        with_sp_cursor(|c| c.set(cursor));
-        if !advanced {
-            return Err(err);
-        }
-    }
-}
-
-fn reset_shadow_enumeration() {
-    with_sp_cursor(|c| c.set(EntCursor::default()));
-    with_sp_pending(|p| *p.borrow_mut() = None);
-}
-
 /// `getspent` — read the next shadow entry.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn getspent() -> *mut c_void {
-    match next_shadow_entry() {
-        Ok(entry) => with_shadow_storage(|storage| {
-            fill_shadow_parsed(&entry, &mut storage.buf, &mut storage.entry);
-            &mut storage.entry as *mut SpwdEntry as *mut c_void
-        }),
-        Err(err) => {
-            if let Some(err) = err {
-                unsafe { set_abi_errno(err) };
-            }
-            ptr::null_mut()
-        }
-    }
+    nss_module::account_getspent().cast()
 }
 
 /// `getspent_r` — reentrant version of getspent.
@@ -1815,25 +1598,12 @@ unsafe fn getspent_r_impl(
         });
     }
 
-    match next_shadow_entry() {
-        Ok(entry) => {
-            let rc = unsafe {
-                fill_shadow_parsed_caller(
-                    &entry,
-                    spbuf as *mut SpwdEntry,
-                    buf,
-                    effective_buffer_len(buf, buflen),
-                )
-            };
-            if rc == libc::ERANGE {
-                // Hand the same entry back once the caller grows its buffer.
-                with_sp_pending(|p| *p.borrow_mut() = Some(entry));
-            } else if rc == 0 {
-                unsafe { *result = spbuf };
-            }
-            rc
-        }
-        Err(err) => err.unwrap_or(libc::ENOENT),
+    // SAFETY: the shadow C layout, result slot and exact writable capacity
+    // were checked above. Direct files callbacks never acquire this lease.
+    unsafe {
+        nss_module::account_getent_r(
+            EntDb::Shadow, spbuf.cast::<libc::spwd>(), buf, capacity, result.cast(),
+        )
     }
 }
 
@@ -3179,19 +2949,7 @@ pub unsafe extern "C" fn user_from_uid(uid: libc::uid_t, nouser: c_int) -> *cons
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn with_identity_cache_borrows_for_tests<R>(f: impl FnOnce() -> R) -> R {
-    with_pwd_storage(|_| {
-        with_shadow_storage(|_| {
-            with_gshadow_storage(|_| {
-                with_pw_pending(|pending| {
-                    let _passwd = pending.borrow_mut();
-                    with_sp_pending(|pending| {
-                        let _shadow = pending.borrow_mut();
-                        f()
-                    })
-                })
-            })
-        })
-    })
+    with_pwd_storage(|_| with_shadow_storage(|_| with_gshadow_storage(|_| f())))
 }
 
 // Unit tests for this module are in tests/pwd_abi_test.rs.

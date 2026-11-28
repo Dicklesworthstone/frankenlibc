@@ -408,23 +408,12 @@ pub unsafe extern "C" fn iconv(
         }
     };
 
-    // Reset mode permits omitting both output arguments entirely, but partially
-    // specified output state is still a caller bug and must not be treated as a
-    // successful no-op.
-    if input_opt.is_none() {
-        let output_args_mixed = outbuf.is_null() != outbytesleft.is_null();
-        let output_ptr_missing = !outbuf.is_null() && unsafe { (*outbuf).is_null() };
-        if output_args_mixed || output_ptr_missing {
-            // SAFETY: sets thread-local errno.
-            unsafe { set_abi_errno(errno::EFAULT) };
-            runtime_policy::observe(
-                ApiFamily::Locale,
-                decision.profile,
-                runtime_policy::scaled_cost(8, requested),
-                true,
-            );
-            return iconv_error_return();
-        }
+    // A reset without an output pointer discards the old shift sequence.
+    // A non-null pointer with zero capacity requests emission and can get E2BIG.
+    if input_opt.is_none() && (outbuf.is_null() || unsafe { (*outbuf).is_null() }) {
+        lock_descriptor(&handle).reset_without_output();
+        runtime_policy::observe(ApiFamily::Locale, decision.profile, 10, false);
+        return 0;
     }
 
     // outbuf and outbytesleft can only be null if inbuf or *inbuf is null (reset path).

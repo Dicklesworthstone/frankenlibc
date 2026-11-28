@@ -28,7 +28,7 @@ pub(crate) struct RpcEnt {
 }
 
 #[repr(C)]
-struct NetEnt {
+pub(crate) struct NetEnt {
     n_name: *mut c_char,
     n_aliases: *mut *mut c_char,
     n_addrtype: c_int,
@@ -38,13 +38,13 @@ struct NetEnt {
 unsafe extern "C" {}
 
 #[inline]
-fn current_abi_errno() -> c_int {
+pub(crate) fn current_abi_errno() -> c_int {
     // SAFETY: __errno_location returns valid thread-local errno storage.
     unsafe { std::ptr::read_volatile(crate::errno_abi::__errno_location()) }
 }
 
 #[inline]
-unsafe fn read_c_string_bytes(ptr: *const c_char) -> Option<Vec<u8>> {
+pub(crate) unsafe fn read_c_string_bytes(ptr: *const c_char) -> Option<Vec<u8>> {
     if ptr.is_null() {
         return None;
     }
@@ -93,14 +93,14 @@ fn tracked_region_fits(addr: usize, len: usize) -> bool {
 }
 
 #[inline]
-fn tracked_object_fits<T>(ptr: *const T) -> bool {
+pub(crate) fn tracked_object_fits<T>(ptr: *const T) -> bool {
     !ptr.is_null()
         && (ptr as usize).is_multiple_of(core::mem::align_of::<T>())
         && tracked_region_fits(ptr as usize, core::mem::size_of::<T>())
 }
 
 #[inline]
-fn tracked_output_capacity(ptr: *mut c_char, requested: usize) -> usize {
+pub(crate) fn tracked_output_capacity(ptr: *mut c_char, requested: usize) -> usize {
     if requested == 0 {
         return 0;
     }
@@ -12245,10 +12245,10 @@ macro_rules! nss_files_end_stub {
     };
 }
 
-/// Close the native `/etc/aliases` files cursor and discard any pending retry.
+/// Close the shared native aliases cursor and its pending short-buffer entry.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_files_endaliasent() -> c_int {
-    files_endaliasent();
+    crate::aliases_abi::files_endent();
     NSS_STATUS_SUCCESS
 }
 /// Close the native `/etc/ethers` files cursor and discard any pending retry.
@@ -12260,8 +12260,7 @@ pub unsafe extern "C" fn _nss_files_endetherent() -> c_int {
 /// Close the native networks cursor, including any short-buffer retry.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_files_endnetent() -> c_int {
-    // SAFETY: this closes only the calling thread's native files cursor.
-    unsafe { endnetent() };
+    files_endnetent();
     NSS_STATUS_SUCCESS
 }
 /// Close the native RPC enumeration source and discard any pending retry.
@@ -12340,10 +12339,10 @@ macro_rules! nss_files_set_stayopen_stub {
     };
 }
 
-/// Open or rewind the native `/etc/aliases` files source.
+/// Open or rewind aliases without reentering the public NSS dispatcher.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_files_setaliasent() -> c_int {
-    nss_identity_setent(files_setaliasent)
+    nss_identity_setent(crate::aliases_abi::files_setent)
 }
 /// Open or rewind the native `/etc/ethers` files source.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -12555,28 +12554,6 @@ unsafe fn nss_files_host_status(
     }
 }
 
-unsafe fn nss_finish_plain_lookup(rc: c_int, resolved: *mut c_void, errnop: *mut c_int) -> c_int {
-    if rc == 0 && !resolved.is_null() {
-        unsafe { nss_set_errnop(errnop, 0) };
-        return NSS_STATUS_SUCCESS;
-    }
-
-    match rc {
-        0 | libc::ENOENT => {
-            unsafe { nss_set_errnop_enoent(errnop) };
-            NSS_STATUS_NOTFOUND
-        }
-        libc::ERANGE => {
-            unsafe { nss_set_errnop(errnop, libc::ERANGE) };
-            NSS_STATUS_TRYAGAIN
-        }
-        code => {
-            unsafe { nss_set_errnop(errnop, code) };
-            NSS_STATUS_UNAVAIL
-        }
-    }
-}
-
 /// The files identity providers report errors through `errnop`, preserving it
 /// on success and ordinary misses. A missing file is UNAVAIL, not NOTFOUND:
 /// nsswitch.conf can assign different fallback actions to these statuses.
@@ -12700,6 +12677,19 @@ unsafe fn nss_pack_gaih_addrtuples(
     if allocation_failed {
         return Err(libc::ENOMEM);
     }
+    // SAFETY: the provider validated the caller objects before scanning files.
+    unsafe { nss_write_gaih_addrtuples(&canonical, &addresses, pat, buffer, buflen) }
+}
+
+/// Publish a complete list into caller-owned storage, retaining a supplied
+/// head tuple. Files and DNS use the same alignment and capacity checks.
+unsafe fn nss_write_gaih_addrtuples(
+    canonical: &[u8],
+    addresses: &[std::net::IpAddr],
+    pat: *mut *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
+) -> Result<bool, c_int> {
     if addresses.is_empty() {
         return Ok(false);
     }
@@ -12861,8 +12851,8 @@ macro_rules! nss_files_get_by_int_stub {
     };
 }
 
-/// Enumerate `/etc/aliases` records via the native files provider, retaining a
-/// parsed entry across `ERANGE` retries.
+/// Enumerate complete native aliases, retaining the entry for `ERANGE` retries.
+/// The files provider keeps a parsed `/etc/aliases` record across a short buffer.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_files_getaliasent_r(
     result: *mut c_void,
@@ -12870,7 +12860,8 @@ pub unsafe extern "C" fn _nss_files_getaliasent_r(
     buflen: usize,
     errnop: *mut c_int,
 ) -> c_int {
-    unsafe { files_getaliasent_r(result, buffer, buflen, errnop) }
+    // SAFETY: the provider validates the complete output objects and capacity.
+    unsafe { crate::aliases_abi::files_next_r(result, buffer, buflen, errnop) }
 }
 
 /// Enumerate `/etc/ethers` records via the native files provider, retaining a
@@ -13201,69 +13192,8 @@ pub unsafe extern "C" fn _nss_files_getaliasbyname_r(
     buflen: usize,
     errnop: *mut c_int,
 ) -> c_int {
-    if name.is_null() || result.is_null() {
-        if !errnop.is_null() {
-            unsafe { *errnop = libc::EINVAL };
-        }
-        unsafe { set_abi_errno(libc::EINVAL) };
-        return NSS_STATUS_UNAVAIL;
-    }
-    if buffer.is_null() || buflen == 0 {
-        if !errnop.is_null() {
-            unsafe { *errnop = libc::ERANGE };
-        }
-        unsafe { set_abi_errno(libc::ERANGE) };
-        return NSS_STATUS_TRYAGAIN;
-    }
-    let effective_buflen = if runtime_policy::mode().heals_enabled() {
-        crate::malloc_abi::known_remaining(buffer as usize)
-            .map_or(buflen, |remaining| buflen.min(remaining))
-    } else {
-        buflen
-    };
-    let saved_errno = current_abi_errno();
-    let mut resolved: *mut c_void = std::ptr::null_mut();
-    let mut open_errno: c_int = 0;
-    let rc = unsafe {
-        files_getaliasbyname_r(
-            name,
-            result,
-            buffer,
-            effective_buflen,
-            &mut resolved,
-            &mut open_errno,
-        )
-    };
-    if open_errno != 0 {
-        if !errnop.is_null() {
-            unsafe { *errnop = open_errno };
-        }
-        unsafe { set_abi_errno(open_errno) };
-        return if open_errno == libc::EAGAIN {
-            NSS_STATUS_TRYAGAIN
-        } else {
-            NSS_STATUS_UNAVAIL
-        };
-    }
-    if rc == 0 && !resolved.is_null() {
-        unsafe { set_abi_errno(saved_errno) };
-        NSS_STATUS_SUCCESS
-    } else if rc == libc::ERANGE {
-        if !errnop.is_null() {
-            unsafe { *errnop = libc::ERANGE };
-        }
-        unsafe { set_abi_errno(libc::ERANGE) };
-        NSS_STATUS_TRYAGAIN
-    } else if rc == libc::EINVAL {
-        if !errnop.is_null() {
-            unsafe { *errnop = libc::EINVAL };
-        }
-        unsafe { set_abi_errno(libc::EINVAL) };
-        NSS_STATUS_UNAVAIL
-    } else {
-        unsafe { set_abi_errno(saved_errno) };
-        NSS_STATUS_NOTFOUND
-    }
+    // SAFETY: the shared provider validates key, output objects and capacity.
+    unsafe { crate::aliases_abi::files_by_name_r(name, result, buffer, buflen, errnop) }
 }
 /// Resolve an exact RPC name or alias from the native files source.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -13336,28 +13266,38 @@ pub unsafe extern "C" fn _nss_files_getspnam_r(
         })
     }
 }
-/// Resolve a hostname to an Ethernet address in `/etc/ethers`.
+/// Look up a hostname in the native ethers source.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_files_gethostton_r(
-    name: *const c_char,
+    key: *const c_char,
     result: *mut c_void,
     buffer: *mut c_char,
     buflen: usize,
     errnop: *mut c_int,
 ) -> c_int {
-    unsafe { files_gethostton_r(name, result, buffer, buflen, errnop) }
+    let Some(name) = (unsafe { read_c_string_bytes(key) }) else {
+        unsafe { nss_set_errnop(errnop, libc::EINVAL) };
+        return NSS_STATUS_UNAVAIL;
+    };
+    unsafe { ethers_files::lookup(ethers_files::Key::Name(&name), result, buffer, buflen, errnop) }
 }
 
-/// Resolve a 6-byte `struct ether_addr *` to its hostname in `/etc/ethers`.
+/// Look up a six-octet address in the native ethers source.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_files_getntohost_r(
-    addr: *const c_void,
+    key: *const c_char,
     result: *mut c_void,
     buffer: *mut c_char,
     buflen: usize,
     errnop: *mut c_int,
 ) -> c_int {
-    unsafe { files_getntohost_r(addr, result, buffer, buflen, errnop) }
+    let address = key.cast::<EtherAddrBytes>();
+    if !tracked_object_fits(address) {
+        unsafe { nss_set_errnop(errnop, libc::EINVAL) };
+        return NSS_STATUS_UNAVAIL;
+    }
+    let key = ethers_files::Key::Address(unsafe { (*address).octet });
+    unsafe { ethers_files::lookup(key, result, buffer, buflen, errnop) }
 }
 
 /// Resolve an RPC program number from the native files source.
@@ -13824,11 +13764,17 @@ pub unsafe extern "C" fn _nss_files_getservbyname_r(
     buflen: usize,
     errnop: *mut c_int,
 ) -> c_int {
-    let mut resolved = std::ptr::null_mut();
-    let rc = unsafe {
-        crate::inet_abi::getservbyname_r(name, proto, result, buffer, buflen, &mut resolved)
-    };
-    unsafe { nss_finish_plain_lookup(rc, resolved, errnop) }
+    // SAFETY: the files adapter validates and snapshots the caller's inputs.
+    unsafe {
+        files_service_lookup_r(
+            ServiceFilesKey::Name(name),
+            proto,
+            result,
+            buffer,
+            buflen,
+            errnop,
+        )
+    }
 }
 
 /// `_nss_files_getservbyport_r(port, proto, *result, *buf, buflen,
@@ -13842,11 +13788,17 @@ pub unsafe extern "C" fn _nss_files_getservbyport_r(
     buflen: usize,
     errnop: *mut c_int,
 ) -> c_int {
-    let mut resolved = std::ptr::null_mut();
-    let rc = unsafe {
-        crate::inet_abi::getservbyport_r(port, proto, result, buffer, buflen, &mut resolved)
-    };
-    unsafe { nss_finish_plain_lookup(rc, resolved, errnop) }
+    // SAFETY: the files adapter validates the caller's complete output layout.
+    unsafe {
+        files_service_lookup_r(
+            ServiceFilesKey::Port(port),
+            proto,
+            result,
+            buffer,
+            buflen,
+            errnop,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -14329,13 +14281,11 @@ nss_files_parse_account!(_nss_files_parse_spent, Shadow);
 nss_files_parse_account!(_nss_files_parse_sgent, Gshadow);
 
 // ---------------------------------------------------------------------------
-// _nss_dns_* NSS DNS plugin lookup stubs
+// _nss_dns_* NSS DNS provider entry points
 // ---------------------------------------------------------------------------
 //
-// Each returns NSS_STATUS_NOTFOUND (= 0) and sets *errnop = ENOENT
-// + *h_errnop = HOST_NOT_FOUND (= 1) when non-NULL, so the NSS
-// dispatch layer falls through to the next module. Without a real
-// resolver-backed NSS_DNS module we never claim to have an answer.
+// The hostent providers use the native A, AAAA and PTR transports. Other
+// fallback entry points below report NOTFOUND to the NSS dispatcher.
 
 #[inline]
 unsafe fn nss_set_h_errnop_host_not_found(h_errnop: *mut c_int) {
@@ -14364,99 +14314,335 @@ pub unsafe extern "C" fn _nss_dns_getcanonname_r(
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_dns_gethostbyname_r(
-    _name: *const c_char,
-    _result: *mut c_void,
-    _buffer: *mut c_char,
-    _buflen: usize,
+    name: *const c_char,
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
     errnop: *mut c_int,
     h_errnop: *mut c_int,
 ) -> c_int {
-    unsafe { nss_set_errnop_enoent(errnop) };
-    unsafe { nss_set_h_errnop_host_not_found(h_errnop) };
-    NSS_STATUS_NOTFOUND
+    unsafe {
+        _nss_dns_gethostbyname2_r(
+            name,
+            libc::AF_INET,
+            result,
+            buffer,
+            buflen,
+            errnop,
+            h_errnop,
+        )
+    }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_dns_gethostbyname2_r(
-    _name: *const c_char,
-    _af: c_int,
-    _result: *mut c_void,
-    _buffer: *mut c_char,
-    _buflen: usize,
+    name: *const c_char,
+    af: c_int,
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
     errnop: *mut c_int,
     h_errnop: *mut c_int,
 ) -> c_int {
-    unsafe { nss_set_errnop_enoent(errnop) };
-    unsafe { nss_set_h_errnop_host_not_found(h_errnop) };
-    NSS_STATUS_NOTFOUND
+    unsafe {
+        _nss_dns_gethostbyname3_r(
+            name,
+            af,
+            result,
+            buffer,
+            buflen,
+            errnop,
+            h_errnop,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn _nss_dns_gethostbyname3_r(
-    _name: *const c_char,
-    _af: c_int,
-    _result: *mut c_void,
-    _buffer: *mut c_char,
-    _buflen: usize,
+    name: *const c_char,
+    af: c_int,
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
     errnop: *mut c_int,
     h_errnop: *mut c_int,
-    _ttlp: *mut i32,
-    _canonp: *mut *mut c_char,
+    ttlp: *mut i32,
+    canonp: *mut *mut c_char,
 ) -> c_int {
-    unsafe { nss_set_errnop_enoent(errnop) };
-    unsafe { nss_set_h_errnop_host_not_found(h_errnop) };
-    NSS_STATUS_NOTFOUND
+    use frankenlibc_core::addrinfo::Family;
+    if (!errnop.is_null() && !tracked_object_fits(errnop))
+        || (!h_errnop.is_null() && !tracked_object_fits(h_errnop))
+    {
+        return NSS_STATUS_UNAVAIL;
+    }
+    if !tracked_object_fits(result.cast::<libc::hostent>())
+        || buffer.is_null()
+        || (!ttlp.is_null() && !tracked_object_fits(ttlp))
+        || (!canonp.is_null() && !tracked_object_fits(canonp))
+    {
+        return unsafe { nss_files_host_status(Err(libc::EINVAL), errnop, h_errnop) };
+    }
+    let family = match af {
+        libc::AF_INET => Family::Inet,
+        libc::AF_INET6 => Family::Inet6,
+        _ => return unsafe { nss_files_host_status(Err(libc::EAFNOSUPPORT), errnop, h_errnop) },
+    };
+    let Some(name) = (unsafe { read_c_string_bytes(name) }) else {
+        return unsafe { nss_files_host_status(Err(libc::EINVAL), errnop, h_errnop) };
+    };
+    let answer = match crate::resolv_abi::native_dns_hostent(&name, family) {
+        Ok(answer) => answer,
+        Err(error) => return unsafe { nss_dns_lookup_error(error, errnop, h_errnop) },
+    };
+    let mut resolved = std::ptr::null_mut();
+    let mut pack = |addresses: &[&[u8]]| {
+        // SAFETY: the initialized addresses below have exactly the requested
+        // family's width. The writer bounds all caller-buffer accesses.
+        unsafe {
+            crate::resolv_abi::write_reentrant_hostent_family(
+                &answer.name,
+                &answer.metadata.aliases,
+                addresses,
+                af,
+                result,
+                buffer,
+                buflen,
+                &mut resolved,
+            )
+        }
+    };
+    let packed = if af == libc::AF_INET {
+        let octets: Vec<_> = answer
+            .addresses
+            .ipv4
+            .iter()
+            .map(std::net::Ipv4Addr::octets)
+            .collect();
+        pack(
+            &octets
+                .iter()
+                .map(|bytes| bytes.as_slice())
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        let octets: Vec<_> = answer
+            .addresses
+            .ipv6
+            .iter()
+            .map(std::net::Ipv6Addr::octets)
+            .collect();
+        pack(
+            &octets
+                .iter()
+                .map(|bytes| bytes.as_slice())
+                .collect::<Vec<_>>(),
+        )
+    };
+    if let Err(error) = packed {
+        return unsafe { nss_files_host_status(Err(error), errnop, h_errnop) };
+    }
+    // Publish the optional outputs only after the complete hostent fits.
+    unsafe {
+        nss_set_herr(h_errnop, 0);
+        if !canonp.is_null() {
+            *canonp = (*resolved.cast::<libc::hostent>()).h_name;
+        }
+        nss_dns_limit_ttl(ttlp, answer.metadata.ttl);
+    }
+    NSS_STATUS_SUCCESS
+}
+
+/// The optional NSS TTL slot is an in/out ceiling. DNS compares it as an
+/// unsigned lifetime, including when the caller supplies -1 for no limit.
+unsafe fn nss_dns_limit_ttl(slot: *mut i32, ttl: u32) {
+    let ttl = i32::try_from(ttl).unwrap_or(0);
+    // SAFETY: each caller checked the optional slot before its DNS exchange.
+    if !slot.is_null() && unsafe { *slot as u32 } > ttl as u32 {
+        unsafe { *slot = ttl };
+    }
+}
+
+unsafe fn nss_dns_lookup_error(code: c_int, errnop: *mut c_int, h_errnop: *mut c_int) -> c_int {
+    match code {
+        libc::EAI_NONAME => unsafe { nss_hostent_notfound(errnop, h_errnop) },
+        libc::EAI_AGAIN => {
+            unsafe {
+                nss_set_errnop(errnop, libc::EAGAIN);
+                nss_set_herr(h_errnop, 2); // TRY_AGAIN
+            }
+            NSS_STATUS_TRYAGAIN
+        }
+        _ => {
+            unsafe {
+                nss_set_errnop(errnop, libc::EIO);
+                nss_set_herr(h_errnop, NSS_NO_RECOVERY);
+            }
+            NSS_STATUS_UNAVAIL
+        }
+    }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_dns_gethostbyname4_r(
-    _name: *const c_char,
-    _pat: *mut *mut c_void,
-    _buffer: *mut c_char,
-    _buflen: usize,
+    name: *const c_char,
+    pat: *mut *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
     errnop: *mut c_int,
     h_errnop: *mut c_int,
-    _ttlp: *mut i32,
+    ttlp: *mut i32,
 ) -> c_int {
-    unsafe { nss_set_errnop_enoent(errnop) };
-    unsafe { nss_set_h_errnop_host_not_found(h_errnop) };
-    NSS_STATUS_NOTFOUND
+    if (!errnop.is_null() && !tracked_object_fits(errnop))
+        || (!h_errnop.is_null() && !tracked_object_fits(h_errnop))
+    {
+        return NSS_STATUS_UNAVAIL;
+    }
+    if !tracked_object_fits(pat)
+        || buffer.is_null()
+        || (!ttlp.is_null() && !tracked_object_fits(ttlp))
+    {
+        return unsafe { nss_files_host_status(Err(libc::EINVAL), errnop, h_errnop) };
+    }
+    let Some(name) = (unsafe { read_c_string_bytes(name) }) else {
+        return unsafe { nss_files_host_status(Err(libc::EINVAL), errnop, h_errnop) };
+    };
+    let answer = match crate::resolv_abi::native_dns_hostent(
+        &name,
+        frankenlibc_core::addrinfo::Family::Unspecified,
+    ) {
+        Ok(answer) => answer,
+        Err(error) => return unsafe { nss_dns_lookup_error(error, errnop, h_errnop) },
+    };
+    let mut addresses = Vec::new();
+    let count = answer
+        .addresses
+        .ipv4
+        .len()
+        .saturating_add(answer.addresses.ipv6.len());
+    if addresses.try_reserve_exact(count).is_err() {
+        return unsafe { nss_files_host_status(Err(libc::ENOMEM), errnop, h_errnop) };
+    }
+    addresses.extend(answer.addresses.ipv4.into_iter().map(std::net::IpAddr::V4));
+    addresses.extend(answer.addresses.ipv6.into_iter().map(std::net::IpAddr::V6));
+    // SAFETY: the packer checks the supplied head, scratch extent and alignment,
+    // and publishes only when all tuples and the canonical name fit.
+    match unsafe { nss_write_gaih_addrtuples(&answer.name, &addresses, pat, buffer, buflen) } {
+        Ok(true) => {
+            unsafe {
+                nss_dns_limit_ttl(ttlp, answer.metadata.ttl);
+                nss_set_herr(h_errnop, 0);
+            }
+            NSS_STATUS_SUCCESS
+        }
+        outcome => unsafe { nss_files_host_status(outcome, errnop, h_errnop) },
+    }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn _nss_dns_gethostbyaddr_r(
-    _addr: *const c_void,
-    _len: usize,
-    _af: c_int,
-    _result: *mut c_void,
-    _buffer: *mut c_char,
-    _buflen: usize,
+    addr: *const c_void,
+    len: libc::socklen_t,
+    af: c_int,
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
     errnop: *mut c_int,
     h_errnop: *mut c_int,
 ) -> c_int {
-    unsafe { nss_set_errnop_enoent(errnop) };
-    unsafe { nss_set_h_errnop_host_not_found(h_errnop) };
-    NSS_STATUS_NOTFOUND
+    // SAFETY: the legacy provider has the same caller objects and omits TTL.
+    unsafe {
+        _nss_dns_gethostbyaddr2_r(
+            addr,
+            len,
+            af,
+            result,
+            buffer,
+            buflen,
+            errnop,
+            h_errnop,
+            std::ptr::null_mut(),
+        )
+    }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn _nss_dns_gethostbyaddr2_r(
-    _addr: *const c_void,
-    _len: usize,
-    _af: c_int,
-    _result: *mut c_void,
-    _buffer: *mut c_char,
-    _buflen: usize,
+    addr: *const c_void,
+    len: libc::socklen_t,
+    af: c_int,
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
     errnop: *mut c_int,
     h_errnop: *mut c_int,
-    _ttlp: *mut i32,
+    ttlp: *mut i32,
 ) -> c_int {
-    unsafe { nss_set_errnop_enoent(errnop) };
-    unsafe { nss_set_h_errnop_host_not_found(h_errnop) };
-    NSS_STATUS_NOTFOUND
+    if (!errnop.is_null() && !tracked_object_fits(errnop))
+        || (!h_errnop.is_null() && !tracked_object_fits(h_errnop))
+    {
+        return NSS_STATUS_UNAVAIL;
+    }
+    if !tracked_object_fits(result.cast::<libc::hostent>())
+        || buffer.is_null()
+        || (!ttlp.is_null() && !tracked_object_fits(ttlp))
+    {
+        return unsafe { nss_files_host_status(Err(libc::EINVAL), errnop, h_errnop) };
+    }
+    // Even an empty answer needs two aligned address-list slots. Detect a
+    // size-only retry before starting a DNS exchange.
+    let buflen = tracked_output_capacity(buffer, buflen);
+    let padding = buffer.align_offset(core::mem::align_of::<*mut c_char>());
+    if buflen.saturating_sub(padding) < core::mem::size_of::<[*mut c_char; 2]>() {
+        return unsafe { nss_files_host_status(Err(libc::ERANGE), errnop, h_errnop) };
+    }
+    match af {
+        libc::AF_INET if len >= 4 => {}
+        libc::AF_INET6 if len >= 16 => {}
+        _ => return unsafe { nss_files_host_status(Err(libc::EAFNOSUPPORT), errnop, h_errnop) },
+    }
+    // Copy before writing: a caller can reuse the input space for its answer.
+    let Ok(address) = (unsafe { crate::resolv_abi::read_reverse_host_address(addr, len, af) })
+    else {
+        return unsafe { nss_files_host_status(Err(libc::EINVAL), errnop, h_errnop) };
+    };
+    let address = match address {
+        // The DNS module treats both mapped and compatible IPv6 addresses
+        // as IPv4. ::1 remains a native IPv6 loopback lookup.
+        std::net::IpAddr::V6(ip) if len == 16 && !ip.is_loopback() => {
+            ip.to_ipv4().map(std::net::IpAddr::V4).unwrap_or(address)
+        }
+        address => address,
+    };
+    // An NSS provider must query its own backend directly, even when the
+    // process has configured files or another module as its only hosts source.
+    let (name, ttl) = match crate::resolv_abi::native_dns_ptr(address) {
+        Ok(answer) => answer,
+        Err(error) => return unsafe { nss_dns_lookup_error(error, errnop, h_errnop) },
+    };
+    let mut resolved = std::ptr::null_mut();
+    // SAFETY: the hostent fits, and the writer bounds each scratch-buffer access.
+    if let Err(code) = unsafe {
+        crate::resolv_abi::write_reentrant_reverse_hostent(
+            &name,
+            address,
+            result,
+            buffer,
+            buflen,
+            &mut resolved,
+        )
+    } {
+        return unsafe { nss_files_host_status(Err(code), errnop, h_errnop) };
+    }
+    unsafe {
+        nss_dns_limit_ttl(ttlp, ttl);
+        nss_set_herr(h_errnop, 0);
+    }
+    NSS_STATUS_SUCCESS
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -14489,50 +14675,50 @@ pub unsafe extern "C" fn _nss_dns_getnetbyaddr_r(
 }
 
 // ---------------------------------------------------------------------------
-// __internal_*netgrent + __nss_* GLIBC_PRIVATE helpers (17 stubs)
+// __internal_*netgrent + __nss_* GLIBC_PRIVATE helpers
 // ---------------------------------------------------------------------------
 
-/// `__internal_setnetgrent(*group, *result) -> int` — would set up
-/// netgroup iteration. Stub returns 0 (failure).
+/// Initialize the host NSS module's independently owned netgroup cursor.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __internal_setnetgrent(
-    _group: *const c_char,
-    _result: *mut c_void,
+    group: *const c_char,
+    result: *mut c_void,
 ) -> c_int {
-    0
+    // SAFETY: the private bridge preserves the caller's opaque GNU state.
+    unsafe { crate::nss_host_compat::setnetgrent(group, result) }
 }
 
-/// `__internal_getnetgrent_r(**host, **user, **dom, *result, *buf,
-/// buflen, *errnop) -> int` — would advance the netgroup iterator.
-/// Stub returns 0 (no more entries).
+/// Advance the host cursor without sharing the public netgroup iterator.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn __internal_getnetgrent_r(
-    _host: *mut *mut c_char,
-    _user: *mut *mut c_char,
-    _domain: *mut *mut c_char,
-    _result: *mut c_void,
-    _buffer: *mut c_char,
-    _buflen: usize,
+    host: *mut *mut c_char,
+    user: *mut *mut c_char,
+    domain: *mut *mut c_char,
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
     errnop: *mut c_int,
 ) -> c_int {
-    unsafe { nss_set_errnop_enoent(errnop) };
-    0
+    // SAFETY: the private bridge validates required pointers, then preserves
+    // the host's caller-buffer and state ownership contract unchanged.
+    unsafe {
+        crate::nss_host_compat::getnetgrent_r(host, user, domain, result, buffer, buflen, errnop)
+    }
 }
 
-/// `__internal_endnetgrent(*result) -> int` — close the iterator.
-/// Stub returns 1 (success).
+/// Release a host NSS netgroup cursor. GNU's private declaration returns void.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __internal_endnetgrent(_result: *mut c_void) -> c_int {
-    1
+pub unsafe extern "C" fn __internal_endnetgrent(result: *mut c_void) {
+    // SAFETY: only the host interprets and releases its opaque cursor state.
+    unsafe { crate::nss_host_compat::endnetgrent(result) };
 }
 
-/// `__nss_database_get(db_id, *result) -> int` — query the
-/// configured NSS sources for a database. Stub returns 0 (no
-/// configuration available; caller falls through to defaults).
+/// Obtain the host's opaque NSS action list. The GNU ABI returns C bool.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __nss_database_get(_db: c_int, _result: *mut *mut c_void) -> c_int {
-    0
+pub unsafe extern "C" fn __nss_database_get(db: c_int, result: *mut *mut c_void) -> bool {
+    // SAFETY: the caller's database id and output slot retain the host ABI.
+    unsafe { crate::nss_host_compat::database_get(db, result) }
 }
 
 /// `__nss_disable_nscd(callback)` — would disable nscd integration.
@@ -14608,12 +14794,11 @@ pub unsafe extern "C" fn __nss_files_data_endent(_kind: c_int) -> c_int {
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __nss_files_data_put(_kind: c_int) {}
 
-/// `__nss_files_fopen(path) -> FILE*` — open `path` with the
-/// expected flags for an NSS files-module backing file. Stub
-/// returns NULL.
+/// Open a host-owned NSS file with the GNU provider's stream semantics.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __nss_files_fopen(_path: *const c_char) -> *mut c_void {
-    core::ptr::null_mut()
+pub unsafe extern "C" fn __nss_files_fopen(path: *const c_char) -> *mut c_void {
+    // SAFETY: the returned FILE stays owned by the host NSS module.
+    unsafe { crate::nss_host_compat::files_fopen(path) }
 }
 
 /// `__nss_group_lookup2(*ni, name, *result, *errnop) -> int` —
@@ -16664,28 +16849,12 @@ pub unsafe extern "C-unwind" fn msgrcv(
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn sigqueue(pid: libc::pid_t, sig: c_int, value: libc::sigval) -> c_int {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    info.si_signo = sig;
-    info.si_errno = 0;
-    info.si_code = libc::SI_QUEUE;
-
-    // Encode sender identity and queued payload using the Linux siginfo queue layout.
-    let info_words = (&mut info as *mut libc::siginfo_t).cast::<u32>();
-    let caller_pid = syscall::sys_getpid() as u32;
-    let caller_uid = syscall::sys_getuid();
-    let value_bits = value.sival_ptr as usize as u64;
-    unsafe {
-        *info_words.add(3) = caller_pid;
-        *info_words.add(4) = caller_uid;
-        if std::mem::size_of::<usize>() > 4 {
-            // Linux aligns `sigval_t` to 8 bytes inside the SI_QUEUE
-            // payload, leaving one 32-bit hole after `si_uid`.
-            *info_words.add(6) = value_bits as u32;
-            *info_words.add(7) = (value_bits >> 32) as u32;
-        } else {
-            *info_words.add(5) = value_bits as u32;
-        }
-    }
+    let info = crate::signal_abi::queued_signal_info(
+        sig,
+        syscall::sys_getpid(),
+        syscall::sys_getuid(),
+        value,
+    );
 
     match unsafe { syscall::sys_rt_sigqueueinfo(pid, sig, &info as *const _ as *const u8) } {
         Ok(()) => 0,
@@ -22719,6 +22888,8 @@ pub unsafe extern "C" fn gethostbyname2(name: *const c_char, af: c_int) -> *mut 
     with_gethostbyname2_state(|state| {
         let mut result: *mut libc::hostent = std::ptr::null_mut();
         let h_errno = unsafe { crate::resolv_abi::__h_errno_location() };
+        let saved_h_errno = unsafe { *h_errno };
+        let mut lookup_h_errno = saved_h_errno;
         loop {
             let rc = unsafe {
                 gethostbyname2_r(
@@ -22728,15 +22899,19 @@ pub unsafe extern "C" fn gethostbyname2(name: *const c_char, af: c_int) -> *mut 
                     state.buffer.as_mut_ptr(),
                     state.buffer.len(),
                     (&mut result as *mut *mut libc::hostent).cast(),
-                    h_errno,
+                    &mut lookup_h_errno,
                 )
             };
             if rc != libc::ERANGE {
-                return if rc == 0 {
-                    result.cast()
-                } else {
-                    std::ptr::null_mut()
-                };
+                // GNU publishes the resolver error only when lookup fails.
+                // Restore it explicitly on success: native numeric/files
+                // helpers may also update the canonical cell internally.
+                if rc == 0 && !result.is_null() {
+                    unsafe { *h_errno = saved_h_errno };
+                    return result.cast();
+                }
+                unsafe { *h_errno = lookup_h_errno };
+                return std::ptr::null_mut();
             }
             // A module can successfully resolve an answer larger than the
             // initial TLS buffer. Retry serialization with owned storage,
@@ -22765,6 +22940,217 @@ pub unsafe extern "C" fn gethostbyname2(name: *const c_char, af: c_int) -> *mut 
 
 const SERVICES_PATH: &str = "/etc/services";
 
+fn services_database_path() -> std::path::PathBuf {
+    crate::stdlib_abi::secure_var_os("FRANKENLIBC_SERVICES_PATH")
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(SERVICES_PATH))
+}
+
+#[derive(Clone, Copy)]
+enum ServiceFilesKey {
+    Name(*const c_char),
+    Port(c_int),
+}
+
+/// Opening failures leave the NSS error output alone; read and packing failures
+/// publish it. A searched-but-missing service is distinct from either failure.
+enum ServiceFilesError {
+    Open(c_int),
+    Read(c_int),
+    Output(c_int),
+}
+
+/// Direct NSS files providers cannot reenter the configured public dispatcher.
+/// Use a private cursor so keyed calls also leave enumeration and its pending
+/// ERANGE retry untouched. The complete physical line and parser workspace are
+/// admitted before key matching, including comments and nonmatching records.
+unsafe fn files_service_lookup_r(
+    key: ServiceFilesKey,
+    proto: *const c_char,
+    output: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
+    errnop: *mut c_int,
+) -> c_int {
+    use frankenlibc_core::resolv::{NssNetdbKind, NssNetdbValue};
+    use std::io::{BufRead, Read};
+
+    let saved_errno = current_abi_errno();
+    let capacity = tracked_output_capacity(buffer, buflen);
+    let outcome = (|| -> Result<bool, ServiceFilesError> {
+        if buffer.is_null() || !tracked_object_fits::<libc::servent>(output.cast()) {
+            return Err(ServiceFilesError::Output(libc::EINVAL));
+        }
+        let file = std::fs::File::open(services_database_path())
+            .map_err(|error| ServiceFilesError::Open(error.raw_os_error().unwrap_or(libc::EIO)))?;
+        // The GNU reader opens the source before its buffer preflight, even
+        // for zero capacity. Reject it before scanning or allocating arguments.
+        if capacity < 3 {
+            return Err(ServiceFilesError::Output(libc::ERANGE));
+        }
+        // Snapshot arguments before any caller-buffer writes: a name/protocol
+        // may point into a previous answer stored in that same buffer.
+        let name = match key {
+            ServiceFilesKey::Name(name) => Some(
+                unsafe { read_c_string_bytes(name) }
+                    .ok_or(ServiceFilesError::Output(libc::EINVAL))?,
+            ),
+            ServiceFilesKey::Port(_) => None,
+        };
+        let proto = if proto.is_null() {
+            None
+        } else {
+            Some(
+                unsafe { read_c_string_bytes(proto) }
+                    .ok_or(ServiceFilesError::Output(libc::EINVAL))?,
+            )
+        };
+        let mut reader = std::io::BufReader::new(file);
+        let mut line = Vec::new();
+        let space = |byte: &u8| matches!(*byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+        loop {
+            line.clear();
+            if (&mut reader)
+                .take((capacity - 1) as u64)
+                .read_until(b'\n', &mut line)
+                .map_err(|error| {
+                    ServiceFilesError::Read(error.raw_os_error().unwrap_or(libc::EIO))
+                })?
+                == 0
+            {
+                return Ok(false);
+            }
+            if line
+                .len()
+                .checked_add(2)
+                .is_none_or(|needed| needed > capacity)
+            {
+                return Err(ServiceFilesError::Output(libc::ERANGE));
+            }
+            // Embedded NUL ends the text, while the physical record above
+            // still owns the entire read. Leading whitespace is removed from
+            // the returned strings, not from the parser workspace reservation.
+            let text_len = line
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(line.len());
+            let start = line[..text_len]
+                .iter()
+                .take_while(|byte| space(byte))
+                .count();
+            let text = &line[start..text_len];
+            let parsed =
+                frankenlibc_core::resolv::parse_nss_netdb_line(NssNetdbKind::Service, text);
+            let Some(record) = parsed.record else {
+                continue;
+            };
+            let NssNetdbValue::Service { port, protocol } = record.value else {
+                unreachable!("service parser returned a different database record");
+            };
+            // GNU retains a spare pointer beyond the NULL terminator. This
+            // check precedes matching, so an earlier oversized record cannot
+            // be concealed by an indexed lookup of a later short service.
+            let table_offset = text_len
+                .checked_add(1)
+                .and_then(|offset| {
+                    aligned_output_offset(buffer, offset, core::mem::align_of::<*mut c_char>())
+                })
+                .ok_or(ServiceFilesError::Output(libc::ERANGE))?;
+            let table_end = record
+                .alias_count
+                .checked_add(2)
+                .and_then(|slots| slots.checked_mul(core::mem::size_of::<*mut c_char>()))
+                .and_then(|bytes| table_offset.checked_add(bytes))
+                .ok_or(ServiceFilesError::Output(libc::ERANGE))?;
+            if table_end > capacity {
+                return Err(ServiceFilesError::Output(libc::ERANGE));
+            }
+            let matches = match key {
+                ServiceFilesKey::Name(_) => {
+                    let name = name.as_deref().unwrap();
+                    text[record.name.clone()] == *name
+                        || text[record.aliases.clone()]
+                            .split(space)
+                            .any(|alias| !alias.is_empty() && alias == name)
+                }
+                ServiceFilesKey::Port(number) => number == c_int::from(port.to_be()),
+            };
+            if !matches
+                || proto
+                    .as_deref()
+                    .is_some_and(|wanted| wanted != &text[protocol.clone()])
+            {
+                continue;
+            }
+            // SAFETY: the complete physical line plus terminator and aligned
+            // pointer array fit the admitted region. The input snapshots and
+            // temporary line are disjoint from caller output storage.
+            unsafe {
+                std::ptr::copy_nonoverlapping(text.as_ptr(), buffer.cast::<u8>(), text.len());
+                *buffer.add(text.len()) = 0;
+                let bytes = core::slice::from_raw_parts_mut(buffer.cast::<u8>(), text.len() + 1);
+                bytes[parsed.line_end] = 0;
+                let name = nss_account_string(bytes, buffer, Some(record.name));
+                let protocol = nss_account_string(bytes, buffer, Some(protocol));
+                let table = buffer.add(table_offset).cast::<*mut c_char>();
+                let mut index = 0;
+                frankenlibc_core::resolv::split_nss_netdb_aliases(
+                    bytes,
+                    record.aliases,
+                    |offset| {
+                        table.add(index).write(buffer.add(offset));
+                        index += 1;
+                    },
+                );
+                table.add(index).write(std::ptr::null_mut());
+                output.cast::<libc::servent>().write(libc::servent {
+                    s_name: name,
+                    s_aliases: table,
+                    s_port: c_int::from(port.to_be()),
+                    s_proto: protocol,
+                });
+            }
+            return Ok(true);
+        }
+    })();
+    match outcome {
+        Ok(found) => {
+            // Successful scans preserve both error cells, including misses.
+            unsafe { set_abi_errno(saved_errno) };
+            if found {
+                NSS_STATUS_SUCCESS
+            } else {
+                NSS_STATUS_NOTFOUND
+            }
+        }
+        Err(ServiceFilesError::Open(error)) => {
+            unsafe { set_abi_errno(error) };
+            if error == libc::EAGAIN {
+                NSS_STATUS_TRYAGAIN
+            } else {
+                NSS_STATUS_UNAVAIL
+            }
+        }
+        Err(ServiceFilesError::Read(error) | ServiceFilesError::Output(error)) => {
+            // Publish errno first because errnop may alias its canonical cell.
+            unsafe {
+                set_abi_errno(if error == libc::ERANGE && capacity < 2 {
+                    saved_errno
+                } else {
+                    error
+                });
+                nss_set_errnop(errnop, error);
+            }
+            if error == libc::ERANGE || error == libc::EAGAIN {
+                NSS_STATUS_TRYAGAIN
+            } else {
+                NSS_STATUS_UNAVAIL
+            }
+        }
+    }
+}
+
 /// Keep the selected files record until it has been copied successfully.
 struct ServiceFilesCursor {
     reader: Option<std::io::BufReader<std::fs::File>>,
@@ -22791,10 +23177,7 @@ impl ServiceFilesCursor {
     }
 
     fn open(&mut self) -> Result<(), c_int> {
-        let path = crate::stdlib_abi::secure_var_os("FRANKENLIBC_SERVICES_PATH")
-            .filter(|path| !path.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(SERVICES_PATH));
+        let path = services_database_path();
         // Recheck secure environment policy before reusing a cached or pending
         // record. A changed source must not replay bytes from the previous file.
         if self.source_path.as_ref() != Some(&path) {
@@ -22858,8 +23241,8 @@ impl ServiceFilesCursor {
 }
 
 /// Public enumeration follows one immutable source-policy snapshot. Foreign
-/// callbacks run only after this state has been leased out of thread storage.
-struct NetdbIteration {
+/// callbacks run only after this state has been leased out of its registry.
+pub(crate) struct NetdbIteration {
     database: crate::nss_module::NetdbDatabase,
     sources: Option<std::sync::Arc<Vec<frankenlibc_core::nss::Service>>>,
     source: usize,
@@ -22868,7 +23251,7 @@ struct NetdbIteration {
 }
 
 impl NetdbIteration {
-    const fn new(database: crate::nss_module::NetdbDatabase) -> Self {
+    pub(crate) const fn new(database: crate::nss_module::NetdbDatabase) -> Self {
         Self {
             database,
             sources: None,
@@ -22896,12 +23279,17 @@ impl NetdbIteration {
     }
 
     fn begin(&mut self, source: &frankenlibc_core::nss::Service, stayopen: c_int) -> Option<c_int> {
-        if source.name() == b"files" {
+        if self.database.native_files(source) {
             let error = match self.database {
                 crate::nss_module::NetdbDatabase::Services => files_setservent(),
                 crate::nss_module::NetdbDatabase::Protocols => files_setprotoent(),
                 crate::nss_module::NetdbDatabase::Hosts => files_sethostent(),
                 crate::nss_module::NetdbDatabase::Rpc => files_setrpcent(),
+                crate::nss_module::NetdbDatabase::Passwd => crate::pwd_abi::files_setpwent(),
+                crate::nss_module::NetdbDatabase::Group => crate::grp_abi::files_setgrent(),
+                crate::nss_module::NetdbDatabase::Shadow => crate::pwd_abi::files_setspent(),
+                crate::nss_module::NetdbDatabase::Networks => files_setnetent(),
+                crate::nss_module::NetdbDatabase::Aliases => crate::aliases_abi::files_setent(),
             };
             Some(match error {
                 0 => NSS_STATUS_SUCCESS,
@@ -22919,7 +23307,7 @@ impl NetdbIteration {
         }
     }
 
-    fn rewind(&mut self, stayopen: c_int) {
+    pub(crate) fn rewind(&mut self, stayopen: c_int) {
         use frankenlibc_core::nss::Action;
         let sources = self.database.sources();
         self.sources = Some(sources.clone());
@@ -22954,7 +23342,7 @@ impl NetdbIteration {
         }
     }
 
-    fn end(&mut self) {
+    pub(crate) fn end(&mut self) {
         use frankenlibc_core::nss::{Action, Status};
         // The public GNU wrapper is a no-op until a public set/get initialized
         // enumeration. Direct files-provider calls do not initialize this state.
@@ -22964,12 +23352,17 @@ impl NetdbIteration {
         let sources = self.database.sources();
         let mut first = None;
         for (index, source) in sources.iter().enumerate() {
-            let found = if source.name() == b"files" {
+            let found = if self.database.native_files(source) {
                 match self.database {
                     crate::nss_module::NetdbDatabase::Services => files_endservent(),
                     crate::nss_module::NetdbDatabase::Protocols => files_endprotoent(),
                     crate::nss_module::NetdbDatabase::Hosts => files_endhostent(),
                     crate::nss_module::NetdbDatabase::Rpc => files_endrpcent(),
+                    crate::nss_module::NetdbDatabase::Passwd => crate::pwd_abi::files_endpwent(),
+                    crate::nss_module::NetdbDatabase::Group => crate::grp_abi::files_endgrent(),
+                    crate::nss_module::NetdbDatabase::Shadow => crate::pwd_abi::files_endspent(),
+                    crate::nss_module::NetdbDatabase::Networks => files_endnetent(),
+                    crate::nss_module::NetdbDatabase::Aliases => crate::aliases_abi::files_endent(),
                 }
                 true
             } else {
@@ -23009,7 +23402,7 @@ impl NetdbIteration {
     ///
     /// # Safety
     /// The caller validated the result object and the exact buffer capacity.
-    unsafe fn next_r(
+    pub(crate) unsafe fn next_r(
         &mut self,
         output: *mut c_void,
         buffer: *mut c_char,
@@ -23020,7 +23413,7 @@ impl NetdbIteration {
         let sources = self.sources();
         let mut status = NSS_STATUS_NOTFOUND;
         while let Some(source) = sources.get(self.source) {
-            let module = if source.name() == b"files" {
+            let module = if self.database.native_files(source) {
                 None
             } else {
                 let Some(module) =
@@ -23080,6 +23473,39 @@ impl NetdbIteration {
                 // SAFETY: this leased state and caller storage survive the
                 // callback; no mutable TLS borrow or policy lock is retained.
                 unsafe { module.next_r(output, buffer, capacity) }
+            } else if matches!(
+                self.database,
+                crate::nss_module::NetdbDatabase::Passwd
+                    | crate::nss_module::NetdbDatabase::Group
+                    | crate::nss_module::NetdbDatabase::Shadow
+            ) {
+                // Direct files callbacks enter files_only helpers, sharing the
+                // native cursor without reacquiring the public account lease.
+                // SAFETY: the account caller supplies the matching checked
+                // output layout, exact writable buffer, and canonical errno.
+                unsafe {
+                    let error = crate::errno_abi::__errno_location();
+                    match self.database {
+                        crate::nss_module::NetdbDatabase::Passwd =>
+                            _nss_files_getpwent_r(output, buffer, capacity, error),
+                        crate::nss_module::NetdbDatabase::Group =>
+                            _nss_files_getgrent_r(output, buffer, capacity, error),
+                        crate::nss_module::NetdbDatabase::Shadow =>
+                            _nss_files_getspent_r(output, buffer, capacity, error),
+                        _ => unreachable!("account databases handled above"),
+                    }
+                }
+            } else if matches!(self.database, crate::nss_module::NetdbDatabase::Aliases) {
+                // SAFETY: aliases callers supply a checked aliasent and exact
+                // writable buffer. Public and direct calls share the cursor.
+                unsafe {
+                    _nss_files_getaliasent_r(
+                        output,
+                        buffer,
+                        capacity,
+                        crate::errno_abi::__errno_location(),
+                    )
+                }
             } else if matches!(self.database, crate::nss_module::NetdbDatabase::Rpc) {
                 // SAFETY: the caller supplies a checked rpcent and the exact
                 // writable buffer; the files provider retains its retry cursor.
@@ -23089,6 +23515,18 @@ impl NetdbIteration {
                         buffer,
                         capacity,
                         crate::errno_abi::__errno_location(),
+                    )
+                }
+            } else if matches!(self.database, crate::nss_module::NetdbDatabase::Networks) {
+                // SAFETY: network callers supply a complete netent and exact
+                // writable buffer. Files and public enumeration share a cursor.
+                unsafe {
+                    _nss_files_getnetent_r(
+                        output,
+                        buffer,
+                        capacity,
+                        crate::errno_abi::__errno_location(),
+                        crate::resolv_abi::__h_errno_location(),
                     )
                 }
             } else if matches!(self.database, crate::nss_module::NetdbDatabase::Hosts) {
@@ -23121,6 +23559,13 @@ impl NetdbIteration {
                     }),
                     crate::nss_module::NetdbDatabase::Hosts => unreachable!("hosts handled above"),
                     crate::nss_module::NetdbDatabase::Rpc => unreachable!("RPC handled above"),
+                    crate::nss_module::NetdbDatabase::Aliases => unreachable!("aliases handled above"),
+                    crate::nss_module::NetdbDatabase::Passwd
+                    | crate::nss_module::NetdbDatabase::Group
+                    | crate::nss_module::NetdbDatabase::Shadow => unreachable!("accounts handled above"),
+                    crate::nss_module::NetdbDatabase::Networks => {
+                        unreachable!("networks handled above")
+                    }
                 };
                 match outcome {
                     Ok(found) => {
@@ -23144,7 +23589,7 @@ impl NetdbIteration {
             let action = Self::action(source, status);
             let buffer_retry = status == NSS_STATUS_TRYAGAIN
                 && current_abi_errno() == libc::ERANGE
-                && (!matches!(self.database, crate::nss_module::NetdbDatabase::Hosts)
+                && (!matches!(self.database, crate::nss_module::NetdbDatabase::Hosts | crate::nss_module::NetdbDatabase::Networks)
                     // SAFETY: the canonical resolver error cell is live for
                     // this thread. Only NETDB_INTERNAL marks buffer retries.
                     || unsafe { *crate::resolv_abi::__h_errno_location() } == NSS_NETDB_INTERNAL);
@@ -23359,22 +23804,48 @@ fn networks_path() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(NETWORKS_PATH))
 }
 
-struct NetIterState {
+/// The files provider has one process-wide cursor, shared by direct provider
+/// calls and public enumeration when the configured source is files.
+struct NetworkFilesCursor {
     reader: Option<std::io::BufReader<std::fs::File>>,
     source_path: Option<std::path::PathBuf>,
     line_buf: Vec<u8>,
     pending_line: bool,
-    entry: NetEnt,
-    entry_buf: Vec<u8>,
 }
 
-impl NetIterState {
+impl NetworkFilesCursor {
     const fn new() -> Self {
         Self {
             reader: None,
             source_path: None,
             line_buf: Vec::new(),
             pending_line: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.reader = None;
+        self.source_path = None;
+        self.line_buf.clear();
+        self.pending_line = false;
+    }
+}
+
+static NETWORK_FILES: std::sync::Mutex<NetworkFilesCursor> =
+    std::sync::Mutex::new(NetworkFilesCursor::new());
+
+struct NetIterState {
+    entry: NetEnt,
+    entry_buf: Vec<u8>,
+    name_entry: NetEnt,
+    name_buf: Vec<u8>,
+    address_entry: NetEnt,
+    address_buf: Vec<u8>,
+}
+
+impl NetIterState {
+    const fn new() -> Self {
+        Self {
             entry: NetEnt {
                 n_name: std::ptr::null_mut(),
                 n_aliases: std::ptr::null_mut(),
@@ -23382,6 +23853,20 @@ impl NetIterState {
                 n_net: 0,
             },
             entry_buf: Vec::new(),
+            name_entry: NetEnt {
+                n_name: std::ptr::null_mut(),
+                n_aliases: std::ptr::null_mut(),
+                n_addrtype: libc::AF_INET,
+                n_net: 0,
+            },
+            name_buf: Vec::new(),
+            address_entry: NetEnt {
+                n_name: std::ptr::null_mut(),
+                n_aliases: std::ptr::null_mut(),
+                n_addrtype: libc::AF_INET,
+                n_net: 0,
+            },
+            address_buf: Vec::new(),
         }
     }
 }
@@ -23426,10 +23911,80 @@ fn with_net_iter_state<R>(callback: impl FnOnce(&mut NetIterState) -> R) -> R {
     }
 }
 
+/// Serialize the process-wide policy position without holding a mutex across
+/// module callbacks. Same-thread recursion cannot borrow the active cursor.
+struct NetworkEnumerationState {
+    owner: c_int,
+    iteration: NetdbIteration,
+}
+
+static NETWORK_ENUMERATION: std::sync::Mutex<NetworkEnumerationState> =
+    std::sync::Mutex::new(NetworkEnumerationState {
+        owner: 0,
+        iteration: NetdbIteration::new(crate::nss_module::NetdbDatabase::Networks),
+    });
+static NETWORK_ENUMERATION_AVAILABLE: std::sync::Condvar = std::sync::Condvar::new();
+
+struct NetworkIterationLease {
+    iteration: NetdbIteration,
+    buffer: Vec<u8>,
+}
+
+impl NetworkIterationLease {
+    fn acquire() -> Option<Self> {
+        let saved_errno = current_abi_errno();
+        let owner = syscall::sys_gettid() as c_int;
+        let mut state = NETWORK_ENUMERATION
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.owner == owner {
+            // SAFETY: synchronization must not replace the caller's errno.
+            unsafe { set_abi_errno(saved_errno) };
+            return None;
+        }
+        while state.owner != 0 {
+            state = NETWORK_ENUMERATION_AVAILABLE
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        state.owner = owner;
+        let iteration = std::mem::replace(
+            &mut state.iteration,
+            NetdbIteration::new(crate::nss_module::NetdbDatabase::Networks),
+        );
+        drop(state);
+        let buffer = with_net_iter_state(|state| std::mem::take(&mut state.entry_buf));
+        // SAFETY: TLS initialization must not change the provider's errno.
+        unsafe { set_abi_errno(saved_errno) };
+        Some(Self { iteration, buffer })
+    }
+}
+
+impl Drop for NetworkIterationLease {
+    fn drop(&mut self) {
+        let saved_errno = current_abi_errno();
+        let iteration = std::mem::replace(
+            &mut self.iteration,
+            NetdbIteration::new(crate::nss_module::NetdbDatabase::Networks),
+        );
+        let buffer = std::mem::take(&mut self.buffer);
+        with_net_iter_state(|state| state.entry_buf = buffer);
+        let mut state = NETWORK_ENUMERATION
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.iteration = iteration;
+        state.owner = 0;
+        drop(state);
+        NETWORK_ENUMERATION_AVAILABLE.notify_one();
+        // SAFETY: publishing the cursor must preserve the completed error.
+        unsafe { set_abi_errno(saved_errno) };
+    }
+}
+
 /// Keep source selection and cached enumeration under the same environment
 /// policy. Changing the selected path discards a pending record from the old
 /// source, including when startup evidence no longer permits an override.
-fn net_iter_open(state: &mut NetIterState) -> Result<(), c_int> {
+fn net_iter_open(state: &mut NetworkFilesCursor) -> Result<(), c_int> {
     let path = networks_path();
     if state.source_path.as_ref() != Some(&path) {
         state.reader = None;
@@ -23448,7 +24003,7 @@ fn net_iter_open(state: &mut NetIterState) -> Result<(), c_int> {
 
 /// Read without consuming a valid record until its output has been published.
 /// Both public entrypoints and the NSS files provider use this cursor.
-fn net_iter_entry(state: &mut NetIterState) -> Result<Option<NetworkEntry>, c_int> {
+fn net_iter_entry(state: &mut NetworkFilesCursor) -> Result<Option<NetworkEntry>, c_int> {
     use std::io::BufRead;
     net_iter_open(state)?;
     loop {
@@ -23486,100 +24041,120 @@ fn network_output_layout(entry: &NetworkEntry, buf: *const c_char) -> Option<(us
     Some((table, table.checked_add(pointers)?))
 }
 
-/// Nonreentrant answers use a typed header and growable, per-thread storage.
-/// No fixed name length or alias count can silently truncate a valid record.
-unsafe fn store_network_entry(
-    state: &mut NetIterState,
-    entry: &NetworkEntry,
-) -> Result<*mut c_void, c_int> {
-    let (_, aligned_size) = network_output_layout(entry, std::ptr::null()).ok_or(libc::ERANGE)?;
-    let needed = aligned_size
-        .checked_add(core::mem::align_of::<*mut c_char>() - 1)
-        .ok_or(libc::ERANGE)?;
-    if state.entry_buf.len() < needed {
-        state
-            .entry_buf
-            .try_reserve(needed - state.entry_buf.len())
-            .map_err(|_| libc::ENOMEM)?;
-        state.entry_buf.resize(needed, 0);
+/// Grow private output only for the provider's ERANGE/NETDB_INTERNAL contract.
+/// The complete pending record survives each retry, including long aliases.
+unsafe fn network_iter_next(lease: &mut NetworkIterationLease) -> Result<Option<NetEnt>, c_int> {
+    let mut entry = std::mem::MaybeUninit::<NetEnt>::uninit();
+    let mut capacity = lease.buffer.len().max(1024);
+    loop {
+        if capacity > lease.buffer.len() {
+            lease
+                .buffer
+                .try_reserve_exact(capacity - lease.buffer.len())
+                .map_err(|_| libc::ENOMEM)?;
+            lease.buffer.resize(capacity, 0);
+        }
+        // SAFETY: the complete typed output and leased buffer survive every
+        // callback; no mutable TLS reference spans foreign code.
+        let status = unsafe {
+            lease.iteration.next_r(
+                entry.as_mut_ptr().cast(),
+                lease.buffer.as_mut_ptr().cast(),
+                capacity,
+            )
+        };
+        if status == NSS_STATUS_SUCCESS {
+            // SAFETY: a successful provider initialized the complete record.
+            return Ok(Some(unsafe { entry.assume_init() }));
+        }
+        if status != NSS_STATUS_TRYAGAIN
+            || current_abi_errno() != libc::ERANGE
+            || unsafe { *crate::resolv_abi::__h_errno_location() } != NSS_NETDB_INTERNAL
+        {
+            return Ok(None);
+        }
+        capacity = capacity
+            .checked_mul(2)
+            .filter(|&size| size <= isize::MAX as usize)
+            .ok_or(libc::ENOMEM)?;
     }
-    let mut resolved = std::ptr::null_mut();
-    // SAFETY: entry is an aligned typed object and the buffer was sized for
-    // every string, alias pointer and possible alignment padding above.
-    let rc = unsafe {
-        fill_netent_r(
-            entry,
-            (&raw mut state.entry).cast(),
-            state.entry_buf.as_mut_ptr().cast(),
-            state.entry_buf.len(),
-            &mut resolved,
-        )
-    };
-    if rc == 0 { Ok(resolved) } else { Err(rc) }
 }
 
 fn files_setnetent() -> c_int {
-    with_net_iter_state(|state| {
-        state.reader = None;
-        state.source_path = None;
-        state.pending_line = false;
-        state.line_buf.clear();
-        net_iter_open(state).err().unwrap_or(0)
-    })
+    let saved_errno = current_abi_errno();
+    let mut state = NETWORK_FILES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.reset();
+    let error = net_iter_open(&mut state).err().unwrap_or(0);
+    // SAFETY: opening or rewinding files preserves errno on success.
+    unsafe { set_abi_errno(if error == 0 { saved_errno } else { error }) };
+    error
 }
 
-/// `setnetent` — open or rewind the native networks source.
+/// `setnetent` — select and rewind the configured NSS networks source.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn setnetent(_stayopen: c_int) {
-    let saved_errno = current_abi_errno();
-    let rc = files_setnetent();
-    // SAFETY: errno belongs to the calling thread.
-    unsafe { set_abi_errno(if rc == 0 { saved_errno } else { rc }) };
+pub unsafe extern "C" fn setnetent(stayopen: c_int) {
+    let Some(mut lease) = NetworkIterationLease::acquire() else {
+        // SAFETY: recursive enumeration cannot alias the active traversal.
+        unsafe { set_abi_errno(libc::EDEADLK) };
+        return;
+    };
+    lease.iteration.rewind(stayopen);
 }
 
-/// `endnetent` — close enumeration and discard any pending retry.
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn endnetent() {
+fn files_endnetent() {
     let saved_errno = current_abi_errno();
-    with_net_iter_state(|state| {
-        state.reader = None;
-        state.source_path = None;
-        state.line_buf.clear();
-        state.pending_line = false;
-    });
+    NETWORK_FILES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .reset();
     // SAFETY: successful close must not leak a destructor's internal errno.
     unsafe { set_abi_errno(saved_errno) };
 }
 
-/// `getnetent` — return a complete native network record without truncation.
+/// `endnetent` — close configured providers without invalidating the last answer.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn endnetent() {
+    let Some(mut lease) = NetworkIterationLease::acquire() else {
+        // SAFETY: recursive enumeration cannot alias the active traversal.
+        unsafe { set_abi_errno(libc::EDEADLK) };
+        return;
+    };
+    lease.iteration.end();
+}
+
+/// `getnetent` — enumerate configured networks with complete private storage.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn getnetent() -> *mut c_void {
-    let saved_errno = current_abi_errno();
-    let outcome = with_net_iter_state(|state| {
-        let Some(entry) = net_iter_entry(state)? else {
-            return Ok(std::ptr::null_mut());
-        };
-        // SAFETY: state owns the typed result and its growable answer storage.
-        let result = unsafe { store_network_entry(state, &entry) }?;
-        state.pending_line = false;
-        Ok(result)
-    });
-    match outcome {
-        Ok(result) => {
-            // SAFETY: enumeration preserves the caller's errno on success/EOF.
-            unsafe { set_abi_errno(saved_errno) };
-            result
+    let Some(mut lease) = NetworkIterationLease::acquire() else {
+        // SAFETY: recursive enumeration cannot borrow an active answer buffer.
+        unsafe { set_abi_errno(libc::EDEADLK) };
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the lease owns provider traversal and the growable answer buffer.
+    match unsafe { network_iter_next(&mut lease) } {
+        Ok(Some(entry)) => {
+            drop(lease);
+            with_net_iter_state(|state| {
+                state.entry = entry;
+                (&raw mut state.entry).cast()
+            })
         }
+        Ok(None) => std::ptr::null_mut(),
         Err(error) => {
-            // SAFETY: errno belongs to the calling thread.
-            unsafe { set_abi_errno(error) };
+            // SAFETY: allocation failure belongs to the calling thread.
+            unsafe {
+                set_abi_errno(error);
+                *crate::resolv_abi::__h_errno_location() = NSS_NETDB_INTERNAL;
+            }
             std::ptr::null_mut()
         }
     }
 }
 
 #[derive(Clone, Copy)]
-enum NetworkKey {
+pub(crate) enum NetworkKey {
     Name(*const c_char),
     Address(u32, c_int),
 }
@@ -23608,43 +24183,265 @@ unsafe fn network_entry(key: NetworkKey) -> Result<Option<NetworkEntry>, c_int> 
 }
 
 unsafe fn network_lookup(key: NetworkKey) -> *mut c_void {
-    // SAFETY: the public caller supplies any name referenced by key.
-    let outcome = unsafe { network_entry(key) }.and_then(|entry| match entry {
-        Some(entry) => with_net_iter_state(|state| {
-            // SAFETY: state owns its complete typed header and answer storage.
-            unsafe { store_network_entry(state, &entry) }
-        }),
-        None => Ok(std::ptr::null_mut()),
-    });
-    // SAFETY: this is the calling thread's canonical h_errno cell.
+    let mut storage = NetworkLookupBuffer::take(key);
+    let mut entry = std::mem::MaybeUninit::<NetEnt>::uninit();
+    let mut capacity = storage.bytes.len().max(1024);
+    // SAFETY: this is the calling thread's canonical resolver error cell.
     let h_errnop = unsafe { crate::resolv_abi::__h_errno_location() };
-    match outcome {
-        Ok(result) => {
-            // SAFETY: GNU keyed lookups clear errno, but preserve h_errno on success.
+    loop {
+        if capacity > storage.bytes.len() {
+            if storage
+                .bytes
+                .try_reserve_exact(capacity - storage.bytes.len())
+                .is_err()
+            {
+                // SAFETY: both error slots belong to the calling thread.
+                unsafe { network_public_lookup_result(Err(libc::ENOMEM), h_errnop) };
+                return std::ptr::null_mut();
+            }
+            storage.bytes.resize(capacity, 0);
+        }
+        let mut result = std::ptr::null_mut();
+        // SAFETY: the complete local header and leased scratch are writable;
+        // no mutable TLS borrow spans the configured provider callbacks.
+        let rc = unsafe {
+            network_configured_lookup_r(
+                key,
+                entry.as_mut_ptr().cast(),
+                storage.bytes.as_mut_ptr().cast(),
+                capacity,
+                &mut result,
+                h_errnop,
+            )
+        };
+        if rc == libc::ERANGE && unsafe { *h_errnop == NSS_NETDB_INTERNAL } {
+            let Some(next) = capacity
+                .checked_mul(2)
+                .filter(|&size| size <= isize::MAX as usize)
+            else {
+                // SAFETY: both error slots belong to the calling thread.
+                unsafe { network_public_lookup_result(Err(libc::ENOMEM), h_errnop) };
+                return std::ptr::null_mut();
+            };
+            capacity = next;
+            continue;
+        }
+        if result.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: only a successful final provider publishes a result.
+        let entry = unsafe { entry.assume_init() };
+        drop(storage);
+        return with_net_iter_state(|state| {
+            let output = match key {
+                NetworkKey::Name(_) => &mut state.name_entry,
+                NetworkKey::Address(..) => &mut state.address_entry,
+            };
+            *output = entry;
+            (output as *mut NetEnt).cast()
+        });
+    }
+}
+
+/// Move keyed-result storage out of TLS before calling a provider. A nested
+/// lookup gets independent scratch. Name, address and enumeration APIs retain
+/// separate buffers, including independent growth and resolver-error history.
+struct NetworkLookupBuffer {
+    bytes: Vec<u8>,
+    address: bool,
+}
+
+impl NetworkLookupBuffer {
+    fn take(key: NetworkKey) -> Self {
+        let saved_errno = current_abi_errno();
+        let address = matches!(key, NetworkKey::Address(..));
+        let bytes = with_net_iter_state(|state| {
+            std::mem::take(if address {
+                &mut state.address_buf
+            } else {
+                &mut state.name_buf
+            })
+        });
+        let storage = Self { bytes, address };
+        // SAFETY: TLS initialization must not replace the caller's errno.
+        unsafe { set_abi_errno(saved_errno) };
+        storage
+    }
+}
+
+impl Drop for NetworkLookupBuffer {
+    fn drop(&mut self) {
+        let saved_errno = current_abi_errno();
+        let buffer = std::mem::take(&mut self.bytes);
+        with_net_iter_state(|state| {
+            if self.address {
+                state.address_buf = buffer;
+            } else {
+                state.name_buf = buffer;
+            }
+        });
+        // SAFETY: restoring storage must preserve the completed lookup error.
+        unsafe { set_abi_errno(saved_errno) };
+    }
+}
+
+/// Follow one immutable networks policy without holding configuration or TLS
+/// borrows across foreign callbacks. Missing symbols participate in UNAVAIL
+/// actions without replacing the last callback's actual answer.
+unsafe fn network_configured_lookup_r(
+    key: NetworkKey,
+    result_buf: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
+    result: *mut *mut c_void,
+    h_errnop: *mut c_int,
+) -> c_int {
+    use frankenlibc_core::nss::{Action, Database, Status};
+    let saved_errno = current_abi_errno();
+    // SAFETY: clear the result before any lookup, even when another output is
+    // invalid. Unlike files parsing, modules must see the exact tiny budget.
+    let prepared = unsafe { network_prepare_result(result_buf, buffer, result) };
+    let mut ignored_herr = 0;
+    let h_errnop = if h_errnop.is_null() {
+        &raw mut ignored_herr
+    } else {
+        h_errnop
+    };
+    if !tracked_object_fits::<c_int>(h_errnop) {
+        // SAFETY: the result is already NULL, and errno is thread-local.
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return libc::EINVAL;
+    }
+    if let Err(error) = prepared {
+        // SAFETY: the optional resolver slot was validated before any write.
+        return unsafe { network_public_lookup_result(Err(error), h_errnop) };
+    }
+    // Own a stable name before a callback can write into caller output that
+    // aliases it. The original tracked string is scanned only within bounds.
+    let mut name = match key {
+        NetworkKey::Name(pointer) => {
+            let Some(name) = (unsafe { read_c_string_bytes(pointer) }) else {
+                return unsafe { network_public_lookup_result(Err(libc::EINVAL), h_errnop) };
+            };
+            name
+        }
+        NetworkKey::Address(..) => Vec::new(),
+    };
+    let key = match key {
+        NetworkKey::Name(_) => {
+            name.push(0);
+            NetworkKey::Name(name.as_ptr().cast())
+        }
+        key => key,
+    };
+    let capacity = tracked_output_capacity(buffer, buflen);
+    let sources = crate::nss_module::services(Database::Networks);
+    // SAFETY: configuration I/O is not part of the provider's error result.
+    unsafe { set_abi_errno(saved_errno) };
+    let mut status = Status::Unavailable;
+    let mut called = false;
+    for source in sources.iter() {
+        // SAFETY: all output objects are validated, and the owned key remains
+        // live throughout each invocation. Only the final answer is published.
+        let answer = unsafe {
+            if source.name() == b"files" {
+                let error = current_abi_errno();
+                let mut files_result = std::ptr::null_mut();
+                let outcome =
+                    network_lookup_result(key, result_buf, buffer, capacity, &mut files_result);
+                Some(network_nss_result(
+                    outcome,
+                    buffer,
+                    capacity,
+                    crate::errno_abi::__errno_location(),
+                    h_errnop,
+                    error,
+                ))
+            } else {
+                crate::nss_module::network_entry_r(
+                    source.name(),
+                    key,
+                    result_buf.cast(),
+                    buffer,
+                    capacity,
+                    h_errnop,
+                )
+            }
+        };
+        let Some(answer) = answer else {
+            if source.action(Status::Unavailable) != Action::Continue {
+                break;
+            }
+            continue;
+        };
+        called = true;
+        status = Status::from_raw(answer);
+        if status == Status::Success && source.action(status) == Action::Merge {
+            // Networks have no composite-record merge operation. GNU rejects
+            // SUCCESS=merge even when this is the final configured source.
+            unsafe { set_abi_errno(libc::EINVAL) };
+            return libc::EINVAL;
+        }
+        // ERANGE requests buffer growth only with NETDB_INTERNAL. Other
+        // TRYAGAIN answers still follow their configured continuation action.
+        let short_buffer = status == Status::TryAgain
+            && current_abi_errno() == libc::ERANGE
+            && unsafe { *h_errnop == NSS_NETDB_INTERNAL };
+        if short_buffer || source.action(status) != Action::Continue {
+            break;
+        }
+    }
+    if !called {
+        // SAFETY: an entirely unavailable source list has no resolver answer.
+        unsafe { nss_set_herr(h_errnop, NSS_NETDB_INTERNAL) };
+    }
+    match status {
+        Status::Success => {
+            // SAFETY: the last invoked successful provider filled this header.
             unsafe {
+                result.write(result_buf);
                 set_abi_errno(0);
-                if result.is_null() {
-                    nss_set_herr_host_not_found(h_errnop);
-                }
             }
-            result
+            0
         }
-        Err(error) => {
-            // SAFETY: both error slots belong to this thread.
-            unsafe {
-                set_abi_errno(error);
-                nss_set_herr(h_errnop, NSS_NETDB_INTERNAL);
-            }
-            std::ptr::null_mut()
+        Status::NotFound => {
+            // SAFETY: a definitive miss preserves the provider's resolver error.
+            unsafe { set_abi_errno(0) };
+            0
         }
+        Status::TryAgain if unsafe { *h_errnop != NSS_NETDB_INTERNAL } => {
+            // SAFETY: GNU normalizes a resolver retry to EAGAIN in both channels.
+            unsafe { set_abi_errno(libc::EAGAIN) };
+            libc::EAGAIN
+        }
+        Status::Unavailable if current_abi_errno() == libc::ERANGE => {
+            // ERANGE is reserved for a retryable short buffer. An unavailable
+            // provider cannot request growth, regardless of its resolver error.
+            unsafe { set_abi_errno(libc::EINVAL) };
+            libc::EINVAL
+        }
+        Status::TryAgain | Status::Unavailable => current_abi_errno(),
     }
 }
 
 /// `getnetbyname` — match a canonical network name or any alias.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn getnetbyname(name: *const c_char) -> *mut c_void {
-    // SAFETY: forward the public C-string contract to the shared native lookup.
-    unsafe { network_lookup(NetworkKey::Name(name)) }
+    // Own the key before taking or growing the reusable result buffer: callers
+    // may pass a name returned by the previous non-reentrant lookup.
+    let Some(mut name) = (unsafe { read_c_string_bytes(name) }) else {
+        // SAFETY: the canonical resolver error belongs to this thread.
+        unsafe {
+            network_public_lookup_result(
+                Err(libc::EINVAL),
+                crate::resolv_abi::__h_errno_location(),
+            );
+        }
+        return std::ptr::null_mut();
+    };
+    name.push(0);
+    // SAFETY: the owned, terminated name survives every scratch-buffer retry.
+    unsafe { network_lookup(NetworkKey::Name(name.as_ptr().cast())) }
 }
 
 /// `getnetbyaddr` — match a host-order network number and address family.
@@ -25760,7 +26557,8 @@ pub unsafe extern "C-unwind" fn versionsort64(
 // ether_ntohost / ether_hostton / ether_line — native /etc/ethers parser
 // ===========================================================================
 
-const ETHERS_PATH: &str = "/etc/ethers";
+#[path = "ethers_files.rs"]
+mod ethers_files;
 
 struct EtherIterState {
     reader: Option<std::io::BufReader<std::fs::File>>,
@@ -26071,121 +26869,130 @@ pub unsafe extern "C" fn ether_line(
     0
 }
 
-/// `ether_ntohost` — look up hostname by Ethernet address in /etc/ethers.
-///
-/// Native implementation: scans /etc/ethers line by line.
-/// Returns 0 on success, -1 if not found or file unavailable.
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn ether_ntohost(hostname: *mut c_char, addr: *const c_void) -> c_int {
-    use std::io::BufRead;
+/// Dispatch an ethers lookup in configured source order with GNU's scratch size.
+unsafe fn lookup_ether(
+    key: ethers_files::Key<'_>,
+    publish: impl FnOnce(&NssParsedEther, &[u8]) -> c_int,
+) -> c_int {
+    use frankenlibc_core::nss::{Action, Database, Status};
 
-    if hostname.is_null() || addr.is_null() {
-        return -1;
-    }
-    let file = match std::fs::File::open(ETHERS_PATH) {
-        Ok(f) => f,
-        Err(_) => return -1,
+    let mut result = NssParsedEther {
+        name: std::ptr::null_mut(),
+        address: EtherAddrBytes { octet: [0; 6] },
     };
-    let needle = unsafe { *(addr as *const EtherAddrBytes) };
-    let mut reader = std::io::BufReader::new(file);
-    let mut line_buf = Vec::with_capacity(256);
+    let mut buffer = [0u8; 1024];
 
-    loop {
-        line_buf.clear();
-        match reader.read_until(b'\n', &mut line_buf) {
-            Ok(0) => return -1, // EOF
-            Err(_) => return -1,
-            Ok(_) => {}
+    let saved_errno = current_abi_errno();
+    let sources = crate::nss_module::services(Database::Ethers);
+    let result_ptr = (&mut result as *mut NssParsedEther).cast();
+    let errnop = unsafe { crate::errno_abi::__errno_location() };
+    // Foreign name callbacks need an owned NUL-terminated key across calls.
+    let name_storage = match key {
+        ethers_files::Key::Name(name) => {
+            let mut terminated = name.to_vec();
+            terminated.push(0);
+            terminated
         }
-        // NUL-terminate for ether_line
-        if line_buf.last() == Some(&b'\n') {
-            if let Some(last) = line_buf.last_mut() {
-                *last = 0;
-            } else {
-                line_buf.push(0);
-            }
+        ethers_files::Key::Address(_) => Vec::new(),
+    };
+    let key_ptr = match &key {
+        ethers_files::Key::Name(_) => name_storage.as_ptr().cast(),
+        ethers_files::Key::Address(address) => address.as_ptr().cast(),
+    };
+    unsafe { set_abi_errno(saved_errno) };
+    let mut status = NSS_STATUS_UNAVAIL;
+    for source in sources.iter() {
+        if source.name() == b"files" {
+            status = unsafe {
+                ethers_files::lookup(key, result_ptr, buffer.as_mut_ptr().cast(), buffer.len(), errnop)
+            };
         } else {
-            line_buf.push(0);
+            let before_lookup = current_abi_errno();
+            let function = crate::nss_module::ether_lookup_function(
+                source.name(),
+                matches!(key, ethers_files::Key::Name(_)),
+            );
+            unsafe { set_abi_errno(before_lookup) };
+            let Some(call) = function else {
+                // A source without a callback has not supplied an answer.
+                if source.action(Status::Unavailable) == Action::Continue {
+                    continue;
+                }
+                break;
+            };
+            status = unsafe {
+                call(key_ptr, result_ptr, buffer.as_mut_ptr().cast(), buffer.len(), errnop)
+            };
         }
-
-        let mut parsed_addr = EtherAddrBytes { octet: [0; 6] };
-        let mut host_buf = [0u8; 256];
-
-        let rc = unsafe {
-            ether_line(
-                line_buf.as_ptr() as *const c_char,
-                (&mut parsed_addr as *mut EtherAddrBytes).cast(),
-                host_buf.as_mut_ptr() as *mut c_char,
-            )
+        // GNU's ethers wrappers use __nss_next2 directly. Only RETURN stops
+        // an ordinary answer; MERGE advances without combining ether records.
+        let action = if status == 2 {
+            source.return_action()
+        } else {
+            source.action(Status::from_raw(status))
         };
-        if rc == 0 && parsed_addr.octet == needle.octet {
-            // Found it — copy hostname to caller
-            let hlen = host_buf.iter().position(|&b| b == 0).unwrap_or(0);
-            unsafe {
-                std::ptr::copy_nonoverlapping(host_buf.as_ptr(), hostname as *mut u8, hlen);
-                *(hostname as *mut u8).add(hlen) = 0;
-            }
-            return 0;
+        if action == Action::Return {
+            break;
         }
+    }
+    if status == NSS_STATUS_SUCCESS {
+        publish(&result, &buffer)
+    } else {
+        -1
     }
 }
 
-/// `ether_hostton` — look up Ethernet address by hostname in /etc/ethers.
-///
-/// Native implementation: scans /etc/ethers line by line.
-/// Returns 0 on success, -1 if not found or file unavailable.
+/// Resolve an Ethernet address to its hostname.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn ether_hostton(hostname: *const c_char, addr: *mut c_void) -> c_int {
-    use std::io::BufRead;
-
-    if hostname.is_null() || addr.is_null() {
+pub unsafe extern "C" fn ether_ntohost(hostname: *mut c_char, addr: *const c_void) -> c_int {
+    let addr = addr.cast::<EtherAddrBytes>();
+    if hostname.is_null() || !tracked_object_fits(addr) {
         return -1;
     }
-    let Some(needle) = (unsafe { read_c_string_bytes(hostname) }) else {
+    let key = ethers_files::Key::Address(unsafe { (*addr).octet });
+    unsafe {
+        lookup_ether(key, |entry, buffer| {
+            // Modules may return either a scratch string or static storage.
+            // Keep a scratch result within this call's known buffer extent.
+            let scratch = buffer.as_ptr_range();
+            // A one-past pointer has no bytes available for a terminator.
+            // Keep it on the bounded path instead of probing beyond scratch.
+            let address = entry.name.cast::<u8>().cast_const();
+            let name = if (scratch.start..=scratch.end).contains(&address) {
+                packed_entry_cstr_bytes(buffer, entry.name).map(<[u8]>::to_vec)
+            } else {
+                read_c_string_bytes(entry.name)
+            };
+            let Some(name) = name else {
+                set_abi_errno(libc::EINVAL);
+                return -1;
+            };
+            if !tracked_region_fits(hostname as usize, name.len() + 1) {
+                set_abi_errno(libc::ERANGE);
+                return -1;
+            }
+            std::ptr::copy_nonoverlapping(name.as_ptr(), hostname.cast::<u8>(), name.len());
+            hostname.add(name.len()).write(0);
+            0
+        })
+    }
+}
+
+/// Resolve a hostname to its six-octet Ethernet address.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn ether_hostton(hostname: *const c_char, addr: *mut c_void) -> c_int {
+    let addr = addr.cast::<EtherAddrBytes>();
+    if !tracked_object_fits(addr) {
+        return -1;
+    }
+    let Some(name) = (unsafe { read_c_string_bytes(hostname) }) else {
         return -1;
     };
-    let mut reader = std::io::BufReader::new(match std::fs::File::open(ETHERS_PATH) {
-        Ok(f) => f,
-        Err(_) => return -1,
-    });
-    let mut line_buf = Vec::with_capacity(256);
-
-    loop {
-        line_buf.clear();
-        match reader.read_until(b'\n', &mut line_buf) {
-            Ok(0) => return -1,
-            Err(_) => return -1,
-            Ok(_) => {}
-        }
-        if line_buf.last() == Some(&b'\n') {
-            if let Some(last) = line_buf.last_mut() {
-                *last = 0;
-            } else {
-                line_buf.push(0);
-            }
-        } else {
-            line_buf.push(0);
-        }
-
-        let mut parsed_addr = EtherAddrBytes { octet: [0; 6] };
-        let mut host_buf = [0u8; 256];
-
-        let rc = unsafe {
-            ether_line(
-                line_buf.as_ptr() as *const c_char,
-                (&mut parsed_addr as *mut EtherAddrBytes).cast(),
-                host_buf.as_mut_ptr() as *mut c_char,
-            )
-        };
-        if rc == 0 {
-            let hlen = host_buf.iter().position(|&b| b == 0).unwrap_or(0);
-            if &host_buf[..hlen] == needle.as_slice() {
-                unsafe {
-                    *(addr as *mut EtherAddrBytes) = parsed_addr;
-                }
-                return 0;
-            }
-        }
+    unsafe {
+        lookup_ether(ethers_files::Key::Name(&name), |entry, _| {
+            addr.write(entry.address);
+            0
+        })
     }
 }
 
@@ -26906,31 +27713,10 @@ pub(crate) const fn clone_tail_arity(flags: c_int) -> usize {
     }
 }
 
-type HostCloneFn = unsafe extern "C" fn(
-    Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
-    *mut c_void,
-    c_int,
-    *mut c_void,
-    ...
-) -> c_int;
-
-fn host_clone() -> Option<HostCloneFn> {
-    static FUNC: std::sync::LazyLock<Option<HostCloneFn>> = std::sync::LazyLock::new(|| {
-        let symbol = unsafe { crate::dlfcn_abi::dlsym(libc::RTLD_NEXT, c"clone".as_ptr()) };
-        if symbol.is_null() {
-            None
-        } else {
-            // SAFETY: RTLD_NEXT resolved glibc's GNU clone entry point.
-            Some(unsafe { std::mem::transmute::<*mut c_void, HostCloneFn>(symbol) })
-        }
-    });
-    *FUNC
-}
-
-/// Call the host clone entry with exactly the tail arity represented by
-/// `tail_count`. The child never returns through this Rust frame: glibc's clone
-/// trampoline invokes `fn_ptr` on the caller-provided stack and exits with its
-/// result.
+/// Run GNU clone through the same native kernel trampoline as pthread_create.
+/// The child calls `fn_ptr` on its supplied stack and exits directly; it never
+/// returns through this Rust frame. Positional tail slots retain the public
+/// `(parent_tid, tls, child_tid)` ABI independently of the kernel's ordering.
 pub(crate) unsafe fn clone_with_tail(
     fn_ptr: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
     stack: *mut c_void,
@@ -26939,10 +27725,25 @@ pub(crate) unsafe fn clone_with_tail(
     tail: [*mut c_void; 3],
     tail_count: usize,
 ) -> c_int {
-    let Some(host_clone) = host_clone() else {
-        unsafe { set_abi_errno(libc::ENOSYS) };
+    let Some(fn_ptr) = fn_ptr else {
+        unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     };
+    debug_assert!(tail_count <= tail.len());
+    // Both supported Linux ABIs require a 16-byte aligned callback stack.
+    // The existing trampoline consumes these two words before calling it.
+    let frame_size = 2 * core::mem::size_of::<usize>();
+    let Some(child_sp) = ((stack as usize) & !15usize)
+        .checked_sub(frame_size)
+        .filter(|&address| address != 0)
+    else {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
+    };
+    if !tracked_region_fits(child_sp, frame_size) {
+        unsafe { set_abi_errno(libc::EFAULT) };
+        return -1;
+    }
     let shares_address_space = (flags & libc::CLONE_THREAD) != 0
         || ((flags & libc::CLONE_VM) != 0 && (flags & libc::CLONE_VFORK) == 0);
     if shares_address_space {
@@ -26952,17 +27753,35 @@ pub(crate) unsafe fn clone_with_tail(
             crate::malloc_abi::note_raw_shared_tls_clone();
         }
     }
-    match tail_count {
-        0 => unsafe { host_clone(fn_ptr, stack, flags, arg) },
-        1 => unsafe { host_clone(fn_ptr, stack, flags, arg, tail[0]) },
-        2 => unsafe { host_clone(fn_ptr, stack, flags, arg, tail[0], tail[1]) },
-        3 => unsafe { host_clone(fn_ptr, stack, flags, arg, tail[0], tail[1], tail[2]) },
-        _ => unreachable!("GNU clone has exactly three optional tail slots"),
+    // SAFETY: the caller provides a live stack with room for its callback.
+    // The frame extent is admitted above; no Rust reference into this stack
+    // survives clone. The raw trampoline invokes the C callback directly and
+    // SYS_exit consumes the low 32 bits of its return value.
+    unsafe {
+        let frame = child_sp as *mut usize;
+        frame.write(fn_ptr as usize);
+        frame.add(1).write(arg as usize);
+    }
+    // SAFETY: optional pointers have exactly the caller's flag-selected
+    // meanings. The core wrapper supplies each architecture's register order.
+    match unsafe {
+        syscall::sys_clone_thread(
+            flags as u32 as usize,
+            child_sp,
+            tail[0].cast::<i32>(),
+            tail[2].cast::<i32>(),
+            tail[1] as usize,
+        )
+    } {
+        Ok(pid) => pid,
+        Err(error) => {
+            unsafe { set_abi_errno(error) };
+            -1
+        }
     }
 }
 
-/// GNU `clone` — create a child through the host's architecture-specific
-/// stack-switching trampoline.
+/// GNU `clone` — invoke the callback through the native Linux clone trampoline.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn clone(
     fn_ptr: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
@@ -27792,7 +28611,7 @@ pub unsafe extern "C" fn dn_comp(
 }
 
 // ===========================================================================
-// /etc/aliases database — native parser
+// Aliases database — native files and configured NSS providers
 // ===========================================================================
 //
 // Format: "name: member1, member2, ..."
@@ -28130,80 +28949,14 @@ unsafe fn files_getaliasent_r(
 /// `endaliasent` — close alias database iteration.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn endaliasent() {
-    files_endaliasent();
+    crate::aliases_abi::endent();
 }
 
-/// `getaliasbyname` — look up alias by name in /etc/aliases.
+/// `getaliasbyname` — look up an alias through configured NSS providers.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn getaliasbyname(name: *const c_char) -> *mut c_void {
-    if name.is_null() {
-        unsafe { set_abi_errno(libc::ENOENT) };
-        return std::ptr::null_mut();
-    }
-    let Some(needle) = (unsafe { read_c_string_bytes(name) }) else {
-        unsafe { set_abi_errno(libc::EINVAL) };
-        return std::ptr::null_mut();
-    };
-    let content = match std::fs::read(ALIASES_PATH) {
-        Ok(c) => c,
-        Err(_) => {
-            unsafe { set_abi_errno(libc::ENOENT) };
-            return std::ptr::null_mut();
-        }
-    };
-    for line in content.split(|&b| b == b'\n') {
-        if let Some(entry) = frankenlibc_core::aliases::parse_aliases_line(line)
-            && entry.name.eq_ignore_ascii_case(&needle)
-        {
-            return with_alias_iter_state(|state| {
-                let member_refs: Vec<&[u8]> = entry.members.iter().map(|v| v.as_slice()).collect();
-                unsafe { fill_aliasent_buf(state, &entry.name, &member_refs) }
-            });
-        }
-    }
-    unsafe { set_abi_errno(libc::ENOENT) };
-    std::ptr::null_mut()
-}
-
-unsafe fn files_getaliasbyname_r(
-    name: *const c_char,
-    result_buf: *mut c_void,
-    buffer: *mut c_char,
-    buflen: usize,
-    result: *mut *mut c_void,
-    open_errno: &mut c_int,
-) -> c_int {
-    *open_errno = 0;
-    if !result.is_null() {
-        unsafe { *result = std::ptr::null_mut() };
-    }
-    if name.is_null() || result_buf.is_null() || buffer.is_null() {
-        return libc::EINVAL;
-    }
-    let Some(needle) = (unsafe { read_c_string_bytes(name) }) else {
-        return libc::EINVAL;
-    };
-    let content = match std::fs::read(ALIASES_PATH) {
-        Ok(c) => c,
-        Err(err) => {
-            let code = err.raw_os_error().unwrap_or(libc::ENOENT);
-            *open_errno = code;
-            return code;
-        }
-    };
-    let capacity = tracked_output_capacity(buffer, buflen);
-    for line in content.split(|&b| b == b'\n') {
-        if let Some(entry) = frankenlibc_core::aliases::parse_aliases_line(line)
-            && entry.name.eq_ignore_ascii_case(&needle)
-        {
-            let rc = unsafe { pack_aliasent_into_buffer(&entry, result_buf, buffer, capacity) };
-            if rc == 0 && !result.is_null() {
-                unsafe { *result = result_buf };
-            }
-            return rc;
-        }
-    }
-    libc::ENOENT
+    // SAFETY: the helper bounds the key and owns all returned storage.
+    unsafe { crate::aliases_abi::by_name(name) }
 }
 
 /// `getaliasbyname_r` — reentrant alias lookup by name.
@@ -28215,34 +28968,15 @@ pub unsafe extern "C" fn getaliasbyname_r(
     buflen: usize,
     result: *mut *mut c_void,
 ) -> c_int {
-    let mut open_errno = 0;
-    let rc = unsafe {
-        files_getaliasbyname_r(name, result_buf, buffer, buflen, result, &mut open_errno)
-    };
-    if rc == libc::ENOENT {
-        unsafe { set_abi_errno(libc::ENOENT) };
-    } else if open_errno != 0 {
-        unsafe { set_abi_errno(open_errno) };
-    }
-    rc
+    // SAFETY: the shared helper validates the key and complete output objects.
+    unsafe { crate::aliases_abi::by_name_r(name, result_buf, buffer, buflen, result) }
 }
 
-/// `getaliasent` — get next alias entry from /etc/aliases.
+/// `getaliasent` — enumerate configured aliases using growable output storage.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn getaliasent() -> *mut c_void {
-    let result = with_alias_iter_state(|state| {
-        if state.reader.is_none() {
-            match std::fs::File::open(ALIASES_PATH) {
-                Ok(f) => state.reader = Some(std::io::BufReader::new(f)),
-                Err(_) => return std::ptr::null_mut(),
-            }
-        }
-        unsafe { alias_iter_next(state) }
-    });
-    if result.is_null() {
-        unsafe { set_abi_errno(libc::ENOENT) };
-    }
-    result
+    // SAFETY: the helper leases the cursor and owns the complete result buffer.
+    unsafe { crate::aliases_abi::next() }
 }
 
 /// `getaliasent_r` — reentrant get next alias entry.
@@ -28253,53 +28987,8 @@ pub unsafe extern "C" fn getaliasent_r(
     buflen: usize,
     result: *mut *mut c_void,
 ) -> c_int {
-    use std::io::BufRead;
-    if !result.is_null() {
-        unsafe { *result = std::ptr::null_mut() };
-    }
-    if result_buf.is_null() || buffer.is_null() {
-        return libc::EINVAL;
-    }
-
-    let capacity = tracked_output_capacity(buffer, buflen);
-    with_alias_iter_state(|state| {
-        if state.reader.is_none() && state.pending.is_none() {
-            match std::fs::File::open(ALIASES_PATH) {
-                Ok(f) => state.reader = Some(std::io::BufReader::new(f)),
-                Err(_) => return libc::ENOENT,
-            }
-        }
-        loop {
-            if let Some(ref entry) = state.pending {
-                let rc = unsafe { pack_aliasent_into_buffer(entry, result_buf, buffer, capacity) };
-                if rc == 0 {
-                    state.pending = None;
-                    if !result.is_null() {
-                        unsafe { *result = result_buf };
-                    }
-                }
-                return rc;
-            }
-            let AliasIterState {
-                reader,
-                line_buf,
-                pending,
-                ..
-            } = state;
-            let Some(reader) = reader.as_mut() else {
-                return libc::ENOENT;
-            };
-            line_buf.clear();
-            match reader.read_until(b'\n', line_buf) {
-                Ok(0) => return libc::ENOENT,
-                Err(_) => return libc::ENOENT,
-                Ok(_) => {}
-            }
-            if let Some(entry) = frankenlibc_core::aliases::parse_aliases_line(line_buf) {
-                *pending = Some(entry);
-            }
-        }
-    })
+    // SAFETY: the helper validates outputs and retains a short-buffer record.
+    unsafe { crate::aliases_abi::next_r(result_buf, buffer, buflen, result) }
 }
 
 /// `endfsent` — close filesystem table iteration.
@@ -34251,6 +34940,19 @@ unsafe fn network_prepare_output(
     buflen: usize,
     result: *mut *mut c_void,
 ) -> Result<(), c_int> {
+    // SAFETY: the shared preflight clears the caller result before any I/O.
+    unsafe { network_prepare_result(result_buf, buf, result) }?;
+    if tracked_output_capacity(buf, buflen) < 3 {
+        return Err(libc::ERANGE);
+    }
+    Ok(())
+}
+
+unsafe fn network_prepare_result(
+    result_buf: *mut c_void,
+    buf: *mut c_char,
+    result: *mut *mut c_void,
+) -> Result<(), c_int> {
     if !tracked_object_fits::<*mut c_void>(result) {
         return Err(libc::EINVAL);
     }
@@ -34258,9 +34960,6 @@ unsafe fn network_prepare_output(
     unsafe { *result = std::ptr::null_mut() };
     if !tracked_object_fits::<NetEnt>(result_buf.cast()) || buf.is_null() {
         return Err(libc::EINVAL);
-    }
-    if tracked_output_capacity(buf, buflen) < 3 {
-        return Err(libc::ERANGE);
     }
     Ok(())
 }
@@ -34291,18 +34990,19 @@ unsafe fn network_next_result(
 ) -> Result<bool, c_int> {
     // SAFETY: validate result and buffer before advancing the native cursor.
     unsafe { network_prepare_output(result_buf, buf, buflen, result) }?;
-    with_net_iter_state(|state| {
-        let Some(entry) = net_iter_entry(state)? else {
-            return Ok(false);
-        };
-        // SAFETY: output objects were checked and the packer bounds all writes.
-        let rc = unsafe { fill_netent_r(&entry, result_buf, buf, buflen, result) };
-        if rc != 0 {
-            return Err(rc);
-        }
-        state.pending_line = false;
-        Ok(true)
-    })
+    let mut state = NETWORK_FILES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(entry) = net_iter_entry(&mut state)? else {
+        return Ok(false);
+    };
+    // SAFETY: output objects were checked and the packer bounds all writes.
+    let rc = unsafe { fill_netent_r(&entry, result_buf, buf, buflen, result) };
+    if rc != 0 {
+        return Err(rc);
+    }
+    state.pending_line = false;
+    Ok(true)
 }
 
 unsafe fn network_nss_result(
@@ -34366,17 +35066,16 @@ pub unsafe extern "C" fn getnetbyaddr_r(
     h_errnop: *mut c_int,
 ) -> c_int {
     // SAFETY: forward checked scalar key and caller-owned output objects.
-    let outcome = unsafe {
-        network_lookup_result(
+    unsafe {
+        network_configured_lookup_r(
             NetworkKey::Address(net, addr_type),
             result_buf,
             buf,
             buflen,
             result,
+            h_errnop,
         )
-    };
-    // SAFETY: optional resolver error output is writable when supplied.
-    unsafe { network_public_lookup_result(outcome, h_errnop) }
+    }
 }
 
 /// `getnetbyname_r` — reentrant network lookup by name.
@@ -34390,13 +35089,19 @@ pub unsafe extern "C" fn getnetbyname_r(
     h_errnop: *mut c_int,
 ) -> c_int {
     // SAFETY: the helper bounds the caller's C name and complete output layout.
-    let outcome =
-        unsafe { network_lookup_result(NetworkKey::Name(name), result_buf, buf, buflen, result) };
-    // SAFETY: optional resolver error output is writable when supplied.
-    unsafe { network_public_lookup_result(outcome, h_errnop) }
+    unsafe {
+        network_configured_lookup_r(
+            NetworkKey::Name(name),
+            result_buf,
+            buf,
+            buflen,
+            result,
+            h_errnop,
+        )
+    }
 }
 
-/// `getnetent_r` — reentrant sequential network entry read.
+/// `getnetent_r` — read configured networks into exact caller-owned storage.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn getnetent_r(
     result_buf: *mut c_void,
@@ -34405,20 +35110,32 @@ pub unsafe extern "C" fn getnetent_r(
     result: *mut *mut c_void,
     _h_errnop: *mut c_int,
 ) -> c_int {
-    let saved_errno = current_abi_errno();
-    // SAFETY: validate all caller output before reading or publishing a record.
-    let outcome = unsafe { network_next_result(result_buf, buf, buflen, result) };
-    match outcome {
-        Ok(found) => {
-            // SAFETY: GNU enumeration preserves errno and h_errno on success/EOF.
-            unsafe { set_abi_errno(saved_errno) };
-            if found { 0 } else { libc::ENOENT }
+    // SAFETY: clear and validate every output before selecting a provider.
+    if let Err(error) = unsafe { network_prepare_result(result_buf, buf, result) } {
+        unsafe { set_abi_errno(error) };
+        return error;
+    }
+    let Some(mut lease) = NetworkIterationLease::acquire() else {
+        // SAFETY: recursive enumeration cannot alias the active traversal.
+        unsafe { set_abi_errno(libc::EDEADLK) };
+        return libc::EDEADLK;
+    };
+    let capacity = tracked_output_capacity(buf, buflen);
+    // SAFETY: complete caller storage is live; no mutex or mutable TLS borrow
+    // spans the callback. GNU passes global h_errno, leaving _h_errnop alone.
+    let status = unsafe { lease.iteration.next_r(result_buf, buf, capacity) };
+    if status == NSS_STATUS_SUCCESS {
+        // SAFETY: the successful provider initialized the validated record.
+        unsafe { result.write(result_buf) };
+        0
+    } else if status == NSS_STATUS_TRYAGAIN {
+        if unsafe { *crate::resolv_abi::__h_errno_location() } == NSS_NETDB_INTERNAL {
+            current_abi_errno()
+        } else {
+            libc::EAGAIN
         }
-        Err(error) => {
-            // SAFETY: enumeration reports errno but preserves caller h_errno.
-            unsafe { set_abi_errno(error) };
-            error
-        }
+    } else {
+        libc::ENOENT
     }
 }
 
@@ -36368,48 +37085,122 @@ pub extern "C" fn _time_to_time64(t: libc::time_t) -> i64 {
 // ---------------------------------------------------------------------------
 //
 // libnss_compat.so.2 layers `+`/`-`/`+@netgroup` extensions on top of the
-// files-plugin's passwd/group/shadow lookups. When no compat directives are
-// present the plugin behaves identically to _nss_files_*. We mirror the
-// _nss_files_* stub conventions: NSS_STATUS_NOTFOUND + errnop=ENOENT for
-// every getXXent_r / getXXbynam_r / getXXbyid_r and NSS_STATUS_SUCCESS for
-// setXXent / endXXent and a 0-result initgroups_dyn.
+// local account files. Its passwd_compat/group_compat/shadow_compat backend
+// policy and cursor state belong to the owned native provider. The hidden
+// implementations also serve nsswitch's compat source, so neither route
+// depends on loading a second implementation from libnss_compat.so.2.
 
-nss_files_end_stub!(_nss_compat_endgrent);
-nss_files_end_stub!(_nss_compat_endpwent);
-nss_files_end_stub!(_nss_compat_endspent);
-
-nss_files_set_stayopen_stub!(_nss_compat_setgrent);
-nss_files_set_stayopen_stub!(_nss_compat_setpwent);
-nss_files_set_stayopen_stub!(_nss_compat_setspent);
-
-nss_files_get_ent_stub!(_nss_compat_getgrent_r);
-nss_files_get_ent_stub!(_nss_compat_getpwent_r);
-nss_files_get_ent_stub!(_nss_compat_getspent_r);
-
-nss_files_get_by_str_stub!(_nss_compat_getgrnam_r);
-nss_files_get_by_str_stub!(_nss_compat_getpwnam_r);
-nss_files_get_by_str_stub!(_nss_compat_getspnam_r);
-
-nss_files_get_by_int_stub!(_nss_compat_getgrgid_r, libc::gid_t);
-nss_files_get_by_int_stub!(_nss_compat_getpwuid_r, libc::uid_t);
-
-/// `_nss_compat_initgroups_dyn(user, gid, *start, *size, **groupsp,
-/// limit, *errnop) -> nss_status` — supplementary group lookup.
-/// Stub returns NSS_STATUS_NOTFOUND with errnop=ENOENT.
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn _nss_compat_initgroups_dyn(
-    _user: *const c_char,
-    _gid: libc::gid_t,
-    _start: *mut c_long,
-    _size: *mut c_long,
-    _groupsp: *mut *mut libc::gid_t,
-    _limit: c_long,
-    errnop: *mut c_int,
-) -> c_int {
-    unsafe { nss_set_errnop_enoent(errnop) };
-    NSS_STATUS_NOTFOUND
+fn nss_compat_provider(function: &'static str) -> Option<usize> {
+    let saved_errno = current_abi_errno();
+    let address = crate::nss_module::compat_function(function);
+    // Provider discovery is internal bookkeeping. Preserve the incoming
+    // error state before the callback runs, as the public NSS dispatcher does.
+    // SAFETY: the current thread owns its errno storage.
+    unsafe { set_abi_errno(saved_errno) };
+    address
 }
+
+macro_rules! nss_compat_forward {
+    ($name:ident, $operation:literal, ($($arg:ident: $ty:ty),*), $errnop:expr, $valid:expr) => {
+        #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $name($($arg: $ty),*) -> c_int {
+            if !$valid {
+                // Do not turn the former stubs' null-input tolerance into a
+                // null dereference inside a newly live foreign callback.
+                // SAFETY: a nonnull errnop is writable under the NSS ABI.
+                unsafe { nss_set_errnop($errnop, libc::EINVAL) };
+                return NSS_STATUS_UNAVAIL;
+            }
+            let Some(address) = nss_compat_provider($operation) else {
+                // An absent provider is UNAVAIL, not a searched-but-missing
+                // account. The caller's nsswitch status action must decide.
+                // SAFETY: the NSS ABI supplies a writable errnop when nonnull.
+                unsafe { nss_set_errnop($errnop, libc::ENOSYS) };
+                return NSS_STATUS_UNAVAIL;
+            };
+            type Callback = unsafe extern "C" fn($($ty),*) -> c_int;
+            // SAFETY: this operation name has the GNU NSS callback signature
+            // written in this invocation. The internal table returns only
+            // hidden provider bodies, independent of ELF symbol preemption.
+            let callback: Callback = unsafe { core::mem::transmute(address) };
+            // SAFETY: caller-owned buffers and cursor arguments retain their
+            // documented NSS lifetime for the entire delegated operation.
+            unsafe { callback($($arg),*) }
+        }
+    };
+}
+
+nss_compat_forward!(
+    _nss_compat_endgrent,
+    "endgrent",
+    (),
+    std::ptr::null_mut(),
+    true
+);
+nss_compat_forward!(
+    _nss_compat_endpwent,
+    "endpwent",
+    (),
+    std::ptr::null_mut(),
+    true
+);
+nss_compat_forward!(
+    _nss_compat_endspent,
+    "endspent",
+    (),
+    std::ptr::null_mut(),
+    true
+);
+nss_compat_forward!(_nss_compat_setgrent, "setgrent", (stayopen: c_int), std::ptr::null_mut(), true);
+nss_compat_forward!(_nss_compat_setpwent, "setpwent", (stayopen: c_int), std::ptr::null_mut(), true);
+nss_compat_forward!(_nss_compat_setspent, "setspent", (stayopen: c_int), std::ptr::null_mut(), true);
+nss_compat_forward!(
+    _nss_compat_getgrent_r, "getgrent_r",
+    (entry: *mut libc::group, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
+    !entry.is_null() && !buffer.is_null() && !errnop.is_null()
+);
+nss_compat_forward!(
+    _nss_compat_getpwent_r, "getpwent_r",
+    (entry: *mut libc::passwd, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
+    !entry.is_null() && !buffer.is_null() && !errnop.is_null()
+);
+nss_compat_forward!(
+    _nss_compat_getspent_r, "getspent_r",
+    (entry: *mut libc::spwd, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
+    !entry.is_null() && !buffer.is_null() && !errnop.is_null()
+);
+nss_compat_forward!(
+    _nss_compat_getgrnam_r, "getgrnam_r",
+    (name: *const c_char, entry: *mut libc::group, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
+    !name.is_null() && !entry.is_null() && !buffer.is_null() && !errnop.is_null()
+);
+nss_compat_forward!(
+    _nss_compat_getpwnam_r, "getpwnam_r",
+    (name: *const c_char, entry: *mut libc::passwd, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
+    !name.is_null() && !entry.is_null() && !buffer.is_null() && !errnop.is_null()
+);
+nss_compat_forward!(
+    _nss_compat_getspnam_r, "getspnam_r",
+    (name: *const c_char, entry: *mut libc::spwd, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
+    !name.is_null() && !entry.is_null() && !buffer.is_null() && !errnop.is_null()
+);
+nss_compat_forward!(
+    _nss_compat_getgrgid_r, "getgrgid_r",
+    (gid: libc::gid_t, entry: *mut libc::group, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
+    !entry.is_null() && !buffer.is_null() && !errnop.is_null()
+);
+nss_compat_forward!(
+    _nss_compat_getpwuid_r, "getpwuid_r",
+    (uid: libc::uid_t, entry: *mut libc::passwd, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
+    !entry.is_null() && !buffer.is_null() && !errnop.is_null()
+);
+nss_compat_forward!(
+    _nss_compat_initgroups_dyn, "initgroups_dyn",
+    (user: *const c_char, gid: libc::gid_t, start: *mut c_long, size: *mut c_long,
+     groupsp: *mut *mut libc::gid_t, limit: c_long, errnop: *mut c_int), errnop,
+    !user.is_null() && !start.is_null() && !size.is_null() && !groupsp.is_null() && !errnop.is_null()
+);
 
 // ---------------------------------------------------------------------------
 // 17 _nss_hesiod_* NSS plugin entrypoints (bd-yz9cj)

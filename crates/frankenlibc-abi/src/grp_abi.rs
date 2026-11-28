@@ -6,13 +6,12 @@
 //! Returns pointers to thread-local static storage, matching glibc behavior
 //! where each call overwrites the previous result.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ffi::{CString, c_char, c_int};
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::time::UNIX_EPOCH;
 
 use frankenlibc_core::errno;
 use frankenlibc_core::nss::{Answer, Database, Service, SourceKind, Status};
@@ -20,7 +19,7 @@ use frankenlibc_membrane::runtime_math::{ApiFamily, MembraneAction};
 
 use crate::errno_abi::set_abi_errno;
 use crate::malloc_abi::known_remaining;
-use crate::nss_module::{self, EntCursor, EntDb, EntStep};
+use crate::nss_module::{self, EntDb, FilesFingerprint as FileFingerprint};
 use crate::runtime_policy;
 use crate::util::scan_c_string;
 
@@ -65,12 +64,6 @@ fn aligned_offset_from(base: *const c_char, offset: usize, align: usize) -> Opti
     let addr = (base as usize).checked_add(offset)?;
     let padding = addr.wrapping_neg() & (align - 1);
     offset.checked_add(padding)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileFingerprint {
-    len: u64,
-    modified_ns: u128,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -224,30 +217,14 @@ impl GrpStorage {
             return None;
         }
 
-        // SAFETY: libc::stat returned success, so the whole stat buffer is initialized.
+        // SAFETY: newfstatat succeeded, so the stat buffer is initialized.
         let statbuf = unsafe { statbuf.assume_init() };
-        let len = u64::try_from(statbuf.st_size).ok()?;
-        let sec = u128::try_from(statbuf.st_mtime).ok()?;
-        let nsec = u128::try_from(statbuf.st_mtime_nsec).ok()?;
-
-        Some(FileFingerprint {
-            len,
-            modified_ns: sec.saturating_mul(1_000_000_000).saturating_add(nsec),
-        })
+        FileFingerprint::from_stat(&statbuf)
     }
 
     fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
         let metadata = std::fs::metadata(path).ok()?;
-        let modified_ns = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |duration| duration.as_nanos());
-
-        Some(FileFingerprint {
-            len: metadata.len(),
-            modified_ns,
-        })
+        Some(FileFingerprint::from_metadata(&metadata))
     }
 
     fn current_file_fingerprint(&self, prefer_c_stat: bool) -> Option<FileFingerprint> {
@@ -289,19 +266,12 @@ impl GrpStorage {
 
         self.cache_metrics.misses += 1;
 
-        match std::fs::read(&self.source_path) {
-            Ok(bytes) => {
-                let next_fp = self
-                    .current_file_fingerprint(prefer_c_stat)
-                    .or(current_fp)
-                    .unwrap_or(FileFingerprint {
-                        len: bytes.len() as u64,
-                        modified_ns: 0,
-                    });
+        match nss_module::read_files_snapshot(&self.source_path) {
+            Ok((bytes, fingerprint)) => {
                 let had_cache = self.file_cache.is_some();
 
                 self.file_cache = Some(bytes);
-                self.cache_fingerprint = Some(next_fp);
+                self.cache_fingerprint = fingerprint;
                 self.cache_generation = self.cache_generation.wrapping_add(1);
                 self.cache_metrics.reloads += 1;
                 self.last_io_error = None;
@@ -646,121 +616,161 @@ fn static_group(answer: Answer<frankenlibc_core::grp::Group>) -> (*mut libc::gro
 ///
 /// # Safety
 /// As for [`fill_group_r`].
+/// GNU group snapshots reserve another pointer slot beyond the final NULL.
+/// The first merge snapshot is heap-aligned; the final copy must account for
+/// the actual caller address. Both admission checks are observable ERANGE.
+fn group_merge_space(entry: &frankenlibc_core::grp::Group, base: *const c_char) -> Option<usize> {
+    let strings = group_string_space(entry)?;
+    let pointers = entry.gr_mem.len().checked_add(2)?;
+    aligned_offset_from(base, strings, std::mem::align_of::<*mut c_char>())?
+        .checked_add(pointers.checked_mul(std::mem::size_of::<*mut c_char>())?)
+}
+
 unsafe fn reentrant_group(
-    answer: Answer<frankenlibc_core::grp::Group>,
+    key: GrKey<'_>,
+    files_only: bool,
     grp: *mut libc::group,
     buf: *mut c_char,
     buflen: libc::size_t,
     result: *mut *mut libc::group,
-    update_errno: bool,
 ) -> c_int {
-    let rc = match answer {
-        // SAFETY: forwarded caller contract.
-        Answer::Found(entry) => unsafe {
-            fill_group_r(&entry, grp, buf, effective_buffer_len(buf, buflen), result)
-        },
-        Answer::NotFound => 0,
-        Answer::Unavailable(libc::ERANGE) if update_errno => libc::EINVAL,
-        Answer::Unavailable(err) | Answer::TryAgain(err) => err,
-        Answer::BufferTooSmall => libc::ERANGE,
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+    use frankenlibc_core::nss::Action;
+
+    let capacity = effective_buffer_len(buf, buflen);
+    let files = || {
+        let mut invoked = false;
+        let answer = nss_module::write_account_answer(
+            files_group_answer(key, Some((buf as usize, capacity))),
+            |entry| {
+                let mut written = ptr::null_mut();
+                invoked = true;
+                // SAFETY: caller storage is validated; defer publication of
+                // the result pointer until the source policy selects it.
+                unsafe { fill_group_r(&entry, grp, buf, capacity, &mut written) }
+            },
+        );
+        nss_module::AccountCall { answer, invoked }
     };
-    if update_errno {
-        // glibc `nss/getXXbyYY_r.c` sets `errno = 0` on Found/NotFound and
-        // publishes the returned error on failure.
-        unsafe { set_abi_errno(rc) };
+    if files_only {
+        // SAFETY: the files writer and caller's output slot are valid here.
+        // Files-only NSS entry points report the status without replacing errno.
+        let rc = unsafe { nss_module::finish_account_r(files().answer, grp, result) };
+        unsafe { set_abi_errno(saved_errno) };
+        return rc;
     }
-    rc
-}
 
-impl GrpStorage {
-    /// The next entry of a files source being enumerated as one source among
-    /// several; `restart` begins a fresh snapshot.
-    fn next_files_entry(&mut self, restart: bool) -> Answer<frankenlibc_core::grp::Group> {
-        self.refresh_cache();
-        if restart || self.entries_generation != self.cache_generation {
-            self.rebuild_entries();
-        }
-        if let Some(entry) = self.entries.get(self.iter_idx).cloned() {
-            self.iter_idx += 1;
-            return Answer::Found(entry);
-        }
-        match self.backend_io_error() {
-            Some(err) => Answer::Unavailable(err),
-            None => Answer::NotFound,
-        }
+    struct WrittenGroup {
+        entry: frankenlibc_core::grp::Group,
+        current: bool,
     }
-}
-
-// Keep the NSS cursor under the same native ownership as its files buffers.
-static GR_ENT_OWNED_TLS: crate::owned_tls_cache::OwnedTlsCache<Cell<EntCursor>> =
-    crate::owned_tls_cache::OwnedTlsCache::new(|| Cell::new(EntCursor::default()));
-
-thread_local! {
-    /// Multi-source `getgrent` position, and an entry `getgrent_r` could not
-    /// fit into the caller's buffer (returned again on the next call).
-    #[cfg(not(feature = "owned-tls-cache"))]
-    static GR_ENT: Cell<EntCursor> = const { Cell::new(EntCursor { source: 0, started: false }) };
-    static GR_PENDING: crate::util::TlsHeapCell<RefCell<Option<frankenlibc_core::grp::Group>>> =
-        const { crate::util::TlsHeapCell::new() };
-}
-
-#[inline]
-fn with_gr_cursor<R>(f: impl FnOnce(&Cell<EntCursor>) -> R) -> R {
-    #[cfg(feature = "owned-tls-cache")]
-    {
-        GR_ENT_OWNED_TLS.with(|cursor| f(cursor))
-    }
-    #[cfg(not(feature = "owned-tls-cache"))]
-    {
-        if crate::owned_tls_cache::uses_owned_tls() {
-            return GR_ENT_OWNED_TLS.with(|cursor| f(cursor));
-        }
-        GR_ENT.with(f)
-    }
-}
-
-#[inline]
-fn with_gr_pending<R>(f: impl FnOnce(&RefCell<Option<frankenlibc_core::grp::Group>>) -> R) -> R {
-    GR_PENDING.with(|slot| slot.with_init(|| RefCell::new(None), f))
-}
-
-/// Next entry of a multi-source enumeration: `Err(None)` at the end,
-/// `Err(Some(errno))` when a source failed and its action ends the walk.
-fn next_group_entry() -> Result<frankenlibc_core::grp::Group, Option<c_int>> {
-    if let Some(entry) = with_gr_pending(|p| p.borrow_mut().take()) {
-        return Ok(entry);
-    }
-    loop {
-        let mut cursor = with_gr_cursor(Cell::get);
-        let (step, service) = nss_module::ent_step(EntDb::Group, &mut cursor, nss_module::getgrent);
-        with_gr_cursor(|c| c.set(cursor));
-        let answer = match step {
-            EntStep::Done => return Err(None),
-            EntStep::Files { restart } => with_grp_storage(|s| s.next_files_entry(restart)),
-            EntStep::Module(answer) => answer,
+    let services = nss_module::services(Database::Group);
+    let mut held: Option<WrittenGroup> = None;
+    let mut selected = Answer::NotFound;
+    for (index, service) in services.iter().enumerate() {
+        let call = match service.kind() {
+            SourceKind::Files => files(),
+            // SAFETY: the callback signature matches the group key and
+            // receives the caller's exact buffer, including alignment.
+            SourceKind::Module => unsafe {
+                match key {
+                    GrKey::Name(name) => nss_module::account_by_name_r(
+                        service.name(),
+                        "getgrnam_r",
+                        name,
+                        grp,
+                        buf,
+                        capacity,
+                    ),
+                    GrKey::Gid(gid) => nss_module::account_by_id_r(
+                        service.name(),
+                        "getgrgid_r",
+                        gid,
+                        grp,
+                        buf,
+                        capacity,
+                    ),
+                }
+            },
         };
-        let (status, err) = match answer {
-            Answer::Found(entry) => return Ok(entry),
-            Answer::NotFound => (Status::NotFound, None),
-            Answer::TryAgain(err) => (Status::TryAgain, Some(err)),
-            Answer::Unavailable(err) => (Status::Unavailable, Some(err)),
-            Answer::BufferTooSmall => (Status::Unavailable, Some(libc::ERANGE)),
+        if matches!(call.answer, Answer::BufferTooSmall) {
+            selected = Answer::BufferTooSmall;
+            break;
+        }
+        let answer = match call.answer {
+            Answer::Found(()) => Answer::Found(WrittenGroup {
+                // SAFETY: SUCCESS established all group fields. Own them
+                // before another source can overwrite the shared buffer.
+                entry: unsafe { nss_module::group_from_c(&*grp) },
+                current: true,
+            }),
+            Answer::NotFound => Answer::NotFound,
+            Answer::Unavailable(error) => Answer::Unavailable(error),
+            Answer::TryAgain(error) => Answer::TryAgain(error),
+            Answer::BufferTooSmall => unreachable!(),
         };
-        let Some(service) = service else {
-            return Err(None);
+        let answer = match held.take() {
+            Some(mut kept) => {
+                // A missing entry point cannot overwrite a held layout.
+                kept.current &= !call.invoked;
+                if let Answer::Found(next) = answer
+                    && nss_module::merge_group(&mut kept.entry, next.entry)
+                {
+                    kept.current = false;
+                    if group_merge_space(&kept.entry, buf).is_none_or(|need| need > capacity) {
+                        selected = Answer::BufferTooSmall;
+                        break;
+                    }
+                }
+                Answer::Found(kept)
+            }
+            None => answer,
         };
-        let mut cursor = with_gr_cursor(Cell::get);
-        let advanced = nss_module::ent_advance(&mut cursor, &service, status);
-        with_gr_cursor(|c| c.set(cursor));
-        if !advanced {
-            return Err(err);
+        let last = index + 1 == services.len();
+        let status = match &answer {
+            Answer::Found(_) => Status::Success,
+            Answer::NotFound => Status::NotFound,
+            Answer::Unavailable(_) => Status::Unavailable,
+            Answer::TryAgain(_) => Status::TryAgain,
+            Answer::BufferTooSmall => unreachable!(),
+        };
+        let action = service.action(status);
+        match (answer, action) {
+            (Answer::Found(value), Action::Merge) if !last => {
+                // Admit the private snapshot before consulting another source.
+                // It has the same capacity as the caller, but malloc alignment.
+                if group_merge_space(&value.entry, ptr::null()).is_none_or(|need| need > capacity) {
+                    selected = Answer::BufferTooSmall;
+                    break;
+                }
+                held = Some(value);
+            }
+            (answer, Action::Return | Action::Merge) => {
+                selected = answer;
+                break;
+            }
+            (answer, Action::Continue) if last => {
+                selected = answer;
+                break;
+            }
+            (_, Action::Continue) => {}
         }
     }
-}
-
-fn reset_group_enumeration() {
-    with_gr_cursor(|c| c.set(EntCursor::default()));
-    with_gr_pending(|p| *p.borrow_mut() = None);
+    let answer = nss_module::write_account_answer(selected, |selected| {
+        if selected.current {
+            // Preserve a successful provider's original pointer layout.
+            return 0;
+        }
+        if group_merge_space(&selected.entry, buf).is_none_or(|need| need > capacity) {
+            return libc::ERANGE;
+        }
+        let mut written = ptr::null_mut();
+        // SAFETY: a merge or later callback invalidated the original layout;
+        // reconstruct the selected owned snapshot in the same bounded buffer.
+        unsafe { fill_group_r(&selected.entry, grp, buf, capacity, &mut written) }
+    });
+    // SAFETY: SUCCESS has filled grp; entry validated result's pointer slot.
+    unsafe { nss_module::finish_account_r(answer, grp, result) }
 }
 
 /// The files source's contribution to `user`'s supplementary groups: every
@@ -813,36 +823,10 @@ pub(crate) unsafe fn files_initgroups_dyn(
     groupsp: *mut *mut libc::gid_t,
     limit: libc::c_long,
 ) -> Result<bool, c_int> {
-    if start.is_null()
-        || size.is_null()
-        || groupsp.is_null()
-        || !tracked_object_fits(start)
-        || !tracked_object_fits(size)
-        || !tracked_object_fits(groupsp)
-    {
-        return Err(libc::EINVAL);
-    }
+    // Validate before inspecting the user or opening its account database.
+    let mut output = unsafe { InitgroupsArray::new(start, size, groupsp, limit) }?;
     // SAFETY: the caller supplies a C string; tracked allocations are bounded.
     let user = unsafe { bounded_cstr_bytes(user) }.ok_or(libc::EINVAL)?;
-    // SAFETY: the scalar slots were checked above and are caller-owned.
-    let (mut count, mut capacity, mut groups) = unsafe { (*start, *size, *groupsp) };
-    if count < 0 || capacity < 0 || count > capacity {
-        return Err(libc::EINVAL);
-    }
-    let allocation_bytes = usize::try_from(capacity)
-        .ok()
-        .and_then(|count| count.checked_mul(std::mem::size_of::<libc::gid_t>()))
-        .filter(|&bytes| bytes <= isize::MAX as usize)
-        .ok_or(libc::EINVAL)?;
-    if (capacity != 0 && groups.is_null())
-        || (groups as usize) & (std::mem::align_of::<libc::gid_t>() - 1) != 0
-        || (!groups.is_null()
-            && known_remaining(groups as usize)
-                .is_some_and(|remaining| remaining < allocation_bytes))
-    {
-        return Err(libc::EINVAL);
-    }
-
     with_grp_storage(|storage| {
         storage.refresh_cache();
         if let Some(error) = storage.backend_io_error() {
@@ -857,77 +841,166 @@ pub(crate) unsafe fn files_initgroups_dyn(
             {
                 continue;
             }
-            if limit > 0 && count >= limit {
+            if !unsafe { output.append(group.gr_gid) }? {
                 break;
-            }
-            if count == capacity {
-                let ceiling = if limit > 0 { limit } else { libc::c_long::MAX };
-                let next = capacity.saturating_mul(2).max(1).min(ceiling);
-                let bytes = usize::try_from(next)
-                    .ok()
-                    .and_then(|count| count.checked_mul(std::mem::size_of::<libc::gid_t>()))
-                    .filter(|&bytes| bytes <= isize::MAX as usize);
-                let Some(bytes) = bytes.filter(|_| next > capacity) else {
-                    return Err(libc::ENOMEM);
-                };
-                let resized = if groups.is_null() || known_remaining(groups as usize).is_some() {
-                    // SAFETY: the public allocator handles both native and
-                    // fallback-tracked arrays, preserving their live prefix.
-                    unsafe { crate::malloc_abi::realloc(groups.cast(), bytes) }
-                } else {
-                    // An untracked caller allocation may belong to host libc.
-                    // Hardened public realloc intentionally does not copy
-                    // unknown pointers, so normalize ownership before a host
-                    // resize. The preparation helper also handles native
-                    // allocations hidden by bootstrap/reentry lookup limits.
-                    let old_bytes = (capacity as usize)
-                        .checked_mul(std::mem::size_of::<libc::gid_t>())
-                        .ok_or(libc::ENOMEM)?;
-                    // SAFETY: capacity describes the caller's live allocation.
-                    let Some(prepared) = (unsafe {
-                        crate::malloc_abi::prepare_host_realloc_buffer(groups.cast(), old_bytes)
-                    }) else {
-                        return Err(libc::ENOMEM);
-                    };
-                    groups = prepared.cast();
-                    // Preparation can move and retire a native allocation.
-                    // Publish its still-live replacement before host realloc,
-                    // including when the subsequent resize fails.
-                    unsafe { *groupsp = groups };
-                    // SAFETY: preparation established host-compatible ownership.
-                    let resized =
-                        unsafe { crate::malloc_abi::host_passthrough_realloc(prepared, bytes) };
-                    let (live, live_bytes) = if resized.is_null() {
-                        (prepared, old_bytes)
-                    } else {
-                        (resized, bytes)
-                    };
-                    crate::malloc_abi::finish_host_realloc_buffer(live, live_bytes);
-                    resized
-                };
-                let resized = resized.cast::<libc::gid_t>();
-                if resized.is_null() {
-                    return Err(libc::ENOMEM);
-                }
-                groups = resized;
-                capacity = next;
-                // SAFETY: these are the caller's validated writable slots.
-                unsafe {
-                    *groupsp = groups;
-                    *size = capacity;
-                }
-            }
-            // SAFETY: count is nonnegative and strictly below capacity.
-            // The existing prefix remains intact even if a later resize fails.
-            unsafe {
-                *groups.add(count as usize) = group.gr_gid;
-                count += 1;
-                *start = count;
             }
             appended = true;
         }
         Ok(appended)
     })
+}
+
+/// Append a provider's selected GIDs without changing its duplicate policy.
+/// Both files and compat providers use the same checked allocation ownership
+/// and partial-result publication as the public NSS growable-array contract.
+///
+/// # Safety
+/// The slots and allocation obey [`files_initgroups_dyn`]'s array contract.
+/// `gids` does not alias that allocation or any of the scalar output slots.
+pub(crate) unsafe fn append_initgroups_dyn(
+    gids: &[libc::gid_t],
+    start: *mut libc::c_long,
+    size: *mut libc::c_long,
+    groupsp: *mut *mut libc::gid_t,
+    limit: libc::c_long,
+) -> Result<bool, c_int> {
+    // SAFETY: the provider retains the caller's array contract.
+    let mut output = unsafe { InitgroupsArray::new(start, size, groupsp, limit) }?;
+    let mut appended = false;
+    for &gid in gids {
+        if !unsafe { output.append(gid) }? {
+            break;
+        }
+        appended = true;
+    }
+    Ok(appended)
+}
+
+/// A borrowed, validated NSS output array. It never owns or frees the array;
+/// every successful resize/append is immediately visible in the caller slots.
+struct InitgroupsArray {
+    start: *mut libc::c_long,
+    size: *mut libc::c_long,
+    groupsp: *mut *mut libc::gid_t,
+    count: libc::c_long,
+    capacity: libc::c_long,
+    groups: *mut libc::gid_t,
+    limit: libc::c_long,
+}
+
+impl InitgroupsArray {
+    unsafe fn new(
+        start: *mut libc::c_long,
+        size: *mut libc::c_long,
+        groupsp: *mut *mut libc::gid_t,
+        limit: libc::c_long,
+    ) -> Result<Self, c_int> {
+        if start.is_null()
+            || size.is_null()
+            || groupsp.is_null()
+            || !tracked_object_fits(start)
+            || !tracked_object_fits(size)
+            || !tracked_object_fits(groupsp)
+        {
+            return Err(libc::EINVAL);
+        }
+        // SAFETY: these complete, aligned slots are writable under the ABI.
+        let (count, capacity, groups) = unsafe { (*start, *size, *groupsp) };
+        if count < 0 || capacity < 0 || count > capacity {
+            return Err(libc::EINVAL);
+        }
+        let bytes = usize::try_from(capacity)
+            .ok()
+            .and_then(|count| count.checked_mul(std::mem::size_of::<libc::gid_t>()))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or(libc::EINVAL)?;
+        if (capacity != 0 && groups.is_null())
+            || (groups as usize) & (std::mem::align_of::<libc::gid_t>() - 1) != 0
+            || (!groups.is_null()
+                && known_remaining(groups as usize).is_some_and(|remaining| remaining < bytes))
+        {
+            return Err(libc::EINVAL);
+        }
+        Ok(Self {
+            start,
+            size,
+            groupsp,
+            count,
+            capacity,
+            groups,
+            limit,
+        })
+    }
+
+    /// Return false only when the caller's positive limit is already reached.
+    unsafe fn append(&mut self, gid: libc::gid_t) -> Result<bool, c_int> {
+        if self.limit > 0 && self.count >= self.limit {
+            return Ok(false);
+        }
+        if self.count == self.capacity {
+            let ceiling = if self.limit > 0 {
+                self.limit
+            } else {
+                libc::c_long::MAX
+            };
+            let next = self.capacity.saturating_mul(2).max(1).min(ceiling);
+            let bytes = usize::try_from(next)
+                .ok()
+                .and_then(|count| count.checked_mul(std::mem::size_of::<libc::gid_t>()))
+                .filter(|&bytes| bytes <= isize::MAX as usize);
+            let Some(bytes) = bytes.filter(|_| next > self.capacity) else {
+                return Err(libc::ENOMEM);
+            };
+            let resized = if self.groups.is_null()
+                || known_remaining(self.groups as usize).is_some()
+            {
+                // SAFETY: public realloc preserves native/tracked ownership.
+                unsafe { crate::malloc_abi::realloc(self.groups.cast(), bytes) }
+            } else {
+                // Normalize untracked or bootstrap-hidden allocations before
+                // asking the host allocator to resize them. Preparation may
+                // move the allocation, even when the subsequent resize fails.
+                let old_bytes = (self.capacity as usize)
+                    .checked_mul(std::mem::size_of::<libc::gid_t>())
+                    .ok_or(libc::ENOMEM)?;
+                let Some(prepared) = (unsafe {
+                    crate::malloc_abi::prepare_host_realloc_buffer(self.groups.cast(), old_bytes)
+                }) else {
+                    return Err(libc::ENOMEM);
+                };
+                self.groups = prepared.cast();
+                unsafe { *self.groupsp = self.groups };
+                // SAFETY: preparation established host-compatible ownership.
+                let resized =
+                    unsafe { crate::malloc_abi::host_passthrough_realloc(prepared, bytes) };
+                let (live, live_bytes) = if resized.is_null() {
+                    (prepared, old_bytes)
+                } else {
+                    (resized, bytes)
+                };
+                crate::malloc_abi::finish_host_realloc_buffer(live, live_bytes);
+                resized
+            };
+            let resized = resized.cast::<libc::gid_t>();
+            if resized.is_null() {
+                return Err(libc::ENOMEM);
+            }
+            self.groups = resized;
+            self.capacity = next;
+            // SAFETY: keep the caller's live allocation and capacity together.
+            unsafe {
+                *self.groupsp = self.groups;
+                *self.size = self.capacity;
+            }
+        }
+        // SAFETY: count is below capacity and every earlier prefix stays live.
+        unsafe {
+            *self.groups.add(self.count as usize) = gid;
+            self.count += 1;
+            *self.start = self.count;
+        }
+        Ok(true)
+    }
 }
 
 /// `user`'s group list as `getgrouplist`/`initgroups` compute it: `base`
@@ -1040,8 +1113,7 @@ pub unsafe extern "C" fn getgrgid(gid: libc::gid_t) -> *mut libc::group {
 /// POSIX `setgrent` — rewind the group iteration cursor.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn setgrent() {
-    reset_group_enumeration();
-    let _ = files_setgrent();
+    nss_module::account_setent(EntDb::Group);
 }
 
 /// Rewind only the native files source, without invoking NSS modules.
@@ -1056,11 +1128,7 @@ pub(crate) fn files_setgrent() -> c_int {
 /// POSIX `endgrent` — close group enumeration and free cached data.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn endgrent() {
-    reset_group_enumeration();
-    if !nss_module::is_files_only(&nss_module::services(Database::Group)) {
-        nss_module::ent_end(EntDb::Group);
-    }
-    files_endgrent();
+    nss_module::account_endent(EntDb::Group);
 }
 
 /// Release only the files source's snapshot and enumeration state.
@@ -1084,37 +1152,7 @@ pub(crate) fn files_endgrent() {
 /// POSIX `getgrent` — return the next group entry in iteration order.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn getgrent() -> *mut libc::group {
-    if !nss_module::is_files_only(&nss_module::services(Database::Group)) {
-        return match next_group_entry() {
-            Ok(entry) => fill_group_from_entry(&entry),
-            Err(err) => {
-                if let Some(err) = err {
-                    unsafe { set_abi_errno(err) };
-                }
-                ptr::null_mut()
-            }
-        };
-    }
-    with_grp_storage(|storage| {
-        storage.refresh_cache();
-
-        if (storage.entries.is_empty() && storage.iter_idx == 0)
-            || storage.entries_generation != storage.cache_generation
-        {
-            storage.rebuild_entries();
-        }
-
-        if storage.iter_idx >= storage.entries.len() {
-            if let Some(err) = storage.backend_io_error() {
-                unsafe { set_abi_errno(err) };
-            }
-            return ptr::null_mut();
-        }
-
-        let entry = storage.entries[storage.iter_idx].clone();
-        storage.iter_idx += 1;
-        storage.fill_from(&entry)
-    })
+    nss_module::account_getgrent()
 }
 
 /// POSIX `getgrnam_r` — reentrant version of `getgrnam`.
@@ -1175,13 +1213,16 @@ unsafe fn getgrnam_r_impl(
         return libc::EINVAL;
     };
     // A miss leaves *result NULL and returns 0.
-    let buffer = Some((buf as usize, effective_buffer_len(buf, buflen)));
-    let answer = if files_only {
-        files_group_answer(GrKey::Name(name_bytes), buffer)
-    } else {
-        group_answer(GrKey::Name(name_bytes), buffer)
+    let rc = unsafe {
+        reentrant_group(
+            GrKey::Name(name_bytes),
+            files_only,
+            grp,
+            buf,
+            buflen,
+            result,
+        )
     };
-    let rc = unsafe { reentrant_group(answer, grp, buf, buflen, result, !files_only) };
     runtime_policy::observe(ApiFamily::Resolver, decision.profile, 15, rc != 0);
     rc
 }
@@ -1238,13 +1279,7 @@ unsafe fn getgrgid_r_impl(
         return libc::EACCES;
     }
 
-    let buffer = Some((buf as usize, effective_buffer_len(buf, buflen)));
-    let answer = if files_only {
-        files_group_answer(GrKey::Gid(gid), buffer)
-    } else {
-        group_answer(GrKey::Gid(gid), buffer)
-    };
-    let rc = unsafe { reentrant_group(answer, grp, buf, buflen, result, !files_only) };
+    let rc = unsafe { reentrant_group(GrKey::Gid(gid), files_only, grp, buf, buflen, result) };
     runtime_policy::observe(ApiFamily::Resolver, decision.profile, 15, rc != 0);
     rc
 }
@@ -1393,19 +1428,17 @@ unsafe fn getgrent_r_impl(
         return libc::EINVAL;
     }
 
-    if !files_only && !nss_module::is_files_only(&nss_module::services(Database::Group)) {
-        return match next_group_entry() {
-            Ok(entry) => {
-                let rc = unsafe {
-                    fill_group_r(&entry, grp, buf, effective_buffer_len(buf, buflen), result)
-                };
-                if rc == libc::ERANGE {
-                    // Hand the same entry back once the caller grows its buffer.
-                    with_gr_pending(|p| *p.borrow_mut() = Some(entry));
-                }
-                rc
-            }
-            Err(err) => err.unwrap_or(libc::ENOENT),
+    if !files_only {
+        // SAFETY: the complete group, result slot and effective buffer have
+        // been validated. Direct files providers take the branch below.
+        return unsafe {
+            nss_module::account_getent_r(
+                EntDb::Group,
+                grp,
+                buf,
+                effective_buffer_len(buf, buflen),
+                result,
+            )
         };
     }
 
@@ -1424,7 +1457,7 @@ unsafe fn getgrent_r_impl(
             if let Some(err) = storage.backend_io_error() {
                 return err;
             }
-            return if files_only { 0 } else { libc::ENOENT };
+            return 0;
         }
 
         let entry = storage.entries[storage.iter_idx].clone();
@@ -1525,12 +1558,7 @@ pub unsafe extern "C" fn group_from_gid(gid: libc::gid_t, nogroup: c_int) -> *co
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn with_group_cache_borrows_for_tests<R>(f: impl FnOnce() -> R) -> R {
-    with_grp_storage(|_| {
-        with_gr_pending(|pending| {
-            let _pending = pending.borrow_mut();
-            f()
-        })
-    })
+    with_grp_storage(|_| f())
 }
 
 // The inline `#[cfg(test)] mod tests` that stood here never compiled: lib.rs

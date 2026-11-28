@@ -3410,6 +3410,7 @@ pub(crate) struct StdioForkGuard {
     parent_tid: usize,
     _native: std::sync::MutexGuard<'static, crate::io_internal_abi::NativeStreamRegistry>,
     _streams: Option<parking_lot::MutexGuard<'static, StreamRegistry>>,
+    _process_pipes: std::sync::MutexGuard<'static, PopenPidTable>,
     _cookies: Option<std::sync::MutexGuard<'static, Option<StreamMap<CookieStreamInfo>>>>,
     _static_aux: Vec<std::sync::MutexGuard<'static, StaticSlotAux>>,
     _foreign: Option<std::sync::MutexGuard<'static, ArtifactHashMap<usize, usize>>>,
@@ -3434,6 +3435,7 @@ impl StdioForkGuard {
             parent_tid,
             _native,
             _streams,
+            _process_pipes,
             _cookies,
             _static_aux,
             _foreign,
@@ -3463,6 +3465,7 @@ impl StdioForkGuard {
         }
 
         drop(_native);
+        drop(_process_pipes);
         drop(_cookies);
         drop(_static_aux);
         drop(_foreign);
@@ -3528,8 +3531,18 @@ pub(crate) fn stdio_fork_prepare() -> StdioForkGuard {
                             Err(std::sync::TryLockError::WouldBlock) => Err(()),
                         }
                     };
+                // A concurrent popen can own this mutex before publishing
+                // its first child. The active count cannot tell us to skip
+                // it. Preserve the table so later popen children still close
+                // inherited process-pipe descriptors.
+                let process_pipes = match POPEN_PIDS.try_lock() {
+                    Ok(guard) => Ok(guard),
+                    Err(std::sync::TryLockError::Poisoned(e)) => Ok(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => Err(()),
+                };
                 if let Ok(cookies) = cookies
                     && let Ok(static_aux) = try_lock_static_slot_aux_for_fork(single_threaded)
+                    && let Ok(process_pipes) = process_pipes
                     && let Ok(foreign) = crate::io_internal_abi::try_lock_foreign_adoption_map()
                     && let Ok(host_streams) = host_streams
                     && let Ok(std_locks) =
@@ -3540,6 +3553,7 @@ pub(crate) fn stdio_fork_prepare() -> StdioForkGuard {
                         parent_tid: crate::util::AbiReentrantMutex::<()>::current_owner_tid(),
                         _native: native,
                         _streams: streams,
+                        _process_pipes: process_pipes,
                         _cookies: cookies,
                         _static_aux: static_aux,
                         _foreign: foreign,
@@ -3917,12 +3931,25 @@ pub(crate) fn stream_ext_info(stream: *mut c_void) -> Option<StreamExtInfo> {
         let s = cell.lock();
         let readable = s.is_readable();
         let writable = s.is_writable();
+        let wide = s.effective_orientation() > 0 && !s.is_mem_backed();
         StreamExtInfo {
             readable,
             writable,
             line_buffered: matches!(s.buf_mode(), BufMode::Line),
-            buf_size: s.buffer_capacity(),
-            pending: s.pending_flush().len(),
+            buf_size: if wide {
+                if s.wide_output_initialized() {
+                    s.wide_output_capacity()
+                } else {
+                    0
+                }
+            } else {
+                s.buffer_capacity()
+            },
+            pending: if wide {
+                s.pending_wide_output()
+            } else {
+                s.pending_flush().len()
+            },
             // glibc: read-only stream, or last op was a read.
             reading: readable && (!writable || s.last_was_read()),
             // glibc: write-only stream, or last op was a write.
@@ -4122,11 +4149,186 @@ pub(crate) fn stream_wide_codec(stream: *mut c_void) -> crate::locale_abi::Multi
     stream_wide_read_context(stream).0
 }
 
-/// Transliteration is selected when a wide character is physically converted,
-/// using the current LC_CTYPE even though the FILE's external codec is fixed.
-/// Native unbuffered streams convert at the write. Buffered streams still hold
-/// external bytes, so their existing substitution remains until they can defer
-/// wide conversion to flush time without losing seek or partial-write state.
+/// Run native descriptor output under the stream-cell lock. The public wide
+/// entrypoint already owns its recursive FILE lock, or explicitly requested
+/// unlocked I/O. The callback must not re-enter an ABI function on this FILE.
+pub(crate) fn with_wide_fd_write_unlocked(
+    stream: *mut c_void,
+    write: impl FnOnce(&mut StdioStream) -> bool,
+) -> Option<bool> {
+    let cell = stream_cell(canonical_stream_id(stream))?;
+    let mut destination = cell.lock();
+    if destination.is_mem_backed() {
+        return None;
+    }
+    Some(write(&mut destination))
+}
+
+/// Admit wchar_t values without converting them. Overflow and unbuffered
+/// writes convert immediately; line-buffered frontends finish their complete
+/// operation separately so fputws/fwprintf flush the suffix after a newline.
+pub(crate) unsafe fn write_wide_fd_chunk(
+    destination: &mut StdioStream,
+    data: &[u32],
+    caller: usize,
+) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    let (_, decision) = runtime_policy::decide(
+        ApiFamily::Stdio,
+        destination.c_handle(),
+        data.len().saturating_mul(std::mem::size_of::<u32>()),
+        true,
+        false,
+        0,
+    );
+    if matches!(decision.action, MembraneAction::Deny) {
+        // SAFETY: only the calling thread's errno cell is changed.
+        unsafe { set_abi_errno(errno::EACCES) };
+        return false;
+    }
+
+    let mut accepted = 0;
+    let success = loop {
+        // An interrupted flush owns an encoded suffix. Finish it before
+        // admitting more input, preserving its conversion-time locale.
+        // SAFETY: the caller holds the FILE and cell locks; queued bytes are
+        // stream-owned throughout the flush and cancellation unwind.
+        if (!destination.pending_wide_flush().is_empty()
+            || destination.pending_wide_output() >= destination.wide_output_capacity())
+            && !unsafe { flush_wide_stream_for_caller(destination, caller) }
+        {
+            break false;
+        }
+        let Some(count) = destination.buffer_wide_write(&data[accepted..]) else {
+            // SAFETY: buffer_wide_write has set the FILE error indicator.
+            unsafe { set_abi_errno(errno::EBADF) };
+            break false;
+        };
+        if count == 0 {
+            // Capacity was made available above, so a nonempty admission
+            // returning zero denotes allocation failure, never a retry loop.
+            // SAFETY: only the calling thread's errno cell is changed.
+            unsafe { set_abi_errno(errno::ENOMEM) };
+            break false;
+        }
+        accepted += count;
+        // SAFETY: the same FILE and cell locks protect the staged batch.
+        if matches!(destination.buf_mode(), BufMode::None)
+            && !unsafe { flush_wide_stream_for_caller(destination, caller) }
+        {
+            break false;
+        }
+        if accepted == data.len() {
+            break true;
+        }
+    };
+    runtime_policy::observe(
+        ApiFamily::Stdio,
+        decision.profile,
+        runtime_policy::scaled_cost(8, data.len()),
+        !success,
+    );
+    success
+}
+
+/// Finish one line-buffer boundary selected by a character or bulk writer.
+/// The bulk state below preserves GNU's initial-capacity and overflow rules.
+pub(crate) unsafe fn finish_wide_fd_write(
+    destination: &mut StdioStream,
+    saw_newline: bool,
+    caller: usize,
+) -> bool {
+    !matches!(destination.buf_mode(), BufMode::Line)
+        || !saw_newline
+        // SAFETY: the enclosing wide operation owns the FILE and cell locks.
+        || unsafe { flush_wide_stream_for_caller(destination, caller) }
+}
+
+/// One bulk wide operation retains its initial line-buffer boundary across
+/// transport chunks. GNU suppresses newline checks in the initial bulk prefix;
+/// overflow characters use ordinary per-newline flushing. A fitting submission
+/// from an established writer flushes its complete tail when it has a newline.
+pub(crate) struct WideFdBulkWrite {
+    line_buffered: bool,
+    prefix_remaining: usize,
+    flush_tail_on_newline: bool,
+    saw_newline: bool,
+}
+
+impl WideFdBulkWrite {
+    pub(crate) fn new(destination: &StdioStream, length: usize) -> Self {
+        let line_buffered = matches!(destination.buf_mode(), BufMode::Line);
+        let prefix = if line_buffered && destination.last_was_write() {
+            destination
+                .wide_output_capacity()
+                .saturating_sub(destination.pending_wide_output())
+        } else {
+            0
+        };
+        Self {
+            line_buffered,
+            prefix_remaining: prefix.min(length),
+            flush_tail_on_newline: line_buffered
+                && destination.last_was_write()
+                && length <= prefix,
+            saw_newline: false,
+        }
+    }
+
+    pub(crate) unsafe fn write(
+        &mut self,
+        destination: &mut StdioStream,
+        mut data: &[u32],
+        caller: usize,
+    ) -> bool {
+        self.saw_newline |= data.contains(&u32::from(b'\n'));
+        if !self.line_buffered || self.flush_tail_on_newline {
+            // SAFETY: the enclosing bulk operation owns the FILE and cell.
+            return unsafe { write_wide_fd_chunk(destination, data, caller) };
+        }
+        let prefix = self.prefix_remaining.min(data.len());
+        if prefix != 0 {
+            // SAFETY: the input prefix is initialized and the cell owns output.
+            if !unsafe { write_wide_fd_chunk(destination, &data[..prefix], caller) } {
+                return false;
+            }
+            self.prefix_remaining -= prefix;
+            data = &data[prefix..];
+        }
+        while !data.is_empty() {
+            let newline = data.iter().position(|&value| value == u32::from(b'\n'));
+            let count = newline.map_or(data.len(), |index| index + 1);
+            // SAFETY: the same operation keeps the FILE and queued bytes live.
+            if !unsafe { write_wide_fd_chunk(destination, &data[..count], caller) } {
+                return false;
+            }
+            if newline.is_some() {
+                // SAFETY: the stream cell remains exclusively held.
+                if !unsafe { finish_wide_fd_write(destination, true, caller) } {
+                    return false;
+                }
+            }
+            data = &data[count..];
+        }
+        true
+    }
+
+    pub(crate) unsafe fn finish(self, destination: &mut StdioStream, caller: usize) -> bool {
+        if self.flush_tail_on_newline && self.saw_newline {
+            // GNU's final bulk flush records the error but still reports the
+            // complete admitted wchar count. Overflow failures return early.
+            // SAFETY: the operation owns the FILE and stream-cell guards.
+            let _ = unsafe { finish_wide_fd_write(destination, true, caller) };
+        }
+        true
+    }
+}
+
+/// Conversion-time transliteration for the legacy byte-output fallback.
+/// Native descriptor streams use the wchar queue and convert in the wide
+/// flush helper; their retained external codec is independent of LC_CTYPE.
 pub(crate) fn unbuffered_wide_transliteration_locale(stream: *mut c_void) -> Option<bool> {
     let unbuffered = if let Some(pointer) = wide_cache_lookup_by_stream(stream) {
         // SAFETY: the generation-valid single-thread cache owns this access.
@@ -4279,6 +4481,18 @@ pub(crate) unsafe fn stream_set_locking(stream: *mut c_void, typ: c_int) -> Opti
         return Some(unsafe { call(stream, typ) });
     }
     None
+}
+
+#[cfg(not(feature = "standalone"))]
+pub(crate) fn host_stream_extension(
+    stream: *mut c_void,
+    slot: &OnceLock<usize>,
+    symbol: &'static str,
+) -> Option<usize> {
+    if stream.is_null() || !may_delegate_to_host(stream, canonical_stream_id(stream)) {
+        return None;
+    }
+    crate::host_resolve::resolve_host_symbol_cached(slot, symbol)
 }
 
 /// `__fpurge`: discard the stream's buffered (unread/unflushed) data. Returns
@@ -4797,7 +5011,66 @@ unsafe fn flush_stream(stream: &mut StdioStream) -> bool {
     unsafe { flush_stream_for_caller(stream, 0) }
 }
 
+/// Convert a bounded wchar batch using the retained external codec and the
+/// current LC_CTYPE. Both input and encoded bytes remain stream-owned across
+/// cancellation points. Ordinary GNU write errors replay the source batch;
+/// cancellation cleanup instead resumes its acknowledged byte cursor.
+unsafe fn flush_wide_stream_for_caller(stream: &mut StdioStream, caller: usize) -> bool {
+    if stream.pending_wide_output() == 0 && stream.pending_wide_flush().is_empty() {
+        return true;
+    }
+    let caller = stream_io_caller(stream, caller);
+    let fd = stream.fd();
+    while stream.pending_wide_output() != 0 || !stream.pending_wide_flush().is_empty() {
+        let utf8_transliteration = matches!(
+            crate::locale_abi::active_charset(),
+            crate::locale_abi::Charset::Utf8
+        );
+        if let Err(error) = stream.prepare_wide_flush(utf8_transliteration) {
+            stream.set_error();
+            // SAFETY: only the calling thread's errno cell is changed.
+            unsafe { set_abi_errno(error) };
+            return false;
+        }
+        while !stream.pending_wide_flush().is_empty() {
+            let pending = stream.pending_wide_flush();
+            // SAFETY: the stream cell owns this initialized byte span until
+            // the syscall completes or unwinds through the outer cell guard.
+            let rc = unsafe { stream_write_fd(caller, fd, pending.as_ptr().cast(), pending.len()) };
+            if rc <= 0 {
+                stream.set_error();
+                if rc == 0 {
+                    // A zero-progress write cannot be retried indefinitely.
+                    // SAFETY: only the calling thread's errno cell is changed.
+                    unsafe { set_abi_errno(errno::EIO) };
+                }
+                // This is an ordinary return, not cancellation unwind.
+                // GNU retains the complete wchar batch for re-conversion.
+                stream.retry_wide_flush();
+                if let Ok(position) = raw_syscall::sys_lseek(fd, 0, libc::SEEK_CUR) {
+                    stream.set_offset(position);
+                }
+                return false;
+            }
+            // Record progress before the next cancellation point. Complete
+            // success commits the source batch; partial progress retains it.
+            stream.consume_wide_flushed_prefix(rc as usize);
+        }
+    }
+    if stream.is_appending()
+        && fd >= 0
+        && let Ok(position) = raw_syscall::sys_lseek(fd, 0, libc::SEEK_CUR)
+    {
+        stream.set_offset(position);
+    }
+    true
+}
+
 unsafe fn flush_stream_for_caller(stream: &mut StdioStream, caller: usize) -> bool {
+    // SAFETY: this helper's caller holds the stream cell across descriptor I/O.
+    if !unsafe { flush_wide_stream_for_caller(stream, caller) } {
+        return false;
+    }
     let caller = stream_io_caller(stream, caller);
     if stream.pending_flush().is_empty() {
         return true;
@@ -4962,10 +5235,8 @@ unsafe fn flush_native_stdout_before_input(stream: &StdioStream, caller: usize) 
 }
 
 thread_local! {
-    /// Reusable refill bounce buffer — refill_stream fires on EVERY buffered read refill
-    /// (fgetc/fread/fgets/getline), and a fresh `vec![0u8; <=8192]` per refill is a per-refill
-    /// fl-malloc on the read hot path. A thread-local Vec retains capacity across refills;
-    /// a drop guard restores it on every return path.
+    /// Detached storage keeps cookie callback input valid across reentrant
+    /// buffer replacement. Descriptor refills use the FILE's own storage.
     static REFILL_TMP: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
@@ -4991,32 +5262,35 @@ impl Drop for RefillTmpGuard {
     }
 }
 
-/// Fill a stream's read buffer from its fd. Returns bytes read (0 on EOF, -1 on error).
-unsafe fn refill_stream(stream: &mut StdioStream, caller: usize) -> isize {
+/// Fill a stream's read buffer from its fd. Ordinary I/O returns bytes read,
+/// zero on EOF, or -1 on error. Allocation errors remain distinct so line
+/// input cannot turn a failed refill allocation into a successful partial line.
+unsafe fn refill_stream(
+    stream: &mut StdioStream,
+    caller: usize,
+) -> Result<isize, std::collections::TryReserveError> {
     let io_caller = stream_io_caller(stream, caller);
-    let capacity = stream.buffer_capacity();
-    if capacity == 0 {
-        return 0; // Cannot buffer anything.
+    if stream.buffer_capacity() == 0 {
+        return Ok(0);
     }
-    let want = capacity.min(8192);
-    // Reuse the thread-local bounce buffer (retains capacity) instead of a fresh per-refill
-    // Vec. `sys_read_fd` overwrites the first `want` bytes, so no pre-zeroing is required for
-    // correctness; `resize(want, 0)` only grows (a no-op once warmed to the common size).
-    let mut guard = if crate::malloc_abi::native_thread_backend_active() {
-        RefillTmpGuard(Vec::new())
-    } else {
-        RefillTmpGuard::take()
-    };
-    let tmp = &mut guard.0;
-    if tmp.len() < want {
-        tmp.resize(want, 0);
+    // Reserve the full setvbuf window before consuming input. Even a
+    // one-byte FILE read exposes the extent of read-ahead through dup'd fds.
+    if let Err(error) = stream.try_reserve_read_buffer() {
+        stream.set_error();
+        unsafe { set_abi_errno(errno::ENOMEM) };
+        return Err(error);
+    }
+    if stream.effective_orientation() > 0 {
+        stream.mark_wide_buffer_initialized();
     }
     unsafe { flush_native_stdout_before_input(stream, caller) };
     let fd = stream.fd();
     loop {
-        // The owned bounce buffer and the caller's StreamGuard remain outside
-        // the raw-syscall cancellation window and unwind normally on a cancel.
-        let rc = unsafe { stream_read_fd(io_caller, fd, tmp.as_mut_ptr().cast(), want) };
+        // The caller already owns this stream across the descriptor read.
+        // Publish the filled prefix only after the cancellation point returns.
+        let rc = stream.refill_read_buffer_with(|window| unsafe {
+            stream_read_fd(io_caller, fd, window.as_mut_ptr().cast(), window.len())
+        });
         let errno_val = if rc < 0 {
             std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
         } else {
@@ -5024,27 +5298,18 @@ unsafe fn refill_stream(stream: &mut StdioStream, caller: usize) -> isize {
         };
         match stream_policy_action(StreamPolicyState::Read, rc, errno_val) {
             StreamPolicyAction::Retry => continue,
-            StreamPolicyAction::Buffer => {
-                stream.fill_read_buffer(&tmp[..rc as usize]);
-                return rc;
-            }
+            StreamPolicyAction::Buffer => return Ok(rc),
             StreamPolicyAction::Yield => {
                 if rc == 0 {
                     stream.set_eof();
                 }
-                return 0;
+                return Ok(0);
             }
             StreamPolicyAction::Escalate => {
                 stream.set_error();
-                return -1;
+                return Ok(-1);
             }
-            StreamPolicyAction::Flush => {
-                if rc > 0 {
-                    stream.fill_read_buffer(&tmp[..rc as usize]);
-                    return rc;
-                }
-                return 0;
-            }
+            StreamPolicyAction::Flush => return Ok(rc.max(0)),
         }
     }
 }
@@ -5793,6 +6058,24 @@ fn try_fclose_fast_static_fmemopen(stream: *mut c_void) -> Option<c_int> {
     Some(0)
 }
 
+// GNU fclose uses the FILE's owning vtable to close a process pipe and return
+// its wait status. A foreign pipe is absent from our native PID table.
+#[cfg(not(feature = "standalone"))]
+unsafe fn close_host_stream(stream: *mut c_void, id: usize) -> Option<c_int> {
+    if !may_delegate_to_host(stream, id) {
+        return None;
+    }
+    let close = unsafe { host_fclose_fn() }?;
+    // Even a flush or wait failure consumes the FILE. Forget the old
+    // association before the host can free this address for another thread.
+    unregister_host_stream(stream);
+    let rc = unsafe { close(stream) };
+    if rc == libc::EOF {
+        unsafe { sync_host_errno(errno::EBADF) };
+    }
+    Some(rc)
+}
+
 pub(crate) unsafe fn fclose_for_caller(stream: *mut c_void, caller: usize) -> c_int {
     if !stream.is_null()
         && let Some(rc) = try_fclose_fast_static_fmemopen(stream)
@@ -5803,17 +6086,8 @@ pub(crate) unsafe fn fclose_for_caller(stream: *mut c_void, caller: usize) -> c_
     if id == 0 {
         return libc::EOF;
     }
-    // Host delegation path - not available in standalone mode
     #[cfg(not(feature = "standalone"))]
-    if may_delegate_to_host(stream, id)
-        && let Some(host_fclose) = unsafe { host_fclose_fn() }
-    {
-        let rc = unsafe { host_fclose(stream) };
-        if rc != 0 {
-            unsafe { sync_host_errno(errno::EBADF) };
-        } else {
-            unregister_host_stream(stream);
-        }
+    if let Some(rc) = unsafe { close_host_stream(stream, id) } {
         return rc;
     }
 
@@ -6332,6 +6606,9 @@ pub(crate) unsafe fn fgetc_unlocked_for_caller(stream: *mut c_void, caller: usiz
     if s.buffer_capacity() == 0 {
         let mut b = [0u8; 1];
         let fd = s.fd();
+        if s.effective_orientation() > 0 {
+            s.mark_wide_buffer_initialized();
+        }
         unsafe { flush_native_stdout_before_input(s, caller) };
         let rc =
             unsafe { stream_read_fd(stream_io_caller(s, caller), fd, b.as_mut_ptr().cast(), 1) };
@@ -6348,17 +6625,17 @@ pub(crate) unsafe fn fgetc_unlocked_for_caller(stream: *mut c_void, caller: usiz
         return libc::EOF;
     }
 
-    let rc = unsafe { refill_stream(s, caller) };
+    let rc = unsafe { refill_stream(s, caller) }.unwrap_or(-1);
     if rc <= 0 {
         runtime_policy::observe(ApiFamily::Stdio, decision.profile, 10, true);
         return libc::EOF;
     }
 
-    let data = s.buffered_read(1);
-    let result = if data.is_empty() {
+    let mut byte = [0u8; 1];
+    let result = if s.buffered_read_into(&mut byte) == 0 {
         libc::EOF
     } else {
-        data[0] as c_int
+        byte[0] as c_int
     };
     runtime_policy::observe(ApiFamily::Stdio, decision.profile, 10, result == libc::EOF);
     result
@@ -6442,7 +6719,7 @@ pub(crate) unsafe fn fputc_unlocked_for_caller(
         }
         if unsafe { cookie_buffer_write(id, &mut s_guard, &[byte]) } == 1 {
             runtime_policy::observe(ApiFamily::Stdio, decision.profile, 5, false);
-            return c;
+            return byte as c_int;
         }
         runtime_policy::observe(ApiFamily::Stdio, decision.profile, 5, true);
         return libc::EOF;
@@ -6486,7 +6763,7 @@ pub(crate) unsafe fn fputc_unlocked_for_caller(
             return libc::EOF;
         }
         runtime_policy::observe(ApiFamily::Stdio, decision.profile, 5, false);
-        return c;
+        return byte as c_int;
     }
 
     // Cache this resolved non-cookie, non-mem fd stream so subsequent single-threaded
@@ -6521,10 +6798,8 @@ pub(crate) unsafe fn fputc_unlocked_for_caller(
                 )
             };
             if rc < 0 {
-                let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if e == errno::EINTR {
-                    continue;
-                }
+                // EINTR is an observable write failure, just as in strict mode.
+                // Retrying can block after a non-restarting signal handler returned.
                 success = false;
                 break;
             } else if rc == 0 {
@@ -6621,7 +6896,7 @@ unsafe fn fgets_fill_stream(s: &mut StdioStream, dst: &mut [u8], caller: usize) 
                         break;
                     }
                 } else {
-                    let rc = unsafe { refill_stream(s, caller) };
+                    let rc = unsafe { refill_stream(s, caller) }.unwrap_or(-1);
                     if rc <= 0 {
                         had_error = rc < 0;
                         break;
@@ -6684,7 +6959,7 @@ unsafe fn fread_fill_stream(s: &mut StdioStream, dst: &mut [u8], caller: usize) 
                 unsafe { set_abi_errno(errno::EBADF) };
                 break;
             }
-            let rc = unsafe { refill_stream(s, caller) };
+            let rc = unsafe { refill_stream(s, caller) }.unwrap_or(-1);
             if rc > 0 {
                 continue;
             }
@@ -6692,7 +6967,15 @@ unsafe fn fread_fill_stream(s: &mut StdioStream, dst: &mut [u8], caller: usize) 
         }
         // Direct fd read (avoids recursive memcpy interposition through buffered internals).
         let fd = s.fd();
-        let to_read = total - read_total;
+        // For a buffer of at least 128 bytes, GNU reads whole buffer-sized
+        // blocks directly and obtains the trailing partial block by refill.
+        // This leaves its unread suffix available to later FILE operations.
+        let remaining = total - read_total;
+        let to_read = if cap >= 128 {
+            remaining - remaining % cap
+        } else {
+            remaining
+        };
         let rc = unsafe {
             stream_read_fd(
                 io_caller,
@@ -6778,7 +7061,7 @@ unsafe fn read_cached_ascii_line_wide_inner(
             if s.buffer_capacity() == 0 {
                 return None;
             }
-            if unsafe { refill_stream(s, caller) } <= 0 {
+            if unsafe { refill_stream(s, caller) }.unwrap_or(-1) <= 0 {
                 return Some((0, s.is_error()));
             }
             match s.read_ascii_line_into_wide(dst) {
@@ -7285,10 +7568,8 @@ pub(crate) unsafe fn fputs_unlocked_for_caller(
                 )
             };
             if rc < 0 {
-                let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if e == errno::EINTR {
-                    continue;
-                }
+                // EINTR is an observable write failure, just as in strict mode.
+                // Retrying can block after a non-restarting signal handler returned.
                 success = false;
                 break;
             } else if rc == 0 {
@@ -7738,14 +8019,52 @@ pub(crate) unsafe fn fwrite_unlocked_for_caller(
     stream: *mut c_void,
     caller: usize,
 ) -> usize {
-    let Some(total) = size.checked_mul(nmemb) else {
+    let Some(requested) = size.checked_mul(nmemb) else {
         unsafe { set_abi_errno(errno::EOVERFLOW) };
         return 0;
     };
-    if ptr.is_null() || total == 0 {
+    if ptr.is_null() || requested == 0 {
+        return 0;
+    }
+    if requested > isize::MAX as usize || (ptr as usize).checked_add(requested).is_none() {
+        // Multiplication can succeed even when no Rust slice represents the
+        // range. Reject it before accessing the source or changing the FILE.
+        unsafe { set_abi_errno(errno::EOVERFLOW) };
         return 0;
     }
 
+    let hardened =
+        !runtime_policy::bootstrap_passthrough_active() && runtime_policy::mode().heals_enabled();
+    // The source lookup must use this entrypoint's policy context, not an
+    // enclosing caller's certificate that may skip pointer validation.
+    let _trace_scope = hardened.then(|| runtime_policy::entrypoint_scope("fwrite"));
+    // Source admission precedes every slice, cache hit, and host delegation.
+    // A warm FILE cache proves the stream's lifetime, not the caller's byte
+    // range. Match fread's element-aligned repair: a short final element must
+    // not enter the output buffer merely because it would not count in the
+    // return value. Quarantined/invalid tracked sources report zero remaining.
+    let total = if hardened
+        && let Some(bound) = known_remaining(ptr as usize)
+        && requested > bound
+    {
+        let clamped = (bound / size) * size;
+        global_healing_policy().record(
+            "stdio",
+            "fwrite",
+            &HealingAction::ClampSize { requested, clamped },
+            RepairLogContext::new(0, Some(ptr as usize)),
+        );
+        clamped
+    } else {
+        requested
+    };
+    if total == 0 {
+        return 0;
+    }
+    let nmemb = total / size;
+    // SAFETY: the C contract supplies a readable source; hardened admission
+    // restricts tracked sources to their live extent before any read occurs.
+    // The range is nonempty, nonnull, nonwrapping, and fits isize::MAX.
     let src = unsafe { std::slice::from_raw_parts(ptr as *const u8, total) };
 
     // Single-threaded inline fast path: append to the cached Full-buffered fd stream if it
@@ -7762,12 +8081,11 @@ pub(crate) unsafe fn fwrite_unlocked_for_caller(
 
     let id = canonical_stream_id(stream);
 
-    if runtime_policy::bootstrap_passthrough_active() || !runtime_policy::mode().heals_enabled() {
+    if !hardened {
         let written = unsafe { write_bytes_without_runtime_policy(id, stream, src, caller) };
         return written.checked_div(size).unwrap_or(0);
     }
 
-    let _trace_scope = runtime_policy::entrypoint_scope("fwrite");
     let (_, decision) = runtime_policy::decide(ApiFamily::Stdio, id, total, false, false, 0);
     if matches!(decision.action, MembraneAction::Deny) {
         runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, true);
@@ -7973,19 +8291,21 @@ unsafe fn fd_seek_locked(
         return Err(SeekErr::WriteFailed);
     }
 
-    // An append write can go straight to the descriptor or flush on a
-    // buffer boundary. Its actual destination was chosen by the kernel.
-    let (target_off, target_whence) =
-        if whence == libc::SEEK_CUR && !(s.is_appending() && s.last_was_write()) {
-            match s.offset().checked_add(offset) {
-                Some(off) => (off, libc::SEEK_SET),
-                None => return Err(SeekErr::Errno(errno::EOVERFLOW)),
-            }
-        } else {
-            (offset, whence)
-        };
+    // SEEK_CUR is relative to the kernel open-file position. After a flush,
+    // unread input (including pushback) is the only gap between that position
+    // and the FILE position. An appending write already landed where the kernel
+    // chose, so that seek keeps the caller's offset and whence.
+    let target_off = if whence == libc::SEEK_CUR && !(s.is_appending() && s.last_was_write()) {
+        let unread = i64::try_from(s.unread_bytes_for_position())
+            .map_err(|_| SeekErr::Errno(errno::EOVERFLOW))?;
+        offset
+            .checked_sub(unread)
+            .ok_or(SeekErr::Errno(errno::EOVERFLOW))?
+    } else {
+        offset
+    };
 
-    let new_off = match raw_syscall::sys_lseek(s.fd(), target_off, target_whence) {
+    let new_off = match raw_syscall::sys_lseek(s.fd(), target_off, whence) {
         Ok(off) => off,
         Err(e) => return Err(SeekErr::Errno(e)),
     };
@@ -8149,21 +8469,12 @@ pub unsafe extern "C-unwind" fn fseek(stream: *mut c_void, offset: c_long, whenc
             runtime_policy::observe(ApiFamily::Stdio, decision.profile, 10, false);
             return 0;
         }
-        let flush_ok = s.mem_flush();
-        let published = unsafe { sync_memstream_to_caller(id, s, false) };
-        // open_wmemstream publishes bufp/sizeloc only on fflush or fclose;
-        // seeking changes its wchar cursor without publishing a new buffer.
-        if !flush_ok || !published {
-            let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+        // A growing stream publishes its caller's pointer and size on
+        // fflush/fclose. A seek updates only the private extent and cursor.
+        if let Err(error) = s.try_mem_seek(offset, whence) {
             drop(s_guard);
             runtime_policy::observe(ApiFamily::Stdio, decision.profile, 10, true);
-            unsafe { set_abi_errno(saved_errno) };
-            return -1;
-        }
-        let new_pos = s.mem_seek(offset, whence);
-        if new_pos < 0 {
-            unsafe { set_abi_errno(errno::EINVAL) };
-            runtime_policy::observe(ApiFamily::Stdio, decision.profile, 10, true);
+            unsafe { set_abi_errno(error) };
             return -1;
         }
         runtime_policy::observe(ApiFamily::Stdio, decision.profile, 10, false);
@@ -8202,27 +8513,20 @@ pub unsafe extern "C-unwind" fn ftell(stream: *mut c_void) -> c_long {
         unsafe { set_abi_errno(errno::EBADF) };
         return -1;
     }
-    // ST fast path: a cache hit is a non-mem fd stream whose offset is tracked inline;
-    // sync_fast_fixed_mem_read_to_stream is a no-op and decide()==Allow in strict, so
-    // returning `offset()` directly is byte-identical (matches the existing cache-hit
-    // fast paths that skip decide). Skips the 3 per-call locks.
-    if let Some(p) = write_cache_lookup_by_stream(stream)
-        // SAFETY: ST-gated + gen-valid ⇒ pointer live, shared read only.
-        && !unsafe { (*p).is_appending() }
-        && unsafe { (*p).seekability() } == 1
-    {
-        // SAFETY: as above.
-        return unsafe { (*p).offset() } as c_long;
+    // Cache the FILE lookup only. A synchronized descriptor can advance
+    // between calls, even when the same thread retains this stream cell.
+    if let Some(p) = write_cache_lookup_by_stream(stream) {
+        // SAFETY: a generation-checked single-threaded cache hit gives
+        // exclusive access to a live non-cookie descriptor stream.
+        let state = unsafe { &mut *p };
+        if !state.is_appending() && state.seekability() == 1 {
+            return tell_result(native_stream_position(state));
+        }
     }
-    // MT-safe cell-cache fast path (see feof): the ST cache above is `__libc_single_threaded`-
-    // gated, so a threaded position-tracking loop otherwise pays the registry map lock per call.
-    // Cached cells are non-mem fd (sync is a no-op) and decide()==Allow in strict, so returning
-    // `offset()` under this stream's lock is byte-identical to the slow path (same reasoning the
-    // ST fast path uses to skip decide/observe).
     if let Some(cell) = stream_cell_cache_lookup(stream) {
-        let s = cell.lock();
-        if !s.is_appending() && s.seekability() == 1 {
-            return s.offset() as c_long;
+        let mut state = cell.lock();
+        if !state.is_appending() && state.seekability() == 1 {
+            return tell_result(native_stream_position(&mut state));
         }
     }
     let id = canonical_stream_id(stream);
@@ -8292,55 +8596,64 @@ pub unsafe extern "C-unwind" fn ftell(stream: *mut c_void) -> c_long {
     let s = &mut *s_guard;
 
     let _ = sync_fast_fixed_mem_read_to_stream(id, s);
-    // A pipe, socket or terminal has no position: glibc's ftell fails with
-    // ESPIPE there (its lseek does); fl returned its byte counter. Probed once.
-    if s.fd() >= 0 && !s.is_mem_backed() {
-        if s.seekability() == 0 {
-            match raw_syscall::sys_lseek(s.fd(), 0, libc::SEEK_CUR) {
-                Ok(_) => s.set_seekability(1),
-                Err(e) if e == libc::ESPIPE => s.set_seekability(2),
-                // Like glibc, whose ftell on a stream with no cached offset is
-                // an lseek: a descriptor closed behind stdio's back reports
-                // EBADF (gnulib test-ftello4); nothing is cached.
-                Err(e) => {
-                    unsafe { set_abi_errno(e) };
-                    runtime_policy::observe(ApiFamily::Stdio, decision.profile, 5, true);
-                    return -1;
-                }
-            }
-        }
-        if s.seekability() == 2 {
-            unsafe { set_abi_errno(errno::ESPIPE) };
-            runtime_policy::observe(ApiFamily::Stdio, decision.profile, 5, true);
-            return -1;
+    let position = native_stream_position(s);
+    drop(s_guard);
+    runtime_policy::observe(ApiFamily::Stdio, decision.profile, 5, position.is_err());
+    tell_result(position)
+}
+
+fn tell_result(position: Result<i64, c_int>) -> c_long {
+    match position {
+        Ok(value) => value as c_long,
+        Err(error) => {
+            // SAFETY: only the calling thread's errno slot is modified.
+            unsafe { set_abi_errno(error) };
+            -1
         }
     }
-    // GNU position queries account for pending append output without writing
-    // it. Seeking the descriptor to EOF discovers where O_APPEND will place
-    // those bytes, while the buffer remains pending for fflush/fclose.
-    let pending = s.pending_flush().len();
-    if s.is_appending() && s.fd() >= 0 && (pending != 0 || s.last_was_write()) {
-        // With no pending bytes, automatic/unbuffered writes have already
-        // advanced the shared descriptor. EOF may have moved again since.
-        let whence = if pending == 0 {
-            libc::SEEK_CUR
+}
+
+fn native_stream_position(stream: &mut StdioStream) -> Result<i64, c_int> {
+    let wide_pending = if stream.pending_wide_output() == 0 {
+        0
+    } else {
+        stream.pending_wide_offset(matches!(
+            crate::locale_abi::active_charset(),
+            crate::locale_abi::Charset::Utf8
+        ))
+    };
+    if stream.fd() < 0 || stream.is_mem_backed() {
+        return if wide_pending == 0 {
+            Ok(stream.offset())
         } else {
-            libc::SEEK_END
+            buffered_stream_position(stream.offset(), wide_pending, 0)
         };
-        let position = raw_syscall::sys_lseek(s.fd(), 0, whence)
-            .and_then(|offset| buffered_stream_position(offset, pending, 0));
-        match position {
-            Ok(position) => s.set_offset(position),
-            Err(error) => {
-                unsafe { set_abi_errno(error) };
-                runtime_policy::observe(ApiFamily::Stdio, decision.profile, 5, true);
-                return -1;
-            }
-        }
     }
-    let off = s.offset();
-    runtime_policy::observe(ApiFamily::Stdio, decision.profile, 5, false);
-    off as c_long
+
+    // POSIX lets a caller fflush the stream, use a descriptor sharing its
+    // open file description, then resume stdio. The logical position is the
+    // kernel cursor adjusted for bytes still held by the stream. Reading
+    // this cursor also reports ESPIPE/EBADF without changing FILE status.
+    let pending = stream.pending_flush().len().saturating_add(wide_pending);
+    // Even a wchar whose current transliteration is empty selects append EOF.
+    let append_pending = stream.is_appending()
+        && (stream.pending_wide_output() != 0 || !stream.pending_flush().is_empty());
+    let whence = if append_pending {
+        libc::SEEK_END
+    } else {
+        libc::SEEK_CUR
+    };
+    let backend = raw_syscall::sys_lseek(stream.fd(), 0, whence)?;
+    let unread = if append_pending {
+        0
+    } else {
+        stream.unread_bytes_for_position()
+    };
+    let position = buffered_stream_position(backend, pending, unread)?;
+    stream.set_seekability(1);
+    // Unconverted characters advance offset only when their bytes are written.
+    stream.set_offset(position - wide_pending as i64);
+    Ok(position)
 }
 
 /// Reconcile a backend cursor with bytes still owned by stdio. Checked
@@ -8377,18 +8690,14 @@ pub unsafe extern "C-unwind" fn ftello(stream: *mut c_void) -> i64 {
 /// POSIX `rewind`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn rewind(stream: *mut c_void) {
-    let _lock = unsafe { StdioLockGuard::acquire(stream) };
-    // rewind is fseek(stream, 0, SEEK_SET) + clearerr.
+    let lock = unsafe { StdioLockGuard::acquire(stream) };
     unsafe { fseek(stream, 0, libc::SEEK_SET) };
-
-    let id = canonical_stream_id(stream);
-    if let Some(cell) = stream_cell(id) {
-        let mut s = cell.lock();
-        s.clear_err();
-        if let Some(cursor) = fast_fixed_mem_read(id) {
-            cursor.eof.store(false, Ordering::Release);
-        }
-    }
+    // Clear the indicators on the FILE that owns them, even when the seek
+    // failed. Preserve its errno across host symbol lookup and unlocking.
+    let seek_errno = unsafe { *crate::errno_abi::__errno_location() };
+    unsafe { clearerr_without_lock(stream) };
+    drop(lock);
+    unsafe { set_abi_errno(seek_errno) };
 }
 
 // ---------------------------------------------------------------------------
@@ -8613,6 +8922,9 @@ pub(crate) unsafe fn ungetc_without_lock(c: c_int, stream: *mut c_void) -> c_int
     if c == libc::EOF {
         return libc::EOF;
     }
+    // Except for EOF, ungetc converts its input to unsigned char and returns
+    // that value on success, including on cached native paths.
+    let c = c as u8 as c_int;
     // ST fast path: a cache hit is a non-cookie non-mem fd stream, so the slow path's
     // sync_and_unregister_fast_fixed_mem_read is a no-op (fast_fixed_mem_read(id)==None) —
     // reduce to s.ungetc() directly, skipping 4 per-call locks (native + registry_contains +
@@ -8763,7 +9075,10 @@ pub unsafe extern "C-unwind" fn setvbuf(
         // over unread input) and replaces the buffer. Refusing left programs
         // that unbuffer stdout mid-run fully buffered, their output reordered
         // against stderr.
-        let accepted = s.set_buffering(buf_mode, requested_size)
+        let keep_existing =
+            !s.is_mem_backed() && _buf.is_null() && !matches!(buf_mode, BufMode::None);
+        let accepted = (keep_existing && s.rebuffer(buf_mode, requested_size, true))
+            || s.set_buffering(buf_mode, requested_size)
             || (!s.is_mem_backed() && {
                 let keep = _buf.is_null() && !matches!(buf_mode, BufMode::None);
                 let synced = keep || {
@@ -8778,6 +9093,14 @@ pub unsafe extern "C-unwind" fn setvbuf(
                 synced && s.rebuffer(buf_mode, requested_size, keep)
             });
         if accepted {
+            // GNU allocates one wchar slot per byte for an internal buffer,
+            // but divides a caller-provided buffer size by sizeof(wchar_t).
+            // A NULL buffered mode change preserves the existing allocation.
+            if !_buf.is_null() || matches!(buf_mode, BufMode::None) {
+                s.set_wide_buffer_user_supplied(
+                    !_buf.is_null() && !matches!(buf_mode, BufMode::None),
+                );
+            }
             if let Some(memory) = fixed_mem_cookie(id) {
                 // Direct read-only cursor reads do not mark StdioStream's
                 // buffer as used. An explicit replacement/unbuffering must
@@ -8957,35 +9280,72 @@ pub unsafe extern "C-unwind" fn getchar() -> c_int {
 
 /// POSIX `perror`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn perror(s: *const c_char) {
+pub unsafe extern "C-unwind" fn perror(s: *const c_char) {
+    // Formatting and stream acquisition can change errno. The diagnostic must
+    // always describe the error that the caller supplied.
+    let entry_errno = unsafe { *super::errno_abi::__errno_location() };
     let (_, decision) = runtime_policy::decide(ApiFamily::Stdio, 0, 0, false, false, 0);
     if matches!(decision.action, MembraneAction::Deny) {
         runtime_policy::observe(ApiFamily::Stdio, decision.profile, 10, true);
         return;
     }
 
-    // Get current errno and map to message via the SHARED renderer (the
-    // complete, glibc-exact strerrordesc_np table, including "Unknown error <N>"
-    // for unknown codes). The previous inline table covered only ~22 common
-    // errnos and rendered everything else — EAGAIN, the high/socket errnos, and
-    // truly unknown codes — as a numberless "Unknown error".
-    let err = unsafe { *super::errno_abi::__errno_location() };
-    let (rendered, _) = crate::string_abi::rendered_strerror_message(err);
-    let msg: &[u8] = rendered.as_bytes();
+    let (description, _) = crate::string_abi::rendered_strerror_message(entry_errno);
+    let mut message = Vec::new();
+    if !s.is_null()
+        && let Some(prefix) = unsafe { bounded_c_str_bytes(s) }
+        && !prefix.is_empty()
+    {
+        message.extend_from_slice(prefix);
+        message.extend_from_slice(b": ");
+    }
+    message.extend_from_slice(description.as_bytes());
+    message.push(b'\n');
 
-    if !s.is_null() {
-        let prefix = unsafe { bounded_c_str_bytes(s) }.unwrap_or(&[]);
-        if !prefix.is_empty() {
-            let _ =
-                unsafe { sys_write_fd(libc::STDERR_FILENO, prefix.as_ptr().cast(), prefix.len()) };
-            let _ = unsafe { sys_write_fd(libc::STDERR_FILENO, b": ".as_ptr().cast(), 2) };
+    let stream = active_stderr_stream();
+    let lock = unsafe { StdioLockGuard::acquire(stream) };
+    let orientation = unsafe { crate::glibc_internal_abi::fwide(stream, 0) };
+    unsafe { set_abi_errno(entry_errno) };
+    let mut temporary = TemporaryStdioStream(std::ptr::null_mut());
+    if orientation == 0 {
+        // GNU preserves an unoriented FILE when a duplicate can be opened for
+        // update. A write-only descriptor or a failed duplication instead uses
+        // the original stream, including its buffering and error indicator.
+        let fd = unsafe { fileno(stream) };
+        match unsafe { raw_syscall::sys_fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) } {
+            Ok(copy) => {
+                temporary.0 = unsafe { fdopen(copy, c"w+".as_ptr()) };
+                if temporary.0.is_null() {
+                    let _ = raw_syscall::sys_close(copy);
+                }
+            }
+            Err(error) => unsafe { set_abi_errno(error) },
         }
     }
-
-    let _ = unsafe { sys_write_fd(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len()) };
-    let _ = unsafe { sys_write_fd(libc::STDERR_FILENO, b"\n".as_ptr().cast(), 1) };
-
-    runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, false);
+    let output = if temporary.0.is_null() {
+        stream
+    } else {
+        temporary.0
+    };
+    let written = if orientation > 0 {
+        // %s in a wide format decodes the multibyte prefix in the caller's
+        // locale, then writes through the FILE's retained wide conversion.
+        const FORMAT: [libc::wchar_t; 3] = [b'%' as _, b's' as _, 0];
+        message.push(0);
+        unsafe { crate::wchar_abi::fwprintf(output, FORMAT.as_ptr(), message.as_ptr()) >= 0 }
+    } else {
+        unsafe { fwrite(message.as_ptr().cast(), 1, message.len(), output) == message.len() }
+    };
+    if !temporary.0.is_null() && unsafe { ferror(temporary.0) } != 0 {
+        unsafe { set_stream_error(stream) };
+    }
+    let closed = unsafe { temporary.close() } == 0;
+    let saved_errno = unsafe { *super::errno_abi::__errno_location() };
+    drop(lock);
+    drop(message);
+    drop(description);
+    runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, !written || !closed);
+    unsafe { set_abi_errno(saved_errno) };
 }
 
 // ---------------------------------------------------------------------------
@@ -11021,14 +11381,23 @@ unsafe extern "C-unwind" fn extension_snprintf_write(
 }
 
 fn extension_bounded_writer(stream: *mut c_void) -> Option<*mut StrictDirectSnprintfWriter> {
-    if !COOKIE_STREAMS_PRESENT.load(Ordering::Acquire) {
+    if stream.is_null() || !COOKIE_STREAMS_PRESENT.load(Ordering::Acquire) {
         return None;
     }
     let id = canonical_stream_id(stream);
+    let writer = |info: &CookieStreamInfo| {
+        (info.funcs.write? as usize == extension_snprintf_write as *const () as usize)
+            .then_some(info.cookie.cast())
+    };
+    if let Some(slot) = dynamic_static_slot_for_id(id) {
+        let aux = lock_static_slot_aux(slot);
+        return (aux.id == id)
+            .then_some(aux.cookie.as_ref())
+            .flatten()
+            .and_then(writer);
+    }
     let registry = lock_cookie_registry();
-    let info = registry.as_ref()?.get(&id)?;
-    (info.funcs.write? as usize == extension_snprintf_write as *const () as usize)
-        .then_some(info.cookie.cast())
+    registry.as_ref()?.get(&id).and_then(writer)
 }
 
 unsafe extern "C-unwind" fn extension_descriptor_write(
@@ -11075,9 +11444,9 @@ fn extension_descriptor_writer(stream: *mut c_void) -> Option<*mut DescriptorPri
     registry.as_ref()?.get(&id).and_then(writer)
 }
 
-struct ExtensionSnprintfStream(*mut c_void);
+struct TemporaryStdioStream(*mut c_void);
 
-impl ExtensionSnprintfStream {
+impl TemporaryStdioStream {
     unsafe fn close(&mut self) -> c_int {
         let stream = std::mem::replace(&mut self.0, std::ptr::null_mut());
         if stream.is_null() {
@@ -11088,10 +11457,9 @@ impl ExtensionSnprintfStream {
     }
 }
 
-impl Drop for ExtensionSnprintfStream {
+impl Drop for TemporaryStdioStream {
     fn drop(&mut self) {
-        // A callback may unwind. Retire its FILE before the stack-owned cookie
-        // disappears, including when normal formatting never reaches close.
+        // Formatting or a callback can unwind before normal close.
         unsafe { self.close() };
     }
 }
@@ -11154,7 +11522,7 @@ unsafe fn registered_snprintf(
     if stream.is_null() {
         return -1;
     }
-    let mut stream = ExtensionSnprintfStream(stream);
+    let mut stream = TemporaryStdioStream(stream);
     if unsafe {
         setvbuf(stream.0, std::ptr::null_mut(), 2 /* _IONBF */, 0)
     } != 0
@@ -11230,7 +11598,7 @@ unsafe fn streaming_dprintf(
     };
     let mut descriptor = DescriptorPrintfOutput::new(fd, caller);
     let descriptor_ptr = std::ptr::from_mut(&mut descriptor);
-    let mut stream = ExtensionSnprintfStream(std::ptr::null_mut());
+    let mut stream = TemporaryStdioStream(std::ptr::null_mut());
     if extensions
         .conversions
         .iter()
@@ -15260,6 +15628,21 @@ pub unsafe extern "C-unwind" fn printf(format: *const c_char, mut args: ...) -> 
     // Route through the stdout stream to maintain buffer coherence.
     let stdout_ptr = active_stdout_stream();
     let id = canonical_stream_id(stdout_ptr);
+    if is_cookie_stream(id) {
+        // Cookie streams (including fixed fmemopen buffers) have no writable
+        // descriptor. Share vfprintf's callback, buffering, and error path
+        // before consuming arguments or populating the descriptor write cache.
+        // SAFETY: args is live, the FILE lock is recursive, and no private
+        // stream borrow is held while vfprintf acquires the stream.
+        return unsafe {
+            vfprintf_for_caller(
+                stdout_ptr,
+                format,
+                core::ptr::from_mut(&mut args).cast(),
+                caller,
+            )
+        };
+    }
 
     let (_, decision) = runtime_policy::decide(ApiFamily::Stdio, id, 0, false, false, 0);
     if matches!(decision.action, MembraneAction::Deny) {
@@ -16827,6 +17210,12 @@ pub(crate) unsafe fn vprintf_for_caller(
 
     let stdout_ptr = active_stdout_stream();
     let id = canonical_stream_id(stdout_ptr);
+    if is_cookie_stream(id) {
+        // As in printf, preserve the original caller and consume this va_list
+        // exactly once through the shared callback-aware stream formatter.
+        // SAFETY: the public FILE lock is recursive; no stream borrow is held.
+        return unsafe { vfprintf_for_caller(stdout_ptr, format, ap, caller) };
+    }
     let (_, decision) = runtime_policy::decide(ApiFamily::Stdio, id, 0, false, false, 0);
     if matches!(decision.action, MembraneAction::Deny) {
         runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, true);
@@ -17164,7 +17553,7 @@ pub unsafe extern "C-unwind" fn vasprintf(
 // ===========================================================================
 
 use frankenlibc_core::stdio::scanf::{
-    ScanDirective, ScanDirectives, ScanResult, ScanValue, parse_scanf_format, scan_input,
+    ScanDirective, ScanDirectives, ScanResult, ScanValue, parse_scanf_format_with_dialect, scan_input,
     scan_input_with_radix,
 };
 
@@ -17287,14 +17676,7 @@ macro_rules! scanf_write_one {
     }};
 }
 
-/// The symbol the caller selected determines the scanf dialect, independently
-/// of the compiler used to build this library or the host libc's default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScanfDialect {
-    Legacy,
-    C99,
-    C23,
-}
+pub(crate) use frankenlibc_core::stdio::scanf::ScanfDialect;
 
 /// Scan ordinary buffer formats through the existing collecting engine.
 fn scanf_core(input: &[u8], directives: &[ScanDirective]) -> ScanResult {
@@ -17305,17 +17687,25 @@ fn scanf_core(input: &[u8], directives: &[ScanDirective]) -> ScanResult {
     }
 }
 
-/// Numbered buffer formats share the FILE scanner's lazy destination resolver,
-/// immediate stores, allocation cleanup, and multibyte destination codec.
-/// The ordinary buffer and strict fast paths retain their existing engine.
-unsafe fn scan_narrow_positional_buffer(
+/// Numbered fields need lazy argument lookup. Wide text fields need the
+/// locale decoder even when assignment is suppressed: their widths count
+/// decoded characters while `%n` counts the external bytes consumed.
+unsafe fn scan_narrow_buffer_with_session(
     input: &[u8],
     directives: &[ScanDirective],
     ap: *mut c_void,
 ) -> Option<c_int> {
-    if !directives.iter().any(
-        |directive| matches!(directive, ScanDirective::Spec(spec) if spec.argument_index.is_some()),
-    ) {
+    let needs_session = directives.iter().any(|directive| {
+        let ScanDirective::Spec(spec) = directive else {
+            // Keep format errors ordered with earlier conversions and failures.
+            return matches!(directive, ScanDirective::InvalidBitWidth);
+        };
+        spec.legacy_alloc
+            || spec.argument_index.is_some()
+            || (spec.length == LengthMod::L
+                && (spec.writes_char_buffer() || spec.writes_string_buffer()))
+    });
+    if !needs_session {
         return None;
     }
 
@@ -17348,7 +17738,9 @@ unsafe fn scan_narrow_positional_buffer(
         }
     };
     let error = writer.error.unwrap_or_else(|| {
-        if session.encoding_error() {
+        if session.invalid_bit_width() {
+            errno::EINVAL
+        } else if session.encoding_error() {
             errno::EILSEQ
         } else {
             // SAFETY: the current thread owns its errno slot.
@@ -17358,7 +17750,7 @@ unsafe fn scan_narrow_positional_buffer(
     let result = if writer.allocation_failure || (summary.input_failure && summary.count == 0) {
         libc::EOF
     } else {
-        summary.count
+        writer.assigned_count(summary.count)
     };
     drop(writer);
     // SAFETY: preserve the scan's errno across partial-field cleanup.
@@ -17391,25 +17783,19 @@ fn scanf_directives(
         return None;
     }
     let fmt_bytes = unsafe { std::slice::from_raw_parts(format.cast::<u8>(), fmt_len) };
-    let wide_input = wide_locale.is_some();
-    let mut directives = if let Some(locale) = wide_locale {
-        frankenlibc_core::stdio::scanf::parse_scanf_format_wide_with_space(fmt_bytes, &|wc| {
-            locale.wide_is_space(wc)
-        })
+    Some(if let Some(locale) = wide_locale {
+        parse_scanf_format_with_dialect::<true, _>(
+            fmt_bytes,
+            &|wc| locale.wide_is_space(wc),
+            dialect,
+        )
     } else {
-        parse_scanf_format(fmt_bytes)
-    };
-    if wide_input || dialect == ScanfDialect::C23 {
-        // Keep the input and dialect flags on this call's directives: a nested
-        // scan must not change the outer call's prefix or whitespace policy.
-        for dir in directives.as_mut_slice() {
-            if let ScanDirective::Spec(spec) = dir {
-                spec.wide_input = wide_input;
-                spec.binary_prefix = dialect == ScanfDialect::C23;
-            }
-        }
-    }
-    Some(directives)
+        parse_scanf_format_with_dialect::<false, _>(
+            fmt_bytes,
+            &frankenlibc_core::string::wchar::iswspace,
+            dialect,
+        )
+    })
 }
 
 /// Read only when the active directive needs input. A short read is not EOF,
@@ -17495,7 +17881,9 @@ unsafe fn scan_narrow_stream(
         }
     };
     let mut input_failure = summary.input_failure;
-    let mut error = writer.error.unwrap_or(if session.encoding_error() {
+    let mut error = writer.error.unwrap_or(if session.invalid_bit_width() {
+        errno::EINVAL
+    } else if session.encoding_error() {
         errno::EILSEQ
     } else {
         scan_errno
@@ -17520,7 +17908,7 @@ unsafe fn scan_narrow_stream(
     let result = if writer.allocation_failure || (input_failure && summary.count == 0) {
         libc::EOF
     } else {
-        summary.count
+        writer.assigned_count(summary.count)
     };
     drop(writer);
     drop(_lock);
@@ -17648,7 +18036,7 @@ pub unsafe extern "C" fn sscanf(s: *const c_char, format: *const c_char, mut arg
     // SAFETY: the untouched Rust variadic state has the C va_list layout used
     // by the FILE path; all scanf destination arguments are pointers.
     if let Some(result) = unsafe {
-        scan_narrow_positional_buffer(
+        scan_narrow_buffer_with_session(
             input,
             directives.as_slice(),
             std::ptr::addr_of_mut!(args).cast(),
@@ -17879,7 +18267,7 @@ pub(crate) unsafe fn vsscanf_with_dialect(
         return libc::EOF;
     };
     // SAFETY: `ap` is the caller's live, unconsumed va_list.
-    if let Some(result) = unsafe { scan_narrow_positional_buffer(input, directives.as_slice(), ap) }
+    if let Some(result) = unsafe { scan_narrow_buffer_with_session(input, directives.as_slice(), ap) }
     {
         runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, result == libc::EOF);
         return result;
@@ -18362,6 +18750,11 @@ pub(crate) unsafe fn vscanf_write_one(
                     unsafe { *(dest as *mut i64) = *n as i64 };
                 }
             }
+            LengthMod::Z | LengthMod::T => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<isize>()) {
+                    unsafe { *(dest as *mut isize) = *n as isize };
+                }
+            }
             _ => {
                 if scanf_hardened_scalar_writable(dest, std::mem::size_of::<c_int>()) {
                     unsafe { *(dest as *mut c_int) = *n as c_int };
@@ -18762,6 +19155,13 @@ pub unsafe extern "C-unwind" fn freopen(
             }
             crate::wchar_abi::unregister_open_wmemstream(id);
         }
+        // freopen bypasses the ordinary flush helper while replacing the
+        // registry entry. Drain wide output before detaching its source batch;
+        // zero caller keeps this internal reopen phase non-cancelling.
+        if old.fd() >= 0 {
+            // SAFETY: the reopen operation exclusively holds the old stream.
+            let _ = unsafe { flush_wide_stream_for_caller(old, 0) };
+        }
         let pending = old.prepare_close();
         let old_fd = old.fd();
         if !pending.is_empty() && old_fd >= 0 {
@@ -19064,22 +19464,25 @@ unsafe fn getdelim_fill_stream(
     delim_byte: u8,
     buf: &mut Vec<u8>,
     caller: usize,
-) {
+) -> Result<(), std::collections::TryReserveError> {
     // GNU line input stops on an existing error, even when ungetc or scanf
     // left readable bytes. Check before read_until_delim consumes that input;
     // clearerr must leave it available to the next successful read.
     if s.is_error() {
-        return;
+        return Ok(());
     }
     let io_caller = stream_io_caller(s, caller);
     loop {
-        match s.read_until_delim(delim_byte, &mut *buf) {
+        match s.read_until_delim(delim_byte, &mut *buf)? {
             ReadUntil::Found | ReadUntil::Eof => break,
             ReadUntil::NeedRefill => {
                 if s.is_eof() || s.is_error() {
                     break;
                 }
                 if s.buffer_capacity() == 0 {
+                    // Reserve before the syscall so ENOMEM does not consume
+                    // a byte that cannot be retained in the partial line.
+                    buf.try_reserve(1)?;
                     // Unbuffered fd stream: read a byte directly.
                     let mut b = [0u8; 1];
                     let fd = s.fd();
@@ -19098,12 +19501,13 @@ unsafe fn getdelim_fill_stream(
                         s.set_error();
                         break;
                     }
-                } else if unsafe { refill_stream(s, caller) } <= 0 {
+                } else if unsafe { refill_stream(s, caller) }? <= 0 {
                     break;
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// The capacity is an input only when the caller supplied a buffer. In the
@@ -19120,14 +19524,34 @@ unsafe fn getdelim_capacity(buffer: *mut c_char, capacity: *const usize) -> usiz
     }
 }
 
+/// Report allocation failure without turning a partial line into success.
+///
+/// # Safety
+/// `stream` is live and its explicit FILE lock is held; no StreamCell lock
+/// may be held because set_stream_error acquires that lock itself.
+unsafe fn getdelim_alloc_failed(stream: *mut c_void) -> isize {
+    // SAFETY: the caller holds the live stream's explicit lock.
+    unsafe {
+        set_stream_error(stream);
+        set_abi_errno(errno::ENOMEM);
+    }
+    -1
+}
+
 /// Shared getdelim tail: (re)allocate `*lineptr` to fit `buf` + NUL, copy, NUL-terminate.
 /// Returns the line length, or -1 (empty read / ENOMEM). No observe/membrane — the caller
 /// handles telemetry (the fast path skips it).
 ///
 /// # Safety
 /// `lineptr`/`n` are valid getdelim out-params; `*lineptr` (if non-null) was
-/// returned by a compatible allocator entrypoint.
-unsafe fn getdelim_finish(buf: &[u8], lineptr: *mut *mut c_char, n: *mut usize) -> isize {
+/// returned by a compatible allocator entrypoint. The live stream's explicit
+/// FILE lock is held, and no StreamCell lock is held.
+unsafe fn getdelim_finish(
+    buf: &[u8],
+    lineptr: *mut *mut c_char,
+    n: *mut usize,
+    stream: *mut c_void,
+) -> isize {
     if buf.is_empty() {
         return -1;
     }
@@ -19142,8 +19566,8 @@ unsafe fn getdelim_finish(buf: &[u8], lineptr: *mut *mut c_char, n: *mut usize) 
         // and unknown host pointers through their matching ownership path.
         let new_buf = unsafe { crate::malloc_abi::realloc(current_buf.cast(), new_size) };
         if new_buf.is_null() {
-            unsafe { set_abi_errno(errno::ENOMEM) };
-            return -1;
+            // SAFETY: the caller holds only the explicit FILE lock.
+            return unsafe { getdelim_alloc_failed(stream) };
         }
         unsafe { *lineptr = new_buf.cast() };
         unsafe { *n = new_size };
@@ -19199,9 +19623,12 @@ pub(crate) unsafe fn getdelim_for_caller(
         let buf = &mut scratch.0;
         buf.clear();
         // SAFETY: ST-gated + gen-valid ⇒ unique &mut for this call.
-        unsafe { getdelim_fill_stream(&mut *p, delim_byte, buf, caller) };
+        if unsafe { getdelim_fill_stream(&mut *p, delim_byte, buf, caller) }.is_err() {
+            // SAFETY: the explicit FILE lock is held, with no StreamCell lock.
+            return unsafe { getdelim_alloc_failed(stream) };
+        }
         mirror_raw_cached(stream, p);
-        return unsafe { getdelim_finish(buf, lineptr, n) };
+        return unsafe { getdelim_finish(buf, lineptr, n, stream) };
     }
     // MT-safe cell-cache fast path (see fgets): the ST cache above is `__libc_single_threaded`-
     // gated, so a threaded getline/getdelim loop otherwise pays the registry map lock +
@@ -19215,8 +19642,15 @@ pub(crate) unsafe fn getdelim_for_caller(
             let buf = &mut scratch.0;
             buf.clear();
             // SAFETY: the cell lock gives unique access to this stream for the fill's duration.
-            unsafe { getdelim_fill_stream(&mut s, delim_byte, buf, caller) };
-            return unsafe { getdelim_finish(buf, lineptr, n) };
+            let filled = unsafe { getdelim_fill_stream(&mut s, delim_byte, buf, caller) };
+            // The error path reacquires the cell to publish the FILE error
+            // flag. Retain the explicit FILE lock, but release this borrow.
+            drop(s);
+            if filled.is_err() {
+                // SAFETY: the explicit FILE lock is still held.
+                return unsafe { getdelim_alloc_failed(stream) };
+            }
+            return unsafe { getdelim_finish(buf, lineptr, n, stream) };
         }
     }
 
@@ -19300,6 +19734,13 @@ pub(crate) unsafe fn getdelim_for_caller(
             return -1;
         }
         loop {
+            // Reserve before invoking the callback-aware reader: allocation
+            // failure must leave its next byte and pushback state unread.
+            if buf.try_reserve(1).is_err() {
+                runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, true);
+                // SAFETY: no StreamCell lock is held; the FILE lock is live.
+                return unsafe { getdelim_alloc_failed(stream) };
+            }
             let byte = unsafe { fgetc_for_caller(stream, caller) };
             if byte == libc::EOF {
                 break;
@@ -19309,12 +19750,12 @@ pub(crate) unsafe fn getdelim_for_caller(
                 break;
             }
         }
-        return unsafe { getdelim_finish(buf, lineptr, n) };
+        return unsafe { getdelim_finish(buf, lineptr, n, stream) };
     }
 
     // Read the whole line under the stream's OWN lock + the policy decision above (bulk
     // read_until_delim, not per-char fgetc; the ABI layer owns descriptor refill).
-    {
+    let filled = {
         let Some(cell) = stream_cell(id) else {
             runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, true);
             return -1;
@@ -19340,10 +19781,15 @@ pub(crate) unsafe fn getdelim_for_caller(
             stream_cell_cache_store(stream, &cell);
         }
         // SAFETY: `s` uniquely borrowed under the stream lock.
-        unsafe { getdelim_fill_stream(s, delim_byte, buf, caller) };
+        unsafe { getdelim_fill_stream(s, delim_byte, buf, caller) }
+    };
+    if filled.is_err() {
+        runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, true);
+        // SAFETY: the StreamCell guard was dropped; the FILE lock is held.
+        return unsafe { getdelim_alloc_failed(stream) };
     }
 
-    let r = unsafe { getdelim_finish(buf, lineptr, n) };
+    let r = unsafe { getdelim_finish(buf, lineptr, n, stream) };
     runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, r < 0);
     r
 }
@@ -20104,12 +20550,16 @@ pub unsafe extern "C-unwind" fn popen(command: *const c_char, typ: *const c_char
 /// Returns the child's exit status, or -1 on error.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn pclose(stream: *mut c_void) -> c_int {
-    if stream.is_null() || ACTIVE_POPEN_COUNT.load(Ordering::Acquire) == 0 {
+    if stream.is_null() {
         unsafe { set_abi_errno(errno::EINVAL) };
         return -1;
     }
 
     let id = canonical_stream_id(stream);
+    #[cfg(not(feature = "standalone"))]
+    if let Some(rc) = unsafe { close_host_stream(stream, id) } {
+        return rc;
+    }
     let is_process_stream = {
         let pids = lock_popen_pids();
         pids.contains_key(id)
@@ -20824,18 +21274,19 @@ unsafe fn cookie_buffer_write(id: usize, stream: &mut StreamGuard<'_>, bytes: &[
         return bytes.len();
     }
 
-    // Only the private snprintf hook can receive a borrowed span. It copies
-    // into the bounded destination synchronously and invokes no user code, so
-    // even a huge callback fwrite needs no full-size intermediate allocation.
+    // The private snprintf hook invokes no user code, so it can keep the
+    // private stream lock while copying into its bounded destination.
     let (flush_length, flushed) = if bounded_printf {
         let flush_data = result.flush_data;
         let length = flush_data.len();
         let written = unsafe { cookie_write_once(id, &flush_data) };
         (length, written)
     } else {
-        // End the mutable stream borrow before releasing its mutex. The
-        // callback owns a stable input span even if it reenters this FILE.
-        let flush_data = result.flush_data.into_owned();
+        // WriteResult borrows only the caller's input, never the stream's
+        // private buffer. An owned combined prefix is already independent.
+        // Either span stays live across callback reentry without duplicating
+        // a potentially huge direct write solely to release the stream lock.
+        let flush_data = result.flush_data;
         let length = flush_data.len();
         let written = stream.with_callback(|| unsafe { cookie_write_once(id, &flush_data) });
         (length, written)
@@ -22150,15 +22601,16 @@ fn is_standard_sentinel_id(id: usize) -> bool {
 /// safe, i.e. glibc does not leave a dangling standard handle behind either.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub extern "C" fn fcloseall() -> c_int {
-    // Flush all open streams by passing NULL to fflush (POSIX semantics).
-    unsafe { fflush(std::ptr::null_mut()) };
+    // A failed flush can consume its pending bytes. Later closes may succeed,
+    // so retain its result and errno while still retiring every owned stream.
+    let flushed = unsafe { fflush(std::ptr::null_mut()) };
+    let mut error = (flushed != 0).then(|| unsafe { *crate::errno_abi::__errno_location() });
 
     let ids: Vec<usize> = {
         let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
         sorted_stream_ids(&reg)
     };
 
-    let mut overall_rc = 0;
     for id in ids {
         // Already flushed above, and unregistering one would turn its sentinel
         // into a fake `FILE *` for every later standard-stream call.
@@ -22170,10 +22622,16 @@ pub extern "C" fn fcloseall() -> c_int {
         // not round-trip are skipped above.
         let rc = unsafe { fclose(id as *mut c_void) };
         if rc != 0 {
-            overall_rc = libc::EOF;
+            let close_error = unsafe { *crate::errno_abi::__errno_location() };
+            error.get_or_insert(close_error);
         }
     }
-    overall_rc
+    if let Some(error) = error {
+        unsafe { set_abi_errno(error) };
+        libc::EOF
+    } else {
+        0
+    }
 }
 
 // ===========================================================================
@@ -22796,9 +23254,10 @@ pub unsafe extern "C-unwind" fn fgetln(stream: *mut c_void, len: *mut usize) -> 
 /// output buffered on `stream`. Returns 0 on success, EOF (`-1`) with
 /// `EBADF` when `stream` is NULL.
 ///
-/// Delegates to `glibc_internal_abi::__fpurge`, which discards buffered
-/// input/output on owned native streams (unregistered host `FILE` streams
-/// are left untouched).
+/// Delegates to `glibc_internal_abi::__fpurge`. That uses the owning
+/// provider's GNU `__fpurge` operation for a live stream and discards
+/// buffered input or output on owned native streams. Unregistered host
+/// `FILE` streams are left untouched.
 ///
 /// # Safety
 ///
@@ -22810,7 +23269,7 @@ pub unsafe extern "C-unwind" fn fpurge(stream: *mut c_void) -> c_int {
         unsafe { set_abi_errno(libc::EBADF) };
         return -1;
     }
-    // SAFETY: `stream` is a non-NULL caller-supplied `FILE *`.
+    // SAFETY: `stream` is a non-NULL caller-supplied live `FILE *`.
     unsafe { crate::glibc_internal_abi::__fpurge(stream) };
     0
 }

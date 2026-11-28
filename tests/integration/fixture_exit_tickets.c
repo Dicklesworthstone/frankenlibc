@@ -61,6 +61,40 @@ static void verify_provider(void *symbol) {
     CHECK(dladdr(symbol,&info)&&stat(p,&a)==0&&stat(info.dli_fname,&b)==0);
     CHECK(a.st_dev==b.st_dev&&a.st_ino==b.st_ino);
 }
+/* quick_exit never flushes stdio. Emit the trace directly so the parent
+   observes callback order and a recursive exit's final status. */
+typedef int (*quick_registration)(void (*)(void),void *);
+static quick_registration quick_reg;
+static void (*quick_quit)(int);
+static void quick_a(void) { CHECK(write(1,"A",1)==1); }
+static void quick_b(void) { CHECK(write(1,"B",1)==1); }
+static void quick_c(void) { CHECK(write(1,"C",1)==1); }
+static void quick_insert(void) {
+    CHECK(write(1,"I",1)==1);
+    CHECK(quick_reg(quick_c,&tag_b)==0);
+}
+static void quick_recursive(void) {
+    CHECK(write(1,"R",1)==1);
+    quick_quit(17);
+}
+static void normal_marker(void) { CHECK(write(1,"N",1)==1); }
+static void quick_case(const char *kind) {
+    quick_reg=(quick_registration)dlsym(RTLD_DEFAULT,"__cxa_at_quick_exit");
+    quick_quit=(void (*)(int))dlsym(RTLD_DEFAULT,"quick_exit");
+    CHECK(quick_reg && quick_quit);
+    verify_provider((void *)quick_reg);verify_provider((void *)quick_quit);
+    CHECK(atexit(normal_marker)==0);
+    CHECK(at_quick_exit(quick_a)==0);
+    CHECK(quick_reg(quick_b,&tag_a)==0);
+    CHECK(quick_reg(quick_c,&tag_b)==0);
+    if (!strcmp(kind,"quick-insert")) CHECK(at_quick_exit(quick_insert)==0);
+    else if (!strcmp(kind,"quick-recursive")) CHECK(at_quick_exit(quick_recursive)==0);
+    else if (!strcmp(kind,"quick-finalize")) { fin(&tag_a); fin(&tag_a); }
+    else if (!strcmp(kind,"quick-finalize-all")) fin(NULL);
+    else if (!strcmp(kind,"quick-normal")) quit(23);
+    else CHECK(0);
+    quick_quit(23);
+}
 int main(int argc,char **argv) {
     CHECK(argc==3);
     void *host=dlopen("libc.so.6",RTLD_NOW|RTLD_LOCAL);CHECK(host);
@@ -70,8 +104,9 @@ int main(int argc,char **argv) {
     quit=(void (*)(int))dlsym(!strcmp(argv[2],"host")?host:RTLD_DEFAULT,"exit");
     CHECK(reg&&fin&&on&&quit);
     verify_provider((void *)reg);verify_provider((void *)fin);verify_provider((void *)on);
-    CHECK(atexit(last)==0);
     const char *kind=argv[1];
+    if (!strncmp(kind,"quick-",6)) { quick_case(kind); CHECK(0); }
+    CHECK(atexit(last)==0);
     if(!strcmp(kind,"registration-stress") || !strcmp(kind,"concurrent-finalize")) {
         stress=1;expected="";
         parallel(register_many);

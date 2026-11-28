@@ -94,6 +94,45 @@ static EXIT_HANDLERS: std::sync::Mutex<ExitHandlerRegistry> =
     std::sync::Mutex::new(ExitHandlerRegistry::new());
 static NEXT_EXIT_TICKET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
+struct QuickExitHandler {
+    func: unsafe extern "C" fn(),
+    // Opaque DSO identity. No pointer into the object is dereferenced here.
+    dso: usize,
+}
+
+static QUICK_EXIT_HANDLERS: std::sync::Mutex<Vec<QuickExitHandler>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(super) fn register_quick(func: unsafe extern "C" fn(), dso: *mut c_void) -> c_int {
+    let mut handlers = QUICK_EXIT_HANDLERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if handlers.try_reserve(1).is_err() {
+        // SAFETY: set the calling thread's ABI errno after allocation failure.
+        unsafe { set_abi_errno(libc::ENOMEM) };
+        return -1;
+    }
+    handlers.push(QuickExitHandler {
+        func,
+        dso: dso as usize,
+    });
+    0
+}
+
+pub(super) fn run_quick_handlers() {
+    loop {
+        let entry = QUICK_EXIT_HANDLERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop();
+        let Some(entry) = entry else { return };
+        // SAFETY: the registering caller supplied a live callback. A single
+        // entry is claimed before invocation so recursive quick_exit can take
+        // the next entry, including registrations made by this callback.
+        unsafe { (entry.func)() };
+    }
+}
+
 fn invoke_exit_handler(handler: ExitHandler, status: c_int) {
     match handler {
         ExitHandler::Atexit(func) => func(),
@@ -281,6 +320,12 @@ pub(crate) fn finalize_cxa_handlers(dso: *mut c_void) {
     // its handlers until the destructor pass finishes, then withdraw all of
     // them before the loader can unmap the object. NULL preserves process
     // registrations, matching GNU __cxa_finalize's lifecycle contract.
+    // GNU finalization discards the matching quick-exit callbacks without
+    // invoking them. Do this after destructors, which may register new ones.
+    QUICK_EXIT_HANDLERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|entry| !dso.is_null() && entry.dso != dso as usize);
     crate::pthread_abi::unregister_atfork(dso);
 }
 

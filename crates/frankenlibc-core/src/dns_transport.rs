@@ -97,7 +97,7 @@ impl From<&ResolverConfig> for LookupConfig {
             ndots: config.ndots,
             defnames: true,
             dnsrch: true,
-            no_tld_query: false,
+            no_tld_query: config.no_tld_query.unwrap_or(false),
         }
     }
 }
@@ -565,6 +565,11 @@ fn address_answer(
             qtype::A | qtype::AAAA => return Err(QueryError::InvalidResponse),
             _ => continue,
         };
+        // RFC 2181 section 8. Normalize before taking the minimum across
+        // a CNAME chain or address families, as a high-bit TTL forbids caching.
+        if record.ttl > i32::MAX as u32 {
+            record.ttl = 0;
+        }
         records.push(AddressRecord {
             owner: name,
             target,
@@ -644,7 +649,36 @@ pub fn query(
     timeout: Duration,
     options: QueryOptions,
 ) -> Result<QueryReply, QueryError> {
-    query_with_exchange(hostname, record_type, timeout, options, |wire, deadline| {
+    query_with_hostent_metadata(hostname, record_type, server, timeout, options, None)
+}
+
+/// Extra outputs for the legacy hostent APIs. Only a successful address
+/// response publishes metadata, so a failed search suffix cannot supply it.
+#[derive(Debug)]
+pub struct HostentMetadata {
+    pub aliases: Vec<Vec<u8>>,
+    pub ttl: u32,
+}
+
+impl Default for HostentMetadata {
+    fn default() -> Self {
+        Self {
+            aliases: Vec::new(),
+            ttl: i32::MAX as u32,
+        }
+    }
+}
+
+/// Query one server and optionally retain the validated hostent aliases and TTL.
+pub fn query_with_hostent_metadata(
+    hostname: &[u8],
+    record_type: u16,
+    server: SocketAddr,
+    timeout: Duration,
+    options: QueryOptions,
+    metadata: Option<&mut HostentMetadata>,
+) -> Result<QueryReply, QueryError> {
+    exchange_host_query(hostname, record_type, timeout, options, metadata, |wire, deadline| {
         if options.no_aaaa && record_type == qtype::AAAA {
             let translated = raw::no_aaaa_query(wire).ok_or(QueryError::InvalidQuery)?;
             let packet = exchange_until(
@@ -667,11 +701,26 @@ pub fn query(
     })
 }
 
+#[cfg(test)]
 fn query_with_exchange<F>(
     hostname: &[u8],
     record_type: u16,
     timeout: Duration,
     options: QueryOptions,
+    exchange: F,
+) -> Result<QueryReply, QueryError>
+where
+    F: FnMut(&[u8], Instant) -> Result<Vec<u8>, QueryError>,
+{
+    exchange_host_query(hostname, record_type, timeout, options, None, exchange)
+}
+
+fn exchange_host_query<F>(
+    hostname: &[u8],
+    record_type: u16,
+    timeout: Duration,
+    options: QueryOptions,
+    metadata: Option<&mut HostentMetadata>,
     mut exchange: F,
 ) -> Result<QueryReply, QueryError>
 where
@@ -732,7 +781,28 @@ where
             &mut ttl_limit,
             &mut canonical_name,
         )? {
-            AddressAnswer::Complete(reply) => return Ok(reply),
+            AddressAnswer::Complete(reply) => {
+                if let Some(metadata) = metadata
+                    && let Some(ttl) = reply.records.iter().map(|record| record.ttl).min()
+                {
+                    metadata.ttl = metadata.ttl.min(ttl);
+                    metadata.aliases.clear();
+                    // Each name preceding the terminal owner was reached by a
+                    // validated CNAME, potentially in a previous packet.
+                    for owner in visited.iter().take(visited.len() - 1) {
+                        let mut end = 0;
+                        while owner[end] != 0 {
+                            end += usize::from(owner[end]) + 1;
+                        }
+                        if let Some(alias) = ptr_hostname(&owner[..=end])
+                            && !alias.eq_ignore_ascii_case(&canonical_name)
+                        {
+                            metadata.aliases.push(alias);
+                        }
+                    }
+                }
+                return Ok(reply);
+            }
             AddressAnswer::Follow(next) => {
                 // Already validated, uncompressed wire name. Re-encode without
                 // a presentation round trip so embedded dots/NULs retain their
@@ -1095,8 +1165,21 @@ where
 pub fn reverse_with_config<F>(
     address: IpAddr,
     config: &raw::Config,
-    mut query: F,
+    query: F,
 ) -> Result<Vec<u8>, ResolveError>
+where
+    F: FnMut(&[u8], u16, SocketAddr, Duration, bool, bool) -> Result<QueryReply, QueryError>,
+{
+    reverse_with_ttl(address, config, query).map(|(name, _)| name)
+}
+
+/// The validated PTR target and its TTL, bounded by any CNAMEs followed
+/// to reach it. NSS cache consumers need both from the same DNS exchange.
+pub fn reverse_with_ttl<F>(
+    address: IpAddr,
+    config: &raw::Config,
+    mut query: F,
+) -> Result<(Vec<u8>, u32), ResolveError>
 where
     F: FnMut(&[u8], u16, SocketAddr, Duration, bool, bool) -> Result<QueryReply, QueryError>,
 {
@@ -1131,7 +1214,9 @@ where
                         // The first owner-bound IN/PTR is authoritative for
                         // this result. Do not salvage an invalid first target
                         // by accepting a later one: glibc reports no name.
-                        return ptr_hostname(&record.rdata).ok_or(ResolveError::NotFound);
+                        return ptr_hostname(&record.rdata)
+                            .map(|name| (name, record.ttl))
+                            .ok_or(ResolveError::NotFound);
                     }
                     return Err(ResolveError::NotFound);
                 }
@@ -2528,27 +2613,26 @@ mod tests {
     fn canonical_name_survives_cross_packet_alias_followup() {
         let config = ResolverConfig::default();
         let mut calls = 0;
+        let mut metadata = HostentMetadata::default();
         let result = resolve_with_canonical(
             b"alias.test.",
             false,
             true,
             &config,
             |owner, kind, _, _, _, _| {
-                query_with_exchange(
+                exchange_host_query(
                     owner,
                     kind,
                     Duration::from_secs(1),
                     QueryOptions::default(),
+                    Some(&mut metadata),
                     |sent, _| {
                         calls += 1;
                         let records = if calls == 1 {
-                            vec![rr(
-                                &[0xc0, 12],
-                                qtype::CNAME,
-                                1,
-                                60,
-                                &name(b"v6-canonical.test"),
-                            )]
+                            vec![
+                                rr(&[0xc0, 12], qtype::CNAME, 1, 19, &name(b"middle.test")),
+                                rr(&name(b"middle.test"), qtype::CNAME, 1, 37, &name(b"v6-canonical.test")),
+                            ]
                         } else {
                             assert_eq!(calls, 2);
                             vec![rr(
@@ -2566,6 +2650,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(calls, 2);
+        assert_eq!(metadata.ttl, 19);
+        assert_eq!(metadata.aliases, [b"alias.test".to_vec(), b"middle.test".to_vec()]);
         assert_eq!(result.canonical_name, b"v6-canonical.test");
         assert_eq!(result.addresses.ipv6, [Ipv6Addr::LOCALHOST]);
     }
@@ -2645,6 +2731,28 @@ mod tests {
             reply.records[0].as_ipv4(),
             Some(Ipv4Addr::new(192, 0, 2, 7))
         );
+    }
+
+    #[test]
+    fn high_bit_ttl_on_a_cname_or_address_prevents_caching() {
+        for (alias_ttl, address_ttl) in [(0x8000_0000, 31), (31, u32::MAX)] {
+            let mut metadata = HostentMetadata::default();
+            let reply = exchange_host_query(
+                b"alias.test",
+                qtype::A,
+                Duration::from_secs(1),
+                QueryOptions::default(),
+                Some(&mut metadata),
+                |sent, _| {
+                    Ok(response_with_records(sent, &[
+                        rr(&[0xc0, 12], qtype::CNAME, 1, alias_ttl, &name(b"host.test")),
+                        rr(&name(b"host.test"), qtype::A, 1, address_ttl, &[192, 0, 2, 3]),
+                    ]))
+                },
+            ).unwrap();
+            assert_eq!(reply.records[0].ttl, 0);
+            assert_eq!(metadata.ttl, 0);
+        }
     }
 
     #[test]

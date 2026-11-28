@@ -208,6 +208,10 @@ fn global_raw_send_rejects_invalid_output_before_socket_activity() {
 }
 #[test]
 fn global_tls_addresses_are_distinct_and_stable_across_threads() {
+    // Allocate the parent's state before spawning: all three owners must be
+    // alive together. Addresses from exited workers may legitimately be reused.
+    // SAFETY: this accessor returns the current thread's stable resolver state.
+    let parent_address = unsafe { __res_state() } as usize;
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
     let workers: Vec<_> = (0..2)
         .map(|_| {
@@ -222,13 +226,22 @@ fn global_tls_addresses_are_distinct_and_stable_across_threads() {
         })
         .collect();
     barrier.wait();
+    // Both workers retain their state while waiting at the second barrier.
+    // Defer assertions until after releasing and joining them so a failure
+    // cannot strand a live worker on the barrier.
+    let overlapping_parent_address = unsafe { __res_state() } as usize;
     barrier.wait();
     let addresses: Vec<_> = workers
         .into_iter()
         .map(|worker| worker.join().unwrap())
         .collect();
+    assert_ne!(parent_address, 0);
+    assert_eq!(overlapping_parent_address, parent_address);
+    assert_eq!(unsafe { __res_state() } as usize, parent_address);
+    assert_ne!(addresses[0], 0);
+    assert_ne!(addresses[1], 0);
     assert_ne!(addresses[0], addresses[1]);
-    assert!(!addresses.contains(&(unsafe { __res_state() } as usize)));
+    assert!(!addresses.contains(&parent_address));
 }
 
 type Getaddrinfo = unsafe extern "C" fn(
@@ -549,6 +562,9 @@ fn global_host_lookup_legacy_and_reverse_share_public_state() {
             ]
         );
     }
+    for (index, api) in host_apis().into_iter().enumerate() {
+        check_direct_dns_ptr_provider(api, index == 0);
+    }
 }
 
 #[test]
@@ -826,7 +842,7 @@ fn global_host_lookup_refreshes_files_and_environment_until_caller_override() {
     // restore automatic refresh after the previous state is closed.
     write_config("original.invalid");
     unsafe { *pointer.cast::<State>() = State::zeroed() };
-    let _cleanup = ApiCleanup(pointer, api.close);
+    let cleanup = ApiCleanup(pointer, api.close);
     assert_eq!(hostname_ipv4(api, c"refresh"), Ok([203, 0, 113, 63]));
     unsafe { *(*pointer.cast::<State>()).dnsrch[0] = b'x' as libc::c_char };
     write_config("must-not-replace-pointee.invalid");
@@ -840,6 +856,43 @@ fn global_host_lookup_refreshes_files_and_environment_until_caller_override() {
             b"refresh.caller.invalid".to_vec(),
             b"refresh.original.invalid".to_vec(),
             b"refresh.xriginal.invalid".to_vec(),
+        ]
+    );
+    drop(cleanup);
+
+    // An implicitly initialized state with no-reload keeps its original
+    // search suffix and search policy even after the file is replaced.
+    let server = HostServer::new(|query| host_reply(query, 3, 0));
+    std::fs::write(
+        &path,
+        b"nameserver 127.0.0.1\nsearch pinned.invalid\noptions no-reload attempts:1\n",
+    )
+    .unwrap();
+    // SAFETY: isolated child. The previous state was closed and the DNS
+    // worker does not read the process environment.
+    unsafe {
+        std::env::set_var("RES_OPTIONS", "no-tld-query");
+        std::env::set_var("FRANKENLIBC_DNS_PORT", server.endpoint.port().to_string());
+        *pointer.cast::<State>() = State::zeroed();
+    }
+    let _cleanup = ApiCleanup(pointer, api.close);
+    assert_eq!(hostname_ipv4(api, c"missing"), Err(libc::EAI_NONAME));
+    write_config("updated.invalid");
+    unsafe { std::env::remove_var("RES_OPTIONS") };
+    assert_eq!(hostname_ipv4(api, c"missing"), Err(libc::EAI_NONAME));
+
+    // Explicit reentrant initialization takes a fresh snapshot. With the
+    // option absent, the final absolute lookup of the bare name returns.
+    let result = unsafe { frankenlibc_abi::glibc_internal_abi::__res_ninit(pointer) };
+    assert_eq!(result, 0);
+    assert_eq!(hostname_ipv4(api, c"missing"), Err(libc::EAI_NONAME));
+    assert_eq!(
+        server.finish(),
+        [
+            b"missing.pinned.invalid".to_vec(),
+            b"missing.pinned.invalid".to_vec(),
+            b"missing.updated.invalid".to_vec(),
+            b"missing".to_vec(),
         ]
     );
 }
@@ -900,6 +953,7 @@ fn global_host_canonical_names_match_gnu_for_binary_cname_labels() {
     let cases: Vec<(Vec<&[u8]>, &[u8])> = vec![
         (vec![], b"origin.hostname.invalid"),
         (vec![b"Canonical.test"], b"Canonical.test"),
+        (vec![b"Middle.test", b"Final.test"], b"Final.test"),
         (vec![br"edge\.test"], b"origin.hostname.invalid"),
         (vec![br"zero.a\000b"], b"origin.hostname.invalid"),
         (vec![b"bad.x y"], b"origin.hostname.invalid"),
@@ -914,6 +968,7 @@ fn global_host_canonical_names_match_gnu_for_binary_cname_labels() {
     for (targets, expected) in cases {
         let mut observations = Vec::new();
         for api in host_apis() {
+            let valid_chain = targets.as_slice() == [b"Middle.test".as_slice(), b"Final.test".as_slice()];
             let targets: Vec<Vec<u8>> = targets.iter().map(|name| name.to_vec()).collect();
             let server = HostServer::new(move |query| {
                 let message = DnsMessage::decode(query).unwrap();
@@ -973,6 +1028,15 @@ fn global_host_canonical_names_match_gnu_for_binary_cname_labels() {
                 let first_address = (*(*legacy).h_addr_list).cast::<u8>();
                 assert!(!first_address.is_null());
                 assert_eq!(std::slice::from_raw_parts(first_address, 4), [192, 0, 2, 7]);
+                if valid_chain {
+                    let aliases = (*legacy).h_aliases;
+                    assert!(!aliases.is_null());
+                    assert!(!(*aliases).is_null());
+                    assert_eq!(std::ffi::CStr::from_ptr(*aliases).to_bytes(), b"origin.hostname.invalid");
+                    assert!(!(*aliases.add(1)).is_null());
+                    assert_eq!(std::ffi::CStr::from_ptr(*aliases.add(1)).to_bytes(), b"Middle.test");
+                    assert!((*aliases.add(2)).is_null());
+                }
                 observations.push((canonical, legacy_name));
             }
             assert!(
@@ -982,5 +1046,362 @@ fn global_host_canonical_names_match_gnu_for_binary_cname_labels() {
         }
         assert_eq!(observations[0], observations[1], "targets={targets:?}");
         assert_eq!(observations[1], (expected.to_vec(), expected.to_vec()));
+    }
+    check_direct_dns_forward_provider(host_apis()[0]);
+    check_direct_dns_negative_answers(host_apis()[0]);
+    for (index, api) in host_apis().into_iter().enumerate() {
+        check_direct_dns_tuple_provider(api, index == 0);
+    }
+}
+
+fn check_direct_dns_ptr_provider(api: HostApi, candidate: bool) {
+    use frankenlibc_abi::unistd_abi::{_nss_dns_gethostbyaddr_r, _nss_dns_gethostbyaddr2_r};
+
+    type Reverse = unsafe extern "C" fn(
+        *const c_void,
+        libc::socklen_t,
+        libc::c_int,
+        *mut c_void,
+        *mut libc::c_char,
+        usize,
+        *mut libc::c_int,
+        *mut libc::c_int,
+        *mut i32,
+    ) -> libc::c_int;
+    type Legacy = unsafe extern "C" fn(
+        *const c_void,
+        libc::socklen_t,
+        libc::c_int,
+        *mut c_void,
+        *mut libc::c_char,
+        usize,
+        *mut libc::c_int,
+        *mut libc::c_int,
+    ) -> libc::c_int;
+    let (reverse, legacy): (Reverse, Legacy) = if candidate {
+        (_nss_dns_gethostbyaddr2_r, _nss_dns_gethostbyaddr_r)
+    } else {
+        // SAFETY: the direct GNU DNS providers have these same C signatures.
+        unsafe {
+            (
+                dlsym_oracle::host_fn(c"_nss_dns_gethostbyaddr2_r", _nss_dns_gethostbyaddr2_r as *const ()),
+                dlsym_oracle::host_fn(c"_nss_dns_gethostbyaddr_r", _nss_dns_gethostbyaddr_r as *const ()),
+            )
+        }
+    };
+    let server = HostServer::new(|query| host_reply(query, 0, 0));
+    let _cleanup = configure_host(api, server.endpoint);
+    // A direct provider call must bypass the process's normal hosts policy.
+    assert_eq!(unsafe { (api.select)(c"hosts".as_ptr(), c"files".as_ptr()) }, 0);
+    let ipv4 = [203u8, 0, 113, 77];
+    let ipv6 = "2001:db8::77".parse::<std::net::Ipv6Addr>().unwrap().octets();
+    let loopback = std::net::Ipv6Addr::LOCALHOST.octets();
+    let mut compatible = [0u8; 16];
+    compatible[12..].copy_from_slice(&ipv4);
+    let mapped = std::net::Ipv4Addr::from(ipv4).to_ipv6_mapped().octets();
+    for (af, input, family, address, ceiling) in [
+        (libc::AF_INET, &ipv4[..], libc::AF_INET, &ipv4[..], i32::MAX),
+        (libc::AF_INET6, &ipv6[..], libc::AF_INET6, &ipv6[..], 5),
+        (libc::AF_INET6, &mapped[..], libc::AF_INET, &ipv4[..], -1),
+        (libc::AF_INET6, &compatible[..], libc::AF_INET, &ipv4[..], 5),
+        (libc::AF_INET6, &loopback[..], libc::AF_INET6, &loopback[..], i32::MAX),
+    ] {
+        let mut entry = std::mem::MaybeUninit::<libc::hostent>::uninit();
+        let mut scratch = [0u8; 4096];
+        let (mut error, mut host_error, mut ttl) = (0, -1, ceiling);
+        // SAFETY: all caller objects are live. Read the hostent only on success.
+        unsafe {
+            let status = reverse(
+                input.as_ptr().cast(), input.len() as _, af, entry.as_mut_ptr().cast(),
+                scratch.as_mut_ptr().cast(), scratch.len(), &mut error, &mut host_error, &mut ttl,
+            );
+            let expected_ttl = (ceiling as u32).min(60) as i32;
+            assert_eq!((status, host_error, ttl), (1, 0, expected_ttl));
+            let entry = entry.assume_init();
+            assert_eq!(std::ffi::CStr::from_ptr(entry.h_name).to_bytes(), b"reverse.caller.invalid");
+            assert_eq!((entry.h_addrtype, entry.h_length), (family, address.len() as i32));
+            assert!((*entry.h_aliases).is_null());
+            assert_eq!(std::slice::from_raw_parts((*entry.h_addr_list).cast::<u8>(), address.len()), address);
+            assert!((*entry.h_addr_list.add(1)).is_null());
+        }
+    }
+    for (af, len, capacity, expected) in [
+        (libc::AF_INET, 4, 1, (-2, libc::ERANGE, -1)),
+        (libc::AF_INET, 3, 4096, (-1, libc::EAFNOSUPPORT, -1)),
+        (libc::AF_INET6, 15, 4096, (-1, libc::EAFNOSUPPORT, -1)),
+    ] {
+        let mut scratch = [0xa5u8; 4096];
+        let mut entry = std::mem::MaybeUninit::<libc::hostent>::uninit();
+        let (mut error, mut host_error) = (0, 0);
+        // SAFETY: input and output objects are live and cover their supplied lengths.
+        let status = unsafe {
+            legacy(
+                ipv6.as_ptr().cast(), len, af, entry.as_mut_ptr().cast(),
+                scratch.as_mut_ptr().cast(), capacity, &mut error, &mut host_error,
+            )
+        };
+        assert_eq!((status, error, host_error), expected);
+        if capacity == 1 {
+            assert_eq!(scratch, [0xa5; 4096]);
+        }
+    }
+    let queries = server.finish();
+    assert_eq!(queries.len(), 5, "preflight failures must not issue PTR queries");
+    assert_eq!(queries[0], b"77.113.0.203.in-addr.arpa");
+    assert!(queries[1].ends_with(b".ip6.arpa"));
+    assert_eq!(queries[2], queries[0]);
+    assert_eq!(queries[3], queries[0]);
+    assert!(queries[4].ends_with(b".ip6.arpa"));
+}
+
+fn dual_stack_reply(query: &[u8]) -> Vec<u8> {
+    let kind = DnsMessage::decode(query).unwrap().questions[0].qtype;
+    let mut response = host_reply(query, 3, 0);
+    let address = match kind {
+        1 => vec![192, 0, 2, 17],
+        28 => std::net::Ipv6Addr::LOCALHOST.octets().to_vec(),
+        _ => panic!("expected A or AAAA"),
+    };
+    response[3] = 0x80;
+    response[7] = 1;
+    response.extend_from_slice(&[0xc0, 12]);
+    response.extend_from_slice(&kind.to_be_bytes());
+    response.extend_from_slice(&[0, 1, 0, 0, 0, if kind == 1 { 19 } else { 31 }]);
+    response.extend_from_slice(&(address.len() as u16).to_be_bytes());
+    response.extend_from_slice(&address);
+    response
+}
+
+fn check_direct_dns_forward_provider(api: HostApi) {
+    use frankenlibc_abi::unistd_abi::_nss_dns_gethostbyname3_r;
+
+    let server = HostServer::new(dual_stack_reply);
+    let _cleanup = configure_host(api, server.endpoint);
+    assert_eq!(unsafe { (api.select)(c"hosts".as_ptr(), c"files".as_ptr()) }, 0);
+    for (family, expected, initial_ttl) in [
+        (libc::AF_INET, vec![192u8, 0, 2, 17], -1),
+        (libc::AF_INET6, std::net::Ipv6Addr::LOCALHOST.octets().to_vec(), 7),
+    ] {
+        let mut entry = std::mem::MaybeUninit::<libc::hostent>::uninit();
+        let mut scratch = [0u8; 1024];
+        let (mut error, mut host_error, mut ttl) = (0, -1, initial_ttl);
+        let mut canon = std::ptr::null_mut();
+        // SAFETY: the provider fills independent caller-owned objects. Read
+        // the hostent and its nested pointers only after a successful return.
+        unsafe {
+            assert_eq!(
+                _nss_dns_gethostbyname3_r(
+                    c"forward.provider.invalid.".as_ptr(), family, entry.as_mut_ptr().cast(),
+                    scratch.as_mut_ptr().cast(), scratch.len(), &mut error, &mut host_error,
+                    &mut ttl, &mut canon,
+                ),
+                1
+            );
+            let entry = entry.assume_init();
+            assert_eq!(entry.h_name, canon);
+            assert!(!canon.is_null());
+            assert_eq!(std::ffi::CStr::from_ptr(canon).to_bytes(), b"forward.provider.invalid");
+            assert_eq!(entry.h_addrtype, family);
+            assert_eq!(entry.h_length as usize, expected.len());
+            assert_eq!(std::slice::from_raw_parts((*entry.h_addr_list).cast::<u8>(), expected.len()), expected);
+            assert!((*entry.h_addr_list.add(1)).is_null());
+            assert!((*entry.h_aliases).is_null());
+            let record_ttl = if family == libc::AF_INET { 19 } else { 31 };
+            assert_eq!((ttl, host_error), ((initial_ttl as u32).min(record_ttl) as i32, 0));
+        }
+    }
+    assert_eq!(server.finish(), vec![b"forward.provider.invalid".to_vec(); 2]);
+}
+
+fn check_direct_dns_tuple_provider(api: HostApi, candidate: bool) {
+    use frankenlibc_abi::unistd_abi::_nss_dns_gethostbyname4_r;
+    use std::ffi::{CStr, c_char, c_int};
+
+    #[repr(C)]
+    struct Tuple {
+        next: *mut Tuple,
+        name: *mut c_char,
+        family: c_int,
+        addr: [u32; 4],
+        scopeid: u32,
+    }
+    type Lookup = unsafe extern "C" fn(
+        *const c_char, *mut *mut c_void, *mut c_char, usize,
+        *mut c_int, *mut c_int, *mut i32,
+    ) -> c_int;
+    let lookup: Lookup = if candidate {
+        _nss_dns_gethostbyname4_r
+    } else {
+        unsafe {
+            dlsym_oracle::host_fn(
+                c"_nss_dns_gethostbyname4_r", _nss_dns_gethostbyname4_r as *const (),
+            )
+        }
+    };
+    let server = HostServer::new(dual_stack_reply);
+    let _cleanup = configure_host(api, server.endpoint);
+    assert_eq!(unsafe { (api.select)(c"hosts".as_ptr(), c"files".as_ptr()) }, 0);
+    let name = c"tuples.provider.invalid.";
+    for supplied in [false, true] {
+        let mut first = std::mem::MaybeUninit::<Tuple>::zeroed();
+        let mut head: *mut c_void = if supplied { first.as_mut_ptr().cast() } else { std::ptr::null_mut() };
+        let mut buffer = [0u8; 2048];
+        let (mut error, mut host_error, mut ttl) = (0, 0, i32::MAX);
+        // SAFETY: the head and scratch survive through inspection of every
+        // returned tuple. No pointers are retained across resolver calls.
+        unsafe {
+            assert_eq!(lookup(name.as_ptr(), &mut head, buffer.as_mut_ptr().add(1).cast(),
+                buffer.len() - 1, &mut error, &mut host_error, &mut ttl), 1);
+            assert!(!head.is_null());
+            if supplied {
+                assert_eq!(head, first.as_mut_ptr().cast());
+            }
+            let first = &*head.cast::<Tuple>();
+            assert!(!first.name.is_null());
+            assert_eq!(CStr::from_ptr(first.name).to_bytes(), b"tuples.provider.invalid");
+            assert!(!first.next.is_null());
+            let second = &*first.next;
+            assert!(second.next.is_null());
+            let mut families = Vec::new();
+            for item in [first, second] {
+                families.push(item.family);
+                let bytes = std::slice::from_raw_parts(item.addr.as_ptr().cast::<u8>(), 16);
+                match item.family {
+                    libc::AF_INET => assert_eq!(&bytes[..4], &[192, 0, 2, 17]),
+                    libc::AF_INET6 => assert_eq!(bytes, std::net::Ipv6Addr::LOCALHOST.octets()),
+                    other => panic!("unexpected address family {other}"),
+                }
+                assert_eq!(item.scopeid, 0);
+            }
+            families.sort_unstable();
+            assert_eq!(families, [libc::AF_INET, libc::AF_INET6]);
+            assert_eq!(ttl, 19);
+        }
+    }
+    assert_eq!(server.finish(), vec![b"tuples.provider.invalid".to_vec(); 4]);
+}
+
+fn check_direct_dns_negative_answers(api: HostApi) {
+    use frankenlibc_abi::unistd_abi::{
+        _nss_dns_gethostbyaddr_r, _nss_dns_gethostbyname_r, _nss_dns_gethostbyname4_r,
+    };
+    let server = HostServer::new(|query| host_reply(query, 3, 0));
+    let _cleanup = configure_host(api, server.endpoint);
+    let mut entry = std::mem::MaybeUninit::<libc::hostent>::uninit();
+    let mut buffer = [0u8; 4096];
+    let name = c"absent.provider.invalid.";
+    let address = [192u8, 0, 2, 18];
+    let mut head = std::ptr::null_mut();
+    for operation in 0..3 {
+        let (mut error, mut host_error) = (0, 0);
+        // SAFETY: each operation has valid caller-owned output and scratch
+        // space, so its failure must come from the loopback server's NXDOMAIN.
+        let status = unsafe {
+            match operation {
+                0 => _nss_dns_gethostbyname_r(
+                    name.as_ptr(), entry.as_mut_ptr().cast(), buffer.as_mut_ptr().cast(),
+                    buffer.len(), &mut error, &mut host_error,
+                ),
+                1 => _nss_dns_gethostbyname4_r(
+                    name.as_ptr(), &mut head, buffer.as_mut_ptr().cast(), buffer.len(),
+                    &mut error, &mut host_error, std::ptr::null_mut(),
+                ),
+                _ => _nss_dns_gethostbyaddr_r(
+                    address.as_ptr().cast(), 4, libc::AF_INET, entry.as_mut_ptr().cast(),
+                    buffer.as_mut_ptr().cast(), buffer.len(), &mut error, &mut host_error,
+                ),
+            }
+        };
+        assert_eq!((status, error, host_error), (0, libc::ENOENT, 1));
+    }
+    assert!(head.is_null());
+    let queries = server.finish();
+    assert!(queries.iter().filter(|q| q.as_slice() == b"absent.provider.invalid").count() >= 2);
+    assert!(queries.iter().any(|q| q.as_slice() == b"18.2.0.192.in-addr.arpa"));
+}
+
+#[test]
+fn ipv4_dns_answers_follow_public_sortlist_in_stable_order() {
+    if host_lookup_child("ipv4_dns_answers_follow_public_sortlist_in_stable_order") {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!(
+        "frankenlibc-sortlist-{}.conf",
+        std::process::id(),
+    ));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    std::io::Write::write_all(
+        &mut file,
+        b"sortlist 172.16.0.0 192.0.2.0/255.255.255.128\noptions ndots:5\n",
+    ).unwrap();
+    drop(file);
+    let native = host_apis()[0];
+    // SAFETY: only this child changes its environment, before starting any
+    // server threads. The initialized state belongs to this thread.
+    unsafe {
+        std::env::set_var("FRANKENLIBC_RESOLV_CONF", &path);
+        assert_eq!((native.init)(), 0);
+        let pointer = (native.state)();
+        let state = &*pointer.cast::<State>();
+        let fields = if cfg!(target_endian = "little") { 0x25 } else { 0x5200_0000 };
+        assert_eq!(state.ndots_nsort, fields);
+        assert_eq!(state.sort_list[0].addr.s_addr.to_ne_bytes(), [172, 16, 0, 0]);
+        assert_eq!(state.sort_list[0].mask.to_ne_bytes(), [255, 255, 0, 0]);
+        assert_eq!(state.sort_list[1].addr.s_addr.to_ne_bytes(), [192, 0, 2, 0]);
+        assert_eq!(state.sort_list[1].mask.to_ne_bytes(), [255, 255, 255, 128]);
+        (native.close)(pointer);
+        std::env::set_var("FRANKENLIBC_RESOLV_CONF", "/dev/null");
+    }
+    std::fs::remove_file(path).unwrap();
+
+    let wire = [
+        [192u8, 0, 2, 99], [198, 51, 100, 7], [203, 0, 113, 8],
+        [198, 51, 100, 3], [192, 0, 2, 11],
+    ];
+    for api in host_apis() {
+        let server = HostServer::new(move |query| {
+            let mut response = host_reply(query, 3, 0);
+            response[3] = 0x80;
+            response[7] = wire.len() as u8;
+            for address in wire {
+                response.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                response.extend_from_slice(&address);
+            }
+            response
+        });
+        let _cleanup = configure_host(api, server.endpoint);
+        for (prefix, order) in [
+            (None, [0, 1, 2, 3, 4]),
+            (Some([198u8, 51, 100, 0]), [1, 3, 0, 2, 4]),
+            (Some([192, 0, 2, 0]), [0, 4, 1, 2, 3]),
+        ] {
+            // SAFETY: this child owns the provider's initialized thread state.
+            // No reference to it survives the lookup. Copy each address while
+            // the provider still owns the same successful hostent result.
+            unsafe {
+                let state = &mut *(api.state)().cast::<State>();
+                let count = u32::from(prefix.is_some());
+                state.ndots_nsort = if cfg!(target_endian = "little") {
+                    1 | (count << 4)
+                } else {
+                    (1 << 28) | (count << 24)
+                };
+                if let Some(network) = prefix {
+                    state.sort_list[0].addr.s_addr = u32::from_ne_bytes(network);
+                    state.sort_list[0].mask = u32::from_ne_bytes([255, 255, 255, 0]);
+                }
+                let host = (api.legacy)(c"sorted.example.invalid.".as_ptr()).cast::<libc::hostent>();
+                assert!(!host.is_null());
+                assert_eq!(((*host).h_addrtype, (*host).h_length), (libc::AF_INET, 4));
+                assert!(!(*host).h_addr_list.is_null());
+                for (position, index) in order.into_iter().enumerate() {
+                    let address = *(*host).h_addr_list.add(position);
+                    assert!(!address.is_null());
+                    assert_eq!(*address.cast::<[u8; 4]>(), wire[index]);
+                }
+                assert!((*(*host).h_addr_list.add(wire.len())).is_null());
+            }
+        }
+        assert_eq!(server.finish().len(), 3);
     }
 }

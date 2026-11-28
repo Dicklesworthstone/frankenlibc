@@ -503,7 +503,7 @@ pub unsafe extern "C" fn readdir64(dirp: *mut DIR) -> *mut c_void {
 
 /// POSIX `alphasort` — compare two directory entries by name.
 ///
-/// Implements strcmp semantics on d_name for use with scandir.
+/// Use the calling thread's LC_COLLATE ordering, as required by POSIX.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn alphasort(
     a: *mut *const libc::dirent,
@@ -517,26 +517,19 @@ pub unsafe extern "C-unwind" fn alphasort(
     if da.is_null() || db.is_null() {
         return 0;
     }
-    // Compare d_name fields using strcmp semantics.
-    let na = unsafe { (*da).d_name.as_ptr() };
-    let nb = unsafe { (*db).d_name.as_ptr() };
-
-    let mut i = 0usize;
-    loop {
-        let ca = unsafe { *na.add(i) } as u8;
-        let cb = unsafe { *nb.add(i) } as u8;
-        if ca != cb {
-            return (ca as c_int) - (cb as c_int);
-        }
-        if ca == 0 {
-            return 0;
-        }
-        i += 1;
-        // dirent name is bounded by 256 in libc::dirent
-        if i >= 256 {
-            return 0;
-        }
+    // A scandir entry may be allocated to d_reclen, shorter than the Rust
+    // dirent type. Take raw field addresses without borrowing the full array.
+    let na = unsafe { (&raw const (*da).d_name).cast::<c_char>() };
+    let nb = unsafe { (&raw const (*db).d_name).cast::<c_char>() };
+    const NAME_CAPACITY: usize = 256;
+    if let Some(tables) = crate::locale_abi::named_collate() {
+        let name = |ptr: *const c_char| unsafe {
+            let len = crate::string_abi::strnlen(ptr, NAME_CAPACITY);
+            std::slice::from_raw_parts(ptr.cast::<u8>(), len)
+        };
+        return tables.compare(name(na), name(nb));
     }
+    unsafe { crate::string_abi::strncmp(na, nb, NAME_CAPACITY) }
 }
 
 // ---------------------------------------------------------------------------

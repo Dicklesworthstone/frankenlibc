@@ -152,12 +152,12 @@ if [[ "${READ_ERRORS_ONLY}" -eq 1 || "${WRITE_ERRORS_ONLY}" -eq 1 || "${POPEN_ON
   if [[ "${WRITE_ERRORS_ONLY}" -eq 1 ]]; then
     error_kind=write
     error_mode=write-errors
-    error_cases=60
+    error_cases=78
     error_option=--write-errors
   elif [[ "${POPEN_ONLY}" -eq 1 ]]; then
     error_kind=popen
     error_mode=popen
-    error_cases=24
+    error_cases=33
     error_option=--popen
   elif [[ "${FMEMOPEN_ONLY}" -eq 1 ]]; then
     error_kind=fmemopen

@@ -42,6 +42,7 @@ on:
       - 'crates/frankenlibc-abi/src/unistd_abi.rs'
       - 'crates/frankenlibc-abi/src/io_abi.rs'
       - 'crates/frankenlibc-abi/tests/pthread_stack_abi_test.rs'
+      - 'crates/frankenlibc-abi/tests/pthread_abi_test.rs'
       - 'crates/frankenlibc-abi/tests/pthread_host_thread_handoff_test.rs'
       - 'crates/frankenlibc-abi/tests/pthread_cancel_wait_test.rs'
       - 'crates/frankenlibc-abi/tests/pthread_thread_lifecycle_test.rs'
@@ -53,6 +54,10 @@ on:
       - 'crates/frankenlibc-core/src/signal/**'
       - 'crates/frankenlibc-core/src/syscall/**'
       - 'tests/integration/fixture_pthread.c'
+      - 'tests/integration/fixture_pthread_cancel.c'
+      - 'tests/integration/fixture_pthread_fork_join.c'
+      - 'tests/integration/fixture_clone_native.c'
+      - 'scripts/check_pthread_cancel_native_parity.sh'
       - 'tests/integration/fixture_pthread_once_unwind.cpp'
       - 'scripts/check_pthread_once_unwind.sh'
       - 'tests/integration/fixture_pthread_key_destructors.c'
@@ -186,6 +191,109 @@ jobs:
           if [[ "$FEATURE" != default ]]; then args=(--features "$FEATURE"); fi
           cargo build --release -p frankenlibc-abi --lib "${args[@]}" \
             2>&1 | tee artifacts/signal-waits/build.log
+      - name: Preserve cancellation requests when signal setup is denied
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/signal-waits/sigcancel-setup
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -pthread \
+            tests/integration/fixture_pthread_cancel.c -ldl \
+            -o artifacts/signal-waits/sigcancel-setup/fixture
+          library="$PWD/target/release/libfrankenlibc_abi.so"
+          for setup in query install thread-local; do
+            for mode in strict hardened; do
+              output="artifacts/signal-waits/sigcancel-setup/$mode-$setup"
+              timeout --kill-after=2s 10s env LD_PRELOAD="$library" \
+                FRANKENLIBC_MODE="$mode" FRANKENLIBC_THREAD_NATIVE=1 \
+                FRANKENLIBC_TEST_LIBRARY="$library" \
+                artifacts/signal-waits/sigcancel-setup/fixture native-sigcancel-setup "$setup" \
+                > "$output.out" 2> "$output.err"
+              grep -qx "PASS native-sigcancel-setup $setup" "$output.out"
+              test ! -s "$output.err"
+            done
+          done
+      - name: Join the surviving native thread after fork
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=artifacts/signal-waits/fork-survivor
+          mkdir -p "$out"
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pthread \
+            tests/integration/fixture_pthread_fork_join.c -ldl -o "$out/fixture"
+          timeout --kill-after=2s 35s env -u LD_PRELOAD -u FRANKENLIBC_TEST_LIBRARY \
+            "$out/fixture" > "$out/gnu.out" 2> "$out/gnu.err"
+          grep -qx 'PASS fork survivor join: 4 cases' "$out/gnu.out"
+          test ! -s "$out/gnu.err"
+          library="$PWD/target/release/libfrankenlibc_abi.so"
+          for mode in strict hardened; do
+            timeout --kill-after=2s 35s env LD_PRELOAD="$library" \
+              FRANKENLIBC_MODE="$mode" FRANKENLIBC_THREAD_NATIVE=1 \
+              FRANKENLIBC_TEST_LIBRARY="$library" \
+              "$out/fixture" > "$out/$mode.out" 2> "$out/$mode.err"
+            grep -qx 'PASS fork survivor join: 4 cases' "$out/$mode.out"
+            test ! -s "$out/$mode.err"
+          done
+      - name: Execute public clone callbacks without a host clone provider
+        if: always()
+        env:
+          FEATURE: ${{ matrix.feature }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$PWD/artifacts/signal-waits/clone"
+          mkdir -p "$out"
+          fixture_source=tests/integration/fixture_clone_native.c
+          cflags=(-std=c11 -O2 -Wall -Wextra -Werror -fno-builtin -fno-stack-protector -pthread -Wl,-z,now)
+          cc "${cflags[@]}" "$fixture_source" -ldl -o "$out/fixture"
+          cc "${cflags[@]}" -fPIC -shared -DFRANKENLIBC_CLONE_HOST_TRAP \
+            "$fixture_source" -o "$out/host-trap.so"
+          cases=(basic unaligned bad_fn bad_stack bad_flags shared vfork parent_tid \
+            pidfd tls child_tid clear_tid all_tail thread)
+          for symbol in clone __clone; do
+            for case in "${cases[@]}"; do
+              log="$out/gnu-$symbol-$case"
+              timeout --kill-after=2s 10s env -u LD_PRELOAD -u FRANKENLIBC_TEST_LIBRARY \
+                "$out/fixture" "$symbol" "$case" > "$log.out" 2> "$log.err"
+              grep -qx "PASS $symbol $case" "$log.out"
+              test ! -s "$log.err"
+            done
+            status=0
+            timeout --kill-after=2s 10s env -u FRANKENLIBC_TEST_LIBRARY \
+              LD_PRELOAD="$out/host-trap.so" "$out/fixture" "$symbol" basic \
+              > "$out/trap-$symbol.out" 2> "$out/trap-$symbol.err" || status=$?
+            test "$status" -eq 91
+            test ! -s "$out/trap-$symbol.out"
+            test ! -s "$out/trap-$symbol.err"
+          done
+          library="$PWD/target/release/libfrankenlibc_abi.so"
+          test -f "$library"
+          status=0
+          timeout --kill-after=2s 10s env -u LD_PRELOAD FRANKENLIBC_TEST_LIBRARY="$library" \
+            "$out/fixture" clone basic > "$out/wrong-provider.out" \
+            2> "$out/wrong-provider.err" || status=$?
+          test "$status" -eq 1
+          grep -q 'clone provider mismatch' "$out/wrong-provider.err"
+          args=()
+          if [[ "$FEATURE" != default ]]; then args=(--features "$FEATURE"); fi
+          for mode in strict hardened; do
+            for symbol in clone __clone; do
+              for case in "${cases[@]}"; do
+                log="$out/$mode-$symbol-$case"
+                timeout --kill-after=2s 10s env LD_PRELOAD="$library:$out/host-trap.so" \
+                  FRANKENLIBC_TEST_LIBRARY="$library" FRANKENLIBC_MODE="$mode" \
+                  FRANKENLIBC_THREAD_NATIVE=1 \
+                  "$out/fixture" "$symbol" "$case" > "$log.out" 2> "$log.err"
+                grep -qx "PASS $symbol $case" "$log.out"
+                test ! -s "$log.err"
+              done
+            done
+            FRANKENLIBC_MODE="$mode" cargo test --release -p frankenlibc-abi "${args[@]}" \
+              --test unistd_abi_test clone_exports_ -- --nocapture --test-threads=1 \
+              2>&1 | tee "$out/rust-$mode.log"
+            grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$out/rust-$mode.log"
+          done
       - name: Preserve variadic exec arguments and failure cleanup
         if: always()
         env:
@@ -205,6 +313,22 @@ jobs:
             grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
               "artifacts/signal-waits/exec/named-null-$mode.log"
           done
+      - name: Preserve process syscalls while native cancellation is pending
+        if: always()
+        env:
+          FEATURE: ${{ matrix.feature }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/signal-waits/exec
+          args=()
+          if [[ "$FEATURE" != default ]]; then args=(--features "$FEATURE"); fi
+          cargo test --release -p frankenlibc-core --lib "${args[@]}" \
+            syscall::raw::tests::process_syscalls_ignore_pending_native_cancellation \
+            -- --exact --nocapture --test-threads=1 \
+            2>&1 | tee artifacts/signal-waits/exec/pending-cancellation.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
+            artifacts/signal-waits/exec/pending-cancellation.log
       - name: Verify public native TLS destructors and recovery after loader errors
         if: always()
         shell: bash
@@ -223,6 +347,8 @@ jobs:
           args=()
           if [[ "$FEATURE" != default ]]; then args=(--features "$FEATURE"); fi
           cases=(
+            signal_restart_policy_matches_live_glibc
+            siginterrupt_invalid_signal_matches_live_glibc_errno
             nested_signal_sections_preserve_the_outer_classification
             signal_sections_restore_live_guards_after_non_lifo_drops
             signal_native_tls_keeps_kernel_delivery_and_pending_siginfo_with_the_owner
@@ -243,7 +369,7 @@ jobs:
             done
           done
           exit "$failed"
-      - name: Preserve creator pthread state across native admission
+      - name: Preserve native creation state and nonblocking joins
         if: always()
         env:
           FEATURE: ${{ matrix.feature }}
@@ -258,6 +384,15 @@ jobs:
             log="artifacts/signal-waits/admission/$mode.log"
             if ! FRANKENLIBC_MODE="$mode" cargo test --release -p frankenlibc-abi "${args[@]}" \
                 --test pthread_thread_lifecycle_test native_thread_admission_preserves_creator_pthread_state \
+                -- --exact --nocapture --test-threads=1 2>&1 | tee "$log"; then
+              failed=1
+            fi
+            if ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"; then
+              failed=1
+            fi
+            log="artifacts/signal-waits/admission/tryjoin-$mode.log"
+            if ! FRANKENLIBC_MODE="$mode" cargo test --release -p frankenlibc-abi "${args[@]}" \
+                --test pthread_abi_test tryjoin_np_finished_before_kernel_exit_is_busy \
                 -- --exact --nocapture --test-threads=1 2>&1 | tee "$log"; then
               failed=1
             fi
@@ -564,7 +699,7 @@ jobs:
                     '--test', 'pthread_cancel_wait_test', 'cancel_poll::tests::'], 'strict', 4)]
           for label, features in [('keys', []), ('keys-owned', ['--features', 'owned-tls-cache'])]:
               cases.append((label, ['cargo', 'test', '-p', 'frankenlibc-core', '--lib',
-                  *features, 'pthread::tls::tests::'], 'strict', 51))
+                  *features, 'pthread::tls::tests::'], 'strict', 52))
               for mode in ['strict', 'hardened']:
                   cases.append((f'policy-{label}-{mode}', ['cargo', 'test', '-p', 'frankenlibc-abi',
                       *features, '--test', 'pthread_thread_lifecycle_test',

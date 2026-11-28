@@ -13,6 +13,14 @@ CASES = ('order', 'reentrant', 'finalize', 'recursive-finalize',
          'registration-stress', 'concurrent-finalize',
          'host-finalize', 'mixed-finalize', 'finalize-all')
 
+QUICK_CASES = {
+    'quick-insert': (23, 'ICCBA'),
+    'quick-recursive': (17, 'RCBA'),
+    'quick-finalize': (23, 'CA'),
+    'quick-finalize-all': (23, 'N'),
+    'quick-normal': (23, 'N'),
+}
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('library', type=Path)
@@ -41,15 +49,18 @@ def main() -> int:
             env.update(LD_PRELOAD=str(library), FRANKENLIBC_TEST_LIBRARY=str(library),
                        FRANKENLIBC_MODE=mode, FRANKENLIBC_THREAD_NATIVE='0')
         for endpoint in ('native', 'host'):
-            for case in CASES:
+            for case in (*CASES, *QUICK_CASES):
+                if case in QUICK_CASES and endpoint == 'host':
+                    continue  # quick cases exercise the public termination entry
                 if case in ('mixed-order', 'context-null') and endpoint != 'host':
                     continue  # host registry ordering only when host drives exit
                 try:
                     p = subprocess.run([str(binary), case, endpoint], env=env,
                                        capture_output=True, text=True, timeout=10)
+                    expected = QUICK_CASES.get(case, (0 if case == 'context-null' else 23, 'PASS exit-tickets\n'))
                     row = dict(mode=mode, endpoint=endpoint, case=case, returncode=p.returncode,
                                stdout=p.stdout, stderr=p.stderr,
-                               passed=p.returncode == (0 if case == 'context-null' else 23) and p.stdout == 'PASS exit-tickets\n' and not p.stderr)
+                               passed=(p.returncode, p.stdout) == expected and not p.stderr)
                 except subprocess.TimeoutExpired:
                     row = dict(mode=mode, endpoint=endpoint, case=case, passed=False, returncode='timeout')
                 report['cases'].append(row)
@@ -65,16 +76,17 @@ def main() -> int:
                 row = dict(mode=mode, endpoint=endpoint, case='cpp-dso', passed=False, returncode='timeout')
             report['cases'].append(row)
             (out/'results.json').write_text(json.dumps(report, indent=2)+'\n')
-        try:
-            p = subprocess.run([str(cpp_binary), str(plugin), 'native', 'atfork'], env=env,
-                               capture_output=True, text=True, timeout=10)
-            row = dict(mode=mode, endpoint='native', case='atfork-dso', returncode=p.returncode,
-                       stdout=p.stdout, stderr=p.stderr,
-                       passed=p.returncode == 0 and p.stdout == 'PASS atfork-dso\n' and not p.stderr)
-        except subprocess.TimeoutExpired:
-            row = dict(mode=mode, endpoint='native', case='atfork-dso', passed=False, returncode='timeout')
-        report['cases'].append(row)
-        (out/'results.json').write_text(json.dumps(report, indent=2)+'\n')
+        for case, status, trace in [('atfork', 0, 'PASS atfork-dso\n'), ('quick', 23, 'QS')]:
+            try:
+                p = subprocess.run([str(cpp_binary), str(plugin), 'native', case], env=env,
+                                   capture_output=True, text=True, timeout=10)
+                row = dict(mode=mode, endpoint='native', case=case+'-dso', returncode=p.returncode,
+                           stdout=p.stdout, stderr=p.stderr,
+                           passed=(p.returncode, p.stdout) == (status, trace) and not p.stderr)
+            except subprocess.TimeoutExpired:
+                row = dict(mode=mode, endpoint='native', case=case+'-dso', passed=False, returncode='timeout')
+            report['cases'].append(row)
+            (out/'results.json').write_text(json.dumps(report, indent=2)+'\n')
     wrong = dict(base, FRANKENLIBC_TEST_LIBRARY=str(library))
     p = subprocess.run([str(binary), 'order', 'host'], env=wrong,
                        capture_output=True, text=True, timeout=10)

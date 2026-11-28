@@ -14,6 +14,18 @@ use crate::{
 #[path = "dlfcn_io.rs"]
 mod io;
 
+#[path = "dlfcn_encoding.rs"]
+mod encoding;
+
+#[path = "dlfcn_identity.rs"]
+mod identity;
+
+#[path = "dlfcn_netdb.rs"]
+mod netdb;
+
+#[path = "dlfcn_calendar.rs"]
+mod calendar;
+
 #[path = "dlfcn_stdio.rs"]
 mod stdio;
 
@@ -27,10 +39,38 @@ mod semaphore;
 #[path = "dlfcn_thread_control.rs"]
 mod thread_control;
 
+// x86-64's original regex ABI predates length-bounded matching. Match the
+// whole NUL-terminated string and retain the two historical anchor controls.
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" fn regexec_compat(
+    compiled: *const core::ffi::c_void,
+    text: *const core::ffi::c_char,
+    nmatch: usize,
+    matches: *mut core::ffi::c_void,
+    flags: core::ffi::c_int,
+) -> core::ffi::c_int {
+    use frankenlibc_core::string::regex::{REG_NOTBOL, REG_NOTEOL};
+
+    // SAFETY: the caller supplies the ordinary regexec objects and a terminated string.
+    unsafe { strings::regexec(compiled, text, nmatch, matches, flags & (REG_NOTBOL | REG_NOTEOL)) }
+}
+
 /// Only the real baseline symbol version for this target is advertised. A
 /// private/future version is not interchangeable with an unversioned lookup.
 /// Callers perform native DSO scope/preemption checks before this fallback.
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
+    if let Some(address) = encoding::address(name, version) {
+        return Some(address);
+    }
+    if let Some(address) = identity::address(name, version) {
+        return Some(address);
+    }
+    if let Some(address) = netdb::address(name, version) {
+        return Some(address);
+    }
+    if let Some(address) = calendar::address(name, version) {
+        return Some(address);
+    }
     if let Some(address) = semaphore::address(name, version) {
         return Some(address);
     }
@@ -58,6 +98,16 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     // version must stay rejected by runtime_export, rather than escaping into
     // host lookup and a different errno, environment or callback domain.
     let versioned = match name {
+        #[cfg(target_arch = "x86_64")]
+        "regexec" if version == Some(baseline) => Some((regexec_compat as *const (), baseline)),
+        "regexec" => Some((
+            strings::regexec as *const (),
+            if cfg!(target_arch = "aarch64") {
+                baseline
+            } else {
+                "GLIBC_2.3.4"
+            },
+        )),
         "mlock2" => Some((mapping::mlock2 as *const (), "GLIBC_2.27")),
         "secure_getenv" => Some((stdlib::secure_getenv as *const (), "GLIBC_2.17")),
         "qsort_r" => Some((
@@ -278,6 +328,12 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "strncat" => strings::strncat as *const (),
         "strspn" => strings::strspn as *const (),
         "strcspn" => strings::strcspn as *const (),
+        // regex_t owns a compiled engine handle. Its lifecycle must stay
+        // within the same runtime across relocation and dynamic lookup.
+        "regcomp" => strings::regcomp as *const (),
+        "regfree" => strings::regfree as *const (),
+        "regerror" => strings::regerror as *const (),
+        "fnmatch" => strings::fnmatch as *const (),
         "strpbrk" => strings::strpbrk as *const (),
         _ => return None,
     };

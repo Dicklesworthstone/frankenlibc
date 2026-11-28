@@ -4772,17 +4772,9 @@ pub unsafe extern "C" fn btowc(c: c_int) -> u32 {
     if !(c_int::from(i8::MIN)..=c_int::from(u8::MAX)).contains(&c) || c == libc::EOF {
         return u32::MAX;
     }
-    let codec = crate::locale_abi::active_multibyte_codec();
-    // GNU's btowc symbol preserves ASCII for these CJK locale families even
-    // in SHIFT_JIS, where mbrtowc maps 0x5c/0x7e to yen/overline. Keep that
-    // single-byte API behavior separate from the actual external decoder.
-    if (0..0x80).contains(&c) && matches!(codec, crate::locale_abi::MultibyteCodec::Stateless(_)) {
-        return c as u32;
-    }
-    match codec.decode(&[c as u8]) {
-        wchar_core::Utf8Step::Char { wc, len: 1 } => wc,
-        _ => u32::MAX,
-    }
+    crate::locale_abi::active_multibyte_codec()
+        .btowc(c as u8)
+        .unwrap_or(u32::MAX)
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -6352,6 +6344,7 @@ pub(crate) struct WideScanWriter {
     pending_text: Option<WideScanPendingText>,
     pub(crate) error: Option<c_int>,
     pub(crate) allocation_failure: bool,
+    legacy_prefix_assigned: bool,
     narrow_input: bool,
 }
 
@@ -6366,6 +6359,7 @@ impl WideScanWriter {
             pending_text: None,
             error: None,
             allocation_failure: false,
+            legacy_prefix_assigned: false,
             narrow_input: false,
         }
     }
@@ -6377,6 +6371,11 @@ impl WideScanWriter {
             narrow_input: true,
             ..Self::new(ap)
         }
+    }
+
+    /// GNU assignment allocation can finish a prefix when growth fails.
+    pub(crate) fn assigned_count(&self, count: c_int) -> c_int {
+        count.saturating_add(c_int::from(self.legacy_prefix_assigned))
     }
 
     /// Fetch only the arguments required by reached conversions. Positional
@@ -6483,20 +6482,30 @@ impl WideScanWriter {
             hardened_limit,
             hardened_clamped: false,
         };
-        if spec.alloc && spec.writes_char_buffer() {
+        if spec.legacy_alloc || (spec.alloc && spec.writes_char_buffer()) {
             // Keep initial allocation failure before the first source read,
             // while bounding the reservation independently of a huge width.
             // Later appends grow storage from characters actually supplied.
-            let units = spec
-                .width
-                .unwrap_or(1)
-                .clamp(1, if wide { 1024 } else { 100 });
+            let units = if spec.legacy_alloc {
+                100
+            } else {
+                spec.width
+                    .unwrap_or(1)
+                    .clamp(1, if wide { 1024 } else { 100 })
+            };
             let unit_bytes = if wide { size_of::<libc::wchar_t>() } else { 1 };
             let capacity = units * unit_bytes;
             // SAFETY: at most 1024 wchar_t elements are reserved, and malloc
             // supplies their required alignment. Storage is not yet published.
             text.output = unsafe { crate::malloc_abi::malloc(capacity).cast() };
             if text.output.is_null() {
+                if spec.legacy_alloc {
+                    // GNU leaves earlier assignments in caller ownership.
+                    self.error = Some(libc::ENOMEM);
+                    return Err(WideScanWriteError {
+                        input_failure: false,
+                    });
+                }
                 // SAFETY: this field owns no allocation; its receiving pointer
                 // and all completed earlier allocation arguments remain live.
                 return Err(unsafe { self.stream_allocation_failed(destination) });
@@ -6515,6 +6524,25 @@ impl WideScanWriter {
         unsafe { self.release_failed_allocations(destination) };
         WideScanWriteError {
             input_failure: true,
+        }
+    }
+
+    /// Every previous append reserved space for the terminator. A legacy
+    /// field can therefore transfer its completed prefix without allocating.
+    unsafe fn finish_legacy_prefix(&mut self) -> WideScanWriteError {
+        // SAFETY: a legacy field starts with an owned buffer. Finishing it
+        // writes its reserved terminator and transfers the buffer to the caller.
+        if let Some(mut text) = self.pending_text.take() {
+            unsafe {
+                std::ptr::write_bytes(text.output.add(text.written), 0, text.terminator_bytes);
+                *text.destination.cast::<*mut u8>() =
+                    std::mem::replace(&mut text.output, std::ptr::null_mut());
+            }
+            self.legacy_prefix_assigned = true;
+        }
+        self.error = Some(libc::ENOMEM);
+        WideScanWriteError {
+            input_failure: false,
         }
     }
 
@@ -6548,6 +6576,9 @@ impl WideScanWriter {
             .checked_add(width)
             .and_then(|bytes| bytes.checked_add(text.terminator_bytes));
         let Some(needed) = needed else {
+            if spec.legacy_alloc {
+                return Err(unsafe { self.finish_legacy_prefix() });
+            }
             if text.alloc {
                 let destination = text.destination;
                 // SAFETY: the active field owns its receiving pointer.
@@ -6594,12 +6625,20 @@ impl WideScanWriter {
             return Ok(());
         }
         if text.alloc && needed > text.capacity {
-            let capacity = needed.max(text.capacity.saturating_mul(2)).max(64);
+            let mut capacity = needed.max(text.capacity.saturating_mul(2)).max(64);
             // SAFETY: output is NULL or an allocation owned by this field.
             // Failed realloc leaves the old allocation available for cleanup.
-            let output =
+            let mut output =
                 unsafe { crate::malloc_abi::realloc(text.output.cast(), capacity).cast::<u8>() };
+            if output.is_null() && spec.legacy_alloc && capacity > needed {
+                // GNU first retries the smallest reservation for the next unit.
+                capacity = needed;
+                output = unsafe { crate::malloc_abi::realloc(text.output.cast(), capacity).cast() };
+            }
             if output.is_null() {
+                if spec.legacy_alloc {
+                    return Err(unsafe { self.finish_legacy_prefix() });
+                }
                 let destination = text.destination;
                 // SAFETY: every allocation still belongs to its tracked owner.
                 return Err(unsafe { self.stream_allocation_failed(destination) });
@@ -7556,7 +7595,21 @@ pub(crate) unsafe fn fputwc_unlocked_for_caller(
         });
         return if written { wc } else { WEOF_VALUE };
     }
-    // External files retain the codec selected at their first wide operation.
+    if let Some(written) = super::stdio_abi::with_wide_fd_write_unlocked(stream, |destination| {
+        // SAFETY: the public entry owns the FILE lock (unless unlocked), and
+        // the cell keeps all queued and converted output alive across writes.
+        unsafe {
+            super::stdio_abi::write_wide_fd_chunk(destination, &[wc], caller)
+                && super::stdio_abi::finish_wide_fd_write(
+                    destination,
+                    wc == u32::from(b'\n'),
+                    caller,
+                )
+        }
+    }) {
+        return if written { wc } else { WEOF_VALUE };
+    }
+    // Foreign and memory fallback retains the codec selected at orientation.
     let codec = super::stdio_abi::stream_wide_codec(stream);
 
     super::stdio_abi::with_wide_io_active(|| {
@@ -7808,10 +7861,9 @@ pub(crate) unsafe fn fputws_unlocked_for_caller(
     unsafe { fputws_impl(ws, stream, caller) }
 }
 
-/// Bulk-convert an entirely representable, buffer-fitting wide string before
-/// one `fwrite`. An unencodable character or a longer string uses the shared
-/// per-character output path, including locale-sensitive transliteration on
-/// unbuffered streams. Both paths retain the FILE's external codec.
+/// Queue native descriptor output as wchar_t values so conversion occurs at
+/// its actual flush point. Wide memory streams retain their direct storage;
+/// foreign/legacy fallback paths keep the FILE's bound external codec.
 #[inline]
 unsafe fn fputws_impl(
     ws: *const libc::wchar_t,
@@ -7854,6 +7906,35 @@ unsafe fn fputws_impl(
                 offset += count;
             }
         });
+        return if written { 0 } else { libc::EOF };
+    }
+    if let Some(written) = super::stdio_abi::with_wide_fd_write_unlocked(stream, |destination| {
+        let mut length = 0;
+        // GNU chooses bulk line behavior from the complete string length and
+        // the buffer space at operation entry, before emitting any character.
+        // SAFETY: ws denotes the caller's NUL-terminated wchar_t string.
+        while unsafe { *ws.add(length) } != 0 {
+            length += 1;
+        }
+        let mut output = super::stdio_abi::WideFdBulkWrite::new(destination, length);
+        let mut offset = 0;
+        while offset < length {
+            let mut chunk = [0u32; 256];
+            let count = (length - offset).min(chunk.len());
+            for (index, value) in chunk[..count].iter_mut().enumerate() {
+                // SAFETY: the length pass established these initialized units.
+                *value = unsafe { *ws.add(offset + index) } as u32;
+            }
+            // SAFETY: the operation owns the FILE/cell locks and the chunk is
+            // initialized; the sink retains converted bytes across cancellation.
+            if !unsafe { output.write(destination, &chunk[..count], caller) } {
+                return false;
+            }
+            offset += count;
+        }
+        // SAFETY: the FILE and cell remain exclusively held.
+        unsafe { output.finish(destination, caller) }
+    }) {
         return if written { 0 } else { libc::EOF };
     }
     let codec = super::stdio_abi::stream_wide_codec(stream);
@@ -8164,7 +8245,43 @@ unsafe fn write_wprintf_rendered(
         });
         return if written { wide_count } else { -1 };
     }
-    // External streams keep the codec fixed by their first wide orientation.
+    if let Some(written) = super::stdio_abi::with_wide_fd_write_unlocked(stream, |destination| {
+        let mut offset = 0;
+        while offset < rendered.len() {
+            // GNU's wide formatter submits 128-wchar staging spans to FILE.
+            // Each span takes its own initial-capacity snapshot: a newline in
+            // an earlier span must not force a later formatted tail to flush.
+            let mut chunk = [0u32; 128];
+            let mut count = 0;
+            while count < chunk.len() && offset < rendered.len() {
+                let wchar_core::Utf8Step::Char { wc, len } =
+                    wchar_core::utf8_decode_step(&rendered[offset..])
+                else {
+                    // SAFETY: only the calling thread's errno is changed.
+                    unsafe { set_abi_errno(libc::EILSEQ) };
+                    return false;
+                };
+                chunk[count] = wc;
+                count += 1;
+                offset += len;
+            }
+            let mut output = super::stdio_abi::WideFdBulkWrite::new(destination, count);
+            // SAFETY: the rendered transport was validated and the cell owns
+            // queued output across every cancellable descriptor write.
+            if !unsafe { output.write(destination, &chunk[..count], caller) } {
+                return false;
+            }
+            // Embedded NUL remains one output wchar, not a string terminator.
+            // SAFETY: the FILE and cell remain exclusively held.
+            if !unsafe { output.finish(destination, caller) } {
+                return false;
+            }
+        }
+        true
+    }) {
+        return if written { wide_count } else { -1 };
+    }
+    // External fallback keeps the codec fixed by its first wide orientation.
     let codec = super::stdio_abi::stream_wide_codec(stream);
     super::stdio_abi::with_wide_io_active(|| {
         if matches!(codec, crate::locale_abi::MultibyteCodec::Utf8) {
@@ -8587,11 +8704,15 @@ unsafe fn scan_wide_buffer(
         }
     };
     // SAFETY: the current thread owns its errno slot.
-    let error = writer
-        .error
-        .unwrap_or_else(|| unsafe { *crate::errno_abi::__errno_location() });
+    let error = writer.error.unwrap_or_else(|| {
+        if session.invalid_bit_width() {
+            libc::EINVAL
+        } else {
+            unsafe { *crate::errno_abi::__errno_location() }
+        }
+    });
     let outcome = WideScanOutcome {
-        count: summary.count,
+        count: writer.assigned_count(summary.count),
         input_failure: summary.input_failure,
         allocation_failure: writer.allocation_failure,
         // Preserve conversion errno across partial-field and parser cleanup.
@@ -8652,10 +8773,14 @@ unsafe fn scan_wide_stream(
         }
     };
     let mut outcome = WideScanOutcome {
-        count: summary.count,
+        count: writer.assigned_count(summary.count),
         input_failure: summary.input_failure,
         allocation_failure: writer.allocation_failure,
-        error: Some(writer.error.unwrap_or(scan_errno)),
+        error: Some(writer.error.unwrap_or(if session.invalid_bit_width() {
+            libc::EINVAL
+        } else {
+            scan_errno
+        })),
     };
     for wc in session.unread().rev() {
         // SAFETY: these complete characters were read from this same stream.

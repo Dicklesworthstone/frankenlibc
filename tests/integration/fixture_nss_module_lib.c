@@ -11,6 +11,11 @@
  * Environment:
  *   FLTEST_STATUS=unavail|notfound|tryagain   force every lookup's status
  *   FLTEST_TRACE=1                            log each call to fd 2
+ *   FLTEST_ACCOUNT_SCRATCH=<service>          require 4096 bytes for account lookups
+ *   FLTEST_ACCOUNT_ERRNO=1                    verify errno across account sources
+ *   FLTEST_ACCOUNT_ENUM=<scenario>            force account lifecycle/get status
+ *   FLTEST_ACCOUNT_ENUM_SCRATCH=<service>     require 4096 bytes for enumeration
+ *   FLTEST_ACCOUNT_ENUM_PRIVATE=1             omit private get traces; retain set/end
  */
 #include <errno.h>
 #include <grp.h>
@@ -339,6 +344,206 @@ enum nss_status FN(getprotoent_r)(struct protoent *out, char *buf, size_t len,
   status = fill_protocol(large ? STR(SERVICE) "-proto-large" : STR(SERVICE) "-proto-small",
                          large ? 14502 : 14501, large, out, buf, len, errnop);
   if (status == NSS_STATUS_SUCCESS) ++protocol_enum_cursor;
+  return status;
+}
+
+static int (*network_reentry)(void);
+void FN(set_network_reentry)(int (*callback)(void)) { network_reentry = callback; }
+
+/* Network numbers are host-order uint32_t values. Successful callbacks may
+ * preserve either caller error slot, so exercise their independent lifetimes. */
+static enum nss_status fill_network(const char *name, uint32_t number, int large,
+                                   struct netent *out, char *buf, size_t len,
+                                   int *errnop, int *h_errnop) {
+  size_t pad = (sizeof(char *) - (uintptr_t)buf % sizeof(char *)) % sizeof(char *);
+  size_t count = large ? 3 : 2;
+  size_t need = pad + (count + 1) * sizeof(char *) + strlen(name) + 1 +
+                sizeof "fltest-net" + sizeof "shared-network" +
+                (large ? 3073 : 0);
+  if (len < need) {
+    *errnop = ERANGE;
+    *h_errnop = NETDB_INTERNAL;
+    return NSS_STATUS_TRYAGAIN;
+  }
+  char **aliases = (char **)(buf + pad);
+  char *cur = (char *)(aliases + count + 1), *end = buf + len;
+  out->n_name = put(&cur, end, name);
+  out->n_addrtype = AF_INET;
+  out->n_net = number;
+  out->n_aliases = aliases;
+  aliases[0] = put(&cur, end, "fltest-net");
+  aliases[1] = put(&cur, end, "shared-network");
+  if (large) {
+    aliases[2] = cur;
+    memset(cur, 'n', 3072);
+    cur[3072] = '\0';
+  }
+  aliases[count] = NULL;
+  *errnop = 0;
+  return NSS_STATUS_SUCCESS;
+}
+enum nss_status FN(getnetbyname_r)(const char *name, struct netent *out,
+                                  char *buf, size_t len, int *errnop,
+                                  int *h_errnop) {
+  trace("getnetbyname_r", name);
+  enum nss_status status;
+  if (forced(&status, errnop)) {
+    *h_errnop = status == NSS_STATUS_TRYAGAIN ? TRY_AGAIN : NO_RECOVERY;
+    return status;
+  }
+  if (!strcmp(name, "fltest-reentry")) {
+    if (network_reentry && network_reentry()) {
+      *errnop = EIO; *h_errnop = NETDB_INTERNAL; return NSS_STATUS_UNAVAIL;
+    }
+    return fill_network("fltest-network", 0xdeadbeefU, 0, out, buf, len,
+                        errnop, h_errnop);
+  }
+  if (!strcmp(name, "fltest-errno-none")) return NSS_STATUS_NOTFOUND;
+  if (!strcmp(name, "fltest-errno-again")) return NSS_STATUS_TRYAGAIN;
+  if (!strcmp(name, "fltest-errno-unavail")) return NSS_STATUS_UNAVAIL;
+  if (!strcmp(name, "fltest-again")) {
+    *errnop = EIO; *h_errnop = TRY_AGAIN; return NSS_STATUS_TRYAGAIN;
+  }
+  if (!strcmp(name, "fltest-internal-again")) {
+    *errnop = EIO; *h_errnop = NETDB_INTERNAL; return NSS_STATUS_TRYAGAIN;
+  }
+  if (!strcmp(name, "fltest-unavail")) {
+    *errnop = ENOSYS; *h_errnop = NO_RECOVERY; return NSS_STATUS_UNAVAIL;
+  }
+  if (!strcmp(name, "fltest-unavail-range")) {
+    *errnop = ERANGE; *h_errnop = NO_RECOVERY; return NSS_STATUS_UNAVAIL;
+  }
+  if (!strcmp(name, "fltest-unavail-range-internal")) {
+    *errnop = ERANGE; *h_errnop = NETDB_INTERNAL; return NSS_STATUS_UNAVAIL;
+  }
+  if (!strcmp(name, "fltest-range-not-internal")) {
+    *errnop = ERANGE; *h_errnop = TRY_AGAIN; return NSS_STATUS_TRYAGAIN;
+  }
+  if (!strcmp(name, "fltest-errno-success") || !strcmp(name, "fltest-errno-written")) {
+    int saved = *errnop;
+    status = fill_network("errno-unchanged", 0xdeadbeefU, 0, out, buf, len,
+                          errnop, h_errnop);
+    if (status == NSS_STATUS_SUCCESS)
+      *errnop = !strcmp(name, "fltest-errno-written") ? EIO : saved;
+    return status;
+  }
+  if (!strcmp(name, "fltest-chain-success") || !strcmp(name, "fltest-chain-notfound")) {
+    if (strcmp(STR(SERVICE), "fltest")) return NSS_STATUS_UNAVAIL;
+    if (!strcmp(name, "fltest-chain-notfound")) {
+      *errnop = EIO; *h_errnop = NO_DATA; return NSS_STATUS_NOTFOUND;
+    }
+    status = fill_network("chain", 0xdeadbeefU, 0, out, buf, len, errnop, h_errnop);
+    if (status == NSS_STATUS_SUCCESS) *errnop = EIO;
+    return status;
+  }
+  if (!strcmp(name, "loopback"))
+    return fill_network("module-loopback", 127, 0, out, buf, len, errnop, h_errnop);
+  if (!strcmp(name, "fltest-growing-key"))
+    return fill_network("fltest-large-network", 0xdeadbeefU, 0, out, buf, len,
+                        errnop, h_errnop);
+  int large = !strcmp(name, "fltest-large-network");
+  if (!large && strcmp(name, "fltest-network") && strcmp(name, "fltest-net") &&
+      strcmp(name, "shared-network")) {
+    *errnop = ENOENT; *h_errnop = HOST_NOT_FOUND; return NSS_STATUS_NOTFOUND;
+  }
+  return fill_network("fltest-network", large ? 0xfedcba98U : 0xdeadbeefU,
+                      large, out, buf, len, errnop, h_errnop);
+}
+enum nss_status FN(getnetbyaddr_r)(uint32_t number, int family, struct netent *out,
+                                  char *buf, size_t len, int *errnop,
+                                  int *h_errnop) {
+  trace("getnetbyaddr_r", NULL);
+  enum nss_status status;
+  if (forced(&status, errnop)) {
+    *h_errnop = status == NSS_STATUS_TRYAGAIN ? TRY_AGAIN : NO_RECOVERY;
+    return status;
+  }
+  if ((family != AF_INET && family != AF_UNSPEC) ||
+      (number != 127 && number != 0xdeadbeefU && number != 0xfedcba98U)) {
+    *errnop = ENOENT; *h_errnop = HOST_NOT_FOUND; return NSS_STATUS_NOTFOUND;
+  }
+  return fill_network(number == 127 ? "module-loopback" : "fltest-network",
+                      number, number == 0xfedcba98U, out, buf, len, errnop, h_errnop);
+}
+
+/* Network enumeration has its own cursor, independent from keyed lookups.
+ * Providers receive both error slots, including exact tiny caller buffers. */
+static size_t network_enum_cursor;
+static int (*network_enum_reentry)(void);
+static int network_enum_callback_ran;
+
+void FN(set_network_enum_reentry)(int (*callback)(void)) {
+  network_enum_reentry = callback;
+}
+
+#ifndef NO_NETWORK_SET
+enum nss_status FN(setnetent)(int stayopen) {
+  (void)stayopen;
+  trace("setnetent", "");
+  network_enum_cursor = 0;
+  network_enum_callback_ran = 0;
+  return netdb_enum_status("FLTEST_NETWORK_ENUM", "set", &errno);
+}
+#endif
+
+#ifndef NO_NETWORK_END
+enum nss_status FN(endnetent)(void) {
+  trace("endnetent", "");
+  network_enum_cursor = 0;
+  return NSS_STATUS_SUCCESS;
+}
+#endif
+
+enum nss_status FN(getnetent_r)(struct netent *out, char *buf, size_t len,
+                               int *errnop, int *h_errnop) {
+  trace("getnetent_r", "");
+  const char *scenario = getenv("FLTEST_NETWORK_ENUM");
+  if (scenario && !strcmp(STR(SERVICE), "fltest")) {
+    if (!strcmp(scenario, "get-nomem-internal") || !strcmp(scenario, "get-io-internal")) {
+      *errnop = !strcmp(scenario, "get-nomem-internal") ? ENOMEM : EIO;
+      *h_errnop = NETDB_INTERNAL;
+      return NSS_STATUS_TRYAGAIN;
+    }
+    if (!strcmp(scenario, "get-range-internal") && len < 4096) {
+      *errnop = ERANGE;
+      *h_errnop = NETDB_INTERNAL;
+      return NSS_STATUS_TRYAGAIN;
+    }
+    if (!strcmp(scenario, "get-range-again") && len < 4096) {
+      *errnop = ERANGE;
+      *h_errnop = TRY_AGAIN;
+      return NSS_STATUS_TRYAGAIN;
+    }
+  }
+  enum nss_status status = netdb_enum_status("FLTEST_NETWORK_ENUM", "get", errnop);
+  if (status != NSS_STATUS_SUCCESS) {
+    if (!scenario || strcmp(scenario, "get-quiet-again"))
+      *h_errnop = status == NSS_STATUS_TRYAGAIN ? TRY_AGAIN
+                 : status == NSS_STATUS_NOTFOUND ? HOST_NOT_FOUND : NO_RECOVERY;
+    return status;
+  }
+  if (network_enum_cursor >= 2) {
+    *h_errnop = HOST_NOT_FOUND;
+    return NSS_STATUS_NOTFOUND;
+  }
+  if (network_enum_reentry && !network_enum_callback_ran) {
+    network_enum_callback_ran = 1;
+    if (network_enum_reentry()) {
+      *errnop = EIO; *h_errnop = NETDB_INTERNAL; return NSS_STATUS_UNAVAIL;
+    }
+  }
+  int large = network_enum_cursor != 0;
+  int saved_error = *errnop, saved_h_error = *h_errnop;
+  status = fill_network(large ? STR(SERVICE) "-net-large" : STR(SERVICE) "-net-small",
+                        large ? 0xfedcba98U : 0xdeadbeefU, large,
+                        out, buf, len, errnop, h_errnop);
+  if (status == NSS_STATUS_SUCCESS) {
+    ++network_enum_cursor;
+    if (scenario && !strcmp(scenario, "get-success-quiet")) {
+      *errnop = saved_error;
+      *h_errnop = saved_h_error;
+    }
+  }
   return status;
 }
 
@@ -804,6 +1009,10 @@ static const struct grp groups[] = {
 static void trace(const char *what, const char *arg) {
   const char *t = getenv("FLTEST_TRACE");
   if (t == NULL || *t != '1') return;
+  const char *private_account = getenv("FLTEST_ACCOUNT_ENUM_PRIVATE");
+  if (private_account && *private_account == '1' &&
+      (!strcmp(what, "getpwent_r") || !strcmp(what, "getgrent_r") ||
+       !strcmp(what, "getspent_r"))) return;
   char line[256];
   size_t n = 0;
   const char *parts[] = {STR(SERVICE), ":", what, arg ? "(" : "", arg ? arg : "", arg ? ")" : "", "\n"};
@@ -862,6 +1071,35 @@ static enum nss_status fill_user(const struct user *u, struct passwd *pw, char *
   return NSS_STATUS_SUCCESS;
 }
 
+/* A provider may need scratch space beyond the size of its returned entry.
+ * Reentrant libc callers must pass their actual capacity, rather than retry
+ * privately and squeeze a successful record back into the caller's buffer. */
+static int account_scratch_too_small(size_t len, int *errnop) {
+  const char *service = getenv("FLTEST_ACCOUNT_SCRATCH");
+  if (service && !strcmp(service, STR(SERVICE)) && len < 4096) {
+    *errnop = ERANGE;
+    return 1;
+  }
+  return 0;
+}
+
+/* GNU passes the caller's errno to the first provider, then preserves a
+ * provider's error for the next source. The public function clears it only
+ * after SUCCESS/NOTFOUND. Reject a libc that clears it before either call. */
+static int account_errno_failure(int *errnop) {
+  const char *probe = getenv("FLTEST_ACCOUNT_ERRNO");
+  if (!probe || *probe != '1') return 0;
+  if (!strcmp(STR(SERVICE), "fltest")) {
+    *errnop = *errnop == 619 ? EIO : EINVAL;
+    return 1;
+  }
+  if (*errnop != EIO) {
+    *errnop = EINVAL;
+    return 1;
+  }
+  return 0;
+}
+
 static enum nss_status fill_group(const struct grp *g, struct group *gr, char *buf, size_t len,
                                   int *errnop) {
   size_t nmem = 0;
@@ -892,6 +1130,8 @@ enum nss_status FN(getpwnam_r)(const char *name, struct passwd *pw, char *buf, s
                                int *errnop) {
   enum nss_status st;
   trace("getpwnam_r", name);
+  if (account_scratch_too_small(len, errnop)) return NSS_STATUS_TRYAGAIN;
+  if (account_errno_failure(errnop)) return NSS_STATUS_UNAVAIL;
   if (forced(&st, errnop)) return st;
   for (size_t i = 0; i < COUNT(users); i++)
     if (strcmp(users[i].name, name) == 0) return fill_user(&users[i], pw, buf, len, errnop);
@@ -902,6 +1142,8 @@ enum nss_status FN(getpwnam_r)(const char *name, struct passwd *pw, char *buf, s
 enum nss_status FN(getpwuid_r)(uid_t uid, struct passwd *pw, char *buf, size_t len, int *errnop) {
   enum nss_status st;
   trace("getpwuid_r", NULL);
+  if (account_scratch_too_small(len, errnop)) return NSS_STATUS_TRYAGAIN;
+  if (account_errno_failure(errnop)) return NSS_STATUS_UNAVAIL;
   if (forced(&st, errnop)) return st;
   for (size_t i = 0; i < COUNT(users); i++)
     if (users[i].uid == uid) return fill_user(&users[i], pw, buf, len, errnop);
@@ -911,21 +1153,45 @@ enum nss_status FN(getpwuid_r)(uid_t uid, struct passwd *pw, char *buf, size_t l
 
 static size_t pw_cursor, gr_cursor, sp_cursor;
 
-enum nss_status FN(setpwent)(int stayopen) {
-  (void)stayopen;
-  trace("setpwent", NULL);
-  pw_cursor = 0;
-  return NSS_STATUS_SUCCESS;
+/* Enumeration has a separate scratch requirement from keyed lookups. A short
+ * caller buffer must not be hidden by a libc-private retry or consume a row. */
+static int account_enum_scratch_too_small(size_t len, int *errnop) {
+  const char *service = getenv("FLTEST_ACCOUNT_ENUM_SCRATCH");
+  if (service && !strcmp(service, STR(SERVICE)) && len < 4096) {
+    *errnop = ERANGE;
+    return 1;
+  }
+  return 0;
 }
+
+#ifndef NO_ACCOUNT_SET
+static const char *account_enum_set_arg(int stayopen) {
+  if (!getenv("FLTEST_ACCOUNT_ENUM")) return NULL;
+  return stayopen == 0 ? "0" : stayopen == 1 ? "1" : "other";
+}
+#endif
+
+#ifndef NO_ACCOUNT_SET
+enum nss_status FN(setpwent)(int stayopen) {
+  trace("setpwent", account_enum_set_arg(stayopen));
+  pw_cursor = 0;
+  return netdb_enum_status("FLTEST_ACCOUNT_ENUM", "set", &errno);
+}
+#endif
+#ifndef NO_ACCOUNT_END
 enum nss_status FN(endpwent)(void) {
   trace("endpwent", NULL);
   pw_cursor = 0;
   return NSS_STATUS_SUCCESS;
 }
+#endif
 enum nss_status FN(getpwent_r)(struct passwd *pw, char *buf, size_t len, int *errnop) {
   enum nss_status st;
   trace("getpwent_r", NULL);
   if (forced(&st, errnop)) return st;
+  st = netdb_enum_status("FLTEST_ACCOUNT_ENUM", "get", errnop);
+  if (st != NSS_STATUS_SUCCESS) return st;
+  if (account_enum_scratch_too_small(len, errnop)) return NSS_STATUS_TRYAGAIN;
   if (pw_cursor >= COUNT(users)) {
     *errnop = ENOENT;
     return NSS_STATUS_NOTFOUND;
@@ -939,6 +1205,8 @@ enum nss_status FN(getgrnam_r)(const char *name, struct group *gr, char *buf, si
                                int *errnop) {
   enum nss_status st;
   trace("getgrnam_r", name);
+  if (account_scratch_too_small(len, errnop)) return NSS_STATUS_TRYAGAIN;
+  if (account_errno_failure(errnop)) return NSS_STATUS_UNAVAIL;
   if (forced(&st, errnop)) return st;
   for (size_t i = 0; i < COUNT(groups); i++)
     if (strcmp(groups[i].name, name) == 0) return fill_group(&groups[i], gr, buf, len, errnop);
@@ -949,6 +1217,8 @@ enum nss_status FN(getgrnam_r)(const char *name, struct group *gr, char *buf, si
 enum nss_status FN(getgrgid_r)(gid_t gid, struct group *gr, char *buf, size_t len, int *errnop) {
   enum nss_status st;
   trace("getgrgid_r", NULL);
+  if (account_scratch_too_small(len, errnop)) return NSS_STATUS_TRYAGAIN;
+  if (account_errno_failure(errnop)) return NSS_STATUS_UNAVAIL;
   if (forced(&st, errnop)) return st;
   for (size_t i = 0; i < COUNT(groups); i++)
     if (groups[i].gid == gid) return fill_group(&groups[i], gr, buf, len, errnop);
@@ -956,21 +1226,27 @@ enum nss_status FN(getgrgid_r)(gid_t gid, struct group *gr, char *buf, size_t le
   return NSS_STATUS_NOTFOUND;
 }
 
+#ifndef NO_ACCOUNT_SET
 enum nss_status FN(setgrent)(int stayopen) {
-  (void)stayopen;
-  trace("setgrent", NULL);
+  trace("setgrent", account_enum_set_arg(stayopen));
   gr_cursor = 0;
-  return NSS_STATUS_SUCCESS;
+  return netdb_enum_status("FLTEST_ACCOUNT_ENUM", "set", &errno);
 }
+#endif
+#ifndef NO_ACCOUNT_END
 enum nss_status FN(endgrent)(void) {
   trace("endgrent", NULL);
   gr_cursor = 0;
   return NSS_STATUS_SUCCESS;
 }
+#endif
 enum nss_status FN(getgrent_r)(struct group *gr, char *buf, size_t len, int *errnop) {
   enum nss_status st;
   trace("getgrent_r", NULL);
   if (forced(&st, errnop)) return st;
+  st = netdb_enum_status("FLTEST_ACCOUNT_ENUM", "get", errnop);
+  if (st != NSS_STATUS_SUCCESS) return st;
+  if (account_enum_scratch_too_small(len, errnop)) return NSS_STATUS_TRYAGAIN;
   if (gr_cursor >= COUNT(groups)) {
     *errnop = ENOENT;
     return NSS_STATUS_NOTFOUND;
@@ -1003,6 +1279,8 @@ enum nss_status FN(getspnam_r)(const char *name, struct spwd *sp, char *buf, siz
                                int *errnop) {
   enum nss_status st;
   trace("getspnam_r", name);
+  if (account_scratch_too_small(len, errnop)) return NSS_STATUS_TRYAGAIN;
+  if (account_errno_failure(errnop)) return NSS_STATUS_UNAVAIL;
   if (forced(&st, errnop)) return st;
   for (size_t i = 0; i < COUNT(users); i++)
     if (strcmp(users[i].name, name) == 0 && users[i].uid != 0)
@@ -1010,21 +1288,27 @@ enum nss_status FN(getspnam_r)(const char *name, struct spwd *sp, char *buf, siz
   *errnop = ENOENT;
   return NSS_STATUS_NOTFOUND;
 }
+#ifndef NO_ACCOUNT_SET
 enum nss_status FN(setspent)(int stayopen) {
-  (void)stayopen;
-  trace("setspent", NULL);
+  trace("setspent", account_enum_set_arg(stayopen));
   sp_cursor = 0;
-  return NSS_STATUS_SUCCESS;
+  return netdb_enum_status("FLTEST_ACCOUNT_ENUM", "set", &errno);
 }
+#endif
+#ifndef NO_ACCOUNT_END
 enum nss_status FN(endspent)(void) {
   trace("endspent", NULL);
   sp_cursor = 0;
   return NSS_STATUS_SUCCESS;
 }
+#endif
 enum nss_status FN(getspent_r)(struct spwd *sp, char *buf, size_t len, int *errnop) {
   enum nss_status st;
   trace("getspent_r", NULL);
   if (forced(&st, errnop)) return st;
+  st = netdb_enum_status("FLTEST_ACCOUNT_ENUM", "get", errnop);
+  if (st != NSS_STATUS_SUCCESS) return st;
+  if (account_enum_scratch_too_small(len, errnop)) return NSS_STATUS_TRYAGAIN;
   while (sp_cursor < COUNT(users) && users[sp_cursor].uid == 0) sp_cursor++;
   if (sp_cursor >= COUNT(users)) {
     *errnop = ENOENT;
@@ -1267,4 +1551,59 @@ enum nss_status FN(getnetgrent_r)(struct __netgrent *out, char *buf, size_t len,
   }
   state->position++;
   return NSS_STATUS_SUCCESS;
+}
+
+/* The ethers provider record contains a hostname followed by six octets.
+ * Each fixture variant returns a different address and name so source order
+ * is observable without access to the runner's /etc/ethers. */
+struct fl_etherent {
+    char *name;
+    unsigned char octets[6];
+};
+
+static enum nss_status
+ether_record(struct fl_etherent *record, char *scratch, size_t size, int *errnop)
+{
+    if (size != 1024) {
+        *errnop = ERANGE;
+        return NSS_STATUS_TRYAGAIN;
+    }
+    strcpy(scratch, STR(SERVICE));
+    record->name = scratch;
+    memcpy(record->octets, "\x02\x09\x08\x07\x06\x05", 6);
+    if (strcmp(STR(SERVICE), "fltest") != 0)
+        record->octets[5] = 4;
+    return NSS_STATUS_SUCCESS;
+}
+
+enum nss_status
+FN(gethostton_r)(const char *name, struct fl_etherent *record,
+                 char *scratch, size_t size, int *errnop)
+{
+    if (strcmp(name, "candidate") != 0)
+        return NSS_STATUS_NOTFOUND;
+    return ether_record(record, scratch, size, errnop);
+}
+
+enum nss_status
+FN(getntohost_r)(const unsigned char *address, struct fl_etherent *record,
+                 char *scratch, size_t size, int *errnop)
+{
+    if (address[0] == 1 && strcmp(STR(SERVICE), "fltest") == 0) {
+        *errnop = EAGAIN;
+        return NSS_STATUS_TRYAGAIN;
+    }
+    if (address[0] == 3) {
+        /* Valid pointer arithmetic, but no room for a hostname. */
+        record->name = scratch + size;
+        return NSS_STATUS_SUCCESS;
+    }
+    if (address[0] == 4) {
+        static char name[] = "static-ether";
+        record->name = name;
+        return NSS_STATUS_SUCCESS;
+    }
+    if (address[0] > 1)
+        return NSS_STATUS_NOTFOUND;
+    return ether_record(record, scratch, size, errnop);
 }

@@ -1,5 +1,5 @@
 //! Name Service Switch dispatch policy for passwd, group, shadow, initgroups
-//! services, protocols, RPC, netgroup and Secure RPC publickey databases.
+//! services, protocols, networks, RPC, netgroup and Secure RPC publickey databases.
 //!
 //! Clean-room from the GNU libc manual ("The NSS Configuration File",
 //! "Actions in the NSS configuration") and behaviour measured against glibc
@@ -32,6 +32,8 @@
 //!   any gid already contributed by an EARLIER source (or the base group) is
 //!   removed by moving the segment's last gid into its slot and re-checking
 //!   that slot.
+
+pub mod compat;
 
 /// A service's answer, as an NSS module reports it (`enum nss_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,8 +92,9 @@ pub enum Action {
 /// How a configured source is executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
-    /// The native files backend (`files`, and `compat`, whose NIS `+`/`-`
-    /// records the files parser already reports verbatim).
+    /// The native files backend. `compat` has different semantics: its
+    /// `+`/`-` directives select and exclude remote accounts, rather than
+    /// representing accounts with those literal names.
     Files,
     /// A `libnss_<name>.so.2` service module.
     Module,
@@ -136,7 +139,7 @@ impl Service {
 
     pub fn kind(&self) -> SourceKind {
         match self.name.as_slice() {
-            b"files" | b"compat" => SourceKind::Files,
+            b"files" => SourceKind::Files,
             _ => SourceKind::Module,
         }
     }
@@ -166,8 +169,14 @@ pub enum Database {
     Publickey,
     Services,
     Protocols,
+    Networks,
+    Ethers,
     Rpc,
     Netgroup,
+    Aliases,
+    PasswdCompat,
+    GroupCompat,
+    ShadowCompat,
 }
 
 impl Database {
@@ -180,14 +189,23 @@ impl Database {
             Self::Publickey => b"publickey",
             Self::Services => b"services",
             Self::Protocols => b"protocols",
+            Self::Networks => b"networks",
+            Self::Ethers => b"ethers",
             Self::Rpc => b"rpc",
             Self::Netgroup => b"netgroup",
+            Self::Aliases => b"aliases",
+            Self::PasswdCompat => b"passwd_compat",
+            Self::GroupCompat => b"group_compat",
+            Self::ShadowCompat => b"shadow_compat",
         }
     }
 
     fn default_services(self) -> Vec<Service> {
         match self {
             Self::Publickey => vec![Service::new(b"nis"), Service::new(b"nisplus")],
+            Self::PasswdCompat | Self::GroupCompat | Self::ShadowCompat => {
+                vec![Service::new(b"nis")]
+            }
             _ => vec![Service::new(b"files")],
         }
     }
@@ -196,8 +214,9 @@ impl Database {
 /// The source list of one database, resolved from an nsswitch.conf image.
 ///
 /// `None` content (no readable file) and a file without a line for the
-/// database both mean its built-in default: `nis nisplus` for publickey and
-/// `files` for the account databases. A malformed line is skipped as if absent,
+/// database both mean its built-in default: `nis nisplus` for publickey,
+/// `nis` for the compat backing databases, and `files` for ordinary accounts.
+/// A malformed line is skipped as if absent,
 /// so an earlier well-formed line can still apply.
 pub fn services_for(config: Option<&[u8]>, database: Database) -> Vec<Service> {
     let Some(config) = config else {
@@ -214,8 +233,14 @@ pub fn services_for(config: Option<&[u8]>, database: Database) -> Vec<Service> {
         | Database::Publickey
         | Database::Services
         | Database::Protocols
+        | Database::Networks
+        | Database::Ethers
         | Database::Rpc
-        | Database::Netgroup => None,
+        | Database::Netgroup
+        | Database::Aliases
+        | Database::PasswdCompat
+        | Database::GroupCompat
+        | Database::ShadowCompat => None,
     };
     if let Some(fallback) = fallback
         && let Some(services) = parse_database(config, fallback.key())
@@ -511,8 +536,13 @@ mod tests {
                 "publickey" => Database::Publickey,
                 "services" => Database::Services,
                 "protocols" => Database::Protocols,
+                "networks" => Database::Networks,
                 "rpc" => Database::Rpc,
                 "netgroup" => Database::Netgroup,
+                "aliases" => Database::Aliases,
+                "passwd_compat" => Database::PasswdCompat,
+                "group_compat" => Database::GroupCompat,
+                "shadow_compat" => Database::ShadowCompat,
                 _ => Database::Initgroups,
             },
         )
@@ -532,6 +562,24 @@ mod tests {
     }
 
     #[test]
+    fn networks_uses_its_own_policy_and_files_default() {
+        assert_eq!(names(&services_for(None, Database::Networks)), [b"files"]);
+        assert_eq!(
+            names(&services_for(Some(b"hosts: dns\n"), Database::Networks)),
+            [b"files"]
+        );
+        assert!(services_for(Some(b"networks:\n"), Database::Networks).is_empty());
+        let sources = services_for(
+            Some(b"networks: stale\nprotocols: other\nnetworks: remote [NOTFOUND=return TRYAGAIN=continue] files\n"),
+            Database::Networks,
+        );
+        assert_eq!(names(&sources), [b"remote".as_slice(), b"files"]);
+        assert_eq!(sources[0].action(Status::NotFound), Action::Return);
+        assert_eq!(sources[0].action(Status::TryAgain), Action::Continue);
+        assert_eq!(sources[0].action(Status::Success), Action::Return);
+    }
+
+    #[test]
     fn rpc_uses_its_own_policy_and_files_default() {
         assert_eq!(names(&services_for(None, Database::Rpc)), [b"files"]);
         assert_eq!(
@@ -547,6 +595,55 @@ mod tests {
         assert_eq!(sources[0].action(Status::NotFound), Action::Return);
         assert_eq!(sources[0].action(Status::TryAgain), Action::Continue);
         assert_eq!(sources[0].action(Status::Success), Action::Return);
+    }
+
+    #[test]
+    fn aliases_uses_its_own_policy_and_files_default() {
+        assert_eq!(names(&services_for(None, Database::Aliases)), [b"files"]);
+        assert_eq!(
+            names(&services_for(Some(b"passwd: compat\n"), Database::Aliases)),
+            [b"files"]
+        );
+        assert!(line("aliases", "").is_empty());
+        let sources = services_for(
+            Some(b"aliases: remote [NOTFOUND=return TRYAGAIN=continue] files\n"),
+            Database::Aliases,
+        );
+        assert_eq!(names(&sources), [b"remote".as_slice(), b"files"]);
+        assert_eq!(sources[0].action(Status::NotFound), Action::Return);
+        assert_eq!(sources[0].action(Status::TryAgain), Action::Continue);
+        assert_eq!(sources[0].action(Status::Success), Action::Return);
+    }
+
+    #[test]
+    fn compat_backends_have_independent_nis_defaults_and_configured_actions() {
+        let unrelated = b"passwd: files\ngroup: remote\nshadow: compat\npasswd_compat: other\n";
+        for (key, database) in [
+            ("passwd_compat", Database::PasswdCompat),
+            ("group_compat", Database::GroupCompat),
+            ("shadow_compat", Database::ShadowCompat),
+        ] {
+            assert_eq!(names(&services_for(None, database)), [b"nis"]);
+            assert!(line(key, "").is_empty());
+            let sources = line(key, "remote [UNAVAIL=return TRYAGAIN=continue] files");
+            assert_eq!(names(&sources), [b"remote".as_slice(), b"files"]);
+            assert_eq!(sources[0].action(Status::Unavailable), Action::Return);
+            assert_eq!(sources[0].action(Status::TryAgain), Action::Continue);
+            assert_eq!(sources[0].action(Status::Success), Action::Return);
+        }
+        assert_eq!(
+            names(&services_for(Some(unrelated), Database::PasswdCompat)),
+            [b"other"]
+        );
+        assert_eq!(
+            names(&services_for(Some(unrelated), Database::GroupCompat)),
+            [b"nis"]
+        );
+        assert_eq!(
+            names(&services_for(Some(unrelated), Database::ShadowCompat)),
+            [b"nis"],
+            "shadow_compat does not inherit passwd_compat"
+        );
     }
 
     #[test]
@@ -772,7 +869,7 @@ mod tests {
             kinds,
             [
                 SourceKind::Files,
-                SourceKind::Files,
+                SourceKind::Module,
                 SourceKind::Module,
                 SourceKind::Module
             ]

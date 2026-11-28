@@ -10,10 +10,12 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdio_ext.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -901,7 +903,53 @@ static void interrupt_stdio_write(int signal_number) {
     errno = saved_errno;
 }
 
-static int test_fd_write_error(int interrupted, int immediate, int partial) {
+enum write_error_operation {
+    WRITE_ERROR_FFLUSH,
+    WRITE_ERROR_FWRITE,
+    WRITE_ERROR_FSEEK,
+    WRITE_ERROR_FPUTC,
+    WRITE_ERROR_FPUTC_UNLOCKED,
+    WRITE_ERROR_PUTC,
+    WRITE_ERROR_PUTC_UNLOCKED,
+    WRITE_ERROR_FPUTS,
+    WRITE_ERROR_FPUTS_UNLOCKED,
+    WRITE_ERROR_OPERATION_COUNT
+};
+
+static const char *const write_error_operation_names[] = {
+    "fflush", "fwrite", "fseek", "fputc", "fputc_unlocked",
+    "putc", "putc_unlocked", "fputs", "fputs_unlocked"
+};
+
+static long invoke_write_error_operation(int operation, FILE *stream,
+                                        const char *bytes, size_t count) {
+    switch (operation) {
+    case WRITE_ERROR_FFLUSH: return fflush(stream);
+    case WRITE_ERROR_FWRITE: return (long)fwrite(bytes, 1, count, stream);
+    case WRITE_ERROR_FSEEK: return fseek(stream, 0, SEEK_SET);
+    case WRITE_ERROR_FPUTC:
+    case WRITE_ERROR_FPUTC_UNLOCKED:
+    case WRITE_ERROR_PUTC:
+    case WRITE_ERROR_PUTC_UNLOCKED: {
+        /* Volatile function pointers bypass header macros and extern-inline
+         * write windows so each named exported ABI is actually exercised. */
+        int (*volatile write_character)(int, FILE *) =
+            operation == WRITE_ERROR_FPUTC ? fputc :
+            operation == WRITE_ERROR_FPUTC_UNLOCKED ? fputc_unlocked :
+            operation == WRITE_ERROR_PUTC ? putc : putc_unlocked;
+        return write_character('A', stream);
+    }
+    case WRITE_ERROR_FPUTS:
+    case WRITE_ERROR_FPUTS_UNLOCKED: {
+        int (*volatile write_string)(const char *, FILE *) =
+            operation == WRITE_ERROR_FPUTS ? fputs : fputs_unlocked;
+        return write_string("ABC", stream);
+    }
+    default: return -2;
+    }
+}
+
+static int test_fd_write_error(int interrupted, int operation, int partial) {
     int fds[2];
     if (pipe2(fds, O_NONBLOCK) != 0) return 1;
     if (fcntl(fds[1], F_SETPIPE_SZ, 4096) != 4096) return 1;
@@ -910,9 +958,10 @@ static int test_fd_write_error(int interrupted, int immediate, int partial) {
     if (!partial && syscall(SYS_write, fds[1], bytes, 4096) != 4096) return 1;
     if (interrupted && fcntl(fds[1], F_SETFL, 0) != 0) return 1;
     FILE *stream = fdopen(fds[1], "w");
-    if (!stream || setvbuf(stream, buffer, immediate == 1 ? _IONBF : _IOFBF, sizeof(buffer))) return 1;
+    int immediate = operation != WRITE_ERROR_FFLUSH && operation != WRITE_ERROR_FSEEK;
+    if (!stream || setvbuf(stream, buffer, immediate ? _IONBF : _IOFBF, sizeof(buffer))) return 1;
     size_t count = partial ? sizeof(bytes) : 3;
-    if (immediate != 1 && fwrite(bytes, 1, count, stream) != count) return 1;
+    if (!immediate && fwrite(bytes, 1, count, stream) != count) return 1;
     write_error_signals = 0;
     write_error_reader = fds[0];
     struct itimerval timer = {0};
@@ -922,8 +971,7 @@ static int test_fd_write_error(int interrupted, int immediate, int partial) {
         if (setitimer(ITIMER_REAL, &timer, NULL) != 0) return 1;
     }
     errno = 0;
-    long result = immediate == 1 ? (long)fwrite(bytes, 1, count, stream) :
-                  immediate == 2 ? fseek(stream, 0, SEEK_SET) : fflush(stream);
+    long result = invoke_write_error_operation(operation, stream, bytes, count);
     int saved_errno = errno;
     memset(&timer, 0, sizeof(timer));
     if (setitimer(ITIMER_REAL, &timer, NULL) != 0) return 1;
@@ -940,16 +988,16 @@ static int test_fd_write_error(int interrupted, int immediate, int partial) {
     ssize_t close_replay = drain_write_pipe(fds[0]);
     close(fds[0]);
     write_error_reader = -1;
-    int failed = result != (immediate == 1 ? 0 : EOF) ||
+    int failed = result != (operation == WRITE_ERROR_FWRITE ? 0 : EOF) ||
                  saved_errno != (interrupted ? EINTR : EAGAIN) || !error || eof ||
                  signals != interrupted || first != 4096 || retry || retry_errno ||
                  retry_error || replay || closed || close_replay;
     printf("fd-write:%s:%s:%s result=%ld errno=%d error=%d eof=%d signals=%d first=%zd retry=%d retry_errno=%d retry_error=%d replay=%zd close=%d close_replay=%zd\n",
-           immediate == 1 ? "fwrite" : immediate == 2 ? "fseek" : "fflush", interrupted ? "EINTR" : "EAGAIN",
+           write_error_operation_names[operation], interrupted ? "EINTR" : "EAGAIN",
            partial ? "partial" : "full", result, saved_errno, error, eof, signals,
            first, retry, retry_errno, retry_error, replay, closed, close_replay);
     if (failed) fprintf(stderr, "FAIL: descriptor write error case %d/%d/%d\n",
-                        interrupted, immediate, partial);
+                        interrupted, operation, partial);
     return failed;
 }
 
@@ -1134,6 +1182,131 @@ static int test_cookie_write_results(void) {
     return failed;
 }
 
+struct pressure_write_cookie {
+    FILE *stream;
+    const unsigned char *expected;
+    size_t length, position, calls;
+    int failed;
+};
+
+static ssize_t write_cookie_under_pressure(void *opaque, const char *bytes, size_t count) {
+    struct pressure_write_cookie *cookie = opaque;
+    ++cookie->calls;
+    if (count > cookie->length - cookie->position) {
+        cookie->failed = 1;
+        return 0;
+    }
+    cookie->failed |= memcmp(bytes, cookie->expected + cookie->position, count) != 0;
+    cookie->position += count;
+    /* These queries reacquire the provider's private stream state, and the
+     * public lock must support recursion through a live write callback. No
+     * callback allocation is needed while the address-space limit is active. */
+    int saved_errno = errno;
+    int locked = ftrylockfile(cookie->stream) == 0;
+    cookie->failed |= !locked;
+    if (locked) {
+        cookie->failed |= ferror(cookie->stream) != 0 || feof(cookie->stream) != 0;
+        funlockfile(cookie->stream);
+    }
+    errno = saved_errno;
+    return (ssize_t)count;
+}
+
+/* A direct cookie write already has caller-owned bytes. GNU delivers them
+ * even when allocating another complete payload would fail. Exercise real
+ * exported functions and real allocation pressure, not a mock allocator. */
+static int test_cookie_write_pressure(int buffering, int unlocked) {
+    const size_t length = 64u * 1024u * 1024u;
+    const int modes[] = {_IONBF, _IOFBF, _IOLBF};
+    const char *names[] = {"none", "full", "line"};
+    const char *api = unlocked ? "fwrite_unlocked" : "fwrite";
+    size_t (*write_bytes)(const void *, size_t, size_t, FILE *) = dlsym(RTLD_DEFAULT, api);
+    struct pressure_write_cookie cookie = {0};
+    unsigned char *payload = MAP_FAILED;
+    void *duplicate = NULL;
+    FILE *stream = NULL;
+    int failed = 0, limit_active = 0, exhausted = 0, statm_fd = -1;
+    size_t written = 0;
+    struct rlimit previous = {0};
+    if (!write_bytes) { failed = 1; goto cleanup; }
+    payload = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (payload == MAP_FAILED) { failed = 1; goto cleanup; }
+    memset(payload, 0xa5, length);
+    for (size_t offset = 0; offset < length; offset += 4096)
+        payload[offset] = (unsigned char)((offset / 4096) % 251);
+    payload[length - 1] = '\n';
+    stream = fopencookie(&cookie, "w",
+                        (cookie_io_functions_t){.write = write_cookie_under_pressure});
+    if (!stream) { failed = 1; goto cleanup; }
+    cookie.stream = stream;
+    char storage[8192];
+    if (setvbuf(stream, buffering ? storage : NULL, modes[buffering],
+                buffering ? sizeof(storage) : 0)) { failed = 1; goto cleanup; }
+    cookie.expected = (const unsigned char *)"!\n";
+    cookie.length = 2;
+    /* Warm stream storage, provider state and recursive callback locks, then
+     * empty the buffer. The measured full/line write has no pending prefix. */
+    if (write_bytes("!\n", 1, 2, stream) != 2 || fflush(stream) ||
+        cookie.position != 2 || cookie.failed) { failed = 1; goto cleanup; }
+    cookie.expected = payload;
+    cookie.length = length;
+    cookie.position = cookie.calls = 0;
+
+    char statm[128];
+    statm_fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (statm_fd < 0) { failed = 1; goto cleanup; }
+    ssize_t count = read(statm_fd, statm, sizeof(statm) - 1);
+    if (close(statm_fd)) failed = 1;
+    statm_fd = -1;
+    if (failed || count <= 0) { failed = 1; goto cleanup; }
+    statm[count] = 0;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long pages = strtoull(statm, &end, 10);
+    int parse_errno = errno;
+    long page_size = sysconf(_SC_PAGESIZE);
+    const rlim_t headroom = 512u * 1024u;
+    if (parse_errno || end == statm || *end != ' ' || page_size <= 0 ||
+        pages > (RLIM_INFINITY - headroom) / (rlim_t)page_size ||
+        getrlimit(RLIMIT_AS, &previous)) { failed = 1; goto cleanup; }
+    struct rlimit restricted = previous;
+    restricted.rlim_cur = (rlim_t)pages * (rlim_t)page_size + headroom;
+    if (restricted.rlim_cur > previous.rlim_cur || setrlimit(RLIMIT_AS, &restricted)) {
+        failed = 1;
+        goto cleanup;
+    }
+    limit_active = 1;
+
+    /* This control must actually fail before crediting the write. If an
+     * allocator has a reusable large block, that is a failed fixture setup,
+     * not evidence that a payload-sized copy was avoided. */
+    errno = 0;
+    duplicate = malloc(length);
+    exhausted = duplicate == NULL && errno == ENOMEM;
+    if (exhausted) {
+        written = write_bytes(payload, 1, length, stream);
+        failed |= written != length || fflush(stream) != 0 || ferror(stream) != 0 ||
+                  __fpending(stream) != 0 || cookie.position != length ||
+                  cookie.calls == 0 || cookie.failed;
+    } else {
+        failed = 1;
+    }
+
+cleanup:
+    /* Restore before diagnostics, FILE destruction or any other test work. */
+    if (limit_active && setrlimit(RLIMIT_AS, &previous)) failed = 1;
+    if (statm_fd >= 0 && close(statm_fd)) failed = 1;
+    free(duplicate);
+    if (stream && fclose(stream)) failed = 1;
+    if (payload != MAP_FAILED && munmap(payload, length)) failed = 1;
+    if (failed) fprintf(stderr,
+        "FAIL cookie write pressure api=%s mode=%s exhausted=%d written=%zu bytes=%zu calls=%zu callback=%d\n",
+        api, names[buffering], exhausted, written, cookie.position, cookie.calls, cookie.failed);
+    printf("cookie-write-pressure:api=%s mode=%s bytes=%zu result=%s\n",
+           api, names[buffering], cookie.position, failed ? "FAIL" : "PASS");
+    return failed != 0;
+}
+
 /* A failed reposition must not consume the ordinary read-ahead buffer or
  * clear an existing EOF indicator. Invalid whence must also leave pushback
  * untouched. Check both the regular and LP64 large-file frontends against
@@ -1297,11 +1470,11 @@ static int test_fd_write_errors(void) {
     if (sigaction(SIGALRM, &action, &previous)) return 1;
     int failed = 0, cases = 0;
     for (int interrupted = 0; interrupted <= 1; ++interrupted)
-        for (int immediate = 0; immediate <= 2; ++immediate) {
-            failed += test_fd_write_error(interrupted, immediate, 0);
+        for (int operation = 0; operation < WRITE_ERROR_OPERATION_COUNT; ++operation) {
+            failed += test_fd_write_error(interrupted, operation, 0);
             ++cases;
         }
-    failed += test_fd_write_error(0, 0, 1);
+    failed += test_fd_write_error(0, WRITE_ERROR_FFLUSH, 1);
     ++cases;
     if (sigaction(SIGALRM, &previous, NULL)) ++failed;
     const int positions[][4] = {
@@ -1321,6 +1494,11 @@ static int test_fd_write_errors(void) {
     cases += 16;
     failed += test_cookie_write_results();
     cases += 9;
+    for (int buffering = 0; buffering < 3; ++buffering)
+        for (int unlocked = 0; unlocked < 2; ++unlocked) {
+            failed += test_cookie_write_pressure(buffering, unlocked);
+            ++cases;
+        }
     for (int api = 0; api < 2; ++api)
         for (int kind = 0; kind < 3; ++kind)
             for (int at_eof = 0; at_eof < 2; ++at_eof) {
@@ -1514,6 +1692,55 @@ static int test_popen_exit_status(int use_fclose, int kind) {
     return status != expected[kind] || !reaped;
 }
 
+/* A library may create its pipe with the host provider and return the FILE
+ * to an interposed caller. Verify that close uses the provider which owns
+ * the child, even when the native process-stream registry is empty. */
+static int test_host_popen_close(int active_native, int use_fclose, int already_reaped) {
+    void *host = dlopen("libc.so.6", RTLD_NOW | RTLD_LOCAL);
+    if (!host) return 1;
+    FILE *(*host_popen)(const char *, const char *) = dlsym(host, "popen");
+    Dl_info provider = {0};
+    if (!host_popen || !dladdr((void *)host_popen, &provider) || !provider.dli_fname) {
+        dlclose(host);
+        return 1;
+    }
+    const char *base = strrchr(provider.dli_fname, '/');
+    if (strcmp(base ? base + 1 : provider.dli_fname, "libc.so.6")) {
+        dlclose(host);
+        return 1;
+    }
+    FILE *native = active_native ? popen("exit 3", "re") : NULL;
+    if (active_native && !native) { dlclose(host); return 1; }
+    FILE *stream = host_popen("echo $$; exit 7", "r");
+    if (!stream) {
+        if (native) pclose(native);
+        dlclose(host);
+        return 1;
+    }
+    char line[32];
+    pid_t pid = fgets(line, sizeof(line), stream) ? (pid_t)strtol(line, NULL, 10) : -1;
+    int fd = fileno(stream), failed = pid <= 0 || fd < 0;
+    if (already_reaped && pid > 0) {
+        int status = 0;
+        pid_t waited;
+        do waited = waitpid(pid, &status, 0); while (waited < 0 && errno == EINTR);
+        failed |= waited != pid || status != (7 << 8);
+    }
+    errno = 0;
+    int rc = use_fclose ? popen_fclose(stream) : pclose(stream);
+    int error = rc == EOF ? errno : 0;
+    int closed = fd >= 0 && fcntl(fd, F_GETFD) < 0 && errno == EBADF;
+    int reaped = pid > 0 && popen_child_reaped(pid);
+    failed |= rc != (already_reaped ? EOF : (7 << 8)) ||
+              error != (already_reaped ? ECHILD : 0) || !closed || !reaped;
+    if (native) failed |= pclose(native) != (3 << 8);
+    dlclose(host);
+    printf("popen-host:active=%d close=%s waited=%d status=%d errno=%d closed=%d reaped=%d\n",
+           active_native, use_fclose ? "fclose" : "pclose", already_reaped,
+           rc, error, closed, reaped);
+    return failed;
+}
+
 static int test_popen_flush_error(int use_fclose) {
     int ready[2];
     if (pipe(ready)) return 1;
@@ -1648,6 +1875,71 @@ static int test_popen_exhausted_descriptors(void) {
     return stream != NULL || saved_errno != EMFILE || !no_child || restored;
 }
 
+struct popen_fork_worker {
+    atomic_int stop;
+    int ready_fd;
+};
+
+static void *popen_during_fork(void *opaque) {
+    struct popen_fork_worker *worker = opaque;
+    int failed = 0, first = 1;
+    do {
+        FILE *file = popen("exit 4", "re");
+        failed = !file || pclose(file) != (4 << 8);
+        if (first) {
+            failed |= popen_write_byte(worker->ready_fd, failed ? 'F' : 'R');
+            first = 0;
+        }
+    } while (!failed && !atomic_load(&worker->stop));
+    return failed ? opaque : NULL;
+}
+
+static int test_popen_concurrent_fork(void) {
+    int ready[2];
+    if (pipe2(ready, O_CLOEXEC)) return 1;
+    FILE *previous = popen("exit 3", "r");
+    if (!previous) { close(ready[0]); close(ready[1]); return 1; }
+    int fd = fileno(previous), failed = 0;
+    struct stat info;
+    struct popen_fork_worker worker = {.ready_fd = ready[1]};
+    pthread_t thread;
+    if (fstat(fd, &info) || pthread_create(&thread, NULL, popen_during_fork, &worker)) {
+        close(ready[0]); close(ready[1]); pclose(previous); return 1;
+    }
+    char command[256], signal;
+    snprintf(command, sizeof(command), "exec %s popen-helper-inherit %d %llu %llu",
+             popen_executable, fd, (unsigned long long)info.st_dev,
+             (unsigned long long)info.st_ino);
+    failed = read(ready[0], &signal, 1) != 1 || signal != 'R';
+    for (int i = 0; i < 16 && !failed; ++i) {
+        pid_t child = fork();
+        if (child == 0) {
+            alarm(4);
+            // A fresh popen must close the inherited pipe in its shell child.
+            // Only our parent owns the wait status for the inherited FILE.
+            FILE *next = popen(command, "r");
+            char line[8];
+            int ok = next && fgets(line, sizeof(line), next) && !strcmp(line, "0\n");
+            if (next && pclose(next) != 0) ok = 0;
+            errno = 0;
+            if (pclose(previous) != EOF || errno != ECHILD) ok = 0;
+            _exit(ok ? 0 : 1);
+        }
+        int status;
+        pid_t waited = -1;
+        if (child > 0)
+            do waited = waitpid(child, &status, 0); while (waited < 0 && errno == EINTR);
+        failed = child < 0 || waited != child || status != 0;
+    }
+    atomic_store(&worker.stop, 1);
+    void *result = NULL;
+    failed |= pthread_join(thread, &result) != 0 || result != NULL;
+    close(ready[0]); close(ready[1]);
+    failed |= pclose(previous) != (3 << 8);
+    printf("popen-fork: %s\n", failed ? "FAIL" : "PASS");
+    return failed;
+}
+
 static int test_popen_lifecycle(void) {
     snprintf(popen_executable, sizeof(popen_executable), "/proc/%ld/exe", (long)getpid());
     struct sigaction ignore_pipe = {.sa_handler = SIG_IGN}, previous_pipe;
@@ -1665,6 +1957,12 @@ static int test_popen_lifecycle(void) {
             failed += test_popen_inheritance(modes[i], read_modes[j]);
             ++cases;
         }
+    for (int active = 0; active <= 1; ++active)
+        for (int use_fclose = 0; use_fclose <= 1; ++use_fclose)
+            for (int waited = 0; waited <= 1; ++waited) {
+                failed += test_host_popen_close(active, use_fclose, waited);
+                ++cases;
+            }
     failed += test_popen_independent_eof(); ++cases;
     for (int use_fclose = 0; use_fclose <= 1; ++use_fclose) {
         for (int kind = 0; kind < 3; ++kind) {
@@ -1679,6 +1977,7 @@ static int test_popen_lifecycle(void) {
     failed += test_popen_wait(0); ++cases;
     failed += test_popen_wait(1); ++cases;
     failed += test_popen_exhausted_descriptors(); ++cases;
+    failed += test_popen_concurrent_fork(); ++cases;
     alarm(0);
     if (sigaction(SIGPIPE, &previous_pipe, NULL) ||
         sigaction(SIGUSR1, &previous_wait, NULL)) ++failed;
@@ -2841,7 +3140,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "popen") == 0) {
         const char *symbols[] = {"popen", "pclose", "fclose", "fileno", "fgets", "fread",
                                  "fwrite", "fputs", "setvbuf", "pthread_create", "pthread_join",
-                                 "pthread_cancel"};
+                                 "pthread_cancel", "fork"};
         if (argc == 3 && check_stdio_providers(argv[2], symbols,
                                               sizeof(symbols) / sizeof(symbols[0]))) return 2;
         return test_popen_lifecycle();
@@ -2872,8 +3171,10 @@ int main(int argc, char **argv) {
         return failed != 0;
     }
     if (argc >= 2 && strcmp(argv[1], "write-errors") == 0) {
-        const char *symbols[] = {"fdopen", "fwrite", "fputs", "fprintf", "vfprintf", "fflush", "ftell", "fseek", "fseeko", "setvbuf",
-                                 "fread", "fgetc", "ungetc", "clearerr", "ferror", "feof", "fclose", "fopencookie", "__fpending"};
+        const char *symbols[] = {"fdopen", "fwrite", "fputs", "fputs_unlocked", "fputc", "fputc_unlocked",
+                                 "putc", "putc_unlocked", "fprintf", "vfprintf", "fflush", "ftell", "fseek", "fseeko", "setvbuf",
+                                 "fread", "fgetc", "ungetc", "clearerr", "ferror", "feof", "fclose", "fopencookie", "__fpending",
+                                 "fwrite_unlocked", "ftrylockfile", "funlockfile", "malloc", "free"};
         if (argc == 3 && check_stdio_providers(argv[2], symbols,
                                               sizeof(symbols) / sizeof(symbols[0]))) return 2;
         return test_fd_write_errors();

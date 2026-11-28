@@ -1377,15 +1377,17 @@ pub unsafe extern "C" fn wmempcpy(dest: *mut WcharT, src: *const WcharT, n: Size
     }
     unsafe { dest.add(copy_n) }
 }
-// strptime_l: native — forward to our strptime (locale ignored for C/POSIX)
+// Use the supplied locale for the complete parse, including composite directives.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn strptime_l(
     s: *const c_char,
     fmt: *const c_char,
     tm: *mut c_void,
-    _loc: *mut c_void,
+    loc: *mut c_void,
 ) -> *mut c_char {
-    unsafe { super::time_abi::strptime(s, fmt, tm.cast()) }
+    crate::locale_abi::with_locale(loc, || unsafe {
+        super::time_abi::strptime(s, fmt, tm.cast())
+    })
 }
 
 // ==========================================================================
@@ -1932,8 +1934,9 @@ pub unsafe extern "C" fn res_send(
 // __nss_* public symbols (7)
 // ==========================================================================
 // Runtime source selection feeds the native files/DNS and loaded NSS module
-// dispatchers. The legacy private service_user pointer interfaces below remain
-// unavailable; they do not share the Rust-owned policy representation.
+// dispatchers. __nss_lookup_function preserves GNU-owned action lists for
+// interposed service modules. Other legacy private service_user operations
+// below remain unavailable; they do not share the Rust-owned policy model.
 // NSS_STATUS_TRYAGAIN = -2, NSS_STATUS_UNAVAIL = -1, NSS_STATUS_NOTFOUND = 0
 // __nss_configure_lookup: process-local source selection for live dispatchers.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -2032,16 +2035,15 @@ pub unsafe extern "C" fn __nss_passwd_lookup(
     -1
 }
 
-// __nss_lookup_function: resolve a per-service function pointer in
-// the NSS module loader. We have no NSS module loading (all our
-// passwd/group/hosts lookups go through dedicated abi modules), so
-// any caller asking for a function pointer gets NULL.
+/// Resolve a function in a host-owned NSS action-list entry. This is the
+/// counterpart to __nss_database_get for loaded GNU service modules.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __nss_lookup_function(
-    _ni: *mut c_void,
-    _fct_name: *const c_char,
+    ni: *mut c_void,
+    fct_name: *const c_char,
 ) -> *mut c_void {
-    std::ptr::null_mut()
+    // SAFETY: the bridge leaves the host's opaque service layout untouched.
+    unsafe { crate::nss_host_compat::lookup_function(ni, fct_name) }
 }
 
 // __nss_hosts_lookup2: newer "v2" hosts lookup variant taking an
@@ -3891,15 +3893,34 @@ pub unsafe extern "C" fn __endmntent(fp: *mut c_void) -> c_int {
     unsafe { crate::unistd_abi::endmntent(fp) }
 }
 // --- stdio_ext.h functions: native stream queries ---
-// These query opaque FILE* internals. Since we don't control glibc's FILE struct,
-// we forward to libc for the ones that inspect it, or return safe defaults.
+// A host-owned FILE keeps its pending bytes, buffer and access mode in the
+// provider. Resolve only the requested operation and never pass a native
+// handle (including a retired one) to that provider.
+macro_rules! host_stdio_ext {
+    ($stream:expr, $name:ident, $result:ty, $fallback:expr) => {{
+        #[cfg(not(feature = "standalone"))]
+        {
+            static SYMBOL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            if let Some(address) =
+                crate::stdio_abi::host_stream_extension($stream, &SYMBOL, stringify!($name))
+            {
+                // SAFETY: the symbol has the named stdio_ext.h signature and
+                // the caller supplied a live FILE owned by the host.
+                let call: unsafe extern "C" fn(*mut c_void) -> $result =
+                    unsafe { std::mem::transmute(address) };
+                return unsafe { call($stream) };
+            }
+        }
+        $fallback
+    }};
+}
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __fbufsize(fp: *mut c_void) -> SizeT {
     // Report the stream's actual buffer capacity (reflects setvbuf), not a
     // constant. bd-bap2cl.
     match crate::stdio_abi::stream_ext_info(fp) {
         Some(i) => i.buf_size as SizeT,
-        None => libc::BUFSIZ as SizeT,
+        None => host_stdio_ext!(fp, __fbufsize, SizeT, libc::BUFSIZ as SizeT),
     }
 }
 // __fcntl: glibc's internal name for fcntl, variadic like it. It used to drop
@@ -3925,7 +3946,7 @@ pub unsafe extern "C" fn __flbf(fp: *mut c_void) -> c_int {
     // Nonzero iff the stream is line-buffered. bd-bap2cl.
     match crate::stdio_abi::stream_ext_info(fp) {
         Some(i) => i.line_buffered as c_int,
-        None => 0,
+        None => host_stdio_ext!(fp, __flbf, c_int, 0),
     }
 }
 // __fork: glibc-internal alias of fork() — must run pthread_atfork handlers,
@@ -3942,22 +3963,21 @@ pub unsafe extern "C" fn __fpending(fp: *mut c_void) -> SizeT {
     // Number of bytes buffered for output but not yet flushed. bd-bap2cl.
     match crate::stdio_abi::stream_ext_info(fp) {
         Some(i) => i.pending as SizeT,
-        None => 0,
+        None => host_stdio_ext!(fp, __fpending, SizeT, 0),
     }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __fpurge(fp: *mut c_void) {
-    // Discard the stream's buffered data (unread input + unflushed output),
-    // like glibc. fl owns the buffer via the stream registry; the previous
-    // no-op silently kept buffered bytes. bd-k3hkhg.
-    crate::stdio_abi::stream_purge(fp);
+    if !crate::stdio_abi::stream_purge(fp) {
+        host_stdio_ext!(fp, __fpurge, (), ());
+    }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __freadable(fp: *mut c_void) -> c_int {
     // Nonzero iff the stream was opened for reading. bd-bap2cl.
     match crate::stdio_abi::stream_ext_info(fp) {
         Some(i) => i.readable as c_int,
-        None => 1,
+        None => host_stdio_ext!(fp, __freadable, c_int, 1),
     }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -3966,7 +3986,7 @@ pub unsafe extern "C" fn __freading(fp: *mut c_void) -> c_int {
     // bd-2x73ye.
     match crate::stdio_abi::stream_ext_info(fp) {
         Some(i) => i.reading as c_int,
-        None => 0,
+        None => host_stdio_ext!(fp, __freading, c_int, 0),
     }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -3982,7 +4002,7 @@ pub unsafe extern "C" fn __fwritable(fp: *mut c_void) -> c_int {
     // Nonzero iff the stream was opened for writing. bd-bap2cl.
     match crate::stdio_abi::stream_ext_info(fp) {
         Some(i) => i.writable as c_int,
-        None => 1,
+        None => host_stdio_ext!(fp, __fwritable, c_int, 1),
     }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -3991,7 +4011,7 @@ pub unsafe extern "C" fn __fwriting(fp: *mut c_void) -> c_int {
     // bd-2x73ye.
     match crate::stdio_abi::stream_ext_info(fp) {
         Some(i) => i.writing as c_int,
-        None => 0,
+        None => host_stdio_ext!(fp, __fwriting, c_int, 0),
     }
 }
 // __getauxval: native — read from /proc/self/auxv
@@ -4111,57 +4131,22 @@ pub unsafe extern "C" fn __lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
         }
     }
 }
-// __mbrlen: native — multibyte character length (UTF-8)
+// Internal aliases share the public converters' locale and restartable state.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __mbrlen(s: *const c_char, n: SizeT, _ps: *mut c_void) -> SizeT {
-    unsafe { __mbrtowc(std::ptr::null_mut(), s, n, _ps) }
+pub unsafe extern "C" fn __mbrlen(s: *const c_char, n: SizeT, ps: *mut c_void) -> SizeT {
+    // SAFETY: this alias preserves the public input and mbstate_t contract.
+    unsafe { crate::wchar_abi::mbrlen(s, n, ps) }
 }
-// __mbrtowc: native — multibyte (UTF-8) to wide char
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __mbrtowc(
     pwc: *mut WcharT,
     s: *const c_char,
     n: SizeT,
-    _ps: *mut c_void,
+    ps: *mut c_void,
 ) -> SizeT {
-    if s.is_null() {
-        return 0;
-    }
-    if n == 0 {
-        return SizeT::MAX.wrapping_neg();
-    } // (size_t)-2 = incomplete
-    let b0 = unsafe { *s.cast::<u8>() };
-    if b0 < 0x80 {
-        if !pwc.is_null() {
-            unsafe { *pwc = b0 as WcharT };
-        }
-        return if b0 == 0 { 0 } else { 1 };
-    }
-    let (len, mut cp) = if b0 < 0xC0 {
-        return SizeT::MAX; // (size_t)-1 = invalid
-    } else if b0 < 0xE0 {
-        (2, (b0 & 0x1F) as u32)
-    } else if b0 < 0xF0 {
-        (3, (b0 & 0x0F) as u32)
-    } else if b0 < 0xF8 {
-        (4, (b0 & 0x07) as u32)
-    } else {
-        return SizeT::MAX; // invalid
-    };
-    if n < len {
-        return SizeT::MAX.wrapping_neg();
-    } // incomplete
-    for i in 1..len {
-        let b = unsafe { *s.cast::<u8>().add(i) };
-        if b & 0xC0 != 0x80 {
-            return SizeT::MAX;
-        } // invalid continuation
-        cp = (cp << 6) | (b & 0x3F) as u32;
-    }
-    if !pwc.is_null() {
-        unsafe { *pwc = cp as WcharT };
-    }
-    len
+    // SAFETY: this alias preserves the public optional output, input bounds,
+    // and restartable conversion-state contract.
+    unsafe { crate::wchar_abi::mbrtowc(pwc, s, n, ps) }
 }
 // __monstartup: profiling — no-op stub
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -5163,9 +5148,9 @@ pub static mut __daylight: c_int = 0;
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut daylight: c_int = 0;
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static mut __tzname: [*mut c_char; 2] = [std::ptr::null_mut(), std::ptr::null_mut()];
+pub static mut __tzname: [*mut c_char; 2] = [c"GMT".as_ptr().cast_mut(); 2];
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static mut tzname: [*mut c_char; 2] = [std::ptr::null_mut(), std::ptr::null_mut()];
+pub static mut tzname: [*mut c_char; 2] = [c"GMT".as_ptr().cast_mut(); 2];
 
 // __progname_full (program_invocation_name is in startup_helpers)
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -5198,7 +5183,7 @@ pub static mut mallwatch: *mut c_void = std::ptr::null_mut();
 // ==========================================================================
 // _dl_*, _flushlbf, _libc_intl_domainname, getdate_err, _res (5 symbols)
 // ==========================================================================
-// _dl_find_object: glibc 2.35+ dynamic linker API for unwinding — return -1 (not found)
+// _dl_find_object: glibc 2.35+ dynamic linker API for unwinding.
 // Used by libgcc_s unwinder to find .eh_frame for a given PC address.
 //
 // libgcc (GCC >= 12 on glibc >= 2.35) does NOT fall back to dl_iterate_phdr
@@ -5207,21 +5192,37 @@ pub static mut mallwatch: *mut c_void = std::ptr::null_mut();
 // aborted every C++ exception under preload (bd-rc0923-epic-eeuy4f.2). In
 // interpose builds the host dynamic linker owns the link map of every object
 // it loaded, so delegate to its implementation. Objects mapped by fl's native
-// loader are not in that map; they report not-found (tracked on the bead).
+// loader are not in that map; query their published atomic metadata first.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _dl_find_object(address: *mut c_void, result: *mut c_void) -> c_int {
-    if address.is_null() || result.is_null() {
+    // SAFETY: this public veneer and the native imports share the hidden body.
+    unsafe { find_object_impl(address, result) }
+}
+
+// Keep native bindings independent of ELF preemption of the public veneer.
+pub(crate) unsafe extern "C" fn find_object_impl(
+    address: *mut c_void,
+    result: *mut c_void,
+) -> c_int {
+    if address.is_null()
+        || result.is_null()
+        || !(result as usize).is_multiple_of(std::mem::align_of::<usize>())
+    {
         return -1;
     }
-    // Check natively `dlopen`-ed objects first so C++ exception unwinding works
-    // across native plugins in both interpose and standalone builds.
+    // Native dlopen objects first, so C++ unwinding sees plugins. The
+    // find-object index then covers objects published without the loader lock.
     if unsafe { crate::dlfcn_abi::native_find_object(address.cast_const(), result.cast()) } {
+        return 0;
+    }
+    if unsafe { crate::dlfcn_abi::find_native_object(address, result) } {
         return 0;
     }
     #[cfg(feature = "standalone")]
     {
-        if unsafe { crate::dlfcn_abi::standalone_find_object(address.cast_const(), result.cast()) }
-        {
+        if unsafe {
+            crate::dlfcn_abi::standalone_find_object(address.cast_const(), result.cast())
+        } {
             return 0;
         }
     }
@@ -5240,9 +5241,11 @@ pub unsafe extern "C" fn _dl_find_object(address: *mut c_void, result: *mut c_vo
                 addr = resolved;
             }
         }
-        if addr != 0 && addr != _dl_find_object as *const () as usize {
+        if addr != 0 {
             // SAFETY: resolved from the already-loaded host dynamic linker,
             // which exports `_dl_find_object(void *, struct dl_find_object *)`.
+            // Raw ELF resolution bypasses preemption; comparing against the
+            // exported veneer could mistake the host address for our own.
             let host: HostDlFindObject = unsafe { core::mem::transmute(addr) };
             return unsafe { host(address, result) };
         }
@@ -7626,10 +7629,29 @@ pub unsafe extern "C" fn rexec_af(
     unsafe { crate::errno_abi::set_abi_errno(libc::ENOSYS) };
     -1
 }
-// rpmatch: native — match yes/no response (C locale)
+// rpmatch: match the selected LC_MESSAGES expressions, affirmative first.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn rpmatch(response: *const c_char) -> c_int {
     if response.is_null() {
+        return -1;
+    }
+    if let Some(patterns) = crate::locale_abi::named_response_patterns() {
+        use frankenlibc_core::string::regex::{REG_EXTENDED, REG_NOSUB, regex_is_match_bytes};
+        let (len, terminated) =
+            unsafe { scan_c_string(response, known_remaining(response as usize)) };
+        if !terminated {
+            return -1;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(response.cast::<u8>(), len) };
+        for (pattern, result) in patterns.into_iter().zip([1, 0]) {
+            if let Some(pattern) = pattern
+                && let Ok(compiled) =
+                    crate::string_abi::compile_posix_regex(pattern, REG_EXTENDED | REG_NOSUB)
+                && regex_is_match_bytes(&compiled, bytes, 0)
+            {
+                return result;
+            }
+        }
         return -1;
     }
     let c = unsafe { *response.cast::<u8>() };
@@ -7826,11 +7848,10 @@ pub unsafe extern "C-unwind" fn sem_clockwait(
 ) -> c_int {
     unsafe { crate::semaphore_wait::timed_cp(sem, clockid, abstime.cast(), false) }
 }
-// setaliasent: mail alias iterator reset — native via endaliasent
-// (resets the thread-local alias iterator so getaliasent starts from the top)
+/// Select and rewind the configured aliases enumeration providers.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn setaliasent() {
-    unsafe { super::unistd_abi::endaliasent() };
+    crate::aliases_abi::setent();
 }
 /// setfsgid/setfsuid: native syscalls
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]

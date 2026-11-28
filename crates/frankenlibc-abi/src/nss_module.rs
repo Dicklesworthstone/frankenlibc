@@ -36,6 +36,70 @@ use frankenlibc_core::nss::{Answer, Database, Service, SourceKind, Status};
 const NSSWITCH_PATH: &str = "/etc/nsswitch.conf";
 const NSSWITCH_PATH_ENV: &str = "FRANKENLIBC_NSSWITCH_CONF";
 
+/// Identity of a files-provider image. Modification time and length alone do
+/// not detect atomic replacement or an in-place update that restores mtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FilesFingerprint {
+    device: u64,
+    inode: u64,
+    len: u64,
+    modified_sec: i64,
+    modified_nsec: i64,
+    changed_sec: i64,
+    changed_nsec: i64,
+}
+
+impl FilesFingerprint {
+    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            len: metadata.len(),
+            modified_sec: metadata.mtime(),
+            modified_nsec: metadata.mtime_nsec(),
+            changed_sec: metadata.ctime(),
+            changed_nsec: metadata.ctime_nsec(),
+        }
+    }
+
+    pub(crate) fn from_stat(stat: &libc::stat) -> Option<Self> {
+        Some(Self {
+            device: stat.st_dev,
+            inode: stat.st_ino,
+            len: u64::try_from(stat.st_size).ok()?,
+            modified_sec: stat.st_mtime,
+            modified_nsec: stat.st_mtime_nsec,
+            changed_sec: stat.st_ctime,
+            changed_nsec: stat.st_ctime_nsec,
+        })
+    }
+}
+
+/// Read and identify the same opened file, even when its pathname is replaced
+/// during the read. A fresh pathname stat must never label bytes from an older
+/// descriptor. A concurrent in-place write can still affect the returned bytes,
+/// as with an ordinary files lookup, but changed metadata prevents caching them.
+/// Nonregular and virtual files without a matching size are also read uncached.
+pub(crate) fn read_files_snapshot(
+    path: &std::path::Path,
+) -> std::io::Result<(Vec<u8>, Option<FilesFingerprint>)> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let before = file.metadata().ok().filter(|metadata| metadata.is_file());
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let after = file.metadata().ok().filter(|metadata| metadata.is_file());
+    let fingerprint = before.zip(after).and_then(|(before, after)| {
+        let before = FilesFingerprint::from_metadata(&before);
+        let after = FilesFingerprint::from_metadata(&after);
+        (before == after && after.len == bytes.len() as u64).then_some(after)
+    });
+    Ok((bytes, fingerprint))
+}
+
 /// Initial capacity for module calls that own their scratch budget.
 const INITIAL_SCRATCH: usize = 1024;
 /// Maximum growth for internally owned module scratch buffers.
@@ -49,18 +113,20 @@ struct Fingerprint {
     ino: u64,
 }
 
+const DATABASE_COUNT: usize = 15;
+
 struct ConfigCache {
     path: Vec<u8>,
     fingerprint: Option<Fingerprint>,
     /// Whether `fingerprint`/`parsed` describe the current `path` at all.
     loaded: bool,
     /// Source lists per database, parsed from the cached image.
-    parsed: [Option<Arc<Vec<Service>>>; 9],
+    parsed: [Option<Arc<Vec<Service>>>; DATABASE_COUNT],
     /// Whether the image has its own `initgroups:` line.
     initgroups_explicit: Option<bool>,
     /// Process-local overrides are independent of the on-disk image. A
     /// fingerprint or path change must never erase an explicit selection.
-    overrides: [Option<Arc<Vec<Service>>>; 9],
+    overrides: [Option<Arc<Vec<Service>>>; DATABASE_COUNT],
     hosts_override: Option<Arc<frankenlibc_core::addrinfo::hosts_policy::HostsPolicy>>,
     hosts_parsed: Option<Arc<frankenlibc_core::addrinfo::hosts_policy::HostsPolicy>>,
     /// GNU freezes the whole configuration on the first successful runtime
@@ -73,9 +139,9 @@ static CONFIG: Mutex<ConfigCache> = Mutex::new(ConfigCache {
     path: Vec::new(),
     fingerprint: None,
     loaded: false,
-    parsed: [None, None, None, None, None, None, None, None, None],
+    parsed: [const { None }; DATABASE_COUNT],
     initgroups_explicit: None,
-    overrides: [None, None, None, None, None, None, None, None, None],
+    overrides: [const { None }; DATABASE_COUNT],
     hosts_override: None,
     hosts_parsed: None,
     frozen: false,
@@ -108,8 +174,14 @@ pub(crate) fn configure_lookup(database: &[u8], line: &[u8]) -> Result<(), Confi
         b"publickey" => Database::Publickey,
         b"services" => Database::Services,
         b"protocols" => Database::Protocols,
+        b"networks" => Database::Networks,
+        b"ethers" => Database::Ethers,
         b"rpc" => Database::Rpc,
         b"netgroup" => Database::Netgroup,
+        b"aliases" => Database::Aliases,
+        b"passwd_compat" => Database::PasswdCompat,
+        b"group_compat" => Database::GroupCompat,
+        b"shadow_compat" => Database::ShadowCompat,
         _ => return Err(ConfigureError::UnknownDatabase),
     };
     let services = frankenlibc_core::nss::parse_sources(line)
@@ -130,7 +202,7 @@ fn freeze_config(cache: &mut ConfigCache, read: fn(&ConfigCache) -> Option<Vec<u
     if !cache.frozen {
         cache.snapshot = read(cache);
         cache.frozen = true;
-        cache.parsed = [None, None, None, None, None, None, None, None, None];
+        cache.parsed = [const { None }; DATABASE_COUNT];
         cache.initgroups_explicit = None;
         cache.hosts_parsed = None;
     }
@@ -169,6 +241,12 @@ fn database_slot(database: Database) -> usize {
         Database::Netgroup => 6,
         Database::Protocols => 7,
         Database::Rpc => 8,
+        Database::Networks => 9,
+        Database::Ethers => 10,
+        Database::Aliases => 11,
+        Database::PasswdCompat => 12,
+        Database::GroupCompat => 13,
+        Database::ShadowCompat => 14,
     }
 }
 
@@ -279,7 +357,7 @@ fn with_current_config<R>(
         cache.path = path;
         cache.fingerprint = now;
         cache.loaded = true;
-        cache.parsed = [None, None, None, None, None, None, None, None, None];
+        cache.parsed = [const { None }; DATABASE_COUNT];
         cache.initgroups_explicit = None;
         cache.hosts_parsed = None;
     }
@@ -365,7 +443,12 @@ fn valid_service_name(service: &[u8]) -> bool {
 ///
 /// The table lock is never held across `dlopen`/`dlsym`: a module's
 /// constructor may itself use the name service.
-fn module_function(service: &[u8], function: &'static str) -> Option<usize> {
+pub(crate) fn module_function(service: &[u8], function: &'static str) -> Option<usize> {
+    // The compatibility provider owns its local files and remote policy.
+    // Bind hidden bodies, never preemptible exported function-item addresses.
+    if service == b"compat" {
+        return crate::nss_compat::function(function);
+    }
     if !valid_service_name(service) {
         return None;
     }
@@ -419,9 +502,18 @@ fn module_function(service: &[u8], function: &'static str) -> Option<usize> {
     (addr != 0).then_some(addr)
 }
 
+/// Resolve an owned compatibility-provider entry point. The exported NSS
+/// veneers and configured service dispatcher share these hidden bodies.
+pub(crate) fn compat_function(function: &'static str) -> Option<usize> {
+    module_function(b"compat", function)
+}
+
 /// Whether the module for `service` has already been loaded (successfully).
 /// Used by `end*ent`, which must not load a module just to close it.
 fn module_loaded(service: &[u8]) -> bool {
+    if service == b"compat" {
+        return true;
+    }
     MODULES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1050,14 +1142,19 @@ pub(crate) unsafe fn service_entry_r(
     unsafe { query.answer(out, buf, len) }
 }
 
-/// These netdb databases share GNU's set/get/end source traversal, while
-/// keeping their entry layouts and callback signatures distinct.
+/// These databases share GNU's set/get/end source traversal, while keeping
+/// their entry layouts and callback signatures distinct.
 #[derive(Clone, Copy)]
 pub(crate) enum NetdbDatabase {
     Services,
     Protocols,
     Hosts,
     Rpc,
+    Passwd,
+    Group,
+    Shadow,
+    Networks,
+    Aliases,
 }
 
 impl NetdbDatabase {
@@ -1067,6 +1164,18 @@ impl NetdbDatabase {
             Self::Protocols => services(Database::Protocols),
             Self::Hosts => Arc::new(hosts_policy().enumeration_sources()),
             Self::Rpc => services(Database::Rpc),
+            Self::Passwd => services(Database::Passwd),
+            Self::Group => services(Database::Group),
+            Self::Shadow => services(Database::Shadow),
+            Self::Networks => services(Database::Networks),
+            Self::Aliases => services(Database::Aliases),
+        }
+    }
+
+    pub(crate) fn native_files(self, source: &Service) -> bool {
+        match self {
+            Self::Passwd | Self::Group | Self::Shadow => source.kind() == SourceKind::Files,
+            _ => source.name() == b"files",
         }
     }
 
@@ -1076,6 +1185,11 @@ impl NetdbDatabase {
             Self::Protocols => ("setprotoent", "getprotoent_r", "endprotoent"),
             Self::Hosts => ("sethostent", "gethostent_r", "endhostent"),
             Self::Rpc => ("setrpcent", "getrpcent_r", "endrpcent"),
+            Self::Passwd => ("setpwent", "getpwent_r", "endpwent"),
+            Self::Group => ("setgrent", "getgrent_r", "endgrent"),
+            Self::Shadow => ("setspent", "getspent_r", "endspent"),
+            Self::Networks => ("setnetent", "getnetent_r", "endnetent"),
+            Self::Aliases => ("setaliasent", "getaliasent_r", "endaliasent"),
         }
     }
 }
@@ -1115,6 +1229,23 @@ impl NetdbEnumeration {
                     let next: GetEntFn<crate::unistd_abi::RpcEnt> = core::mem::transmute(self.next);
                     next(output.cast(), buffer, capacity, error)
                 }
+                NetdbDatabase::Passwd => {
+                    let next: GetEntFn<libc::passwd> = core::mem::transmute(self.next);
+                    next(output.cast(), buffer, capacity, error)
+                }
+                NetdbDatabase::Group => {
+                    let next: GetEntFn<libc::group> = core::mem::transmute(self.next);
+                    next(output.cast(), buffer, capacity, error)
+                }
+                NetdbDatabase::Shadow => {
+                    let next: GetEntFn<libc::spwd> = core::mem::transmute(self.next);
+                    next(output.cast(), buffer, capacity, error)
+                }
+                NetdbDatabase::Aliases => {
+                    let next: GetEntFn<crate::aliases_abi::AliasEnt> =
+                        core::mem::transmute(self.next);
+                    next(output.cast(), buffer, capacity, error)
+                }
                 NetdbDatabase::Hosts => {
                     type GetHostEntFn = unsafe extern "C" fn(
                         *mut libc::hostent,
@@ -1126,6 +1257,25 @@ impl NetdbEnumeration {
                     let next: GetHostEntFn = core::mem::transmute(self.next);
                     // GNU public enumeration supplies global h_errno to the
                     // provider, leaving gethostent_r's explicit slot untouched.
+                    next(
+                        output.cast(),
+                        buffer,
+                        capacity,
+                        error,
+                        crate::resolv_abi::__h_errno_location(),
+                    )
+                }
+                NetdbDatabase::Networks => {
+                    type GetNetEntFn = unsafe extern "C" fn(
+                        *mut crate::unistd_abi::NetEnt,
+                        *mut c_char,
+                        usize,
+                        *mut c_int,
+                        *mut c_int,
+                    ) -> c_int;
+                    let next: GetNetEntFn = core::mem::transmute(self.next);
+                    // Like host enumeration, GNU's network wrapper passes the
+                    // canonical resolver error cell, not its explicit output.
                     next(
                         output.cast(),
                         buffer,
@@ -1153,9 +1303,16 @@ pub(crate) fn netdb_setent(
     stayopen: c_int,
 ) -> Option<c_int> {
     let address = module_function(service, database.functions().0)?;
-    // SAFETY: these NSS set callbacks accept one int and return an nss_status.
-    let function: SetEntFn = unsafe { core::mem::transmute(address) };
-    Some(unsafe { function(stayopen) })
+    if matches!(database, NetdbDatabase::Aliases) {
+        // SAFETY: aliases is the NSS database whose set callback takes no
+        // stay-open argument. Do not call it through a mismatched Rust type.
+        let function: EndEntFn = unsafe { core::mem::transmute(address) };
+        Some(unsafe { function() })
+    } else {
+        // SAFETY: the remaining NSS set callbacks take one int.
+        let function: SetEntFn = unsafe { core::mem::transmute(address) };
+        Some(unsafe { function(stayopen) })
+    }
 }
 
 pub(crate) fn netdb_endent(database: NetdbDatabase, service: &[u8]) -> Option<c_int> {
@@ -1165,6 +1322,217 @@ pub(crate) fn netdb_endent(database: NetdbDatabase, service: &[u8]) -> Option<c_
     // SAFETY: these NSS end callbacks take no arguments and return nss_status.
     let function: EndEntFn = unsafe { core::mem::transmute(address) };
     Some(unsafe { function() })
+}
+
+/// Invoke the configured aliases provider using the caller's exact buffer.
+/// Missing entry points remain distinct from a provider returning UNAVAIL.
+///
+/// # Safety
+/// The name is terminated and the complete output and buffer are writable.
+pub(crate) unsafe fn alias_by_name_r(
+    service: &[u8],
+    name: *const c_char,
+    output: *mut crate::aliases_abi::AliasEnt,
+    buffer: *mut c_char,
+    capacity: usize,
+) -> Option<c_int> {
+    let error = unsafe { crate::errno_abi::__errno_location() };
+    let saved_errno = unsafe { *error };
+    let address = module_function(service, "getaliasbyname_r");
+    // SAFETY: loader bookkeeping must not replace the caller's error value.
+    unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+    type ByName = unsafe extern "C" fn(
+        *const c_char,
+        *mut crate::aliases_abi::AliasEnt,
+        *mut c_char,
+        usize,
+        *mut c_int,
+    ) -> c_int;
+    // SAFETY: this symbol has the documented NSS aliases callback signature.
+    let function: ByName = unsafe { core::mem::transmute(address?) };
+    Some(unsafe { function(name, output, buffer, capacity, error) })
+}
+
+/// Public legacy hosts operations select their own NSS entry point. These
+/// must not use the newer gethostbyname3_r/gethostbyaddr2_r preference used
+/// by lookups which own their scratch storage.
+#[derive(Clone, Copy)]
+pub(crate) enum HostLookup<'a> {
+    Name(&'a CStr),
+    NameFamily(&'a CStr, c_int),
+    Address(std::net::IpAddr),
+}
+
+/// Invoke a hosts provider with the public reentrant caller's exact buffer.
+/// In particular, TRYAGAIN/ERANGE with TRY_AGAIN is a provider failure, not
+/// permission to grow private scratch and conceal that failure from callers.
+/// Missing modules and entry points are distinct from an UNAVAIL callback.
+///
+/// # Safety
+/// The complete hostent, buf[..len], and h_errnop are writable for the foreign
+/// callback. A name remains a live terminated string throughout the call.
+pub(crate) unsafe fn host_entry_r(
+    service: &[u8],
+    key: HostLookup<'_>,
+    out: *mut libc::hostent,
+    buf: *mut c_char,
+    len: usize,
+    h_errnop: *mut c_int,
+) -> Option<c_int> {
+    let function = match key {
+        HostLookup::Name(_) => "gethostbyname_r",
+        HostLookup::NameFamily(..) => "gethostbyname2_r",
+        HostLookup::Address(_) => "gethostbyaddr_r",
+    };
+    // SAFETY: errno belongs to the calling thread. Loader bookkeeping must
+    // not replace either the caller's initial error or a preceding answer.
+    let error = unsafe { crate::errno_abi::__errno_location() };
+    let saved_errno = unsafe { *error };
+    let address = module_function(service, function);
+    unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+    let address = address?;
+    // SAFETY: the selected public NSS symbol fixes each callback's ABI; the
+    // validated caller storage and lookup key remain live across the call.
+    Some(unsafe {
+        match key {
+            HostLookup::Name(name) => {
+                type ByName = unsafe extern "C" fn(
+                    *const c_char,
+                    *mut libc::hostent,
+                    *mut c_char,
+                    usize,
+                    *mut c_int,
+                    *mut c_int,
+                ) -> c_int;
+                let call: ByName = core::mem::transmute(address);
+                call(name.as_ptr(), out, buf, len, error, h_errnop)
+            }
+            HostLookup::NameFamily(name, family) => {
+                type ByNameFamily = unsafe extern "C" fn(
+                    *const c_char,
+                    c_int,
+                    *mut libc::hostent,
+                    *mut c_char,
+                    usize,
+                    *mut c_int,
+                    *mut c_int,
+                ) -> c_int;
+                let call: ByNameFamily = core::mem::transmute(address);
+                call(name.as_ptr(), family, out, buf, len, error, h_errnop)
+            }
+            HostLookup::Address(ip) => {
+                type ByAddress = unsafe extern "C" fn(
+                    *const c_void,
+                    libc::socklen_t,
+                    c_int,
+                    *mut libc::hostent,
+                    *mut c_char,
+                    usize,
+                    *mut c_int,
+                    *mut c_int,
+                ) -> c_int;
+                let call: ByAddress = core::mem::transmute(address);
+                let mut bytes = [0u8; 16];
+                let (family, width) = match ip {
+                    std::net::IpAddr::V4(ip) => {
+                        bytes[..4].copy_from_slice(&ip.octets());
+                        (libc::AF_INET, 4)
+                    }
+                    std::net::IpAddr::V6(ip) => {
+                        bytes.copy_from_slice(&ip.octets());
+                        (libc::AF_INET6, 16)
+                    }
+                };
+                call(
+                    bytes.as_ptr().cast(),
+                    width,
+                    family,
+                    out,
+                    buf,
+                    len,
+                    error,
+                    h_errnop,
+                )
+            }
+        }
+    })
+}
+
+/// Both keyed ethers callbacks receive a key pointer, an etherent header and
+/// caller-owned scratch. The key points to either a C name or six octets.
+pub(crate) type EtherLookupFn = unsafe extern "C" fn(
+    *const c_void,
+    *mut c_void,
+    *mut c_char,
+    usize,
+    *mut c_int,
+) -> c_int;
+
+pub(crate) fn ether_lookup_function(service: &[u8], by_name: bool) -> Option<EtherLookupFn> {
+    let function = if by_name { "gethostton_r" } else { "getntohost_r" };
+    let address = module_function(service, function)?;
+    // SAFETY: these two NSS symbols have the keyed ethers provider ABI.
+    Some(unsafe { core::mem::transmute::<usize, EtherLookupFn>(address) })
+}
+
+/// Invoke a networks provider with the caller's exact buffer and error slots.
+/// Absence is distinct from a callback returning UNAVAIL: skipping a missing
+/// later module must retain the last callback's status and resolver error.
+///
+/// # Safety
+/// Any name is a live terminated string. The complete netent, buf[..len] and
+/// h_errnop are writable and remain live throughout the foreign callback.
+pub(crate) unsafe fn network_entry_r(
+    service: &[u8],
+    key: crate::unistd_abi::NetworkKey,
+    out: *mut crate::unistd_abi::NetEnt,
+    buf: *mut c_char,
+    len: usize,
+    h_errnop: *mut c_int,
+) -> Option<c_int> {
+    use crate::unistd_abi::{NetEnt, NetworkKey};
+    let function = match key {
+        NetworkKey::Name(_) => "getnetbyname_r",
+        NetworkKey::Address(..) => "getnetbyaddr_r",
+    };
+    // SAFETY: this is the current thread's canonical errno cell.
+    let error = unsafe { crate::errno_abi::__errno_location() };
+    let saved_errno = unsafe { *error };
+    let address = module_function(service, function);
+    // Loader bookkeeping is not a provider answer.
+    unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+    let address = address?;
+    // SAFETY: the selected symbol fixes the NSS callback ABI. The validated
+    // caller storage and owned name remain live across this call.
+    Some(unsafe {
+        match key {
+            NetworkKey::Name(name) => {
+                type ByName = unsafe extern "C" fn(
+                    *const c_char,
+                    *mut NetEnt,
+                    *mut c_char,
+                    usize,
+                    *mut c_int,
+                    *mut c_int,
+                ) -> c_int;
+                let call: ByName = core::mem::transmute(address);
+                call(name, out, buf, len, error, h_errnop)
+            }
+            NetworkKey::Address(number, family) => {
+                type ByAddress = unsafe extern "C" fn(
+                    u32,
+                    c_int,
+                    *mut NetEnt,
+                    *mut c_char,
+                    usize,
+                    *mut c_int,
+                    *mut c_int,
+                ) -> c_int;
+                let call: ByAddress = core::mem::transmute(address);
+                call(number, family, out, buf, len, error, h_errnop)
+            }
+        }
+    })
 }
 
 /// Dispatch an RPC lookup with the caller's exact buffer. Provider errno
@@ -1756,7 +2124,7 @@ pub(crate) fn gethostbyaddr(service: &[u8], address: std::net::IpAddr) -> HostAn
 
 /// # Safety
 /// `pw` was filled by a module call that reported SUCCESS.
-unsafe fn passwd_from_c(pw: &libc::passwd) -> frankenlibc_core::pwd::Passwd {
+pub(crate) unsafe fn passwd_from_c(pw: &libc::passwd) -> frankenlibc_core::pwd::Passwd {
     // SAFETY: SUCCESS means every string field is NULL or a valid C string.
     unsafe {
         frankenlibc_core::pwd::Passwd {
@@ -1774,7 +2142,7 @@ unsafe fn passwd_from_c(pw: &libc::passwd) -> frankenlibc_core::pwd::Passwd {
 
 /// # Safety
 /// `gr` was filled by a module call that reported SUCCESS.
-unsafe fn group_from_c(gr: &libc::group) -> frankenlibc_core::grp::Group {
+pub(crate) unsafe fn group_from_c(gr: &libc::group) -> frankenlibc_core::grp::Group {
     let mut members = Vec::new();
     if !gr.gr_mem.is_null() {
         let mut index = 0usize;
@@ -1801,7 +2169,7 @@ unsafe fn group_from_c(gr: &libc::group) -> frankenlibc_core::grp::Group {
 
 /// # Safety
 /// `sp` was filled by a module call that reported SUCCESS.
-unsafe fn shadow_from_c(sp: &libc::spwd) -> frankenlibc_core::pwd::shadow::ShadowEntry {
+pub(crate) unsafe fn shadow_from_c(sp: &libc::spwd) -> frankenlibc_core::pwd::shadow::ShadowEntry {
     frankenlibc_core::pwd::shadow::ShadowEntry {
         // SAFETY: SUCCESS means the string fields are NULL or valid C strings.
         name: unsafe { owned(sp.sp_namp) },
@@ -1992,6 +2360,130 @@ type GetEntFn<T> = unsafe extern "C" fn(*mut T, *mut c_char, usize, *mut c_int) 
 type SetEntFn = unsafe extern "C" fn(c_int) -> c_int;
 type EndEntFn = unsafe extern "C" fn() -> c_int;
 
+/// Preserve the exact caller-owned account buffer, including its alignment.
+/// ERANGE stops a public `_r` call regardless of the configured TRYAGAIN
+/// action; only non-reentrant entry points may grow their scratch buffer.
+fn account_caller_answer(status: c_int, error: c_int) -> Answer<()> {
+    match classify(status, error) {
+        Raw::Range => Answer::BufferTooSmall,
+        Raw::Status(Status::Success, _) => Answer::Found(()),
+        Raw::Status(Status::NotFound, _) => Answer::NotFound,
+        Raw::Status(Status::TryAgain, error) => Answer::TryAgain(error),
+        Raw::Status(Status::Unavailable, error) => Answer::Unavailable(error),
+    }
+}
+
+/// Write a native files result without losing the switch's error category.
+pub(crate) fn write_account_answer<T>(
+    answer: Answer<T>,
+    write: impl FnOnce(T) -> c_int,
+) -> Answer<()> {
+    match answer {
+        Answer::Found(entry) => match write(entry) {
+            0 => Answer::Found(()),
+            libc::ERANGE => Answer::BufferTooSmall,
+            error => Answer::Unavailable(error),
+        },
+        Answer::NotFound => Answer::NotFound,
+        Answer::Unavailable(error) => Answer::Unavailable(error),
+        Answer::TryAgain(error) => Answer::TryAgain(error),
+        Answer::BufferTooSmall => Answer::BufferTooSmall,
+    }
+}
+
+pub(crate) struct AccountCall {
+    pub answer: Answer<()>,
+    /// False when no provider was entered, so a held group still occupies
+    /// its original caller-buffer layout.
+    pub invoked: bool,
+}
+
+/// # Safety
+/// `function` must select the NSS by-name signature for `T`. The complete
+/// `out` object and `buf[..len]` are writable throughout the provider call.
+pub(crate) unsafe fn account_by_name_r<T>(
+    service: &[u8],
+    function: &'static str,
+    key: &[u8],
+    out: *mut T,
+    buf: *mut c_char,
+    len: usize,
+) -> AccountCall {
+    let Some(address) = module_function(service, function) else {
+        return AccountCall {
+            answer: Answer::Unavailable(missing_source()),
+            invoked: false,
+        };
+    };
+    let mut key_c = key.to_vec();
+    key_c.push(0);
+    // SAFETY: the selected entry point has the caller's specified signature.
+    let function: ByNameFn<T> = unsafe { core::mem::transmute(address) };
+    // SAFETY: the canonical errno cell belongs to the calling thread.
+    let error = unsafe { crate::errno_abi::__errno_location() };
+    // SAFETY: the terminated key and caller-owned outputs remain live.
+    let status = unsafe { function(key_c.as_ptr().cast(), out, buf, len, error) };
+    AccountCall {
+        answer: account_caller_answer(status, unsafe { *error }),
+        invoked: true,
+    }
+}
+
+/// # Safety
+/// As for `account_by_name_r`, with the NSS uid/gid signature for `T`.
+pub(crate) unsafe fn account_by_id_r<T>(
+    service: &[u8],
+    function: &'static str,
+    id: u32,
+    out: *mut T,
+    buf: *mut c_char,
+    len: usize,
+) -> AccountCall {
+    let Some(address) = module_function(service, function) else {
+        return AccountCall {
+            answer: Answer::Unavailable(missing_source()),
+            invoked: false,
+        };
+    };
+    // SAFETY: the selected entry point has the caller's specified signature.
+    let function: ByIdFn<T> = unsafe { core::mem::transmute(address) };
+    // SAFETY: the canonical errno cell belongs to the calling thread.
+    let error = unsafe { crate::errno_abi::__errno_location() };
+    // SAFETY: the complete output and exact buffer stay writable in the call.
+    let status = unsafe { function(id, out, buf, len, error) };
+    AccountCall {
+        answer: account_caller_answer(status, unsafe { *error }),
+        invoked: true,
+    }
+}
+
+/// Publish only the final selected result, after all source actions ran.
+///
+/// # Safety
+/// `result` is writable; `out` contains a provider/native result on SUCCESS.
+pub(crate) unsafe fn finish_account_r<T>(
+    answer: Answer<()>,
+    out: *mut T,
+    result: *mut *mut T,
+) -> c_int {
+    let error = match answer {
+        Answer::Found(()) => {
+            // SAFETY: callers have validated the complete result pointer slot.
+            unsafe { *result = out };
+            0
+        }
+        Answer::NotFound => 0,
+        Answer::Unavailable(error) | Answer::TryAgain(error) => error,
+        Answer::BufferTooSmall => libc::ERANGE,
+    };
+    // Account providers share the incoming errno across source transitions;
+    // only the public lookup's final status normalizes it. A successful
+    // lookup or miss clears errno, including a prior provider's error.
+    // SAFETY: this is the calling thread's canonical errno slot.
+    unsafe { crate::errno_abi::set_abi_errno(error) };
+    error
+}
+
 fn call_by_name<T, R>(
     service: &[u8],
     function: &'static str,
@@ -2120,7 +2612,8 @@ pub(crate) fn merge_group(
 // Enumeration across sources
 // ---------------------------------------------------------------------------
 
-/// Which enumeration a cursor walks.
+/// Account databases share one public reentrant/nonreentrant traversal per
+/// owner, while direct files-provider calls retain their native files cursor.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntDb {
     Passwd,
@@ -2129,112 +2622,282 @@ pub(crate) enum EntDb {
 }
 
 impl EntDb {
-    fn database(self) -> Database {
+    const fn index(self) -> usize {
         match self {
-            Self::Passwd => Database::Passwd,
-            Self::Group => Database::Group,
-            Self::Shadow => Database::Shadow,
+            Self::Passwd => 0,
+            Self::Group => 1,
+            Self::Shadow => 2,
         }
     }
-    fn set_fn(self) -> &'static str {
+
+    const fn enumeration(self) -> NetdbDatabase {
         match self {
-            Self::Passwd => "setpwent",
-            Self::Group => "setgrent",
-            Self::Shadow => "setspent",
-        }
-    }
-    fn end_fn(self) -> &'static str {
-        match self {
-            Self::Passwd => "endpwent",
-            Self::Group => "endgrent",
-            Self::Shadow => "endspent",
+            Self::Passwd => NetdbDatabase::Passwd,
+            Self::Group => NetdbDatabase::Group,
+            Self::Shadow => NetdbDatabase::Shadow,
         }
     }
 }
 
-/// Position of a multi-source enumeration: the source being walked and
-/// whether its `set*ent` has run (or, for files, its snapshot was taken).
-#[derive(Clone, Copy, Default)]
-pub(crate) struct EntCursor {
-    pub(crate) source: usize,
-    pub(crate) started: bool,
+#[repr(C)]
+union AccountEnumerationOutput {
+    passwd: MaybeUninit<libc::passwd>,
+    group: MaybeUninit<libc::group>,
+    shadow: MaybeUninit<libc::spwd>,
 }
 
-/// One step of `get*ent` from the source the cursor points at.
-pub(crate) enum EntStep<T> {
-    /// The cursor's source is the native files backend: the caller produces
-    /// the next files entry (restarting its snapshot when `restart`).
-    Files {
-        restart: bool,
-    },
-    Module(Answer<T>),
-    /// Enumeration is over.
-    Done,
+struct AccountEnumerationState {
+    iteration: crate::unistd_abi::NetdbIteration,
+    buffer: Vec<u8>,
+    output: AccountEnumerationOutput,
+    busy: bool,
 }
 
-/// Decide what the cursor's current source should do next.
-pub(crate) fn ent_step<T>(
-    db: EntDb,
-    cursor: &mut EntCursor,
-    getent: impl FnOnce(&[u8]) -> Answer<T>,
-) -> (EntStep<T>, Option<Service>) {
-    let services = services(db.database());
-    let Some(service) = services.get(cursor.source).cloned() else {
-        return (EntStep::Done, None);
-    };
-    let restart = !cursor.started;
-    cursor.started = true;
-    match service.kind() {
-        SourceKind::Files => (EntStep::Files { restart }, Some(service)),
-        SourceKind::Module => {
-            if restart {
-                let status = call_setent(service.name(), db.set_fn());
-                if status != Status::Success {
-                    return (
-                        EntStep::Module(match status {
-                            Status::TryAgain => Answer::TryAgain(libc::EAGAIN),
-                            _ => Answer::Unavailable(missing_source()),
-                        }),
-                        Some(service),
-                    );
-                }
+// SAFETY: an owned cache slot belongs to one native thread. Output pointers
+// address that owner's leased buffer and never migrate to another slot.
+unsafe impl Send for AccountEnumerationState {}
+
+impl AccountEnumerationState {
+    const fn new(database: EntDb) -> Self {
+        Self {
+            iteration: crate::unistd_abi::NetdbIteration::new(database.enumeration()),
+            buffer: Vec::new(),
+            output: AccountEnumerationOutput {
+                passwd: MaybeUninit::uninit(),
+            },
+            busy: false,
+        }
+    }
+
+    unsafe fn output(&mut self, database: EntDb) -> *mut c_void {
+        // SAFETY: these fields provide storage only; the matching complete C
+        // result is written before any caller receives the pointer.
+        unsafe {
+            match database {
+                EntDb::Passwd => self.output.passwd.as_mut_ptr().cast(),
+                EntDb::Group => self.output.group.as_mut_ptr().cast(),
+                EntDb::Shadow => self.output.shadow.as_mut_ptr().cast(),
             }
-            (EntStep::Module(getent(service.name())), Some(service))
         }
     }
-}
 
-/// After the current source answered `status`: move to the next source
-/// (returning true) or stop.
-pub(crate) fn ent_advance(cursor: &mut EntCursor, service: &Service, status: Status) -> bool {
-    if frankenlibc_core::nss::enumeration_advances(service, status) {
-        cursor.source += 1;
-        cursor.started = false;
-        true
-    } else {
-        false
+    fn all() -> [Self; 3] {
+        [
+            Self::new(EntDb::Passwd),
+            Self::new(EntDb::Group),
+            Self::new(EntDb::Shadow),
+        ]
     }
 }
 
-/// `end*ent`: close every module source this process has loaded for `db`.
-pub(crate) fn ent_end(db: EntDb) {
-    for service in services(db.database()).iter() {
-        if service.kind() == SourceKind::Module {
-            call_endent(service.name(), db.end_fn());
+static ACCOUNT_ENUMERATION_OWNED_TLS: crate::owned_tls_cache::OwnedTlsCache<
+    [AccountEnumerationState; 3],
+> = crate::owned_tls_cache::OwnedTlsCache::new(AccountEnumerationState::all);
+
+#[cfg(not(feature = "owned-tls-cache"))]
+std::thread_local! {
+    static ACCOUNT_ENUMERATION: crate::util::TlsHeapCell<
+        std::cell::UnsafeCell<[AccountEnumerationState; 3]>,
+    > = const { crate::util::TlsHeapCell::new() };
+}
+
+fn with_account_enumeration<R>(
+    database: EntDb,
+    callback: impl FnOnce(&mut AccountEnumerationState) -> R,
+) -> R {
+    #[cfg(feature = "owned-tls-cache")]
+    {
+        ACCOUNT_ENUMERATION_OWNED_TLS.with(|states| callback(&mut states[database.index()]))
+    }
+    #[cfg(not(feature = "owned-tls-cache"))]
+    {
+        if crate::owned_tls_cache::uses_owned_tls() {
+            return ACCOUNT_ENUMERATION_OWNED_TLS
+                .with(|states| callback(&mut states[database.index()]));
         }
+        ACCOUNT_ENUMERATION.with(|slot| {
+            slot.with_init(
+                || std::cell::UnsafeCell::new(AccountEnumerationState::all()),
+                |cell| {
+                    // SAFETY: this short owner-local access cannot run foreign
+                    // callbacks, and no state reference escapes it.
+                    callback(unsafe { &mut (*cell.get())[database.index()] })
+                },
+            )
+        })
     }
 }
 
-pub(crate) fn getpwent(service: &[u8]) -> Answer<frankenlibc_core::pwd::Passwd> {
-    call_getent::<libc::passwd, _>(service, "getpwent_r", passwd_from_c)
+/// Move traversal and owned scratch out of TLS while a provider is running.
+/// A provider may call direct files APIs or a different account database
+/// without aliasing this lease. Same-database public reentry fails explicitly.
+struct AccountIterationLease {
+    database: EntDb,
+    iteration: crate::unistd_abi::NetdbIteration,
+    buffer: Vec<u8>,
 }
 
+impl AccountIterationLease {
+    fn acquire(database: EntDb) -> Option<Self> {
+        // SAFETY: the canonical errno cell belongs to this caller.
+        let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+        let lease = with_account_enumeration(database, |state| {
+            if state.busy {
+                return None;
+            }
+            state.busy = true;
+            Some(Self {
+                database,
+                iteration: std::mem::replace(
+                    &mut state.iteration,
+                    crate::unistd_abi::NetdbIteration::new(database.enumeration()),
+                ),
+                buffer: std::mem::take(&mut state.buffer),
+            })
+        });
+        // TLS initialization must not replace the errno supplied to a module.
+        unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+        lease
+    }
+}
+
+impl Drop for AccountIterationLease {
+    fn drop(&mut self) {
+        // SAFETY: preserve the final provider's errno across storage cleanup.
+        let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+        let iteration = std::mem::replace(
+            &mut self.iteration,
+            crate::unistd_abi::NetdbIteration::new(self.database.enumeration()),
+        );
+        let buffer = std::mem::take(&mut self.buffer);
+        with_account_enumeration(self.database, |state| {
+            state.iteration = iteration;
+            state.buffer = buffer;
+            state.busy = false;
+        });
+        unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+    }
+}
+
+pub(crate) fn account_setent(database: EntDb) {
+    let Some(mut lease) = AccountIterationLease::acquire(database) else {
+        unsafe { crate::errno_abi::set_abi_errno(libc::EDEADLK) };
+        return;
+    };
+    lease.iteration.rewind(0);
+}
+
+pub(crate) fn account_endent(database: EntDb) {
+    let Some(mut lease) = AccountIterationLease::acquire(database) else {
+        unsafe { crate::errno_abi::set_abi_errno(libc::EDEADLK) };
+        return;
+    };
+    lease.iteration.end();
+}
+
+/// # Safety
+/// The database matches the C layout of `T`; `output`, `buffer[..capacity]`,
+/// and `result` are validated writable caller storage. The result slot was
+/// cleared before entering this dispatcher.
+pub(crate) unsafe fn account_getent_r<T>(
+    database: EntDb,
+    output: *mut T,
+    buffer: *mut c_char,
+    capacity: usize,
+    result: *mut *mut T,
+) -> c_int {
+    let Some(mut lease) = AccountIterationLease::acquire(database) else {
+        unsafe { crate::errno_abi::set_abi_errno(libc::EDEADLK) };
+        return libc::EDEADLK;
+    };
+    // SAFETY: the typed output and exact caller buffer survive each callback.
+    let status = unsafe { lease.iteration.next_r(output.cast(), buffer, capacity) };
+    match Status::from_raw(status) {
+        Status::Success => {
+            unsafe { *result = output };
+            0
+        }
+        Status::TryAgain => unsafe { *crate::errno_abi::__errno_location() },
+        // Unlike keyed lookups, get*ent_r reports ENOENT for EOF while
+        // preserving the provider's separate errno value.
+        _ => libc::ENOENT,
+    }
+}
+
+fn account_getent_static<T: Copy>(database: EntDb) -> *mut T {
+    let Some(mut lease) = AccountIterationLease::acquire(database) else {
+        unsafe { crate::errno_abi::set_abi_errno(libc::EDEADLK) };
+        return std::ptr::null_mut();
+    };
+    let mut output = MaybeUninit::<T>::uninit();
+    let mut capacity = lease.buffer.len().max(INITIAL_SCRATCH);
+    loop {
+        if capacity > lease.buffer.len() {
+            let additional = capacity - lease.buffer.len();
+            if lease.buffer.try_reserve_exact(additional).is_err() {
+                unsafe { crate::errno_abi::set_abi_errno(libc::ENOMEM) };
+                return std::ptr::null_mut();
+            }
+            lease.buffer.resize(capacity, 0);
+        }
+        // SAFETY: the private wrappers select T's matching database. Neither
+        // the output nor leased scratch moves during a provider callback.
+        let status = unsafe {
+            lease.iteration.next_r(
+                output.as_mut_ptr().cast(),
+                lease.buffer.as_mut_ptr().cast(),
+                capacity,
+            )
+        };
+        if Status::from_raw(status) == Status::Success {
+            let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+            // SAFETY: SUCCESS initialized the complete C result.
+            let output = unsafe { output.assume_init() };
+            drop(lease);
+            let result = with_account_enumeration(database, |state| {
+                // SAFETY: the wrapper fixes T to the database's C layout.
+                // Returning the lease restored the backing allocation; this
+                // owner's output slot stays at a stable address.
+                unsafe {
+                    let result = state.output(database).cast::<T>();
+                    result.write(output);
+                    result
+                }
+            });
+            unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+            return result;
+        }
+        if Status::from_raw(status) != Status::TryAgain
+            || unsafe { *crate::errno_abi::__errno_location() } != libc::ERANGE
+        {
+            return std::ptr::null_mut();
+        }
+        let Some(next) = capacity
+            .checked_mul(2)
+            .filter(|size| *size <= isize::MAX as usize)
+        else {
+            unsafe { crate::errno_abi::set_abi_errno(libc::ENOMEM) };
+            return std::ptr::null_mut();
+        };
+        capacity = next;
+    }
+}
+
+pub(crate) fn account_getpwent() -> *mut libc::passwd {
+    account_getent_static::<libc::passwd>(EntDb::Passwd)
+}
+
+pub(crate) fn account_getgrent() -> *mut libc::group {
+    account_getent_static::<libc::group>(EntDb::Group)
+}
+
+pub(crate) fn account_getspent() -> *mut libc::spwd {
+    account_getent_static::<libc::spwd>(EntDb::Shadow)
+}
+
+/// initgroups' module fallback owns scratch independently of public traversal.
 pub(crate) fn getgrent(service: &[u8]) -> Answer<frankenlibc_core::grp::Group> {
     call_getent::<libc::group, _>(service, "getgrent_r", group_from_c)
-}
-
-pub(crate) fn getspent(service: &[u8]) -> Answer<frankenlibc_core::pwd::shadow::ShadowEntry> {
-    call_getent::<libc::spwd, _>(service, "getspent_r", shadow_from_c)
 }
 
 // ---------------------------------------------------------------------------
@@ -2304,14 +2967,35 @@ fn initgroups_dyn(
     current: &[u32],
     limit: c_long,
 ) -> (Status, Vec<u32>) {
+    let mut error = 0;
+    initgroups_dyn_with_error(addr, user, base, current, limit, &mut error)
+}
+
+/// Invoke a backend in its own allocation namespace while preserving the
+/// provider's errno output. Compat needs that output even when its local
+/// prefix makes the complete operation successful.
+pub(crate) fn initgroups_dyn_with_error(
+    addr: usize,
+    user: &[u8],
+    base: u32,
+    current: &[u32],
+    limit: c_long,
+    error: &mut c_int,
+) -> (Status, Vec<u32>) {
     let Some((malloc, free)) = global_allocator() else {
         return (Status::Unavailable, Vec::new());
     };
     let capacity = current.len().max(1) + 32;
+    let capacity = if limit > 0 {
+        capacity.min(limit as usize).max(current.len()).max(1)
+    } else {
+        capacity
+    };
     // SAFETY: plain allocation of `capacity` gids from the global allocator,
     // which the module's realloc also uses.
     let array = unsafe { malloc(capacity * std::mem::size_of::<u32>()) }.cast::<u32>();
     if array.is_null() {
+        *error = libc::ENOMEM;
         return (Status::TryAgain, Vec::new());
     }
     // SAFETY: `array` holds `capacity` >= current.len() gids.
@@ -2319,7 +3003,6 @@ fn initgroups_dyn(
     let mut start: c_long = current.len() as c_long;
     let mut size: c_long = capacity as c_long;
     let mut groups = array;
-    let mut err: c_int = 0;
     let mut user_c = user.to_vec();
     user_c.push(0);
     // SAFETY: the entry point has the documented initgroups_dyn signature;
@@ -2333,7 +3016,7 @@ fn initgroups_dyn(
             &mut size,
             &mut groups,
             limit,
-            &mut err,
+            error,
         )
     });
     let mut segment = Vec::new();

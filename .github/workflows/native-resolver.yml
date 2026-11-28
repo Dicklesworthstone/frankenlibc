@@ -11,6 +11,7 @@ on:
       - 'crates/frankenlibc-core/src/resolv/**'
       - 'crates/frankenlibc-core/src/socket/**'
       - 'crates/frankenlibc-core/src/nss/**'
+      - 'crates/frankenlibc-core/src/aliases/**'
       - 'crates/frankenlibc-core/src/crypt/**'
       - 'Cargo.toml'
       - 'crates/frankenlibc-core/Cargo.toml'
@@ -21,6 +22,9 @@ on:
       - 'crates/frankenlibc-abi/src/unistd_abi.rs'
       - 'crates/frankenlibc-abi/src/glibc_internal_abi.rs'
       - 'crates/frankenlibc-abi/src/nss_module.rs'
+      - 'crates/frankenlibc-abi/src/nss_compat.rs'
+      - 'crates/frankenlibc-abi/src/aliases_abi.rs'
+      - 'crates/frankenlibc-abi/src/ethers_files.rs'
       - 'crates/frankenlibc-abi/src/owned_tls_cache.rs'
       - 'crates/frankenlibc-abi/src/pwd_abi.rs'
       - 'crates/frankenlibc-abi/src/grp_abi.rs'
@@ -31,13 +35,16 @@ on:
       - 'crates/frankenlibc-abi/tests/resolv_abi_test.rs'
       - 'crates/frankenlibc-abi/tests/glibc_internal_abi_test.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_netdb_r_aliases.rs'
+      - 'crates/frankenlibc-abi/tests/conformance_diff_netdb_aliases.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_nss_files_parsers.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_crypt_schemes.rs'
       - 'crates/frankenlibc-abi/Cargo.toml'
       - 'crates/frankenlibc-abi/tests/conformance_diff_protoent_r_aliases.rs'
       - 'crates/frankenlibc-abi/tests/resolver_no_aaaa_test.rs'
       - 'crates/frankenlibc-abi/tests/pwd_abi_test.rs'
+      - 'crates/frankenlibc-abi/tests/grp_abi_test.rs'
       - 'crates/frankenlibc-abi/tests/nss_module_test.rs'
+      - 'crates/frankenlibc-abi/tests/nss_compat_test.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_secure_getenv.rs'
       - 'crates/frankenlibc-abi/tests/locale_abi_test.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_gettext_catalogs.rs'
@@ -46,9 +53,14 @@ on:
       - 'crates/frankenlibc-abi/tests/fixtures/innetgr_synthetic.netgroup'
       - 'tests/integration/fixture_nss.c'
       - 'tests/integration/fixture_nss_module_lib.c'
+      - 'tests/integration/fixture_nss_aliases.c'
+      - 'tests/integration/fixture_nss_aliases_module.c'
+      - 'tests/integration/fixture_nss_compat.c'
       - 'tests/integration/fixture_addrconfig.c'
       - 'tests/integration/fixture_native_dns_transport.c'
       - 'tests/integration/native_dns_fixture.py'
+      - 'scripts/check_nss_aliases.py'
+      - 'scripts/check_nss_compat.py'
       - '.github/workflows/native-resolver.yml'
   workflow_dispatch:
 
@@ -60,6 +72,83 @@ defaults:
     shell: bash
 
 jobs:
+  aliases-and-compat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: 1
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+      RUSTFLAGS: '-Zthreads=1 -Zunstable-options --jobs-backend=1 -Cllvm-args=-enable-tlsdesc'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: nightly-2026-08-31
+      - name: Retain the dependency snapshot used for all NSS checks
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/nss-aliases-compat
+          if [[ ! -f Cargo.lock ]]; then cargo generate-lockfile; fi
+          cp Cargo.lock artifacts/nss-aliases-compat/Cargo.lock
+      - uses: Swatinem/rust-cache@v2
+      - name: Execute aliases parser and NSS policy regressions
+        run: |
+          set -euo pipefail
+          for family in aliases nss; do
+            log="artifacts/nss-aliases-compat/core-$family.log"
+            cargo test --locked -p frankenlibc-core --lib "$family::" \
+              -- --test-threads=1 --nocapture 2>&1 | tee "$log"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$log"
+          done
+      - name: Build the deployed NSS providers
+        run: |
+          set -euo pipefail
+          # Keep the ABI crate's single codegen unit for its versioned exports.
+          # Split only membrane codegen, with one LLVM worker to bound memory.
+          cargo build --locked -p frankenlibc-abi --release --lib \
+            --config 'profile.release.package.frankenlibc-membrane.codegen-units=256' \
+            2>&1 | tee artifacts/nss-aliases-compat/release-build.log
+          test -s target/release/libfrankenlibc_abi.so
+      - name: Execute native compat public account regressions
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p frankenlibc-abi --test nss_compat_test \
+            --config 'profile.release.package.frankenlibc-membrane.codegen-units=256' \
+            -- --test-threads=1 --nocapture \
+            2>&1 | tee artifacts/nss-aliases-compat/native-compat-public.log
+          grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored;' \
+            artifacts/nss-aliases-compat/native-compat-public.log
+      - name: Install isolated filesystem fixture support
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+      - name: Compare exported aliases with GNU in both runtime modes
+        run: |
+          set -euo pipefail
+          # Only the finished fixture needs mount-namespace privileges.
+          sudo -n python3 scripts/check_nss_aliases.py \
+            --candidate "$PWD/target/release/libfrankenlibc_abi.so" \
+            --output "$PWD/artifacts/nss-aliases-compat/aliases" \
+            2>&1 | tee artifacts/nss-aliases-compat/aliases.log
+      - name: Compare compat directives with GNU in both runtime modes
+        run: |
+          set -euo pipefail
+          sudo -n python3 scripts/check_nss_compat.py \
+            --native-compat \
+            --candidate "$PWD/target/release/libfrankenlibc_abi.so" \
+            --output "$PWD/artifacts/nss-aliases-compat/compat" \
+            2>&1 | tee artifacts/nss-aliases-compat/compat.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nss-aliases-compat-results
+          path: artifacts/nss-aliases-compat/**
+          if-no-files-found: error
+
   native-files-parsers:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -103,7 +192,7 @@ jobs:
           cargo test -p frankenlibc-core --lib nss:: \
             -- --test-threads=1 --nocapture \
             2>&1 | tee artifacts/native-files-parsers/nss-policy.log
-          grep -Eq '^test result: ok\. 27 passed; 0 failed; 0 ignored;' \
+          grep -Eq '^test result: ok\. 43 passed; 0 failed; 0 ignored;' \
             artifacts/native-files-parsers/nss-policy.log
           cargo test -p frankenlibc-abi --test conformance_diff_nss_files_parsers \
             -- --test-threads=1 --nocapture \
@@ -227,6 +316,83 @@ jobs:
             -- --nocapture --test-threads=1 2>&1 | tee artifacts/services-enumeration/tests.log
           grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored;' \
             artifacts/services-enumeration/tests.log
+          cargo test -p frankenlibc-abi "${features[@]}" \
+            --test conformance_diff_netdb_aliases \
+            -- --nocapture --test-threads=1 2>&1 | tee artifacts/services-enumeration/files-keys.log
+          grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' \
+            artifacts/services-enumeration/files-keys.log
+      - name: Verify account cache refresh across file replacement and concurrent writes
+        if: always()
+        env:
+          CACHE: ${{ matrix.cache }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/services-enumeration
+          features=()
+          if [[ "$CACHE" == owned ]]; then
+            features+=(--features owned-tls-cache)
+          fi
+          status=0
+          for mode in strict hardened; do
+            for target in pwd_abi_test grp_abi_test; do
+              log="artifacts/services-enumeration/account-cache-$target-$mode.log"
+              if ! FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi "${features[@]}" \
+                --test "$target" account_file_cache_ \
+                -- --test-threads=1 --nocapture 2>&1 | tee "$log"; then status=1; fi
+              if ! grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored;' "$log"; then
+                status=1
+              fi
+            done
+          done
+          exit "$status"
+      - name: Compare reentrant account buffers, source actions, and group merges with GNU
+        env:
+          CACHE: ${{ matrix.cache }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/services-enumeration
+          features=()
+          if [[ "$CACHE" == owned ]]; then
+            features+=(--features owned-tls-cache)
+          fi
+          cargo test -p frankenlibc-abi "${features[@]}" \
+            --test nss_module_test accounts_reentrant_module_buffers_match_glibc \
+            -- --exact --test-threads=1 --nocapture \
+            2>&1 | tee artifacts/services-enumeration/accounts.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
+            artifacts/services-enumeration/accounts.log
+      - name: Compare account enumeration buffers and source lifecycle with GNU
+        env:
+          CACHE: ${{ matrix.cache }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/services-enumeration
+          features=()
+          if [[ "$CACHE" == owned ]]; then
+            features+=(--features owned-tls-cache)
+          fi
+          cargo test -p frankenlibc-abi "${features[@]}" \
+            --test nss_module_test accounts_enumeration_matches_glibc_module_policy \
+            -- --exact --test-threads=1 --nocapture \
+            2>&1 | tee artifacts/services-enumeration/accounts-enumeration.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
+            artifacts/services-enumeration/accounts-enumeration.log
+      - name: Exercise shared account files cursors and short-buffer retries
+        env:
+          CACHE: ${{ matrix.cache }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/services-enumeration
+          features=()
+          if [[ "$CACHE" == owned ]]; then
+            features+=(--features owned-tls-cache)
+          fi
+          cargo test -p frankenlibc-abi "${features[@]}" \
+            --test nss_module_test accounts_enumeration_shares_files_provider_cursor \
+            -- --exact --test-threads=1 --nocapture \
+            2>&1 | tee artifacts/services-enumeration/accounts-enumeration-files.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
+            artifacts/services-enumeration/accounts-enumeration-files.log
       - name: Compare protocol modules, source actions, retries, and reentry with GNU
         env:
           CACHE: ${{ matrix.cache }}
@@ -319,6 +485,33 @@ jobs:
             -- --test-threads=1 --nocapture 2>&1 | tee artifacts/network-database/tests.log
           grep -Eq '^test result: ok\. 5 passed; 0 failed; 0 ignored;' \
             artifacts/network-database/tests.log
+      - name: Compare configured network lookups, enumeration, and callback isolation with GNU
+        if: always()
+        env:
+          CACHE: ${{ matrix.cache }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/network-database
+          features=()
+          if [[ "$CACHE" == owned ]]; then
+            features+=(--features owned-tls-cache)
+          fi
+          # All four tests run strict and hardened candidate subprocesses.
+          # Both policy matrices resolve an independent live GNU provider.
+          cargo test -p frankenlibc-abi "${features[@]}" \
+            --test nss_module_test networks_ -- --nocapture --test-threads=1 \
+            2>&1 | tee artifacts/network-database/modules.log
+          grep -Eq '^test result: ok\. 4 passed; 0 failed; 0 ignored;' \
+            artifacts/network-database/modules.log
+          cargo test -p frankenlibc-abi "${features[@]}" \
+            --test nss_module_test ethers_lookups_match_glibc_module_policy \
+            -- --exact --nocapture --test-threads=1 2>&1 | tee artifacts/network-database/ethers.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
+            artifacts/network-database/ethers.log
+          cargo test -p frankenlibc-abi "${features[@]}" --lib ethers_files::tests \
+            -- --test-threads=1 2>&1 | tee artifacts/network-database/ethers-files.log
+          grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored;' \
+            artifacts/network-database/ethers-files.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
