@@ -11,20 +11,31 @@
 
 use std::{
     ffi::{CString, c_char, c_int},
+    os::unix::ffi::OsStrExt,
     sync::Mutex,
 };
 
 use frankenlibc_abi::string_abi as fl;
 
-unsafe extern "C" {
-    fn glob(
-        p: *const c_char,
-        f: c_int,
-        ef: Option<unsafe extern "C" fn(*const c_char, c_int) -> c_int>,
-        g: *mut libc::glob_t,
-    ) -> c_int;
-    fn globfree(g: *mut libc::glob_t);
-}
+#[path = "common/dlsym_oracle.rs"]
+mod dlsym_oracle;
+
+type Glob = unsafe extern "C" fn(
+    *const c_char,
+    c_int,
+    Option<unsafe extern "C" fn(*const c_char, c_int) -> c_int>,
+    *mut libc::glob_t,
+) -> c_int;
+type GlobFree = unsafe extern "C" fn(*mut libc::glob_t);
+
+static HOST_GLOB: std::sync::LazyLock<Glob> = std::sync::LazyLock::new(|| {
+    // SAFETY: this type matches GNU glob; the resolver rejects the candidate.
+    unsafe { dlsym_oracle::host_fn(c"glob", fl::glob as *const ()) }
+});
+static HOST_GLOBFREE: std::sync::LazyLock<GlobFree> = std::sync::LazyLock::new(|| {
+    // SAFETY: this type matches GNU globfree and pairs with HOST_GLOB.
+    unsafe { dlsym_oracle::host_fn(c"globfree", fl::globfree as *const ()) }
+});
 
 const GLOB_TILDE: c_int = 0x1000;
 const GLOB_TILDE_CHECK: c_int = 0x4000;
@@ -55,9 +66,9 @@ impl Drop for HomeVarGuard {
     }
 }
 
-fn collect(g: &libc::glob_t, ret: c_int) -> Vec<String> {
+fn collect(g: &libc::glob_t, ret: c_int) -> Vec<Vec<u8>> {
     if ret != 0 || g.gl_pathv.is_null() {
-        return vec![format!("<ret={ret}>")];
+        return vec![format!("<ret={ret}>").into_bytes()];
     }
     let mut o = vec![];
     for i in 0..g.gl_pathc {
@@ -75,12 +86,12 @@ fn collect(g: &libc::glob_t, ret: c_int) -> Vec<String> {
             b.push(c);
             j += 1;
         }
-        o.push(String::from_utf8_lossy(&b).into_owned());
+        o.push(b);
     }
     o
 }
 
-fn run_fl(pat: &str, flags: c_int) -> (c_int, Vec<String>) {
+fn run_fl(pat: &str, flags: c_int) -> (c_int, Vec<Vec<u8>>) {
     let cp = CString::new(pat).unwrap();
     let mut g: libc::glob_t = unsafe { std::mem::zeroed() };
     let r = unsafe {
@@ -98,13 +109,13 @@ fn run_fl(pat: &str, flags: c_int) -> (c_int, Vec<String>) {
     (r, out)
 }
 
-fn run_host(pat: &str, flags: c_int) -> (c_int, Vec<String>) {
+fn run_host(pat: &str, flags: c_int) -> (c_int, Vec<Vec<u8>>) {
     let cp = CString::new(pat).unwrap();
     let mut g: libc::glob_t = unsafe { std::mem::zeroed() };
-    let r = unsafe { glob(cp.as_ptr(), flags, None, &mut g) };
+    let r = unsafe { (*HOST_GLOB)(cp.as_ptr(), flags, None, &mut g) };
     let out = collect(&g, r);
     if r == 0 {
-        unsafe { globfree(&mut g) };
+        unsafe { (*HOST_GLOBFREE)(&mut g) };
     }
     (r, out)
 }
@@ -156,6 +167,82 @@ fn glob_tilde_home_matches_glibc() {
     check("~/no_such_entry_zq7x", GLOB_TILDE);
     check("~", GLOB_TILDE);
     check("~/", GLOB_TILDE);
+
+    // Each real home has neighbours that would be selected if its bytes
+    // were decoded as quoting or reinterpreted as a wildcard pattern.
+    for name in [
+        b"home\\plain".as_slice(),
+        b"homeplain",
+        b"home*",
+        b"home?",
+        b"home[x]",
+        b"home{a,b}",
+        b"homeX",
+        b"homex",
+        b"homea",
+        b"homeb",
+        b"home_\xff",
+        b"home_\xfe",
+    ] {
+        let home = dir.join(std::ffi::OsStr::from_bytes(name));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("marker_zq7x"), b"x").unwrap();
+    }
+    for name in [
+        b"home\\plain".as_slice(),
+        b"home*",
+        b"home?",
+        b"home[x]",
+        b"home{a,b}",
+        b"home_\xff",
+    ] {
+        let home = dir.join(std::ffi::OsStr::from_bytes(name));
+        // SAFETY: HOME_ENV_LOCK is held, and restore_home restores the
+        // original environment on scope exit, including unwinding.
+        unsafe { std::env::set_var("HOME", &home) };
+        let marker = home.join("marker_zq7x");
+        let expected = (0, vec![marker.as_os_str().as_bytes().to_vec()]);
+        for flags in [
+            GLOB_TILDE,
+            GLOB_TILDE_CHECK,
+            GLOB_TILDE | libc::GLOB_NOESCAPE,
+        ] {
+            for pattern in ["~/marker_zq7x", "~/marker*", "~/*"] {
+                let host = run_host(pattern, flags);
+                assert_eq!(host, expected, "host {home:?} {pattern:?} {flags:#x}");
+                assert_eq!(run_fl(pattern, flags), host, "{home:?} {pattern:?} {flags:#x}");
+            }
+        }
+        let mut marked_home = home.as_os_str().as_bytes().to_vec();
+        marked_home.push(b'/');
+        for (pattern, path) in [
+            ("~", home.as_os_str().as_bytes().to_vec()),
+            ("~/", marked_home),
+        ] {
+            let expected = (0, vec![path]);
+            let host = run_host(pattern, GLOB_TILDE);
+            assert_eq!(host, expected, "host {home:?} {pattern:?}");
+            assert_eq!(run_fl(pattern, GLOB_TILDE), host, "{home:?} {pattern:?}");
+        }
+        let flags = GLOB_TILDE | libc::GLOB_BRACE;
+        let pattern = "~/{marker_zq7x,missing_zq7x}";
+        let host = run_host(pattern, flags);
+        assert_eq!(host, expected, "host brace expansion under {home:?}");
+        assert_eq!(run_fl(pattern, flags), host, "brace expansion under {home:?}");
+
+        let flags = GLOB_TILDE | libc::GLOB_NOCHECK;
+        let pattern = "~/missing_zq7x";
+        let expected = (
+            0,
+            vec![home.join("missing_zq7x").as_os_str().as_bytes().to_vec()],
+        );
+        let host = run_host(pattern, flags);
+        assert_eq!(host, expected, "host no-match expansion under {home:?}");
+        assert_eq!(run_fl(pattern, flags), host, "no-match expansion under {home:?}");
+    }
+    // SAFETY: HOME_ENV_LOCK and restore_home still protect this mutation.
+    unsafe { std::env::set_var("HOME", "/") };
+    check("~/t?p", GLOB_TILDE);
 
     drop(restore_home);
     let _ = std::fs::remove_dir_all(&dir);

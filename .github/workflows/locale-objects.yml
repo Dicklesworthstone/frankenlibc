@@ -23,6 +23,7 @@ on:
       - 'crates/frankenlibc-abi/tests/conformance_diff_fnmatch_collation.rs'
       - 'crates/frankenlibc-core/src/string/glob.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_glob_locale.rs'
+      - 'crates/frankenlibc-abi/tests/conformance_diff_glob_tilde.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_glob_altdirfunc.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_glob_flags.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_timegm_normalize.rs'
@@ -104,10 +105,14 @@ jobs:
           done
       - name: Compare pathname matching, collation, and calendar normalization with glibc
         run: |
+          export LOCPATH="$PWD/artifacts/locale-results/locales"
+          export FRANKENLIBC_GLOB_REQUIRE_SJIS=1
+          cargo test -p frankenlibc-core glob_literal_prefix_is_opaque_to_brace_expansion
           for mode in strict hardened; do
             FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi \
               --test conformance_diff_glob_locale --test conformance_diff_glob_altdirfunc \
-              --test conformance_diff_glob_flags --test conformance_diff_fnmatch_collation \
+              --test conformance_diff_glob_flags --test conformance_diff_glob_tilde \
+              --test conformance_diff_fnmatch_collation \
               --test conformance_diff_timegm_normalize
           done
       - name: Check bounded multibyte conversion and resumable state

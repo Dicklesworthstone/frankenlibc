@@ -13740,19 +13740,44 @@ impl frankenlibc_core::string::glob::GlobLocale for ActiveGlobLocale {
             paths.sort();
         }
     }
+
+    fn append_literal_prefix(&self, prefix: &[u8], output: &mut Vec<u8>) {
+        use frankenlibc_core::string::wchar::Utf8Step;
+
+        let codec = crate::locale_abi::active_multibyte_codec();
+        let unit = |bytes: &[u8]| match codec.decode(bytes) {
+            Utf8Step::Char { wc, len } => (wc, len),
+            // Match the byte fallback used by locale_fnmatch for malformed
+            // input. Never discard bytes merely because decoding failed.
+            _ => (u32::from(bytes[0]), 1),
+        };
+        let mut remaining = prefix;
+        while !remaining.is_empty() {
+            let (wc, len) = unit(remaining);
+            if wc == u32::from(b'\\') && len < remaining.len() {
+                remaining = &remaining[len..];
+                let (_, quoted_len) = unit(remaining);
+                output.extend_from_slice(&remaining[..quoted_len]);
+                remaining = &remaining[quoted_len..];
+            } else {
+                output.extend_from_slice(&remaining[..len]);
+                remaining = &remaining[len..];
+            }
+        }
+    }
 }
 
 /// Supply the passwd database home directory for bare-tilde expansion when the
 /// process has no usable `HOME`.  The core glob engine deliberately has no
 /// process-identity dependency, but glibc's public `glob` contract falls back
 /// to `getpwuid(getuid())->pw_dir` for `~` and `~/...`.
-fn glob_home_fallback_pattern(pattern: &[u8], flags: c_int) -> Option<Vec<u8>> {
+fn glob_home_fallback_pattern(pattern: &[u8], flags: c_int) -> Option<(Vec<u8>, usize)> {
     use frankenlibc_core::string::glob::{GLOB_TILDE, GLOB_TILDE_CHECK};
 
     if flags & (GLOB_TILDE | GLOB_TILDE_CHECK) == 0
         || pattern.first() != Some(&b'~')
         || !matches!(pattern.get(1), Some(b'/') | Some(0))
-        || matches!(std::env::var("HOME"), Ok(home) if !home.is_empty())
+        || matches!(std::env::var_os("HOME"), Some(home) if !home.is_empty())
     {
         return None;
     }
@@ -13772,8 +13797,9 @@ fn glob_home_fallback_pattern(pattern: &[u8], flags: c_int) -> Option<Vec<u8>> {
     }
 
     let mut expanded = home;
+    let literal_prefix_len = expanded.len();
     expanded.extend_from_slice(&pattern[1..]);
-    Some(expanded)
+    Some((expanded, literal_prefix_len))
 }
 
 impl frankenlibc_core::string::glob::GlobFs for AltDirGlobFs {
@@ -13884,7 +13910,10 @@ pub unsafe extern "C" fn glob(
         return glob_core::GLOB_NOMATCH;
     };
     let home_fallback_pattern = glob_home_fallback_pattern(&pat_bytes, flags);
-    let effective_pattern = home_fallback_pattern.as_deref().unwrap_or(&pat_bytes);
+    let (effective_pattern, literal_prefix_len) = home_fallback_pattern.as_ref().map_or(
+        (pat_bytes.as_slice(), 0),
+        |(pattern, prefix_len)| (pattern.as_slice(), *prefix_len),
+    );
 
     let append = flags & glob_core::GLOB_APPEND != 0;
 
@@ -13960,8 +13989,9 @@ pub unsafe extern "C" fn glob(
     } else {
         &glob_core::StdGlobFs
     };
-    let result = glob_core::glob_expand_with_locale(
+    let result = glob_core::glob_expand_with_literal_prefix(
         effective_pattern,
+        literal_prefix_len,
         flags,
         &mut errfn,
         fs,

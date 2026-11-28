@@ -135,6 +135,20 @@ pub trait GlobLocale {
     fn sort_paths(&self, paths: &mut [Vec<u8>]) {
         paths.sort();
     }
+
+    /// Append a wildcard-free prefix, removing backslash quoting once.
+    /// Locale-aware implementations preserve each encoded character's bytes.
+    /// The caller handles GLOB_NOESCAPE by copying the prefix directly.
+    fn append_literal_prefix(&self, prefix: &[u8], output: &mut Vec<u8>) {
+        let mut bytes = prefix.iter().copied();
+        while let Some(byte) = bytes.next() {
+            output.push(if byte == b'\\' {
+                bytes.next().unwrap_or(byte)
+            } else {
+                byte
+            });
+        }
+    }
 }
 
 struct PosixLocale;
@@ -360,12 +374,27 @@ pub fn glob_expand_with_locale(
     fs: &dyn GlobFs,
     locale: &dyn GlobLocale,
 ) -> Result<GlobResult, i32> {
+    glob_expand_with_literal_prefix(pattern, 0, flags, errfunc, fs, locale)
+}
+
+/// Expand a pattern whose initial bytes are an already-resolved literal path.
+/// The prefix is never interpreted as quoting, braces, tilde or wildcards.
+/// Its length is bounded by the input's first NUL byte, if present.
+pub fn glob_expand_with_literal_prefix(
+    pattern: &[u8],
+    literal_prefix_len: usize,
+    flags: i32,
+    errfunc: &mut dyn FnMut(&[u8], i32) -> bool,
+    fs: &dyn GlobFs,
+    locale: &dyn GlobLocale,
+) -> Result<GlobResult, i32> {
     // Find the pattern up to first null byte.
     let pat_len = pattern
         .iter()
         .position(|&b| b == 0)
         .unwrap_or(pattern.len());
     let pat = &pattern[..pat_len];
+    let mut literal_prefix_len = literal_prefix_len.min(pat.len());
 
     if pat.is_empty() {
         return Err(GLOB_NOMATCH);
@@ -381,11 +410,12 @@ pub fn glob_expand_with_locale(
         let noescape = flags & GLOB_NOESCAPE != 0;
         // A pathological pattern (excessive brace nesting or cartesian blow-up)
         // returns None; surface it as GLOB_NOSPACE rather than crashing/OOMing.
-        let expansions = match brace_expand(pat, noescape) {
+        let suffix = &pat[literal_prefix_len..];
+        let expansions = match brace_expand(suffix, noescape) {
             Some(e) => e,
             None => return Err(GLOB_NOSPACE),
         };
-        if expansions.len() > 1 || expansions[0].as_slice() != pat {
+        if expansions.len() > 1 || expansions[0].as_slice() != suffix {
             // Inner globs must NOT carry GLOB_NOCHECK or GLOB_NOMAGIC: a
             // magic-free expansion that does not match should drop out, not
             // return itself. The no-match fallback below re-applies those flags
@@ -393,7 +423,22 @@ pub fn glob_expand_with_locale(
             let inner_flags = flags & !(GLOB_BRACE | GLOB_NOCHECK | GLOB_NOMAGIC | GLOB_APPEND);
             let mut combined: Vec<Vec<u8>> = Vec::new();
             for sub in &expansions {
-                match glob_expand_with_locale(sub, inner_flags, errfunc, fs, locale) {
+                let mut prefixed = Vec::new();
+                let sub = if literal_prefix_len == 0 {
+                    sub.as_slice()
+                } else {
+                    prefixed.extend_from_slice(&pat[..literal_prefix_len]);
+                    prefixed.extend_from_slice(sub);
+                    prefixed.as_slice()
+                };
+                match glob_expand_with_literal_prefix(
+                    sub,
+                    literal_prefix_len,
+                    inner_flags,
+                    errfunc,
+                    fs,
+                    locale,
+                ) {
                     Ok(res) => combined.extend(res.paths),
                     Err(GLOB_NOMATCH) => {}
                     Err(e) => return Err(e),
@@ -405,7 +450,7 @@ pub fn glob_expand_with_locale(
                 // original unexpanded pattern (trailing slash stripped, as glibc)
                 // as the sole match.
                 if flags & GLOB_NOCHECK != 0
-                    || (flags & GLOB_NOMAGIC != 0 && !has_magic(pat, noescape))
+                    || (flags & GLOB_NOMAGIC != 0 && !has_magic(suffix, noescape))
                 {
                     return Ok(GlobResult {
                         paths: vec![strip_trailing_slashes(pat).to_vec()],
@@ -419,9 +464,13 @@ pub fn glob_expand_with_locale(
 
     // Handle tilde expansion (GLOB_TILDE / GLOB_TILDE_CHECK).
     let expanded;
-    let pat = if (flags & GLOB_TILDE != 0 || flags & GLOB_TILDE_CHECK != 0) && pat[0] == b'~' {
+    let pat = if literal_prefix_len == 0
+        && (flags & GLOB_TILDE != 0 || flags & GLOB_TILDE_CHECK != 0)
+        && pat[0] == b'~'
+    {
         match expand_tilde(pat) {
-            TildeExpansion::Expanded(v) => {
+            TildeExpansion::Expanded(v, home_len) => {
+                literal_prefix_len = home_len;
                 expanded = v;
                 &expanded[..]
             }
@@ -454,9 +503,10 @@ pub fn glob_expand_with_locale(
         });
     }
     let pat: &[u8] = strip_trailing_slashes(pat);
+    let literal_prefix_len = literal_prefix_len.min(pat.len());
 
-    // If no metacharacters, just check existence.
-    if !has_magic(pat, noescape) {
+    // Home-directory bytes are already literal, even when they contain syntax.
+    if !has_magic(&pat[literal_prefix_len..], noescape) {
         // A trailing slash on a literal pattern is an existence check on the
         // slash-stripped name: glibc matches `BAR/` to the regular file `BAR`
         // (returned WITHOUT the slash) and `d/` to the directory `d` (WITH the
@@ -490,7 +540,16 @@ pub fn glob_expand_with_locale(
     if trailing_slash {
         walk_pat.push(b'/');
     }
-    glob_recursive(b"", &walk_pat, flags, &mut results, errfunc, fs, locale)?;
+    let (resolved_prefix, pattern) = walk_pat.split_at(literal_prefix_len);
+    glob_recursive(
+        resolved_prefix,
+        pattern,
+        flags,
+        &mut results,
+        errfunc,
+        fs,
+        locale,
+    )?;
 
     if results.is_empty() {
         if flags & GLOB_NOCHECK != 0 {
@@ -584,15 +643,21 @@ fn glob_recursive(
         None => (tail, &[] as &[u8], false),
     };
 
-    // The directory to read is the literal resolved_prefix concatenated with
-    // the pattern's pre-magic literal prefix that split_pattern just returned.
+    // Only dir_prefix still contains pattern syntax. Its wildcard-free bytes
+    // may quote literal metacharacters, spaces, backslashes or separators.
+    // Decode it once before filesystem access; resolved_prefix already contains
+    // actual directory names and must never be decoded or matched again.
     let mut full_dir = Vec::with_capacity(resolved_prefix.len() + dir_prefix.len());
     full_dir.extend_from_slice(resolved_prefix);
-    full_dir.extend_from_slice(dir_prefix);
-    // glibc joins a directory that is exactly "/" without another slash, and
-    // for `//b*n` that directory is the "/" before the last separator:
-    // `//b*n/sh` yields `/bin/sh`, while `///b*n/sh` keeps `///bin/sh`.
-    if resolved_prefix.is_empty() && full_dir == b"//" {
+    if noescape {
+        full_dir.extend_from_slice(dir_prefix);
+    } else {
+        locale.append_literal_prefix(dir_prefix, &mut full_dir);
+    }
+    // A root directory prefix can also come from tilde expansion. Join an
+    // exactly doubled root separator as before: `//b*n/sh` yields `/bin/sh`,
+    // while `///b*n/sh` keeps `///bin/sh`.
+    if full_dir == b"//" {
         full_dir.truncate(1);
     }
 
@@ -613,29 +678,27 @@ fn glob_recursive(
     };
 
     // The backend yields entries WITHOUT "." / "..", but glibc's `readdir`
-    // always includes them, so re-introduce them unconditionally. The
-    // hidden-file skip and the component matcher below decide whether they
-    // actually match — only when the component begins with '.' or GLOB_PERIOD
-    // is set — so a pattern like `*` / `?` / `[!a-c]` matches them under
-    // GLOB_PERIOD, exactly like glibc.
+    // always includes them, so re-introduce them unconditionally. The component
+    // matcher's PERIOD flag requires an explicit (possibly escaped) leading
+    // period unless GLOB_PERIOD is set. Under GLOB_PERIOD even wildcard and
+    // bracket patterns may match these entries as final components.
     let mut names: Vec<Vec<u8>> = vec![b".".to_vec(), b"..".to_vec()];
     names.extend(dir_entries);
 
-    let match_flags = if noescape {
+    let mut match_flags = if noescape {
         fnmatch::FnmatchFlags::NOESCAPE
     } else {
         fnmatch::FnmatchFlags::NONE
     };
+    if flags & GLOB_PERIOD == 0 {
+        // The matcher understands an escaped leading period as an explicit
+        // literal, while still rejecting wildcard/bracket matches of it.
+        match_flags |= fnmatch::FnmatchFlags::PERIOD;
+    }
+    let explicit_dot =
+        component_pat.starts_with(b".") || (!noescape && component_pat.starts_with(b"\\."));
     for name_bytes in &names {
         let name_bytes = name_bytes.as_slice();
-
-        // Skip hidden files unless pattern starts with '.' or GLOB_PERIOD
-        if name_bytes.starts_with(b".")
-            && (component_pat.is_empty() || component_pat[0] != b'.')
-            && flags & GLOB_PERIOD == 0
-        {
-            continue;
-        }
 
         if !locale.matches_component(component_pat, name_bytes, match_flags) {
             continue;
@@ -668,15 +731,14 @@ fn glob_recursive(
             }
             results.push(full_path);
         } else if resolves_to_dir
-            && !((name_bytes == b"." || name_bytes == b"..")
-                && component_pat.first() != Some(&b'.'))
+            && !((name_bytes == b"." || name_bytes == b"..") && !explicit_dot)
         {
             // More pattern components remain — recurse with the matched
             // directory absorbed into resolved_prefix (treated as literal).
             // glibc descends into "." / ".." for an intermediate component ONLY
-            // when the component pattern explicitly begins with '.' (e.g.
-            // `.[!a-c]/x` -> `../x`); a wildcard like `*`/`?` matches them as a
-            // FINAL component but never DESCENDS, so `*/x` yields no "./x".
+            // when the component pattern explicitly begins with a literal or
+            // escaped '.' (e.g. `.[!a-c]/x` -> `../x`); a wildcard like `*`/`?`
+            // matches them as a FINAL component but never DESCENDS, so `*/x` yields no "./x".
             // `rest` becomes the new pattern to split. Absorbing the resolved
             // name as a literal prevents metacharacters in it (`*`, `?`, `[` are
             // all legal POSIX filename bytes) from being re-interpreted as
@@ -716,8 +778,8 @@ fn failed_directory_path(dir_prefix: &[u8]) -> Vec<u8> {
 /// Outcome of tilde expansion. `Unresolved` lets the caller honour
 /// GLOB_TILDE_CHECK (→ GLOB_NOMATCH) vs plain GLOB_TILDE (leave literal).
 enum TildeExpansion {
-    /// The leading `~`/`~user` resolved to a concrete home directory.
-    Expanded(Vec<u8>),
+    /// Expanded path plus the byte length of its literal home-directory prefix.
+    Expanded(Vec<u8>, usize),
     /// Could not resolve: no `$HOME` for a bare `~`, or `~user` with no such
     /// user in `/etc/passwd`.
     Unresolved,
@@ -741,12 +803,13 @@ fn expand_tilde(pat: &[u8]) -> TildeExpansion {
 
     if spec_end == 1 {
         // `~` or `~/...` — use $HOME.
-        if let Ok(home) = std::env::var("HOME")
+        if let Some(home) = std::env::var_os("HOME")
             && !home.is_empty()
         {
-            let mut result = home.into_bytes();
+            let mut result = home.as_os_str().as_bytes().to_vec();
+            let home_len = result.len();
             result.extend_from_slice(rest);
-            return TildeExpansion::Expanded(result);
+            return TildeExpansion::Expanded(result, home_len);
         }
         return TildeExpansion::Unresolved;
     }
@@ -758,8 +821,9 @@ fn expand_tilde(pat: &[u8]) -> TildeExpansion {
         && !pw.pw_dir.is_empty()
     {
         let mut result = pw.pw_dir.clone();
+        let home_len = result.len();
         result.extend_from_slice(rest);
-        return TildeExpansion::Expanded(result);
+        return TildeExpansion::Expanded(result, home_len);
     }
     TildeExpansion::Unresolved
 }
@@ -1048,7 +1112,7 @@ mod tests {
         {
             let expected = format!("{home}/test");
             match expand_tilde(b"~/test") {
-                TildeExpansion::Expanded(v) => assert_eq!(v, expected.as_bytes()),
+                TildeExpansion::Expanded(v, _) => assert_eq!(v, expected.as_bytes()),
                 TildeExpansion::Unresolved => panic!("~ with HOME set should expand"),
             }
         }
@@ -1065,7 +1129,7 @@ mod tests {
             let mut expected = pw.pw_dir.clone();
             expected.extend_from_slice(b"/x");
             match expand_tilde(b"~root/x") {
-                TildeExpansion::Expanded(v) => assert_eq!(v, expected),
+                TildeExpansion::Expanded(v, _) => assert_eq!(v, expected),
                 TildeExpansion::Unresolved => panic!("~root should resolve"),
             }
         }
@@ -1253,6 +1317,51 @@ mod tests {
         assert!(found[0].ends_with(b"/a*b/inside.txt"));
         assert!(found[1].ends_with(b"/axxb/inside.txt"));
 
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn glob_literal_prefix_is_opaque_to_brace_expansion() {
+        let temp = unique_glob_test_dir("literal_brace_prefix");
+        let home = temp.join(r"home\*{a,b}");
+        std::fs::create_dir_all(&home).unwrap();
+        for name in ["one.txt", "two.txt"] {
+            std::fs::write(home.join(name), b"target").unwrap();
+        }
+        let prefix = home.as_os_str().as_bytes();
+        let mut pattern = prefix.to_vec();
+        pattern.extend_from_slice(b"/{two,one}.txt");
+        let result = glob_expand_with_literal_prefix(
+            &pattern,
+            prefix.len(),
+            GLOB_BRACE,
+            &mut |_, _| false,
+            &StdGlobFs,
+            &PosixLocale,
+        )
+        .unwrap();
+        assert_eq!(
+            result.paths,
+            vec![
+                home.join("two.txt").as_os_str().as_bytes().to_vec(),
+                home.join("one.txt").as_os_str().as_bytes().to_vec(),
+            ]
+        );
+
+        let mut missing = prefix.to_vec();
+        missing.extend_from_slice(b"/{missing,absent}.txt");
+        for flag in [GLOB_NOCHECK, GLOB_NOMAGIC] {
+            let result = glob_expand_with_literal_prefix(
+                &missing,
+                prefix.len(),
+                GLOB_BRACE | flag,
+                &mut |_, _| false,
+                &StdGlobFs,
+                &PosixLocale,
+            )
+            .unwrap();
+            assert_eq!(result.paths, vec![missing.clone()]);
+        }
         let _ = std::fs::remove_dir_all(&temp);
     }
 
