@@ -49126,10 +49126,7 @@ pub fn transliteration(wc: u32, utf8_locale: bool) -> &'static [u8] {
 /// copy of `cd` whose source is ASCII; the target-side state (pending BOM,
 /// shift state) carries over, the source side is restored.
 fn translit_into(cd: &mut IconvDescriptor, ch: char, out: &mut [u8]) -> TranslitOutcome {
-    let candidates: [&[u8]; 2] = [
-        transliteration(ch as u32, cd.translit_utf8_locale),
-        b"?",
-    ];
+    let candidates: [&[u8]; 2] = [transliteration(ch as u32, cd.translit_utf8_locale), b"?"];
     for replacement in candidates {
         if replacement.is_empty() {
             return TranslitOutcome::Written(0);

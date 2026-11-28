@@ -103,7 +103,7 @@ fn wchar_native_tls_formatting_avoids_the_creators_borrowed_pool() {
             if swprintf(out.as_mut_ptr(), out.len(), long.as_ptr(), 42 as c_int) != 4
                 || out[..5] != [b'[' as i32, b'4' as i32, b'2' as i32, b']' as i32, 0]
             {
-                return 1usize as *mut c_void;
+                return std::ptr::dangling_mut::<c_void>();
             }
             if swprintf(out.as_mut_ptr(), out.len(), short.as_ptr(), 7 as c_int) != 1
                 || out[..2] != [b'7' as i32, 0]
@@ -130,7 +130,7 @@ fn wchar_native_tls_preserves_the_creators_returned_wide_line() {
         // SAFETY: the creator keeps this independent FILE alive until join.
         let line = unsafe { fgetwln(stream, &mut length) };
         if line.is_null() || length != 6 {
-            return 1usize as *mut c_void;
+            return std::ptr::dangling_mut::<c_void>();
         }
         let expected = [
             b'c' as i32,
@@ -2971,7 +2971,7 @@ fn mbsnrtowcs_stops_before_prot_none_guard_page() {
     // "hi\0" sitting immediately before the PROT_NONE page with nms >> 3.
     unsafe {
         let src_start = edge.sub(3);
-        std::ptr::copy_nonoverlapping(b"hi\0".as_ptr(), src_start, 3);
+        std::ptr::copy_nonoverlapping(c"hi".to_bytes_with_nul().as_ptr(), src_start, 3);
 
         let mut src_ptr = src_start.cast::<c_char>().cast_const();
         let mut dst = [0 as libc::wchar_t; 16];

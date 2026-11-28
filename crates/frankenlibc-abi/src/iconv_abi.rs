@@ -154,6 +154,11 @@ fn lookup_handle(ptr: *mut c_void) -> Option<IconvHandle> {
     lock_handles().get(&(ptr as usize)).cloned()
 }
 
+/// Returns `true` iff `ptr` is a live `iconv_t` created by `iconv_open` / `__gconv_open`.
+pub(crate) fn is_owned_handle(ptr: *mut c_void) -> bool {
+    !ptr.is_null() && lookup_handle(ptr).is_some()
+}
+
 /// Mark the handle's step as having skipped illegal input.
 ///
 /// SAFETY: `ptr` is a live handle from `register_handle`.
@@ -367,6 +372,7 @@ pub unsafe extern "C" fn iconv(
         }
     }
 
+    let mut in_clamped_len: Option<usize> = None;
     let input_opt = if inbuf.is_null() {
         None
     } else {
@@ -379,7 +385,24 @@ pub unsafe extern "C" fn iconv(
             if inbytesleft.is_null() {
                 None
             } else {
-                let in_left = unsafe { *inbytesleft };
+                let mut in_left = unsafe { *inbytesleft };
+                if !runtime_policy::strict_passthrough_active()
+                    && runtime_policy::mode().heals_enabled()
+                    && let Some(rem) = known_remaining(in_ptr as usize)
+                    && rem < in_left
+                {
+                    frankenlibc_membrane::heal::global_healing_policy().record(
+                        "locale",
+                        "iconv",
+                        &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                            requested: in_left,
+                            clamped: rem,
+                        },
+                        frankenlibc_membrane::heal::RepairLogContext::new(0, Some(in_ptr as usize)),
+                    );
+                    in_left = rem;
+                    in_clamped_len = Some(rem);
+                }
                 Some(unsafe { slice::from_raw_parts(in_ptr.cast::<u8>(), in_left) })
             }
         }
@@ -406,6 +429,7 @@ pub unsafe extern "C" fn iconv(
 
     // outbuf and outbytesleft can only be null if inbuf or *inbuf is null (reset path).
     // If both are null, we pass an empty slice to the core, which will skip BOM emission.
+    let mut out_clamped_len: Option<usize> = None;
     let mut out_dummy = [0u8; 0];
     let output = if outbuf.is_null() || outbytesleft.is_null() {
         if input_opt.is_some() {
@@ -438,7 +462,25 @@ pub unsafe extern "C" fn iconv(
             }
             &mut out_dummy[..]
         } else {
-            let out_left = unsafe { *outbytesleft };
+            let mut out_left = unsafe { *outbytesleft };
+            if !runtime_policy::strict_passthrough_active()
+                && runtime_policy::mode().heals_enabled()
+                && let Some(rem) =
+                    crate::string_abi::known_remaining_for_write(out_ptr as usize, out_left)
+                && rem < out_left
+            {
+                frankenlibc_membrane::heal::global_healing_policy().record(
+                    "locale",
+                    "iconv",
+                    &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                        requested: out_left,
+                        clamped: rem,
+                    },
+                    frankenlibc_membrane::heal::RepairLogContext::new(0, Some(out_ptr as usize)),
+                );
+                out_left = rem;
+                out_clamped_len = Some(rem);
+            }
             unsafe { slice::from_raw_parts_mut(out_ptr.cast::<u8>(), out_left) }
         }
     };
@@ -451,6 +493,20 @@ pub unsafe extern "C" fn iconv(
     ));
     match iconv::iconv(&mut descriptor, input_opt, output) {
         Ok(result) => {
+            // When hardened clamping narrowed the readable/writable extent,
+            // align the caller's remaining-byte counters to the clamped bound
+            // before subtracting progress so `while (inbytesleft > 0)` loops
+            // terminate instead of spinning on 0-byte reads.
+            if let Some(clamped) = in_clamped_len
+                && !inbytesleft.is_null()
+            {
+                unsafe { *inbytesleft = clamped };
+            }
+            if let Some(clamped) = out_clamped_len
+                && !outbytesleft.is_null()
+            {
+                unsafe { *outbytesleft = clamped };
+            }
             // SAFETY: progress fields are validated by core conversion logic.
             unsafe {
                 apply_progress(
@@ -475,6 +531,16 @@ pub unsafe extern "C" fn iconv(
             if err.code == errno::EILSEQ && descriptor.ignores_errors() {
                 // SAFETY: `cd` resolved to a live registry entry above.
                 unsafe { note_illegal_input(cd) };
+            }
+            if let Some(clamped) = in_clamped_len
+                && !inbytesleft.is_null()
+            {
+                unsafe { *inbytesleft = clamped };
+            }
+            if let Some(clamped) = out_clamped_len
+                && !outbytesleft.is_null()
+            {
+                unsafe { *outbytesleft = clamped };
             }
             // SAFETY: progress fields are validated by core conversion logic.
             unsafe {

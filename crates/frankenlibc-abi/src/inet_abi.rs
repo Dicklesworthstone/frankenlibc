@@ -1055,7 +1055,11 @@ unsafe fn finish_service_lookup_r(
         Answer::Found(()) => {
             // SAFETY: the caller validated the result slot and the backend
             // completed the output before publishing the caller's pointer.
-            unsafe { *result = result_buf };
+            // GNU clears errno on a definitive keyed lookup hit.
+            unsafe {
+                *result = result_buf;
+                crate::errno_abi::set_abi_errno(0);
+            }
             return 0;
         }
         Answer::NotFound => 0,

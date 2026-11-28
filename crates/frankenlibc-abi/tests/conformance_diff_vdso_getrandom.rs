@@ -311,7 +311,7 @@ mod native_ownership {
 
     unsafe extern "C" fn worker(_: *mut c_void) -> *mut c_void {
         if frankenlibc_core::pthread::thread::current_thread_handle().is_none() {
-            return 1usize as *mut c_void;
+            return std::ptr::dangling_mut::<c_void>();
         }
         let mut bytes = [0u8; 64];
         for _ in 0..32 {

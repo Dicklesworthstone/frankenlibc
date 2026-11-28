@@ -44,8 +44,10 @@ impl Hasher for DeterministicHasher {
 #[cfg(feature = "owned-tls-cache")]
 type ArtifactBuildHasher = BuildHasherDefault<DeterministicHasher>;
 
+#[cfg_attr(test, allow(dead_code))]
 #[cfg(feature = "owned-tls-cache")]
 pub(crate) type ArtifactHashMap<K, V> = HashMap<K, V, ArtifactBuildHasher>;
+#[cfg_attr(test, allow(dead_code))]
 #[cfg(not(feature = "owned-tls-cache"))]
 pub(crate) type ArtifactHashMap<K, V> = HashMap<K, V>;
 
@@ -57,6 +59,7 @@ pub(crate) type ArtifactHashSet<T> = HashSet<T, ArtifactBuildHasher>;
 pub(crate) type ArtifactHashSet<T> = HashSet<T>;
 
 #[inline]
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn artifact_hash_map<K, V>() -> ArtifactHashMap<K, V> {
     ArtifactHashMap::default()
 }
@@ -280,7 +283,7 @@ impl<T, const KERNEL_TID: bool> AbiReentrantMutex<T, KERNEL_TID> {
         if owner == parent_tid {
             // SAFETY: the caller supplies the surviving parent's owner key.
             unsafe { self.adopt_in_fork_child(parent_tid) };
-        } else if owner != 0 {
+        } else if owner != 0 && owner != Self::current_owner_tid() {
             // SAFETY: no competing thread exists in this child. The predicate
             // must reject inherited borrows before reading their mutable data.
             if quiescent(unsafe { &*self.value.get() }) {

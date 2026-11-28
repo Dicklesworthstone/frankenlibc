@@ -31,6 +31,7 @@ use crate::errno_abi::set_abi_errno;
 use crate::malloc_abi::known_remaining;
 use crate::runtime_policy;
 
+#[cfg(not(feature = "standalone"))]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -959,7 +960,10 @@ fn with_files_service_entry<R>(
     f: impl FnOnce(&frankenlibc_core::resolv::ServiceEntry) -> R,
 ) -> std::io::Result<Option<R>> {
     use crate::nss_module::ServiceKey;
-    with_services_backend_snapshot(|content, generation| {
+    // SAFETY: errno belongs to the calling thread. Preserve it across a files
+    // scan so a subsequent NSS module still observes the caller's live errno.
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+    let result = with_services_backend_snapshot(|content, generation| {
         with_service_lookup_cache(|cache| {
             let found = match key {
                 ServiceKey::Name(name) => {
@@ -969,12 +973,14 @@ fn with_files_service_entry<R>(
                     cache.lookup_by_port(generation, content, u16::from_be(port), proto_filter)
                 }),
             };
-            // A successful files scan clears an earlier source's errno,
-            // including a definitive miss. Let `f` report its own failures.
-            unsafe { set_abi_errno(0) };
             found.map(f)
         })
-    })
+    });
+    if result.is_ok() {
+        // SAFETY: internal stat/open on success must not clobber caller errno.
+        unsafe { set_abi_errno(saved_errno) };
+    }
+    result
 }
 
 fn service_lookup(
@@ -1012,10 +1018,19 @@ fn with_service_entry<R>(
     use frankenlibc_core::nss::{Answer, Database};
     let sources = crate::nss_module::services(Database::Services);
     if service_sources_are_files(&sources) {
-        return with_files_service_entry(key, proto_filter, f);
+        let result = with_files_service_entry(key, proto_filter, f);
+        if result.is_ok() {
+            // SAFETY: GNU's service wrappers clear errno on final hit or miss.
+            unsafe { set_abi_errno(0) };
+        }
+        return result;
     }
     match service_lookup(&sources, key, proto_filter) {
-        Answer::Found(entry) => Ok(Some(f(&entry))),
+        Answer::Found(entry) => {
+            // SAFETY: GNU's service wrappers clear errno for a definitive hit.
+            unsafe { set_abi_errno(0) };
+            Ok(Some(f(&entry)))
+        }
         Answer::NotFound => {
             // SAFETY: GNU's service wrappers clear errno for a definitive miss.
             unsafe { set_abi_errno(0) };
@@ -1165,17 +1180,23 @@ fn with_files_protocol_entry<R>(
     f: impl FnOnce(&frankenlibc_core::resolv::ProtocolEntry) -> R,
 ) -> std::io::Result<Option<R>> {
     use crate::nss_module::ProtocolKey;
-    with_protocols_backend_snapshot(|content, generation| {
+    // SAFETY: errno belongs to the calling thread. Preserve it across a files
+    // scan so a subsequent NSS module still observes the caller's live errno.
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+    let result = with_protocols_backend_snapshot(|content, generation| {
         with_protocol_lookup_cache(|cache| {
             let found = match key {
                 ProtocolKey::Name(name) => cache.lookup_by_name(generation, content, name),
                 ProtocolKey::Number(number) => cache.lookup_by_number(generation, content, number),
             };
-            // SAFETY: a completed files scan clears an earlier provider error.
-            unsafe { set_abi_errno(0) };
             found.map(f)
         })
-    })
+    });
+    if result.is_ok() {
+        // SAFETY: internal stat/open on success must not clobber caller errno.
+        unsafe { set_abi_errno(saved_errno) };
+    }
+    result
 }
 
 fn with_protocol_entry<R>(
@@ -1186,7 +1207,12 @@ fn with_protocol_entry<R>(
     let sources = crate::nss_module::services(Database::Protocols);
     // Preserve the allocation-free record visit for the usual files-only case.
     if matches!(sources.as_slice(), [only] if only.name() == b"files") {
-        return with_files_protocol_entry(key, f);
+        let result = with_files_protocol_entry(key, f);
+        if result.is_ok() {
+            // SAFETY: the public wrapper clears errno on final hit or miss.
+            unsafe { set_abi_errno(0) };
+        }
+        return result;
     }
     let answer = frankenlibc_core::nss::lookup(
         &sources,
@@ -1201,7 +1227,11 @@ fn with_protocol_entry<R>(
         None,
     );
     match answer {
-        Answer::Found(entry) => Ok(Some(f(&entry))),
+        Answer::Found(entry) => {
+            // SAFETY: the public wrapper clears errno for a definitive hit.
+            unsafe { set_abi_errno(0) };
+            Ok(Some(f(&entry)))
+        }
         Answer::NotFound => {
             // SAFETY: the public wrapper clears errno for a definitive miss.
             unsafe { set_abi_errno(0) };
@@ -7769,6 +7799,13 @@ const LEGACY_RDATA_DIALECT: ResolverRdataDialect = ResolverRdataDialect {
     comment_separator: "\t; ",
 };
 
+const MODERN_RDATA_DIALECT: ResolverRdataDialect = ResolverRdataDialect {
+    type_prefix: true,
+    refuses_tkey: false,
+    refuses_tsig: false,
+    comment_separator: " ; ",
+};
+
 /// libbind's generic-RR presentation changed between the deployed libresolv
 /// dialects: older copies print `999` and an "unknown RR type" note, while
 /// newer copies print `TYPE999` without that note. Calibrate once against the
@@ -7895,7 +7932,7 @@ fn resolver_rdata_dialect() -> ResolverRdataDialect {
     }
 }
 
-fn write_type_into(ty: u16, out: &mut String) {
+fn write_type_into(ty: u16, dialect: ResolverRdataDialect, out: &mut String) {
     use std::fmt::Write;
     match ty {
         1 => out.push('A'),
@@ -7906,7 +7943,7 @@ fn write_type_into(ty: u16, out: &mut String) {
         16 => out.push_str("TXT"),
         28 => out.push_str("AAAA"),
         n => {
-            if resolver_rdata_dialect().type_prefix {
+            if dialect.type_prefix {
                 let _ = write!(out, "TYPE{n}");
             } else {
                 let _ = write!(out, "{n}");
@@ -8030,7 +8067,13 @@ fn format_txt_rdata(rdata: &[u8], out: &mut String) -> Result<(), usize> {
 ///    a BIND quirk, reproduced deliberately rather than corrected;
 ///  - then tabs pad to column 56, then `; ` and an ASCII column with
 ///    non-printables shown as `.`.
-fn format_generic_rdata(rdata: &[u8], ty: u16, diagnostic: Option<&str>, out: &mut String) {
+fn format_generic_rdata(
+    rdata: &[u8],
+    ty: u16,
+    diagnostic: Option<&str>,
+    dialect: ResolverRdataDialect,
+    out: &mut String,
+) {
     use std::fmt::Write;
     /// Column the trailing `; <ascii>` comment starts at.
     const COMMENT_COLUMN: usize = 56;
@@ -8039,7 +8082,7 @@ fn format_generic_rdata(rdata: &[u8], ty: u16, diagnostic: Option<&str>, out: &m
 
     // The separator before `;` is dialect-dependent — see
     // `ResolverRdataDialect::comment_separator` for both measurements.
-    let sep = resolver_rdata_dialect().comment_separator;
+    let sep = dialect.comment_separator;
 
     let _ = write!(out, "\\# {}", rdata.len());
     if rdata.is_empty() {
@@ -8051,7 +8094,7 @@ fn format_generic_rdata(rdata: &[u8], ty: u16, diagnostic: Option<&str>, out: &m
     out.push_str(" (");
     if let Some(diagnostic) = diagnostic {
         let _ = write!(out, "{sep}{diagnostic}");
-    } else if !resolver_rdata_dialect().type_prefix {
+    } else if !dialect.type_prefix {
         let _ = write!(out, "{sep}unknown RR type {ty}");
     }
 
@@ -8107,11 +8150,12 @@ fn specific_or_generic(
     formatter: fn(&[u8], &mut String) -> Result<(), usize>,
     rdata: &[u8],
     ty: u16,
+    dialect: ResolverRdataDialect,
     out: &mut String,
 ) -> Result<(), ()> {
     if let Err(offset) = formatter(rdata, out) {
         let remaining = &rdata[offset.min(rdata.len())..];
-        format_generic_rdata(remaining, ty, Some("RR format error"), out);
+        format_generic_rdata(remaining, ty, Some("RR format error"), dialect, out);
     }
     Ok(())
 }
@@ -8122,6 +8166,7 @@ unsafe fn format_rdata(
     ty: u16,
     rdata: *const u8,
     rdlen: usize,
+    dialect: ResolverRdataDialect,
     out: &mut String,
 ) -> Result<(), ()> {
     let slice = if rdata.is_null() {
@@ -8139,8 +8184,8 @@ unsafe fn format_rdata(
         // generically when the rdata does not fit, because their rdata holds no
         // domain name and there is nothing to decompress. Measured, and now
         // gated by conformance_diff_ns_rdata_types.
-        1 => specific_or_generic(format_a_rdata, slice, ty, out),
-        28 => specific_or_generic(format_aaaa_rdata, slice, ty, out),
+        1 => specific_or_generic(format_a_rdata, slice, ty, dialect, out),
+        28 => specific_or_generic(format_aaaa_rdata, slice, ty, dialect, out),
         2 | 5 | 12 => unsafe { format_name_rdata(msg, msglen, rdata, out) },
         15 => {
             // MX: 2-byte preference + name
@@ -8152,8 +8197,8 @@ unsafe fn format_rdata(
             let _ = write!(out, "{pref} ");
             unsafe { format_name_rdata(msg, msglen, rdata.add(2), out) }
         }
-        16 => specific_or_generic(format_txt_rdata, slice, ty, out),
-        _ if rdata_embeds_a_domain_name(ty) => {
+        16 => specific_or_generic(format_txt_rdata, slice, ty, dialect, out),
+        _ if rdata_embeds_a_domain_name(ty, dialect) => {
             // A type whose presentation format CONTAINS a domain name, but for
             // which fl has no specific arm. Refuse rather than fall back to the
             // generic form — see `rdata_embeds_a_domain_name` for why refusing
@@ -8161,7 +8206,7 @@ unsafe fn format_rdata(
             Err(())
         }
         _ => {
-            format_generic_rdata(slice, ty, None, out);
+            format_generic_rdata(slice, ty, None, dialect, out);
             Ok(())
         }
     }
@@ -8197,7 +8242,7 @@ unsafe fn format_rdata(
 /// fl already has specific arms for NS/CNAME/PTR (2/5/12) and MX (15); this
 /// covers the remaining ten, which previously fell through to the generic
 /// renderer and reported success where glibc reports failure.
-fn rdata_embeds_a_domain_name(ty: u16) -> bool {
+fn rdata_embeds_a_domain_name(ty: u16, dialect: ResolverRdataDialect) -> bool {
     matches!(
         ty,
         2   // NS
@@ -8215,10 +8260,66 @@ fn rdata_embeds_a_domain_name(ty: u16) -> bool {
         | 26  // PX
         | 39 // DNAME
     ) || match ty {
-        249 => resolver_rdata_dialect().refuses_tkey,
-        250 => resolver_rdata_dialect().refuses_tsig,
+        249 => dialect.refuses_tkey,
+        250 => dialect.refuses_tsig,
         _ => false,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn format_ns_rr_line(
+    msg: *const u8,
+    msglen: usize,
+    name: *const c_char,
+    class: c_int,
+    ty: c_int,
+    ttl: libc::c_ulong,
+    rdata: *const u8,
+    rdlen: usize,
+    dialect: ResolverRdataDialect,
+) -> Option<String> {
+    if name.is_null() {
+        return None;
+    }
+    let name_bytes = unsafe { required_cstr_bytes(name) }?;
+    let name_str = String::from_utf8_lossy(name_bytes);
+
+    let mut out = String::new();
+    let mut spaced = false;
+
+    // Owner name is always root-dot terminated; glibc prints a bare "." for an empty name.
+    if name_str.is_empty() {
+        out.push('.');
+    } else {
+        out.push_str(&name_str);
+        if !name_str.ends_with('.') {
+            out.push('.');
+        }
+    }
+    ns_addtab(&mut out, 24, &mut spaced);
+
+    let mut ttl_buf = [0u8; 32];
+    let ttl_n = unsafe { ns_format_ttl(ttl, ttl_buf.as_mut_ptr() as *mut c_char, ttl_buf.len()) };
+    if ttl_n < 0 {
+        return None;
+    }
+    out.push_str(&String::from_utf8_lossy(&ttl_buf[..ttl_n as usize]));
+    out.push(' ');
+
+    // `ns_class` and `ns_type` are C enums, hence `int` at this ABI
+    // boundary. DNS values themselves are 16-bit on the wire, which is the
+    // representation the formatter helpers consume.
+    let class = class as u16;
+    let ty = ty as u16;
+    write_class_into(class, &mut out);
+    out.push(' ');
+    write_type_into(ty, dialect, &mut out);
+    ns_addtab(&mut out, 40, &mut spaced);
+
+    if unsafe { format_rdata(msg, msglen, ty, rdata, rdlen, dialect, &mut out) }.is_err() {
+        return None;
+    }
+    Some(out)
 }
 
 /// libresolv `ns_sprintrrf(msg, msglen, name, class, type, ttl,
@@ -8261,46 +8362,21 @@ pub unsafe extern "C" fn ns_sprintrrf(
         return -1;
     }
     let buf_limit = known_remaining(buf as usize).map_or(buflen, |remaining| remaining.min(buflen));
-    let Some(name_bytes) = (unsafe { required_cstr_bytes(name) }) else {
+    let Some(out) = (unsafe {
+        format_ns_rr_line(
+            msg,
+            msglen,
+            name,
+            class,
+            ty,
+            ttl,
+            rdata,
+            rdlen,
+            resolver_rdata_dialect(),
+        )
+    }) else {
         return -1;
     };
-    let name_str = String::from_utf8_lossy(name_bytes);
-
-    let mut out = String::new();
-    let mut spaced = false;
-
-    // Owner name is always root-dot terminated; glibc prints a bare "." for an empty name.
-    if name_str.is_empty() {
-        out.push('.');
-    } else {
-        out.push_str(&name_str);
-        if !name_str.ends_with('.') {
-            out.push('.');
-        }
-    }
-    ns_addtab(&mut out, 24, &mut spaced);
-
-    let mut ttl_buf = [0u8; 32];
-    let ttl_n = unsafe { ns_format_ttl(ttl, ttl_buf.as_mut_ptr() as *mut c_char, ttl_buf.len()) };
-    if ttl_n < 0 {
-        return -1;
-    }
-    out.push_str(&String::from_utf8_lossy(&ttl_buf[..ttl_n as usize]));
-    out.push(' ');
-
-    // `ns_class` and `ns_type` are C enums, hence `int` at this ABI
-    // boundary. DNS values themselves are 16-bit on the wire, which is the
-    // representation the formatter helpers consume.
-    let class = class as u16;
-    let ty = ty as u16;
-    write_class_into(class, &mut out);
-    out.push(' ');
-    write_type_into(ty, &mut out);
-    ns_addtab(&mut out, 40, &mut spaced);
-
-    if unsafe { format_rdata(msg, msglen, ty, rdata, rdlen, &mut out) }.is_err() {
-        return -1;
-    }
 
     let bytes = out.as_bytes();
     let needed = bytes.len() + 1;
@@ -8494,32 +8570,338 @@ pub unsafe extern "C" fn __putlong(value: u32, dst: *mut u8) {
 }
 
 // --- DNS debug printers ---
-// Real callers use these for `res_search` debug logging. We expose them as
-// stubs that return 0 / write nothing — programs that request DNS debug
-// output get an empty stream rather than a crash.
+// Native BIND/glibc-compatible DNS wire-packet and resolver-state formatters
+// backed by our native `ns_initparse` / `ns_parserr` / `ns_sprintrr` engine.
+
+fn write_text_to_file(text: &str, file: *mut c_void) {
+    if file.is_null() || text.is_empty() {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(text.len() + 1);
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.push(0);
+    // SAFETY: `bytes` is NUL-terminated and `file` was checked non-null.
+    let _ = unsafe { crate::stdio_abi::fputs(bytes.as_ptr().cast::<c_char>(), file) };
+}
+
+unsafe fn walk_dns_name_bounded(msg: *const u8, cap: usize, mut pos: usize) -> Option<usize> {
+    let mut hops = 0usize;
+    while hops < 256 {
+        if pos >= cap {
+            return None;
+        }
+        // SAFETY: `pos < cap`, bounded by the caller's validated message extent.
+        let len_byte = unsafe { *msg.add(pos) };
+        if len_byte == 0 {
+            return Some(pos + 1);
+        }
+        match len_byte & 0xC0 {
+            0xC0 => {
+                if pos + 2 > cap {
+                    return None;
+                }
+                let next_byte = unsafe { *msg.add(pos + 1) };
+                let target = (usize::from(len_byte & 0x3F) << 8) | usize::from(next_byte);
+                if target >= cap {
+                    return None;
+                }
+                return Some(pos + 2);
+            }
+            0x00 => {
+                pos = pos.checked_add(1 + usize::from(len_byte))?;
+                if pos > cap {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        hops += 1;
+    }
+    None
+}
+
+unsafe fn walk_dns_rr_bounded(
+    msg: *const u8,
+    cap: usize,
+    pos: usize,
+    section: c_int,
+) -> Option<usize> {
+    let mut p = unsafe { walk_dns_name_bounded(msg, cap, pos)? };
+    if section == 0 {
+        p = p.checked_add(NS_QFIXEDSZ)?;
+        if p > cap {
+            return None;
+        }
+    } else {
+        let rdata_start = p.checked_add(NS_RRFIXEDSZ)?;
+        if rdata_start > cap {
+            return None;
+        }
+        // SAFETY: `p + 10 <= cap`, so rdlength at `p + 8..p + 10` is in bounds.
+        let rdlen = usize::from(u16::from_be_bytes([unsafe { *msg.add(p + 8) }, unsafe {
+            *msg.add(p + 9)
+        }]));
+        p = rdata_start.checked_add(rdlen)?;
+        if p > cap {
+            return None;
+        }
+    }
+    Some(p)
+}
+
+unsafe fn sprintrr_dynamic(handle: &CNsMsg, rr: &CNsRr) -> Option<String> {
+    let msg = handle._msg;
+    let eom = handle._eom;
+    if msg.is_null() || eom.is_null() || (eom as usize) < (msg as usize) {
+        return None;
+    }
+    let msglen = (eom as usize) - (msg as usize);
+    if !rr.name.contains(&0) {
+        return None;
+    }
+    // Render directly into an unbounded `String` using the pure-native modern
+    // RFC 3597 dialect (no fixed 1024B cap and zero `libresolv.so.2` dlopen).
+    unsafe {
+        format_ns_rr_line(
+            msg,
+            msglen,
+            rr.name.as_ptr(),
+            c_int::from(rr.rr_class),
+            c_int::from(rr._type),
+            libc::c_ulong::from(rr.ttl),
+            rr.rdata,
+            usize::from(rr.rdlength),
+            MODERN_RDATA_DIALECT,
+        )
+    }
+}
+
+unsafe fn fp_nquery_inner(msg: *const u8, len: c_int, file: *mut c_void) {
+    use std::fmt::Write as _;
+
+    if msg.is_null() || file.is_null() || len < NS_HFIXEDSZ as c_int {
+        return;
+    }
+    let cap = known_remaining(msg as usize).map_or(len as usize, |rem| rem.min(len as usize));
+    if cap < NS_HFIXEDSZ {
+        return;
+    }
+    // Read only the fixed 12-byte DNS header upfront so unsized `__fp_query`
+    // never constructs an over-long Rust slice over a short stack buffer.
+    // SAFETY: `msg` is non-null and `cap >= NS_HFIXEDSZ` (12 bytes).
+    let hdr = unsafe { core::slice::from_raw_parts(msg, NS_HFIXEDSZ) };
+    let id = u16::from_be_bytes([hdr[0], hdr[1]]);
+    let flags = u16::from_be_bytes([hdr[2], hdr[3]]);
+    let counts = [
+        u16::from_be_bytes([hdr[4], hdr[5]]),
+        u16::from_be_bytes([hdr[6], hdr[7]]),
+        u16::from_be_bytes([hdr[8], hdr[9]]),
+        u16::from_be_bytes([hdr[10], hdr[11]]),
+    ];
+    let opcode = (flags >> 11) & 0x0f;
+    let opcode_name = match opcode {
+        0 => Cow::Borrowed("QUERY"),
+        1 => Cow::Borrowed("IQUERY"),
+        2 => Cow::Borrowed("STATUS"),
+        4 => Cow::Borrowed("NOTIFY"),
+        5 => Cow::Borrowed("UPDATE"),
+        other => Cow::Owned(other.to_string()),
+    };
+    let rcode = c_int::from(flags & 0x0f);
+    // SAFETY: `__p_rcode` always returns a valid NUL-terminated C string.
+    let rcode_name = unsafe { CStr::from_ptr(__p_rcode(rcode)) }
+        .to_string_lossy()
+        .into_owned();
+
+    let mut out = String::with_capacity(256);
+    let _ = writeln!(
+        out,
+        ";; ->>HEADER<<- opcode: {opcode_name}, status: {rcode_name}, id: {id}"
+    );
+    out.push_str(";; flags:");
+    if flags & 0x8000 != 0 {
+        out.push_str(" qr");
+    }
+    if flags & 0x0400 != 0 {
+        out.push_str(" aa");
+    }
+    if flags & 0x0200 != 0 {
+        out.push_str(" tc");
+    }
+    if flags & 0x0100 != 0 {
+        out.push_str(" rd");
+    }
+    if flags & 0x0080 != 0 {
+        out.push_str(" ra");
+    }
+    if flags & 0x0020 != 0 {
+        out.push_str(" ad");
+    }
+    if flags & 0x0010 != 0 {
+        out.push_str(" cd");
+    }
+    let _ = writeln!(
+        out,
+        "; QUERY: {}, ANSWER: {}, AUTHORITY: {}, ADDITIONAL: {}",
+        counts[0], counts[1], counts[2], counts[3]
+    );
+
+    // Incrementally measure complete records within `cap` without touching
+    // bytes beyond the actual encoded packet, preserving all complete earlier
+    // sections even if a later RR is truncated.
+    let mut pos = NS_HFIXEDSZ;
+    let mut parsed_counts = [0u16; NS_S_MAX];
+    let mut truncated = false;
+    'sections: for (section, &count) in counts.iter().enumerate() {
+        for _ in 0..count {
+            match unsafe { walk_dns_rr_bounded(msg, cap, pos, section as c_int) } {
+                Some(next) => {
+                    pos = next;
+                    parsed_counts[section] += 1;
+                }
+                None => {
+                    truncated = true;
+                    break 'sections;
+                }
+            }
+        }
+    }
+
+    let mut patched_storage = Vec::new();
+    let (parse_ptr, parse_len) = if !truncated {
+        (msg, pos)
+    } else if pos >= NS_HFIXEDSZ {
+        // SAFETY: `walk_dns_rr_bounded` verified every byte in `0..pos <= cap`.
+        patched_storage.extend_from_slice(unsafe { core::slice::from_raw_parts(msg, pos) });
+        for (i, &c) in parsed_counts.iter().enumerate() {
+            let be = c.to_be_bytes();
+            patched_storage[4 + 2 * i] = be[0];
+            patched_storage[5 + 2 * i] = be[1];
+        }
+        (patched_storage.as_ptr(), patched_storage.len())
+    } else {
+        (ptr::null(), 0)
+    };
+
+    if !parse_ptr.is_null() && parse_len <= c_int::MAX as usize {
+        // SAFETY: `CNsMsg` and `CNsRr` are plain C structs accepting all-zeroes.
+        let mut handle: CNsMsg = unsafe { core::mem::zeroed() };
+        if unsafe { ns_initparse(parse_ptr, parse_len as c_int, &mut handle) } == 0 {
+            let mut rr: CNsRr = unsafe { core::mem::zeroed() };
+            if parsed_counts[0] > 0 {
+                out.push_str(";; QUESTION SECTION:\n");
+                for idx in 0..parsed_counts[0] {
+                    if unsafe { ns_parserr(&mut handle, 0, c_int::from(idx), &mut rr) } != 0 {
+                        break;
+                    }
+                    let name = unsafe { CStr::from_ptr(rr.name.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned();
+                    // Materialize owned strings before calling the next `__p_*`
+                    // helper: `__p_class` and `__p_type` share `P_FALLBACK_BUF`
+                    // for unknown numeric codes.
+                    let class = unsafe { CStr::from_ptr(__p_class(c_int::from(rr.rr_class))) }
+                        .to_string_lossy()
+                        .into_owned();
+                    let ty = unsafe { CStr::from_ptr(__p_type(c_int::from(rr._type))) }
+                        .to_string_lossy()
+                        .into_owned();
+                    if name.ends_with('.') {
+                        let _ = writeln!(out, ";{name}\t\t{class}\t{ty}");
+                    } else {
+                        let _ = writeln!(out, ";{name}.\t\t{class}\t{ty}");
+                    }
+                }
+            }
+            let section_labels = [(1, "ANSWER"), (2, "AUTHORITY"), (3, "ADDITIONAL")];
+            for (sec, label) in section_labels {
+                if parsed_counts[sec] == 0 {
+                    continue;
+                }
+                let _ = writeln!(out, ";; {label} SECTION:");
+                for idx in 0..parsed_counts[sec] {
+                    if unsafe { ns_parserr(&mut handle, sec as c_int, c_int::from(idx), &mut rr) }
+                        != 0
+                    {
+                        break;
+                    }
+                    if let Some(rendered) = unsafe { sprintrr_dynamic(&handle, &rr) } {
+                        let _ = writeln!(out, "{rendered}");
+                    }
+                }
+            }
+        }
+    }
+    if truncated {
+        out.push_str(";; (truncated)\n");
+    }
+    write_text_to_file(&out, file);
+}
 
 /// `__fp_query(*msg, *file) -> ()` — debug-print a DNS query message.
-/// Stub no-op (we don't render packets to FILE* streams).
 ///
 /// # Safety
-/// Both pointers may be NULL; we don't dereference them.
+/// Both pointers may be NULL (treated as a safe no-op).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __fp_query(_msg: *const u8, _file: *mut c_void) {}
+pub unsafe extern "C-unwind" fn __fp_query(msg: *const u8, file: *mut c_void) {
+    unsafe { fp_nquery_inner(msg, 512, file) };
+}
 
 /// `__fp_nquery(*msg, len, *file) -> ()` — sized variant of `__fp_query`.
 ///
 /// # Safety
-/// Both pointers may be NULL; we don't dereference them.
+/// Both pointers may be NULL (treated as a safe no-op).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __fp_nquery(_msg: *const u8, _len: c_int, _file: *mut c_void) {}
+pub unsafe extern "C-unwind" fn __fp_nquery(msg: *const u8, len: c_int, file: *mut c_void) {
+    unsafe { fp_nquery_inner(msg, len, file) };
+}
 
-/// `__fp_resstat(*statp, *file) -> ()` — print resolver state. Stub
-/// no-op.
+/// `__fp_resstat(*statp, *file) -> ()` — print resolver state options to `file`.
 ///
 /// # Safety
-/// Both pointers may be NULL; we don't dereference them.
+/// Both pointers may be NULL (NULL `file` is a no-op; NULL `statp` reads `__res_state()`).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __fp_resstat(_statp: *const c_void, _file: *mut c_void) {}
+pub unsafe extern "C-unwind" fn __fp_resstat(statp: *const c_void, file: *mut c_void) {
+    if file.is_null() {
+        return;
+    }
+    let state_ptr: *const crate::resolv_state::State = if statp.is_null() {
+        unsafe { crate::glibc_internal_abi::__res_state() }.cast()
+    } else {
+        statp.cast()
+    };
+    if state_ptr.is_null() || !tracked_object_fits(state_ptr) {
+        return;
+    }
+    // SAFETY: `state_ptr` is non-null, aligned, and validated against tracked bounds.
+    let options = unsafe { (*state_ptr).options };
+    let mut out = String::from(";; res options:");
+    const FLAG_NAMES: &[(c_ulong, &str)] = &[
+        (crate::resolv_state::RES_INIT, "init"),
+        (0x0002, "debug"),
+        (crate::resolv_state::RES_USEVC, "use-vc"),
+        (crate::resolv_state::RES_IGNTC, "igntc"),
+        (crate::resolv_state::RES_RECURSE, "recurs"),
+        (crate::resolv_state::RES_DEFNAMES, "defnam"),
+        (0x0100, "styopn"),
+        (crate::resolv_state::RES_DNSRCH, "dnsrch"),
+        (crate::resolv_state::RES_NOALIASES, "noaliases"),
+        (crate::resolv_state::RES_ROTATE, "rotate"),
+        (crate::resolv_state::RES_USE_EDNS0, "edns0"),
+        (crate::resolv_state::RES_USE_DNSSEC, "dnssec"),
+        (crate::resolv_state::RES_NOTLDQUERY, "no-tld-query"),
+        (crate::resolv_state::RES_TRUSTAD, "trust-ad"),
+        (crate::resolv_state::RES_NOAAAA, "no-aaaa"),
+    ];
+    for &(mask, name) in FLAG_NAMES {
+        if options & mask != 0 {
+            out.push(' ');
+            out.push_str(name);
+        }
+    }
+    out.push('\n');
+    write_text_to_file(&out, file);
+}
 
 // All `__p_*` helpers below take values and write a textual rep to a
 // FILE* or return a `*const c_char`. The look-up variants below replicate
@@ -8833,7 +9215,12 @@ pub unsafe extern "C" fn __p_time(value: u32) -> *const c_char {
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __p_query(_msg: *const u8) {}
+pub unsafe extern "C-unwind" fn __p_query(msg: *const u8) {
+    if msg.is_null() {
+        return;
+    }
+    unsafe { __fp_query(msg, crate::stdio_abi::active_stdout_stream()) };
+}
 
 unsafe fn printable_dns_name_cursor(
     cp: *const u8,
@@ -9086,7 +9473,13 @@ pub unsafe extern "C" fn __res_hostalias(
     let copy_len = dns.len().min(effective_buflen - 1);
     unsafe {
         std::ptr::copy_nonoverlapping(dns.as_ptr(), buf as *mut u8, copy_len);
-        *(buf.add(copy_len)) = 0;
+        // glibc's __res_hostalias copies via strncpy(dst, cp, siz - 1) followed
+        // by dst[siz - 1] = '\0', which zero-pads the remaining bytes of dst.
+        std::ptr::write_bytes(
+            (buf as *mut u8).add(copy_len),
+            0,
+            effective_buflen - copy_len,
+        );
     }
     buf
 }

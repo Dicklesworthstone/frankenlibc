@@ -150,13 +150,9 @@ use crate::wchar_abi::{
     not(any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 use crate::setjmp_abi::longjmp;
-use crate::stdio_abi::fgetc;
+use crate::stdio_abi::active_stdin_stream;
 use crate::unistd_abi::getlogin_r;
 use crate::wchar_abi::wctomb;
-
-unsafe extern "C" {
-    static stdin: *mut c_void;
-}
 
 // ── Core failure functions ─────────────────────────────────────────────────
 
@@ -283,7 +279,12 @@ pub unsafe extern "C" fn __strcat_chk(
 ) -> *mut c_char {
     let dlen = unsafe { crate::string_abi::strlen(dest) };
     let slen = unsafe { crate::string_abi::strlen(src) };
-    if destlen != usize::MAX && dlen + slen + 1 > destlen {
+    if destlen != usize::MAX
+        && dlen
+            .checked_add(slen)
+            .and_then(|n| n.checked_add(1))
+            .is_none_or(|total| total > destlen)
+    {
         unsafe { __chk_fail() }
     }
     unsafe { crate::string_abi::strcat(dest, src) }
@@ -304,7 +305,12 @@ pub unsafe extern "C" fn __strncat_chk(
     // `min(strlen(src), n)` value glibc's `__strncat_chk` computes via
     // `strnlen(s2, n)`.
     let slen = unsafe { crate::string_abi::strnlen(src, n) };
-    if destlen != usize::MAX && dlen + slen + 1 > destlen {
+    if destlen != usize::MAX
+        && dlen
+            .checked_add(slen)
+            .and_then(|total| total.checked_add(1))
+            .is_none_or(|total| total > destlen)
+    {
         unsafe { __chk_fail() }
     }
     unsafe { crate::string_abi::strncat(dest, src, n) }
@@ -316,12 +322,14 @@ pub unsafe extern "C" fn __stpcpy_chk(
     src: *const c_char,
     destlen: usize,
 ) -> *mut c_char {
-    let len = unsafe { crate::string_abi::strlen(src) } + 1;
+    let slen = unsafe { crate::string_abi::strlen(src) };
+    let Some(len) = slen.checked_add(1) else {
+        unsafe { __chk_fail() }
+    };
     if destlen != usize::MAX && len > destlen {
         unsafe { __chk_fail() }
     }
-    unsafe { crate::string_abi::memcpy(dest.cast(), src.cast(), len) };
-    unsafe { dest.add(len - 1) }
+    unsafe { crate::string_abi::stpcpy(dest, src) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -640,12 +648,21 @@ pub unsafe extern "C-unwind" fn __fgets_unlocked_chk(
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __fread_chk(
     buf: *mut c_void,
-    _buflen: usize,
+    buflen: usize,
     size: usize,
     nmemb: usize,
     stream: *mut c_void,
 ) -> usize {
-    // Skip fortify check: see __fread_unlocked_chk comment.
+    // Match glibc `debug/fread_chk.c`: abort if `size * nmemb` overflows
+    // `usize` or exceeds a known `buflen` (`buflen != usize::MAX`).
+    if size != 0
+        && nmemb != 0
+        && size
+            .checked_mul(nmemb)
+            .is_none_or(|total| buflen != usize::MAX && total > buflen)
+    {
+        unsafe { __chk_fail() }
+    }
     unsafe {
         crate::stdio_abi::fread_for_caller(
             buf,
@@ -660,15 +677,21 @@ pub unsafe extern "C-unwind" fn __fread_chk(
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __fread_unlocked_chk(
     buf: *mut c_void,
-    _buflen: usize,
+    buflen: usize,
     size: usize,
     nmemb: usize,
     stream: *mut c_void,
 ) -> usize {
-    // Skip fortify check: fread returns the actual number of items read,
-    // which is always <= nmemb. The buffer overflow check is a compile-time
-    // defense that can produce false positives when buflen doesn't match
-    // the runtime reality (e.g., libsystemd's internal buffers).
+    // Match glibc `debug/fread_u_chk.c`: abort if `size * nmemb` overflows
+    // `usize` or exceeds a known `buflen` (`buflen != usize::MAX`).
+    if size != 0
+        && nmemb != 0
+        && size
+            .checked_mul(nmemb)
+            .is_none_or(|total| buflen != usize::MAX && total > buflen)
+    {
+        unsafe { __chk_fail() }
+    }
     unsafe {
         crate::stdio_abi::fread_unlocked_for_caller(
             buf,
@@ -681,22 +704,44 @@ pub unsafe extern "C-unwind" fn __fread_unlocked_chk(
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __gets_chk(buf: *mut c_char, buflen: usize) -> *mut c_char {
+pub unsafe extern "C-unwind" fn __gets_chk(buf: *mut c_char, buflen: usize) -> *mut c_char {
+    if buf.is_null() {
+        unsafe { __chk_fail() }
+    }
+    let effective_buflen = if buflen == usize::MAX {
+        crate::string_abi::known_remaining_for_write(buf as usize, usize::MAX).unwrap_or(buflen)
+    } else if crate::runtime_policy::mode().heals_enabled() {
+        crate::string_abi::known_remaining_for_write(buf as usize, buflen)
+            .map_or(buflen, |rem| buflen.min(rem))
+    } else {
+        buflen
+    };
+    if effective_buflen == 0 {
+        unsafe { __chk_fail() }
+    }
+    let caller = core::intrinsics::return_address() as usize;
+    let stdin_stream = active_stdin_stream();
+    let _lock = unsafe { crate::stdio_abi::StdioLockGuard::acquire(stdin_stream) };
     let mut i = 0usize;
     loop {
-        if i + 1 >= buflen {
-            unsafe { __chk_fail() }
-        }
-        let c = unsafe { fgetc(stdin) };
+        let c = unsafe { crate::stdio_abi::fgetc_unlocked_for_caller(stdin_stream, caller) };
         if c == -1 {
-            // EOF
-            if i == 0 {
+            // EOF or read error: C99/POSIX gets() returns NULL on a new read
+            // error even after partial bytes have been stored, while clean EOF
+            // after a sticky historical error still returns the partial line.
+            let at_eof = unsafe { crate::stdio_abi::feof_unlocked(stdin_stream) } != 0;
+            let failed = unsafe { crate::stdio_abi::ferror_unlocked(stdin_stream) } != 0;
+            let err = unsafe { *crate::errno_abi::__errno_location() };
+            if i == 0 || (failed && !at_eof && err != libc::EAGAIN) {
                 return std::ptr::null_mut();
             }
             break;
         }
         if c == b'\n' as c_int {
             break;
+        }
+        if i + 1 >= effective_buflen {
+            unsafe { __chk_fail() }
         }
         unsafe { *buf.add(i) = c as c_char };
         i += 1;
@@ -1133,10 +1178,7 @@ pub unsafe extern "C" fn __wmemset_chk(
     if destlen != usize::MAX && n > destlen {
         unsafe { __chk_fail() }
     }
-    for i in 0..n {
-        unsafe { *dest.add(i) = c };
-    }
-    dest
+    unsafe { crate::wchar_abi::wmemset(dest.cast::<u32>(), c as u32, n).cast::<WcharT>() }
 }
 
 // ── Wide printf ────────────────────────────────────────────────────────────

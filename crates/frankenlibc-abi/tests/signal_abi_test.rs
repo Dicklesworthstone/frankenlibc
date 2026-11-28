@@ -9,7 +9,7 @@
 
 use std::ffi::c_int;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -21,11 +21,11 @@ use frankenlibc_abi::errno_abi::__errno_location;
 use frankenlibc_abi::signal_abi::{
     __libc_current_sigrtmax, __libc_current_sigrtmin, SIGNAL_SAFETY_MAP, SignalCriticalSectionKind,
     SignalSafetyClassification, current_signal_classification_for_test,
-    enter_signal_critical_section, invoke_signal_handler_for_test, kill, raise_default_signal,
-    reset_signal_delivery_metrics_for_test, sigabbrev_np, sigaction, sigaddset, sigandset,
-    sigdelset, sigdescr_np, sigemptyset, sigfillset, sighold, sigignore, siginterrupt,
-    sigisemptyset, sigismember, signal, signal_delivery_metrics_for_test, sigorset, sigpending,
-    sigprocmask, sigrelse,
+    enter_signal_critical_section, invoke_signal_handler_for_test, kill, raise,
+    raise_default_signal, reset_signal_delivery_metrics_for_test, sigabbrev_np, sigaction,
+    sigaddset, sigandset, sigdelset, sigdescr_np, sigemptyset, sigfillset, sighold, sigignore,
+    siginterrupt, sigisemptyset, sigismember, signal, signal_delivery_metrics_for_test, sigorset,
+    sigpending, sigprocmask, sigrelse,
 };
 use frankenlibc_core::errno;
 
@@ -80,6 +80,20 @@ unsafe extern "C" fn replay_batch_handler(
     info: *mut libc::siginfo_t,
     _: *mut std::ffi::c_void,
 ) {
+    let index = REPLAY_BATCH_TRACE_LEN.fetch_add(1, Ordering::Relaxed);
+    let base_mask = REPLAY_BATCH_MASK.load(Ordering::Relaxed);
+    let usr1_bit = 1u64 << ((libc::SIGUSR1 - 1) as u32);
+    let usr2_bit = 1u64 << ((libc::SIGUSR2 - 1) as u32);
+    // POSIX sigaction (without SA_NODEFER) blocks the delivered signal during
+    // handler execution and restores the caller's mask on handler return:
+    //   index 0 (outer SIGUSR1): base | SIGUSR1
+    //   index 1 (nested SIGUSR2 inside SIGUSR1): base | SIGUSR1 | SIGUSR2
+    //   index 2..3 (outer SIGUSR2 after SIGUSR1 returns): base | SIGUSR2
+    let expected_mask = match index {
+        0 => base_mask | usr1_bit,
+        1 => base_mask | usr1_bit | usr2_bit,
+        _ => base_mask | usr2_bit,
+    };
     let mut mask = 0u64;
     // SAFETY: query one kernel sigset word into live stack storage.
     if unsafe {
@@ -91,7 +105,7 @@ unsafe extern "C" fn replay_batch_handler(
         )
     }
     .is_err()
-        || mask != REPLAY_BATCH_MASK.load(Ordering::Relaxed)
+        || mask != expected_mask
     {
         REPLAY_BATCH_ERRORS.fetch_add(1, Ordering::Relaxed);
     }
@@ -102,7 +116,6 @@ unsafe extern "C" fn replay_batch_handler(
         // SAFETY: real queued delivery or its replay owns this live snapshot.
         unsafe { (*info).si_value().sival_ptr as usize }
     };
-    let index = REPLAY_BATCH_TRACE_LEN.fetch_add(1, Ordering::Relaxed);
     if let Some(slot) = REPLAY_BATCH_TRACE.get(index) {
         slot.store(value, Ordering::Relaxed);
     }
@@ -218,6 +231,20 @@ fn signal_deferred_batch_preserves_snapshots_on_reentry_and_restores_mask() {
         assert_eq!(slot.load(Ordering::Relaxed), expected);
     }
     assert_eq!(REPLAY_BATCH_ERRORS.load(Ordering::Relaxed), 0);
+    let mut restored_mask = 0u64;
+    // SAFETY: verify the caller's exact pre-replay mask is restored after the batch completes.
+    assert!(
+        unsafe {
+            frankenlibc_core::syscall::sys_rt_sigprocmask(
+                libc::SIG_BLOCK,
+                std::ptr::null(),
+                (&raw mut restored_mask).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        }
+        .is_ok()
+    );
+    assert_eq!(restored_mask, mask);
 }
 
 // ---------------------------------------------------------------------------
@@ -1859,5 +1886,439 @@ fn hji_classification_table_matches_the_controller() {
     assert!(
         mismatches.is_empty(),
         "stale HJI_CLASSIFICATION_TABLE: {mismatches:#?}"
+    );
+}
+
+#[test]
+fn siginterrupt_flips_sa_restart_in_kernel_and_slot() {
+    let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut prev: libc::sigaction = unsafe { std::mem::zeroed() };
+    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+    act.sa_sigaction = noop_handler as *const () as usize;
+    act.sa_flags = libc::SA_RESTART;
+    assert_eq!(unsafe { sigaction(libc::SIGUSR1, &act, &mut prev) }, 0);
+    struct Restore(libc::sigaction);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = unsafe { sigaction(libc::SIGUSR1, &self.0, std::ptr::null_mut()) };
+        }
+    }
+    let _restore = Restore(prev);
+
+    assert_eq!(unsafe { siginterrupt(libc::SIGUSR1, 1) }, 0);
+    let mut queried: libc::sigaction = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { sigaction(libc::SIGUSR1, std::ptr::null(), &mut queried) },
+        0
+    );
+    assert_eq!(queried.sa_flags & libc::SA_RESTART, 0);
+    assert_eq!(queried.sa_sigaction, noop_handler as *const () as usize);
+
+    assert_eq!(unsafe { siginterrupt(libc::SIGUSR1, 0) }, 0);
+    assert_eq!(
+        unsafe { sigaction(libc::SIGUSR1, std::ptr::null(), &mut queried) },
+        0
+    );
+    assert_ne!(queried.sa_flags & libc::SA_RESTART, 0);
+    assert_eq!(queried.sa_sigaction, noop_handler as *const () as usize);
+}
+
+static DEFERRED_MASK_OBSERVED: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_UCONTEXT_CALLS: AtomicUsize = AtomicUsize::new(0);
+static RESETHAND_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn sa_mask_and_ucontext_handler(
+    _signum: c_int,
+    _info: *mut libc::siginfo_t,
+    context: *mut std::ffi::c_void,
+) {
+    let mut cur = 0u64;
+    let _ = unsafe {
+        frankenlibc_core::syscall::sys_rt_sigprocmask(
+            libc::SIG_BLOCK,
+            std::ptr::null(),
+            (&raw mut cur).cast(),
+            std::mem::size_of::<u64>(),
+        )
+    };
+    DEFERRED_MASK_OBSERVED.store(cur, Ordering::Relaxed);
+    DEFERRED_UCONTEXT_CALLS.fetch_add(1, Ordering::Relaxed);
+    // Modify `ucontext.uc_sigmask` to add SIGWINCH; deferred replay must apply it on return.
+    if !context.is_null() {
+        let uc = unsafe { &mut *(context as *mut libc::ucontext_t) };
+        let _ = unsafe { sigaddset(&mut uc.uc_sigmask, libc::SIGWINCH) };
+    }
+}
+
+#[test]
+fn deferred_replay_enforces_sa_mask_and_applies_ucontext_sigmask() {
+    let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    DEFERRED_MASK_OBSERVED.store(0, Ordering::Relaxed);
+    DEFERRED_UCONTEXT_CALLS.store(0, Ordering::Relaxed);
+
+    let mut orig_mask = 0u64;
+    assert!(
+        unsafe {
+            frankenlibc_core::syscall::sys_rt_sigprocmask(
+                libc::SIG_BLOCK,
+                std::ptr::null(),
+                (&raw mut orig_mask).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        }
+        .is_ok()
+    );
+    struct RestoreMask(u64);
+    impl Drop for RestoreMask {
+        fn drop(&mut self) {
+            let _ = unsafe {
+                frankenlibc_core::syscall::sys_rt_sigprocmask(
+                    libc::SIG_SETMASK,
+                    (&raw const self.0).cast(),
+                    std::ptr::null_mut(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+        }
+    }
+    let _restore_mask = RestoreMask(orig_mask);
+    let clean_mask = orig_mask
+        & !((1u64 << ((libc::SIGUSR1 - 1) as u32))
+            | (1u64 << ((libc::SIGUSR2 - 1) as u32))
+            | (1u64 << ((libc::SIGWINCH - 1) as u32)));
+    assert!(
+        unsafe {
+            frankenlibc_core::syscall::sys_rt_sigprocmask(
+                libc::SIG_SETMASK,
+                (&raw const clean_mask).cast(),
+                std::ptr::null_mut(),
+                std::mem::size_of::<u64>(),
+            )
+        }
+        .is_ok()
+    );
+
+    let mut prev: libc::sigaction = unsafe { std::mem::zeroed() };
+    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+    act.sa_sigaction = sa_mask_and_ucontext_handler as *const () as usize;
+    act.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER;
+    unsafe {
+        sigemptyset(&mut act.sa_mask);
+        sigaddset(&mut act.sa_mask, libc::SIGUSR2);
+    }
+    assert_eq!(unsafe { sigaction(libc::SIGUSR1, &act, &mut prev) }, 0);
+    struct RestoreAct(libc::sigaction);
+    impl Drop for RestoreAct {
+        fn drop(&mut self) {
+            let _ = unsafe { sigaction(libc::SIGUSR1, &self.0, std::ptr::null_mut()) };
+        }
+    }
+    let _restore_act = RestoreAct(prev);
+
+    let critical = enter_signal_critical_section(SignalCriticalSectionKind::MallocArenaLockAcquire);
+    assert_eq!(unsafe { raise(libc::SIGUSR1) }, 0);
+    assert_eq!(DEFERRED_UCONTEXT_CALLS.load(Ordering::Relaxed), 0);
+    drop(critical);
+
+    assert_eq!(DEFERRED_UCONTEXT_CALLS.load(Ordering::Relaxed), 1);
+    let observed = DEFERRED_MASK_OBSERVED.load(Ordering::Relaxed);
+    let usr1_bit = 1u64 << ((libc::SIGUSR1 - 1) as u32);
+    let usr2_bit = 1u64 << ((libc::SIGUSR2 - 1) as u32);
+    let winch_bit = 1u64 << ((libc::SIGWINCH - 1) as u32);
+    // SA_NODEFER leaves SIGUSR1 unblocked while sa_mask blocks SIGUSR2.
+    assert_eq!(
+        observed & usr1_bit,
+        0,
+        "SA_NODEFER must not self-block SIGUSR1"
+    );
+    assert_ne!(
+        observed & usr2_bit,
+        0,
+        "sa_mask must block SIGUSR2 during replay"
+    );
+
+    let mut after_mask = 0u64;
+    assert!(
+        unsafe {
+            frankenlibc_core::syscall::sys_rt_sigprocmask(
+                libc::SIG_BLOCK,
+                std::ptr::null(),
+                (&raw mut after_mask).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        }
+        .is_ok()
+    );
+    assert_eq!(after_mask, clean_mask | winch_bit);
+}
+
+unsafe extern "C" fn resethand_handler(_signum: c_int) {
+    RESETHAND_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[test]
+fn sa_resethand_runs_once_even_when_deferred_multiple_times() {
+    let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    RESETHAND_CALLS.store(0, Ordering::Relaxed);
+    let mut prev: libc::sigaction = unsafe { std::mem::zeroed() };
+    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+    act.sa_sigaction = resethand_handler as *const () as usize;
+    act.sa_flags = libc::SA_RESETHAND;
+    assert_eq!(unsafe { sigaction(libc::SIGUSR1, &act, &mut prev) }, 0);
+    struct Restore(libc::sigaction);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = unsafe { sigaction(libc::SIGUSR1, &self.0, std::ptr::null_mut()) };
+        }
+    }
+    let _restore = Restore(prev);
+
+    let critical = enter_signal_critical_section(SignalCriticalSectionKind::MallocArenaLockAcquire);
+    unsafe {
+        invoke_signal_handler_for_test(libc::SIGUSR1);
+        invoke_signal_handler_for_test(libc::SIGUSR1);
+    }
+    assert_eq!(RESETHAND_CALLS.load(Ordering::Relaxed), 0);
+    drop(critical);
+
+    assert_eq!(
+        RESETHAND_CALLS.load(Ordering::Relaxed),
+        1,
+        "SA_RESETHAND must fire at most once across deferred copies"
+    );
+    let mut queried: libc::sigaction = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { sigaction(libc::SIGUSR1, std::ptr::null(), &mut queried) },
+        0
+    );
+    assert_eq!(queried.sa_sigaction, libc::SIG_DFL);
+}
+
+#[test]
+fn sigignore_prevents_stale_deferred_handler_replay() {
+    let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    RESETHAND_CALLS.store(0, Ordering::Relaxed);
+    let mut prev: libc::sigaction = unsafe { std::mem::zeroed() };
+    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+    act.sa_sigaction = resethand_handler as *const () as usize;
+    assert_eq!(unsafe { sigaction(libc::SIGUSR1, &act, &mut prev) }, 0);
+    struct Restore(libc::sigaction);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = unsafe { sigaction(libc::SIGUSR1, &self.0, std::ptr::null_mut()) };
+        }
+    }
+    let _restore = Restore(prev);
+
+    let critical = enter_signal_critical_section(SignalCriticalSectionKind::MallocArenaLockAcquire);
+    unsafe { invoke_signal_handler_for_test(libc::SIGUSR1) };
+    assert_eq!(unsafe { sigignore(libc::SIGUSR1) }, 0);
+    drop(critical);
+
+    assert_eq!(
+        RESETHAND_CALLS.load(Ordering::Relaxed),
+        0,
+        "sigignore must clear slot so deferred signal does not invoke old handler"
+    );
+}
+
+static RESETHAND_REENTRY_CALLS: AtomicUsize = AtomicUsize::new(0);
+static BLOCKED_NEXT_SIGUSR2_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn resethand_reentry_handler(signum: c_int) {
+    RESETHAND_REENTRY_CALLS.fetch_add(1, Ordering::Relaxed);
+    // Simulate a racing/nested trampoline delivery after one-shot reset has fired.
+    unsafe { invoke_signal_handler_for_test(signum) };
+}
+
+#[test]
+fn sa_resethand_oneshot_never_fires_twice_under_reentry() {
+    let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    // 1. In-process verification with SIGWINCH (whose SIG_DFL action is ignore):
+    //    nested trampoline delivery must not re-invoke the one-shot handler and
+    //    the kernel disposition must stay reset to SIG_DFL.
+    RESETHAND_REENTRY_CALLS.store(0, Ordering::Relaxed);
+    let mut prev: libc::sigaction = unsafe { std::mem::zeroed() };
+    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+    act.sa_sigaction = resethand_reentry_handler as *const () as usize;
+    act.sa_flags = libc::SA_RESETHAND | libc::SA_NODEFER;
+    assert_eq!(unsafe { sigaction(libc::SIGWINCH, &act, &mut prev) }, 0);
+    struct Restore(libc::sigaction);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = unsafe { sigaction(libc::SIGWINCH, &self.0, std::ptr::null_mut()) };
+        }
+    }
+    let _restore = Restore(prev);
+
+    assert_eq!(unsafe { raise(libc::SIGWINCH) }, 0);
+    assert_eq!(
+        RESETHAND_REENTRY_CALLS.load(Ordering::Relaxed),
+        1,
+        "SA_RESETHAND must execute at most once even under nested/racing delivery"
+    );
+    let mut queried: libc::sigaction = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { sigaction(libc::SIGWINCH, std::ptr::null(), &mut queried) },
+        0
+    );
+    assert_eq!(queried.sa_sigaction, libc::SIG_DFL);
+
+    // 2. Fork-isolated verification with SIGUSR1 (whose SIG_DFL terminates):
+    //    a racing second delivery after SA_RESETHAND must run SIG_DFL (kill by
+    //    SIGUSR1) rather than silently dropping the signal or re-running the handler.
+    let shared = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(shared, libc::MAP_FAILED);
+    let shared_calls = shared.cast::<AtomicUsize>();
+    unsafe { (*shared_calls).store(0, Ordering::SeqCst) };
+
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed");
+    if pid == 0 {
+        let mut child_act: libc::sigaction = unsafe { std::mem::zeroed() };
+        child_act.sa_sigaction = resethand_reentry_handler as *const () as usize;
+        child_act.sa_flags = libc::SA_RESETHAND | libc::SA_NODEFER;
+        RESETHAND_REENTRY_CALLS.store(0, Ordering::SeqCst);
+        let _ = unsafe { sigaction(libc::SIGUSR1, &child_act, std::ptr::null_mut()) };
+        let _ = unsafe { raise(libc::SIGUSR1) };
+        unsafe {
+            (*shared_calls).store(
+                RESETHAND_REENTRY_CALLS.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+            libc::_exit(0);
+        }
+    }
+    let mut status: c_int = 0;
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    let _ = unsafe { libc::munmap(shared, 4096) };
+    assert!(
+        libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGUSR1,
+        "racing SA_RESETHAND SIGUSR1 delivery must execute SIG_DFL, got status={status}"
+    );
+}
+
+unsafe extern "C" fn block_sigusr2_in_ucontext_handler(
+    _signum: c_int,
+    _info: *mut libc::siginfo_t,
+    context: *mut std::ffi::c_void,
+) {
+    if !context.is_null() {
+        let uc = unsafe { &mut *(context as *mut libc::ucontext_t) };
+        let _ = unsafe { sigaddset(&mut uc.uc_sigmask, libc::SIGUSR2) };
+    }
+}
+
+unsafe extern "C" fn blocked_sigusr2_counter(_signum: c_int) {
+    BLOCKED_NEXT_SIGUSR2_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[test]
+fn deferred_batch_respects_ucontext_sigmask_blocking_next_signal() {
+    let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    BLOCKED_NEXT_SIGUSR2_CALLS.store(0, Ordering::Relaxed);
+
+    let mut orig_mask = 0u64;
+    assert!(
+        unsafe {
+            frankenlibc_core::syscall::sys_rt_sigprocmask(
+                libc::SIG_BLOCK,
+                std::ptr::null(),
+                (&raw mut orig_mask).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        }
+        .is_ok()
+    );
+    struct RestoreMask(u64);
+    impl Drop for RestoreMask {
+        fn drop(&mut self) {
+            let _ = unsafe {
+                frankenlibc_core::syscall::sys_rt_sigprocmask(
+                    libc::SIG_SETMASK,
+                    (&raw const self.0).cast(),
+                    std::ptr::null_mut(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+        }
+    }
+    let _restore_mask = RestoreMask(orig_mask);
+    let usr1_bit = 1u64 << ((libc::SIGUSR1 - 1) as u32);
+    let usr2_bit = 1u64 << ((libc::SIGUSR2 - 1) as u32);
+    let clean_mask = orig_mask & !(usr1_bit | usr2_bit);
+    assert!(
+        unsafe {
+            frankenlibc_core::syscall::sys_rt_sigprocmask(
+                libc::SIG_SETMASK,
+                (&raw const clean_mask).cast(),
+                std::ptr::null_mut(),
+                std::mem::size_of::<u64>(),
+            )
+        }
+        .is_ok()
+    );
+
+    let mut prev1: libc::sigaction = unsafe { std::mem::zeroed() };
+    let mut act1: libc::sigaction = unsafe { std::mem::zeroed() };
+    act1.sa_sigaction = block_sigusr2_in_ucontext_handler as *const () as usize;
+    act1.sa_flags = libc::SA_SIGINFO;
+    assert_eq!(unsafe { sigaction(libc::SIGUSR1, &act1, &mut prev1) }, 0);
+
+    let mut prev2: libc::sigaction = unsafe { std::mem::zeroed() };
+    let mut act2: libc::sigaction = unsafe { std::mem::zeroed() };
+    act2.sa_sigaction = blocked_sigusr2_counter as *const () as usize;
+    assert_eq!(unsafe { sigaction(libc::SIGUSR2, &act2, &mut prev2) }, 0);
+
+    struct RestoreBoth(libc::sigaction, libc::sigaction);
+    impl Drop for RestoreBoth {
+        fn drop(&mut self) {
+            let _ = unsafe { sigaction(libc::SIGUSR1, &self.0, std::ptr::null_mut()) };
+            let _ = unsafe { sigaction(libc::SIGUSR2, &self.1, std::ptr::null_mut()) };
+        }
+    }
+    let _restore_acts = RestoreBoth(prev1, prev2);
+
+    let critical = enter_signal_critical_section(SignalCriticalSectionKind::MallocArenaLockAcquire);
+    assert_eq!(unsafe { raise(libc::SIGUSR1) }, 0);
+    assert_eq!(unsafe { raise(libc::SIGUSR2) }, 0);
+    drop(critical);
+
+    assert_eq!(
+        BLOCKED_NEXT_SIGUSR2_CALLS.load(Ordering::Relaxed),
+        0,
+        "SIGUSR2 blocked via SIGUSR1 uc_sigmask must not run while blocked"
+    );
+    let mut pend: libc::sigset_t = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { sigpending(&mut pend) }, 0);
+    assert_eq!(
+        unsafe { sigismember(&pend, libc::SIGUSR2) },
+        1,
+        "blocked deferred SIGUSR2 must remain pending in kernel"
+    );
+    assert!(
+        unsafe {
+            frankenlibc_core::syscall::sys_rt_sigprocmask(
+                libc::SIG_UNBLOCK,
+                (&raw const usr2_bit).cast(),
+                std::ptr::null_mut(),
+                std::mem::size_of::<u64>(),
+            )
+        }
+        .is_ok()
+    );
+    assert_eq!(
+        BLOCKED_NEXT_SIGUSR2_CALLS.load(Ordering::Relaxed),
+        1,
+        "pending SIGUSR2 must deliver once unblocked"
     );
 }

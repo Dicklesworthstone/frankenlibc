@@ -98,7 +98,10 @@ fn native_admission_preserves_simultaneous_errors_after_thread_churn() {
         .collect();
     for worker in workers {
         let (expected, actual, consumed) = worker.join().unwrap();
-        assert_eq!(actual, expected, "another owner overwrote a pending failure");
+        assert_eq!(
+            actual, expected,
+            "another owner overwrote a pending failure"
+        );
         assert_eq!(consumed, 0, "a consumed failure was replayed");
     }
 }

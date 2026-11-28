@@ -7,7 +7,9 @@
 //! No dependency is delegated to the host loader.
 
 use std::cell::RefCell;
-use std::ffi::{CString, OsStr, c_int, c_void};
+#[cfg(not(feature = "standalone"))]
+use std::ffi::OsStr;
+use std::ffi::{CString, c_int, c_void};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -94,8 +96,11 @@ pub(super) use introspection::resolver_address as info_resolver_address;
 
 #[path = "dlfcn_inspection.rs"]
 mod inspection;
+#[cfg(feature = "standalone")]
+pub(crate) use inspection::DlFindObject;
 pub(super) use inspection::address_info as native_address_info;
 pub(crate) use inspection::address_info_extra as native_address_info_extra;
+pub(crate) use inspection::find_object as native_find_object;
 
 #[path = "dlfcn_phdr.rs"]
 mod phdr;
@@ -1331,6 +1336,18 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
         tls::relocate(dso, memory, &resolver)?;
         edges.push(resolver.providers.into_inner());
     }
+    // Apply `R_X86_64_COPY` relocations in a second pass after every pending
+    // object's direct/relative relocations have initialized provider data.
+    for (dso, plan) in pending.iter().zip(&direct) {
+        if !plan.has_copies() {
+            continue;
+        }
+        // SAFETY: pending mappings remain uniquely owned, disjoint, and writable.
+        let memory = unsafe {
+            core::slice::from_raw_parts_mut(dso.mapping.base as *mut u8, dso.mapping.len)
+        };
+        binding::apply_copies(plan, memory)?;
+    }
     for (dso, providers) in pending.iter_mut().zip(edges) {
         for provider in providers {
             if provider != dso.id && !dso.dependencies.contains(&provider) {
@@ -1511,6 +1528,7 @@ const HOST_RUNTIME_SONAMES: &[&str] = &[
 /// must not be "rescued" by the host (dlfcn_native_tlsdesc_test's bad objects
 /// crashed the host loader when any importer qualified) -- and nothing falls
 /// back while an IFUNC resolver is running (recursive loads must fail).
+#[cfg(not(feature = "standalone"))]
 pub(super) fn host_may_load_declined_object(name: &[u8]) -> bool {
     if ifunc::active() {
         return false;
@@ -1524,6 +1542,7 @@ pub(super) fn host_may_load_declined_object(name: &[u8]) -> bool {
     host_may_load_parsed_object(&object)
 }
 
+#[cfg(not(feature = "standalone"))]
 fn host_may_load_parsed_object(object: &LoadedObject) -> bool {
     object
         .needed_libraries
@@ -1534,6 +1553,7 @@ fn host_may_load_parsed_object(object: &LoadedObject) -> bool {
 
 /// True when `object` imports at least one non-weak symbol and the host's
 /// global scope (the executable and everything it loaded) defines every one.
+#[cfg(not(feature = "standalone"))]
 fn imports_resolve_in_host_scope(object: &LoadedObject) -> bool {
     let mut imports = 0usize;
     for (_, symbol) in object.undefined_symbols() {
@@ -1565,10 +1585,9 @@ pub(super) fn resolve_native_dso_symbol(
     resolve_native_dso_symbol_inner(handle, symbol_name, version_name, false)
 }
 
-/// Public standalone DEFAULT has program scope. Its successful provider must
+/// Public DEFAULT has program scope. Its successful provider must
 /// survive closing the explicit open references, even for a NULL-valued IFUNC.
 /// Native import bridges separately retain providers for their actual callers.
-#[cfg(feature = "standalone")]
 pub(super) fn resolve_program_default_symbol(
     symbol_name: &[u8],
     version_name: Option<&[u8]>,
@@ -1792,19 +1811,26 @@ fn collect_unreachable() -> Option<()> {
     }
 }
 
-pub(super) fn close_native_dso(handle: *mut c_void) -> Option<c_int> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NativeDsoCloseResult {
+    Closed,
+    AlreadyClosed,
+    BusyInIfunc,
+}
+
+pub(super) fn close_native_dso(handle: *mut c_void) -> Option<NativeDsoCloseResult> {
     let id = native_dso_id_from_handle(handle)?;
     if ifunc::active() {
-        return Some(-1);
+        return Some(NativeDsoCloseResult::BusyInIfunc);
     }
     let _operation = OPERATIONS.lock();
     let mut dsos = registry().lock().ok()?;
     let dso = dsos.iter_mut().find(|dso| dso.id == id)?;
     if dso.references == 0 {
-        return Some(-1);
+        return Some(NativeDsoCloseResult::AlreadyClosed);
     }
     dso.references -= 1;
     drop(dsos);
     collect_unreachable()?;
-    Some(0)
+    Some(NativeDsoCloseResult::Closed)
 }

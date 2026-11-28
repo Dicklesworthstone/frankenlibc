@@ -6,9 +6,101 @@
 
 use std::ffi::{CStr, c_void};
 
-use frankenlibc_core::elf::{Elf64Symbol, LoadedObject};
+use frankenlibc_core::elf::{Elf64Symbol, LoadedObject, ProgramType};
 
 use super::{NATIVE_DSOS, NativeDso, OPERATIONS};
+
+/// Linux x86_64/aarch64 `struct dl_find_object` ABI (`<dlfcn.h>`, glibc >= 2.35).
+#[repr(C)]
+pub(crate) struct DlFindObject {
+    pub dlfo_flags: u64,
+    pub dlfo_map_start: *mut c_void,
+    pub dlfo_map_end: *mut c_void,
+    pub dlfo_link_map: *mut c_void,
+    pub dlfo_eh_frame: *mut c_void,
+    pub dlfo_sframe: *mut c_void,
+    pub __dlfo_reserved: [u64; 6],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<DlFindObject>() == 96);
+};
+
+/// Resolve a natively `dlopen`-ed object for `_dl_find_object` (used by `libgcc_s`
+/// `_Unwind_Find_FDE` for C++ exception unwinding across native DSOs).
+///
+/// # Safety
+/// `result` must point to writable `struct dl_find_object` storage.
+pub(crate) unsafe fn find_object(address: *const c_void, result: *mut DlFindObject) -> bool {
+    if address.is_null() || result.is_null() {
+        return false;
+    }
+    let Some(registry) = NATIVE_DSOS.get() else {
+        return false;
+    };
+    // `_dl_find_object` may be invoked from crash/profiling signal handlers while
+    // `OPERATIONS` or `NATIVE_DSOS` is locked on this or another thread; never
+    // block on either lock inside signal context, while preserving blocking
+    // `OPERATIONS.lock()` for normal C++ exception unwinding.
+    let in_signal = crate::malloc_abi::signal_handler_context_now().unwrap_or(true);
+    let _operation = if in_signal {
+        match OPERATIONS.try_lock() {
+            Some(guard) => guard,
+            None => return false,
+        }
+    } else {
+        OPERATIONS.lock()
+    };
+    let dsos = if in_signal {
+        let Ok(guard) = registry.try_lock() else {
+            return false;
+        };
+        guard
+    } else {
+        registry.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    let Some(dso) = dsos
+        .iter()
+        .find(|dso| contains_address(dso, address as usize))
+    else {
+        return false;
+    };
+    let map_end_rel = dso
+        .object
+        .program_headers
+        .iter()
+        .filter(|header| header.is_load())
+        .filter_map(|header| header.p_vaddr.checked_add(header.p_memsz))
+        .max()
+        .unwrap_or(0);
+    let map_end = dso
+        .object
+        .base
+        .checked_add(map_end_rel)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(dso.mapping.base.saturating_add(dso.mapping.len))
+        .min(dso.mapping.base.saturating_add(dso.mapping.len));
+    let eh_frame = dso
+        .object
+        .program_headers
+        .iter()
+        .find(|header| header.p_type == ProgramType::GnuEhFrame)
+        .and_then(|header| dso.object.base.checked_add(header.p_vaddr))
+        .and_then(|addr| usize::try_from(addr).ok())
+        .map_or(std::ptr::null_mut(), |addr| addr as *mut c_void);
+    let out = DlFindObject {
+        dlfo_flags: 0,
+        dlfo_map_start: dso.mapping.base as *mut c_void,
+        dlfo_map_end: map_end as *mut c_void,
+        dlfo_link_map: dso.info.address(),
+        dlfo_eh_frame: eh_frame,
+        dlfo_sframe: std::ptr::null_mut(),
+        __dlfo_reserved: [0u64; 6],
+    };
+    // SAFETY: caller supplied writable `struct dl_find_object` storage.
+    unsafe { result.write(out) };
+    true
+}
 
 /// Match the loaded image, including its inter-segment reservation, but not
 /// the page-rounded tail after the last PT_LOAD's p_memsz. No queried address
@@ -88,9 +180,9 @@ pub(crate) unsafe fn address_info_extra(
         return false;
     };
     let _operation = OPERATIONS.lock();
-    let Ok(dsos) = registry.lock() else {
-        return false;
-    };
+    let dsos = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(dso) = dsos
         .iter()
         .find(|dso| contains_address(dso, address as usize))

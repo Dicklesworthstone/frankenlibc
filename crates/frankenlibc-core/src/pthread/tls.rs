@@ -119,10 +119,12 @@ struct KeySlot {
 }
 
 impl KeySlot {
-    const EMPTY: Self = Self {
-        generation: AtomicU32::new(0),
-        destructor: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-    };
+    const fn empty() -> Self {
+        Self {
+            generation: AtomicU32::new(0),
+            destructor: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+        }
+    }
 
     /// Seeing the destructor store for a later key also observes the earlier
     /// deletion, so the second generation check rejects the mixed snapshot.
@@ -136,7 +138,7 @@ impl KeySlot {
     }
 }
 
-static KEY_SLOTS: [KeySlot; TLS_KEY_SLOTS] = [const { KeySlot::EMPTY }; TLS_KEY_SLOTS];
+static KEY_SLOTS: [KeySlot; TLS_KEY_SLOTS] = [const { KeySlot::empty() }; TLS_KEY_SLOTS];
 
 /// PID/TID of the key-registry writer. A fork child may take ownership from a
 /// vanished parent writer instead of inheriting a permanently locked mutex.
@@ -1160,10 +1162,17 @@ std::thread_local! {
 /// included, under a new tid.
 static TID_CACHE_EPOCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// Set before the first native-backend thread is cloned: those threads share
-/// their creator's TLS (no CLONE_SETTLS), so a TLS-cached tid would be the
-/// creator's.
+/// Set before the first native-backend thread is cloned without `CLONE_SETTLS`:
+/// those threads share their creator's hardware TLS, so a TLS-cached tid would
+/// be the creator's.
 static TID_CACHE_DISABLED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Set before any native-backend thread is cloned (both `CLONE_SETTLS` owned
+/// TCB threads and legacy shared-TLS clones). Allows `current_thread_handle()`
+/// and cancellation lookup to stay syscall-free in purely hosted processes while
+/// keeping `TID_CACHE_DISABLED` false when every native thread owns its own TCB.
+static NATIVE_THREADS_EXIST: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 /// Set when at least one native thread registers in `TLS_TIDS`. Ordinary hosted
@@ -1301,18 +1310,34 @@ pub unsafe fn note_fork_child(parent_tid: i32) {
     TID_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Call before cloning a thread that shares its creator's TLS.
+/// Call before cloning a native thread that owns an independent TCB via
+/// `CLONE_SETTLS`. Activates native `ThreadHandle` lookup without disabling
+/// compiler-TLS caches (`CACHED_TID`, `TLS_CACHE`, `HOST_RUNTIME_POLICY_TLS`).
+#[inline]
+pub fn note_native_threads_exist() {
+    NATIVE_THREADS_EXIST.store(true, Ordering::SeqCst);
+}
+
+/// Call before cloning a thread that shares its creator's TLS (no `CLONE_SETTLS`).
 pub fn disable_tid_cache() {
     // Publish the membrane transition before a native child can inherit the
     // creator's compiler TLS. Existing creator borrows may finish; no new
     // native or hosted membrane entry may borrow that compiler-TLS state.
     frankenlibc_membrane::tls_cache::note_native_thread_tls_sharing();
+    NATIVE_THREADS_EXIST.store(true, Ordering::SeqCst);
     TID_CACHE_DISABLED.store(true, Ordering::SeqCst);
 }
 
-/// Whether a native thread may share the caller's inherited compiler TLS.
+/// Whether any native-backend thread (with or without `CLONE_SETTLS`) may exist.
 #[inline(always)]
 pub fn native_threads_may_exist() -> bool {
+    NATIVE_THREADS_EXIST.load(Ordering::Relaxed) || TID_CACHE_DISABLED.load(Ordering::Relaxed)
+}
+
+/// Whether a native thread may share its creator's inherited compiler TLS
+/// (i.e. a native clone without `CLONE_SETTLS` has been admitted).
+#[inline(always)]
+pub fn native_threads_may_share_tls() -> bool {
     TID_CACHE_DISABLED.load(Ordering::Relaxed)
 }
 
@@ -1570,6 +1595,7 @@ pub(crate) fn register_thread_tls(tid: i32, values_ptr: *mut TlsEntry) -> bool {
 
 static NATIVE_POST_TEARDOWN_HOOK: std::sync::OnceLock<fn(i32)> = std::sync::OnceLock::new();
 static NATIVE_POST_HANDLE_DROP_HOOK: std::sync::OnceLock<fn(i32)> = std::sync::OnceLock::new();
+static NATIVE_OWNED_TLS_DRAIN_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 /// Register an optional ABI-layer callback invoked after all POSIX key
 /// destructors have completed for a native registered thread (`tid`).
@@ -1582,6 +1608,19 @@ pub fn install_native_thread_post_teardown_hook(hook: fn(i32)) {
 /// before unmapping its stack / exiting the thread.
 pub fn install_native_thread_post_handle_drop_hook(hook: fn(i32)) {
     let _ = NATIVE_POST_HANDLE_DROP_HOOK.set(hook);
+}
+
+/// Register an optional ABI-layer callback invoked on `CLONE_SETTLS` native
+/// thread exit to drain host-TCB TLS destructors (`__call_tls_dtors`).
+pub fn install_native_owned_tls_drain_hook(hook: fn()) {
+    let _ = NATIVE_OWNED_TLS_DRAIN_HOOK.set(hook);
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn run_native_owned_tls_drain_hook() {
+    if let Some(hook) = NATIVE_OWNED_TLS_DRAIN_HOOK.get() {
+        hook();
+    }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

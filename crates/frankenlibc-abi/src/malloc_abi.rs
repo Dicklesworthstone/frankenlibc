@@ -17,10 +17,17 @@ use std::sync::atomic::{
 };
 
 use frankenlibc_core::errno::{EINVAL, ENOMEM};
+use frankenlibc_core::malloc::large::LargeAllocator;
 use frankenlibc_core::malloc::size_class::{
-    MAX_SLOT_OFFSET, MAX_SMALL_SIZE, NUM_SIZE_CLASSES, bin_size, slot_index_from_reciprocal,
-    slot_index_reciprocal, small_bin_index,
+    MAX_SLOT_OFFSET, MAX_SMALL_SIZE, NUM_SIZE_CLASSES, aligned_bin_index, bin_size,
+    slot_index_from_reciprocal, slot_index_reciprocal, small_bin_index,
 };
+use frankenlibc_core::malloc::slab::{
+    SUPERBLOCK_BUMP_CHUNK, SUPERBLOCK_GRANULE, SUPERBLOCK_GRANULES, SUPERBLOCK_MASK,
+    SUPERBLOCK_SHIFT, SUPERBLOCK_SIZE, SUPERBLOCK_SPILL_WORDS, SuperblockDescriptor,
+    SuperblockLayout, SuperblockTrimPlan,
+};
+use frankenlibc_core::malloc::thread_cache::{FixedMagazine, SlabBumpCursor};
 use frankenlibc_membrane::MEMBRANE_SCHEMA_VERSION;
 use frankenlibc_membrane::arena::{AllocationArena, CachedIntegrityVerdict, FreeResult};
 use frankenlibc_membrane::check_oracle::CheckStage;
@@ -198,6 +205,7 @@ impl<T: DemandZero, const N: usize> DemandZeroArray<T, N> {
         }
     }
 
+    #[cfg(debug_assertions)]
     #[inline]
     fn as_ptr(&self) -> *const T {
         self.region.base.load(Ordering::Acquire) as *const T
@@ -217,6 +225,7 @@ impl<T: DemandZero, const N: usize> DemandZeroArray<T, N> {
         Some(unsafe { &*((base + start) as *const T) })
     }
 
+    #[cfg(debug_assertions)]
     #[inline]
     fn get_existing(&self, index: usize) -> Option<&T> {
         if index >= N {
@@ -235,20 +244,12 @@ impl<T: DemandZero, const N: usize> DemandZeroArray<T, N> {
     }
 }
 
+#[cfg(debug_assertions)]
 impl<const N: usize> DemandZeroArray<AtomicUsize, N> {
     #[inline]
     fn load(&self, index: usize, order: Ordering) -> usize {
         self.get_existing(index)
             .map_or(0, |value| value.load(order))
-    }
-
-    /// Update an entry already known to exist. Insertion must prepare both
-    /// pointer and size storage before publishing either table entry.
-    #[inline]
-    fn store_existing(&self, index: usize, value: usize, order: Ordering) {
-        if let Some(slot) = self.get_existing(index) {
-            slot.store(value, order);
-        }
     }
 }
 
@@ -508,6 +509,11 @@ struct AllocatorReentrySlot {
     /// Cumulative owner-only fast-PCC decisions (`Relaxed` load + `wrapping_add(1)` + `store`,
     /// zero `LOCK` prefix on x86_64), summed into `RuntimeRouteCountsSnapshot::ffi_pcc_decisions`.
     fast_pcc_decisions: AtomicU64,
+    /// Per-thread pointer mirror of `frankenlibc_membrane::tls_cache::TLS_CACHE`
+    /// cleared automatically on `TlsValidationCache::drop` and thread exit so
+    /// guarded string fast paths avoid `_dl_tlsdesc_return` on every call.
+    #[cfg(not(feature = "owned-tls-cache"))]
+    tls_cache_ptr: AtomicUsize,
 
     /// Multi-threaded stats: cumulative counters only this slot's thread
     /// writes, and the values already folded into the global stats (touched
@@ -549,6 +555,8 @@ impl AllocatorReentrySlot {
             // (bd-rc0923-epic-eeuy4f.25).
             fallback_cache_index: AtomicUsize::new(0),
             fast_pcc_decisions: AtomicU64::new(0),
+            #[cfg(not(feature = "owned-tls-cache"))]
+            tls_cache_ptr: AtomicUsize::new(0),
             mt_counts: SlotMtCounters::new(),
             mt_folded: UnsafeCell::new(SlotMtFolded::new()),
             segment_local: UnsafeCell::new(SegmentLocalState::new()),
@@ -1146,30 +1154,6 @@ pub(crate) fn note_raw_shared_tls_clone() {
 }
 
 #[inline]
-pub(crate) fn enter_native_wide_io_depth() {
-    if let Some(slot) = current_allocator_reentry_slot() {
-        let prev = slot.wide_io_depth.load(Ordering::Relaxed);
-        slot.wide_io_depth
-            .store(prev.saturating_add(1), Ordering::Relaxed);
-    }
-}
-
-#[inline]
-pub(crate) fn leave_native_wide_io_depth() {
-    if let Some(slot) = current_allocator_reentry_slot() {
-        let prev = slot.wide_io_depth.load(Ordering::Relaxed);
-        slot.wide_io_depth
-            .store(prev.saturating_sub(1), Ordering::Relaxed);
-    }
-}
-
-#[inline]
-pub(crate) fn native_wide_io_active() -> bool {
-    current_allocator_reentry_slot()
-        .is_some_and(|slot| slot.wide_io_depth.load(Ordering::Relaxed) != 0)
-}
-
-#[inline]
 fn acquire_host_allocator_native_thread_lock(tid: i32) {
     let tid = if tid > 0 {
         tid
@@ -1203,7 +1187,27 @@ fn release_host_allocator_native_thread_lock() {
     }
 }
 
-/// Called by the native `pthread_create` before it clones.
+/// Called by the native `pthread_create` before it clones WITH `CLONE_SETTLS`
+/// (an owned, independent TCB per worker).
+///
+/// Unlike `note_native_thread_backend()`, each worker receives its own unique
+/// `%fs:0` / `tpidr_el0` TCB self-pointer and static TLS block, so persistent
+/// `TLS_CACHE`, `KEY_SLOT_DIR` TCB-keyed allocator slots, compiler-TLS stdio
+/// caches, and `CACHED_TID` remain sound and active without disabling them.
+pub(crate) fn note_native_settls_thread_backend() {
+    ensure_host_allocator_initialized();
+    crate::stdio_abi::drain_st_fast_mem_tls_on_mt_transition();
+    crate::pthread_abi::clear_single_threaded_pthread_self_cache();
+    crate::pthread_abi::disable_pthread_self_tcb_fast();
+    crate::glibc_internal_abi::clear_host_single_threaded_for_native_threads();
+    frankenlibc_core::pthread::tls::note_native_threads_exist();
+    if !MULTI_THREADED.swap(true, Ordering::SeqCst) {
+        refresh_strict_hot_mode();
+    }
+}
+
+/// Called by the native `pthread_create` (or raw shared-TLS `clone`) before
+/// cloning a thread WITHOUT `CLONE_SETTLS` whose `%fs` aliases its creator.
 pub(crate) fn note_native_thread_backend() {
     #[cfg(not(feature = "owned-tls-cache"))]
     {
@@ -1215,7 +1219,7 @@ pub(crate) fn note_native_thread_backend() {
     crate::pthread_abi::clear_single_threaded_pthread_self_cache();
     crate::pthread_abi::disable_pthread_self_tcb_fast();
     MULTI_THREADED.store(true, Ordering::SeqCst);
-    crate::glibc_internal_abi::__libc_single_threaded.store(0, Ordering::Release);
+    crate::glibc_internal_abi::clear_host_single_threaded_for_native_threads();
     // Drain creator compiler-TLS stdio caches and any parked ST fmemopen slot
     // BEFORE latching `NATIVE_THREAD_BACKEND = true` (which suppresses compiler
     // TLS access) and BEFORE any clone child shares `%fs`.
@@ -1252,73 +1256,98 @@ fn note_thread_key(key: usize) {
 /// A TCB address belongs to one live thread at a time and is reused only after that
 /// thread has exited, so a key-claimed slot is never shared by two live threads, and a
 /// thread that inherits a dead thread's TCB inherits its idle slot and local caches.
-/// Unlike tids, TCBs are recycled by thread churn, which keeps the table from filling.
+/// Exited `CLONE_SETTLS` native threads also retire their key-claimed slot to
+/// `REENTRY_RETIRED_TID` so arbitrary heap-backed TCB churn recycles slots cleanly.
 fn allocator_reentry_slot_for_key(key: usize) -> Option<&'static AllocatorReentrySlot> {
     let hash = mix_thread_key(key);
     // Probe `PRIMARY_REENTRY_SLOTS` (16 inline `.bss` slots) first so processes
     // with <= 16 concurrent threads claim a slot with zero `mmap`/`mprotect`
     // syscalls while scattering 8 MiB-strided pthread TCBs evenly.
     let compact_start = ((hash >> 60) as usize) & (REENTRY_COMPACT_GRANULE_SLOTS - 1);
-    for offset in 0..REENTRY_COMPACT_GRANULE_SLOTS {
-        let idx = (compact_start + offset) & (REENTRY_COMPACT_GRANULE_SLOTS - 1);
-        let Some(slot) = ensure_reentry_slot(idx) else {
-            continue;
-        };
-        match slot.tid.load(Ordering::Acquire) {
-            KEY_CLAIMED_TID if slot.thread_key.load(Ordering::Acquire) == key => {
-                return Some(slot);
-            }
-            0 if slot
-                .tid
-                .compare_exchange(0, KEY_CLAIMED_TID, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok() =>
-            {
-                note_slot_claimed_index(idx);
-                bind_slot_to_thread_key(slot, Some(key));
-                return Some(slot);
-            }
-            _ => {}
-        }
-    }
-
     let start = (hash >> 52) as usize;
-    for offset in 0..ALLOCATOR_REENTRY_SLOT_PROBE_LIMIT {
-        let idx = (start + offset) & ALLOCATOR_REENTRY_SLOT_MASK;
-        let Some(slot) = ensure_reentry_slot(idx) else {
-            continue;
-        };
-        match slot.tid.load(Ordering::Acquire) {
-            KEY_CLAIMED_TID if slot.thread_key.load(Ordering::Acquire) == key => {
-                return Some(slot);
-            }
-            0 if slot
-                .tid
-                .compare_exchange(0, KEY_CLAIMED_TID, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok() =>
-            {
-                note_slot_claimed_index(idx);
-                bind_slot_to_thread_key(slot, Some(key));
-                return Some(slot);
-            }
-            _ => {}
-        }
-    }
 
-    // Extreme RLIMIT_AS fallback when anonymous slab mapping is denied.
-    let slot = &BOOTSTRAP_REENTRY_SLOT;
-    match slot.tid.load(Ordering::Acquire) {
-        KEY_CLAIMED_TID if slot.thread_key.load(Ordering::Acquire) == key => Some(slot),
-        0 if slot
-            .tid
-            .compare_exchange(0, KEY_CLAIMED_TID, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok() =>
+    'retry: for _ in 0..8 {
+        let mut first_reusable: Option<(usize, &'static AllocatorReentrySlot, i32)> = None;
+        for offset in 0..REENTRY_COMPACT_GRANULE_SLOTS {
+            let idx = (compact_start + offset) & (REENTRY_COMPACT_GRANULE_SLOTS - 1);
+            let Some(slot) = ensure_reentry_slot(idx) else {
+                continue;
+            };
+            let observed = slot.tid.load(Ordering::Acquire);
+            if observed == KEY_CLAIMED_TID && slot.thread_key.load(Ordering::Acquire) == key {
+                return Some(slot);
+            }
+            if (observed == 0 || observed == REENTRY_RETIRED_TID) && first_reusable.is_none() {
+                first_reusable = Some((idx, slot, observed));
+            }
+        }
+
+        for offset in 0..ALLOCATOR_REENTRY_SLOT_PROBE_LIMIT {
+            let idx = (start + offset) & ALLOCATOR_REENTRY_SLOT_MASK;
+            let Some(slot) = (if first_reusable.is_some() {
+                reentry_slot_if_ready(idx)
+            } else {
+                ensure_reentry_slot(idx)
+            }) else {
+                if first_reusable.is_some() {
+                    break;
+                }
+                continue;
+            };
+            let observed = slot.tid.load(Ordering::Acquire);
+            if observed == KEY_CLAIMED_TID && slot.thread_key.load(Ordering::Acquire) == key {
+                return Some(slot);
+            }
+            if (observed == 0 || observed == REENTRY_RETIRED_TID) && first_reusable.is_none() {
+                first_reusable = Some((idx, slot, observed));
+            }
+            if observed == 0 {
+                break;
+            }
+        }
+
+        let boot_obs = BOOTSTRAP_REENTRY_SLOT.tid.load(Ordering::Acquire);
+        if boot_obs == KEY_CLAIMED_TID
+            && BOOTSTRAP_REENTRY_SLOT.thread_key.load(Ordering::Acquire) == key
+        {
+            return Some(&BOOTSTRAP_REENTRY_SLOT);
+        }
+
+        if let Some((idx, slot, expected)) = first_reusable {
+            match slot.tid.compare_exchange(
+                expected,
+                KEY_CLAIMED_TID,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    note_slot_claimed_index(idx);
+                    bind_slot_to_thread_key(slot, Some(key));
+                    return Some(slot);
+                }
+                Err(_) => continue 'retry,
+            }
+        }
+
+        // Extreme RLIMIT_AS fallback when anonymous slab mapping is denied.
+        if (boot_obs == 0 || boot_obs == REENTRY_RETIRED_TID)
+            && BOOTSTRAP_REENTRY_SLOT
+                .tid
+                .compare_exchange(
+                    boot_obs,
+                    KEY_CLAIMED_TID,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
         {
             note_slot_claimed_index(ALLOCATOR_REENTRY_SLOT_COUNT);
-            bind_slot_to_thread_key(slot, Some(key));
-            Some(slot)
+            bind_slot_to_thread_key(&BOOTSTRAP_REENTRY_SLOT, Some(key));
+            return Some(&BOOTSTRAP_REENTRY_SLOT);
         }
-        _ => None,
+        break;
     }
+    None
 }
 
 #[inline]
@@ -1492,27 +1521,46 @@ fn allocator_reentry_slot_for_tid(
     None
 }
 
-/// Release the TID-claimed reentry slot of an exiting native worker thread (`tid`)
-/// so `wide_io_depth`/`signal_handler_sp` are cleared and sequential thread churn
-/// beyond 4,096 threads recycles slots cleanly without losing magazine/stat state.
+/// Release the reentry slot of an exiting native worker thread (`tid`, or its
+/// TCB-keyed `KEY_CLAIMED_TID` slot under `CLONE_SETTLS`) so per-thread state
+/// is cleared and sequential thread churn beyond 4,096 threads recycles slots
+/// cleanly without losing magazine/stat state.
 pub(crate) fn retire_native_thread_reentry_slot(tid: i32) {
     if tid <= 0 {
         return;
     }
+    let current_key = (!NATIVE_THREAD_BACKEND.load(Ordering::Relaxed))
+        .then(current_thread_key)
+        .flatten();
     for_each_claimed_slot(|slot| {
-        if slot.tid.load(Ordering::Acquire) == tid {
+        let observed = slot.tid.load(Ordering::Acquire);
+        let matches_tid = observed == tid;
+        let matches_key = observed == KEY_CLAIMED_TID
+            && current_key.is_some_and(|key| slot.thread_key.load(Ordering::Acquire) == key);
+        if matches_tid || matches_key {
+            if matches_key && let Some(key) = current_key {
+                let _ = KEY_SLOT_DIR[key_slot_dir_index(key)].compare_exchange(
+                    slot as *const AllocatorReentrySlot as usize,
+                    0,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
             slot.native_guard_bits.store(0, Ordering::Release);
             slot.allocator_depth.store(0, Ordering::Release);
             slot.wide_io_depth.store(0, Ordering::Release);
             slot.fallback_cache_index.store(0, Ordering::Release);
             slot.in_fallback_table.store(false, Ordering::Release);
             #[cfg(not(feature = "owned-tls-cache"))]
-            slot.string_membrane_active.store(false, Ordering::Release);
+            {
+                slot.string_membrane_active.store(false, Ordering::Release);
+                slot.tls_cache_ptr.store(0, Ordering::Release);
+            }
             slot.last_fast_pcc_packed.store(0, Ordering::Release);
             slot.signal_handler_sp.store(0, Ordering::Release);
             slot.thread_key.store(0, Ordering::Release);
             let _ = slot.tid.compare_exchange(
-                tid,
+                observed,
                 REENTRY_RETIRED_TID,
                 Ordering::AcqRel,
                 Ordering::Relaxed,
@@ -1773,10 +1821,6 @@ fn bump_path_counter(counter: &AtomicUsize) {
 }
 static SEGMENT_OWNED_BITMAP: AtomicU64 = AtomicU64::new(0);
 static SEGMENT_SIDECAR_WRITABLE: AtomicU64 = AtomicU64::new(0);
-// One speculative permission upgrade per 32-sidecar batch. A failed mprotect
-// can leave earlier VMAs writable; retrying it would grow unused padding on
-// every new size class under RLIMIT_DATA. Claimed attempts never require waits.
-static SEGMENT_SIDECAR_BATCH_ATTEMPTED: AtomicU64 = AtomicU64::new(0);
 // Segment ids are claimed only when a thread exhausts its local class segment.
 // This counter is deliberately absent from the warmed allocation/free cycle.
 static SEGMENT_NEXT_UNUSED: AtomicU32 = AtomicU32::new(0);
@@ -1951,12 +1995,9 @@ impl SegmentMagazineEntry {
     }
 }
 
-#[repr(C)]
+#[repr(transparent)]
 #[derive(Clone, Copy)]
-struct SegmentMagazine {
-    len: usize,
-    entries: [SegmentMagazineEntry; SEGMENT_MAGAZINE_CAPACITY],
-}
+struct SegmentMagazine(FixedMagazine<SEGMENT_MAGAZINE_CAPACITY>);
 
 // Exact 256-byte (`1 << 8`) stride turns `[SegmentMagazine; NUM_SIZE_CLASSES]`
 // indexing from a 3-cycle `imul $0x118` into a 1-cycle `shl $8` on both `malloc`
@@ -1965,56 +2006,21 @@ const _: () = assert!(std::mem::size_of::<SegmentMagazine>() == 256);
 
 impl SegmentMagazine {
     const fn new() -> Self {
-        Self {
-            len: 0,
-            entries: [SegmentMagazineEntry::EMPTY; SEGMENT_MAGAZINE_CAPACITY],
-        }
+        Self(FixedMagazine::new())
     }
 
     #[inline(always)]
     fn pop(&mut self) -> Option<SegmentMagazineEntry> {
-        let next_len = self.len.wrapping_sub(1);
-        if next_len >= SEGMENT_MAGAZINE_CAPACITY {
-            return None;
-        }
-        self.len = next_len;
-        let entry = self.entries[next_len];
-        // Entries at `self.len..` are never read; skipping the dead clear saves
-        // a store on every warmed malloc.
-        if entry.0 == SegmentMagazineEntry::EMPTY.0 {
-            return None;
-        }
-        Some(entry)
+        self.0.pop().map(SegmentMagazineEntry)
     }
 
     #[inline(always)]
     fn push(&mut self, entry: SegmentMagazineEntry) -> bool {
-        let index = self.len;
-        if index >= SEGMENT_MAGAZINE_CAPACITY {
-            return false;
-        }
-        self.entries[index] = entry;
-        self.len = index + 1;
-        true
+        self.0.push(entry.0)
     }
 }
 
-#[derive(Clone, Copy)]
-struct SegmentBumpCursor {
-    active_segment: u16,
-    next_unused_slot: u32,
-    bump_end: u32,
-}
-
-impl SegmentBumpCursor {
-    const fn new() -> Self {
-        Self {
-            active_segment: SEGMENT_NO_ACTIVE,
-            next_unused_slot: 0,
-            bump_end: 0,
-        }
-    }
-}
+type SegmentBumpCursor = SlabBumpCursor;
 
 struct SegmentLocalState {
     magazines: [SegmentMagazine; NUM_SIZE_CLASSES],
@@ -2406,7 +2412,7 @@ fn segment_exact_live_view(ptr: *mut c_void) -> Option<(SegmentSlotView, usize)>
 #[cold]
 fn initialize_segment(class_index: usize) -> Option<usize> {
     let arena_base = initialize_segment_arena()?;
-    let (raw_index, descriptor) = loop {
+    let (raw_index, _descriptor) = loop {
         let current = SEGMENT_NEXT_UNUSED.load(Ordering::Acquire);
         if current as usize >= SEGMENT_COUNT {
             return None;
@@ -2710,9 +2716,10 @@ fn spill_segment_slot(view: SegmentSlotView) {
 
 #[cold]
 fn flush_half_magazine_and_push(magazine: &mut SegmentMagazine, new_entry: SegmentMagazineEntry) {
-    debug_assert_eq!(magazine.len, SEGMENT_MAGAZINE_CAPACITY);
+    debug_assert_eq!(magazine.0.len, SEGMENT_MAGAZINE_CAPACITY);
     let mut batches = [(u16::MAX, 0u16, 0u64); 4];
-    for entry in &magazine.entries[..SEGMENT_MAGAZINE_BATCH] {
+    for raw_entry in &magazine.0.entries[..SEGMENT_MAGAZINE_BATCH] {
+        let entry = SegmentMagazineEntry(*raw_entry);
         if entry.0 == SegmentMagazineEntry::EMPTY.0 {
             continue;
         }
@@ -2762,10 +2769,11 @@ fn flush_half_magazine_and_push(magazine: &mut SegmentMagazine, new_entry: Segme
     // `new_entry`, providing `±15` hysteresis against spill/refill thrashing.
     let kept = SEGMENT_MAGAZINE_CAPACITY - SEGMENT_MAGAZINE_BATCH;
     magazine
+        .0
         .entries
         .copy_within(SEGMENT_MAGAZINE_BATCH..SEGMENT_MAGAZINE_CAPACITY, 0);
-    magazine.entries[kept] = new_entry;
-    magazine.len = kept + 1;
+    magazine.0.entries[kept] = new_entry.0;
+    magazine.0.len = kept + 1;
 }
 
 #[cold]
@@ -2810,7 +2818,7 @@ fn allocate_from_spill(
                 if observed == 0 {
                     break;
                 }
-                let max_claim = 1 + SEGMENT_MAGAZINE_BATCH.saturating_sub(magazine.len);
+                let max_claim = 1 + SEGMENT_MAGAZINE_BATCH.saturating_sub(magazine.0.len);
                 let mut claim_mask = 0u64;
                 let mut rem = observed;
                 for _ in 0..max_claim {
@@ -2968,7 +2976,7 @@ fn segment_allocate(
         if let Some(ptr) = activate_segment_slot_parts(
             user_base,
             meta,
-            MAX_SMALL_SIZE,
+            bin_size(class_index),
             requested,
             zeroed,
             SegmentSlotOrigin::Recycled,
@@ -3641,6 +3649,221 @@ fn publish_bump_mmap_range(key: usize, size: usize) {
     }
 }
 
+// Lock-free, tombstone-free O(1) interior-pointer index for `bump_mmap_remaining`.
+//
+// Each 64 KiB chunk (`addr >> 16`) hashes to one fixed 16-entry bucket in a
+// demand-paged slab (0 bytes `.bss`, 0 bytes RSS until overflow mappings exist).
+// Deletion CASes directly back to `EMPTY` (0) so unlimited churn never degrades
+// probe length. Mappings spanning > 32 chunks (> 2 MiB) or overflowing a bucket
+// register in `BUMP_MMAP_HUGE_SLOTS`; if even that overflows, `BUMP_MMAP_INDEX_OVERFLOW`
+// falls back to the full record-slab scan so correctness is unconditionally fail-safe.
+const BUMP_MMAP_CHUNK_BUCKETS: usize = 16_384;
+const BUMP_MMAP_CHUNK_BUCKET_MASK: usize = BUMP_MMAP_CHUNK_BUCKETS - 1;
+const BUMP_MMAP_CHUNK_BUCKET_WAY: usize = 16;
+const BUMP_MMAP_CHUNK_ENTRY_EMPTY: usize = 0;
+const BUMP_MMAP_CHUNK_ENTRY_BUSY: usize = 1;
+const BUMP_MMAP_CHUNK_MAX_DIRECT_CHUNKS: usize = 32;
+const BUMP_MMAP_HUGE_SLOTS_LEN: usize = 512;
+
+#[repr(C)]
+struct BumpMmapChunkEntry {
+    // 0 = EMPTY, 1 = BUSY, >= 2 = chunk.wrapping_add(2).
+    chunk_tag: AtomicUsize,
+    slot_idx: AtomicU32,
+    _pad: u32,
+}
+
+const BUMP_MMAP_CHUNK_BUCKET_BYTES: usize =
+    BUMP_MMAP_CHUNK_BUCKET_WAY * std::mem::size_of::<BumpMmapChunkEntry>();
+const BUMP_MMAP_CHUNK_BUCKETS_BYTES: usize = BUMP_MMAP_CHUNK_BUCKETS * BUMP_MMAP_CHUNK_BUCKET_BYTES;
+static BUMP_MMAP_CHUNK_BUCKETS_SLAB: DemandSlab<1> = DemandSlab::new(BUMP_MMAP_CHUNK_BUCKETS_BYTES);
+// Stores `slot_idx + 1` (0 = empty) for mappings > 2 MiB or 16-way bucket spills.
+static BUMP_MMAP_HUGE_SLOTS: [AtomicU32; BUMP_MMAP_HUGE_SLOTS_LEN] =
+    [const { AtomicU32::new(0) }; BUMP_MMAP_HUGE_SLOTS_LEN];
+static BUMP_MMAP_HUGE_LIVE: AtomicUsize = AtomicUsize::new(0);
+static BUMP_MMAP_HUGE_HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
+static BUMP_MMAP_INDEX_OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+fn bump_mmap_chunk_bucket_index(chunk: usize) -> usize {
+    let shift = usize::BITS - BUMP_MMAP_CHUNK_BUCKETS.trailing_zeros();
+    (chunk.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) & BUMP_MMAP_CHUNK_BUCKET_MASK
+}
+
+#[inline]
+fn bump_mmap_chunk_bucket_if_ready(
+    bucket: usize,
+) -> Option<&'static [BumpMmapChunkEntry; BUMP_MMAP_CHUNK_BUCKET_WAY]> {
+    let start = bucket * BUMP_MMAP_CHUNK_BUCKET_BYTES;
+    let end = start + BUMP_MMAP_CHUNK_BUCKET_BYTES;
+    let base = BUMP_MMAP_CHUNK_BUCKETS_SLAB.writable_base_if_ready(start, end)?;
+    // SAFETY: `start..end` is verified writable and demand-zeroed in our immortal slab.
+    Some(unsafe { &*((base + start) as *const [BumpMmapChunkEntry; BUMP_MMAP_CHUNK_BUCKET_WAY]) })
+}
+
+#[cold]
+fn ensure_bump_mmap_chunk_bucket(
+    bucket: usize,
+) -> Option<&'static [BumpMmapChunkEntry; BUMP_MMAP_CHUNK_BUCKET_WAY]> {
+    let start = bucket * BUMP_MMAP_CHUNK_BUCKET_BYTES;
+    let end = start + BUMP_MMAP_CHUNK_BUCKET_BYTES;
+    let base = BUMP_MMAP_CHUNK_BUCKETS_SLAB.ensure_writable(start, end)?;
+    // SAFETY: `start..end` is promoted RW in our immortal demand-zero slab.
+    Some(unsafe { &*((base + start) as *const [BumpMmapChunkEntry; BUMP_MMAP_CHUNK_BUCKET_WAY]) })
+}
+
+#[cold]
+fn bump_mmap_huge_insert(slot_idx: usize) {
+    let encoded = (slot_idx as u32).saturating_add(1);
+    for (i, cell) in BUMP_MMAP_HUGE_SLOTS.iter().enumerate() {
+        if cell
+            .compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let next_hw = i + 1;
+            if next_hw > BUMP_MMAP_HUGE_HIGH_WATER.load(Ordering::Acquire) {
+                BUMP_MMAP_HUGE_HIGH_WATER.fetch_max(next_hw, Ordering::AcqRel);
+            }
+            BUMP_MMAP_HUGE_LIVE.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+    }
+    BUMP_MMAP_INDEX_OVERFLOW.store(true, Ordering::Release);
+}
+
+#[cold]
+fn bump_mmap_huge_remove(slot_idx: usize) -> bool {
+    let encoded = (slot_idx as u32).saturating_add(1);
+    let hw = BUMP_MMAP_HUGE_HIGH_WATER
+        .load(Ordering::Acquire)
+        .min(BUMP_MMAP_HUGE_SLOTS_LEN);
+    for cell in &BUMP_MMAP_HUGE_SLOTS[..hw] {
+        if cell.load(Ordering::Acquire) == encoded
+            && cell
+                .compare_exchange(encoded, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            BUMP_MMAP_HUGE_LIVE.fetch_sub(1, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+#[cold]
+fn bump_mmap_index_insert(slot_idx: usize, key: usize, requested: usize) {
+    let end = key.saturating_add(requested.max(1));
+    let first_chunk = key >> BUMP_MMAP_CHUNK_SHIFT;
+    let last_chunk = end.saturating_sub(1) >> BUMP_MMAP_CHUNK_SHIFT;
+    if last_chunk.saturating_sub(first_chunk) >= BUMP_MMAP_CHUNK_MAX_DIRECT_CHUNKS {
+        bump_mmap_huge_insert(slot_idx);
+        return;
+    }
+    let mut spilled_to_huge = false;
+    for chunk in first_chunk..=last_chunk {
+        let Some(tag) = chunk.checked_add(2) else {
+            spilled_to_huge = true;
+            break;
+        };
+        let bucket_idx = bump_mmap_chunk_bucket_index(chunk);
+        let Some(bucket) = ensure_bump_mmap_chunk_bucket(bucket_idx) else {
+            spilled_to_huge = true;
+            break;
+        };
+        let mut inserted = false;
+        for entry in bucket.iter() {
+            if entry
+                .chunk_tag
+                .compare_exchange(
+                    BUMP_MMAP_CHUNK_ENTRY_EMPTY,
+                    BUMP_MMAP_CHUNK_ENTRY_BUSY,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                entry.slot_idx.store(slot_idx as u32, Ordering::Relaxed);
+                entry.chunk_tag.store(tag, Ordering::Release);
+                inserted = true;
+                break;
+            }
+        }
+        if !inserted {
+            spilled_to_huge = true;
+        }
+    }
+    if spilled_to_huge {
+        bump_mmap_huge_insert(slot_idx);
+    }
+}
+
+#[cold]
+fn bump_mmap_index_remove(slot_idx: usize, key: usize, requested: usize) {
+    let end = key.saturating_add(requested.max(1));
+    let first_chunk = key >> BUMP_MMAP_CHUNK_SHIFT;
+    let last_chunk = end.saturating_sub(1) >> BUMP_MMAP_CHUNK_SHIFT;
+    if last_chunk.saturating_sub(first_chunk) >= BUMP_MMAP_CHUNK_MAX_DIRECT_CHUNKS {
+        let _ = bump_mmap_huge_remove(slot_idx);
+        return;
+    }
+    let mut missed = false;
+    for chunk in first_chunk..=last_chunk {
+        let Some(tag) = chunk.checked_add(2) else {
+            missed = true;
+            continue;
+        };
+        let bucket_idx = bump_mmap_chunk_bucket_index(chunk);
+        let Some(bucket) = bump_mmap_chunk_bucket_if_ready(bucket_idx) else {
+            missed = true;
+            continue;
+        };
+        let mut removed = false;
+        for entry in bucket.iter() {
+            if entry.chunk_tag.load(Ordering::Acquire) == tag
+                && entry.slot_idx.load(Ordering::Relaxed) == slot_idx as u32
+                && entry
+                    .chunk_tag
+                    .compare_exchange(
+                        tag,
+                        BUMP_MMAP_CHUNK_ENTRY_EMPTY,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                removed = true;
+                break;
+            }
+        }
+        if !removed {
+            missed = true;
+        }
+    }
+    if missed && BUMP_MMAP_HUGE_LIVE.load(Ordering::Acquire) > 0 {
+        let _ = bump_mmap_huge_remove(slot_idx);
+    }
+}
+
+#[inline(always)]
+fn bump_mmap_slot_remaining(slot_idx: usize, addr: usize) -> Option<usize> {
+    let slot = bump_mmap_slot_if_ready(slot_idx)?;
+    let base = slot.key.load(Ordering::Acquire);
+    if base <= BUMP_MMAP_RECORD_TOMBSTONE {
+        return None;
+    }
+    let requested = slot.requested.load(Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::Acquire);
+    if slot.key.load(Ordering::Acquire) != base {
+        return None;
+    }
+    let end = base.checked_add(requested)?;
+    if base <= addr && addr < end {
+        Some(end - addr)
+    } else {
+        None
+    }
+}
+
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BumpOverflowStats {
@@ -3753,7 +3976,8 @@ fn bump_mmap_register(
     }
     let start = bump_mmap_record_start(user_key);
     for probe in 0..BUMP_MMAP_RECORD_SLOTS {
-        let Some(slot) = ensure_bump_mmap_slot((start + probe) & BUMP_MMAP_RECORD_MASK) else {
+        let slot_index = (start + probe) & BUMP_MMAP_RECORD_MASK;
+        let Some(slot) = ensure_bump_mmap_slot(slot_index) else {
             return false;
         };
         let observed = slot.key.load(Ordering::Acquire);
@@ -3779,6 +4003,7 @@ fn bump_mmap_register(
         slot.mapping_len.store(mapping_len, Ordering::Relaxed);
         slot.requested.store(requested, Ordering::Relaxed);
         publish_bump_mmap_range(user_key, requested);
+        bump_mmap_index_insert(slot_index, user_key, requested);
         BUMP_MMAP_LIVE.fetch_add(1, Ordering::AcqRel);
         BUMP_OVERFLOW_ACTIVE.store(true, Ordering::Release);
         slot.key.store(user_key, Ordering::Release);
@@ -3790,7 +4015,8 @@ fn bump_mmap_register(
 
 #[inline]
 fn bump_mmap_record(ptr: *mut c_void) -> Option<BumpMmapRecord> {
-    if !BUMP_OVERFLOW_ACTIVE.load(Ordering::Acquire) || BUMP_MMAP_LIVE.load(Ordering::Acquire) == 0 {
+    if !BUMP_OVERFLOW_ACTIVE.load(Ordering::Acquire) || BUMP_MMAP_LIVE.load(Ordering::Acquire) == 0
+    {
         return None;
     }
     let key = ptr as usize;
@@ -3833,10 +4059,11 @@ fn bump_mmap_record(ptr: *mut c_void) -> Option<BumpMmapRecord> {
     None
 }
 
-/// Return remaining bytes for an exact or interior overflow address.
+/// Return remaining bytes for an exact or interior overflow address in O(1).
 #[inline]
 fn bump_mmap_remaining(addr: usize) -> Option<usize> {
-    if !BUMP_OVERFLOW_ACTIVE.load(Ordering::Acquire) || BUMP_MMAP_LIVE.load(Ordering::Acquire) == 0 {
+    if !BUMP_OVERFLOW_ACTIVE.load(Ordering::Acquire) || BUMP_MMAP_LIVE.load(Ordering::Acquire) == 0
+    {
         return None;
     }
     if addr < BUMP_MMAP_MIN_ADDR.load(Ordering::Acquire)
@@ -3845,6 +4072,36 @@ fn bump_mmap_remaining(addr: usize) -> Option<usize> {
     {
         return None;
     }
+    let chunk = addr >> BUMP_MMAP_CHUNK_SHIFT;
+    if let Some(tag) = chunk.checked_add(2)
+        && let Some(bucket) = bump_mmap_chunk_bucket_if_ready(bump_mmap_chunk_bucket_index(chunk))
+    {
+        for entry in bucket.iter() {
+            if entry.chunk_tag.load(Ordering::Acquire) == tag {
+                let slot_idx = entry.slot_idx.load(Ordering::Relaxed) as usize;
+                if let Some(rem) = bump_mmap_slot_remaining(slot_idx, addr) {
+                    return Some(rem);
+                }
+            }
+        }
+    }
+    if BUMP_MMAP_HUGE_LIVE.load(Ordering::Acquire) > 0 {
+        let hw = BUMP_MMAP_HUGE_HIGH_WATER
+            .load(Ordering::Acquire)
+            .min(BUMP_MMAP_HUGE_SLOTS_LEN);
+        for cell in &BUMP_MMAP_HUGE_SLOTS[..hw] {
+            let encoded = cell.load(Ordering::Acquire);
+            if encoded != 0
+                && let Some(rem) = bump_mmap_slot_remaining((encoded - 1) as usize, addr)
+            {
+                return Some(rem);
+            }
+        }
+    }
+    if !BUMP_MMAP_INDEX_OVERFLOW.load(Ordering::Acquire) {
+        return None;
+    }
+    // Fail-safe fallback scan only if >512 huge mappings/bucket overflows occurred.
     let slot_size = std::mem::size_of::<BumpMmapRecordSlot>();
     let slots_per_granule = segment_mapping::GRANULE / slot_size;
     for chunk_base in (0..BUMP_MMAP_RECORD_SLOTS).step_by(slots_per_granule) {
@@ -3864,8 +4121,6 @@ fn bump_mmap_remaining(addr: usize) -> Option<usize> {
                 continue;
             }
             let requested = slot.requested.load(Ordering::Relaxed);
-            // Re-check `slot.key` after reading `requested` so concurrent slot
-            // reuse cannot pair a stale `base` with another mapping's size.
             core::sync::atomic::fence(Ordering::Acquire);
             if slot.key.load(Ordering::Acquire) != base {
                 continue;
@@ -3917,6 +4172,7 @@ unsafe fn bump_mmap_release_claimed(
         return record.requested;
     }
 
+    bump_mmap_index_remove(record.index, key, record.requested);
     slot.mapping_base.store(0, Ordering::Relaxed);
     slot.mapping_len.store(0, Ordering::Relaxed);
     slot.requested.store(0, Ordering::Relaxed);
@@ -3995,6 +4251,14 @@ pub unsafe fn malloc_bump_overflow_header_valid_for_tests(ptr: *mut c_void) -> b
             && header.add(2).read() == record.mapping_base
             && header.add(3).read() == record.mapping_len
     }
+}
+
+/// Test hook (bd-ummyux / bd-reality-202609-lx578q.6.8): interior-pointer lookup
+/// into the O(1) overflow-mmap chunk bucket index.
+#[doc(hidden)]
+#[must_use]
+pub fn malloc_bump_mmap_remaining_for_tests(addr: usize) -> Option<usize> {
+    bump_mmap_remaining(addr)
 }
 
 /// Test hook (bd-ummyux): the predicate every free path uses to decide that a
@@ -4110,6 +4374,23 @@ host_fn_accessor!(
     HostMallocUsableSizeFn
 );
 
+/// Returns `true` when the calling thread is a legacy shared-TLS native clone
+/// (`has_owned_tls == false`) whose `%fs` / `tpidr_el0` aliases its creator.
+///
+/// Threads spawned via `CLONE_SETTLS` (`has_owned_tls == true`) own an
+/// independent glibc TCB, `tcache`, and `thread_arena` (with host
+/// `__libc_single_threaded == 0`), so they can safely call the host allocator
+/// without exhausting `bump_alloc_overflow` / `vm.max_map_count`.
+#[cfg(not(feature = "standalone"))]
+#[inline]
+fn current_thread_shares_host_tls() -> bool {
+    frankenlibc_core::pthread::thread::current_thread_handle().is_some_and(|handle| {
+        // SAFETY: `current_thread_handle()` returns a live `ThreadHandle` for
+        // the calling thread; `has_owned_tls` is immutable after startup.
+        !unsafe { (*handle).has_owned_tls }
+    })
+}
+
 /// Finish the host allocator's cold initialization before hosted workers run.
 ///
 /// Resolving its symbols does not initialize its arena state. Interposing the
@@ -4120,11 +4401,9 @@ host_fn_accessor!(
 pub(crate) fn ensure_host_allocator_initialized() {
     #[cfg(not(feature = "standalone"))]
     {
-        if HOST_ALLOCATOR_INITIALIZED.load(Ordering::Acquire)
-            || frankenlibc_core::pthread::thread::current_thread_handle().is_some()
-        {
-            // Native clones still borrow their creator's hardware TLS and
-            // must not enter the host allocator through its arena/tcache.
+        if HOST_ALLOCATOR_INITIALIZED.load(Ordering::Acquire) || current_thread_shares_host_tls() {
+            // Shared-TLS native clones still borrow their creator's hardware TLS
+            // and must not enter the host allocator through its arena/tcache.
             return;
         }
 
@@ -4287,12 +4566,12 @@ unsafe fn native_libc_malloc(size: usize) -> *mut c_void {
     }
     #[cfg(not(feature = "standalone"))]
     {
-        // Native clones still inherit their creator's hardware TLS. Calling
-        // the host allocator here would concurrently reuse its arena/tcache,
-        // including on bootstrap and membrane-internal allocation paths.
-        // Reuse the owned mapping path and exact provenance registry so either
-        // the worker or another thread can later reclaim the allocation.
-        if frankenlibc_core::pthread::thread::current_thread_handle().is_some() {
+        // Legacy shared-TLS native clones (`has_owned_tls == false`) still
+        // inherit their creator's hardware TLS. Calling the host allocator here
+        // would concurrently reuse its arena/tcache. Reuse the owned mapping
+        // path and exact provenance registry so either the worker or another
+        // thread can later reclaim the allocation.
+        if current_thread_shares_host_tls() {
             return host_alloc_result(unsafe { bump_alloc_overflow(size.max(1), BUMP_ALIGN) });
         }
         let Some(_reentry_guard) = enter_native_reentry_guard(NATIVE_REENTRY_MALLOC) else {
@@ -4344,6 +4623,7 @@ unsafe fn native_libc_calloc(nmemb: usize, size: usize) -> *mut c_void {
 
 #[inline]
 #[allow(clippy::needless_return)]
+#[cfg_attr(feature = "standalone", allow(unused_variables))]
 unsafe fn native_libc_calloc_with_slot(
     slot: &'static AllocatorReentrySlot,
     nmemb: usize,
@@ -4359,7 +4639,7 @@ unsafe fn native_libc_calloc_with_slot(
     }
     #[cfg(not(feature = "standalone"))]
     {
-        if frankenlibc_core::pthread::thread::current_thread_handle().is_some() {
+        if current_thread_shares_host_tls() {
             let Some(total) = nmemb.checked_mul(size) else {
                 return host_alloc_result(std::ptr::null_mut());
             };
@@ -4705,7 +4985,7 @@ unsafe fn native_libc_memalign(alignment: usize, size: usize) -> *mut c_void {
     }
     #[cfg(not(feature = "standalone"))]
     {
-        if frankenlibc_core::pthread::thread::current_thread_handle().is_some() {
+        if current_thread_shares_host_tls() {
             return host_alloc_result(unsafe { bump_alloc_overflow(size.max(1), alignment) });
         }
         let Some(_reentry_guard) = enter_native_reentry_guard(NATIVE_REENTRY_MEMALIGN) else {
@@ -4748,20 +5028,852 @@ fn host_alloc_result(out: *mut c_void) -> *mut c_void {
     out
 }
 
-/// Give the membrane arena the host allocator for its blocks, before the
-/// pipeline (the only arena) allocates any. Through the Rust global allocator
-/// they re-entered this library's `malloc`/`free` and were recorded in, then
-/// removed from, the globally locked fallback table on every hardened
-/// malloc/free; nothing reads those entries -- the arena knows its blocks.
+// Native 2 MiB-aligned superblock + FixedMagazine<31> + LargeAllocator backing
+// engine for `AllocationArena` (`bd-reality-202609-lx578q.6.8`).
+//
+// Zero calls to host `native_libc_memalign`/`native_libc_free`:
+// - Small/medium hardened blocks (`size <= MAX_SMALL_SIZE && align <= 4096`)
+//   use `frankenlibc_core::malloc::{size_class::aligned_bin_index, slab, thread_cache::FixedMagazine}`
+//   over 2 MiB-aligned `PROT_NONE | MAP_NORESERVE` superblocks with demand-committed
+//   64 KiB granules (`RLIMIT_DATA=10MB`-safe, `O(1)` `addr & SUPERBLOCK_MASK` lookup).
+// - Large or over-aligned blocks (`> MAX_SMALL_SIZE` or `align > 4096`, or tight
+//   `RLIMIT_AS` fallback) use `frankenlibc_core::malloc::large::LargeAllocator::mapped_size_for`
+//   with direct native `sys_mmap` / `sys_munmap`.
+// - Zero mutexes anywhere: 100% lock-free & fork-safe.
+const ARENA_SB_MAX: usize = 512;
+const ARENA_SB_DIR_LEN: usize = 1024;
+const ARENA_SB_DIR_MASK: usize = ARENA_SB_DIR_LEN - 1;
+const ARENA_SB_MAGAZINE_CAP: usize = 63;
+const ARENA_SB_MAGAZINE_BATCH: usize = 31;
+
+static ARENA_SB_DESCS: [SuperblockDescriptor; ARENA_SB_MAX] =
+    [const { SuperblockDescriptor::new() }; ARENA_SB_MAX];
+// Immortal open-addressed directory: each non-zero entry packs
+// `sb_base | (desc_idx + 1)` (`sb_base` is 2 MiB-aligned so low 21 bits are 0).
+static ARENA_SB_DIR: [AtomicUsize; ARENA_SB_DIR_LEN] =
+    [const { AtomicUsize::new(0) }; ARENA_SB_DIR_LEN];
+static ARENA_SB_COUNT: AtomicU32 = AtomicU32::new(0);
+static ARENA_SB_HIGH_WATER: AtomicU32 = AtomicU32::new(0);
+static ARENA_SB_MIN_ADDR: AtomicUsize = AtomicUsize::new(usize::MAX);
+static ARENA_SB_MAX_ADDR: AtomicUsize = AtomicUsize::new(0);
+// Active superblock (`desc_idx + 1`, 0 = none) per size class.
+static ARENA_SB_CLASS_ACTIVE: [AtomicU32; NUM_SIZE_CLASSES] =
+    [const { AtomicU32::new(0) }; NUM_SIZE_CLASSES];
+
+const ARENA_SB_SPILL_BYTES_PER_SB: usize =
+    SUPERBLOCK_SPILL_WORDS * std::mem::size_of::<AtomicU64>();
+const ARENA_SB_SPILL_TOTAL_BYTES: usize = ARENA_SB_MAX * ARENA_SB_SPILL_BYTES_PER_SB;
+static ARENA_SB_SPILL_SLAB: DemandSlab<1> = DemandSlab::new(ARENA_SB_SPILL_TOTAL_BYTES);
+
+#[repr(C, align(64))]
+struct ArenaThreadMagazines {
+    in_use: AtomicBool,
+    sb_allocs: AtomicU64,
+    sb_frees: AtomicU64,
+    magazines: UnsafeCell<[FixedMagazine<ARENA_SB_MAGAZINE_CAP>; NUM_SIZE_CLASSES]>,
+}
+
+const ARENA_SB_MAGAZINES_SLOT_COUNT: usize = ALLOCATOR_REENTRY_SLOT_COUNT + 1;
+const ARENA_SB_MAGAZINES_TOTAL_BYTES: usize =
+    ARENA_SB_MAGAZINES_SLOT_COUNT * std::mem::size_of::<ArenaThreadMagazines>();
+const ARENA_SB_MAGAZINES_SLAB_WORDS: usize =
+    ARENA_SB_MAGAZINES_TOTAL_BYTES.div_ceil(segment_mapping::GRANULE * 64);
+static ARENA_SB_MAGAZINES_SLAB: DemandSlab<ARENA_SB_MAGAZINES_SLAB_WORDS> =
+    DemandSlab::new(ARENA_SB_MAGAZINES_TOTAL_BYTES);
+
+static ARENA_SUPERBLOCK_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static ARENA_SUPERBLOCK_FREES: AtomicU64 = AtomicU64::new(0);
+static ARENA_LARGE_MMAP_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static ARENA_LARGE_MMAP_FREES: AtomicU64 = AtomicU64::new(0);
+static ARENA_HOST_BACKING_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnostics for unified allocator convergence (`bd-reality-202609-lx578q.6.8`/`.6.9`).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnifiedAllocatorTelemetry {
+    pub arena_superblock_allocs: u64,
+    pub arena_superblock_frees: u64,
+    pub arena_large_mmap_allocs: u64,
+    pub arena_large_mmap_frees: u64,
+    pub arena_host_backing_calls: u64,
+    pub arena_superblocks_mapped: u32,
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn malloc_unified_allocator_telemetry() -> UnifiedAllocatorTelemetry {
+    let mut sb_allocs = ARENA_SUPERBLOCK_ALLOCS.load(Ordering::Relaxed);
+    let mut sb_frees = ARENA_SUPERBLOCK_FREES.load(Ordering::Relaxed);
+    if ARENA_SB_MAGAZINES_SLAB.base_if_ready().is_some() {
+        for slot_index in 0..ARENA_SB_MAGAZINES_SLOT_COUNT {
+            if let Some(holder) = arena_sb_magazines_if_ready(slot_index) {
+                sb_allocs = sb_allocs.wrapping_add(holder.sb_allocs.load(Ordering::Relaxed));
+                sb_frees = sb_frees.wrapping_add(holder.sb_frees.load(Ordering::Relaxed));
+            }
+        }
+    }
+    UnifiedAllocatorTelemetry {
+        arena_superblock_allocs: sb_allocs,
+        arena_superblock_frees: sb_frees,
+        arena_large_mmap_allocs: ARENA_LARGE_MMAP_ALLOCS.load(Ordering::Relaxed),
+        arena_large_mmap_frees: ARENA_LARGE_MMAP_FREES.load(Ordering::Relaxed),
+        arena_host_backing_calls: ARENA_HOST_BACKING_CALLS.load(Ordering::Relaxed),
+        arena_superblocks_mapped: ARENA_SB_COUNT.load(Ordering::Acquire),
+    }
+}
+
+#[inline(always)]
+fn arena_sb_dir_hash(sb_base: usize) -> usize {
+    let shift = usize::BITS - ARENA_SB_DIR_LEN.trailing_zeros();
+    ((sb_base >> SUPERBLOCK_SHIFT).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) & ARENA_SB_DIR_MASK
+}
+
+#[inline(always)]
+fn find_arena_superblock(addr: usize) -> Option<(usize, usize, SuperblockLayout)> {
+    let min_addr = ARENA_SB_MIN_ADDR.load(Ordering::Acquire);
+    let max_addr = ARENA_SB_MAX_ADDR.load(Ordering::Acquire);
+    if addr < min_addr || addr >= max_addr {
+        return None;
+    }
+    let sb_base = SuperblockLayout::superblock_base(addr);
+    let start = arena_sb_dir_hash(sb_base);
+    for probe in 0..ARENA_SB_DIR_LEN {
+        let entry = ARENA_SB_DIR[(start + probe) & ARENA_SB_DIR_MASK].load(Ordering::Acquire);
+        if entry == 0 {
+            return None;
+        }
+        if (entry & SUPERBLOCK_MASK) == sb_base {
+            let desc_idx = (entry & !SUPERBLOCK_MASK).checked_sub(1)?;
+            if desc_idx >= ARENA_SB_MAX {
+                return None;
+            }
+            let (live_base, layout) = ARENA_SB_DESCS[desc_idx].live_layout()?;
+            if live_base == sb_base {
+                return Some((desc_idx, live_base, layout));
+            }
+            return None;
+        }
+    }
+    None
+}
+
+#[cold]
+fn register_arena_superblock_dir(sb_base: usize, desc_idx: usize) -> bool {
+    debug_assert_eq!(sb_base & !SUPERBLOCK_MASK, 0);
+    debug_assert!(desc_idx < ARENA_SB_MAX);
+    let encoded = sb_base | (desc_idx + 1);
+    let start = arena_sb_dir_hash(sb_base);
+    for probe in 0..ARENA_SB_DIR_LEN {
+        let cell = &ARENA_SB_DIR[(start + probe) & ARENA_SB_DIR_MASK];
+        if cell
+            .compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            if sb_base < ARENA_SB_MIN_ADDR.load(Ordering::Acquire) {
+                ARENA_SB_MIN_ADDR.fetch_min(sb_base, Ordering::AcqRel);
+            }
+            let sb_end = sb_base.saturating_add(SUPERBLOCK_SIZE);
+            if sb_end > ARENA_SB_MAX_ADDR.load(Ordering::Acquire) {
+                ARENA_SB_MAX_ADDR.fetch_max(sb_end, Ordering::AcqRel);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn arena_sb_magazines_for_slot(slot_index: usize) -> Option<&'static ArenaThreadMagazines> {
+    if slot_index >= ARENA_SB_MAGAZINES_SLOT_COUNT {
+        return None;
+    }
+    let start = slot_index * std::mem::size_of::<ArenaThreadMagazines>();
+    let end = start + std::mem::size_of::<ArenaThreadMagazines>();
+    let base = ARENA_SB_MAGAZINES_SLAB.ensure_writable(start, end)?;
+    // SAFETY: `start..end` is promoted RW in our immortal demand-zero slab; all-zero
+    // matches `in_use = false` and empty `FixedMagazine::new()`.
+    Some(unsafe { &*((base + start) as *const ArenaThreadMagazines) })
+}
+
+#[inline]
+fn arena_sb_magazines_if_ready(slot_index: usize) -> Option<&'static ArenaThreadMagazines> {
+    if slot_index >= ARENA_SB_MAGAZINES_SLOT_COUNT {
+        return None;
+    }
+    let start = slot_index * std::mem::size_of::<ArenaThreadMagazines>();
+    let end = start + std::mem::size_of::<ArenaThreadMagazines>();
+    let base = ARENA_SB_MAGAZINES_SLAB.writable_base_if_ready(start, end)?;
+    // SAFETY: `start..end` is verified writable in our immortal slab.
+    Some(unsafe { &*((base + start) as *const ArenaThreadMagazines) })
+}
+
+/// Reset a dead sibling thread's arena superblock magazines in a single-threaded fork child.
+#[cold]
+unsafe fn reset_arena_superblock_magazines_for_slot(slot_index: usize) {
+    if let Some(holder) = arena_sb_magazines_if_ready(slot_index) {
+        holder.in_use.store(false, Ordering::Relaxed);
+        // SAFETY: single-threaded fork child; dead sibling thread no longer exists.
+        unsafe {
+            let mags = &mut *holder.magazines.get();
+            for mag in mags.iter_mut() {
+                mag.len = 0;
+            }
+        }
+    }
+}
+
+#[inline]
+fn arena_sb_spill_word_if_ready(desc_idx: usize, word_index: usize) -> Option<&'static AtomicU64> {
+    if desc_idx >= ARENA_SB_MAX || word_index >= SUPERBLOCK_SPILL_WORDS {
+        return None;
+    }
+    let byte_offset =
+        desc_idx * ARENA_SB_SPILL_BYTES_PER_SB + word_index * std::mem::size_of::<AtomicU64>();
+    let base = ARENA_SB_SPILL_SLAB
+        .writable_base_if_ready(byte_offset, byte_offset + std::mem::size_of::<AtomicU64>())?;
+    // SAFETY: verified writable 8-byte aligned AtomicU64 in our immortal demand-zero slab.
+    Some(unsafe { &*((base + byte_offset) as *const AtomicU64) })
+}
+
+#[cold]
+fn ensure_arena_sb_spill_word(desc_idx: usize, word_index: usize) -> Option<&'static AtomicU64> {
+    if desc_idx >= ARENA_SB_MAX || word_index >= SUPERBLOCK_SPILL_WORDS {
+        return None;
+    }
+    let byte_offset =
+        desc_idx * ARENA_SB_SPILL_BYTES_PER_SB + word_index * std::mem::size_of::<AtomicU64>();
+    let base = ARENA_SB_SPILL_SLAB
+        .ensure_writable(byte_offset, byte_offset + std::mem::size_of::<AtomicU64>())?;
+    // SAFETY: promoted RW 8-byte aligned AtomicU64 in our immortal demand-zero slab.
+    Some(unsafe { &*((base + byte_offset) as *const AtomicU64) })
+}
+
+#[cold]
+fn arena_sb_promote_granules(
+    desc: &SuperblockDescriptor,
+    sb_base: usize,
+    required_mask: u32,
+) -> bool {
+    let mut missing = desc.missing_granules(required_mask);
+    if missing == 0 {
+        return true;
+    }
+    let mut promoted = 0u32;
+    while missing != 0 {
+        let g = missing.trailing_zeros() as usize;
+        missing &= missing - 1;
+        if g >= SUPERBLOCK_GRANULES {
+            return false;
+        }
+        let addr = sb_base + g * SUPERBLOCK_GRANULE;
+        // SAFETY: `[addr, addr + SUPERBLOCK_GRANULE)` is inside our live 2 MiB
+        // `PROT_NONE` superblock; idempotent `mprotect(READ|WRITE)` is safe under concurrency.
+        if unsafe {
+            raw_syscall::sys_mprotect(
+                addr as *mut u8,
+                SUPERBLOCK_GRANULE,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        }
+        .is_err()
+        {
+            desc.mark_granules_writable(promoted);
+            return false;
+        }
+        promoted |= 1u32 << g;
+    }
+    desc.mark_granules_writable(promoted);
+    true
+}
+
+#[cold]
+fn arena_sb_create_superblock(class_index: usize, layout: SuperblockLayout) -> Option<usize> {
+    let reserve_len = SUPERBLOCK_SIZE * 2;
+    // SAFETY: raw anonymous `PROT_NONE | MAP_NORESERVE` mapping costs 0 `VmData` / 0 `RSS`.
+    let raw = unsafe {
+        raw_syscall::sys_mmap(
+            std::ptr::null_mut(),
+            reserve_len,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    }
+    .ok()? as usize;
+    let Some(plan) = SuperblockTrimPlan::plan(raw, reserve_len) else {
+        let _ = unsafe { raw_syscall::sys_munmap(raw as *mut u8, reserve_len) };
+        return None;
+    };
+    if plan.prefix_len > 0 {
+        let _ = unsafe { raw_syscall::sys_munmap(plan.prefix_base as *mut u8, plan.prefix_len) };
+    }
+    if plan.suffix_len > 0 {
+        let _ = unsafe { raw_syscall::sys_munmap(plan.suffix_base as *mut u8, plan.suffix_len) };
+    }
+
+    // Claim an unused descriptor slot.
+    let mut claimed: Option<usize> = None;
+    for (idx, desc) in ARENA_SB_DESCS.iter().enumerate() {
+        if desc.try_claim_init() {
+            claimed = Some(idx);
+            break;
+        }
+    }
+    let Some(desc_idx) = claimed else {
+        let _ = unsafe { raw_syscall::sys_munmap(plan.aligned_base as *mut u8, SUPERBLOCK_SIZE) };
+        return None;
+    };
+
+    ARENA_SB_DESCS[desc_idx].publish(plan.aligned_base, layout);
+    if !register_arena_superblock_dir(plan.aligned_base, desc_idx) {
+        ARENA_SB_DESCS[desc_idx].abort_init();
+        let _ = unsafe { raw_syscall::sys_munmap(plan.aligned_base as *mut u8, SUPERBLOCK_SIZE) };
+        return None;
+    }
+    ARENA_SB_COUNT.fetch_add(1, Ordering::AcqRel);
+    ARENA_SB_HIGH_WATER.fetch_max((desc_idx as u32) + 1, Ordering::AcqRel);
+    ARENA_SB_CLASS_ACTIVE[class_index].store((desc_idx as u32) + 1, Ordering::Release);
+    Some(desc_idx)
+}
+
+#[cold]
+fn arena_sb_spill_addr(addr: usize) {
+    let Some((desc_idx, sb_base, layout)) = find_arena_superblock(addr) else {
+        return;
+    };
+    let Some(slot_index) = layout.exact_slot_index(sb_base, addr) else {
+        return;
+    };
+    let word_index = (slot_index as usize) >> 6;
+    let bit = 1u64 << (slot_index & 63);
+    if let Some(word) = ensure_arena_sb_spill_word(desc_idx, word_index) {
+        let desc = &ARENA_SB_DESCS[desc_idx];
+        // Increment exact spill counter BEFORE setting the bit so `has_spills`
+        // is always >= the number of set bits (zero lost wakeups, zero underflow).
+        desc.has_spills.fetch_add(1, Ordering::Relaxed);
+        let prev = word.fetch_or(bit, Ordering::AcqRel);
+        if prev & bit != 0 {
+            desc.has_spills.fetch_sub(1, Ordering::Relaxed);
+        } else {
+            desc.spill_hint.store(word_index as u32, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cold]
+fn arena_sb_refill_from_spill(
+    class_index: usize,
+    mut mag: Option<&mut FixedMagazine<ARENA_SB_MAGAZINE_CAP>>,
+) -> Option<*mut u8> {
+    let count = (ARENA_SB_HIGH_WATER.load(Ordering::Acquire) as usize).min(ARENA_SB_MAX);
+    let mut first: Option<*mut u8> = None;
+    let mut refilled = 0usize;
+    let target_batch = if mag.is_some() {
+        ARENA_SB_MAGAZINE_BATCH
+    } else {
+        1
+    };
+
+    for (desc_idx, desc) in ARENA_SB_DESCS.iter().enumerate().take(count) {
+        if desc.has_spills.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let Some((sb_base, layout)) = desc.live_layout() else {
+            continue;
+        };
+        if layout.class_index as usize != class_index {
+            continue;
+        }
+        let word_count = (layout.slot_count as usize).div_ceil(64);
+        let start_word = (desc.spill_hint.load(Ordering::Relaxed) as usize) % word_count;
+        for step in 0..word_count {
+            let word_index = (start_word + step) % word_count;
+            let Some(word) = arena_sb_spill_word_if_ready(desc_idx, word_index) else {
+                continue;
+            };
+            let observed = word.load(Ordering::Acquire);
+            if observed == 0 {
+                continue;
+            }
+            // Select up to `target_batch - refilled` set bits from `observed`.
+            let want = target_batch - refilled;
+            let mut claim_mask = 0u64;
+            let mut tmp = observed;
+            let mut picked = 0usize;
+            while tmp != 0 && picked < want {
+                let bit = tmp.isolate_lowest_one();
+                claim_mask |= bit;
+                tmp ^= bit;
+                picked += 1;
+            }
+            if claim_mask == 0 {
+                continue;
+            }
+            // Atomically clear ONLY the bits we claim; `won` is the exact subset
+            // that transitioned `1 -> 0` for THIS thread (zero double-allocations).
+            let prev = word.fetch_and(!claim_mask, Ordering::AcqRel);
+            let mut won = prev & claim_mask;
+            let won_count = won.count_ones();
+            if won_count > 0 {
+                desc.has_spills.fetch_sub(won_count, Ordering::Release);
+            }
+            while won != 0 {
+                let bit_idx = won.trailing_zeros() as usize;
+                won &= won - 1;
+                let slot_index = ((word_index << 6) + bit_idx) as u32;
+                if slot_index < layout.slot_count {
+                    let addr = layout.slot_addr(sb_base, slot_index);
+                    if first.is_none() {
+                        first = Some(addr as *mut u8);
+                        refilled += 1;
+                    } else if let Some(m) = mag.as_deref_mut() {
+                        if m.push(addr as u64) {
+                            refilled += 1;
+                        } else {
+                            arena_sb_spill_addr(addr);
+                        }
+                    } else {
+                        arena_sb_spill_addr(addr);
+                    }
+                }
+            }
+            if refilled >= target_batch {
+                return first;
+            }
+        }
+    }
+    first
+}
+
+enum ArenaSbBumpRefill {
+    Allocated(*mut u8),
+    Exhausted,
+    OutOfMemory,
+}
+
+#[cold]
+fn arena_sb_refill_from_bump(
+    desc_idx: usize,
+    mut mag: Option<&mut FixedMagazine<ARENA_SB_MAGAZINE_CAP>>,
+) -> ArenaSbBumpRefill {
+    let desc = &ARENA_SB_DESCS[desc_idx];
+    let Some((sb_base, layout)) = desc.live_layout() else {
+        return ArenaSbBumpRefill::Exhausted;
+    };
+    let chunk = if mag.is_some() {
+        SUPERBLOCK_BUMP_CHUNK.min(ARENA_SB_MAGAZINE_BATCH as u32 + 1)
+    } else {
+        1
+    };
+    let Some((start, end)) = desc.claim_bump_chunk(chunk) else {
+        return ArenaSbBumpRefill::Exhausted;
+    };
+    let required_granules = layout.granule_mask_for_slots(start, end);
+    if !arena_sb_promote_granules(desc, sb_base, required_granules) {
+        return ArenaSbBumpRefill::OutOfMemory;
+    }
+    let first = layout.slot_addr(sb_base, start) as *mut u8;
+    for slot_idx in (start + 1)..end {
+        let addr = layout.slot_addr(sb_base, slot_idx);
+        if let Some(m) = mag.as_deref_mut() {
+            if !m.push(addr as u64) {
+                arena_sb_spill_addr(addr);
+            }
+        } else {
+            arena_sb_spill_addr(addr);
+        }
+    }
+    ArenaSbBumpRefill::Allocated(first)
+}
+
+// Size-partitioned lock-free reuse cache for hardened `> 32 KiB` native `mmap` blocks.
+// 8 power-of-two size buckets (<=64 KiB .. <=8 MiB) x 32 ways = 256 slots prevents small
+// large-blocks (e.g. 64 KiB) from ever crowding out larger ones (e.g. 1 MiB) and bounds
+// probe length to 32 slots. 100% mutex-free, fork-safe, <= 32 MiB cap, purged on OOM/trim.
+const ARENA_LARGE_CACHE_BUCKETS: usize = 8;
+const ARENA_LARGE_CACHE_WAYS: usize = 32;
+const ARENA_LARGE_CACHE_SLOTS: usize = ARENA_LARGE_CACHE_BUCKETS * ARENA_LARGE_CACHE_WAYS;
+const ARENA_LARGE_CACHE_MAX_BLOCK: usize = 4 * 1024 * 1024;
+const ARENA_LARGE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const ARENA_LARGE_CACHE_EMPTY: usize = 0;
+const ARENA_LARGE_CACHE_BUSY: usize = 1;
+
+#[inline(always)]
+fn arena_large_cache_bucket(mapped_len: usize) -> usize {
+    // Bucket 0: <=64 KiB, 1: <=128 KiB, 2: <=256 KiB, 3: <=512 KiB,
+    // 4: <=1 MiB, 5: <=2 MiB, 6: <=4 MiB, 7: >4 MiB.
+    let pages = mapped_len.div_ceil(4096).max(1);
+    let log2_pages = pages.next_power_of_two().trailing_zeros() as usize;
+    log2_pages
+        .saturating_sub(4)
+        .min(ARENA_LARGE_CACHE_BUCKETS - 1)
+}
+
+#[repr(C, align(32))]
+struct ArenaLargeCacheSlot {
+    ptr: AtomicUsize,
+    mapped_len: AtomicUsize,
+}
+
+impl ArenaLargeCacheSlot {
+    const fn new() -> Self {
+        Self {
+            ptr: AtomicUsize::new(ARENA_LARGE_CACHE_EMPTY),
+            mapped_len: AtomicUsize::new(0),
+        }
+    }
+}
+
+static ARENA_LARGE_CACHE: [ArenaLargeCacheSlot; ARENA_LARGE_CACHE_SLOTS] =
+    [const { ArenaLargeCacheSlot::new() }; ARENA_LARGE_CACHE_SLOTS];
+static ARENA_LARGE_CACHE_COUNT: AtomicU32 = AtomicU32::new(0);
+static ARENA_LARGE_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn arena_large_cache_pop(mapped_len: usize, align: usize) -> Option<*mut u8> {
+    if mapped_len > ARENA_LARGE_CACHE_MAX_BLOCK
+        || ARENA_LARGE_CACHE_COUNT.load(Ordering::Acquire) == 0
+    {
+        return None;
+    }
+    let base = arena_large_cache_bucket(mapped_len) * ARENA_LARGE_CACHE_WAYS;
+    for slot in &ARENA_LARGE_CACHE[base..base + ARENA_LARGE_CACHE_WAYS] {
+        let p = slot.ptr.load(Ordering::Acquire);
+        if p <= ARENA_LARGE_CACHE_BUSY {
+            continue;
+        }
+        if slot.mapped_len.load(Ordering::Relaxed) != mapped_len || (p & (align - 1)) != 0 {
+            continue;
+        }
+        if slot
+            .ptr
+            .compare_exchange(
+                p,
+                ARENA_LARGE_CACHE_BUSY,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            continue;
+        }
+        if slot.mapped_len.load(Ordering::Acquire) == mapped_len {
+            slot.mapped_len.store(0, Ordering::Relaxed);
+            slot.ptr.store(ARENA_LARGE_CACHE_EMPTY, Ordering::Release);
+            ARENA_LARGE_CACHE_COUNT.fetch_sub(1, Ordering::Release);
+            ARENA_LARGE_CACHE_BYTES.fetch_sub(mapped_len, Ordering::Release);
+            return Some(p as *mut u8);
+        }
+        // Concurrent slot replacement between filter read and CAS: restore intact.
+        slot.ptr.store(p, Ordering::Release);
+    }
+    None
+}
+
+#[inline]
+fn arena_large_cache_push(ptr: *mut u8, mapped_len: usize) -> bool {
+    let addr = ptr as usize;
+    if addr <= ARENA_LARGE_CACHE_BUSY || mapped_len > ARENA_LARGE_CACHE_MAX_BLOCK {
+        return false;
+    }
+    // Atomically reserve byte budget before claiming a slot.
+    let mut cur_bytes = ARENA_LARGE_CACHE_BYTES.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur_bytes.checked_add(mapped_len) else {
+            return false;
+        };
+        if next > ARENA_LARGE_CACHE_MAX_BYTES {
+            return false;
+        }
+        match ARENA_LARGE_CACHE_BYTES.compare_exchange_weak(
+            cur_bytes,
+            next,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(obs) => cur_bytes = obs,
+        }
+    }
+    let base = arena_large_cache_bucket(mapped_len) * ARENA_LARGE_CACHE_WAYS;
+    for slot in &ARENA_LARGE_CACHE[base..base + ARENA_LARGE_CACHE_WAYS] {
+        if slot.ptr.load(Ordering::Relaxed) != ARENA_LARGE_CACHE_EMPTY {
+            continue;
+        }
+        if slot
+            .ptr
+            .compare_exchange(
+                ARENA_LARGE_CACHE_EMPTY,
+                ARENA_LARGE_CACHE_BUSY,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            // Increment COUNT before publishing `ptr` so COUNT is always >= published
+            // slots (prevents underflow under concurrent pop/purge).
+            ARENA_LARGE_CACHE_COUNT.fetch_add(1, Ordering::Relaxed);
+            slot.mapped_len.store(mapped_len, Ordering::Relaxed);
+            slot.ptr.store(addr, Ordering::Release);
+            return true;
+        }
+    }
+    ARENA_LARGE_CACHE_BYTES.fetch_sub(mapped_len, Ordering::Release);
+    false
+}
+
+#[cold]
+unsafe fn arena_large_cache_purge() -> usize {
+    let mut freed_bytes = 0usize;
+    if ARENA_LARGE_CACHE_COUNT.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    for slot in &ARENA_LARGE_CACHE {
+        let p = slot.ptr.load(Ordering::Acquire);
+        if p <= ARENA_LARGE_CACHE_BUSY {
+            continue;
+        }
+        if slot
+            .ptr
+            .compare_exchange(
+                p,
+                ARENA_LARGE_CACHE_BUSY,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            continue;
+        }
+        let len = slot.mapped_len.swap(0, Ordering::AcqRel);
+        slot.ptr.store(ARENA_LARGE_CACHE_EMPTY, Ordering::Release);
+        ARENA_LARGE_CACHE_COUNT.fetch_sub(1, Ordering::Release);
+        ARENA_LARGE_CACHE_BYTES.fetch_sub(len, Ordering::Release);
+        if len > 0 {
+            let _ = unsafe { raw_syscall::sys_munmap(p as *mut u8, len) };
+            freed_bytes = freed_bytes.saturating_add(len);
+        }
+    }
+    freed_bytes
+}
+
+#[cold]
+unsafe fn arena_large_mmap_alloc(size: usize, align: usize) -> *mut u8 {
+    let Some(mapped_len) = LargeAllocator::mapped_size_for(size.max(1)) else {
+        return std::ptr::null_mut();
+    };
+    if let Some(cached) = arena_large_cache_pop(mapped_len, align) {
+        ARENA_LARGE_MMAP_ALLOCS.fetch_add(1, Ordering::Relaxed);
+        return cached;
+    }
+    for attempt in 0..2 {
+        if align <= 4096 {
+            // SAFETY: Linux `mmap` guarantees page (`>= 4096`) alignment.
+            if let Ok(ptr) = unsafe {
+                raw_syscall::sys_mmap(
+                    std::ptr::null_mut(),
+                    mapped_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            } {
+                ARENA_LARGE_MMAP_ALLOCS.fetch_add(1, Ordering::Relaxed);
+                return ptr;
+            }
+        } else {
+            let Some(reserve_len) = mapped_len.checked_add(align) else {
+                return std::ptr::null_mut();
+            };
+            // SAFETY: reserve `PROT_NONE | MAP_NORESERVE`, trim to exact `align`, then `mprotect(RW)`.
+            if let Ok(raw_ptr) = unsafe {
+                raw_syscall::sys_mmap(
+                    std::ptr::null_mut(),
+                    reserve_len,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            } {
+                let raw = raw_ptr as usize;
+                let Some(aligned) = raw.checked_add(align - 1).map(|v| v & !(align - 1)) else {
+                    let _ = unsafe { raw_syscall::sys_munmap(raw_ptr, reserve_len) };
+                    return std::ptr::null_mut();
+                };
+                let end = aligned + mapped_len;
+                let raw_end = raw + reserve_len;
+                if aligned > raw {
+                    let _ = unsafe { raw_syscall::sys_munmap(raw_ptr, aligned - raw) };
+                }
+                if raw_end > end {
+                    let _ = unsafe { raw_syscall::sys_munmap(end as *mut u8, raw_end - end) };
+                }
+                if unsafe {
+                    raw_syscall::sys_mprotect(
+                        aligned as *mut u8,
+                        mapped_len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                    )
+                }
+                .is_ok()
+                {
+                    ARENA_LARGE_MMAP_ALLOCS.fetch_add(1, Ordering::Relaxed);
+                    return aligned as *mut u8;
+                }
+                let _ = unsafe { raw_syscall::sys_munmap(aligned as *mut u8, mapped_len) };
+            }
+        }
+        // Release any cached large blocks before reporting ENOMEM under tight RLIMIT_AS.
+        if attempt == 0 && unsafe { arena_large_cache_purge() } > 0 {
+            continue;
+        }
+        break;
+    }
+    std::ptr::null_mut()
+}
+
+#[cold]
+unsafe fn arena_large_mmap_dealloc(ptr: *mut u8, size: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    if let Some(mapped_len) = LargeAllocator::mapped_size_for(size.max(1)) {
+        if arena_large_cache_push(ptr, mapped_len) {
+            ARENA_LARGE_MMAP_FREES.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // SAFETY: `ptr` came from `arena_large_mmap_alloc` with exact `mapped_len`.
+        let _ = unsafe { raw_syscall::sys_munmap(ptr, mapped_len) };
+        ARENA_LARGE_MMAP_FREES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+unsafe fn arena_native_block_alloc(size: usize, align: usize) -> *mut u8 {
+    let eff_align = align.max(32);
+    if let Some(class) = aligned_bin_index(size, eff_align)
+        && let Some(layout) = SuperblockLayout::for_class(class)
+    {
+        let class_index = class.get();
+        // Try per-thread `FixedMagazine<31>` first (lock-free, ~3 ns, zero global RMW).
+        let mag_holder = current_allocator_reentry_slot()
+            .and_then(|slot| arena_sb_magazines_for_slot(reentry_slot_index(slot)));
+        let acquired_mag = mag_holder.filter(|h| !h.in_use.swap(true, Ordering::Acquire));
+        if let Some(holder) = acquired_mag {
+            // SAFETY: `in_use` transitioned `false -> true` exclusively for this frame.
+            let mag = unsafe { &mut (*holder.magazines.get())[class_index] };
+            let out = if let Some(addr) = mag.pop() {
+                Some(addr as *mut u8)
+            } else {
+                arena_sb_alloc_slow(class_index, layout, Some(mag))
+            };
+            if out.is_some() {
+                let prev = holder.sb_allocs.load(Ordering::Relaxed);
+                holder
+                    .sb_allocs
+                    .store(prev.wrapping_add(1), Ordering::Relaxed);
+            }
+            holder.in_use.store(false, Ordering::Release);
+            if let Some(ptr) = out {
+                return ptr;
+            }
+        } else if let Some(ptr) = arena_sb_alloc_slow(class_index, layout, None) {
+            ARENA_SUPERBLOCK_ALLOCS.fetch_add(1, Ordering::Relaxed);
+            return ptr;
+        }
+    }
+    // Large (`> 32 KiB`), over-aligned (`> 4096`), or tight `RLIMIT_AS` fallback.
+    unsafe { arena_large_mmap_alloc(size, eff_align) }
+}
+
+#[cold]
+fn arena_sb_alloc_slow(
+    class_index: usize,
+    layout: SuperblockLayout,
+    mut mag: Option<&mut FixedMagazine<ARENA_SB_MAGAZINE_CAP>>,
+) -> Option<*mut u8> {
+    if let Some(ptr) = arena_sb_refill_from_spill(class_index, mag.as_deref_mut()) {
+        return Some(ptr);
+    }
+    let active = ARENA_SB_CLASS_ACTIVE[class_index].load(Ordering::Acquire);
+    if active != 0 {
+        match arena_sb_refill_from_bump((active - 1) as usize, mag.as_deref_mut()) {
+            ArenaSbBumpRefill::Allocated(ptr) => return Some(ptr),
+            ArenaSbBumpRefill::OutOfMemory => return None,
+            ArenaSbBumpRefill::Exhausted => {}
+        }
+    }
+    let new_desc = arena_sb_create_superblock(class_index, layout)?;
+    match arena_sb_refill_from_bump(new_desc, mag) {
+        ArenaSbBumpRefill::Allocated(ptr) => Some(ptr),
+        ArenaSbBumpRefill::Exhausted | ArenaSbBumpRefill::OutOfMemory => None,
+    }
+}
+
+#[inline]
+unsafe fn arena_native_block_dealloc(ptr: *mut u8, size: usize, _align: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    let addr = ptr as usize;
+    if let Some((_desc_idx, _sb_base, layout)) = find_arena_superblock(addr) {
+        let class_index = layout.class_index as usize;
+        let mag_holder = current_allocator_reentry_slot()
+            .and_then(|slot| arena_sb_magazines_for_slot(reentry_slot_index(slot)));
+        let acquired_mag = mag_holder.filter(|h| !h.in_use.swap(true, Ordering::Acquire));
+        if let Some(holder) = acquired_mag {
+            // SAFETY: `in_use` transitioned `false -> true` exclusively for this frame.
+            let mag = unsafe { &mut (*holder.magazines.get())[class_index] };
+            if !mag.push(addr as u64) {
+                mag.drain_up_to(ARENA_SB_MAGAZINE_BATCH, |entry| {
+                    arena_sb_spill_addr(entry as usize);
+                });
+                let _ = mag.push(addr as u64);
+            }
+            let prev = holder.sb_frees.load(Ordering::Relaxed);
+            holder
+                .sb_frees
+                .store(prev.wrapping_add(1), Ordering::Relaxed);
+            holder.in_use.store(false, Ordering::Release);
+        } else {
+            arena_sb_spill_addr(addr);
+            ARENA_SUPERBLOCK_FREES.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    unsafe { arena_large_mmap_dealloc(ptr, size) };
+}
+
+#[cold]
+fn prewarm_arena_superblocks_for_rlimit() {
+    // Pre-commit one 64 KiB granule for small hardened classes (64B, 128B, 256B, 512B)
+    // so subsequent hardened `malloc`/`realloc` calls succeed after tight `RLIMIT_AS` clamps.
+    for size in [64usize, 128, 256, 512] {
+        let ptr = unsafe { arena_native_block_alloc(size, 32) };
+        if !ptr.is_null() {
+            unsafe { arena_native_block_dealloc(ptr, size, 32) };
+        }
+    }
+}
+
+/// Install the zero-host native `2 MiB`-superblock + `FixedMagazine` + `LargeAllocator`
+/// block allocator into `AllocationArena` before the pipeline allocates any blocks.
+/// Hardened `AllocationArena` executes with zero calls to host `native_libc_memalign`/`free`.
+///
+/// Global `fork()` lock-order discipline (`bd-reality-202609-lx578q.6.8`):
+/// `malloc_abi` superblock/magazine paths are 100% lock-free (zero mutexes);
+/// `MallocForkGuard` acquires `FLAT_COMBINER` -> `AllocationArena` shards ->
+/// `owned_unwind_abi::FRAME_REGISTRY` -> `stdio` stream registry -> `ValidationContext`
+/// so multithreaded `fork()` never deadlocks across allocator/unwind/stdio boundaries.
 pub(crate) fn install_arena_block_allocator() {
     unsafe fn alloc(size: usize, align: usize) -> *mut u8 {
-        // SAFETY: memalign accepts any power-of-two alignment; null on failure.
-        unsafe { native_libc_memalign(align, size) }.cast()
+        unsafe { arena_native_block_alloc(size, align) }
     }
-    unsafe fn dealloc(ptr: *mut u8, _size: usize, _align: usize) {
-        // SAFETY: `ptr` came from `alloc` above: host memory or a bump block,
-        // both of which native_libc_free releases correctly.
-        unsafe { native_libc_free(ptr.cast()) }
+    unsafe fn dealloc(ptr: *mut u8, size: usize, align: usize) {
+        unsafe { arena_native_block_dealloc(ptr, size, align) }
     }
     let _ = frankenlibc_membrane::arena::install_raw_block_allocator(
         frankenlibc_membrane::arena::RawBlockAllocator { alloc, dealloc },
@@ -4799,6 +5911,7 @@ pub(crate) fn prewarm_host_heap_headroom() {
             // storage under each shard mutex so `Global::alloc` routes to the
             // lock-free bump heap instead of re-entering `pipeline.arena`.
             let _reentry = enter_allocator_reentry_guard();
+            prewarm_arena_superblocks_for_rlimit();
             pipeline.arena.prewarm_for_rlimit();
         }
         const HEADROOM_BYTES: usize = 96 * 1024;
@@ -5391,6 +6504,7 @@ impl MallocForkGuard {
                 // and dead sibling threads no longer exist; zero torn MT deltas and magazines.
                 unsafe {
                     *slot.mt_folded.get() = SlotMtFolded::new();
+                    reset_arena_superblock_magazines_for_slot(reentry_slot_index(slot));
                     *slot.segment_local.get() = SegmentLocalState::new();
                 }
                 slot.thread_key.store(0, Ordering::Relaxed);
@@ -5455,6 +6569,7 @@ impl MallocForkGuard {
             unsafe {
                 *dst.mt_folded.get() =
                     core::mem::replace(&mut *old_slot.mt_folded.get(), SlotMtFolded::new());
+                reset_arena_superblock_magazines_for_slot(reentry_slot_index(old_slot));
                 *dst.segment_local.get() = core::mem::replace(
                     &mut *old_slot.segment_local.get(),
                     SegmentLocalState::new(),
@@ -6284,10 +7399,6 @@ fn ensure_fallback_slot(idx: usize) -> Option<&'static FallbackAllocSlot> {
     // SAFETY: `start..end` is promoted RW in our immortal demand-zero slab.
     Some(unsafe { &*((base + start) as *const FallbackAllocSlot) })
 }
-static FALLBACK_ALLOC_PTRS: DemandZeroArray<AtomicUsize, FALLBACK_ALLOC_TABLE_SLOTS> =
-    DemandZeroArray::new();
-static FALLBACK_ALLOC_SIZES: DemandZeroArray<AtomicUsize, FALLBACK_ALLOC_TABLE_SLOTS> =
-    DemandZeroArray::new();
 /// Reader-writer spin lock over the fallback table: the low bits count
 /// readers, `FALLBACK_TABLE_WRITER` marks the exclusive holder and
 /// `FALLBACK_TABLE_WRITER_WAITING` stops new readers so a writer (malloc /
@@ -6591,17 +7702,6 @@ unsafe fn fallback_insert_sized_index_unlocked(key: usize, size: usize) -> Optio
         return Some(reusable_idx);
     }
     None
-}
-
-/// Prepare both halves before publishing a live key. Failed page commits leave
-/// the old entry untouched; readers never see a key with inaccessible metadata.
-fn fallback_publish_entry(index: usize, key: usize, size: usize) -> Option<usize> {
-    let ptr_slot = FALLBACK_ALLOC_PTRS.get(index)?;
-    let size_slot = FALLBACK_ALLOC_SIZES.get(index)?;
-    publish_fallback_range(key, size);
-    size_slot.store(size, Ordering::Relaxed);
-    ptr_slot.store(key, Ordering::Release);
-    Some(index)
 }
 
 fn fallback_insert_sized(ptr: *mut c_void, size: usize) {
@@ -7334,6 +8434,11 @@ impl StringMembraneSlot {
     }
 
     #[inline(always)]
+    pub(crate) fn tls_cache_ptr_slot(self) -> &'static AtomicUsize {
+        &self.0.tls_cache_ptr
+    }
+
+    #[inline(always)]
     pub(crate) fn record_fast_pcc_decision(self, packed: u16) {
         let next = self
             .0
@@ -7341,9 +8446,7 @@ impl StringMembraneSlot {
             .load(Ordering::Relaxed)
             .wrapping_add(1);
         self.0.fast_pcc_decisions.store(next, Ordering::Relaxed);
-        if self.0.last_fast_pcc_packed.load(Ordering::Relaxed) != packed {
-            self.0.last_fast_pcc_packed.store(packed, Ordering::Relaxed);
-        }
+        self.0.last_fast_pcc_packed.store(packed, Ordering::Relaxed);
     }
 }
 
@@ -7392,6 +8495,8 @@ pub(crate) fn clear_current_thread_exit_slot_state() {
         slot.signal_handler_sp.store(0, Ordering::Relaxed);
         slot.last_fast_pcc_packed.store(0, Ordering::Relaxed);
         slot.wide_io_depth.store(0, Ordering::Relaxed);
+        #[cfg(not(feature = "owned-tls-cache"))]
+        slot.tls_cache_ptr.store(0, Ordering::Release);
         if let Some(key) = current_thread_key() {
             let _ = KEY_SLOT_DIR[key_slot_dir_index(key)].compare_exchange(
                 slot as *const AllocatorReentrySlot as usize,
@@ -8044,7 +9149,11 @@ fn stage_index(ordering: &[CheckStage; 7], stage: CheckStage) -> usize {
 #[inline]
 fn allocator_stage_context(addr_hint: usize) -> (bool, bool, [CheckStage; 7]) {
     let aligned = (addr_hint & 0x7) == 0;
-    let recent_page = addr_hint != 0 && check_ownership(addr_hint);
+    // In deployed builds, `runtime_policy::check_ordering(ApiFamily::Allocator, ..)`
+    // unconditionally returns `PASSTHROUGH_ORDERING` and `note_check_order_outcome`
+    // is a no-op; avoid running a redundant Bloom + PageOracle `check_ownership`
+    // probe on every hardened `free` solely to discard `recent_page`.
+    let recent_page = cfg!(test) && addr_hint != 0 && check_ownership(addr_hint);
     let ordering = runtime_policy::check_ordering(ApiFamily::Allocator, aligned, recent_page);
     (aligned, recent_page, ordering)
 }
@@ -8346,8 +9455,131 @@ fn resolve_pair_uncached_or_unknown_in_guarded_string(
     )
 }
 
+/// Slot-accelerated variant of [`known_remaining_pair_fast_in_guarded_string`]
+/// that bypasses `_dl_tlsdesc_return` via the thread's already-resolved reentry slot.
+#[cfg(not(feature = "owned-tls-cache"))]
+#[inline(always)]
+pub(crate) fn known_remaining_pair_fast_for_slot(
+    slot: StringMembraneSlot,
+    lhs: usize,
+    rhs: usize,
+) -> (KnownRemaining, KnownRemaining) {
+    known_remaining_pair_fast_inner_for_slot(slot, lhs, rhs, false, 0)
+}
+
+/// Slot-accelerated variant of [`known_remaining_write_pair_fast_in_guarded_string`].
+#[cfg(not(feature = "owned-tls-cache"))]
+#[inline(always)]
+pub(crate) fn known_remaining_write_pair_fast_for_slot(
+    slot: StringMembraneSlot,
+    dst: usize,
+    src: usize,
+    write_len: usize,
+) -> (KnownRemaining, KnownRemaining) {
+    known_remaining_pair_fast_inner_for_slot(slot, dst, src, true, write_len)
+}
+
+/// Hardened-mode slot-accelerated pair lookup for callers that already proved
+/// `FAST_STRING_PCC_READY == FAST_STRING_PCC_HARDENED`, skipping redundant
+/// `strict_passthrough_active()` and `safety_level()` atomic checks.
+#[cfg(not(feature = "owned-tls-cache"))]
+#[inline(always)]
+pub(crate) fn known_remaining_pair_hardened_fast_for_slot(
+    slot: StringMembraneSlot,
+    lhs: usize,
+    rhs: usize,
+) -> (KnownRemaining, KnownRemaining) {
+    known_remaining_pair_hardened_inner_for_slot::<false>(slot, lhs, rhs, 0)
+}
+
+/// Write variant of [`known_remaining_pair_hardened_fast_for_slot`].
+#[cfg(not(feature = "owned-tls-cache"))]
+#[inline(always)]
+pub(crate) fn known_remaining_write_pair_hardened_fast_for_slot(
+    slot: StringMembraneSlot,
+    dst: usize,
+    src: usize,
+    write_len: usize,
+) -> (KnownRemaining, KnownRemaining) {
+    known_remaining_pair_hardened_inner_for_slot::<true>(slot, dst, src, write_len)
+}
+
+#[cfg(not(feature = "owned-tls-cache"))]
+#[inline(always)]
+fn known_remaining_pair_hardened_inner_for_slot<const LHS_IS_WRITE: bool>(
+    slot: StringMembraneSlot,
+    lhs: usize,
+    rhs: usize,
+    write_len: usize,
+) -> (KnownRemaining, KnownRemaining) {
+    if let Some(pipeline) = crate::membrane_state::ready_pipeline() {
+        let cache_slot = slot.tls_cache_ptr_slot();
+        let (lhs_cached, rhs_cached) = if LHS_IS_WRITE {
+            pipeline.try_validate_cached_write_remaining_pair_hardened_for_slot(
+                cache_slot, lhs, rhs, write_len,
+            )
+        } else {
+            pipeline.try_validate_cached_remaining_pair_hardened_for_slot(cache_slot, lhs, rhs)
+        };
+        if (lhs_cached.is_known_bound() || (lhs_cached.is_hit() && !non_arena_may_contain(lhs)))
+            && (rhs_cached.is_known_bound() || (rhs_cached.is_hit() && !non_arena_may_contain(rhs)))
+        {
+            return (
+                KnownRemaining(lhs_cached.raw()),
+                KnownRemaining(rhs_cached.raw()),
+            );
+        }
+        return resolve_pair_uncached_or_unknown_in_guarded_string(
+            lhs, lhs_cached, rhs, rhs_cached, pipeline,
+        );
+    }
+    (
+        KnownRemaining::from_option(known_remaining(lhs)),
+        KnownRemaining::from_option(known_remaining(rhs)),
+    )
+}
+
+#[cfg(not(feature = "owned-tls-cache"))]
+#[inline(always)]
+fn known_remaining_pair_fast_inner_for_slot(
+    slot: StringMembraneSlot,
+    lhs: usize,
+    rhs: usize,
+    lhs_is_write: bool,
+    write_len: usize,
+) -> (KnownRemaining, KnownRemaining) {
+    if !runtime_policy::strict_passthrough_active()
+        && !(cfg!(test) && runtime_policy::proof_carried_pointer_validation_active())
+        && let Some(pipeline) = crate::membrane_state::ready_pipeline()
+    {
+        let cache_slot = slot.tls_cache_ptr_slot();
+        let (lhs_cached, rhs_cached) = if lhs_is_write {
+            pipeline
+                .try_validate_cached_write_remaining_pair_for_slot(cache_slot, lhs, rhs, write_len)
+        } else {
+            pipeline.try_validate_cached_remaining_pair_for_slot(cache_slot, lhs, rhs)
+        };
+        if (lhs_cached.is_known_bound() || (lhs_cached.is_hit() && !non_arena_may_contain(lhs)))
+            && (rhs_cached.is_known_bound() || (rhs_cached.is_hit() && !non_arena_may_contain(rhs)))
+        {
+            return (
+                KnownRemaining(lhs_cached.raw()),
+                KnownRemaining(rhs_cached.raw()),
+            );
+        }
+        return resolve_pair_uncached_or_unknown_in_guarded_string(
+            lhs, lhs_cached, rhs, rhs_cached, pipeline,
+        );
+    }
+    (
+        KnownRemaining::from_option(known_remaining(lhs)),
+        KnownRemaining::from_option(known_remaining(rhs)),
+    )
+}
+
 /// Fast single-register remaining-bytes lookup for two pointers in a caller that
 /// has already entered `enter_string_membrane_guard`.
+#[cfg_attr(not(feature = "owned-tls-cache"), allow(dead_code))]
 #[inline(always)]
 pub(crate) fn known_remaining_pair_fast_in_guarded_string(
     lhs: usize,
@@ -8358,6 +9590,7 @@ pub(crate) fn known_remaining_pair_fast_in_guarded_string(
 
 /// Fast single-register remaining-bytes lookup for `(dst, src)` where `dst` is
 /// a guarded write destination of `write_len` bytes.
+#[cfg_attr(not(feature = "owned-tls-cache"), allow(dead_code))]
 #[inline(always)]
 pub(crate) fn known_remaining_write_pair_fast_in_guarded_string(
     dst: usize,
@@ -8367,6 +9600,7 @@ pub(crate) fn known_remaining_write_pair_fast_in_guarded_string(
     known_remaining_pair_fast_inner_in_guarded_string(dst, src, true, write_len)
 }
 
+#[cfg_attr(not(feature = "owned-tls-cache"), allow(dead_code))]
 #[inline(always)]
 fn known_remaining_pair_fast_inner_in_guarded_string(
     lhs: usize,
@@ -8445,6 +9679,27 @@ fn known_remaining_uncached_in_guarded_string(
                 })
                 .or_else(|| fallback_remaining(addr))
         })
+}
+
+/// Lock-free, allocation-free, syscall-free known-bounds lookup safe to invoke
+/// inside an asynchronous signal handler in hardened mode even if the signal
+/// interrupted an active `malloc`/`free` or `ValidationPipeline::validate`.
+///
+/// Never acquires a blocking mutex/rwlock, never allocates, never mutates
+/// `TLS_CACHE`, and never consults `runtime_math`.
+#[inline]
+pub(crate) fn known_remaining_async_signal_safe(addr: usize) -> Option<usize> {
+    if addr == 0 {
+        return Some(0);
+    }
+    if let Some(rem) = segment_remaining(addr) {
+        return Some(rem);
+    }
+    if let Some(rem) = bump_mmap_remaining(addr) {
+        return Some(rem);
+    }
+    crate::membrane_state::ready_pipeline()
+        .and_then(|pipeline| pipeline.remaining_async_signal_safe(addr))
 }
 
 pub(crate) fn known_remaining(addr: usize) -> Option<usize> {
@@ -8794,6 +10049,47 @@ unsafe fn malloc_strict_pcc_path(slot: &'static AllocatorReentrySlot, req: usize
 
 #[inline(never)]
 unsafe fn malloc_membrane_path(reentry_guard: &AllocatorReentryGuard, req: usize) -> *mut c_void {
+    #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+    if runtime_policy::fast_allocator_pcc_hardened_ready() {
+        let _signal_guard =
+            enter_signal_critical_section(SignalCriticalSectionKind::MallocArenaLockAcquire);
+        StringMembraneSlot(reentry_guard.slot).record_fast_pcc_decision(
+            runtime_policy::fast_allocator_pcc_packed_hardened(
+                runtime_policy::FFI_PCC_MALLOC_INDEX,
+            ),
+        );
+        let out: *mut c_void = match crate::membrane_state::try_global_pipeline() {
+            Some(pipeline) => match pipeline.allocate(req) {
+                Some(ptr) => ptr.cast(),
+                None => host_alloc_result(std::ptr::null_mut()),
+            },
+            None => {
+                let out = unsafe { native_libc_malloc(req) };
+                let out = unsafe { register_fallback_allocation(None, out, req) };
+                bump_path_counter(&NONSTRICT_PATH_ALLOCS);
+                out
+            }
+        };
+        if !out.is_null() {
+            bump_path_counter(&NONSTRICT_PATH_ALLOCS);
+            record_alloc_stats(Some(reentry_guard.slot), req);
+            if req <= MAX_SMALL_SIZE
+                && (SIZE_CLASS_OBSERVE_TICKS.fetch_add(1, Ordering::Relaxed) & 63) == 0
+                && let Some(class_index) = small_bin_index(req)
+            {
+                runtime_policy::observe_size_class_mapping(req, bin_size(class_index.get()), true);
+            }
+        } else {
+            runtime_policy::observe(
+                ApiFamily::Allocator,
+                frankenlibc_membrane::ValidationProfile::Fast,
+                runtime_policy::scaled_cost(8, req),
+                true,
+            );
+        }
+        return out;
+    }
+
     let _trace_scope = runtime_policy::entrypoint_scope("malloc");
     let _signal_guard =
         enter_signal_critical_section(SignalCriticalSectionKind::MallocArenaLockAcquire);
@@ -8953,8 +10249,7 @@ pub unsafe extern "C" fn free(ptr: *mut c_void) {
                         // SAFETY: `slot.allocator_depth == 1` grants exclusive ownership of `slot.segment_local`.
                         let mag =
                             unsafe { &mut (*slot.segment_local.get()).magazines[class_index] };
-                        let mag_len = mag.len;
-                        if mag_len >= SEGMENT_MAGAZINE_CAPACITY {
+                        if !mag.push(SegmentMagazineEntry(packed_entry)) {
                             unsafe {
                                 finish_free_magazine_flush_and_stats(
                                     slot,
@@ -8966,8 +10261,6 @@ pub unsafe extern "C" fn free(ptr: *mut c_void) {
                             }
                             return;
                         }
-                        mag.entries[mag_len] = SegmentMagazineEntry(packed_entry);
-                        mag.len = mag_len + 1;
                         // SAFETY: transfers ownership of `slot.allocator_depth == 1`.
                         unsafe {
                             record_strict_fast_free_stats_and_finish(
@@ -9230,6 +10523,74 @@ unsafe fn free_membrane_path(
     reentry_guard: &AllocatorReentryGuard,
     ptr: *mut c_void,
 ) -> Option<(HealingAction, Option<&'static str>)> {
+    #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+    if runtime_policy::fast_allocator_pcc_hardened_ready() {
+        let _signal_guard =
+            enter_signal_critical_section(SignalCriticalSectionKind::MallocFastbinMutation);
+        if ptr.is_null() {
+            return None;
+        }
+        StringMembraneSlot(reentry_guard.slot).record_fast_pcc_decision(
+            runtime_policy::fast_allocator_pcc_packed_hardened(runtime_policy::FFI_PCC_FREE_INDEX),
+        );
+        let Some(pipeline) = crate::membrane_state::try_global_pipeline() else {
+            let _ = fallback_remove(ptr);
+            unsafe { native_libc_free_host_only(reentry_guard.slot, ptr) };
+            return None;
+        };
+        let (result, freed_size) = pipeline.free_with_size(ptr.cast());
+        let known_size = (freed_size != 0).then_some(freed_size);
+        let mut adverse = false;
+        let mut heal = None;
+        let mut corruption = None;
+        match result {
+            FreeResult::Freed => {
+                if let Some(size) = known_size {
+                    record_free_stats(Some(reentry_guard.slot), size);
+                }
+            }
+            FreeResult::FreedWithCanaryCorruption | FreeResult::FreedWithFingerprintCorruption => {
+                adverse = true;
+                corruption = Some(if result == FreeResult::FreedWithFingerprintCorruption {
+                    "header_fingerprint"
+                } else {
+                    "trailing_canary"
+                });
+                if let Some(size) = known_size {
+                    record_free_stats(Some(reentry_guard.slot), size);
+                }
+                heal = Some(HealingAction::ClampSize {
+                    requested: known_size.unwrap_or(1),
+                    clamped: 0,
+                });
+            }
+            FreeResult::DoubleFree => {
+                adverse = true;
+                heal = Some(HealingAction::IgnoreDoubleFree);
+            }
+            FreeResult::ForeignPointer => {
+                if fallback_remove(ptr) {
+                    unsafe { native_libc_free_host_only(reentry_guard.slot, ptr) };
+                } else {
+                    adverse = true;
+                    heal = Some(HealingAction::IgnoreForeignFree);
+                }
+            }
+            FreeResult::InvalidPointer => {
+                adverse = true;
+            }
+        }
+        if adverse {
+            runtime_policy::observe(
+                ApiFamily::Allocator,
+                frankenlibc_membrane::ValidationProfile::Fast,
+                20,
+                true,
+            );
+        }
+        return heal.map(|action| (action, corruption));
+    }
+
     let _trace_scope = runtime_policy::entrypoint_scope("free");
     let _signal_guard =
         enter_signal_critical_section(SignalCriticalSectionKind::MallocFastbinMutation);
@@ -10491,6 +11852,8 @@ pub unsafe extern "C" fn malloc_usable_size(ptr: *mut c_void) -> usize {
 /// compatibility stub that returns 1.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn malloc_trim(_pad: usize) -> c_int {
+    // SAFETY: releases only idle cached large mmap blocks owned by our arena cache.
+    let _ = unsafe { arena_large_cache_purge() };
     1
 }
 

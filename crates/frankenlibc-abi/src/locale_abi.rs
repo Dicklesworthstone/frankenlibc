@@ -472,6 +472,7 @@ pub(crate) fn wide_ctype() -> WideCtype {
 /// Null/unknown handles retain the existing current-locale fallback; POSIX does
 /// not define those inputs (or LC_GLOBAL_LOCALE) for the wide `_l` functions.
 #[inline]
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn handle_wide_ctype(handle: LocaleT) -> WideCtype {
     if handle.is_null() {
         return wide_ctype();
@@ -1197,6 +1198,7 @@ pub(crate) fn named_time_locale() -> Option<frankenlibc_core::time::TimeLocale<'
 /// Retain the active monetary category independently of localeconv's mutable
 /// result object. C monetary formatting falls back to LC_NUMERIC's radix;
 /// None identifies the unchanged C/POSIX fast path with a dot radix.
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn monetary_format_locale()
 -> Option<frankenlibc_core::locale::strfmon::MonetaryLocale<'static>> {
     use frankenlibc_core::locale::strfmon::MonetaryLocale;

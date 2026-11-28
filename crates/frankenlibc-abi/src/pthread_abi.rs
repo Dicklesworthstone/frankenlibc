@@ -13,16 +13,22 @@ use std::cell::{Cell, UnsafeCell};
 use std::ffi::{c_int, c_void};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
+#[cfg(not(feature = "standalone"))]
+use std::sync::OnceLock;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
+#[cfg(not(feature = "standalone"))]
 use frankenlibc_core::elf::Elf64Header;
+#[cfg(not(feature = "standalone"))]
 use frankenlibc_core::elf::section::{SectionType, parse_section_headers};
+#[cfg(not(feature = "standalone"))]
 use frankenlibc_core::elf::symbol::{get_string, parse_symbols};
 use frankenlibc_core::pthread::thread::{
-    CancellationWait, ThreadStartup, current_cancellation_wait as core_current_cancellation_wait,
+    CLONE_SETTLS, CancellationWait, OwnedThreadTls, ThreadStartup,
+    current_cancellation_wait as core_current_cancellation_wait,
     current_thread_handle as core_current_thread_handle, maybe_exit_process_as_last_native_thread,
     prepare_thread_with_startup as core_prepare_thread_with_startup,
     request_cancellation_with_info as core_request_cancellation_with_info,
@@ -60,7 +66,6 @@ use crate::errno_abi::set_abi_errno;
 use crate::host_resolve::{
     host_pthread_cancel_raw as resolved_thread_cancel_raw,
     host_pthread_clockjoin_np_raw as resolved_thread_clockjoin_np_raw,
-    host_pthread_condattr_getclock_raw as resolved_thread_condattr_getclock_raw,
     host_pthread_create_raw as resolved_thread_create_raw,
     host_pthread_detach_raw as resolved_thread_detach_raw,
     host_pthread_exit_raw as resolved_thread_exit_raw,
@@ -408,10 +413,15 @@ fn with_owned_pthread_tls<R>(f: impl FnOnce(&mut PthreadTlsState) -> R) -> R {
     PTHREAD_OWNED_TLS.with(f)
 }
 
+#[cold]
+#[inline(never)]
+fn pthread_tls_access_active_slow() -> bool {
+    PTHREAD_OWNED_TLS.is_accessed_by_current_thread()
+}
+
 #[inline(always)]
 pub(crate) fn pthread_tls_access_active() -> bool {
-    PTHREAD_TLS_ACCESS_DEPTH.load(Ordering::Relaxed) != 0
-        && PTHREAD_OWNED_TLS.is_accessed_by_current_thread()
+    PTHREAD_TLS_ACCESS_DEPTH.load(Ordering::Relaxed) != 0 && pthread_tls_access_active_slow()
 }
 
 #[cfg(not(feature = "owned-tls-cache"))]
@@ -1194,6 +1204,7 @@ pub(crate) fn reset_threading_policy_in_fork_child() -> u64 {
         MAIN_THREAD_TCB_VAL.store(0, Ordering::Release);
     }
     crate::signal_abi::reset_native_sigcancel_state_in_fork_child();
+    crate::signal_abi::reset_signal_slots_in_fork_child();
     // Only the calling thread survives `fork()` and becomes the child's main
     // thread (tid == child pid). Keep `MAIN_THREAD_FL_NAME` synced to the
     // surviving thread's preserved `pthread_self()` identity (or 0 if none was
@@ -1777,7 +1788,7 @@ pub(crate) fn native_pthread_self() -> libc::pthread_t {
                 return MAIN_THREAD_TCB_VAL.load(Ordering::Relaxed) as libc::pthread_t;
             }
         }
-        return native_pthread_self_mt_or_slow();
+        native_pthread_self_mt_or_slow()
     }
     #[cfg(not(all(
         target_arch = "x86_64",
@@ -2610,6 +2621,384 @@ fn futex_wait_timed_private(
     futex_wait_timed(word, expected, abstime, true)
 }
 
+#[cfg(all(
+    not(feature = "standalone"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod native_settls {
+    use super::*;
+
+    type DlAllocateTls = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type DlDeallocateTls = unsafe extern "C" fn(*mut c_void, u8);
+    type HostCallTlsDtors = unsafe extern "C" fn();
+
+    const UNAVAILABLE: usize = 1;
+
+    static HOST_DL_ALLOCATE_TLS: AtomicUsize = AtomicUsize::new(0);
+    static HOST_DL_DEALLOCATE_TLS: AtomicUsize = AtomicUsize::new(0);
+    static HOST_CALL_TLS_DTORS: AtomicUsize = AtomicUsize::new(0);
+
+    // 0 = uninitialized, 1 = unavailable, 2 = ready
+    static HOST_RSEQ_STATE: AtomicU32 = AtomicU32::new(0);
+    static HOST_RSEQ_OFFSET: AtomicUsize = AtomicUsize::new(0);
+    static HOST_RSEQ_SIZE: AtomicU32 = AtomicU32::new(0);
+
+    fn resolve_loader_cached(slot: &AtomicUsize, symbol: &str) -> Option<usize> {
+        let cached = slot.load(Ordering::Acquire);
+        if cached == UNAVAILABLE {
+            return None;
+        }
+        if cached != 0 {
+            return Some(cached);
+        }
+        let resolved =
+            crate::host_resolve::resolve_loader_symbol_raw(symbol).unwrap_or(UNAVAILABLE);
+        let _ = slot.compare_exchange(0, resolved, Ordering::AcqRel, Ordering::Acquire);
+        let final_val = slot.load(Ordering::Acquire);
+        (final_val != 0 && final_val != UNAVAILABLE).then_some(final_val)
+    }
+
+    fn resolve_host_call_tls_dtors() -> Option<usize> {
+        let cached = HOST_CALL_TLS_DTORS.load(Ordering::Acquire);
+        if cached == UNAVAILABLE {
+            return None;
+        }
+        if cached != 0 {
+            return Some(cached);
+        }
+        let resolved =
+            crate::host_resolve::resolve_host_symbol_raw("__call_tls_dtors").unwrap_or(UNAVAILABLE);
+        let _ =
+            HOST_CALL_TLS_DTORS.compare_exchange(0, resolved, Ordering::AcqRel, Ordering::Acquire);
+        let final_val = HOST_CALL_TLS_DTORS.load(Ordering::Acquire);
+        (final_val != 0 && final_val != UNAVAILABLE).then_some(final_val)
+    }
+
+    fn resolve_host_rseq_info() -> Option<(isize, u32)> {
+        match HOST_RSEQ_STATE.load(Ordering::Acquire) {
+            2 => {
+                return Some((
+                    HOST_RSEQ_OFFSET.load(Ordering::Relaxed) as isize,
+                    HOST_RSEQ_SIZE.load(Ordering::Relaxed),
+                ));
+            }
+            1 => return None,
+            _ => {}
+        }
+        let off_addr = crate::host_resolve::resolve_loader_symbol_raw("__rseq_offset")
+            .or_else(|| crate::host_resolve::resolve_host_symbol_raw("__rseq_offset"));
+        let size_addr = crate::host_resolve::resolve_loader_symbol_raw("__rseq_size")
+            .or_else(|| crate::host_resolve::resolve_host_symbol_raw("__rseq_size"));
+        if let (Some(off_addr), Some(size_addr)) = (off_addr, size_addr) {
+            // SAFETY: `__rseq_offset` (`ptrdiff_t`) and `__rseq_size` (`unsigned int`)
+            // are read-only process-lifetime ABI globals exported by ld.so / libc.so.6.
+            let offset = unsafe { *(off_addr as *const isize) };
+            let size = unsafe { *(size_addr as *const u32) };
+            if size >= 8 {
+                HOST_RSEQ_OFFSET.store(offset as usize, Ordering::Relaxed);
+                HOST_RSEQ_SIZE.store(size, Ordering::Relaxed);
+                HOST_RSEQ_STATE.store(2, Ordering::Release);
+                return Some((offset, size));
+            }
+        }
+        HOST_RSEQ_STATE.store(1, Ordering::Release);
+        None
+    }
+
+    fn drain_host_owned_tls_dtors() {
+        let addr = HOST_CALL_TLS_DTORS.load(Ordering::Acquire);
+        if addr == 0 || addr == UNAVAILABLE {
+            return;
+        }
+        // SAFETY: `addr` is host glibc's `__call_tls_dtors` entry point; on a
+        // `CLONE_SETTLS` thread with its own `_dl_allocate_tls` TCB, this drains
+        // only this thread's private `%fs:tls_dtor_list` (no-op when empty).
+        let drain: HostCallTlsDtors = unsafe { std::mem::transmute(addr) };
+        unsafe { drain() };
+    }
+
+    #[allow(unsafe_code)]
+    unsafe fn reclaim_interpose_tls(tcb_addr: usize) {
+        if tcb_addr == 0 {
+            return;
+        }
+        let Some(dealloc_addr) =
+            resolve_loader_cached(&HOST_DL_DEALLOCATE_TLS, "_dl_deallocate_tls")
+        else {
+            return;
+        };
+        let saved_errno = unsafe { std::ptr::read_volatile(crate::errno_abi::__errno_location()) };
+        // SAFETY: `tcb_addr` was allocated by `_dl_allocate_tls(NULL)` and the
+        // owning thread has exited (`CLONE_CHILD_CLEARTID` cleared `tid` to 0).
+        // Passing `dealloc_tcb = 1` frees dynamic DTV blocks, the DTV, and the TCB.
+        let dealloc: DlDeallocateTls = unsafe { std::mem::transmute(dealloc_addr) };
+        unsafe { dealloc(tcb_addr as *mut c_void, 1) };
+        unsafe { set_abi_errno(saved_errno) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    unsafe fn initialize_tcb_header(tcb: usize) {
+        let sysinfo: usize;
+        let stack_guard: usize;
+        let pointer_guard: usize;
+        let feature_1: u32;
+        // SAFETY: reading the creating thread's `%fs:0x20/0x28/0x30/0x48` copies
+        // the process-wide `sysinfo`, stack canary (`stack_guard`),
+        // `PTR_MANGLE` key (`pointer_guard`), and CET `feature_1` flags into
+        // the new `tcbhead_t`, matching glibc's `pthread_create`.
+        unsafe {
+            core::arch::asm!(
+                "mov {sysinfo}, qword ptr fs:[0x20]",
+                "mov {stack_guard}, qword ptr fs:[0x28]",
+                "mov {pointer_guard}, qword ptr fs:[0x30]",
+                "mov {feature_1:e}, dword ptr fs:[0x48]",
+                sysinfo = out(reg) sysinfo,
+                stack_guard = out(reg) stack_guard,
+                pointer_guard = out(reg) pointer_guard,
+                feature_1 = out(reg) feature_1,
+                options(nostack, preserves_flags, readonly)
+            );
+            // x86_64 `tcbhead_t` layout (leaving `+0x08 dtv` untouched as set by
+            // `_dl_allocate_tls`):
+            (tcb as *mut usize).write(tcb); // +0x00 tcb self-pointer
+            ((tcb + 0x10) as *mut usize).write(tcb); // +0x10 self (THREAD_SELF)
+            ((tcb + 0x18) as *mut i32).write(1); // +0x18 multiple_threads = 1
+            ((tcb + 0x1c) as *mut i32).write(0); // +0x1c gscope_flag = 0
+            ((tcb + 0x20) as *mut usize).write(sysinfo);
+            ((tcb + 0x28) as *mut usize).write(stack_guard);
+            ((tcb + 0x30) as *mut usize).write(pointer_guard);
+            ((tcb + 0x48) as *mut u32).write(feature_1);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    unsafe fn initialize_tcb_header(_tcb: usize) {
+        // On AArch64 Variant I, `_dl_allocate_tls(NULL)` already returns the
+        // `TPIDR_EL0` `tcbhead_t` pointer with `+0x00 dtv` populated and all
+        // static TLS modules initialized at positive offsets `[+0x10 ..)`.
+    }
+
+    struct SavedErrnoGuard(c_int);
+
+    impl SavedErrnoGuard {
+        #[inline]
+        fn capture() -> Self {
+            Self(unsafe { std::ptr::read_volatile(crate::errno_abi::__errno_location()) })
+        }
+    }
+
+    impl Drop for SavedErrnoGuard {
+        #[inline]
+        fn drop(&mut self) {
+            unsafe { set_abi_errno(self.0) };
+        }
+    }
+
+    /// Allocate a glibc-compatible owned TCB + static `PT_TLS` + DTV block for
+    /// `clone(CLONE_SETTLS)` on x86_64 and aarch64 in interpose mode.
+    #[allow(unsafe_code)]
+    pub(super) fn allocate() -> Option<OwnedThreadTls> {
+        debug_assert_ne!(CLONE_SETTLS, 0);
+        let _errno_guard = SavedErrnoGuard::capture();
+        let alloc_addr = resolve_loader_cached(&HOST_DL_ALLOCATE_TLS, "_dl_allocate_tls")?;
+        let _dealloc_addr = resolve_loader_cached(&HOST_DL_DEALLOCATE_TLS, "_dl_deallocate_tls")?;
+        if resolve_host_call_tls_dtors().is_some() {
+            frankenlibc_core::pthread::tls::install_native_owned_tls_drain_hook(
+                drain_host_owned_tls_dtors,
+            );
+        }
+        let rseq_info = resolve_host_rseq_info();
+        // SAFETY: `_dl_allocate_tls(NULL)` allocates and initializes the exact
+        // aligned static TLS block, `struct pthread` prefix/suffix, and DTV for
+        // every loaded ELF DSO in this process.
+        let alloc: DlAllocateTls = unsafe { std::mem::transmute(alloc_addr) };
+        let tcb = unsafe { alloc(std::ptr::null_mut()) } as usize;
+        if tcb == 0 {
+            return None;
+        }
+        unsafe { initialize_tcb_header(tcb) };
+        if let Some((rseq_offset, rseq_size)) = rseq_info
+            && rseq_size >= 8
+        {
+            // `_dl_allocate_tls` zeroes `.tbss`, which would leave `rseq.cpu_id`
+            // as `0` (CPU 0). Initialize `cpu_id = RSEQ_CPU_ID_UNINITIALIZED (-1)`
+            // so `sched_getcpu()` and `unistd_abi::rseq_cpu_id()` cleanly take
+            // the vDSO/syscall path without stale CPU-0 reads.
+            let cpu_id_ptr = (tcb as isize).wrapping_add(rseq_offset).wrapping_add(4) as *mut i32;
+            unsafe { cpu_id_ptr.write(-1) };
+        }
+        Some(OwnedThreadTls {
+            tp: tcb,
+            reclaim: reclaim_interpose_tls,
+            reclaim_arg: tcb,
+        })
+    }
+}
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod native_settls {
+    use super::*;
+    use frankenlibc_core::pthread::thread::{
+        MAX_STATIC_TLS_MODULES, StaticTlsModule, TlsVariant, allocate_standalone_thread_tls,
+    };
+
+    /// Allocate a standalone owned TCB + static `PT_TLS` + DTV block via raw
+    /// `mmap` for `clone(CLONE_SETTLS)` on x86_64 (Variant II) and aarch64
+    /// (Variant I) with zero host loader dependency.
+    #[allow(unsafe_code)]
+    pub(super) fn allocate() -> Option<OwnedThreadTls> {
+        debug_assert_ne!(CLONE_SETTLS, 0);
+        let mut modules = [StaticTlsModule {
+            modid: 0,
+            image: std::ptr::null(),
+            filesz: 0,
+            memsz: 0,
+            align: 1,
+        }; MAX_STATIC_TLS_MODULES];
+        let mut count = 0usize;
+
+        let mut push_object_tls = |base: usize, phdrs: &[libc::Elf64_Phdr]| {
+            if count >= MAX_STATIC_TLS_MODULES {
+                return;
+            }
+            for header in phdrs {
+                if header.p_type == libc::PT_TLS && header.p_memsz > 0 {
+                    let image = if header.p_filesz > 0 {
+                        base.wrapping_add(header.p_vaddr as usize) as *const u8
+                    } else {
+                        std::ptr::null()
+                    };
+                    modules[count] = StaticTlsModule {
+                        modid: count + 1,
+                        image,
+                        filesz: header.p_filesz as usize,
+                        memsz: header.p_memsz as usize,
+                        align: (header.p_align as usize).max(1),
+                    };
+                    count += 1;
+                    break;
+                }
+            }
+        };
+
+        let objects = crate::dlfcn_abi::standalone_phdr_objects();
+        if !objects.is_empty() {
+            let self_addr = allocate as *const () as usize;
+            let self_idx = objects.iter().position(|obj| {
+                obj.phdrs.iter().any(|p| {
+                    p.p_type == libc::PT_LOAD
+                        && p.p_memsz > 0
+                        && usize::try_from(p.p_vaddr)
+                            .ok()
+                            .and_then(|v| obj.base.checked_add(v))
+                            .is_some_and(|start| {
+                                usize::try_from(p.p_memsz)
+                                    .ok()
+                                    .and_then(|sz| start.checked_add(sz))
+                                    .is_some_and(|end| start <= self_addr && self_addr < end)
+                            })
+                })
+            });
+            // Match ld.so static TLS ordering:
+            //   1. Main executable (if it has PT_TLS),
+            //   2. FrankenLibC's own shared object (libfrankenlibc_replace.so),
+            //   3. Any other loaded DSOs carrying PT_TLS.
+            let mut visited = [false; 256];
+            if let Some(first) = objects.first()
+                && first.name == [0]
+            {
+                push_object_tls(first.base, &first.phdrs);
+                visited[0] = true;
+            }
+            if let Some(idx) = self_idx
+                && idx < visited.len()
+                && !visited[idx]
+            {
+                push_object_tls(objects[idx].base, &objects[idx].phdrs);
+                visited[idx] = true;
+            }
+            for (idx, obj) in objects.iter().enumerate() {
+                if idx < visited.len() && visited[idx] {
+                    continue;
+                }
+                push_object_tls(obj.base, &obj.phdrs);
+            }
+        } else {
+            let phdr =
+                unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHDR) } as usize;
+            let phnum =
+                unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHNUM) } as usize;
+            let phent =
+                unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHENT) } as usize;
+            if phdr != 0
+                && phnum != 0
+                && phnum <= 4096
+                && phent == std::mem::size_of::<libc::Elf64_Phdr>()
+                && phdr.is_multiple_of(std::mem::align_of::<libc::Elf64_Phdr>())
+            {
+                let headers =
+                    unsafe { std::slice::from_raw_parts(phdr as *const libc::Elf64_Phdr, phnum) };
+                let entry = unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_ENTRY) }
+                    as usize;
+                if let Ok(base) =
+                    crate::startup_abi::executable_load_bias(phdr, headers, Some(entry))
+                {
+                    push_object_tls(base, headers);
+                }
+            }
+        }
+
+        let (variant, sysinfo, stack_guard, pointer_guard) = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let sysinfo: usize;
+                let stack_guard: usize;
+                let pointer_guard: usize;
+                unsafe {
+                    core::arch::asm!(
+                        "mov {sysinfo}, qword ptr fs:[0x20]",
+                        "mov {stack_guard}, qword ptr fs:[0x28]",
+                        "mov {pointer_guard}, qword ptr fs:[0x30]",
+                        sysinfo = out(reg) sysinfo,
+                        stack_guard = out(reg) stack_guard,
+                        pointer_guard = out(reg) pointer_guard,
+                        options(nostack, preserves_flags, readonly)
+                    );
+                }
+                (
+                    TlsVariant::Variant2X86_64,
+                    sysinfo,
+                    stack_guard,
+                    pointer_guard,
+                )
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                (TlsVariant::Variant1Aarch64, 0usize, 0usize, 0usize)
+            }
+        };
+
+        let page_size = (unsafe { crate::unistd_abi::getpagesize() } as usize).max(4096);
+        unsafe {
+            allocate_standalone_thread_tls(
+                variant,
+                &modules[..count],
+                page_size,
+                page_size,
+                sysinfo,
+                stack_guard,
+                pointer_guard,
+            )
+            .ok()
+        }
+    }
+}
+
 #[allow(unsafe_code)]
 unsafe fn native_pthread_create(
     thread_out: *mut libc::pthread_t,
@@ -2632,6 +3021,7 @@ unsafe fn native_pthread_create(
     let mut signal_mask = None;
     let mut scheduling = None;
     if !attr.is_null() {
+        #[cfg(not(feature = "standalone"))]
         if let Some(data_ptr) = managed_attr_data_for_host_translation(attr)
             && data_ptr.is_null()
         {
@@ -2741,9 +3131,26 @@ unsafe fn native_pthread_create(
     crate::dlfcn_abi::prepare_native_public_tls_destructors();
     prepare_native_forced_unwind();
 
-    // These threads share this thread's TCB self pointer; stop keying allocator
-    // slots by it before the clone.
-    crate::malloc_abi::note_native_thread_backend();
+    // Allocate an independent TCB + static PT_TLS + DTV block for `CLONE_SETTLS`
+    // so each native worker gets its own `%fs:0` / `TPIDR_EL0` and persistent
+    // `TLS_CACHE`, `CACHED_TID`, `KEY_SLOT_DIR`, and `errno` stay fast and
+    // thread-private. Only fall back to shared-TLS suppression if TCB
+    // allocation is unavailable.
+    let owned_tls = {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            native_settls::allocate()
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            None
+        }
+    };
+    if owned_tls.is_some() {
+        crate::malloc_abi::note_native_settls_thread_backend();
+    } else {
+        crate::malloc_abi::note_native_thread_backend();
+    }
     let stack = if !caller_stack {
         ThreadStack::Allocated {
             size: stack_size,
@@ -2766,6 +3173,7 @@ unsafe fn native_pthread_create(
                 affinity: affinity.as_deref(),
                 signal_mask,
                 scheduling,
+                tls: owned_tls,
             },
         )
     } {
@@ -5362,23 +5770,7 @@ pub unsafe extern "C" fn pthread_cond_init(
         if rc == 0 {
             clock_id
         } else {
-            #[cfg(feature = "standalone")]
-            {
-                return libc::EINVAL;
-            }
-            #[cfg(not(feature = "standalone"))]
-            {
-                let mut host_clock_id: libc::clockid_t = PTHREAD_COND_CLOCK_REALTIME;
-                let Some(host_getclock) = resolved_thread_condattr_getclock_raw() else {
-                    return libc::EINVAL;
-                };
-                let host_rc =
-                    unsafe { host_getclock(attr, &mut host_clock_id as *mut libc::clockid_t) };
-                if host_rc != 0 {
-                    return libc::EINVAL;
-                }
-                host_clock_id
-            }
+            return libc::EINVAL;
         }
     };
     // SAFETY: pointer validated/aligned above and points into caller-owned pthread_cond_t.
@@ -6679,6 +7071,7 @@ fn managed_attr_data_ptr_const(
 /// Import a foreign attribute's public CPU-set representation. An unset GNU
 /// affinity fills even the bytes beyond the kernel mask with ones; an explicit
 /// all-CPU mask instead has a zero tail and must still override inheritance.
+#[cfg(not(feature = "standalone"))]
 unsafe fn host_attr_affinity(
     source: *const libc::pthread_attr_t,
 ) -> Result<Option<(usize, Vec<u8>)>, c_int> {
@@ -6710,6 +7103,7 @@ unsafe fn host_attr_affinity(
     }
 }
 
+#[cfg(not(feature = "standalone"))]
 unsafe fn host_attr_signal_mask(source: *const libc::pthread_attr_t) -> Result<Option<u64>, c_int> {
     let symbol = unsafe { resolve_host_symbol_with_aliases(&[b"pthread_attr_getsigmask_np\0"]) };
     // Hosts predating this GNU extension cannot have set it in their attrs.
@@ -7279,16 +7673,18 @@ pub unsafe extern "C" fn pthread_mutexattr_gettype(
     0
 }
 
-// --- Condvar attributes --- native implementation
+// --- Condvar attributes --- native glibc-compatible ABI implementation
 //
-// pthread_condattr_t is treated as one managed c_int word.
-// Bit 0 stores CLOCK_MONOTONIC vs CLOCK_REALTIME, bit 1 stores pshared.
+// Matches glibc's 4-byte `pthread_condattr_t` bit layout on Linux
+// (`nptl/pthreadP.h`):
+// - bit 0 (0x1): PTHREAD_PROCESS_SHARED (0 = private, 1 = shared)
+// - bit 1 (0x2): clock_id (0 = CLOCK_REALTIME, 1 = CLOCK_MONOTONIC)
+// Default initialized value is 0, so host-glibc-initialized `pthread_condattr_t`
+// objects decode natively without any host call-through.
 
-const CONDATTR_CLOCK_MONOTONIC_BIT: c_int = 1 << 0;
-const CONDATTR_PSHARED_BIT: c_int = 1 << 1;
-const CONDATTR_VALID_BIT: c_int = 1 << 2;
-const CONDATTR_ALLOWED_MASK: c_int =
-    CONDATTR_CLOCK_MONOTONIC_BIT | CONDATTR_PSHARED_BIT | CONDATTR_VALID_BIT;
+const CONDATTR_PSHARED_BIT: c_int = 1 << 0;
+const CONDATTR_CLOCK_MONOTONIC_BIT: c_int = 1 << 1;
+const CONDATTR_ALLOWED_MASK: c_int = CONDATTR_PSHARED_BIT | CONDATTR_CLOCK_MONOTONIC_BIT;
 
 #[inline]
 fn encode_condattr(clock_id: libc::clockid_t, pshared: c_int) -> Option<c_int> {
@@ -7300,21 +7696,17 @@ fn encode_condattr(clock_id: libc::clockid_t, pshared: c_int) -> Option<c_int> {
     }
 
     let mut word = 0;
-    if clock_id == libc::CLOCK_MONOTONIC {
-        word |= CONDATTR_CLOCK_MONOTONIC_BIT;
-    }
     if pshared == libc::PTHREAD_PROCESS_SHARED {
         word |= CONDATTR_PSHARED_BIT;
     }
-    word |= CONDATTR_VALID_BIT;
+    if clock_id == libc::CLOCK_MONOTONIC {
+        word |= CONDATTR_CLOCK_MONOTONIC_BIT;
+    }
     Some(word)
 }
 
 #[inline]
 fn condattr_word_valid(word: c_int) -> bool {
-    if word & CONDATTR_VALID_BIT == 0 {
-        return false;
-    }
     word & !CONDATTR_ALLOWED_MASK == 0
 }
 
@@ -7544,8 +7936,8 @@ fn cancel_async_for_current_thread() -> bool {
 
 #[inline]
 fn current_native_cancellation_wait() -> Option<CancellationWait> {
-    if let Some(wait) = core_current_cancellation_wait() {
-        return Some(wait);
+    if core_current_thread_handle().is_some() {
+        return core_current_cancellation_wait();
     }
     if host_cancellation_thread() {
         return None;

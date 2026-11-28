@@ -129,7 +129,7 @@ const fn u8_to_level(v: u8) -> SafetyLevel {
 #[inline(always)]
 #[must_use]
 pub fn safety_level() -> SafetyLevel {
-    let cached = CACHED_LEVEL.load(Ordering::Relaxed);
+    let cached = CACHED_LEVEL.load(Ordering::Acquire);
 
     // Fast path: already resolved.
     if cached != LEVEL_UNRESOLVED && cached != LEVEL_RESOLVING {
@@ -147,24 +147,31 @@ fn safety_level_slow(cached: u8) -> SafetyLevel {
         return SafetyLevel::Strict;
     }
 
-    // Try to claim the resolution slot.
-    if CACHED_LEVEL
-        .compare_exchange(
-            LEVEL_UNRESOLVED,
-            LEVEL_RESOLVING,
-            Ordering::SeqCst,
-            Ordering::Relaxed,
-        )
-        .is_err()
-    {
-        // Another thread/reentrant call. Return Strict until resolved.
-        let v = CACHED_LEVEL.load(Ordering::Relaxed);
-        return if v != LEVEL_UNRESOLVED && v != LEVEL_RESOLVING {
-            u8_to_level(v)
+    // Try to claim the resolution slot; Acquire on failure directly observes
+    // any concurrent publisher's completed value without a redundant reload.
+    if let Err(actual) = CACHED_LEVEL.compare_exchange(
+        LEVEL_UNRESOLVED,
+        LEVEL_RESOLVING,
+        Ordering::SeqCst,
+        Ordering::Acquire,
+    ) {
+        return if actual != LEVEL_UNRESOLVED && actual != LEVEL_RESOLVING {
+            u8_to_level(actual)
         } else {
             SafetyLevel::Strict
         };
     }
+
+    // Guard against panic/unwind wedging CACHED_LEVEL at LEVEL_RESOLVING forever.
+    struct ResolveGuard(bool);
+    impl Drop for ResolveGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                CACHED_LEVEL.store(LEVEL_UNRESOLVED, Ordering::Release);
+            }
+        }
+    }
+    let mut guard = ResolveGuard(true);
 
     // We own the resolution. Read env var (may trigger reentrant calls to our
     // exported functions like strlen — those will see RESOLVING and return Strict).
@@ -172,6 +179,7 @@ fn safety_level_slow(cached: u8) -> SafetyLevel {
         .map(|v| parse_runtime_mode_env(&v))
         .unwrap_or_default();
     CACHED_LEVEL.store(level_to_u8(level), Ordering::Release);
+    guard.0 = false;
     level
 }
 
@@ -187,7 +195,14 @@ mod tests {
     fn lock_config_for_test() -> std::sync::MutexGuard<'static, ()> {
         super::CONFIG_TEST_LOCK
             .lock()
-            .expect("config test lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    struct RestoreCachedLevel(u8);
+    impl Drop for RestoreCachedLevel {
+        fn drop(&mut self) {
+            CACHED_LEVEL.store(self.0, Ordering::SeqCst);
+        }
     }
 
     #[test]
@@ -238,22 +253,21 @@ mod tests {
 
     #[test]
     fn cached_mode_is_process_sticky_until_cache_reset() {
-        let previous = CACHED_LEVEL.swap(LEVEL_STRICT, Ordering::SeqCst);
+        let _guard = lock_config_for_test();
+        let _restore = RestoreCachedLevel(CACHED_LEVEL.swap(LEVEL_STRICT, Ordering::SeqCst));
         assert_eq!(safety_level(), SafetyLevel::Strict);
         assert_eq!(safety_level(), SafetyLevel::Strict);
 
         CACHED_LEVEL.store(LEVEL_HARDENED, Ordering::SeqCst);
         assert_eq!(safety_level(), SafetyLevel::Hardened);
         assert_eq!(safety_level(), SafetyLevel::Hardened);
-
-        CACHED_LEVEL.store(previous, Ordering::SeqCst);
     }
 
     #[test]
     fn resolving_state_returns_strict_safe_default() {
-        let previous = CACHED_LEVEL.swap(LEVEL_RESOLVING, Ordering::SeqCst);
+        let _guard = lock_config_for_test();
+        let _restore = RestoreCachedLevel(CACHED_LEVEL.swap(LEVEL_RESOLVING, Ordering::SeqCst));
         assert_eq!(safety_level(), SafetyLevel::Strict);
-        CACHED_LEVEL.store(previous, Ordering::SeqCst);
     }
 
     // ═══════════════════════════════════════════════════════════════

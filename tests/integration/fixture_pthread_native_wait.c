@@ -140,10 +140,17 @@ static pid_t check_worker_identity(void) {
     pid_t tid = (pid_t)syscall(SYS_gettid);
     REQUIRE(tid > 0 && tid != creator_tid, "distinct kernel thread");
     REQUIRE(!pthread_equal(pthread_self(), creator_thread), "distinct pthread identity");
-    /* Current clone backend passes TLS=0 without CLONE_SETTLS, including the
-     * owned-tls-cache feature. A host fallback would allocate a distinct TP.
-     * This witness must change when native threads acquire their own TCBs. */
-    REQUIRE((thread_pointer() == creator_tp) == expect_native,
+    /* Both hosted and CLONE_SETTLS native threads receive distinct hardware
+     * thread pointers (worker_tp != creator_tp). Distinguish native
+     * ThreadHandle* identity from host glibc's TCB-embedded pthread_self(). */
+    uintptr_t worker_tp = thread_pointer();
+    uintptr_t self_id = (uintptr_t)pthread_self();
+#if defined(__x86_64__)
+    int is_native = self_id != worker_tp;
+#else
+    int is_native = (worker_tp - self_id) >= 4096;
+#endif
+    REQUIRE(worker_tp != creator_tp && is_native == expect_native,
             "thread backend does not match inherited/native or hosted TP");
     return tid;
 }

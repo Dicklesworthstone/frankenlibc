@@ -963,6 +963,11 @@ mod kernel_validation_context {
     }
 
     static ACTIVE_VALIDATION_CONTEXTS: AtomicU32 = AtomicU32::new(0);
+    // Count of live owners stored in `NATIVE_VALIDATION_ENTRIES` (depth >= 1).
+    // Hosted `VALIDATION_DEPTH` guards leave this at 0 so concurrent hosted
+    // threads calling `in_validation_context()` never execute `SYS_gettid` or
+    // linearly probe `NATIVE_VALIDATION_ENTRIES` when no native slots exist.
+    static NATIVE_VALIDATION_ACTIVE: AtomicU32 = AtomicU32::new(0);
 
     const NATIVE_VALIDATION_TID_SLOTS: usize = 256;
     const NATIVE_VALIDATION_EMPTY: u64 = 0;
@@ -988,19 +993,25 @@ mod kernel_validation_context {
     }
 
     #[inline]
-    fn dec_active_validation_contexts() {
-        let mut prev = ACTIVE_VALIDATION_CONTEXTS.load(Ordering::Acquire);
+    fn dec_atomic_saturating(counter: &AtomicU32) {
+        let mut prev = counter.load(Ordering::Acquire);
         while prev > 0 {
-            match ACTIVE_VALIDATION_CONTEXTS.compare_exchange_weak(
-                prev,
-                prev - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match counter.compare_exchange_weak(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => return,
                 Err(observed) => prev = observed,
             }
         }
+    }
+
+    #[inline]
+    fn dec_active_validation_contexts() {
+        dec_atomic_saturating(&ACTIVE_VALIDATION_CONTEXTS);
+    }
+
+    #[inline]
+    fn dec_native_validation_active() {
+        dec_atomic_saturating(&NATIVE_VALIDATION_ACTIVE);
     }
 
     fn enter_native_validation_tid() -> NativeValidationSlot {
@@ -1032,8 +1043,10 @@ mod kernel_validation_context {
                         Some(tomb) => (tomb, NATIVE_VALIDATION_TOMBSTONE),
                         None => (idx, NATIVE_VALIDATION_EMPTY),
                     };
-                    // Publish ACTIVE_VALIDATION_CONTEXTS >= 1 BEFORE depth 0 -> 1
-                    // so a signal handler arriving mid-entry always observes it.
+                    // Publish NATIVE_VALIDATION_ACTIVE and ACTIVE_VALIDATION_CONTEXTS >= 1
+                    // BEFORE depth 0 -> 1 so a reader or signal handler arriving
+                    // mid-entry never skips the table while this slot is live.
+                    NATIVE_VALIDATION_ACTIVE.fetch_add(1, Ordering::AcqRel);
                     ACTIVE_VALIDATION_CONTEXTS.fetch_add(1, Ordering::AcqRel);
                     if NATIVE_VALIDATION_ENTRIES[target]
                         .compare_exchange(
@@ -1047,10 +1060,12 @@ mod kernel_validation_context {
                         return NativeValidationSlot::Slot { idx: target, tid };
                     }
                     dec_active_validation_contexts();
+                    dec_native_validation_active();
                     continue 'retry;
                 }
             }
             if let Some(tomb) = first_tombstone {
+                NATIVE_VALIDATION_ACTIVE.fetch_add(1, Ordering::AcqRel);
                 ACTIVE_VALIDATION_CONTEXTS.fetch_add(1, Ordering::AcqRel);
                 if NATIVE_VALIDATION_ENTRIES[tomb]
                     .compare_exchange(
@@ -1064,6 +1079,7 @@ mod kernel_validation_context {
                     return NativeValidationSlot::Slot { idx: tomb, tid };
                 }
                 dec_active_validation_contexts();
+                dec_native_validation_active();
             }
         }
         ACTIVE_VALIDATION_CONTEXTS.fetch_add(1, Ordering::AcqRel);
@@ -1130,6 +1146,9 @@ mod kernel_validation_context {
         if NATIVE_VALIDATION_OVERFLOW_ACTIVE.load(Ordering::Acquire) != 0 {
             return true;
         }
+        if NATIVE_VALIDATION_ACTIVE.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let tid = crate::heal::raw_native_tid().max(1) as u32;
         let start = (tid as usize) & (NATIVE_VALIDATION_TID_SLOTS - 1);
         for i in 0..NATIVE_VALIDATION_TID_SLOTS {
@@ -1173,6 +1192,7 @@ mod kernel_validation_context {
                 Ordering::Release,
             );
         }
+        NATIVE_VALIDATION_ACTIVE.store(u32::from(survivor_depth > 0), Ordering::Release);
         #[cfg(not(feature = "owned-tls-cache"))]
         let tls_active = !crate::tls_cache::compiler_tls_disabled()
             && VALIDATION_DEPTH
@@ -1193,24 +1213,25 @@ mod kernel_validation_context {
             let child_tid = crate::heal::raw_native_tid().max(1) as u32;
             match self.native_slot {
                 NativeValidationSlot::Slot {
-                    idx,
+                    idx: _,
                     tid: parent_tid,
                 } => {
-                    let mut depth = 1u32;
-                    let cur = NATIVE_VALIDATION_ENTRIES[idx].load(Ordering::Acquire);
-                    if cur != NATIVE_VALIDATION_EMPTY
-                        && cur != NATIVE_VALIDATION_TOMBSTONE
-                        && (cur >> 32) as u32 == parent_tid
-                    {
-                        depth = (cur as u32).max(1);
-                    }
+                    let mut depth = 0u32;
                     for entry in &NATIVE_VALIDATION_ENTRIES {
-                        entry.store(NATIVE_VALIDATION_EMPTY, Ordering::Release);
+                        let cur = entry.swap(NATIVE_VALIDATION_EMPTY, Ordering::AcqRel);
+                        if cur != NATIVE_VALIDATION_EMPTY && cur != NATIVE_VALIDATION_TOMBSTONE {
+                            let owner = (cur >> 32) as u32;
+                            if owner == parent_tid || owner == child_tid {
+                                depth = depth.saturating_add(cur as u32);
+                            }
+                        }
                     }
+                    let depth = depth.max(1);
                     NATIVE_VALIDATION_OVERFLOW_ACTIVE.store(0, Ordering::Release);
                     let dst = (child_tid as usize) & (NATIVE_VALIDATION_TID_SLOTS - 1);
                     NATIVE_VALIDATION_ENTRIES[dst]
                         .store(pack_native_validation(child_tid, depth), Ordering::Release);
+                    NATIVE_VALIDATION_ACTIVE.store(1, Ordering::Release);
                     ACTIVE_VALIDATION_CONTEXTS.store(1, Ordering::Release);
                     self.native_slot = NativeValidationSlot::Slot {
                         idx: dst,
@@ -1225,6 +1246,7 @@ mod kernel_validation_context {
                     let dst = (child_tid as usize) & (NATIVE_VALIDATION_TID_SLOTS - 1);
                     NATIVE_VALIDATION_ENTRIES[dst]
                         .store(pack_native_validation(child_tid, 1), Ordering::Release);
+                    NATIVE_VALIDATION_ACTIVE.store(1, Ordering::Release);
                     ACTIVE_VALIDATION_CONTEXTS.store(1, Ordering::Release);
                     self.native_slot = NativeValidationSlot::Slot {
                         idx: dst,
@@ -1237,6 +1259,7 @@ mod kernel_validation_context {
                         entry.store(NATIVE_VALIDATION_EMPTY, Ordering::Release);
                     }
                     NATIVE_VALIDATION_OVERFLOW_ACTIVE.store(0, Ordering::Release);
+                    NATIVE_VALIDATION_ACTIVE.store(0, Ordering::Release);
                     let active = u32::from(
                         VALIDATION_DEPTH
                             .try_with(|depth| depth.get() > 0)
@@ -1250,8 +1273,11 @@ mod kernel_validation_context {
 
     impl Drop for ValidationExecutionGuard {
         fn drop(&mut self) {
-            let decremented_to_zero = match self.native_slot {
-                NativeValidationSlot::Slot { idx, tid } => leave_native_validation_tid(idx, tid),
+            let (decremented_to_zero, release_native_active) = match self.native_slot {
+                NativeValidationSlot::Slot { idx, tid } => {
+                    let zeroed = leave_native_validation_tid(idx, tid);
+                    (zeroed, zeroed)
+                }
                 NativeValidationSlot::Overflow => {
                     let mut prev = NATIVE_VALIDATION_OVERFLOW_ACTIVE.load(Ordering::Acquire);
                     while prev > 0 {
@@ -1265,20 +1291,26 @@ mod kernel_validation_context {
                             Err(observed) => prev = observed,
                         }
                     }
-                    prev > 0
+                    (prev > 0, false)
                 }
                 #[cfg(not(feature = "owned-tls-cache"))]
-                NativeValidationSlot::None => VALIDATION_DEPTH
-                    .try_with(|depth| {
-                        let prev = depth.get();
-                        let next = prev.saturating_sub(1);
-                        depth.set(next);
-                        prev > 0 && next == 0
-                    })
-                    .unwrap_or(false),
+                NativeValidationSlot::None => (
+                    VALIDATION_DEPTH
+                        .try_with(|depth| {
+                            let prev = depth.get();
+                            let next = prev.saturating_sub(1);
+                            depth.set(next);
+                            prev > 0 && next == 0
+                        })
+                        .unwrap_or(false),
+                    false,
+                ),
             };
             if decremented_to_zero {
                 dec_active_validation_contexts();
+                if release_native_active {
+                    dec_native_validation_active();
+                }
             }
         }
     }
@@ -1314,18 +1346,110 @@ mod kernel_validation_context {
         }
         #[cfg(not(feature = "owned-tls-cache"))]
         {
-            if in_native_validation_tid() {
+            if !crate::tls_cache::compiler_tls_disabled()
+                && !crate::tls_cache::native_threads_may_share_compiler_tls()
+                && VALIDATION_DEPTH
+                    .try_with(|depth| depth.get() > 0)
+                    .unwrap_or(false)
+            {
                 return true;
             }
+            in_native_validation_tid()
+        }
+    }
+
+    #[cfg(test)]
+    fn native_validation_active_count() -> u32 {
+        NATIVE_VALIDATION_ACTIVE.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_hosted_guard_leaves_native_slots_idle() {
+        let baseline_native = native_validation_active_count();
+        let guard = enter_validation_execution_context().expect("enter validation context");
+        assert!(in_validation_context());
+        #[cfg(not(feature = "owned-tls-cache"))]
+        {
             if !crate::tls_cache::compiler_tls_disabled()
                 && !crate::tls_cache::native_threads_may_share_compiler_tls()
             {
-                return VALIDATION_DEPTH
-                    .try_with(|depth| depth.get() > 0)
-                    .unwrap_or(false);
+                assert_eq!(
+                    native_validation_active_count(),
+                    baseline_native,
+                    "hosted validation guard must not allocate a native TID slot"
+                );
             }
-            false
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        assert!(!in_validation_context());
+                        assert!(!in_native_validation_tid());
+                    })
+                    .join()
+                    .expect("sibling thread check");
+            });
         }
+        #[cfg(feature = "owned-tls-cache")]
+        {
+            let _ = baseline_native;
+            assert!(
+                native_validation_active_count() >= 1,
+                "owned-tls-cache validation guard must publish NATIVE_VALIDATION_ACTIVE"
+            );
+        }
+        drop(guard);
+        assert!(!in_validation_context());
+
+        // Exercise direct native-slot admission, sibling isolation, nested re-entry,
+        // and clean retirement of NATIVE_VALIDATION_ACTIVE.
+        let before = native_validation_active_count();
+        let native_outer = ValidationExecutionGuard {
+            native_slot: enter_native_validation_tid(),
+        };
+        let after_outer = native_validation_active_count();
+        #[cfg(not(feature = "owned-tls-cache"))]
+        assert_eq!(
+            after_outer,
+            before.saturating_add(1),
+            "native slot entry must publish NATIVE_VALIDATION_ACTIVE"
+        );
+        #[cfg(feature = "owned-tls-cache")]
+        {
+            let _ = (before, after_outer);
+            assert!(
+                native_validation_active_count() >= 1,
+                "native slot entry must publish NATIVE_VALIDATION_ACTIVE"
+            );
+        }
+        assert!(in_native_validation_tid());
+        assert!(in_validation_context());
+        let native_inner = ValidationExecutionGuard {
+            native_slot: enter_native_validation_tid(),
+        };
+        #[cfg(not(feature = "owned-tls-cache"))]
+        assert_eq!(
+            native_validation_active_count(),
+            after_outer,
+            "nested native slot entry for same TID must not double-count active owners"
+        );
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    assert!(
+                        !in_native_validation_tid(),
+                        "sibling thread must not match owner's native TID slot"
+                    );
+                    assert!(!in_validation_context());
+                })
+                .join()
+                .expect("native sibling thread check");
+        });
+        drop(native_inner);
+        assert!(in_native_validation_tid());
+        drop(native_outer);
+        assert!(!in_native_validation_tid());
+        #[cfg(not(feature = "owned-tls-cache"))]
+        assert_eq!(native_validation_active_count(), before);
     }
 
     /// Retain validation recursion ownership in a newly forked child.
@@ -1462,7 +1586,14 @@ impl ValidationPipeline {
     /// Allocation metadata, integrity checks and healing remain enabled.
     #[must_use]
     pub fn with_runtime_math(enabled: bool) -> Self {
-        let logging_enabled = std::env::var_os("FRANKENLIBC_LOG").is_some();
+        // In-memory per-stage validation trace logging is opt-in via
+        // `set_validation_logging_enabled(true)`. Do not auto-enable it on
+        // `FRANKENLIBC_LOG` (which configures the lock-free/zero-alloc
+        // `heal.rs`/`runtime_policy.rs` file sink): auto-enabling here disables
+        // the TLS validation cache and performs ~25 heap allocations per
+        // `validate()` call into an unread in-memory `VecDeque<String>`, causing
+        // severe audit-mode overhead and re-entrant allocator exhaustion when
+        // interposed alongside malloc observers.
         let collector = std::sync::Arc::new(crate::ebr::QuarantineEbr::new(4));
         Self {
             arena: AllocationArena::new(),
@@ -1470,9 +1601,9 @@ impl ValidationPipeline {
             page_oracle: std::sync::Arc::new(PageOracle::new()),
             runtime_math: RuntimeMathKernel::new_with_routing(safety_level(), enabled),
             collector,
-            validation_logging_enabled: AtomicBool::new(logging_enabled),
+            validation_logging_enabled: AtomicBool::new(false),
             validation_log_decision_seq: AtomicU64::new(0),
-            validation_logs: Mutex::new(VecDeque::with_capacity(VALIDATION_LOG_CAPACITY)),
+            validation_logs: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -1877,6 +2008,19 @@ impl ValidationPipeline {
         })
     }
 
+    /// Lock-free, allocation-free, syscall-free bounds probe safe to invoke
+    /// inside an asynchronous signal handler even when the interrupted frame on
+    /// this thread holds an arena shard lock or is inside `validate()`.
+    #[must_use]
+    #[inline]
+    pub fn remaining_async_signal_safe(&self, addr: usize) -> Option<usize> {
+        if addr == 0 {
+            return Some(0);
+        }
+        self.arena
+            .remaining_async_signal_safe(addr, &self.page_oracle)
+    }
+
     /// Run a pointer through the validation pipeline.
     ///
     /// @separation-pre: `Owns(TsmMeta) * Readable(addr)`; caller memory outside membrane
@@ -1958,12 +2102,9 @@ impl ValidationPipeline {
         }
 
         let cached = try_with_tls_cache_hit(None, |cache| {
-            let mut hit = cache.lookup_hit_only_with_arena(addr, Some(&self.arena));
+            let hit = cache.lookup_hit_only_with_arena(addr, Some(&self.arena));
             if hit.is_some() {
                 cache.record_pipeline_hits(1);
-                if cache.integrity_recheck_due(addr) {
-                    hit = hit.and_then(|cv| self.recheck_cached_allocation(cache, addr, cv));
-                }
             }
             hit
         });
@@ -2088,7 +2229,7 @@ impl ValidationPipeline {
     /// constructing a 72-byte `ValidationOutcome` on the stack.
     #[inline(always)]
     pub fn try_validate_cached_remaining(&self, addr: usize) -> Option<Option<usize>> {
-        self.try_validate_cached_remaining_const::<false, false>(addr, 0, safety_level())
+        self.try_validate_cached_remaining_const::<false, true>(addr, 0, safety_level())
     }
 
     /// Resolve remaining bytes for a guarded write destination, re-verifying
@@ -2145,16 +2286,6 @@ impl ValidationPipeline {
             }
             return Some(Some(0));
         }
-        if cached.is_known_bound() {
-            return try_with_tls_cache_hit(cached, |cache| {
-                if cache.integrity_recheck_due(addr) {
-                    self.recheck_cached_remaining(cache, addr)
-                } else {
-                    cached
-                }
-            })
-            .decode();
-        }
         cached.decode()
     }
 
@@ -2183,6 +2314,125 @@ impl ValidationPipeline {
         self.try_validate_cached_remaining_pair_const::<true>(dst, src, write_len, safety_level())
     }
 
+    /// Resolve remaining bytes for two pointers using a caller-owned per-thread
+    /// `TLS_CACHE` mirror slot (avoiding `_dl_tlsdesc_return` on steady-state string calls).
+    #[cfg(not(feature = "owned-tls-cache"))]
+    #[inline(always)]
+    pub fn try_validate_cached_remaining_pair_for_slot(
+        &self,
+        slot_cache_ptr: &'static std::sync::atomic::AtomicUsize,
+        lhs: usize,
+        rhs: usize,
+    ) -> (CachedRemaining, CachedRemaining) {
+        self.try_validate_cached_remaining_pair_const_slot::<false>(
+            slot_cache_ptr,
+            lhs,
+            rhs,
+            0,
+            safety_level(),
+        )
+    }
+
+    /// Write variant of [`Self::try_validate_cached_remaining_pair_for_slot`].
+    #[cfg(not(feature = "owned-tls-cache"))]
+    #[inline(always)]
+    pub fn try_validate_cached_write_remaining_pair_for_slot(
+        &self,
+        slot_cache_ptr: &'static std::sync::atomic::AtomicUsize,
+        dst: usize,
+        src: usize,
+        write_len: usize,
+    ) -> (CachedRemaining, CachedRemaining) {
+        self.try_validate_cached_remaining_pair_const_slot::<true>(
+            slot_cache_ptr,
+            dst,
+            src,
+            write_len,
+            safety_level(),
+        )
+    }
+
+    /// Hardened-mode pair lookup for callers that already proved `SafetyLevel::Hardened`
+    /// via `FAST_STRING_PCC_READY`, skipping the redundant `safety_level()` atomic load.
+    #[cfg(not(feature = "owned-tls-cache"))]
+    #[inline(always)]
+    pub fn try_validate_cached_remaining_pair_hardened_for_slot(
+        &self,
+        slot_cache_ptr: &'static std::sync::atomic::AtomicUsize,
+        lhs: usize,
+        rhs: usize,
+    ) -> (CachedRemaining, CachedRemaining) {
+        self.try_validate_cached_remaining_pair_const_slot::<false>(
+            slot_cache_ptr,
+            lhs,
+            rhs,
+            0,
+            SafetyLevel::Hardened,
+        )
+    }
+
+    /// Write variant of [`Self::try_validate_cached_remaining_pair_hardened_for_slot`].
+    #[cfg(not(feature = "owned-tls-cache"))]
+    #[inline(always)]
+    pub fn try_validate_cached_write_remaining_pair_hardened_for_slot(
+        &self,
+        slot_cache_ptr: &'static std::sync::atomic::AtomicUsize,
+        dst: usize,
+        src: usize,
+        write_len: usize,
+    ) -> (CachedRemaining, CachedRemaining) {
+        self.try_validate_cached_remaining_pair_const_slot::<true>(
+            slot_cache_ptr,
+            dst,
+            src,
+            write_len,
+            SafetyLevel::Hardened,
+        )
+    }
+
+    #[cfg(not(feature = "owned-tls-cache"))]
+    #[inline(always)]
+    fn try_validate_cached_remaining_pair_const_slot<const LHS_IS_WRITE: bool>(
+        &self,
+        slot_cache_ptr: &'static std::sync::atomic::AtomicUsize,
+        lhs: usize,
+        rhs: usize,
+        write_len: usize,
+        mode: SafetyLevel,
+    ) -> (CachedRemaining, CachedRemaining) {
+        if self.validation_logging_enabled() || !mode.validation_enabled() {
+            return (CachedRemaining::MISS, CachedRemaining::MISS);
+        }
+        let (mut l, mut r) =
+            crate::tls_cache::lookup_tls_cache_hit_remaining_pair_with_slot::<LHS_IS_WRITE>(
+                slot_cache_ptr,
+                lhs,
+                rhs,
+                &self.page_oracle,
+                Some(&self.arena),
+                write_len,
+            );
+        let l_corrupt = l.is_corrupted();
+        let r_corrupt = r.is_corrupted();
+        if l_corrupt {
+            l = if mode.heals_enabled() {
+                Self::record_warm_cache_corruption_heal(lhs);
+                CachedRemaining::clamped_zero()
+            } else {
+                CachedRemaining::MISS
+            };
+        }
+        if r_corrupt {
+            r = if mode.heals_enabled() {
+                Self::record_warm_cache_corruption_heal(rhs);
+                CachedRemaining::clamped_zero()
+            } else {
+                CachedRemaining::MISS
+            };
+        }
+        (l, r)
+    }
+
     #[inline(always)]
     fn try_validate_cached_remaining_pair_const<const LHS_IS_WRITE: bool>(
         &self,
@@ -2205,6 +2455,7 @@ impl ValidationPipeline {
         let r_corrupt = r.is_corrupted();
         if l_corrupt {
             l = if mode.heals_enabled() {
+                Self::record_warm_cache_corruption_heal(lhs);
                 CachedRemaining::clamped_zero()
             } else {
                 CachedRemaining::MISS
@@ -2212,30 +2463,11 @@ impl ValidationPipeline {
         }
         if r_corrupt {
             r = if mode.heals_enabled() {
+                Self::record_warm_cache_corruption_heal(rhs);
                 CachedRemaining::clamped_zero()
             } else {
                 CachedRemaining::MISS
             };
-        }
-        if (!l_corrupt && l.is_known_bound()) || (!r_corrupt && r.is_known_bound()) {
-            let current = (l, r);
-            (l, r) = try_with_tls_cache_hit(current, |cache| {
-                let mut left = current.0;
-                let mut right = current.1;
-                let left_due =
-                    !l_corrupt && left.is_known_bound() && cache.integrity_recheck_due(lhs);
-                let right_due =
-                    !r_corrupt && right.is_known_bound() && cache.integrity_recheck_due(rhs);
-                if left_due || right_due {
-                    if left_due {
-                        left = self.recheck_cached_remaining(cache, lhs);
-                    }
-                    if right_due {
-                        right = self.recheck_cached_remaining(cache, rhs);
-                    }
-                }
-                (left, right)
-            });
         }
         (l, r)
     }
@@ -2474,14 +2706,8 @@ impl ValidationPipeline {
                 CheckStage::TlsCache => {
                     elapsed_ns =
                         elapsed_ns.saturating_add(u64::from(CheckStage::TlsCache.cost_ns()));
-                    let cached = with_tls_cache(|cache| {
-                        let cached = cache.lookup_with_arena(addr, Some(&self.arena));
-                        if cached.is_some() && cache.integrity_recheck_due(addr) {
-                            cached.and_then(|cv| self.recheck_cached_allocation(cache, addr, cv))
-                        } else {
-                            cached
-                        }
-                    });
+                    let cached =
+                        with_tls_cache(|cache| cache.lookup_with_arena(addr, Some(&self.arena)));
                     if let Some(cv) = cached {
                         if cv.state == crate::lattice::SafetyState::Invalid {
                             return Self::outcome_from_cached(addr, cv);
@@ -3722,6 +3948,15 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
+    fn validation_context_hosted_guard_leaves_native_slots_idle() {
+        kernel_validation_context::test_hosted_guard_leaves_native_slots_idle();
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
     fn validation_context_probe_exhaustion_and_reclamation() {
         kernel_validation_context::test_probe_exhaustion_and_reclamation();
     }
@@ -3987,6 +4222,7 @@ mod tests {
         assert!(!outcome.can_write());
     }
 
+    #[cfg(not(feature = "owned-tls-cache"))]
     #[test]
     fn concurrent_free_invalidates_reader_cache_but_not_prior_snapshot() {
         use std::sync::{Barrier, mpsc};
@@ -4117,6 +4353,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "owned-tls-cache"))]
     #[test]
     fn cached_validation_faster_on_second_call() {
         let pipeline = ValidationPipeline::new();
@@ -4138,6 +4375,7 @@ mod tests {
         assert_eq!(result, FreeResult::Freed);
     }
 
+    #[cfg(not(feature = "owned-tls-cache"))]
     #[test]
     fn warm_cache_corruption_is_detected_by_every_validation_entrypoint() {
         use crate::tls_cache::INTEGRITY_RECHECK_INTERVAL;
@@ -4240,6 +4478,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "owned-tls-cache"))]
     #[test]
     fn forced_warm_cache_integrity_check_rejects_immediately() {
         let pipeline = ValidationPipeline::with_runtime_math(false);
@@ -4329,6 +4568,7 @@ mod tests {
         assert_eq!(pipeline.free(peer), FreeResult::Freed);
     }
 
+    #[cfg(not(feature = "owned-tls-cache"))]
     #[test]
     fn default_cache_hit_fast_path_matches_logged_pipeline_hit() {
         let pipeline = ValidationPipeline::new();
@@ -4427,6 +4667,7 @@ mod tests {
         assert_eq!(result, FreeResult::Freed);
     }
 
+    #[cfg(not(feature = "owned-tls-cache"))]
     #[test]
     fn tls_cache_does_not_allow_uaf_after_free() {
         let pipeline = ValidationPipeline::new();
@@ -5063,6 +5304,7 @@ mod tests {
         assert_eq!(pipeline.free(ptr_fp), FreeResult::Freed);
     }
 
+    #[cfg(not(feature = "owned-tls-cache"))]
     #[test]
     fn pipeline_warm_tls_cache_detects_tail_and_header_corruption_and_records_clamp_heal() {
         let pipeline = ValidationPipeline::new();

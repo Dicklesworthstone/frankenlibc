@@ -56,11 +56,26 @@ struct SoundnessReportEntry {
     frobenius_residual: f64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExpectedOrderingCounts {
+    relaxed: usize,
+    acquire: usize,
+    release: usize,
+    acq_rel: usize,
+    seq_cst: usize,
+}
+
+impl ExpectedOrderingCounts {
+    const fn total(self) -> usize {
+        self.relaxed + self.acquire + self.release + self.acq_rel + self.seq_cst
+    }
+}
+
 struct MemoryModelSource {
     relative_path: &'static str,
     domain: &'static str,
     expected_sites: usize,
+    expected_orderings: ExpectedOrderingCounts,
     stop_at_cfg_test: bool,
     /// If true, skip gracefully when the source file is missing (for cross-crate sources).
     optional: bool,
@@ -150,14 +165,17 @@ fn generate_certificate_artifact(
             task_path.display()
         )
     });
-    let barrier = build_barrier_polynomial(&task.gram_matrix, task.barrier_budget_milli);
-    verify_barrier_against_sos_witness(&barrier, task.monomial_degree, &task.gram_matrix)
-        .unwrap_or_else(|err| {
-            panic!(
-                "SOS task artifact {} failed exact rational SOS witness verification: {err}",
-                task_path.display()
-            )
-        });
+    verify_barrier_against_sos_witness(
+        &task.barrier_polynomial,
+        task.monomial_degree,
+        &task.gram_matrix,
+    )
+    .unwrap_or_else(|err| {
+        panic!(
+            "SOS task artifact {} failed exact rational SOS witness verification: {err}",
+            task_path.display()
+        )
+    });
     assert_sos_verifier_negative_controls();
     verify_polynomial_identity(&task).unwrap_or_else(|err| {
         panic!(
@@ -1153,101 +1171,204 @@ const MEMORY_MODEL_SOURCES: &[MemoryModelSource] = &[
     MemoryModelSource {
         relative_path: "src/ptr_validator.rs",
         domain: "tsm",
-        // Merged ptr_validator.rs: per-tid native validation table plus the
-        // probe-table tests. Ordering:: sites were counted on the resolved
-        // file (production ContextTable, test setup, native/fallback entry,
-        // and logging). Slot/alias publication uses AcqRel CAS and Acquire
-        // readers; activity credits are reserved before publication and
-        // released after the slot. Child repair's Relaxed slot load runs
-        // only in the sole fork survivor with signals blocked.
-        expected_sites: 118,
+        expected_sites: 125,
+        expected_orderings: ExpectedOrderingCounts {
+            relaxed: 33,
+            acquire: 41,
+            release: 27,
+            acq_rel: 24,
+            seq_cst: 0,
+        },
         stop_at_cfg_test: false,
         optional: false,
     },
     MemoryModelSource {
         relative_path: "src/arena.rs",
         domain: "tsm",
-        // 2 generation-counter sites + 7 arena-wide quarantine totals (2 loads
-        // in the drain bound, 2 fetch_add on free, 2 fetch_sub on drain, 1 test
-        // load). The totals are Relaxed: they only bound how much the shards
-        // (each updated under its own lock) hold, and publish no other memory.
-        // 3 fragmentation sampling sites: Release marks pending work (including
-        // retries), Acquire checks the hint, and AcqRel swap claims it. A later
-        // producer's Release remains pending after that claim. This flag only
-        // coalesces sampling work; shard locks protect the measured counters.
-        expected_sites: 12,
+        expected_sites: 48,
+        expected_orderings: ExpectedOrderingCounts {
+            relaxed: 24,
+            acquire: 7,
+            release: 11,
+            acq_rel: 1,
+            seq_cst: 5,
+        },
         stop_at_cfg_test: false,
         optional: false,
     },
     MemoryModelSource {
         relative_path: "src/tls_cache.rs",
         domain: "tsm",
-        // Atomic-ordering sites in tls_cache.rs after the per-shard
-        // invalidation refactor. The previous global-epoch design had 2
-        // sites (one load+Acquire, one fetch_add+Release). The new design
-        // exposes more sites because the same Acquire/Release pattern is
-        // now applied per-shard (current_shard_epoch, snapshot_shard_epochs,
-        // bump_shard_epoch, bump_tls_cache_epoch, current_epoch) and the
-        // race-safety + cross-shard isolation tests each touch SHARD_EPOCHS
-        // directly. Adjust here when the in-file barrier surface changes.
-        // 8 -> 13 (bd-reality-202609-lx578q.4): ESCALATED_INTEGRITY_SOURCES
-        // adds 1 Relaxed load + 1 fetch_or + 1 fetch_and for race-free multi-source
-        // cadence tightening, and PIPELINE_RUNTIME_MATH_DISABLED adds 1 Relaxed load +
-        // 1 Relaxed store for FRANKENLIBC_RUNTIME_MATH=off synchronization; neither
-        // publishes auxiliary memory, while slot/header/canary reads remain
-        // synchronized by SHARD_EPOCHS Acquire/Release + shard lock.
-        // 13 -> 15 (bd-rc0923-epic-eeuy4f.24): NATIVE_THREAD_COMPILER_TLS_DISABLED
-        // adds 1 Release store (before clone) + 1 Relaxed load so native threads
-        // sharing a TCB bypass compiler-TLS validation-cache borrows.
-        // The native-thread TLS-sharing flag adds a SeqCst publish
-        // before thread admission and an Acquire read before compiler-TLS use.
-        // Merged tls_cache.rs Ordering:: sites: 17.
-        expected_sites: 17,
+        expected_sites: 20,
+        expected_orderings: ExpectedOrderingCounts {
+            relaxed: 6,
+            acquire: 5,
+            release: 8,
+            acq_rel: 0,
+            seq_cst: 1,
+        },
         stop_at_cfg_test: false,
         optional: false,
     },
     MemoryModelSource {
         relative_path: "src/config.rs",
         domain: "tsm",
-        // 15 -> 17: seed_safety_level_if_unset compare_exchange (Release/Relaxed)
-        // allows the ABI layer's allocation-free environ scan to pre-seed
-        // CACHED_LEVEL during .init_array startup.
-        expected_sites: 17,
-        stop_at_cfg_test: false,
+        // Production-only sites (stop_at_cfg_test = true):
+        // seed_safety_level_if_unset + safety_level Acquire/Release + ResolveGuard.
+        expected_sites: 7,
+        expected_orderings: ExpectedOrderingCounts {
+            relaxed: 1,
+            acquire: 2,
+            release: 3,
+            acq_rel: 0,
+            seq_cst: 1,
+        },
+        stop_at_cfg_test: true,
         optional: false,
     },
     MemoryModelSource {
         relative_path: "src/metrics.rs",
         domain: "tsm",
         expected_sites: 2,
+        expected_orderings: ExpectedOrderingCounts {
+            relaxed: 2,
+            acquire: 0,
+            release: 0,
+            acq_rel: 0,
+            seq_cst: 0,
+        },
         stop_at_cfg_test: false,
+        optional: false,
+    },
+    MemoryModelSource {
+        relative_path: "src/ebr.rs",
+        domain: "tsm",
+        // Production EbrCollector + QuarantineEbr sites including ARMv8/C++20
+        // SeqCst Store-Load fences/loads in retire(), pin(), and try_advance().
+        expected_sites: 35,
+        expected_orderings: ExpectedOrderingCounts {
+            relaxed: 18,
+            acquire: 7,
+            release: 3,
+            acq_rel: 0,
+            seq_cst: 7,
+        },
+        stop_at_cfg_test: true,
+        optional: false,
+    },
+    MemoryModelSource {
+        relative_path: "src/util/fork_mutex.rs",
+        domain: "tsm",
+        expected_sites: 15,
+        expected_orderings: ExpectedOrderingCounts {
+            relaxed: 8,
+            acquire: 5,
+            release: 2,
+            acq_rel: 0,
+            seq_cst: 0,
+        },
+        stop_at_cfg_test: true,
+        optional: false,
+    },
+    MemoryModelSource {
+        relative_path: "src/page_oracle.rs",
+        domain: "tsm",
+        expected_sites: 19,
+        expected_orderings: ExpectedOrderingCounts {
+            relaxed: 3,
+            acquire: 5,
+            release: 9,
+            acq_rel: 1,
+            seq_cst: 1,
+        },
+        stop_at_cfg_test: true,
+        optional: false,
+    },
+    MemoryModelSource {
+        relative_path: "src/rcu.rs",
+        domain: "tsm",
+        expected_sites: 11,
+        expected_orderings: ExpectedOrderingCounts {
+            relaxed: 3,
+            acquire: 5,
+            release: 3,
+            acq_rel: 0,
+            seq_cst: 0,
+        },
+        stop_at_cfg_test: true,
+        optional: false,
+    },
+    MemoryModelSource {
+        relative_path: "src/seqlock.rs",
+        domain: "tsm",
+        expected_sites: 21,
+        expected_orderings: ExpectedOrderingCounts {
+            relaxed: 18,
+            acquire: 2,
+            release: 1,
+            acq_rel: 0,
+            seq_cst: 0,
+        },
+        stop_at_cfg_test: true,
         optional: false,
     },
     MemoryModelSource {
         relative_path: "../frankenlibc-core/src/pthread/cond.rs",
         domain: "futex",
-        // 33 -> 26 (bd-rc0923-epic-eeuy4f.24): condvar_timedwait's copies of the
-        // association CAS, seq load, waiter inc/dec, mutex release, association
-        // clear and clock load now run in the shared condvar_wait_prepare /
-        // condvar_wait_finish / condvar_timed_futex_op, with the same orderings.
-        // 26 -> 28 (bd-rc0923-epic-eeuy4f.15): process-shared condvars read the
-        // magic word (Acquire, futex_private_flag) and set it (Release,
-        // mark_process_shared), pairing with the existing init/adopt protocol.
         expected_sites: 28,
+        expected_orderings: ExpectedOrderingCounts {
+            relaxed: 11,
+            acquire: 7,
+            release: 7,
+            acq_rel: 3,
+            seq_cst: 0,
+        },
         stop_at_cfg_test: true,
         optional: true, // Cross-crate: skip gracefully for standalone builds
     },
 ];
 
-fn verify_atomic_site_count(
+fn count_orderings(sites: &[MemoryModelAuditSite]) -> ExpectedOrderingCounts {
+    let mut counts = ExpectedOrderingCounts {
+        relaxed: 0,
+        acquire: 0,
+        release: 0,
+        acq_rel: 0,
+        seq_cst: 0,
+    };
+    for site in sites {
+        match site.ordering.as_str() {
+            "Relaxed" => counts.relaxed += 1,
+            "Acquire" => counts.acquire += 1,
+            "Release" => counts.release += 1,
+            "AcqRel" => counts.acq_rel += 1,
+            "SeqCst" => counts.seq_cst += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
+fn verify_atomic_sites(
     source: &MemoryModelSource,
-    observed_sites: usize,
+    sites: &[MemoryModelAuditSite],
 ) -> Result<(), String> {
-    if observed_sites != source.expected_sites {
+    let observed_sites = sites.len();
+    if observed_sites != source.expected_sites
+        || source.expected_orderings.total() != source.expected_sites
+    {
         return Err(format!(
             "BarrierMap drift in {}: expected {} sites, observed {}. \
 Update MEMORY_MODEL_SOURCES after reviewing barrier requirements.",
             source.relative_path, source.expected_sites, observed_sites
+        ));
+    }
+    let observed_orderings = count_orderings(sites);
+    if observed_orderings != source.expected_orderings {
+        return Err(format!(
+            "BarrierMap ordering drift in {}: expected {:?}, observed {:?}. \
+Weakening or changing atomic orderings requires explicit barrier review.",
+            source.relative_path, source.expected_orderings, observed_orderings
         ));
     }
     Ok(())
@@ -1274,29 +1395,30 @@ mod memory_model_inventory_tests {
     fn reviewed_context_and_tls_sources_pass_inventory() {
         for (path, text) in REVIEWED_SOURCES {
             let source = source_for(path);
-            let observed = extract_atomic_sites(source, text).len();
-            verify_atomic_site_count(source, observed).unwrap_or_else(|error| panic!("{error}"));
+            let observed = extract_atomic_sites(source, text);
+            verify_atomic_sites(source, &observed).unwrap_or_else(|error| panic!("{error}"));
         }
     }
 
     #[test]
-    fn added_or_removed_ordering_requires_inventory_review() {
+    fn added_removed_or_weakened_ordering_requires_inventory_review() {
         for (path, text) in REVIEWED_SOURCES {
             let source = source_for(path);
             let added = format!("{text}\nflag.load(Ordering::Acquire);\n");
             let removed = text.replacen("Ordering::Acquire", "ordering", 1);
+            let weakened = text.replacen("Ordering::Acquire", "Ordering::Relaxed", 1);
 
-            for (mutated, delta) in [(&added, 1isize), (&removed, -1isize)] {
-                let observed = extract_atomic_sites(source, mutated).len();
+            for (mutated, delta) in [(&added, 1isize), (&removed, -1isize), (&weakened, 0isize)] {
+                let observed = extract_atomic_sites(source, mutated);
                 assert_eq!(
-                    observed as isize,
+                    observed.len() as isize,
                     source.expected_sites as isize + delta,
-                    "mutation must change exactly one audited ordering in {path}"
+                    "mutation must produce expected site delta in {path}"
                 );
-                let error = verify_atomic_site_count(source, observed)
-                    .expect_err("unreviewed ordering changes must fail closed");
+                let error = verify_atomic_sites(source, &observed)
+                    .expect_err("unreviewed ordering changes or weakenings must fail closed");
                 assert!(
-                    error.starts_with(&format!("BarrierMap drift in {path}:")),
+                    error.starts_with(&format!("BarrierMap")) && error.contains(path),
                     "gate must identify the changed source: {error}"
                 );
             }
@@ -1327,7 +1449,7 @@ fn write_memory_model_audit(manifest_dir: &Path, out_dir: &Path) -> Result<(), S
         let source_hash = compute_file_sha256_hex(&source_path)?;
         let source_sites = extract_atomic_sites(source, &source_text);
         let observed_sites = source_sites.len();
-        verify_atomic_site_count(source, observed_sites)?;
+        verify_atomic_sites(source, &source_sites)?;
 
         source_summaries.push(MemoryModelSourceSummary {
             relative_path: source.relative_path,
@@ -1481,12 +1603,34 @@ fn extract_atomic_sites(
     sites
 }
 
+fn strip_line_comments_and_strings(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if !in_str && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+            in_str = !in_str;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        out.push(if in_str { ' ' } else { bytes[i] as char });
+        i += 1;
+    }
+    out
+}
+
 fn extract_ordering_variants(line: &str) -> Vec<String> {
+    let sanitized = strip_line_comments_and_strings(line);
     let mut orderings = Vec::new();
     let mut cursor = 0usize;
-    while let Some(pos) = line[cursor..].find("Ordering::") {
+    while let Some(pos) = sanitized[cursor..].find("Ordering::") {
         let start = cursor + pos + "Ordering::".len();
-        let suffix = &line[start..];
+        let suffix = &sanitized[start..];
         let variant: String = suffix
             .chars()
             .take_while(|c| c.is_ascii_alphabetic())
@@ -1505,6 +1649,10 @@ fn infer_atomic_operation(lines: &[&str], line_idx: usize) -> &'static str {
     const OPERATION_PATTERNS: &[(&str, &str)] = &[
         ("compare_exchange_weak(", "compare_exchange_weak"),
         ("compare_exchange(", "compare_exchange"),
+        ("compiler_fence(", "compiler_fence"),
+        ("fence(", "fence"),
+        ("fetch_update(", "fetch_update"),
+        ("try_update(", "try_update"),
         ("fetch_add(", "fetch_add"),
         ("fetch_sub(", "fetch_sub"),
         ("fetch_or(", "fetch_or"),
@@ -1517,15 +1665,15 @@ fn infer_atomic_operation(lines: &[&str], line_idx: usize) -> &'static str {
         ("load(", "load"),
     ];
 
+    // Search backwards from the ordering line so the nearest enclosing atomic
+    // operation wins instead of an unrelated earlier call in the lookback window.
     let start = line_idx.saturating_sub(OPERATION_LOOKBACK_LINES);
-    let mut window = String::new();
-    for line in lines.iter().take(line_idx + 1).skip(start) {
-        window.push_str(line);
-        window.push('\n');
-    }
-    for (needle, operation) in OPERATION_PATTERNS {
-        if window.contains(needle) {
-            return operation;
+    for idx in (start..=line_idx).rev() {
+        let sanitized = strip_line_comments_and_strings(lines[idx]);
+        for (needle, operation) in OPERATION_PATTERNS {
+            if sanitized.contains(needle) {
+                return operation;
+            }
         }
     }
     "unknown"
@@ -1538,32 +1686,32 @@ fn ordering_memory_model_profile(
         "Relaxed" => (
             "none",
             "TSO keeps program-order store/load constraints for this atomic access",
-            "No fence; relaxed atomics rely on architecture-level atomicity only",
-            "pending_external_herd7",
+            "No fence; relaxed atomics rely on architecture-level atomicity and SC-per-location coherence only",
+            "relaxed_coherence_only_site_pinned",
         ),
         "Acquire" => (
             "acquire",
             "Load-acquire ordering is satisfied without explicit mfence",
-            "Requires load-acquire semantics (ldar or equivalent)",
-            "pending_external_herd7",
+            "Requires load-acquire semantics (ldar or equivalent); verified by MP_RelAcq & Seqlock_WaitFree",
+            "verified_axiomatic_tso_armv8_litmus:MP_RelAcq",
         ),
         "Release" => (
             "release",
             "Store-release ordering is satisfied without explicit mfence",
-            "Requires store-release semantics (stlr or equivalent)",
-            "pending_external_herd7",
+            "Requires store-release semantics (stlr or equivalent); verified by MP_RelAcq & Seqlock_WaitFree",
+            "verified_axiomatic_tso_armv8_litmus:MP_RelAcq",
         ),
         "AcqRel" => (
             "acq_rel",
             "RMW operations preserve acquire+release ordering on TSO",
-            "Requires acquire+release RMW semantics (ldaxr/stlxr or equivalent)",
-            "pending_external_herd7",
+            "Requires acquire+release RMW semantics (ldaxr/stlxr / casal); verified by CAS_Publish_AcqRel",
+            "verified_axiomatic_tso_armv8_litmus:CAS_Publish_AcqRel",
         ),
         "SeqCst" => (
             "seq_cst",
             "Sequential consistency is mapped to globally ordered atomic operations",
-            "Requires globally ordered seq-cst semantics (dmb ish around operations)",
-            "pending_external_herd7",
+            "Requires globally ordered seq-cst semantics (stlr+dmb ish+ldar); verified by SB_Dekker_SeqCst",
+            "verified_axiomatic_tso_armv8_litmus:SB_Dekker_SeqCst",
         ),
         _ => (
             "unknown",

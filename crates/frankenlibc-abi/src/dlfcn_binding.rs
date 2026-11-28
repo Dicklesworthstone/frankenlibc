@@ -5,11 +5,11 @@
 //! that handle's breadth-first dependency closure. Keep these two operations
 //! separate. The pure core retains ownership of relocation arithmetic.
 
-use std::ffi::c_int;
+use std::ffi::{c_char, c_int, c_long, c_void};
 
 use frankenlibc_core::dlfcn::RTLD_DEEPBIND;
 use frankenlibc_core::elf::relocation::{
-    RelocationContext, compute_relocation, compute_size_relocation,
+    RelocationContext, compute_copy_relocation, compute_relocation, compute_size_relocation,
 };
 use frankenlibc_core::elf::{Elf64Rela, LoadedObject, ProgramType, RelocationType};
 
@@ -238,6 +238,139 @@ pub(super) fn select(
             indirect: false,
         });
     }
+    if let Some((address, size)) = runtime_data_export(name, version) {
+        return Some(Definition {
+            address,
+            size: Some(size),
+            provider: None,
+            indirect: false,
+        });
+    }
+    symbol.is_weak().then_some(Definition {
+        address: 0,
+        size: Some(0),
+        provider: None,
+        indirect: false,
+    })
+}
+
+fn runtime_data_export(name: &str, version: Option<&str>) -> Option<(u64, u64)> {
+    let baseline = if cfg!(target_arch = "aarch64") {
+        "GLIBC_2.17"
+    } else {
+        "GLIBC_2.2.5"
+    };
+    if version.is_some_and(|v| v != baseline) {
+        return None;
+    }
+    match name {
+        "stdin" => Some((
+            core::ptr::addr_of!(crate::stdio_abi::stdin) as usize as u64,
+            core::mem::size_of::<*mut c_void>() as u64,
+        )),
+        "stdout" => Some((
+            core::ptr::addr_of!(crate::stdio_abi::stdout) as usize as u64,
+            core::mem::size_of::<*mut c_void>() as u64,
+        )),
+        "stderr" => Some((
+            core::ptr::addr_of!(crate::stdio_abi::stderr) as usize as u64,
+            core::mem::size_of::<*mut c_void>() as u64,
+        )),
+        "environ" | "_environ" | "__environ" => Some((
+            core::ptr::addr_of!(crate::glibc_internal_abi::environ) as usize as u64,
+            core::mem::size_of::<*mut *mut c_char>() as u64,
+        )),
+        "optarg" => Some((
+            core::ptr::addr_of!(crate::glibc_internal_abi::optarg) as usize as u64,
+            core::mem::size_of::<*mut c_char>() as u64,
+        )),
+        "optind" => Some((
+            core::ptr::addr_of!(crate::glibc_internal_abi::optind) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+        )),
+        "opterr" => Some((
+            core::ptr::addr_of!(crate::glibc_internal_abi::opterr) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+        )),
+        "optopt" => Some((
+            core::ptr::addr_of!(crate::glibc_internal_abi::optopt) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+        )),
+        "timezone" => Some((
+            core::ptr::addr_of!(crate::glibc_internal_abi::timezone) as usize as u64,
+            core::mem::size_of::<c_long>() as u64,
+        )),
+        "daylight" => Some((
+            core::ptr::addr_of!(crate::glibc_internal_abi::daylight) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+        )),
+        "tzname" => Some((
+            core::ptr::addr_of!(crate::glibc_internal_abi::tzname) as usize as u64,
+            core::mem::size_of::<[*mut c_char; 2]>() as u64,
+        )),
+        "program_invocation_name" => Some((
+            core::ptr::addr_of!(crate::startup_abi::program_invocation_name) as usize as u64,
+            core::mem::size_of::<*mut c_char>() as u64,
+        )),
+        "program_invocation_short_name" => Some((
+            core::ptr::addr_of!(crate::startup_abi::program_invocation_short_name) as usize as u64,
+            core::mem::size_of::<*mut c_char>() as u64,
+        )),
+        _ => None,
+    }
+}
+
+/// Resolve the source provider for an `R_X86_64_COPY` relocation.
+///
+/// Per the ELF64 x86-64 ABI (`ELF_RTYPE_CLASS_COPY`), the requesting object
+/// itself MUST be excluded from the search so it copies the initialized bytes
+/// from a defining dependency DSO (or runtime data export) rather than its own
+/// zero-initialized `.bss` slot.
+fn select_copy_source(
+    dso: &NativeDso,
+    index: usize,
+    scope: &[&NativeDso],
+    unique: &unique::Transaction,
+) -> Option<Definition> {
+    let symbol = dso.object.dynsym.get(index)?;
+    if symbol.is_tls() {
+        return None;
+    }
+    let name = dso.object.symbol_name(symbol)?;
+    let version = dso.versions.name(index);
+    for provider in scope {
+        if provider.id == dso.id {
+            continue;
+        }
+        if let Some(found) = provider.versions.lookup(
+            &provider.object,
+            name,
+            version,
+            dso.versions.relocation(index),
+        ) {
+            if !found.is_defined() || matches!(found.st_other & 3, 1 | 2) {
+                continue;
+            }
+            if found.is_tls() || found.is_ifunc() {
+                return None;
+            }
+            let selected = unique.select(provider, found)?;
+            return Some(Definition {
+                address: selected.address()?,
+                size: Some(selected.symbol.st_size),
+                provider: Some(selected.provider),
+                indirect: false,
+            });
+        }
+    }
+    if let Some((address, size)) = runtime_data_export(name, version) {
+        return Some(Definition {
+            address,
+            size: Some(size),
+            provider: None,
+            indirect: false,
+        });
+    }
     symbol.is_weak().then_some(Definition {
         address: 0,
         size: Some(0),
@@ -253,9 +386,23 @@ struct Write {
     width: usize,
 }
 
+struct CopyOp {
+    relocation: Elf64Rela,
+    dst_offset: usize,
+    src_addr: usize,
+    len: usize,
+}
+
 pub(super) struct Plan {
     writes: Vec<Write>,
+    copies: Vec<CopyOp>,
     providers: Vec<usize>,
+}
+
+impl Plan {
+    pub(super) fn has_copies(&self) -> bool {
+        !self.copies.is_empty()
+    }
 }
 
 fn same_entry(left: &Elf64Rela, right: &Elf64Rela) -> bool {
@@ -267,8 +414,10 @@ fn same_entry(left: &Elf64Rela, right: &Elf64Rela) -> bool {
 /// Prebind ordinary symbol relocations using the runtime scope, instead of
 /// submitting default-visible definitions to the core's definition-first
 /// helper. Indirect address selections stay for the explicit IFUNC pass;
-/// size selections use their metadata immediately without executing a resolver.
-/// No mapping, resident lifetime edge or symbol definition is mutated here.
+/// size selections use their metadata immediately without executing a resolver;
+/// copy relocations (`R_X86_64_COPY`) resolve their source provider outside the
+/// requester and execute in `apply_copies` after all pending data segments are
+/// relocated. No mapping, resident lifetime edge or symbol definition is mutated here.
 pub(super) fn prepare(
     resident: &[NativeDso],
     pending: &mut [NativeDso],
@@ -281,9 +430,73 @@ pub(super) fn prepare(
         let scope = scope(resident, pending, root, dso, flags)?;
         let mut plan = Plan {
             writes: Vec::new(),
+            copies: Vec::new(),
             providers: Vec::new(),
         };
         for relocation in dso.object.rela_dyn.iter().chain(&dso.object.rela_plt) {
+            if relocation.reloc_type().is_copy() {
+                if relocation.symbol_index() == 0 {
+                    return None;
+                }
+                let sym_idx = relocation.symbol_index() as usize;
+                let req_sym = dso.object.dynsym.get(sym_idx)?;
+                let definition = select_copy_source(dso, sym_idx, &scope, unique)?;
+                if definition.indirect {
+                    return None;
+                }
+                let len =
+                    compute_copy_relocation(relocation, req_sym.st_size, definition.size?).ok()?;
+                let end = relocation.r_offset.checked_add(len as u64)?;
+                if !dso.object.program_headers.iter().any(|header| {
+                    header.is_load()
+                        && header.p_vaddr <= relocation.r_offset
+                        && header
+                            .p_vaddr
+                            .checked_add(header.p_memsz)
+                            .is_some_and(|limit| end <= limit)
+                }) {
+                    return None;
+                }
+                let dst_offset = if len > 0 {
+                    dso.mapping
+                        .range(&dso.object, relocation.r_offset, len)?
+                        .start
+                } else {
+                    0
+                };
+                if len > 0
+                    && definition.address != 0
+                    && let Some(provider_id) = definition.provider
+                {
+                    let provider = super::find(resident, pending, provider_id)?;
+                    let src_vaddr = definition.address.checked_sub(provider.object.base)?;
+                    let src_end = src_vaddr.checked_add(len as u64)?;
+                    if !provider.object.program_headers.iter().any(|header| {
+                        header.is_load()
+                            && header.p_vaddr <= src_vaddr
+                            && header
+                                .p_vaddr
+                                .checked_add(header.p_memsz)
+                                .is_some_and(|limit| src_end <= limit)
+                    }) {
+                        return None;
+                    }
+                    provider.mapping.range(&provider.object, src_vaddr, len)?;
+                }
+                plan.copies.push(CopyOp {
+                    relocation: *relocation,
+                    dst_offset,
+                    src_addr: usize::try_from(definition.address).ok()?,
+                    len,
+                });
+                if let Some(provider) = definition.provider
+                    && provider != dso.id
+                    && !plan.providers.contains(&provider)
+                {
+                    plan.providers.push(provider);
+                }
+                continue;
+            }
             let size_relocation = relocation.reloc_type().is_size();
             if (relocation.symbol_index() == 0 && !size_relocation)
                 || matches!(
@@ -359,6 +572,10 @@ pub(super) fn prepare(
                     .writes
                     .iter()
                     .any(|write| same_entry(entry, &write.relocation))
+                    && !plan
+                        .copies
+                        .iter()
+                        .any(|copy| same_entry(entry, &copy.relocation))
             });
         }
     }
@@ -376,6 +593,23 @@ pub(super) fn apply(plan: &Plan, memory: &mut [u8], resolver: &Resolver<'_>) -> 
         if !providers.contains(&provider) {
             providers.push(provider);
         }
+    }
+    Some(())
+}
+
+/// Apply prepared `R_X86_64_COPY` relocations after all pending providers have
+/// completed their direct/relative relocations.
+pub(super) fn apply_copies(plan: &Plan, memory: &mut [u8]) -> Option<()> {
+    for copy in &plan.copies {
+        if copy.len == 0 || copy.src_addr == 0 {
+            continue;
+        }
+        let dst = memory.get_mut(copy.dst_offset..copy.dst_offset.checked_add(copy.len)?)?;
+        // SAFETY: `prepare` verified that `[src_addr, src_addr + len)` resides inside
+        // a mapped provider `PT_LOAD` segment (or exact-sized runtime data global) and
+        // is disjoint from the requesting object's mapping.
+        let src = unsafe { core::slice::from_raw_parts(copy.src_addr as *const u8, copy.len) };
+        dst.copy_from_slice(src);
     }
     Some(())
 }

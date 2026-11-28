@@ -114,6 +114,27 @@ impl BloomSlab {
         if self.conservative.load(Ordering::Acquire) {
             return;
         }
+        if self.num_bits >= BLOOM_BLOCK_BITS {
+            // Coalesce all bits within the single 64-byte (8 x u64) block in
+            // registers first so multiple hashes hitting the same u64 word pay
+            // at most one relaxed load and one `lock or`.
+            let block_word = (h1 & (self.num_bits - 1) & !(BLOOM_BLOCK_BITS - 1)) / 64;
+            let step = (h2 >> 32) | 1;
+            let base = h2 >> 1;
+            let mut masks = [0u64; 8];
+            for i in 0..self.num_hashes {
+                let bit =
+                    base.wrapping_add((i as usize).wrapping_mul(step)) & (BLOOM_BLOCK_BITS - 1);
+                masks[bit / 64] |= 1u64 << (bit % 64);
+            }
+            let block = &self.bits[block_word..block_word + 8];
+            for (word, &mask) in block.iter().zip(masks.iter()) {
+                if mask != 0 && (word.load(Ordering::Relaxed) & mask) != mask {
+                    word.fetch_or(mask, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
         for i in 0..self.num_hashes {
             let bit_idx = self.bit_index(h1, h2, i);
             let word = &self.bits[bit_idx / 64];
@@ -363,7 +384,10 @@ mod tests {
             let mut dense = vec![0u64; filter.num_bits() / 64];
             for i in 0..512usize {
                 let ptr = (i + 1).wrapping_mul(0x9e37);
-                let (h1, h2) = (PointerBloomFilter::hash1(ptr), PointerBloomFilter::hash2(ptr));
+                let (h1, h2) = (
+                    PointerBloomFilter::hash1(ptr),
+                    PointerBloomFilter::hash2(ptr),
+                );
                 let page_index = filter.slab.bit_index(h1, h2, 0) / BLOOM_PAGE_BITS;
                 for hash in 0..filter.num_hashes() {
                     let bit = filter.slab.bit_index(h1, h2, hash);

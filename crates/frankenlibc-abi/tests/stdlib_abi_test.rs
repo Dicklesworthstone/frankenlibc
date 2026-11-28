@@ -9959,12 +9959,14 @@ fn bd_jt6vm_reallocarr_null_ptr_returns_einval() {
 }
 
 #[test]
-fn bd_jt6vm_reallocarr_zero_size_returns_einval_without_modifying_ptr() {
+fn bd_jt6vm_reallocarr_zero_size_frees_and_nulls_ptr() {
     use frankenlibc_abi::stdlib_abi::reallocarr;
-    let mut p = 0x1234usize as *mut std::ffi::c_void;
+    let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+    assert_eq!(unsafe { reallocarr(&mut p, 4, 8) }, 0);
+    assert!(!p.is_null());
     let rc = unsafe { reallocarr(&mut p, 1, 0) };
-    assert_eq!(rc, libc::EINVAL);
-    assert_eq!(p, 0x1234usize as *mut std::ffi::c_void);
+    assert_eq!(rc, 0);
+    assert!(p.is_null());
 }
 
 #[test]

@@ -263,9 +263,15 @@ static int child_handler_calls;
 static int fork_value;
 
 static void verify_worker_backend() {
-    require((reinterpret_cast<std::uintptr_t>(__builtin_thread_pointer()) == creator_tp) ==
-                native_backend,
-            "thread backend does not match hosted/native request");
+    const auto worker_tp = reinterpret_cast<std::uintptr_t>(__builtin_thread_pointer());
+    const auto self_id = static_cast<std::uintptr_t>(pthread_self());
+#if defined(__x86_64__)
+    const bool is_native = self_id != worker_tp;
+#else
+    const bool is_native = (worker_tp - self_id) >= 4096;
+#endif
+    require(worker_tp != creator_tp && is_native == native_backend,
+            "thread backend does not match hosted/native CLONE_SETTLS request");
 }
 
 static void orphan_init() {

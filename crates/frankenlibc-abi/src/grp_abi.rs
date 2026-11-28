@@ -652,16 +652,24 @@ unsafe fn reentrant_group(
     buf: *mut c_char,
     buflen: libc::size_t,
     result: *mut *mut libc::group,
+    update_errno: bool,
 ) -> c_int {
-    match answer {
+    let rc = match answer {
         // SAFETY: forwarded caller contract.
         Answer::Found(entry) => unsafe {
             fill_group_r(&entry, grp, buf, effective_buffer_len(buf, buflen), result)
         },
         Answer::NotFound => 0,
+        Answer::Unavailable(libc::ERANGE) if update_errno => libc::EINVAL,
         Answer::Unavailable(err) | Answer::TryAgain(err) => err,
         Answer::BufferTooSmall => libc::ERANGE,
+    };
+    if update_errno {
+        // glibc `nss/getXXbyYY_r.c` sets `errno = 0` on Found/NotFound and
+        // publishes the returned error on failure.
+        unsafe { set_abi_errno(rc) };
     }
+    rc
 }
 
 impl GrpStorage {
@@ -1173,7 +1181,7 @@ unsafe fn getgrnam_r_impl(
     } else {
         group_answer(GrKey::Name(name_bytes), buffer)
     };
-    let rc = unsafe { reentrant_group(answer, grp, buf, buflen, result) };
+    let rc = unsafe { reentrant_group(answer, grp, buf, buflen, result, !files_only) };
     runtime_policy::observe(ApiFamily::Resolver, decision.profile, 15, rc != 0);
     rc
 }
@@ -1236,7 +1244,7 @@ unsafe fn getgrgid_r_impl(
     } else {
         group_answer(GrKey::Gid(gid), buffer)
     };
-    let rc = unsafe { reentrant_group(answer, grp, buf, buflen, result) };
+    let rc = unsafe { reentrant_group(answer, grp, buf, buflen, result, !files_only) };
     runtime_policy::observe(ApiFamily::Resolver, decision.profile, 15, rc != 0);
     rc
 }

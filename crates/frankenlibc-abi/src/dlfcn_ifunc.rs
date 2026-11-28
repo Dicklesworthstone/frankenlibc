@@ -31,9 +31,12 @@ pub(super) fn active() -> bool {
     if current_thread_handle().is_some() {
         thread_exit::with_existing_state(|state| {
             Some(!state.ifunc_modules.load(Ordering::Acquire).is_null())
-        }).unwrap_or(false)
+        })
+        .unwrap_or(false)
     } else {
-        HOST_MODULES.try_with(|slot| !slot.load(Ordering::Acquire).is_null()).unwrap_or(true)
+        HOST_MODULES
+            .try_with(|slot| !slot.load(Ordering::Acquire).is_null())
+            .unwrap_or(true)
     }
 }
 
@@ -43,7 +46,10 @@ pub(super) fn temporary_tls_module(id: usize) -> Option<Arc<tls::Module>> {
             NonNull::new(state.ifunc_modules.load(Ordering::Acquire))
         })
     } else {
-        HOST_MODULES.try_with(|slot| NonNull::new(slot.load(Ordering::Acquire))).ok().flatten()
+        HOST_MODULES
+            .try_with(|slot| NonNull::new(slot.load(Ordering::Acquire)))
+            .ok()
+            .flatten()
     }?;
     // SAFETY: Execution's lifetime retains the immutable Context Vec
     // on this thread's stack and clears the pointer before it can expire.
@@ -61,18 +67,37 @@ impl<'a> Execution<'a> {
     fn enter(modules: &'a thread_exit::TemporaryTlsModules) -> Option<Self> {
         let pointer = std::ptr::from_ref(modules).cast_mut();
         if current_thread_handle().is_none() {
-            return HOST_MODULES.try_with(|slot| {
-                slot.compare_exchange(
-                    std::ptr::null_mut(), pointer, Ordering::AcqRel, Ordering::Acquire,
-                ).ok()?;
-                Some(Self { state: None, modules: PhantomData })
-            }).ok().flatten();
+            return HOST_MODULES
+                .try_with(|slot| {
+                    slot.compare_exchange(
+                        std::ptr::null_mut(),
+                        pointer,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .ok()?;
+                    Some(Self {
+                        state: None,
+                        modules: PhantomData,
+                    })
+                })
+                .ok()
+                .flatten();
         }
         thread_exit::with_state(|state| {
-            state.ifunc_modules.compare_exchange(
-                std::ptr::null_mut(), pointer, Ordering::AcqRel, Ordering::Acquire,
-            ).ok()?;
-            Some(Self { state: Some(NonNull::from(state)), modules: PhantomData })
+            state
+                .ifunc_modules
+                .compare_exchange(
+                    std::ptr::null_mut(),
+                    pointer,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .ok()?;
+            Some(Self {
+                state: Some(NonNull::from(state)),
+                modules: PhantomData,
+            })
         })
     }
 }
@@ -81,9 +106,12 @@ impl Drop for Execution<'_> {
         // SAFETY: this guard remains on the owning thread and its ThreadState
         // outlives the execution. Release the borrow before Context is dropped.
         if let Some(state) = self.state {
-            unsafe { state.as_ref() }.ifunc_modules.store(std::ptr::null_mut(), Ordering::Release);
+            unsafe { state.as_ref() }
+                .ifunc_modules
+                .store(std::ptr::null_mut(), Ordering::Release);
         } else {
-            let _ = HOST_MODULES.try_with(|slot| slot.store(std::ptr::null_mut(), Ordering::Release));
+            let _ =
+                HOST_MODULES.try_with(|slot| slot.store(std::ptr::null_mut(), Ordering::Release));
         }
     }
 }
@@ -279,7 +307,7 @@ pub(super) fn prepare(
                 Some((dso.id, address))
             } else if matches!(
                 relocation.reloc_type(),
-                RelocationType::None | RelocationType::Relative
+                RelocationType::None | RelocationType::Relative | RelocationType::Copy
             ) {
                 None
             } else if relocation.symbol_index() != 0 {

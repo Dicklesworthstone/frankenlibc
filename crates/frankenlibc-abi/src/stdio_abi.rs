@@ -4172,8 +4172,7 @@ pub(crate) fn read_wide_pushback(stream: *mut c_void) -> Option<u32> {
         return value;
     }
     let cell = stream_cell(canonical_stream_id(stream))?;
-    let value = cell.lock().read_wide_pushback();
-    value
+    cell.lock().read_wide_pushback()
 }
 
 /// Store wchar_t itself, without requiring an external encoding. A failed
@@ -4863,6 +4862,35 @@ fn sync_input_position(stream: &mut StdioStream) -> Result<(), c_int> {
     // test-yesno).
     let unread = i64::try_from(stream.unread_bytes_for_position()).map_err(|_| errno::EOVERFLOW)?;
     let pos = raw_syscall::sys_lseek(fd, -unread, libc::SEEK_CUR)?;
+    let eof = stream.is_eof();
+    let _ = stream.prepare_seek();
+    stream.set_offset(pos);
+    if eof {
+        stream.set_eof();
+    }
+    Ok(())
+}
+
+/// GNU `_IO_new_file_close_it` (glibc 2.43 / POSIX `fclose` input positioning):
+/// query the current descriptor offset, back up by buffered unread bytes, and
+/// seek with `SEEK_SET`. A negative target offset reports `ESPIPE` (matching
+/// glibc's `_IO_file_seekoff(fp, 0, SEEK_CUR, 0)`). Any seek error publishes
+/// `errno`; `ESPIPE` is tolerated while other errors fail `fclose`.
+fn close_input_position(stream: &mut StdioStream) -> Result<(), c_int> {
+    let fd = stream.fd();
+    if fd < 0
+        || stream.is_mem_backed()
+        || (stream.unread_bytes_for_position() == 0 && !stream.has_wide_pushback())
+    {
+        return Ok(());
+    }
+    let cur = raw_syscall::sys_lseek(fd, 0, libc::SEEK_CUR)?;
+    let unread = i64::try_from(stream.unread_bytes_for_position()).map_err(|_| errno::EOVERFLOW)?;
+    let target = cur
+        .checked_sub(unread)
+        .filter(|&p| p >= 0)
+        .ok_or(errno::ESPIPE)?;
+    let pos = raw_syscall::sys_lseek(fd, target, libc::SEEK_SET)?;
     let eof = stream.is_eof();
     let _ = stream.prepare_seek();
     stream.set_offset(pos);
@@ -5858,20 +5886,28 @@ pub(crate) unsafe fn fclose_for_caller(stream: *mut c_void, caller: usize) -> c_
     }
 
     let fd = s.fd();
-    // Input: leave the fd at the stream's position (glibc _IO_file_close_it).
-    // Closing ignores an input-reposition failure and does not publish its
-    // errno; flush and close failures below still determine fclose's result.
-    let _ = sync_input_position(s);
+    // Input: leave the fd at the stream's position (glibc 2.43 _IO_file_close_it).
+    // Publish input-reposition errno; ESPIPE is tolerated (returns 0 with ESPIPE
+    // left in errno if close succeeds), while other errors fail fclose.
+    let mut close_error = match close_input_position(s) {
+        Ok(()) => None,
+        Err(error) => {
+            unsafe { set_abi_errno(error) };
+            if error == errno::ESPIPE {
+                None
+            } else {
+                Some(error)
+            }
+        }
+    };
     let flushed = unsafe { flush_stream_for_caller(s, caller) };
-    let mut close_error = if flushed {
-        None
-    } else {
-        Some(
+    if !flushed {
+        close_error.get_or_insert(
             std::io::Error::last_os_error()
                 .raw_os_error()
                 .unwrap_or(errno::EIO),
-        )
-    };
+        );
+    }
     retire_read_window(s);
     let _ = s.prepare_close();
 
@@ -6218,7 +6254,11 @@ pub(crate) unsafe fn fgetc_unlocked_for_caller(stream: *mut c_void, caller: usiz
         let mut byte = [0u8; 1];
         let read = unsafe { cookie_read_into(id, &mut s_guard, &mut byte) };
         runtime_policy::observe(ApiFamily::Stdio, decision.profile, 5, read == 0);
-        return if read == 1 { byte[0] as c_int } else { libc::EOF };
+        return if read == 1 {
+            byte[0] as c_int
+        } else {
+            libc::EOF
+        };
     }
 
     let Some(cell) = stream_cell(id) else {
@@ -6787,6 +6827,36 @@ pub(crate) unsafe fn fgets_unlocked_for_caller(
 ) -> *mut c_char {
     if buf.is_null() || size <= 0 {
         return std::ptr::null_mut();
+    }
+    let mut size = size;
+    if !runtime_policy::strict_passthrough_active() && runtime_policy::mode().heals_enabled() {
+        let requested = size as usize;
+        if let Some(rem) = known_remaining_for_write(buf as usize, requested)
+            && rem < requested
+        {
+            if rem == 0 {
+                global_healing_policy().record(
+                    "stdio",
+                    "fgets",
+                    &HealingAction::ClampSize {
+                        requested,
+                        clamped: 0,
+                    },
+                    RepairLogContext::new(0, Some(buf as usize)),
+                );
+                return std::ptr::null_mut();
+            }
+            global_healing_policy().record(
+                "stdio",
+                "fgets",
+                &HealingAction::TruncateWithNull {
+                    requested,
+                    truncated: rem - 1,
+                },
+                RepairLogContext::new(0, Some(buf as usize)),
+            );
+            size = rem as c_int;
+        }
     }
     if size == 1 {
         unsafe { *buf = 0 };
@@ -7905,16 +7975,15 @@ unsafe fn fd_seek_locked(
 
     // An append write can go straight to the descriptor or flush on a
     // buffer boundary. Its actual destination was chosen by the kernel.
-    let (target_off, target_whence) = if whence == libc::SEEK_CUR
-        && !(s.is_appending() && s.last_was_write())
-    {
-        match s.offset().checked_add(offset) {
-            Some(off) => (off, libc::SEEK_SET),
-            None => return Err(SeekErr::Errno(errno::EOVERFLOW)),
-        }
-    } else {
-        (offset, whence)
-    };
+    let (target_off, target_whence) =
+        if whence == libc::SEEK_CUR && !(s.is_appending() && s.last_was_write()) {
+            match s.offset().checked_add(offset) {
+                Some(off) => (off, libc::SEEK_SET),
+                None => return Err(SeekErr::Errno(errno::EOVERFLOW)),
+            }
+        } else {
+            (offset, whence)
+        };
 
     let new_off = match raw_syscall::sys_lseek(s.fd(), target_off, target_whence) {
         Ok(off) => off,
@@ -11679,12 +11748,22 @@ fn push_bytes(v: &mut Vec<u8>, src: &[u8]) {
     }
 }
 
+/// Upper bound on valid canonical user-space virtual addresses for hardened
+/// printf pointer validation. Linux x86_64 supports up to 56-bit user VAs
+/// (LA57); Linux aarch64 maps PIE executables at `0xaaaaaaaa0000` (`>= 1<<47`)
+/// and supports 48-bit (and 52-bit LPA2) user VAs. Any unmapped address below
+/// this bound is still rejected by `is_in_read_only_mapping` / `sys_msync`.
+#[cfg(target_arch = "aarch64")]
+const PRINTF_USER_VA_LIMIT: usize = 1usize << 52;
+#[cfg(not(target_arch = "aarch64"))]
+const PRINTF_USER_VA_LIMIT: usize = 1usize << 56;
+
 #[inline]
 fn is_valid_printf_string_ptr(ptr_val: usize, wide: bool) -> bool {
     if ptr_val == 0 {
         return true;
     }
-    if !(0x1000..(1usize << 47)).contains(&ptr_val) {
+    if !(0x1000..PRINTF_USER_VA_LIMIT).contains(&ptr_val) {
         return false;
     }
     if wide && (ptr_val & 3 != 0) {
@@ -11701,7 +11780,7 @@ fn is_valid_printf_string_ptr(ptr_val: usize, wide: bool) -> bool {
 
 #[inline]
 fn is_valid_printf_writeback_ptr(ptr_val: usize, align_size: usize) -> bool {
-    if !(0x1000..(1usize << 47)).contains(&ptr_val) {
+    if !(0x1000..PRINTF_USER_VA_LIMIT).contains(&ptr_val) {
         return false;
     }
     if align_size > 1 && (ptr_val & (align_size - 1) != 0) {
@@ -17186,7 +17265,10 @@ macro_rules! scanf_write_values {
         }
         // The next argument belongs to the %m conversion that failed.
         if $failed_alloc {
-            unsafe { *$args.next_arg::<*mut *mut c_char>() = std::ptr::null_mut() };
+            let dest = unsafe { $args.next_arg::<*mut *mut c_char>() };
+            if scanf_hardened_scalar_writable(dest.cast(), std::mem::size_of::<*mut c_char>()) {
+                unsafe { *dest = std::ptr::null_mut() };
+            }
         }
     }};
 }
@@ -17475,6 +17557,29 @@ unsafe fn strict_scan_stream_single_char(
     let byte = unsafe { fgetc_for_caller(stream, caller) };
     if byte == libc::EOF {
         return libc::EOF;
+    }
+    if !runtime_policy::strict_passthrough_active() && runtime_policy::mode().heals_enabled() {
+        if destination.is_null() {
+            global_healing_policy().record(
+                "stdio",
+                "scanf",
+                &HealingAction::ReturnSafeDefault,
+                RepairLogContext::new(0, None),
+            );
+            return 1;
+        }
+        if known_remaining_for_write(destination as usize, 1).is_some_and(|rem| rem == 0) {
+            global_healing_policy().record(
+                "stdio",
+                "scanf",
+                &HealingAction::ClampSize {
+                    requested: 1,
+                    clamped: 0,
+                },
+                RepairLogContext::new(0, Some(destination as usize)),
+            );
+            return 1;
+        }
     }
     // SAFETY: a non-suppressed `%c` conversion requires the caller to provide
     // one writable `char`; the general scanf engine has the same precondition.
@@ -17997,8 +18102,42 @@ pub(crate) unsafe fn vscanf_write_values(
     // NULL there.
     if failed_alloc {
         // SAFETY: that conversion's destination is a `char **`.
-        unsafe { *va_next_pointer(ap).cast::<*mut c_char>() = std::ptr::null_mut() };
+        let dest = unsafe { va_next_pointer(ap).cast::<*mut c_char>() };
+        if scanf_hardened_scalar_writable(dest.cast(), std::mem::size_of::<*mut c_char>()) {
+            unsafe { *dest = std::ptr::null_mut() };
+        }
     }
+}
+
+#[inline]
+fn scanf_hardened_scalar_writable(dest: *mut c_void, size: usize) -> bool {
+    if runtime_policy::strict_passthrough_active() || !runtime_policy::mode().heals_enabled() {
+        return true;
+    }
+    if dest.is_null() {
+        global_healing_policy().record(
+            "stdio",
+            "scanf",
+            &HealingAction::ReturnSafeDefault,
+            RepairLogContext::new(0, None),
+        );
+        return false;
+    }
+    if let Some(rem) = known_remaining_for_write(dest as usize, size)
+        && rem < size
+    {
+        global_healing_policy().record(
+            "stdio",
+            "scanf",
+            &HealingAction::ClampSize {
+                requested: size,
+                clamped: 0,
+            },
+            RepairLogContext::new(0, Some(dest as usize)),
+        );
+        return false;
+    }
+    true
 }
 
 /// Write a single scanned value to a destination pointer.
@@ -18011,67 +18150,231 @@ pub(crate) unsafe fn vscanf_write_one(
         // See the macro: placeholder slot, never inside the populated prefix.
         ScanValue::Unset => {}
         ScanValue::SignedInt(v) => match spec.length {
-            LengthMod::Hh => unsafe { *(dest as *mut i8) = *v as i8 },
-            LengthMod::H => unsafe { *(dest as *mut i16) = *v as i16 },
-            LengthMod::L | LengthMod::Ll | LengthMod::J => unsafe { *(dest as *mut i64) = *v },
-            LengthMod::Z | LengthMod::T => unsafe { *(dest as *mut isize) = *v as isize },
-            _ => unsafe { *(dest as *mut c_int) = *v as c_int },
+            LengthMod::Hh => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<i8>()) {
+                    unsafe { *(dest as *mut i8) = *v as i8 };
+                }
+            }
+            LengthMod::H => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<i16>()) {
+                    unsafe { *(dest as *mut i16) = *v as i16 };
+                }
+            }
+            LengthMod::L | LengthMod::Ll | LengthMod::J => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<i64>()) {
+                    unsafe { *(dest as *mut i64) = *v };
+                }
+            }
+            LengthMod::Z | LengthMod::T => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<isize>()) {
+                    unsafe { *(dest as *mut isize) = *v as isize };
+                }
+            }
+            _ => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<c_int>()) {
+                    unsafe { *(dest as *mut c_int) = *v as c_int };
+                }
+            }
         },
         ScanValue::UnsignedInt(v) => match spec.length {
-            LengthMod::Hh => unsafe { *(dest as *mut u8) = *v as u8 },
-            LengthMod::H => unsafe { *(dest as *mut u16) = *v as u16 },
-            LengthMod::L | LengthMod::Ll | LengthMod::J => unsafe { *(dest as *mut u64) = *v },
-            LengthMod::Z | LengthMod::T => unsafe { *(dest as *mut usize) = *v as usize },
-            _ => unsafe { *(dest as *mut u32) = *v as u32 },
+            LengthMod::Hh => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<u8>()) {
+                    unsafe { *(dest as *mut u8) = *v as u8 };
+                }
+            }
+            LengthMod::H => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<u16>()) {
+                    unsafe { *(dest as *mut u16) = *v as u16 };
+                }
+            }
+            LengthMod::L | LengthMod::Ll | LengthMod::J => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<u64>()) {
+                    unsafe { *(dest as *mut u64) = *v };
+                }
+            }
+            LengthMod::Z | LengthMod::T => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<usize>()) {
+                    unsafe { *(dest as *mut usize) = *v as usize };
+                }
+            }
+            _ => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<u32>()) {
+                    unsafe { *(dest as *mut u32) = *v as u32 };
+                }
+            }
         },
         // See the macro: `%Lf` alone yields this, and `dest` is its
         // `long double *`.
-        ScanValue::LongDouble(bytes) => unsafe { write_long_double_bytes(dest, bytes) },
+        ScanValue::LongDouble(bytes) => {
+            if scanf_hardened_scalar_writable(dest, 16) {
+                unsafe { write_long_double_bytes(dest, bytes) };
+            }
+        }
         ScanValue::Float(v) => match spec.length {
-            LengthMod::BigL => unsafe { write_long_double_from_f64(dest, *v) },
-            LengthMod::L => unsafe { *(dest as *mut f64) = *v },
-            _ => unsafe {
-                // Preserve a NaN payload across the f64->f32 narrowing.
-                *(dest as *mut f32) = frankenlibc_core::stdlib::conversion::narrow_f64_to_f32(*v)
-            },
+            LengthMod::BigL => {
+                if scanf_hardened_scalar_writable(dest, 16) {
+                    unsafe { write_long_double_from_f64(dest, *v) };
+                }
+            }
+            LengthMod::L => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<f64>()) {
+                    unsafe { *(dest as *mut f64) = *v };
+                }
+            }
+            _ => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<f32>()) {
+                    unsafe {
+                        // Preserve a NaN payload across the f64->f32 narrowing.
+                        *(dest as *mut f32) =
+                            frankenlibc_core::stdlib::conversion::narrow_f64_to_f32(*v);
+                    }
+                }
+            }
         },
         // GNU `%m`: `dest` is a `char **`; store a malloc'd copy there. `%mc`
         // gets exactly the matched bytes (no NUL, as glibc), `%ms`/`%m[` a
         // NUL-terminated string.
-        ScanValue::Char(bytes) if spec.alloc => unsafe {
-            let buf = malloc(bytes.len().max(1)).cast::<u8>();
-            if !buf.is_null() {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+        ScanValue::Char(bytes) if spec.alloc => {
+            if scanf_hardened_scalar_writable(dest, std::mem::size_of::<*mut u8>()) {
+                unsafe {
+                    let buf = malloc(bytes.len().max(1)).cast::<u8>();
+                    if !buf.is_null() {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+                    }
+                    *(dest as *mut *mut u8) = buf;
+                }
             }
-            *(dest as *mut *mut u8) = buf;
-        },
-        ScanValue::String(bytes) if spec.alloc => unsafe {
-            let buf = malloc(bytes.len() + 1).cast::<u8>();
-            if !buf.is_null() {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
-                *buf.add(bytes.len()) = 0;
+        }
+        ScanValue::String(bytes) if spec.alloc => {
+            if scanf_hardened_scalar_writable(dest, std::mem::size_of::<*mut u8>()) {
+                unsafe {
+                    let buf = malloc(bytes.len() + 1).cast::<u8>();
+                    if !buf.is_null() {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+                        *buf.add(bytes.len()) = 0;
+                    }
+                    *(dest as *mut *mut u8) = buf;
+                }
             }
-            *(dest as *mut *mut u8) = buf;
-        },
-        ScanValue::Char(bytes) => unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest as *mut u8, bytes.len());
-        },
-        ScanValue::String(bytes) => unsafe {
+        }
+        ScanValue::Char(bytes) => {
+            let mut copy_len = bytes.len();
+            if !runtime_policy::strict_passthrough_active()
+                && runtime_policy::mode().heals_enabled()
+            {
+                if dest.is_null() {
+                    global_healing_policy().record(
+                        "stdio",
+                        "scanf",
+                        &HealingAction::ReturnSafeDefault,
+                        RepairLogContext::new(0, None),
+                    );
+                    return;
+                }
+                if let Some(rem) = known_remaining_for_write(dest as usize, copy_len)
+                    && rem < copy_len
+                {
+                    global_healing_policy().record(
+                        "stdio",
+                        "scanf",
+                        &HealingAction::ClampSize {
+                            requested: copy_len,
+                            clamped: rem,
+                        },
+                        RepairLogContext::new(0, Some(dest as usize)),
+                    );
+                    copy_len = rem;
+                }
+            }
+            if copy_len > 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest as *mut u8, copy_len);
+                }
+            }
+        }
+        ScanValue::String(bytes) => {
             let p = dest as *mut u8;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-            *p.add(bytes.len()) = 0; // NUL-terminate
-        },
+            if !runtime_policy::strict_passthrough_active()
+                && runtime_policy::mode().heals_enabled()
+            {
+                if p.is_null() {
+                    global_healing_policy().record(
+                        "stdio",
+                        "scanf",
+                        &HealingAction::ReturnSafeDefault,
+                        RepairLogContext::new(0, None),
+                    );
+                    return;
+                }
+                let needed = bytes.len().saturating_add(1);
+                if let Some(rem) = known_remaining_for_write(p as usize, needed)
+                    && rem < needed
+                {
+                    if rem == 0 {
+                        global_healing_policy().record(
+                            "stdio",
+                            "scanf",
+                            &HealingAction::ClampSize {
+                                requested: needed,
+                                clamped: 0,
+                            },
+                            RepairLogContext::new(0, Some(p as usize)),
+                        );
+                        return;
+                    }
+                    let copy_len = rem - 1;
+                    global_healing_policy().record(
+                        "stdio",
+                        "scanf",
+                        &HealingAction::TruncateWithNull {
+                            requested: needed,
+                            truncated: copy_len,
+                        },
+                        RepairLogContext::new(0, Some(p as usize)),
+                    );
+                    unsafe {
+                        if copy_len > 0 {
+                            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, copy_len);
+                        }
+                        *p.add(copy_len) = 0;
+                    }
+                    return;
+                }
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                *p.add(bytes.len()) = 0; // NUL-terminate
+            }
+        }
         ScanValue::CharsConsumed(n) => match spec.length {
-            LengthMod::Hh => unsafe { *(dest as *mut i8) = *n as i8 },
-            LengthMod::H => unsafe { *(dest as *mut i16) = *n as i16 },
-            LengthMod::L | LengthMod::Ll | LengthMod::J => unsafe {
-                *(dest as *mut i64) = *n as i64;
-            },
-            _ => unsafe { *(dest as *mut c_int) = *n as c_int },
+            LengthMod::Hh => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<i8>()) {
+                    unsafe { *(dest as *mut i8) = *n as i8 };
+                }
+            }
+            LengthMod::H => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<i16>()) {
+                    unsafe { *(dest as *mut i16) = *n as i16 };
+                }
+            }
+            LengthMod::L | LengthMod::Ll | LengthMod::J => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<i64>()) {
+                    unsafe { *(dest as *mut i64) = *n as i64 };
+                }
+            }
+            _ => {
+                if scanf_hardened_scalar_writable(dest, std::mem::size_of::<c_int>()) {
+                    unsafe { *(dest as *mut c_int) = *n as c_int };
+                }
+            }
         },
-        ScanValue::Pointer(v) => unsafe {
-            *(dest as *mut *mut c_void) = *v as *mut c_void;
-        },
+        ScanValue::Pointer(v) => {
+            if scanf_hardened_scalar_writable(dest, std::mem::size_of::<*mut c_void>()) {
+                unsafe {
+                    *(dest as *mut *mut c_void) = *v as *mut c_void;
+                }
+            }
+        }
     }
 }
 
@@ -19306,6 +19609,41 @@ pub unsafe extern "C" fn tmpnam(s: *mut c_char) -> *mut c_char {
     let total = pos + 1;
 
     if !s.is_null() {
+        if !runtime_policy::strict_passthrough_active()
+            && runtime_policy::mode().heals_enabled()
+            && let Some(rem) = known_remaining_for_write(s as usize, total)
+            && rem < total
+        {
+            if rem == 0 {
+                global_healing_policy().record(
+                    "stdio",
+                    "tmpnam",
+                    &HealingAction::ClampSize {
+                        requested: total,
+                        clamped: 0,
+                    },
+                    RepairLogContext::new(0, Some(s as usize)),
+                );
+                return std::ptr::null_mut();
+            }
+            let copy_len = rem - 1;
+            global_healing_policy().record(
+                "stdio",
+                "tmpnam",
+                &HealingAction::TruncateWithNull {
+                    requested: total,
+                    truncated: copy_len,
+                },
+                RepairLogContext::new(0, Some(s as usize)),
+            );
+            unsafe {
+                if copy_len > 0 {
+                    std::ptr::copy_nonoverlapping(name.as_ptr(), s as *mut u8, copy_len);
+                }
+                *s.add(copy_len) = 0;
+            }
+            return s;
+        }
         unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), s as *mut u8, total) };
         s
     } else {
@@ -20313,9 +20651,7 @@ unsafe fn cookie_read_into(id: usize, stream: &mut StreamGuard<'_>, dst: &mut [u
             }
             // SAFETY: this owned scratch span remains writable for the full
             // configured request even if the callback reenters stream APIs.
-            stream.with_callback(|| unsafe {
-                cookie_stream_read(id, tmp.as_mut_ptr(), requested)
-            })
+            stream.with_callback(|| unsafe { cookie_stream_read(id, tmp.as_mut_ptr(), requested) })
         };
 
         if result <= 0 {
@@ -22457,12 +22793,12 @@ pub unsafe extern "C-unwind" fn fgetln(stream: *mut c_void, len: *mut usize) -> 
 }
 
 /// BSD `fpurge(stream)` — discard any pending input or unwritten
-/// output buffered on `stream`. Returns 0 on success, EOF on error.
+/// output buffered on `stream`. Returns 0 on success, EOF (`-1`) with
+/// `EBADF` when `stream` is NULL.
 ///
-/// Internally delegates to the GNU `__fpurge` no-op stub (we don't
-/// keep our own buffer). The return value is therefore always 0
-/// when `stream` is non-NULL, matching glibc's `__fpurge` (which
-/// signals failure only via `ferror`).
+/// Delegates to `glibc_internal_abi::__fpurge`, which discards buffered
+/// input/output on owned native streams (unregistered host `FILE` streams
+/// are left untouched).
 ///
 /// # Safety
 ///
@@ -22470,11 +22806,11 @@ pub unsafe extern "C-unwind" fn fgetln(stream: *mut c_void, len: *mut usize) -> 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn fpurge(stream: *mut c_void) -> c_int {
     if stream.is_null() {
-        // BSD spec: NULL stream is undefined; we choose to return EOF.
+        // libbsd fpurge(NULL) sets EBADF and returns EOF (-1).
+        unsafe { set_abi_errno(libc::EBADF) };
         return -1;
     }
-    // SAFETY: __fpurge delegates to the GNU stub which is itself a no-op
-    // for non-FILE buffers (we don't own the FILE buffer).
+    // SAFETY: `stream` is a non-NULL caller-supplied `FILE *`.
     unsafe { crate::glibc_internal_abi::__fpurge(stream) };
     0
 }

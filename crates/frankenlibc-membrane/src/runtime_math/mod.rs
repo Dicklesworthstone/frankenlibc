@@ -43,7 +43,7 @@ mod internal_fma {
 
 // Hardware boundary: policy arithmetic must not alter the C caller's fenv.
 // Kept here (rather than only in the ABI guard) because pointer validation owns
-// a separate kernel. This implementation covers the supported x86_64 ABI.
+// a separate kernel. Covers both supported x86_64 and aarch64 ABIs.
 #[allow(unsafe_code)]
 mod floating_environment {
     pub struct Guard {
@@ -51,6 +51,10 @@ mod floating_environment {
         x87: [u32; 7],
         #[cfg(target_arch = "x86_64")]
         mxcsr: u32,
+        #[cfg(target_arch = "aarch64")]
+        fpcr: u64,
+        #[cfg(target_arch = "aarch64")]
+        fpsr: u64,
         // Restoring another thread's environment would be incorrect.
         _thread_bound: core::marker::PhantomData<*mut ()>,
     }
@@ -58,11 +62,19 @@ mod floating_environment {
     impl Guard {
         #[inline]
         pub fn enter() -> Self {
+            #[cfg_attr(
+                not(any(target_arch = "x86_64", target_arch = "aarch64")),
+                allow(unused_mut)
+            )]
             let mut guard = Self {
                 #[cfg(target_arch = "x86_64")]
                 x87: [0; 7],
                 #[cfg(target_arch = "x86_64")]
                 mxcsr: 0,
+                #[cfg(target_arch = "aarch64")]
+                fpcr: 0,
+                #[cfg(target_arch = "aarch64")]
+                fpsr: 0,
                 _thread_bound: core::marker::PhantomData,
             };
             #[cfg(target_arch = "x86_64")]
@@ -85,6 +97,29 @@ mod floating_environment {
                     );
                 }
             }
+            #[cfg(target_arch = "aarch64")]
+            {
+                // SAFETY: `mrs`/`msr` access this thread's AArch64 FP control
+                // and status registers. Clear RMode (bits 22..23 -> nearest)
+                // and trap enables (bits 8..12) while preserving architectural
+                // flags, and clear sticky status bits for internal arithmetic.
+                unsafe {
+                    core::arch::asm!(
+                        "mrs {fpcr}, fpcr",
+                        "mrs {fpsr}, fpsr",
+                        fpcr = out(reg) guard.fpcr,
+                        fpsr = out(reg) guard.fpsr,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                    let clean_fpcr = guard.fpcr & !0x00c0_1f00u64;
+                    core::arch::asm!(
+                        "msr fpcr, {clean}",
+                        "msr fpsr, xzr",
+                        clean = in(reg) clean_fpcr,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+            }
             guard
         }
     }
@@ -103,6 +138,18 @@ mod floating_environment {
                     env = in(reg) self.x87.as_ptr(),
                     mxcsr = in(reg) &self.mxcsr,
                     options(nostack, preserves_flags),
+                );
+            }
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: restores the exact FPCR/FPSR values captured at entry on
+            // this thread, preserving caller rounding mode and sticky flags.
+            unsafe {
+                core::arch::asm!(
+                    "msr fpcr, {fpcr}",
+                    "msr fpsr, {fpsr}",
+                    fpcr = in(reg) self.fpcr,
+                    fpsr = in(reg) self.fpsr,
+                    options(nomem, nostack, preserves_flags),
                 );
             }
         }
@@ -1170,6 +1217,10 @@ pub struct RuntimeMathKernel {
     sampled_risk: Mutex<RiskEngine>,
     sampled_oracle: Mutex<CheckOracle>,
     quarantine: Mutex<QuarantineController>,
+    /// Lock-free batch accumulator for healthy (`was_quarantine_hit = false`,
+    /// `estimated_cost_ns = 20`) frees flushed into `quarantine` every 64 frees
+    /// (4x per 256-free epoch), on any adverse hit/custom cost, or on snapshot.
+    pending_healthy_frees: std::sync::atomic::AtomicU64,
     pressure_sensor: Mutex<PressureSensor>,
     tropical: Mutex<TropicalLatencyCompositor>,
     spectral: Mutex<SpectralMonitor>,
@@ -1369,7 +1420,95 @@ pub struct RuntimeMathKernel {
     cascade_ticks: AtomicU32,
     /// Immutable routing/feedback switch; basic pointer checks live outside this kernel.
     routing_enabled: bool,
+    /// When false, disables high-order cadence-sampled advisory risk bonuses
+    /// while keeping core causal controllers (`risk`, `bandit`, `control`,
+    /// `barrier`, `cohomology`, `pareto`, `pressure_sensor`, `quarantine`,
+    /// `policy_table`) active. Used by causal ablation harnesses.
+    advisory_bonuses_enabled: bool,
+    /// Per-kernel quarantine depth mirror used by isolated deterministic replay
+    /// and causal-ablation kernels so cross-instance runs never pollute each
+    /// other through process-global `QUARANTINE_DEPTH`.
+    local_quarantine_depth: AtomicU64,
+    /// True for production kernels (reads/publishes process-global
+    /// `QUARANTINE_DEPTH` and `CONTENTION`); false for hermetically isolated
+    /// deterministic replay/ablation kernels.
+    use_global_quarantine: bool,
 }
+
+/// Complete inventory of all 70 `runtime_math` submodules and their structural
+/// classification (`causal_decision_driver` vs `advisory_telemetry`).
+pub const RUNTIME_MATH_SUBMODULES: &[(&str, &str)] = &[
+    ("admm_budget", "advisory_telemetry"),
+    ("allocator_telemetry", "advisory_telemetry"),
+    ("alpha_investing", "advisory_telemetry"),
+    ("approachability", "causal_decision_driver"),
+    ("atiyah_bott", "advisory_telemetry"),
+    ("azuma_hoeffding", "advisory_telemetry"),
+    ("bandit", "causal_decision_driver"),
+    ("barrier", "causal_decision_driver"),
+    ("bifurcation_detector", "advisory_telemetry"),
+    ("birkhoff_ergodic", "advisory_telemetry"),
+    ("borel_cantelli", "advisory_telemetry"),
+    ("changepoint", "advisory_telemetry"),
+    ("clifford", "advisory_telemetry"),
+    ("cohomology", "causal_decision_driver"),
+    ("commitment_audit", "advisory_telemetry"),
+    ("conformal", "advisory_telemetry"),
+    ("control", "causal_decision_driver"),
+    ("coupling", "advisory_telemetry"),
+    ("covering_array", "advisory_telemetry"),
+    ("cvar", "causal_decision_driver"),
+    ("derived_tstructure", "advisory_telemetry"),
+    ("design", "causal_decision_driver"),
+    ("dispersion_index", "advisory_telemetry"),
+    ("dobrushin_contraction", "advisory_telemetry"),
+    ("doob_decomposition", "advisory_telemetry"),
+    ("entropy_rate", "advisory_telemetry"),
+    ("eprocess", "advisory_telemetry"),
+    ("equivariant", "causal_decision_driver"),
+    ("evidence", "advisory_telemetry"),
+    ("fano_bound", "advisory_telemetry"),
+    ("fusion", "advisory_telemetry"),
+    ("grobner_normalizer", "advisory_telemetry"),
+    ("grothendieck_glue", "advisory_telemetry"),
+    ("higher_topos", "advisory_telemetry"),
+    ("hodge_decomposition", "advisory_telemetry"),
+    ("hurst_exponent", "advisory_telemetry"),
+    ("info_geometry", "advisory_telemetry"),
+    ("ito_quadratic_variation", "advisory_telemetry"),
+    ("kernel_mmd", "advisory_telemetry"),
+    ("ktheory", "advisory_telemetry"),
+    ("lempel_ziv", "advisory_telemetry"),
+    ("localization_chooser", "causal_decision_driver"),
+    ("loss_minimizer", "advisory_telemetry"),
+    ("lyapunov_stability", "advisory_telemetry"),
+    ("malliavin_sensitivity", "advisory_telemetry"),
+    ("matrix_concentration", "advisory_telemetry"),
+    ("microlocal", "advisory_telemetry"),
+    ("nerve_complex", "advisory_telemetry"),
+    ("obstruction_detector", "advisory_telemetry"),
+    ("operator_norm", "advisory_telemetry"),
+    ("ornstein_uhlenbeck", "advisory_telemetry"),
+    ("pac_bayes", "advisory_telemetry"),
+    ("pareto", "causal_decision_driver"),
+    ("policy_table", "causal_decision_driver"),
+    ("pomdp_repair", "advisory_telemetry"),
+    ("provenance_info", "advisory_telemetry"),
+    ("rademacher_complexity", "advisory_telemetry"),
+    ("redundancy_tuner", "advisory_telemetry"),
+    ("renewal_theory", "advisory_telemetry"),
+    ("risk", "causal_decision_driver"),
+    ("serre_spectral", "advisory_telemetry"),
+    ("sobol", "advisory_telemetry"),
+    ("sos_barrier", "causal_decision_driver"),
+    ("sos_invariant", "advisory_telemetry"),
+    ("sparse", "causal_decision_driver"),
+    ("spectral_gap", "advisory_telemetry"),
+    ("stein_discrepancy", "advisory_telemetry"),
+    ("submodular_coverage", "advisory_telemetry"),
+    ("transfer_entropy", "advisory_telemetry"),
+    ("wasserstein_drift", "advisory_telemetry"),
+];
 
 /// One observation in this many feeds the probe cascade (see
 /// `observe_validation_result_enabled`).
@@ -1401,6 +1540,28 @@ impl RuntimeMathKernel {
     /// Disabled routing requests full basic validation, never a fast-path bypass.
     #[must_use]
     pub fn new_with_routing(mode: SafetyLevel, routing_enabled: bool) -> Self {
+        Self::new_internal(mode, routing_enabled, true, true)
+    }
+
+    /// Create a hermetically isolated kernel with explicit routing and
+    /// advisory-bonus switches for deterministic replay and causal ablation
+    /// experiments (never reads or mutates process-global `QUARANTINE_DEPTH`
+    /// or `CONTENTION`).
+    #[must_use]
+    pub fn new_for_causal_ablation(
+        mode: SafetyLevel,
+        routing_enabled: bool,
+        advisory_bonuses_enabled: bool,
+    ) -> Self {
+        Self::new_internal(mode, routing_enabled, advisory_bonuses_enabled, false)
+    }
+
+    fn new_internal(
+        mode: SafetyLevel,
+        routing_enabled: bool,
+        advisory_bonuses_enabled: bool,
+        use_global_quarantine: bool,
+    ) -> Self {
         let _floating_environment = floating_environment::Guard::enter();
         // The observe() hot path uses a cached probe mask to decide which heavy
         // monitors should run. The microbench for observe() constructs a fresh
@@ -1421,6 +1582,7 @@ impl RuntimeMathKernel {
             sampled_risk: Mutex::new(RiskEngine::new()),
             sampled_oracle: Mutex::new(CheckOracle::new()),
             quarantine: Mutex::new(QuarantineController::new()),
+            pending_healthy_frees: std::sync::atomic::AtomicU64::new(0),
             pressure_sensor: Mutex::new(PressureSensor::new()),
             tropical: Mutex::new(TropicalLatencyCompositor::new()),
             spectral: Mutex::new(SpectralMonitor::new()),
@@ -1622,6 +1784,47 @@ impl RuntimeMathKernel {
             decisions: AtomicU64::new(0),
             cascade_ticks: AtomicU32::new(0),
             routing_enabled,
+            advisory_bonuses_enabled,
+            local_quarantine_depth: AtomicU64::new(
+                crate::quarantine_controller::DEFAULT_DEPTH as u64,
+            ),
+            use_global_quarantine,
+        }
+    }
+
+    #[inline]
+    fn effective_quarantine_depth(&self) -> usize {
+        if self.use_global_quarantine {
+            current_depth()
+        } else {
+            self.local_quarantine_depth.load(Ordering::Acquire) as usize
+        }
+    }
+
+    #[inline]
+    fn publish_quarantine_depth(&self, controller: &QuarantineController) {
+        self.local_quarantine_depth
+            .store(controller.depth() as u64, Ordering::Release);
+        if self.use_global_quarantine {
+            publish_depth(controller);
+        }
+    }
+
+    #[inline]
+    fn effective_contention_peak(&self) -> u32 {
+        if self.use_global_quarantine {
+            crate::quarantine_controller::CONTENTION.current_peak()
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn effective_lambda_latency(&self) -> i64 {
+        if self.use_global_quarantine {
+            crate::quarantine_controller::current_lambda_latency()
+        } else {
+            1
         }
     }
 
@@ -1693,11 +1896,12 @@ impl RuntimeMathKernel {
         let sequence = self.decisions.fetch_add(1, Ordering::Relaxed) + 1;
         // Cadence-gate expensive sampling/oracle updates. Strict mode prioritizes
         // latency stability over reactivity; hardened can resample more often.
-        let do_resample = match mode {
-            SafetyLevel::Strict => sequence.is_multiple_of(512),
-            SafetyLevel::Hardened => sequence.is_multiple_of(512),
-            SafetyLevel::Off => sequence.is_multiple_of(1024),
-        };
+        let do_resample = self.advisory_bonuses_enabled
+            && match mode {
+                SafetyLevel::Strict => sequence.is_multiple_of(512),
+                SafetyLevel::Hardened => sequence.is_multiple_of(512),
+                SafetyLevel::Off => sequence.is_multiple_of(1024),
+            };
         if do_resample {
             self.resample_high_order_kernels(mode, ctx);
         }
@@ -2137,68 +2341,70 @@ impl RuntimeMathKernel {
         // Aggregate risk contributions without saturating arithmetic; we clamp at 1_000_000 ppm.
         // This avoids dozens of per-call saturating ops on the decide hot path.
         let mut pre_design_risk_ppm_acc = u64::from(base_risk_ppm);
-        pre_design_risk_ppm_acc += u64::from(sampled_bonus);
         pre_design_risk_ppm_acc += u64::from(cohomology_bonus);
         pre_design_risk_ppm_acc += u64::from(tropical_bonus);
-        pre_design_risk_ppm_acc += u64::from(spectral_bonus);
-        pre_design_risk_ppm_acc += u64::from(sig_bonus);
-        pre_design_risk_ppm_acc += u64::from(topo_bonus);
-        pre_design_risk_ppm_acc += u64::from(anytime_bonus);
-        pre_design_risk_ppm_acc += u64::from(cvar_bonus);
-        pre_design_risk_ppm_acc += u64::from(bridge_bonus);
-        pre_design_risk_ppm_acc += u64::from(ld_bonus);
-        pre_design_risk_ppm_acc += u64::from(hji_bonus);
-        pre_design_risk_ppm_acc += u64::from(mfg_bonus);
-        pre_design_risk_ppm_acc += u64::from(padic_bonus);
-        pre_design_risk_ppm_acc += u64::from(symplectic_bonus);
-        pre_design_risk_ppm_acc += u64::from(sparse_bonus);
-        pre_design_risk_ppm_acc += u64::from(equivariant_bonus);
-        pre_design_risk_ppm_acc += u64::from(topos_bonus);
-        pre_design_risk_ppm_acc += u64::from(audit_bonus);
-        pre_design_risk_ppm_acc += u64::from(changepoint_bonus);
-        pre_design_risk_ppm_acc += u64::from(conformal_bonus);
-        pre_design_risk_ppm_acc += u64::from(loss_min_bonus);
-        pre_design_risk_ppm_acc += u64::from(coupling_bonus);
-        pre_design_risk_ppm_acc += u64::from(fusion_bonus);
-        pre_design_risk_ppm_acc += u64::from(microlocal_bonus);
-        pre_design_risk_ppm_acc += u64::from(serre_bonus);
-        pre_design_risk_ppm_acc += u64::from(clifford_bonus);
-        pre_design_risk_ppm_acc += u64::from(ktheory_bonus);
-        pre_design_risk_ppm_acc += u64::from(covering_bonus);
-        pre_design_risk_ppm_acc += u64::from(tstructure_bonus);
-        pre_design_risk_ppm_acc += u64::from(atiyah_bott_bonus);
-        pre_design_risk_ppm_acc += u64::from(pomdp_bonus);
-        pre_design_risk_ppm_acc += u64::from(sos_bonus);
-        pre_design_risk_ppm_acc += u64::from(admm_bonus);
-        pre_design_risk_ppm_acc += u64::from(obstruction_bonus);
-        pre_design_risk_ppm_acc += u64::from(operator_norm_bonus);
-        pre_design_risk_ppm_acc += u64::from(provenance_bonus);
-        pre_design_risk_ppm_acc += u64::from(grobner_bonus);
-        pre_design_risk_ppm_acc += u64::from(grothendieck_bonus);
-        pre_design_risk_ppm_acc += u64::from(malliavin_bonus);
-        pre_design_risk_ppm_acc += u64::from(info_geo_bonus);
-        pre_design_risk_ppm_acc += u64::from(matrix_conc_bonus);
-        pre_design_risk_ppm_acc += u64::from(nerve_bonus);
-        pre_design_risk_ppm_acc += u64::from(wasserstein_bonus);
-        pre_design_risk_ppm_acc += u64::from(mmd_bonus);
-        pre_design_risk_ppm_acc += u64::from(pac_bayes_bonus);
-        pre_design_risk_ppm_acc += u64::from(stein_bonus);
-        pre_design_risk_ppm_acc += u64::from(lyapunov_bonus);
-        pre_design_risk_ppm_acc += u64::from(rademacher_bonus);
-        pre_design_risk_ppm_acc += u64::from(transfer_entropy_bonus);
-        pre_design_risk_ppm_acc += u64::from(hodge_bonus);
-        pre_design_risk_ppm_acc += u64::from(doob_bonus);
-        pre_design_risk_ppm_acc += u64::from(fano_bonus);
-        pre_design_risk_ppm_acc += u64::from(dobrushin_bonus);
-        pre_design_risk_ppm_acc += u64::from(azuma_bonus);
-        pre_design_risk_ppm_acc += u64::from(renewal_bonus);
-        pre_design_risk_ppm_acc += u64::from(lz_bonus);
-        pre_design_risk_ppm_acc += u64::from(ito_qv_bonus);
-        pre_design_risk_ppm_acc += u64::from(borel_cantelli_bonus);
-        pre_design_risk_ppm_acc += u64::from(ou_bonus);
-        pre_design_risk_ppm_acc += u64::from(hurst_bonus);
-        pre_design_risk_ppm_acc += u64::from(dispersion_bonus);
-        pre_design_risk_ppm_acc += u64::from(birkhoff_bonus);
+        if self.advisory_bonuses_enabled {
+            pre_design_risk_ppm_acc += u64::from(sampled_bonus);
+            pre_design_risk_ppm_acc += u64::from(spectral_bonus);
+            pre_design_risk_ppm_acc += u64::from(sig_bonus);
+            pre_design_risk_ppm_acc += u64::from(topo_bonus);
+            pre_design_risk_ppm_acc += u64::from(anytime_bonus);
+            pre_design_risk_ppm_acc += u64::from(cvar_bonus);
+            pre_design_risk_ppm_acc += u64::from(bridge_bonus);
+            pre_design_risk_ppm_acc += u64::from(ld_bonus);
+            pre_design_risk_ppm_acc += u64::from(hji_bonus);
+            pre_design_risk_ppm_acc += u64::from(mfg_bonus);
+            pre_design_risk_ppm_acc += u64::from(padic_bonus);
+            pre_design_risk_ppm_acc += u64::from(symplectic_bonus);
+            pre_design_risk_ppm_acc += u64::from(sparse_bonus);
+            pre_design_risk_ppm_acc += u64::from(equivariant_bonus);
+            pre_design_risk_ppm_acc += u64::from(topos_bonus);
+            pre_design_risk_ppm_acc += u64::from(audit_bonus);
+            pre_design_risk_ppm_acc += u64::from(changepoint_bonus);
+            pre_design_risk_ppm_acc += u64::from(conformal_bonus);
+            pre_design_risk_ppm_acc += u64::from(loss_min_bonus);
+            pre_design_risk_ppm_acc += u64::from(coupling_bonus);
+            pre_design_risk_ppm_acc += u64::from(fusion_bonus);
+            pre_design_risk_ppm_acc += u64::from(microlocal_bonus);
+            pre_design_risk_ppm_acc += u64::from(serre_bonus);
+            pre_design_risk_ppm_acc += u64::from(clifford_bonus);
+            pre_design_risk_ppm_acc += u64::from(ktheory_bonus);
+            pre_design_risk_ppm_acc += u64::from(covering_bonus);
+            pre_design_risk_ppm_acc += u64::from(tstructure_bonus);
+            pre_design_risk_ppm_acc += u64::from(atiyah_bott_bonus);
+            pre_design_risk_ppm_acc += u64::from(pomdp_bonus);
+            pre_design_risk_ppm_acc += u64::from(sos_bonus);
+            pre_design_risk_ppm_acc += u64::from(admm_bonus);
+            pre_design_risk_ppm_acc += u64::from(obstruction_bonus);
+            pre_design_risk_ppm_acc += u64::from(operator_norm_bonus);
+            pre_design_risk_ppm_acc += u64::from(provenance_bonus);
+            pre_design_risk_ppm_acc += u64::from(grobner_bonus);
+            pre_design_risk_ppm_acc += u64::from(grothendieck_bonus);
+            pre_design_risk_ppm_acc += u64::from(malliavin_bonus);
+            pre_design_risk_ppm_acc += u64::from(info_geo_bonus);
+            pre_design_risk_ppm_acc += u64::from(matrix_conc_bonus);
+            pre_design_risk_ppm_acc += u64::from(nerve_bonus);
+            pre_design_risk_ppm_acc += u64::from(wasserstein_bonus);
+            pre_design_risk_ppm_acc += u64::from(mmd_bonus);
+            pre_design_risk_ppm_acc += u64::from(pac_bayes_bonus);
+            pre_design_risk_ppm_acc += u64::from(stein_bonus);
+            pre_design_risk_ppm_acc += u64::from(lyapunov_bonus);
+            pre_design_risk_ppm_acc += u64::from(rademacher_bonus);
+            pre_design_risk_ppm_acc += u64::from(transfer_entropy_bonus);
+            pre_design_risk_ppm_acc += u64::from(hodge_bonus);
+            pre_design_risk_ppm_acc += u64::from(doob_bonus);
+            pre_design_risk_ppm_acc += u64::from(fano_bonus);
+            pre_design_risk_ppm_acc += u64::from(dobrushin_bonus);
+            pre_design_risk_ppm_acc += u64::from(azuma_bonus);
+            pre_design_risk_ppm_acc += u64::from(renewal_bonus);
+            pre_design_risk_ppm_acc += u64::from(lz_bonus);
+            pre_design_risk_ppm_acc += u64::from(ito_qv_bonus);
+            pre_design_risk_ppm_acc += u64::from(borel_cantelli_bonus);
+            pre_design_risk_ppm_acc += u64::from(ou_bonus);
+            pre_design_risk_ppm_acc += u64::from(hurst_bonus);
+            pre_design_risk_ppm_acc += u64::from(dispersion_bonus);
+            pre_design_risk_ppm_acc += u64::from(birkhoff_bonus);
+        }
         let pre_design_risk_ppm = pre_design_risk_ppm_acc.min(1_000_000) as u32;
 
         let ident_ppm = self.cached_design_ident_ppm.load(Ordering::Relaxed) as u32;
@@ -2442,7 +2648,7 @@ impl RuntimeMathKernel {
         // risk, force full validation to preserve temporal safety.
         let allocator_requires_full = matches!(ctx.family, ApiFamily::Allocator)
             && mode.heals_enabled()
-            && current_depth() < 128
+            && self.effective_quarantine_depth() < 128
             && risk_upper_bound_ppm >= limits.repair_trigger_ppm / 2;
         if allocator_requires_full {
             profile = ValidationProfile::Full;
@@ -4113,7 +4319,7 @@ impl RuntimeMathKernel {
                     } else {
                         0u32
                     };
-                    let depth = current_depth() as u32;
+                    let depth = self.effective_quarantine_depth() as u32;
                     let pressure_score_milli =
                         self.cached_pressure_score_milli.load(Ordering::Relaxed);
                     let pressure_raw_score_milli =
@@ -4136,8 +4342,8 @@ impl RuntimeMathKernel {
                     );
                     // Quarantine barrier: evaluate on cadence.
                     if barrier.is_quarantine_cadence() {
-                        let contention = crate::quarantine_controller::CONTENTION.current_peak();
-                        let lambda_latency = crate::quarantine_controller::current_lambda_latency();
+                        let contention = self.effective_contention_peak();
+                        let lambda_latency = self.effective_lambda_latency();
                         barrier.evaluate_quarantine(depth, contention, risk_ppm, lambda_latency);
                     }
                     if matches!(family, ApiFamily::Threading) {
@@ -4145,11 +4351,14 @@ impl RuntimeMathKernel {
                             u32::from(self.cached_sparse_state.load(Ordering::Relaxed)).min(4);
                         let mfg_state =
                             u32::from(self.cached_mfg_state.load(Ordering::Relaxed)).min(3);
-                        let live_contention =
-                            crate::quarantine_controller::CONTENTION.current_peak();
-                        let thread_count = crate::ebr::active_registered_threads()
-                            .max(live_contention)
-                            .max(1);
+                        let live_contention = self.effective_contention_peak();
+                        let thread_count = if self.use_global_quarantine {
+                            crate::ebr::active_registered_threads()
+                                .max(live_contention)
+                                .max(1)
+                        } else {
+                            live_contention.max(1)
+                        };
                         let concurrent_writers = 1u32
                             .saturating_add(u32::from(adverse))
                             .saturating_add(mfg_state / 2)
@@ -4920,8 +5129,8 @@ impl RuntimeMathKernel {
     }
 
     fn observe_allocator_sos(&self, profile: ValidationProfile, risk_bound_ppm: u32) {
-        let depth_u32 = current_depth().min(u32::MAX as usize) as u32;
-        let peak_contention = crate::quarantine_controller::CONTENTION.current_peak();
+        let depth_u32 = self.effective_quarantine_depth().min(u32::MAX as usize) as u32;
+        let peak_contention = self.effective_contention_peak();
         {
             let mut barrier = self.sos_barrier.lock();
             let depth_ppm = if profile.requires_full() {
@@ -4948,7 +5157,7 @@ impl RuntimeMathKernel {
                 arena_pressure_ppm,
             );
             if barrier.is_quarantine_cadence() {
-                let lambda_latency = crate::quarantine_controller::current_lambda_latency();
+                let lambda_latency = self.effective_lambda_latency();
                 barrier.evaluate_quarantine(
                     depth_u32,
                     peak_contention,
@@ -5003,15 +5212,68 @@ impl RuntimeMathKernel {
                 return;
             }
         };
-        let _floating_environment = floating_environment::Guard::enter();
-        // NoPoisonMutex uses raw futex syscalls, and the fixed-size controller
-        // update allocates nothing: neither path changes the caller's errno.
-        let peak_contention = crate::quarantine_controller::CONTENTION.current_peak();
+        const HEALTHY_FREE_BATCH_THRESHOLD: u64 = 64;
+        const DEFAULT_HEALTHY_FREE_COST_NS: u64 = 20;
+
+        if !was_quarantine_hit && estimated_cost_ns == DEFAULT_HEALTHY_FREE_COST_NS {
+            let pending = self.pending_healthy_frees.fetch_add(1, Ordering::Relaxed) + 1;
+            if pending < HEALTHY_FREE_BATCH_THRESHOLD {
+                return;
+            }
+            let batch = self.pending_healthy_frees.swap(0, Ordering::AcqRel);
+            if batch == 0 {
+                return;
+            }
+            let peak_contention = self.effective_contention_peak();
+            let transition = {
+                let mut quarantine = self.quarantine.lock();
+                let previous_depth = quarantine.depth();
+                if quarantine.record_healthy_batch(batch, DEFAULT_HEALTHY_FREE_COST_NS) {
+                    let _floating_environment = floating_environment::Guard::enter();
+                    self.publish_quarantine_depth(&quarantine);
+                    (quarantine.depth() != previous_depth).then(|| {
+                        (
+                            previous_depth,
+                            quarantine.depth(),
+                            quarantine.estimated_escape_rate_ppm(),
+                            quarantine.epochs(),
+                            quarantine.total_hits(),
+                        )
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some((previous_depth, depth, escape_rate_ppm, epochs, hits)) = transition {
+                let _floating_environment = floating_environment::Guard::enter();
+                emit_quarantine_depth_transition_log(
+                    previous_depth,
+                    depth,
+                    peak_contention,
+                    self.risk.upper_bound_ppm(ApiFamily::Allocator),
+                    escape_rate_ppm,
+                    epochs,
+                    hits,
+                );
+            }
+            return;
+        }
+
+        // Flush any queued healthy frees before recording a quarantine hit or
+        // custom-latency observation so counts and epoch boundaries stay exact.
+        let pending = self.pending_healthy_frees.swap(0, Ordering::AcqRel);
+        let peak_contention = self.effective_contention_peak();
         let transition = {
             let mut quarantine = self.quarantine.lock();
             let previous_depth = quarantine.depth();
-            if quarantine.record_free(estimated_cost_ns, was_quarantine_hit) {
-                publish_depth(&quarantine);
+            let mut crossed = false;
+            if pending > 0 {
+                crossed |= quarantine.record_healthy_batch(pending, DEFAULT_HEALTHY_FREE_COST_NS);
+            }
+            crossed |= quarantine.record_free(estimated_cost_ns, was_quarantine_hit);
+            if crossed {
+                let _floating_environment = floating_environment::Guard::enter();
+                self.publish_quarantine_depth(&quarantine);
                 (quarantine.depth() != previous_depth).then(|| {
                     (
                         previous_depth,
@@ -5026,6 +5288,7 @@ impl RuntimeMathKernel {
             }
         };
         if let Some((previous_depth, depth, escape_rate_ppm, epochs, hits)) = transition {
+            let _floating_environment = floating_environment::Guard::enter();
             emit_quarantine_depth_transition_log(
                 previous_depth,
                 depth,
@@ -5041,7 +5304,12 @@ impl RuntimeMathKernel {
     /// Exact retirement feedback counts and the resulting local controller state.
     #[must_use]
     pub fn quarantine_snapshot(&self) -> QuarantineSnapshot {
-        self.quarantine.lock().snapshot()
+        let pending = self.pending_healthy_frees.swap(0, Ordering::AcqRel);
+        let mut quarantine = self.quarantine.lock();
+        if pending > 0 && quarantine.record_healthy_batch(pending, 20) {
+            self.publish_quarantine_depth(&quarantine);
+        }
+        quarantine.snapshot()
     }
 
     /// Apply a measured hardened-arena sample after releasing allocator locks.
@@ -5251,7 +5519,7 @@ impl RuntimeMathKernel {
             pareto_cumulative_regret_milli: self.pareto.cumulative_regret_milli(),
             pareto_cap_enforcements: self.pareto.cap_enforcement_count(),
             pareto_exhausted_families: self.pareto.exhausted_family_count(mode),
-            quarantine_depth: current_depth(),
+            quarantine_depth: self.effective_quarantine_depth(),
             pressure_regime_code: self.cached_pressure_regime.load(Ordering::Relaxed),
             pressure_score_milli: self.cached_pressure_score_milli.load(Ordering::Relaxed) as u32,
             pressure_raw_score_milli: self.cached_pressure_raw_score_milli.load(Ordering::Relaxed)

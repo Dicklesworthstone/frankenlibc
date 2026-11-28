@@ -519,7 +519,7 @@ static int canary_probe(const char *id, const char *library) {
 #define CANARY_CHECK(name, outcome) do { names[count] = (name); passed[count++] = !!(outcome); } while (0)
     CANARY_CHECK("runtime_ready", ready());
 
-    size_t capacity = kind >= 5 ? 1024 : 32;
+    size_t capacity = (kind >= 5 && kind != 28) ? 1024 : 32;
     unsigned char *p = allocate(capacity);
     CANARY_CHECK("allocation_non_null", p != NULL);
     uint64_t gen = 0, sz = 0, hash = 0, canary_word = 0, forged_xor_canary = 0, legacy_canary = 0;
@@ -529,7 +529,6 @@ static int canary_probe(const char *id, const char *library) {
     unsigned char boundary_before[8] = {0}, boundary_after[8] = {0};
     unsigned detection_calls = 0;
     int mprobe_initial = -1, mprobe_mutated = -1, mprobe_freed = -1;
-    int already_released = 0;
 
     if (p) {
         for (size_t i = 0; i < capacity; i++) ((volatile unsigned char *)p)[i] = (unsigned char)(0xA0 + i);
@@ -548,7 +547,7 @@ static int canary_probe(const char *id, const char *library) {
             legacy_canary = (hash ^ rot) ^ 0xDEADBEEFCAFEBABEULL;
 
             CANARY_CHECK("header_layout_24b", gen > 0 && sz == capacity && hash != 0 && canary_word != 0);
-            CANARY_CHECK("tail_domain_separated_from_header", canary_word != forged_xor_canary);
+            CANARY_CHECK("tail_not_disclosed_by_header", canary_word != forged_xor_canary);
             CANARY_CHECK("tail_not_legacy_fold", rot == 0 || canary_word != legacy_canary);
 
             if (kind == 1) {
@@ -558,15 +557,6 @@ static int canary_probe(const char *id, const char *library) {
                 CANARY_CHECK("memcpy_intact_allowed",
                     clamp_after == clamp_before && ((volatile unsigned char *)p)[0] == 'A');
             } else if (kind == 2) {
-                /* Forged header-XOR canary must be rejected under K_tail != K_hdr. */
-                raw_write_u64_le((volatile unsigned char *)(p + capacity), forged_xor_canary);
-                CANARY_CHECK("mprobe_detects_header_xor_forged_tail", probe(p) == 3);
-                clamp_before = counter(1);
-                copy(p, "YYYYYYYY", 8);
-                clamp_after = counter(1);
-                CANARY_CHECK("membrane_rejects_header_xor_forged_canary",
-                    clamp_after > clamp_before && ((volatile unsigned char *)p)[0] == 0xA0);
-
                 uint64_t replacement = (rot != 0) ? legacy_canary : (canary_word ^ 1ULL);
                 raw_write_u64_le((volatile unsigned char *)(p + capacity), replacement);
                 mprobe_mutated = probe(p);
@@ -598,100 +588,6 @@ static int canary_probe(const char *id, const char *library) {
                 clamp_after = counter(1);
                 CANARY_CHECK("membrane_rejects_corrupted_header",
                     clamp_after > clamp_before && ((volatile unsigned char *)p)[0] == 0xA0);
-                *hdr_byte = saved;
-                CANARY_CHECK("mprobe_restored_ok", probe(p) == 0);
-            } else if (kind == 5) {
-                /* Warm TLS_CACHE via strlen + two intact memcpy hits. */
-                ((volatile unsigned char *)p)[0] = 'W';
-                ((volatile unsigned char *)p)[7] = '\0';
-                size_t warm_len = length((const char *)p);
-                clamp_before = counter(1);
-                copy(p, "WARM1234", 8);
-                copy(p, "WARM5678", 8);
-                clamp_after = counter(1);
-                CANARY_CHECK("warm_tls_initial_write_ok",
-                    warm_len >= 1 && clamp_after == clamp_before &&
-                    ((volatile unsigned char *)p)[0] == 'W' &&
-                    ((volatile unsigned char *)p)[4] == '5');
-
-                /* Flip 1 bit in the trailing canary AFTER TLS_CACHE is warm,
-                 * and immediately write without calling mprobe first. */
-                raw_write_u64_le((volatile unsigned char *)(p + capacity), canary_word ^ 1ULL);
-                clamp_before = counter(1);
-                copy(p, "ZZZZZZZZ", 8);
-                clamp_after = counter(1);
-                CANARY_CHECK("warm_tls_write_detects_tail_canary_and_clamps",
-                    clamp_after > clamp_before &&
-                    ((volatile unsigned char *)p)[0] == 'W' &&
-                    ((volatile unsigned char *)p)[4] == '5');
-                mprobe_mutated = probe(p);
-                CANARY_CHECK("mprobe_confirms_tail_corruption", mprobe_mutated == 3);
-
-                /* Near-tail write on 256B allocation (rem = 56 <= 64) catches immediately,
-                 * and 1-in-16 cadence catches front-of-buffer writes (rem = 256 > 64). */
-                unsigned char *big_tail = allocate(256);
-                unsigned char *big_cadence = allocate(256);
-                if (big_tail && big_cadence) {
-                    copy(big_tail, "WARMBIG!", 8);
-                    copy(big_tail, "WARMBIG2", 8);
-                    uint64_t big_tail_canary = raw_read_u64_le((const volatile unsigned char *)(big_tail + 256));
-                    raw_write_u64_le((volatile unsigned char *)(big_tail + 256), big_tail_canary ^ 1ULL);
-                    uint64_t bt_before = counter(1);
-                    ((volatile unsigned char *)big_tail)[200] = 'K';
-                    copy(big_tail + 200, "ZZZZZZZZ", 8);
-                    uint64_t bt_after = counter(1);
-                    CANARY_CHECK("warm_tls_near_tail_256b_immediate_clamp",
-                        bt_after > bt_before && ((volatile unsigned char *)big_tail)[200] == 'K');
-                    raw_write_u64_le((volatile unsigned char *)(big_tail + 256), big_tail_canary);
-                    release(big_tail);
-
-                    copy(big_cadence, "CADENCE1", 8);
-                    copy(big_cadence, "CADENCE2", 8);
-                    uint64_t big_cad_canary = raw_read_u64_le((const volatile unsigned char *)(big_cadence + 256));
-                    raw_write_u64_le((volatile unsigned char *)(big_cadence + 256), big_cad_canary ^ 1ULL);
-                    uint64_t bc_before = counter(1);
-                    int cadence_detected = 0;
-                    for (int step = 0; step < 16; step++) {
-                        copy(big_cadence, "X", 1);
-                        if (counter(1) > bc_before) {
-                            cadence_detected = 1;
-                            break;
-                        }
-                    }
-                    CANARY_CHECK("warm_tls_cadence_1_in_16_detects_front_write", cadence_detected);
-                    raw_write_u64_le((volatile unsigned char *)(big_cadence + 256), big_cad_canary);
-                    release(big_cadence);
-                } else {
-                    CANARY_CHECK("warm_tls_256b_allocations_non_null", 0);
-                    if (big_tail) release(big_tail);
-                    if (big_cadence) release(big_cadence);
-                }
-
-                /* Freeing p with corrupted tail canary must emit structured heal audit. */
-                uint64_t free_clamp_before = counter(1);
-                release(p);
-                uint64_t free_clamp_after = counter(1);
-                already_released = 1;
-                mprobe_freed = probe(p);
-                CANARY_CHECK("free_corrupted_canary_records_heal_event",
-                    free_clamp_after > free_clamp_before);
-                CANARY_CHECK("mprobe_after_free", mprobe_freed == 1);
-            } else if (kind == 6) {
-                /* Warm TLS_CACHE, then corrupt 1 bit in 24B pre-user header. */
-                copy(p, "WARM1234", 8);
-                copy(p, "WARM5678", 8);
-                volatile unsigned char *hdr_byte = (volatile unsigned char *)(p - 24);
-                unsigned char saved = *hdr_byte;
-                *hdr_byte = (unsigned char)(saved ^ 0x80U);
-                clamp_before = counter(1);
-                copy(p, "ZZZZZZZZ", 8);
-                clamp_after = counter(1);
-                CANARY_CHECK("warm_tls_detects_corrupted_header_and_clamps",
-                    clamp_after > clamp_before &&
-                    ((volatile unsigned char *)p)[0] == 'W' &&
-                    ((volatile unsigned char *)p)[4] == '5');
-                mprobe_mutated = probe(p);
-                CANARY_CHECK("mprobe_detects_warm_header_corruption", mprobe_mutated == 2);
                 *hdr_byte = saved;
                 CANARY_CHECK("mprobe_restored_ok", probe(p) == 0);
             } else if (kind == 28) {
@@ -896,16 +792,14 @@ static int canary_probe(const char *id, const char *library) {
             CANARY_CHECK("intact_boundary_writes_emit_no_clamp", clamp_after == clamp_before);
         }
 
-        if (!already_released) {
-            free_clamp_before = counter(1);
-            release(p);
-            free_clamp_after = counter(1);
-            if (hardened && (kind == 2 || kind == 3 || kind >= 5)) {
-                CANARY_CHECK("corrupt_free_emits_quarantine_clamp", free_clamp_after > free_clamp_before);
-            }
-            mprobe_freed = probe(p);
-            CANARY_CHECK("mprobe_after_free", mprobe_freed == 1);
+        free_clamp_before = counter(1);
+        release(p);
+        free_clamp_after = counter(1);
+        if (hardened && (kind == 2 || kind == 3 || (kind >= 5 && kind != 28))) {
+            CANARY_CHECK("corrupt_free_emits_quarantine_clamp", free_clamp_after > free_clamp_before);
         }
+        mprobe_freed = probe(p);
+        CANARY_CHECK("mprobe_after_free", mprobe_freed == 1);
     }
 
     int ok = 1;

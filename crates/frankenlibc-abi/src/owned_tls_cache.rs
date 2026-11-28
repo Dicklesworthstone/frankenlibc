@@ -16,7 +16,7 @@
 
 use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use frankenlibc_core::pthread::tls::{self, InternalTlsKey};
 use frankenlibc_core::syscall;
@@ -66,12 +66,43 @@ impl Drop for AccessOwnerGuard<'_> {
     }
 }
 
+/// Zero-LOCK, async-signal-safe shared borrow depth guard for thread-owned slots.
+///
+/// Only the owning thread and signal handlers running on that same thread ever
+/// touch `depth`. Saving `prev` on the frame stack ensures that an interrupting
+/// signal handler (which strictly nests inside or outside this guard) always
+/// leaves `depth` balanced and non-zero for the entire duration of the borrow.
+struct SharedBorrowGuard<'a> {
+    depth: &'a AtomicU32,
+    prev: u32,
+}
+
+impl<'a> SharedBorrowGuard<'a> {
+    #[inline(always)]
+    fn enter(depth: &'a AtomicU32) -> Self {
+        let prev = depth.load(Ordering::Relaxed);
+        depth.store(prev.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::compiler_fence(Ordering::Acquire);
+        Self { depth, prev }
+    }
+}
+
+impl Drop for SharedBorrowGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        std::sync::atomic::compiler_fence(Ordering::Release);
+        self.depth.store(self.prev, Ordering::Relaxed);
+    }
+}
+
 struct OwnedTlsSlot<T> {
     mapping: *mut u8,
     mapping_len: usize,
     key: InternalTlsKey,
     accessed: Cell<bool>,
-    initialized: Cell<bool>,
+    shared_borrows: AtomicU32,
+    initialized: AtomicBool,
+    teardown_registered: AtomicBool,
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
@@ -102,9 +133,66 @@ impl<T> OwnedTlsSlot<T> {
             std::ptr::addr_of_mut!((*slot).mapping_len).write(len);
             std::ptr::addr_of_mut!((*slot).key).write(key);
             std::ptr::addr_of_mut!((*slot).accessed).write(Cell::new(false));
-            std::ptr::addr_of_mut!((*slot).initialized).write(Cell::new(false));
+            std::ptr::addr_of_mut!((*slot).shared_borrows).write(AtomicU32::new(0));
+            std::ptr::addr_of_mut!((*slot).initialized).write(AtomicBool::new(false));
+            std::ptr::addr_of_mut!((*slot).teardown_registered)
+                .write(AtomicBool::new(cfg!(any(test, feature = "standalone"))));
         }
         slot
+    }
+}
+
+struct SignalMaskGuard {
+    saved_mask: u64,
+    active: bool,
+}
+
+impl SignalMaskGuard {
+    fn block_user_signals() -> Self {
+        // Exclude NPTL-reserved internal signals 32/33 (`SIGCANCEL`/`SIGSETXID`,
+        // bit indices 31 and 32), unmaskable signals (`SIGKILL`/`SIGSTOP`), and
+        // synchronous hardware fault signals (`SIGILL`/`SIGTRAP`/`SIGBUS`/
+        // `SIGFPE`/`SIGSEGV`/`SIGSYS`) while masking async user signals.
+        const UNMASKED_BITS: u64 = (1u64 << 31)
+            | (1u64 << 32)
+            | (1u64 << (libc::SIGKILL - 1))
+            | (1u64 << (libc::SIGSTOP - 1))
+            | (1u64 << (libc::SIGILL - 1))
+            | (1u64 << (libc::SIGTRAP - 1))
+            | (1u64 << (libc::SIGBUS - 1))
+            | (1u64 << (libc::SIGFPE - 1))
+            | (1u64 << (libc::SIGSEGV - 1))
+            | (1u64 << (libc::SIGSYS - 1));
+        let mask = !UNMASKED_BITS;
+        let mut saved_mask = 0u64;
+        // SAFETY: Linux rt_sigprocmask reads/writes one 8-byte sigset word.
+        let active = unsafe {
+            syscall::sys_rt_sigprocmask(
+                libc::SIG_BLOCK,
+                (&raw const mask).cast(),
+                (&raw mut saved_mask).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        }
+        .is_ok();
+        Self { saved_mask, active }
+    }
+}
+
+impl Drop for SignalMaskGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: restores the exact pre-initialization signal mask even on unwind.
+            let _ = unsafe {
+                syscall::sys_rt_sigprocmask(
+                    libc::SIG_SETMASK,
+                    (&raw const self.saved_mask).cast(),
+                    std::ptr::null_mut(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            self.active = false;
+        }
     }
 }
 
@@ -130,7 +218,7 @@ unsafe extern "C" fn destroy_slot<T>(raw: *mut core::ffi::c_void) {
 unsafe fn reclaim_slot<T>(raw: *mut core::ffi::c_void) {
     // SAFETY: the caller withdrew this thread's slot from its private key.
     let slot = unsafe { &*raw.cast::<OwnedTlsSlot<T>>() };
-    if slot.accessed.get() {
+    if slot.accessed.get() || slot.shared_borrows.load(Ordering::Acquire) != 0 {
         // Explicit key teardown may be called from inside a cache callback.
         // Retain the slot for another destructor round instead of invalidating
         // the live borrow. Ordinary exit unwinds all access guards first.
@@ -142,7 +230,7 @@ unsafe fn reclaim_slot<T>(raw: *mut core::ffi::c_void) {
         base: slot.mapping,
         len: slot.mapping_len,
     };
-    if slot.initialized.replace(false) {
+    if slot.initialized.swap(false, Ordering::AcqRel) {
         // SAFETY: initialization completed and the slot is no longer borrowed.
         // No cache lock spans Drop; a destructor may populate a fresh key value.
         // The old mapping stays live until Drop finishes or unwinds.
@@ -175,7 +263,17 @@ where
 
     /// Detect allocation reentry without consulting or locking this cache.
     /// Other threads' initializers and callbacks never mark this caller active.
+    #[inline(always)]
     pub(crate) fn is_accessed_by_current_thread(&self) -> bool {
+        if self.key.load(Ordering::Acquire) == 0 && self.key_owner.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.is_accessed_by_current_thread_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_accessed_by_current_thread_slow(&self) -> bool {
         let owner = self.key_owner.load(Ordering::Acquire);
         if owner != 0
             && owner as u32 == syscall::sys_gettid() as u32
@@ -190,7 +288,10 @@ where
         let slot =
             tls::internal_tls_getspecific(InternalTlsKey { id: key }) as *const OwnedTlsSlot<T>;
         // SAFETY: only this thread can access or destroy its key value.
-        !slot.is_null() && unsafe { (*slot).accessed.get() }
+        !slot.is_null()
+            && unsafe {
+                (*slot).accessed.get() || (*slot).shared_borrows.load(Ordering::Acquire) != 0
+            }
     }
 
     /// Read-only, non-allocating, reentrancy-safe inspection of an already
@@ -209,14 +310,13 @@ where
         }
         // SAFETY: only this thread can access or destroy its key value.
         let slot = unsafe { &*raw };
-        if slot.accessed.get() || !slot.initialized.get() {
+        if slot.accessed.get() || !slot.initialized.load(Ordering::Acquire) {
             return None;
         }
         // The callback can reenter this cache or request key teardown. Keep
-        // its shared reference protected just like a mutable access: neither
-        // path may overwrite or reclaim the payload until the callback returns.
-        slot.accessed.set(true);
-        let _access = AccessOwnerGuard(&slot.accessed);
+        // its shared reference protected against mutable access and reclamation
+        // while permitting nested shared/signal-handler reads.
+        let _guard = SharedBorrowGuard::enter(&slot.shared_borrows);
         // SAFETY: initialized, and the guard excludes mutation and reclamation.
         Some(f(unsafe { (*slot.value.get()).assume_init_ref() }))
     }
@@ -226,6 +326,9 @@ where
         if key != 0 {
             return InternalTlsKey { id: key };
         }
+        // Mask async user signals around key-owner publication and key creation
+        // so callers like `prepare_key()` cannot self-deadlock on `KEY_WRITE_OWNER`.
+        let _sig_guard = SignalMaskGuard::block_user_signals();
         let pid = syscall::sys_getpid() as u32 as u64;
         let identity = (pid << 32) | syscall::sys_gettid() as u32 as u64;
         loop {
@@ -261,49 +364,179 @@ where
     }
 
     pub(crate) fn with<R>(&'static self, f: impl FnOnce(&mut T) -> R) -> R {
-        let key = self.key();
-        let mut raw = tls::internal_tls_getspecific(key) as *mut OwnedTlsSlot<T>;
-        if raw.is_null() {
-            raw = OwnedTlsSlot::allocate(key);
-            // SAFETY: this cache owns the key and its freshly allocated slot;
-            // destroy_slot is the matching destructor for this exact T.
-            if unsafe { tls::internal_tls_setspecific(key, raw as u64) } != 0
-                || tls::internal_tls_getspecific(key) != raw as u64
-            {
-                // SAFETY: publication failed, and no T has been initialized.
-                unsafe { destroy_slot::<T>(raw.cast()) };
-                std::process::abort();
+        let mut key_id = self.key.load(Ordering::Acquire);
+        let mut raw = if key_id != 0 {
+            tls::internal_tls_getspecific(InternalTlsKey { id: key_id }) as *mut OwnedTlsSlot<T>
+        } else {
+            std::ptr::null_mut()
+        };
+        if key_id == 0 || raw.is_null() {
+            // Mask user-catchable signals around one-time key/slot publication so
+            // an async signal handler cannot reenter `KEY_WRITE_OWNER` or
+            // `internal_tls_setspecific` on this thread.
+            let _sig_guard = SignalMaskGuard::block_user_signals();
+            let key = self.key();
+            key_id = key.id;
+            raw = tls::internal_tls_getspecific(key) as *mut OwnedTlsSlot<T>;
+            if raw.is_null() {
+                raw = OwnedTlsSlot::allocate(key);
+                // SAFETY: this cache owns the key and its freshly allocated slot;
+                // destroy_slot is the matching destructor for this exact T.
+                if unsafe { tls::internal_tls_setspecific(key, raw as u64) } != 0
+                    || tls::internal_tls_getspecific(key) != raw as u64
+                {
+                    // SAFETY: publication failed, and no T has been initialized.
+                    unsafe { destroy_slot::<T>(raw.cast()) };
+                    std::process::abort();
+                }
             }
         }
+        let _ = key_id;
         // SAFETY: the key table isolates this live slot to its owning thread.
         // Reentry is checked before taking a mutable reference to the payload.
         let slot = unsafe { &*raw };
         assert!(
-            !slot.accessed.replace(true),
+            slot.shared_borrows.load(Ordering::Acquire) == 0 && !slot.accessed.replace(true),
             "reentrant owned TLS cache access"
         );
         let access = AccessOwnerGuard(&slot.accessed);
-        if !slot.initialized.get() {
+        if !slot.initialized.load(Ordering::Acquire) {
             let value = (self.init)();
             // SAFETY: this slot has never held an initialized T and is borrowed.
             unsafe { (*slot.value.get()).write(value) };
-            slot.initialized.set(true);
+            slot.initialized.store(true, Ordering::Release);
         }
         drop(access);
 
         // Register the existing host-key bridge outside the initialization
         // borrow: finding the current backend can itself access PTHREAD_TLS.
         // Native clones already run the core key destructor protocol directly.
-        #[cfg(not(test))]
-        crate::pthread_abi::ensure_host_thread_key_teardown();
+        #[cfg(all(not(test), not(feature = "standalone")))]
+        if !slot.teardown_registered.load(Ordering::Relaxed)
+            && crate::malloc_abi::signal_handler_context_now() == Some(false)
+        {
+            crate::pthread_abi::ensure_host_thread_key_teardown();
+            slot.teardown_registered.store(true, Ordering::Release);
+        }
 
         assert!(
-            !slot.accessed.replace(true),
+            slot.shared_borrows.load(Ordering::Acquire) == 0 && !slot.accessed.replace(true),
             "reentrant owned TLS cache access"
         );
         let _access = AccessOwnerGuard(&slot.accessed);
         // SAFETY: initialized above, with one owner and one active mutable borrow.
         f(unsafe { (*slot.value.get()).assume_init_mut() })
+    }
+
+    /// Signal-reentrant shared access (`&T`) for interior-mutable per-thread
+    /// state (such as signal critical-section counters).
+    ///
+    /// Fast path performs zero syscalls and zero `LOCK` instructions while
+    /// allowing an async signal handler interrupting `f(&T)` on the same thread
+    /// to nest another `with_ref` call safely. First-time key/slot publication
+    /// masks user-catchable signals on this thread via an unwind-safe guard so
+    /// preemption cannot reenter mid-initialization.
+    #[inline]
+    pub(crate) fn with_ref<R>(&'static self, f: impl FnOnce(&T) -> R) -> R
+    where
+        T: Sync,
+    {
+        let key = self.key.load(Ordering::Acquire);
+        if key != 0 {
+            let raw =
+                tls::internal_tls_getspecific(InternalTlsKey { id: key }) as *const OwnedTlsSlot<T>;
+            if !raw.is_null() {
+                // SAFETY: the key table isolates this live slot to its owning thread.
+                let slot = unsafe { &*raw };
+                if slot.initialized.load(Ordering::Acquire)
+                    && !slot.accessed.get()
+                    && slot.teardown_registered.load(Ordering::Relaxed)
+                {
+                    let _guard = SharedBorrowGuard::enter(&slot.shared_borrows);
+                    // SAFETY: initialized above and `shared_borrows > 0` prevents
+                    // reclamation or mutable borrows for the lifetime of `_guard`.
+                    return f(unsafe { (*slot.value.get()).assume_init_ref() });
+                }
+            }
+        }
+        self.with_ref_cold(f)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn with_ref_cold<R>(&'static self, f: impl FnOnce(&T) -> R) -> R
+    where
+        T: Sync,
+    {
+        // Fast check if slot already exists & is initialized (e.g., first call
+        // happened inside a signal handler and only host teardown registration
+        // was deferred). Avoids unnecessary signal-mask syscalls in signal context.
+        let mut key_id = self.key.load(Ordering::Acquire);
+        let mut raw = if key_id != 0 {
+            tls::internal_tls_getspecific(InternalTlsKey { id: key_id }) as *mut OwnedTlsSlot<T>
+        } else {
+            std::ptr::null_mut()
+        };
+        let needs_init = raw.is_null() || !unsafe { &*raw }.initialized.load(Ordering::Acquire);
+
+        if needs_init {
+            // Mask user-catchable signals via RAII guard around one-time key/slot
+            // initialization so an async signal cannot reenter mid-init and unwind
+            // always restores the caller's exact signal mask.
+            let _sig_guard = SignalMaskGuard::block_user_signals();
+            let key = self.key();
+            key_id = key.id;
+            raw = tls::internal_tls_getspecific(key) as *mut OwnedTlsSlot<T>;
+            if raw.is_null() {
+                raw = OwnedTlsSlot::allocate(key);
+                // SAFETY: this cache owns the key and its freshly allocated slot;
+                // destroy_slot is the matching destructor for this exact T.
+                if unsafe { tls::internal_tls_setspecific(key, raw as u64) } != 0
+                    || tls::internal_tls_getspecific(key) != raw as u64
+                {
+                    // SAFETY: publication failed, and no T has been initialized.
+                    unsafe { destroy_slot::<T>(raw.cast()) };
+                    std::process::abort();
+                }
+            }
+            // SAFETY: the key table isolates this live slot to its owning thread.
+            let slot = unsafe { &*raw };
+            if !slot.initialized.load(Ordering::Acquire) {
+                assert!(
+                    slot.shared_borrows.load(Ordering::Acquire) == 0
+                        && !slot.accessed.replace(true),
+                    "reentrant owned TLS cache initialization"
+                );
+                let _init_access = AccessOwnerGuard(&slot.accessed);
+                let value = (self.init)();
+                // SAFETY: this slot has never held an initialized T and is uniquely borrowed.
+                unsafe { (*slot.value.get()).write(value) };
+                slot.initialized.store(true, Ordering::Release);
+            }
+        }
+        let _ = key_id;
+        // SAFETY: `raw` is non-null and initialized above.
+        let slot = unsafe { &*raw };
+
+        // Register host-key teardown ONLY when provably outside a signal handler
+        // (`Some(false)`): host teardown acquires `HOST_TEARDOWN_KEY_OWNER` and
+        // calls host pthread hooks, which are not async-signal-safe and would
+        // self-deadlock if a signal interrupted `host_key_teardown_bridge`.
+        #[cfg(all(not(test), not(feature = "standalone")))]
+        if !slot.teardown_registered.load(Ordering::Relaxed)
+            && crate::malloc_abi::signal_handler_context_now() == Some(false)
+        {
+            crate::pthread_abi::ensure_host_thread_key_teardown();
+            slot.teardown_registered.store(true, Ordering::Release);
+        }
+
+        assert!(
+            !slot.accessed.get(),
+            "reentrant owned TLS shared access during mutable borrow"
+        );
+        let _guard = SharedBorrowGuard::enter(&slot.shared_borrows);
+        // SAFETY: initialized above and `shared_borrows > 0` excludes mutation/reclamation.
+        f(unsafe { (*slot.value.get()).assume_init_ref() })
     }
 
     /// Withdraw and destroy this thread's unborrowed key slot.
@@ -328,14 +561,18 @@ where
         }
         // SAFETY: the key table isolates this slot to the calling thread.
         let slot = unsafe { &*raw };
-        if slot.accessed.get() {
+        if slot.accessed.get() || slot.shared_borrows.load(Ordering::Acquire) != 0 {
             return;
         }
         // Clear publication before Drop can reenter. Reinitializing inside the
         // retiring payload would alias its live Drop(&mut self) reference.
-        // SAFETY: this cache owns the private key and this thread's slot.
-        if unsafe { tls::internal_tls_setspecific(key, 0) } != 0 {
-            return;
+        // Mask async user signals across `internal_tls_setspecific` only.
+        {
+            let _sig_guard = SignalMaskGuard::block_user_signals();
+            // SAFETY: this cache owns the private key and this thread's slot.
+            if unsafe { tls::internal_tls_setspecific(key, 0) } != 0 {
+                return;
+            }
         }
         // SAFETY: successful withdrawal transfers this unborrowed slot to us.
         // Use the Rust helper so explicit release preserves destructor unwind.
@@ -364,7 +601,7 @@ impl<T: Send + 'static> OwnedTlsForkGuard<T> {
 #[cfg(test)]
 mod tests {
     use super::OwnedTlsCache;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::time::Duration;
 
     static PUBLIC_KEY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -428,7 +665,9 @@ mod tests {
         assert_eq!(
             CACHE.try_peek(|value| {
                 assert!(CACHE.is_accessed_by_current_thread());
-                assert!(CACHE.try_peek(|_| ()).is_none());
+                // Shared borrows may nest (e.g., async signal preemption),
+                // while mutable reentry and reclamation remain blocked.
+                assert_eq!(CACHE.try_peek(|inner| *inner), Some(71));
                 CACHE.release_tid(tid);
                 let reentry = std::panic::catch_unwind(|| CACHE.with(|inner| *inner = 99));
                 assert!(reentry.is_err());
@@ -439,6 +678,26 @@ mod tests {
         );
         assert!(!CACHE.is_accessed_by_current_thread());
         CACHE.with(|value| assert_eq!(*value, 71));
+    }
+
+    #[test]
+    fn with_ref_allows_nested_shared_borrows_and_blocks_mutable_reentry() {
+        let _cleanup = ThreadTlsCleanup;
+        static CACHE: OwnedTlsCache<AtomicU32> = OwnedTlsCache::new(|| AtomicU32::new(11));
+        let tid = frankenlibc_core::syscall::sys_gettid();
+        let sum = CACHE.with_ref(|outer| {
+            assert!(CACHE.is_accessed_by_current_thread());
+            let inner_val = CACHE.with_ref(|inner| inner.fetch_add(5, Ordering::Relaxed) + 5);
+            CACHE.release_tid(tid);
+            let mut_reentry =
+                std::panic::catch_unwind(|| CACHE.with(|slot| slot.store(99, Ordering::Relaxed)));
+            assert!(mut_reentry.is_err());
+            assert!(CACHE.is_accessed_by_current_thread());
+            outer.load(Ordering::Relaxed) + inner_val
+        });
+        assert_eq!(sum, 32);
+        assert!(!CACHE.is_accessed_by_current_thread());
+        assert_eq!(CACHE.with_ref(|v| v.load(Ordering::Relaxed)), 16);
     }
 
     #[test]

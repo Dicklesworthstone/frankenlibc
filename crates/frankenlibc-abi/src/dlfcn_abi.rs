@@ -371,7 +371,14 @@ fn resolve_standalone_export(symbol: &[u8], version: Option<&[u8]>) -> Option<*m
         return None;
     }
     let address = resolve_exported_symbol(symbol);
-    (!address.is_null()).then_some(address)
+    if !address.is_null() {
+        return Some(address);
+    }
+    if version.is_none() {
+        standalone_process_lookup_symbol(symbol)
+    } else {
+        None
+    }
 }
 
 #[cfg(not(feature = "standalone"))]
@@ -554,19 +561,23 @@ fn close_main_program_handle() -> c_int {
 
 #[path = "dlfcn_native.rs"]
 mod native;
+#[cfg(feature = "standalone")]
+use native::DlFindObject;
 pub(crate) use native::fork_prepare as native_fork_prepare;
 #[cfg(not(feature = "standalone"))]
 use native::host_may_load_declined_object;
 #[cfg(feature = "standalone")]
 use native::load_native_dso;
+use native::{
+    NativeDsoCloseResult, close_native_dso, native_dso_id_from_handle, resolve_native_dso_symbol,
+};
 #[cfg(not(test))]
 pub(crate) use native::{ThreadExitForkGuard, lock_thread_exit_for_fork};
-use native::{close_native_dso, native_dso_id_from_handle, resolve_native_dso_symbol};
 pub(crate) use native::{
     drain_current_thread_tls_destructors, prepare_native_public_tls_destructors,
     register_native_public_tls_destructor,
 };
-pub(crate) use native::{native_address_info_extra, query_object_info};
+pub(crate) use native::{native_address_info_extra, native_find_object, query_object_info};
 
 #[cfg(any(feature = "standalone", feature = "conformance-testing"))]
 pub(crate) fn native_tls_address(module_id: usize, offset: usize) -> *mut c_void {
@@ -690,7 +701,7 @@ pub(crate) unsafe fn open_namespace(
         // Live IDs within the range remain the host's responsibility, including
         // namespaces created externally and discovered through dlinfo.
         const HOST_NAMESPACE_LIMIT: libc::c_long = 16;
-        if lmid < -1 || lmid >= HOST_NAMESPACE_LIMIT {
+        if !(-1..HOST_NAMESPACE_LIMIT).contains(&lmid) {
             set_dlerror(b"invalid target namespace in dlmopen()\0");
             return std::ptr::null_mut();
         }
@@ -770,28 +781,18 @@ unsafe fn dlopen_interpose(filename: *const c_char, flags: c_int) -> *mut c_void
         };
         bytes
     };
-    if !dlfcn_core::valid_flags(flags) {
+    let flags = if !dlfcn_core::valid_flags(flags) {
         if mode.heals_enabled() {
-            // Hardened mode: default to RTLD_NOW | RTLD_LOCAL.
-            let healed_flags = dlfcn_core::RTLD_NOW;
-            clear_dlerror();
-            let handle = if filename.is_null() {
-                open_main_program_handle()
-            } else {
-                std::ptr::null_mut()
-            };
-            let adverse = handle.is_null();
-            if adverse {
-                let _ = healed_flags;
-                set_dlerror(dlfcn_core::ERR_NOT_FOUND);
-            }
-            runtime_policy::observe(ApiFamily::Loader, decision.profile, 12, adverse);
-            return handle;
+            // Hardened mode: repair invalid flags to RTLD_NOW | RTLD_LOCAL.
+            dlfcn_core::RTLD_NOW
+        } else {
+            set_dlerror(dlfcn_core::ERR_INVALID_FLAGS);
+            runtime_policy::observe(ApiFamily::Loader, decision.profile, 5, true);
+            return std::ptr::null_mut();
         }
-        set_dlerror(dlfcn_core::ERR_INVALID_FLAGS);
-        runtime_policy::observe(ApiFamily::Loader, decision.profile, 5, true);
-        return std::ptr::null_mut();
-    }
+    } else {
+        flags
+    };
 
     clear_dlerror();
     let handle = if filename.is_null() {
@@ -917,12 +918,25 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
             } else {
                 handle
             };
-            let sym = unsafe { host_dlsym(host_handle, symbol) }.unwrap_or(std::ptr::null_mut());
-            if sym.is_null() {
-                set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+            let host_sym =
+                unsafe { host_dlsym(host_handle, symbol) }.unwrap_or(std::ptr::null_mut());
+            let resolved = if !host_sym.is_null() {
+                Some(host_sym)
+            } else if is_rtld_default(handle) {
+                let builtin = resolve_exported_symbol(symbol_name);
+                if !builtin.is_null() {
+                    Some(builtin)
+                } else {
+                    native::resolve_program_default_symbol(symbol_name, None).flatten()
+                }
             } else {
-                clear_dlerror();
-            }
+                None
+            };
+            let Some(sym) = resolved else {
+                set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+                return std::ptr::null_mut();
+            };
+            clear_dlerror();
             return sym;
         }
         let resolved = unsafe { resolve_main_program_symbol(symbol, symbol_name) };
@@ -964,27 +978,40 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
 
     if is_rtld_next(handle) || is_rtld_default(handle) {
         #[cfg(feature = "standalone")]
-        let sym = if is_rtld_default(handle) {
-            resolve_exported_symbol(symbol_name)
+        let resolved = if is_rtld_default(handle) {
+            let builtin = resolve_exported_symbol(symbol_name);
+            if !builtin.is_null() {
+                Some(builtin)
+            } else {
+                native::resolve_program_default_symbol(symbol_name, None).flatten()
+            }
         } else {
-            std::ptr::null_mut()
+            None
         };
         #[cfg(not(feature = "standalone"))]
-        let sym = {
+        let resolved = {
             let host_handle = if is_rtld_default(handle) {
                 libc::RTLD_DEFAULT
             } else {
                 libc::RTLD_NEXT
             };
-            unsafe { host_dlsym(host_handle, symbol) }.unwrap_or_else(|| {
-                if is_rtld_default(handle) {
-                    resolve_exported_symbol(symbol_name)
+            let host_sym =
+                unsafe { host_dlsym(host_handle, symbol) }.unwrap_or(std::ptr::null_mut());
+            if !host_sym.is_null() {
+                Some(host_sym)
+            } else if is_rtld_default(handle) {
+                let builtin = resolve_exported_symbol(symbol_name);
+                if !builtin.is_null() {
+                    Some(builtin)
                 } else {
-                    std::ptr::null_mut()
+                    native::resolve_program_default_symbol(symbol_name, None).flatten()
                 }
-            })
+            } else {
+                None
+            }
         };
-        let adverse = sym.is_null();
+        let adverse = resolved.is_none();
+        let sym = resolved.unwrap_or(std::ptr::null_mut());
         if adverse {
             set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
         } else {
@@ -1174,13 +1201,30 @@ pub unsafe extern "C" fn dlvsym(
             } else {
                 handle
             };
-            let sym = unsafe { host_dlvsym(host_handle, symbol, version) }
+            let host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }
                 .unwrap_or(std::ptr::null_mut());
-            if sym.is_null() {
-                set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+            let resolved = if !host_sym.is_null() {
+                Some(host_sym)
+            } else if is_rtld_default(handle) {
+                let builtin = if version_supported(version_name) {
+                    resolve_exported_symbol(symbol_name)
+                } else {
+                    std::ptr::null_mut()
+                };
+                if !builtin.is_null() {
+                    Some(builtin)
+                } else {
+                    native::resolve_program_default_symbol(symbol_name, Some(version_name))
+                        .flatten()
+                }
             } else {
-                clear_dlerror();
-            }
+                None
+            };
+            let Some(sym) = resolved else {
+                set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+                return std::ptr::null_mut();
+            };
+            clear_dlerror();
             return sym;
         }
         let resolved = unsafe {
@@ -1231,27 +1275,49 @@ pub unsafe extern "C" fn dlvsym(
 
     if is_rtld_next(handle) || is_rtld_default(handle) {
         #[cfg(feature = "standalone")]
-        let sym = if is_rtld_default(handle) && version_supported(version_name) {
-            resolve_exported_symbol(symbol_name)
+        let resolved = if is_rtld_default(handle) {
+            let builtin = if version_supported(version_name) {
+                resolve_exported_symbol(symbol_name)
+            } else {
+                std::ptr::null_mut()
+            };
+            if !builtin.is_null() {
+                Some(builtin)
+            } else {
+                native::resolve_program_default_symbol(symbol_name, Some(version_name)).flatten()
+            }
         } else {
-            std::ptr::null_mut()
+            None
         };
         #[cfg(not(feature = "standalone"))]
-        let sym = {
+        let resolved = {
             let host_handle = if is_rtld_default(handle) {
                 libc::RTLD_DEFAULT
             } else {
                 libc::RTLD_NEXT
             };
-            unsafe { host_dlvsym(host_handle, symbol, version) }.unwrap_or_else(|| {
-                if is_rtld_default(handle) && version_supported(version_name) {
+            let host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }
+                .unwrap_or(std::ptr::null_mut());
+            if !host_sym.is_null() {
+                Some(host_sym)
+            } else if is_rtld_default(handle) {
+                let builtin = if version_supported(version_name) {
                     resolve_exported_symbol(symbol_name)
                 } else {
                     std::ptr::null_mut()
+                };
+                if !builtin.is_null() {
+                    Some(builtin)
+                } else {
+                    native::resolve_program_default_symbol(symbol_name, Some(version_name))
+                        .flatten()
                 }
-            })
+            } else {
+                None
+            }
         };
-        let adverse = sym.is_null();
+        let adverse = resolved.is_none();
+        let sym = resolved.unwrap_or(std::ptr::null_mut());
         if adverse {
             set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
         } else {
@@ -1339,20 +1405,36 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
             let rc = close_main_program_handle();
             if rc == 0 {
                 clear_dlerror();
-            } else {
-                set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
+                return 0;
             }
+            if runtime_policy::mode().heals_enabled() {
+                clear_dlerror();
+                return 0;
+            }
+            set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
             return rc;
         }
-        if let Some(rc) = close_native_dso(handle) {
-            if rc == 0 {
-                clear_dlerror();
-            } else {
-                set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
+        if let Some(res) = close_native_dso(handle) {
+            match res {
+                NativeDsoCloseResult::Closed => {
+                    clear_dlerror();
+                    return 0;
+                }
+                NativeDsoCloseResult::AlreadyClosed if runtime_policy::mode().heals_enabled() => {
+                    clear_dlerror();
+                    return 0;
+                }
+                NativeDsoCloseResult::AlreadyClosed | NativeDsoCloseResult::BusyInIfunc => {
+                    set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
+                    return -1;
+                }
             }
-            return rc;
         }
         // A foreign or stale handle cannot name a host-owned object here.
+        if runtime_policy::mode().heals_enabled() {
+            clear_dlerror();
+            return 0;
+        }
         set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
         return -1;
     }
@@ -1367,21 +1449,17 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
             if rc == 0 {
                 clear_dlerror();
             } else {
-                if runtime_policy::mode().heals_enabled() {
-                    clear_dlerror();
-                    return 0;
-                }
                 set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
             }
             return rc;
         }
-        if let Some(rc) = close_native_dso(handle) {
-            if rc == 0 {
+        if let Some(res) = close_native_dso(handle) {
+            if res == NativeDsoCloseResult::Closed {
                 clear_dlerror();
-            } else {
-                set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
+                return 0;
             }
-            return rc;
+            set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
+            return -1;
         }
         if native_dso_id_from_handle(handle).is_some() {
             set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
@@ -1403,7 +1481,7 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
         return -1;
     }
 
-    let (_, decision) =
+    let (mode, decision) =
         runtime_policy::decide(ApiFamily::Loader, handle as usize, 0, false, true, 0);
     if matches!(decision.action, MembraneAction::Deny) {
         unsafe {
@@ -1421,20 +1499,32 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
         return -1;
     }
 
-    if let Some(rc) = close_native_dso(handle) {
-        let adverse = rc != 0;
-        if adverse {
-            set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
-        } else {
-            clear_dlerror();
-        }
+    if let Some(res) = close_native_dso(handle) {
+        let adverse = res != NativeDsoCloseResult::Closed;
         runtime_policy::observe(ApiFamily::Loader, decision.profile, 8, adverse);
-        return rc;
+        return match res {
+            NativeDsoCloseResult::Closed => {
+                clear_dlerror();
+                0
+            }
+            NativeDsoCloseResult::AlreadyClosed if mode.heals_enabled() => {
+                clear_dlerror();
+                0
+            }
+            NativeDsoCloseResult::AlreadyClosed | NativeDsoCloseResult::BusyInIfunc => {
+                set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
+                -1
+            }
+        };
     }
 
     if native_dso_id_from_handle(handle).is_some() {
-        set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
         runtime_policy::observe(ApiFamily::Loader, decision.profile, 5, true);
+        if mode.heals_enabled() {
+            clear_dlerror();
+            return 0;
+        }
+        set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
         return -1;
     }
 
@@ -1448,10 +1538,15 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
                 let rc = unsafe { host_dlclose(handle) };
                 let adverse = rc != 0;
                 runtime_policy::observe(ApiFamily::Loader, decision.profile, 8, adverse);
-                if adverse && runtime_policy::mode().heals_enabled() {
+                if !adverse {
                     clear_dlerror();
                     return 0;
                 }
+                if mode.heals_enabled() {
+                    clear_dlerror();
+                    return 0;
+                }
+                set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
                 return rc;
             }
         }
@@ -1467,7 +1562,7 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
         set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
     }
     runtime_policy::observe(ApiFamily::Loader, decision.profile, 8, adverse);
-    if adverse && runtime_policy::mode().heals_enabled() {
+    if adverse && mode.heals_enabled() {
         clear_dlerror();
         return 0;
     }
@@ -1552,11 +1647,11 @@ const STANDALONE_DL_ITERATE_MAX_OBJECTS: usize = 256;
 const STANDALONE_DL_ITERATE_MAX_PHDRS: usize = 4096;
 
 #[cfg(feature = "standalone")]
-struct StandalonePhdrObject {
-    base: usize,
+pub(crate) struct StandalonePhdrObject {
+    pub(crate) base: usize,
     source_table: usize,
-    name: Vec<u8>,
-    phdrs: Vec<libc::Elf64_Phdr>,
+    pub(crate) name: Vec<u8>,
+    pub(crate) phdrs: Vec<libc::Elf64_Phdr>,
 }
 
 #[cfg(feature = "standalone")]
@@ -1591,7 +1686,67 @@ unsafe extern "C-unwind" fn standalone_dl_iterate_phdr(
 }
 
 #[cfg(feature = "standalone")]
-fn standalone_phdr_objects() -> Vec<StandalonePhdrObject> {
+pub(crate) unsafe fn standalone_find_object(
+    address: *const c_void,
+    result: *mut DlFindObject,
+) -> bool {
+    if address.is_null() || result.is_null() {
+        return false;
+    }
+    // `standalone_phdr_objects` reads `/proc/self/maps` and allocates `Vec`s;
+    // fail closed in signal-handler context to remain async-signal-safe.
+    if crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
+        return false;
+    }
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+    let addr = address as usize;
+    let objects = standalone_phdr_objects();
+    // SAFETY: preserve caller `errno` even if `/proc/self/maps` open/read failed.
+    unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+    for object in objects {
+        let mut min_start = usize::MAX;
+        let mut max_end = 0usize;
+        let mut matched = false;
+        let mut eh_frame = std::ptr::null_mut();
+        for phdr in &object.phdrs {
+            if phdr.p_type == libc::PT_LOAD {
+                let Some(seg_start) = object.base.checked_add(phdr.p_vaddr as usize) else {
+                    continue;
+                };
+                let Some(seg_end) = seg_start.checked_add(phdr.p_memsz as usize) else {
+                    continue;
+                };
+                min_start = min_start.min(seg_start);
+                max_end = max_end.max(seg_end);
+                if addr >= seg_start && addr < seg_end {
+                    matched = true;
+                }
+            } else if phdr.p_type == libc::PT_GNU_EH_FRAME
+                && let Some(eh_addr) = object.base.checked_add(phdr.p_vaddr as usize)
+            {
+                eh_frame = eh_addr as *mut c_void;
+            }
+        }
+        if matched && min_start < max_end {
+            let out = DlFindObject {
+                dlfo_flags: 0,
+                dlfo_map_start: min_start as *mut c_void,
+                dlfo_map_end: max_end as *mut c_void,
+                dlfo_link_map: std::ptr::null_mut(),
+                dlfo_eh_frame: eh_frame,
+                dlfo_sframe: std::ptr::null_mut(),
+                __dlfo_reserved: [0u64; 6],
+            };
+            // SAFETY: caller supplied writable `struct dl_find_object` storage.
+            unsafe { result.write(out) };
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "standalone")]
+pub(crate) fn standalone_phdr_objects() -> Vec<StandalonePhdrObject> {
     let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
         return Vec::new();
     };
@@ -1602,7 +1757,8 @@ fn standalone_phdr_objects() -> Vec<StandalonePhdrObject> {
     // Auxv identifies the executable and vDSO independently of their names
     // and the continued existence of their backing files. Preserve caller errno
     // when an optional auxv entry such as `AT_SYSINFO_EHDR` is absent.
-    let main_phdr = unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHDR) } as usize;
+    let main_phdr =
+        unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHDR) } as usize;
     let main_count =
         unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHNUM) } as usize;
     let vdso =
@@ -1617,7 +1773,11 @@ fn standalone_phdr_objects() -> Vec<StandalonePhdrObject> {
     for entry in entries
         .iter()
         .filter(|entry| vdso != 0 && entry.start == vdso)
-        .chain(entries.iter().filter(|entry| vdso == 0 || entry.start != vdso))
+        .chain(
+            entries
+                .iter()
+                .filter(|entry| vdso == 0 || entry.start != vdso),
+        )
     {
         if objects.len() == STANDALONE_DL_ITERATE_MAX_OBJECTS {
             break;
@@ -1998,6 +2158,629 @@ fn program_type_to_raw(program_type: ProgramType) -> u32 {
     }
 }
 
+#[cfg(feature = "standalone")]
+static STANDALONE_DLADDR_NAMES: std::sync::Mutex<Vec<Box<[u8]>>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "standalone")]
+fn intern_standalone_dladdr_name(bytes: &[u8]) -> *const c_char {
+    let in_signal = crate::malloc_abi::signal_handler_context_now().unwrap_or(true);
+    let mut cache = if in_signal {
+        match STANDALONE_DLADDR_NAMES.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return std::ptr::null(),
+        }
+    } else {
+        STANDALONE_DLADDR_NAMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    };
+    for existing in cache.iter() {
+        if existing.as_ref() == bytes {
+            return existing.as_ptr().cast::<c_char>();
+        }
+    }
+    if in_signal {
+        return std::ptr::null();
+    }
+    let boxed: Box<[u8]> = bytes.to_vec().into_boxed_slice();
+    let ptr = boxed.as_ptr().cast::<c_char>();
+    cache.push(boxed);
+    ptr
+}
+
+#[cfg(feature = "standalone")]
+fn standalone_object_contains_exec_range(
+    obj: &StandalonePhdrObject,
+    addr: usize,
+    len: usize,
+) -> bool {
+    const PF_X: u32 = 1;
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    obj.phdrs.iter().any(|phdr| {
+        if phdr.p_type != libc::PT_LOAD || phdr.p_memsz == 0 || (phdr.p_flags & PF_X) == 0 {
+            return false;
+        }
+        let Some(seg_start) = usize::try_from(phdr.p_vaddr)
+            .ok()
+            .and_then(|v| obj.base.checked_add(v))
+        else {
+            return false;
+        };
+        let Some(seg_end) = usize::try_from(phdr.p_memsz)
+            .ok()
+            .and_then(|sz| seg_start.checked_add(sz))
+        else {
+            return false;
+        };
+        seg_start <= addr && end <= seg_end
+    })
+}
+
+#[cfg(feature = "standalone")]
+fn standalone_object_contains_range(obj: &StandalonePhdrObject, addr: usize, len: usize) -> bool {
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    obj.phdrs.iter().any(|phdr| {
+        if phdr.p_type != libc::PT_LOAD || phdr.p_memsz == 0 {
+            return false;
+        }
+        let Some(seg_start) = usize::try_from(phdr.p_vaddr)
+            .ok()
+            .and_then(|v| obj.base.checked_add(v))
+        else {
+            return false;
+        };
+        let Some(seg_end) = usize::try_from(phdr.p_memsz)
+            .ok()
+            .and_then(|sz| seg_start.checked_add(sz))
+        else {
+            return false;
+        };
+        seg_start <= addr && end <= seg_end
+    })
+}
+
+#[cfg(feature = "standalone")]
+fn standalone_read_object_bytes(
+    obj: &StandalonePhdrObject,
+    addr: usize,
+    dst: &mut [u8],
+) -> Option<()> {
+    if !standalone_object_contains_range(obj, addr, dst.len()) {
+        return None;
+    }
+    // SAFETY: `dst` is valid writable memory and `copy_user_bytes_raw` safely
+    // copies from process memory without constructing a Rust reference.
+    unsafe {
+        crate::io_abi::iov_snapshot::copy_user_bytes_raw(
+            addr as *const u8,
+            dst.as_mut_ptr(),
+            dst.len(),
+        )
+    }
+    .ok()
+}
+
+#[cfg(feature = "standalone")]
+fn standalone_resolve_dyn_ptr(obj: &StandalonePhdrObject, raw: u64) -> Option<usize> {
+    let val = usize::try_from(raw).ok()?;
+    if val == 0 {
+        return None;
+    }
+    if standalone_object_contains_range(obj, val, 1) {
+        return Some(val);
+    }
+    let rebased = obj.base.checked_add(val)?;
+    standalone_object_contains_range(obj, rebased, 1).then_some(rebased)
+}
+
+#[cfg(feature = "standalone")]
+struct StandaloneDynSymInfo {
+    symtab: usize,
+    strtab: usize,
+    strsz: usize,
+    dt_hash: Option<usize>,
+    dt_gnu_hash: Option<usize>,
+}
+
+#[cfg(feature = "standalone")]
+const STANDALONE_MAX_DYNSYMS: usize = 262_144;
+
+#[cfg(feature = "standalone")]
+fn standalone_object_dynsym_info(obj: &StandalonePhdrObject) -> Option<StandaloneDynSymInfo> {
+    const DT_NULL: i64 = 0;
+    const DT_HASH: i64 = 4;
+    const DT_STRTAB: i64 = 5;
+    const DT_SYMTAB: i64 = 6;
+    const DT_STRSZ: i64 = 10;
+    const DT_SYMENT: i64 = 11;
+    const DT_GNU_HASH: i64 = 0x6fff_fef5;
+    const MAX_DYN_ENTRIES: usize = 2048;
+
+    let dyn_phdr = obj.phdrs.iter().find(|p| p.p_type == libc::PT_DYNAMIC)?;
+    let dyn_addr = obj
+        .base
+        .checked_add(usize::try_from(dyn_phdr.p_vaddr).ok()?)?;
+    let dyn_len = usize::try_from(dyn_phdr.p_memsz).ok()?;
+    let dyn_count = (dyn_len / 16).min(MAX_DYN_ENTRIES);
+
+    let mut dt_symtab = 0u64;
+    let mut dt_strtab = 0u64;
+    let mut dt_strsz = 0usize;
+    let mut dt_syment = 24usize;
+    let mut dt_hash = 0u64;
+    let mut dt_gnu_hash = 0u64;
+
+    let mut entry_buf = [0u8; 16];
+    for idx in 0..dyn_count {
+        let off = dyn_addr.checked_add(idx * 16)?;
+        standalone_read_object_bytes(obj, off, &mut entry_buf)?;
+        let tag = i64::from_le_bytes(entry_buf[..8].try_into().ok()?);
+        let val = u64::from_le_bytes(entry_buf[8..16].try_into().ok()?);
+        match tag {
+            DT_NULL => break,
+            DT_SYMTAB => dt_symtab = val,
+            DT_STRTAB => dt_strtab = val,
+            DT_STRSZ => dt_strsz = usize::try_from(val).ok()?,
+            DT_SYMENT => dt_syment = usize::try_from(val).ok()?,
+            DT_HASH => dt_hash = val,
+            DT_GNU_HASH => dt_gnu_hash = val,
+            _ => {}
+        }
+    }
+
+    if dt_syment != 24 || dt_strsz == 0 {
+        return None;
+    }
+    let symtab = standalone_resolve_dyn_ptr(obj, dt_symtab)?;
+    let strtab = standalone_resolve_dyn_ptr(obj, dt_strtab)?;
+    if !standalone_object_contains_range(obj, strtab, dt_strsz) {
+        return None;
+    }
+    Some(StandaloneDynSymInfo {
+        symtab,
+        strtab,
+        strsz: dt_strsz,
+        dt_hash: standalone_resolve_dyn_ptr(obj, dt_hash),
+        dt_gnu_hash: standalone_resolve_dyn_ptr(obj, dt_gnu_hash),
+    })
+}
+
+#[cfg(feature = "standalone")]
+fn standalone_gnu_hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 5381;
+    for &b in name {
+        h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+    }
+    h
+}
+
+#[cfg(feature = "standalone")]
+fn standalone_sysv_hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 0;
+    for &b in name {
+        h = (h << 4).wrapping_add(u32::from(b));
+        let g = h & 0xf000_0000;
+        if g != 0 {
+            h ^= g >> 24;
+        }
+        h &= !g;
+    }
+    h
+}
+
+#[cfg(feature = "standalone")]
+fn standalone_object_check_symbol_at(
+    obj: &StandalonePhdrObject,
+    info: &StandaloneDynSymInfo,
+    sym_idx: usize,
+    target_name: &[u8],
+) -> Option<*mut c_void> {
+    const STT_TLS: u8 = 6;
+    let s_addr = info.symtab.checked_add(sym_idx.checked_mul(24)?)?;
+    let mut sym_buf = [0u8; 24];
+    standalone_read_object_bytes(obj, s_addr, &mut sym_buf)?;
+    let st_name = u32::from_le_bytes(sym_buf[0..4].try_into().ok()?) as usize;
+    let st_info = sym_buf[4];
+    let st_shndx = u16::from_le_bytes(sym_buf[6..8].try_into().ok()?);
+    let st_value = u64::from_le_bytes(sym_buf[8..16].try_into().ok()?);
+
+    const SHN_COMMON: u16 = 0xfff2;
+    let bind = st_info >> 4;
+    let sym_type = st_info & 0x0f;
+    if st_shndx == 0
+        || st_shndx == SHN_COMMON
+        || bind == 0
+        || sym_type == STT_TLS
+        || st_value == 0
+        || st_name == 0
+        || st_name.checked_add(target_name.len())? >= info.strsz
+    {
+        return None;
+    }
+
+    let name_addr = info.strtab.checked_add(st_name)?;
+    let needed = target_name.len() + 1;
+    if needed <= 256 {
+        let mut stack_buf = [0u8; 256];
+        let slice = &mut stack_buf[..needed];
+        standalone_read_object_bytes(obj, name_addr, slice)?;
+        if &slice[..target_name.len()] != target_name || slice[target_name.len()] != 0 {
+            return None;
+        }
+    } else {
+        let mut heap_buf = vec![0u8; needed];
+        standalone_read_object_bytes(obj, name_addr, &mut heap_buf)?;
+        if &heap_buf[..target_name.len()] != target_name || heap_buf[target_name.len()] != 0 {
+            return None;
+        }
+    }
+
+    const SHN_ABS: u16 = 0xfff1;
+    const STT_GNU_IFUNC: u8 = 10;
+    let val_usize = usize::try_from(st_value).ok()?;
+    let sym_addr = if st_shndx == SHN_ABS {
+        val_usize
+    } else {
+        obj.base.checked_add(val_usize)?
+    };
+    if sym_type == STT_GNU_IFUNC {
+        if !standalone_object_contains_exec_range(obj, sym_addr, 1) {
+            return None;
+        }
+        // SAFETY: `sym_addr` is inside an executable (`PF_X`) `PT_LOAD` segment
+        // of this live object; invoking the STT_GNU_IFUNC resolver yields the
+        // resolved target address.
+        #[cfg(target_arch = "x86_64")]
+        let resolved = unsafe {
+            let resolver: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(sym_addr);
+            resolver()
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let resolved = unsafe {
+            let hwcap = crate::stdlib_abi::getauxval_preserving_errno(libc::AT_HWCAP) as u64;
+            let resolver: unsafe extern "C" fn(u64) -> *mut c_void = std::mem::transmute(sym_addr);
+            resolver(hwcap)
+        };
+        return Some(resolved);
+    }
+    Some(sym_addr as *mut c_void)
+}
+
+#[cfg(feature = "standalone")]
+fn standalone_object_lookup_symbol(
+    obj: &StandalonePhdrObject,
+    target_name: &[u8],
+) -> Option<*mut c_void> {
+    if target_name.is_empty() || target_name.len() > 4096 {
+        return None;
+    }
+    let info = standalone_object_dynsym_info(obj)?;
+
+    if let Some(gnu_hash_addr) = info.dt_gnu_hash {
+        let mut hdr = [0u8; 16];
+        if standalone_read_object_bytes(obj, gnu_hash_addr, &mut hdr).is_some() {
+            let nbuckets = u32::from_le_bytes(hdr[0..4].try_into().ok()?) as usize;
+            let symoffset = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
+            let bloom_size = u32::from_le_bytes(hdr[8..12].try_into().ok()?) as usize;
+            if nbuckets > 0 && nbuckets <= STANDALONE_MAX_DYNSYMS {
+                let buckets_addr = gnu_hash_addr
+                    .checked_add(16)?
+                    .checked_add(bloom_size.checked_mul(8)?)?;
+                let chains_addr = buckets_addr.checked_add(nbuckets.checked_mul(4)?)?;
+                let h = standalone_gnu_hash(target_name);
+                let bucket_idx = (h as usize) % nbuckets;
+                let mut word = [0u8; 4];
+                standalone_read_object_bytes(
+                    obj,
+                    buckets_addr.checked_add(bucket_idx * 4)?,
+                    &mut word,
+                )?;
+                let mut idx = u32::from_le_bytes(word) as usize;
+                if idx == 0 || idx < symoffset {
+                    return None;
+                }
+                let mut steps = 0usize;
+                while idx < STANDALONE_MAX_DYNSYMS && steps < 4096 {
+                    let c_addr = chains_addr.checked_add((idx - symoffset).checked_mul(4)?)?;
+                    if standalone_read_object_bytes(obj, c_addr, &mut word).is_none() {
+                        break;
+                    }
+                    let chain_val = u32::from_le_bytes(word);
+                    if (chain_val | 1) == (h | 1)
+                        && let Some(ptr) =
+                            standalone_object_check_symbol_at(obj, &info, idx, target_name)
+                    {
+                        return Some(ptr);
+                    }
+                    if chain_val & 1 != 0 {
+                        break;
+                    }
+                    idx += 1;
+                    steps += 1;
+                }
+                return None;
+            }
+        }
+    }
+
+    if let Some(hash_addr) = info.dt_hash {
+        let mut hdr = [0u8; 8];
+        if standalone_read_object_bytes(obj, hash_addr, &mut hdr).is_some() {
+            let nbucket = u32::from_le_bytes(hdr[0..4].try_into().ok()?) as usize;
+            let nchain = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
+            if nbucket > 0
+                && nchain > 0
+                && nbucket <= STANDALONE_MAX_DYNSYMS
+                && nchain <= STANDALONE_MAX_DYNSYMS
+            {
+                let buckets_addr = hash_addr.checked_add(8)?;
+                let chains_addr = buckets_addr.checked_add(nbucket.checked_mul(4)?)?;
+                let h = standalone_sysv_hash(target_name);
+                let bucket_idx = (h as usize) % nbucket;
+                let mut word = [0u8; 4];
+                standalone_read_object_bytes(
+                    obj,
+                    buckets_addr.checked_add(bucket_idx * 4)?,
+                    &mut word,
+                )?;
+                let mut idx = u32::from_le_bytes(word) as usize;
+                let mut steps = 0usize;
+                while idx != 0 && idx < nchain && steps < 4096 {
+                    if let Some(ptr) =
+                        standalone_object_check_symbol_at(obj, &info, idx, target_name)
+                    {
+                        return Some(ptr);
+                    }
+                    let c_addr = chains_addr.checked_add(idx.checked_mul(4)?)?;
+                    if standalone_read_object_bytes(obj, c_addr, &mut word).is_none() {
+                        break;
+                    }
+                    idx = u32::from_le_bytes(word) as usize;
+                    steps += 1;
+                }
+                return None;
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(feature = "standalone")]
+fn standalone_process_lookup_symbol(symbol: &[u8]) -> Option<*mut c_void> {
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+    let objects = standalone_phdr_objects();
+    let mut found = None;
+    for obj in &objects {
+        if let Some(ptr) = standalone_object_lookup_symbol(obj, symbol) {
+            found = Some(ptr);
+            break;
+        }
+    }
+    unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+    found
+}
+
+#[cfg(feature = "standalone")]
+fn standalone_object_nearest_symbol(
+    obj: &StandalonePhdrObject,
+    target: usize,
+) -> Option<(*const c_char, *mut c_void)> {
+    let info = standalone_object_dynsym_info(obj)?;
+    let symtab = info.symtab;
+    let strtab = info.strtab;
+    let dt_strsz = info.strsz;
+
+    let mut sym_count = 0usize;
+    if let Some(hash_addr) = info.dt_hash {
+        let mut hdr = [0u8; 8];
+        if standalone_read_object_bytes(obj, hash_addr, &mut hdr).is_some() {
+            sym_count = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
+        }
+    }
+    if sym_count == 0
+        && let Some(gnu_hash_addr) = info.dt_gnu_hash
+    {
+        let mut hdr = [0u8; 16];
+        if standalone_read_object_bytes(obj, gnu_hash_addr, &mut hdr).is_some() {
+            let nbuckets = u32::from_le_bytes(hdr[0..4].try_into().ok()?) as usize;
+            let symoffset = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
+            let bloom_size = u32::from_le_bytes(hdr[8..12].try_into().ok()?) as usize;
+            let buckets_addr = gnu_hash_addr
+                .checked_add(16)?
+                .checked_add(bloom_size.checked_mul(8)?)?;
+            let chains_addr = buckets_addr.checked_add(nbuckets.checked_mul(4)?)?;
+            let mut max_sym = 0usize;
+            let mut word = [0u8; 4];
+            for b in 0..nbuckets.min(STANDALONE_MAX_DYNSYMS) {
+                let b_addr = buckets_addr.checked_add(b * 4)?;
+                if standalone_read_object_bytes(obj, b_addr, &mut word).is_none() {
+                    break;
+                }
+                let sym_idx = u32::from_le_bytes(word) as usize;
+                if sym_idx > max_sym {
+                    max_sym = sym_idx;
+                }
+            }
+            if max_sym == 0 || max_sym < symoffset {
+                sym_count = symoffset;
+            } else {
+                let mut idx = max_sym;
+                while idx < STANDALONE_MAX_DYNSYMS {
+                    let c_addr = chains_addr.checked_add((idx - symoffset).checked_mul(4)?)?;
+                    if standalone_read_object_bytes(obj, c_addr, &mut word).is_none() {
+                        break;
+                    }
+                    let chain_val = u32::from_le_bytes(word);
+                    idx += 1;
+                    if chain_val & 1 != 0 {
+                        break;
+                    }
+                }
+                sym_count = idx;
+            }
+        }
+    }
+    sym_count = sym_count.min(STANDALONE_MAX_DYNSYMS);
+    if sym_count == 0 {
+        return None;
+    }
+
+    let mut best_addr = 0usize;
+    let mut best_name_off = 0usize;
+    let mut best_exact = false;
+    let mut sym_buf = [0u8; 24];
+    for idx in 1..sym_count {
+        let s_addr = symtab.checked_add(idx * 24)?;
+        if standalone_read_object_bytes(obj, s_addr, &mut sym_buf).is_none() {
+            break;
+        }
+        let st_name = u32::from_le_bytes(sym_buf[0..4].try_into().ok()?) as usize;
+        let st_info = sym_buf[4];
+        let st_shndx = u16::from_le_bytes(sym_buf[6..8].try_into().ok()?);
+        let st_value = u64::from_le_bytes(sym_buf[8..16].try_into().ok()?);
+        let st_size = u64::from_le_bytes(sym_buf[16..24].try_into().ok()?);
+
+        const SHN_ABS: u16 = 0xfff1;
+        const SHN_COMMON: u16 = 0xfff2;
+        const STT_SECTION: u8 = 3;
+        const STT_FILE: u8 = 4;
+        const STT_TLS: u8 = 6;
+        let bind = st_info >> 4;
+        let sym_type = st_info & 0x0f;
+        if st_shndx == 0
+            || st_shndx == SHN_COMMON
+            || bind == 0
+            || matches!(sym_type, STT_SECTION | STT_FILE | STT_TLS)
+            || st_value == 0
+            || st_name == 0
+            || st_name >= dt_strsz
+        {
+            continue;
+        }
+        let Some(val_usize) = usize::try_from(st_value).ok() else {
+            continue;
+        };
+        let Some(sym_addr) = (if st_shndx == SHN_ABS {
+            standalone_object_contains_range(obj, val_usize, 1).then_some(val_usize)
+        } else {
+            obj.base.checked_add(val_usize)
+        }) else {
+            continue;
+        };
+        if sym_addr > target {
+            continue;
+        }
+        let exact = st_size > 0
+            && usize::try_from(st_size)
+                .ok()
+                .and_then(|sz| sym_addr.checked_add(sz))
+                .is_some_and(|end| target < end);
+        // Per glibc `elf/dl-addr.c`, a symbol with a non-zero `st_size` only
+        // covers `[sym_addr, sym_addr + st_size)`; never let it claim unrelated
+        // addresses past its end.
+        if st_size > 0 && !exact {
+            continue;
+        }
+        let better = if exact && !best_exact {
+            true
+        } else if !exact && best_exact {
+            false
+        } else {
+            sym_addr > best_addr || (sym_addr == best_addr && best_name_off == 0)
+        };
+        if better {
+            best_addr = sym_addr;
+            best_name_off = st_name;
+            best_exact = exact;
+            if sym_addr == target && exact {
+                break;
+            }
+        }
+    }
+
+    if best_name_off == 0 {
+        return None;
+    }
+    let name_addr = strtab.checked_add(best_name_off)?;
+    let max_scan = (dt_strsz - best_name_off).min(65_536);
+    let mut probe = [0u8; 512];
+    let mut scanned = 0usize;
+    let mut terminated = false;
+    while scanned < max_scan {
+        let chunk_len = (max_scan - scanned).min(probe.len());
+        let slice = &mut probe[..chunk_len];
+        standalone_read_object_bytes(obj, name_addr.checked_add(scanned)?, slice)?;
+        if slice.contains(&0) {
+            terminated = true;
+            break;
+        }
+        scanned += chunk_len;
+    }
+    if !terminated {
+        return None;
+    }
+    Some((name_addr as *const c_char, best_addr as *mut c_void))
+}
+
+#[cfg(feature = "standalone")]
+unsafe fn standalone_process_address_info(addr: *const c_void, info: *mut libc::Dl_info) -> bool {
+    if crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
+        return false;
+    }
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+    let target = addr as usize;
+    let objects = standalone_phdr_objects();
+    let mut found = false;
+    for obj in &objects {
+        if !standalone_object_contains_range(obj, target, 1) {
+            continue;
+        }
+        let fname_ptr = if obj.name == [0] {
+            let mut exe_bytes = std::fs::read_link("/proc/self/exe")
+                .map(|p| {
+                    use std::os::unix::ffi::OsStrExt;
+                    p.as_os_str().as_bytes().to_vec()
+                })
+                .unwrap_or_default();
+            exe_bytes.push(0);
+            intern_standalone_dladdr_name(&exe_bytes)
+        } else {
+            intern_standalone_dladdr_name(&obj.name)
+        };
+        let fbase = obj
+            .phdrs
+            .iter()
+            .filter(|p| p.p_type == libc::PT_LOAD && p.p_memsz > 0)
+            .filter_map(|p| {
+                usize::try_from(p.p_vaddr)
+                    .ok()
+                    .and_then(|v| obj.base.checked_add(v))
+            })
+            .min()
+            .unwrap_or(obj.base);
+        let (sname, saddr) = standalone_object_nearest_symbol(obj, target)
+            .unwrap_or((std::ptr::null(), std::ptr::null_mut()));
+        // SAFETY: `info` was validated non-null by `dladdr`.
+        unsafe {
+            (*info).dli_fname = fname_ptr;
+            (*info).dli_fbase = fbase as *mut c_void;
+            (*info).dli_sname = sname;
+            (*info).dli_saddr = saddr;
+        }
+        found = true;
+        break;
+    }
+    unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+    found
+}
+
 /// `dladdr` — resolve address to shared object info.
 ///
 /// Delegates to the host dynamic linker for correct DSO metadata.
@@ -2008,10 +2791,16 @@ pub unsafe extern "C" fn dladdr(addr: *const c_void, info: *mut c_void) -> c_int
     if addr.is_null() || info.is_null() {
         return 0;
     }
-    // Standalone objects use the same retained native metadata as interpose.
+    // Standalone objects check native dlopen mappings first, then all
+    // kernel/loader-mapped ELF images in the process (executable,
+    // libfrankenlibc_replace.so, DT_NEEDED DSOs, and vDSO).
     #[cfg(feature = "standalone")]
     {
-        if unsafe { native::native_address_info(addr, info.cast::<libc::Dl_info>()) } {
+        let dl_info = info.cast::<libc::Dl_info>();
+        if unsafe { native::native_address_info(addr, dl_info) } {
+            return 1;
+        }
+        if unsafe { standalone_process_address_info(addr, dl_info) } {
             return 1;
         }
         return 0;

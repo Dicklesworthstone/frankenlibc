@@ -1290,6 +1290,7 @@ unsafe extern "C" {
 #[repr(C)]
 struct AliasEnt {
     alias_name: *mut c_char,
+    alias_members_len: usize,
     alias_members: *mut *mut c_char,
     alias_local: c_int,
 }
@@ -2202,6 +2203,7 @@ fn alias_iterators_match_host_shape() {
 
     let mut host_entry = AliasEnt {
         alias_name: std::ptr::null_mut(),
+        alias_members_len: 0,
         alias_members: std::ptr::null_mut(),
         alias_local: 0,
     };
@@ -2221,6 +2223,7 @@ fn alias_iterators_match_host_shape() {
 
     let mut our_entry = AliasEnt {
         alias_name: std::ptr::null_mut(),
+        alias_members_len: 0,
         alias_members: std::ptr::null_mut(),
         alias_local: 0,
     };
@@ -13297,6 +13300,28 @@ fn crypt_r_writes_into_caller_buffer_matching_crypt() {
 }
 
 #[test]
+fn crypt_r_does_not_clobber_crypt_tls_buffer() {
+    use frankenlibc_abi::unistd_abi::{crypt, crypt_r};
+    let k1 = CString::new("alpha").unwrap();
+    let s1 = CString::new("$6$saltone1").unwrap();
+    let k2 = CString::new("omega").unwrap();
+    let s2 = CString::new("$6$salttwo2").unwrap();
+    let p_crypt = unsafe { crypt(k1.as_ptr(), s1.as_ptr()) };
+    assert!(!p_crypt.is_null());
+    let before = unsafe { CStr::from_ptr(p_crypt) }.to_bytes().to_vec();
+
+    let mut data = [0u8; 512];
+    let p_r = unsafe { crypt_r(k2.as_ptr(), s2.as_ptr(), data.as_mut_ptr() as *mut c_void) };
+    assert!(!p_r.is_null());
+    let r_hash = unsafe { CStr::from_ptr(p_r) }.to_bytes().to_vec();
+    assert_ne!(before, r_hash);
+
+    // Calling crypt_r must NEVER overwrite the buffer previously returned by crypt().
+    let after = unsafe { CStr::from_ptr(p_crypt) }.to_bytes().to_vec();
+    assert_eq!(before, after);
+}
+
+#[test]
 fn crypt_rn_refuses_buffer_too_small() {
     use frankenlibc_abi::unistd_abi::crypt_rn;
     let key = CString::new("password").unwrap();
@@ -14699,13 +14724,18 @@ fn nss_files_endnetgrent_returns_success_with_state_arg() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn nss_files_set_void_stubs_return_success() {
+fn nss_files_set_void_matches_etc_aliases_availability() {
     use frankenlibc_abi::unistd_abi::_nss_files_setaliasent;
-    assert_eq!(unsafe { _nss_files_setaliasent() }, 1);
+    let expected = if std::path::Path::new("/etc/aliases").exists() {
+        1
+    } else {
+        -1
+    };
+    assert_eq!(unsafe { _nss_files_setaliasent() }, expected);
 }
 
 #[test]
-fn nss_files_set_stayopen_stubs_return_success_for_both_flag_values() {
+fn nss_files_set_stayopen_returns_expected_status_for_both_flag_values() {
     use frankenlibc_abi::unistd_abi::{
         _nss_files_setetherent, _nss_files_setgrent, _nss_files_sethostent, _nss_files_setnetent,
         _nss_files_setprotoent, _nss_files_setpwent, _nss_files_setservent,
@@ -14726,7 +14756,13 @@ fn nss_files_set_stayopen_stubs_return_success_for_both_flag_values() {
         }};
     }
 
-    check!(_nss_files_setetherent);
+    let expected_ether = if std::path::Path::new("/etc/ethers").exists() {
+        1
+    } else {
+        -1
+    };
+    assert_eq!(unsafe { _nss_files_setetherent(0) }, expected_ether);
+    assert_eq!(unsafe { _nss_files_setetherent(1) }, expected_ether);
     check!(_nss_files_setgrent);
     check!(_nss_files_sethostent);
     check!(_nss_files_setnetent);
@@ -14736,16 +14772,23 @@ fn nss_files_set_stayopen_stubs_return_success_for_both_flag_values() {
 }
 
 #[test]
-fn nss_files_setnetgrent_returns_success_with_null_or_arbitrary_args() {
-    use frankenlibc_abi::unistd_abi::_nss_files_setnetgrent;
+fn nss_files_setnetgrent_handles_null_and_missing_netgroup_file() {
+    use frankenlibc_abi::unistd_abi::{_nss_files_endnetgrent, _nss_files_setnetgrent};
     assert_eq!(
         unsafe { _nss_files_setnetgrent(std::ptr::null(), std::ptr::null_mut()) },
-        1
+        -1
     );
-    let group = CString::new("admins").unwrap();
-    let bogus_result = std::ptr::dangling_mut::<c_void>();
+    let group = CString::new("nonexistent_netgroup_frankenlibc").unwrap();
+    let mut state = [0u64; 11];
+    let rc = unsafe { _nss_files_setnetgrent(group.as_ptr(), state.as_mut_ptr().cast()) };
+    let expected = if std::path::Path::new("/etc/netgroup").exists() {
+        0
+    } else {
+        -1
+    };
+    assert_eq!(rc, expected);
     assert_eq!(
-        unsafe { _nss_files_setnetgrent(group.as_ptr(), bogus_result) },
+        unsafe { _nss_files_endnetgrent(state.as_mut_ptr().cast()) },
         1
     );
 }
@@ -14824,41 +14867,64 @@ fn nss_files_get_by_string_stubs_return_notfound_and_set_errno() {
     use frankenlibc_abi::unistd_abi::{_nss_files_gethostton_r, _nss_files_getntohost_r};
 
     let key = CString::new("missing").unwrap();
-    macro_rules! check {
-        ($f:ident) => {{
-            let mut err = 0;
-            assert_eq!(
-                unsafe {
-                    $f(
-                        key.as_ptr(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        0,
-                        &mut err,
-                    )
-                },
+    let mac = [0u8; 6];
+    let mut err = 0;
+    assert_eq!(
+        unsafe {
+            _nss_files_gethostton_r(
+                key.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 0,
-                concat!(stringify!($f), " should return NSS_STATUS_NOTFOUND")
-            );
-            assert_eq!(err, libc::ENOENT);
-            assert_eq!(
-                unsafe {
-                    $f(
-                        std::ptr::null(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        0,
-                        std::ptr::null_mut(),
-                    )
-                },
+                &mut err,
+            )
+        },
+        0,
+        "_nss_files_gethostton_r should return NSS_STATUS_NOTFOUND on null output"
+    );
+    assert_eq!(err, libc::ENOENT);
+    assert_eq!(
+        unsafe {
+            _nss_files_gethostton_r(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 0,
-                concat!(stringify!($f), " should tolerate null key and errnop")
-            );
-        }};
-    }
+                std::ptr::null_mut(),
+            )
+        },
+        0,
+        "_nss_files_gethostton_r should tolerate null key and errnop"
+    );
 
-    check!(_nss_files_gethostton_r);
-    check!(_nss_files_getntohost_r);
+    err = 0;
+    assert_eq!(
+        unsafe {
+            _nss_files_getntohost_r(
+                mac.as_ptr().cast(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                &mut err,
+            )
+        },
+        0,
+        "_nss_files_getntohost_r should return NSS_STATUS_NOTFOUND on null output"
+    );
+    assert_eq!(err, libc::ENOENT);
+    assert_eq!(
+        unsafe {
+            _nss_files_getntohost_r(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+            )
+        },
+        0,
+        "_nss_files_getntohost_r should tolerate null addr and errnop"
+    );
 }
 
 #[test]
@@ -16432,7 +16498,7 @@ fn res_context_mkquery_accepts_allocated_resolv_context_and_nss_alias_erange() {
         )
     };
     assert!(
-        matches!(tiny_status, -2 | -1 | 0),
+        matches!(tiny_status, -2..=0),
         "unexpected NSS status {tiny_status} (errnop={tiny_errnop})"
     );
     if tiny_status != 0 {

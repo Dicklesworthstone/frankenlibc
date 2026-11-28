@@ -35,8 +35,6 @@ static HOST_PTHREAD_SELF: AtomicUsize = AtomicUsize::new(0);
 static HOST_PTHREAD_TRYJOIN_NP: AtomicUsize = AtomicUsize::new(0);
 static HOST_PTHREAD_TIMEDJOIN_NP: AtomicUsize = AtomicUsize::new(0);
 static HOST_PTHREAD_CLOCKJOIN_NP: AtomicUsize = AtomicUsize::new(0);
-static HOST_PTHREAD_CONDATTR_GETCLOCK: AtomicUsize = AtomicUsize::new(0);
-static HOST_PTHREAD_EQUAL: AtomicUsize = AtomicUsize::new(0);
 static HOST_MALLOC: AtomicUsize = AtomicUsize::new(0);
 static HOST_CALLOC: AtomicUsize = AtomicUsize::new(0);
 static HOST_REALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -1146,7 +1144,9 @@ pub(crate) fn host_pthread_detach_raw() -> Option<unsafe extern "C" fn(libc::pth
 /// `(lowest usable address, size, guard size, detach state, scheduler inheritance)`, read through
 /// the host's own `pthread_getattr_np` and attribute accessors (its
 /// `pthread_attr_t` layout is not fl's).
-pub(crate) fn host_thread_stack(thread: libc::pthread_t) -> Option<(usize, usize, usize, c_int, c_int)> {
+pub(crate) fn host_thread_stack(
+    thread: libc::pthread_t,
+) -> Option<(usize, usize, usize, c_int, c_int)> {
     type GetAttr = unsafe extern "C" fn(libc::pthread_t, *mut libc::pthread_attr_t) -> c_int;
     type GetStack =
         unsafe extern "C" fn(*const libc::pthread_attr_t, *mut *mut c_void, *mut usize) -> c_int;
@@ -1189,7 +1189,8 @@ pub(crate) fn host_thread_stack(thread: libc::pthread_t) -> Option<(usize, usize
     if unsafe { getattr(thread, attr.as_mut_ptr()) } != 0 {
         return None;
     }
-    let (mut addr, mut size, mut guard, mut detach, mut inherit) = (core::ptr::null_mut(), 0, 0, 0, 0);
+    let (mut addr, mut size, mut guard, mut detach, mut inherit) =
+        (core::ptr::null_mut(), 0, 0, 0, 0);
     // SAFETY: `attr` was initialized by the host's pthread_getattr_np.
     unsafe {
         getstack(attr.as_ptr(), &mut addr, &mut size);
@@ -1227,18 +1228,6 @@ pub(crate) fn host_pthread_clockjoin_np_raw() -> Option<
     unsafe extern "C" fn(libc::pthread_t, *mut *mut c_void, c_int, *const libc::timespec) -> i32,
 > {
     load_host_symbol(&HOST_PTHREAD_CLOCKJOIN_NP, "pthread_clockjoin_np")
-        .map(|addr| unsafe { core::mem::transmute(addr) })
-}
-
-pub(crate) fn host_pthread_condattr_getclock_raw()
--> Option<unsafe extern "C" fn(*const libc::pthread_condattr_t, *mut libc::clockid_t) -> i32> {
-    load_host_symbol(&HOST_PTHREAD_CONDATTR_GETCLOCK, "pthread_condattr_getclock")
-        .map(|addr| unsafe { core::mem::transmute(addr) })
-}
-
-pub(crate) fn host_pthread_equal_raw()
--> Option<unsafe extern "C" fn(libc::pthread_t, libc::pthread_t) -> i32> {
-    load_host_symbol(&HOST_PTHREAD_EQUAL, "pthread_equal")
         .map(|addr| unsafe { core::mem::transmute(addr) })
 }
 

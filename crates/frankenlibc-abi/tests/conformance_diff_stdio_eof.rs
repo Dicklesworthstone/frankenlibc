@@ -425,6 +425,14 @@ fn input_fclose_reports_close_failure_but_ignores_input_reposition_failure() {
         InputSyncBackend::Pipe,
     ] {
         let oracle = observe_input_sync(&host(), backend, InputSyncOperation::Close);
+        let expected_errno = match backend {
+            InputSyncBackend::Regular => RETRY_ERRNO_SENTINEL,
+            InputSyncBackend::Closed => libc::EBADF,
+            // glibc 2.43 _IO_new_file_close_it calls _IO_file_seekoff(fp, 0, SEEK_CUR, 0)
+            // which sets ESPIPE for non-seekable pipes and negative rewound positions,
+            // then tolerates ESPIPE (returns 0 while leaving errno = ESPIPE).
+            InputSyncBackend::InvalidSeek | InputSyncBackend::Pipe => libc::ESPIPE,
+        };
         assert_eq!(
             oracle,
             InputSyncObservation {
@@ -433,11 +441,7 @@ fn input_fclose_reports_close_failure_but_ignores_input_reposition_failure() {
                 } else {
                     0
                 },
-                errno: if backend == InputSyncBackend::Closed {
-                    libc::EBADF
-                } else {
-                    RETRY_ERRNO_SENTINEL
-                },
+                errno: expected_errno,
                 state: None,
             },
             "GNU {backend:?}"

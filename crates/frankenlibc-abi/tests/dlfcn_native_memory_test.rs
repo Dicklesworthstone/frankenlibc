@@ -1025,7 +1025,6 @@ fn memory_runtime_sort_and_search_invoke_c_comparators() {
     );
 }
 
-
 struct AdjacentUnwindFixture {
     fixture: Fixture,
     bytes: Vec<u8>,
@@ -1826,4 +1825,205 @@ fn memory_runtime_protection_changes_fault_on_write() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+#[test]
+fn native_loader_executes_copy_relocation_with_provider_preemption_and_relative_payload() {
+    isolated(
+        "native_loader_executes_copy_relocation_with_provider_preemption_and_relative_payload",
+        true,
+        |api| {
+            let dir = std::env::temp_dir().join(format!(
+                "frankenlibc-copy-reloc-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let prov_c = dir.join("prov.c");
+            let prov_so = dir.join("libcopyprov.so");
+            let cons_c = dir.join("cons.c");
+            let cons_pie = dir.join("cons_copy_pie");
+
+            std::fs::write(
+                &prov_c,
+                r#"
+struct Pair {
+    int a;
+    int b;
+    const char *tag;
+};
+static const char k_msg[] = "copy-reloc-ok";
+struct Pair shared_pair = { 42, 99, k_msg };
+int shared_counter = 123;
+int prov_read_a(void) { return shared_pair.a; }
+int prov_read_counter(void) { return shared_counter; }
+void *prov_pair_addr(void) { return &shared_pair; }
+void *prov_counter_addr(void) { return &shared_counter; }
+"#,
+            )
+            .unwrap();
+            let prov_status = Command::new("cc")
+                .args([
+                    "-shared",
+                    "-fPIC",
+                    "-nostdlib",
+                    "-Wl,-soname,libcopyprov.so",
+                ])
+                .arg(&prov_c)
+                .arg("-o")
+                .arg(&prov_so)
+                .status()
+                .expect("compile libcopyprov.so");
+            assert!(prov_status.success(), "libcopyprov.so build failed");
+
+            std::fs::write(
+                &cons_c,
+                r#"
+struct Pair {
+    int a;
+    int b;
+    const char *tag;
+};
+extern struct Pair shared_pair;
+extern int shared_counter;
+extern int prov_read_a(void);
+extern int prov_read_counter(void);
+extern void *prov_pair_addr(void);
+extern void *prov_counter_addr(void);
+
+int cons_read_a(void) { return shared_pair.a; }
+int cons_read_b(void) { return shared_pair.b; }
+const char *cons_read_tag(void) { return shared_pair.tag; }
+void *cons_pair_addr(void) { return &shared_pair; }
+void cons_write_a(int v) { shared_pair.a = v; }
+int cons_call_prov_a(void) { return prov_read_a(); }
+void *cons_call_prov_addr(void) { return prov_pair_addr(); }
+int cons_read_counter(void) { return shared_counter; }
+void cons_write_counter(int v) { shared_counter = v; }
+int cons_call_prov_counter(void) { return prov_read_counter(); }
+void *cons_counter_addr(void) { return &shared_counter; }
+void *cons_call_prov_counter_addr(void) { return prov_counter_addr(); }
+int _start(void) { return 0; }
+"#,
+            )
+            .unwrap();
+            // Compile a self-contained ET_DYN PIE object with linker-emitted
+            // R_X86_64_COPY relocations against libcopyprov.so (and zero host
+            // DT_NEEDED entries so dlfcn_native admits it without host fallback).
+            let rpath = format!("-Wl,-rpath,{}", dir.display());
+            let cons_status = Command::new("cc")
+                .args([
+                    "-fPIE",
+                    "-pie",
+                    "-nostdlib",
+                    "-Wl,--export-dynamic",
+                    "-Wl,--no-as-needed",
+                    &rpath,
+                ])
+                .arg(&cons_c)
+                .arg("-L")
+                .arg(&dir)
+                .arg("-lcopyprov")
+                .arg("-o")
+                .arg(&cons_pie)
+                .status()
+                .expect("compile cons_copy_pie");
+            assert!(cons_status.success(), "cons_copy_pie build failed");
+
+            // Sanity-check that the linker genuinely emitted R_X86_64_COPY for both.
+            let reloc_out = Command::new("readelf")
+                .args(["-r"])
+                .arg(&cons_pie)
+                .output()
+                .expect("readelf -r cons_copy_pie");
+            let reloc_text = String::from_utf8_lossy(&reloc_out.stdout);
+            assert!(
+                reloc_text.contains("R_X86_64_COPY")
+                    && reloc_text.contains("shared_pair")
+                    && reloc_text.contains("shared_counter"),
+                "expected linker-emitted R_X86_64_COPY for shared_pair and shared_counter:\n{reloc_text}"
+            );
+
+            // Clear DF_1_PIE (0x0800_0000) in DT_FLAGS_1 so dlopen accepts this
+            // test fixture (dlfcn_native intentionally rejects DF_1_PIE executables,
+            // matching glibc 2.30+, while preserving both linker-emitted R_X86_64_COPY
+            // relocations intact).
+            let mut elf_bytes = std::fs::read(&cons_pie).unwrap();
+            let phoff = u64::from_le_bytes(elf_bytes[32..40].try_into().unwrap()) as usize;
+            let phentsize = u16::from_le_bytes(elf_bytes[54..56].try_into().unwrap()) as usize;
+            let phnum = u16::from_le_bytes(elf_bytes[56..58].try_into().unwrap()) as usize;
+            for i in 0..phnum {
+                let off = phoff + i * phentsize;
+                let p_type = u32::from_le_bytes(elf_bytes[off..off + 4].try_into().unwrap());
+                if p_type == 2 {
+                    // PT_DYNAMIC
+                    let d_off = u64::from_le_bytes(elf_bytes[off + 8..off + 16].try_into().unwrap())
+                        as usize;
+                    let d_sz = u64::from_le_bytes(elf_bytes[off + 32..off + 40].try_into().unwrap())
+                        as usize;
+                    for pos in (d_off..d_off + d_sz).step_by(16) {
+                        let tag = u64::from_le_bytes(elf_bytes[pos..pos + 8].try_into().unwrap());
+                        if tag == 0x6fff_fffb {
+                            let val = u64::from_le_bytes(
+                                elf_bytes[pos + 8..pos + 16].try_into().unwrap(),
+                            );
+                            let cleared = val & !0x0800_0000;
+                            elf_bytes[pos + 8..pos + 16].copy_from_slice(&cleared.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            std::fs::write(&cons_pie, &elf_bytes).unwrap();
+
+            let handle = api.open(&cons_pie, 0);
+            assert_eq!(api.run(handle, c"cons_read_a"), 42);
+            assert_eq!(api.run(handle, c"cons_read_b"), 99);
+            let tag_fn: unsafe extern "C" fn() -> *const c_char =
+                unsafe { std::mem::transmute(api.symbol(handle, c"cons_read_tag")) };
+            let tag_ptr = unsafe { tag_fn() };
+            assert!(
+                !tag_ptr.is_null(),
+                "R_X86_64_RELATIVE payload must survive COPY"
+            );
+            let tag = unsafe { CStr::from_ptr(tag_ptr) };
+            assert_eq!(tag, c"copy-reloc-ok");
+
+            let addr_cons_fn: unsafe extern "C" fn() -> *mut c_void =
+                unsafe { std::mem::transmute(api.symbol(handle, c"cons_pair_addr")) };
+            let addr_prov_fn: unsafe extern "C" fn() -> *mut c_void =
+                unsafe { std::mem::transmute(api.symbol(handle, c"cons_call_prov_addr")) };
+            assert_eq!(
+                unsafe { addr_cons_fn() },
+                unsafe { addr_prov_fn() },
+                "provider GLOB_DAT must resolve to the requester's COPY destination"
+            );
+
+            let write_a_fn: unsafe extern "C" fn(c_int) =
+                unsafe { std::mem::transmute(api.symbol(handle, c"cons_write_a")) };
+            unsafe { write_a_fn(777) };
+            assert_eq!(api.run(handle, c"cons_read_a"), 777);
+            assert_eq!(api.run(handle, c"cons_call_prov_a"), 777);
+
+            assert_eq!(api.run(handle, c"cons_read_counter"), 123);
+            let counter_cons_fn: unsafe extern "C" fn() -> *mut c_void =
+                unsafe { std::mem::transmute(api.symbol(handle, c"cons_counter_addr")) };
+            let counter_prov_fn: unsafe extern "C" fn() -> *mut c_void =
+                unsafe { std::mem::transmute(api.symbol(handle, c"cons_call_prov_counter_addr")) };
+            assert_eq!(
+                unsafe { counter_cons_fn() },
+                unsafe { counter_prov_fn() },
+                "provider scalar GLOB_DAT must resolve to requester's COPY destination"
+            );
+            let write_counter_fn: unsafe extern "C" fn(c_int) =
+                unsafe { std::mem::transmute(api.symbol(handle, c"cons_write_counter")) };
+            unsafe { write_counter_fn(456) };
+            assert_eq!(api.run(handle, c"cons_read_counter"), 456);
+            assert_eq!(api.run(handle, c"cons_call_prov_counter"), 456);
+
+            api.close(handle);
+        },
+    );
 }

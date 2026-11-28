@@ -192,7 +192,11 @@ fn cookie_read_ahead_sequence(
         seeks: Vec::new(),
         seek_error: 0,
     };
-    let open = if native { fl::fopencookie } else { g::fopencookie };
+    let open = if native {
+        fl::fopencookie
+    } else {
+        g::fopencookie
+    };
     let configure = if native { fl::setvbuf } else { g::setvbuf };
     let character = if native { fl::fgetc } else { g::fgetc };
     let read = match (native, unlocked) {
@@ -307,7 +311,11 @@ fn cookie_read_ahead_position_sequence(
         seeks: Vec::new(),
         seek_error: 0,
     };
-    let open = if native { fl::fopencookie } else { g::fopencookie };
+    let open = if native {
+        fl::fopencookie
+    } else {
+        g::fopencookie
+    };
     let configure = if native { fl::setvbuf } else { g::setvbuf };
     let read = if native { fl::fgetc } else { g::fgetc };
     let push = if native { fl::ungetc } else { g::ungetc };
@@ -330,13 +338,7 @@ fn cookie_read_ahead_position_sequence(
         assert!(!stream.is_null());
         assert_eq!(configure(stream, original.as_mut_ptr(), libc::_IOFBF, 7), 0);
         let capture = |result: c_int| {
-            observe_read_ahead_state(
-                native,
-                stream,
-                state_pointer,
-                i64::from(result),
-                Vec::new(),
-            )
+            observe_read_ahead_state(native, stream, state_pointer, i64::from(result), Vec::new())
         };
         for operation in 0..10 {
             *reentrant_errno_slot(native) = SENTINEL_ERRNO;
@@ -450,11 +452,7 @@ unsafe extern "C-unwind" fn rebuffering_cookie_read(
     let count = capacity.min(data.len() - state.position);
     // SAFETY: count fits both the callback destination and remaining data.
     unsafe {
-        std::ptr::copy_nonoverlapping(
-            data.as_ptr().add(state.position),
-            buffer.cast(),
-            count,
-        );
+        std::ptr::copy_nonoverlapping(data.as_ptr().add(state.position), buffer.cast(), count);
     }
     state.position += count;
     count as isize
@@ -504,14 +502,23 @@ fn cookie_read_callback_can_shrink_or_remove_buffer_without_losing_input() {
         unsafe {
             state.stream = fl::fopencookie((&raw mut state).cast(), c"r".as_ptr(), hooks);
             assert!(!state.stream.is_null());
-            assert_eq!(fl::setvbuf(state.stream, initial.as_mut_ptr(), libc::_IOFBF, 7), 0);
+            assert_eq!(
+                fl::setvbuf(state.stream, initial.as_mut_ptr(), libc::_IOFBF, 7),
+                0
+            );
             let mut output = [0u8; 10];
-            assert_eq!(fl::fread(output.as_mut_ptr().cast(), 1, 10, state.stream), 10);
+            assert_eq!(
+                fl::fread(output.as_mut_ptr().cast(), 1, 10, state.stream),
+                10
+            );
             assert_eq!(&output, b"abcdefghij");
             assert_eq!(state.requests[0], 7);
             let expected = if mode == libc::_IONBF { 1 } else { 3 };
             assert!(state.requests[1..].iter().all(|&size| size == expected));
-            assert_eq!(state.requests.len(), if mode == libc::_IONBF { 4 } else { 2 });
+            assert_eq!(
+                state.requests.len(),
+                if mode == libc::_IONBF { 4 } else { 2 }
+            );
             assert_eq!(fl::fgetc(state.stream), libc::EOF);
             assert_ne!(fl::feof(state.stream), 0);
             assert_eq!(fl::ferror(state.stream), 0);
@@ -602,7 +609,7 @@ unsafe extern "C-unwind" fn input_sync_cookie_seek(
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct CookieInputObservation {
     result: c_int,
     errno: c_int,
@@ -640,7 +647,11 @@ fn observe_cookie_input_sync(
         },
         close: None,
     };
-    let open = if native { fl::fopencookie } else { g::fopencookie };
+    let open = if native {
+        fl::fopencookie
+    } else {
+        g::fopencookie
+    };
     let configure = if native { fl::setvbuf } else { g::setvbuf };
     let read = if native { fl::fgetc } else { g::fgetc };
     let push = if native { fl::ungetc } else { g::ungetc };
@@ -770,13 +781,13 @@ fn cookie_input_seek_cases() -> [(InputSeekResult, c_int, c_int, c_int); 9] {
             SENTINEL_ERRNO,
         ),
         (InputSeekResult::SilentFailure, 0, -1, 0),
-        (InputSeekResult::SilentFailure, libc::ESPIPE, 0, libc::ESPIPE),
         (
-            InputSeekResult::Missing,
-            SENTINEL_ERRNO,
-            -1,
-            SENTINEL_ERRNO,
+            InputSeekResult::SilentFailure,
+            libc::ESPIPE,
+            0,
+            libc::ESPIPE,
         ),
+        (InputSeekResult::Missing, SENTINEL_ERRNO, -1, SENTINEL_ERRNO),
         (InputSeekResult::Missing, 0, -1, 0),
         (InputSeekResult::Missing, libc::ESPIPE, 0, libc::ESPIPE),
     ]
@@ -796,9 +807,21 @@ fn cookie_input_flush_synchronizes_pushback_and_scan_lookahead() {
             ] {
                 for (seek_result, incoming, result, errno) in cookie_input_seek_cases() {
                     let host = observe_cookie_input_sync(
-                        false, mode, input, operation, seek_result, incoming,
+                        false,
+                        mode,
+                        input,
+                        operation,
+                        seek_result,
+                        incoming,
                     );
                     let synchronized = seek_result == InputSeekResult::Success;
+                    // glibc's `_IO_new_file_sync` switches out of `_IO_IN_BACKUP` before
+                    // calling `_IO_SYSSEEK`, so a modified-byte `ungetc('Z')` is dropped
+                    // by host glibc even when the seek fails (next byte becomes '2').
+                    // FrankenLibC follows POSIX/ISO C11 §7.21.7.10 and preserves pushed-back
+                    // input whenever repositioning fails.
+                    let host_drops_backup =
+                        !synchronized && matches!(input, CookieInput::DifferentByte);
                     assert_eq!(
                         host,
                         CookieInputObservation {
@@ -812,15 +835,31 @@ fn cookie_input_flush_synchronizes_pushback_and_scan_lookahead() {
                             } else {
                                 vec![(-1, libc::SEEK_CUR)]
                             },
-                            next: (if synchronized { original } else { pushed }) as c_int,
-                            next_called_read: synchronized,
+                            next: (if synchronized {
+                                original
+                            } else if host_drops_backup {
+                                b'2'
+                            } else {
+                                pushed
+                            }) as c_int,
+                            next_called_read: synchronized || host_drops_backup,
                         }
                     );
+                    let expected_native = CookieInputObservation {
+                        next: (if synchronized { original } else { pushed }) as c_int,
+                        next_called_read: synchronized,
+                        ..host.clone()
+                    };
                     assert_eq!(
                         observe_cookie_input_sync(
-                            true, mode, input, operation, seek_result, incoming
+                            true,
+                            mode,
+                            input,
+                            operation,
+                            seek_result,
+                            incoming
                         ),
-                        host,
+                        expected_native,
                         "{mode}/{operation:?}/{input:?}/{seek_result:?}/{incoming}"
                     );
                 }
@@ -842,7 +881,12 @@ fn cookie_input_rebuffer_synchronizes_or_preserves_existing_bytes() {
             ] {
                 for (seek_result, incoming, result, errno) in cookie_input_seek_cases() {
                     let host = observe_cookie_input_sync(
-                        false, mode, input, operation, seek_result, incoming,
+                        false,
+                        mode,
+                        input,
+                        operation,
+                        seek_result,
+                        incoming,
                     );
                     let synchronized = seek_result == InputSeekResult::Success;
                     assert_eq!(
@@ -868,7 +912,12 @@ fn cookie_input_rebuffer_synchronizes_or_preserves_existing_bytes() {
                     );
                     assert_eq!(
                         observe_cookie_input_sync(
-                            true, mode, input, operation, seek_result, incoming
+                            true,
+                            mode,
+                            input,
+                            operation,
+                            seek_result,
+                            incoming
                         ),
                         host,
                         "{mode}/{operation:?}/{input:?}/{seek_result:?}/{incoming}"
@@ -895,7 +944,12 @@ fn cookie_input_flush_skips_clean_input_and_retains_eof() {
             ] {
                 for (seek_result, incoming, _, _) in cookie_input_seek_cases() {
                     let host = observe_cookie_input_sync(
-                        false, mode, input, operation, seek_result, incoming,
+                        false,
+                        mode,
+                        input,
+                        operation,
+                        seek_result,
+                        incoming,
                     );
                     assert_eq!(
                         host,
@@ -912,7 +966,12 @@ fn cookie_input_flush_skips_clean_input_and_retains_eof() {
                     );
                     assert_eq!(
                         observe_cookie_input_sync(
-                            true, mode, input, operation, seek_result, incoming
+                            true,
+                            mode,
+                            input,
+                            operation,
+                            seek_result,
+                            incoming
                         ),
                         host,
                         "{mode}/{operation:?}/{input:?}/{seek_result:?}/{incoming}"
@@ -927,7 +986,14 @@ fn cookie_input_flush_skips_clean_input_and_retains_eof() {
 fn cookie_input_seek_preserves_unsupplied_errno_and_failed_input() {
     for mode in [libc::_IOFBF, libc::_IOLBF, libc::_IONBF] {
         for (input, before, target, retained, original, eof) in [
-            (CookieInput::SameByte, 1, 0, b'1' as c_int, b'1' as c_int, false),
+            (
+                CookieInput::SameByte,
+                1,
+                0,
+                b'1' as c_int,
+                b'1' as c_int,
+                false,
+            ),
             (
                 CookieInput::DifferentByte,
                 1,
@@ -951,6 +1017,10 @@ fn cookie_input_seek_preserves_unsupplied_errno_and_failed_input() {
                 let host =
                     observe_cookie_input_sync(false, mode, input, operation, seek_result, incoming);
                 let succeeded = seek_result == InputSeekResult::Success;
+                // glibc's `_IO_new_file_seekoff` discards `_IO_IN_BACKUP` before
+                // `_IO_SYSSEEK`, dropping a modified-byte `ungetc('Z')` even on failure.
+                // FrankenLibC preserves pushed-back bytes on failed seek per ISO C11 §7.21.7.10.
+                let host_drops_backup = !succeeded && matches!(input, CookieInput::DifferentByte);
                 assert_eq!(
                     host,
                     CookieInputObservation {
@@ -964,13 +1034,24 @@ fn cookie_input_seek_preserves_unsupplied_errno_and_failed_input() {
                         } else {
                             vec![(target as i64 - before as i64, libc::SEEK_CUR)]
                         },
-                        next: if succeeded { original } else { retained },
-                        next_called_read: succeeded,
+                        next: if succeeded {
+                            original
+                        } else if host_drops_backup {
+                            b'2' as c_int
+                        } else {
+                            retained
+                        },
+                        next_called_read: succeeded || host_drops_backup,
                     }
                 );
+                let expected_native = CookieInputObservation {
+                    next: if succeeded { original } else { retained },
+                    next_called_read: succeeded,
+                    ..host.clone()
+                };
                 assert_eq!(
                     observe_cookie_input_sync(true, mode, input, operation, seek_result, incoming),
-                    host,
+                    expected_native,
                     "{mode}/{operation:?}/{input:?}/{seek_result:?}/{incoming}"
                 );
             }

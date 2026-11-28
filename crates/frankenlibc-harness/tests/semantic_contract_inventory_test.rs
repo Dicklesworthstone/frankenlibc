@@ -281,6 +281,7 @@ fn gate_script_passes_and_emits_structured_report_and_log() -> TestResult {
         "source_summary_counts",
         "source_markers",
         "exhaustive_export_surface",
+        "promotion_receipt_anti_inflation",
         "semantic_claim_boundary",
     ] {
         ensure(
@@ -332,10 +333,17 @@ fn gate_script_passes_and_emits_structured_report_and_log() -> TestResult {
 }
 
 #[test]
-fn declared_surface_covers_both_census_profiles_without_semantic_promotion() -> TestResult {
+fn declared_surface_covers_both_census_profiles_with_receipt_backed_promotions() -> TestResult {
     let root = workspace_root()?;
     let inventory = load_json(&root.join("tests/conformance/semantic_contract_inventory.v1.json"))?;
     let census = load_json(&root.join("tests/conformance/host_delegation_census.v1.json"))?;
+    let receipts_doc =
+        load_json(&root.join("tests/conformance/semantic_promotion_receipts.v1.json"))?;
+    let receipts_map = json_object(&receipts_doc["receipts"], "promotion receipts")?;
+    let direct_host: HashSet<&str> = json_array(&census["symbol_census"], "symbol_census")?
+        .iter()
+        .filter_map(|row| row["symbol"].as_str())
+        .collect();
     let surface = &inventory["export_surface"];
     ensure(
         surface["inventory_complete"].as_bool() == Some(true),
@@ -351,20 +359,68 @@ fn declared_surface_covers_both_census_profiles_without_semantic_promotion() -> 
     )?;
     let groups = json_array(&surface["groups"], "export groups")?;
     let mut symbols = HashSet::new();
+    let mut full_semantics_observed = 0usize;
+    let mut unknown_semantics_observed = 0usize;
     for group in groups {
-        ensure(
-            group["semantic_status"] == "unknown",
-            "source group promoted to semantics",
-        )?;
-        ensure(
-            group["backend_review"] == "unreviewed",
-            "source presence promoted to backend proof",
-        )?;
+        let sem_status = json_str(&group["semantic_status"], "semantic_status")?;
+        let backend_review = json_str(&group["backend_review"], "backend_review")?;
+        let group_symbols = json_array(&group["symbols"], "group symbols")?;
+        match sem_status {
+            "full_semantics" => {
+                ensure(
+                    backend_review == "differential_verified_strict_hardened",
+                    "full_semantics requires differential_verified_strict_hardened backend_review",
+                )?;
+                let support_status = json_str(&group["support_status"], "support_status")?;
+                ensure(
+                    matches!(support_status, "Implemented" | "RawSyscall"),
+                    format!("full_semantics forbidden for support_status={support_status}"),
+                )?;
+                ensure(
+                    json_array(&group["contract_ids"], "contract_ids")?.is_empty(),
+                    "full_semantics forbidden while active blocker contract_ids remain",
+                )?;
+                for symbol in group_symbols {
+                    let sym_name = json_str(symbol, "symbol")?;
+                    ensure(
+                        !direct_host.contains(sym_name),
+                        format!(
+                            "{sym_name}: direct host-delegation symbol cannot be full_semantics"
+                        ),
+                    )?;
+                    let rec = receipts_map.get(sym_name).ok_or_else(|| {
+                        failure(format!(
+                            "{sym_name}: full_semantics missing executed receipt"
+                        ))
+                    })?;
+                    ensure(
+                        rec["strict_passed"].as_u64().unwrap_or(0) > 0
+                            && rec["hardened_passed"].as_u64().unwrap_or(0) > 0
+                            && rec["strict_failed"].as_u64() == Some(0)
+                            && rec["hardened_failed"].as_u64() == Some(0),
+                        format!(
+                            "{sym_name}: receipt must have nonzero strict+hardened passes and zero failures"
+                        ),
+                    )?;
+                }
+                full_semantics_observed += group_symbols.len();
+            }
+            "unknown" => {
+                ensure(
+                    backend_review == "unreviewed",
+                    "unknown group must retain backend_review=unreviewed",
+                )?;
+                unknown_semantics_observed += group_symbols.len();
+            }
+            other => {
+                return Err(failure(format!("unexpected semantic_status: {other}")));
+            }
+        }
         ensure(
             !json_str(&group["next_action"], "next action")?.is_empty(),
-            "unknown needs a next action",
+            "group needs a next action",
         )?;
-        for symbol in json_array(&group["symbols"], "group symbols")? {
+        for symbol in group_symbols {
             ensure(
                 symbols.insert(json_str(symbol, "symbol")?),
                 "duplicate export membership",
@@ -412,8 +468,24 @@ fn declared_surface_covers_both_census_profiles_without_semantic_promotion() -> 
         )?;
     }
     ensure(
-        surface["summary"]["full_semantics_count"].as_u64() == Some(0),
-        "inventory must not claim semantic completion",
+        surface["summary"]["full_semantics_count"].as_u64()
+            == Some(u64::try_from(full_semantics_observed)?),
+        "full_semantics_count summary mismatch",
+    )?;
+    ensure(
+        surface["summary"]["unknown_semantics_count"].as_u64()
+            == Some(u64::try_from(unknown_semantics_observed)?),
+        "unknown_semantics_count summary mismatch",
+    )?;
+    ensure(
+        full_semantics_observed >= 2000,
+        format!(
+            "expected >= 2000 receipt-verified full_semantics symbols, got {full_semantics_observed}"
+        ),
+    )?;
+    ensure(
+        unknown_semantics_observed > 0,
+        "inventory must honestly preserve unverified/blocker symbols as unknown",
     )?;
     for symbol in [
         "sys_signame",
@@ -452,12 +524,22 @@ fn actual_gate_rejects_incomplete_stale_and_promoted_export_groups() -> TestResu
     ));
     std::fs::create_dir(&retained)?;
     let mut observed = 0;
-    for case in 0..10 {
+    let receipts_canonical =
+        load_json(&root.join("tests/conformance/semantic_promotion_receipts.v1.json"))?;
+    for case in 0..12 {
         let mut mutant = canonical.clone();
+        let mut receipts_override_path: Option<PathBuf> = None;
         match case {
             0 => {
+                let groups = mutant["export_surface"]["groups"]
+                    .as_array_mut()
+                    .ok_or_else(|| failure("groups"))?;
+                let unknown_grp = groups
+                    .iter_mut()
+                    .find(|g| g["semantic_status"] == "unknown")
+                    .ok_or_else(|| failure("unknown group missing"))?;
                 ensure(
-                    mutant["export_surface"]["groups"][0]["symbols"]
+                    unknown_grp["symbols"]
                         .as_array_mut()
                         .ok_or_else(|| failure("symbols"))?
                         .pop()
@@ -467,8 +549,11 @@ fn actual_gate_rejects_incomplete_stale_and_promoted_export_groups() -> TestResu
                 let count = mutant["export_surface"]["summary"]["declared_symbol_count"]
                     .as_u64()
                     .ok_or_else(|| failure("count"))?;
+                let unk = mutant["export_surface"]["summary"]["unknown_semantics_count"]
+                    .as_u64()
+                    .ok_or_else(|| failure("unknown_semantics_count"))?;
                 mutant["export_surface"]["summary"]["declared_symbol_count"] = (count - 1).into();
-                mutant["export_surface"]["summary"]["unknown_semantics_count"] = (count - 1).into();
+                mutant["export_surface"]["summary"]["unknown_semantics_count"] = (unk - 1).into();
             }
             1 => {
                 let symbol = mutant["export_surface"]["groups"][0]["symbols"][0].clone();
@@ -477,7 +562,16 @@ fn actual_gate_rejects_incomplete_stale_and_promoted_export_groups() -> TestResu
                     .ok_or_else(|| failure("symbols"))?
                     .push(symbol);
             }
-            2 => mutant["export_surface"]["groups"][0]["semantic_status"] = "full_semantics".into(),
+            2 => {
+                let groups = mutant["export_surface"]["groups"]
+                    .as_array_mut()
+                    .ok_or_else(|| failure("groups"))?;
+                let unknown_grp = groups
+                    .iter_mut()
+                    .find(|g| g["semantic_status"] == "unknown")
+                    .ok_or_else(|| failure("unknown group missing"))?;
+                unknown_grp["semantic_status"] = "full_semantics".into();
+            }
             3 => {
                 let groups = mutant["export_surface"]["groups"]
                     .as_array_mut()
@@ -490,7 +584,16 @@ fn actual_gate_rejects_incomplete_stale_and_promoted_export_groups() -> TestResu
             }
             4 => mutant["export_surface"]["source_tree_sha256"] = "0".repeat(64).into(),
             5 => mutant["export_surface"]["groups"][0]["next_action"] = "".into(),
-            6 => mutant["export_surface"]["groups"][0]["backend_review"] = "verified".into(),
+            6 => {
+                let groups = mutant["export_surface"]["groups"]
+                    .as_array_mut()
+                    .ok_or_else(|| failure("groups"))?;
+                let unknown_grp = groups
+                    .iter_mut()
+                    .find(|g| g["semantic_status"] == "unknown")
+                    .ok_or_else(|| failure("unknown group missing"))?;
+                unknown_grp["backend_review"] = "verified".into();
+            }
             7 => mutant["entries"][0]["evidence_artifacts"] = serde_json::json!(["README.md"]),
             8 => {
                 mutant["entries"][0]["evidence_artifacts"] =
@@ -502,18 +605,52 @@ fn actual_gate_rejects_incomplete_stale_and_promoted_export_groups() -> TestResu
                     .ok_or_else(|| failure("groups"))?;
                 let fallback = groups
                     .iter_mut()
-                    .find(|group| group["support_status"] == "Stub")
-                    .ok_or_else(|| failure("declared Stub group missing"))?;
+                    .find(|group| {
+                        matches!(
+                            group["support_status"].as_str(),
+                            Some("Stub" | "WrapsHostLibc")
+                        )
+                    })
+                    .ok_or_else(|| failure("declared Stub/WrapsHostLibc group missing"))?;
                 fallback["support_status"] = "Implemented".into();
+            }
+            10 => {
+                // Planted negative control: failed strict receipt must fail anti-inflation gate.
+                let mut rec_mut = receipts_canonical.clone();
+                let first_sym = rec_mut["receipts"]
+                    .as_object()
+                    .and_then(|m| m.keys().next().cloned())
+                    .ok_or_else(|| failure("receipts must be non-empty"))?;
+                rec_mut["receipts"][&first_sym]["strict_failed"] = 1.into();
+                let rec_path = retained.join("case-10-failed-receipt.json");
+                std::fs::write(&rec_path, serde_json::to_vec_pretty(&rec_mut)?)?;
+                receipts_override_path = Some(rec_path);
+            }
+            11 => {
+                // Planted negative control: non-40-hex source_commit must fail anti-inflation gate.
+                let mut rec_mut = receipts_canonical.clone();
+                let first_sym = rec_mut["receipts"]
+                    .as_object()
+                    .and_then(|m| m.keys().next().cloned())
+                    .ok_or_else(|| failure("receipts must be non-empty"))?;
+                rec_mut["receipts"][&first_sym]["source_commit"] = "not-a-git-sha".into();
+                let rec_path = retained.join("case-11-bad-commit.json");
+                std::fs::write(&rec_path, serde_json::to_vec_pretty(&rec_mut)?)?;
+                receipts_override_path = Some(rec_path);
             }
             _ => return Err(failure("unrecognized negative case")),
         }
         let path = retained.join(format!("case-{case}.json"));
+        let report_dir = retained.join(format!("report-{case}"));
         std::fs::write(&path, serde_json::to_vec_pretty(&mutant)?)?;
-        let output = Command::new(root.join("scripts/check_semantic_contract_inventory.sh"))
-            .current_dir(&root)
+        let mut cmd = Command::new(root.join("scripts/check_semantic_contract_inventory.sh"));
+        cmd.current_dir(&root)
             .env("FLC_SEMANTIC_INVENTORY_ARTIFACT", &path)
-            .output()?;
+            .env("FLC_SEMANTIC_INVENTORY_REPORT_DIR", &report_dir);
+        if let Some(ref rec_p) = receipts_override_path {
+            cmd.env("FLC_SEMANTIC_PROMOTION_RECEIPTS", rec_p);
+        }
+        let output = cmd.output()?;
         std::fs::write(retained.join(format!("case-{case}.stdout")), &output.stdout)?;
         std::fs::write(retained.join(format!("case-{case}.stderr")), &output.stderr)?;
         ensure(
@@ -528,6 +665,14 @@ fn actual_gate_rejects_incomplete_stale_and_promoted_export_groups() -> TestResu
             report["checks"]["exhaustive_export_surface"] == "fail",
             format!("case {case}: failed for unrelated reason: {report}"),
         )?;
+        if matches!(case, 2 | 10 | 11) {
+            ensure(
+                report["checks"]["promotion_receipt_anti_inflation"] == "fail",
+                format!(
+                    "case {case}: unbacked or forged promotion must fail promotion_receipt_anti_inflation: {report}"
+                ),
+            )?;
+        }
         if matches!(case, 7 | 8) {
             ensure(
                 report["checks"]["source_markers"] == "fail",
@@ -536,7 +681,7 @@ fn actual_gate_rejects_incomplete_stale_and_promoted_export_groups() -> TestResu
         }
         observed += 1;
     }
-    ensure(observed == 10, "all planted negative controls must execute")
+    ensure(observed == 12, "all planted negative controls must execute")
 }
 
 #[test]
@@ -561,10 +706,15 @@ fn refreshed_surface_cannot_hide_a_stale_source_line() -> TestResult {
         std::process::id()
     ));
     std::fs::write(&retained, serde_json::to_vec_pretty(&inventory)?)?;
+    let report_dir = std::env::temp_dir().join(format!(
+        "frankenlibc-semantic-stale-report-{stamp}-{}",
+        std::process::id()
+    ));
     let output = Command::new(root.join("scripts/check_semantic_contract_inventory.sh"))
         .arg("--refresh-surface")
         .current_dir(&root)
         .env("FLC_SEMANTIC_INVENTORY_ARTIFACT", &retained)
+        .env("FLC_SEMANTIC_INVENTORY_REPORT_DIR", &report_dir)
         .output()?;
     std::fs::write(retained.with_extension("stdout"), &output.stdout)?;
     std::fs::write(retained.with_extension("stderr"), &output.stderr)?;
@@ -637,6 +787,7 @@ pub extern "C" fn dead_branch() -> i32 { if false { return -1; } 7 }
             "GLIBC_2.2.5 {\n    global:\n        constant_result;\n        platform_enosys;\n        dead_branch;\n        missing_alias;\n    local:\n        *;\n};\n",
         )?;
         let output = Command::new("python3")
+            .env_remove("FLC_SEMANTIC_PROMOTION_RECEIPTS")
             .arg("-c")
             .arg(r#"import importlib.util,json,pathlib,sys
 sys.dont_write_bytecode=True
@@ -705,14 +856,26 @@ print(json.dumps(module.build_semantic_export_surface(root,root/'src',root/'libc
                 "unknown needs follow-up",
             )?;
             let profiles = json_array(&group["function_profiles"], "function profiles")?;
+            let expected_profiles: Vec<&str> =
+                if matches!(symbol, "constant_result" | "dead_branch") {
+                    vec![
+                        "interpose-release-linux-x86_64",
+                        "standalone-release-linux-x86_64",
+                        "standalone-replace-release-linux-aarch64",
+                        "standalone-replace-release-linux-x86_64",
+                    ]
+                } else {
+                    vec![]
+                };
+            let actual_profiles: Vec<&str> = profiles
+                .iter()
+                .map(|p| json_str(p, "function profile"))
+                .collect::<TestResult<Vec<_>>>()?;
             ensure(
-                profiles.len()
-                    == if matches!(symbol, "constant_result" | "dead_branch") {
-                        2
-                    } else {
-                        0
-                    },
-                format!("wrong provider profiles for {symbol}"),
+                actual_profiles == expected_profiles,
+                format!(
+                    "wrong provider profiles for {symbol}: got {actual_profiles:?}, expected {expected_profiles:?}"
+                ),
             )?;
             if symbol == "platform_enosys" {
                 ensure(

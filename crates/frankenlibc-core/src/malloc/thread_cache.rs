@@ -10,6 +10,148 @@ use super::size_class::{NUM_SIZE_CLASSES, SizeClassIndex, size_class_index};
 /// Maximum number of cached objects per size class per thread.
 pub const MAGAZINE_CAPACITY: usize = 64;
 
+/// Fixed-capacity, zero-allocation LIFO magazine suitable for `.bss` /
+/// demand-zeroed per-thread ABI storage.
+///
+/// Entries are non-zero `u64` tokens (`0` = empty), so an all-zero instance is
+/// a valid empty magazine. For `CAP = 31`, `size_of::<FixedMagazine<31>>() == 256`
+/// (exact power-of-two stride for 1-cycle shift indexing across the 32 size classes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FixedMagazine<const CAP: usize> {
+    pub len: usize,
+    pub entries: [u64; CAP],
+}
+
+impl<const CAP: usize> FixedMagazine<CAP> {
+    /// Sentinel denoting an unoccupied slot.
+    pub const EMPTY: u64 = 0;
+
+    /// Create an all-zero empty magazine.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            len: 0,
+            entries: [Self::EMPTY; CAP],
+        }
+    }
+
+    /// Pop the most recently pushed non-zero token, or `None` if empty.
+    #[inline(always)]
+    pub fn pop(&mut self) -> Option<u64> {
+        let next_len = self.len.wrapping_sub(1);
+        if next_len >= CAP {
+            return None;
+        }
+        self.len = next_len;
+        let entry = self.entries[next_len];
+        if entry == Self::EMPTY {
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// Push a non-zero token into the magazine; returns `false` when full.
+    #[inline(always)]
+    pub fn push(&mut self, entry: u64) -> bool {
+        let index = self.len;
+        if index >= CAP {
+            return false;
+        }
+        self.entries[index] = entry;
+        self.len = index + 1;
+        true
+    }
+
+    /// Number of currently cached entries.
+    #[inline(always)]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the magazine holds zero entries.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Drain up to `count` entries in LIFO order into `sink`.
+    #[inline]
+    pub fn drain_up_to(&mut self, count: usize, mut sink: impl FnMut(u64)) -> usize {
+        let mut drained = 0;
+        while drained < count {
+            let Some(entry) = self.pop() else {
+                break;
+            };
+            sink(entry);
+            drained += 1;
+        }
+        drained
+    }
+}
+
+impl<const CAP: usize> Default for FixedMagazine<CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<FixedMagazine<31>>() == 256);
+const _: () = assert!(std::mem::size_of::<FixedMagazine<63>>() == 512);
+
+/// Per-thread bump cursor over a disjoint claimed slot range in an active slab/segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlabBumpCursor {
+    /// 1-based active segment/superblock index (`0` = none active).
+    pub active_segment: u16,
+    /// Next slot index to dispense from the claimed range.
+    pub next_unused_slot: u32,
+    /// Exclusive upper bound of the claimed slot range.
+    pub bump_end: u32,
+}
+
+impl SlabBumpCursor {
+    /// Sentinel denoting no active segment/superblock.
+    pub const NO_ACTIVE: u16 = 0;
+
+    /// Create an all-zero empty cursor suitable for `.bss` placement.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            active_segment: Self::NO_ACTIVE,
+            next_unused_slot: 0,
+            bump_end: 0,
+        }
+    }
+
+    /// Claim the next slot from the local bump cursor without atomics.
+    #[inline(always)]
+    pub fn next_slot(&mut self) -> Option<(usize, u32)> {
+        if self.active_segment == Self::NO_ACTIVE || self.next_unused_slot >= self.bump_end {
+            return None;
+        }
+        let slot = self.next_unused_slot;
+        self.next_unused_slot = slot + 1;
+        Some(((self.active_segment as usize) - 1, slot))
+    }
+
+    /// Reset this cursor to inactive.
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        self.active_segment = Self::NO_ACTIVE;
+        self.next_unused_slot = 0;
+        self.bump_end = 0;
+    }
+}
+
+impl Default for SlabBumpCursor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Per-size-class magazine (stack of free object offsets).
 #[derive(Debug, Clone)]
 pub struct Magazine {

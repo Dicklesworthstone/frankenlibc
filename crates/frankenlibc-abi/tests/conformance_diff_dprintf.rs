@@ -1,5 +1,4 @@
 #![cfg(target_os = "linux")]
-#![feature(c_variadic)]
 
 //! Differential conformance harness for `dprintf(3)`.
 //!

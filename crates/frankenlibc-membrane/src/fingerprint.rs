@@ -407,7 +407,6 @@ mod entropy {
     }
 }
 
-
 use std::sync::atomic::{AtomicU8, Ordering};
 
 const KEY_STATE_UNINIT: u8 = 0;
@@ -771,7 +770,6 @@ mod tests {
         assert_eq!(sip_hash_words(key, &words), 0x7127_512f_72f2_7cce);
     }
 
-
     #[test]
     fn tail_key_changes_canary_without_changing_header() {
         let header_key = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
@@ -805,7 +803,6 @@ mod tests {
             (header ^ 0xDEAD_BEEF_CAFE_BABE).to_le_bytes()
         );
     }
-
 
     #[test]
     fn tail_authenticates_each_allocation_field() {
@@ -1129,7 +1126,11 @@ mod tests {
 
         let fp_before = AllocationFingerprint::compute(0x4000, 64, 7);
         let canary_before = fp_before.canary_for(0x4000);
-        crate::util::note_fork_child();
+        // Call the fingerprint-local fork recovery directly rather than
+        // `crate::util::note_fork_child()`, which increments process-global
+        // `FORK_GENERATION` and would let parallel test threads steal live
+        // `NoPoisonMutex`/`NoPoisonRwLock` guards in this process.
+        recover_key_init_in_fork_child();
         let fp_after = AllocationFingerprint::compute(0x4000, 64, 7);
         let canary_after = fp_after.canary_for(0x4000);
         assert_eq!(fp_before, fp_after);

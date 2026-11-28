@@ -185,7 +185,9 @@ impl EbrCollector {
             // up in this same cleanup, before its readers have quiesced.
             let mut bucket = self.garbage[(new_epoch % 3) as usize].lock();
             let items = std::mem::take(&mut *bucket);
-            self.global_epoch.store(new_epoch, Ordering::Release);
+            // SeqCst pairs with the SeqCst fence/loads in `retire()` and `pin()`
+            // to guarantee Store-Load visibility across ARMv8 and C++20 models.
+            self.global_epoch.store(new_epoch, Ordering::SeqCst);
             (new_epoch, items)
         };
 
@@ -229,12 +231,16 @@ impl EbrCollector {
         let item = DeferredItem {
             cleanup: Box::new(cleanup),
         };
+        // Store-Load fence between caller's unlink store and sampling
+        // `global_epoch` so a reader pinning in a later epoch cannot observe
+        // the unlinked pointer on weakly ordered architectures (ARMv8).
+        std::sync::atomic::fence(Ordering::SeqCst);
         loop {
-            let epoch = self.global_epoch.load(Ordering::Acquire);
+            let epoch = self.global_epoch.load(Ordering::SeqCst);
             let mut bucket = self.garbage[(epoch % 3) as usize].lock();
             // A retire paused before locking may have selected a bucket from
             // an old cycle. Pair this recheck with the handoff in try_advance.
-            if self.global_epoch.load(Ordering::Acquire) != epoch {
+            if self.global_epoch.load(Ordering::SeqCst) != epoch {
                 continue;
             }
             bucket.push(item);
@@ -280,7 +286,7 @@ impl EbrCollector {
         let epoch = {
             let mut pins = slot.pins.lock();
             if pins.count == 0 {
-                pins.epoch = self.global_epoch.load(Ordering::Acquire);
+                pins.epoch = self.global_epoch.load(Ordering::SeqCst);
             }
             pins.count = pins.count.checked_add(1).expect("EBR guard count overflow");
             pins.epoch
@@ -405,16 +411,25 @@ impl QuarantineEbr {
     }
 
     pub fn retire_quarantined<F: FnOnce() + Send + 'static>(&self, cleanup: F) {
-        if !self.armed.load(Ordering::Relaxed) || self.quarantine_depth == 0 {
+        if !self.armed.load(Ordering::Acquire) || self.quarantine_depth == 0 {
             self.collector.retire(cleanup);
             return;
         }
 
-        let target_epoch = self.collector.epoch() + 2 + self.quarantine_depth;
-        self.quarantine
-            .lock()
-            .push((target_epoch, Box::new(cleanup)));
-
+        // Allocate outside the quarantine lock and enforce Store-Load ordering
+        // before sampling the epoch so unlinked pointers stay protected on ARMv8.
+        let boxed: Box<dyn FnOnce() + Send> = Box::new(cleanup);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let mut quarantine = self.quarantine.lock();
+        let target_epoch = self
+            .collector
+            .global_epoch
+            .load(Ordering::SeqCst)
+            .saturating_add(2)
+            .saturating_add(self.quarantine_depth);
+        quarantine.push((target_epoch, boxed));
+        // Publish total_retired under the quarantine lock so a concurrent
+        // drain_quarantine() cannot observe total_reclaimed > total_retired.
         let mut current = self.collector.total_retired.load(Ordering::Relaxed);
         loop {
             let next = current.saturating_add(1);
@@ -463,12 +478,12 @@ impl QuarantineEbr {
     }
 
     pub fn set_armed(&self, armed: bool) {
-        self.armed.store(armed, Ordering::Relaxed);
+        self.armed.store(armed, Ordering::Release);
     }
 
     #[must_use]
     pub fn is_armed(&self) -> bool {
-        self.armed.load(Ordering::Relaxed)
+        self.armed.load(Ordering::Acquire)
     }
 
     #[must_use]

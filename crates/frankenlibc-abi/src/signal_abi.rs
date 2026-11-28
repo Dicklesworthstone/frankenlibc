@@ -4,7 +4,7 @@
 //! actual signal delivery.
 
 use std::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use frankenlibc_core::errno;
 use frankenlibc_core::signal as signal_core;
@@ -174,7 +174,9 @@ fn write_sigset_first_word(set: &mut libc::sigset_t, value: libc::c_ulong) {
 fn user_to_kernel_sigaction(act: &libc::sigaction) -> KernelSigaction {
     KernelSigaction {
         sa_handler: act.sa_sigaction,
-        sa_flags: act.sa_flags as usize,
+        // Zero-extend flags: `SA_RESETHAND` is `0x8000_0000` (negative as `c_int`)
+        // and would otherwise sign-extend upper 32 bits to `0xffff_ffff_8000_0000`.
+        sa_flags: (act.sa_flags as u32) as usize,
         sa_restorer: act.sa_restorer.map_or(0usize, |restorer| restorer as usize),
         sa_mask: sigset_first_word(&act.sa_mask)
             & !(signal_core::GLIBC_RESERVED_SIGNAL_MASK as libc::c_ulong),
@@ -424,16 +426,179 @@ pub const SIGNAL_SAFETY_MAP: [SignalSafetyRange; 10] = [
     },
 ];
 
+const UNMASKABLE_OR_SYNC_FAULT_MASK: u64 = (signal_core::GLIBC_RESERVED_SIGNAL_MASK as u64)
+    | (1u64 << ((libc::SIGKILL - 1) as u32))
+    | (1u64 << ((libc::SIGSTOP - 1) as u32))
+    | (1u64 << ((libc::SIGILL - 1) as u32))
+    | (1u64 << ((libc::SIGTRAP - 1) as u32))
+    | (1u64 << ((libc::SIGBUS - 1) as u32))
+    | (1u64 << ((libc::SIGFPE - 1) as u32))
+    | (1u64 << ((libc::SIGSEGV - 1) as u32))
+    | (1u64 << ((libc::SIGSYS - 1) as u32));
+
+const RESERVED_OR_UNCATCHABLE_MASK: u64 = (signal_core::GLIBC_RESERVED_SIGNAL_MASK as u64)
+    | (1u64 << ((libc::SIGKILL - 1) as u32))
+    | (1u64 << ((libc::SIGSTOP - 1) as u32));
+
+/// Seqlock-protected per-signal registration slot so signal handlers and
+/// deferred replay always read a consistent `(handler, flags, mask)` triple
+/// with full ARMv8 Acquire/Release visibility, while concurrent `sigaction`
+/// writers serialize under `writer_owner_tid` (0 = unlocked, tid = owner)
+/// with async signals masked and reentrant detection for synchronous faults.
 struct SignalHandlerSlot {
+    writer_owner_tid: AtomicI32,
+    seq: AtomicU64,
     handler: AtomicUsize,
     flags: AtomicUsize,
+    mask: AtomicU64,
 }
 
 impl SignalHandlerSlot {
     const fn new() -> Self {
         Self {
+            writer_owner_tid: AtomicI32::new(0),
+            seq: AtomicU64::new(0),
             handler: AtomicUsize::new(0),
             flags: AtomicUsize::new(0),
+            mask: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn read_snapshot(&self) -> (usize, usize, u64) {
+        let mut my_tid = 0i32;
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                if my_tid == 0 {
+                    my_tid = raw_syscall::sys_gettid();
+                }
+                if my_tid > 0 && self.writer_owner_tid.load(Ordering::Acquire) == my_tid {
+                    // Synchronous fault reentered on the writing thread mid-update:
+                    // break out instead of self-deadlocking on our own odd `seq`.
+                    return (
+                        self.handler.load(Ordering::Relaxed),
+                        self.flags.load(Ordering::Relaxed),
+                        self.mask.load(Ordering::Relaxed),
+                    );
+                }
+                std::hint::spin_loop();
+                continue;
+            }
+            let handler = self.handler.load(Ordering::Relaxed);
+            let flags = self.flags.load(Ordering::Relaxed);
+            let mask = self.mask.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return (handler, flags, mask);
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Publish a consistent `(handler, flags, mask)` snapshot.
+    /// Caller MUST hold `SignalSlotWriterGuard` (with async signals blocked).
+    /// Preserves the seqlock odd/even invariant even if a synchronous fault
+    /// reenters on the same thread while an outer write is in progress.
+    #[inline]
+    fn write_snapshot_locked(&self, handler: usize, flags: usize, mask: u64) {
+        let s = self.seq.load(Ordering::Relaxed);
+        let was_odd = (s & 1) != 0;
+        let odd = if was_odd {
+            s.wrapping_add(2)
+        } else {
+            s.wrapping_add(1)
+        };
+        self.seq.store(odd, Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        self.handler.store(handler, Ordering::Relaxed);
+        self.flags.store(flags, Ordering::Relaxed);
+        self.mask.store(mask, Ordering::Relaxed);
+        if !was_odd {
+            let cur = self.seq.load(Ordering::Relaxed);
+            self.seq.store(cur.wrapping_add(1), Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn lock_writer(&'static self) -> SignalSlotWriterGuard {
+        let mask_guard = DeferredSnapshotMask::block();
+        let my_tid = raw_syscall::sys_gettid();
+        let lock_tid = if my_tid > 0 { my_tid } else { -1 };
+        let mut reentered = false;
+        loop {
+            match self.writer_owner_tid.compare_exchange_weak(
+                0,
+                lock_tid,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(cur) if my_tid > 0 && cur == my_tid => {
+                    // Synchronous fault handler reentered on the owning thread:
+                    // do not self-deadlock or release the outer frame's lock.
+                    reentered = true;
+                    break;
+                }
+                Err(_) => std::hint::spin_loop(),
+            }
+        }
+        SignalSlotWriterGuard {
+            slot: self,
+            reentered,
+            _mask_guard: mask_guard,
+        }
+    }
+
+    /// Atomically reset both the slot and kernel disposition to `SIG_DFL` under
+    /// `writer_owner_tid` so a concurrent `sigaction` cannot interleave between them.
+    /// Distinguishes consuming the one-shot registration from losing a race to
+    /// `SIG_DFL` (so a racing delivery executes default action instead of dropping)
+    /// vs `SIG_IGN` / replacement.
+    #[inline]
+    fn reset_to_dfl_oneshot(
+        &'static self,
+        signum: c_int,
+        expected_handler: usize,
+    ) -> OneshotResetOutcome {
+        let _writer_guard = self.lock_writer();
+        let (cur_handler, cur_flags, _) = self.read_snapshot();
+        if cur_handler == expected_handler
+            && (cur_flags & ((libc::SA_RESETHAND as u32) as usize)) != 0
+        {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            reset_kernel_signal_to_dfl(signum);
+            self.write_snapshot_locked(libc::SIG_DFL, 0, 0);
+            OneshotResetOutcome::Consumed
+        } else if cur_handler == libc::SIG_DFL {
+            OneshotResetOutcome::NowDefault
+        } else {
+            OneshotResetOutcome::IgnoredOrReplaced
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OneshotResetOutcome {
+    Consumed,
+    NowDefault,
+    IgnoredOrReplaced,
+}
+
+struct SignalSlotWriterGuard {
+    slot: &'static SignalHandlerSlot,
+    reentered: bool,
+    _mask_guard: Option<DeferredSnapshotMask>,
+}
+
+impl Drop for SignalSlotWriterGuard {
+    fn drop(&mut self) {
+        if !self.reentered {
+            self.slot.writer_owner_tid.store(0, Ordering::Release);
         }
     }
 }
@@ -502,14 +667,16 @@ struct DeferredSnapshotMask(u64);
 
 impl DeferredSnapshotMask {
     fn block() -> Option<Self> {
-        let all = u64::MAX;
+        // Never mask glibc/NPTL reserved signals (32/33), uncatchable signals,
+        // or synchronous hardware fault signals (SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP/SIGSYS).
+        let block_word = !UNMASKABLE_OR_SYNC_FAULT_MASK;
         let mut previous = 0u64;
         // SAFETY: Linux consumes one kernel sigset word and writes the old
-        // word into live stack storage. SIGKILL and SIGSTOP remain unblocked.
+        // word into live stack storage.
         unsafe {
             raw_syscall::sys_rt_sigprocmask(
                 libc::SIG_BLOCK,
-                (&raw const all).cast(),
+                (&raw const block_word).cast(),
                 (&raw mut previous).cast(),
                 std::mem::size_of::<u64>(),
             )
@@ -548,10 +715,15 @@ struct SignalTls {
 }
 
 #[cfg(feature = "owned-tls-cache")]
-// SAFETY: `OwnedTlsCache` returns only this thread's lifecycle-owned slot and
-// rejects overlapping mutable borrows, preserving the per-thread access
-// discipline for these signal controller fields.
+// SAFETY: `OwnedTlsCache::with_ref` returns only this thread's lifecycle-owned
+// slot; every field of `SignalTls` is interior-mutable with atomic / signal-masked
+// synchronization, making nested same-thread signal-handler `&SignalTls` borrows safe.
 unsafe impl Send for SignalTls {}
+
+#[cfg(feature = "owned-tls-cache")]
+// SAFETY: see above; `SignalTls` is never shared across OS threads, only
+// reentrantly borrowed via `&SignalTls` by signal handlers on the owning thread.
+unsafe impl Sync for SignalTls {}
 
 #[cfg(feature = "owned-tls-cache")]
 fn new_signal_tls() -> SignalTls {
@@ -569,14 +741,68 @@ static SIGNAL_OWNED_TLS: crate::owned_tls_cache::OwnedTlsCache<SignalTls> =
     crate::owned_tls_cache::OwnedTlsCache::new(new_signal_tls);
 
 #[cfg(not(feature = "owned-tls-cache"))]
+struct SignalFastState {
+    critical_depth: AtomicU32,
+    critical_classes: [AtomicU32; 3],
+    classification: AtomicU8,
+    deferred_pending: AtomicU64,
+}
+
+#[cfg(not(feature = "owned-tls-cache"))]
+impl SignalFastState {
+    const fn new() -> Self {
+        Self {
+            critical_depth: AtomicU32::new(0),
+            critical_classes: [const { AtomicU32::new(0) }; 3],
+            classification: AtomicU8::new(SignalSafetyClassification::Safe as u8),
+            deferred_pending: AtomicU64::new(0),
+        }
+    }
+}
+
+#[cfg(not(feature = "owned-tls-cache"))]
 thread_local! {
-    static SIGNAL_CRITICAL_DEPTH: AtomicU32 = const { AtomicU32::new(0) };
-    static SIGNAL_CRITICAL_CLASSES: [AtomicU32; 3] =
-        const { [const { AtomicU32::new(0) }; 3] };
-    static SIGNAL_CLASSIFICATION: AtomicU8 =
-        const { AtomicU8::new(SignalSafetyClassification::Safe as u8) };
+    static SIGNAL_FAST_STATE: SignalFastState = const { SignalFastState::new() };
     static DEFERRED_SIGNALS: DeferredSignalTable = const { DeferredSignalTable::new() };
-    static DEFERRED_PENDING: AtomicU64 = const { AtomicU64::new(0) };
+}
+
+#[inline(always)]
+fn with_signal_fast_state_fields<R>(
+    f: impl FnOnce(&AtomicU32, &[AtomicU32; 3], &AtomicU8, &AtomicU64) -> R,
+) -> R {
+    if let Some(handle) = frankenlibc_core::pthread::thread::current_thread_handle() {
+        // SAFETY: the native owner and its handlers retain the initialized
+        // handle through teardown; no allocation or cache borrow is involved.
+        let state = unsafe { &(*handle).signal_state };
+        return f(
+            &state.critical_depth,
+            &state.critical_classes,
+            &state.classification,
+            &state.deferred_pending,
+        );
+    }
+    #[cfg(feature = "owned-tls-cache")]
+    {
+        SIGNAL_OWNED_TLS.with_ref(|tls| {
+            f(
+                &tls.critical_depth,
+                &tls.critical_classes,
+                &tls.classification,
+                &tls.deferred_pending,
+            )
+        })
+    }
+    #[cfg(not(feature = "owned-tls-cache"))]
+    {
+        SIGNAL_FAST_STATE.with(|state| {
+            f(
+                &state.critical_depth,
+                &state.critical_classes,
+                &state.classification,
+                &state.deferred_pending,
+            )
+        })
+    }
 }
 
 fn with_signal_critical_depth<R>(f: impl FnOnce(&AtomicU32) -> R) -> R {
@@ -587,26 +813,52 @@ fn with_signal_critical_depth<R>(f: impl FnOnce(&AtomicU32) -> R) -> R {
     }
     #[cfg(feature = "owned-tls-cache")]
     {
-        SIGNAL_OWNED_TLS.with(|tls| f(&tls.critical_depth))
+        SIGNAL_OWNED_TLS.with_ref(|tls| f(&tls.critical_depth))
     }
     #[cfg(not(feature = "owned-tls-cache"))]
     {
-        SIGNAL_CRITICAL_DEPTH.with(f)
+        SIGNAL_FAST_STATE.with(|state| f(&state.critical_depth))
     }
 }
 
-fn with_signal_critical_classes<R>(f: impl FnOnce(&[AtomicU32; 3]) -> R) -> R {
+/// Async-signal-safe, strictly non-allocating read of `(critical_depth, classification)`
+/// for signal trampolines. If this thread has never initialized `SIGNAL_OWNED_TLS`,
+/// `critical_depth` is guaranteed to be `0` because `enter_signal_critical_section`
+/// initializes the slot (with user signals masked) before incrementing `critical_depth`.
+#[inline]
+fn peek_signal_trampoline_state() -> (u32, SignalSafetyClassification) {
     if let Some(handle) = frankenlibc_core::pthread::thread::current_thread_handle() {
-        // SAFETY: the native owner and its handlers retain this live handle.
-        return f(unsafe { &(*handle).signal_state.critical_classes });
+        // SAFETY: the native owner and its handlers retain the initialized
+        // handle through teardown; no allocation or cache borrow is involved.
+        let state = unsafe { &(*handle).signal_state };
+        return (
+            state.critical_depth.load(Ordering::Relaxed),
+            SignalSafetyClassification::from_u8(state.classification.load(Ordering::Relaxed)),
+        );
     }
     #[cfg(feature = "owned-tls-cache")]
     {
-        SIGNAL_OWNED_TLS.with(|tls| f(&tls.critical_classes))
+        SIGNAL_OWNED_TLS
+            .try_peek(|tls| {
+                (
+                    tls.critical_depth.load(Ordering::Relaxed),
+                    SignalSafetyClassification::from_u8(tls.classification.load(Ordering::Relaxed)),
+                )
+            })
+            .unwrap_or((0, SignalSafetyClassification::Safe))
     }
     #[cfg(not(feature = "owned-tls-cache"))]
     {
-        SIGNAL_CRITICAL_CLASSES.with(f)
+        SIGNAL_FAST_STATE
+            .try_with(|state| {
+                (
+                    state.critical_depth.load(Ordering::Relaxed),
+                    SignalSafetyClassification::from_u8(
+                        state.classification.load(Ordering::Relaxed),
+                    ),
+                )
+            })
+            .unwrap_or((0, SignalSafetyClassification::Safe))
     }
 }
 
@@ -617,11 +869,11 @@ fn with_signal_classification<R>(f: impl FnOnce(&AtomicU8) -> R) -> R {
     }
     #[cfg(feature = "owned-tls-cache")]
     {
-        SIGNAL_OWNED_TLS.with(|tls| f(&tls.classification))
+        SIGNAL_OWNED_TLS.with_ref(|tls| f(&tls.classification))
     }
     #[cfg(not(feature = "owned-tls-cache"))]
     {
-        SIGNAL_CLASSIFICATION.with(f)
+        SIGNAL_FAST_STATE.with(|state| f(&state.classification))
     }
 }
 
@@ -633,7 +885,7 @@ fn with_deferred_signals<R>(f: impl FnOnce(&DeferredSignalTable) -> R) -> R {
     }
     #[cfg(feature = "owned-tls-cache")]
     {
-        SIGNAL_OWNED_TLS.with(|tls| f(&tls.deferred_signals))
+        SIGNAL_OWNED_TLS.with_ref(|tls| f(&tls.deferred_signals))
     }
     #[cfg(not(feature = "owned-tls-cache"))]
     {
@@ -654,11 +906,11 @@ fn with_deferred_pending<R>(f: impl FnOnce(&AtomicU64) -> R) -> R {
     }
     #[cfg(feature = "owned-tls-cache")]
     {
-        SIGNAL_OWNED_TLS.with(|tls| f(&tls.deferred_pending))
+        SIGNAL_OWNED_TLS.with_ref(|tls| f(&tls.deferred_pending))
     }
     #[cfg(not(feature = "owned-tls-cache"))]
     {
-        DEFERRED_PENDING.with(f)
+        SIGNAL_FAST_STATE.with(|state| f(&state.deferred_pending))
     }
 }
 
@@ -832,6 +1084,19 @@ pub(crate) fn reset_native_sigcancel_state_in_fork_child() {
     let _ = NATIVE_SIGCANCEL_STATE.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed);
 }
 
+/// Reset any `SignalHandlerSlot` writer locks or odd seqlock epochs orphaned by a
+/// parent thread that was mid-`sigaction` / `reset_to_dfl_oneshot` when another
+/// thread called `fork()`.
+pub(crate) fn reset_signal_slots_in_fork_child() {
+    for slot in &SIGNAL_HANDLER_SLOTS {
+        slot.writer_owner_tid.store(0, Ordering::Release);
+        let s = slot.seq.load(Ordering::Relaxed);
+        if (s & 1) != 0 {
+            slot.seq.store(s.wrapping_add(1), Ordering::Release);
+        }
+    }
+}
+
 /// Lazily install the `!SA_RESTART | SA_SIGINFO` kernel handler on signal 32
 /// (`NATIVE_SIGCANCEL`) when native cancellation is active. Never called on
 /// pure hosted paths; chains to any preexisting host handler if mixed in tests.
@@ -872,6 +1137,7 @@ pub(crate) fn ensure_native_sigcancel_installed() {
             PREV_SIGCANCEL_HANDLER.store(current.sa_handler, Ordering::Release);
         }
 
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut act = KernelSigaction {
             sa_handler: our_handler,
             sa_flags: libc::SA_SIGINFO as usize,
@@ -1010,6 +1276,10 @@ fn queue_deferred_signal(signum: c_int, info: *mut libc::siginfo_t, context: *mu
     if !(1..=MAX_TRACKED_SIGNAL as c_int).contains(&signum) {
         return;
     }
+    // Block async signals while mutating the per-thread deferred siginfo table
+    // so another signal cannot preempt us mid-copy and tear `siginfo_t` (or
+    // reenter `OwnedTlsCache::with`).
+    let _snapshot_mask = DeferredSnapshotMask::block();
     let sig_u8 = signum as u8;
     with_deferred_signals(|pending| {
         if !info.is_null() {
@@ -1115,20 +1385,77 @@ fn take_deferred_signals() -> DeferredSignalBatch {
     batch
 }
 
-unsafe fn dispatch_registered_handler(
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn reset_kernel_signal_to_dfl(signum: c_int) {
+    let mut dfl = KernelSigaction::zeroed();
+    dfl.sa_handler = libc::SIG_DFL;
+    let _ = unsafe {
+        raw_syscall::sys_rt_sigaction(
+            signum,
+            (&raw const dfl).cast::<u8>(),
+            std::ptr::null_mut(),
+            std::mem::size_of::<libc::c_ulong>(),
+        )
+    };
+}
+
+#[inline]
+fn reraise_to_self(signum: c_int, info: Option<&libc::siginfo_t>) {
+    let pid = raw_syscall::sys_getpid();
+    let tid = raw_syscall::sys_gettid();
+    let mut queued = false;
+    if let Some(siginfo) = info
+        && siginfo.si_code < 0
+    {
+        queued = unsafe {
+            raw_syscall::sys_rt_tgsigqueueinfo(
+                pid,
+                tid,
+                signum,
+                (siginfo as *const libc::siginfo_t).cast::<u8>(),
+            )
+        }
+        .is_ok();
+    }
+    if !queued {
+        let _ = raw_syscall::sys_tgkill(pid, tid, signum);
+    }
+}
+
+unsafe fn dispatch_registered_handler_snapshot(
     signum: c_int,
+    handler: usize,
+    flags: usize,
     info: *mut libc::siginfo_t,
     context: *mut c_void,
 ) {
-    let Some(slot) = signal_slot(signum) else {
-        return;
-    };
-    let handler = slot.handler.load(Ordering::Relaxed);
     if handler == 0 || is_default_or_ignore_handler(handler) {
         return;
     }
-    let flags = slot.flags.load(Ordering::Relaxed) as c_int;
-    if flags & libc::SA_SIGINFO != 0 {
+    if (flags & ((libc::SA_RESETHAND as u32) as usize)) != 0
+        && let Some(slot) = signal_slot(signum)
+    {
+        match slot.reset_to_dfl_oneshot(signum, handler) {
+            OneshotResetOutcome::Consumed => {}
+            OneshotResetOutcome::NowDefault => {
+                // Another concurrent thread consumed the one-shot registration
+                // and reset the kernel disposition to SIG_DFL; re-raise so the
+                // kernel executes default action instead of silently dropping.
+                let info_ref = if info.is_null() {
+                    None
+                } else {
+                    Some(unsafe { &*info })
+                };
+                reraise_to_self(signum, info_ref);
+                return;
+            }
+            OneshotResetOutcome::IgnoredOrReplaced => return,
+        }
+    }
+    if (flags & ((libc::SA_SIGINFO as u32) as usize)) != 0 {
         // SAFETY: the handler pointer was installed by the caller via sigaction with SA_SIGINFO.
         let handler: unsafe extern "C-unwind" fn(c_int, *mut libc::siginfo_t, *mut c_void) =
             unsafe { std::mem::transmute(handler) };
@@ -1140,17 +1467,39 @@ unsafe fn dispatch_registered_handler(
     }
 }
 
+unsafe fn dispatch_registered_handler(
+    signum: c_int,
+    info: *mut libc::siginfo_t,
+    context: *mut c_void,
+) {
+    let Some(slot) = signal_slot(signum) else {
+        return;
+    };
+    let (handler, flags, _) = slot.read_snapshot();
+    if handler == libc::SIG_IGN {
+        return;
+    }
+    if handler == 0 || handler == libc::SIG_DFL {
+        // Another thread concurrently reset the disposition to SIG_DFL (e.g.
+        // via SA_RESETHAND or sigaction(SIG_DFL)) while this thread was entering
+        // the trampoline; re-raise so the kernel executes default action instead
+        // of silently swallowing a fatal signal.
+        let info_ref = if info.is_null() {
+            None
+        } else {
+            Some(unsafe { &*info })
+        };
+        reraise_to_self(signum, info_ref);
+        return;
+    }
+    unsafe { dispatch_registered_handler_snapshot(signum, handler, flags, info, context) };
+}
+
 unsafe extern "C-unwind" fn signal_handler_trampoline(signum: c_int) {
-    // This must be the first operation: the classification/depth reads below
-    // resolve Rust TLS and that resolution may allocate on a thread's first
-    // signal. Mark signal context before any such allocation can occur.
+    // Mark signal context before touching any TLS/allocator state.
     let _alloc_scope = crate::malloc_abi::enter_signal_handler_alloc_scope();
-    let classification = with_signal_classification(|value| {
-        SignalSafetyClassification::from_u8(value.load(Ordering::Relaxed))
-    });
-    if with_signal_critical_depth(|value| value.load(Ordering::Relaxed)) > 0
-        && !matches!(classification, SignalSafetyClassification::Safe)
-    {
+    let (critical_depth, classification) = peek_signal_trampoline_state();
+    if critical_depth > 0 && !matches!(classification, SignalSafetyClassification::Safe) {
         queue_deferred_signal(signum, std::ptr::null_mut(), std::ptr::null_mut());
         return;
     }
@@ -1168,12 +1517,8 @@ unsafe extern "C-unwind" fn signal_siginfo_trampoline(
     // Keep marker installation ahead of every TLS access, matching the simple
     // trampoline above.
     let _alloc_scope = crate::malloc_abi::enter_signal_handler_alloc_scope();
-    let classification = with_signal_classification(|value| {
-        SignalSafetyClassification::from_u8(value.load(Ordering::Relaxed))
-    });
-    if with_signal_critical_depth(|value| value.load(Ordering::Relaxed)) > 0
-        && !matches!(classification, SignalSafetyClassification::Safe)
-    {
+    let (critical_depth, classification) = peek_signal_trampoline_state();
+    if critical_depth > 0 && !matches!(classification, SignalSafetyClassification::Safe) {
         queue_deferred_signal(signum, info, context);
         return;
     }
@@ -1222,51 +1567,156 @@ impl Drop for SignalCriticalSectionGuard {
 pub fn enter_signal_critical_section(
     kind: SignalCriticalSectionKind,
 ) -> SignalCriticalSectionGuard {
-    with_signal_critical_depth(|depth| {
-        depth.fetch_add(1, Ordering::Relaxed);
-    });
-    let classification = handler_dispatch_classification(kind);
-    // Nested operations may strengthen the current restriction, but a safe
-    // inner call cannot admit handlers while an outer allocator lock is held.
-    with_signal_critical_classes(|classes| {
-        classes[classification.as_u8() as usize].fetch_add(1, Ordering::Relaxed);
-    });
-    with_signal_classification(|value| {
-        value.fetch_max(classification.as_u8(), Ordering::Relaxed);
+    let classification = handler_dispatch_classification(kind).as_u8();
+    // Single TLS lookup + owner-only non-LOCK stores (with compiler barriers for
+    // same-thread signal handlers). Nested operations may strengthen the current
+    // restriction; classes and classification are published before bumping depth
+    // so an interrupting signal observing depth > 0 always sees the restriction.
+    with_signal_fast_state_fields(|depth, classes, current_cls, _| {
+        let slot = &classes[classification as usize];
+        slot.store(
+            slot.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
+        if classification > current_cls.load(Ordering::Relaxed) {
+            current_cls.store(classification, Ordering::Relaxed);
+        }
+        std::sync::atomic::compiler_fence(Ordering::Release);
+        depth.store(
+            depth.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
     });
     SignalCriticalSectionGuard {
         active: true,
-        classification: classification.as_u8(),
+        classification,
         _thread_affinity: std::marker::PhantomData,
     }
 }
 
 fn exit_signal_critical_section(classification: u8) {
+    // Prevent the compiler from hoisting Relaxed depth/classification clearing
+    // above any preceding critical-section lock release.
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
     // Explicitly dropped guards need not follow lexical nesting order. Keep
     // the strongest restriction of every guard that is still alive.
-    let remaining_classification = with_signal_critical_classes(|classes| {
-        classes[classification as usize].fetch_sub(1, Ordering::Relaxed);
-        classes
+    let should_flush = with_signal_fast_state_fields(|depth, classes, current_cls, pending| {
+        let slot = &classes[classification as usize];
+        slot.store(
+            slot.load(Ordering::Relaxed).saturating_sub(1),
+            Ordering::Relaxed,
+        );
+        let remaining_classification = classes
             .iter()
             .rposition(|count| count.load(Ordering::Relaxed) != 0)
-            .unwrap_or(0) as u8
-    });
-    let should_flush = with_signal_critical_depth(|depth| {
+            .unwrap_or(0) as u8;
         let current = depth.load(Ordering::Relaxed);
-        if current == 0 {
-            return false;
-        }
-        let next = current - 1;
-        depth.store(next, Ordering::Relaxed);
-        next == 0
+        let at_zero = if current == 0 {
+            false
+        } else {
+            let next = current - 1;
+            depth.store(next, Ordering::Relaxed);
+            next == 0
+        };
+        current_cls.store(remaining_classification, Ordering::Relaxed);
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let safe_to_flush =
+            at_zero || remaining_classification == SignalSafetyClassification::Safe.as_u8();
+        safe_to_flush && pending.load(Ordering::Relaxed) != 0
     });
-    with_signal_classification(|value| value.store(remaining_classification, Ordering::Relaxed));
-    if !should_flush {
-        return;
-    }
-    let has_pending = with_deferred_pending(|mask| mask.load(Ordering::Relaxed) != 0);
-    if has_pending {
+    if should_flush {
         flush_deferred_signals_slow();
+    }
+}
+
+struct DeferredReplayMaskGuard {
+    previous_mask: u64,
+    active: bool,
+}
+
+impl DeferredReplayMaskGuard {
+    #[inline]
+    fn enter_with_snapshot(signum: c_int, flags: usize, sa_mask: u64) -> Self {
+        let self_bit =
+            if (flags & ((libc::SA_NODEFER as u32) as usize)) == 0 && (1..=64).contains(&signum) {
+                1u64 << ((signum - 1) as u32)
+            } else {
+                0
+            };
+        let block_mask = (sa_mask | self_bit) & !RESERVED_OR_UNCATCHABLE_MASK;
+        let mut previous_mask = 0u64;
+        // SAFETY: Linux rt_sigprocmask reads/writes one 8-byte kernel sigset word.
+        let ok = unsafe {
+            raw_syscall::sys_rt_sigprocmask(
+                libc::SIG_BLOCK,
+                (&raw const block_mask).cast(),
+                (&raw mut previous_mask).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        }
+        .is_ok();
+        Self {
+            previous_mask,
+            // Restore unconditionally on return/drop (even when `block_mask == 0`
+            // under SA_NODEFER) so handler `sigprocmask` / `ucontext.uc_sigmask`
+            // semantics match kernel `rt_sigreturn`.
+            active: ok,
+        }
+    }
+
+    #[inline]
+    fn restore_from_ucontext(&mut self, uc_sigmask: &libc::sigset_t) -> Option<u64> {
+        if self.active {
+            self.active = false;
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            let target_mask = ((sigset_first_word(uc_sigmask) as u64)
+                & !RESERVED_OR_UNCATCHABLE_MASK)
+                | (self.previous_mask & RESERVED_OR_UNCATCHABLE_MASK);
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            let target_mask = {
+                let _ = uc_sigmask;
+                self.previous_mask
+            };
+            // SAFETY: restores the effective `ucontext.uc_sigmask` word while
+            // preserving any glibc/NPTL reserved signal bits that were blocked
+            // prior to deferred replay.
+            let _ = unsafe {
+                raw_syscall::sys_rt_sigprocmask(
+                    libc::SIG_SETMASK,
+                    (&raw const target_mask).cast(),
+                    std::ptr::null_mut(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if target_mask != self.previous_mask {
+                return Some(target_mask);
+            }
+        }
+        None
+    }
+}
+
+impl Drop for DeferredReplayMaskGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: restores the exact pre-replay kernel signal mask on unwind.
+            let _ = unsafe {
+                raw_syscall::sys_rt_sigprocmask(
+                    libc::SIG_SETMASK,
+                    (&raw const self.previous_mask).cast(),
+                    std::ptr::null_mut(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+        }
     }
 }
 
@@ -1285,8 +1735,84 @@ fn flush_deferred_signals_slow() {
     // Cover collection as well as callbacks: compiler/runtime helpers used
     // while taking a snapshot must obey the signal-safe allocation path too.
     let _alloc_scope = crate::malloc_abi::enter_signal_handler_alloc_scope();
-    for deferred in take_deferred_signals() {
-        for _ in 0..deferred.count {
+    // Snapshot the deferred batch BEFORE reading the current signal mask so
+    // any signal that arrived right before `take_deferred_signals` masked
+    // delivery cannot change the thread mask after `initial_mask` was read.
+    let deferred_batch = take_deferred_signals();
+    let mut initial_mask = 0u64;
+    let mut active_blocked_mask: Option<u64> = if unsafe {
+        raw_syscall::sys_rt_sigprocmask(
+            libc::SIG_BLOCK,
+            std::ptr::null(),
+            (&raw mut initial_mask).cast(),
+            std::mem::size_of::<u64>(),
+        )
+    }
+    .is_ok()
+    {
+        Some(initial_mask)
+    } else {
+        None
+    };
+    for deferred in deferred_batch {
+        for copy_idx in 0..deferred.count {
+            if let Some(mask) = active_blocked_mask
+                && (1..=64).contains(&deferred.signum)
+                && (mask & (1u64 << ((deferred.signum - 1) as u32))) != 0
+            {
+                // This signal is currently blocked (either before flush began or
+                // via a previous handler's `uc_sigmask`). Re-raise it to this thread
+                // so the kernel keeps it pending until unblocked; preserve all
+                // remaining queued copies for real-time signals (>= 34) and preserve
+                // queued `siginfo_t` payloads (si_code < 0, e.g. SI_QUEUE/SI_TIMER).
+                let pid = raw_syscall::sys_getpid();
+                let tid = raw_syscall::sys_gettid();
+                let remaining = if deferred.signum >= 34 {
+                    deferred.count - copy_idx
+                } else {
+                    1
+                };
+                for idx in 0..remaining {
+                    let mut queued = false;
+                    if idx == 0
+                        && let Some(ref info) = deferred.siginfo
+                        && info.si_code < 0
+                    {
+                        queued = unsafe {
+                            raw_syscall::sys_rt_tgsigqueueinfo(
+                                pid,
+                                tid,
+                                deferred.signum,
+                                (info as *const libc::siginfo_t).cast::<u8>(),
+                            )
+                        }
+                        .is_ok();
+                    }
+                    if !queued {
+                        let _ = raw_syscall::sys_tgkill(pid, tid, deferred.signum);
+                    }
+                }
+                break;
+            }
+            let Some((handler, flags, sa_mask)) =
+                signal_slot(deferred.signum).map(SignalHandlerSlot::read_snapshot)
+            else {
+                break;
+            };
+            if handler == libc::SIG_IGN {
+                // Explicitly ignored before replay: drop pending copies.
+                break;
+            }
+            if handler == 0 || handler == libc::SIG_DFL {
+                // Disposition is SIG_DFL. For standard signals (< 34), copies
+                // beyond the first coalesce after a SA_RESETHAND delivery; for
+                // an unconsumed first copy or any queued real-time copy (>= 34),
+                // re-raise to the kernel so SIG_DFL executes rather than dropping.
+                if copy_idx == 0 || deferred.signum >= 34 {
+                    reraise_to_self(deferred.signum, deferred.siginfo.as_ref());
+                }
+                break;
+            }
             SIGNAL_FLUSHED_DELIVERIES.fetch_add(1, Ordering::Relaxed);
             let mut siginfo = deferred.siginfo.as_ref().map(|snapshot| {
                 // SAFETY: `siginfo_t` is plain kernel data; copying the
@@ -1294,30 +1820,37 @@ fn flush_deferred_signals_slow() {
                 // each replayed handler invocation.
                 unsafe { std::ptr::read(snapshot) }
             });
+            // Enforce POSIX sigaction sa_mask + self-masking (unless SA_NODEFER)
+            // using the exact same snapshot passed to handler dispatch (zero TOCTOU).
+            let mut mask_guard =
+                DeferredReplayMaskGuard::enter_with_snapshot(deferred.signum, flags, sa_mask);
             // SA_SIGINFO handlers may rely on a non-null context; give them a
-            // replay-time one carrying the current signal mask (see the note
-            // in the deferral path on why the delivery frame is not stored).
+            // replay-time one carrying the pre-handler signal mask.
             // SAFETY: `ucontext_t` is plain data; all-zero is a valid value.
             let mut replay_context: libc::ucontext_t = unsafe { std::mem::zeroed() };
-            // SAFETY: querying the mask writes only into the provided sigset.
-            let _ = unsafe {
-                frankenlibc_core::syscall::sys_rt_sigprocmask(
-                    libc::SIG_BLOCK,
-                    std::ptr::null(),
-                    (&raw mut replay_context.uc_sigmask).cast::<u8>(),
-                    8,
-                )
-            };
-            // SAFETY: deferred delivery replays the previously registered handler on the same thread.
-            unsafe {
-                dispatch_registered_handler(
-                    deferred.signum,
-                    siginfo
-                        .as_mut()
-                        .map_or(std::ptr::null_mut(), |info| info as *mut libc::siginfo_t),
-                    (&raw mut replay_context).cast::<c_void>(),
-                )
-            };
+            write_sigset_first_word(
+                &mut replay_context.uc_sigmask,
+                mask_guard.previous_mask as libc::c_ulong,
+            );
+            {
+                let _cancel_depth = CancelWindowSignalDepthGuard::enter();
+                // SAFETY: deferred delivery replays the previously registered handler on the same thread.
+                unsafe {
+                    dispatch_registered_handler_snapshot(
+                        deferred.signum,
+                        handler,
+                        flags,
+                        siginfo
+                            .as_mut()
+                            .map_or(std::ptr::null_mut(), |info| info as *mut libc::siginfo_t),
+                        (&raw mut replay_context).cast::<c_void>(),
+                    )
+                };
+            }
+            // Restore effective `uc_sigmask` after `_cancel_depth` has dropped.
+            if let Some(new_mask) = mask_guard.restore_from_ucontext(&replay_context.uc_sigmask) {
+                active_blocked_mask = Some(new_mask);
+            }
         }
     }
 }
@@ -1332,9 +1865,9 @@ pub fn current_signal_classification_for_test() -> SignalSafetyClassification {
 #[doc(hidden)]
 pub unsafe fn invoke_signal_handler_for_test(signum: c_int) {
     let flags = signal_slot(signum)
-        .map(|slot| slot.flags.load(Ordering::Relaxed) as c_int)
+        .map(|slot| slot.read_snapshot().1)
         .unwrap_or(0);
-    if flags & libc::SA_SIGINFO != 0 {
+    if (flags & ((libc::SA_SIGINFO as u32) as usize)) != 0 {
         // SAFETY: this test hook exercises the same trampoline path used by the kernel.
         unsafe { signal_siginfo_trampoline(signum, std::ptr::null_mut(), std::ptr::null_mut()) };
     } else {
@@ -2022,20 +2555,38 @@ pub unsafe extern "C" fn sigaction(
         // Linux `rt_sigaction` expects the kernel sigset size (`sizeof(unsigned long)`),
         // not libc's userspace `sigset_t` size.
         let kernel_sigset_size = std::mem::size_of::<libc::c_ulong>();
-        let mut kernel_act = KernelSigaction::zeroed();
+        let mut kernel_act_storage: Option<KernelSigaction> = None;
         let mut kernel_oldact = KernelSigaction::zeroed();
+        let mut installing_caught_handler = false;
+        // Snapshot caller `act` completely BEFORE taking `writer_lock`, so a
+        // synchronous page fault (e.g. COW/guard-page SIGSEGV) on caller memory
+        // can never re-enter `sigaction` or `SA_RESETHAND` while `writer_lock` is held.
+        let mut user_new_snapshot: Option<(usize, usize, u64)> = None;
         let kernel_act_ptr = if act.is_null() {
             std::ptr::null()
         } else {
             // SAFETY: act was supplied by the caller for this syscall wrapper.
-            kernel_act = user_to_kernel_sigaction(unsafe { &*act });
+            let user_act = unsafe { &*act };
+            let mut kernel_act = user_to_kernel_sigaction(user_act);
+            let mask_word = (kernel_act.sa_mask as u64) & !RESERVED_OR_UNCATCHABLE_MASK;
             let user_handler = kernel_act.sa_handler;
             if !is_default_or_ignore_handler(user_handler) {
-                if kernel_act.sa_flags & libc::SA_SIGINFO as usize != 0 {
-                    kernel_act.sa_handler = signal_siginfo_trampoline_addr();
-                } else {
-                    kernel_act.sa_handler = signal_handler_trampoline_addr();
-                }
+                installing_caught_handler = true;
+                user_new_snapshot = Some((
+                    user_act.sa_sigaction,
+                    (user_act.sa_flags as u32) as usize,
+                    mask_word,
+                ));
+                // Always install the 3-arg SA_SIGINFO trampoline in the kernel
+                // so transitioning between 1-arg and SA_SIGINFO handlers can
+                // never invoke a 3-arg handler with NULL info/ucontext.
+                // Strip SA_RESETHAND from the kernel trampoline and execute
+                // one-shot reset atomically on actual user-handler entry so a
+                // deferred signal cannot prematurely reset to SIG_DFL before
+                // running. `rewrite_old_sigaction` restores the exact caller flags.
+                kernel_act.sa_handler = signal_siginfo_trampoline_addr();
+                kernel_act.sa_flags = (kernel_act.sa_flags | ((libc::SA_SIGINFO as u32) as usize))
+                    & !((libc::SA_RESETHAND as u32) as usize);
                 #[cfg(target_arch = "x86_64")]
                 if kernel_act.sa_flags & SA_RESTORER_FLAG as usize == 0
                     || kernel_act.sa_restorer == 0
@@ -2043,43 +2594,38 @@ pub unsafe extern "C" fn sigaction(
                     kernel_act.sa_flags |= SA_RESTORER_FLAG as usize;
                     kernel_act.sa_restorer = signal_restorer_trampoline_addr();
                 }
+            } else {
+                user_new_snapshot = Some((kernel_act.sa_handler, kernel_act.sa_flags, mask_word));
             }
-            &kernel_act as *const KernelSigaction
+            kernel_act_storage.insert(kernel_act) as *const KernelSigaction
         };
         let kernel_oldact_ptr = if oldact.is_null() {
             std::ptr::null_mut()
         } else {
             &mut kernel_oldact as *mut KernelSigaction
         };
-        let (prev_handler, prev_flags) = signal_slot(signum)
-            .map(|slot| {
-                (
-                    slot.handler.load(Ordering::Relaxed),
-                    slot.flags.load(Ordering::Relaxed),
-                )
-            })
-            .unwrap_or((0, 0));
 
-        // Pre-compute the user handler+flags that the trampoline will dispatch
-        // before installing the kernel-level trampoline, so delivery cannot see
-        // a stale handler slot.
-        let (new_handler, new_flags) = if act.is_null() {
-            (prev_handler, prev_flags)
-        } else {
-            let raw_handler = kernel_act.sa_handler;
-            if is_default_or_ignore_handler(raw_handler) {
-                (raw_handler, kernel_act.sa_flags)
-            } else {
-                // SAFETY: act is non-null in this branch.
-                let user_act = unsafe { &*act };
-                (user_act.sa_sigaction, user_act.sa_flags as usize)
-            }
-        };
+        // Serialize per-signal transitions with signals blocked on this thread so
+        // concurrent `sigaction` callers never race or corrupt `oldact`/rollback.
+        let _writer_guard = signal_slot(signum).map(SignalHandlerSlot::lock_writer);
+        let (prev_handler, prev_flags, prev_mask) = signal_slot(signum)
+            .map(SignalHandlerSlot::read_snapshot)
+            .unwrap_or((0, 0, 0));
+
+        let (new_handler, new_flags, new_mask) =
+            user_new_snapshot.unwrap_or((prev_handler, prev_flags, prev_mask));
+        // When installing a caught handler, publish the slot snapshot BEFORE
+        // `sys_rt_sigaction` so an immediately arriving signal sees it.
+        // When resetting to SIG_DFL/SIG_IGN, keep the old slot intact until
+        // `sys_rt_sigaction` succeeds so a racing fatal signal is not swallowed.
         if !act.is_null()
+            && installing_caught_handler
             && let Some(slot) = signal_slot(signum)
         {
-            slot.handler.store(new_handler, Ordering::Relaxed);
-            slot.flags.store(new_flags, Ordering::Relaxed);
+            // Pre-publish the owned TLS key outside signal context as defense in depth.
+            #[cfg(feature = "owned-tls-cache")]
+            SIGNAL_OWNED_TLS.prepare_key();
+            slot.write_snapshot_locked(new_handler, new_flags, new_mask);
         }
 
         let rc = match unsafe {
@@ -2097,19 +2643,32 @@ pub unsafe extern "C" fn sigaction(
             }
         };
         let adverse = rc != 0;
+        let mut user_oldact_out: Option<libc::sigaction> = None;
         if adverse {
-            // Roll back the slot to its pre-call state so the trampoline never
-            // dispatches a handler that the kernel never accepted.
             if !act.is_null()
+                && installing_caught_handler
                 && let Some(slot) = signal_slot(signum)
             {
-                slot.handler.store(prev_handler, Ordering::Relaxed);
-                slot.flags.store(prev_flags, Ordering::Relaxed);
+                slot.write_snapshot_locked(prev_handler, prev_flags, prev_mask);
             }
-        } else if !oldact.is_null() {
-            let mut user_oldact = kernel_to_user_sigaction(&kernel_oldact);
-            rewrite_old_sigaction(&mut user_oldact, prev_handler, prev_flags);
-            // SAFETY: oldact is caller-provided writable storage.
+        } else {
+            if !act.is_null()
+                && !installing_caught_handler
+                && let Some(slot) = signal_slot(signum)
+            {
+                slot.write_snapshot_locked(new_handler, new_flags, new_mask);
+            }
+            if !oldact.is_null() {
+                let mut user_oldact = kernel_to_user_sigaction(&kernel_oldact);
+                rewrite_old_sigaction(&mut user_oldact, prev_handler, prev_flags);
+                user_oldact_out = Some(user_oldact);
+            }
+        }
+        // Release `writer_lock` BEFORE writing caller `oldact` memory so a
+        // synchronous fault handler on `*oldact` cannot self-deadlock on the slot.
+        drop(_writer_guard);
+        if let Some(user_oldact) = user_oldact_out {
+            // SAFETY: oldact is non-null caller-provided writable storage.
             unsafe { *oldact = user_oldact };
         }
         runtime_policy::observe(ApiFamily::Signal, decision.profile, 10, adverse);
@@ -2184,20 +2743,12 @@ pub(crate) unsafe fn sigwait_cp(set: *const libc::sigset_t, sig: *mut c_int) -> 
 // ---------------------------------------------------------------------------
 
 /// `siginterrupt` — allow signals to interrupt system calls (obsolete).
-/// Implemented natively via sigaction.
+/// Implemented natively via our `sigaction` wrapper so KernelSigaction layout,
+/// `SA_RESTORER`, reserved signal rejection, and `SIGNAL_HANDLER_SLOTS` stay exact.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn siginterrupt(sig: c_int, flag: c_int) -> c_int {
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
-    // SAFETY: get current action for the signal.
-    if let Err(e) = unsafe {
-        raw_syscall::sys_rt_sigaction(
-            sig,
-            std::ptr::null(),
-            &mut sa as *mut libc::sigaction as *mut u8,
-            std::mem::size_of::<libc::c_ulong>(),
-        )
-    } {
-        unsafe { set_abi_errno(e) };
+    if unsafe { sigaction(sig, std::ptr::null(), &mut sa) } != 0 {
         return -1;
     }
     if flag != 0 {
@@ -2205,21 +2756,7 @@ pub unsafe extern "C" fn siginterrupt(sig: c_int, flag: c_int) -> c_int {
     } else {
         sa.sa_flags |= libc::SA_RESTART;
     }
-    // SAFETY: set the modified action.
-    match unsafe {
-        raw_syscall::sys_rt_sigaction(
-            sig,
-            &sa as *const libc::sigaction as *const u8,
-            std::ptr::null_mut(),
-            std::mem::size_of::<libc::c_ulong>(),
-        )
-    } {
-        Ok(()) => 0,
-        Err(e) => {
-            unsafe { set_abi_errno(e) };
-            -1
-        }
-    }
+    unsafe { sigaction(sig, &sa, std::ptr::null_mut()) }
 }
 
 /// `sighold` — add signal to process signal mask (XSI obsolete).
@@ -2294,20 +2831,9 @@ pub unsafe extern "C" fn sigignore(sig: c_int) -> c_int {
     sa.sa_sigaction = libc::SIG_IGN;
     sa.sa_flags = 0;
     unsafe { sigemptyset(&mut sa.sa_mask) };
-    match unsafe {
-        raw_syscall::sys_rt_sigaction(
-            sig,
-            &sa as *const libc::sigaction as *const u8,
-            std::ptr::null_mut(),
-            std::mem::size_of::<libc::c_ulong>(),
-        )
-    } {
-        Ok(()) => 0,
-        Err(e) => {
-            unsafe { set_abi_errno(e) };
-            -1
-        }
-    }
+    // Route through our `sigaction` wrapper so KernelSigaction layout and
+    // `SIGNAL_HANDLER_SLOTS` stay synchronized (preventing stale deferred replay).
+    unsafe { sigaction(sig, &sa, std::ptr::null_mut()) }
 }
 
 /// `psiginfo` — print signal info to stderr.

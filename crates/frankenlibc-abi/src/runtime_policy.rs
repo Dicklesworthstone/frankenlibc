@@ -72,6 +72,8 @@ const FFI_PCC_STATE_VERIFIED: u8 = 2;
 const FFI_PCC_STATE_REJECTED: u8 = 3;
 const FFI_PCC_POLICY_BASE: u32 = 0x5043_4300;
 const FFI_PCC_NO_INDEX: u8 = u8::MAX;
+pub(crate) const FFI_PCC_MALLOC_INDEX: u8 = 0;
+pub(crate) const FFI_PCC_FREE_INDEX: u8 = 6;
 pub(crate) const FFI_PCC_MEMCMP_INDEX: u8 = 7;
 pub(crate) const FFI_PCC_STRLEN_INDEX: u8 = 8;
 pub(crate) const FFI_PCC_MEMCPY_INDEX: u8 = 9;
@@ -407,6 +409,8 @@ fn runtime_math_enabled_slow() -> bool {
     };
     RUNTIME_MATH_STATE.store(state, AtomicOrdering::Release);
     sync_pipeline_runtime_math_state(!enabled);
+    #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+    refresh_fast_string_pcc_state();
     if !enabled {
         push_mode_event("info", "runtime_math_disabled", mode(), None);
     }
@@ -923,12 +927,16 @@ fn ffi_pcc_verify_once() -> bool {
                 AtomicOrdering::Release,
             );
             FFI_PCC_STATE.store(FFI_PCC_STATE_VERIFIED, AtomicOrdering::Release);
+            #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+            refresh_fast_string_pcc_state();
             true
         }
         Err(_) => {
             FFI_PCC_HASH_PREFIX.store(0, AtomicOrdering::Release);
             FFI_PCC_ROW_COUNT.store(0, AtomicOrdering::Release);
             FFI_PCC_STATE.store(FFI_PCC_STATE_REJECTED, AtomicOrdering::Release);
+            #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+            refresh_fast_string_pcc_state();
             false
         }
     }
@@ -1426,6 +1434,8 @@ pub(crate) fn mode() -> SafetyLevel {
             MODE_STATE.store(mode_to_u8(level), AtomicOrdering::Release);
             #[cfg(not(test))]
             crate::malloc_abi::refresh_strict_hot_mode();
+            #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+            refresh_fast_string_pcc_state();
             store_thread_local_mode_cache(level);
             level
         }
@@ -1433,6 +1443,8 @@ pub(crate) fn mode() -> SafetyLevel {
             MODE_STATE.store(MODE_STRICT, AtomicOrdering::Release);
             #[cfg(not(test))]
             crate::malloc_abi::refresh_strict_hot_mode();
+            #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+            refresh_fast_string_pcc_state();
             store_thread_local_mode_cache(SafetyLevel::Strict);
             SafetyLevel::Strict
         }
@@ -1440,6 +1452,8 @@ pub(crate) fn mode() -> SafetyLevel {
             MODE_STATE.store(MODE_UNRESOLVED, AtomicOrdering::Release);
             #[cfg(not(test))]
             crate::malloc_abi::refresh_strict_hot_mode();
+            #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+            refresh_fast_string_pcc_state();
             SafetyLevel::Strict
         }
     };
@@ -1911,11 +1925,10 @@ impl PolicyTlsForkGuard {
     }
 }
 
-#[inline]
-pub(crate) fn runtime_policy_tls_access_active() -> bool {
-    if RUNTIME_POLICY_TLS_ACCESS_DEPTH.load(AtomicOrdering::Acquire) != 0
-        && RUNTIME_POLICY_OWNED_TLS.is_accessed_by_current_thread()
-    {
+#[cold]
+#[inline(never)]
+fn runtime_policy_owned_tls_access_active_slow() -> bool {
+    if RUNTIME_POLICY_OWNED_TLS.is_accessed_by_current_thread() {
         return true;
     }
     #[cfg(not(feature = "owned-tls-cache"))]
@@ -1926,6 +1939,12 @@ pub(crate) fn runtime_policy_tls_access_active() -> bool {
     {
         false
     }
+}
+
+#[inline(always)]
+pub(crate) fn runtime_policy_tls_access_active() -> bool {
+    RUNTIME_POLICY_TLS_ACCESS_DEPTH.load(AtomicOrdering::Relaxed) != 0
+        && runtime_policy_owned_tls_access_active_slow()
 }
 
 #[inline]
@@ -2029,6 +2048,14 @@ impl RuntimePolicyTlsAccess {
             if NATIVE_RUNTIME_POLICY_TLS.is_accessed_by_current_thread() {
                 return Err(());
             }
+            struct NativePolicyTlsDepthGuard;
+            impl Drop for NativePolicyTlsDepthGuard {
+                fn drop(&mut self) {
+                    RUNTIME_POLICY_TLS_ACCESS_DEPTH.fetch_sub(1, AtomicOrdering::Release);
+                }
+            }
+            RUNTIME_POLICY_TLS_ACCESS_DEPTH.fetch_add(1, AtomicOrdering::Acquire);
+            let _depth_guard = NativePolicyTlsDepthGuard;
             return Ok(NATIVE_RUNTIME_POLICY_TLS.with(|state| callback(state)));
         }
         HOST_RUNTIME_POLICY_TLS.try_with(callback).map_err(|_| ())
@@ -2687,6 +2714,10 @@ fn set_family_escalated_state(family: ApiFamily, escalated: bool) {
         frankenlibc_membrane::tls_cache::INTEGRITY_SOURCE_ABI_HOT_FAMILIES,
         (updated_mask & INTEGRITY_FAMILIES_MASK) != 0,
     );
+    #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+    if matches!(family, ApiFamily::StringMemory) {
+        refresh_fast_string_pcc_state();
+    }
 }
 
 fn update_cached_hot_hardened_decision(
@@ -4004,9 +4035,55 @@ pub(crate) fn decide_certified_memcmp(
 /// `decision_contract_machine`, and writes `last_pcc_explainability` in a
 /// single `RUNTIME_POLICY_TLS` access without materializing `TraceContext`
 /// or `RuntimeDecision` on the stack.
+/// Single-byte steady-state summary for `try_decide_certified_string_pcc_for_slot`:
+/// `0` = run slow check; `1` = runtime ready + PCC verified + Hardened + math enabled +
+/// StringMemory not escalated; `2` = runtime ready + PCC verified + Strict.
 #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
-#[inline(always)]
-pub(crate) fn try_decide_certified_string_pcc_for_slot(
+static FAST_STRING_PCC_READY: AtomicU8 = AtomicU8::new(0);
+#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+static FAST_ALLOCATOR_PCC_READY: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+const FAST_STRING_PCC_SLOW: u8 = 0;
+#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+const FAST_STRING_PCC_HARDENED: u8 = 1;
+#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+const FAST_STRING_PCC_STRICT: u8 = 2;
+
+#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+fn refresh_fast_string_pcc_state() {
+    let ready =
+        is_runtime_ready() && FFI_PCC_STATE.load(AtomicOrdering::Acquire) == FFI_PCC_STATE_VERIFIED;
+    let mode_raw = MODE_STATE.load(AtomicOrdering::Acquire);
+    let math_on = RUNTIME_MATH_STATE.load(AtomicOrdering::Acquire) == RUNTIME_MATH_ON;
+    let next_string = if !ready {
+        FAST_STRING_PCC_SLOW
+    } else {
+        match mode_raw {
+            MODE_STRICT => FAST_STRING_PCC_STRICT,
+            MODE_HARDENED if math_on && !is_family_escalated(ApiFamily::StringMemory) => {
+                FAST_STRING_PCC_HARDENED
+            }
+            _ => FAST_STRING_PCC_SLOW,
+        }
+    };
+    let next_alloc = if ready
+        && mode_raw == MODE_HARDENED
+        && math_on
+        && !is_family_escalated(ApiFamily::Allocator)
+    {
+        FAST_STRING_PCC_HARDENED
+    } else {
+        FAST_STRING_PCC_SLOW
+    };
+    FAST_STRING_PCC_READY.store(next_string, AtomicOrdering::Release);
+    FAST_ALLOCATOR_PCC_READY.store(next_alloc, AtomicOrdering::Release);
+}
+
+#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[cold]
+#[inline(never)]
+fn try_decide_certified_string_pcc_for_slot_slow(
     slot: crate::malloc_abi::StringMembraneSlot,
     pcc_index: u8,
     requested_bytes: usize,
@@ -4031,6 +4108,7 @@ pub(crate) fn try_decide_certified_string_pcc_for_slot(
     }
     let mode = u8_to_mode(mode_raw);
     if matches!(mode, SafetyLevel::Strict) {
+        refresh_fast_string_pcc_state();
         return Some(mode);
     }
     if runtime_math_disabled() {
@@ -4040,9 +4118,99 @@ pub(crate) fn try_decide_certified_string_pcc_for_slot(
     if is_family_escalated(ApiFamily::StringMemory) {
         return None;
     }
+    refresh_fast_string_pcc_state();
     let packed = (u16::from(mode_raw) << 8) | u16::from(pcc_index);
     slot.record_fast_pcc_decision(packed);
     Some(mode)
+}
+
+#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[inline(always)]
+pub(crate) fn fast_string_pcc_hardened_ready() -> bool {
+    FAST_STRING_PCC_READY.load(AtomicOrdering::Relaxed) == FAST_STRING_PCC_HARDENED
+}
+
+#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[inline(always)]
+pub(crate) fn fast_allocator_pcc_hardened_ready() -> bool {
+    FAST_ALLOCATOR_PCC_READY.load(AtomicOrdering::Relaxed) == FAST_STRING_PCC_HARDENED
+}
+
+#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[inline(always)]
+pub(crate) fn fast_allocator_pcc_packed_hardened(pcc_index: u8) -> u16 {
+    (u16::from(MODE_HARDENED) << 8) | u16::from(pcc_index)
+}
+
+#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[inline(always)]
+pub(crate) fn try_decide_certified_string_pcc_hardened_for_slot(
+    slot: crate::malloc_abi::StringMembraneSlot,
+    pcc_index: u8,
+    requested_bytes: usize,
+    is_write: bool,
+    bloom_negative: bool,
+) -> bool {
+    let Some(cert) = ffi_pcc_certificate_by_index(pcc_index) else {
+        return false;
+    };
+    if !cert.matches_request(
+        ApiFamily::StringMemory,
+        requested_bytes,
+        is_write,
+        bloom_negative,
+    ) {
+        return false;
+    }
+    let packed = (u16::from(MODE_HARDENED) << 8) | u16::from(pcc_index);
+    slot.record_fast_pcc_decision(packed);
+    true
+}
+
+#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[inline(always)]
+pub(crate) fn try_decide_certified_string_pcc_for_slot(
+    slot: crate::malloc_abi::StringMembraneSlot,
+    pcc_index: u8,
+    requested_bytes: usize,
+    is_write: bool,
+    bloom_negative: bool,
+) -> Option<SafetyLevel> {
+    match FAST_STRING_PCC_READY.load(AtomicOrdering::Relaxed) {
+        FAST_STRING_PCC_HARDENED => {
+            let cert = ffi_pcc_certificate_by_index(pcc_index)?;
+            if !cert.matches_request(
+                ApiFamily::StringMemory,
+                requested_bytes,
+                is_write,
+                bloom_negative,
+            ) {
+                return None;
+            }
+            let packed = (u16::from(MODE_HARDENED) << 8) | u16::from(pcc_index);
+            slot.record_fast_pcc_decision(packed);
+            Some(SafetyLevel::Hardened)
+        }
+        FAST_STRING_PCC_STRICT => {
+            let cert = ffi_pcc_certificate_by_index(pcc_index)?;
+            if !cert.matches_request(
+                ApiFamily::StringMemory,
+                requested_bytes,
+                is_write,
+                bloom_negative,
+            ) {
+                return None;
+            }
+            Some(SafetyLevel::Strict)
+        }
+        _ => try_decide_certified_string_pcc_for_slot_slow(
+            slot,
+            pcc_index,
+            requested_bytes,
+            is_write,
+            bloom_negative,
+        ),
+    }
 }
 
 #[inline(always)]
@@ -6087,18 +6255,20 @@ mod tests {
                 failures |= 128;
             }
             #[cfg(not(feature = "owned-tls-cache"))]
-            let protected = NATIVE_RUNTIME_POLICY_TLS.with(|state| {
-                probe
-                    .payload_addr
-                    .store(state as *mut _ as usize, AtomicOrdering::Release);
-                let protected = runtime_policy_tls_reentry_active()
-                    && runtime_policy_tls_access_active()
-                    && RUNTIME_POLICY_TLS.try_with(|_| ()).is_err()
-                    && try_with_runtime_policy_tls(|_| ()).is_none();
-                // Do not short-circuit this real mode/decide call when the
-                // guard predicate is wrong: both protections need evidence.
-                (protected, reentrant_policy_keeps_sampler_idle())
-            });
+            let protected = RUNTIME_POLICY_TLS
+                .try_with(|state| {
+                    probe
+                        .payload_addr
+                        .store(state as *const _ as usize, AtomicOrdering::Release);
+                    let protected = runtime_policy_tls_reentry_active()
+                        && runtime_policy_tls_access_active()
+                        && RUNTIME_POLICY_TLS.try_with(|_| ()).is_err()
+                        && try_with_runtime_policy_tls(|_| ()).is_none();
+                    // Do not short-circuit this real mode/decide call when the
+                    // guard predicate is wrong: both protections need evidence.
+                    (protected, reentrant_policy_keeps_sampler_idle())
+                })
+                .unwrap_or((false, false));
             #[cfg(feature = "owned-tls-cache")]
             let protected = try_with_runtime_policy_tls(|state| {
                 probe

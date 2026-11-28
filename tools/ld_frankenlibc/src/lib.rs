@@ -1,0 +1,1910 @@
+//! Clean-room freestanding ELF64 `PT_INTERP` dynamic linker (`ld-frankenlibc`)
+//! for standalone FrankenLibC processes on Linux `x86_64` and `aarch64`.
+//!
+//! Zero host libc, zero `libgcc_s`, zero `ld-linux`: maps `DT_NEEDED` shared
+//! libraries (e.g. `libfrankenlibc_replace.so`), initializes Variant II (`x86_64`)
+//! or Variant I (`aarch64`) static TLS + TCB + GNU2 `TLSDESC` descriptors,
+//! applies `RELATIVE` / `GLOB_DAT` / `JUMP_SLOT` / `64` / `COPY` / `TPOFF64` /
+//! `TLSDESC` relocations, enforces `PT_GNU_RELRO`, invokes DSO `DT_INIT` /
+//! `DT_INIT_ARRAY` constructors, and transfers control to `AT_ENTRY`.
+
+#![no_std]
+#![no_main]
+#![allow(unsafe_op_in_unsafe_fn)]
+
+use core::arch::naked_asm;
+use core::panic::PanicInfo;
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    sys_exit_group(127)
+}
+
+#[unsafe(no_mangle)]
+#[allow(suspicious_runtime_symbol_definitions)]
+pub unsafe extern "C" fn memcpy(
+    dst: *mut core::ffi::c_void,
+    src: *const core::ffi::c_void,
+    n: usize,
+) -> *mut core::ffi::c_void {
+    let d = dst.cast::<u8>();
+    let s = src.cast::<u8>();
+    let mut i = 0;
+    while i < n {
+        core::ptr::write_volatile(d.add(i), core::ptr::read_volatile(s.add(i)));
+        i += 1;
+    }
+    dst
+}
+
+#[unsafe(no_mangle)]
+#[allow(suspicious_runtime_symbol_definitions)]
+pub unsafe extern "C" fn memmove(
+    dst: *mut core::ffi::c_void,
+    src: *const core::ffi::c_void,
+    n: usize,
+) -> *mut core::ffi::c_void {
+    let d = dst.cast::<u8>();
+    let s = src.cast::<u8>();
+    if (d as usize) < (s as usize) {
+        let mut i = 0;
+        while i < n {
+            core::ptr::write_volatile(d.add(i), core::ptr::read_volatile(s.add(i)));
+            i += 1;
+        }
+    } else {
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            core::ptr::write_volatile(d.add(i), core::ptr::read_volatile(s.add(i)));
+        }
+    }
+    dst
+}
+
+#[unsafe(no_mangle)]
+#[allow(suspicious_runtime_symbol_definitions)]
+pub unsafe extern "C" fn memset(
+    dst: *mut core::ffi::c_void,
+    c: i32,
+    n: usize,
+) -> *mut core::ffi::c_void {
+    let d = dst.cast::<u8>();
+    let b = c as u8;
+    let mut i = 0;
+    while i < n {
+        core::ptr::write_volatile(d.add(i), b);
+        i += 1;
+    }
+    dst
+}
+
+#[unsafe(no_mangle)]
+#[allow(suspicious_runtime_symbol_definitions)]
+pub unsafe extern "C" fn strlen(s: *const core::ffi::c_char) -> usize {
+    let p = s.cast::<u8>();
+    let mut i = 0;
+    while core::ptr::read_volatile(p.add(i)) != 0 {
+        i += 1;
+    }
+    i
+}
+
+#[unsafe(no_mangle)]
+#[allow(suspicious_runtime_symbol_definitions)]
+pub unsafe extern "C" fn memcmp(
+    a: *const core::ffi::c_void,
+    b: *const core::ffi::c_void,
+    n: usize,
+) -> i32 {
+    let pa = a.cast::<u8>();
+    let pb = b.cast::<u8>();
+    let mut i = 0;
+    while i < n {
+        let x = core::ptr::read_volatile(pa.add(i));
+        let y = core::ptr::read_volatile(pb.add(i));
+        if x != y {
+            return (x as i32) - (y as i32);
+        }
+        i += 1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+#[allow(suspicious_runtime_symbol_definitions)]
+pub unsafe extern "C" fn bcmp(
+    a: *const core::ffi::c_void,
+    b: *const core::ffi::c_void,
+    n: usize,
+) -> i32 {
+    memcmp(a, b, n)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_eh_personality() {}
+
+// ---------------------------------------------------------------------------
+// ELF64 constants & structures
+// ---------------------------------------------------------------------------
+
+const EI_MAG0: u8 = 0x7f;
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_PHDR: u32 = 6;
+const PT_TLS: u32 = 7;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
+
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+
+const DT_NULL: i64 = 0;
+const DT_NEEDED: i64 = 1;
+const DT_PLTRELSZ: i64 = 2;
+const DT_HASH: i64 = 4;
+const DT_STRTAB: i64 = 5;
+const DT_SYMTAB: i64 = 6;
+const DT_RELA: i64 = 7;
+const DT_RELASZ: i64 = 8;
+const DT_INIT: i64 = 12;
+const DT_RPATH: i64 = 15;
+const DT_JMPREL: i64 = 23;
+const DT_INIT_ARRAY: i64 = 25;
+const DT_INIT_ARRAYSZ: i64 = 27;
+const DT_RUNPATH: i64 = 29;
+const DT_GNU_HASH: i64 = 0x6fff_fef5;
+
+const AT_NULL: usize = 0;
+const AT_PHDR: usize = 3;
+const AT_PHENT: usize = 4;
+const AT_PHNUM: usize = 5;
+const AT_PAGESZ: usize = 6;
+const AT_BASE: usize = 7;
+const AT_ENTRY: usize = 9;
+const AT_RANDOM: usize = 25;
+
+const AT_FDCWD: isize = -100;
+const O_RDONLY: usize = 0;
+const O_CLOEXEC: usize = 0x80000;
+
+const PROT_NONE: usize = 0;
+const PROT_READ: usize = 1;
+const PROT_WRITE: usize = 2;
+const PROT_EXEC: usize = 4;
+
+const MAP_PRIVATE: usize = 0x02;
+const MAP_FIXED: usize = 0x10;
+const MAP_ANONYMOUS: usize = 0x20;
+
+const STB_LOCAL: u8 = 0;
+const STB_WEAK: u8 = 2;
+const SHN_UNDEF: u16 = 0;
+const SHN_ABS: u16 = 0xfff1;
+
+#[cfg(target_arch = "x86_64")]
+mod arch_reloc {
+    pub const R_NONE: u32 = 0;
+    pub const R_ABS64: u32 = 1;
+    pub const R_COPY: u32 = 5;
+    pub const R_GLOB_DAT: u32 = 6;
+    pub const R_JUMP_SLOT: u32 = 7;
+    pub const R_RELATIVE: u32 = 8;
+    pub const R_DTPMOD64: u32 = 16;
+    pub const R_DTPOFF64: u32 = 17;
+    pub const R_TPOFF64: u32 = 18;
+    pub const R_TLSDESC: u32 = 36;
+    pub const R_IRELATIVE: u32 = 37;
+    pub const ARCH_SET_FS: usize = 0x1002;
+}
+
+#[cfg(target_arch = "aarch64")]
+mod arch_reloc {
+    pub const R_NONE: u32 = 0;
+    pub const R_ABS64: u32 = 257;
+    pub const R_COPY: u32 = 1024;
+    pub const R_GLOB_DAT: u32 = 1025;
+    pub const R_JUMP_SLOT: u32 = 1026;
+    pub const R_RELATIVE: u32 = 1027;
+    pub const R_DTPMOD64: u32 = 1028;
+    pub const R_DTPOFF64: u32 = 1029;
+    pub const R_TPOFF64: u32 = 1030;
+    pub const R_TLSDESC: u32 = 1031;
+    pub const R_IRELATIVE: u32 = 1032;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Ehdr {
+    e_ident: [u8; 16],
+    e_type: u16,
+    e_machine: u16,
+    e_version: u32,
+    e_entry: u64,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_flags: u32,
+    e_ehsize: u16,
+    e_phentsize: u16,
+    e_phnum: u16,
+    e_shentsize: u16,
+    e_shnum: u16,
+    e_shstrndx: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Phdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Dyn {
+    d_tag: i64,
+    d_val: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Sym {
+    st_name: u32,
+    st_info: u8,
+    st_other: u8,
+    st_shndx: u16,
+    st_value: u64,
+    st_size: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Rela {
+    r_offset: u64,
+    r_info: u64,
+    r_addend: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Raw Linux syscalls
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn syscall1(nr: usize, a1: usize) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "syscall",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        out("rcx") _,
+        out("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn syscall2(nr: usize, a1: usize, a2: usize) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "syscall",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        out("rcx") _,
+        out("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "syscall",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        out("rcx") _,
+        out("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn syscall4(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "syscall",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        out("rcx") _,
+        out("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn syscall6(
+    nr: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "syscall",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        in("r8") a5,
+        in("r9") a6,
+        out("rcx") _,
+        out("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn syscall1(nr: usize, a1: usize) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "svc #0",
+        in("x8") nr,
+        inlateout("x0") a1 => ret,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "svc #0",
+        in("x8") nr,
+        inlateout("x0") a1 => ret,
+        in("x1") a2,
+        in("x2") a3,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn syscall4(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "svc #0",
+        in("x8") nr,
+        inlateout("x0") a1 => ret,
+        in("x1") a2,
+        in("x2") a3,
+        in("x3") a4,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn syscall6(
+    nr: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "svc #0",
+        in("x8") nr,
+        inlateout("x0") a1 => ret,
+        in("x1") a2,
+        in("x2") a3,
+        in("x3") a4,
+        in("x4") a5,
+        in("x5") a6,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
+mod sysnr {
+    pub const READ: usize = 0;
+    pub const WRITE: usize = 1;
+    pub const CLOSE: usize = 3;
+    pub const MMAP: usize = 9;
+    pub const MPROTECT: usize = 10;
+    pub const ARCH_PRCTL: usize = 158;
+    pub const EXIT_GROUP: usize = 231;
+    pub const OPENAT: usize = 257;
+    pub const READLINKAT: usize = 267;
+}
+
+#[cfg(target_arch = "aarch64")]
+mod sysnr {
+    pub const OPENAT: usize = 56;
+    pub const CLOSE: usize = 57;
+    pub const READ: usize = 63;
+    pub const WRITE: usize = 64;
+    pub const READLINKAT: usize = 78;
+    pub const EXIT_GROUP: usize = 94;
+    pub const MMAP: usize = 222;
+    pub const MPROTECT: usize = 226;
+}
+
+fn sys_exit_group(code: usize) -> ! {
+    unsafe {
+        let _ = syscall1(sysnr::EXIT_GROUP, code);
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn sys_write_stderr(msg: &[u8]) {
+    unsafe {
+        let _ = syscall3(sysnr::WRITE, 2, msg.as_ptr() as usize, msg.len());
+    }
+}
+
+fn fail(msg: &[u8]) -> ! {
+    sys_write_stderr(b"ld-frankenlibc: ");
+    sys_write_stderr(msg);
+    sys_write_stderr(b"\n");
+    sys_exit_group(127)
+}
+
+unsafe fn sys_openat(path: *const u8) -> isize {
+    syscall4(
+        sysnr::OPENAT,
+        AT_FDCWD as usize,
+        path as usize,
+        O_RDONLY | O_CLOEXEC,
+        0,
+    )
+}
+
+unsafe fn sys_close(fd: isize) {
+    let _ = syscall1(sysnr::CLOSE, fd as usize);
+}
+
+unsafe fn sys_read_all(fd: isize, mut dst: *mut u8, mut len: usize) -> bool {
+    while len > 0 {
+        let n = syscall3(sysnr::READ, fd as usize, dst as usize, len);
+        if n <= 0 {
+            return false;
+        }
+        let got = n as usize;
+        dst = dst.add(got);
+        len -= got;
+    }
+    true
+}
+
+unsafe fn sys_mmap(
+    addr: usize,
+    len: usize,
+    prot: usize,
+    flags: usize,
+    fd: isize,
+    off: usize,
+) -> isize {
+    syscall6(sysnr::MMAP, addr, len, prot, flags, fd as usize, off)
+}
+
+unsafe fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
+    syscall3(sysnr::MPROTECT, addr, len, prot)
+}
+
+unsafe fn sys_readlink_exe(buf: &mut [u8]) -> usize {
+    static PROC_SELF_EXE: &[u8] = b"/proc/self/exe\0";
+    let n = syscall4(
+        sysnr::READLINKAT,
+        AT_FDCWD as usize,
+        PROC_SELF_EXE.as_ptr() as usize,
+        buf.as_mut_ptr() as usize,
+        buf.len(),
+    );
+    if n > 0 { n as usize } else { 0 }
+}
+
+unsafe fn install_thread_pointer(tp: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if syscall2(sysnr::ARCH_PRCTL, arch_reloc::ARCH_SET_FS, tp) != 0 {
+            fail(b"arch_prctl(ARCH_SET_FS) failed");
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        core::arch::asm!("msr tpidr_el0, {}", in(reg) tp, options(nostack, preserves_flags));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint & static-TLS GNU2 TLSDESC resolver
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _start() -> ! {
+    naked_asm!(
+        "mov rdi, rsp",
+        "mov rbp, rsp",
+        "and rsp, -16",
+        "call {entry}",
+        "mov rsp, rbp",
+        "xor edx, edx",
+        "xor ebp, ebp",
+        "jmp rax",
+        entry = sym ld_bootstrap,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _start() -> ! {
+    naked_asm!(
+        "mov x0, sp",
+        "mov x19, sp",
+        "bl {entry}",
+        "mov x16, x0",
+        "mov sp, x19",
+        "mov x0, #0",
+        "mov x29, #0",
+        "br x16",
+        entry = sym ld_bootstrap,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn tlsdesc_static_resolver() {
+    naked_asm!("mov rax, [rax + 8]", "ret");
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn tlsdesc_static_resolver() {
+    naked_asm!("ldr x0, [x0, #8]", "ret");
+}
+
+// ---------------------------------------------------------------------------
+// Freestanding byte/string helpers (avoid relying on compiler memset/memcpy)
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+unsafe fn mem_zero(dst: *mut u8, len: usize) {
+    let mut i = 0;
+    while i < len {
+        core::ptr::write_volatile(dst.add(i), 0);
+        i += 1;
+    }
+}
+
+#[inline(always)]
+unsafe fn mem_copy(dst: *mut u8, src: *const u8, len: usize) {
+    let mut i = 0;
+    while i < len {
+        core::ptr::write_volatile(dst.add(i), core::ptr::read_volatile(src.add(i)));
+        i += 1;
+    }
+}
+
+#[inline(always)]
+unsafe fn cstr_len(s: *const u8) -> usize {
+    let mut n = 0;
+    while *s.add(n) != 0 {
+        n += 1;
+    }
+    n
+}
+
+#[inline(always)]
+unsafe fn cstr_eq_bytes(cstr: *const u8, bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if *cstr.add(i) != bytes[i] {
+            return false;
+        }
+        i += 1;
+    }
+    *cstr.add(bytes.len()) == 0
+}
+
+#[inline(always)]
+fn align_down(v: usize, a: usize) -> usize {
+    v & !(a - 1)
+}
+
+#[inline(always)]
+fn align_up(v: usize, a: usize) -> usize {
+    (v + (a - 1)) & !(a - 1)
+}
+
+#[inline(always)]
+fn pf_to_prot(flags: u32) -> usize {
+    let mut prot = PROT_NONE;
+    if flags & PF_R != 0 {
+        prot |= PROT_READ;
+    }
+    if flags & PF_W != 0 {
+        prot |= PROT_WRITE;
+    }
+    if flags & PF_X != 0 {
+        prot |= PROT_EXEC;
+    }
+    prot
+}
+
+// ---------------------------------------------------------------------------
+// Loaded object descriptor
+// ---------------------------------------------------------------------------
+
+const MAX_OBJECTS: usize = 32;
+const MAX_NEEDED_PER_OBJ: usize = 32;
+const MAX_PATH_BUF: usize = 512;
+
+#[derive(Clone, Copy)]
+struct LoadedObj {
+    active: bool,
+    is_main: bool,
+    base: usize,
+    dyn_ptr: *const Elf64Dyn,
+    symtab: *const Elf64Sym,
+    strtab: *const u8,
+    gnu_hash: *const u32,
+    sysv_hash: *const u32,
+    rela: *const Elf64Rela,
+    rela_count: usize,
+    jmprel: *const Elf64Rela,
+    jmprel_count: usize,
+    init_fn: usize,
+    init_array: *const usize,
+    init_array_count: usize,
+    rpath_off: usize,
+    runpath_off: usize,
+    needed_offs: [usize; MAX_NEEDED_PER_OBJ],
+    needed_count: usize,
+    relro_start: usize,
+    relro_len: usize,
+    tls_vaddr: usize,
+    tls_p_vaddr: usize,
+    tls_filesz: usize,
+    tls_memsz: usize,
+    tls_align: usize,
+    tls_modid: usize,
+    tls_tp_offset: isize,
+    name_buf: [u8; 128],
+    name_len: usize,
+}
+
+impl LoadedObj {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            is_main: false,
+            base: 0,
+            dyn_ptr: core::ptr::null(),
+            symtab: core::ptr::null(),
+            strtab: core::ptr::null(),
+            gnu_hash: core::ptr::null(),
+            sysv_hash: core::ptr::null(),
+            rela: core::ptr::null(),
+            rela_count: 0,
+            jmprel: core::ptr::null(),
+            jmprel_count: 0,
+            init_fn: 0,
+            init_array: core::ptr::null(),
+            init_array_count: 0,
+            rpath_off: usize::MAX,
+            runpath_off: usize::MAX,
+            needed_offs: [0; MAX_NEEDED_PER_OBJ],
+            needed_count: 0,
+            relro_start: 0,
+            relro_len: 0,
+            tls_vaddr: 0,
+            tls_p_vaddr: 0,
+            tls_filesz: 0,
+            tls_memsz: 0,
+            tls_align: 1,
+            tls_modid: 0,
+            tls_tp_offset: 0,
+            name_buf: [0; 128],
+            name_len: 0,
+        }
+    }
+
+    unsafe fn parse_dynamic(&mut self) {
+        if self.dyn_ptr.is_null() {
+            return;
+        }
+        let mut p = self.dyn_ptr;
+        loop {
+            let d = *p;
+            if d.d_tag == DT_NULL {
+                break;
+            }
+            let val = d.d_val as usize;
+            match d.d_tag {
+                DT_NEEDED => {
+                    if self.needed_count < MAX_NEEDED_PER_OBJ {
+                        self.needed_offs[self.needed_count] = val;
+                        self.needed_count += 1;
+                    }
+                }
+                DT_SYMTAB => self.symtab = (self.base.wrapping_add(val)) as *const Elf64Sym,
+                DT_STRTAB => self.strtab = (self.base.wrapping_add(val)) as *const u8,
+                DT_GNU_HASH => self.gnu_hash = (self.base.wrapping_add(val)) as *const u32,
+                DT_HASH => self.sysv_hash = (self.base.wrapping_add(val)) as *const u32,
+                DT_RELA => self.rela = (self.base.wrapping_add(val)) as *const Elf64Rela,
+                DT_RELASZ => self.rela_count = val / core::mem::size_of::<Elf64Rela>(),
+                DT_JMPREL => self.jmprel = (self.base.wrapping_add(val)) as *const Elf64Rela,
+                DT_PLTRELSZ => self.jmprel_count = val / core::mem::size_of::<Elf64Rela>(),
+                DT_INIT => {
+                    if val != 0 {
+                        self.init_fn = self.base.wrapping_add(val);
+                    }
+                }
+                DT_INIT_ARRAY => {
+                    if val != 0 {
+                        self.init_array = (self.base.wrapping_add(val)) as *const usize;
+                    }
+                }
+                DT_INIT_ARRAYSZ => self.init_array_count = val / core::mem::size_of::<usize>(),
+                DT_RPATH => self.rpath_off = val,
+                DT_RUNPATH => self.runpath_off = val,
+                _ => {}
+            }
+            p = p.add(1);
+        }
+    }
+
+    fn set_name(&mut self, name: &[u8]) {
+        let mut start = 0;
+        let mut i = 0;
+        while i < name.len() {
+            if name[i] == b'/' {
+                start = i + 1;
+            }
+            i += 1;
+        }
+        let base = &name[start..];
+        let n = if base.len() < self.name_buf.len() {
+            base.len()
+        } else {
+            self.name_buf.len()
+        };
+        let mut j = 0;
+        while j < n {
+            self.name_buf[j] = base[j];
+            j += 1;
+        }
+        self.name_len = n;
+    }
+
+    fn matches_name(&self, name: &[u8]) -> bool {
+        let mut start = 0;
+        let mut i = 0;
+        while i < name.len() {
+            if name[i] == b'/' {
+                start = i + 1;
+            }
+            i += 1;
+        }
+        let base = &name[start..];
+        if base.len() != self.name_len {
+            return false;
+        }
+        let mut j = 0;
+        while j < base.len() {
+            if self.name_buf[j] != base[j] {
+                return false;
+            }
+            j += 1;
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 0: Self-relocation of ld-frankenlibc itself
+// ---------------------------------------------------------------------------
+
+unsafe fn self_relocate(at_base: usize) {
+    if at_base == 0 {
+        return;
+    }
+    let ehdr = &*(at_base as *const Elf64Ehdr);
+    if ehdr.e_ident[0] != EI_MAG0
+        || ehdr.e_ident[1] != b'E'
+        || ehdr.e_ident[2] != b'L'
+        || ehdr.e_ident[3] != b'F'
+    {
+        return;
+    }
+    let phdrs = (at_base + ehdr.e_phoff as usize) as *const Elf64Phdr;
+    let mut dyn_ptr: *const Elf64Dyn = core::ptr::null();
+    let mut i = 0usize;
+    while i < ehdr.e_phnum as usize {
+        let ph = *phdrs.add(i);
+        if ph.p_type == PT_DYNAMIC {
+            dyn_ptr = (at_base + ph.p_vaddr as usize) as *const Elf64Dyn;
+            break;
+        }
+        i += 1;
+    }
+    if dyn_ptr.is_null() {
+        return;
+    }
+    let mut rela: *const Elf64Rela = core::ptr::null();
+    let mut relasz = 0usize;
+    let mut p = dyn_ptr;
+    loop {
+        let d = *p;
+        if d.d_tag == DT_NULL {
+            break;
+        }
+        if d.d_tag == DT_RELA {
+            rela = (at_base + d.d_val as usize) as *const Elf64Rela;
+        } else if d.d_tag == DT_RELASZ {
+            relasz = d.d_val as usize;
+        }
+        p = p.add(1);
+    }
+    if rela.is_null() {
+        return;
+    }
+    let count = relasz / core::mem::size_of::<Elf64Rela>();
+    let mut r = 0usize;
+    while r < count {
+        let ent = *rela.add(r);
+        let rtype = (ent.r_info & 0xffff_ffff) as u32;
+        if rtype == arch_reloc::R_RELATIVE {
+            let target = (at_base + ent.r_offset as usize) as *mut usize;
+            *target = (at_base as isize).wrapping_add(ent.r_addend as isize) as usize;
+        }
+        r += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ELF symbol lookup (O(1) DT_GNU_HASH + DT_HASH)
+// ---------------------------------------------------------------------------
+
+fn gnu_hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 5381;
+    let mut i = 0;
+    while i < name.len() {
+        h = h.wrapping_mul(33).wrapping_add(name[i] as u32);
+        i += 1;
+    }
+    h
+}
+
+fn sysv_hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 0;
+    let mut i = 0;
+    while i < name.len() {
+        h = (h << 4).wrapping_add(name[i] as u32);
+        let g = h & 0xf000_0000;
+        if g != 0 {
+            h ^= g >> 24;
+        }
+        h &= !g;
+        i += 1;
+    }
+    h
+}
+
+unsafe fn lookup_in_obj_raw(obj: &LoadedObj, name: &[u8]) -> Option<(usize, usize, u8)> {
+    if obj.symtab.is_null() || obj.strtab.is_null() {
+        return None;
+    }
+    if !obj.gnu_hash.is_null() {
+        let nbuckets = *obj.gnu_hash.add(0) as usize;
+        let symoffset = *obj.gnu_hash.add(1) as usize;
+        let bloom_size = *obj.gnu_hash.add(2) as usize;
+        if nbuckets > 0 {
+            let buckets = (obj.gnu_hash as *const u8).add(16 + bloom_size * 8) as *const u32;
+            let chains = buckets.add(nbuckets);
+            let h = gnu_hash(name);
+            let mut idx = *buckets.add((h as usize) % nbuckets) as usize;
+            if idx == 0 || idx < symoffset {
+                return None;
+            }
+            loop {
+                let chain = *chains.add(idx - symoffset);
+                if (chain | 1) == (h | 1) {
+                    let sym = *obj.symtab.add(idx);
+                    let bind = sym.st_info >> 4;
+                    if sym.st_shndx != SHN_UNDEF
+                        && bind != STB_LOCAL
+                        && cstr_eq_bytes(obj.strtab.add(sym.st_name as usize), name)
+                    {
+                        return Some((sym.st_value as usize, sym.st_size as usize, bind));
+                    }
+                }
+                if chain & 1 != 0 {
+                    break;
+                }
+                idx += 1;
+            }
+            return None;
+        }
+    }
+    if !obj.sysv_hash.is_null() {
+        let nbucket = *obj.sysv_hash.add(0) as usize;
+        let nchain = *obj.sysv_hash.add(1) as usize;
+        if nbucket > 0 && nchain > 0 {
+            let buckets = obj.sysv_hash.add(2);
+            let chains = buckets.add(nbucket);
+            let h = sysv_hash(name);
+            let mut idx = *buckets.add((h as usize) % nbucket) as usize;
+            let mut guard = 0usize;
+            while idx != 0 && idx < nchain && guard < 4096 {
+                let sym = *obj.symtab.add(idx);
+                let bind = sym.st_info >> 4;
+                if sym.st_shndx != SHN_UNDEF
+                    && bind != STB_LOCAL
+                    && cstr_eq_bytes(obj.strtab.add(sym.st_name as usize), name)
+                {
+                    return Some((sym.st_value as usize, sym.st_size as usize, bind));
+                }
+                idx = *chains.add(idx) as usize;
+                guard += 1;
+            }
+        }
+    }
+    None
+}
+
+unsafe fn lookup_global_with_obj(
+    objs: &[LoadedObj; MAX_OBJECTS],
+    count: usize,
+    name: &[u8],
+    skip_main: bool,
+) -> Option<(usize, usize, usize)> {
+    let mut weak_hit: Option<(usize, usize, usize)> = None;
+    let mut i = 0;
+    while i < count {
+        if objs[i].active && !(skip_main && objs[i].is_main) {
+            if let Some((st_val, size, bind)) = lookup_in_obj_raw(&objs[i], name) {
+                if bind != STB_WEAK {
+                    return Some((i, st_val, size));
+                }
+                if weak_hit.is_none() {
+                    weak_hit = Some((i, st_val, size));
+                }
+            }
+        }
+        i += 1;
+    }
+    weak_hit
+}
+
+unsafe fn lookup_global(
+    objs: &[LoadedObj; MAX_OBJECTS],
+    count: usize,
+    name: &[u8],
+    skip_main: bool,
+) -> Option<(usize, usize)> {
+    lookup_global_with_obj(objs, count, name, skip_main)
+        .map(|(idx, st_val, size)| (objs[idx].base.wrapping_add(st_val), size))
+}
+
+// ---------------------------------------------------------------------------
+// Path resolution & DSO mapping
+// ---------------------------------------------------------------------------
+
+unsafe fn try_open_in_search_list(list: &[u8], soname: &[u8], origin: &[u8]) -> isize {
+    let mut buf = [0u8; MAX_PATH_BUF];
+    let mut pos = 0usize;
+    while pos <= list.len() {
+        let start = pos;
+        while pos < list.len() && list[pos] != b':' {
+            pos += 1;
+        }
+        let dir = &list[start..pos];
+        pos += 1;
+        if dir.is_empty() {
+            continue;
+        }
+        let mut out = 0usize;
+        let mut d = 0usize;
+        let mut overflow = false;
+        while d < dir.len() {
+            if d + 7 <= dir.len()
+                && dir[d] == b'$'
+                && dir[d + 1] == b'O'
+                && dir[d + 2] == b'R'
+                && dir[d + 3] == b'I'
+                && dir[d + 4] == b'G'
+                && dir[d + 5] == b'I'
+                && dir[d + 6] == b'N'
+            {
+                if out + origin.len() >= MAX_PATH_BUF - 2 {
+                    overflow = true;
+                    break;
+                }
+                let mut k = 0;
+                while k < origin.len() {
+                    buf[out] = origin[k];
+                    out += 1;
+                    k += 1;
+                }
+                d += 7;
+            } else {
+                if out + 1 >= MAX_PATH_BUF - 2 {
+                    overflow = true;
+                    break;
+                }
+                buf[out] = dir[d];
+                out += 1;
+                d += 1;
+            }
+        }
+        if overflow {
+            continue;
+        }
+        if out > 0 && buf[out - 1] != b'/' {
+            buf[out] = b'/';
+            out += 1;
+        }
+        if out + soname.len() + 1 >= MAX_PATH_BUF {
+            continue;
+        }
+        let mut k = 0;
+        while k < soname.len() {
+            buf[out] = soname[k];
+            out += 1;
+            k += 1;
+        }
+        buf[out] = 0;
+        let fd = sys_openat(buf.as_ptr());
+        if fd >= 0 {
+            return fd;
+        }
+    }
+    -1
+}
+
+unsafe fn open_needed(
+    soname: &[u8],
+    ld_library_path: &[u8],
+    rpath: &[u8],
+    runpath: &[u8],
+    origin: &[u8],
+) -> isize {
+    let mut has_slash = false;
+    let mut i = 0;
+    while i < soname.len() {
+        if soname[i] == b'/' {
+            has_slash = true;
+            break;
+        }
+        i += 1;
+    }
+    if has_slash {
+        let mut buf = [0u8; MAX_PATH_BUF];
+        if soname.len() + 1 < MAX_PATH_BUF {
+            let mut k = 0;
+            while k < soname.len() {
+                buf[k] = soname[k];
+                k += 1;
+            }
+            buf[soname.len()] = 0;
+            let fd = sys_openat(buf.as_ptr());
+            if fd >= 0 {
+                return fd;
+            }
+        }
+        // Fallback: look up by basename in LD_LIBRARY_PATH / RUNPATH (e.g.
+        // when a test probe recorded a build-dir path in DT_NEEDED).
+        let mut base_start = 0;
+        let mut j = 0;
+        while j < soname.len() {
+            if soname[j] == b'/' {
+                base_start = j + 1;
+            }
+            j += 1;
+        }
+        let base_name = &soname[base_start..];
+        if !ld_library_path.is_empty() {
+            let fd = try_open_in_search_list(ld_library_path, base_name, origin);
+            if fd >= 0 {
+                return fd;
+            }
+        }
+        if !runpath.is_empty() {
+            let fd = try_open_in_search_list(runpath, base_name, origin);
+            if fd >= 0 {
+                return fd;
+            }
+        }
+        return -1;
+    }
+
+    if runpath.is_empty() && !rpath.is_empty() {
+        let fd = try_open_in_search_list(rpath, soname, origin);
+        if fd >= 0 {
+            return fd;
+        }
+    }
+    if !ld_library_path.is_empty() {
+        let fd = try_open_in_search_list(ld_library_path, soname, origin);
+        if fd >= 0 {
+            return fd;
+        }
+    }
+    if !runpath.is_empty() {
+        let fd = try_open_in_search_list(runpath, soname, origin);
+        if fd >= 0 {
+            return fd;
+        }
+    }
+    let fd = try_open_in_search_list(b"/usr/lib/frankenlibc:/lib/frankenlibc", soname, origin);
+    if fd >= 0 {
+        return fd;
+    }
+    -1
+}
+
+unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedObj {
+    let mut hdr_buf = [0u8; 4096];
+    if !sys_read_all(fd, hdr_buf.as_mut_ptr(), core::mem::size_of::<Elf64Ehdr>()) {
+        fail(b"short ELF header read");
+    }
+    let ehdr = *(hdr_buf.as_ptr() as *const Elf64Ehdr);
+    if ehdr.e_ident[0] != EI_MAG0
+        || ehdr.e_ident[1] != b'E'
+        || ehdr.e_ident[2] != b'L'
+        || ehdr.e_ident[3] != b'F'
+    {
+        fail(b"bad ELF magic in DSO");
+    }
+    let ph_end = ehdr.e_phoff as usize + (ehdr.e_phnum as usize) * (ehdr.e_phentsize as usize);
+    if ph_end > hdr_buf.len() || ehdr.e_phentsize as usize != core::mem::size_of::<Elf64Phdr>() {
+        fail(b"unsupported phdr table size");
+    }
+    let already = core::mem::size_of::<Elf64Ehdr>();
+    if ph_end > already && !sys_read_all(fd, hdr_buf.as_mut_ptr().add(already), ph_end - already) {
+        fail(b"short ELF phdr read");
+    }
+
+    let phdrs = hdr_buf.as_ptr().add(ehdr.e_phoff as usize) as *const Elf64Phdr;
+    let phnum = ehdr.e_phnum as usize;
+
+    let mut min_vaddr = usize::MAX;
+    let mut max_vaddr = 0usize;
+    let mut i = 0;
+    while i < phnum {
+        let ph = *phdrs.add(i);
+        if ph.p_type == PT_LOAD && ph.p_memsz > 0 {
+            let lo = align_down(ph.p_vaddr as usize, page_size);
+            let hi = align_up((ph.p_vaddr + ph.p_memsz) as usize, page_size);
+            if lo < min_vaddr {
+                min_vaddr = lo;
+            }
+            if hi > max_vaddr {
+                max_vaddr = hi;
+            }
+        }
+        i += 1;
+    }
+    if min_vaddr >= max_vaddr {
+        fail(b"DSO has no PT_LOAD segments");
+    }
+
+    let span = max_vaddr - min_vaddr;
+    let res = sys_mmap(0, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if res < 0 {
+        fail(b"mmap reservation failed");
+    }
+    let base = (res as usize).wrapping_sub(min_vaddr);
+
+    let mut obj = LoadedObj::empty();
+    obj.active = true;
+    obj.base = base;
+    obj.set_name(soname);
+
+    let mut idx = 0;
+    while idx < phnum {
+        let ph = *phdrs.add(idx);
+        match ph.p_type {
+            PT_LOAD if ph.p_memsz > 0 => {
+                let seg_page = align_down(ph.p_vaddr as usize, page_size);
+                let off_page = align_down(ph.p_offset as usize, page_size);
+                let delta = (ph.p_vaddr as usize) - seg_page;
+                let file_map_len = align_up((ph.p_filesz as usize) + delta, page_size);
+                let mem_map_len = align_up((ph.p_memsz as usize) + delta, page_size);
+                let prot = pf_to_prot(ph.p_flags);
+                if file_map_len > 0 {
+                    let mapped = sys_mmap(
+                        base + seg_page,
+                        file_map_len,
+                        prot,
+                        MAP_PRIVATE | MAP_FIXED,
+                        fd,
+                        off_page,
+                    );
+                    if mapped < 0 {
+                        fail(b"mmap PT_LOAD failed");
+                    }
+                }
+                if ph.p_memsz > ph.p_filesz {
+                    let bss_start = base + (ph.p_vaddr as usize) + (ph.p_filesz as usize);
+                    let file_end = base + seg_page + file_map_len;
+                    let mem_end = base + (ph.p_vaddr as usize) + (ph.p_memsz as usize);
+                    let tail_end = if mem_end < file_end {
+                        mem_end
+                    } else {
+                        file_end
+                    };
+                    if tail_end > bss_start {
+                        mem_zero(bss_start as *mut u8, tail_end - bss_start);
+                    }
+                    if mem_map_len > file_map_len {
+                        let extra = sys_mmap(
+                            base + seg_page + file_map_len,
+                            mem_map_len - file_map_len,
+                            prot,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                            -1,
+                            0,
+                        );
+                        if extra < 0 {
+                            fail(b"mmap BSS pages failed");
+                        }
+                    }
+                }
+            }
+            PT_DYNAMIC => {
+                obj.dyn_ptr = (base + ph.p_vaddr as usize) as *const Elf64Dyn;
+            }
+            PT_GNU_RELRO => {
+                obj.relro_start = base + ph.p_vaddr as usize;
+                obj.relro_len = ph.p_memsz as usize;
+            }
+            PT_TLS => {
+                obj.tls_vaddr = base + ph.p_vaddr as usize;
+                obj.tls_p_vaddr = ph.p_vaddr as usize;
+                obj.tls_filesz = ph.p_filesz as usize;
+                obj.tls_memsz = ph.p_memsz as usize;
+                obj.tls_align = if ph.p_align > 1 {
+                    ph.p_align as usize
+                } else {
+                    1
+                };
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    obj.parse_dynamic();
+    obj
+}
+
+// ---------------------------------------------------------------------------
+// Static TLS + TCB setup
+// ---------------------------------------------------------------------------
+
+unsafe fn setup_initial_tls(
+    objs: &mut [LoadedObj; MAX_OBJECTS],
+    count: usize,
+    at_random: usize,
+    page_size: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Variant II (x86_64): static TLS modules sit BELOW the TCB (%fs:0).
+        // Module 0 (main executable) sits closest to %fs:0, followed downward
+        // by loaded DSOs in load order (matching glibc ld.so and pthread_abi.rs).
+        let mut cursor = 0usize;
+        let mut max_align = 64usize;
+        let mut next_modid = 1usize;
+        let mut i = 0;
+        while i < count {
+            if objs[i].active && objs[i].tls_memsz > 0 {
+                let a = if objs[i].tls_align > 1 {
+                    objs[i].tls_align
+                } else {
+                    1
+                };
+                if a > max_align {
+                    max_align = a;
+                }
+                let p_mod = objs[i].tls_p_vaddr & (a - 1);
+                cursor = align_up(cursor + objs[i].tls_memsz + p_mod, a) - p_mod;
+                objs[i].tls_modid = next_modid;
+                objs[i].tls_tp_offset = -(cursor as isize);
+                next_modid += 1;
+            }
+            i += 1;
+        }
+        let tls_total = align_up(cursor, max_align);
+        let tcb_bytes = 256usize; // self(0), dtv(8), stack_guard(0x28), pointer_guard(0x30)
+        let dtv_entries = next_modid + 2; // slot 0 = generation, 1..next_modid = static modules
+        let dtv_bytes = dtv_entries * 2 * core::mem::size_of::<usize>();
+        let alloc_size = align_up(tls_total + tcb_bytes + dtv_bytes + max_align, page_size);
+        let mem = sys_mmap(
+            0,
+            alloc_size,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if mem < 0 {
+            fail(b"mmap TLS/TCB failed");
+        }
+        let tcb = align_up((mem as usize) + tls_total, max_align);
+        let dtv = (tcb + tcb_bytes) as *mut usize;
+        *dtv = 1; // generation = 1
+        // Copy .tdata initializers and populate static DTV entries
+        let mut j = 0;
+        while j < count {
+            if objs[j].active && objs[j].tls_memsz > 0 {
+                let block_addr = (tcb as isize + objs[j].tls_tp_offset) as usize;
+                if objs[j].tls_filesz > 0 {
+                    mem_copy(
+                        block_addr as *mut u8,
+                        objs[j].tls_vaddr as *const u8,
+                        objs[j].tls_filesz,
+                    );
+                }
+                let mid = objs[j].tls_modid;
+                if mid > 0 && mid < dtv_entries {
+                    *dtv.add(mid * 2) = block_addr;
+                    *dtv.add(mid * 2 + 1) = 0;
+                }
+            }
+            j += 1;
+        }
+        // Populate TCB header: self(0), dtv(+8), stack guard(+0x28), pointer guard(+0x30)
+        *(tcb as *mut usize) = tcb;
+        *((tcb + 8) as *mut usize) = dtv as usize;
+        if at_random != 0 {
+            let r = at_random as *const u64;
+            *((tcb + 0x28) as *mut u64) = core::ptr::read_unaligned(r) & !0xffu64;
+            *((tcb + 0x30) as *mut u64) = core::ptr::read_unaligned(r.add(1));
+        } else {
+            *((tcb + 0x28) as *mut u64) = 0x595a_4b3c_2d1e_0f00u64;
+            *((tcb + 0x30) as *mut u64) = 0x6a7b_8c9d_ae1f_2345u64;
+        }
+        install_thread_pointer(tcb);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Variant I (aarch64): 16-byte TCB at tpidr_el0 (dtv at +0), static TLS modules grow UPWARD.
+        let mut cursor = 16usize;
+        let mut max_align = 64usize;
+        let mut next_modid = 1usize;
+        let mut i = 0;
+        while i < count {
+            if objs[i].active && objs[i].tls_memsz > 0 {
+                let a = if objs[i].tls_align > 1 {
+                    objs[i].tls_align
+                } else {
+                    1
+                };
+                if a > max_align {
+                    max_align = a;
+                }
+                let p_mod = objs[i].tls_p_vaddr & (a - 1);
+                let off = cursor + (p_mod.wrapping_sub(cursor) & (a - 1));
+                objs[i].tls_modid = next_modid;
+                objs[i].tls_tp_offset = off as isize;
+                cursor = off + objs[i].tls_memsz;
+                next_modid += 1;
+            }
+            i += 1;
+        }
+        let dtv_off = align_up(cursor, 16);
+        let dtv_entries = next_modid + 2;
+        let dtv_bytes = dtv_entries * 2 * core::mem::size_of::<usize>();
+        let alloc_size = align_up(dtv_off + dtv_bytes + max_align + 64, page_size);
+        let mem = sys_mmap(
+            0,
+            alloc_size,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if mem < 0 {
+            fail(b"mmap TLS/TCB failed");
+        }
+        let tcb = align_up(mem as usize, max_align);
+        let dtv = (tcb + dtv_off) as *mut usize;
+        *dtv = 1; // generation = 1
+        *(tcb as *mut usize) = dtv as usize;
+        let mut j = 0;
+        while j < count {
+            if objs[j].active && objs[j].tls_memsz > 0 {
+                let block_addr = (tcb as isize + objs[j].tls_tp_offset) as usize;
+                if objs[j].tls_filesz > 0 {
+                    mem_copy(
+                        block_addr as *mut u8,
+                        objs[j].tls_vaddr as *const u8,
+                        objs[j].tls_filesz,
+                    );
+                }
+                let mid = objs[j].tls_modid;
+                if mid > 0 && mid < dtv_entries {
+                    *dtv.add(mid * 2) = block_addr;
+                    *dtv.add(mid * 2 + 1) = 0;
+                }
+            }
+            j += 1;
+        }
+        let _ = at_random;
+        install_thread_pointer(tcb);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relocations (2 phases: relative+TLS first, then symbolic+COPY)
+// ---------------------------------------------------------------------------
+
+unsafe fn apply_rela_table(
+    objs: &[LoadedObj; MAX_OBJECTS],
+    count: usize,
+    obj_idx: usize,
+    table: *const Elf64Rela,
+    rel_count: usize,
+    phase: u8,
+) {
+    if table.is_null() || rel_count == 0 {
+        return;
+    }
+    let obj = &objs[obj_idx];
+    let tlsdesc_fn = tlsdesc_static_resolver as *const () as usize;
+
+    let mut i = 0;
+    while i < rel_count {
+        let rel = *table.add(i);
+        let rtype = (rel.r_info & 0xffff_ffff) as u32;
+        let sym_idx = (rel.r_info >> 32) as usize;
+        let target = obj.base.wrapping_add(rel.r_offset as usize);
+
+        if phase == 0 {
+            // Phase 0: RELATIVE, TPOFF64, TLSDESC
+            if rtype == arch_reloc::R_RELATIVE {
+                *(target as *mut usize) =
+                    (obj.base as isize).wrapping_add(rel.r_addend as isize) as usize;
+            } else if rtype == arch_reloc::R_DTPMOD64 || rtype == arch_reloc::R_DTPOFF64 {
+                let (def_modid, sym_val) = if sym_idx != 0 && !obj.symtab.is_null() {
+                    let sym = *obj.symtab.add(sym_idx);
+                    let bind = sym.st_info >> 4;
+                    if sym.st_shndx != SHN_UNDEF && bind == STB_LOCAL {
+                        (obj.tls_modid, sym.st_value as isize)
+                    } else {
+                        let name_ptr = obj.strtab.add(sym.st_name as usize);
+                        let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
+                        if let Some((def_idx, st_val, _)) =
+                            lookup_global_with_obj(objs, count, name, false)
+                        {
+                            (objs[def_idx].tls_modid, st_val as isize)
+                        } else if sym.st_shndx != SHN_UNDEF {
+                            (obj.tls_modid, sym.st_value as isize)
+                        } else {
+                            fail(b"unresolved DTP TLS symbol");
+                        }
+                    }
+                } else {
+                    (obj.tls_modid, 0)
+                };
+                if rtype == arch_reloc::R_DTPMOD64 {
+                    *(target as *mut usize) = def_modid;
+                } else {
+                    *(target as *mut usize) = sym_val.wrapping_add(rel.r_addend as isize) as usize;
+                }
+            } else if rtype == arch_reloc::R_TPOFF64 || rtype == arch_reloc::R_TLSDESC {
+                let (def_tp_off, sym_val) = if sym_idx != 0 && !obj.symtab.is_null() {
+                    let sym = *obj.symtab.add(sym_idx);
+                    let bind = sym.st_info >> 4;
+                    if sym.st_shndx != SHN_UNDEF && bind == STB_LOCAL {
+                        (obj.tls_tp_offset, sym.st_value as isize)
+                    } else {
+                        let name_ptr = obj.strtab.add(sym.st_name as usize);
+                        let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
+                        if let Some((def_idx, st_val, _)) =
+                            lookup_global_with_obj(objs, count, name, false)
+                        {
+                            (objs[def_idx].tls_tp_offset, st_val as isize)
+                        } else if sym.st_shndx != SHN_UNDEF {
+                            (obj.tls_tp_offset, sym.st_value as isize)
+                        } else {
+                            fail(b"unresolved TLS symbol");
+                        }
+                    }
+                } else {
+                    (obj.tls_tp_offset, 0)
+                };
+                let tpoff = def_tp_off
+                    .wrapping_add(sym_val)
+                    .wrapping_add(rel.r_addend as isize);
+                if rtype == arch_reloc::R_TPOFF64 {
+                    *(target as *mut isize) = tpoff;
+                } else {
+                    let slot = target as *mut usize;
+                    *slot = tlsdesc_fn;
+                    *slot.add(1) = tpoff as usize;
+                }
+            }
+        } else if phase == 1 {
+            // Phase 1: GLOB_DAT, JUMP_SLOT, ABS64 (non-COPY symbolic relocs)
+            if rtype == arch_reloc::R_GLOB_DAT
+                || rtype == arch_reloc::R_JUMP_SLOT
+                || rtype == arch_reloc::R_ABS64
+            {
+                let val = if sym_idx == 0 {
+                    0
+                } else {
+                    let sym = *obj.symtab.add(sym_idx);
+                    let bind = sym.st_info >> 4;
+                    if bind == STB_LOCAL && sym.st_shndx != SHN_UNDEF {
+                        if sym.st_shndx == SHN_ABS {
+                            sym.st_value as usize
+                        } else {
+                            obj.base.wrapping_add(sym.st_value as usize)
+                        }
+                    } else {
+                        let name_ptr = obj.strtab.add(sym.st_name as usize);
+                        let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
+                        if let Some((addr, _)) = lookup_global(objs, count, name, false) {
+                            addr
+                        } else if bind == STB_WEAK {
+                            0
+                        } else {
+                            sys_write_stderr(b"ld-frankenlibc: unresolved symbol: ");
+                            sys_write_stderr(name);
+                            sys_write_stderr(b"\n");
+                            sys_exit_group(127)
+                        }
+                    }
+                };
+                let addend = if rtype == arch_reloc::R_ABS64 {
+                    rel.r_addend as isize
+                } else {
+                    0
+                };
+                *(target as *mut usize) = (val as isize).wrapping_add(addend) as usize;
+            } else if rtype != arch_reloc::R_NONE
+                && rtype != arch_reloc::R_RELATIVE
+                && rtype != arch_reloc::R_DTPMOD64
+                && rtype != arch_reloc::R_DTPOFF64
+                && rtype != arch_reloc::R_TPOFF64
+                && rtype != arch_reloc::R_TLSDESC
+                && rtype != arch_reloc::R_COPY
+                && rtype != arch_reloc::R_IRELATIVE
+            {
+                fail(b"unsupported relocation type");
+            }
+        } else {
+            // Phase 2: COPY relocations (main executable) and IRELATIVE resolvers
+            if rtype == arch_reloc::R_COPY {
+                let sym = *obj.symtab.add(sym_idx);
+                let name_ptr = obj.strtab.add(sym.st_name as usize);
+                let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
+                if let Some((src_addr, _)) = lookup_global(objs, count, name, true) {
+                    mem_copy(
+                        target as *mut u8,
+                        src_addr as *const u8,
+                        sym.st_size as usize,
+                    );
+                } else {
+                    sys_write_stderr(b"ld-frankenlibc: unresolved COPY symbol: ");
+                    sys_write_stderr(name);
+                    sys_write_stderr(b"\n");
+                    sys_exit_group(127)
+                }
+            } else if rtype == arch_reloc::R_IRELATIVE {
+                let resolver_addr =
+                    (obj.base as isize).wrapping_add(rel.r_addend as isize) as usize;
+                let resolver: unsafe extern "C" fn() -> usize = core::mem::transmute(resolver_addr);
+                *(target as *mut usize) = resolver();
+            }
+        }
+
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main bootstrap routine
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
+    let argc = *sp;
+    let argv = sp.add(1) as *const *const u8;
+    let envp = sp.add(1 + argc + 1) as *const *const u8;
+
+    // Walk envp to locate auxv & LD_LIBRARY_PATH
+    let mut e = envp;
+    let mut ld_library_path: &[u8] = &[];
+    while !(*e).is_null() {
+        let s = *e;
+        let len = cstr_len(s);
+        let bytes = core::slice::from_raw_parts(s, len);
+        if bytes.len() > 16
+            && bytes[0] == b'L'
+            && bytes[1] == b'D'
+            && bytes[2] == b'_'
+            && bytes[3] == b'L'
+            && bytes[4] == b'I'
+            && bytes[5] == b'B'
+            && bytes[6] == b'R'
+            && bytes[7] == b'A'
+            && bytes[8] == b'R'
+            && bytes[9] == b'Y'
+            && bytes[10] == b'_'
+            && bytes[11] == b'P'
+            && bytes[12] == b'A'
+            && bytes[13] == b'T'
+            && bytes[14] == b'H'
+            && bytes[15] == b'='
+        {
+            ld_library_path = &bytes[16..];
+        }
+        e = e.add(1);
+    }
+
+    let mut aux = e.add(1) as *const usize;
+    let mut at_phdr = 0usize;
+    let mut at_phent = 0usize;
+    let mut at_phnum = 0usize;
+    let mut at_pagesz = 4096usize;
+    let mut at_base = 0usize;
+    let mut at_entry = 0usize;
+    let mut at_random = 0usize;
+
+    loop {
+        let tag = *aux;
+        let val = *aux.add(1);
+        if tag == AT_NULL {
+            break;
+        }
+        match tag {
+            AT_PHDR => at_phdr = val,
+            AT_PHENT => at_phent = val,
+            AT_PHNUM => at_phnum = val,
+            AT_PAGESZ => {
+                if val != 0 {
+                    at_pagesz = val;
+                }
+            }
+            AT_BASE => at_base = val,
+            AT_ENTRY => at_entry = val,
+            AT_RANDOM => at_random = val,
+            _ => {}
+        }
+        aux = aux.add(2);
+    }
+
+    // Stage 0: relocate ld-frankenlibc itself before using any global/const refs.
+    self_relocate(at_base);
+
+    if at_phdr == 0
+        || at_phnum == 0
+        || at_phent != core::mem::size_of::<Elf64Phdr>()
+        || at_entry == 0
+    {
+        fail(b"missing required auxv entries");
+    }
+
+    // Determine $ORIGIN from /proc/self/exe
+    let mut exe_buf = [0u8; MAX_PATH_BUF];
+    let exe_len = sys_readlink_exe(&mut exe_buf);
+    let mut origin_len = 0usize;
+    let mut k = 0;
+    while k < exe_len {
+        if exe_buf[k] == b'/' {
+            origin_len = k;
+        }
+        k += 1;
+    }
+    let origin = &exe_buf[..origin_len];
+
+    // Inspect main executable's program headers
+    let mut objs = [LoadedObj::empty(); MAX_OBJECTS];
+    let main_phdrs = at_phdr as *const Elf64Phdr;
+    let mut main_base = 0usize;
+    let mut found_pt_phdr = false;
+    let mut p_idx = 0;
+    while p_idx < at_phnum {
+        let ph = *main_phdrs.add(p_idx);
+        if ph.p_type == PT_PHDR {
+            main_base = at_phdr.wrapping_sub(ph.p_vaddr as usize);
+            found_pt_phdr = true;
+            break;
+        }
+        p_idx += 1;
+    }
+    let _ = found_pt_phdr;
+
+    objs[0].active = true;
+    objs[0].is_main = true;
+    objs[0].base = main_base;
+    p_idx = 0;
+    while p_idx < at_phnum {
+        let ph = *main_phdrs.add(p_idx);
+        match ph.p_type {
+            PT_DYNAMIC => {
+                objs[0].dyn_ptr = (main_base.wrapping_add(ph.p_vaddr as usize)) as *const Elf64Dyn;
+            }
+            PT_GNU_RELRO => {
+                objs[0].relro_start = main_base.wrapping_add(ph.p_vaddr as usize);
+                objs[0].relro_len = ph.p_memsz as usize;
+            }
+            PT_TLS => {
+                objs[0].tls_vaddr = main_base.wrapping_add(ph.p_vaddr as usize);
+                objs[0].tls_p_vaddr = ph.p_vaddr as usize;
+                objs[0].tls_filesz = ph.p_filesz as usize;
+                objs[0].tls_memsz = ph.p_memsz as usize;
+                objs[0].tls_align = if ph.p_align > 1 {
+                    ph.p_align as usize
+                } else {
+                    1
+                };
+            }
+            _ => {}
+        }
+        p_idx += 1;
+    }
+    objs[0].parse_dynamic();
+    let mut obj_count = 1usize;
+
+    // BFS load of all DT_NEEDED shared libraries
+    let mut scan = 0usize;
+    while scan < obj_count {
+        let rpath = if objs[scan].rpath_off != usize::MAX && !objs[scan].strtab.is_null() {
+            let p = objs[scan].strtab.add(objs[scan].rpath_off);
+            core::slice::from_raw_parts(p, cstr_len(p))
+        } else {
+            &[]
+        };
+        let runpath = if objs[scan].runpath_off != usize::MAX && !objs[scan].strtab.is_null() {
+            let p = objs[scan].strtab.add(objs[scan].runpath_off);
+            core::slice::from_raw_parts(p, cstr_len(p))
+        } else {
+            &[]
+        };
+        let n_needed = objs[scan].needed_count;
+        let mut n = 0;
+        while n < n_needed {
+            let off = objs[scan].needed_offs[n];
+            let p = objs[scan].strtab.add(off);
+            let soname = core::slice::from_raw_parts(p, cstr_len(p));
+            let mut dup = false;
+            let mut j = 1;
+            while j < obj_count {
+                if objs[j].matches_name(soname) {
+                    dup = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !dup {
+                if obj_count >= MAX_OBJECTS {
+                    fail(b"too many DT_NEEDED objects");
+                }
+                let fd = open_needed(soname, ld_library_path, rpath, runpath, origin);
+                if fd < 0 {
+                    sys_write_stderr(b"ld-frankenlibc: cannot open shared object: ");
+                    sys_write_stderr(soname);
+                    sys_write_stderr(b"\n");
+                    sys_exit_group(127)
+                }
+                let mapped = map_dso_from_fd(fd, at_pagesz, soname);
+                sys_close(fd);
+                objs[obj_count] = mapped;
+                obj_count += 1;
+            }
+            n += 1;
+        }
+        scan += 1;
+    }
+
+    // Allocate initial static TLS + TCB and set thread pointer (%fs / tpidr_el0)
+    setup_initial_tls(&mut objs, obj_count, at_random, at_pagesz);
+
+    // Phase 0: RELATIVE + TPOFF64 + TLSDESC on all objects
+    let mut i = 0;
+    while i < obj_count {
+        apply_rela_table(&objs, obj_count, i, objs[i].rela, objs[i].rela_count, 0);
+        apply_rela_table(&objs, obj_count, i, objs[i].jmprel, objs[i].jmprel_count, 0);
+        i += 1;
+    }
+
+    // Phase 1: Symbolic relocations (GLOB_DAT, JUMP_SLOT, ABS64) on DSOs first, then main
+    i = obj_count;
+    while i > 0 {
+        i -= 1;
+        apply_rela_table(&objs, obj_count, i, objs[i].rela, objs[i].rela_count, 1);
+        apply_rela_table(&objs, obj_count, i, objs[i].jmprel, objs[i].jmprel_count, 1);
+    }
+
+    // Phase 2: COPY relocations (main) and IRELATIVE resolvers (DSOs first, then main)
+    i = obj_count;
+    while i > 0 {
+        i -= 1;
+        apply_rela_table(&objs, obj_count, i, objs[i].rela, objs[i].rela_count, 2);
+        apply_rela_table(&objs, obj_count, i, objs[i].jmprel, objs[i].jmprel_count, 2);
+    }
+
+    // Phase 3: Enforce PT_GNU_RELRO
+    i = 0;
+    while i < obj_count {
+        if objs[i].relro_len > 0 {
+            let lo = align_down(objs[i].relro_start, at_pagesz);
+            let hi = align_down(objs[i].relro_start + objs[i].relro_len, at_pagesz);
+            if hi > lo {
+                let _ = sys_mprotect(lo, hi - lo, PROT_READ);
+            }
+        }
+        i += 1;
+    }
+
+    // Phase 4: Run DSO DT_INIT & DT_INIT_ARRAY in reverse load order (dependencies first).
+    // Main executable's init_array is run by __libc_start_main.
+    i = obj_count;
+    while i > 1 {
+        i -= 1;
+        if objs[i].init_fn != 0 {
+            let f: unsafe extern "C" fn() = core::mem::transmute(objs[i].init_fn);
+            f();
+        }
+        if !objs[i].init_array.is_null() {
+            let mut k = 0;
+            while k < objs[i].init_array_count {
+                let addr = *objs[i].init_array.add(k);
+                if addr != 0 && addr != usize::MAX {
+                    let f: unsafe extern "C" fn(i32, *const *const u8, *const *const u8) =
+                        core::mem::transmute(addr);
+                    f(argc as i32, argv, envp);
+                }
+                k += 1;
+            }
+        }
+    }
+
+    at_entry
+}

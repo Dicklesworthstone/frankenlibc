@@ -1292,8 +1292,11 @@ pub unsafe extern "C" fn erfc(x: f64) -> f64 {
 #[cfg(not(test))]
 #[inline]
 fn suppress_inexact<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(target_arch = "aarch64")]
+    const FE_INEXACT: u32 = 0x10;
+    #[cfg(not(target_arch = "aarch64"))]
     const FE_INEXACT: u32 = 0x20;
-    // SAFETY: plain reads/writes of this thread's MXCSR.
+    // SAFETY: plain reads/writes of this thread's MXCSR (x86_64) or FPSR (aarch64).
     let before = unsafe { crate::fenv_abi::read_mxcsr() };
     let out = f();
     let after = unsafe { crate::fenv_abi::read_mxcsr() };
@@ -2868,7 +2871,9 @@ pub unsafe extern "C" fn __frankenlibc_nexttowardl_x86_64(
 /// Release, non-test builds only, like `long_double_entry`.
 #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
 mod x87_math_entry {
-    use frankenlibc_core::float128::{binary128_to_x87, x87_to_binary128};
+    use frankenlibc_core::float128::{
+        binary128_to_x87, binary128_to_x87_rounded, x87_to_binary128,
+    };
     use std::ffi::{c_char, c_int, c_long, c_void};
 
     /// The `long double` in an argument (or caller-owned) slot, widened exactly.
@@ -2888,6 +2893,164 @@ mod x87_math_entry {
         // SAFETY: `out` is the shim's 16-byte result slot or a caller's
         // `long double *`.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, 10) };
+    }
+
+    /// Round `value` to x87 honoring the active IEEE-754 rounding mode and
+    /// raising exact `FE_INVALID`/`FE_OVERFLOW`/`FE_UNDERFLOW`/`FE_INEXACT`
+    /// exceptions + `ERANGE` (only on overflow to ±Inf or underflow to ±0.0).
+    #[inline]
+    unsafe fn st_narrow(out: *mut u8, value: f128) {
+        let rm = match super::active_rounding_mode() {
+            super::ARCH_FE_DOWNWARD => 1,
+            super::ARCH_FE_UPWARD => 2,
+            super::ARCH_FE_TOWARDZERO => 3,
+            _ => 0,
+        };
+        let (bytes, inexact, overflow, underflow, invalid) =
+            binary128_to_x87_rounded(value.to_bits(), rm);
+        if invalid {
+            super::raise_invalid_fp();
+        } else if overflow {
+            super::set_range_errno();
+            super::raise_overflow_fp();
+        } else if underflow {
+            let is_zero = bytes[..8] == [0u8; 8] && (bytes[8] == 0 && (bytes[9] & 0x7f) == 0);
+            if is_zero && value != 0.0f128 {
+                super::set_range_errno();
+            }
+            super::raise_underflow_fp();
+        } else if inexact {
+            let _ = core::hint::black_box(
+                core::hint::black_box(1.0_f64) + core::hint::black_box(1e-30_f64),
+            );
+        }
+        // SAFETY: `out` is the shim's 16-byte result slot.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, 10) };
+    }
+
+    /// Check whether rounding a finite `f128` result to 80-bit x87 crosses the
+    /// x87 overflow boundary (`±Inf`) or underflow boundary (subnormal / `±0.0L`)
+    /// and raise the matching `ERANGE` / `FE_OVERFLOW` / `FE_UNDERFLOW`.
+    #[inline]
+    unsafe fn x87_check_narrow_range(v: f128, check_underflow: bool) -> f128 {
+        if v.is_finite() {
+            let bytes = binary128_to_x87(v.to_bits());
+            let exp = u16::from_le_bytes([bytes[8], bytes[9]]) & 0x7fff;
+            let sig = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            if exp == 0x7fff && sig == (1u64 << 63) {
+                super::set_range_errno();
+                super::raise_overflow_fp();
+            } else if check_underflow && v != 0.0f128 && exp == 0 {
+                if sig == 0 {
+                    super::set_range_errno();
+                }
+                super::raise_underflow_fp();
+            }
+        }
+        v
+    }
+
+    unsafe extern "C" fn h_tgamma(a: *const u8, out: *mut u8) {
+        // SAFETY: argument and result slots come from the `tgammal`/`tgammaf64x` shim.
+        // Narrow with `st_narrow` so active rounding modes (`FE_DOWNWARD`/`FE_TOWARDZERO`)
+        // map `f128::MAX` overflow results to `LDBL_MAX` rather than `+Inf`, and
+        // finite `f128` results above `LDBL_MAX` or subnormal in x87 raise exact flags.
+        unsafe {
+            let x = ld(a);
+            let v = super::tgammaf128(x);
+            st_narrow(out, v);
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    #[unsafe(naked)]
+    pub unsafe extern "C" fn tgammal(_x: *const c_void) -> f64 {
+        std::arch::naked_asm!(
+            "sub rsp, 24",
+            "lea rdi, [rsp + 32]",
+            "mov rsi, rsp",
+            "call {h}",
+            "fld tbyte ptr [rsp]",
+            "add rsp, 24",
+            "ret",
+            h = sym h_tgamma,
+        );
+    }
+
+    #[unsafe(no_mangle)]
+    #[unsafe(naked)]
+    pub unsafe extern "C" fn tgammaf64x(_x: *const c_void) -> f64 {
+        std::arch::naked_asm!(
+            "sub rsp, 24",
+            "lea rdi, [rsp + 32]",
+            "mov rsi, rsp",
+            "call {h}",
+            "fld tbyte ptr [rsp]",
+            "add rsp, 24",
+            "ret",
+            h = sym h_tgamma,
+        );
+    }
+
+    #[inline]
+    unsafe fn y1_x87(x: f128) -> f128 {
+        let v = unsafe { super::y1f128(x) };
+        if x > 0.0f128 && x.is_finite() {
+            unsafe { x87_check_narrow_range(v, false) }
+        } else {
+            v
+        }
+    }
+
+    #[inline]
+    unsafe fn yn_x87(n: c_int, x: f128) -> f128 {
+        let v = unsafe { super::ynf128(n, x) };
+        if x > 0.0f128 && x.is_finite() {
+            unsafe { x87_check_narrow_range(v, false) }
+        } else {
+            v
+        }
+    }
+
+    #[inline]
+    unsafe fn j1_x87(x: f128) -> f128 {
+        if x.is_infinite() && x.is_sign_negative() {
+            // glibc ldbl-96 `j1l(-Inf)` returns `-0.0L` (unlike `j1f128(-Inf) = +0.0Q`).
+            return -0.0f128;
+        }
+        let v = unsafe { super::j1f128(x) };
+        if x != 0.0f128 && x.is_finite() {
+            let bytes = binary128_to_x87(v.to_bits());
+            let is_subnormal_or_zero = bytes[8] == 0 && (bytes[9] & 0x7f) == 0;
+            if is_subnormal_or_zero {
+                if bytes[..8] == [0u8; 8] {
+                    super::set_range_errno();
+                }
+                super::raise_underflow_fp();
+            }
+        }
+        v
+    }
+
+    #[inline]
+    unsafe fn jn_x87(n: c_int, x: f128) -> f128 {
+        if !x.is_nan() && n.unsigned_abs() == 1 {
+            return unsafe { j1_x87(if n < 0 { -x } else { x }) };
+        }
+        let v = unsafe { super::jnf128(n, x) };
+        if x != 0.0f128 && x.is_finite() {
+            let bytes = binary128_to_x87(v.to_bits());
+            let is_subnormal_or_zero = bytes[8] == 0 && (bytes[9] & 0x7f) == 0;
+            if is_subnormal_or_zero {
+                if bytes[..8] == [0u8; 8] {
+                    super::set_range_errno();
+                }
+                super::raise_underflow_fp();
+            }
+        }
+        v
     }
 
     /// `long double f(long double)` for each listed (l, f64x) pair.
@@ -3089,13 +3252,13 @@ mod x87_math_entry {
         fdimf128, floorf128, fmaf128, fmaxf128, fmaximum_mag_numf128, fmaximum_magf128,
         fmaximum_numf128, fmaximumf128, fmaxmagf128, fminf128, fminimum_mag_numf128,
         fminimum_magf128, fminimum_numf128, fminimumf128, fminmagf128, fmodf128, frexpf128,
-        fromfpf128, fromfpxf128, hypotf128, ilogbf128, j0f128, j1f128, jnf128, ldexpf128,
-        lgammaf128, lgammaf128_r, llogbf128, llrintf128, llroundf128, log1pf128, log2f128,
-        log2p1f128, log10f128, log10p1f128, logbf128, logf128, logp1f128, lrintf128, lroundf128,
-        modff128, nanf128, nearbyintf128, powf128, pownf128, powrf128, remainderf128, remquof128,
-        rintf128, rootnf128, roundevenf128, roundf128, rsqrtf128, scalblnf128, scalbnf128,
-        sincosf128, sinf128, sinhf128, sinpif128, sqrtf128, tanf128, tanhf128, tanpif128,
-        tgammaf128, truncf128, ufromfpf128, ufromfpxf128, y0f128, y1f128, ynf128,
+        fromfpf128, fromfpxf128, hypotf128, ilogbf128, j0f128, ldexpf128, lgammaf128, lgammaf128_r,
+        llogbf128, llrintf128, llroundf128, log1pf128, log2f128, log2p1f128, log10f128,
+        log10p1f128, logbf128, logf128, logp1f128, lrintf128, lroundf128, modff128, nanf128,
+        nearbyintf128, powf128, pownf128, powrf128, remainderf128, remquof128, rintf128, rootnf128,
+        roundevenf128, roundf128, rsqrtf128, scalblnf128, scalbnf128, sincosf128, sinf128,
+        sinhf128, sinpif128, sqrtf128, tanf128, tanhf128, tanpif128, truncf128, ufromfpf128,
+        ufromfpxf128, y0f128,
     };
 
     unary! {
@@ -3124,7 +3287,7 @@ mod x87_math_entry {
         fabsl fabsf64x h_fabs = |x| fabsf128(x);
         floorl floorf64x h_floor = |x| floorf128(x);
         j0l j0f64x h_j0 = |x| j0f128(x);
-        j1l j1f64x h_j1 = |x| j1f128(x);
+        j1l j1f64x h_j1 = |x| j1_x87(x);
         lgammal lgammaf64x h_lgamma = |x| lgammaf128(x);
         log10l log10f64x h_log10 = |x| log10f128(x);
         log10p1l log10p1f64x h_log10p1 = |x| log10p1f128(x);
@@ -3146,10 +3309,9 @@ mod x87_math_entry {
         tanl tanf64x h_tan = |x| tanf128(x);
         tanhl tanhf64x h_tanh = |x| tanhf128(x);
         tanpil tanpif64x h_tanpi = |x| tanpif128(x);
-        tgammal tgammaf64x h_tgamma = |x| tgammaf128(x);
         truncl truncf64x h_trunc = |x| truncf128(x);
         y0l y0f64x h_y0 = |x| y0f128(x);
-        y1l y1f64x h_y1 = |x| y1f128(x);
+        y1l y1f64x h_y1 = |x| y1_x87(x);
         nextupl nextupf64x h_nextup = |x| x87_step(x, f128::INFINITY);
         nextdownl nextdownf64x h_nextdown = |x| x87_step(x, f128::NEG_INFINITY);
     }
@@ -3158,6 +3320,23 @@ mod x87_math_entry {
         pow10l h_pow10 = |x| exp10f128(x);
         gammal h_gamma = |x| lgammaf128(x);
         significandl h_significand = |x| significand(x);
+        __acosl_finite h_acos_finite = |x| acosf128(x);
+        __acoshl_finite h_acosh_finite = |x| acoshf128(x);
+        __asinl_finite h_asin_finite = |x| asinf128(x);
+        __atanhl_finite h_atanh_finite = |x| atanhf128(x);
+        __coshl_finite h_cosh_finite = |x| coshf128(x);
+        __expl_finite h_exp_finite = |x| expf128(x);
+        __exp2l_finite h_exp2_finite = |x| exp2f128(x);
+        __exp10l_finite h_exp10_finite = |x| exp10f128(x);
+        __logl_finite h_log_finite = |x| logf128(x);
+        __log2l_finite h_log2_finite = |x| log2f128(x);
+        __log10l_finite h_log10_finite = |x| log10f128(x);
+        __sinhl_finite h_sinh_finite = |x| sinhf128(x);
+        __sqrtl_finite h_sqrt_finite = |x| sqrt_x87(x);
+        __j0l_finite h_j0_finite = |x| j0f128(x);
+        __j1l_finite h_j1_finite = |x| j1_x87(x);
+        __y0l_finite h_y0_finite = |x| y0f128(x);
+        __y1l_finite h_y1_finite = |x| y1_x87(x);
     }
 
     binary! {
@@ -3207,6 +3386,12 @@ mod x87_math_entry {
         nextafterl h_nextafter = |x, y| x87_step(x, y);
         nextafterf64x h_nextafter_x = |x, y| x87_step(x, y);
         scalbl h_scalb = |x, y| scalb(x, y);
+        __atan2l_finite h_atan2_finite = |y, x| atan2f128(y, x);
+        __fmodl_finite h_fmod_finite = |x, y| fmodf128(x, y);
+        __hypotl_finite h_hypot_finite = |x, y| hypotf128(x, y);
+        __powl_finite h_pow_finite = |x, y| powf128(x, y);
+        __remainderl_finite h_remainder_finite = |x, y| remainderf128(x, y);
+        __scalbl_finite h_scalb_finite = |x, y| scalb(x, y);
     }
 
     ternary! {
@@ -3231,12 +3416,59 @@ mod x87_math_entry {
         frexpf64x h_frexp_x(*mut c_int) = |x, e| frexpf128(x, e);
         lgammal_r h_lgamma_r(*mut c_int) = |x, s| lgammaf128_r(x, s);
         lgammaf64x_r h_lgamma_r_x(*mut c_int) = |x, s| lgammaf128_r(x, s);
-        jnl h_jn(c_int) = |x, n| jnf128(n, x);
-        jnf64x h_jn_x(c_int) = |x, n| jnf128(n, x);
-        ynl h_yn(c_int) = |x, n| ynf128(n, x);
-        ynf64x h_yn_x(c_int) = |x, n| ynf128(n, x);
+        jnl h_jn(c_int) = |x, n| jn_x87(n, x);
+        jnf64x h_jn_x(c_int) = |x, n| jn_x87(n, x);
+        ynl h_yn(c_int) = |x, n| yn_x87(n, x);
+        ynf64x h_yn_x(c_int) = |x, n| yn_x87(n, x);
+        __jnl_finite h_jn_finite(c_int) = |x, n| jn_x87(n, x);
+        __ynl_finite h_yn_finite(c_int) = |x, n| yn_x87(n, x);
+        __lgammal_r_finite h_lgamma_r_finite(*mut c_int) = |x, s| lgammaf128_r(x, s);
+        __gammal_r_finite h_gamma_r_finite(*mut c_int) = |x, s| {
+            super::gammaf128_r_finite_impl(x, s, f128::from_bits((16_383u128 - 65) << 112))
+        };
         modfl h_modf(*mut u8) = |x, ip| modf_into(x, ip);
         modff64x h_modf_x(*mut u8) = |x, ip| modf_into(x, ip);
+    }
+
+    // C23 narrowing from `_Float128` (in XMM0..XMM2) to `_Float64x` (x87 ST(0)):
+    // round-to-odd in binary128 guarantees single rounding when `st_narrow` narrows to 64-bit x87.
+    unsafe extern "C" fn h_f64xsqrtf128(x: f128, out: *mut u8) {
+        unsafe { st_narrow(out, super::nsqrt_ro_f128(x)) }
+    }
+    unsafe extern "C" fn h_f64xaddf128(x: f128, y: f128, out: *mut u8) {
+        unsafe { st_narrow(out, super::nadd_ro_f128(x, y)) }
+    }
+    unsafe extern "C" fn h_f64xsubf128(x: f128, y: f128, out: *mut u8) {
+        unsafe { st_narrow(out, super::nsub_ro_f128(x, y)) }
+    }
+    unsafe extern "C" fn h_f64xmulf128(x: f128, y: f128, out: *mut u8) {
+        unsafe { st_narrow(out, super::nmul_ro_f128(x, y)) }
+    }
+    unsafe extern "C" fn h_f64xdivf128(x: f128, y: f128, out: *mut u8) {
+        unsafe { st_narrow(out, super::ndiv_ro_f128(x, y)) }
+    }
+    unsafe extern "C" fn h_f64xfmaf128(x: f128, y: f128, z: f128, out: *mut u8) {
+        unsafe { st_narrow(out, super::nfma_ro_f128(x, y, z)) }
+    }
+    macro_rules! f128_to_x87 {
+        ($($name:ident = $helper:ident;)*) => {$(
+            #[unsafe(no_mangle)]
+            #[unsafe(naked)]
+            pub unsafe extern "C" fn $name(_x: *const c_void) -> f64 {
+                std::arch::naked_asm!(
+                    "sub rsp, 24", "mov rdi, rsp", "call {h}",
+                    "fld tbyte ptr [rsp]", "add rsp, 24", "ret", h = sym $helper,
+                );
+            }
+        )*};
+    }
+    f128_to_x87! {
+        f64xsqrtf128 = h_f64xsqrtf128;
+        f64xaddf128 = h_f64xaddf128;
+        f64xsubf128 = h_f64xsubf128;
+        f64xmulf128 = h_f64xmulf128;
+        f64xdivf128 = h_f64xdivf128;
+        f64xfmaf128 = h_f64xfmaf128;
     }
 
     to_int! {
@@ -10362,45 +10594,231 @@ fn fixup_invalid_nan_f128(r: f128, operand_nan: bool) -> f128 {
 
 // C23 narrowing from binary128 operands: compute the operation in f128 (one
 // correct rounding to f128), recover the exact residual, then round-to-odd so
-// the f64/f32 cast lands on the single correctly-rounded narrow result.
+// the f64/f32/x87 cast lands on the single correctly-rounded narrow result in
+// every IEEE-754 rounding mode.
+#[inline]
+fn f128_is_snan(x: f128) -> bool {
+    let b = x.to_bits();
+    (b & !(1u128 << 127)) > (0x7fff_u128 << 112) && (b & (1u128 << 111)) == 0
+}
+
+#[inline]
+fn quiet_nan_f128_with_invalid(x: f128) -> f128 {
+    if f128_is_snan(x) {
+        raise_invalid_fp();
+    }
+    f128::from_bits(x.to_bits() | (1u128 << 111))
+}
+
+#[inline]
+fn active_rm_code() -> u32 {
+    match active_rounding_mode() {
+        ARCH_FE_DOWNWARD => 1,
+        ARCH_FE_UPWARD => 2,
+        ARCH_FE_TOWARDZERO => 3,
+        _ => 0,
+    }
+}
+
+#[inline]
+fn narrow_f128_to_f64(value: f128) -> f64 {
+    let (res, inexact, overflow, underflow, invalid) =
+        frankenlibc_core::float128::binary128_to_f64_rounded(value.to_bits(), active_rm_code());
+    if invalid {
+        raise_invalid_fp();
+    } else if overflow {
+        if res.is_infinite() {
+            set_range_errno();
+        }
+        raise_overflow_fp();
+    } else if underflow {
+        if res == 0.0 && value != 0.0f128 {
+            set_range_errno();
+        }
+        raise_underflow_fp();
+    } else if inexact {
+        let _ = core::hint::black_box(
+            core::hint::black_box(1.0_f64) + core::hint::black_box(1e-30_f64),
+        );
+    }
+    res
+}
+
+#[inline]
+fn narrow_f128_to_f32(value: f128) -> f32 {
+    let (res, inexact, overflow, underflow, invalid) =
+        frankenlibc_core::float128::binary128_to_f32_rounded(value.to_bits(), active_rm_code());
+    if invalid {
+        raise_invalid_fp();
+    } else if overflow {
+        if res.is_infinite() {
+            set_range_errno();
+        }
+        raise_overflow_fp();
+    } else if underflow {
+        if res == 0.0 && value != 0.0f128 {
+            set_range_errno();
+        }
+        raise_underflow_fp();
+    } else if inexact {
+        let _ = core::hint::black_box(
+            core::hint::black_box(1.0_f64) + core::hint::black_box(1e-30_f64),
+        );
+    }
+    res
+}
+
+#[inline]
+fn f128_max_signed(s: f128) -> f128 {
+    let sign = s.to_bits() & (1u128 << 127);
+    f128::from_bits(sign | (0x7ffe_u128 << 112) | ((1u128 << 112) - 1))
+}
+
 #[inline]
 fn nadd_ro_f128(x: f128, y: f128) -> f128 {
+    if f128_is_snan(x) || f128_is_snan(y) {
+        raise_invalid_fp();
+    }
     let s = x + y;
-    if s.is_nan() {
+    if !s.is_finite() {
+        if s.is_nan() && !x.is_nan() && !y.is_nan() {
+            set_domain_errno();
+            raise_invalid_fp();
+            return fixup_invalid_nan_f128(s, false);
+        }
+        if s.is_infinite() && x.is_finite() && y.is_finite() {
+            // Only pre-raise FE_OVERFLOW when true |x + y| >= 2^16384; if
+            // LDBL_MAX < |x + y| < 2^16384, leave FE_OVERFLOW to the narrowing
+            // step so FE_TOWARDZERO / FE_DOWNWARD / FE_UPWARD do not raise it
+            // spuriously on finite LDBL_MAX results.
+            let hx = x * 0.5f128;
+            let hy = y * 0.5f128;
+            let hs = hx + hy;
+            let (ha, hb) = if hx.abs() >= hy.abs() {
+                (hx, hy)
+            } else {
+                (hy, hx)
+            };
+            let hr = hb - (hs - ha);
+            let lim = f128::from_bits((16_383u128 + 16_383u128) << 112);
+            if hs.abs() > lim || (hs.abs() == lim && (hr == 0.0 || (hr > 0.0) == (hs > 0.0))) {
+                raise_overflow_fp();
+            }
+            return f128_max_signed(s);
+        }
         return fixup_invalid_nan_f128(s, x.is_nan() || y.is_nan());
     }
-    let bb = s - x; // 2Sum (Knuth): exact residual of x+y
-    let resid = (x - (s - bb)) + (y - bb);
+    if s == 0.0 && active_rounding_mode() == ARCH_FE_DOWNWARD {
+        let x_neg = (x.to_bits() >> 127) != 0;
+        let y_neg = (y.to_bits() >> 127) != 0;
+        if (x != 0.0 && x == -y) || (x == 0.0 && y == 0.0 && x_neg != y_neg) {
+            return -0.0f128;
+        }
+    }
+    // Overflow-free Fast2Sum (Boldo et al. 2017): exact residual whenever `s` is finite.
+    let (a, b) = if x.abs() >= y.abs() { (x, y) } else { (y, x) };
+    let resid = b - (s - a);
     narrow_round_odd_f128(s, resid)
 }
 #[inline]
 fn nsub_ro_f128(x: f128, y: f128) -> f128 {
-    let ny = -y;
-    let s = x + ny;
-    if s.is_nan() {
-        return fixup_invalid_nan_f128(s, x.is_nan() || y.is_nan());
-    }
-    let bb = s - x;
-    let resid = (x - (s - bb)) + (ny - bb);
-    narrow_round_odd_f128(s, resid)
+    nadd_ro_f128(x, -y)
 }
 #[inline]
 fn nmul_ro_f128(x: f128, y: f128) -> f128 {
+    if f128_is_snan(x) || f128_is_snan(y) {
+        raise_invalid_fp();
+    }
     let p = x * y;
     if !p.is_finite() {
-        // overflow/NaN in f128 ⇒ also overflow/NaN narrowed
+        if p.is_nan() && !x.is_nan() && !y.is_nan() {
+            set_domain_errno();
+            raise_invalid_fp();
+            return fixup_invalid_nan_f128(p, false);
+        }
+        if p.is_infinite() && x.is_finite() && y.is_finite() {
+            let (x2, y2) = if x.abs() >= y.abs() {
+                (x * 0.5f128, y)
+            } else {
+                (x, y * 0.5f128)
+            };
+            let p2 = x2 * y2;
+            let lim = f128::from_bits((16_383u128 + 16_383u128) << 112);
+            let true_ovf = if !p2.is_finite() || p2.abs() > lim {
+                true
+            } else if p2.abs() == lim {
+                let r2 = soft_fma_f128_impl(x2, y2, -p2, 0, false, true);
+                r2 == 0.0 || (r2 > 0.0) == (p2 > 0.0)
+            } else {
+                false
+            };
+            if true_ovf {
+                raise_overflow_fp();
+            }
+            return f128_max_signed(p);
+        }
         return fixup_invalid_nan_f128(p, x.is_nan() || y.is_nan());
     }
-    let resid = x.mul_add(y, -p); // exact x*y - p
+    // Use silent round-to-odd FMA so underflowing residuals never raise spurious
+    // FE_UNDERFLOW on normal products and never lose their nonzero sign bit.
+    let mut resid = soft_fma_f128_impl(x, y, -p, 0, false, true);
+    if resid == 0.0 && p == 0.0 && x != 0.0 && y != 0.0 && x.is_finite() && y.is_finite() {
+        resid = if (x > 0.0) == (y > 0.0) {
+            f128::MIN_POSITIVE
+        } else {
+            -f128::MIN_POSITIVE
+        };
+    }
     narrow_round_odd_f128(p, resid)
 }
 #[inline]
 fn ndiv_ro_f128(x: f128, y: f128) -> f128 {
+    if f128_is_snan(x) || f128_is_snan(y) {
+        raise_invalid_fp();
+    }
     let q = x / y;
-    if !q.is_finite() || q == 0.0 {
+    if !q.is_finite() {
+        if q.is_nan() && !x.is_nan() && !y.is_nan() {
+            set_domain_errno();
+            raise_invalid_fp();
+            return fixup_invalid_nan_f128(q, false);
+        }
+        if q.is_infinite() && x.is_finite() {
+            if y == 0.0 {
+                set_range_errno();
+                raise_divbyzero_fp();
+                return q;
+            }
+            let (x2, y2) = if x.abs() >= 1.0f128 {
+                (x * 0.5f128, y)
+            } else {
+                (x, y * 2.0f128)
+            };
+            let q2 = x2 / y2;
+            let lim = f128::from_bits((16_383u128 + 16_383u128) << 112);
+            let true_ovf = if !q2.is_finite() || q2.abs() > lim {
+                true
+            } else if q2.abs() == lim {
+                let r2 = soft_fma_f128_impl(-q2, y2, x2, 0, false, true);
+                r2 == 0.0 || ((r2 > 0.0) == (y2 > 0.0)) == (q2 > 0.0)
+            } else {
+                false
+            };
+            if true_ovf {
+                raise_overflow_fp();
+            }
+            return f128_max_signed(q);
+        }
         return fixup_invalid_nan_f128(q, x.is_nan() || y.is_nan());
     }
-    let r = (-q).mul_add(y, x); // x - q*y, exact residual numerator
+    if q == 0.0 {
+        if x != 0.0 && x.is_finite() && y.is_finite() {
+            let neg = (x.to_bits() ^ y.to_bits()) >> 127 != 0;
+            return f128::from_bits((u128::from(neg) << 127) | 1);
+        }
+        return q;
+    }
+    let r = soft_fma_f128_impl(-q, y, x, 0, false, true); // x - q*y, exact silent sign
     if !r.is_finite() {
         return q;
     }
@@ -10416,52 +10834,24 @@ fn ndiv_ro_f128(x: f128, y: f128) -> f128 {
 }
 #[inline]
 fn nsqrt_ro_f128(x: f128) -> f128 {
+    if f128_is_snan(x) {
+        raise_invalid_fp();
+    }
+    if x < 0.0f128 {
+        set_domain_errno();
+        raise_invalid_fp();
+        return f128::from_bits((0xffff_u128 << 112) | (1u128 << 111));
+    }
     let s = finite_sqrtf128(x);
     if !s.is_finite() || s == 0.0 {
         return fixup_invalid_nan_f128(s, x.is_nan());
     }
-    let r = soft_fma_f128_core(-s, s, x, active_rounding_mode(), false); // x - s^2; sign(E - s) = sign(r) since s>0
+    let r = soft_fma_f128_impl(-s, s, x, 0, false, true); // x - s^2; silent round-to-odd preserves sign
     narrow_round_odd_f128(s, r)
 }
 #[inline]
 fn nfma_ro_f128(x: f128, y: f128, z: f128) -> f128 {
-    // 0·inf (either order) is an invalid operation: x86/glibc yield the
-    // canonical NEGATIVE qNaN regardless of the addend z.
-    if (x == 0.0 && y.is_infinite()) || (x.is_infinite() && y == 0.0) {
-        return f128::from_bits((0xffff_u128 << 112) | (1u128 << 111));
-    }
-    let rm = active_rounding_mode();
-    let r = soft_fma_f128_core(x, y, z, rm, true); // correctly-rounded f128 fma
-    if !r.is_finite() {
-        return fixup_invalid_nan_f128(r, x.is_nan() || y.is_nan() || z.is_nan());
-    }
-    let u1 = x * y;
-    if !u1.is_finite() {
-        return r;
-    }
-    // ErrFma (Boldo–Muller): exact x*y+z = r + e1 + e2.
-    let u2 = soft_fma_f128_core(x, y, -u1, rm, false); // exact x*y - u1
-    let a1 = z + u2;
-    let bz = a1 - z;
-    let a2 = (z - (a1 - bz)) + (u2 - bz);
-    let b1 = u1 + a1;
-    let bu = b1 - u1;
-    let b2 = (u1 - (b1 - bu)) + (a1 - bu);
-    let gamma = (b1 - r) + b2;
-    let e1 = gamma + a2;
-    let e2 = a2 - (e1 - gamma);
-    let mut resid = if e1 != 0.0 { e1 } else { e2 };
-    // When x·y underflows f128 entirely (flushed to 0) but is mathematically
-    // nonzero, the ErrFma above loses it — yet its sign still tips a round-to-
-    // odd tie (exact result exactly on a narrow midpoint). Restore that sign.
-    if resid == 0.0 && u1 == 0.0 && x != 0.0 && y != 0.0 && x.is_finite() && y.is_finite() {
-        resid = if (x > 0.0) == (y > 0.0) {
-            f128::MIN_POSITIVE
-        } else {
-            -f128::MIN_POSITIVE
-        };
-    }
-    narrow_round_odd_f128(r, resid)
+    soft_fma_f128_impl(x, y, z, active_rounding_mode(), true, true)
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -10655,7 +11045,7 @@ pub unsafe extern "C" fn f32addf64x(x: f64, y: f64) -> f32 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32addf128(x: f128, y: f128) -> f32 {
-    nadd_ro_f128(x, y) as f32
+    narrow_f128_to_f32(nadd_ro_f128(x, y))
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32xaddf64(x: f64, y: f64) -> f64 {
@@ -10671,7 +11061,7 @@ pub unsafe extern "C" fn f32xaddf64x(x: f64, y: f64) -> f64 {
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32xaddf128(x: f128, y: f128) -> f64 {
     // _Float32x is `double` (f64) on x86_64.
-    nadd_ro_f128(x, y) as f64
+    narrow_f128_to_f64(nadd_ro_f128(x, y))
 }
 #[cfg_attr(
     all(not(debug_assertions), not(target_arch = "x86_64")),
@@ -10682,9 +11072,12 @@ pub unsafe extern "C" fn f64addf64x(x: f64, y: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f64addf128(x: f128, y: f128) -> f64 {
-    nadd_ro_f128(x, y) as f64
+    narrow_f128_to_f64(nadd_ro_f128(x, y))
 }
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[cfg_attr(
+    all(not(debug_assertions), not(target_arch = "x86_64")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn f64xaddf128(x: f64, y: f64) -> f64 {
     x + y
 }
@@ -10706,7 +11099,7 @@ pub unsafe extern "C" fn f32divf64x(x: f64, y: f64) -> f32 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32divf128(x: f128, y: f128) -> f32 {
-    ndiv_ro_f128(x, y) as f32
+    narrow_f128_to_f32(ndiv_ro_f128(x, y))
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32xdivf64(x: f64, y: f64) -> f64 {
@@ -10721,7 +11114,7 @@ pub unsafe extern "C" fn f32xdivf64x(x: f64, y: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32xdivf128(x: f128, y: f128) -> f64 {
-    ndiv_ro_f128(x, y) as f64
+    narrow_f128_to_f64(ndiv_ro_f128(x, y))
 }
 #[cfg_attr(
     all(not(debug_assertions), not(target_arch = "x86_64")),
@@ -10732,9 +11125,12 @@ pub unsafe extern "C" fn f64divf64x(x: f64, y: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f64divf128(x: f128, y: f128) -> f64 {
-    ndiv_ro_f128(x, y) as f64
+    narrow_f128_to_f64(ndiv_ro_f128(x, y))
 }
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[cfg_attr(
+    all(not(debug_assertions), not(target_arch = "x86_64")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn f64xdivf128(x: f64, y: f64) -> f64 {
     x / y
 }
@@ -10756,7 +11152,7 @@ pub unsafe extern "C" fn f32mulf64x(x: f64, y: f64) -> f32 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32mulf128(x: f128, y: f128) -> f32 {
-    nmul_ro_f128(x, y) as f32
+    narrow_f128_to_f32(nmul_ro_f128(x, y))
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32xmulf64(x: f64, y: f64) -> f64 {
@@ -10771,7 +11167,7 @@ pub unsafe extern "C" fn f32xmulf64x(x: f64, y: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32xmulf128(x: f128, y: f128) -> f64 {
-    nmul_ro_f128(x, y) as f64
+    narrow_f128_to_f64(nmul_ro_f128(x, y))
 }
 #[cfg_attr(
     all(not(debug_assertions), not(target_arch = "x86_64")),
@@ -10782,9 +11178,12 @@ pub unsafe extern "C" fn f64mulf64x(x: f64, y: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f64mulf128(x: f128, y: f128) -> f64 {
-    nmul_ro_f128(x, y) as f64
+    narrow_f128_to_f64(nmul_ro_f128(x, y))
 }
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[cfg_attr(
+    all(not(debug_assertions), not(target_arch = "x86_64")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn f64xmulf128(x: f64, y: f64) -> f64 {
     x * y
 }
@@ -10806,7 +11205,7 @@ pub unsafe extern "C" fn f32sqrtf64x(x: f64) -> f32 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32sqrtf128(x: f128) -> f32 {
-    nsqrt_ro_f128(x) as f32
+    narrow_f128_to_f32(nsqrt_ro_f128(x))
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32xsqrtf64(x: f64) -> f64 {
@@ -10821,7 +11220,7 @@ pub unsafe extern "C" fn f32xsqrtf64x(x: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32xsqrtf128(x: f128) -> f64 {
-    nsqrt_ro_f128(x) as f64
+    narrow_f128_to_f64(nsqrt_ro_f128(x))
 }
 #[cfg_attr(
     all(not(debug_assertions), not(target_arch = "x86_64")),
@@ -10832,9 +11231,12 @@ pub unsafe extern "C" fn f64sqrtf64x(x: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f64sqrtf128(x: f128) -> f64 {
-    nsqrt_ro_f128(x) as f64
+    narrow_f128_to_f64(nsqrt_ro_f128(x))
 }
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[cfg_attr(
+    all(not(debug_assertions), not(target_arch = "x86_64")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn f64xsqrtf128(x: f64) -> f64 {
     unsafe { sqrt(x) }
 }
@@ -10856,7 +11258,7 @@ pub unsafe extern "C" fn f32subf64x(x: f64, y: f64) -> f32 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32subf128(x: f128, y: f128) -> f32 {
-    nsub_ro_f128(x, y) as f32
+    narrow_f128_to_f32(nsub_ro_f128(x, y))
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32xsubf64(x: f64, y: f64) -> f64 {
@@ -10871,7 +11273,7 @@ pub unsafe extern "C" fn f32xsubf64x(x: f64, y: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32xsubf128(x: f128, y: f128) -> f64 {
-    nsub_ro_f128(x, y) as f64
+    narrow_f128_to_f64(nsub_ro_f128(x, y))
 }
 #[cfg_attr(
     all(not(debug_assertions), not(target_arch = "x86_64")),
@@ -10882,9 +11284,12 @@ pub unsafe extern "C" fn f64subf64x(x: f64, y: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f64subf128(x: f128, y: f128) -> f64 {
-    nsub_ro_f128(x, y) as f64
+    narrow_f128_to_f64(nsub_ro_f128(x, y))
 }
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[cfg_attr(
+    all(not(debug_assertions), not(target_arch = "x86_64")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn f64xsubf128(x: f64, y: f64) -> f64 {
     x - y
 }
@@ -10906,7 +11311,7 @@ pub unsafe extern "C" fn f32fmaf64x(x: f64, y: f64, z: f64) -> f32 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32fmaf128(x: f128, y: f128, z: f128) -> f32 {
-    nfma_ro_f128(x, y, z) as f32
+    narrow_f128_to_f32(nfma_ro_f128(x, y, z))
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32xfmaf64(x: f64, y: f64, z: f64) -> f64 {
@@ -10921,7 +11326,7 @@ pub unsafe extern "C" fn f32xfmaf64x(x: f64, y: f64, z: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f32xfmaf128(x: f128, y: f128, z: f128) -> f64 {
-    nfma_ro_f128(x, y, z) as f64
+    narrow_f128_to_f64(nfma_ro_f128(x, y, z))
 }
 #[cfg_attr(
     all(not(debug_assertions), not(target_arch = "x86_64")),
@@ -10932,9 +11337,12 @@ pub unsafe extern "C" fn f64fmaf64x(x: f64, y: f64, z: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn f64fmaf128(x: f128, y: f128, z: f128) -> f64 {
-    nfma_ro_f128(x, y, z) as f64
+    narrow_f128_to_f64(nfma_ro_f128(x, y, z))
 }
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[cfg_attr(
+    all(not(debug_assertions), not(target_arch = "x86_64")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn f64xfmaf128(x: f64, y: f64, z: f64) -> f64 {
     unsafe { fma(x, y, z) }
 }
@@ -11926,9 +12334,205 @@ pub unsafe extern "C" fn tgammaf64(x: f64) -> f64 {
 pub unsafe extern "C" fn tgammaf64x(x: f64) -> f64 {
     unsafe { tgamma(x) }
 }
+#[inline]
+fn f128_overflow_for_rm(neg: bool) -> f128 {
+    match active_rounding_mode() {
+        ARCH_FE_TOWARDZERO => {
+            if neg {
+                -f128::MAX
+            } else {
+                f128::MAX
+            }
+        }
+        ARCH_FE_DOWNWARD => {
+            if neg {
+                f128::NEG_INFINITY
+            } else {
+                f128::MAX
+            }
+        }
+        ARCH_FE_UPWARD => {
+            if neg {
+                -f128::MAX
+            } else {
+                f128::INFINITY
+            }
+        }
+        _ => {
+            if neg {
+                f128::NEG_INFINITY
+            } else {
+                f128::INFINITY
+            }
+        }
+    }
+}
+
+fn f128_underflow_for_rm(neg: bool) -> f128 {
+    let rm = active_rounding_mode();
+    let min_sub = f128::from_bits(1);
+    match rm {
+        ARCH_FE_UPWARD => {
+            if neg {
+                -0.0f128
+            } else {
+                min_sub
+            }
+        }
+        ARCH_FE_DOWNWARD => {
+            if neg {
+                -min_sub
+            } else {
+                0.0f128
+            }
+        }
+        _ => {
+            if neg {
+                -0.0f128
+            } else {
+                0.0f128
+            }
+        }
+    }
+}
+
+fn f256_exp_to_f128(y: F256, neg: bool) -> f128 {
+    // f128::MAX ~ exp(11356.5234), f128::MIN_POSITIVE_SUBNORMAL = 2^-16494 ~ exp(-11432.78).
+    if y.hi > 11_360.0f128 {
+        set_range_errno();
+        raise_overflow_fp();
+        return f128_overflow_for_rm(neg);
+    }
+    if y.hi < -11_440.0f128 {
+        set_range_errno();
+        raise_underflow_fp();
+        return f128_underflow_for_rm(neg);
+    }
+    let ln2 = F256::from_pair_bits(LN2_F256);
+    let kf = finite_roundf128(y.hi / ln2.hi);
+    let mut k = kf as i32;
+    let r = y.sub(ln2.mul_f128(kf));
+    // Halve 4 times so |r_s| <= ln(2)/32 < 0.0217; 24-term Taylor converges < 2^-222.
+    let r_s = r.ldexp(-4);
+    let mut acc = F256::ONE;
+    let mut j = 24i32;
+    while j >= 1 {
+        acc = F256::ONE.add(acc.mul(r_s).div(F256::from_f128(j as f128)));
+        j -= 1;
+    }
+    for _ in 0..4 {
+        acc = acc.mul(acc);
+    }
+    let mut val = acc.to_f128();
+    if neg {
+        val = -val;
+    }
+    while k > 16_380 {
+        val *= f128::from_bits(((16_380 + 16_383) as u128) << 112);
+        k -= 16_380;
+    }
+    while k < -16_380 {
+        val *= f128::from_bits(((-16_380 + 16_383) as u128) << 112);
+        k += 16_380;
+    }
+    if k != 0 {
+        val *= f128::from_bits(((k + 16_383) as u128) << 112);
+    }
+    if val.is_infinite() {
+        set_range_errno();
+        raise_overflow_fp();
+        return f128_overflow_for_rm(neg);
+    } else if val == 0.0f128 {
+        set_range_errno();
+        raise_underflow_fp();
+        return f128_underflow_for_rm(neg);
+    } else if (val.to_bits() & !(1u128 << 127)) < (1u128 << 112) {
+        raise_underflow_fp();
+    }
+    val
+}
+
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn tgammaf128(x: f128) -> f128 {
-    unsafe { tgamma(x as f64) as f128 }
+    if x.is_nan() {
+        return quiet_nan_f128_with_invalid(x);
+    }
+    if x == 0.0f128 {
+        set_range_errno();
+        let _ =
+            core::hint::black_box(core::hint::black_box(1.0_f64) / core::hint::black_box(0.0_f64));
+        return if x.is_sign_negative() {
+            f128::NEG_INFINITY
+        } else {
+            f128::INFINITY
+        };
+    }
+    if x.is_infinite() {
+        if x.is_sign_negative() {
+            set_domain_errno();
+            raise_invalid_fp();
+            return f128::from_bits(0xffff_8000_0000_0000_0000_0000_0000_0000);
+        }
+        return f128::INFINITY;
+    }
+    // Small |x| < 1/64 (including subnormals): Gamma(x) = exp(lgamma(1 + x)) / x.
+    if x.abs() < (1.0f128 / 64.0f128) {
+        let neg = x.is_sign_negative();
+        let ax = F256::from_f128(x.abs());
+        let ln_mag = if x.abs() < f128::from_bits((16_383u128 - 120) << 112) {
+            f256_ln(ax).neg()
+        } else {
+            lgamma_near_one_f256(F256::from_f128(x)).sub(f256_ln(ax))
+        };
+        return f256_exp_to_f128(ln_mag, neg);
+    }
+    if x < 0.0f128 {
+        if finite_truncf128(x) == x {
+            set_domain_errno();
+            raise_invalid_fp();
+            return f128::from_bits(0xffff_8000_0000_0000_0000_0000_0000_0000);
+        }
+        let n = finite_floorf128(-x) as u128;
+        let neg = (n & 1) == 0;
+        if x < -1_780.0f128 {
+            set_range_errno();
+            let _ = core::hint::black_box(
+                core::hint::black_box(f64::MIN_POSITIVE) * core::hint::black_box(f64::MIN_POSITIVE),
+            );
+            return f128_underflow_for_rm(neg);
+        }
+        // Reflection formula in log-space avoids intermediate overflow near -1755:
+        // ln|Gamma(x)| = ln(pi) - ln|sin(pi * x)| - lgamma(1 - x).
+        let one_minus_x = F256::ONE.sub(F256::from_f128(x));
+        let ln_mag = F256::from_pair_bits(LN_PI_F256)
+            .sub(f256_ln(f256_abs_sin_pi(x)))
+            .sub(lgamma_pos_f256(one_minus_x));
+        return f256_exp_to_f128(ln_mag, neg);
+    }
+    // Positive integers 1..=38 have bit-exact (n-1)! in binary128.
+    if x <= 38.0f128 && finite_truncf128(x) == x {
+        let mut acc = 1.0f128;
+        let n = x as u32;
+        for k in 2..n {
+            acc *= k as f128;
+        }
+        return acc;
+    }
+    if x > 1_756.0f128 {
+        set_range_errno();
+        let _ = core::hint::black_box(
+            core::hint::black_box(f64::MAX) * core::hint::black_box(f64::MAX),
+        );
+        return f128_overflow_for_rm(false);
+    }
+    let ln_mag = if (x - 1.0f128).abs() <= (1.0f128 / 64.0f128) {
+        lgamma_near_one_f256(F256::from_f128(x).sub(F256::ONE))
+    } else if (x - 2.0f128).abs() <= (1.0f128 / 64.0f128) {
+        lgamma_near_two_f256(F256::from_f128(x).sub(F256::TWO))
+    } else {
+        lgamma_pos_f256(F256::from_f128(x))
+    };
+    f256_exp_to_f128(ln_mag, false)
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn truncf32(x: f32) -> f32 {
@@ -12465,6 +13069,17 @@ fn unpack_f128_nonzero(bits: u128) -> (bool, i32, u128) {
 /// subnormals, massive cancellation, overflow, underflow, signed zero, and NaN
 /// quieting without any host libm dependency.
 fn soft_fma_f128_core(x: f128, y: f128, z: f128, rm: c_int, raise_flags: bool) -> f128 {
+    soft_fma_f128_impl(x, y, z, rm, raise_flags, false)
+}
+
+fn soft_fma_f128_impl(
+    x: f128,
+    y: f128,
+    z: f128,
+    rm: c_int,
+    raise_flags: bool,
+    round_to_odd: bool,
+) -> f128 {
     const SIGN_MASK: u128 = 1u128 << 127;
     const EXP_INF: u128 = 0x7fff_u128 << 112;
     const FRAC_MASK: u128 = (1u128 << 112) - 1;
@@ -12502,6 +13117,8 @@ fn soft_fma_f128_core(x: f128, y: f128, z: f128, rm: c_int, raise_flags: bool) -
             xb
         } else if y_nan {
             yb
+        } else if zero_times_inf {
+            CANONICAL_NEG_QNAN
         } else {
             zb
         };
@@ -12510,6 +13127,9 @@ fn soft_fma_f128_core(x: f128, y: f128, z: f128, rm: c_int, raise_flags: bool) -
 
     if zero_times_inf {
         if raise_flags {
+            if round_to_odd {
+                set_domain_errno();
+            }
             let _ = core::hint::black_box(
                 core::hint::black_box(0.0_f64) / core::hint::black_box(0.0_f64),
             );
@@ -12521,6 +13141,9 @@ fn soft_fma_f128_core(x: f128, y: f128, z: f128, rm: c_int, raise_flags: bool) -
     if x_inf || y_inf {
         if z_inf && (((zb >> 127) != 0) != p_neg) {
             if raise_flags {
+                if round_to_odd {
+                    set_domain_errno();
+                }
                 let _ = core::hint::black_box(
                     core::hint::black_box(0.0_f64) / core::hint::black_box(0.0_f64),
                 );
@@ -12620,6 +13243,25 @@ fn soft_fma_f128_core(x: f128, y: f128, z: f128, rm: c_int, raise_flags: bool) -
     };
 
     let inexact = round_bit || sticky;
+    if round_to_odd {
+        if biased_exp >= 0x7fff {
+            if raise_flags {
+                raise_overflow_fp();
+            }
+            return f128::from_bits(
+                (u128::from(res_neg) << 127) | (0x7ffe_u128 << 112) | FRAC_MASK,
+            );
+        }
+        if inexact {
+            // Boldo–Melquiond round-to-odd on the exact truncated significand:
+            // preserves exact single-rounding for all subsequent narrowing casts
+            // (f32, f64, x87) under every IEEE-754 rounding mode.
+            sig |= 1;
+        }
+        return f128::from_bits(
+            (u128::from(res_neg) << 127) | ((biased_exp as u128) << 112) | (sig & FRAC_MASK),
+        );
+    }
     let inc = match rm {
         ARCH_FE_DOWNWARD => res_neg && inexact,
         ARCH_FE_UPWARD => !res_neg && inexact,
@@ -16540,9 +17182,713 @@ pub unsafe extern "C" fn jnf64(n: c_int, x: f64) -> f64 {
 pub unsafe extern "C" fn jnf64x(n: c_int, x: f64) -> f64 {
     unsafe { jn(n, x) }
 }
+fn f256_sin_cos_small(u: F256) -> (F256, F256) {
+    let neg_u2 = u.mul(u).neg();
+    let mut sin_acc = F256::ONE;
+    let mut cos_acc = F256::ONE;
+    let mut k = 24i32;
+    while k >= 1 {
+        let s_den = F256::from_f128(((2 * k) * (2 * k + 1)) as f128);
+        sin_acc = F256::ONE.add(sin_acc.mul(neg_u2).div(s_den));
+        let c_den = F256::from_f128(((2 * k - 1) * (2 * k)) as f128);
+        cos_acc = F256::ONE.add(cos_acc.mul(neg_u2).div(c_den));
+        k -= 1;
+    }
+    (u.mul(sin_acc), cos_acc)
+}
+
+fn f256_sin_cos_minus_pi_4(x: f128) -> (F256, F256) {
+    let (mut q, y_hi, y_lo) = rem_pio2l_f128(x);
+    let pi = F256::from_pair_bits(PI_F256);
+    let pi_4 = pi.ldexp(-2);
+    let pi_2 = pi.ldexp(-1);
+    let mut u = F256 { hi: y_hi, lo: y_lo }.sub(pi_4);
+    if u.hi < -pi_4.hi {
+        u = u.add(pi_2);
+        q = q.wrapping_sub(1);
+    }
+    let (s, c) = f256_sin_cos_small(u);
+    match q & 3 {
+        0 => (s, c),
+        1 => (c, s.neg()),
+        2 => (s.neg(), c.neg()),
+        _ => (c.neg(), s),
+    }
+}
+
+fn f256_hankel_pq(nu: u32, x: f128) -> (F256, F256) {
+    let mu = F256::from_f128((4u64 * (nu as u64) * (nu as u64)) as f128);
+    let inv_8x = F256::ONE.div(F256::from_f128(x)).ldexp(-3);
+    let mut p = F256::ONE;
+    let mut q = F256::ZERO;
+    let mut term = F256::ONE;
+    let mut prev_abs = f128::INFINITY;
+    let eps = f128::from_bits((16_383u128 - 220) << 112);
+    let mut m = 1i32;
+    while m <= 128 {
+        let odd = (2 * m - 1) as f128;
+        let factor = mu.sub(F256::from_f128(odd * odd));
+        let next = term.mul(factor).mul(inv_8x).div(F256::from_f128(m as f128));
+        let next_abs = next.hi.abs();
+        if !next_abs.is_finite() || next_abs > prev_abs {
+            break;
+        }
+        term = next;
+        prev_abs = next_abs;
+        if (m & 1) == 1 {
+            if ((m >> 1) & 1) == 0 {
+                q = q.add(term);
+            } else {
+                q = q.sub(term);
+            }
+        } else if ((m >> 1) & 1) == 0 {
+            p = p.add(term);
+        } else {
+            p = p.sub(term);
+        }
+        if next_abs < eps {
+            break;
+        }
+        m += 1;
+    }
+    (p, q)
+}
+
+fn f256_j0_y0_pos(x: f128) -> (F256, F256) {
+    let pi = F256::from_pair_bits(PI_F256);
+    if x < f128::from_bits((16_383u128 - 130) << 112) {
+        let ln_half_x = f256_ln(F256::from_f128(x)).sub(F256::from_pair_bits(LN2_F256));
+        let y0 = F256::TWO
+            .div(pi)
+            .mul(ln_half_x.add(F256::from_pair_bits(EULER_GAMMA_F256)));
+        return (F256::ONE, y0);
+    }
+    if x <= 48.0f128 {
+        let z = F256::from_f128(x).ldexp(-1);
+        let neg_z2 = z.mul(z).neg();
+        let mut term = F256::ONE;
+        let mut j0_sum = F256::ONE;
+        let mut y0_series = F256::ZERO;
+        let mut h_k = F256::ZERO;
+        let eps = f128::from_bits((16_383u128 - 260) << 112);
+        let min_k = if x < 1.0f128 { 1 } else { (x as i32) + 12 };
+        let mut k = 1i32;
+        while k <= 240 {
+            let kf = F256::from_f128(k as f128);
+            h_k = h_k.add(F256::ONE.div(kf));
+            term = term.mul(neg_z2).div(kf.mul(kf));
+            j0_sum = j0_sum.add(term);
+            y0_series = y0_series.add(term.mul(h_k));
+            if term.hi == 0.0f128 || (k > min_k && term.hi.abs() <= eps) {
+                break;
+            }
+            k += 1;
+        }
+        let ln_z = f256_ln(z);
+        let gamma = F256::from_pair_bits(EULER_GAMMA_F256);
+        let y0 = F256::TWO
+            .div(pi)
+            .mul(ln_z.add(gamma).mul(j0_sum).sub(y0_series));
+        return (j0_sum, y0);
+    }
+    let (sin_t0, cos_t0) = f256_sin_cos_minus_pi_4(x);
+    let (p0, q0) = f256_hankel_pq(0, x);
+    let amp = F256::TWO.div(pi).sqrt().div(F256::from_f128(x).sqrt());
+    let j0 = amp.mul(p0.mul(cos_t0).sub(q0.mul(sin_t0)));
+    let y0 = amp.mul(p0.mul(sin_t0).add(q0.mul(cos_t0)));
+    (j0, y0)
+}
+
+fn f256_j1_y1_pos(x: f128) -> (F256, F256) {
+    let pi = F256::from_pair_bits(PI_F256);
+    if x < f128::from_bits((16_383u128 - 130) << 112) {
+        let j1 = F256::from_f128(x).ldexp(-1);
+        let inv_x_scaled = F256::ONE.div(F256::from_f128(x).ldexp(256));
+        let y1 = F256::TWO.neg().div(pi).mul(inv_x_scaled).ldexp(256);
+        return (j1, y1);
+    }
+    if x <= 48.0f128 {
+        let z = F256::from_f128(x).ldexp(-1);
+        let neg_z2 = z.mul(z).neg();
+        let mut term = F256::ONE;
+        let mut j1_sum = F256::ONE;
+        let mut y1_series = F256::ONE;
+        let mut h_kp1 = F256::ONE;
+        let eps = f128::from_bits((16_383u128 - 260) << 112);
+        let min_k = if x < 1.0f128 { 1 } else { (x as i32) + 12 };
+        let mut k = 1i32;
+        while k <= 240 {
+            let kf = F256::from_f128(k as f128);
+            let kp1f = F256::from_f128((k + 1) as f128);
+            let h_k = h_kp1;
+            h_kp1 = h_kp1.add(F256::ONE.div(kp1f));
+            term = term.mul(neg_z2).div(kf.mul(kp1f));
+            j1_sum = j1_sum.add(term);
+            y1_series = y1_series.add(term.mul(h_k.add(h_kp1)));
+            if term.hi == 0.0f128 || (k > min_k && term.hi.abs() <= eps) {
+                break;
+            }
+            k += 1;
+        }
+        let j1 = z.mul(j1_sum);
+        let ln_z = f256_ln(z);
+        let gamma = F256::from_pair_bits(EULER_GAMMA_F256);
+        let inv_x = F256::ONE.div(F256::from_f128(x));
+        let y1 = F256::TWO.div(pi).mul(
+            ln_z.add(gamma)
+                .mul(j1)
+                .sub(inv_x)
+                .sub(z.ldexp(-1).mul(y1_series)),
+        );
+        return (j1, y1);
+    }
+    let (sin_t0, cos_t0) = f256_sin_cos_minus_pi_4(x);
+    let (p1, q1) = f256_hankel_pq(1, x);
+    let amp = F256::TWO.div(pi).sqrt().div(F256::from_f128(x).sqrt());
+    // theta_1 = theta_0 - pi/2 => cos(theta_1) = sin(theta_0), sin(theta_1) = -cos(theta_0).
+    let j1 = amp.mul(p1.mul(sin_t0).add(q1.mul(cos_t0)));
+    let y1 = amp.mul(q1.mul(sin_t0).sub(p1.mul(cos_t0)));
+    (j1, y1)
+}
+
+#[inline]
+fn raise_invalid_fp() {
+    let _ = core::hint::black_box(core::hint::black_box(0.0_f64) / core::hint::black_box(0.0_f64));
+}
+
+#[inline]
+fn raise_divbyzero_fp() {
+    let _ = core::hint::black_box(core::hint::black_box(-1.0_f64) / core::hint::black_box(0.0_f64));
+}
+
+#[inline]
+fn raise_overflow_fp() {
+    let _ =
+        core::hint::black_box(core::hint::black_box(f64::MAX) * core::hint::black_box(f64::MAX));
+}
+
+#[inline]
+fn raise_underflow_fp() {
+    let _ = core::hint::black_box(
+        core::hint::black_box(f64::MIN_POSITIVE) * core::hint::black_box(f64::MIN_POSITIVE),
+    );
+}
+
+/// Strict Kapteyn/Debye exponent bound for 0 < x < n (DLMF 10.14.5):
+/// returns `n * (ln(r / (1 + sqrt(1 - r^2))) + sqrt(1 - r^2)) < 0`,
+/// computed directly from the unpacked binary128 exponent/significand so small
+/// `x < n * 2^-1074` never underflows `f64` to `-inf`.
+#[inline]
+fn bessel_kapteyn_log_bound(n_abs: u32, ax: f128) -> f64 {
+    let nf = n_abs as f64;
+    let (_, ex, sx) = unpack_f128_nonzero(ax.to_bits());
+    // ax = (sx / 2^112) * 2^ex, with sx / 2^112 in [1, 2).
+    let mant_x = (sx >> 59) as f64 * f64::from_bits((1023u64 - 53) << 52);
+    let ln_ax = mant_x.ln() + (ex as f64) * std::f64::consts::LN_2;
+    let ln_r = ln_ax - nf.ln();
+    let s = if ln_r < -40.0 {
+        1.0
+    } else {
+        let r = ln_r.exp().min(1.0);
+        (1.0 - r * r).max(0.0).sqrt()
+    };
+    nf * (ln_r - (1.0 + s).ln() + s)
+}
+
+#[inline]
+fn f256_eval_poly_even(q2: F256, coeffs: &[u64], den: u64) -> F256 {
+    let mut acc = F256::from_f128(*coeffs.last().unwrap() as f128);
+    for &c in coeffs[..coeffs.len() - 1].iter().rev() {
+        acc = acc.mul(q2).add(F256::from_f128(c as f128));
+    }
+    acc.div(F256::from_f128(den as f128))
+}
+
+/// DLMF 10.19.6 Debye oscillatory expansion for very large `n` (`n > 100_000`, `x > 2*n`),
+/// avoiding O(n) multi-minute recurrence DoS while retaining full 113-bit binary128
+/// precision across all finite `x <= FLT128_MAX`.
+/// O(1) Olver uniform Airy turning-point approximation (DLMF 10.20.4-10.20.5)
+/// for huge `n > 200_000` in the narrow transition ribbon around `x ≈ n`.
+/// Computes only `J_n` (`compute_y == false`) or `Y_n` (`compute_y == true`)
+/// so overflow/underflow flags and `errno` never cross-contaminate across
+/// `jnf128` and `ynf128`.
+fn bessel_olver_turning_point(n_abs: u32, ax: f128, compute_y: bool, neg_result: bool) -> f128 {
+    // Exact 36+ digit Airy constants (DLMF 9.2.3-9.2.6) for F256 series evaluation.
+    const AI0_F128: f128 = 0.355_028_053_887_817_239_260_063_186_004_183_176_f128;
+    const AIP0_F128: f128 = -0.258_819_403_792_806_798_405_183_560_189_203_963_f128;
+    const BI0_F128: f128 = 0.614_926_627_446_000_735_150_922_369_093_613_554_f128;
+    const BIP0_F128: f128 = 0.448_288_357_353_826_357_914_823_710_398_828_391_f128;
+    const INV_SQRT_PI: f64 = 0.564_189_583_547_756_3;
+
+    let nf = n_abs as f64;
+    let xf = ax as f64;
+    let z = xf / nf;
+    let n_cbrt = nf.cbrt();
+    let n_two_thirds = n_cbrt * n_cbrt;
+
+    let (zeta, scale) = if (1.0 - z).abs() < 1.0e-2 {
+        // Cancellation-free power series for |1 - z| < 1e-2:
+        //   z < 1: (2/3)*zeta^(3/2) = atanh(s) - s = s^3 * sum_{k>=1} s^(2k-2)/(2k+1)
+        //   z > 1: (2/3)*(-zeta)^(3/2) = s - atan(s) = s^3 * sum_{k>=1} (-1)^(k-1) s^(2k-2)/(2k+1)
+        // Factoring s^3 cancels the 0/0 singularity at z = 1 identically.
+        let d = 1.0 - z;
+        let abs_one_minus_z2 = d.abs() * (1.0 + z);
+        let sign_s2 = if d >= 0.0 {
+            abs_one_minus_z2
+        } else {
+            -abs_one_minus_z2
+        };
+        let mut poly = 1.0 / 21.0;
+        poly = 1.0 / 19.0 + sign_s2 * poly;
+        poly = 1.0 / 17.0 + sign_s2 * poly;
+        poly = 1.0 / 15.0 + sign_s2 * poly;
+        poly = 1.0 / 13.0 + sign_s2 * poly;
+        poly = 1.0 / 11.0 + sign_s2 * poly;
+        poly = 1.0 / 9.0 + sign_s2 * poly;
+        poly = 1.0 / 7.0 + sign_s2 * poly;
+        poly = 1.0 / 5.0 + sign_s2 * poly;
+        poly = 1.0 / 3.0 + sign_s2 * poly;
+        let c = (1.5 * poly).cbrt();
+        let zeta_mag = abs_one_minus_z2 * c * c;
+        let zeta = if d >= 0.0 { zeta_mag } else { -zeta_mag };
+        let scale = (2.0 * c).sqrt();
+        (zeta, scale)
+    } else if z < 1.0 {
+        let s = (1.0 - z * z).sqrt();
+        let two_thirds_z32 = ((1.0 + s) / z).ln() - s;
+        let zeta = (1.5 * two_thirds_z32).powf(2.0 / 3.0);
+        let scale = (4.0 * zeta / (1.0 - z * z)).powf(0.25);
+        (zeta, scale)
+    } else {
+        let s = (z * z - 1.0).sqrt();
+        let two_thirds_z32 = s - (1.0 / z).acos();
+        let neg_zeta = (1.5 * two_thirds_z32).powf(2.0 / 3.0);
+        let scale = (4.0 * neg_zeta / (z * z - 1.0)).powf(0.25);
+        (-neg_zeta, scale)
+    };
+
+    let pref = scale / n_cbrt;
+    let t = n_two_thirds * zeta;
+
+    if t.abs() <= 6.0 {
+        // Evaluate Airy Maclaurin series in F256 (226-bit precision) so the
+        // ~27-bit cancellation between AI0*f(t) and AIP0*g(t) near t = +6.0
+        // loses zero significant bits.
+        let t_q = F256::from_f128(t as f128);
+        let t3 = t_q.mul(t_q).mul(t_q);
+        let mut f = F256::ONE;
+        let mut g = t_q;
+        let mut ft = F256::ONE;
+        let mut gt = t_q;
+        for k in 1..=45 {
+            let kf = k as f128;
+            let df = F256::from_f128((3.0f128 * kf) * (3.0f128 * kf - 1.0f128));
+            let dg = F256::from_f128((3.0f128 * kf + 1.0f128) * (3.0f128 * kf));
+            ft = ft.mul(t3).div(df);
+            gt = gt.mul(t3).div(dg);
+            f = f.add(ft);
+            g = g.add(gt);
+            if ft.hi.abs() + gt.hi.abs() < 1.0e-42f128 * (f.hi.abs() + g.hi.abs()) {
+                break;
+            }
+        }
+        let pref_q = F256::from_f128(pref as f128);
+        let raw = if compute_y {
+            let bi = F256::from_f128(BI0_F128)
+                .mul(f)
+                .add(F256::from_f128(BIP0_F128).mul(g));
+            pref_q.mul(bi).neg()
+        } else {
+            let ai = F256::from_f128(AI0_F128)
+                .mul(f)
+                .add(F256::from_f128(AIP0_F128).mul(g));
+            pref_q.mul(ai)
+        };
+        return if neg_result {
+            raw.neg().to_f128()
+        } else {
+            raw.to_f128()
+        };
+    }
+
+    if t > 6.0 {
+        // Exponential Airy regime (DLMF 9.7.5 / 9.7.7); evaluate in log-space
+        // via `f256_exp_to_f128` for ONLY the requested function with the final
+        // sign so directed rounding on overflow/underflow is never inverted.
+        let xi = (2.0 / 3.0) * t * t.sqrt();
+        let mut sum = 1.0;
+        let mut uk = 1.0;
+        let mut inv_xi_k = 1.0;
+        let inv_xi = 1.0 / xi;
+        let mut prev_term = f64::INFINITY;
+        for k in 1..=12 {
+            let kf = k as f64;
+            uk *= (6.0 * kf - 5.0) * (6.0 * kf - 3.0) * (6.0 * kf - 1.0)
+                / (216.0 * kf * (2.0 * kf - 1.0));
+            inv_xi_k *= inv_xi;
+            let term = uk * inv_xi_k;
+            if term > prev_term {
+                break;
+            }
+            prev_term = term;
+            sum += if !compute_y && (k & 1) != 0 {
+                -term
+            } else {
+                term
+            };
+        }
+        let base_ln = (pref * INV_SQRT_PI / t.powf(0.25)).ln();
+        let ln_mag = if compute_y {
+            base_ln + xi + sum.max(1.0e-300).ln()
+        } else {
+            base_ln - std::f64::consts::LN_2 - xi + sum.max(1.0e-300).ln()
+        };
+        return f256_exp_to_f128(F256::from_f128(ln_mag as f128), compute_y ^ neg_result);
+    }
+
+    // Oscillatory Airy regime t < -6.0 (DLMF 9.7.9 / 9.7.11).
+    let s = -t;
+    let xi = (2.0 / 3.0) * s * s.sqrt();
+    let phi = xi - std::f64::consts::FRAC_PI_4;
+    let (sp, cp) = phi.sin_cos();
+    let mut p_sum = 1.0;
+    let mut q_sum = 0.0;
+    let mut uk = 1.0;
+    let mut inv_xi_k = 1.0;
+    let inv_xi = 1.0 / xi;
+    let mut prev_term = f64::INFINITY;
+    for k in 1..=12 {
+        let kf = k as f64;
+        uk *= (6.0 * kf - 5.0) * (6.0 * kf - 3.0) * (6.0 * kf - 1.0)
+            / (216.0 * kf * (2.0 * kf - 1.0));
+        inv_xi_k *= inv_xi;
+        let term = uk * inv_xi_k;
+        if term > prev_term {
+            break;
+        }
+        prev_term = term;
+        if (k & 1) == 0 {
+            if ((k / 2) & 1) == 0 {
+                p_sum += term;
+            } else {
+                p_sum -= term;
+            }
+        } else if (((k - 1) / 2) & 1) == 0 {
+            q_sum += term;
+        } else {
+            q_sum -= term;
+        }
+    }
+    let amp = pref * INV_SQRT_PI / s.powf(0.25);
+    let raw = if compute_y {
+        -(amp * (-sp * p_sum + cp * q_sum))
+    } else {
+        amp * (cp * p_sum + sp * q_sum)
+    };
+    if neg_result {
+        (-raw) as f128
+    } else {
+        raw as f128
+    }
+}
+
+fn f256_debye_osc_jn_yn(n_abs: u32, ax: f128) -> (f128, f128) {
+    let nf = F256::from_f128(n_abs as f128);
+    let xf = F256::from_f128(ax);
+    let r = nf.div(xf); // cos(beta) = n / x in (0, 0.5)
+    let s = F256::ONE.sub(r.mul(r)).sqrt(); // sin(beta) = sqrt(1 - r^2)
+    let q = r.div(s); // cot(beta) = n / sqrt(x^2 - n^2)
+    // Exact arcsin(r) in F256 via 1 Newton step from f128 `asinf128(r)`:
+    let alpha0 = F256::from_f128(unsafe { asinf128(r.to_f128()) });
+    let (sa0, ca0) = f256_sin_cos_small(alpha0);
+    let alpha = alpha0.add(r.sub(sa0).div(ca0));
+    // Phase decomposition:
+    //   psi = sqrt(x^2 - n^2) - n * (pi/2 - alpha) - pi/4
+    //       = (x - pi/4) - n*(pi/2) + delta
+    // where delta = -n^2 / (x + sqrt(x^2 - n^2)) + n * alpha = O(n^2 / x).
+    let pi = F256::from_pair_bits(PI_F256);
+    let pi_2 = pi.ldexp(-1);
+    let pi_4 = pi.ldexp(-2);
+    let (qx, yx_hi, yx_lo) = rem_pio2l_f128(ax);
+    let delta = nf.mul(alpha).sub(nf.mul(r).div(F256::ONE.add(s)));
+    let (qd, yd) = if delta.hi.abs() > 1.0e6f128 {
+        let (q_hi, d_hi, d_lo) = rem_pio2l_f128(delta.hi);
+        (
+            q_hi,
+            F256 { hi: d_hi, lo: d_lo }.add(F256::from_f128(delta.lo)),
+        )
+    } else {
+        let k_d = finite_roundevenf128(delta.div(pi_2).to_f128()) as i64;
+        (
+            k_d as i32,
+            delta.sub(F256::from_f128(k_d as f128).mul(pi_2)),
+        )
+    };
+    let mut u = F256 {
+        hi: yx_hi,
+        lo: yx_lo,
+    }
+    .sub(pi_4)
+    .add(yd);
+    let mut quad = qx.wrapping_add(qd).wrapping_sub((n_abs & 3) as i32);
+    while u.hi > pi_4.hi {
+        u = u.sub(pi_2);
+        quad = quad.wrapping_add(1);
+    }
+    while u.hi < -pi_4.hi {
+        u = u.add(pi_2);
+        quad = quad.wrapping_sub(1);
+    }
+    let (su, cu) = f256_sin_cos_small(u);
+    let (sin_p, cos_p) = match quad & 3 {
+        0 => (su, cu),
+        1 => (cu, su.neg()),
+        2 => (su.neg(), cu.neg()),
+        _ => (cu.neg(), su),
+    };
+    // Exact Debye polynomials v1..v7 (DLMF 10.41.10) evaluated at t = -i * q:
+    // H_n^(1) ~ amp * exp(i*psi) * (1 - v2/n^2 + v4/n^4 - v6/n^6 + i*(-v1/n + v3/n^3 - v5/n^5 + v7/n^7))
+    let q2 = q.mul(q);
+    let q3 = q.mul(q2);
+    let q4 = q2.mul(q2);
+    let q5 = q.mul(q4);
+    let q6 = q2.mul(q4);
+    let q7 = q.mul(q6);
+    let inv_n = F256::ONE.div(nf);
+    let inv_n2 = inv_n.mul(inv_n);
+    let inv_n3 = inv_n.mul(inv_n2);
+    let inv_n4 = inv_n2.mul(inv_n2);
+    let inv_n5 = inv_n.mul(inv_n4);
+    let inv_n6 = inv_n2.mul(inv_n4);
+    let inv_n7 = inv_n.mul(inv_n6);
+
+    let v1 = q.mul(f256_eval_poly_even(q2, &[3, 5], 24));
+    let v2 = q2.mul(f256_eval_poly_even(q2, &[81, 462, 385], 1152));
+    let v3 = q3.mul(f256_eval_poly_even(
+        q2,
+        &[30_375, 369_603, 765_765, 425_425],
+        414_720,
+    ));
+    let v4 = q4.mul(f256_eval_poly_even(
+        q2,
+        &[4_465_125, 94_121_676, 349_922_430, 446_185_740, 185_910_725],
+        39_813_120,
+    ));
+    let v5 = q5.mul(f256_eval_poly_even(
+        q2,
+        &[
+            1_519_035_525,
+            49_286_948_607,
+            284_499_769_554,
+            614_135_872_350,
+            566_098_157_625,
+            188_699_385_875,
+        ],
+        6_688_604_160,
+    ));
+    let v6 = q6.mul(f256_eval_poly_even(
+        q2,
+        &[
+            2_757_049_477_875,
+            127_577_298_354_750,
+            1_050_760_774_457_901,
+            3_369_032_068_261_860,
+            5_104_696_716_244_125,
+            3_685_299_006_138_750,
+            1_023_694_168_371_875,
+        ],
+        4_815_794_995_200,
+    ));
+    let v7 = q7.mul(f256_eval_poly_even(
+        q2,
+        &[
+            199_689_155_040_375,
+            12_493_049_053_044_375,
+            138_799_253_740_521_843,
+            613_221_795_981_706_275,
+            1_347_119_637_570_231_525,
+            1_570_320_948_552_481_125,
+            931_766_432_052_080_625,
+            221_849_150_488_590_625,
+        ],
+        115_579_079_884_800,
+    ));
+    let re = F256::ONE
+        .sub(v2.mul(inv_n2))
+        .add(v4.mul(inv_n4))
+        .sub(v6.mul(inv_n6));
+    let im = v1
+        .neg()
+        .mul(inv_n)
+        .add(v3.mul(inv_n3))
+        .sub(v5.mul(inv_n5))
+        .add(v7.mul(inv_n7));
+    // Avoid `pi * x` overflow for x near FLT128_MAX: sqrt(2/pi) / (sqrt(x) * sqrt(sin(beta))).
+    let amp = F256::TWO.div(pi).sqrt().div(xf.sqrt().mul(s.sqrt()));
+    let j = amp.mul(cos_p.mul(re).sub(sin_p.mul(im))).to_f128();
+    let y = amp.mul(sin_p.mul(re).add(cos_p.mul(im))).to_f128();
+    (j, y)
+}
+
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn jnf128(n: c_int, x: f128) -> f128 {
-    unsafe { jn(n, x as f64) as f128 }
+    if x.is_nan() {
+        return quiet_nan_f128_with_invalid(x);
+    }
+    let n_abs = n.unsigned_abs();
+    if n_abs == 0 {
+        return unsafe { j0f128(x) };
+    }
+    if n_abs == 1 {
+        return unsafe { j1f128(if n < 0 { -x } else { x }) };
+    }
+    let odd_n = (n_abs & 1) != 0;
+    let sign_flip = (n < 0 && odd_n) ^ (x.is_sign_negative() && odd_n);
+    let ax = x.abs();
+    if ax == 0.0f128 {
+        return if sign_flip { -0.0f128 } else { 0.0f128 };
+    }
+    if ax.is_infinite() {
+        return if sign_flip { -0.0f128 } else { 0.0f128 };
+    }
+    let nf = n_abs as f128;
+    // Small-argument power series: for ax <= 4*sqrt(n+1), peak term <= e^4 (~55),
+    // giving >220 bits of accuracy in F256 with exact log-space underflow handling.
+    if ax <= 4.0f128 * finite_sqrtf128(nf + 1.0f128) {
+        let ln_half_x = f256_ln(F256::from_f128(ax)).sub(F256::from_pair_bits(LN2_F256));
+        let log_pref = F256::from_f128(nf)
+            .mul(ln_half_x)
+            .sub(lgamma_pos_f256(F256::from_f128((n_abs as u64 + 1) as f128)));
+        if log_pref.hi < -11_500.0f128 {
+            set_range_errno();
+            raise_underflow_fp();
+            return f128_underflow_for_rm(sign_flip);
+        }
+        let z = F256::from_f128(ax).ldexp(-1);
+        let neg_z2 = z.mul(z).neg();
+        let mut term = F256::ONE;
+        let mut sum = F256::ONE;
+        let eps = f128::from_bits((16_383u128 - 250) << 112);
+        let mut k = 1u64;
+        while k <= 200 {
+            let denom = F256::from_f128(k as f128).mul(F256::from_f128((n_abs as u64 + k) as f128));
+            term = term.mul(neg_z2).div(denom);
+            sum = sum.add(term);
+            if term.hi.abs() <= sum.hi.abs() * eps {
+                break;
+            }
+            k += 1;
+        }
+        let sum_neg = sum.hi < 0.0f128;
+        let abs_sum = if sum_neg { sum.neg() } else { sum };
+        if abs_sum.hi == 0.0f128 {
+            return if sign_flip ^ sum_neg {
+                -0.0f128
+            } else {
+                0.0f128
+            };
+        }
+        let total_log = log_pref.add(f256_ln(abs_sum));
+        return f256_exp_to_f128(total_log, sign_flip ^ sum_neg);
+    }
+    // O(1) Kapteyn/Debye underflow cutoff for 0 < ax < nf: eliminates O(n) DoS
+    // and scale overflow on huge-n / moderate-x inputs where |J_n(x)| << f128::MIN_SUBNORMAL.
+    if ax < nf && bessel_kapteyn_log_bound(n_abs, ax) < -11_500.0 {
+        set_range_errno();
+        raise_underflow_fp();
+        return f128_underflow_for_rm(sign_flip);
+    }
+    // O(1) Debye oscillatory expansion for huge n whenever the omitted 8th-term
+    // bound `20204.3 / (n * (1 - (n/x)^2)^(3/2))^8 < 2^-120` (`> 120_000`, <0.003 f128 ULP).
+    if n_abs > 100_000 && ax > nf {
+        let r_f64 = (n_abs as f64) / (ax as f64);
+        let s2 = 1.0 - r_f64 * r_f64;
+        if s2 > 0.0 && (n_abs as f64) * s2 * s2.sqrt() > 120_000.0 {
+            let (v, _) = f256_debye_osc_jn_yn(n_abs, ax);
+            return if sign_flip { -v } else { v };
+        }
+    }
+    // O(1) Olver uniform Airy turning-point fallback for huge n > 200_000 right
+    // around `x ≈ n` so no `(n, x)` input can trigger an O(n) recurrence hang.
+    if n_abs > 200_000 {
+        return bessel_olver_turning_point(n_abs, ax, false, sign_flip);
+    }
+    let (j0, _) = f256_j0_y0_pos(ax);
+    let (j1, _) = f256_j1_y1_pos(ax);
+    let inv_x = F256::ONE.div(F256::from_f128(ax));
+    // Oscillatory region (ax > 2*n): forward recurrence in F256 is stable and O(n).
+    if ax > 2.0f128 * nf {
+        let mut prev = j0;
+        let mut curr = j1;
+        let mut k = 1u32;
+        while k < n_abs {
+            let factor = F256::from_f128((2u64 * (k as u64)) as f128).mul(inv_x);
+            let next = factor.mul(curr).sub(prev);
+            prev = curr;
+            curr = next;
+            k += 1;
+        }
+        let v = curr.to_f128();
+        return if sign_flip { -v } else { v };
+    }
+    // Transition region (4*sqrt(n+1) < ax <= 2*n): Miller's backward recurrence in F256
+    // normalized against whichever of |J_0(ax)|, |J_1(ax)| is larger (zeros strictly interlace).
+    let base = (n_abs as f64).max(ax as f64);
+    let m = (base as u64) + 128 + (4.0 * base.sqrt()) as u64;
+    let rescale_thresh = f128::from_bits((16_383u128 + 2048) << 112);
+    let mut a = F256::ZERO;
+    let mut b = F256::ONE;
+    let mut saved = F256::ZERO;
+    let mut saved_scale: i64 = 0;
+    let mut total_scale: i64 = 0;
+    let mut c1 = F256::ZERO;
+    let mut c1_scale: i64 = 0;
+    let mut k = m;
+    while k >= 1 {
+        let factor = F256::from_f128((2u64 * k) as f128).mul(inv_x);
+        let c = factor.mul(b).sub(a);
+        a = b;
+        b = c;
+        if b.hi.abs() > rescale_thresh {
+            a = a.ldexp(-2048);
+            b = b.ldexp(-2048);
+            total_scale += 2048;
+        }
+        let idx = k - 1;
+        if idx == n_abs as u64 {
+            saved = b;
+            saved_scale = total_scale;
+        }
+        if idx == 1 {
+            c1 = b;
+            c1_scale = total_scale;
+        }
+        k -= 1;
+    }
+    let (val_f256, exp_diff) = if j0.hi.abs() >= j1.hi.abs() {
+        (saved.mul(j0).div(b), saved_scale - total_scale)
+    } else {
+        (saved.mul(j1).div(c1), saved_scale - c1_scale)
+    };
+    let eff_exp = if val_f256.hi == 0.0f128 {
+        i64::MIN
+    } else {
+        i64::from(f128_unbiased_exp(val_f256.hi.to_bits())) + exp_diff
+    };
+    if eff_exp < -16_500 {
+        set_range_errno();
+        raise_underflow_fp();
+        return f128_underflow_for_rm(sign_flip ^ val_f256.hi.is_sign_negative());
+    }
+    let v = val_f256.ldexp(exp_diff as i32).to_f128();
+    if v == 0.0f128 && val_f256.hi != 0.0f128 {
+        set_range_errno();
+        raise_underflow_fp();
+        return f128_underflow_for_rm(sign_flip ^ val_f256.hi.is_sign_negative());
+    } else if v != 0.0f128 && (v.to_bits() & !(1u128 << 127)) < (1u128 << 112) {
+        raise_underflow_fp();
+    }
+    if sign_flip { -v } else { v }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn ynf32(n: c_int, x: f32) -> f32 {
@@ -16565,7 +17911,88 @@ pub unsafe extern "C" fn ynf64x(n: c_int, x: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn ynf128(n: c_int, x: f128) -> f128 {
-    unsafe { yn(n, x as f64) as f128 }
+    if x.is_nan() {
+        return quiet_nan_f128_with_invalid(x);
+    }
+    if x < 0.0f128 {
+        set_domain_errno();
+        raise_invalid_fp();
+        return f128::from_bits(0xffff_8000_0000_0000_0000_0000_0000_0000);
+    }
+    let n_abs = n.unsigned_abs();
+    let neg = n < 0 && (n_abs & 1) != 0;
+    if x == 0.0f128 {
+        set_range_errno();
+        raise_divbyzero_fp();
+        return if neg {
+            f128::INFINITY
+        } else {
+            f128::NEG_INFINITY
+        };
+    }
+    if n_abs == 0 {
+        return unsafe { y0f128(x) };
+    }
+    if n_abs == 1 {
+        let v = unsafe { y1f128(x) };
+        return if neg { -v } else { v };
+    }
+    if x.is_infinite() {
+        return 0.0f128;
+    }
+    let nf = n_abs as f128;
+    // O(1) Debye overflow bound for 0 < x < nf where |Y_n(x)| >> f128::MAX.
+    if x < nf && -bessel_kapteyn_log_bound(n_abs, x) > 11_450.0 {
+        set_range_errno();
+        raise_overflow_fp();
+        return f128_overflow_for_rm(!neg);
+    }
+    // O(1) Debye oscillatory expansion for huge n whenever `n * (1 - (n/x)^2)^(3/2) > 120_000`.
+    if n_abs > 100_000 && x > nf {
+        let r_f64 = (n_abs as f64) / (x as f64);
+        let s2 = 1.0 - r_f64 * r_f64;
+        if s2 > 0.0 && (n_abs as f64) * s2 * s2.sqrt() > 120_000.0 {
+            let (_, v) = f256_debye_osc_jn_yn(n_abs, x);
+            return if neg { -v } else { v };
+        }
+    }
+    // O(1) Olver uniform Airy turning-point fallback for huge n > 200_000 near `x ≈ n`.
+    if n_abs > 200_000 {
+        return bessel_olver_turning_point(n_abs, x, true, neg);
+    }
+    let (_, y0) = f256_j0_y0_pos(x);
+    let (_, y1) = f256_j1_y1_pos(x);
+    if !y1.hi.is_finite() {
+        set_range_errno();
+        raise_overflow_fp();
+        return f128_overflow_for_rm(!neg);
+    }
+    let inv_x = F256::ONE.div(F256::from_f128(x));
+    let mut prev = y0;
+    let mut curr = y1;
+    let mut k = 1u32;
+    while k < n_abs {
+        let factor = F256::from_f128((2u64 * (k as u64)) as f128).mul(inv_x);
+        let next = factor.mul(curr).sub(prev);
+        if !next.hi.is_finite() {
+            set_range_errno();
+            raise_overflow_fp();
+            return if neg {
+                f128::INFINITY
+            } else {
+                f128::NEG_INFINITY
+            };
+        }
+        prev = curr;
+        curr = next;
+        k += 1;
+    }
+    let v = curr.to_f128();
+    if !v.is_finite() {
+        set_range_errno();
+        raise_overflow_fp();
+    }
+    if neg { -v } else { v }
 }
 
 // --- Bessel no-int (f64→f64, f32→f32) ---
@@ -16590,7 +18017,18 @@ pub unsafe extern "C" fn j0f64x(x: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn j0f128(x: f128) -> f128 {
-    unsafe { j0(x as f64) as f128 }
+    if x.is_nan() {
+        return quiet_nan_f128_with_invalid(x);
+    }
+    let ax = x.abs();
+    if ax == 0.0f128 {
+        return 1.0f128;
+    }
+    if ax.is_infinite() {
+        return 0.0f128;
+    }
+    let (j0, _) = f256_j0_y0_pos(ax);
+    j0.to_f128()
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn j1f32(x: f32) -> f32 {
@@ -16613,7 +18051,30 @@ pub unsafe extern "C" fn j1f64x(x: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn j1f128(x: f128) -> f128 {
-    unsafe { j1(x as f64) as f128 }
+    if x.is_nan() {
+        return quiet_nan_f128_with_invalid(x);
+    }
+    let ax = x.abs();
+    if ax == 0.0f128 {
+        return x;
+    }
+    if ax.is_infinite() {
+        // glibc float128 `e_j1f128.c` returns `1.0 / (x * x) = +0.0` for both ±Inf.
+        return 0.0f128;
+    }
+    if ax < f128::from_bits((16_383u128 - 130) << 112) {
+        let v = x * 0.5f128;
+        if v == 0.0f128 {
+            set_range_errno();
+            raise_underflow_fp();
+        } else if (v.to_bits() & !(1u128 << 127)) < (1u128 << 112) {
+            raise_underflow_fp();
+        }
+        return v;
+    }
+    let (j1, _) = f256_j1_y1_pos(ax);
+    let v = j1.to_f128();
+    if x.is_sign_negative() { -v } else { v }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn y0f32(x: f32) -> f32 {
@@ -16636,7 +18097,24 @@ pub unsafe extern "C" fn y0f64x(x: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn y0f128(x: f128) -> f128 {
-    unsafe { y0(x as f64) as f128 }
+    if x.is_nan() {
+        return quiet_nan_f128_with_invalid(x);
+    }
+    if x < 0.0f128 {
+        set_domain_errno();
+        raise_invalid_fp();
+        return f128::from_bits(0xffff_8000_0000_0000_0000_0000_0000_0000);
+    }
+    if x == 0.0f128 {
+        set_range_errno();
+        raise_divbyzero_fp();
+        return f128::NEG_INFINITY;
+    }
+    if x.is_infinite() {
+        return 0.0f128;
+    }
+    let (_, y0) = f256_j0_y0_pos(x);
+    y0.to_f128()
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn y1f32(x: f32) -> f32 {
@@ -16659,7 +18137,29 @@ pub unsafe extern "C" fn y1f64x(x: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn y1f128(x: f128) -> f128 {
-    unsafe { y1(x as f64) as f128 }
+    if x.is_nan() {
+        return quiet_nan_f128_with_invalid(x);
+    }
+    if x < 0.0f128 {
+        set_domain_errno();
+        raise_invalid_fp();
+        return f128::from_bits(0xffff_8000_0000_0000_0000_0000_0000_0000);
+    }
+    if x == 0.0f128 {
+        set_range_errno();
+        raise_divbyzero_fp();
+        return f128::NEG_INFINITY;
+    }
+    if x.is_infinite() {
+        return 0.0f128;
+    }
+    let (_, y1) = f256_j1_y1_pos(x);
+    let v = y1.to_f128();
+    if !v.is_finite() {
+        set_range_errno();
+        raise_overflow_fp();
+    }
+    v
 }
 
 // --- complex → real ---
@@ -17974,12 +19474,23 @@ macro_rules! finite_unary_f32 {
     };
 }
 
-#[allow(unused_macros)]
 macro_rules! finite_unary_f128 {
     ($name:ident, $target:path) => {
         #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
         pub unsafe extern "C" fn $name(x: f128) -> f128 {
             unsafe { $target(x) }
+        }
+    };
+}
+
+macro_rules! finite_unary_ld_fallback {
+    ($name:ident, $target:path) => {
+        #[cfg_attr(
+            all(not(debug_assertions), not(target_arch = "x86_64")),
+            unsafe(no_mangle)
+        )]
+        pub unsafe extern "C" fn $name(x: f64) -> f64 {
+            $target(x)
         }
     };
 }
@@ -17993,12 +19504,23 @@ macro_rules! finite_binary_f64 {
     };
 }
 
-#[allow(unused_macros)]
 macro_rules! finite_binary_f128 {
     ($name:ident, $target:path) => {
         #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
         pub unsafe extern "C" fn $name(x: f128, y: f128) -> f128 {
             unsafe { $target(x, y) }
+        }
+    };
+}
+
+macro_rules! finite_binary_ld_fallback {
+    ($name:ident, $target:path) => {
+        #[cfg_attr(
+            all(not(debug_assertions), not(target_arch = "x86_64")),
+            unsafe(no_mangle)
+        )]
+        pub unsafe extern "C" fn $name(x: f64, y: f64) -> f64 {
+            $target(x, y)
         }
     };
 }
@@ -18050,43 +19572,43 @@ finite_unary_f32!(__j1f_finite, frankenlibc_core::math::j1f);
 finite_unary_f32!(__y0f_finite, frankenlibc_core::math::y0f);
 finite_unary_f32!(__y1f_finite, frankenlibc_core::math::y1f);
 
-// Long double _finite aliases (mapped to f64)
-finite_unary_f64!(__acosl_finite, frankenlibc_core::math::acos);
-finite_unary_f64!(__acoshl_finite, frankenlibc_core::math::acosh);
-finite_unary_f64!(__asinl_finite, frankenlibc_core::math::asin);
-finite_unary_f64!(__atanhl_finite, frankenlibc_core::math::atanh);
-finite_unary_f64!(__coshl_finite, frankenlibc_core::math::cosh);
-finite_unary_f64!(__expl_finite, frankenlibc_core::math::exp);
-finite_unary_f64!(__exp2l_finite, frankenlibc_core::math::exp2);
-finite_unary_f64!(__exp10l_finite, frankenlibc_core::math::exp10);
-finite_unary_f64!(__logl_finite, frankenlibc_core::math::log);
-finite_unary_f64!(__log2l_finite, frankenlibc_core::math::log2);
-finite_unary_f64!(__log10l_finite, frankenlibc_core::math::log10);
-finite_unary_f64!(__sinhl_finite, frankenlibc_core::math::sinh);
-finite_unary_f64!(__sqrtl_finite, frankenlibc_core::math::sqrt);
-finite_unary_f64!(__j0l_finite, frankenlibc_core::math::j0);
-finite_unary_f64!(__j1l_finite, frankenlibc_core::math::j1);
-finite_unary_f64!(__y0l_finite, frankenlibc_core::math::y0);
-finite_unary_f64!(__y1l_finite, frankenlibc_core::math::y1);
+// Long double _finite aliases (x86_64 release builds export true x87 shims via `x87_math_entry`)
+finite_unary_ld_fallback!(__acosl_finite, frankenlibc_core::math::acos);
+finite_unary_ld_fallback!(__acoshl_finite, frankenlibc_core::math::acosh);
+finite_unary_ld_fallback!(__asinl_finite, frankenlibc_core::math::asin);
+finite_unary_ld_fallback!(__atanhl_finite, frankenlibc_core::math::atanh);
+finite_unary_ld_fallback!(__coshl_finite, frankenlibc_core::math::cosh);
+finite_unary_ld_fallback!(__expl_finite, frankenlibc_core::math::exp);
+finite_unary_ld_fallback!(__exp2l_finite, frankenlibc_core::math::exp2);
+finite_unary_ld_fallback!(__exp10l_finite, frankenlibc_core::math::exp10);
+finite_unary_ld_fallback!(__logl_finite, frankenlibc_core::math::log);
+finite_unary_ld_fallback!(__log2l_finite, frankenlibc_core::math::log2);
+finite_unary_ld_fallback!(__log10l_finite, frankenlibc_core::math::log10);
+finite_unary_ld_fallback!(__sinhl_finite, frankenlibc_core::math::sinh);
+finite_unary_ld_fallback!(__sqrtl_finite, frankenlibc_core::math::sqrt);
+finite_unary_ld_fallback!(__j0l_finite, frankenlibc_core::math::j0);
+finite_unary_ld_fallback!(__j1l_finite, frankenlibc_core::math::j1);
+finite_unary_ld_fallback!(__y0l_finite, frankenlibc_core::math::y0);
+finite_unary_ld_fallback!(__y1l_finite, frankenlibc_core::math::y1);
 
-// f128 _finite aliases (mapped to f64, Rust lacks f128)
-finite_unary_f64!(__acosf128_finite, frankenlibc_core::math::acos);
-finite_unary_f64!(__acoshf128_finite, frankenlibc_core::math::acosh);
-finite_unary_f64!(__asinf128_finite, frankenlibc_core::math::asin);
-finite_unary_f64!(__atanhf128_finite, frankenlibc_core::math::atanh);
-finite_unary_f64!(__coshf128_finite, frankenlibc_core::math::cosh);
-finite_unary_f64!(__expf128_finite, frankenlibc_core::math::exp);
-finite_unary_f64!(__exp2f128_finite, frankenlibc_core::math::exp2);
-finite_unary_f64!(__exp10f128_finite, frankenlibc_core::math::exp10);
-finite_unary_f64!(__logf128_finite, frankenlibc_core::math::log);
-finite_unary_f64!(__log2f128_finite, frankenlibc_core::math::log2);
-finite_unary_f64!(__log10f128_finite, frankenlibc_core::math::log10);
-finite_unary_f64!(__sinhf128_finite, frankenlibc_core::math::sinh);
-finite_unary_f64!(__sqrtf128_finite, frankenlibc_core::math::sqrt);
-finite_unary_f64!(__j0f128_finite, frankenlibc_core::math::j0);
-finite_unary_f64!(__j1f128_finite, frankenlibc_core::math::j1);
-finite_unary_f64!(__y0f128_finite, frankenlibc_core::math::y0);
-finite_unary_f64!(__y1f128_finite, frankenlibc_core::math::y1);
+// f128 _finite aliases (true binary128 ABI)
+finite_unary_f128!(__acosf128_finite, crate::math_abi::acosf128);
+finite_unary_f128!(__acoshf128_finite, crate::math_abi::acoshf128);
+finite_unary_f128!(__asinf128_finite, crate::math_abi::asinf128);
+finite_unary_f128!(__atanhf128_finite, crate::math_abi::atanhf128);
+finite_unary_f128!(__coshf128_finite, crate::math_abi::coshf128);
+finite_unary_f128!(__expf128_finite, crate::math_abi::expf128);
+finite_unary_f128!(__exp2f128_finite, crate::math_abi::exp2f128);
+finite_unary_f128!(__exp10f128_finite, crate::math_abi::exp10f128);
+finite_unary_f128!(__logf128_finite, crate::math_abi::logf128);
+finite_unary_f128!(__log2f128_finite, crate::math_abi::log2f128);
+finite_unary_f128!(__log10f128_finite, crate::math_abi::log10f128);
+finite_unary_f128!(__sinhf128_finite, crate::math_abi::sinhf128);
+finite_unary_f128!(__sqrtf128_finite, crate::math_abi::sqrtf128);
+finite_unary_f128!(__j0f128_finite, crate::math_abi::j0f128);
+finite_unary_f128!(__j1f128_finite, crate::math_abi::j1f128);
+finite_unary_f128!(__y0f128_finite, crate::math_abi::y0f128);
+finite_unary_f128!(__y1f128_finite, crate::math_abi::y1f128);
 
 // Binary f64 _finite aliases
 finite_binary_f64!(__atan2_finite, frankenlibc_core::math::atan2);
@@ -18113,25 +19635,28 @@ pub unsafe extern "C" fn __scalbf_finite(x: f32, y: f32) -> f32 {
     ieee754_scalb_f32(x, y)
 }
 
-// Binary long double _finite aliases
-finite_binary_f64!(__atan2l_finite, frankenlibc_core::math::atan2);
-finite_binary_f64!(__fmodl_finite, frankenlibc_core::math::fmod);
-finite_binary_f64!(__hypotl_finite, frankenlibc_core::math::hypot);
-finite_binary_f64!(__powl_finite, frankenlibc_core::math::pow);
-finite_binary_f64!(__remainderl_finite, frankenlibc_core::math::remainder);
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+// Binary long double _finite aliases (x86_64 release builds export true x87 shims via `x87_math_entry`)
+finite_binary_ld_fallback!(__atan2l_finite, frankenlibc_core::math::atan2);
+finite_binary_ld_fallback!(__fmodl_finite, frankenlibc_core::math::fmod);
+finite_binary_ld_fallback!(__hypotl_finite, frankenlibc_core::math::hypot);
+finite_binary_ld_fallback!(__powl_finite, frankenlibc_core::math::pow);
+finite_binary_ld_fallback!(__remainderl_finite, frankenlibc_core::math::remainder);
+#[cfg_attr(
+    all(not(debug_assertions), not(target_arch = "x86_64")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn __scalbl_finite(x: f64, y: f64) -> f64 {
-    frankenlibc_core::math::scalbn(x, y as i32)
+    ieee754_scalb_f64(x, y)
 }
 
-// Binary f128 _finite aliases
-finite_binary_f64!(__atan2f128_finite, frankenlibc_core::math::atan2);
-finite_binary_f64!(__fmodf128_finite, frankenlibc_core::math::fmod);
-finite_binary_f64!(__hypotf128_finite, frankenlibc_core::math::hypot);
-finite_binary_f64!(__powf128_finite, frankenlibc_core::math::pow);
-finite_binary_f64!(__remainderf128_finite, frankenlibc_core::math::remainder);
+// Binary f128 _finite aliases (true binary128 ABI)
+finite_binary_f128!(__atan2f128_finite, crate::math_abi::atan2f128);
+finite_binary_f128!(__fmodf128_finite, crate::math_abi::fmodf128);
+finite_binary_f128!(__hypotf128_finite, crate::math_abi::hypotf128);
+finite_binary_f128!(__powf128_finite, crate::math_abi::powf128);
+finite_binary_f128!(__remainderf128_finite, crate::math_abi::remainderf128);
 
-// jn/yn take (int, double) signature
+// jn/yn take (int, float/double/long double/f128) signature
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __jn_finite(n: c_int, x: f64) -> f64 {
     frankenlibc_core::math::jn(n, x)
@@ -18140,13 +19665,16 @@ pub unsafe extern "C" fn __jn_finite(n: c_int, x: f64) -> f64 {
 pub unsafe extern "C" fn __jnf_finite(n: c_int, x: f32) -> f32 {
     frankenlibc_core::math::jnf(n, x)
 }
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[cfg_attr(
+    all(not(debug_assertions), not(target_arch = "x86_64")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn __jnl_finite(n: c_int, x: f64) -> f64 {
     frankenlibc_core::math::jn(n, x)
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __jnf128_finite(n: c_int, x: f64) -> f64 {
-    frankenlibc_core::math::jn(n, x)
+pub unsafe extern "C" fn __jnf128_finite(n: c_int, x: f128) -> f128 {
+    unsafe { crate::math_abi::jnf128(n, x) }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __yn_finite(n: c_int, x: f64) -> f64 {
@@ -18156,16 +19684,39 @@ pub unsafe extern "C" fn __yn_finite(n: c_int, x: f64) -> f64 {
 pub unsafe extern "C" fn __ynf_finite(n: c_int, x: f32) -> f32 {
     frankenlibc_core::math::ynf(n, x)
 }
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[cfg_attr(
+    all(not(debug_assertions), not(target_arch = "x86_64")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn __ynl_finite(n: c_int, x: f64) -> f64 {
     frankenlibc_core::math::yn(n, x)
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __ynf128_finite(n: c_int, x: f64) -> f64 {
-    frankenlibc_core::math::yn(n, x)
+pub unsafe extern "C" fn __ynf128_finite(n: c_int, x: f128) -> f128 {
+    unsafe { crate::math_abi::ynf128(n, x) }
 }
 
-// lgamma_r/gamma_r _finite aliases take (double, *int) -> double
+// lgamma_r/gamma_r _finite aliases
+#[inline]
+unsafe fn gammaf128_r_finite_impl(x: f128, signgamp: *mut c_int, tiny_thresh: f128) -> f128 {
+    // Host glibc `ldbl-96/e_gammal_r.c` & `float128/e_gammaf128_r.c`:
+    // for x < -tiny_thresh with finite non-integer x (reflection region),
+    // sets `*signgamp = ±1` (the sign of Gamma(x)) and returns `|Gamma(x)|`;
+    // for x >= -tiny_thresh, negative integer poles, or ±Inf/NaN, sets
+    // `*signgamp = 0` and returns `Gamma(x)` directly.
+    let v = unsafe { crate::math_abi::tgammaf128(x) };
+    if x < -tiny_thresh && x.is_finite() && finite_truncf128(x) != x {
+        if !signgamp.is_null() {
+            unsafe { *signgamp = if v.is_sign_negative() { -1 } else { 1 } };
+        }
+        v.abs()
+    } else {
+        if !signgamp.is_null() {
+            unsafe { *signgamp = 0 };
+        }
+        v
+    }
+}
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __lgamma_r_finite(x: f64, signgamp: *mut c_int) -> f64 {
     unsafe { crate::math_abi::lgamma_r(x, signgamp) }
@@ -18174,7 +19725,10 @@ pub unsafe extern "C" fn __lgamma_r_finite(x: f64, signgamp: *mut c_int) -> f64 
 pub unsafe extern "C" fn __lgammaf_r_finite(x: f32, signgamp: *mut c_int) -> f32 {
     unsafe { crate::math_abi::lgammaf_r(x, signgamp) }
 }
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[cfg_attr(
+    all(not(debug_assertions), not(target_arch = "x86_64")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn __lgammal_r_finite(x: f64, signgamp: *mut c_int) -> f64 {
     unsafe { crate::math_abi::lgamma_r(x, signgamp) }
 }
@@ -18184,19 +19738,32 @@ pub unsafe extern "C" fn __lgammaf128_r_finite(x: f128, signgamp: *mut c_int) ->
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __gamma_r_finite(x: f64, signgamp: *mut c_int) -> f64 {
-    unsafe { crate::math_abi::lgamma_r(x, signgamp) }
+    if !signgamp.is_null() {
+        // SAFETY: host glibc `__gamma_r_finite` zeroes `*signgamp` and returns signed Gamma(x).
+        unsafe { *signgamp = 0 };
+    }
+    unsafe { crate::math_abi::tgamma(x) }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __gammaf_r_finite(x: f32, signgamp: *mut c_int) -> f32 {
-    unsafe { crate::math_abi::lgammaf_r(x, signgamp) }
+pub unsafe extern "C" fn __gammaf_r_finite(x: f32, _signgamp: *mut c_int) -> f32 {
+    unsafe { crate::math_abi::tgammaf(x) }
 }
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[cfg_attr(
+    all(not(debug_assertions), not(target_arch = "x86_64")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn __gammal_r_finite(x: f64, signgamp: *mut c_int) -> f64 {
-    unsafe { crate::math_abi::lgamma_r(x, signgamp) }
+    unsafe {
+        gammaf128_r_finite_impl(
+            x as f128,
+            signgamp,
+            f128::from_bits((16_383u128 - 65) << 112),
+        ) as f64
+    }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __gammaf128_r_finite(x: f128, signgamp: *mut c_int) -> f128 {
-    unsafe { crate::math_abi::lgammaf128_r(x, signgamp) }
+    unsafe { gammaf128_r_finite_impl(x, signgamp, f128::from_bits((16_383u128 - 114) << 112)) }
 }
 
 // __finite classification variants (f128)

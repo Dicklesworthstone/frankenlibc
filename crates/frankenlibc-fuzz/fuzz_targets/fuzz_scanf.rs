@@ -345,7 +345,6 @@ fn fuzz_scanset_edge_cases(input: &ScanfFuzzInput) {
     }
 }
 
-
 /// Exercise scalar demand, incremental destination failure, and exact rollback.
 fn fuzz_wide_stream(input: &ScanfFuzzInput) {
     let format = String::from_utf8_lossy(&input.format_bytes);

@@ -382,8 +382,9 @@ pub type MergeFn<'a, T> = &'a mut dyn FnMut(&mut T, T) -> bool;
 /// Run a keyed lookup (`getpwnam`, `getgrgid`, ...) across `services`.
 ///
 /// Pass a [`MergeFn`] for the group database; `None` for databases without
-/// merge semantics, where `merge` acts as `return`. An empty source list
-/// answers NotFound.
+/// merge semantics, where `SUCCESS=merge` fails with `EINVAL` (matching glibc's
+/// `nss/getXXbyYY_r.c`) and non-`SUCCESS` `merge` actions act as `return`.
+/// An empty source list answers NotFound.
 pub fn lookup<T>(
     services: &[Service],
     query: impl FnMut(&Service) -> Answer<T>,
@@ -431,7 +432,14 @@ fn lookup_with_success_policy<T>(
             }
             None => answer,
         };
-        let action = match service.action(answer.status()) {
+        let raw_action = service.action(answer.status());
+        if matches!(answer, Answer::Found(_)) && raw_action == Action::Merge && merge.is_none() {
+            // glibc's nss/getXXbyYY_r.c rejects [SUCCESS=merge] with EINVAL on
+            // every database that has no merge function (passwd, shadow,
+            // protocols, services, rpc, ...), even on the final source.
+            return Answer::Unavailable(22);
+        }
+        let action = match raw_action {
             Action::Merge if merge.is_none() => Action::Return,
             action => action,
         };
@@ -938,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_without_merge_semantics_acts_as_return() {
+    fn merge_without_merge_semantics_rejects_success_with_einval() {
         let s = line("passwd", "files [SUCCESS=merge] sss");
         let got = lookup(
             &s,
@@ -948,7 +956,20 @@ mod tests {
             },
             None,
         );
-        assert_eq!(got, Answer::Found(1));
+        assert_eq!(got, Answer::Unavailable(22));
+        let s_last = line("passwd", "files [SUCCESS=merge]");
+        let got_last = lookup(&s_last, |_| Answer::Found(1), None);
+        assert_eq!(got_last, Answer::Unavailable(22));
+        let s_miss = line("passwd", "files [NOTFOUND=merge] sss");
+        let got_miss: Answer<i32> = lookup(
+            &s_miss,
+            |svc| match svc.name() {
+                b"files" => Answer::NotFound,
+                _ => panic!("NOTFOUND=merge stops like return"),
+            },
+            None,
+        );
+        assert_eq!(got_miss, Answer::NotFound);
     }
 
     #[test]

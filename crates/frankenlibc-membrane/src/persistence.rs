@@ -171,13 +171,20 @@ fn compute_persistence_h0(
 ) -> ([PersistencePair; PERSIST_CLOUD - 1], usize, f64) {
     let n = points.len();
     assert!(n <= PERSIST_CLOUD);
-    let mut pairs = [PersistencePair { birth: 0.0, death: 0.0 }; PERSIST_CLOUD - 1];
+    let mut pairs = [PersistencePair {
+        birth: 0.0,
+        death: 0.0,
+    }; PERSIST_CLOUD - 1];
     if n < 2 {
         return (pairs, 0, 0.0);
     }
 
     // The live cloud is bounded, so recomputing it never needs the host heap.
-    let mut edges = [Edge { dist: 0.0, i: 0, j: 0 }; PERSIST_EDGES];
+    let mut edges = [Edge {
+        dist: 0.0,
+        i: 0,
+        j: 0,
+    }; PERSIST_EDGES];
     let mut edge_count = 0;
     let mut diameter = 0.0f64;
     for i in 0..n {

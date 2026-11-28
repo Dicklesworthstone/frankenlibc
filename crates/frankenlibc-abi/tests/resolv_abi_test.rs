@@ -192,7 +192,7 @@ fn resolver_native_tls_preserves_errors_hooks_and_format_buffers() {
         unsafe {
             let error = resolv_abi::__h_errno_location();
             if error.cast::<c_void>() == creator_error || *error != 0 {
-                return 1usize as *mut c_void;
+                return std::ptr::dangling_mut::<c_void>();
             }
             if !resolv_abi::res_send_qhook_for_tests().is_null()
                 || !resolv_abi::res_send_rhook_for_tests().is_null()
@@ -225,7 +225,7 @@ fn resolver_native_tls_preserves_errors_hooks_and_format_buffers() {
     unsafe {
         let error = resolv_abi::__h_errno_location();
         *error = 73;
-        resolv_abi::res_send_setqhook(1usize as *mut c_void);
+        resolv_abi::res_send_setqhook(std::ptr::dangling_mut::<c_void>());
         resolv_abi::res_send_setrhook(2usize as *mut c_void);
         let class = resolv_abi::__p_class(65000);
         let option = resolv_abi::__p_option(0x40000000);
@@ -274,7 +274,7 @@ fn resolver_native_tls_preserves_returned_results_and_iterator() {
                 || first as usize == creator[0]
                 || CStr::from_ptr((*first).h_name).to_bytes() != b"creator-host"
             {
-                return 1usize as *mut c_void;
+                return std::ptr::dangling_mut::<c_void>();
             }
             let second = resolv_abi::_gethtent().cast::<libc::hostent>();
             if second.is_null() || CStr::from_ptr((*second).h_name).to_bytes() != b"native-host" {
@@ -378,7 +378,7 @@ fn resolver_native_tls_ignores_the_creators_borrowed_caches() {
         unsafe {
             let host = resolv_abi::_gethtbyname(c"native-host".as_ptr()).cast::<libc::hostent>();
             if host.is_null() || CStr::from_ptr((*host).h_name).to_bytes() != b"native-host" {
-                return 1usize as *mut c_void;
+                return std::ptr::dangling_mut::<c_void>();
             }
             let service = resolv_abi::getservbyname(c"native-svc".as_ptr(), c"udp".as_ptr())
                 .cast::<libc::servent>();
@@ -6162,7 +6162,10 @@ impl ServerPredicateOracle {
                 host_state().cast::<ServerState>(),
             ];
             assert!(!states[0].is_null() && !states[1].is_null());
-            assert_ne!(states[0], states[1], "host and candidate must own distinct _res");
+            assert_ne!(
+                states[0], states[1],
+                "host and candidate must own distinct _res"
+            );
             let saved = [
                 ptr::replace(states[0], ServerState::zeroed()),
                 ptr::replace(states[1], ServerState::zeroed()),
@@ -6250,7 +6253,11 @@ fn res_isourserver_matches_live_ipv4_state_ports_and_wildcards() {
         state.nscount = 2;
         state.nsaddr_list[1] = server;
     });
-    oracle.check("second active slot without RES_INIT", (&raw const peer).cast(), 1);
+    oracle.check(
+        "second active slot without RES_INIT",
+        (&raw const peer).cast(),
+        1,
+    );
     // A caller may pass a sockaddr stored inside its own public _res.
     // SAFETY: the oracle retains the state and its second fixed-size slot.
     let aliased = unsafe { &raw const (*oracle.states[0]).nsaddr_list[1] };
@@ -6268,7 +6275,11 @@ fn res_isourserver_matches_live_ipv4_state_ports_and_wildcards() {
     peer = server;
     peer.sin_addr.s_addr = libc::INADDR_ANY;
     oracle.configure(|state| state.nsaddr_list[1] = server);
-    oracle.check("peer wildcard is not a configured wildcard", (&raw const peer).cast(), 0);
+    oracle.check(
+        "peer wildcard is not a configured wildcard",
+        (&raw const peer).cast(),
+        0,
+    );
 
     peer = server;
     oracle.configure(|state| state.nscount = 1);
@@ -6316,7 +6327,11 @@ fn res_isourserver_matches_ipv6_extensions_without_cross_family_matches() {
     });
     oracle.check("IPv6 second slot", (&raw const peer).cast(), 1);
     peer.sin6_scope_id = 9;
-    oracle.check("legacy predicate ignores scope", (&raw const peer).cast(), 1);
+    oracle.check(
+        "legacy predicate ignores scope",
+        (&raw const peer).cast(),
+        1,
+    );
     peer.sin6_flowinfo = 0;
     oracle.check("legacy predicate ignores flow", (&raw const peer).cast(), 1);
     peer.sin6_port = 53u16.to_be();
@@ -6327,13 +6342,22 @@ fn res_isourserver_matches_ipv6_extensions_without_cross_family_matches() {
     server.sin6_addr.s6_addr = [0; 16];
     oracle.check("IPv6 configured wildcard", (&raw const peer).cast(), 1);
     peer.sin6_port = 53u16.to_be();
-    oracle.check("IPv6 wildcard still checks port", (&raw const peer).cast(), 0);
+    oracle.check(
+        "IPv6 wildcard still checks port",
+        (&raw const peer).cast(),
+        0,
+    );
     peer = server;
     server.sin6_addr.s6_addr = "fe80::53".parse::<std::net::Ipv6Addr>().unwrap().octets();
     oracle.check("IPv6 peer wildcard", (&raw const peer).cast(), 0);
     peer = server;
-    server.sin6_family = libc::AF_INET as _;
-    oracle.check("IPv6 configured family mismatch", (&raw const peer).cast(), 0);
+    // SAFETY: `endpoint` aliases the live stack `server` slot read by `oracle.check`.
+    unsafe { (*endpoint).sin6_family = libc::AF_INET as _ };
+    oracle.check(
+        "IPv6 configured family mismatch",
+        (&raw const peer).cast(),
+        0,
+    );
     server = peer;
     oracle.configure(|state| state.nscount = 1);
     oracle.check("IPv6 inactive slot", (&raw const peer).cast(), 0);
@@ -6352,14 +6376,22 @@ fn res_isourserver_matches_ipv6_extensions_without_cross_family_matches() {
         .parse::<std::net::Ipv6Addr>()
         .unwrap()
         .octets();
-    oracle.check("IPv4 peer against mapped IPv6 server", (&raw const v4).cast(), 0);
+    oracle.check(
+        "IPv4 peer against mapped IPv6 server",
+        (&raw const v4).cast(),
+        0,
+    );
     peer = server;
     oracle.configure(|state| {
         *state = ServerState::zeroed();
         state.nscount = 1;
         state.nsaddr_list[0] = v4;
     });
-    oracle.check("mapped IPv6 peer against IPv4 server", (&raw const peer).cast(), 0);
+    oracle.check(
+        "mapped IPv6 peer against IPv4 server",
+        (&raw const peer).cast(),
+        0,
+    );
 }
 
 #[test]
@@ -6392,12 +6424,28 @@ fn res_isourserver_respects_slot_precedence_and_extension_family() {
             reserved: [0; 2],
         };
     });
-    oracle.check("inline IPv4 slot takes precedence", (&raw const v4).cast(), 1);
-    oracle.check("inline slot masks stale IPv6 extension", (&raw const v6).cast(), 0);
+    oracle.check(
+        "inline IPv4 slot takes precedence",
+        (&raw const v4).cast(),
+        1,
+    );
+    oracle.check(
+        "inline slot masks stale IPv6 extension",
+        (&raw const v6).cast(),
+        0,
+    );
 
     oracle.configure(|state| state.nsaddr_list[0].sin_family = libc::AF_UNSPEC as _);
-    oracle.check("unspecified inline slot selects IPv6 extension", (&raw const v6).cast(), 1);
-    oracle.check("selected IPv6 extension does not match IPv4", (&raw const v4).cast(), 0);
+    oracle.check(
+        "unspecified inline slot selects IPv6 extension",
+        (&raw const v6).cast(),
+        1,
+    );
+    oracle.check(
+        "selected IPv6 extension does not match IPv4",
+        (&raw const v4).cast(),
+        0,
+    );
 
     // The extension field's declared pointer type does not determine the
     // selected endpoint's family or size. This is only a sockaddr_in object.
@@ -6414,7 +6462,11 @@ fn res_isourserver_respects_slot_precedence_and_extension_family() {
         };
     });
     oracle.check("IPv4 extension aliases query", (&raw const v4).cast(), 1);
-    oracle.check("selected IPv4 extension does not match IPv6", (&raw const v6).cast(), 0);
+    oracle.check(
+        "selected IPv4 extension does not match IPv6",
+        (&raw const v6).cast(),
+        0,
+    );
 }
 
 #[test]
@@ -7828,7 +7880,10 @@ fn hosts_enumeration_empty_and_missing_source_statuses() {
             );
             assert_eq!(
                 (rc, h_err, *__errno_location()),
-                (libc::ENOENT, 778, libc::ENOENT)
+                // GNU's __nss_files_data_open restores errno on ENOENT open
+                // failure and __nss_getent_r returns ENOENT without clobbering
+                // global errno (verified against glibc 2.43).
+                (libc::ENOENT, 778, 780)
             );
             assert!(result.is_null());
         }

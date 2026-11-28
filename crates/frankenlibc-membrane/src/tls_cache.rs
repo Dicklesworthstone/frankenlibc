@@ -108,26 +108,27 @@ const _: () = assert!(
 /// The array is sized off `NUM_TLS_CACHE_SHARDS` and initialised via an inline
 /// `const` block so changing the shard count requires only updating the
 /// constant — no need to maintain a hand-listed array literal in lock-step.
-#[repr(C)]
-struct ShardEpochTable {
-    epochs: [AtomicU64; NUM_TLS_CACHE_SHARDS],
+#[repr(align(64))]
+struct CachePaddedEpoch(AtomicU64);
+
+#[repr(align(64))]
+struct CachePaddedControl {
     escalated_sources: std::sync::atomic::AtomicU32,
     pipeline_runtime_math_disabled: std::sync::atomic::AtomicBool,
 }
 
-impl core::ops::Deref for ShardEpochTable {
-    type Target = [AtomicU64; NUM_TLS_CACHE_SHARDS];
-
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.epochs
-    }
+#[repr(C)]
+struct ShardEpochTable {
+    epochs: [CachePaddedEpoch; NUM_TLS_CACHE_SHARDS],
+    control: CachePaddedControl,
 }
 
 static SHARD_EPOCHS: ShardEpochTable = ShardEpochTable {
-    epochs: [const { AtomicU64::new(1) }; NUM_TLS_CACHE_SHARDS],
-    escalated_sources: std::sync::atomic::AtomicU32::new(0),
-    pipeline_runtime_math_disabled: std::sync::atomic::AtomicBool::new(false),
+    epochs: [const { CachePaddedEpoch(AtomicU64::new(1)) }; NUM_TLS_CACHE_SHARDS],
+    control: CachePaddedControl {
+        escalated_sources: std::sync::atomic::AtomicU32::new(0),
+        pipeline_runtime_math_disabled: std::sync::atomic::AtomicBool::new(false),
+    },
 };
 
 // Test-only synchronization to avoid flaky cache-hit expectations when other
@@ -154,7 +155,7 @@ pub fn tls_cache_shard_for(addr: usize) -> usize {
 #[must_use]
 pub fn current_shard_epoch(shard_idx: usize) -> u64 {
     let idx = shard_idx & (NUM_TLS_CACHE_SHARDS - 1);
-    SHARD_EPOCHS[idx].load(Ordering::Acquire)
+    SHARD_EPOCHS.epochs[idx].0.load(Ordering::Acquire)
 }
 
 /// Snapshot every shard's current epoch in a single pass.
@@ -165,8 +166,8 @@ pub fn current_shard_epoch(shard_idx: usize) -> u64 {
 #[must_use]
 pub fn snapshot_shard_epochs() -> [u64; NUM_TLS_CACHE_SHARDS] {
     let mut out = [0u64; NUM_TLS_CACHE_SHARDS];
-    for (slot, atomic) in out.iter_mut().zip(SHARD_EPOCHS.iter()) {
-        *slot = atomic.load(Ordering::Acquire);
+    for (slot, atomic) in out.iter_mut().zip(SHARD_EPOCHS.epochs.iter()) {
+        *slot = atomic.0.load(Ordering::Acquire);
     }
     out
 }
@@ -180,11 +181,13 @@ pub fn bump_shard_epoch(shard_idx: usize) {
     #[cfg(test)]
     let _guard = TLS_CACHE_EPOCH_TEST_LOCK
         .lock()
-        .expect("TLS cache epoch test lock poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     // Release ordering ensures all prior state changes (like marking a slot
     // Quarantined) are visible to any thread that performs an Acquire load
     // of the new epoch.
-    let _ = SHARD_EPOCHS[shard_idx].fetch_add(1, Ordering::Release);
+    let _ = SHARD_EPOCHS.epochs[shard_idx]
+        .0
+        .fetch_add(1, Ordering::Release);
 }
 
 /// Compatibility wrapper: bump every shard's epoch.
@@ -197,9 +200,9 @@ pub fn bump_tls_cache_epoch() {
     #[cfg(test)]
     let _guard = TLS_CACHE_EPOCH_TEST_LOCK
         .lock()
-        .expect("TLS cache epoch test lock poisoned");
-    for atomic in SHARD_EPOCHS.iter() {
-        let _ = atomic.fetch_add(1, Ordering::Release);
+        .unwrap_or_else(|e| e.into_inner());
+    for atomic in SHARD_EPOCHS.epochs.iter() {
+        let _ = atomic.0.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -210,8 +213,8 @@ pub fn bump_tls_cache_epoch() {
 #[must_use]
 pub fn current_epoch() -> u64 {
     let mut max = 0u64;
-    for atomic in SHARD_EPOCHS.iter() {
-        let v = atomic.load(Ordering::Acquire);
+    for atomic in SHARD_EPOCHS.epochs.iter() {
+        let v = atomic.0.load(Ordering::Acquire);
         if v > max {
             max = v;
         }
@@ -223,7 +226,7 @@ pub fn current_epoch() -> u64 {
 pub(crate) fn lock_tls_cache_epoch_for_tests() -> std::sync::MutexGuard<'static, ()> {
     TLS_CACHE_EPOCH_TEST_LOCK
         .lock()
-        .expect("TLS cache epoch test lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// A cached validation result for a pointer.
@@ -304,7 +307,12 @@ pub const INTEGRITY_SOURCE_TEST_OVERRIDE: u32 = 1 << 2;
 #[inline(always)]
 #[must_use]
 pub fn warm_integrity_cadence_mask() -> u32 {
-    if SHARD_EPOCHS.escalated_sources.load(Ordering::Relaxed) != 0 {
+    if SHARD_EPOCHS
+        .control
+        .escalated_sources
+        .load(Ordering::Relaxed)
+        != 0
+    {
         ESCALATED_WARM_INTEGRITY_CADENCE_MASK
     } else {
         DEFAULT_WARM_INTEGRITY_CADENCE_MASK
@@ -316,10 +324,12 @@ pub fn warm_integrity_cadence_mask() -> u32 {
 pub fn set_warm_integrity_source_escalated(source_bit: u32, escalated: bool) {
     if escalated {
         SHARD_EPOCHS
+            .control
             .escalated_sources
             .fetch_or(source_bit, Ordering::Relaxed);
     } else {
         SHARD_EPOCHS
+            .control
             .escalated_sources
             .fetch_and(!source_bit, Ordering::Relaxed);
     }
@@ -339,6 +349,7 @@ pub fn set_warm_integrity_cadence_mask(mask: u32) {
 #[must_use]
 pub fn pipeline_runtime_math_disabled() -> bool {
     SHARD_EPOCHS
+        .control
         .pipeline_runtime_math_disabled
         .load(Ordering::Relaxed)
 }
@@ -347,6 +358,7 @@ pub fn pipeline_runtime_math_disabled() -> bool {
 #[inline]
 pub fn set_pipeline_runtime_math_disabled(disabled: bool) {
     SHARD_EPOCHS
+        .control
         .pipeline_runtime_math_disabled
         .store(disabled, Ordering::Relaxed);
 }
@@ -361,6 +373,10 @@ pub(crate) const INTEGRITY_RECHECK_INTERVAL: u8 = 16;
 
 /// Thread-local validation cache.
 pub struct TlsValidationCache {
+    /// Compact 64-byte `(user_base, user_size)` mirror of `ranges` so scanning
+    /// all 4 recent allocations for both `lhs` and `rhs` touches one L1 cache
+    /// line instead of four 64-byte `CacheEntry` lines.
+    range_bounds: [(usize, usize); 4],
     entries: Option<Box<[CacheEntry; CACHE_SIZE]>>,
     /// The four allocations validated most recently, matched by RANGE: an
     /// interior pointer into one of them hits with exactly the guarantee an
@@ -375,13 +391,20 @@ pub struct TlsValidationCache {
     misses: u64,
     unflushed_pipeline_hits: u64,
     unflushed_bloom_misses: u64,
-    cadence_counter: u32,
     next_range: u8,
-    /// Allocation-keyed budgets prevent interleaved healthy hits from always
-    /// consuming the probe while a corrupt allocation stays unsampled. Losing
-    /// a budget slot forces a probe on its next hit, so eviction fails closed.
+    /// Per-range-slot integrity recheck budgets (indexed identically to `ranges`).
+    /// Checked in O(1) without scanning `integrity_budgets` on every warm range hit;
+    /// zero forces an immediate recheck on the first warm hit after insertion.
+    range_recheck_budgets: [u8; 4],
+    /// Allocation-keyed budgets for the direct-mapped `entries` table prevent
+    /// interleaved healthy hits from starving a corrupt allocation's probe.
     integrity_budgets: [(usize, u8); 4],
     next_integrity_budget: usize,
+    /// Optional ABI reentry-slot pointer mirror cleared when this thread's
+    /// `TLS_CACHE` drops so ABI string fast paths can reach this cache without
+    /// a `_dl_tlsdesc_return` call and without risking UAF during teardown.
+    #[cfg(not(feature = "owned-tls-cache"))]
+    drop_clear_slot: Option<&'static std::sync::atomic::AtomicUsize>,
     unbacked: bool,
 }
 
@@ -397,16 +420,18 @@ impl TlsValidationCache {
     #[must_use]
     const fn const_new() -> Self {
         Self {
+            range_bounds: [(0, 0); 4],
             entries: None,
             ranges: [CacheEntry::EMPTY; 4],
             hits: 0,
             misses: 0,
             unflushed_pipeline_hits: 0,
             unflushed_bloom_misses: 0,
-            cadence_counter: 0,
             next_range: 0,
+            range_recheck_budgets: [0; 4],
             integrity_budgets: [(0, 0); 4],
             next_integrity_budget: 0,
+            drop_clear_slot: None,
             unbacked: false,
         }
     }
@@ -416,16 +441,19 @@ impl TlsValidationCache {
     #[must_use]
     const fn unbacked() -> Self {
         Self {
+            range_bounds: [(0, 0); 4],
             entries: None,
             ranges: [CacheEntry::EMPTY; 4],
             hits: 0,
             misses: 0,
             unflushed_pipeline_hits: 0,
             unflushed_bloom_misses: 0,
-            cadence_counter: 0,
             next_range: 0,
+            range_recheck_budgets: [0; 4],
             integrity_budgets: [(0, 0); 4],
             next_integrity_budget: 0,
+            #[cfg(not(feature = "owned-tls-cache"))]
+            drop_clear_slot: None,
             unbacked: true,
         }
     }
@@ -434,16 +462,19 @@ impl TlsValidationCache {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            range_bounds: [(0, 0); 4],
             entries: allocate_entries(),
             ranges: [CacheEntry::EMPTY; 4],
             hits: 0,
             misses: 0,
             unflushed_pipeline_hits: 0,
             unflushed_bloom_misses: 0,
-            cadence_counter: 0,
             next_range: 0,
+            range_recheck_budgets: [0; 4],
             integrity_budgets: [(0, 0); 4],
             next_integrity_budget: 0,
+            #[cfg(not(feature = "owned-tls-cache"))]
+            drop_clear_slot: None,
             unbacked: false,
         }
     }
@@ -534,7 +565,9 @@ impl TlsValidationCache {
         entry: CacheEntry,
         arena: &crate::arena::AllocationArena,
     ) -> bool {
-        match arena.verify_cached_slot_integrity(
+        let cache_addr = self as *const Self as usize;
+        let stripe_hint = (cache_addr >> 12).wrapping_add(cache_addr >> 21);
+        match arena.verify_cached_slot_integrity_striped(
             entry.user_base,
             entry.user_size,
             entry.generation,
@@ -543,6 +576,7 @@ impl TlsValidationCache {
             entry.shard_epoch,
             entry.expected_hash,
             entry.expected_canary,
+            stripe_hint,
         ) {
             crate::arena::CachedIntegrityVerdict::Intact => true,
             crate::arena::CachedIntegrityVerdict::EpochStale
@@ -566,7 +600,9 @@ impl TlsValidationCache {
         rem: usize,
         arena: &crate::arena::AllocationArena,
     ) -> CachedRemaining {
-        match arena.verify_cached_slot_integrity(
+        let cache_addr = self as *const Self as usize;
+        let stripe_hint = (cache_addr >> 12).wrapping_add(cache_addr >> 21);
+        match arena.verify_cached_slot_integrity_striped(
             entry.user_base,
             entry.user_size,
             entry.generation,
@@ -575,6 +611,7 @@ impl TlsValidationCache {
             entry.shard_epoch,
             entry.expected_hash,
             entry.expected_canary,
+            stripe_hint,
         ) {
             crate::arena::CachedIntegrityVerdict::Intact => CachedRemaining(rem),
             crate::arena::CachedIntegrityVerdict::EpochStale => {
@@ -631,9 +668,8 @@ impl TlsValidationCache {
         if let Some((arena, is_write, write_len)) = integrity
             && entry.has_integrity
         {
-            self.cadence_counter = self.cadence_counter.wrapping_add(1);
             let near_tail = is_write && rem.saturating_sub(write_len) <= WARM_WRITE_TAIL_THRESHOLD;
-            if near_tail || (self.cadence_counter & warm_integrity_cadence_mask()) == 0 {
+            if near_tail || self.allocation_recheck_due(entry.user_base) {
                 return self.verify_entry_remaining_slow(entry, rem, arena);
             }
         }
@@ -647,9 +683,8 @@ impl TlsValidationCache {
         addr: usize,
         arena: Option<&crate::arena::AllocationArena>,
     ) -> Option<CachedValidation> {
-        for idx in 0..self.ranges.len() {
-            let user_base = self.ranges[idx].user_base;
-            let user_size = self.ranges[idx].user_size;
+        for idx in 0..self.range_bounds.len() {
+            let (user_base, user_size) = self.range_bounds[idx];
             if addr.wrapping_sub(user_base) < user_size {
                 let shard_idx = self.ranges[idx].shard_idx;
                 if self.ranges[idx].shard_epoch == current_shard_epoch(shard_idx as usize) {
@@ -657,13 +692,10 @@ impl TlsValidationCache {
                     let state = self.ranges[idx].state;
                     if let Some(arena_ref) = arena
                         && self.ranges[idx].has_integrity
+                        && self.range_recheck_due(idx)
+                        && !self.verify_range_validation_slow(idx, arena_ref)
                     {
-                        self.cadence_counter = self.cadence_counter.wrapping_add(1);
-                        if (self.cadence_counter & warm_integrity_cadence_mask()) == 0
-                            && !self.verify_range_validation_slow(idx, arena_ref)
-                        {
-                            return None;
-                        }
+                        return None;
                     }
                     return Some(CachedValidation {
                         user_base,
@@ -672,8 +704,10 @@ impl TlsValidationCache {
                         state,
                     });
                 }
+                self.range_bounds[idx] = (0, 0);
                 self.ranges[idx].user_size = 0;
                 self.ranges[idx].valid = false;
+                self.range_recheck_budgets[idx] = 0;
             }
         }
         None
@@ -720,14 +754,11 @@ impl TlsValidationCache {
         if let Some(entry) = found_entry {
             if let Some(arena_ref) = arena
                 && entry.has_integrity
+                && self.allocation_recheck_due(entry.user_base)
+                && !self.verify_entry_validation_slow(entry, arena_ref)
             {
-                self.cadence_counter = self.cadence_counter.wrapping_add(1);
-                if (self.cadence_counter & warm_integrity_cadence_mask()) == 0
-                    && !self.verify_entry_validation_slow(entry, arena_ref)
-                {
-                    self.misses += 1;
-                    return None;
-                }
+                self.misses += 1;
+                return None;
             }
             self.hits += 1;
             return Some(CachedValidation {
@@ -764,7 +795,6 @@ impl TlsValidationCache {
     /// allocation bytes while holding its lifetime lock, never dereference a
     /// cached address based solely on an epoch comparison.
     pub(crate) fn peek(&mut self, addr: usize) -> Option<CachedValidation> {
-        let arena: Option<&crate::arena::AllocationArena> = None;
         if let Some(hit) = self.range_hit(addr, None) {
             return Some(hit);
         }
@@ -785,16 +815,6 @@ impl TlsValidationCache {
             None
         };
         if let Some(entry) = found_entry {
-            if let Some(arena_ref) = arena
-                && entry.has_integrity
-            {
-                self.cadence_counter = self.cadence_counter.wrapping_add(1);
-                if (self.cadence_counter & warm_integrity_cadence_mask()) == 0
-                    && !self.verify_entry_validation_slow(entry, arena_ref)
-                {
-                    return None;
-                }
-            }
             self.hits += 1;
             return Some(CachedValidation {
                 user_base: entry.user_base,
@@ -835,13 +855,10 @@ impl TlsValidationCache {
         if let Some(entry) = found_entry {
             if let Some(arena_ref) = arena
                 && entry.has_integrity
+                && self.allocation_recheck_due(entry.user_base)
+                && !self.verify_entry_validation_slow(entry, arena_ref)
             {
-                self.cadence_counter = self.cadence_counter.wrapping_add(1);
-                if (self.cadence_counter & warm_integrity_cadence_mask()) == 0
-                    && !self.verify_entry_validation_slow(entry, arena_ref)
-                {
-                    return None;
-                }
+                return None;
             }
             self.hits += 1;
             return Some(CachedValidation {
@@ -854,16 +871,32 @@ impl TlsValidationCache {
         None
     }
 
+    /// O(1) per-allocation integrity budget check for `self.ranges[idx]`.
+    #[inline(always)]
+    fn range_recheck_due(&mut self, idx: usize) -> bool {
+        if warm_integrity_cadence_mask() == ESCALATED_WARM_INTEGRITY_CADENCE_MASK {
+            return true;
+        }
+        let remaining = self.range_recheck_budgets[idx];
+        if remaining > 1 {
+            self.range_recheck_budgets[idx] = remaining - 1;
+            return false;
+        }
+        self.range_recheck_budgets[idx] = INTEGRITY_RECHECK_INTERVAL;
+        true
+    }
+
     /// Sample by allocation, not by thread-wide call number. Interior pointers
     /// share the budget of their base, and interleaved allocations cannot defer
     /// another allocation's check. A missing/evicted budget requires a check.
+    /// Escalated cadence (`mask == 0`) forces immediate verification on every hit.
     #[inline(always)]
-    pub(crate) fn integrity_recheck_due(&mut self, addr: usize) -> bool {
-        let Some(cached) = self.peek(addr) else {
+    fn allocation_recheck_due(&mut self, user_base: usize) -> bool {
+        if warm_integrity_cadence_mask() == ESCALATED_WARM_INTEGRITY_CADENCE_MASK {
             return true;
-        };
+        }
         for (base, remaining) in &mut self.integrity_budgets {
-            if *base == cached.user_base {
+            if *base == user_base {
                 if *remaining > 1 {
                     *remaining -= 1;
                     return false;
@@ -873,7 +906,7 @@ impl TlsValidationCache {
             }
         }
         self.integrity_budgets[self.next_integrity_budget] =
-            (cached.user_base, INTEGRITY_RECHECK_INTERVAL);
+            (user_base, INTEGRITY_RECHECK_INTERVAL);
         self.next_integrity_budget = (self.next_integrity_budget + 1) & 3;
         true
     }
@@ -929,9 +962,8 @@ impl TlsValidationCache {
         arena: Option<&crate::arena::AllocationArena>,
         write_len: usize,
     ) -> CachedRemaining {
-        for idx in 0..self.ranges.len() {
-            let user_base = self.ranges[idx].user_base;
-            let user_size = self.ranges[idx].user_size;
+        for idx in 0..self.range_bounds.len() {
+            let (user_base, user_size) = self.range_bounds[idx];
             let off = addr.wrapping_sub(user_base);
             if off < user_size {
                 let shard_idx = self.ranges[idx].shard_idx;
@@ -940,18 +972,18 @@ impl TlsValidationCache {
                     if let Some(arena_ref) = arena
                         && self.ranges[idx].has_integrity
                     {
-                        let c = self.cadence_counter.wrapping_add(1);
-                        self.cadence_counter = c;
                         let near_tail =
                             IS_WRITE && rem.saturating_sub(write_len) <= WARM_WRITE_TAIL_THRESHOLD;
-                        if near_tail || (c & warm_integrity_cadence_mask()) == 0 {
+                        if near_tail || self.range_recheck_due(idx) {
                             return self.verify_range_remaining_slow(idx, rem, arena_ref);
                         }
                     }
                     return CachedRemaining(rem);
                 }
+                self.range_bounds[idx] = (0, 0);
                 self.ranges[idx].user_size = 0;
                 self.ranges[idx].valid = false;
+                self.range_recheck_budgets[idx] = 0;
                 break;
             }
         }
@@ -1046,11 +1078,9 @@ impl TlsValidationCache {
     ) -> (CachedRemaining, CachedRemaining) {
         let mut lhs_rem = CachedRemaining::MISS;
         let mut rhs_rem = CachedRemaining::MISS;
-        let mut stepped_cadence = None;
 
-        for idx in 0..self.ranges.len() {
-            let user_base = self.ranges[idx].user_base;
-            let user_size = self.ranges[idx].user_size;
+        for idx in 0..self.range_bounds.len() {
+            let (user_base, user_size) = self.range_bounds[idx];
             let lhs_off = lhs.wrapping_sub(user_base);
             if lhs_off < user_size {
                 let shard_idx = self.ranges[idx].shard_idx;
@@ -1059,12 +1089,9 @@ impl TlsValidationCache {
                     lhs_rem = if let Some(arena_ref) = arena
                         && self.ranges[idx].has_integrity
                     {
-                        let c = self.cadence_counter.wrapping_add(1);
-                        self.cadence_counter = c;
-                        stepped_cadence = Some(c);
                         let near_tail = LHS_IS_WRITE
                             && rem.saturating_sub(write_len) <= WARM_WRITE_TAIL_THRESHOLD;
-                        if near_tail || (c & warm_integrity_cadence_mask()) == 0 {
+                        if near_tail || self.range_recheck_due(idx) {
                             self.verify_range_remaining_slow(idx, rem, arena_ref)
                         } else {
                             CachedRemaining(rem)
@@ -1085,17 +1112,18 @@ impl TlsValidationCache {
                         }
                     }
                 } else {
+                    self.range_bounds[idx] = (0, 0);
                     self.ranges[idx].user_size = 0;
                     self.ranges[idx].valid = false;
+                    self.range_recheck_budgets[idx] = 0;
                 }
                 break;
             }
         }
 
         if !rhs_rem.is_known_bound() && !rhs_rem.is_corrupted() {
-            for idx in 0..self.ranges.len() {
-                let user_base = self.ranges[idx].user_base;
-                let user_size = self.ranges[idx].user_size;
+            for idx in 0..self.range_bounds.len() {
+                let (user_base, user_size) = self.range_bounds[idx];
                 let off = rhs.wrapping_sub(user_base);
                 if off < user_size {
                     let shard_idx = self.ranges[idx].shard_idx;
@@ -1103,29 +1131,17 @@ impl TlsValidationCache {
                         let rem = user_size - off;
                         rhs_rem = if let Some(arena_ref) = arena
                             && self.ranges[idx].has_integrity
+                            && self.range_recheck_due(idx)
                         {
-                            let c = stepped_cadence.unwrap_or_else(|| {
-                                let next = self.cadence_counter.wrapping_add(1);
-                                self.cadence_counter = next;
-                                next
-                            });
-                            let mask = warm_integrity_cadence_mask();
-                            let phase = if stepped_cadence.is_some() {
-                                8 & mask
-                            } else {
-                                0
-                            };
-                            if (c & mask) == phase {
-                                self.verify_range_remaining_slow(idx, rem, arena_ref)
-                            } else {
-                                CachedRemaining(rem)
-                            }
+                            self.verify_range_remaining_slow(idx, rem, arena_ref)
                         } else {
                             CachedRemaining(rem)
                         };
                     } else {
+                        self.range_bounds[idx] = (0, 0);
                         self.ranges[idx].user_size = 0;
                         self.ranges[idx].valid = false;
+                        self.range_recheck_budgets[idx] = 0;
                     }
                     break;
                 }
@@ -1355,11 +1371,21 @@ impl TlsValidationCache {
             // first empty slot, or evict the oldest slot) and move it to
             // index 0 so the inline range scan hits immediately.
             let mut i = existing_or_empty_pos.unwrap_or(self.ranges.len() - 1);
+            let preserved_budget =
+                if self.ranges[i].valid && self.ranges[i].user_base == entry.user_base {
+                    self.range_recheck_budgets[i]
+                } else {
+                    0
+                };
             while i > 0 {
+                self.range_bounds[i] = self.range_bounds[i - 1];
                 self.ranges[i] = self.ranges[i - 1];
+                self.range_recheck_budgets[i] = self.range_recheck_budgets[i - 1];
                 i -= 1;
             }
+            self.range_bounds[0] = (entry.user_base, entry.user_size);
             self.ranges[0] = entry;
+            self.range_recheck_budgets[0] = preserved_budget;
             self.next_range = (self.next_range + 1) & 3;
         }
     }
@@ -1373,9 +1399,17 @@ impl TlsValidationCache {
                 }
             }
         }
-        for entry in &mut self.ranges {
+        for (idx, entry) in self.ranges.iter_mut().enumerate() {
             if entry.valid && entry.user_base == user_base {
+                self.range_bounds[idx] = (0, 0);
                 *entry = CacheEntry::EMPTY;
+                self.range_recheck_budgets[idx] = 0;
+            }
+        }
+        for (base, remaining) in &mut self.integrity_budgets {
+            if *base == user_base {
+                *base = 0;
+                *remaining = 0;
             }
         }
     }
@@ -1385,7 +1419,11 @@ impl TlsValidationCache {
         if let Some(entries) = self.entries.as_deref_mut() {
             entries.fill(CacheEntry::EMPTY);
         }
+        self.range_bounds = [(0, 0); 4];
         self.ranges = [CacheEntry::EMPTY; 4];
+        self.range_recheck_budgets = [0; 4];
+        self.integrity_budgets = [(0, 0); 4];
+        self.next_integrity_budget = 0;
     }
 
     /// Get cache hit count.
@@ -1414,6 +1452,9 @@ impl Drop for TlsValidationCache {
         #[cfg(not(feature = "owned-tls-cache"))]
         #[allow(unsafe_code)]
         {
+            if let Some(clear_slot) = self.drop_clear_slot.take() {
+                clear_slot.store(0, Ordering::Release);
+            }
             let cache_ptr = TLS_CACHE_FAST_PTR.get();
             if !cache_ptr.is_null() {
                 // SAFETY: `cache_ptr` points to this thread's live `TLS_CACHE`
@@ -1678,6 +1719,65 @@ fn init_tls_cache_fast_ptr_slow() -> *const std::cell::RefCell<TlsValidationCach
             ptr
         })
         .unwrap_or(std::ptr::null())
+}
+
+#[cfg(not(feature = "owned-tls-cache"))]
+#[cold]
+#[inline(never)]
+fn bind_tls_cache_slot_slow(
+    slot_cache_ptr: &'static std::sync::atomic::AtomicUsize,
+) -> *const std::cell::RefCell<TlsValidationCache> {
+    TLS_CACHE
+        .try_with(|cache| {
+            let ptr = std::ptr::from_ref(cache);
+            TLS_CACHE_FAST_PTR.set(ptr);
+            if let Ok(mut borrowed) = cache.try_borrow_mut()
+                && borrowed.drop_clear_slot.is_none()
+            {
+                borrowed.drop_clear_slot = Some(slot_cache_ptr);
+                slot_cache_ptr.store(ptr as usize, Ordering::Release);
+            }
+            ptr
+        })
+        .unwrap_or(std::ptr::null())
+}
+
+#[cfg(not(feature = "owned-tls-cache"))]
+#[inline(always)]
+#[allow(unsafe_code)]
+pub(crate) fn lookup_tls_cache_hit_remaining_pair_with_slot<const LHS_IS_WRITE: bool>(
+    slot_cache_ptr: &'static std::sync::atomic::AtomicUsize,
+    lhs: usize,
+    rhs: usize,
+    page_oracle: &crate::page_oracle::PageOracle,
+    arena: Option<&crate::arena::AllocationArena>,
+    write_len: usize,
+) -> (CachedRemaining, CachedRemaining) {
+    if compiler_tls_disabled() || native_threads_may_share_compiler_tls() {
+        return (CachedRemaining::MISS, CachedRemaining::MISS);
+    }
+    let mut cache_ptr =
+        slot_cache_ptr.load(Ordering::Relaxed) as *const std::cell::RefCell<TlsValidationCache>;
+    if cache_ptr.is_null() {
+        cache_ptr = bind_tls_cache_slot_slow(slot_cache_ptr);
+        if cache_ptr.is_null() {
+            return (CachedRemaining::MISS, CachedRemaining::MISS);
+        }
+    }
+    // SAFETY: `slot_cache_ptr` belongs exclusively to the calling hosted thread's
+    // reentry slot and is cleared to 0 in `TlsValidationCache::drop` before TLS
+    // teardown, so any non-null value points to this thread's live `TLS_CACHE`.
+    let cache = unsafe { &*cache_ptr };
+    match cache.try_borrow_mut() {
+        Ok(mut borrowed) => borrowed.lookup_hit_remaining_pair_with_oracle::<LHS_IS_WRITE>(
+            lhs,
+            rhs,
+            page_oracle,
+            arena,
+            write_len,
+        ),
+        Err(_) => (CachedRemaining::MISS, CachedRemaining::MISS),
+    }
 }
 
 #[cfg(not(feature = "owned-tls-cache"))]
@@ -2173,9 +2273,9 @@ mod tests {
         // Bump every shard EXCEPT the entry's home shard. We use the raw
         // atomic increments rather than the public helper because we already
         // hold the test lock; the helper would deadlock.
-        for (s, atomic) in SHARD_EPOCHS.iter().enumerate() {
+        for (s, atomic) in SHARD_EPOCHS.epochs.iter().enumerate() {
             if s != home_shard {
-                atomic.fetch_add(1, Ordering::Release);
+                atomic.0.fetch_add(1, Ordering::Release);
             }
         }
 
@@ -2185,7 +2285,9 @@ mod tests {
         );
 
         // Now bump the home shard and confirm the entry IS invalidated.
-        SHARD_EPOCHS[home_shard].fetch_add(1, Ordering::Release);
+        SHARD_EPOCHS.epochs[home_shard]
+            .0
+            .fetch_add(1, Ordering::Release);
         assert!(
             cache.lookup(addr).is_none(),
             "entry must be invalidated when its own shard bumps"
@@ -2260,7 +2362,9 @@ mod tests {
         // Snapshot the world before the racing free.
         let snapshot = snapshot_shard_epochs();
         // Racing free completes before insert.
-        SHARD_EPOCHS[tls_cache_shard_for(addr)].fetch_add(1, Ordering::Release);
+        SHARD_EPOCHS.epochs[tls_cache_shard_for(addr)]
+            .0
+            .fetch_add(1, Ordering::Release);
         // Insert with the now-stale snapshot.
         cache.insert(addr, val, &snapshot);
 

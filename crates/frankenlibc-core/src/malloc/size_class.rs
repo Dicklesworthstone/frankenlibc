@@ -199,6 +199,33 @@ pub fn small_bin_index(size: usize) -> Option<SizeClassIndex> {
     Some(BoundedIndex(SMALL_BIN_LUT[granule] as usize))
 }
 
+/// Computes the smallest bounded size class whose slot size is `>= size` AND a
+/// multiple of `align`, so every slot inside a page- or superblock-aligned slab
+/// satisfies `align` with zero per-slot padding.
+///
+/// Returns `None` when `align` is not a power of two, `align > 4096`, or no
+/// small size class (`<= MAX_SMALL_SIZE`) satisfies both constraints.
+#[inline]
+pub fn aligned_bin_index(size: usize, align: usize) -> Option<SizeClassIndex> {
+    if !align.is_power_of_two() || align > 4096 {
+        return None;
+    }
+    let min_size = size.max(align).max(MIN_SIZE);
+    let start = small_bin_index(min_size)?.get();
+    if align <= MIN_SIZE {
+        return Some(BoundedIndex(start));
+    }
+    let mask = align - 1;
+    let mut i = start;
+    while i < NUM_SIZE_CLASSES {
+        if SIZE_TABLE[i] & mask == 0 {
+            return Some(BoundedIndex(i));
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Computes the bin index for a given allocation size.
 ///
 /// Rounds `size` up to the nearest size class boundary and returns

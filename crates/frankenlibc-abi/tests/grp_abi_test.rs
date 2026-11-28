@@ -34,25 +34,52 @@ fn temp_group_path() -> std::path::PathBuf {
     ))
 }
 
+fn temp_nsswitch_files_only_path() -> std::path::PathBuf {
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "frankenlibc-grp-nsswitch-{}-{seq}.conf",
+        std::process::id()
+    ))
+}
+
 fn with_group_path(path: &std::path::Path, f: impl FnOnce()) {
     let _guard = GROUP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Isolate group NSS dispatch to `files` so host `/etc/nsswitch.conf` entries
+    // like `group: files systemd` cannot synthesize `root` (gid 0) when the
+    // fixture omits it or tests a missing backing file.
+    let nss_path = temp_nsswitch_files_only_path();
+    std::fs::write(&nss_path, b"group: files\n").expect("write temp nsswitch.conf");
+    let prev_nss = std::env::var_os("FRANKENLIBC_NSSWITCH_CONF");
     // SAFETY: Serialized by GROUP_ENV_LOCK.
-    unsafe { std::env::set_var("FRANKENLIBC_GROUP_PATH", path) };
-    f();
+    unsafe {
+        std::env::set_var("FRANKENLIBC_GROUP_PATH", path);
+        std::env::set_var("FRANKENLIBC_NSSWITCH_CONF", &nss_path);
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     // SAFETY: Serialized by GROUP_ENV_LOCK.
-    unsafe { std::env::remove_var("FRANKENLIBC_GROUP_PATH") };
+    unsafe {
+        std::env::remove_var("FRANKENLIBC_GROUP_PATH");
+        match prev_nss {
+            Some(prev) => std::env::set_var("FRANKENLIBC_NSSWITCH_CONF", prev),
+            None => std::env::remove_var("FRANKENLIBC_NSSWITCH_CONF"),
+        }
+    }
+    let _ = std::fs::remove_file(&nss_path);
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 fn with_group_file(content: &[u8], f: impl FnOnce()) {
-    let _guard = GROUP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = temp_group_path();
     std::fs::write(&path, content).expect("write temp group");
-    // SAFETY: Serialized by GROUP_ENV_LOCK.
-    unsafe { std::env::set_var("FRANKENLIBC_GROUP_PATH", &path) };
-    f();
-    // SAFETY: Serialized by GROUP_ENV_LOCK.
-    unsafe { std::env::remove_var("FRANKENLIBC_GROUP_PATH") };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_group_path(&path, f);
+    }));
     let _ = std::fs::remove_file(&path);
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 fn with_group_lock<T>(f: impl FnOnce() -> T) -> T {
@@ -1757,24 +1784,7 @@ fn with_mode(mode: &str, f: impl FnOnce()) {
 }
 
 fn with_mode_and_group(mode: &str, group_content: &[u8], f: impl FnOnce()) {
-    let _mode_guard = MODE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _group_guard = GROUP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-    let path = temp_group_path();
-    std::fs::write(&path, group_content).expect("write temp group");
-
-    // SAFETY: Serialized by both locks.
-    unsafe {
-        std::env::set_var("FRANKENLIBC_MODE", mode);
-        std::env::set_var("FRANKENLIBC_GROUP_PATH", &path);
-    }
-    f();
-    // SAFETY: Same as above.
-    unsafe {
-        std::env::remove_var("FRANKENLIBC_MODE");
-        std::env::remove_var("FRANKENLIBC_GROUP_PATH");
-    }
-    let _ = std::fs::remove_file(&path);
+    with_mode(mode, || with_group_file(group_content, f));
 }
 
 #[test]

@@ -18,7 +18,7 @@
 //! - `R_X86_64_GLOB_DAT` (6): Create GOT entry
 //! - `R_X86_64_JUMP_SLOT` (7): Create PLT entry
 //! - `R_X86_64_RELATIVE` (8): Adjust by program base
-//! - `R_X86_64_COPY` (5): Copy symbol at runtime (deferred)
+//! - `R_X86_64_COPY` (5): Copy symbol at runtime via `compute_copy_relocation`
 //!
 //! # Unsupported (Explicitly Tracked)
 //!

@@ -87,9 +87,65 @@ pub fn set_last_thread_exit_hook(hook: LastThreadExitHook) {
     LAST_THREAD_EXIT_HOOK.store(hook as usize, Ordering::Release);
 }
 
-/// Reset live native thread count to `1` in a freshly forked child process.
+/// Lock-free Treiber stack of detached `CLONE_SETTLS` handles awaiting kernel
+/// `CLONE_CHILD_CLEARTID` (`tid == 0`) before reclaiming their owned TCB/DTV
+/// and `ThreadHandle` mapping.
+static RETIRED_DETACHED_HANDLES: AtomicPtr<ThreadHandle> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Reset live native thread count to `1` in a freshly forked child process and
+/// drop any pre-fork retired detached handles (their threads vanished at fork).
 pub fn reset_live_native_threads_after_fork() {
     LIVE_NATIVE_THREADS.store(1, Ordering::Release);
+    RETIRED_DETACHED_HANDLES.store(core::ptr::null_mut(), Ordering::Release);
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[allow(unsafe_code)]
+fn push_retired_detached_handle(handle_ptr: *mut ThreadHandle) {
+    let mut head = RETIRED_DETACHED_HANDLES.load(Ordering::Acquire);
+    loop {
+        // SAFETY: caller exclusively owns `handle_ptr` until published here.
+        unsafe { (*handle_ptr).retired_next.store(head, Ordering::Relaxed) };
+        match RETIRED_DETACHED_HANDLES.compare_exchange_weak(
+            head,
+            handle_ptr,
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(actual) => head = actual,
+        }
+    }
+}
+
+/// Reclaim detached `CLONE_SETTLS` thread handles and TCB/DTV allocations whose
+/// owning threads have finished `SYS_exit` (`CLONE_CHILD_CLEARTID` cleared `tid`
+/// to `0`). Returns the number of handles reclaimed.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[allow(unsafe_code)]
+pub fn reap_retired_detached_handles() -> usize {
+    let mut list = RETIRED_DETACHED_HANDLES.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    let mut reclaimed = 0usize;
+    while !list.is_null() {
+        // SAFETY: atomic swap transferred exclusive ownership of this detached
+        // chain; exiting children never touch their handle after pushing it.
+        let next = unsafe { (*list).retired_next.load(Ordering::Relaxed) };
+        if unsafe { (*list).tid.load(Ordering::Acquire) } == 0 {
+            let reclaim = unsafe { (*list).owned_tls_reclaim };
+            let reclaim_arg = unsafe { (*list).owned_tls_reclaim_arg };
+            // SAFETY: kernel cleared `tid`, so neither the thread nor the kernel
+            // retains references to the handle or its owned TCB/DTV.
+            unsafe { free_thread_handle(list) };
+            if let Some(reclaim_fn) = reclaim {
+                unsafe { reclaim_fn(reclaim_arg) };
+            }
+            reclaimed += 1;
+        } else {
+            push_retired_detached_handle(list);
+        }
+        list = next;
+    }
+    reclaimed
 }
 
 fn decrement_live_native_threads() -> bool {
@@ -131,6 +187,11 @@ const ENTRY_WAITING: u32 = 0;
 const ENTRY_RUN: u32 = 1;
 const ENTRY_ABORT: u32 = 2;
 
+/// Linux `CLONE_SETTLS` flag (`linux/sched.h`): install an independent thread
+/// pointer (`%fs` base on x86_64, `TPIDR_EL0` on aarch64) atomically during
+/// `clone(2)`.
+pub const CLONE_SETTLS: usize = 0x0008_0000;
+
 /// Clone flags for creating a POSIX thread.
 ///
 /// Shares: virtual memory, filesystem info, file descriptors, signal handlers,
@@ -157,6 +218,724 @@ const CLONE_THREAD_FLAGS: usize = {
         | CLONE_PARENT_SETTID
         | CLONE_CHILD_CLEARTID
 };
+
+// ---------------------------------------------------------------------------
+// Owned CLONE_SETTLS TCB, static PT_TLS layout, and DTV allocation
+// ---------------------------------------------------------------------------
+
+/// Pre-allocated per-thread TLS block handed to `clone(2)` with `CLONE_SETTLS`.
+///
+/// Ownership transfers into `ThreadHandle` on thread creation; reclamation runs
+/// strictly after `CLONE_CHILD_CLEARTID` confirms the thread has exited (in
+/// `join_thread`, `detach_thread`, or `reap_retired_detached_handles`), or
+/// immediately on creation failure before `clone` succeeds.
+#[derive(Clone, Copy, Debug)]
+pub struct OwnedThreadTls {
+    /// Hardware thread pointer passed as `newtls` to `clone(CLONE_SETTLS)`.
+    pub tp: usize,
+    /// Allocation-safe reclamation function called strictly after thread exit.
+    pub reclaim: unsafe fn(usize),
+    /// Opaque argument forwarded to `reclaim`.
+    pub reclaim_arg: usize,
+}
+
+/// ELF TLS architecture variant (Drepper, *ELF Handling For Thread-Local Storage*).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsVariant {
+    /// AArch64 Variant I: `tcbhead_t` (`{ dtv, private }`, 16 bytes) at
+    /// `TPIDR_EL0`, followed by static TLS modules at positive aligned offsets
+    /// `[TPIDR_EL0 + 16 ..)`.
+    Variant1Aarch64,
+    /// x86_64 Variant II: static TLS modules at negative aligned offsets
+    /// `[tls_base .. %fs:0)`, followed by `tcbhead_t` at `%fs:0`.
+    Variant2X86_64,
+}
+
+/// Static `PT_TLS` segment template for one loaded ELF object.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticTlsModule {
+    /// 1-based TLS module identifier (1 = main executable).
+    pub modid: usize,
+    /// Pointer to the `.tdata` initialization image (`filesz` readable bytes).
+    /// May be null when `filesz == 0`.
+    pub image: *const u8,
+    /// Initialized `.tdata` size in bytes (`<= memsz`).
+    pub filesz: usize,
+    /// Total static TLS size (`.tdata` + `.tbss`) in bytes.
+    pub memsz: usize,
+    /// Required power-of-two alignment (0 is normalized to 1).
+    pub align: usize,
+}
+
+/// Resolved TP-relative placement for a single static TLS module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticTlsModulePlacement {
+    pub modid: usize,
+    /// Signed offset from the hardware thread pointer (`tp + tp_offset`).
+    pub tp_offset: isize,
+    pub filesz: usize,
+    pub memsz: usize,
+    pub align: usize,
+}
+
+/// Maximum number of static `PT_TLS` modules tracked inline without heap allocation.
+pub const MAX_STATIC_TLS_MODULES: usize = 64;
+
+/// Reserved `tcbhead_t` prefix on x86_64 (`+0x00..+0x38`, rounded to 64 bytes).
+pub const TCB_HEAD_RESERVED_X86_64: usize = 64;
+/// Standard AArch64 Variant I `tcbhead_t` size (`{ dtv, private }` = 16 bytes).
+pub const TCB_HEAD_SIZE_AARCH64: usize = 16;
+/// Private FrankenLibC inline header block size (placed strictly outside glibc's
+/// reserved `tcbhead_t` fields: `+0x40` on x86_64, `-0x40` on aarch64).
+pub const NATIVE_TLS_INLINE_HEADER_SLOT: usize = 64;
+
+/// FrankenLibC private per-thread inline fast-reentry header stored at a fixed
+/// offset outside glibc's reserved `tcbhead_t` fields.
+#[repr(C, align(16))]
+pub struct NativeTlsInlineHeader {
+    pub tid: AtomicI32,
+    pub validation_depth: AtomicU32,
+    pub allocator_depth: AtomicU32,
+    pub signal_depth: AtomicU32,
+}
+
+impl NativeTlsInlineHeader {
+    pub const fn new() -> Self {
+        Self {
+            tid: AtomicI32::new(0),
+            validation_depth: AtomicU32::new(0),
+            allocator_depth: AtomicU32::new(0),
+            signal_depth: AtomicU32::new(0),
+        }
+    }
+}
+
+impl Default for NativeTlsInlineHeader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Computed static TLS + TCB block geometry for a set of ELF `PT_TLS` modules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticTlsLayout {
+    pub variant: TlsVariant,
+    /// Byte offset of `tp` (`%fs:0` / `TPIDR_EL0`) from the aligned region base.
+    pub tcb_offset: usize,
+    /// Byte offset of `NativeTlsInlineHeader` from `tp` (`+64` x86_64, `-64` aarch64).
+    pub inline_header_tp_offset: isize,
+    /// Total writable bytes required for static TLS + TCB + private header.
+    pub total_size: usize,
+    /// Required power-of-two alignment for both the region base and `tp`.
+    pub alignment: usize,
+    pub module_count: usize,
+    pub placements: [StaticTlsModulePlacement; MAX_STATIC_TLS_MODULES],
+}
+
+#[inline]
+fn align_up_checked(value: usize, align: usize) -> Option<usize> {
+    debug_assert!(align.is_power_of_two());
+    value.checked_add(align - 1).map(|v| v & !(align - 1))
+}
+
+impl StaticTlsLayout {
+    /// Compute ABI-exact static TLS offsets for Variant II (x86_64) or Variant I
+    /// (aarch64) without heap allocation.
+    pub fn compute(variant: TlsVariant, modules: &[StaticTlsModule]) -> Result<Self, i32> {
+        const EINVAL: i32 = 22;
+        const ENOMEM: i32 = 12;
+
+        if modules.len() > MAX_STATIC_TLS_MODULES {
+            return Err(ENOMEM);
+        }
+
+        let mut placements = [StaticTlsModulePlacement {
+            modid: 0,
+            tp_offset: 0,
+            filesz: 0,
+            memsz: 0,
+            align: 1,
+        }; MAX_STATIC_TLS_MODULES];
+
+        let mut max_align = match variant {
+            TlsVariant::Variant2X86_64 => TCB_HEAD_RESERVED_X86_64,
+            TlsVariant::Variant1Aarch64 => TCB_HEAD_SIZE_AARCH64,
+        };
+
+        for module in modules {
+            if module.filesz > module.memsz {
+                return Err(EINVAL);
+            }
+            if module.filesz > 0 && module.image.is_null() {
+                return Err(EINVAL);
+            }
+            let align = module.align.max(1);
+            if !align.is_power_of_two() {
+                return Err(EINVAL);
+            }
+            if align > max_align {
+                max_align = align;
+            }
+        }
+
+        match variant {
+            TlsVariant::Variant2X86_64 => {
+                // Variant II: module k occupies [tp - off_k, tp - off_k + memsz_k)
+                // where off_k = align_up(off_{k-1} + memsz_k, align_k).
+                let mut cursor = 0usize;
+                for (idx, module) in modules.iter().enumerate() {
+                    let align = module.align.max(1);
+                    let needed = cursor.checked_add(module.memsz).ok_or(ENOMEM)?;
+                    let off = align_up_checked(needed, align).ok_or(ENOMEM)?;
+                    if off > isize::MAX as usize {
+                        return Err(ENOMEM);
+                    }
+                    placements[idx] = StaticTlsModulePlacement {
+                        modid: module.modid,
+                        tp_offset: -(off as isize),
+                        filesz: module.filesz,
+                        memsz: module.memsz,
+                        align,
+                    };
+                    cursor = off;
+                }
+                let tcb_offset = align_up_checked(cursor, max_align).ok_or(ENOMEM)?;
+                let tail = TCB_HEAD_RESERVED_X86_64
+                    .checked_add(NATIVE_TLS_INLINE_HEADER_SLOT)
+                    .ok_or(ENOMEM)?;
+                let raw_total = tcb_offset.checked_add(tail).ok_or(ENOMEM)?;
+                let total_size = align_up_checked(raw_total, max_align).ok_or(ENOMEM)?;
+                Ok(Self {
+                    variant,
+                    tcb_offset,
+                    inline_header_tp_offset: TCB_HEAD_RESERVED_X86_64 as isize,
+                    total_size,
+                    alignment: max_align,
+                    module_count: modules.len(),
+                    placements,
+                })
+            }
+            TlsVariant::Variant1Aarch64 => {
+                // Variant I: tcbhead_t sits at [tp .. tp + 16), static modules
+                // follow at positive aligned offsets [tp + 16 ..). Private
+                // inline header sits at [tp - 64 .. tp).
+                let mut cursor = TCB_HEAD_SIZE_AARCH64;
+                for (idx, module) in modules.iter().enumerate() {
+                    let align = module.align.max(1);
+                    let off = align_up_checked(cursor, align).ok_or(ENOMEM)?;
+                    if off > isize::MAX as usize {
+                        return Err(ENOMEM);
+                    }
+                    let end = off.checked_add(module.memsz).ok_or(ENOMEM)?;
+                    placements[idx] = StaticTlsModulePlacement {
+                        modid: module.modid,
+                        tp_offset: off as isize,
+                        filesz: module.filesz,
+                        memsz: module.memsz,
+                        align,
+                    };
+                    cursor = end;
+                }
+                let tcb_offset =
+                    align_up_checked(NATIVE_TLS_INLINE_HEADER_SLOT, max_align).ok_or(ENOMEM)?;
+                let raw_total = tcb_offset.checked_add(cursor).ok_or(ENOMEM)?;
+                let total_size = align_up_checked(raw_total, max_align).ok_or(ENOMEM)?;
+                Ok(Self {
+                    variant,
+                    tcb_offset,
+                    inline_header_tp_offset: -(NATIVE_TLS_INLINE_HEADER_SLOT as isize),
+                    total_size,
+                    alignment: max_align,
+                    module_count: modules.len(),
+                    placements,
+                })
+            }
+        }
+    }
+
+    /// Active placement slice for all configured static TLS modules.
+    pub fn placements(&self) -> &[StaticTlsModulePlacement] {
+        &self.placements[..self.module_count]
+    }
+}
+
+/// Sentinel indicating an unallocated lazy dynamic TLS DTV entry (matches glibc
+/// `TLS_DTV_UNALLOCATED = (void *) -1l`).
+pub const DTV_UNALLOCATED: usize = usize::MAX;
+
+/// One entry in the per-thread Dynamic Thread Vector (`dtv_t` layout).
+///
+/// Entry `0` is the DTV header (`val = generation`, `to_free = slot_capacity`).
+/// Entries `1..=slot_capacity` hold `{ val: data_ptr_or_unallocated, to_free: dynamic_block_meta }`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DtvEntry {
+    pub val: usize,
+    pub to_free: usize,
+}
+
+#[repr(C)]
+struct DynamicTlsBlockMeta {
+    mapping_base: *mut u8,
+    mapping_len: usize,
+}
+
+#[repr(C)]
+struct DtvAllocationHeader {
+    mapping_base: *mut u8,
+    mapping_len: usize,
+    capacity: usize,
+    _pad: usize,
+}
+
+/// Allocation-free (raw `mmap`-backed) per-thread Dynamic Thread Vector manager.
+pub struct ThreadDtv;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[allow(unsafe_code)]
+impl ThreadDtv {
+    /// Allocate a DTV table with `capacity` module slots (`1..=capacity`) and
+    /// initial `generation`. Returns the pointer to entry `0` (stored in `tcbhead.dtv`).
+    ///
+    /// # Safety
+    /// The caller takes ownership of the returned raw `mmap`-backed DTV pointer
+    /// and must eventually release it via [`Self::reclaim`] or [`Self::grow`].
+    pub unsafe fn allocate(capacity: usize, generation: usize) -> Result<*mut DtvEntry, i32> {
+        const ENOMEM: i32 = 12;
+        let slots = capacity.max(8);
+        let header_bytes = core::mem::size_of::<DtvAllocationHeader>();
+        let entries_bytes = slots
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(core::mem::size_of::<DtvEntry>()))
+            .ok_or(ENOMEM)?;
+        let total = header_bytes
+            .checked_add(entries_bytes)
+            .and_then(|n| align_up_checked(n, GUARD_PAGE_SIZE))
+            .ok_or(ENOMEM)?;
+        let base = unsafe {
+            syscall::sys_mmap(
+                core::ptr::null_mut(),
+                total,
+                (PROT_READ | PROT_WRITE) as i32,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as i32,
+                -1,
+                0,
+            )
+        }?;
+        if base.is_null() {
+            return Err(ENOMEM);
+        }
+        let header = base.cast::<DtvAllocationHeader>();
+        unsafe {
+            header.write(DtvAllocationHeader {
+                mapping_base: base,
+                mapping_len: total,
+                capacity: slots,
+                _pad: 0,
+            });
+        }
+        let entries = unsafe { base.add(header_bytes).cast::<DtvEntry>() };
+        unsafe {
+            entries.write(DtvEntry {
+                val: generation,
+                to_free: slots,
+            });
+            for idx in 1..=slots {
+                entries.add(idx).write(DtvEntry {
+                    val: DTV_UNALLOCATED,
+                    to_free: 0,
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Read the current DTV generation counter (entry 0).
+    ///
+    /// # Safety
+    /// `dtv` must be null or point to a live DTV allocated by [`Self::allocate`].
+    pub unsafe fn generation(dtv: *const DtvEntry) -> usize {
+        if dtv.is_null() {
+            return 0;
+        }
+        unsafe { (*dtv).val }
+    }
+
+    /// Read the current DTV module capacity (entry 0).
+    ///
+    /// # Safety
+    /// `dtv` must be null or point to a live DTV allocated by [`Self::allocate`].
+    pub unsafe fn capacity(dtv: *const DtvEntry) -> usize {
+        if dtv.is_null() {
+            return 0;
+        }
+        unsafe { (*dtv).to_free }
+    }
+
+    /// Install a static TLS module address (owned by the TCB block, so `to_free = 0`).
+    ///
+    /// # Safety
+    /// `dtv` must be null or point to a live mutable DTV allocated by
+    /// [`Self::allocate`], with no concurrent readers or writers.
+    pub unsafe fn install_static(dtv: *mut DtvEntry, modid: usize, addr: usize) -> Result<(), i32> {
+        const EINVAL: i32 = 22;
+        if dtv.is_null() || modid == 0 || modid > unsafe { Self::capacity(dtv) } {
+            return Err(EINVAL);
+        }
+        unsafe {
+            dtv.add(modid).write(DtvEntry {
+                val: addr,
+                to_free: 0,
+            });
+        }
+        Ok(())
+    }
+
+    /// Grow the DTV backing table when a dynamic module (`modid > capacity`) or
+    /// higher `generation` is requested, preserving all existing entries.
+    ///
+    /// # Safety
+    /// `dtv_slot` must be null or point to a valid thread-private `tcbhead.dtv`
+    /// slot holding null or a DTV allocated by [`Self::allocate`].
+    pub unsafe fn grow(
+        dtv_slot: *mut *mut DtvEntry,
+        min_capacity: usize,
+        new_generation: usize,
+    ) -> Result<*mut DtvEntry, i32> {
+        const EINVAL: i32 = 22;
+        if dtv_slot.is_null() {
+            return Err(EINVAL);
+        }
+        let old = unsafe { *dtv_slot };
+        let old_cap = if old.is_null() {
+            0
+        } else {
+            unsafe { Self::capacity(old) }
+        };
+        let target_cap = min_capacity.max(old_cap.saturating_mul(2)).max(8);
+        let new_dtv = unsafe { Self::allocate(target_cap, new_generation) }?;
+        if !old.is_null() {
+            let copy_count = old_cap.min(target_cap);
+            for idx in 1..=copy_count {
+                unsafe { new_dtv.add(idx).write(*old.add(idx)) };
+            }
+            let old_header = unsafe {
+                old.cast::<u8>()
+                    .sub(core::mem::size_of::<DtvAllocationHeader>())
+                    .cast::<DtvAllocationHeader>()
+            };
+            let old_base = unsafe { (*old_header).mapping_base };
+            let old_len = unsafe { (*old_header).mapping_len };
+            unsafe { *dtv_slot = new_dtv };
+            let _ = unsafe { syscall::sys_munmap(old_base, old_len) };
+        } else {
+            unsafe { *dtv_slot = new_dtv };
+        }
+        Ok(new_dtv)
+    }
+
+    /// Resolve a dynamic TLS module block on demand, growing the DTV if needed,
+    /// allocating an aligned `.tdata`/`.tbss` block lazily, and recording it for
+    /// clean reclamation on thread teardown.
+    ///
+    /// # Safety
+    /// `dtv_slot` must be null or point to a valid thread-private `tcbhead.dtv`
+    /// slot holding null or a DTV allocated by [`Self::allocate`], and if
+    /// `module.filesz > 0`, `module.image` must be valid for `module.filesz` bytes.
+    pub unsafe fn resolve_or_allocate_dynamic(
+        dtv_slot: *mut *mut DtvEntry,
+        module: &StaticTlsModule,
+        generation: usize,
+    ) -> Result<usize, i32> {
+        const EINVAL: i32 = 22;
+        const ENOMEM: i32 = 12;
+        if dtv_slot.is_null()
+            || module.modid == 0
+            || module.filesz > module.memsz
+            || (module.filesz > 0 && module.image.is_null())
+        {
+            return Err(EINVAL);
+        }
+        let align = module.align.max(1);
+        if !align.is_power_of_two() {
+            return Err(EINVAL);
+        }
+        let mut dtv = unsafe { *dtv_slot };
+        let cap = if dtv.is_null() {
+            0
+        } else {
+            unsafe { Self::capacity(dtv) }
+        };
+        if dtv.is_null() || module.modid > cap {
+            dtv = unsafe { Self::grow(dtv_slot, module.modid, generation) }?;
+        } else if generation > unsafe { Self::generation(dtv) } {
+            unsafe { (*dtv).val = generation };
+        }
+        let existing = unsafe { *dtv.add(module.modid) };
+        if existing.val != 0 && existing.val != DTV_UNALLOCATED {
+            return Ok(existing.val);
+        }
+
+        let meta_size = core::mem::size_of::<DynamicTlsBlockMeta>();
+        let data_offset = align_up_checked(meta_size, align).ok_or(ENOMEM)?;
+        let map_extra = align.saturating_sub(GUARD_PAGE_SIZE);
+        let raw_len = data_offset
+            .checked_add(module.memsz.max(1))
+            .and_then(|n| n.checked_add(map_extra))
+            .and_then(|n| align_up_checked(n, GUARD_PAGE_SIZE))
+            .ok_or(ENOMEM)?;
+        let base = unsafe {
+            syscall::sys_mmap(
+                core::ptr::null_mut(),
+                raw_len,
+                (PROT_READ | PROT_WRITE) as i32,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as i32,
+                -1,
+                0,
+            )
+        }?;
+        if base.is_null() {
+            return Err(ENOMEM);
+        }
+        let min_data = (base as usize).checked_add(meta_size).ok_or(ENOMEM)?;
+        let data_addr = align_up_checked(min_data, align).ok_or(ENOMEM)?;
+        if data_addr + module.memsz > base as usize + raw_len {
+            let _ = unsafe { syscall::sys_munmap(base, raw_len) };
+            return Err(ENOMEM);
+        }
+        let meta_ptr = base.cast::<DynamicTlsBlockMeta>();
+        unsafe {
+            meta_ptr.write(DynamicTlsBlockMeta {
+                mapping_base: base,
+                mapping_len: raw_len,
+            });
+            if module.filesz > 0 {
+                core::ptr::copy_nonoverlapping(module.image, data_addr as *mut u8, module.filesz);
+            }
+            // Anonymous mmap pages are already zero-initialized for `.tbss`.
+            dtv.add(module.modid).write(DtvEntry {
+                val: data_addr,
+                to_free: meta_ptr as usize,
+            });
+        }
+        Ok(data_addr)
+    }
+
+    /// Reclaim every dynamically allocated TLS module block and the DTV itself.
+    ///
+    /// # Safety
+    /// `dtv` must be null or a DTV allocated by [`Self::allocate`] whose owning
+    /// thread has exited and will never dereference any DTV entry again.
+    pub unsafe fn reclaim(dtv: *mut DtvEntry) {
+        if dtv.is_null() {
+            return;
+        }
+        let cap = unsafe { Self::capacity(dtv) };
+        for idx in 1..=cap {
+            let entry = unsafe { *dtv.add(idx) };
+            if entry.to_free != 0 {
+                let meta = entry.to_free as *const DynamicTlsBlockMeta;
+                let block_base = unsafe { (*meta).mapping_base };
+                let block_len = unsafe { (*meta).mapping_len };
+                let _ = unsafe { syscall::sys_munmap(block_base, block_len) };
+            }
+        }
+        let header = unsafe {
+            dtv.cast::<u8>()
+                .sub(core::mem::size_of::<DtvAllocationHeader>())
+                .cast::<DtvAllocationHeader>()
+        };
+        let base = unsafe { (*header).mapping_base };
+        let len = unsafe { (*header).mapping_len };
+        let _ = unsafe { syscall::sys_munmap(base, len) };
+    }
+}
+
+#[repr(C)]
+struct StandaloneTlsMeta {
+    mapping_base: *mut u8,
+    mapping_len: usize,
+    dtv_slot: *mut *mut DtvEntry,
+}
+
+/// Allocate a standalone owned TCB + static `PT_TLS` block + DTV via raw `mmap`,
+/// with optional `PROT_NONE` guard prefix. Works identically for Variant II
+/// (`x86_64`) and Variant I (`aarch64`).
+///
+/// # Safety
+/// For every module in `modules` with `filesz > 0`, `module.image` must be a
+/// readable pointer valid for at least `module.filesz` bytes. The caller must
+/// eventually reclaim the returned [`OwnedThreadTls`] via its `reclaim` hook
+/// only after the owning thread has exited.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[allow(unsafe_code)]
+pub unsafe fn allocate_standalone_thread_tls(
+    variant: TlsVariant,
+    modules: &[StaticTlsModule],
+    guard_size: usize,
+    page_size: usize,
+    sysinfo: usize,
+    stack_guard: usize,
+    pointer_guard: usize,
+) -> Result<OwnedThreadTls, i32> {
+    const EINVAL: i32 = 22;
+    const ENOMEM: i32 = 12;
+
+    if page_size < THREAD_STACK_ALIGNMENT || !page_size.is_power_of_two() {
+        return Err(EINVAL);
+    }
+    let layout = StaticTlsLayout::compute(variant, modules)?;
+    let guard_bytes = if guard_size == 0 {
+        0
+    } else {
+        align_up_checked(guard_size, page_size).ok_or(ENOMEM)?
+    };
+    let meta_bytes =
+        align_up_checked(core::mem::size_of::<StandaloneTlsMeta>(), 64).ok_or(ENOMEM)?;
+    let align_slack = layout.alignment.saturating_sub(page_size);
+    let writable_bytes = align_up_checked(
+        layout
+            .total_size
+            .checked_add(meta_bytes)
+            .and_then(|n| n.checked_add(align_slack))
+            .ok_or(ENOMEM)?,
+        page_size,
+    )
+    .ok_or(ENOMEM)?;
+    let total_map_len = guard_bytes.checked_add(writable_bytes).ok_or(ENOMEM)?;
+
+    let mapping_base = unsafe {
+        syscall::sys_mmap(
+            core::ptr::null_mut(),
+            total_map_len,
+            (PROT_READ | PROT_WRITE) as i32,
+            (MAP_PRIVATE | MAP_ANONYMOUS) as i32,
+            -1,
+            0,
+        )
+    }?;
+    if mapping_base.is_null() {
+        return Err(ENOMEM);
+    }
+    if guard_bytes != 0
+        && let Err(err) =
+            unsafe { syscall::sys_mprotect(mapping_base, guard_bytes, PROT_NONE as i32) }
+    {
+        let _ = unsafe { syscall::sys_munmap(mapping_base, total_map_len) };
+        return Err(err);
+    }
+
+    let writable_start = (mapping_base as usize) + guard_bytes;
+    let region_start = align_up_checked(writable_start, layout.alignment).ok_or_else(|| {
+        let _ = unsafe { syscall::sys_munmap(mapping_base, total_map_len) };
+        ENOMEM
+    })?;
+    let tp = region_start + layout.tcb_offset;
+    let max_modid = modules
+        .iter()
+        .map(|m| m.modid)
+        .max()
+        .unwrap_or(0)
+        .max(modules.len());
+    let dtv = match unsafe { ThreadDtv::allocate(max_modid.max(8), 1) } {
+        Ok(dtv) => dtv,
+        Err(err) => {
+            let _ = unsafe { syscall::sys_munmap(mapping_base, total_map_len) };
+            return Err(err);
+        }
+    };
+
+    // Populate static `.tdata` (`.tbss` is already zeroed by anonymous mmap)
+    // and register every static module's address in the per-thread DTV.
+    for (module, placement) in modules.iter().zip(layout.placements().iter()) {
+        let dst = (tp as isize).wrapping_add(placement.tp_offset) as *mut u8;
+        if module.filesz > 0 {
+            unsafe { core::ptr::copy_nonoverlapping(module.image, dst, module.filesz) };
+        }
+        if module.modid > 0 {
+            let _ = unsafe { ThreadDtv::install_static(dtv, module.modid, dst as usize) };
+        }
+    }
+
+    let dtv_slot: *mut *mut DtvEntry = match variant {
+        TlsVariant::Variant2X86_64 => unsafe {
+            // x86_64 tcbhead_t layout:
+            //   +0x00 tcb (self pointer)
+            //   +0x08 dtv
+            //   +0x10 self (struct pthread *)
+            //   +0x18 multiple_threads (i32 = 1)
+            //   +0x1c gscope_flag (i32 = 0)
+            //   +0x20 sysinfo
+            //   +0x28 stack_guard
+            //   +0x30 pointer_guard
+            (tp as *mut usize).write(tp);
+            let dtv_field = (tp + 0x08) as *mut *mut DtvEntry;
+            dtv_field.write(dtv);
+            ((tp + 0x10) as *mut usize).write(tp);
+            ((tp + 0x18) as *mut i32).write(1);
+            ((tp + 0x1c) as *mut i32).write(0);
+            ((tp + 0x20) as *mut usize).write(sysinfo);
+            ((tp + 0x28) as *mut usize).write(stack_guard);
+            ((tp + 0x30) as *mut usize).write(pointer_guard);
+            dtv_field
+        },
+        TlsVariant::Variant1Aarch64 => unsafe {
+            // AArch64 Variant I tcbhead_t layout:
+            //   +0x00 dtv
+            //   +0x08 private
+            let dtv_field = tp as *mut *mut DtvEntry;
+            dtv_field.write(dtv);
+            ((tp + 0x08) as *mut usize).write(0);
+            dtv_field
+        },
+    };
+
+    // Initialize FrankenLibC's private inline header outside glibc's reserved area.
+    let inline_hdr =
+        (tp as isize).wrapping_add(layout.inline_header_tp_offset) as *mut NativeTlsInlineHeader;
+    unsafe { inline_hdr.write(NativeTlsInlineHeader::new()) };
+
+    // Store reclamation metadata right after the aligned TLS/TCB region.
+    let meta_addr = align_up_checked(region_start + layout.total_size, 16).ok_or_else(|| {
+        unsafe { ThreadDtv::reclaim(dtv) };
+        let _ = unsafe { syscall::sys_munmap(mapping_base, total_map_len) };
+        ENOMEM
+    })?;
+    let meta_ptr = meta_addr as *mut StandaloneTlsMeta;
+    unsafe {
+        meta_ptr.write(StandaloneTlsMeta {
+            mapping_base,
+            mapping_len: total_map_len,
+            dtv_slot,
+        });
+    }
+
+    Ok(OwnedThreadTls {
+        tp,
+        reclaim: reclaim_standalone_thread_tls,
+        reclaim_arg: meta_ptr as usize,
+    })
+}
+
+/// Reclaim a standalone TCB + static TLS + DTV allocation strictly after exit.
+///
+/// # Safety
+/// `arg` must be `0` or the exact `reclaim_arg` returned by
+/// [`allocate_standalone_thread_tls`], and must only be invoked once after the
+/// owning thread has exited (`CLONE_CHILD_CLEARTID` cleared).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[allow(unsafe_code)]
+pub unsafe fn reclaim_standalone_thread_tls(arg: usize) {
+    if arg == 0 {
+        return;
+    }
+    let meta = arg as *const StandaloneTlsMeta;
+    let dtv = unsafe { *(*meta).dtv_slot };
+    let mapping_base = unsafe { (*meta).mapping_base };
+    let mapping_len = unsafe { (*meta).mapping_len };
+    unsafe { ThreadDtv::reclaim(dtv) };
+    let _ = unsafe { syscall::sys_munmap(mapping_base, mapping_len) };
+}
 
 // mmap constants
 const PROT_READ: usize = 0x1;
@@ -296,6 +1075,21 @@ pub struct ThreadHandle {
     /// Immutable before clone; getattr can report this even inside user entry
     /// before the creator has published its ABI registry record.
     pub explicit_scheduling: bool,
+
+    /// Whether this native thread was created with `CLONE_SETTLS` and owns an
+    /// independent hardware TCB (`%fs:0` / `TPIDR_EL0`) + static TLS + DTV.
+    pub has_owned_tls: bool,
+
+    /// Reclamation callback for this thread's owned `CLONE_SETTLS` TCB/DTV,
+    /// invoked strictly after `CLONE_CHILD_CLEARTID` confirms exit.
+    owned_tls_reclaim: Option<unsafe fn(usize)>,
+
+    /// Opaque argument passed to `owned_tls_reclaim`.
+    owned_tls_reclaim_arg: usize,
+
+    /// Intrusive next pointer for `RETIRED_DETACHED_HANDLES` when a detached
+    /// `CLONE_SETTLS` thread defers TCB/handle reclamation until after `SYS_exit`.
+    retired_next: AtomicPtr<ThreadHandle>,
 
     /// Per-thread TLS value storage (bd-rth1). Allocation-free: lives in the
     /// owned ThreadHandle mapping so clone-based threads never need malloc.
@@ -591,18 +1385,29 @@ unsafe fn detached_thread_self_cleanup_and_exit(tid: i32, handle_ptr: *mut Threa
 
     let stack_base = handle.stack_base;
     let stack_total_size = handle.stack_total_size;
+    let has_reclaimable_tls = handle.owned_tls_reclaim.is_some();
 
-    // The kernel still owns the clear-TID address until this succeeds. If a
-    // sandbox denies the syscall, retain the handle mapping through SYS_exit:
-    // a late kernel store must never target unmapped or recycled storage.
-    if syscall::sys_set_tid_address(0) > 0 {
-        // SAFETY: this detached owner has completed TLS teardown and disabled
-        // the kernel's final access. No joiner can retain this handle.
-        // The mapping is mmap-backed, not a Box.
-        unsafe { free_thread_handle(handle_ptr) };
+    if has_reclaimable_tls {
+        // Keep `CLONE_CHILD_CLEARTID` armed on `handle.tid` so the kernel clears
+        // `tid` to 0 after `SYS_exit`. Reclaimers wait for `tid == 0` before
+        // calling `owned_tls_reclaim` (e.g. `_dl_deallocate_tls`) and unmapping
+        // `handle_ptr`, so this thread's TCB stays valid through `SYS_exit`.
+        super::tls::run_native_post_handle_drop_hook(tid);
+        super::tls::finish_exiting_native_tid(tid);
+        push_retired_detached_handle(handle_ptr);
+    } else {
+        // The kernel still owns the clear-TID address until this succeeds. If a
+        // sandbox denies the syscall, retain the handle mapping through SYS_exit:
+        // a late kernel store must never target unmapped or recycled storage.
+        if syscall::sys_set_tid_address(0) > 0 {
+            // SAFETY: this detached owner has completed TLS teardown and disabled
+            // the kernel's final access. No joiner can retain this handle.
+            // The mapping is mmap-backed, not a Box.
+            unsafe { free_thread_handle(handle_ptr) };
+        }
+        super::tls::run_native_post_handle_drop_hook(tid);
+        super::tls::finish_exiting_native_tid(tid);
     }
-    super::tls::run_native_post_handle_drop_hook(tid);
-    super::tls::finish_exiting_native_tid(tid);
 
     if stack_base != 0 && stack_total_size != 0 {
         unsafe { unmapself_and_exit(stack_base, stack_total_size) };
@@ -753,6 +1558,10 @@ pub struct ThreadStartup<'a> {
     pub signal_mask: Option<u64>,
     /// An explicit `(policy, priority)` pair; `None` retains clone inheritance.
     pub scheduling: Option<(i32, i32)>,
+    /// Optional pre-allocated TCB + static TLS + DTV installed via `CLONE_SETTLS`.
+    /// When `Some`, the child owns an independent `%fs:0` / `TPIDR_EL0` and does
+    /// not disable compiler-TLS caches (`TLS_CACHE`, `CACHED_TID`).
+    pub tls: Option<OwnedThreadTls>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1044,13 +1853,39 @@ pub unsafe fn create_thread_with_startup(
 /// to an operation that could transfer its lifecycle ownership.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[allow(unsafe_code)]
+fn reclaim_owned_tls(tls: Option<OwnedThreadTls>) {
+    if let Some(tls) = tls {
+        // SAFETY: ownership has not transferred to a live child thread (or the
+        // child has already exited and cleared its TID).
+        unsafe { (tls.reclaim)(tls.reclaim_arg) };
+    }
+}
+
+/// Prepare a new OS thread control block, stack, and optional `CLONE_SETTLS`
+/// thread-local storage block, ready to be launched with [`start_prepared_thread`].
+///
+/// # Safety
+/// `start_routine` must be a valid `extern "C" fn(usize) -> usize` entry point
+/// compatible with `arg`, any caller-supplied `stack` buffer must remain valid
+/// for the thread's lifetime, and any `startup.tls` descriptor must own a valid
+/// TCB + `reclaim` hook for the target ABI.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[allow(unsafe_code)]
 pub unsafe fn prepare_thread_with_startup(
     start_routine: usize,
     arg: usize,
     stack: ThreadStack,
     startup: ThreadStartup<'_>,
 ) -> Result<PreparedThread, i32> {
-    let stack = prepare_thread_stack(stack)?;
+    let _ = reap_retired_detached_handles();
+    let owned_tls = startup.tls;
+    let stack = match prepare_thread_stack(stack) {
+        Ok(stack) => stack,
+        Err(error) => {
+            reclaim_owned_tls(owned_tls);
+            return Err(error);
+        }
+    };
     let stack_base = stack.mapping_base;
     let stack_total_size = stack.mapping_size;
     let stack_top = stack.top;
@@ -1071,6 +1906,7 @@ pub unsafe fn prepare_thread_with_startup(
     } {
         Ok(mapping) => mapping,
         Err(error) => {
+            reclaim_owned_tls(owned_tls);
             free_thread_stack(stack_base, stack_total_size);
             return Err(error);
         }
@@ -1078,10 +1914,15 @@ pub unsafe fn prepare_thread_with_startup(
     if mapping.is_null() {
         // A null pthread handle cannot be published, even if mmap succeeded.
         let _ = unsafe { syscall::sys_munmap(mapping, core::mem::size_of::<ThreadHandle>()) };
+        reclaim_owned_tls(owned_tls);
         free_thread_stack(stack_base, stack_total_size);
         return Err(12); // ENOMEM
     }
     let handle_ptr = mapping.cast::<ThreadHandle>();
+    let (has_owned_tls, owned_tls_reclaim, owned_tls_reclaim_arg, clone_tls) = match owned_tls {
+        Some(tls) => (true, Some(tls.reclaim), tls.reclaim_arg, tls.tp),
+        None => (false, None, 0, 0),
+    };
     // SAFETY: the fresh mapping is aligned, writable, and exclusively owned.
     unsafe {
         handle_ptr.write(ThreadHandle {
@@ -1111,6 +1952,10 @@ pub unsafe fn prepare_thread_with_startup(
             stack_size: stack.size,
             guard_size: stack.guard_size,
             explicit_scheduling: startup.scheduling.is_some(),
+            has_owned_tls,
+            owned_tls_reclaim,
+            owned_tls_reclaim_arg,
+            retired_next: AtomicPtr::new(core::ptr::null_mut()),
             tls_values: [super::tls::TlsEntry::default(); super::tls::TLS_KEY_SLOTS],
         })
     };
@@ -1134,6 +1979,7 @@ pub unsafe fn prepare_thread_with_startup(
     } {
         // SAFETY: clone has not run and handle_ptr is exclusively ours.
         unsafe { free_thread_handle(handle_ptr) };
+        reclaim_owned_tls(owned_tls);
         free_thread_stack(stack_base, stack_total_size);
         return Err(error);
     }
@@ -1193,20 +2039,30 @@ pub unsafe fn prepare_thread_with_startup(
     // via CLONE_CHILD_CLEARTID.
     let child_tid_ptr = parent_tid_ptr; // Same location — tid serves both purposes.
 
-    // The child shares this thread's TLS (no CLONE_SETTLS below), so a
-    // TLS-cached tid would answer with ours.
-    super::tls::disable_tid_cache();
+    let clone_flags = if has_owned_tls {
+        // The child receives its own independent TCB + static TLS + DTV via
+        // `CLONE_SETTLS`, so compiler-TLS caches (`CACHED_TID`, `TLS_CACHE`)
+        // remain thread-private and active.
+        super::tls::note_native_threads_exist();
+        CLONE_THREAD_FLAGS | CLONE_SETTLS
+    } else {
+        // Legacy shared-TLS clone without `CLONE_SETTLS`: disable compiler-TLS
+        // TID/membrane caches before the child inherits the creator's `%fs`.
+        super::tls::disable_tid_cache();
+        CLONE_THREAD_FLAGS
+    };
     LIVE_NATIVE_THREADS.fetch_add(1, Ordering::AcqRel);
 
     // Execute clone.
-    // SAFETY: All pointers are valid. child_sp is a properly prepared stack.
+    // SAFETY: All pointers are valid. child_sp is a properly prepared stack,
+    // and `clone_tls` is a valid aligned TCB pointer when `CLONE_SETTLS` is set.
     let result = unsafe {
         syscall::sys_clone_thread(
-            CLONE_THREAD_FLAGS,
+            clone_flags,
             child_sp,
             parent_tid_ptr,
             child_tid_ptr,
-            0, // TLS: not set in phase 1 (bd-rth1 scope)
+            clone_tls,
         )
     };
     // SAFETY: inherited_mask was captured immediately before clone and is
@@ -1236,7 +2092,8 @@ pub unsafe fn prepare_thread_with_startup(
                     let _ = decrement_live_native_threads();
                     // SAFETY: the failed child never entered application code
                     // and this handle has not escaped. join waits for the
-                    // kernel to clear tid before freeing its owned storage.
+                    // kernel to clear tid before freeing its owned storage
+                    // (including any `owned_tls`).
                     let _ = unsafe { join_thread(handle_ptr) };
                     Err(error)
                 }
@@ -1244,9 +2101,10 @@ pub unsafe fn prepare_thread_with_startup(
         }
         Err(errno) => {
             let _ = decrement_live_native_threads();
-            // Clone failed — the kernel retains neither mapping.
+            // Clone failed — the kernel retains neither mapping nor TCB.
             // SAFETY: handle_ptr is initialized and exclusively ours.
             unsafe { free_thread_handle(handle_ptr) };
+            reclaim_owned_tls(owned_tls);
             free_thread_stack(stack_base, stack_total_size);
             Err(errno)
         }
@@ -1449,12 +2307,18 @@ pub unsafe fn join_thread(handle_ptr: *mut ThreadHandle) -> Result<usize, i32> {
 
     let stack_base = handle.stack_base;
     let stack_total_size = handle.stack_total_size;
+    let tls_reclaim = handle.owned_tls_reclaim;
+    let tls_reclaim_arg = handle.owned_tls_reclaim_arg;
 
-    // Thread is gone. Reclaim its resources.
+    // Thread is gone (`tid == 0`). Reclaim its stack, handle, and owned TCB/DTV.
     free_thread_stack(stack_base, stack_total_size);
 
     // SAFETY: the kernel has cleared tid and this caller owns reclamation.
     unsafe { free_thread_handle(handle_ptr) };
+    if let Some(reclaim_fn) = tls_reclaim {
+        unsafe { reclaim_fn(tls_reclaim_arg) };
+    }
+    let _ = reap_retired_detached_handles();
 
     Ok(retval)
 }
@@ -1548,12 +2412,18 @@ pub unsafe fn detach_thread(handle_ptr: *mut ThreadHandle) -> Result<(), i32> {
 
     let stack_base = handle.stack_base;
     let stack_total_size = handle.stack_total_size;
+    let tls_reclaim = handle.owned_tls_reclaim;
+    let tls_reclaim_arg = handle.owned_tls_reclaim_arg;
 
-    // Thread is gone. Reclaim its resources.
+    // Thread is gone (`tid == 0`). Reclaim its stack, handle, and owned TCB/DTV.
     free_thread_stack(stack_base, stack_total_size);
 
     // SAFETY: the kernel has cleared tid and this caller owns reclamation.
     unsafe { free_thread_handle(handle_ptr) };
+    if let Some(reclaim_fn) = tls_reclaim {
+        unsafe { reclaim_fn(tls_reclaim_arg) };
+    }
+    let _ = reap_retired_detached_handles();
 
     Ok(())
 }
@@ -1657,6 +2527,12 @@ pub(crate) fn drain_native_runtime_tls(tid: i32) {
         // SAFETY: the published hook and payload belong to this live owner.
         unsafe { ((*state).drain)(state, false) };
     }
+    if unsafe { (*handle).has_owned_tls } {
+        // Drain any host-TCB thread_local destructors (Rust `thread_local!`,
+        // `libstdc++`, or host-`dlopen` C++ DSOs) registered on this thread's
+        // independent `CLONE_SETTLS` TCB before POSIX key destructors run.
+        super::tls::run_native_owned_tls_drain_hook();
+    }
 }
 
 /// Finish ABI TLS teardown after POSIX key destructors, with signals blocked.
@@ -1672,6 +2548,18 @@ pub(crate) fn reclaim_native_runtime_tls(tid: i32) {
     let pending = unsafe { (*handle).runtime_tls.load(Ordering::Acquire) };
     if !pending.is_null() {
         unsafe { ((*pending).drain)(pending, true) };
+    }
+    if unsafe { (*handle).has_owned_tls } {
+        super::tls::run_native_owned_tls_drain_hook();
+        let blocked = u64::MAX;
+        let _ = unsafe {
+            syscall::sys_rt_sigprocmask(
+                2, // SIG_SETMASK
+                core::ptr::from_ref(&blocked).cast(),
+                core::ptr::null_mut(),
+                core::mem::size_of::<u64>(),
+            )
+        };
     }
     // SAFETY: signals are blocked and this is the owner after all callbacks.
     // Withdrawal transfers the unique allocation to its reclaim hook.
@@ -2088,6 +2976,7 @@ mod tests {
                     affinity: Some(&before.affinity),
                     signal_mask: Some(1 << (12 - 1)),
                     scheduling: Some((0, 1)),
+                    tls: None,
                 },
             ] {
                 assert_eq!(probe_startup(startup), Err(crate::errno::EINVAL));
@@ -2653,4 +3542,274 @@ mod tests {
     // Note: concurrent double-join is undefined behavior per POSIX (pthread_join
     // on an already-joined thread). We don't test it because the losing joiner
     // would access unmapped memory after the winner reclaims the handle.
+
+    #[test]
+    fn static_tls_layout_variant2_x86_64_invariants() {
+        let img1: [u8; 5] = [0x11, 0x22, 0x33, 0x44, 0x55];
+        let img2: [u8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let img3: [u8; 3] = [0xaa, 0xbb, 0xcc];
+        let modules = [
+            StaticTlsModule {
+                modid: 1,
+                image: img1.as_ptr(),
+                filesz: img1.len(),
+                memsz: 12,
+                align: 16,
+            },
+            StaticTlsModule {
+                modid: 2,
+                image: img2.as_ptr(),
+                filesz: img2.len(),
+                memsz: 20,
+                align: 32,
+            },
+            StaticTlsModule {
+                modid: 3,
+                image: core::ptr::null(),
+                filesz: 0,
+                memsz: 7,
+                align: 1,
+            },
+            StaticTlsModule {
+                modid: 4,
+                image: img3.as_ptr(),
+                filesz: img3.len(),
+                memsz: 17,
+                align: 4096,
+            },
+        ];
+
+        let layout = StaticTlsLayout::compute(TlsVariant::Variant2X86_64, &modules).unwrap();
+        assert_eq!(layout.alignment, 4096);
+        assert_eq!(layout.tcb_offset % layout.alignment, 0);
+        assert_eq!(layout.inline_header_tp_offset, 64);
+        assert_eq!(layout.placements().len(), 4);
+
+        // Verify negative offsets, exact alignments, and non-overlapping ranges below TP.
+        let mut prev_start = 0isize;
+        for (idx, p) in layout.placements().iter().enumerate() {
+            assert!(
+                p.tp_offset < 0,
+                "Variant II module {idx} must have negative TP offset"
+            );
+            let abs_off = (-p.tp_offset) as usize;
+            assert_eq!(
+                abs_off % p.align,
+                0,
+                "module {idx} offset must honor alignment {}",
+                p.align
+            );
+            let end = p.tp_offset + p.memsz as isize;
+            assert!(
+                end <= prev_start,
+                "module {idx} overlaps prior module: end={end} prev_start={prev_start}"
+            );
+            assert!(
+                abs_off <= layout.tcb_offset,
+                "module {idx} exceeds tcb_offset"
+            );
+            prev_start = p.tp_offset;
+        }
+        assert_eq!(layout.placements()[0].tp_offset, -16);
+        assert_eq!(layout.placements()[1].tp_offset, -64);
+        assert_eq!(layout.placements()[2].tp_offset, -71);
+        assert_eq!(layout.placements()[3].tp_offset, -4096);
+    }
+
+    #[test]
+    fn static_tls_layout_variant1_aarch64_invariants() {
+        let img1: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
+        let img2: [u8; 6] = [10, 20, 30, 40, 50, 60];
+        let modules = [
+            StaticTlsModule {
+                modid: 1,
+                image: img1.as_ptr(),
+                filesz: img1.len(),
+                memsz: 12,
+                align: 16,
+            },
+            StaticTlsModule {
+                modid: 2,
+                image: img2.as_ptr(),
+                filesz: img2.len(),
+                memsz: 20,
+                align: 32,
+            },
+            StaticTlsModule {
+                modid: 3,
+                image: core::ptr::null(),
+                filesz: 0,
+                memsz: 9,
+                align: 4096,
+            },
+        ];
+
+        let layout = StaticTlsLayout::compute(TlsVariant::Variant1Aarch64, &modules).unwrap();
+        assert_eq!(layout.alignment, 4096);
+        assert_eq!(layout.tcb_offset, 4096);
+        assert_eq!(layout.inline_header_tp_offset, -64);
+        assert_eq!(layout.placements()[0].tp_offset, 16);
+        assert_eq!(layout.placements()[1].tp_offset, 32);
+        assert_eq!(layout.placements()[2].tp_offset, 4096);
+
+        let mut prev_end = TCB_HEAD_SIZE_AARCH64 as isize;
+        for (idx, p) in layout.placements().iter().enumerate() {
+            assert!(
+                p.tp_offset >= prev_end,
+                "Variant I module {idx} overlaps prior region"
+            );
+            assert_eq!(
+                (p.tp_offset as usize) % p.align,
+                0,
+                "module {idx} misaligned"
+            );
+            prev_end = p.tp_offset + p.memsz as isize;
+        }
+        assert!(layout.tcb_offset + prev_end as usize <= layout.total_size);
+    }
+
+    #[test]
+    fn static_tls_layout_rejects_invalid_modules() {
+        let img = [1u8; 8];
+        // filesz > memsz
+        assert_eq!(
+            StaticTlsLayout::compute(
+                TlsVariant::Variant2X86_64,
+                &[StaticTlsModule {
+                    modid: 1,
+                    image: img.as_ptr(),
+                    filesz: 8,
+                    memsz: 4,
+                    align: 8,
+                }],
+            ),
+            Err(22)
+        );
+        // non-power-of-two alignment
+        assert_eq!(
+            StaticTlsLayout::compute(
+                TlsVariant::Variant1Aarch64,
+                &[StaticTlsModule {
+                    modid: 1,
+                    image: img.as_ptr(),
+                    filesz: 4,
+                    memsz: 8,
+                    align: 24,
+                }],
+            ),
+            Err(22)
+        );
+    }
+
+    #[test]
+    fn standalone_tls_initializes_tdata_tbss_dtv_and_guard_page() {
+        let img_a: [u8; 5] = [0x11, 0x22, 0x33, 0x44, 0x55];
+        let img_b: [u8; 4] = [0xca, 0xfe, 0xba, 0xbe];
+        let modules = [
+            StaticTlsModule {
+                modid: 1,
+                image: img_a.as_ptr(),
+                filesz: img_a.len(),
+                memsz: 24,
+                align: 16,
+            },
+            StaticTlsModule {
+                modid: 2,
+                image: img_b.as_ptr(),
+                filesz: img_b.len(),
+                memsz: 32,
+                align: 4096,
+            },
+        ];
+        let page_size = unsafe { host_page_size() } as usize;
+
+        for variant in [TlsVariant::Variant2X86_64, TlsVariant::Variant1Aarch64] {
+            let layout = StaticTlsLayout::compute(variant, &modules).unwrap();
+            let tls = unsafe {
+                allocate_standalone_thread_tls(
+                    variant,
+                    &modules,
+                    page_size,
+                    page_size,
+                    0x1122,
+                    0x3344_5566,
+                    0x7788_99aa,
+                )
+            }
+            .unwrap();
+            assert_eq!(tls.tp % layout.alignment, 0);
+
+            // Verify tcbhead_t fields and DTV pointer.
+            let dtv_slot: *mut *mut DtvEntry = match variant {
+                TlsVariant::Variant2X86_64 => unsafe {
+                    assert_eq!(*(tls.tp as *const usize), tls.tp);
+                    assert_eq!(*((tls.tp + 0x10) as *const usize), tls.tp);
+                    assert_eq!(*((tls.tp + 0x18) as *const i32), 1);
+                    assert_eq!(*((tls.tp + 0x20) as *const usize), 0x1122);
+                    assert_eq!(*((tls.tp + 0x28) as *const usize), 0x3344_5566);
+                    assert_eq!(*((tls.tp + 0x30) as *const usize), 0x7788_99aa);
+                    (tls.tp + 0x08) as *mut *mut DtvEntry
+                },
+                TlsVariant::Variant1Aarch64 => tls.tp as *mut *mut DtvEntry,
+            };
+            let dtv = unsafe { *dtv_slot };
+            assert!(!dtv.is_null());
+            assert_eq!(unsafe { ThreadDtv::generation(dtv) }, 1);
+
+            // Verify .tdata bytes copied and .tbss bytes zeroed for every static module.
+            for (module, placement) in modules.iter().zip(layout.placements().iter()) {
+                let addr = (tls.tp as isize).wrapping_add(placement.tp_offset) as usize;
+                assert_eq!(addr % placement.align, 0);
+                let slice = unsafe { core::slice::from_raw_parts(addr as *const u8, module.memsz) };
+                let expected = unsafe { core::slice::from_raw_parts(module.image, module.filesz) };
+                assert_eq!(&slice[..module.filesz], expected);
+                assert!(slice[module.filesz..].iter().all(|&b| b == 0));
+                assert_eq!(unsafe { (*dtv.add(module.modid)).val }, addr);
+            }
+
+            // Exercise DTV generation increment + lazy dynamic TLS slot growth past initial capacity.
+            let dyn_img: [u8; 6] = [9, 8, 7, 6, 5, 4];
+            let dyn_mod = StaticTlsModule {
+                modid: 19,
+                image: dyn_img.as_ptr(),
+                filesz: dyn_img.len(),
+                memsz: 40,
+                align: 64,
+            };
+            let dyn_addr =
+                unsafe { ThreadDtv::resolve_or_allocate_dynamic(dtv_slot, &dyn_mod, 2) }.unwrap();
+            assert_eq!(dyn_addr % 64, 0);
+            assert_eq!(unsafe { ThreadDtv::generation(*dtv_slot) }, 2);
+            assert!(unsafe { ThreadDtv::capacity(*dtv_slot) } >= 19);
+            let dyn_slice = unsafe { core::slice::from_raw_parts(dyn_addr as *const u8, 40) };
+            assert_eq!(&dyn_slice[..6], &dyn_img);
+            assert!(dyn_slice[6..].iter().all(|&b| b == 0));
+            // Second resolution returns the exact same cached address.
+            assert_eq!(
+                unsafe { ThreadDtv::resolve_or_allocate_dynamic(dtv_slot, &dyn_mod, 2) }.unwrap(),
+                dyn_addr
+            );
+
+            // Verify guard page is mapped with PROT_NONE via /proc/self/maps check
+            // (and mapping is unmapped cleanly on reclaim).
+            let meta = unsafe { &*(tls.reclaim_arg as *const StandaloneTlsMeta) };
+            let guard_base = meta.mapping_base as usize;
+            let map_len = meta.mapping_len;
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let guard_hex = format!("{guard_base:x}-");
+            assert!(
+                maps.lines()
+                    .any(|line| line.starts_with(&guard_hex) && line.contains(" ---p ")),
+                "guard page at {guard_hex} must be PROT_NONE"
+            );
+
+            unsafe { (tls.reclaim)(tls.reclaim_arg) };
+            let mut residency = vec![0u8; map_len / page_size];
+            assert_eq!(
+                unsafe { syscall::sys_mincore(guard_base, map_len, residency.as_mut_ptr()) },
+                Err(12),
+                "reclaim must unmap the entire standalone TLS block"
+            );
+        }
+    }
 }

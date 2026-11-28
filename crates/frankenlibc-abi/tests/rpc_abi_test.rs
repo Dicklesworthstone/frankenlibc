@@ -553,7 +553,7 @@ fn run_rpc_depth_probe(depth: u32, spawn_worker: bool) -> (c_int, u32, usize, [u
 
 unsafe extern "C" fn rpc_depth_probe_worker(_: *mut c_void) -> *mut c_void {
     if run_rpc_depth_probe(256, false) != (1, 256, 0, [0, 0, 0, 42]) {
-        return 1usize as *mut c_void;
+        return std::ptr::dangling_mut::<c_void>();
     }
     if run_rpc_depth_probe(257, false) != (0, 256, 0, [0; 4]) {
         return 2usize as *mut c_void;

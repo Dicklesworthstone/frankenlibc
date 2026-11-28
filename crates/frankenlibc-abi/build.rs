@@ -7,8 +7,10 @@ use std::process::Command;
 
 const HOST_DELEGATION_CENSUS_REL: &str = "tests/conformance/host_delegation_census.v1.json";
 const HOST_DELEGATION_CENSUS_SCHEMA: &str = "host_delegation_census.v1";
-const HOST_DELEGATION_DETECTOR_VERSION: u64 = 26;
-const STANDALONE_CENSUS_PROFILE: &str = "standalone-release-linux-x86_64";
+const HOST_DELEGATION_DETECTOR_VERSION: u64 = 27;
+const STANDALONE_CENSUS_PROFILE_X86_64: &str = "standalone-release-linux-x86_64";
+const STANDALONE_REPLACE_CENSUS_PROFILE_X86_64: &str = "standalone-replace-release-linux-x86_64";
+const STANDALONE_REPLACE_CENSUS_PROFILE_AARCH64: &str = "standalone-replace-release-linux-aarch64";
 
 #[derive(Debug, Clone, Copy)]
 struct StartupContractSpec {
@@ -579,16 +581,43 @@ fn standalone_census_diagnostics(root: &Path) -> Vec<String> {
         )),
     }
 
-    let profile_pointer = format!("/profile_census/{STANDALONE_CENSUS_PROFILE}");
+    let active_features = std::env::vars_os()
+        .filter_map(|(key, _)| {
+            let key = key.to_str()?;
+            key.strip_prefix("CARGO_FEATURE_")
+                .map(|feature| feature.to_ascii_lowercase().replace('_', "-"))
+        })
+        .filter(|feature| feature != "default")
+        .collect::<BTreeSet<_>>();
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let standalone_only = BTreeSet::from(["standalone".to_owned()]);
+    let standalone_replace = BTreeSet::from([
+        "owned-tls-cache".to_owned(),
+        "owned-unwind-stub".to_owned(),
+        "standalone".to_owned(),
+    ]);
+    let selected_profile = match (target_arch.as_str(), &active_features) {
+        ("x86_64", f) if f == &standalone_only => STANDALONE_CENSUS_PROFILE_X86_64,
+        ("x86_64", f) if f == &standalone_replace => STANDALONE_REPLACE_CENSUS_PROFILE_X86_64,
+        ("aarch64", f) if f == &standalone_replace => STANDALONE_REPLACE_CENSUS_PROFILE_AARCH64,
+        _ => {
+            diagnostics.push(format!(
+                "- {HOST_DELEGATION_CENSUS_REL} has no admitted standalone census profile for target_arch={target_arch:?} features={active_features:?}"
+            ));
+            return diagnostics;
+        }
+    };
+
+    let profile_pointer = format!("/profile_census/{selected_profile}");
     let Some(profile) = census.pointer(&profile_pointer) else {
         diagnostics.push(format!(
-            "- {HOST_DELEGATION_CENSUS_REL} must provide profile {STANDALONE_CENSUS_PROFILE}"
+            "- {HOST_DELEGATION_CENSUS_REL} must provide profile {selected_profile}"
         ));
         return diagnostics;
     };
-    if profile.pointer("/profile/name").and_then(Value::as_str) != Some(STANDALONE_CENSUS_PROFILE) {
+    if profile.pointer("/profile/name").and_then(Value::as_str) != Some(selected_profile) {
         diagnostics.push(format!(
-            "- {HOST_DELEGATION_CENSUS_REL} profile identity does not match {STANDALONE_CENSUS_PROFILE}"
+            "- {HOST_DELEGATION_CENSUS_REL} profile identity does not match {selected_profile}"
         ));
     }
     for (profile_key, cargo_env) in [
@@ -606,7 +635,7 @@ fn standalone_census_diagnostics(root: &Path) -> Vec<String> {
         let current = std::env::var(cargo_env).ok();
         if recorded != current.as_deref() {
             diagnostics.push(format!(
-                "- {HOST_DELEGATION_CENSUS_REL} profile {STANDALONE_CENSUS_PROFILE} does not cover the current {profile_key}: recorded={} current={}",
+                "- {HOST_DELEGATION_CENSUS_REL} profile {selected_profile} does not cover the current {profile_key}: recorded={} current={}",
                 recorded.unwrap_or("<missing>"),
                 current.as_deref().unwrap_or("<missing>")
             ));
@@ -624,7 +653,7 @@ fn standalone_census_diagnostics(root: &Path) -> Vec<String> {
         || std::env::var_os("CARGO_CFG_UNIX").is_none()
     {
         diagnostics.push(format!(
-            "- {HOST_DELEGATION_CENSUS_REL} profile {STANDALONE_CENSUS_PROFILE} does not cover the current cfg flags: recorded={recorded_flags:?} current_unix={}",
+            "- {HOST_DELEGATION_CENSUS_REL} profile {selected_profile} does not cover the current cfg flags: recorded={recorded_flags:?} current_unix={}",
             std::env::var_os("CARGO_CFG_UNIX").is_some()
         ));
     }
@@ -644,7 +673,7 @@ fn standalone_census_diagnostics(root: &Path) -> Vec<String> {
         .collect::<BTreeSet<_>>();
     if recorded_target_features != active_target_features {
         diagnostics.push(format!(
-            "- {HOST_DELEGATION_CENSUS_REL} profile {STANDALONE_CENSUS_PROFILE} does not cover the active target features: recorded={recorded_target_features:?} current={active_target_features:?}"
+            "- {HOST_DELEGATION_CENSUS_REL} profile {selected_profile} does not cover the active target features: recorded={recorded_target_features:?} current={active_target_features:?}"
         ));
     }
     let recorded_features = profile
@@ -655,27 +684,19 @@ fn standalone_census_diagnostics(root: &Path) -> Vec<String> {
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
-    if recorded_features != BTreeSet::from(["standalone".to_owned()]) {
+    if !recorded_features.contains("standalone") {
         diagnostics.push(format!(
-            "- {HOST_DELEGATION_CENSUS_REL} profile {STANDALONE_CENSUS_PROFILE} must cover exactly the standalone feature"
+            "- {HOST_DELEGATION_CENSUS_REL} profile {selected_profile} must include the standalone feature"
         ));
     }
-    let active_features = std::env::vars_os()
-        .filter_map(|(key, _)| {
-            let key = key.to_str()?;
-            key.strip_prefix("CARGO_FEATURE_")
-                .map(|feature| feature.to_ascii_lowercase().replace('_', "-"))
-        })
-        .filter(|feature| feature != "default")
-        .collect::<BTreeSet<_>>();
     if recorded_features != active_features {
         diagnostics.push(format!(
-            "- {HOST_DELEGATION_CENSUS_REL} profile {STANDALONE_CENSUS_PROFILE} does not cover the active Cargo features: recorded={recorded_features:?} current={active_features:?}"
+            "- {HOST_DELEGATION_CENSUS_REL} profile {selected_profile} does not cover the active Cargo features: recorded={recorded_features:?} current={active_features:?}"
         ));
     }
     if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some() {
         diagnostics.push(format!(
-            "- {HOST_DELEGATION_CENSUS_REL} profile {STANDALONE_CENSUS_PROFILE} covers release builds, not debug-assertions builds"
+            "- {HOST_DELEGATION_CENSUS_REL} profile {selected_profile} covers release builds, not debug-assertions builds"
         ));
     }
 
@@ -903,7 +924,7 @@ fn standalone_census_diagnostics(root: &Path) -> Vec<String> {
             .collect::<Vec<_>>()
             .join(", ");
         diagnostics.push(format!(
-            "- {HOST_DELEGATION_CENSUS_REL} profile {STANDALONE_CENSUS_PROFILE} blocks standalone admission: {blocker_summary}"
+            "- {HOST_DELEGATION_CENSUS_REL} profile {selected_profile} blocks standalone admission: {blocker_summary}"
         ));
     }
 

@@ -511,7 +511,7 @@ fn shadow_stream_native_owner_preserves_creator_result() {
     let context = [worker.stream as usize, retained as usize];
     unsafe extern "C" fn read_native(argument: *mut c_void) -> *mut c_void {
         if frankenlibc_core::pthread::thread::current_thread_handle().is_none() {
-            return 1usize as *mut c_void;
+            return std::ptr::dangling_mut::<c_void>();
         }
         // SAFETY: the creator's stack context and the independent FILE remain
         // live until join. Inspect fields before native TLS teardown runs.

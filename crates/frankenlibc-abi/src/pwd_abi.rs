@@ -648,16 +648,24 @@ unsafe fn reentrant_passwd(
     buf: *mut c_char,
     buflen: libc::size_t,
     result: *mut *mut libc::passwd,
+    update_errno: bool,
 ) -> c_int {
-    match answer {
+    let rc = match answer {
         // SAFETY: forwarded caller contract.
         Answer::Found(entry) => unsafe {
             fill_passwd_r(&entry, pwd, buf, effective_buffer_len(buf, buflen), result)
         },
         Answer::NotFound => 0,
+        Answer::Unavailable(libc::ERANGE) if update_errno => libc::EINVAL,
         Answer::Unavailable(err) | Answer::TryAgain(err) => err,
         Answer::BufferTooSmall => libc::ERANGE,
+    };
+    if update_errno {
+        // glibc `nss/getXXbyYY_r.c` sets `errno = 0` on Found/NotFound and
+        // publishes the returned error on failure.
+        unsafe { set_abi_errno(rc) };
     }
+    rc
 }
 
 impl PwdStorage {
@@ -986,7 +994,7 @@ unsafe fn getpwnam_r_impl(
     } else {
         passwd_answer(key, capacity)
     };
-    let rc = unsafe { reentrant_passwd(answer, pwd, buf, buflen, result) };
+    let rc = unsafe { reentrant_passwd(answer, pwd, buf, buflen, result, !files_only) };
     runtime_policy::observe(ApiFamily::Resolver, decision.profile, 15, rc != 0);
     rc
 }
@@ -1049,7 +1057,7 @@ unsafe fn getpwuid_r_impl(
     } else {
         passwd_answer(PwKey::Uid(uid), capacity)
     };
-    let rc = unsafe { reentrant_passwd(answer, pwd, buf, buflen, result) };
+    let rc = unsafe { reentrant_passwd(answer, pwd, buf, buflen, result, !files_only) };
     runtime_policy::observe(ApiFamily::Resolver, decision.profile, 15, rc != 0);
     rc
 }
@@ -2934,6 +2942,7 @@ unsafe extern "C" {
 
 impl PasswordLockAlarm {
     fn arm() -> Result<Self, c_int> {
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut action = PasswordLockSigaction {
             handler: password_lock_alarm_handler as *const () as usize,
             // No SA_RESTART: expiration must interrupt the blocking record lock.

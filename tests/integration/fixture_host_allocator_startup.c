@@ -221,6 +221,14 @@ static void finish_workers(void) {
         fail("host-pointer-reached-application-free", 91);
 }
 
+static int is_hosted_worker_tp(pthread_t thread, uintptr_t worker_tp) {
+#if defined(__x86_64__)
+    return (uintptr_t)thread == worker_tp;
+#else
+    return (worker_tp - (uintptr_t)thread) < 4096;
+#endif
+}
+
 static void verify_child_thread(void) {
     pid_t child = fork();
     if (child < 0) fail("fork-failed", 92);
@@ -230,8 +238,9 @@ static void verify_child_thread(void) {
         uintptr_t child_creator = (uintptr_t)__builtin_thread_pointer();
         int error = pthread_create(&thread, NULL, worker, NULL);
         if (!error) error = pthread_join(thread, &result);
+        uintptr_t worker_tp = atomic_load_explicit(&worker_thread_pointers[0], memory_order_acquire);
         if (error || !result || !app_owns(result) ||
-            atomic_load_explicit(&worker_thread_pointers[0], memory_order_acquire) == child_creator ||
+            worker_tp == child_creator || !is_hosted_worker_tp(thread, worker_tp) ||
             atomic_load_explicit(&foreign_frees, memory_order_relaxed)) _Exit(1);
         _Exit(0);
     }
@@ -245,7 +254,8 @@ int main(int argc, char **argv) {
     while (atomic_load_explicit(&workers_ready, memory_order_acquire) != WORKERS) {}
     for (size_t i = 0; i < WORKERS; ++i) {
         uintptr_t pointer = atomic_load_explicit(&worker_thread_pointers[i], memory_order_acquire);
-        if (!pointer || pointer == creator_thread_pointer) fail("host-backend-mismatch", 89);
+        if (!pointer || pointer == creator_thread_pointer || !is_hosted_worker_tp(workers[i], pointer))
+            fail("host-backend-mismatch", 89);
         for (size_t j = 0; j < i; ++j)
             if (pointer == atomic_load_explicit(&worker_thread_pointers[j], memory_order_acquire))
                 fail("host-backend-mismatch", 89);

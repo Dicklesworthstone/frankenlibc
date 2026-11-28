@@ -135,13 +135,22 @@ fn run_child(case: &str) {
         let worker_context_after_drop = join_result.expect("validation guard worker");
         let worker_context_while_held = ready_result.expect("validation guard ready");
         assert!(release_result.is_ok(), "guard owner waited for release");
-        assert!(worker_context_while_held, "worker owns its validation context");
-        assert!(!worker_context_after_drop, "worker released its validation context");
+        assert!(
+            worker_context_while_held,
+            "worker owns its validation context"
+        );
+        assert!(
+            !worker_context_after_drop,
+            "worker released its validation context"
+        );
         assert!(returned_destination);
         if partial {
             assert_eq!(observed_tail, [0xA5; 4], "in-bounds prefix was not copied");
         } else {
-            assert_eq!(observed_tail, [0x35; 4], "zero-bound copy changed user bytes");
+            assert_eq!(
+                observed_tail, [0x35; 4],
+                "zero-bound copy changed user bytes"
+            );
         }
         assert_eq!(
             observed_canary, saved,

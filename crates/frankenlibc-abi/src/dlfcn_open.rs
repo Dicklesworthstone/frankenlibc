@@ -364,6 +364,7 @@ pub(super) fn load(
     // dlopen creates an independent load group. Caller RPATH locates its root
     // but must NOT leak into that new root's transitive dependency search.
     // The new object's own RPATH/RUNPATH still govern ordinary DT_NEEDED.
+    #[cfg_attr(feature = "standalone", allow(unused_mut))]
     let mut group = prepare_group(
         root,
         &context,

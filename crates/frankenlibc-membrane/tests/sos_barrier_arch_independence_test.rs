@@ -20,16 +20,12 @@ use frankenlibc_membrane::runtime_math::sos_barrier::{
 };
 use frankenlibc_membrane::runtime_math::{ApiFamily, RuntimeMathKernel, ValidationProfile};
 
-#[allow(dead_code)]
-#[path = "../build.rs"]
-mod build_script;
-
 // Cargo does not run build.rs unit tests by itself. Compile its verifier into
 // this existing certificate test target so adversarial witness checks exercise
 // the exact code that accepts or rejects the shipped runtime coefficients.
 #[allow(dead_code)]
 #[path = "../build.rs"]
-mod build_verifier;
+mod build_script;
 
 /// Expected barrier values for canonical inputs (golden values).
 ///

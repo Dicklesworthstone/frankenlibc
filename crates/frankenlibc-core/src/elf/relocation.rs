@@ -21,10 +21,12 @@
 //! - `DT_RELR`: compressed relative relocation targets
 //! - `R_X86_64_SIZE32` (32), `R_X86_64_SIZE64` (33): the native binding
 //!   pass supplies the selected definition's size to `compute_size_relocation`.
+//! - `R_X86_64_COPY` (5): the native binding pass resolves the provider outside
+//!   the requesting object (`ELF_RTYPE_CLASS_COPY`) and copies the byte count
+//!   computed by `compute_copy_relocation`.
 //!
-//! Deferred/unsupported:
-//! - `R_X86_64_COPY` (5): Memory copy at runtime
-//! - TLS relocations
+//! Deferred/unsupported in this pure helper:
+//! - TLS relocations (handled by `dlfcn_tls`)
 
 use super::{ElfError, ElfResult, RelocationSupport};
 
@@ -170,8 +172,8 @@ impl RelocationType {
             | Self::Pc64
             | Self::Size32
             | Self::Size64
-            | Self::IRelative => RelocationSupport::Implemented,
-            Self::Copy => RelocationSupport::Stub,
+            | Self::IRelative
+            | Self::Copy => RelocationSupport::Implemented,
             Self::DtpMod64 | Self::DtpOff64 | Self::TpOff64 | Self::TlsGd | Self::TlsLd => {
                 RelocationSupport::Unsupported
             }
@@ -187,6 +189,11 @@ impl RelocationType {
     /// This relocation consumes a definition's size (Z), not its address (S).
     pub fn is_size(&self) -> bool {
         matches!(self, Self::Size32 | Self::Size64)
+    }
+
+    /// This relocation copies an initialized object from a provider outside the requester.
+    pub fn is_copy(&self) -> bool {
+        matches!(self, Self::Copy)
     }
 
     /// Check if this is a TLS relocation.
@@ -414,6 +421,23 @@ pub fn compute_size_relocation(
         RelocationType::Size64 => Ok((value, 8)),
         other => Err(RelocationResult::Unsupported(other.to_u32())),
     }
+}
+
+/// Compute the byte count to copy for an `R_X86_64_COPY` relocation.
+///
+/// Per the x86-64 ELF ABI, the copy length is clamped to `min(dst_size, src_size)`
+/// so neither the destination slot in the requesting object nor the provider's
+/// initialized definition is overrun. Provider selection (excluding the requester
+/// itself per `ELF_RTYPE_CLASS_COPY`) belongs to the loader.
+pub fn compute_copy_relocation(
+    reloc: &Elf64Rela,
+    dst_size: u64,
+    src_size: u64,
+) -> Result<usize, RelocationResult> {
+    if reloc.reloc_type() != RelocationType::Copy {
+        return Err(RelocationResult::Unsupported(reloc.reloc_type().to_u32()));
+    }
+    usize::try_from(dst_size.min(src_size)).map_err(|_| RelocationResult::Overflow)
 }
 
 fn checked_u64_add(lhs: u64, rhs: u64) -> Result<u64, RelocationResult> {
@@ -842,9 +866,27 @@ mod tests {
         assert!(RelocationType::JumpSlot.is_supported());
         assert!(RelocationType::Relative.is_supported());
         assert!(RelocationType::IRelative.is_supported());
+        assert!(RelocationType::Copy.is_supported());
 
-        assert!(!RelocationType::Copy.is_supported());
         assert!(!RelocationType::DtpMod64.is_supported());
+    }
+
+    #[test]
+    fn test_compute_copy_relocation_bounds_and_errors() {
+        let copy = make_reloc(0x100, 1, RelocationType::Copy, 0);
+        assert_eq!(compute_copy_relocation(&copy, 16, 16), Ok(16));
+        assert_eq!(compute_copy_relocation(&copy, 8, 32), Ok(8));
+        assert_eq!(compute_copy_relocation(&copy, 32, 12), Ok(12));
+        assert_eq!(compute_copy_relocation(&copy, 0, 16), Ok(0));
+        assert_eq!(compute_copy_relocation(&copy, 16, 0), Ok(0));
+
+        let non_copy = make_reloc(0x100, 1, RelocationType::GlobDat, 0);
+        assert_eq!(
+            compute_copy_relocation(&non_copy, 8, 8),
+            Err(RelocationResult::Unsupported(
+                RelocationType::GlobDat.to_u32()
+            ))
+        );
     }
 
     #[test]

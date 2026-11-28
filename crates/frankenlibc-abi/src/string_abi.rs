@@ -120,6 +120,49 @@ impl StringMembraneGuard {
     }
 
     #[inline(always)]
+    fn known_remaining_pair_fast(
+        &self,
+        lhs: usize,
+        rhs: usize,
+    ) -> (
+        crate::malloc_abi::KnownRemaining,
+        crate::malloc_abi::KnownRemaining,
+    ) {
+        #[cfg(not(feature = "owned-tls-cache"))]
+        {
+            crate::malloc_abi::known_remaining_pair_fast_for_slot(self.slot, lhs, rhs)
+        }
+        #[cfg(feature = "owned-tls-cache")]
+        {
+            crate::malloc_abi::known_remaining_pair_fast_in_guarded_string(lhs, rhs)
+        }
+    }
+
+    #[inline(always)]
+    fn known_remaining_write_pair_fast(
+        &self,
+        dst: usize,
+        src: usize,
+        write_len: usize,
+    ) -> (
+        crate::malloc_abi::KnownRemaining,
+        crate::malloc_abi::KnownRemaining,
+    ) {
+        #[cfg(not(feature = "owned-tls-cache"))]
+        {
+            crate::malloc_abi::known_remaining_write_pair_fast_for_slot(
+                self.slot, dst, src, write_len,
+            )
+        }
+        #[cfg(feature = "owned-tls-cache")]
+        {
+            crate::malloc_abi::known_remaining_write_pair_fast_in_guarded_string(
+                dst, src, write_len,
+            )
+        }
+    }
+
+    #[inline(always)]
     fn try_decide_pcc(
         &self,
         pcc_index: u8,
@@ -213,6 +256,72 @@ fn string_raw_passthrough_active() -> bool {
         || crate::pthread_abi::pthread_tls_access_active()
         || crate::malloc_abi::in_allocator_reentry_context()
         || frankenlibc_membrane::ptr_validator::in_validation_context()
+}
+
+/// True when the current thread is executing inside an asynchronous signal
+/// handler in hardened mode, where blocking membrane/policy/arena locks cannot
+/// be taken safely, so string/memory entrypoints must route through the
+/// lock-free async-signal-safe bounds clamping path instead of bypassing
+/// hardened bounds protection.
+#[inline]
+fn signal_handler_hardened_active() -> bool {
+    !runtime_policy::strict_passthrough_active()
+        && !runtime_policy::bootstrap_passthrough_active()
+        && crate::malloc_abi::signal_handler_context_now() == Some(true)
+}
+
+#[inline]
+fn record_signal_handler_heal() {
+    frankenlibc_membrane::metrics::MembraneMetrics::inc(
+        &frankenlibc_membrane::metrics::global_metrics().heals,
+    );
+    if let Some(policy) = frankenlibc_membrane::heal::initialized_healing_policy() {
+        policy.size_clamps.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+}
+
+#[inline]
+fn signal_clamp_len_one(addr: usize, requested: usize) -> usize {
+    if !signal_handler_hardened_active() {
+        return requested;
+    }
+    if let Some(bound) = crate::malloc_abi::known_remaining_async_signal_safe(addr)
+        && bound < requested
+    {
+        record_signal_handler_heal();
+        return bound;
+    }
+    requested
+}
+
+#[inline]
+fn signal_clamp_len_two(dst: usize, src: usize, requested: usize) -> usize {
+    if !signal_handler_hardened_active() {
+        return requested;
+    }
+    let mut limit = requested;
+    if let Some(bound) = crate::malloc_abi::known_remaining_async_signal_safe(dst)
+        && bound < limit
+    {
+        limit = bound;
+    }
+    if let Some(bound) = crate::malloc_abi::known_remaining_async_signal_safe(src)
+        && bound < limit
+    {
+        limit = bound;
+    }
+    if limit < requested {
+        record_signal_handler_heal();
+    }
+    limit
+}
+
+#[inline]
+fn signal_bound_opt(addr: usize) -> Option<usize> {
+    if !signal_handler_hardened_active() {
+        return None;
+    }
+    crate::malloc_abi::known_remaining_async_signal_safe(addr)
 }
 
 /// Declares a string kernel whose portable-SIMD body is compiled twice and
@@ -4869,10 +4978,12 @@ unsafe extern "C" fn memcpy_validating(
     n: usize,
 ) -> *mut c_void {
     let Some(membrane_guard) = enter_string_membrane_guard() else {
-        if !(crate::htm_fast_path::htm_forced_mode_active_for_tests()
-            && try_memcpy_htm(dst.cast::<u8>(), src.cast::<u8>(), n))
+        let copy_len = signal_clamp_len_two(dst as usize, src as usize, n);
+        if copy_len > 0
+            && !(crate::htm_fast_path::htm_forced_mode_active_for_tests()
+                && try_memcpy_htm(dst.cast::<u8>(), src.cast::<u8>(), copy_len))
         {
-            unsafe { raw_memcpy_bytes(dst.cast::<u8>(), src.cast::<u8>(), n) };
+            unsafe { raw_memcpy_bytes(dst.cast::<u8>(), src.cast::<u8>(), copy_len) };
         }
         return dst;
     };
@@ -4905,12 +5016,73 @@ unsafe extern "C" fn memcpy_validating(
         return dst;
     }
 
-    let (dst_rem_fast, src_rem_fast) =
-        crate::malloc_abi::known_remaining_write_pair_fast_in_guarded_string(
-            dst as usize,
-            src as usize,
+    #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+    if runtime_policy::fast_string_pcc_hardened_ready() {
+        let (dst_rem_fast, src_rem_fast) =
+            crate::malloc_abi::known_remaining_write_pair_hardened_fast_for_slot(
+                membrane_guard.slot,
+                dst as usize,
+                src as usize,
+                n,
+            );
+        let bloom_negative = dst_rem_fast.is_none() && src_rem_fast.is_none();
+        if runtime_policy::try_decide_certified_string_pcc_hardened_for_slot(
+            membrane_guard.slot,
+            runtime_policy::FFI_PCC_MEMCPY_INDEX,
             n,
-        );
+            true,
+            bloom_negative,
+        ) {
+            let (copy_len, clamped) = maybe_clamp_copy_len_fast(
+                "memcpy",
+                n,
+                dst as usize,
+                dst_rem_fast,
+                Some(src as usize),
+                src_rem_fast,
+                PrimaryAccess::Write,
+                true,
+            );
+            if copy_len == 0 {
+                if clamped {
+                    runtime_policy::observe(
+                        ApiFamily::StringMemory,
+                        ValidationProfile::Fast,
+                        runtime_policy::scaled_cost(7, n),
+                        true,
+                    );
+                }
+                return dst;
+            }
+            if copy_len < 128 {
+                unsafe { raw_copy_under_128(dst.cast::<u8>(), src.cast::<u8>(), copy_len) };
+            } else {
+                unsafe { raw_overlap_copy(dst.cast::<u8>(), src.cast::<u8>(), copy_len) };
+            }
+            if clamped {
+                runtime_policy::observe(
+                    ApiFamily::StringMemory,
+                    ValidationProfile::Fast,
+                    runtime_policy::scaled_cost(7, copy_len),
+                    true,
+                );
+            }
+            return dst;
+        }
+        return unsafe {
+            memcpy_validating_slow(
+                dst,
+                src,
+                n,
+                dst_rem_fast.into_option(),
+                src_rem_fast.into_option(),
+                bloom_negative,
+            )
+        };
+    }
+
+    let (dst_rem_fast, src_rem_fast) =
+        membrane_guard.known_remaining_write_pair_fast(dst as usize, src as usize, n);
     let bloom_negative = dst_rem_fast.is_none() && src_rem_fast.is_none();
     if cfg!(not(test))
         && let Some(mode) = membrane_guard.try_decide_pcc(
@@ -4961,8 +5133,28 @@ unsafe extern "C" fn memcpy_validating(
         }
         return dst;
     }
-    let (dst_rem, src_rem) = (dst_rem_fast.into_option(), src_rem_fast.into_option());
+    unsafe {
+        memcpy_validating_slow(
+            dst,
+            src,
+            n,
+            dst_rem_fast.into_option(),
+            src_rem_fast.into_option(),
+            bloom_negative,
+        )
+    }
+}
 
+#[cold]
+#[inline(never)]
+unsafe fn memcpy_validating_slow(
+    dst: *mut c_void,
+    src: *const c_void,
+    n: usize,
+    dst_rem: Option<usize>,
+    src_rem: Option<usize>,
+    bloom_negative: bool,
+) -> *mut c_void {
     let _trace_scope = runtime_policy::entrypoint_scope("memcpy");
     let aligned = ((dst as usize) | (src as usize)) & 0x7 == 0;
     let recent_page = !bloom_negative;
@@ -5082,23 +5274,23 @@ unsafe extern "C" fn memmove_validating(
     src: *const c_void,
     n: usize,
 ) -> *mut c_void {
-    let Some(_membrane_guard) = enter_string_membrane_guard() else {
-        // SAFETY: reentrant fallback avoids runtime-policy recursion and mirrors memmove semantics.
-        unsafe {
-            raw_memmove_bytes(dst.cast::<u8>(), src.cast::<u8>(), n);
+    let Some(membrane_guard) = enter_string_membrane_guard() else {
+        let copy_len = signal_clamp_len_two(dst as usize, src as usize, n);
+        if copy_len > 0 {
+            // SAFETY: reentrant/signal fallback avoids blocking locks and clamps to
+            // lock-free known bounds when invoked in a hardened signal handler.
+            unsafe {
+                raw_memmove_bytes(dst.cast::<u8>(), src.cast::<u8>(), copy_len);
+            }
         }
         return dst;
     };
 
     let (dst_rem_fast, src_rem_fast) =
-        crate::malloc_abi::known_remaining_write_pair_fast_in_guarded_string(
-            dst as usize,
-            src as usize,
-            n,
-        );
+        membrane_guard.known_remaining_write_pair_fast(dst as usize, src as usize, n);
     let bloom_negative = dst_rem_fast.is_none() && src_rem_fast.is_none();
     if cfg!(not(test))
-        && let Some(mode) = runtime_policy::try_decide_certified_string_pcc(
+        && let Some(mode) = membrane_guard.try_decide_pcc(
             runtime_policy::FFI_PCC_MEMMOVE_INDEX,
             dst as usize,
             n,
@@ -5253,9 +5445,13 @@ pub unsafe extern "C" fn memset(dst: *mut c_void, c: c_int, n: usize) -> *mut c_
 #[inline(never)]
 unsafe extern "C" fn memset_validating(dst: *mut c_void, c: c_int, n: usize) -> *mut c_void {
     let Some(_membrane_guard) = enter_string_membrane_guard() else {
-        // SAFETY: reentrant fallback avoids runtime-policy recursion and mirrors memset semantics.
-        unsafe {
-            raw_memset_bytes(dst.cast::<u8>(), c as u8, n);
+        let fill_len = signal_clamp_len_one(dst as usize, n);
+        if fill_len > 0 {
+            // SAFETY: reentrant/signal fallback avoids blocking locks and clamps to
+            // lock-free known bounds when invoked in a hardened signal handler.
+            unsafe {
+                raw_memset_bytes(dst.cast::<u8>(), c as u8, fill_len);
+            }
         }
         return dst;
     };
@@ -5431,7 +5627,11 @@ unsafe fn memcmp_validating(s1: *const c_void, s2: *const c_void, n: usize) -> c
     }
 
     let Some(membrane_guard) = enter_string_membrane_guard() else {
-        return unsafe { raw_lane_memcmp_bytes(s1.cast::<u8>(), s2.cast::<u8>(), n, 1) };
+        let cmp_len = signal_clamp_len_two(s1 as usize, s2 as usize, n);
+        if cmp_len == 0 {
+            return 0;
+        }
+        return unsafe { raw_lane_memcmp_bytes(s1.cast::<u8>(), s2.cast::<u8>(), cmp_len, 1) };
     };
     // Resolve `known_remaining` BEFORE entering the memcmp PCC scope. The
     // read-only PCC sets `proof_carried_pointer_validation_active() == true`,
@@ -5441,8 +5641,99 @@ unsafe fn memcmp_validating(s1: *const c_void, s2: *const c_void, n: usize) -> c
     // Some(0)` UAF detection on hardened heap allocations, and scanning the
     // 64-slot fallback table twice on every call; bd-rc0923-epic-eeuy4f.28,
     // same ordering invariant as `strlen_validating` in bd-k3skh6).
-    let (lhs_fast, rhs_fast) =
-        crate::malloc_abi::known_remaining_pair_fast_in_guarded_string(s1 as usize, s2 as usize);
+    #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+    if runtime_policy::fast_string_pcc_hardened_ready() {
+        let (lhs_fast, rhs_fast) = crate::malloc_abi::known_remaining_pair_hardened_fast_for_slot(
+            membrane_guard.slot,
+            s1 as usize,
+            s2 as usize,
+        );
+        let bloom_negative = lhs_fast.is_none() && rhs_fast.is_none();
+        if runtime_policy::try_decide_certified_string_pcc_hardened_for_slot(
+            membrane_guard.slot,
+            runtime_policy::FFI_PCC_MEMCMP_INDEX,
+            n,
+            false,
+            bloom_negative,
+        ) {
+            let (cmp_len, _clamped) = maybe_clamp_copy_len_fast(
+                "memcmp",
+                n,
+                s1 as usize,
+                lhs_fast,
+                Some(s2 as usize),
+                rhs_fast,
+                PrimaryAccess::Read,
+                true,
+            );
+            if cmp_len == 0 {
+                runtime_policy::observe(
+                    ApiFamily::StringMemory,
+                    ValidationProfile::Fast,
+                    runtime_policy::scaled_cost(6, n),
+                    true,
+                );
+                return 0;
+            }
+            if cmp_len >= 8 {
+                let hx = u64::from_be(unsafe { core::ptr::read_unaligned(s1.cast::<u64>()) });
+                let hy = u64::from_be(unsafe { core::ptr::read_unaligned(s2.cast::<u64>()) });
+                if hx != hy {
+                    if cmp_len < n {
+                        runtime_policy::observe(
+                            ApiFamily::StringMemory,
+                            ValidationProfile::Fast,
+                            runtime_policy::scaled_cost(6, cmp_len),
+                            true,
+                        );
+                    }
+                    return if hx < hy { -1 } else { 1 };
+                }
+                if cmp_len >= 16 {
+                    let hx2 = u64::from_be(unsafe {
+                        core::ptr::read_unaligned(s1.cast::<u8>().add(8).cast::<u64>())
+                    });
+                    let hy2 = u64::from_be(unsafe {
+                        core::ptr::read_unaligned(s2.cast::<u8>().add(8).cast::<u64>())
+                    });
+                    if hx2 != hy2 {
+                        if cmp_len < n {
+                            runtime_policy::observe(
+                                ApiFamily::StringMemory,
+                                ValidationProfile::Fast,
+                                runtime_policy::scaled_cost(6, cmp_len),
+                                true,
+                            );
+                        }
+                        return if hx2 < hy2 { -1 } else { 1 };
+                    }
+                }
+            }
+            let out =
+                unsafe { raw_dispatch_memcmp_bytes(s1.cast::<u8>(), s2.cast::<u8>(), cmp_len) };
+            if cmp_len < n {
+                runtime_policy::observe(
+                    ApiFamily::StringMemory,
+                    ValidationProfile::Fast,
+                    runtime_policy::scaled_cost(6, cmp_len),
+                    true,
+                );
+            }
+            return out;
+        }
+        return unsafe {
+            memcmp_validating_slow(
+                s1,
+                s2,
+                n,
+                lhs_fast.into_option(),
+                rhs_fast.into_option(),
+                bloom_negative,
+            )
+        };
+    }
+
+    let (lhs_fast, rhs_fast) = membrane_guard.known_remaining_pair_fast(s1 as usize, s2 as usize);
     let _ = crate::malloc_abi::known_remaining_for_certified_read;
     let bloom_negative = lhs_fast.is_none() && rhs_fast.is_none();
     if cfg!(not(test))
@@ -5500,8 +5791,28 @@ unsafe fn memcmp_validating(s1: *const c_void, s2: *const c_void, n: usize) -> c
         }
         return out;
     }
-    let (lhs_remaining, rhs_remaining) = (lhs_fast.into_option(), rhs_fast.into_option());
+    unsafe {
+        memcmp_validating_slow(
+            s1,
+            s2,
+            n,
+            lhs_fast.into_option(),
+            rhs_fast.into_option(),
+            bloom_negative,
+        )
+    }
+}
 
+#[cold]
+#[inline(never)]
+unsafe fn memcmp_validating_slow(
+    s1: *const c_void,
+    s2: *const c_void,
+    n: usize,
+    lhs_remaining: Option<usize>,
+    rhs_remaining: Option<usize>,
+    bloom_negative: bool,
+) -> c_int {
     let _trace_scope = runtime_policy::entrypoint_scope_memcmp();
     let certified_read = runtime_policy::active_memcmp_pcc_token();
     let certified_read_active = certified_read.is_some();
@@ -5956,8 +6267,12 @@ unsafe extern "C" fn memchr_validating(s: *const c_void, c: c_int, n: usize) -> 
     }
 
     let Some(_membrane_guard) = enter_string_membrane_guard() else {
+        let scan_len = signal_clamp_len_one(s as usize, n);
+        if scan_len == 0 {
+            return std::ptr::null_mut();
+        }
         return unsafe {
-            match memchr_page_bounded(s.cast::<u8>(), c as u8, n) {
+            match memchr_page_bounded(s.cast::<u8>(), c as u8, scan_len) {
                 Some(idx) => (s as *mut u8).wrapping_add(idx).cast(),
                 None => std::ptr::null_mut(),
             }
@@ -6254,7 +6569,11 @@ unsafe extern "C" fn memrchr_validating(s: *const c_void, c: c_int, n: usize) ->
     }
 
     let Some(_membrane_guard) = enter_string_membrane_guard() else {
-        return unsafe { core_memrchr_ptr(s, c, n) };
+        let scan_len = signal_clamp_len_one(s as usize, n);
+        if scan_len == 0 {
+            return std::ptr::null_mut();
+        }
+        return unsafe { core_memrchr_ptr(s, c, scan_len) };
     };
 
     let rem = crate::malloc_abi::known_remaining_in_guarded_string(s as usize);
@@ -6459,7 +6778,12 @@ pub unsafe extern "C" fn strlen(s: *const c_char) -> usize {
     // validating boundary (matching `memcmp`), so `strlen_validating` can use
     // `known_remaining_in_guarded_string` without repeating reentry/TLS checks.
     let Some(membrane_guard) = enter_string_membrane_guard() else {
-        return unsafe { scan_c_string(s, None).0 };
+        let bound = signal_bound_opt(s as usize);
+        let (len, terminated) = unsafe { scan_c_string(s, bound) };
+        if bound.is_some() && !terminated {
+            record_signal_handler_heal();
+        }
+        return len;
     };
 
     // Cold tail in its own frame — but split BELOW the bypass above, not above it.
@@ -6679,7 +7003,8 @@ unsafe extern "C" fn strnlen_validating(s: *const c_char, n: usize) -> usize {
     }
 
     let Some(_membrane_guard) = enter_string_membrane_guard() else {
-        return unsafe { scan_c_string_nul_or_bound(s, n).0 };
+        let scan_len = signal_clamp_len_one(s as usize, n);
+        return unsafe { scan_c_string_nul_or_bound(s, scan_len).0 };
     };
 
     let rem = crate::malloc_abi::known_remaining_in_guarded_string(s as usize);
@@ -7189,6 +7514,32 @@ unsafe fn strcpy_core_validating(
     }
 
     let Some(_membrane_guard) = enter_string_membrane_guard() else {
+        if signal_handler_hardened_active() {
+            let src_bound = crate::malloc_abi::known_remaining_async_signal_safe(src as usize);
+            let dst_bound = crate::malloc_abi::known_remaining_async_signal_safe(dst as usize);
+            if src_bound.is_some() || dst_bound.is_some() {
+                let (src_len, src_terminated) = unsafe { scan_c_string(src, src_bound) };
+                let max_payload = match dst_bound {
+                    Some(0) => {
+                        record_signal_handler_heal();
+                        return Some(dst);
+                    }
+                    Some(b) => b - 1,
+                    None => usize::MAX,
+                };
+                let copy_len = src_len.min(max_payload);
+                if copy_len < src_len || !src_terminated {
+                    record_signal_handler_heal();
+                }
+                unsafe {
+                    if copy_len > 0 {
+                        raw_memcpy_bytes(dst.cast::<u8>(), src.cast::<u8>(), copy_len);
+                    }
+                    *dst.add(copy_len) = 0;
+                    return Some(dst.add(copy_len));
+                }
+            }
+        }
         let end = unsafe { fused_strcpy_bytes(dst.cast::<u8>(), src.cast::<u8>()) };
         return Some(unsafe { dst.add(end) });
     };
@@ -7466,10 +7817,16 @@ unsafe fn strncpy_core_validating(
     }
 
     let Some(_membrane_guard) = enter_string_membrane_guard() else {
+        let safe_dst = signal_clamp_len_one(dst as usize, n);
+        let safe_src = signal_clamp_len_one(src as usize, safe_dst);
         let copy_len = unsafe {
-            let copy_len = fused_strncpy_prefix(dst.cast::<u8>(), src.cast::<u8>(), n);
-            if copy_len < n {
-                raw_memset_bytes(dst.add(copy_len).cast::<u8>(), 0, n - copy_len);
+            let copy_len = if safe_src > 0 {
+                fused_strncpy_prefix(dst.cast::<u8>(), src.cast::<u8>(), safe_src)
+            } else {
+                0
+            };
+            if copy_len < safe_dst {
+                raw_memset_bytes(dst.add(copy_len).cast::<u8>(), 0, safe_dst - copy_len);
             }
             copy_len
         };
@@ -8182,7 +8539,12 @@ unsafe fn strchr_locate_validating(
 
     let Some(_membrane_guard) = enter_string_membrane_guard() else {
         let target = c as c_char;
-        let (i, found_target, _) = unsafe { scan_c_string_for_byte(s, target as u8, None) };
+        let bound = signal_bound_opt(s as usize);
+        let (i, found_target, terminated) =
+            unsafe { scan_c_string_for_byte(s, target as u8, bound) };
+        if bound.is_some() && !terminated && !found_target {
+            record_signal_handler_heal();
+        }
         return Some((unsafe { s.add(i) } as *mut c_char, found_target));
     };
 
@@ -8409,7 +8771,11 @@ unsafe extern "C" fn strrchr_validating(s: *const c_char, c: c_int) -> *mut c_ch
 
     let Some(_membrane_guard) = enter_string_membrane_guard() else {
         let target = c as c_char;
-        let (last_idx, _, _) = unsafe { scan_c_string_last_byte(s, target as u8, None) };
+        let bound = signal_bound_opt(s as usize);
+        let (last_idx, _, terminated) = unsafe { scan_c_string_last_byte(s, target as u8, bound) };
+        if bound.is_some() && !terminated {
+            record_signal_handler_heal();
+        }
         return match last_idx {
             Some(idx) => unsafe { s.add(idx) as *mut c_char },
             None => std::ptr::null_mut(),
@@ -11179,6 +11545,29 @@ pub unsafe extern "C" fn strerror_r(errnum: c_int, buf: *mut c_char, buflen: usi
     if buf.is_null() || buflen == 0 {
         return buf;
     }
+    let buflen =
+        if !runtime_policy::strict_passthrough_active() && runtime_policy::mode().heals_enabled() {
+            match known_remaining_for_write(buf as usize, buflen) {
+                Some(rem) if rem < buflen => {
+                    global_healing_policy().record(
+                        "string",
+                        "strerror_r",
+                        &HealingAction::ClampSize {
+                            requested: buflen,
+                            clamped: rem,
+                        },
+                        RepairLogContext::new(0, Some(buf as usize)),
+                    );
+                    rem
+                }
+                _ => buflen,
+            }
+        } else {
+            buflen
+        };
+    if buflen == 0 {
+        return buf;
+    }
     let msg = format!("Unknown error {errnum}");
     let msg_bytes = msg.as_bytes();
     let copy_len = msg_bytes.len().min(buflen - 1);
@@ -11351,9 +11740,12 @@ pub unsafe extern "C" fn bzero(s: *mut c_void, n: usize) {
         if n == 0 || s.is_null() {
             return;
         }
-        // SAFETY: reentrant fallback.
-        unsafe {
-            raw_memset_bytes(s.cast::<u8>(), 0, n);
+        let fill_len = signal_clamp_len_one(s as usize, n);
+        if fill_len > 0 {
+            // SAFETY: reentrant/signal fallback clamps to lock-free known bounds.
+            unsafe {
+                raw_memset_bytes(s.cast::<u8>(), 0, fill_len);
+            }
         }
         return;
     };
@@ -11490,7 +11882,48 @@ pub unsafe extern "C" fn bcmp(s1: *const c_void, s2: *const c_void, n: usize) ->
         return if s1 == s2 { 0 } else { 1 };
     }
 
-    // SAFETY: caller contract for bcmp requires both pointers valid for `n` bytes.
+    let n =
+        if runtime_policy::strict_passthrough_active() || !runtime_policy::mode().heals_enabled() {
+            n
+        } else if let Some(_membrane_guard) = enter_string_membrane_guard() {
+            let mut clamped = n;
+            let mut clamp_ptr = s1 as usize;
+            if let Some(rem1) = known_remaining(s1 as usize)
+                && rem1 < clamped
+            {
+                clamped = rem1;
+                clamp_ptr = s1 as usize;
+            }
+            if let Some(rem2) = known_remaining(s2 as usize)
+                && rem2 < clamped
+            {
+                clamped = rem2;
+                clamp_ptr = s2 as usize;
+            }
+            if clamped < n {
+                global_healing_policy().record(
+                    "string",
+                    "bcmp",
+                    &HealingAction::ClampSize {
+                        requested: n,
+                        clamped,
+                    },
+                    RepairLogContext::new(0, Some(clamp_ptr)),
+                );
+            }
+            if clamped == 0 {
+                return 0;
+            }
+            clamped
+        } else {
+            let clamped = signal_clamp_len_two(s1 as usize, s2 as usize, n);
+            if clamped == 0 {
+                return 0;
+            }
+            clamped
+        };
+
+    // SAFETY: caller contract (and hardened bounds clamp above) guarantees both pointers valid for `n` bytes.
     unsafe {
         let a = std::slice::from_raw_parts(s1.cast::<u8>(), n);
         let b = std::slice::from_raw_parts(s2.cast::<u8>(), n);
@@ -11554,11 +11987,15 @@ pub unsafe extern "C" fn swab(src: *const c_void, dst: *mut c_void, isize_n: isi
         if dst.is_null() || src.is_null() {
             return;
         }
-        // SAFETY: reentrant fallback.
+        let safe_n = signal_clamp_len_two(dst as usize, src as usize, n);
+        if safe_n == 0 {
+            return;
+        }
+        // SAFETY: reentrant/signal fallback clamps to lock-free known bounds.
         unsafe {
-            let s = std::slice::from_raw_parts(src.cast::<u8>(), n);
-            let d = std::slice::from_raw_parts_mut(dst.cast::<u8>(), n);
-            frankenlibc_core::string::swab(s, d, n);
+            let s = std::slice::from_raw_parts(src.cast::<u8>(), safe_n);
+            let d = std::slice::from_raw_parts_mut(dst.cast::<u8>(), safe_n);
+            frankenlibc_core::string::swab(s, d, safe_n);
         }
         return;
     };
@@ -15916,7 +16353,16 @@ pub unsafe extern "C" fn __mempcpy(dst: *mut c_void, src: *const c_void, n: usiz
 /// `__memcmpeq` — glibc internal: returns 0 if equal, non-zero otherwise.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __memcmpeq(s1: *const c_void, s2: *const c_void, n: usize) -> c_int {
-    unsafe { memcmp(s1, s2, n) }
+    if n == 0 {
+        return 0;
+    }
+    if runtime_policy::strict_passthrough_active() {
+        if s1.is_null() || s2.is_null() {
+            return 0;
+        }
+        return unsafe { raw_dispatch_memcmp_bytes(s1.cast::<u8>(), s2.cast::<u8>(), n) };
+    }
+    unsafe { memcmp_validating(s1, s2, n) }
 }
 
 // ── Locale aliases (ignore locale, forward to base) ─────────────────────────

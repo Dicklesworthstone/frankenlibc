@@ -987,21 +987,32 @@ fn register(destructor: Destructor, argument: *mut c_void, dso_handle: *mut c_vo
 }
 
 /// Public registration from a native worker uses the same queue and lifetime
-/// pins as native DSOs. None means an ordinary hosted caller; -1 rejects an
-/// unpinnable owner/provider instead of putting its callback on the creator's TCB.
+/// pins as native DSOs. None means either an ordinary hosted caller or a
+/// CLONE_SETTLS native thread whose owner and provider both reside in a
+/// host-loaded DSO (which safely delegates to host glibc's per-TCB queue and is
+/// drained via host `__call_tls_dtors` on exit). `-1` rejects mismatched or
+/// unpinnable owner/provider pairs instead of putting callbacks on a wrong TCB.
 pub(crate) fn register_native_public_tls_destructor(
     destructor: Destructor,
     argument: *mut c_void,
     dso_handle: *mut c_void,
 ) -> Option<c_int> {
-    current_thread_handle()?;
-    Some(
-        if register_with_owner_policy(destructor, argument, dso_handle, true).is_some() {
-            0
-        } else {
-            -1
-        },
-    )
+    let handle = current_thread_handle()?;
+    // SAFETY: `handle` is this calling thread's live ThreadHandle.
+    let has_owned_tls = unsafe { (*handle).has_owned_tls };
+    match register_with_owner_policy_detailed(destructor, argument, dso_handle, true) {
+        NativeRegistrationOutcome::Registered => Some(0),
+        NativeRegistrationOutcome::BothForeignHostImages if has_owned_tls => None,
+        NativeRegistrationOutcome::BothForeignHostImages | NativeRegistrationOutcome::Rejected => {
+            Some(-1)
+        }
+    }
+}
+
+enum NativeRegistrationOutcome {
+    Registered,
+    BothForeignHostImages,
+    Rejected,
 }
 
 fn registration_owner(
@@ -1029,18 +1040,38 @@ fn register_with_owner_policy(
     dso_handle: *mut c_void,
     allow_process_images: bool,
 ) -> Option<()> {
+    matches!(
+        register_with_owner_policy_detailed(destructor, argument, dso_handle, allow_process_images),
+        NativeRegistrationOutcome::Registered
+    )
+    .then_some(())
+}
+
+fn register_with_owner_policy_detailed(
+    destructor: Destructor,
+    argument: *mut c_void,
+    dso_handle: *mut c_void,
+    allow_process_images: bool,
+) -> NativeRegistrationOutcome {
     let _operation = OPERATIONS.lock();
     with_state(|state| {
         let mut entries = state.destructors.try_borrow_mut().ok()?;
         entries.try_reserve(1)?;
         let mut dsos = registry().lock().ok()?;
-        let owner = registration_owner(&dsos, dso_handle as usize, false, allow_process_images)?;
+        let owner = registration_owner(&dsos, dso_handle as usize, false, allow_process_images);
         let provider = registration_owner(
             &dsos,
             destructor as *const () as usize,
             true,
             allow_process_images,
-        )?;
+        );
+        let (owner, provider) = match (owner, provider) {
+            (Some(owner), Some(provider)) => (owner, provider),
+            (None, None) if allow_process_images && !dso_handle.is_null() => {
+                return Some(NativeRegistrationOutcome::BothForeignHostImages);
+            }
+            _ => return Some(NativeRegistrationOutcome::Rejected),
+        };
         let mut owners = [0; 2];
         let mut owner_count = 0;
         for id in [owner, provider].into_iter().flatten() {
@@ -1069,8 +1100,9 @@ fn register_with_owner_policy(
             owners,
             owner_count,
         });
-        Some(())
+        Some(NativeRegistrationOutcome::Registered)
     })
+    .unwrap_or(NativeRegistrationOutcome::Rejected)
 }
 
 fn release_pins(owners: &[usize]) {

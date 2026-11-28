@@ -511,7 +511,10 @@ mod tests {
                 "score drift after probe {step}: {} vs {expected}",
                 ctrl.identifiability_ppm(),
             );
-            assert_eq!(ctrl.summary().identifiability_ppm, ctrl.identifiability_ppm());
+            assert_eq!(
+                ctrl.summary().identifiability_ppm,
+                ctrl.identifiability_ppm()
+            );
         }
     }
 

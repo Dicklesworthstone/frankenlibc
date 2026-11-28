@@ -1365,7 +1365,6 @@ fn gconv_step_returns_noconv_and_zeroes_written() {
         __gconv(
             ptr::null_mut(),
             ptr::null_mut(),
-            ptr::null_mut(),
             ptr::null(),
             ptr::null_mut(),
             ptr::null_mut(),
@@ -1373,7 +1372,7 @@ fn gconv_step_returns_noconv_and_zeroes_written() {
         )
     };
     assert_eq!(rc, 1); // glibc __GCONV_NOCONV
-    assert_eq!(written, 0, "written count should be zeroed");
+    assert_eq!(written, 0, "irreversible count should be zeroed");
 }
 
 #[test]
@@ -1382,7 +1381,6 @@ fn gconv_step_null_written_ptr_does_not_crash() {
         __gconv(
             ptr::null_mut(),
             ptr::null_mut(),
-            ptr::null_mut(),
             ptr::null(),
             ptr::null_mut(),
             ptr::null_mut(),
@@ -1390,6 +1388,48 @@ fn gconv_step_null_written_ptr_does_not_crash() {
         )
     };
     assert_eq!(rc, 1); // glibc __GCONV_NOCONV
+}
+
+#[test]
+fn gconv_owned_handle_converts_latin1_to_utf8() {
+    use frankenlibc_abi::glibc_internal_abi::{
+        __gconv_close, __gconv_create_spec, __gconv_destroy_spec, __gconv_open,
+    };
+    let from = CString::new("ISO-8859-1").unwrap();
+    let to = CString::new("UTF-8").unwrap();
+    let mut spec = [0u64; 4];
+    let created =
+        unsafe { __gconv_create_spec(spec.as_mut_ptr().cast(), from.as_ptr(), to.as_ptr()) };
+    assert!(!created.is_null());
+    let mut handle: *mut c_void = ptr::null_mut();
+    let open_rc = unsafe { __gconv_open(spec.as_mut_ptr().cast(), &mut handle, 0) };
+    unsafe { __gconv_destroy_spec(spec.as_mut_ptr().cast()) };
+    assert_eq!(open_rc, 0);
+    assert!(!handle.is_null());
+
+    let input: [u8; 4] = [b'c', b'a', b'f', 0xe9]; // "café" in ISO-8859-1
+    let mut in_ptr: *const c_void = input.as_ptr().cast();
+    let in_end: *const c_void = unsafe { input.as_ptr().add(input.len()) }.cast();
+    let mut output = [0u8; 16];
+    let mut out_ptr: *mut c_void = output.as_mut_ptr().cast();
+    let out_end: *mut c_void = unsafe { output.as_mut_ptr().add(output.len()) }.cast();
+    let mut irreversible: usize = 99;
+    let rc = unsafe {
+        __gconv(
+            handle,
+            &mut in_ptr,
+            in_end,
+            &mut out_ptr,
+            out_end,
+            &mut irreversible,
+        )
+    };
+    assert_eq!(rc, 0); // __GCONV_OK
+    assert_eq!(irreversible, 0);
+    assert_eq!(in_ptr, in_end);
+    let written = (out_ptr as usize) - (output.as_ptr() as usize);
+    assert_eq!(&output[..written], "café".as_bytes());
+    assert_eq!(unsafe { __gconv_close(handle) }, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1403,9 +1443,10 @@ fn gconv_transliterate_returns_noconv() {
             ptr::null_mut(),
             ptr::null_mut(),
             ptr::null(),
-            ptr::null(),
             ptr::null_mut(),
             ptr::null(),
+            ptr::null_mut(),
+            ptr::null_mut(),
         )
     };
     assert_eq!(rc, 1); // glibc __GCONV_NOCONV
@@ -6607,85 +6648,98 @@ fn inet_pton_length_rejects_tracked_short_destination() {
 
 #[test]
 fn test_inet6_scopeid_pton_numeric() {
-    let scope = b"42";
-    let addr = [0u8; 16]; // dummy addr
-    let rc = unsafe {
-        __inet6_scopeid_pton(
-            addr.as_ptr() as *const std::ffi::c_void,
-            scope.as_ptr() as *const std::ffi::c_char,
-            scope.len(),
-        )
-    };
-    assert_eq!(rc, 42);
+    let scope = c"42";
+    let addr = [0x20u8, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let mut out = 0xdead_beefu32;
+    let rc = unsafe { __inet6_scopeid_pton(addr.as_ptr().cast(), scope.as_ptr(), &mut out) };
+    assert_eq!(rc, 0);
+    assert_eq!(out, 42);
 }
 
 #[test]
 fn test_inet6_scopeid_pton_zero() {
-    let scope = b"0";
-    let addr = [0u8; 16];
-    let rc = unsafe {
-        __inet6_scopeid_pton(
-            addr.as_ptr() as *const std::ffi::c_void,
-            scope.as_ptr() as *const std::ffi::c_char,
-            scope.len(),
-        )
-    };
+    let scope = c"0";
+    let addr = [0x20u8, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let mut out = 0xdead_beefu32;
+    let rc = unsafe { __inet6_scopeid_pton(addr.as_ptr().cast(), scope.as_ptr(), &mut out) };
     assert_eq!(rc, 0);
+    assert_eq!(out, 0);
 }
 
 #[test]
-fn test_inet6_scopeid_pton_large_numeric() {
-    let scope = b"1000";
-    let addr = [0u8; 16];
-    let rc = unsafe {
-        __inet6_scopeid_pton(
-            addr.as_ptr() as *const std::ffi::c_void,
-            scope.as_ptr() as *const std::ffi::c_char,
-            scope.len(),
-        )
+fn test_inet6_scopeid_pton_large_and_overflow_numeric() {
+    let addr = [0x20u8, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let mut out = 0xdead_beefu32;
+    let rc =
+        unsafe { __inet6_scopeid_pton(addr.as_ptr().cast(), c"4294967295".as_ptr(), &mut out) };
+    assert_eq!(rc, 0);
+    assert_eq!(out, u32::MAX);
+
+    let mut sentinel = 0xdead_beefu32;
+    let rc_ov = unsafe {
+        __inet6_scopeid_pton(addr.as_ptr().cast(), c"4294967296".as_ptr(), &mut sentinel)
     };
-    assert_eq!(rc, 1000);
+    assert_eq!(rc_ov, -1);
+    assert_eq!(sentinel, 0xdead_beef);
+    assert_eq!(
+        unsafe { *frankenlibc_abi::errno_abi::__errno_location() },
+        libc::EINVAL
+    );
 }
 
 #[test]
-fn test_inet6_scopeid_pton_empty_returns_enoent() {
-    let addr = [0u8; 16];
-    let rc = unsafe {
-        __inet6_scopeid_pton(
-            addr.as_ptr() as *const std::ffi::c_void,
-            std::ptr::null(),
-            0,
-        )
-    };
-    assert_eq!(rc, libc::ENOENT);
+fn test_inet6_scopeid_pton_null_or_empty_returns_einval() {
+    let addr = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1u8];
+    let mut out = 0x1234_5678u32;
+    let rc_null = unsafe { __inet6_scopeid_pton(addr.as_ptr().cast(), std::ptr::null(), &mut out) };
+    assert_eq!(rc_null, -1);
+    assert_eq!(out, 0x1234_5678);
+    assert_eq!(
+        unsafe { *frankenlibc_abi::errno_abi::__errno_location() },
+        libc::EINVAL
+    );
+
+    let rc_empty = unsafe { __inet6_scopeid_pton(addr.as_ptr().cast(), c"".as_ptr(), &mut out) };
+    assert_eq!(rc_empty, -1);
+    assert_eq!(out, 0x1234_5678);
+    assert_eq!(
+        unsafe { *frankenlibc_abi::errno_abi::__errno_location() },
+        libc::EINVAL
+    );
 }
 
 #[test]
-#[ignore = "requires real hardened mode bounds checking (bd-q3snos)"]
-fn inet6_scopeid_pton_rejects_tracked_short_scope() {
-    unsafe {
-        let addr = [0u8; 16];
-        let scope = malloc_tracked_zeroed_bytes(1).cast::<u8>();
-        *scope = b'4';
-        let rc = __inet6_scopeid_pton(addr.as_ptr().cast(), scope.cast(), 2);
-        assert_eq!(rc, libc::ENOENT);
-        frankenlibc_abi::malloc_abi::free(scope.cast());
+fn test_inet6_scopeid_pton_linklocal_vs_global_iface_name() {
+    let ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1u8];
+    let gl = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1u8];
+    let mut out = 0u32;
+    let rc_ll = unsafe { __inet6_scopeid_pton(ll.as_ptr().cast(), c"lo".as_ptr(), &mut out) };
+    assert_eq!(rc_ll, 0);
+    assert!(out > 0);
+
+    let mut sentinel = 0xdead_beefu32;
+    let rc_gl = unsafe { __inet6_scopeid_pton(gl.as_ptr().cast(), c"lo".as_ptr(), &mut sentinel) };
+    assert_eq!(rc_gl, -1);
+    assert_eq!(sentinel, 0xdead_beef);
+    assert_eq!(
+        unsafe { *frankenlibc_abi::errno_abi::__errno_location() },
+        libc::EINVAL
+    );
+}
+
+#[test]
+fn test_inet6_scopeid_pton_invalid_name_and_syntax() {
+    let ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1u8];
+    for bad in [c"nonexistent_iface_xyz_12345", c"+1", c"-1", c" 1", c"1 "] {
+        let mut out = 0xdead_beefu32;
+        let rc = unsafe { __inet6_scopeid_pton(ll.as_ptr().cast(), bad.as_ptr(), &mut out) };
+        assert_eq!(rc, -1, "expected failure for {bad:?}");
+        assert_eq!(out, 0xdead_beef);
+        assert_eq!(
+            unsafe { *frankenlibc_abi::errno_abi::__errno_location() },
+            libc::EINVAL
+        );
     }
-}
-
-#[test]
-fn test_inet6_scopeid_pton_invalid_name() {
-    // Non-numeric, non-existent interface name
-    let scope = b"nonexistent_iface_xyz_12345";
-    let addr = [0u8; 16];
-    let rc = unsafe {
-        __inet6_scopeid_pton(
-            addr.as_ptr() as *const std::ffi::c_void,
-            scope.as_ptr() as *const std::ffi::c_char,
-            scope.len(),
-        )
-    };
-    assert_eq!(rc, libc::ENOENT);
 }
 
 // ===========================================================================
@@ -8391,4 +8445,113 @@ fn printf_fp_wide_concurrent_wmemstream_preserves_errno() {
             .join()
             .expect("wide __printf_fp errno worker panicked");
     }
+}
+
+#[test]
+fn test_strto_nan_payloads_and_endptr() {
+    use frankenlibc_abi::glibc_internal_abi::{__strtod_nan, __strtof_nan, __strtof128_nan};
+
+    let cases: &[(&std::ffi::CStr, std::ffi::c_char, isize, u64)] = &[
+        (c"", b')' as std::ffi::c_char, 0, 0),
+        (c"0x1234", b')' as std::ffi::c_char, 6, 0),
+        (c"0x1234)x", b')' as std::ffi::c_char, 6, 0x1234),
+        (c"42)", b')' as std::ffi::c_char, 2, 42),
+        (c"077)", b')' as std::ffi::c_char, 3, 0o77),
+        (c"abc)", b')' as std::ffi::c_char, 3, 0),
+        (c"12_3)", b')' as std::ffi::c_char, 4, 0),
+        (c"12 3)", b')' as std::ffi::c_char, 2, 0),
+        (c"+1)", b')' as std::ffi::c_char, 0, 0),
+        (c"0x)", b')' as std::ffi::c_char, 2, 0),
+        (
+            c"0x1ffffffffffffffff)",
+            b')' as std::ffi::c_char,
+            19,
+            u64::MAX,
+        ),
+        (
+            c"0xdeadbeefcafebabe12345678)",
+            b')' as std::ffi::c_char,
+            26,
+            u64::MAX,
+        ),
+        (c"0x42", 0, 4, 0x42),
+    ];
+    for &(s, stop, expected_off, expected_payload) in cases {
+        let mut ep_d: *mut std::ffi::c_char = std::ptr::null_mut();
+        let d = unsafe { __strtod_nan(s.as_ptr(), &mut ep_d, stop) };
+        assert_eq!(
+            unsafe { ep_d.offset_from(s.as_ptr()) },
+            expected_off,
+            "__strtod_nan endptr mismatch for {s:?}"
+        );
+        assert_eq!(
+            d.to_bits(),
+            0x7ff8_0000_0000_0000u64 | (expected_payload & 0x0007_ffff_ffff_ffff),
+            "__strtod_nan bits mismatch for {s:?}"
+        );
+
+        let mut ep_f: *mut std::ffi::c_char = std::ptr::null_mut();
+        let f = unsafe { __strtof_nan(s.as_ptr(), &mut ep_f, stop) };
+        assert_eq!(unsafe { ep_f.offset_from(s.as_ptr()) }, expected_off);
+        assert_eq!(
+            f.to_bits(),
+            0x7fc0_0000u32 | ((expected_payload as u32) & 0x003f_ffff)
+        );
+
+        let mut ep_q: *mut std::ffi::c_char = std::ptr::null_mut();
+        let q = unsafe { __strtof128_nan(s.as_ptr(), &mut ep_q, stop) };
+        assert_eq!(unsafe { ep_q.offset_from(s.as_ptr()) }, expected_off);
+        assert_eq!(
+            q.to_bits(),
+            0x7fff_8000_0000_0000_0000_0000_0000_0000u128 | (expected_payload as u128),
+            "__strtof128_nan bits mismatch for {s:?}"
+        );
+    }
+
+    // Null endptr must still parse payload without crashing.
+    let q_null = unsafe {
+        __strtof128_nan(
+            c"0x55)".as_ptr(),
+            std::ptr::null_mut(),
+            b')' as std::ffi::c_char,
+        )
+    };
+    assert_eq!(
+        q_null.to_bits(),
+        0x7fff_8000_0000_0000_0000_0000_0000_0055u128
+    );
+}
+
+#[test]
+fn test_dl_find_object_null_rejected_and_self_resolves() {
+    use frankenlibc_abi::glibc_internal_abi::_dl_find_object;
+
+    #[repr(C)]
+    struct TestDlFindObject {
+        dlfo_flags: u64,
+        dlfo_map_start: *mut c_void,
+        dlfo_map_end: *mut c_void,
+        dlfo_link_map: *mut c_void,
+        dlfo_eh_frame: *mut c_void,
+        dlfo_sframe: *mut c_void,
+        __dlfo_reserved: [u64; 6],
+    }
+
+    let mut obj: TestDlFindObject = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { _dl_find_object(std::ptr::null_mut(), (&raw mut obj).cast()) },
+        -1
+    );
+    let self_addr = test_dl_find_object_null_rejected_and_self_resolves as *const () as *mut c_void;
+    assert_eq!(
+        unsafe { _dl_find_object(self_addr, std::ptr::null_mut()) },
+        -1
+    );
+    let rc = unsafe { _dl_find_object(self_addr, (&raw mut obj).cast()) };
+    assert_eq!(rc, 0, "_dl_find_object must resolve own code address");
+    assert!(
+        (obj.dlfo_map_start as usize) <= (self_addr as usize)
+            && (self_addr as usize) < (obj.dlfo_map_end as usize),
+        "returned [map_start, map_end) must contain queried address"
+    );
 }

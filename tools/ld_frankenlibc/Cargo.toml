@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "ld-frankenlibc"
+version = "0.1.0"
+edition = "2024"
+description = "Clean-room freestanding ELF64 PT_INTERP dynamic loader for standalone FrankenLibC processes (x86_64 and aarch64)."
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = false

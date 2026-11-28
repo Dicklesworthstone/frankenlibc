@@ -1873,11 +1873,9 @@ pub const SYS_TIMES: usize = 153;
 #[cfg(target_arch = "aarch64")]
 pub const SYS_VHANGUP: usize = 58;
 
-// Pidfd syscalls (kernel 5.3+, same on both architectures)
-#[cfg(target_arch = "x86_64")]
-pub const SYS_PIDFD_GETPID: usize = 438;
-#[cfg(target_arch = "aarch64")]
-pub const SYS_PIDFD_GETPID: usize = 438;
+// Note: Linux has no `pidfd_getpid` syscall (nr 438 is `SYS_PIDFD_GETFD`,
+// declared above). `sys_pidfd_getpid` reads `/proc/self/fdinfo/<pidfd>` via
+// raw openat/read/close syscalls, matching glibc 2.39+.
 
 // -------------------------------------------------------------------------
 // Error handling
@@ -8004,12 +8002,113 @@ pub unsafe fn sys_futimesat(dirfd: i32, pathname: *const u8, tv: *const u8) -> R
     syscall_result(ret).map(|_| ())
 }
 
-/// `pidfd_getpid(pidfd)` — get PID from pidfd (kernel 6.9+).
+/// `pidfd_getpid(pidfd)` — resolve the PID associated with a pidfd by reading
+/// `/proc/self/fdinfo/<pidfd>` via raw syscalls (matching glibc 2.39+ contract:
+/// returns `Err(EBADF)` for invalid or non-pidfd descriptors and `Err(ESRCH)`
+/// for reaped processes or PIDs outside the current PID namespace).
 #[inline]
 #[allow(unsafe_code)]
 pub fn sys_pidfd_getpid(pidfd: i32) -> Result<i32, i32> {
-    let ret = unsafe { raw::syscall1(SYS_PIDFD_GETPID, pidfd as usize) };
-    syscall_result(ret).map(|v| v as i32)
+    const O_RDONLY_CLOEXEC: i32 = 0x80000; // O_RDONLY (0) | O_CLOEXEC (0o2000000) on x86_64 & aarch64
+    const EBADF: i32 = 9;
+    const EINTR: i32 = 4;
+    const ENOENT: i32 = 2;
+    const ESRCH: i32 = 3;
+
+    if pidfd < 0 {
+        return Err(EBADF);
+    }
+
+    // Format "/proc/self/fdinfo/<pidfd>\0" on stack (max length: 18 + 10 + 1 = 29).
+    let mut path = [0u8; 40];
+    let prefix = b"/proc/self/fdinfo/";
+    path[..prefix.len()].copy_from_slice(prefix);
+    let mut pos = prefix.len();
+    let mut digits = [0u8; 12];
+    let mut dlen = 0usize;
+    let mut v = pidfd as u32;
+    if v == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while v > 0 {
+            digits[dlen] = b'0' + (v % 10) as u8;
+            v /= 10;
+            dlen += 1;
+        }
+    }
+    while dlen > 0 {
+        dlen -= 1;
+        path[pos] = digits[dlen];
+        pos += 1;
+    }
+    path[pos] = 0;
+
+    let info_fd = loop {
+        // SAFETY: `path` is NUL-terminated stack storage.
+        match unsafe { sys_openat(AT_FDCWD, path.as_ptr(), O_RDONLY_CLOEXEC, 0) } {
+            Ok(fd) => break fd,
+            Err(EINTR) => continue,
+            Err(ENOENT) => return Err(EBADF),
+            Err(e) => return Err(e),
+        }
+    };
+
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    let mut read_err: Option<i32> = None;
+    while total < buf.len() {
+        // SAFETY: `buf[total..]` is valid writable stack storage.
+        match unsafe { sys_read(info_fd, buf.as_mut_ptr().add(total), buf.len() - total) } {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(EINTR) => continue,
+            Err(e) => {
+                read_err = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = sys_close(info_fd);
+    if let Some(e) = read_err {
+        return Err(e);
+    }
+
+    for line in buf[..total].split(|&b| b == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"Pid:") {
+            let mut idx = 0usize;
+            while idx < rest.len() && (rest[idx] == b' ' || rest[idx] == b'\t') {
+                idx += 1;
+            }
+            let num = &rest[idx..];
+            if num.is_empty() {
+                return Err(EBADF);
+            }
+            let (neg, digits_slice) = if let Some(after) = num.strip_prefix(b"-") {
+                (true, after)
+            } else {
+                (false, num)
+            };
+            if digits_slice.is_empty() {
+                return Err(EBADF);
+            }
+            let mut acc: i64 = 0;
+            for &b in digits_slice {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                acc = acc.saturating_mul(10).saturating_add(i64::from(b - b'0'));
+            }
+            let pid = if neg { -acc } else { acc };
+            if pid <= 0 || pid > i64::from(i32::MAX) {
+                return Err(ESRCH);
+            }
+            return Ok(pid as i32);
+        }
+    }
+
+    // Open fd with no `Pid:` field in fdinfo is not a pidfd.
+    Err(EBADF)
 }
 
 /// `ioperm(from, num, turn_on)` — set I/O port permissions. x86_64 only.

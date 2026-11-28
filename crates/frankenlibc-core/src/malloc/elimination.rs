@@ -891,7 +891,7 @@ fn try_lock_no_poison<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 
 fn current_thread_tag() -> u64 {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if cfg!(feature = "owned-tls-cache") || crate::pthread::tls::native_threads_may_exist() {
+    if cfg!(feature = "owned-tls-cache") || crate::pthread::tls::native_threads_may_share_tls() {
         let tid = crate::syscall::raw_gettid_nocancel().max(1) as u64;
         return tid.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     }
@@ -904,7 +904,7 @@ fn allocate_thread_tag() -> u64 {
 
 fn slot_hint<const SLOTS: usize>() -> usize {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if cfg!(feature = "owned-tls-cache") || crate::pthread::tls::native_threads_may_exist() {
+    if cfg!(feature = "owned-tls-cache") || crate::pthread::tls::native_threads_may_share_tls() {
         return (crate::syscall::raw_gettid_nocancel().max(1) as usize) % SLOTS;
     }
     SLOT_HINT.with(|hint| hint.get() % SLOTS)
@@ -912,7 +912,7 @@ fn slot_hint<const SLOTS: usize>() -> usize {
 
 fn remember_next_slot<const SLOTS: usize>(next: usize) {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if cfg!(feature = "owned-tls-cache") || crate::pthread::tls::native_threads_may_exist() {
+    if cfg!(feature = "owned-tls-cache") || crate::pthread::tls::native_threads_may_share_tls() {
         return;
     }
     SLOT_HINT.with(|hint| hint.set(next % SLOTS));

@@ -2346,50 +2346,43 @@ static STD_STREAMS_INSTALLED: std::sync::atomic::AtomicBool =
 
 pub(crate) struct StdStreamLocksForkGuard {
     parent_tid: usize,
-    guards: [Option<crate::util::AbiReentrantMutexGuard<'static, RefCell<NativeFileLocked>>>;
-        STREAM_REGISTRY_CAPACITY],
 }
 
 impl StdStreamLocksForkGuard {
     pub(crate) unsafe fn adopt_in_fork_child(&mut self) {
-        for guard in self.guards.iter_mut().flatten() {
-            unsafe { guard.adopt_in_fork_child() };
-        }
-        // Also adopt any single-threaded explicit `flockfile` held by the
-        // forking thread across `fork()` (where `try_lock_std_stream_locks`
-        // skipped acquiring guards in the parent).
+        // Recover every quiescent public FILE lock in the child (rekeying locks
+        // held by the forking thread across `fork()`, releasing vanished-thread
+        // explicit `flockfile()` locks whose protected `RefCell` is quiescent,
+        // and leaving any inherited active `RefCell` borrow untouched).
         for lock in &STD_STREAM_LOCKS {
-            unsafe { lock.adopt_in_fork_child(self.parent_tid) };
+            unsafe {
+                lock.recover_in_fork_child(self.parent_tid, |state| state.try_borrow_mut().is_ok());
+            }
         }
         for slot_lock in &STATIC_SLOT_LOCKS[3..STREAM_REGISTRY_CAPACITY] {
             if let Some(lock) = slot_lock.get() {
-                unsafe { lock.adopt_in_fork_child(self.parent_tid) };
+                unsafe {
+                    lock.recover_in_fork_child(self.parent_tid, |state| {
+                        state.try_borrow_mut().is_ok()
+                    });
+                }
             }
         }
     }
 }
 
-/// Non-blocking acquisition of all active static stream locks (`0..256`) across
-/// multi-threaded `fork()`.
+/// Capture the forking thread's owner key for post-fork public FILE lock recovery.
+///
+/// Do NOT acquire `STD_STREAM_LOCKS` or `STATIC_SLOT_LOCKS` before `fork()`:
+/// another thread may hold explicit `flockfile(fp)` until after `fork()` returns
+/// (`test_fork_stream_lock`), which deadlocks `stdio_fork_prepare()`. Instead,
+/// `adopt_in_fork_child` and `NativeStreamRegistry::recover_file_locks_in_child`
+/// adopt caller-owned locks and reset quiescent vanished-thread locks in the child.
 pub(crate) fn try_lock_std_stream_locks(
-    single_threaded: bool,
+    _single_threaded: bool,
 ) -> Result<StdStreamLocksForkGuard, ()> {
     let parent_tid = crate::util::AbiReentrantMutex::<()>::current_owner_tid();
-    let mut guards = [const { None }; STREAM_REGISTRY_CAPACITY];
-    if single_threaded {
-        return Ok(StdStreamLocksForkGuard { parent_tid, guards });
-    }
-    for (slot, dst) in guards[..STD_STREAM_LOCKS.len()].iter_mut().enumerate() {
-        *dst = Some(STD_STREAM_LOCKS[slot].try_lock().ok_or(())?);
-    }
-    for (slot, dst) in guards.iter_mut().enumerate().skip(STD_STREAM_LOCKS.len()) {
-        if STATIC_SLOT_OCCUPIED[slot].load(Ordering::Acquire) != 0
-            && let Some(lock) = STATIC_SLOT_LOCKS[slot].get()
-        {
-            *dst = Some(lock.try_lock().ok_or(())?);
-        }
-    }
-    Ok(StdStreamLocksForkGuard { parent_tid, guards })
+    Ok(StdStreamLocksForkGuard { parent_tid })
 }
 
 /// Unregister a dynamic static slot (`3..STREAM_REGISTRY_CAPACITY`) in canonical

@@ -392,12 +392,21 @@ static void *reader(void *argument) {
   struct read_case *test = (struct read_case *)argument;
   test->tid = (int)syscall(SYS_gettid);
   if (test->socket_io) {
-    /* Native clone threads currently inherit the creator's thread pointer;
-     * owned-tls-cache does not create an independent TCB. This checks backend
-     * selection, not general native TLS safety. Keep the witness allocation-free. */
+    /* Both hosted and CLONE_SETTLS native threads own distinct TCBs
+     * (worker_tp != creator_tp). Distinguish the native ThreadHandle backend
+     * from glibc's TCB-embedded pthread_self() while keeping the witness
+     * allocation-free. */
+    uintptr_t worker_tp = (uintptr_t)__builtin_thread_pointer();
+    uintptr_t self_id = (uintptr_t)pthread_self();
+#if defined(__x86_64__)
+    int is_native = self_id != worker_tp;
+#else
+    int is_native = (worker_tp - self_id) >= 4096;
+#endif
     if (test->tid == test->creator_tid ||
         pthread_equal(pthread_self(), test->creator_thread) ||
-        (((uintptr_t)__builtin_thread_pointer() == test->creator_tp) != test->expect_native))
+        worker_tp == test->creator_tp ||
+        is_native != test->expect_native)
       fail("stdio cancellation: wrong thread backend", 89);
     memcpy(test->syscall_path, "/proc/", 6);
     ssize_t length = syscall(SYS_readlinkat, AT_FDCWD, "/proc/thread-self",

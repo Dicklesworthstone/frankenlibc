@@ -223,11 +223,12 @@ fn fuzz_zone(zone: &time::tz::Zone, epoch: i64) {
     let _ = zone.all_types();
     let local = t + i64::from(ty.utoff);
     let back = zone.local_to_utc(local, i32::from(ty.isdst));
-    let stable = [-86_400, 86_400]
-        .iter()
-        .all(|d| zone.lookup(t + d) == &ty);
+    let stable = [-86_400, 86_400].iter().all(|d| zone.lookup(t + d) == &ty);
     if stable {
         let shown = back + i64::from(zone.lookup(back).utoff);
-        assert_eq!(shown, local, "local_to_utc({local}) -> {back} shows {shown}; type {ty:?}");
+        assert_eq!(
+            shown, local,
+            "local_to_utc({local}) -> {back} shows {shown}; type {ty:?}"
+        );
     }
 }

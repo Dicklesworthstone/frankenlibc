@@ -15243,9 +15243,9 @@ fn run_impl_math_finite_alias_mapped_f64(func: &str, x: f64) -> Result<f64, Stri
         match func {
             "__acosl_finite" => frankenlibc_abi::math_abi::__acosl_finite(x),
             "__acoshl_finite" => frankenlibc_abi::math_abi::__acoshl_finite(x),
-            "__acosf128_finite" => frankenlibc_abi::math_abi::__acosf128_finite(x),
-            "__acoshf128_finite" => frankenlibc_abi::math_abi::__acoshf128_finite(x),
-            "__asinf128_finite" => frankenlibc_abi::math_abi::__asinf128_finite(x),
+            "__acosf128_finite" => frankenlibc_abi::math_abi::__acosf128_finite(x as f128) as f64,
+            "__acoshf128_finite" => frankenlibc_abi::math_abi::__acoshf128_finite(x as f128) as f64,
+            "__asinf128_finite" => frankenlibc_abi::math_abi::__asinf128_finite(x as f128) as f64,
             _ => return Err(format!("unsupported mapped finite alias: {func}")),
         }
     };
@@ -15431,7 +15431,9 @@ fn math_finite_special_wave03_classes(
             let actual = classify_math_finite_alias_f64(unsafe {
                 match func {
                     "__asinl_finite" => frankenlibc_abi::math_abi::__asinl_finite(x),
-                    "__atanhf128_finite" => frankenlibc_abi::math_abi::__atanhf128_finite(x),
+                    "__atanhf128_finite" => {
+                        frankenlibc_abi::math_abi::__atanhf128_finite(x as f128) as f64
+                    }
                     "__atanhl_finite" => frankenlibc_abi::math_abi::__atanhl_finite(x),
                     _ => unreachable!(),
                 }
@@ -15449,7 +15451,9 @@ fn math_finite_special_wave03_classes(
             // fixture values by value and are covered as FrankenLibC f64 mappings.
             let actual = classify_math_finite_alias_f64(unsafe {
                 match func {
-                    "__atan2f128_finite" => frankenlibc_abi::math_abi::__atan2f128_finite(y, x),
+                    "__atan2f128_finite" => {
+                        frankenlibc_abi::math_abi::__atan2f128_finite(y as f128, x as f128) as f64
+                    }
                     "__atan2l_finite" => frankenlibc_abi::math_abi::__atan2l_finite(y, x),
                     _ => unreachable!(),
                 }

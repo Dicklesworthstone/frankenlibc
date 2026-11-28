@@ -583,7 +583,7 @@ unsafe fn protocol_record_matches(record: *mut Protoent, expected: &Snap) -> boo
 
 unsafe extern "C" fn protocol_native_worker(argument: *mut c_void) -> *mut c_void {
     if frankenlibc_core::pthread::thread::current_thread_handle().is_none() {
-        return 1usize as *mut c_void;
+        return std::ptr::dangling_mut::<c_void>();
     }
     // SAFETY: the creator retains this context and expected records through join.
     // Avoid allocating test-side scratch through the creator's host TLS.

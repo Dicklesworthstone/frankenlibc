@@ -1078,6 +1078,208 @@ pub fn x87_to_binary128(bytes: &[u8; 10]) -> u128 {
     sign | (exp_field << 112) | fraction
 }
 
+/// binary128 bits to x87 80-bit extended under explicit IEEE-754 rounding mode
+/// (`0 = FE_TONEAREST`, `1 = FE_DOWNWARD`, `2 = FE_UPWARD`, `3 = FE_TOWARDZERO`).
+///
+/// Returns `(bytes, inexact, overflow, underflow, invalid)` so callers
+/// implementing C23 narrowing operations (`f64x*f128`) can honor directed
+/// rounding and raise the exact IEEE-754 exceptions on the binary128 → x87
+/// narrowing step (including `invalid` when an sNaN operand is quieted).
+pub fn binary128_to_x87_rounded(bits: u128, rm: u32) -> ([u8; 10], bool, bool, bool, bool) {
+    let sign = (bits >> 127) as u16;
+    let magnitude = bits & !(1u128 << 127);
+    let exp_field = (magnitude >> 112) as u16;
+    let frac112 = magnitude & ((1u128 << 112) - 1);
+    let (exp, frac63, inexact, overflow, underflow, invalid) = if exp_field == 0x7fff {
+        if frac112 == 0 {
+            (0x7fff, 0u64, false, false, false, false)
+        } else {
+            // Quiet sNaNs unconditionally while preserving top payload bits.
+            let is_snan = (frac112 & (1u128 << 111)) == 0;
+            let payload = ((frac112 >> 49) as u64) | (1u64 << 62);
+            (0x7fff, payload, false, false, false, is_snan)
+        }
+    } else {
+        let mut q = magnitude >> 49;
+        let rem = magnitude & ((1u128 << 49) - 1);
+        let half = 1u128 << 48;
+        let inexact = rem != 0;
+        let round_up = match rm {
+            1 => inexact && sign == 1, // FE_DOWNWARD
+            2 => inexact && sign == 0, // FE_UPWARD
+            3 => false,                // FE_TOWARDZERO
+            _ => rem > half || (rem == half && (q & 1) == 1),
+        };
+        if round_up {
+            q += 1;
+        }
+        let exp = (q >> 63) as u16;
+        let frac63 = (q & ((1u128 << 63) - 1)) as u64;
+        let overflow = exp == 0x7fff;
+        // IEEE-754 §7.5 tininess-after-rounding (x86_64/x87 standard):
+        // when exp_field == 0 and rounding is inexact, underflow is raised unless
+        // the unbounded-exponent 64-bit significand rounding already reaches 2^-16382.
+        let carries_unbounded = match rm {
+            1 => sign == 1 && magnitude > ((1u128 << 112) - (1u128 << 48)),
+            2 => sign == 0 && magnitude > ((1u128 << 112) - (1u128 << 48)),
+            3 => false,
+            _ => magnitude >= ((1u128 << 112) - (1u128 << 47)),
+        };
+        let underflow = exp_field == 0 && inexact && !carries_unbounded;
+        (exp, frac63, inexact || overflow, overflow, underflow, false)
+    };
+    // The explicit integer bit: set for normals, infinities and NaNs.
+    let int_bit = if exp == 0 { 0 } else { 1u64 << 63 };
+    let mut out = [0u8; 10];
+    out[..8].copy_from_slice(&(int_bit | frac63).to_le_bytes());
+    out[8..].copy_from_slice(&((sign << 15) | exp).to_le_bytes());
+    (out, inexact, overflow, underflow, invalid)
+}
+
+/// Narrow binary128 bits to IEEE-754 binary32 or binary64 under explicit
+/// rounding mode (`0 = FE_TONEAREST`, `1 = FE_DOWNWARD`, `2 = FE_UPWARD`,
+/// `3 = FE_TOWARDZERO`), returning `(bits, inexact, overflow, underflow, invalid)`.
+/// Uses IEEE-754 §7.5 tininess-after-rounding (matching x86_64 SSE / aarch64).
+fn binary128_to_ieee_narrow(
+    bits: u128,
+    rm: u32,
+    exp_bits: u32,
+    frac_bits: u32,
+) -> (u64, bool, bool, bool, bool) {
+    let exp_max = (1i32 << exp_bits) - 1;
+    let bias = exp_max >> 1;
+    let min_normal_exp = 1 - bias;
+    let max_normal_exp = bias;
+    let sign = ((bits >> 127) & 1) as u64;
+    let sign_shift = exp_bits + frac_bits;
+    let exp_field = ((bits >> 112) & 0x7fff) as u32;
+    let frac112 = bits & ((1u128 << 112) - 1);
+
+    if exp_field == 0x7fff {
+        if frac112 == 0 {
+            return (
+                (sign << sign_shift) | ((exp_max as u64) << frac_bits),
+                false,
+                false,
+                false,
+                false,
+            );
+        }
+        let is_snan = (frac112 & (1u128 << 111)) == 0;
+        let qbit = 1u64 << (frac_bits - 1);
+        let payload = ((frac112 >> (112 - frac_bits)) as u64) | qbit;
+        return (
+            (sign << sign_shift) | ((exp_max as u64) << frac_bits) | payload,
+            false,
+            false,
+            false,
+            is_snan,
+        );
+    }
+    if exp_field == 0 && frac112 == 0 {
+        return (sign << sign_shift, false, false, false, false);
+    }
+
+    let (unbiased_exp, sig113) = if exp_field != 0 {
+        (exp_field as i32 - 16_383, (1u128 << 112) | frac112)
+    } else {
+        let shift = frac112.leading_zeros() as i32 - 15;
+        (1 - 16_383 - shift, frac112 << (shift as u32))
+    };
+
+    // Unbounded-exponent rounding: gives the exact normal result AND the
+    // IEEE-754 §7.5 tininess-after-rounding predicate for subnormals.
+    let drop = 112 - frac_bits;
+    let u_q = sig113 >> drop;
+    let u_rem = sig113 & ((1u128 << drop) - 1);
+    let u_half = 1u128 << (drop - 1);
+    let u_inexact = u_rem != 0;
+    let u_round_up = match rm {
+        1 => u_inexact && sign == 1,
+        2 => u_inexact && sign == 0,
+        3 => false,
+        _ => u_rem > u_half || (u_rem == u_half && (u_q & 1) == 1),
+    };
+    let mut u_q_rounded = u_q + u128::from(u_round_up);
+    let mut u_exp = unbiased_exp;
+    if u_q_rounded == (1u128 << (frac_bits + 1)) {
+        u_q_rounded >>= 1;
+        u_exp += 1;
+    }
+
+    if u_exp > max_normal_exp {
+        let to_inf = match rm {
+            1 => sign == 1,
+            2 => sign == 0,
+            3 => false,
+            _ => true,
+        };
+        let out = if to_inf {
+            (sign << sign_shift) | ((exp_max as u64) << frac_bits)
+        } else {
+            (sign << sign_shift) | (((exp_max - 1) as u64) << frac_bits) | ((1u64 << frac_bits) - 1)
+        };
+        return (out, true, true, false, false);
+    }
+
+    if unbiased_exp >= min_normal_exp {
+        let biased_exp = (u_exp + bias) as u64;
+        let frac = (u_q_rounded as u64) & ((1u64 << frac_bits) - 1);
+        let out = (sign << sign_shift) | (biased_exp << frac_bits) | frac;
+        return (out, u_inexact, false, false, false);
+    }
+
+    // Subnormal destination range (`unbiased_exp < min_normal_exp`).
+    let shift = (min_normal_exp - unbiased_exp) as u32;
+    let total_drop = drop + shift;
+    let (q_sub, sub_inexact) = if total_drop > 113 {
+        let round_up = match rm {
+            1 => sign == 1,
+            2 => sign == 0,
+            _ => false,
+        };
+        (u64::from(round_up), true)
+    } else {
+        let (q_raw, rem) = if total_drop == 113 {
+            (0u128, sig113)
+        } else {
+            (sig113 >> total_drop, sig113 & ((1u128 << total_drop) - 1))
+        };
+        let half = 1u128 << (total_drop - 1);
+        let inexact = rem != 0;
+        let round_up = match rm {
+            1 => inexact && sign == 1,
+            2 => inexact && sign == 0,
+            3 => false,
+            _ => rem > half || (rem == half && (q_raw & 1) == 1),
+        };
+        ((q_raw as u64) + u64::from(round_up), inexact)
+    };
+    let out = (sign << sign_shift) | q_sub;
+    let underflow = u_exp < min_normal_exp && sub_inexact;
+    (out, sub_inexact, false, underflow, false)
+}
+
+/// binary128 bits to IEEE-754 binary64 (`f64`) under explicit rounding mode.
+/// Returns `(value, inexact, overflow, underflow, invalid)`.
+pub fn binary128_to_f64_rounded(bits: u128, rm: u32) -> (f64, bool, bool, bool, bool) {
+    let (out, inexact, overflow, underflow, invalid) = binary128_to_ieee_narrow(bits, rm, 11, 52);
+    (f64::from_bits(out), inexact, overflow, underflow, invalid)
+}
+
+/// binary128 bits to IEEE-754 binary32 (`f32`) under explicit rounding mode.
+/// Returns `(value, inexact, overflow, underflow, invalid)`.
+pub fn binary128_to_f32_rounded(bits: u128, rm: u32) -> (f32, bool, bool, bool, bool) {
+    let (out, inexact, overflow, underflow, invalid) = binary128_to_ieee_narrow(bits, rm, 8, 23);
+    (
+        f32::from_bits(out as u32),
+        inexact,
+        overflow,
+        underflow,
+        invalid,
+    )
+}
+
 /// binary128 bits to x87 80-bit extended, rounded to nearest-even.
 ///
 /// The inverse of [`x87_to_binary128`] wherever that one is defined, and the
@@ -1086,34 +1288,9 @@ pub fn x87_to_binary128(bytes: &[u8; 10]) -> u128 {
 /// narrows (112 to 63 bits): `exponent:fraction` rounded as one integer lets a
 /// carry out of the fraction bump the exponent -- into the next binade, from
 /// subnormal to normal, or to infinity. NaNs keep their top payload bits and
-/// stay NaNs (quiet bit set if truncation would empty the payload).
+/// are unconditionally quieted (bit 62 set).
 pub fn binary128_to_x87(bits: u128) -> [u8; 10] {
-    let sign = (bits >> 127) as u16;
-    let magnitude = bits & !(1u128 << 127);
-    let exp_field = (magnitude >> 112) as u16;
-    let frac112 = magnitude & ((1u128 << 112) - 1);
-    let (exp, frac63) = if exp_field == 0x7fff {
-        if frac112 == 0 {
-            (0x7fff, 0u64)
-        } else {
-            let payload = (frac112 >> 49) as u64;
-            (0x7fff, if payload == 0 { 1u64 << 62 } else { payload })
-        }
-    } else {
-        let mut q = magnitude >> 49;
-        let rem = magnitude & ((1u128 << 49) - 1);
-        let half = 1u128 << 48;
-        if rem > half || (rem == half && q & 1 == 1) {
-            q += 1;
-        }
-        ((q >> 63) as u16, (q & ((1u128 << 63) - 1)) as u64)
-    };
-    // The explicit integer bit: set for normals, infinities and NaNs.
-    let int_bit = if exp == 0 { 0 } else { 1u64 << 63 };
-    let mut out = [0u8; 10];
-    out[..8].copy_from_slice(&(int_bit | frac63).to_le_bytes());
-    out[8..].copy_from_slice(&((sign << 15) | exp).to_le_bytes());
-    out
+    binary128_to_x87_rounded(bits, 0).0
 }
 
 /// Correctly-rounded x87 80-bit extended for the hexadecimal value
@@ -2957,6 +3134,75 @@ mod tests {
             binary128_to_x87(nan),
             x87_enc(false, 0x7fff, (1u64 << 63) | (1u64 << 62))
         );
+        // Signaling NaN sets `invalid = true` and quiets the NaN; quiet NaN does not.
+        let (_, inx, ovf, unf, inv) = binary128_to_x87_rounded(nan, 0);
+        assert!((inx, ovf, unf, inv) == (false, false, false, true));
+        let qnan = (0x7fffu128 << 112) | (1u128 << 111) | 1;
+        let (_, inx, ovf, unf, inv) = binary128_to_x87_rounded(qnan, 0);
+        assert!((inx, ovf, unf, inv) == (false, false, false, false));
+    }
+
+    #[test]
+    fn binary128_to_f64_and_f32_rounded_modes_and_tininess_after_rounding() {
+        // Normal rounding across all 4 IEEE rounding modes (1.0 + 1 bit below f64/f32 lsb).
+        let one = 0x3fffu128 << 112;
+        let tiny_above_one = one | 1;
+        let (v, inx, ovf, unf, inv) = binary128_to_f64_rounded(tiny_above_one, 0);
+        assert_eq!(
+            (v.to_bits(), inx, ovf, unf, inv),
+            (1.0f64.to_bits(), true, false, false, false)
+        );
+        let (v, inx, ovf, unf, inv) = binary128_to_f64_rounded(tiny_above_one, 2); // FE_UPWARD
+        assert_eq!(
+            (v.to_bits(), inx, ovf, unf, inv),
+            (1.0f64.to_bits() + 1, true, false, false, false)
+        );
+        let (v32, inx, ovf, unf, inv) = binary128_to_f32_rounded(tiny_above_one, 2); // FE_UPWARD
+        assert_eq!(
+            (v32.to_bits(), inx, ovf, unf, inv),
+            (1.0f32.to_bits() + 1, true, false, false, false)
+        );
+        // Directed overflow stays finite MAX with overflow=true, inexact=true.
+        let big = 0x4fffu128 << 112; // 2^4096
+        let (v, inx, ovf, unf, inv) = binary128_to_f64_rounded(big, 3); // FE_TOWARDZERO
+        assert_eq!(
+            (v.to_bits(), inx, ovf, unf, inv),
+            (f64::MAX.to_bits(), true, true, false, false)
+        );
+        let (v, inx, ovf, unf, inv) = binary128_to_f64_rounded(big, 0); // FE_TONEAREST
+        assert_eq!(
+            (v.to_bits(), inx, ovf, unf, inv),
+            (f64::INFINITY.to_bits(), true, true, false, false)
+        );
+        let (v32, inx, ovf, unf, inv) = binary128_to_f32_rounded(big, 1); // FE_DOWNWARD on +big -> f32::MAX
+        assert_eq!(
+            (v32.to_bits(), inx, ovf, unf, inv),
+            (f32::MAX.to_bits(), true, true, false, false)
+        );
+        // IEEE-754 §7.5 tininess AFTER rounding: just below f64 MIN_POSITIVE
+        // (2^-1022 - 2^-1076) rounds to MIN_POSITIVE under FE_TONEAREST -> NO underflow!
+        let just_below_f64_min = ((16383u128 - 1023) << 112) | ((1u128 << 112) - 1);
+        let (v, inx, ovf, unf, inv) = binary128_to_f64_rounded(just_below_f64_min, 0);
+        assert_eq!(v.to_bits(), f64::MIN_POSITIVE.to_bits());
+        assert_eq!((inx, ovf, unf, inv), (true, false, false, false));
+        // Under FE_TOWARDZERO the same value stays subnormal -> underflow = true.
+        let (v_rz, inx_rz, ovf_rz, unf_rz, inv_rz) =
+            binary128_to_f64_rounded(just_below_f64_min, 3);
+        assert_eq!(v_rz.to_bits(), (1u64 << 52) - 1);
+        assert_eq!((inx_rz, ovf_rz, unf_rz, inv_rz), (true, false, true, false));
+        // Exact subnormal raises NO underflow and NO inexact.
+        let exact_sub = (16383u128 - 1074) << 112; // f64 smallest subnormal 2^-1074
+        let (v, inx, ovf, unf, inv) = binary128_to_f64_rounded(exact_sub, 0);
+        assert_eq!(
+            (v.to_bits(), inx, ovf, unf, inv),
+            (1u64, false, false, false, false)
+        );
+        // sNaN raises invalid and quiets.
+        let snan = (0x7fffu128 << 112) | 0x123;
+        let (q64, inx64, ovf64, unf64, inv64) = binary128_to_f64_rounded(snan, 0);
+        assert!(q64.is_nan());
+        assert_eq!((q64.to_bits() >> 51) & 1, 1);
+        assert_eq!((inx64, ovf64, unf64, inv64), (false, false, false, true));
     }
 
     /// Every class maps through the one expression: the boundary encodings are

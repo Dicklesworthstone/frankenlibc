@@ -920,3 +920,201 @@ fn closure_gate_rejects_ephemeral_data_tmp_receipt_and_companion_gates_pass() {
         "{undated_report}"
     );
 }
+
+#[test]
+fn cross_section_anti_drift_rejects_all_five_contradiction_classes() {
+    let _guard = lock_gate_mutex();
+    let root = workspace_root();
+    let readme_src = std::fs::read_to_string(root.join("README.md")).unwrap();
+    let agents_src = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
+
+    // 1. Stale C integration fixture count in README prose
+    let bad_fixture = readme_src.replace(
+        "138 source fixtures at this snapshot",
+        "107 source fixtures at this snapshot",
+    );
+    assert_ne!(bad_fixture, readme_src);
+    let f_fixture = unique_temp_path("docs-drift-fixture-count.md");
+    std::fs::write(&f_fixture, bad_fixture).unwrap();
+    let out = run_gate_with_env(&[("FLC_DOCS_SEMANTIC_README", &f_fixture)]);
+    let rep = parse_stdout_report(&out);
+    assert!(!out.status.success(), "{rep}");
+    assert_eq!(
+        rep["checks"]["cross_section_doc_consistency"].as_str(),
+        Some("fail")
+    );
+    assert_log_contains_failure_signature(&root, "stale_integration_fixture_count");
+
+    // 2. Stale owned_unwind_abi.rs size (~3 KB vs ~164 KB)
+    let bad_unwind = readme_src.replace(
+        "| `owned_unwind_abi.rs` | ~164 KB |",
+        "| `owned_unwind_abi.rs` | ~3 KB |",
+    );
+    assert_ne!(bad_unwind, readme_src);
+    let f_unwind = unique_temp_path("docs-drift-unwind-size.md");
+    std::fs::write(&f_unwind, bad_unwind).unwrap();
+    let out = run_gate_with_env(&[("FLC_DOCS_SEMANTIC_README", &f_unwind)]);
+    let rep = parse_stdout_report(&out);
+    assert!(!out.status.success(), "{rep}");
+    assert_eq!(
+        rep["checks"]["cross_section_doc_consistency"].as_str(),
+        Some("fail")
+    );
+    assert_log_contains_failure_signature(&root, "stale_module_size_claim");
+
+    // 3. Stale AGENTS.md core unsafe allow attribute count
+    let bad_agents = agents_src.replace(
+        "`417` `#[allow(unsafe_code)]`",
+        "`406` `#[allow(unsafe_code)]`",
+    );
+    assert_ne!(bad_agents, agents_src);
+    let f_agents = unique_temp_path("docs-drift-agents-unsafe.md");
+    std::fs::write(&f_agents, bad_agents).unwrap();
+    let out = run_gate_with_env(&[("FLC_DOCS_SEMANTIC_AGENTS", &f_agents)]);
+    let rep = parse_stdout_report(&out);
+    assert!(!out.status.success(), "{rep}");
+    assert_eq!(
+        rep["checks"]["core_unsafe_allow_budget"].as_str(),
+        Some("fail")
+    );
+    assert_log_contains_failure_signature(&root, "agents_core_unsafe_drift");
+
+    // 4. False "**Never** for function calls" claim on `libc` crate row
+    let bad_libc = readme_src.replace(
+        "| `libc` | C ABI type definitions",
+        "| `libc` | **Never** for function calls; C ABI type definitions",
+    );
+    assert_ne!(bad_libc, readme_src);
+    let f_libc = unique_temp_path("docs-drift-libc-never.md");
+    std::fs::write(&f_libc, bad_libc).unwrap();
+    let out = run_gate_with_env(&[("FLC_DOCS_SEMANTIC_README", &f_libc)]);
+    let rep = parse_stdout_report(&out);
+    assert!(!out.status.success(), "{rep}");
+    assert_eq!(
+        rep["checks"]["cross_section_doc_consistency"].as_str(),
+        Some("fail")
+    );
+    assert_log_contains_failure_signature(&root, "false_never_libc_call_claim");
+
+    // 5. Stale "small static bump arena" bootstrap prose
+    let bad_bump = readme_src.replace(
+        "lazy `PROT_NONE` + `MAP_NORESERVE` bump arena",
+        "small static bump arena",
+    );
+    assert_ne!(bad_bump, readme_src);
+    let f_bump = unique_temp_path("docs-drift-bump-arena.md");
+    std::fs::write(&f_bump, bad_bump).unwrap();
+    let out = run_gate_with_env(&[("FLC_DOCS_SEMANTIC_README", &f_bump)]);
+    let rep = parse_stdout_report(&out);
+    assert!(!out.status.success(), "{rep}");
+    assert_eq!(
+        rep["checks"]["cross_section_doc_consistency"].as_str(),
+        Some("fail")
+    );
+    assert_log_contains_failure_signature(&root, "stale_bump_arena_prose");
+
+    // 6. Deleted claim anchors and unbolded wording must still fail closed (no silent bypass)
+    let missing_agents = agents_src.replace(
+        "`417` `#[allow(unsafe_code)]` / `#![allow(unsafe_code)]` attributes across `11`",
+        "unsafe attributes removed",
+    );
+    assert_ne!(missing_agents, agents_src);
+    let f_missing_agents = unique_temp_path("docs-drift-missing-agents.md");
+    std::fs::write(&f_missing_agents, missing_agents).unwrap();
+    let out = run_gate_with_env(&[("FLC_DOCS_SEMANTIC_AGENTS", &f_missing_agents)]);
+    let rep = parse_stdout_report(&out);
+    assert!(!out.status.success(), "{rep}");
+    assert_eq!(
+        rep["checks"]["core_unsafe_allow_budget"].as_str(),
+        Some("fail")
+    );
+    assert_log_contains_failure_signature(&root, "agents_core_unsafe_drift");
+
+    let unbolded_libc = readme_src.replace(
+        "| `libc` | C ABI type definitions",
+        "| `libc` | Never for function calls; C ABI type definitions",
+    );
+    assert_ne!(unbolded_libc, readme_src);
+    let f_unbolded_libc = unique_temp_path("docs-drift-unbolded-libc.md");
+    std::fs::write(&f_unbolded_libc, unbolded_libc).unwrap();
+    let out = run_gate_with_env(&[("FLC_DOCS_SEMANTIC_README", &f_unbolded_libc)]);
+    let rep = parse_stdout_report(&out);
+    assert!(!out.status.success(), "{rep}");
+    assert_eq!(
+        rep["checks"]["cross_section_doc_consistency"].as_str(),
+        Some("fail")
+    );
+    assert_log_contains_failure_signature(&root, "false_never_libc_call_claim");
+
+    let missing_unwind = readme_src.replace(
+        "| `owned_unwind_abi.rs` | ~164 KB |",
+        "| `owned_unwind_abi.rs` | size omitted |",
+    );
+    assert_ne!(missing_unwind, readme_src);
+    let f_missing_unwind = unique_temp_path("docs-drift-missing-unwind.md");
+    std::fs::write(&f_missing_unwind, missing_unwind).unwrap();
+    let out = run_gate_with_env(&[("FLC_DOCS_SEMANTIC_README", &f_missing_unwind)]);
+    let rep = parse_stdout_report(&out);
+    assert!(!out.status.success(), "{rep}");
+    assert_eq!(
+        rep["checks"]["cross_section_doc_consistency"].as_str(),
+        Some("fail")
+    );
+    assert_log_contains_failure_signature(&root, "stale_module_size_claim");
+}
+
+#[test]
+fn release_gate_rejects_unexecuted_feature_parity_claims() {
+    let root = workspace_root();
+    let script = root.join("scripts/check_release_gate.sh");
+    let fp_src = std::fs::read_to_string(root.join("FEATURE_PARITY.md")).unwrap();
+
+    // Positive control: current FEATURE_PARITY.md must pass the release gate cleanly.
+    let ok_out = Command::new("bash")
+        .arg(&script)
+        .current_dir(&root)
+        .output()
+        .expect("run scripts/check_release_gate.sh");
+    assert!(
+        ok_out.status.success(),
+        "check_release_gate.sh failed on live FEATURE_PARITY.md:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+
+    // Negative controls: unexecuted disclaimers without an open BLOCKED(bug-id)
+    // must fail closed.
+    for (tag, line) in [
+        (
+            "pending",
+            "- Synthetic feature: candidate execution remains pending after executor loss.\n",
+        ),
+        (
+            "uncompiled",
+            "- Synthetic feature: candidate regressions remain uncompiled.\n",
+        ),
+        (
+            "unresolved",
+            "- Synthetic feature: crash attribution remains unresolved.\n",
+        ),
+    ] {
+        let mutated = format!("{fp_src}\n{line}");
+        let tmp = unique_temp_path(&format!("release-gate-fp-{tag}.md"));
+        std::fs::write(&tmp, mutated).unwrap();
+        let neg_out = Command::new("bash")
+            .arg(&script)
+            .env("FLC_RELEASE_GATE_FEATURE_PARITY", &tmp)
+            .current_dir(&root)
+            .output()
+            .expect("run scripts/check_release_gate.sh negative control");
+        assert!(
+            !neg_out.status.success(),
+            "check_release_gate.sh unexpectedly accepted {tag} unexecuted claim"
+        );
+        let stderr = String::from_utf8_lossy(&neg_out.stderr);
+        assert!(
+            stderr.contains("lacks open BLOCKED(bug-id)"),
+            "missing failure diagnostic for {tag}: {stderr}"
+        );
+    }
+}

@@ -7,8 +7,7 @@
 #[path = "../src/util.rs"]
 mod util;
 
-static OPERATIONS: util::AbiReentrantMutex<(), true> =
-    util::AbiReentrantMutex::new_kernel_tid(());
+static OPERATIONS: util::AbiReentrantMutex<(), true> = util::AbiReentrantMutex::new_kernel_tid(());
 
 #[path = "../src/dlfcn_search.rs"]
 mod search;

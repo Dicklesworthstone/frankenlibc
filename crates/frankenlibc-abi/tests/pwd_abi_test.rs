@@ -79,25 +79,52 @@ fn with_missing_gshadow_file(f: impl FnOnce()) {
     }
 }
 
-fn with_passwd_file(content: &[u8], f: impl FnOnce()) {
-    let _guard = PASSWD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = temp_passwd_path();
-    std::fs::write(&path, content).expect("write temp passwd");
-    // SAFETY: Serialized by PASSWD_ENV_LOCK — only one test thread at a time.
-    unsafe { std::env::set_var("FRANKENLIBC_PASSWD_PATH", &path) };
-    f();
-    // SAFETY: Same as above.
-    unsafe { std::env::remove_var("FRANKENLIBC_PASSWD_PATH") };
-    let _ = std::fs::remove_file(&path);
+fn temp_nsswitch_files_only_path() -> std::path::PathBuf {
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "frankenlibc-pwd-nsswitch-{}-{seq}.conf",
+        std::process::id()
+    ))
 }
 
 fn with_passwd_path(path: &std::path::Path, f: impl FnOnce()) {
     let _guard = PASSWD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Isolate passwd NSS dispatch to `files` so host `/etc/nsswitch.conf` entries
+    // like `passwd: files systemd` cannot synthesize `root` (uid 0) when the
+    // fixture omits it or tests a missing backing file.
+    let nss_path = temp_nsswitch_files_only_path();
+    std::fs::write(&nss_path, b"passwd: files\n").expect("write temp nsswitch.conf");
+    let prev_nss = std::env::var_os("FRANKENLIBC_NSSWITCH_CONF");
+    // SAFETY: Serialized by PASSWD_ENV_LOCK — only one test thread at a time.
+    unsafe {
+        std::env::set_var("FRANKENLIBC_PASSWD_PATH", path);
+        std::env::set_var("FRANKENLIBC_NSSWITCH_CONF", &nss_path);
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     // SAFETY: Serialized by PASSWD_ENV_LOCK.
-    unsafe { std::env::set_var("FRANKENLIBC_PASSWD_PATH", path) };
-    f();
-    // SAFETY: Serialized by PASSWD_ENV_LOCK.
-    unsafe { std::env::remove_var("FRANKENLIBC_PASSWD_PATH") };
+    unsafe {
+        std::env::remove_var("FRANKENLIBC_PASSWD_PATH");
+        match prev_nss {
+            Some(prev) => std::env::set_var("FRANKENLIBC_NSSWITCH_CONF", prev),
+            None => std::env::remove_var("FRANKENLIBC_NSSWITCH_CONF"),
+        }
+    }
+    let _ = std::fs::remove_file(&nss_path);
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+fn with_passwd_file(content: &[u8], f: impl FnOnce()) {
+    let path = temp_passwd_path();
+    std::fs::write(&path, content).expect("write temp passwd");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_passwd_path(&path, f);
+    }));
+    let _ = std::fs::remove_file(&path);
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 const FIXTURE: &[u8] =
@@ -201,7 +228,7 @@ fn identity_native_tls_preserves_records_and_pending_enumeration() {
     }
     unsafe extern "C" fn enumerate(argument: *mut c_void) -> *mut c_void {
         if frankenlibc_core::pthread::thread::current_thread_handle().is_none() {
-            return 1usize as *mut c_void;
+            return std::ptr::dangling_mut::<c_void>();
         }
         // SAFETY: the creator supplies four live address values through join.
         // Every native result is inspected before this worker's TLS teardown.
@@ -484,7 +511,7 @@ fn identity_native_tls_reentrant_lookups_ignore_creator_borrows() {
     configure_native_identity_sources();
     unsafe extern "C" fn worker(_: *mut c_void) -> *mut c_void {
         if frankenlibc_core::pthread::thread::current_thread_handle().is_none() {
-            return 1usize as *mut c_void;
+            return std::ptr::dangling_mut::<c_void>();
         }
         for database in 0..4 {
             for _ in 0..2 {
@@ -517,7 +544,7 @@ fn identity_native_tls_preserves_pending_records_across_fork() {
     }
     configure_native_identity_sources();
     fn consume_pending_and_tail(addresses: &[usize; 4]) -> usize {
-        for database in 0..4 {
+        for (database, &expected_addr) in addresses.iter().enumerate() {
             if identity_reentrant(database, None, 512, Some(b"worker")) != (0, true) {
                 return 20 + database;
             }
@@ -526,7 +553,7 @@ fn identity_native_tls_preserves_pending_records_across_fork() {
                 // results must still use the pre-fork caller's storage.
                 for (index, name) in [b"creator".as_slice(), b"worker"].into_iter().enumerate() {
                     let record = unsafe { identity_next(database) };
-                    if record as usize != addresses[database]
+                    if record as usize != expected_addr
                         || !unsafe { identity_record_named(record, name) }
                     {
                         return 30 + 2 * database + index;
@@ -534,7 +561,7 @@ fn identity_native_tls_preserves_pending_records_across_fork() {
                 }
             } else {
                 let record = unsafe { frankenlibc_abi::pwd_abi::getsgnam(c"worker".as_ptr()) };
-                if record as usize != addresses[database]
+                if record as usize != expected_addr
                     || !unsafe { identity_record_named(record, b"worker") }
                 {
                     return 36;
@@ -548,7 +575,7 @@ fn identity_native_tls_preserves_pending_records_across_fork() {
     }
     unsafe extern "C" fn worker(_: *mut c_void) -> *mut c_void {
         if frankenlibc_core::pthread::thread::current_thread_handle().is_none() {
-            return 1usize as *mut c_void;
+            return std::ptr::dangling_mut::<c_void>();
         }
         let mut addresses = [0usize; 4];
         for (database, address) in addresses.iter_mut().enumerate() {

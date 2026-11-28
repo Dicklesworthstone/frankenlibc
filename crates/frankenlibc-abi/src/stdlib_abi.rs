@@ -4513,8 +4513,9 @@ pub unsafe extern "C" fn reallocarray(ptr: *mut c_void, nmemb: usize, size: usiz
 /// with overflow check. On success writes the new pointer through
 /// `*ptr` and returns 0; on failure returns a positive errno value
 /// (EINVAL/EOVERFLOW/ENOMEM) without setting the global errno or
-/// modifying `*ptr`. `size == 0` is invalid; `num == 0` frees the
-/// existing allocation and stores NULL. Distinct from POSIX
+/// modifying `*ptr`. Per NetBSD/libbsd `reallocarr(3)`, when either
+/// `num == 0` or `size == 0`, the existing allocation is freed, `*ptr`
+/// is set to NULL, and 0 is returned. Distinct from POSIX
 /// `reallocarray` which returns the new pointer or NULL via the global
 /// errno.
 ///
@@ -4528,25 +4529,28 @@ pub unsafe extern "C" fn reallocarr(ptr: *mut *mut c_void, num: usize, size: usi
     if ptr.is_null() {
         return libc::EINVAL;
     }
-    if size == 0 {
-        return libc::EINVAL;
-    }
     let total = match num.checked_mul(size) {
         Some(t) => t,
         None => return libc::EOVERFLOW,
     };
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
     if total == 0 {
-        // NetBSD reallocarr(ptr, 0, size) frees the existing allocation
-        // and sets *ptr to NULL when size is non-zero.
+        // NetBSD/libbsd reallocarr(ptr, num, size): if num == 0 || size == 0,
+        // free any existing allocation, store NULL, and return 0 without
+        // modifying global errno.
         let cur = unsafe { *ptr };
         if !cur.is_null() {
             unsafe { crate::malloc_abi::free(cur) };
         }
-        unsafe { *ptr = ptr::null_mut() };
+        unsafe {
+            *ptr = ptr::null_mut();
+            set_abi_errno(saved_errno);
+        }
         return 0;
     }
     let cur = unsafe { *ptr };
     let new_ptr = unsafe { crate::malloc_abi::realloc(cur, total) };
+    unsafe { set_abi_errno(saved_errno) };
     if new_ptr.is_null() {
         return libc::ENOMEM;
     }
@@ -6888,17 +6892,55 @@ pub unsafe extern "C-unwind" fn gets(s: *mut c_char) -> *mut c_char {
     if s.is_null() {
         return ptr::null_mut();
     }
+    let hardened_limit =
+        if !runtime_policy::strict_passthrough_active() && runtime_policy::mode().heals_enabled() {
+            crate::string_abi::known_remaining_for_write(s as usize, usize::MAX)
+        } else {
+            None
+        };
+    if hardened_limit == Some(0) {
+        frankenlibc_membrane::heal::global_healing_policy().record(
+            "stdio",
+            "gets",
+            &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                requested: 1,
+                clamped: 0,
+            },
+            frankenlibc_membrane::heal::RepairLogContext::new(0, Some(s as usize)),
+        );
+        return ptr::null_mut();
+    }
+    let caller = core::intrinsics::return_address() as usize;
+    let stdin_stream = crate::stdio_abi::active_stdin_stream();
+    let _lock = unsafe { crate::stdio_abi::StdioLockGuard::acquire(stdin_stream) };
     let mut i = 0usize;
     loop {
-        let mut ch: u8 = 0;
-        let n = unsafe { crate::unistd_abi::read_cp(0, &mut ch as *mut u8 as *mut c_void, 1) };
-        if n <= 0 {
-            if i == 0 {
+        let ch = unsafe { crate::stdio_abi::fgetc_unlocked_for_caller(stdin_stream, caller) };
+        if ch == -1 {
+            let at_eof = unsafe { crate::stdio_abi::feof_unlocked(stdin_stream) } != 0;
+            let failed = unsafe { crate::stdio_abi::ferror_unlocked(stdin_stream) } != 0;
+            let err = unsafe { *crate::errno_abi::__errno_location() };
+            if i == 0 || (failed && !at_eof && err != libc::EAGAIN) {
                 return ptr::null_mut();
             }
             break;
         }
-        if ch == b'\n' {
+        if ch == b'\n' as c_int {
+            break;
+        }
+        if let Some(rem) = hardened_limit
+            && i.saturating_add(1) >= rem
+        {
+            let _ = unsafe { crate::stdio_abi::ungetc_without_lock(ch, stdin_stream) };
+            frankenlibc_membrane::heal::global_healing_policy().record(
+                "stdio",
+                "gets",
+                &frankenlibc_membrane::heal::HealingAction::TruncateWithNull {
+                    requested: i.saturating_add(2),
+                    truncated: i,
+                },
+                frankenlibc_membrane::heal::RepairLogContext::new(0, Some(s as usize)),
+            );
             break;
         }
         unsafe { *s.add(i) = ch as c_char };
@@ -6920,16 +6962,45 @@ pub unsafe extern "C" fn tmpnam_r(s: *mut c_char) -> *mut c_char {
     let cnt = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = format!("/tmp/tmp{pid:06}{cnt:06}\0");
     let name_bytes = name.as_bytes();
-    if name_bytes.len() > 20 {
-        // Truncate to L_tmpnam
-        unsafe {
-            std::ptr::copy_nonoverlapping(name_bytes.as_ptr(), s as *mut u8, 20);
-            *s.add(19) = 0;
+    let max_len = name_bytes.len().min(20);
+    let cap =
+        if !runtime_policy::strict_passthrough_active() && runtime_policy::mode().heals_enabled() {
+            match crate::string_abi::known_remaining_for_write(s as usize, max_len) {
+                Some(rem) if rem < max_len => {
+                    if rem == 0 {
+                        frankenlibc_membrane::heal::global_healing_policy().record(
+                            "stdio",
+                            "tmpnam_r",
+                            &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                                requested: max_len,
+                                clamped: 0,
+                            },
+                            frankenlibc_membrane::heal::RepairLogContext::new(0, Some(s as usize)),
+                        );
+                        return ptr::null_mut();
+                    }
+                    frankenlibc_membrane::heal::global_healing_policy().record(
+                        "stdio",
+                        "tmpnam_r",
+                        &frankenlibc_membrane::heal::HealingAction::TruncateWithNull {
+                            requested: max_len,
+                            truncated: rem - 1,
+                        },
+                        frankenlibc_membrane::heal::RepairLogContext::new(0, Some(s as usize)),
+                    );
+                    rem
+                }
+                _ => max_len,
+            }
+        } else {
+            max_len
+        };
+    let copy_len = (cap - 1).min(name_bytes.len().saturating_sub(1));
+    unsafe {
+        if copy_len > 0 {
+            std::ptr::copy_nonoverlapping(name_bytes.as_ptr(), s as *mut u8, copy_len);
         }
-    } else {
-        unsafe {
-            std::ptr::copy_nonoverlapping(name_bytes.as_ptr(), s as *mut u8, name_bytes.len());
-        }
+        *s.add(copy_len) = 0;
     }
     s
 }
@@ -7126,6 +7197,114 @@ pub unsafe extern "C" fn strtoull_l(
 // __assert* — assertion failure handlers (assert.h)
 // ===========================================================================
 
+/// Fixed stack buffer for assertion formatting — guarantees zero heap
+/// allocations so `__assert_fail` / `__assert_perror_fail` remain safe under
+/// OOM, heap corruption, or allocator-internal invariant failures.
+struct AssertStackBuf {
+    buf: [u8; 1024],
+    len: usize,
+}
+
+impl AssertStackBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; 1024],
+            len: 0,
+        }
+    }
+
+    fn push_bytes(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let avail = self.buf.len().saturating_sub(self.len);
+            if avail == 0 {
+                self.write_to_stderr();
+                self.len = 0;
+                continue;
+            }
+            let take = bytes.len().min(avail);
+            self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+            bytes = &bytes[take..];
+        }
+    }
+
+    fn push_u32(&mut self, mut n: u32) {
+        let mut digits = [0u8; 10];
+        let mut pos = digits.len();
+        if n == 0 {
+            pos -= 1;
+            digits[pos] = b'0';
+        } else {
+            while n > 0 {
+                pos -= 1;
+                digits[pos] = b'0' + (n % 10) as u8;
+                n /= 10;
+            }
+        }
+        self.push_bytes(&digits[pos..]);
+    }
+
+    unsafe fn push_bounded_cstr(&mut self, ptr: *const c_char, fallback: &[u8]) {
+        if ptr.is_null() {
+            self.push_bytes(fallback);
+            return;
+        }
+        let (len, terminated) = unsafe { scan_c_string(ptr, known_remaining(ptr as usize)) };
+        if !terminated {
+            self.push_bytes(fallback);
+            return;
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+        self.push_bytes(bytes);
+    }
+
+    fn push_program_prefix(&mut self) {
+        let prog = crate::startup_abi::program_invocation_short_name
+            .load(std::sync::atomic::Ordering::Acquire);
+        if prog.is_null() {
+            return;
+        }
+        let (len, terminated) = unsafe { scan_c_string(prog, known_remaining(prog as usize)) };
+        if terminated && len > 0 {
+            let bytes = unsafe { core::slice::from_raw_parts(prog as *const u8, len) };
+            self.push_bytes(bytes);
+            self.push_bytes(b": ");
+        }
+    }
+
+    fn push_i32(&mut self, n: i32) {
+        if n < 0 {
+            self.push_bytes(b"-");
+        }
+        self.push_u32(n.unsigned_abs());
+    }
+
+    fn write_to_stderr(&self) {
+        let mut written = 0usize;
+        let mut eintr_retries = 0u32;
+        while written < self.len {
+            // SAFETY: `self.buf[written..self.len]` is valid initialized stack memory.
+            match unsafe {
+                frankenlibc_core::syscall::sys_write(
+                    libc::STDERR_FILENO,
+                    self.buf.as_ptr().add(written),
+                    self.len - written,
+                )
+            } {
+                Ok(0) => break,
+                Ok(n) => {
+                    written += n;
+                    eintr_retries = 0;
+                }
+                Err(libc::EINTR) if eintr_retries < 8 => {
+                    eintr_retries += 1;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
 /// `__assert_fail` — called by assert() macro on failure.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __assert_fail(
@@ -7134,45 +7313,20 @@ pub unsafe extern "C" fn __assert_fail(
     line: c_uint,
     function: *const c_char,
 ) -> ! {
-    let a = if assertion.is_null() {
-        "??".to_string()
-    } else {
-        let (len, terminated) =
-            unsafe { scan_c_string(assertion, known_remaining(assertion as usize)) };
-        if !terminated {
-            "??".to_string()
-        } else {
-            let bytes = unsafe { std::slice::from_raw_parts(assertion as *const u8, len) };
-            String::from_utf8_lossy(bytes).into_owned()
-        }
-    };
-    let f = if file.is_null() {
-        "??".to_string()
-    } else {
-        let (len, terminated) = unsafe { scan_c_string(file, known_remaining(file as usize)) };
-        if !terminated {
-            "??".to_string()
-        } else {
-            let bytes = unsafe { std::slice::from_raw_parts(file as *const u8, len) };
-            String::from_utf8_lossy(bytes).into_owned()
-        }
-    };
-    let func = if function.is_null() {
-        "??".to_string()
-    } else {
-        let (len, terminated) =
-            unsafe { scan_c_string(function, known_remaining(function as usize)) };
-        if !terminated {
-            "??".to_string()
-        } else {
-            let bytes = unsafe { std::slice::from_raw_parts(function as *const u8, len) };
-            String::from_utf8_lossy(bytes).into_owned()
-        }
-    };
-    let msg = format!("{}: {}: {}: Assertion `{}' failed.\n", f, line, func, a);
-    unsafe {
-        crate::unistd_abi::sys_write_fd(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
+    let mut out = AssertStackBuf::new();
+    out.push_program_prefix();
+    unsafe { out.push_bounded_cstr(file, b"??") };
+    out.push_bytes(b":");
+    out.push_u32(line);
+    out.push_bytes(b": ");
+    if !function.is_null() {
+        unsafe { out.push_bounded_cstr(function, b"??") };
+        out.push_bytes(b": ");
     }
+    out.push_bytes(b"Assertion `");
+    unsafe { out.push_bounded_cstr(assertion, b"??") };
+    out.push_bytes(b"' failed.\n");
+    out.write_to_stderr();
     std::process::abort();
 }
 
@@ -7185,32 +7339,26 @@ pub unsafe extern "C" fn __assert_perror_fail(
     function: *const c_char,
 ) -> ! {
     // Mirror __assert_fail's hardening: bound every string pointer through
-    // scan_c_string + known_remaining so a caller that passes a non-NUL-
-    // terminated pointer cannot walk arbitrary process memory here. Without
-    // this guard, CStr::from_ptr walks unbounded — an info-leak / segfault
-    // vector reachable from the libc.so boundary. (bd-9bijw)
-    fn read_bounded(ptr: *const c_char) -> String {
-        if ptr.is_null() {
-            return "??".to_string();
-        }
-        let (len, terminated) = unsafe { scan_c_string(ptr, known_remaining(ptr as usize)) };
-        if !terminated {
-            return "??".to_string();
-        }
-        let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
-        String::from_utf8_lossy(bytes).into_owned()
+    // scan_c_string + known_remaining without heap allocation. (bd-9bijw)
+    let mut out = AssertStackBuf::new();
+    out.push_program_prefix();
+    unsafe { out.push_bounded_cstr(file, b"??") };
+    out.push_bytes(b":");
+    out.push_u32(line);
+    out.push_bytes(b": ");
+    if !function.is_null() {
+        unsafe { out.push_bounded_cstr(function, b"??") };
+        out.push_bytes(b": ");
     }
-    let f = read_bounded(file);
-    let func = read_bounded(function);
-    let msg = std::io::Error::from_raw_os_error(errnum);
-    let msg_str = format!("{f}: {line}: {func}: Unexpected error: {msg}.\n");
-    unsafe {
-        crate::unistd_abi::sys_write_fd(
-            libc::STDERR_FILENO,
-            msg_str.as_ptr().cast(),
-            msg_str.len(),
-        );
+    out.push_bytes(b"Unexpected error: ");
+    let msg = frankenlibc_core::errno::strerror_message(errnum);
+    out.push_bytes(msg.as_bytes());
+    if msg == "Unknown error" {
+        out.push_bytes(b" ");
+        out.push_i32(errnum);
     }
+    out.push_bytes(b".\n");
+    out.write_to_stderr();
     std::process::abort();
 }
 
@@ -7236,6 +7384,29 @@ pub unsafe extern "C" fn __cxa_at_quick_exit(func: Option<unsafe extern "C" fn()
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __xpg_strerror_r(errnum: c_int, buf: *mut c_char, buflen: usize) -> c_int {
     if buf.is_null() || buflen == 0 {
+        return libc::ERANGE;
+    }
+    let buflen =
+        if !runtime_policy::strict_passthrough_active() && runtime_policy::mode().heals_enabled() {
+            match crate::string_abi::known_remaining_for_write(buf as usize, buflen) {
+                Some(rem) if rem < buflen => {
+                    frankenlibc_membrane::heal::global_healing_policy().record(
+                        "string",
+                        "__xpg_strerror_r",
+                        &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                            requested: buflen,
+                            clamped: rem,
+                        },
+                        frankenlibc_membrane::heal::RepairLogContext::new(0, Some(buf as usize)),
+                    );
+                    rem
+                }
+                _ => buflen,
+            }
+        } else {
+            buflen
+        };
+    if buflen == 0 {
         return libc::ERANGE;
     }
     let (msg, unknown_errno) = crate::string_abi::rendered_strerror_message(errnum);
@@ -7943,7 +8114,6 @@ pub unsafe extern "C" fn fcvt_r(
 }
 
 // Quad-precision stubs (use f64 on platforms without __float128 support)
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 /// `qecvt`/`qfcvt`/`qgcvt` on targets where `long double` is not x87.
 ///
 /// Only x86-64 passes a `long double` in a stack slot the shim can point at. On

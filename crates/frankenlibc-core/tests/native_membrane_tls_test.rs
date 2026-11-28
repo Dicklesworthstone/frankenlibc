@@ -65,8 +65,7 @@ unsafe extern "C" fn native_probe(arg: usize) -> usize {
             cache_checks |= 1 << 3;
         }
         let nested_is_fresh = with_tls_cache(|nested| {
-            std::ptr::from_mut(nested) as usize != cache_address
-                && nested.lookup(MARKER).is_none()
+            std::ptr::from_mut(nested) as usize != cache_address && nested.lookup(MARKER).is_none()
         });
         if nested_is_fresh {
             cache_checks |= 1 << 4;
@@ -195,7 +194,11 @@ fn run_child() {
     let freed_a = pipeline_a.free(allocation_a);
     let freed_b = pipeline_b.free(allocation_b);
 
-    assert_eq!(joined, Ok(EXPECTED_NATIVE_CHECKS), "native cache/EBR checks");
+    assert_eq!(
+        joined,
+        Ok(EXPECTED_NATIVE_CHECKS),
+        "native cache/EBR checks"
+    );
     assert_eq!(borrowed_before, cached_before.is_some());
     assert_eq!(borrowed_after, borrowed_before, "in-flight cache changed");
     assert_eq!(
@@ -203,18 +206,26 @@ fn run_child() {
         "native validation replaced the creator's cached EBR registration"
     );
     assert_eq!(creator_after.pinned_threads, 0);
-    assert_eq!(native_after.active_threads, 0, "native EBR registration leaked");
+    assert_eq!(
+        native_after.active_threads, 0,
+        "native EBR registration leaked"
+    );
     assert_eq!(native_after.pinned_threads, 0);
     assert_eq!(cached_after, None, "post-clone hit query used compiler TLS");
-    assert!(creator_cache_is_fresh, "creator reused its dormant TLS cache");
-    assert!(local_insert_works, "temporary cache lost its local insertion");
+    assert!(
+        creator_cache_is_fresh,
+        "creator reused its dormant TLS cache"
+    );
+    assert!(
+        local_insert_works,
+        "temporary cache lost its local insertion"
+    );
     assert!(next_cache_is_fresh, "temporary cache escaped its closure");
     assert!(parent_validated_owned);
     assert_eq!(native_after_parent.active_threads, 0);
     assert_eq!(native_after_parent.pinned_threads, 0);
     assert_eq!(
-        creator_after_parent.active_threads,
-        creator_before.active_threads,
+        creator_after_parent.active_threads, creator_before.active_threads,
         "post-clone creator validation replaced its dormant registration"
     );
     assert_eq!(freed_a, FreeResult::Freed);

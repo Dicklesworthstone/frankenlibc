@@ -382,7 +382,7 @@ fn stdio_native_tls_preserves_the_creators_returned_buffers() {
         // SAFETY: the creator owns this live memory stream until join returns.
         let line = unsafe { fgetln(stream, &mut length) };
         if line.is_null() || length != 6 {
-            return 1usize as *mut c_void;
+            return std::ptr::dangling_mut::<c_void>();
         }
         // SAFETY: fgetln returned a buffer containing `length` readable bytes.
         if unsafe { std::slice::from_raw_parts(line.cast::<u8>(), length) } != b"child\n" {
@@ -460,7 +460,7 @@ fn stdio_native_tls_reads_ignore_the_creators_borrowed_caches() {
         let inputs = unsafe { &*argument.cast::<Inputs>() };
         unsafe {
             if fgetc(inputs.memory) != b'm' as c_int {
-                return 1usize as *mut c_void;
+                return std::ptr::dangling_mut::<c_void>();
             }
             let mut memory_tail = [0u8; 6];
             if fread(memory_tail.as_mut_ptr().cast(), 1, 6, inputs.memory) != 6
@@ -547,7 +547,7 @@ fn stdio_native_tls_wide_scope_isolated_across_first_clone_and_unwind() {
         let streams = unsafe { &*argument.cast::<ChildStreams>() };
         unsafe {
             if fputc(b'X' as c_int, streams.byte) != b'X' as c_int || fwide(streams.byte, 0) >= 0 {
-                return 1usize as *mut c_void;
+                return std::ptr::dangling_mut::<c_void>();
             }
             // A native child must start outside its creator's bridge scope.
             // This wide stream makes inherited depth observable: it would

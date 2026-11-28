@@ -344,6 +344,25 @@ fn every_proof_obligation_is_discharged_or_honestly_deferred() -> TestResult {
                         .is_some_and(|command| !command.trim().is_empty()),
                     "{id} discharged obligations need a verification command"
                 );
+                let mechanized = obligation["mechanized_proof"]["artifacts"]
+                    .as_array()
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("{id} discharged obligation requires mechanized_proof.artifacts"),
+                        )
+                    })?;
+                assert!(
+                    !mechanized.is_empty(),
+                    "{id} discharged obligation must pin >= 1 committed mechanized artifact"
+                );
+                for art in mechanized {
+                    let rel = art["path"].as_str().unwrap_or_default();
+                    assert!(
+                        workspace_relative_path(&root, rel)?.is_file(),
+                        "{id} mechanized artifact missing on disk: {rel}"
+                    );
+                }
             }
             _ => unreachable!("allowed_statuses was checked above"),
         }
@@ -354,10 +373,13 @@ fn every_proof_obligation_is_discharged_or_honestly_deferred() -> TestResult {
         obligations.len(),
         "every obligation must have an explicit final disposition"
     );
-    assert_eq!(
-        deferred,
-        obligations.len(),
-        "bd-e4phe.1 selected conservative deferral until machine-checked artifacts exist"
+    assert!(
+        discharged >= 4,
+        "core safety obligations (PO-09, PO-22, PO-23, PO-24) must be discharged with committed mechanized artifacts"
+    );
+    assert!(
+        deferred > 0,
+        "unmechanized obligations must remain honestly deferred"
     );
     Ok(())
 }

@@ -161,10 +161,17 @@ static void lifecycle_destructor(void *pointer) {
 static void *lifecycle_worker(void *unused) {
     (void)unused;
     if (active_case->caches) {
-        /* Native clones currently inherit the creator's hardware TLS; a
-         * provider check alone cannot prove that requested backend ran. */
-        int inherited = (uintptr_t)__builtin_thread_pointer() == cache_creator_tp;
-        if (inherited != cache_expect_native) {
+        /* Both hosted and CLONE_SETTLS native threads own distinct TCBs
+         * (worker_tp != creator_tp). Distinguish the native ThreadHandle
+         * backend from glibc's TCB-embedded pthread_self(). */
+        uintptr_t worker_tp = (uintptr_t)__builtin_thread_pointer();
+        uintptr_t self_id = (uintptr_t)pthread_self();
+#if defined(__x86_64__)
+        int is_native = self_id != worker_tp;
+#else
+        int is_native = (worker_tp - self_id) >= 4096;
+#endif
+        if (worker_tp == cache_creator_tp || is_native != cache_expect_native) {
             static const char message[] = "FAIL: cache thread backend mismatch\n";
             (void)write(STDERR_FILENO, message, sizeof(message) - 1);
             _Exit(86);

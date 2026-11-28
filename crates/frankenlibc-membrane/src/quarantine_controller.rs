@@ -76,19 +76,37 @@ impl ContentionSignal {
     }
 
     /// Called when a free operation begins.
+    #[inline]
     pub fn free_begin(&self) {
-        let previous = self
-            .concurrent_frees
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
-                Some(x.saturating_add(1))
-            })
-            .unwrap_or_else(|x| x);
-        let current = previous.saturating_add(1);
-        self.peak_concurrent.fetch_max(current, Ordering::Relaxed);
+        let cur = self.concurrent_frees.load(Ordering::Relaxed);
+        let current = if cur < u32::MAX - 4096 {
+            self.concurrent_frees
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1)
+        } else {
+            self.concurrent_frees
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
+                    Some(x.saturating_add(1))
+                })
+                .unwrap_or_else(|x| x)
+                .saturating_add(1)
+        };
+        if current > self.peak_concurrent.load(Ordering::Relaxed) {
+            self.peak_concurrent.fetch_max(current, Ordering::Relaxed);
+        }
     }
 
     /// Called when a free operation ends.
+    #[inline]
     pub fn free_end(&self) {
+        let cur = self.concurrent_frees.load(Ordering::Relaxed);
+        if cur == 0 {
+            return;
+        }
+        if cur > 1 && cur < u32::MAX - 4096 {
+            self.concurrent_frees.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
         let _ = self
             .concurrent_frees
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
@@ -230,8 +248,43 @@ impl QuarantineController {
         false
     }
 
+    /// Record `count` consecutive healthy (`was_quarantine_hit = false`) frees
+    /// with identical `latency_ns`, advancing every crossed `EPOCH_INTERVAL`
+    /// boundary identically to `count` calls to [`Self::record_free`].
+    pub fn record_healthy_batch(&mut self, mut count: u64, latency_ns: u64) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let mut updated = false;
+        while count > 0 {
+            let remaining_in_epoch = EPOCH_INTERVAL.saturating_sub(self.frees_this_epoch).max(1);
+            let step = count.min(remaining_in_epoch);
+            let fill = (step as usize).min(LATENCY_WINDOW);
+            if fill == LATENCY_WINDOW {
+                self.latencies.fill(latency_ns);
+                self.latency_pos = (self.latency_pos + (step as usize)) % LATENCY_WINDOW;
+                self.latency_count = LATENCY_WINDOW;
+            } else {
+                for _ in 0..fill {
+                    self.latencies[self.latency_pos] = latency_ns;
+                    self.latency_pos = (self.latency_pos + 1) % LATENCY_WINDOW;
+                }
+                self.latency_count = (self.latency_count + fill).min(LATENCY_WINDOW);
+            }
+            self.frees_this_epoch = self.frees_this_epoch.saturating_add(step);
+            self.total_attempts = self.total_attempts.saturating_add(step);
+            count -= step;
+            if self.frees_this_epoch >= EPOCH_INTERVAL {
+                self.update_epoch();
+                updated = true;
+            }
+        }
+        updated
+    }
+
     /// Epoch update: adjust depth using primal-dual optimization.
     fn update_epoch(&mut self) {
+        let _floating_environment = crate::runtime_math::FloatingEnvironmentGuard::enter();
         self.epochs += 1;
         let contention = CONTENTION.read_and_reset_peak() as f64;
 

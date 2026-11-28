@@ -547,7 +547,14 @@ pub unsafe extern "C" fn __isoc23_wcstoimax(
     base: c_int,
 ) -> i64 {
     // SAFETY: Linux LP64 intmax_t and long share the return ABI; wide pointer layout is unchanged.
-    unsafe { crate::wchar_abi::wcstol_with_binary_prefix(nptr, endptr, base, true) }
+    unsafe {
+        crate::wchar_abi::wcstol_with_binary_prefix(
+            nptr.cast::<libc::wchar_t>(),
+            endptr.cast::<*mut libc::wchar_t>(),
+            base,
+            true,
+        )
+    }
 }
 
 /// `__isoc23_wcstoumax` — C23 alias for wcstoumax.
@@ -558,7 +565,14 @@ pub unsafe extern "C" fn __isoc23_wcstoumax(
     base: c_int,
 ) -> u64 {
     // SAFETY: Linux LP64 uintmax_t and unsigned long share the return ABI and pointer contract.
-    unsafe { crate::wchar_abi::wcstoul_with_binary_prefix(nptr, endptr, base, true) }
+    unsafe {
+        crate::wchar_abi::wcstoul_with_binary_prefix(
+            nptr.cast::<libc::wchar_t>(),
+            endptr.cast::<*mut libc::wchar_t>(),
+            base,
+            true,
+        )
+    }
 }
 
 /// `__isoc23_wcstol_l` — explicit LC_CTYPE with C23 binary-prefix syntax.
@@ -570,7 +584,15 @@ pub unsafe extern "C" fn __isoc23_wcstol_l(
     locale: *mut c_void,
 ) -> c_long {
     // SAFETY: preserve the wide-string, endptr and explicit-locale contracts.
-    unsafe { crate::wchar_abi::wcstol_l_with_binary_prefix(nptr, endptr, base, locale, true) }
+    unsafe {
+        crate::wchar_abi::wcstol_l_with_binary_prefix(
+            nptr.cast::<libc::wchar_t>(),
+            endptr.cast::<*mut libc::wchar_t>(),
+            base,
+            locale,
+            true,
+        )
+    }
 }
 
 /// `__isoc23_wcstoul_l` — unsigned explicit-locale C23 conversion.
@@ -582,7 +604,15 @@ pub unsafe extern "C" fn __isoc23_wcstoul_l(
     locale: *mut c_void,
 ) -> c_ulong {
     // SAFETY: preserve the wide-string, endptr and explicit-locale contracts.
-    unsafe { crate::wchar_abi::wcstoul_l_with_binary_prefix(nptr, endptr, base, locale, true) }
+    unsafe {
+        crate::wchar_abi::wcstoul_l_with_binary_prefix(
+            nptr.cast::<libc::wchar_t>(),
+            endptr.cast::<*mut libc::wchar_t>(),
+            base,
+            locale,
+            true,
+        )
+    }
 }
 
 /// `__isoc23_wcstoll_l` — signed long-long explicit-locale C23 conversion.

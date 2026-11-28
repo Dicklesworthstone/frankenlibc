@@ -2104,9 +2104,6 @@ pub unsafe extern "C" fn xdr_pmaplist(xdrs: *mut c_void, rp: *mut c_void) -> c_i
             return XDR_FALSE;
         }
         if more == 0 {
-            unsafe {
-                *cursor = std::ptr::null_mut();
-            }
             return XDR_TRUE;
         }
         if unsafe {
@@ -2120,17 +2117,10 @@ pub unsafe extern "C" fn xdr_pmaplist(xdrs: *mut c_void, rp: *mut c_void) -> c_i
         {
             return XDR_FALSE;
         }
-        // xdr_reference allocates `sizeof(PmapList)` (40) but xdr_pmap
-        // only initializes the first 32 (pm_prog..pm_port). Explicitly
-        // null pml_next so the next iteration's `(*cursor).is_null()`
-        // peek and the tail-of-list `*cursor = null` write target
-        // initialized memory.
+        // Newly allocated nodes from `xdr_reference` are already zeroed by
+        // `calloc`; do not overwrite `pml_next` on caller-preallocated decode
+        // chains (matching glibc `sunrpc/pmap_prot2.c`).
         unsafe {
-            if op == XDR_DECODE {
-                (**cursor).pml_next = std::ptr::null_mut();
-            }
-            // ENCODE must retain the caller's next link and serialize the
-            // complete list, including lists returned by pmap_getmaps.
             cursor = &mut (**cursor).pml_next as *mut *mut PmapList;
         }
     }

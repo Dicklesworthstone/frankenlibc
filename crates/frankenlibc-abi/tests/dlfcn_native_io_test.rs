@@ -869,9 +869,15 @@ fn process_protocol(api: Api, got: bool) {
     // all children are reaped and all returned pointers have been checked.
     let (function, dynamic, run): (Function, Dynamic, Run) = unsafe {
         (
-            std::mem::transmute(api.symbol(handle, c"process_function")),
-            std::mem::transmute(api.symbol(handle, c"process_dynamic")),
-            std::mem::transmute(api.symbol(handle, c"process_spawn_protocol")),
+            std::mem::transmute::<*mut libc::c_void, Function>(
+                api.symbol(handle, c"process_function"),
+            ),
+            std::mem::transmute::<*mut libc::c_void, Dynamic>(
+                api.symbol(handle, c"process_dynamic"),
+            ),
+            std::mem::transmute::<*mut libc::c_void, Run>(
+                api.symbol(handle, c"process_spawn_protocol"),
+            ),
         )
     };
     for (index, (name, version, native)) in process_symbols().into_iter().enumerate() {

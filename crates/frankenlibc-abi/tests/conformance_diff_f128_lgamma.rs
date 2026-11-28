@@ -244,7 +244,12 @@ fn lgammaf128_r_matches_glibc_across_all_regions_and_signs() {
             let expected = unsafe { host(x, &mut host_sign) };
             let mut fl_sign = 0;
             let actual = unsafe { ma::lgammaf128_r(x, &mut fl_sign) };
-            assert_eq!(fl_sign, host_sign, "rm={rm:#x} sign at x={:#034x}", x.to_bits());
+            assert_eq!(
+                fl_sign,
+                host_sign,
+                "rm={rm:#x} sign at x={:#034x}",
+                x.to_bits()
+            );
             let diff = actual.to_bits().abs_diff(expected.to_bits());
             assert!(
                 diff <= 1,

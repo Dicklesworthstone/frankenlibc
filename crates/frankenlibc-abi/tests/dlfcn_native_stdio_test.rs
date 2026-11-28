@@ -362,37 +362,41 @@ int scan_values(unsigned route) {
     return 0;
 }
 
-/* These expectations were observed through the exact GNU symbol for each
-   route. A new glibc version does not change legacy/C99 %i into C23 %i. */
+/* These expectations match GNU glibc 2.43 (BZ#12701: bare 0x/0b prefixes
+   without a following digit are matching failures even when width-bounded,
+   while still consuming the prefix bytes from the stream). A new glibc
+   version does not change legacy/C99 %i into C23 %i. */
 int scan_dialects(unsigned route, int kind) {
     EXPECT(route < 6 && kind >= 0 && kind <= 2, 1);
     struct Case {
         const char *text, *string_format, *stream_format;
+        int legacy_ok, c23_ok;
         int legacy_value, c23_value, legacy_count, c23_count;
     };
     static const struct Case cases[] = {
-        {"0b101!", "%i%n%c", "%i%n", 0, 5, 1, 5},
-        {"-0B101!", "%i%n%c", "%i%n", 0, -5, 2, 6},
-        {"+0b101!", "%i%n%c", "%i%n", 0, 5, 2, 6},
-        {"0b!", "%i%n%c", "%i%n", 0, 0, 1, 2},
-        {"0b2!", "%i%n%c", "%i%n", 0, 0, 1, 2},
-        {"0b", "%i%n%c", "%i%n", 0, 0, 1, 2},
-        {"0b101!", "%1i%n%c", "%1i%n", 0, 0, 1, 1},
-        {"0b101!", "%2i%n%c", "%2i%n", 0, 0, 1, 2},
-        {"0b101!", "%3i%n%c", "%3i%n", 0, 1, 1, 3},
-        {"-0b1!", "%3i%n%c", "%3i%n", 0, 0, 2, 3},
-        {"-0b1!", "%4i%n%c", "%4i%n", 0, -1, 2, 4},
-        {"0x!", "%i%n%c", "%i%n", 0, 0, 2, 2},
-        {"0x", "%i%n%c", "%i%n", 0, 0, 2, 2},
-        {"-0X!", "%i%n%c", "%i%n", 0, 0, 3, 3},
-        {"0x1!", "%1i%n%c", "%1i%n", 0, 0, 1, 1},
-        {"0x1!", "%2i%n%c", "%2i%n", 0, 0, 2, 2},
-        {"09!", "%i%n%c", "%i%n", 0, 0, 1, 1},
-        {"123!", "%i%n%c", "%i%n", 123, 123, 3, 3}
+        {"0b101!", "%i%n%c", "%i%n", 1, 1, 0, 5, 1, 5},
+        {"-0B101!", "%i%n%c", "%i%n", 1, 1, 0, -5, 2, 6},
+        {"+0b101!", "%i%n%c", "%i%n", 1, 1, 0, 5, 2, 6},
+        {"0b!", "%i%n%c", "%i%n", 1, 0, 0, 0, 1, 2},
+        {"0b2!", "%i%n%c", "%i%n", 1, 0, 0, 0, 1, 2},
+        {"0b", "%i%n%c", "%i%n", 1, 0, 0, 0, 1, 2},
+        {"0b101!", "%1i%n%c", "%1i%n", 1, 1, 0, 0, 1, 1},
+        {"0b101!", "%2i%n%c", "%2i%n", 1, 0, 0, 0, 1, 2},
+        {"0b101!", "%3i%n%c", "%3i%n", 1, 1, 0, 1, 1, 3},
+        {"-0b1!", "%3i%n%c", "%3i%n", 1, 0, 0, 0, 2, 3},
+        {"-0b1!", "%4i%n%c", "%4i%n", 1, 1, 0, -1, 2, 4},
+        {"0x!", "%i%n%c", "%i%n", 0, 0, 0, 0, 2, 2},
+        {"0x", "%i%n%c", "%i%n", 0, 0, 0, 0, 2, 2},
+        {"-0X!", "%i%n%c", "%i%n", 0, 0, 0, 0, 3, 3},
+        {"0x1!", "%1i%n%c", "%1i%n", 1, 1, 0, 0, 1, 1},
+        {"0x1!", "%2i%n%c", "%2i%n", 0, 0, 0, 0, 2, 2},
+        {"09!", "%i%n%c", "%i%n", 1, 1, 0, 0, 1, 1},
+        {"123!", "%i%n%c", "%i%n", 1, 1, 123, 123, 3, 3}
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
         const struct Case *c = &cases[i];
         int value = 917, consumed = -1, result, tail;
+        int wanted_ok = route >= 4 ? c->c23_ok : c->legacy_ok;
         int wanted_value = route >= 4 ? c->c23_value : c->legacy_value;
         int wanted_count = route >= 4 ? c->c23_count : c->legacy_count;
         int wanted_tail = c->text[wanted_count] ? c->text[wanted_count] : EOF;
@@ -400,6 +404,10 @@ int scan_dialects(unsigned route, int kind) {
             char next = '?';
             result = string_scanners[route](c->text, c->string_format,
                                             &value, &consumed, &next);
+            if (!wanted_ok) {
+                EXPECT(result == 0 && value == 917 && consumed == -1 && next == '?', 100 + (int)i);
+                continue;
+            }
             EXPECT(result == (wanted_tail == EOF ? 1 : 2), 100 + (int)i);
             tail = next == '?' && wanted_tail == EOF ? EOF : (unsigned char)next;
         } else {
@@ -412,9 +420,14 @@ int scan_dialects(unsigned route, int kind) {
                 result = input_scanners[route](c->stream_format, &value, &consumed);
                 stdin = saved;
             }
-            EXPECT(result == 1 && ftello(s) == wanted_count, 300 + (int)i);
+            EXPECT(result == (wanted_ok ? 1 : 0) && ftello(s) == wanted_count, 300 + (int)i);
             tail = fgetc(s);
             EXPECT(fclose(s) == 0, 400 + (int)i);
+            if (!wanted_ok) {
+                EXPECT(value == 917 && consumed == -1, 500 + (int)i);
+                EXPECT(tail == wanted_tail, 600 + (int)i);
+                continue;
+            }
         }
         EXPECT(value == wanted_value && consumed == wanted_count, 500 + (int)i);
         EXPECT(tail == wanted_tail, 600 + (int)i);
@@ -423,8 +436,8 @@ int scan_dialects(unsigned route, int kind) {
     EXPECT(string_scanners[route]("0b101!", "%*i%n%c", &consumed, &tail) == 1, 701);
     EXPECT(consumed == (route >= 4 ? 5 : 1) && tail == (route >= 4 ? '!' : 'b'), 702);
     unsigned hex = 917; consumed = -1; tail = '?';
-    EXPECT(string_scanners[route]("0x!", "%x%n%c", &hex, &consumed, &tail) == 2, 703);
-    EXPECT(hex == 0 && consumed == 2 && tail == '!', 704);
+    EXPECT(string_scanners[route]("0x!", "%x%n%c", &hex, &consumed, &tail) == 0, 703);
+    EXPECT(hex == 917 && consumed == -1 && tail == '?', 704);
     return 0;
 }
 

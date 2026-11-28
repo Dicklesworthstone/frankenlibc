@@ -296,15 +296,15 @@ fn wide_integer_locales_match_glibc_for_legacy_and_c23() {
         (
             std::mem::transmute::<*mut c_void, UselocaleFn>(host_symbol(
                 c"uselocale",
-                locale_abi::uselocale as usize,
+                locale_abi::uselocale as *const () as usize,
             )),
             std::mem::transmute::<*mut c_void, SetlocaleFn>(host_symbol(
                 c"setlocale",
-                locale_abi::setlocale as usize,
+                locale_abi::setlocale as *const () as usize,
             )),
             std::mem::transmute::<*mut c_void, ErrnoFn>(host_symbol(
                 c"__errno_location",
-                errno_abi::__errno_location as usize,
+                errno_abi::__errno_location as *const () as usize,
             )),
         )
     };

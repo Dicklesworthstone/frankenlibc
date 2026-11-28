@@ -331,10 +331,18 @@ static void capture_identity(struct state *state) {
     pid_t tid = (pid_t)syscall(SYS_gettid);
     REQUIRE(tid > 0 && tid != creator_tid, "distinct kernel thread");
     REQUIRE(!pthread_equal(pthread_self(), creator_thread), "distinct pthread identity");
-    /* Current native clone deliberately omits CLONE_SETTLS, including the
-     * owned-tls-cache feature. Replace this witness when it gains its own TCB. */
-    REQUIRE(((uintptr_t)__builtin_thread_pointer() == creator_tp) == expect_native,
-            "thread backend does not match inherited/native or hosted TP");
+    /* Both hosted and CLONE_SETTLS native threads receive distinct hardware
+     * thread pointers (worker_tp != creator_tp). Distinguish native
+     * ThreadHandle* identity from host glibc's TCB-embedded pthread_self(). */
+    uintptr_t worker_tp = (uintptr_t)__builtin_thread_pointer();
+    uintptr_t self_id = (uintptr_t)pthread_self();
+#if defined(__x86_64__)
+    int is_native = self_id != worker_tp;
+#else
+    int is_native = (worker_tp - self_id) >= 4096;
+#endif
+    REQUIRE(worker_tp != creator_tp && is_native == expect_native,
+            "thread backend does not match CLONE_SETTLS native or hosted TP");
     /* Keep the witness allocation-free: inherited GNU TLS makes formatted I/O
      * in a native worker a separate runtime hazard, unrelated to its wait. */
     state->proc_path[0] = '/';

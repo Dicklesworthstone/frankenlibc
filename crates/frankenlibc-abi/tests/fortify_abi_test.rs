@@ -2068,21 +2068,44 @@ fn fread_chk_reads_data() {
 }
 
 #[test]
-fn fread_chk_short_reported_buffer_length_still_reads() {
+fn fread_chk_short_reported_buffer_length_aborts_child_process() {
     let path = CString::new("/tmp/fortify_fread_short_buflen_test").unwrap();
-    let wmode = CString::new("w").unwrap();
-    let fp = unsafe { libc::fopen(path.as_ptr(), wmode.as_ptr()) };
+    let fp = unsafe { libc::fopen(path.as_ptr(), c"w".as_ptr()) };
     assert!(!fp.is_null());
     let data = b"ABCD";
     unsafe { libc::fwrite(data.as_ptr().cast(), 1, data.len(), fp) };
     unsafe { libc::fclose(fp) };
 
-    let rmode = CString::new("r").unwrap();
-    let fp = unsafe { libc::fopen(path.as_ptr(), rmode.as_ptr()) };
+    let fp = unsafe { libc::fopen(path.as_ptr(), c"r".as_ptr()) };
     assert!(!fp.is_null());
+    assert_child_sigabrt("fread_chk overflow", || {
+        let mut buf = [0u8; 8];
+        let _ = unsafe { __fread_chk(buf.as_mut_ptr().cast(), 1, 1, data.len(), fp.cast()) };
+    });
+
+    assert_child_sigabrt("fread_chk mul overflow", || {
+        let mut buf = [0u8; 8];
+        let _ = unsafe {
+            __fread_chk(
+                buf.as_mut_ptr().cast(),
+                usize::MAX,
+                1usize << 33,
+                1usize << 33,
+                fp.cast(),
+            )
+        };
+    });
 
     let mut buf = [0u8; 8];
-    let n = unsafe { __fread_chk(buf.as_mut_ptr().cast(), 1, 1, data.len(), fp.cast()) };
+    let n = unsafe {
+        __fread_chk(
+            buf.as_mut_ptr().cast(),
+            usize::MAX,
+            1,
+            data.len(),
+            fp.cast(),
+        )
+    };
     assert_eq!(n, data.len());
     assert_eq!(&buf[..data.len()], data);
 
@@ -2093,23 +2116,21 @@ fn fread_chk_short_reported_buffer_length_still_reads() {
 }
 
 #[test]
-fn fread_unlocked_chk_short_reported_buffer_length_still_reads() {
+fn fread_unlocked_chk_short_reported_buffer_length_aborts_child_process() {
     let path = CString::new("/tmp/fortify_fread_unlocked_short_buflen_test").unwrap();
-    let wmode = CString::new("w").unwrap();
-    let fp = unsafe { libc::fopen(path.as_ptr(), wmode.as_ptr()) };
+    let fp = unsafe { libc::fopen(path.as_ptr(), c"w".as_ptr()) };
     assert!(!fp.is_null());
     let data = b"WXYZ";
     unsafe { libc::fwrite(data.as_ptr().cast(), 1, data.len(), fp) };
     unsafe { libc::fclose(fp) };
 
-    let rmode = CString::new("r").unwrap();
-    let fp = unsafe { libc::fopen(path.as_ptr(), rmode.as_ptr()) };
+    let fp = unsafe { libc::fopen(path.as_ptr(), c"r".as_ptr()) };
     assert!(!fp.is_null());
-
-    let mut buf = [0u8; 8];
-    let n = unsafe { __fread_unlocked_chk(buf.as_mut_ptr().cast(), 1, 1, data.len(), fp.cast()) };
-    assert_eq!(n, data.len());
-    assert_eq!(&buf[..data.len()], data);
+    assert_child_sigabrt("fread_unlocked_chk overflow", || {
+        let mut buf = [0u8; 8];
+        let _ =
+            unsafe { __fread_unlocked_chk(buf.as_mut_ptr().cast(), 1, 1, data.len(), fp.cast()) };
+    });
 
     unsafe {
         libc::fclose(fp);

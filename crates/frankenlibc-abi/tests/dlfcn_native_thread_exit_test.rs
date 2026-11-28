@@ -5,8 +5,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Barrier};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use frankenlibc_abi::dlfcn_abi::{dlclose, dlerror, dlopen, dlsym, native_dso_handle_for_tests};
@@ -766,32 +766,59 @@ fn concurrent_native_tls_protocol(exit_mode: u32) {
             let fixture = Fixture::new();
             let sink = fixture.sink(loader);
             let flag = format!("-mtls-dialect={dialect}");
-            let path = fixture.compile_with_flags("concurrent", CONCURRENT_CPP_TLS, true, &[&flag, "-O2"]);
+            let path =
+                fixture.compile_with_flags("concurrent", CONCURRENT_CPP_TLS, true, &[&flag, "-O2"]);
             let object = frankenlibc_core::elf::ElfLoader::new(0)
-                .parse(&std::fs::read(&path).unwrap()).unwrap();
-            assert!(object.needed_libraries.is_empty(), "fixture acquired a host dependency");
+                .parse(&std::fs::read(&path).unwrap())
+                .unwrap();
+            assert!(
+                object.needed_libraries.is_empty(),
+                "fixture acquired a host dependency"
+            );
             assert!(object.tls_segment.is_some());
             if dialect == "gnu2" {
-                assert!(object.rela_dyn.iter().chain(&object.rela_plt)
-                    .any(|relocation| relocation.reloc_type().to_u32() == 36),
-                    "GNU2 fixture emitted no TLSDESC relocation");
+                assert!(
+                    object
+                        .rela_dyn
+                        .iter()
+                        .chain(&object.rela_plt)
+                        .any(|relocation| relocation.reloc_type().to_u32() == 36),
+                    "GNU2 fixture emitted no TLSDESC relocation"
+                );
             }
             let handle = loader.open(&path, libc::RTLD_NOW);
             assert!(!handle.is_null());
             assert_eq!(loader.value(handle, "warm_parent"), 0);
-            let worker: StartRoutine = unsafe { std::mem::transmute(loader.symbol(handle, "worker")) };
-            let ready: unsafe extern "C" fn() -> u32 = unsafe { std::mem::transmute(loader.symbol(handle, "ready")) };
-            let release: unsafe extern "C" fn() = unsafe { std::mem::transmute(loader.symbol(handle, "release_workers")) };
-            let select_exit: unsafe extern "C" fn(u32) = unsafe { std::mem::transmute(loader.symbol(handle, "select_exit")) };
-            let failures: unsafe extern "C" fn() -> u32 = unsafe { std::mem::transmute(loader.symbol(handle, "failure_count")) };
-            let address: unsafe extern "C" fn(u32, u32) -> usize = unsafe { std::mem::transmute(loader.symbol(handle, "slot_address")) };
-            let owner: unsafe extern "C" fn(u32) -> usize = unsafe { std::mem::transmute(loader.symbol(handle, "owner")) };
+            let worker: StartRoutine =
+                unsafe { std::mem::transmute(loader.symbol(handle, "worker")) };
+            let ready: unsafe extern "C" fn() -> u32 =
+                unsafe { std::mem::transmute(loader.symbol(handle, "ready")) };
+            let release: unsafe extern "C" fn() =
+                unsafe { std::mem::transmute(loader.symbol(handle, "release_workers")) };
+            let select_exit: unsafe extern "C" fn(u32) =
+                unsafe { std::mem::transmute(loader.symbol(handle, "select_exit")) };
+            let failures: unsafe extern "C" fn() -> u32 =
+                unsafe { std::mem::transmute(loader.symbol(handle, "failure_count")) };
+            let address: unsafe extern "C" fn(u32, u32) -> usize =
+                unsafe { std::mem::transmute(loader.symbol(handle, "slot_address")) };
+            let owner: unsafe extern "C" fn(u32) -> usize =
+                unsafe { std::mem::transmute(loader.symbol(handle, "owner")) };
             let (create, join) = thread_backend(loader);
             unsafe { select_exit(exit_mode) };
             let mut threads = [0 as libc::pthread_t; NATIVE_WORKERS];
             REJECT_NATIVE_HEAP.store(true, Ordering::Release);
             for (index, thread) in threads.iter_mut().enumerate() {
-                assert_eq!(unsafe { create(thread, std::ptr::null(), Some(worker), (index + 1) as *mut c_void) }, 0);
+                assert_eq!(
+                    unsafe {
+                        create(
+                            thread,
+                            std::ptr::null(),
+                            Some(worker),
+                            (index + 1) as *mut c_void,
+                        )
+                    },
+                    0
+                );
             }
             while unsafe { ready() } != NATIVE_WORKERS as u32 {
                 std::thread::sleep(Duration::from_millis(1));
@@ -808,11 +835,22 @@ fn concurrent_native_tls_protocol(exit_mode: u32) {
                 assert_eq!(unsafe { join(*thread, &mut values[index]) }, 0);
             }
             REJECT_NATIVE_HEAP.store(false, Ordering::Release);
-            assert_eq!(unsafe { failures() }, 0, "TLS/errno/template isolation failed for {dialect}");
+            assert_eq!(
+                unsafe { failures() },
+                0,
+                "TLS/errno/template isolation failed for {dialect}"
+            );
             assert_eq!(loader.value(handle, "parent_ok"), 1);
             for (index, thread) in threads.iter().enumerate() {
                 assert_eq!(unsafe { owner(index as u32) }, *thread as usize);
-                assert_eq!(values[index] as usize, if exit_mode == 2 { usize::MAX } else { index + 1 });
+                assert_eq!(
+                    values[index] as usize,
+                    if exit_mode == 2 {
+                        usize::MAX
+                    } else {
+                        index + 1
+                    }
+                );
                 for slot in 0..4 {
                     let own = unsafe { address(index as u32, slot) };
                     assert_ne!(own, 0);
@@ -825,11 +863,19 @@ fn concurrent_native_tls_protocol(exit_mode: u32) {
             let events = fixture.events(loader, sink);
             assert_eq!(events.len(), NATIVE_WORKERS * 15);
             for id in 1..=NATIVE_WORKERS as i64 {
-                let own: Vec<_> = events.iter().copied().filter(|value| {
-                    if *value >= 9000 { *value - 9000 == id }
-                    else if *value >= 1000 { (*value - 1000) / 100 == id }
-                    else { *value / 100 == id }
-                }).collect();
+                let own: Vec<_> = events
+                    .iter()
+                    .copied()
+                    .filter(|value| {
+                        if *value >= 9000 {
+                            *value - 9000 == id
+                        } else if *value >= 1000 {
+                            (*value - 1000) / 100 == id
+                        } else {
+                            *value / 100 == id
+                        }
+                    })
+                    .collect();
                 let mut expected = vec![1000 + id * 100 + 11, 9000 + id];
                 expected.extend((0..11).rev().map(|offset| 1000 + id * 100 + offset));
                 expected.extend([id * 100 + 2, id * 100 + 1]);
@@ -841,7 +887,11 @@ fn concurrent_native_tls_protocol(exit_mode: u32) {
             let events = fixture.events(loader, sink);
             assert_eq!(events.len(), NATIVE_WORKERS * 15 + 1);
             assert_eq!(events.last(), Some(&99));
-            assert!(loader.open(&path, libc::RTLD_NOW | libc::RTLD_NOLOAD).is_null());
+            assert!(
+                loader
+                    .open(&path, libc::RTLD_NOW | libc::RTLD_NOLOAD)
+                    .is_null()
+            );
             loader.close(sink);
         }
     }
@@ -1010,7 +1060,11 @@ unsafe extern "C" fn reload_worker(argument: *mut c_void) -> *mut c_void {
     // first DSO call has returned before unloading that code and template.
     let probe = unsafe { &*argument.cast::<ReloadProbe>() };
     let first = unsafe { (probe.first)() };
-    let mut failure = if first.is_null() || unsafe { *first } != 17 { 1 } else { 0 };
+    let mut failure = if first.is_null() || unsafe { *first } != 17 {
+        1
+    } else {
+        0
+    };
     if !first.is_null() {
         unsafe { *first = 41 };
     }
@@ -1033,24 +1087,40 @@ fn native_clone_tls_unload_reload_prunes_without_host_heap_reclamation() {
         return;
     }
     let fixture = Fixture::new();
-    let path = fixture.compile("reload", r#"
+    let path = fixture.compile(
+        "reload",
+        r#"
         static __thread long value=17;
         long *tls_address(void){return &value;}
-    "#, false);
+    "#,
+        false,
+    );
     let loader = Loader::Native;
     let first = loader.open(&path, libc::RTLD_NOW);
     assert!(!first.is_null());
     let probe = ReloadProbe {
-        first: unsafe { std::mem::transmute(loader.symbol(first, "tls_address")) },
+        first: unsafe {
+            std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> *mut i64>(
+                loader.symbol(first, "tls_address"),
+            )
+        },
         replacement: AtomicUsize::new(0),
         phase: AtomicU32::new(0),
     };
     let (create, join) = thread_backend(loader);
     let mut thread = 0;
     REJECT_NATIVE_HEAP.store(true, Ordering::Release);
-    assert_eq!(unsafe {
-        create(&mut thread, std::ptr::null(), Some(reload_worker), std::ptr::from_ref(&probe).cast_mut().cast())
-    }, 0);
+    assert_eq!(
+        unsafe {
+            create(
+                &mut thread,
+                std::ptr::null(),
+                Some(reload_worker),
+                std::ptr::from_ref(&probe).cast_mut().cast(),
+            )
+        },
+        0
+    );
     while probe.phase.load(Ordering::Acquire) != 1 {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -1059,12 +1129,18 @@ fn native_clone_tls_unload_reload_prunes_without_host_heap_reclamation() {
     let replacement = loader.open(&path, libc::RTLD_NOW);
     assert!(!replacement.is_null());
     assert_ne!(first, replacement, "native module IDs must not be reused");
-    probe.replacement.store(loader.symbol(replacement, "tls_address") as usize, Ordering::Release);
+    probe.replacement.store(
+        loader.symbol(replacement, "tls_address") as usize,
+        Ordering::Release,
+    );
     probe.phase.store(2, Ordering::Release);
     let mut result = std::ptr::null_mut();
     assert_eq!(unsafe { join(thread, &mut result) }, 0);
     REJECT_NATIVE_HEAP.store(false, Ordering::Release);
-    assert!(result.is_null(), "reloaded TLS reused an expired template: {result:?}");
+    assert!(
+        result.is_null(),
+        "reloaded TLS reused an expired template: {result:?}"
+    );
     loader.close(replacement);
 }
 
@@ -1074,9 +1150,11 @@ fn native_clone_posix_keys_retain_tls_and_late_runtime_destructors() {
         return;
     }
     // SAFETY: this diagnostic only reads the process runtime phase.
-    assert_eq!(unsafe {
-        frankenlibc_abi::startup_abi::__frankenlibc_runtime_phase()
-    }, 2, "the worker must exercise active policy, not bootstrap passthrough");
+    assert_eq!(
+        unsafe { frankenlibc_abi::startup_abi::__frankenlibc_runtime_phase() },
+        2,
+        "the worker must exercise active policy, not bootstrap passthrough"
+    );
     let fixture = Fixture::new();
     let loader = Loader::Native;
     let sink = fixture.sink(loader);
@@ -1130,13 +1208,20 @@ fn native_clone_posix_keys_retain_tls_and_late_runtime_destructors() {
         }
     "#, false);
     let handle = loader.open(&path, libc::RTLD_NOW);
-    assert!(!handle.is_null(), "late TLS fixture rejected: {:?}", unsafe {
-        let error = dlerror();
-        (!error.is_null()).then(|| CStr::from_ptr(error).to_string_lossy().into_owned())
-    });
+    assert!(
+        !handle.is_null(),
+        "late TLS fixture rejected: {:?}",
+        unsafe {
+            let error = dlerror();
+            (!error.is_null()).then(|| CStr::from_ptr(error).to_string_lossy().into_owned())
+        }
+    );
     let provider: unsafe extern "C" fn() -> *mut c_void =
         unsafe { std::mem::transmute(loader.symbol(handle, "mask_provider")) };
-    assert_eq!(unsafe { provider() }, frankenlibc_abi::signal_abi::pthread_sigmask as *const () as *mut c_void);
+    assert_eq!(
+        unsafe { provider() },
+        frankenlibc_abi::signal_abi::pthread_sigmask as *const () as *mut c_void
+    );
     assert_eq!(loader.value(handle, "initialize"), 0);
     let worker: StartRoutine = unsafe { std::mem::transmute(loader.symbol(handle, "worker")) };
     let (create, join) = thread_backend(loader);
@@ -1150,10 +1235,17 @@ fn native_clone_posix_keys_retain_tls_and_late_runtime_destructors() {
     let worker_gate = AtomicU32::new(0);
     let mut thread = 0;
     REJECT_NATIVE_HEAP.store(true, Ordering::Release);
-    assert_eq!(unsafe {
-        create(&mut thread, std::ptr::null(), Some(worker),
-            (&worker_gate as *const AtomicU32).cast_mut().cast())
-    }, 0);
+    assert_eq!(
+        unsafe {
+            create(
+                &mut thread,
+                std::ptr::null(),
+                Some(worker),
+                (&worker_gate as *const AtomicU32).cast_mut().cast(),
+            )
+        },
+        0
+    );
     if hardened {
         assert!(
             frankenlibc_abi::malloc_abi::malloc_runtime_kernel_ready_for_tests(),
@@ -1171,20 +1263,18 @@ fn native_clone_posix_keys_retain_tls_and_late_runtime_destructors() {
     }
     // SAFETY: the kernel is already ready; this reads counters without
     // constructing storage or manufacturing a policy decision.
-    let decisions_before = unsafe {
-        frankenlibc_abi::startup_abi::__frankenlibc_decision_count()
-    };
+    let decisions_before = unsafe { frankenlibc_abi::startup_abi::__frankenlibc_decision_count() };
     worker_gate.store(1, Ordering::Release);
     let mut result = std::ptr::null_mut();
     assert_eq!(unsafe { join(thread, &mut result) }, 0);
     // SAFETY: the same ready, process-lifetime counters remain valid after join.
-    let decisions_after = unsafe {
-        frankenlibc_abi::startup_abi::__frankenlibc_decision_count()
-    };
+    let decisions_after = unsafe { frankenlibc_abi::startup_abi::__frankenlibc_decision_count() };
     REJECT_NATIVE_HEAP.store(false, Ordering::Release);
     assert!(result.is_null());
-    assert!(decisions_after.saturating_sub(decisions_before) >= 3,
-        "all three worker signal-mask calls must consult policy: {decisions_before} -> {decisions_after}");
+    assert!(
+        decisions_after.saturating_sub(decisions_before) >= 3,
+        "all three worker signal-mask calls must consult policy: {decisions_before} -> {decisions_after}"
+    );
     assert_eq!(fixture.events(loader, sink), [1, 2, 3, 4]);
     assert_eq!(loader.value(handle, "finish"), 0);
     loader.close(handle);
@@ -1207,11 +1297,12 @@ fn assert_mapping_pages(base: usize, length: usize, mapped: bool) {
         let mut resident = 0u8;
         // SAFETY: mincore inspects numeric mapping addresses without accessing
         // their contents; one output byte covers this one-page request.
-        let result = unsafe {
-            frankenlibc_core::syscall::sys_mincore(page, 4096, &mut resident)
-        };
-        assert_eq!(result, if mapped { Ok(()) } else { Err(libc::ENOMEM) },
-            "mapping page {page:#x}, expected mapped={mapped}");
+        let result = unsafe { frankenlibc_core::syscall::sys_mincore(page, 4096, &mut resident) };
+        assert_eq!(
+            result,
+            if mapped { Ok(()) } else { Err(libc::ENOMEM) },
+            "mapping page {page:#x}, expected mapped={mapped}"
+        );
     }
 }
 
@@ -1277,16 +1368,18 @@ fn native_detached_cpp_threads_reclaim_owned_handles_and_stacks() {
         REJECT_NATIVE_HEAP.store(true, Ordering::Release);
         // SAFETY: the C entry point has the core start-routine ABI, and the
         // probe and DSO remain live until kernel-observed worker termination.
-        let thread = unsafe {
-            create_thread(worker, std::ptr::from_ref(&probe) as usize, 0)
-        }.unwrap();
+        let thread =
+            unsafe { create_thread(worker, std::ptr::from_ref(&probe) as usize, 0) }.unwrap();
         let ready_deadline = Instant::now() + Duration::from_secs(10);
         let tid = loop {
             let tid = probe.tid.load(Ordering::Acquire);
             if tid != 0 {
                 break tid;
             }
-            assert!(Instant::now() < ready_deadline, "detached worker did not reach its gate");
+            assert!(
+                Instant::now() < ready_deadline,
+                "detached worker did not reach its gate"
+            );
             std::thread::sleep(Duration::from_millis(1));
         };
         assert!(tid > 0);
@@ -1297,14 +1390,20 @@ fn native_detached_cpp_threads_reclaim_owned_handles_and_stacks() {
         let handle_address = thread as usize;
         let handle_length = std::mem::size_of::<ThreadHandle>();
         let (stack_address, stack_length, handle_tid) = unsafe {
-            ((*thread).stack_base, (*thread).stack_total_size,
-                (*thread).self_tid.load(Ordering::Acquire))
+            (
+                (*thread).stack_base,
+                (*thread).stack_total_size,
+                (*thread).self_tid.load(Ordering::Acquire),
+            )
         };
         assert_eq!(handle_tid, tid, "fixture must execute on the native clone");
         assert_mapping_pages(handle_address, handle_length, true);
         assert_mapping_pages(stack_address, stack_length, true);
         loader.close(library);
-        assert!(native_dso_handle_for_tests(library), "pending TLS callbacks must pin the DSO");
+        assert!(
+            native_dso_handle_for_tests(library),
+            "pending TLS callbacks must pin the DSO"
+        );
         assert!(fixture.events(loader, sink).is_empty());
 
         if !detach_after_exit {
@@ -1321,7 +1420,10 @@ fn native_detached_cpp_threads_reclaim_owned_handles_and_stacks() {
                 Ok(()) => {}
                 Err(error) => panic!("tgkill({tid}, 0) failed: {error}"),
             }
-            assert!(Instant::now() < death_deadline, "detached worker remained alive");
+            assert!(
+                Instant::now() < death_deadline,
+                "detached worker remained alive"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(probe.callbacks_done.load(Ordering::Acquire), 1);
@@ -1344,7 +1446,188 @@ fn native_detached_cpp_threads_reclaim_owned_handles_and_stacks() {
         assert_eq!(retained, library);
         loader.close(retained);
         assert_eq!(fixture.events(loader, sink), [3, 2, 1, 99]);
-        assert!(loader.open(&path, libc::RTLD_NOW | libc::RTLD_NOLOAD).is_null());
+        assert!(
+            loader
+                .open(&path, libc::RTLD_NOW | libc::RTLD_NOLOAD)
+                .is_null()
+        );
         loader.close(sink);
     }
+}
+
+/// Companion stress gate for `bd-reality-202609-lx578q.21` & `.22`:
+/// executes repeated consecutive iterations of concurrent native `pthread_exit`
+/// and deferred `pthread_cancel` with C++ `thread_local` destructors and
+/// `dlclose` handle pin release across both `gnu` and `gnu2` TLS dialects and
+/// both `strict` and `hardened` modes, asserting zero double-free aborts, zero
+/// hangs, and exact destructor invocation counts.
+///
+/// Defaults to 2 iterations in ordinary CI; set
+/// `FRANKENLIBC_NATIVE_TEARDOWN_STRESS_ITERS=100` for the full 100-iteration
+/// qualification soak.
+#[test]
+fn native_clone_concurrent_exit_and_cancel_stress() {
+    const NAME: &str = "native_clone_concurrent_exit_and_cancel_stress";
+    if std::env::var("FL_THREAD_EXIT_CHILD").as_deref() != Ok(NAME) {
+        let iters: usize = std::env::var("FRANKENLIBC_NATIVE_TEARDOWN_STRESS_ITERS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|&count| count > 0)
+            .unwrap_or(2);
+        let timeout_secs = (30u64).saturating_add((iters as u64).saturating_mul(2));
+        for mode in ["strict", "hardened"] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", NAME, "--nocapture"])
+                .env("FL_THREAD_EXIT_CHILD", NAME)
+                .env("FRANKENLIBC_MODE", mode)
+                .env(
+                    "FRANKENLIBC_NATIVE_TEARDOWN_STRESS_ITERS",
+                    iters.to_string(),
+                );
+            let mut child = command.spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(
+                        status.success(),
+                        "stress child ({mode}, iters={iters}) failed: {status}"
+                    );
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    let _ = child.wait();
+                    panic!("stress child ({mode}, iters={iters}) timed out after {timeout_secs}s");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        return;
+    }
+
+    let iters: usize = std::env::var("FRANKENLIBC_NATIVE_TEARDOWN_STRESS_ITERS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|&count| count > 0)
+        .unwrap_or(2);
+    let loader = Loader::Native;
+    let fixture = Fixture::new();
+    let sink_path = fixture.compile(
+        "stress_sink",
+        "static long values[128], count; \
+         void event_push(long x){long i=__atomic_fetch_add(&count,1,__ATOMIC_SEQ_CST); if(i<128) values[i]=x;} \
+         long event_count(void){return count;} \
+         long event_get(long i){return values[i];} \
+         void event_reset(void){__atomic_store_n(&count,0,__ATOMIC_SEQ_CST);}",
+        false,
+    );
+    let sink = loader.open(&sink_path, libc::RTLD_NOW | libc::RTLD_GLOBAL);
+    assert!(!sink.is_null());
+    let reset_sink: unsafe extern "C" fn() =
+        unsafe { std::mem::transmute(loader.symbol(sink, "event_reset")) };
+    let gnu_path = fixture.compile_with_flags(
+        "stress_gnu",
+        CONCURRENT_CPP_TLS,
+        true,
+        &["-mtls-dialect=gnu", "-O2"],
+    );
+    let gnu2_path = fixture.compile_with_flags(
+        "stress_gnu2",
+        CONCURRENT_CPP_TLS,
+        true,
+        &["-mtls-dialect=gnu2", "-O2"],
+    );
+    let (create, join) = thread_backend(loader);
+
+    for iter in 0..iters {
+        let exit_mode: u32 = if iter % 2 == 0 { 1 } else { 2 };
+        let path = if (iter / 2) % 2 == 0 {
+            &gnu_path
+        } else {
+            &gnu2_path
+        };
+        unsafe { reset_sink() };
+        let handle = loader.open(path, libc::RTLD_NOW);
+        assert!(!handle.is_null(), "iter {iter}: dlopen failed");
+        assert_eq!(loader.value(handle, "warm_parent"), 0);
+        let worker: StartRoutine = unsafe { std::mem::transmute(loader.symbol(handle, "worker")) };
+        let ready: unsafe extern "C" fn() -> u32 =
+            unsafe { std::mem::transmute(loader.symbol(handle, "ready")) };
+        let release: unsafe extern "C" fn() =
+            unsafe { std::mem::transmute(loader.symbol(handle, "release_workers")) };
+        let select_exit: unsafe extern "C" fn(u32) =
+            unsafe { std::mem::transmute(loader.symbol(handle, "select_exit")) };
+        let failures: unsafe extern "C" fn() -> u32 =
+            unsafe { std::mem::transmute(loader.symbol(handle, "failure_count")) };
+        unsafe { select_exit(exit_mode) };
+        let mut threads = [0 as libc::pthread_t; NATIVE_WORKERS];
+        REJECT_NATIVE_HEAP.store(true, Ordering::Release);
+        for (index, thread) in threads.iter_mut().enumerate() {
+            assert_eq!(
+                unsafe {
+                    create(
+                        thread,
+                        std::ptr::null(),
+                        Some(worker),
+                        (index + 1) as *mut c_void,
+                    )
+                },
+                0,
+                "iter {iter}: pthread_create failed"
+            );
+        }
+        while unsafe { ready() } != NATIVE_WORKERS as u32 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        loader.close(handle);
+        let retained = loader.open(path, libc::RTLD_NOW | libc::RTLD_NOLOAD);
+        assert_eq!(retained, handle, "iter {iter}: DSO pin lost before exit");
+        loader.close(retained);
+        unsafe { release() };
+        let mut values = [std::ptr::null_mut(); NATIVE_WORKERS];
+        for (index, thread) in threads.iter_mut().enumerate() {
+            assert_eq!(unsafe { join(*thread, &mut values[index]) }, 0);
+        }
+        REJECT_NATIVE_HEAP.store(false, Ordering::Release);
+        assert_eq!(
+            unsafe { failures() },
+            0,
+            "iter {iter} (exit_mode={exit_mode}): worker isolation failed"
+        );
+        assert_eq!(loader.value(handle, "parent_ok"), 1);
+        for (index, value) in values.iter().enumerate() {
+            assert_eq!(
+                *value as usize,
+                if exit_mode == 2 {
+                    usize::MAX
+                } else {
+                    index + 1
+                },
+                "iter {iter}: worker {index} exit value mismatch"
+            );
+        }
+        let events = fixture.events(loader, sink);
+        assert_eq!(
+            events.len(),
+            NATIVE_WORKERS * 15,
+            "iter {iter}: missing C++ TLS destructor events"
+        );
+        let retained = loader.open(path, libc::RTLD_NOW | libc::RTLD_NOLOAD);
+        assert_eq!(
+            retained, handle,
+            "iter {iter}: deferred pin collect missing"
+        );
+        loader.close(retained);
+        let events = fixture.events(loader, sink);
+        assert_eq!(events.len(), NATIVE_WORKERS * 15 + 1);
+        assert_eq!(events.last(), Some(&99), "iter {iter}: missing DSO FINI");
+        assert!(
+            loader
+                .open(path, libc::RTLD_NOW | libc::RTLD_NOLOAD)
+                .is_null(),
+            "iter {iter}: DSO leaked after pin release"
+        );
+    }
+    loader.close(sink);
 }

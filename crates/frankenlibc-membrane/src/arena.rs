@@ -6,11 +6,14 @@
 //! a raw address does not carry the caller's allocation generation: after
 //! same-address reuse it identifies the current allocation, not its history.
 //!
-//! Thread-safe via sharded no-poison mutexes.
+//! Thread-safe via sharded fork-aware no-poison reader/writer locks.
 
 #![allow(unsafe_code)]
 
-use crate::util::{NoPoisonMutex as Mutex, NoPoisonMutexGuard as MutexGuard};
+use crate::util::{
+    NoPoisonRwLock as RwLock, NoPoisonRwLockReadGuard as RwLockReadGuard,
+    NoPoisonRwLockWriteGuard as RwLockWriteGuard,
+};
 use std::collections::VecDeque;
 
 use crate::fingerprint::{AllocationFingerprint, CANARY_SIZE, FINGERPRINT_SIZE};
@@ -334,6 +337,9 @@ pub struct QuarantineEntry {
 }
 
 /// A single shard of the arena.
+/// Cache-line aligned so adjacent shards' `NoPoisonRwLock::state` fields never
+/// share a cache line under multithreaded reads/writes.
+#[repr(align(64))]
 struct ArenaShard {
     slots: Vec<ArenaSlot>,
     /// Map from user_base address to slot index (nodes from `IndexNodePool`).
@@ -409,12 +415,388 @@ impl Drop for ArenaShard {
     }
 }
 
+const SHARD_READER_STRIPES: usize = 16;
+
+#[repr(align(64))]
+struct ReaderStripe(std::sync::atomic::AtomicU64);
+
+#[repr(align(64))]
+struct WriterActiveWord(std::sync::atomic::AtomicU64);
+
+struct StripedShardLock {
+    rw: RwLock<ArenaShard>,
+    /// Bitmask of reader stripes that have been published under `rw.read()`.
+    /// Because bits are only set while holding `rw.read()`, a writer holding
+    /// `rw.write()` observing `mask` via `Acquire` is guaranteed to see every
+    /// stripe that can enter the lock-free fast path during its write critical
+    /// section. When `mask == 0`, writers skip `writer_active` and all stripe
+    /// scans completely; otherwise writers only scan the set bits.
+    ever_used_stripes_mask: std::sync::atomic::AtomicU64,
+    writer_active: WriterActiveWord,
+    fast_readers: [ReaderStripe; SHARD_READER_STRIPES],
+}
+
+struct StripedShardWriteGuard<'a> {
+    lock: &'a StripedShardLock,
+    guard: RwLockWriteGuard<'a, ArenaShard>,
+    drained: bool,
+}
+
+impl std::ops::Deref for StripedShardWriteGuard<'_> {
+    type Target = ArenaShard;
+    #[inline(always)]
+    fn deref(&self) -> &ArenaShard {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for StripedShardWriteGuard<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut ArenaShard {
+        &mut self.guard
+    }
+}
+
+impl Drop for StripedShardWriteGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.drained {
+            self.lock
+                .writer_active
+                .0
+                .store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+enum StripedShardReadGuard<'a> {
+    Fast {
+        lock: &'a StripedShardLock,
+        generation: u32,
+        stripe_idx: usize,
+    },
+    Slow(RwLockReadGuard<'a, ArenaShard>),
+}
+
+impl std::ops::Deref for StripedShardReadGuard<'_> {
+    type Target = ArenaShard;
+    #[inline(always)]
+    fn deref(&self) -> &ArenaShard {
+        match self {
+            Self::Fast { lock, .. } => {
+                // SAFETY: `Fast` holds a live reader count in `generation` while
+                // `writer_active` was observed clear in `SeqCst` total order, so no
+                // writer can mutate `ArenaShard` until this guard drops.
+                unsafe { &*lock.rw.data_ptr() }
+            }
+            Self::Slow(guard) => guard,
+        }
+    }
+}
+
+impl Drop for StripedShardReadGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Self::Fast {
+            lock,
+            generation,
+            stripe_idx,
+        } = *self
+        {
+            lock.exit_fast_read(generation, stripe_idx);
+        }
+    }
+}
+
+impl StripedShardLock {
+    fn new(shard: ArenaShard) -> Self {
+        Self {
+            rw: RwLock::new(shard),
+            ever_used_stripes_mask: std::sync::atomic::AtomicU64::new(0),
+            writer_active: WriterActiveWord(std::sync::atomic::AtomicU64::new(0)),
+            fast_readers: std::array::from_fn(|_| {
+                ReaderStripe(std::sync::atomic::AtomicU64::new(0))
+            }),
+        }
+    }
+
+    #[inline(always)]
+    fn read(&self) -> RwLockReadGuard<'_, ArenaShard> {
+        self.rw.read()
+    }
+
+    #[inline(always)]
+    fn try_read(&self) -> Option<RwLockReadGuard<'_, ArenaShard>> {
+        self.rw.try_read()
+    }
+
+    #[inline(always)]
+    fn read_striped(&self, stripe_hint: usize) -> StripedShardReadGuard<'_> {
+        let stripe_idx = stripe_hint & (SHARD_READER_STRIPES - 1);
+        let bit = 1u64 << stripe_idx;
+        if (self
+            .ever_used_stripes_mask
+            .load(std::sync::atomic::Ordering::Relaxed)
+            & bit)
+            == 0
+        {
+            let guard = self.rw.read();
+            self.ever_used_stripes_mask
+                .fetch_or(bit, std::sync::atomic::Ordering::Release);
+            return StripedShardReadGuard::Slow(guard);
+        }
+        let generation = crate::util::current_fork_generation();
+        let stripe = &self.fast_readers[stripe_idx].0;
+        let mut cur = stripe.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let next = if (cur >> 32) as u32 != generation {
+                ((generation as u64) << 32) | 1
+            } else {
+                let count = cur as u32;
+                if count == u32::MAX {
+                    return StripedShardReadGuard::Slow(self.rw.read());
+                }
+                ((generation as u64) << 32) | ((count + 1) as u64)
+            };
+            match stripe.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => {
+                    cur = actual;
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        let active_tag = ((generation as u64) << 32) | 1;
+        if self
+            .writer_active
+            .0
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != active_tag
+        {
+            return StripedShardReadGuard::Fast {
+                lock: self,
+                generation,
+                stripe_idx,
+            };
+        }
+        self.exit_fast_read(generation, stripe_idx);
+        StripedShardReadGuard::Slow(self.rw.read())
+    }
+
+    #[inline(always)]
+    fn exit_fast_read(&self, generation: u32, stripe_idx: usize) {
+        let stripe = &self.fast_readers[stripe_idx].0;
+        let mut cur = stripe.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            if (cur >> 32) as u32 != generation || (cur as u32) == 0 {
+                return;
+            }
+            let next = ((generation as u64) << 32) | (((cur as u32) - 1) as u64);
+            match stripe.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::Release,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => {
+                    cur = actual;
+                    std::hint::spin_loop();
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn enter_fast_read_unforked(&self, stripe_idx: usize) -> bool {
+        let bit = 1u64 << stripe_idx;
+        if (self
+            .ever_used_stripes_mask
+            .load(std::sync::atomic::Ordering::Relaxed)
+            & bit)
+            == 0
+        {
+            return false;
+        }
+        let stripe = &self.fast_readers[stripe_idx].0;
+        let prev = stripe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if prev < (u32::MAX as u64)
+            && self
+                .writer_active
+                .0
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != 1
+        {
+            return true;
+        }
+        stripe.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        false
+    }
+
+    #[inline(always)]
+    fn exit_fast_read_unforked(&self, stripe_idx: usize) {
+        self.fast_readers[stripe_idx]
+            .0
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn drain_fast_readers(&self) -> bool {
+        let mut mask = self
+            .ever_used_stripes_mask
+            .load(std::sync::atomic::Ordering::Acquire);
+        if mask == 0 {
+            return false;
+        }
+        let generation = crate::util::current_fork_generation();
+        let active_tag = ((generation as u64) << 32) | 1;
+        self.writer_active
+            .0
+            .store(active_tag, std::sync::atomic::Ordering::SeqCst);
+        while mask != 0 {
+            let stripe_idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let stripe = &self.fast_readers[stripe_idx].0;
+            loop {
+                let v = stripe.load(std::sync::atomic::Ordering::Acquire);
+                if (v >> 32) as u32 != generation || (v as u32) == 0 {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn write(&self) -> StripedShardWriteGuard<'_> {
+        let guard = self.rw.write();
+        let drained = self.drain_fast_readers();
+        StripedShardWriteGuard {
+            lock: self,
+            guard,
+            drained,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn try_write(&self) -> Option<StripedShardWriteGuard<'_>> {
+        let guard = self.rw.try_write()?;
+        let drained = self.drain_fast_readers();
+        Some(StripedShardWriteGuard {
+            lock: self,
+            guard,
+            drained,
+        })
+    }
+}
+
+/// Number of per-shard lock-free signal-bounds shadow slots (256 * 16 shards = 4096).
+const SHARD_SHADOW_SLOTS: usize = 256;
+const SIGNAL_SHADOW_EMPTY: u8 = 0;
+const SIGNAL_SHADOW_LIVE: u8 = 1;
+const SIGNAL_SHADOW_QUARANTINED: u8 = 2;
+
+/// Offset of the 8-byte atomic lifecycle word inside the mandatory 32-byte
+/// allocation header prefix (`align.max(32) - FINGERPRINT_SIZE = 8` bytes at
+/// `[user_base - 32 .. user_base - 24]`).
+const SIGNAL_STATE_WORD_OFFSET: usize = 32;
+const SIGNAL_STATE_LIVE_SENTINEL: u64 = 0x4C49_5645_464C_4243; // "LIVEFLBC"
+const SIGNAL_STATE_QUARANTINED_SENTINEL: u64 = 0x5155_4152_464C_4243; // "QUARFLBC"
+
+/// Single-writer (protected by owning shard's write lock), wait-free multi-reader
+/// seqlock slot used by async-signal-safe hardened bounds checks when a signal
+/// interrupts an active `malloc`/`free` holding the shard write lock.
+#[repr(C)]
+struct SignalShadowSlot {
+    seq: std::sync::atomic::AtomicU64,
+    user_base: std::sync::atomic::AtomicUsize,
+    user_size: std::sync::atomic::AtomicUsize,
+    state_tag: std::sync::atomic::AtomicU8,
+}
+
+impl SignalShadowSlot {
+    const fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicU64::new(0),
+            user_base: std::sync::atomic::AtomicUsize::new(0),
+            user_size: std::sync::atomic::AtomicUsize::new(0),
+            state_tag: std::sync::atomic::AtomicU8::new(SIGNAL_SHADOW_EMPTY),
+        }
+    }
+
+    #[inline]
+    fn write_locked(&self, user_base: usize, user_size: usize, state_tag: u8) {
+        use std::sync::atomic::Ordering;
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        self.user_base.store(user_base, Ordering::Relaxed);
+        self.user_size.store(user_size, Ordering::Relaxed);
+        self.state_tag.store(state_tag, Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline]
+    fn clear_if_matching_locked(&self, user_base: usize) {
+        use std::sync::atomic::Ordering;
+        if self.user_base.load(Ordering::Relaxed) == user_base
+            && self.state_tag.load(Ordering::Relaxed) != SIGNAL_SHADOW_EMPTY
+        {
+            self.write_locked(0, 0, SIGNAL_SHADOW_EMPTY);
+        }
+    }
+
+    /// Wait-free seqlock probe: NEVER spins (returns `None` if an interrupted
+    /// same-thread writer left `seq` odd).
+    #[inline]
+    fn probe_waitfree(&self, addr: usize) -> Option<usize> {
+        use std::sync::atomic::Ordering;
+        let s1 = self.seq.load(Ordering::Acquire);
+        if (s1 & 1) != 0 {
+            return None;
+        }
+        let base = self.user_base.load(Ordering::Relaxed);
+        let size = self.user_size.load(Ordering::Relaxed);
+        let tag = self.state_tag.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let s2 = self.seq.load(Ordering::Acquire);
+        if s1 != s2 || tag == SIGNAL_SHADOW_EMPTY || base == 0 {
+            return None;
+        }
+        let redzone_end = base
+            .saturating_add(size)
+            .saturating_add(TRAILING_REDZONE_SIZE);
+        let header_start = base.saturating_sub(FINGERPRINT_SIZE);
+        if addr < header_start || addr >= redzone_end {
+            return None;
+        }
+        if tag == SIGNAL_SHADOW_LIVE {
+            if addr < base {
+                Some(0)
+            } else {
+                Some(size.saturating_sub(addr - base))
+            }
+        } else {
+            Some(0)
+        }
+    }
+}
+
 /// Thread-safe generational allocation arena.
 pub struct AllocationArena {
-    shards: Box<[Mutex<ArenaShard>]>,
+    shards: Box<[StripedShardLock]>,
+    /// Per-shard wait-free seqlock shadow mirror for async-signal-safe bounds checks.
+    signal_shadow: Box<[SignalShadowSlot]>,
     /// `user_base` of every registered allocation whose raw extent exceeds
     /// `SMALL_EXTENT`; see `lookup`.
-    large: Mutex<std::collections::BTreeSet<usize, IndexNodeAlloc>>,
+    large: RwLock<std::collections::BTreeSet<usize, IndexNodeAlloc>>,
     /// Global generation counter.
     next_generation: std::sync::atomic::AtomicU64,
     /// Bytes and entries quarantined across all shards (the sum of the
@@ -445,8 +827,8 @@ pub struct AllocationResult {
 /// the page oracle's lock exclusively, and allocating (or freeing a Vec
 /// buffer on drop) goes through the membrane, which takes that lock.
 pub struct ArenaAtforkGuard<'a> {
-    _large: MutexGuard<'a, std::collections::BTreeSet<usize, IndexNodeAlloc>>,
-    _guards: [MutexGuard<'a, ArenaShard>; NUM_SHARDS],
+    _large: RwLockWriteGuard<'a, std::collections::BTreeSet<usize, IndexNodeAlloc>>,
+    _guards: [StripedShardWriteGuard<'a>; NUM_SHARDS],
 }
 
 /// Raw extent (header through canary) up to which an allocation is found by
@@ -459,12 +841,16 @@ impl AllocationArena {
     /// Create a new empty arena.
     #[must_use]
     pub fn new() -> Self {
-        let shards: Vec<Mutex<ArenaShard>> = (0..NUM_SHARDS)
-            .map(|_| Mutex::new(ArenaShard::new()))
+        let shards: Vec<StripedShardLock> = (0..NUM_SHARDS)
+            .map(|_| StripedShardLock::new(ArenaShard::new()))
+            .collect();
+        let signal_shadow: Vec<SignalShadowSlot> = (0..(NUM_SHARDS * SHARD_SHADOW_SLOTS))
+            .map(|_| SignalShadowSlot::new())
             .collect();
         Self {
             shards: shards.into_boxed_slice(),
-            large: Mutex::new(std::collections::BTreeSet::new_in(IndexNodeAlloc::new())),
+            signal_shadow: signal_shadow.into_boxed_slice(),
+            large: RwLock::new(std::collections::BTreeSet::new_in(IndexNodeAlloc::new())),
             next_generation: std::sync::atomic::AtomicU64::new(1),
             quarantine_total_bytes: std::sync::atomic::AtomicUsize::new(0),
             quarantine_total_entries: std::sync::atomic::AtomicUsize::new(0),
@@ -477,9 +863,9 @@ impl AllocationArena {
     /// is actively modifying it when the fork occurs.
     pub fn atfork_prepare(&self) -> ArenaAtforkGuard<'_> {
         // Shards in index order, then `large` (as in `drain_quarantine`).
-        let guards = std::array::from_fn(|index| self.shards[index].lock());
+        let guards = std::array::from_fn(|index| self.shards[index].write());
         ArenaAtforkGuard {
-            _large: self.large.lock(),
+            _large: self.large.write(),
             _guards: guards,
         }
     }
@@ -490,14 +876,14 @@ impl AllocationArena {
     /// any page-hashed shard succeed without needing new VM mappings.
     pub fn prewarm_for_rlimit(&self) {
         for shard_lock in self.shards.iter() {
-            let mut shard = shard_lock.lock();
+            let mut shard = shard_lock.write();
             let _ = shard.slots.try_reserve(4);
             if shard.addr_to_slot.is_empty() {
                 shard.addr_to_slot.insert(0, 0);
                 shard.addr_to_slot.remove(&0);
             }
         }
-        let mut large = self.large.lock();
+        let mut large = self.large.write();
         if large.is_empty() {
             large.insert(0);
             large.remove(&0);
@@ -542,11 +928,20 @@ impl AllocationArena {
         let raw_base = raw_ptr as usize;
         let user_base = raw_base + offset;
 
-        // Write fingerprint header at `user_base - FINGERPRINT_SIZE`
+        // Write 8-byte atomic lifecycle sentinel at `user_base - 32` (8-byte
+        // aligned because `align >= 32` and `user_base = raw_base + align`)
+        // plus 24-byte fingerprint header at `user_base - FINGERPRINT_SIZE`.
         let fp = AllocationFingerprint::compute(user_base, user_size as u64, generation);
         let fp_bytes = fp.to_bytes();
-        // SAFETY: raw_ptr is valid for total_size. Header location is within [raw_base, raw_base + offset).
+        // SAFETY: raw_ptr is valid for total_size and `offset >= 32` is a power
+        // of two, so `user_base - 32` is 8-byte aligned inside `[raw_base, user_base)`.
         unsafe {
+            let state_word =
+                &*((user_base - SIGNAL_STATE_WORD_OFFSET) as *const std::sync::atomic::AtomicU64);
+            state_word.store(
+                SIGNAL_STATE_LIVE_SENTINEL,
+                std::sync::atomic::Ordering::Release,
+            );
             let header_ptr = (user_base - FINGERPRINT_SIZE) as *mut u8;
             std::ptr::copy_nonoverlapping(fp_bytes.as_ptr(), header_ptr, FINGERPRINT_SIZE);
         }
@@ -571,7 +966,7 @@ impl AllocationArena {
         };
 
         let shard_idx = self.shard_for(user_base);
-        let mut shard = self.shards[shard_idx].lock();
+        let mut shard = self.shards[shard_idx].write();
 
         let slot_idx = if let Some(free_idx) = shard.free_list.pop() {
             slot.slot_idx = free_idx as u32;
@@ -590,13 +985,14 @@ impl AllocationArena {
             idx
         };
         shard.addr_to_slot.insert(user_base, slot_idx);
+        self.record_signal_shadow_locked(shard_idx, user_base, user_size, SIGNAL_SHADOW_LIVE);
         if shard.fragmentation.allocate(user_size, total_size) {
             self.defer_fragmentation_observation();
         }
         drop(shard);
         // The pointer is not returned yet, so no lookup can race this.
         if total_size > SMALL_EXTENT {
-            self.large.lock().insert(user_base);
+            self.large.write().insert(user_base);
         }
 
         Some(AllocationResult {
@@ -667,7 +1063,7 @@ impl AllocationArena {
         let shard_idx = self.shard_for(user_base);
 
         let (integrity, user_size, drained) = {
-            let mut shard = self.shards[shard_idx].lock();
+            let mut shard = self.shards[shard_idx].write();
 
             let Some(&slot_idx) = shard.addr_to_slot.get(&user_base) else {
                 return (FreeResult::ForeignPointer, 0, Vec::new());
@@ -699,6 +1095,26 @@ impl AllocationArena {
             // is pinned by
             // `tls_cache::bump_of_unrelated_shard_does_not_invalidate_entry`.
             slot.state = SafetyState::Quarantined;
+            // Publish quarantined state atomically into the inline prefix word
+            // so lock-free Tier 3 signal probes never mistake an evicted
+            // quarantined allocation for a live one.
+            // SAFETY: `user_base` is a live arena block (about to enter quarantine)
+            // with `offset >= 32`, so `user_base - 32` is an 8-byte aligned word
+            // within the still-mapped backing block.
+            unsafe {
+                let state_word = &*((user_base - SIGNAL_STATE_WORD_OFFSET)
+                    as *const std::sync::atomic::AtomicU64);
+                state_word.store(
+                    SIGNAL_STATE_QUARANTINED_SENTINEL,
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
+            self.record_signal_shadow_locked(
+                shard_idx,
+                user_base,
+                user_size,
+                SIGNAL_SHADOW_QUARANTINED,
+            );
             slot.generation = self
                 .next_generation
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -750,10 +1166,10 @@ impl AllocationArena {
     /// Guards are dropped before returning and no controller is called locked.
     #[must_use]
     pub fn try_fragmentation_snapshot(&self) -> Option<ArenaFragmentationSnapshot> {
-        let mut guards: [Option<MutexGuard<'_, ArenaShard>>; NUM_SHARDS] =
+        let mut guards: [Option<RwLockReadGuard<'_, ArenaShard>>; NUM_SHARDS] =
             std::array::from_fn(|_| None);
         for (guard, shard) in guards.iter_mut().zip(self.shards.iter()) {
-            *guard = Some(shard.try_lock()?);
+            *guard = Some(shard.try_read()?);
         }
         let mut counters = ArenaFragmentationCounters::new();
         let mut retained = 0usize;
@@ -799,7 +1215,7 @@ impl AllocationArena {
         user_size: usize,
         generation: u64,
     ) -> CachedAllocationIntegrity {
-        let shard = self.shards[self.shard_for(user_base)].lock();
+        let shard = self.shards[self.shard_for(user_base)].read();
         let Some(&index) = shard.addr_to_slot.get(&user_base) else {
             return CachedAllocationIntegrity::Stale;
         };
@@ -841,7 +1257,7 @@ impl AllocationArena {
         // Large allocations: the nearest `user_base` at or below the query
         // (body/canary) and the nearest above it (fingerprint header).
         let candidates = {
-            let large = self.large.lock();
+            let large = self.large.read();
             [
                 large.range(..=user_ptr).next_back().copied(),
                 large.range(user_ptr..).next().copied(),
@@ -854,7 +1270,7 @@ impl AllocationArena {
     }
 
     fn lookup_in_shard(&self, shard_idx: usize, user_ptr: usize) -> Option<ArenaSlot> {
-        let shard = self.shards[shard_idx].lock();
+        let shard = self.shards[shard_idx].read();
 
         if let Some(&slot_idx) = shard.addr_to_slot.get(&user_ptr) {
             let slot = &shard.slots[slot_idx];
@@ -888,6 +1304,230 @@ impl AllocationArena {
                 if user_ptr >= slot.raw_base && user_ptr < end {
                     return Some(*slot);
                 }
+            }
+        }
+
+        None
+    }
+
+    #[inline(always)]
+    fn shadow_index_in_shard(user_base: usize) -> usize {
+        let mut x = (user_base >> 4) as u64;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        (x as usize) & (SHARD_SHADOW_SLOTS - 1)
+    }
+
+    #[inline]
+    fn record_signal_shadow_locked(
+        &self,
+        shard_idx: usize,
+        user_base: usize,
+        user_size: usize,
+        state_tag: u8,
+    ) {
+        let idx = shard_idx * SHARD_SHADOW_SLOTS + Self::shadow_index_in_shard(user_base);
+        self.signal_shadow[idx].write_locked(user_base, user_size, state_tag);
+    }
+
+    #[inline]
+    fn clear_signal_shadow_locked(&self, shard_idx: usize, user_base: usize) {
+        let idx = shard_idx * SHARD_SHADOW_SLOTS + Self::shadow_index_in_shard(user_base);
+        self.signal_shadow[idx].clear_if_matching_locked(user_base);
+    }
+
+    fn try_lookup_in_shard(
+        &self,
+        shard_idx: usize,
+        user_ptr: usize,
+    ) -> Result<Option<ArenaSlot>, ()> {
+        let Some(shard) = self.shards[shard_idx].try_read() else {
+            return Err(());
+        };
+        if let Some(&slot_idx) = shard.addr_to_slot.get(&user_ptr) {
+            let slot = &shard.slots[slot_idx];
+            if slot.state.is_live() || slot.state == SafetyState::Quarantined {
+                return Ok(Some(*slot));
+            }
+        }
+        if let Some((&_base, &slot_idx)) = shard.addr_to_slot.range(..=user_ptr).next_back() {
+            let slot = &shard.slots[slot_idx];
+            if slot.state.is_live() || slot.state == SafetyState::Quarantined {
+                let end = slot
+                    .user_base
+                    .saturating_add(slot.user_size)
+                    .saturating_add(TRAILING_REDZONE_SIZE);
+                if user_ptr >= slot.raw_base && user_ptr < end {
+                    return Ok(Some(*slot));
+                }
+            }
+        }
+        if let Some((&_base, &slot_idx)) = shard.addr_to_slot.range(user_ptr..).next() {
+            let slot = &shard.slots[slot_idx];
+            if slot.state.is_live() || slot.state == SafetyState::Quarantined {
+                let end = slot
+                    .user_base
+                    .saturating_add(slot.user_size)
+                    .saturating_add(TRAILING_REDZONE_SIZE);
+                if user_ptr >= slot.raw_base && user_ptr < end {
+                    return Ok(Some(*slot));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    #[inline]
+    fn slot_remaining_for_signal(slot: ArenaSlot, user_ptr: usize) -> usize {
+        if !slot.state.is_live() {
+            return 0;
+        }
+        if user_ptr < slot.user_base {
+            return 0;
+        }
+        slot.user_size.saturating_sub(user_ptr - slot.user_base)
+    }
+
+    fn probe_signal_shadow_shard(&self, shard_idx: usize, user_ptr: usize) -> Option<usize> {
+        let base_off = shard_idx * SHARD_SHADOW_SLOTS;
+        // O(1) direct probe first (exact base hit).
+        let direct = base_off + Self::shadow_index_in_shard(user_ptr);
+        if let Some(rem) = self.signal_shadow[direct].probe_waitfree(user_ptr) {
+            return Some(rem);
+        }
+        // Bounded scan of this shard's 256 contiguous slots (8 KiB) for interior
+        // pointers / trailing redzone hits when shard write lock is contended.
+        for slot in &self.signal_shadow[base_off..base_off + SHARD_SHADOW_SLOTS] {
+            if let Some(rem) = slot.probe_waitfree(user_ptr) {
+                return Some(rem);
+            }
+        }
+        None
+    }
+
+    /// Lock-free / non-blocking async-signal-safe bounds query for hardened
+    /// string/memory operations executed inside a signal handler.
+    ///
+    /// Never blocks on a lock, never spins waiting on another writer, never
+    /// allocates, and never issues a syscall.
+    #[must_use]
+    pub fn remaining_async_signal_safe(
+        &self,
+        user_ptr: usize,
+        page_oracle: &crate::page_oracle::PageOracle,
+    ) -> Option<usize> {
+        if user_ptr == 0 {
+            return Some(0);
+        }
+        // Fast wait-free negative filter: if PageOracle guarantees this page has
+        // never belonged to any arena allocation, skip shard probing completely.
+        if page_oracle.query_lockfree(user_ptr) == Some(false) {
+            return None;
+        }
+
+        let page = 1usize << 12;
+        let exact_shard_idx = self.shard_for(user_ptr);
+        let mut contended_shards = [usize::MAX; 3];
+        let mut contended_count = 0usize;
+
+        match self.try_lookup_in_shard(exact_shard_idx, user_ptr) {
+            Ok(Some(slot)) => return Some(Self::slot_remaining_for_signal(slot, user_ptr)),
+            Ok(None) => {}
+            Err(()) => {
+                contended_shards[contended_count] = exact_shard_idx;
+                contended_count += 1;
+            }
+        }
+
+        for neighbour in [user_ptr.wrapping_sub(page), user_ptr.wrapping_add(page)] {
+            let idx = self.shard_for(neighbour);
+            if idx != exact_shard_idx {
+                match self.try_lookup_in_shard(idx, user_ptr) {
+                    Ok(Some(slot)) => return Some(Self::slot_remaining_for_signal(slot, user_ptr)),
+                    Ok(None) => {}
+                    Err(()) => {
+                        contended_shards[contended_count] = idx;
+                        contended_count += 1;
+                    }
+                }
+            }
+        }
+
+        // Large allocations via non-blocking try_read.
+        let mut large_contended = false;
+        if let Some(large) = self.large.try_read() {
+            let candidates = [
+                large.range(..=user_ptr).next_back().copied(),
+                large.range(user_ptr..).next().copied(),
+            ];
+            drop(large);
+            for base in candidates.into_iter().flatten() {
+                let idx = self.shard_for(base);
+                match self.try_lookup_in_shard(idx, user_ptr) {
+                    Ok(Some(slot)) => return Some(Self::slot_remaining_for_signal(slot, user_ptr)),
+                    Ok(None) => {}
+                    Err(()) => {
+                        if let Some(rem) = self.probe_signal_shadow_shard(idx, user_ptr) {
+                            return Some(rem);
+                        }
+                    }
+                }
+            }
+        } else {
+            large_contended = true;
+        }
+
+        // Tier 2: wait-free seqlock shadow mirror for any contended shard (e.g.,
+        // signal interrupted `malloc`/`free` holding that shard's write lock).
+        for &idx in &contended_shards[..contended_count] {
+            if let Some(rem) = self.probe_signal_shadow_shard(idx, user_ptr) {
+                return Some(rem);
+            }
+        }
+        if large_contended {
+            for shard_idx in 0..NUM_SHARDS {
+                if let Some(rem) = self.probe_signal_shadow_shard(shard_idx, user_ptr) {
+                    return Some(rem);
+                }
+            }
+        }
+
+        // Tier 3: if contended and PageOracle confirms both `user_ptr` and
+        // `user_ptr - SIGNAL_STATE_WORD_OFFSET` are live owned arena pages,
+        // authenticate the inline SipHash-2-4 fingerprint header and check the
+        // atomic lifecycle word at `user_ptr - 32` with zero locks.
+        if (contended_count > 0 || large_contended)
+            && user_ptr >= SIGNAL_STATE_WORD_OFFSET
+            && (user_ptr & (std::mem::align_of::<u64>() - 1)) == 0
+            && page_oracle.query_lockfree(user_ptr) == Some(true)
+            && page_oracle.query_lockfree(user_ptr - SIGNAL_STATE_WORD_OFFSET) == Some(true)
+        {
+            let mut hdr_bytes = [0u8; FINGERPRINT_SIZE];
+            // SAFETY: both pages covering `[user_ptr - 32 .. user_ptr]`
+            // are confirmed owned by `PageOracle::query_lockfree`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (user_ptr - FINGERPRINT_SIZE) as *const u8,
+                    hdr_bytes.as_mut_ptr(),
+                    FINGERPRINT_SIZE,
+                );
+            }
+            let fp = AllocationFingerprint::from_bytes(&hdr_bytes);
+            if fp.verify(user_ptr) && fp.size <= (1u64 << 40) {
+                // SAFETY: `fp.verify(user_ptr)` authenticated this exact `user_base`,
+                // whose prefix `[user_ptr - 32 .. user_ptr - 24]` is an aligned
+                // `AtomicU64` lifecycle sentinel inside the same owned block.
+                let state = unsafe {
+                    (&*((user_ptr - SIGNAL_STATE_WORD_OFFSET)
+                        as *const std::sync::atomic::AtomicU64))
+                        .load(std::sync::atomic::Ordering::Acquire)
+                };
+                if state == SIGNAL_STATE_LIVE_SENTINEL {
+                    return Some(fp.size as usize);
+                }
+                // Quarantined or corrupted prefix: fail closed to 0 bytes.
+                return Some(0);
             }
         }
 
@@ -978,7 +1618,7 @@ impl AllocationArena {
     #[must_use]
     pub fn verify_live_canary(&self, user_base: usize) -> bool {
         let shard_idx = self.shard_for(user_base);
-        let shard = self.shards[shard_idx].lock();
+        let shard = self.shards[shard_idx].read();
         let Some(&slot_idx) = shard.addr_to_slot.get(&user_base) else {
             return false;
         };
@@ -1040,7 +1680,7 @@ impl AllocationArena {
             }
         }
         let candidates = {
-            let large = self.large.lock();
+            let large = self.large.read();
             [
                 large.range(..=addr).next_back().copied(),
                 large.range(addr..).next().copied(),
@@ -1057,7 +1697,7 @@ impl AllocationArena {
         shard_idx: usize,
         user_ptr: usize,
     ) -> Option<(usize, usize, CachedIntegrityVerdict)> {
-        let shard = self.shards[shard_idx].lock();
+        let shard = self.shards[shard_idx].read();
 
         let matched_slot = if let Some(&slot_idx) = shard.addr_to_slot.get(&user_ptr) {
             let slot = &shard.slots[slot_idx];
@@ -1163,6 +1803,7 @@ impl AllocationArena {
     /// Indexes `shard.slots[slot_idx]` in `O(1)` rather than traversing the
     /// shard's `BTreeMap`, keeping warm-TLS integrity checks under ~10 ns even
     /// when shards hold tens of thousands of live allocations (e.g. GNU `sort`).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify_cached_slot_integrity(
         &self,
@@ -1175,8 +1816,111 @@ impl AllocationArena {
         expected_hash: u64,
         expected_canary: u64,
     ) -> CachedIntegrityVerdict {
+        self.verify_cached_slot_integrity_striped(
+            user_base,
+            user_size,
+            generation,
+            slot_idx,
+            shard_idx,
+            shard_epoch,
+            expected_hash,
+            expected_canary,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_cached_slot_integrity_striped(
+        &self,
+        user_base: usize,
+        user_size: usize,
+        generation: u64,
+        slot_idx: u32,
+        shard_idx: u8,
+        shard_epoch: u64,
+        expected_hash: u64,
+        expected_canary: u64,
+        stripe_hint: usize,
+    ) -> CachedIntegrityVerdict {
         let idx = (shard_idx as usize) & (NUM_SHARDS - 1);
-        let shard = self.shards[idx].lock();
+        let stripe_idx = stripe_hint & (SHARD_READER_STRIPES - 1);
+        if crate::util::current_fork_generation() == 0
+            && self.shards[idx].enter_fast_read_unforked(stripe_idx)
+        {
+            // SAFETY: `enter_fast_read_unforked` holds a live reader count in
+            // generation 0 while `writer_active` was observed clear in `SeqCst`
+            // total order, so no writer can mutate `ArenaShard` until
+            // `exit_fast_read_unforked` below.
+            let shard = unsafe { &*self.shards[idx].rw.data_ptr() };
+            let verdict = Self::verify_cached_slot_integrity_in_locked_shard(
+                shard,
+                idx,
+                user_base,
+                user_size,
+                generation,
+                slot_idx,
+                shard_epoch,
+                expected_hash,
+                expected_canary,
+            );
+            self.shards[idx].exit_fast_read_unforked(stripe_idx);
+            return verdict;
+        }
+        self.verify_cached_slot_integrity_slow(
+            idx,
+            user_base,
+            user_size,
+            generation,
+            slot_idx,
+            shard_epoch,
+            expected_hash,
+            expected_canary,
+            stripe_hint,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn verify_cached_slot_integrity_slow(
+        &self,
+        idx: usize,
+        user_base: usize,
+        user_size: usize,
+        generation: u64,
+        slot_idx: u32,
+        shard_epoch: u64,
+        expected_hash: u64,
+        expected_canary: u64,
+        stripe_hint: usize,
+    ) -> CachedIntegrityVerdict {
+        let shard = self.shards[idx].read_striped(stripe_hint);
+        Self::verify_cached_slot_integrity_in_locked_shard(
+            &shard,
+            idx,
+            user_base,
+            user_size,
+            generation,
+            slot_idx,
+            shard_epoch,
+            expected_hash,
+            expected_canary,
+        )
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn verify_cached_slot_integrity_in_locked_shard(
+        shard: &ArenaShard,
+        idx: usize,
+        user_base: usize,
+        user_size: usize,
+        generation: u64,
+        slot_idx: u32,
+        shard_epoch: u64,
+        expected_hash: u64,
+        expected_canary: u64,
+    ) -> CachedIntegrityVerdict {
         if shard_epoch != crate::tls_cache::current_shard_epoch(idx) {
             return CachedIntegrityVerdict::EpochStale;
         }
@@ -1205,7 +1949,6 @@ impl AllocationArena {
                 u64::from_le(tail.read_unaligned()),
             )
         };
-        drop(shard);
 
         if actual_hash != expected_hash
             || actual_gen != generation
@@ -1291,11 +2034,12 @@ impl AllocationArena {
 
             if let Some(&slot_idx) = shard.addr_to_slot.get(&entry.user_base) {
                 shard.slots[slot_idx].state = SafetyState::Freed;
+                self.clear_signal_shadow_locked(self.shard_for(entry.user_base), entry.user_base);
 
                 shard.addr_to_slot.remove(&entry.user_base);
                 if entry.total_size > SMALL_EXTENT {
                     // Lock order: shard, then `large` (as in `atfork_prepare`).
-                    self.large.lock().remove(&entry.user_base);
+                    self.large.write().remove(&entry.user_base);
                 }
 
                 shard.free_list.push(slot_idx);
@@ -1457,10 +2201,10 @@ mod tests {
         let arena = AllocationArena::new();
         let _allocation = arena.allocate(64).expect("allocation");
         arena.defer_fragmentation_observation();
-        let busy = arena.shards[NUM_SHARDS - 1].lock();
+        let busy = arena.shards[NUM_SHARDS - 1].write();
         assert!(arena.take_fragmentation_observation().is_none());
         assert!(
-            arena.shards[0].try_lock().is_some(),
+            arena.shards[0].try_write().is_some(),
             "partial snapshot releases its guards"
         );
         drop(busy);
@@ -1548,7 +2292,7 @@ mod tests {
             }
             assert_eq!(result, FreeResult::Freed);
         }
-        let held: usize = arena.shards.iter().map(|s| s.lock().quarantine_bytes).sum();
+        let held: usize = arena.shards.iter().map(|s| s.read().quarantine_bytes).sum();
         assert_eq!(
             held,
             arena
@@ -1610,7 +2354,7 @@ mod tests {
             }
         }
 
-        let mut shard = arena.shards[0].lock();
+        let mut shard = arena.shards[0].write();
 
         let max_entries = crate::quarantine_controller::current_depth();
         let mut oldest_user = 0usize;
@@ -1745,7 +2489,7 @@ mod tests {
             .checked_add(1)
             .unwrap();
         {
-            let mut shard = arena.shards[arena.shard_for(stale_addr)].lock();
+            let mut shard = arena.shards[arena.shard_for(stale_addr)].write();
             let entry = shard
                 .quarantine
                 .pop_front()
@@ -1922,7 +2666,7 @@ mod tests {
         // Verify quarantine is populated in the same order
         // by checking that the first freed is the first found in quarantine
         let shard_idx = arena.shard_for(free_order[0]);
-        let shard = arena.shards[shard_idx].lock();
+        let shard = arena.shards[shard_idx].read();
 
         // For entries in this shard's quarantine, verify FIFO
         let shard_entries: Vec<usize> = shard.quarantine.iter().map(|e| e.user_base).collect();
@@ -2023,7 +2767,7 @@ mod tests {
             }
         }
 
-        let mut shard = arena.shards[0].lock();
+        let mut shard = arena.shards[0].write();
 
         let raw1 = alloc_block(total_size, align);
         let user1 = raw1 + align;
@@ -2700,5 +3444,91 @@ mod tests {
             AllocationArena::deallocate_drained(&drained);
         }
         assert_eq!(result, FreeResult::FreedWithCanaryCorruption);
+    }
+
+    #[test]
+    fn remaining_async_signal_safe_clamps_live_interior_quarantined_and_contended_shard() {
+        let arena = AllocationArena::new();
+        let oracle = crate::page_oracle::PageOracle::new();
+
+        let live = arena.allocate(64).expect("live allocation");
+        oracle.insert(live.raw_base, live.total_size);
+        let uaf = arena.allocate(48).expect("uaf allocation");
+        oracle.insert(uaf.raw_base, uaf.total_size);
+
+        // Uncontended Tier 1 (try_read): exact, interior, redzone, null, foreign.
+        assert_eq!(arena.remaining_async_signal_safe(0, &oracle), Some(0));
+        assert_eq!(
+            arena.remaining_async_signal_safe(live.user_base, &oracle),
+            Some(64)
+        );
+        assert_eq!(
+            arena.remaining_async_signal_safe(live.user_base + 17, &oracle),
+            Some(47)
+        );
+        assert_eq!(
+            arena.remaining_async_signal_safe(live.user_base + 64, &oracle),
+            Some(0)
+        );
+        let stack_var = 0u64;
+        assert_eq!(
+            arena.remaining_async_signal_safe((&stack_var as *const u64) as usize, &oracle),
+            None
+        );
+
+        // Free `uaf` into quarantine and verify UAF returns Some(0).
+        let (res, drained) = arena.free(uaf.ptr);
+        assert_eq!(res, FreeResult::Freed);
+        unsafe {
+            AllocationArena::deallocate_drained(&drained);
+        }
+        assert_eq!(
+            arena.remaining_async_signal_safe(uaf.user_base, &oracle),
+            Some(0)
+        );
+
+        // Simulate a signal interrupting the SAME thread while it holds the shard
+        // write lock for `live` and `uaf`: MUST NOT DEADLOCK and MUST still return
+        // exact bounds via wait-free seqlock shadow / SipHash header!
+        let live_shard = arena.shard_for(live.user_base);
+        let _held_write = arena.shards[live_shard].write();
+        assert_eq!(
+            arena.remaining_async_signal_safe(live.user_base, &oracle),
+            Some(64)
+        );
+        assert_eq!(
+            arena.remaining_async_signal_safe(live.user_base + 20, &oracle),
+            Some(44)
+        );
+        assert_eq!(
+            arena.remaining_async_signal_safe(live.user_base + 64, &oracle),
+            Some(0)
+        );
+
+        // Also test Tier 3 SipHash header fallback when shadow slot is cleared
+        // while the shard write lock is still held (live returns exact size,
+        // quarantined returns Some(0) via the atomic prefix sentinel!).
+        arena.clear_signal_shadow_locked(live_shard, live.user_base);
+        assert_eq!(
+            arena.remaining_async_signal_safe(live.user_base, &oracle),
+            Some(64)
+        );
+        drop(_held_write);
+
+        let uaf_shard = arena.shard_for(uaf.user_base);
+        let _held_uaf_write = arena.shards[uaf_shard].write();
+        arena.clear_signal_shadow_locked(uaf_shard, uaf.user_base);
+        assert_eq!(
+            arena.remaining_async_signal_safe(uaf.user_base, &oracle),
+            Some(0),
+            "Tier 3 must still fail closed to 0 for an evicted quarantined allocation"
+        );
+        drop(_held_uaf_write);
+
+        let (res2, drained2) = arena.free(live.ptr);
+        assert_eq!(res2, FreeResult::Freed);
+        unsafe {
+            AllocationArena::deallocate_drained(&drained2);
+        }
     }
 }

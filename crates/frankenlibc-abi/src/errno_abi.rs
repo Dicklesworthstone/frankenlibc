@@ -108,16 +108,26 @@ static EXITING_NATIVE_ERRNO_SCRATCH: std::sync::atomic::AtomicI32 =
 
 #[inline]
 fn errno_location() -> *mut c_int {
-    if let Some(handle) = frankenlibc_core::pthread::thread::current_thread_handle() {
-        // SAFETY: only this native thread and its signal handlers can access
-        // its errno cell. The handle stays registered throughout destructors;
-        // exit blocks signals before removing or reclaiming it.
-        return unsafe { (*handle).errno.get() };
-    }
-    if frankenlibc_core::pthread::tls::current_thread_is_exiting_native() {
-        // Detached native thread tearing down its own `ThreadHandle` box after
-        // detaching from `TLS_TIDS`: never touch the creator's `%fs` errno slot.
-        return EXITING_NATIVE_ERRNO_SCRATCH.as_ptr();
+    // When every native thread owns an independent TCB via `CLONE_SETTLS`,
+    // `native_threads_may_share_tls()` stays false and both FrankenLibC and
+    // host DSOs share the canonical per-thread hardware TLS `errno` slot with
+    // zero syscalls. Only legacy shared-TLS clones (without `CLONE_SETTLS`)
+    // divert to `ThreadHandle::errno` so they never alias their creator's `%fs`.
+    if frankenlibc_core::pthread::tls::native_threads_may_share_tls() {
+        if let Some(handle) = frankenlibc_core::pthread::thread::current_thread_handle() {
+            if !unsafe { (*handle).has_owned_tls } {
+                // SAFETY: only this shared-TLS native thread and its signal
+                // handlers access its shadow errno cell. The handle stays
+                // registered throughout destructors; exit blocks signals
+                // before removing or reclaiming it.
+                return unsafe { (*handle).errno.get() };
+            }
+        } else if frankenlibc_core::pthread::tls::current_thread_is_exiting_native() {
+            // Detached shared-TLS native thread tearing down its own
+            // `ThreadHandle` after detaching from `TLS_TIDS`: never touch the
+            // creator's `%fs` errno slot.
+            return EXITING_NATIVE_ERRNO_SCRATCH.as_ptr();
+        }
     }
     // SAFETY: the hidden leaf addresses the caller's canonical static TLS slot
     // without a resolver, allocation, Rust TLS initialization or locking.

@@ -61,6 +61,51 @@ fn bytes_to_wchars(bytes: usize) -> usize {
     bytes / 4
 }
 
+#[inline]
+fn clamp_hardened_dst_bytes(symbol: &'static str, dst: usize, requested: usize) -> usize {
+    if runtime_policy::strict_passthrough_active() || !runtime_policy::mode().heals_enabled() {
+        return requested;
+    }
+    match known_remaining_for_write(dst, requested) {
+        Some(rem) if rem < requested => {
+            global_healing_policy().record(
+                "wide_string",
+                symbol,
+                &HealingAction::ClampSize {
+                    requested,
+                    clamped: rem,
+                },
+                RepairLogContext::new(0, Some(dst)),
+            );
+            rem
+        }
+        _ => requested,
+    }
+}
+
+#[inline]
+fn clamp_hardened_dst_wchars(symbol: &'static str, dst: usize, requested: usize) -> usize {
+    if runtime_policy::strict_passthrough_active() || !runtime_policy::mode().heals_enabled() {
+        return requested;
+    }
+    let req_bytes = requested.saturating_mul(std::mem::size_of::<u32>());
+    match known_remaining_for_write(dst, req_bytes).map(bytes_to_wchars) {
+        Some(rem) if rem < requested => {
+            global_healing_policy().record(
+                "wide_string",
+                symbol,
+                &HealingAction::ClampSize {
+                    requested,
+                    clamped: rem,
+                },
+                RepairLogContext::new(0, Some(dst)),
+            );
+            rem
+        }
+        _ => requested,
+    }
+}
+
 unsafe fn bounded_cstr_bytes<'a>(ptr: *const u8) -> Option<&'a [u8]> {
     if ptr.is_null() {
         return None;
@@ -3908,42 +3953,6 @@ mod codec {
         codec.encode(wc, dest)
     }
 
-    /// Convert a NUL-terminated multibyte string, as [`wchar_core::mbstowcs`].
-    #[inline]
-    pub(super) fn mbstowcs(dest: &mut [u32], src: &[u8]) -> Option<usize> {
-        let codec = active_multibyte_codec();
-        if matches!(codec, MultibyteCodec::Utf8) {
-            return wchar_core::mbstowcs(dest, src);
-        }
-        let mut count = 0usize;
-        let mut consumed = 0usize;
-        while consumed < src.len() {
-            // A full destination ends conversion before the next character
-            // is examined. Sizing uses mbs_decoded_len instead of this path.
-            if count == dest.len() {
-                return Some(count);
-            }
-            let Utf8Step::Char { wc, len } = codec.decode(&src[consumed..]) else {
-                return None;
-            };
-            dest[count] = wc;
-            if wc == 0 {
-                // The terminator is written but not counted, matching the
-                // UTF-8 path and POSIX.
-                return Some(count);
-            }
-            count += 1;
-            consumed += len;
-        }
-        Some(count)
-    }
-
-    /// Convert a NUL-terminated wide string, as [`wchar_core::wcstombs`].
-    #[inline]
-    pub(super) fn wcstombs(dest: &mut [u8], src: &[u32]) -> Option<usize> {
-        active_multibyte_codec().encode_prefix(dest, src)
-    }
-
     /// Count-mode decode, as [`wchar_core::mbs_decoded_len`].
     #[inline]
     pub(super) fn mbs_decoded_len(src: &[u8]) -> Option<usize> {
@@ -4112,13 +4121,21 @@ pub unsafe extern "C" fn wctomb(s: *mut u8, wc: u32) -> c_int {
     if s.is_null() {
         return 0; // stateless encoding
     }
-    // The caller owes MB_CUR_MAX bytes, which is only one in a single-byte
-    // locale. Do not construct a six-byte Rust slice over that smaller object.
-    let capacity = crate::locale_abi::mb_cur_max();
-    // SAFETY: the caller provides writable storage for the active MB_CUR_MAX.
-    let buf = unsafe { std::slice::from_raw_parts_mut(s, capacity) };
-    match codec::wctomb(wc, buf) {
-        Some(n) => n as c_int,
+    // Encode into a small stack buffer first so hardened mode can check the
+    // exact encoded byte count against tracked allocation bounds without ever
+    // overflowing or forming an over-wide `&mut [u8]` on a short heap buffer.
+    let capacity = crate::locale_abi::mb_cur_max().min(6);
+    let mut tmp = [0u8; 6];
+    match codec::wctomb(wc, &mut tmp[..capacity]) {
+        Some(n) => {
+            if clamp_hardened_dst_bytes("wctomb", s as usize, n) < n {
+                unsafe { set_abi_errno(libc::EILSEQ) };
+                return -1;
+            }
+            // SAFETY: caller provides writable storage for `n` bytes (verified in hardened mode).
+            unsafe { std::ptr::copy_nonoverlapping(tmp.as_ptr(), s, n) };
+            n as c_int
+        }
         None => {
             unsafe { set_abi_errno(libc::EILSEQ) };
             -1
@@ -4136,6 +4153,11 @@ pub unsafe extern "C" fn mbstowcs(dst: *mut u32, src: *const u8, n: usize) -> us
     if src.is_null() {
         return usize::MAX; // (size_t)-1
     }
+    let n = if dst.is_null() {
+        n
+    } else {
+        clamp_hardened_dst_wchars("mbstowcs", dst as usize, n)
+    };
     if !dst.is_null() {
         if n == 0 {
             return 0;
@@ -4221,6 +4243,11 @@ pub unsafe extern "C" fn wcstombs(dst: *mut u8, src: *const u32, n: usize) -> us
     if src.is_null() {
         return usize::MAX;
     }
+    let n = if dst.is_null() {
+        n
+    } else {
+        clamp_hardened_dst_bytes("wcstombs", dst as usize, n)
+    };
     if !dst.is_null() {
         if n == 0 {
             return 0;
@@ -4775,6 +4802,10 @@ pub unsafe extern "C" fn wcrtomb(
     // its value only when the active codec preserves ASCII. `wc as u32` keeps
     // negative wchars off this path; low-remapping codecs use the table below.
     if (wc as u32) < 0x80 && codec::ascii_compatible() {
+        if clamp_hardened_dst_bytes("wcrtomb", s as usize, 1) < 1 {
+            unsafe { set_abi_errno(libc::EILSEQ) };
+            return usize::MAX;
+        }
         // SAFETY: caller guarantees `s` points to writable storage for >= 1 byte.
         unsafe { *(s as *mut u8) = wc as u8 };
         return 1;
@@ -4782,6 +4813,10 @@ pub unsafe extern "C" fn wcrtomb(
 
     match codec::wctomb(wc as u32, &mut tmp) {
         Some(len) => {
+            if clamp_hardened_dst_bytes("wcrtomb", s as usize, len) < len {
+                unsafe { set_abi_errno(libc::EILSEQ) };
+                return usize::MAX;
+            }
             // SAFETY: caller guarantees `s` points to writable storage for the resulting sequence.
             unsafe { std::ptr::copy_nonoverlapping(tmp.as_ptr(), s as *mut u8, len) };
             len
@@ -4939,6 +4974,11 @@ pub unsafe extern "C" fn mbsrtowcs(
     if src_ptr.is_null() {
         return 0;
     }
+    let len = if dst.is_null() {
+        len
+    } else {
+        clamp_hardened_dst_wchars("mbsrtowcs", dst as usize, len)
+    };
     if !dst.is_null() && len == 0 {
         return 0;
     }
@@ -5073,6 +5113,11 @@ pub unsafe extern "C" fn wcsrtombs(
     if src_ptr.is_null() {
         return 0;
     }
+    let len = if dst.is_null() {
+        len
+    } else {
+        clamp_hardened_dst_bytes("wcsrtombs", dst as usize, len)
+    };
     if !dst.is_null() {
         if len == 0 {
             return 0;
@@ -5121,8 +5166,7 @@ pub unsafe extern "C" fn wcsrtombs(
             // SAFETY: `chunk <= ascii_len` and `written + chunk <= len`; every
             // byte in `dst_window` is written within the caller's destination.
             let dst_window = unsafe { std::slice::from_raw_parts_mut(dst_u8.add(written), chunk) };
-            let (chars, bytes) =
-                codec::wcs_simd_prefix(dst_window, &src_slice[idx..idx + chunk]);
+            let (chars, bytes) = codec::wcs_simd_prefix(dst_window, &src_slice[idx..idx + chunk]);
             idx += chars;
             written += bytes;
             if idx >= src_len {
@@ -5488,10 +5532,10 @@ pub(crate) unsafe fn wide_parse_float<T: Copy>(
             )
         };
         let projected = if len <= WIDE_ASCII_STACK {
-            for i in 0..len {
+            for (i, dst) in ascii_stack.iter_mut().enumerate().take(len) {
                 // SAFETY: `len` was scanned within `bound - leading`.
                 let wc = unsafe { *nptr.add(leading + i) as u32 };
-                ascii_stack[i] = if wc == locale.wide_radix {
+                *dst = if wc == locale.wide_radix {
                     radix
                 } else {
                     wc as u8
@@ -6282,6 +6326,8 @@ struct WideScanPendingText {
     alloc: bool,
     wide: bool,
     terminator_bytes: usize,
+    hardened_limit: Option<usize>,
+    hardened_clamped: bool,
 }
 
 impl Drop for WideScanPendingText {
@@ -6382,10 +6428,46 @@ impl WideScanWriter {
             1
         };
         if spec.alloc {
+            if !runtime_policy::strict_passthrough_active()
+                && runtime_policy::mode().heals_enabled()
+                && (destination.is_null()
+                    || known_remaining_for_write(destination as usize, size_of::<*mut u8>())
+                        .is_some_and(|rem| rem < size_of::<*mut u8>()))
+            {
+                let (family, symbol) = if wide {
+                    ("wide_string", "wscanf")
+                } else {
+                    ("stdio", "scanf")
+                };
+                global_healing_policy().record(
+                    family,
+                    symbol,
+                    &HealingAction::ReturnSafeDefault,
+                    RepairLogContext::new(
+                        0,
+                        (!destination.is_null()).then_some(destination as usize),
+                    ),
+                );
+                return Err(WideScanWriteError {
+                    input_failure: true,
+                });
+            }
             // SAFETY: a reached %m clears its receiving pointer even when it
             // cannot match; a later unreached field is never touched.
             unsafe { *destination.cast::<*mut u8>() = std::ptr::null_mut() };
         }
+        let hardened_limit = if !spec.alloc
+            && !runtime_policy::strict_passthrough_active()
+            && runtime_policy::mode().heals_enabled()
+        {
+            if destination.is_null() {
+                Some(0)
+            } else {
+                known_remaining_for_write(destination as usize, usize::MAX)
+            }
+        } else {
+            None
+        };
         let mut text = WideScanPendingText {
             destination,
             output: if spec.alloc {
@@ -6398,6 +6480,8 @@ impl WideScanWriter {
             alloc: spec.alloc,
             wide,
             terminator_bytes,
+            hardened_limit,
+            hardened_clamped: false,
         };
         if spec.alloc && spec.writes_char_buffer() {
             // Keep initial allocation failure before the first source read,
@@ -6475,6 +6559,40 @@ impl WideScanWriter {
                 input_failure: true,
             });
         };
+        if !text.alloc
+            && let Some(limit) = text.hardened_limit
+            && (text.hardened_clamped || needed > limit)
+        {
+            if !text.hardened_clamped {
+                text.hardened_clamped = true;
+                let (family, symbol) = if text.wide {
+                    ("wide_string", "wscanf")
+                } else {
+                    ("stdio", "scanf")
+                };
+                let action = if text.terminator_bytes != 0 {
+                    HealingAction::TruncateWithNull {
+                        requested: needed,
+                        truncated: text.written,
+                    }
+                } else {
+                    HealingAction::ClampSize {
+                        requested: needed,
+                        clamped: text.written,
+                    }
+                };
+                global_healing_policy().record(
+                    family,
+                    symbol,
+                    &action,
+                    RepairLogContext::new(
+                        0,
+                        (!text.destination.is_null()).then_some(text.destination as usize),
+                    ),
+                );
+            }
+            return Ok(());
+        }
         if text.alloc && needed > text.capacity {
             let capacity = needed.max(text.capacity.saturating_mul(2)).max(64);
             // SAFETY: output is NULL or an allocation owned by this field.
@@ -6524,9 +6642,35 @@ impl WideScanWriter {
             }
         }
         if text.terminator_bytes != 0 {
-            // SAFETY: every append reserved this single string terminator.
-            unsafe {
-                std::ptr::write_bytes(text.output.add(text.written), 0, text.terminator_bytes);
+            let fits_terminator = text.alloc
+                || text.hardened_limit.is_none_or(|limit| {
+                    text.written
+                        .checked_add(text.terminator_bytes)
+                        .is_some_and(|end| end <= limit)
+                });
+            if fits_terminator {
+                // SAFETY: every append reserved this single string terminator.
+                unsafe {
+                    std::ptr::write_bytes(text.output.add(text.written), 0, text.terminator_bytes);
+                }
+            } else if !text.hardened_clamped {
+                let (family, symbol) = if text.wide {
+                    ("wide_string", "wscanf")
+                } else {
+                    ("stdio", "scanf")
+                };
+                global_healing_policy().record(
+                    family,
+                    symbol,
+                    &HealingAction::ClampSize {
+                        requested: text.terminator_bytes,
+                        clamped: 0,
+                    },
+                    RepairLogContext::new(
+                        0,
+                        (!text.destination.is_null()).then_some(text.destination as usize),
+                    ),
+                );
             }
         }
         if text.alloc {
@@ -7471,18 +7615,34 @@ pub unsafe extern "C-unwind" fn fgetws(
     unsafe { fgetws_for_caller(ws, n, stream, core::intrinsics::return_address() as usize) }
 }
 
+#[inline]
+fn clamp_fgetws_count(ws: *mut libc::wchar_t, n: c_int) -> Option<c_int> {
+    if ws.is_null() || n <= 0 {
+        return None;
+    }
+    let requested = n as usize;
+    let clamped = clamp_hardened_dst_wchars("fgetws", ws as usize, requested);
+    if clamped == 0 {
+        return None;
+    }
+    Some(clamped as c_int)
+}
+
 pub(crate) unsafe fn fgetws_for_caller(
     ws: *mut libc::wchar_t,
     n: c_int,
     stream: *mut std::ffi::c_void,
     caller: usize,
 ) -> *mut libc::wchar_t {
+    let Some(n) = clamp_fgetws_count(ws, n) else {
+        return std::ptr::null_mut();
+    };
     #[cfg(not(feature = "standalone"))]
     if let Some(result) = unsafe { try_host_fgetws(ws, n, stream, false) } {
         return result;
     }
     let _lock = unsafe { super::stdio_abi::StdioLockGuard::acquire(stream) };
-    unsafe { fgetws_unlocked_for_caller(ws, n, stream, caller) }
+    unsafe { fgetws_unlocked_inner(ws, n, stream, caller) }
 }
 
 pub(crate) unsafe fn fgetws_unlocked_for_caller(
@@ -7491,10 +7651,22 @@ pub(crate) unsafe fn fgetws_unlocked_for_caller(
     stream: *mut c_void,
     caller: usize,
 ) -> *mut libc::wchar_t {
+    let Some(n) = clamp_fgetws_count(ws, n) else {
+        return std::ptr::null_mut();
+    };
     #[cfg(not(feature = "standalone"))]
     if let Some(result) = unsafe { try_host_fgetws(ws, n, stream, true) } {
         return result;
     }
+    unsafe { fgetws_unlocked_inner(ws, n, stream, caller) }
+}
+
+unsafe fn fgetws_unlocked_inner(
+    ws: *mut libc::wchar_t,
+    n: c_int,
+    stream: *mut c_void,
+    caller: usize,
+) -> *mut libc::wchar_t {
     if ws.is_null() || stream.is_null() || n <= 0 || !super::stdio_abi::orient_stream_wide(stream) {
         return std::ptr::null_mut();
     }
@@ -7801,6 +7973,14 @@ pub unsafe extern "C-unwind" fn swprintf(
     mut args: ...
 ) -> c_int {
     if format.is_null() || n == 0 {
+        return -1;
+    }
+    let n = if s.is_null() {
+        n
+    } else {
+        clamp_hardened_dst_wchars("swprintf", s as usize, n)
+    };
+    if n == 0 {
         return -1;
     }
     if super::stdio_abi::printf_extensions_active() {
@@ -8163,6 +8343,14 @@ pub unsafe extern "C-unwind" fn vswprintf(
     ap: *mut std::ffi::c_void,
 ) -> c_int {
     if format.is_null() || n == 0 {
+        return -1;
+    }
+    let n = if s.is_null() {
+        n
+    } else {
+        clamp_hardened_dst_wchars("vswprintf", s as usize, n)
+    };
+    if n == 0 {
         return -1;
     }
     let fmt_narrow = unsafe { wide_to_narrow_pooled(format) };
@@ -9131,6 +9319,10 @@ pub unsafe extern "C" fn wcsftime(
     if s.is_null() || format.is_null() || tm.is_null() || maxsize == 0 {
         return 0;
     }
+    let maxsize = clamp_hardened_dst_wchars("wcsftime", s as usize, maxsize);
+    if maxsize == 0 {
+        return 0;
+    }
 
     // SAFETY: format is non-null and scanned until NUL.
     let fmt_len = unsafe { wcslen(format as *const u32) };
@@ -9338,6 +9530,11 @@ pub unsafe extern "C" fn wcsxfrm(
     if src.is_null() {
         return 0;
     }
+    let n = if dest.is_null() || n == 0 {
+        n
+    } else {
+        clamp_hardened_dst_wchars("wcsxfrm", dest as usize, n)
+    };
 
     // A named UTF-8 LC_COLLATE: strxfrm's sort key of the narrow string, one
     // key byte per wide char. Key bytes are nonzero and wchar_t compares
@@ -10356,6 +10553,7 @@ pub unsafe extern "C" fn mbsnrtowcs(
             mbsnrtowcs_convert(dst, &mut source, nms, len, state.as_mut_ptr().cast())
         };
     }
+    let len = clamp_hardened_dst_wchars("mbsnrtowcs", dst as usize, len);
     // SAFETY: source, destination and explicit state meet the caller contract.
     unsafe { mbsnrtowcs_convert(dst, src, nms, len, ps) }
 }
@@ -10522,6 +10720,11 @@ pub unsafe extern "C" fn wcsnrtombs(
     if src.is_null() || unsafe { (*src).is_null() } {
         return 0;
     }
+    let len = if dst.is_null() {
+        len
+    } else {
+        clamp_hardened_dst_bytes("wcsnrtombs", dst as usize, len)
+    };
     let mut s = unsafe { *src };
     let mut written = 0usize;
     let mut wchars_consumed = 0usize;
@@ -10715,6 +10918,7 @@ pub unsafe extern "C" fn wcslcat(
     if dst.is_null() || src.is_null() {
         return 0;
     }
+    let siz = clamp_hardened_dst_wchars("wcslcat", dst as usize, siz);
     let mut dlen = 0usize;
     while dlen < siz && unsafe { *dst.add(dlen) } != 0 {
         dlen += 1;
@@ -10744,6 +10948,10 @@ pub unsafe extern "C" fn wcslcpy(
         if src.is_null() {
             return 0;
         }
+        return unsafe { bounded_wide_len(src.cast::<u32>()) };
+    }
+    let siz = clamp_hardened_dst_wchars("wcslcpy", dst as usize, siz);
+    if siz == 0 {
         return unsafe { bounded_wide_len(src.cast::<u32>()) };
     }
     let src_len = unsafe { bounded_wide_len(src.cast::<u32>()) };

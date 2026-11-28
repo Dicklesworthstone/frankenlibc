@@ -89,7 +89,7 @@ pub(crate) fn artifact_hash_map<K, V>() -> ArtifactHashMap<K, V> {
 ))]
 #[inline]
 #[allow(unsafe_code)]
-pub(crate) fn current_thread_id_u64() -> u64 {
+fn raw_gettid_u64() -> u64 {
     let tid: usize;
     // SAFETY: gettid takes no arguments and accesses no user memory. Calling
     // the kernel directly cannot reenter an interposed ABI or touch host TLS.
@@ -111,6 +111,49 @@ pub(crate) fn current_thread_id_u64() -> u64 {
         );
     }
     u64::try_from(tid as isize).unwrap_or(0)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(feature = "owned-tls-cache")
+))]
+thread_local! {
+    /// Hosted-only `(fork_generation, tid)` cache for evidence recording.
+    /// Bypassed whenever native threads may share compiler TLS or after TLS teardown.
+    static CACHED_EVIDENCE_TID: std::cell::Cell<(u32, u64)> =
+        const { std::cell::Cell::new((u32::MAX, 0)) };
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[inline]
+pub(crate) fn current_thread_id_u64() -> u64 {
+    #[cfg(not(feature = "owned-tls-cache"))]
+    if !crate::tls_cache::compiler_tls_disabled()
+        && !crate::tls_cache::native_threads_may_share_compiler_tls()
+    {
+        let generation = FORK_GENERATION.load(Ordering::Relaxed);
+        if let Ok(cached) = CACHED_EVIDENCE_TID.try_with(|cell| {
+            let (cached_gen, cached_tid) = cell.get();
+            if cached_gen == generation && cached_tid != 0 {
+                cached_tid
+            } else {
+                0
+            }
+        }) && cached != 0
+        {
+            return cached;
+        }
+        let tid = raw_gettid_u64();
+        if tid != 0 {
+            let _ = CACHED_EVIDENCE_TID.try_with(|cell| cell.set((generation, tid)));
+        }
+        return tid;
+    }
+    raw_gettid_u64()
 }
 
 /// Stable Rust thread identity on targets without the native Linux boundary.
@@ -156,6 +199,11 @@ static FORK_GENERATION: AtomicU32 = AtomicU32::new(0);
 pub fn note_fork_child() {
     FORK_GENERATION.fetch_add(1, Ordering::AcqRel);
     crate::fingerprint::recover_key_init_in_fork_child();
+}
+
+#[inline(always)]
+pub(crate) fn current_fork_generation() -> u32 {
+    FORK_GENERATION.load(Ordering::Acquire)
 }
 
 mod fork_mutex;
@@ -395,7 +443,10 @@ impl<T> NoPoisonRwLock<T> {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => return Some(self.read_guard(generation)),
-                Err(actual) => current = actual,
+                Err(actual) => {
+                    current = actual;
+                    std::hint::spin_loop();
+                }
             }
         }
     }
@@ -553,7 +604,10 @@ impl<T> NoPoisonRwLock<T> {
                     }
                     return;
                 }
-                Err(actual) => current = actual,
+                Err(actual) => {
+                    current = actual;
+                    std::hint::spin_loop();
+                }
             }
         }
     }
@@ -601,6 +655,13 @@ impl<T> NoPoisonRwLock<T> {
 
     pub(crate) fn try_write(&self) -> Option<NoPoisonRwLockWriteGuard<'_, T>> {
         self.try_write_in_generation(FORK_GENERATION.load(Ordering::Acquire))
+    }
+
+    /// Raw pointer to the protected payload for higher-level striped reader fast paths
+    /// that establish shared read exclusion before dereferencing.
+    #[inline(always)]
+    pub(crate) fn data_ptr(&self) -> *const T {
+        self.value.get()
     }
 }
 
@@ -1424,7 +1485,8 @@ mod tests {
         // SAFETY: libc supplies the calling thread's valid errno cell.
         let errno = unsafe { libc::__errno_location() };
         let _restore = RestoreErrno(errno, unsafe { errno.read() });
-        let cases: [(fn(f64) -> f64, f64); 7] = [
+        type UnaryF64 = fn(f64) -> f64;
+        let cases: [(UnaryF64, f64); 7] = [
             (exp_f64, -1000.0),
             (exp_f64, 1000.0),
             (ln_f64, 0.0),

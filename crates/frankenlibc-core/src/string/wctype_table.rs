@@ -129,6 +129,7 @@ pub(crate) fn ctype_mask(wc: u32) -> u16 {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 

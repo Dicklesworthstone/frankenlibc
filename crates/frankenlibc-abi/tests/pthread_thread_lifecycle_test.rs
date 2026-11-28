@@ -915,3 +915,321 @@ fn pthread_getname_zero_buflen_is_einval() {
     let rc = unsafe { pthread_getname_np(self_id, buf.as_mut_ptr(), 0) };
     assert_eq!(rc, libc::EINVAL, "zero-length buffer should return EINVAL");
 }
+
+#[cfg(all(
+    not(feature = "standalone"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod native_settls_tests {
+    use super::lock_and_force_native;
+    use frankenlibc_abi::errno_abi::__errno_location;
+    use frankenlibc_abi::pthread_abi::{pthread_create, pthread_detach, pthread_join};
+    use frankenlibc_core::pthread::thread::{current_thread_handle, reap_retired_detached_handles};
+    #[cfg(not(feature = "owned-tls-cache"))]
+    use frankenlibc_membrane::lattice::SafetyState;
+    use frankenlibc_membrane::tls_cache::native_threads_may_share_compiler_tls;
+    #[cfg(not(feature = "owned-tls-cache"))]
+    use frankenlibc_membrane::tls_cache::{
+        CachedValidation, snapshot_shard_epochs, with_tls_cache,
+    };
+    use std::cell::Cell;
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        static WORKER_TLS_CELL: Cell<usize> = const { Cell::new(0x55aa) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn current_tp() -> usize {
+        let tp: usize;
+        unsafe {
+            core::arch::asm!(
+                "mov {}, qword ptr fs:[0]",
+                lateout(reg) tp,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        tp
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn current_tp() -> usize {
+        let tp: usize;
+        unsafe {
+            core::arch::asm!(
+                "mrs {}, tpidr_el0",
+                lateout(reg) tp,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        tp
+    }
+
+    struct WorkerSlot {
+        idx: usize,
+        ready_count: *const AtomicUsize,
+        release: *const AtomicBool,
+        tp: AtomicUsize,
+        tls_addr: AtomicUsize,
+        abi_errno_addr: AtomicUsize,
+        host_errno_addr: AtomicUsize,
+        tls_value_ok: AtomicBool,
+        has_owned_tls: AtomicBool,
+        tid: AtomicUsize,
+    }
+
+    unsafe impl Sync for WorkerSlot {}
+
+    unsafe extern "C" fn settls_worker(arg: *mut c_void) -> *mut c_void {
+        let slot = unsafe { &*(arg as *const WorkerSlot) };
+        let tp = current_tp();
+        slot.tp.store(tp, Ordering::Release);
+        slot.tid.store(
+            frankenlibc_core::syscall::sys_gettid() as usize,
+            Ordering::Release,
+        );
+        let owned = current_thread_handle().is_some_and(|h| unsafe { (*h).has_owned_tls });
+        slot.has_owned_tls.store(owned, Ordering::Release);
+
+        // Verify independent compiler-TLS storage and distinct address.
+        let expected_tag = 0x1000 + slot.idx;
+        let (addr, initial, after) = WORKER_TLS_CELL.with(|cell| {
+            let addr = cell.as_ptr() as usize;
+            let initial = cell.get();
+            cell.set(expected_tag);
+            (addr, initial, cell.get())
+        });
+        slot.tls_addr.store(addr, Ordering::Release);
+
+        // Verify ABI errno and host glibc errno resolve to the EXACT same slot.
+        let abi_errno = unsafe { __errno_location() };
+        let host_errno = unsafe { libc::__errno_location() };
+        slot.abi_errno_addr
+            .store(abi_errno as usize, Ordering::Release);
+        slot.host_errno_addr
+            .store(host_errno as usize, Ordering::Release);
+        let errno_sentinel = 100 + slot.idx as i32;
+        unsafe { std::ptr::write_volatile(abi_errno, errno_sentinel) };
+
+        // Synchronize all 16 concurrent workers so TCBs/TLS overlap in time.
+        unsafe { (*slot.ready_count).fetch_add(1, Ordering::AcqRel) };
+        while !unsafe { (*slot.release).load(Ordering::Acquire) } {
+            std::hint::spin_loop();
+        }
+
+        let still_mine = WORKER_TLS_CELL.with(Cell::get) == expected_tag
+            && initial == 0x55aa
+            && after == expected_tag
+            && unsafe { std::ptr::read_volatile(host_errno) } == errno_sentinel;
+        slot.tls_value_ok.store(still_mine, Ordering::Release);
+        std::ptr::null_mut()
+    }
+
+    #[test]
+    fn native_settls_sixteen_concurrent_threads_and_persistent_tls_cache() {
+        const CHILD: &str = "FRANKENLIBC_SETTLS_CONCURRENT_CHILD";
+        const NAME: &str = "native_settls_tests::native_settls_sixteen_concurrent_threads_and_persistent_tls_cache";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .spawn()
+                .expect("spawn isolated CLONE_SETTLS child");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(status) = child.try_wait().expect("poll child") {
+                    assert!(status.success(), "CLONE_SETTLS child failed: {status}");
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let status = child.wait().expect("reap timed-out child");
+                    panic!("CLONE_SETTLS child timed out: {status}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let _guard = lock_and_force_native();
+        let creator_tp = current_tp();
+        let creator_tls_addr = WORKER_TLS_CELL.with(|cell| {
+            cell.set(0xdead_beef);
+            cell.as_ptr() as usize
+        });
+        let creator_errno = unsafe { __errno_location() };
+        unsafe { std::ptr::write_volatile(creator_errno, libc::EDOM) };
+
+        const WORKERS: usize = 16;
+        let ready_count = AtomicUsize::new(0);
+        let release = AtomicBool::new(false);
+        let slots: Vec<WorkerSlot> = (0..WORKERS)
+            .map(|idx| WorkerSlot {
+                idx,
+                ready_count: &ready_count,
+                release: &release,
+                tp: AtomicUsize::new(0),
+                tls_addr: AtomicUsize::new(0),
+                abi_errno_addr: AtomicUsize::new(0),
+                host_errno_addr: AtomicUsize::new(0),
+                tls_value_ok: AtomicBool::new(false),
+                has_owned_tls: AtomicBool::new(false),
+                tid: AtomicUsize::new(0),
+            })
+            .collect();
+
+        let mut handles = [0 as libc::pthread_t; WORKERS];
+        for (i, slot) in slots.iter().enumerate() {
+            let rc = unsafe {
+                pthread_create(
+                    &mut handles[i],
+                    std::ptr::null(),
+                    Some(settls_worker),
+                    std::ptr::from_ref(slot).cast_mut().cast(),
+                )
+            };
+            assert_eq!(rc, 0, "native pthread_create failed for worker {i}");
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ready_count.load(Ordering::Acquire) < WORKERS {
+            assert!(Instant::now() < deadline, "workers did not reach barrier");
+            std::thread::yield_now();
+        }
+        release.store(true, Ordering::Release);
+
+        for (i, &handle) in handles.iter().enumerate() {
+            assert_eq!(
+                unsafe { pthread_join(handle, std::ptr::null_mut()) },
+                0,
+                "native pthread_join failed for worker {i}"
+            );
+        }
+
+        // Creator's TLS and errno must remain completely untouched.
+        assert_eq!(WORKER_TLS_CELL.with(Cell::get), 0xdead_beef);
+        assert_eq!(
+            unsafe { std::ptr::read_volatile(creator_errno) },
+            libc::EDOM
+        );
+
+        // Verify all 17 TPs, TLS variable addresses, and errno slots are distinct.
+        let mut seen_tps = HashSet::from([creator_tp]);
+        let mut seen_tls = HashSet::from([creator_tls_addr]);
+        let mut seen_errno = HashSet::from([creator_errno as usize]);
+        for (i, slot) in slots.iter().enumerate() {
+            assert!(
+                slot.has_owned_tls.load(Ordering::Acquire),
+                "worker {i} lacked CLONE_SETTLS"
+            );
+            assert!(
+                slot.tls_value_ok.load(Ordering::Acquire),
+                "worker {i} TLS/errno corrupted"
+            );
+            let tp = slot.tp.load(Ordering::Acquire);
+            let tls_addr = slot.tls_addr.load(Ordering::Acquire);
+            let abi_e = slot.abi_errno_addr.load(Ordering::Acquire);
+            let host_e = slot.host_errno_addr.load(Ordering::Acquire);
+            assert_ne!(tp, 0);
+            assert_ne!(tp, creator_tp, "worker {i} aliased creator TP");
+            assert!(seen_tps.insert(tp), "worker {i} duplicated TP {tp:#x}");
+            assert!(
+                seen_tls.insert(tls_addr),
+                "worker {i} duplicated TLS addr {tls_addr:#x}"
+            );
+            assert_eq!(abi_e, host_e, "worker {i} split ABI vs host errno");
+            assert!(
+                seen_errno.insert(abi_e),
+                "worker {i} duplicated errno {abi_e:#x}"
+            );
+        }
+
+        // Persistent compiler-TLS `TLS_CACHE` must stay enabled (> 90% hit rate)
+        // AFTER native CLONE_SETTLS threads have been created and joined.
+        // (`owned-tls-cache` deliberately disables compiler-TLS persistence.)
+        assert!(
+            !native_threads_may_share_compiler_tls(),
+            "CLONE_SETTLS must not disable persistent compiler TLS_CACHE"
+        );
+        #[cfg(not(feature = "owned-tls-cache"))]
+        {
+            let epochs = snapshot_shard_epochs();
+            for k in 0usize..64 {
+                // Use 64-byte-strided addresses so all 64 entries occupy distinct
+                // slots in the 1024-entry direct-mapped TLS cache.
+                let addr = 0x7000_0000usize + k * 64;
+                with_tls_cache(|cache| {
+                    cache.insert(
+                        addr,
+                        CachedValidation {
+                            user_base: addr,
+                            user_size: 64,
+                            generation: 1,
+                            state: SafetyState::Valid,
+                        },
+                        &epochs,
+                    );
+                });
+            }
+            let mut hits = 0usize;
+            let total = 64 * 4;
+            for _ in 0..4 {
+                for k in 0usize..64 {
+                    let addr = 0x7000_0000usize + k * 64;
+                    if with_tls_cache(|cache| cache.lookup(addr).is_some()) {
+                        hits += 1;
+                    }
+                }
+            }
+            assert!(
+                hits * 100 >= total * 90,
+                "persistent TLS_CACHE hit rate dropped below 90%: {hits}/{total}"
+            );
+        }
+    }
+
+    unsafe extern "C" fn detached_counter_worker(arg: *mut c_void) -> *mut c_void {
+        let counter = unsafe { &*(arg as *const AtomicUsize) };
+        let _ = WORKER_TLS_CELL.with(|cell| {
+            cell.set(current_tp());
+            cell.get()
+        });
+        counter.fetch_add(1, Ordering::AcqRel);
+        std::ptr::null_mut()
+    }
+
+    #[test]
+    fn native_settls_detached_churn_reaps_cleanly() {
+        let _guard = lock_and_force_native();
+        const TOTAL: usize = 64;
+        let completed = AtomicUsize::new(0);
+        for i in 0..TOTAL {
+            let mut tid: libc::pthread_t = 0;
+            assert_eq!(
+                unsafe {
+                    pthread_create(
+                        &mut tid,
+                        std::ptr::null(),
+                        Some(detached_counter_worker),
+                        std::ptr::from_ref(&completed).cast_mut().cast(),
+                    )
+                },
+                0,
+                "create detached worker {i}"
+            );
+            assert_eq!(unsafe { pthread_detach(tid) }, 0, "detach worker {i}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while completed.load(Ordering::Acquire) < TOTAL {
+            assert!(Instant::now() < deadline, "detached workers did not finish");
+            let _ = reap_retired_detached_handles();
+            std::thread::yield_now();
+        }
+        // Give exiting detached workers a brief window to complete SYS_exit, then reap.
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = reap_retired_detached_handles();
+    }
+}

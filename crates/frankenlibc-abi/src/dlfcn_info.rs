@@ -12,7 +12,9 @@
 //! use the existing snapshot-pinned dl_iterate_phdr API for that purpose.
 
 use std::cell::UnsafeCell;
-use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
+#[cfg(not(feature = "standalone"))]
+use std::ffi::c_char;
+use std::ffi::{CStr, CString, c_int, c_long, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 

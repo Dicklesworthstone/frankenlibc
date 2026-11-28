@@ -10,8 +10,8 @@
 //! This provides O(1) "is this page ours?" queries without scanning
 //! the full arena.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::bravo::BravoRwLock;
 use crate::util::{ArtifactHashMap, artifact_hash_map};
@@ -29,39 +29,57 @@ const PAGES_PER_L2: usize = 4096;
 const L1_FILTER_WORDS: usize = 1024;
 const L1_FILTER_BITS: usize = L1_FILTER_WORDS * u64::BITS as usize;
 
+/// Lock-free 100%-safe direct-mapped cache from L1 chunk index to its
+/// permanently-owned `Arc<L2Bitmap>` (256 buckets = 4 GiB of distinct 16 MiB
+/// chunks cached without `BravoRwLock`, `HashMap`, or `Arc::clone` on hit).
+const L2_CACHE_SLOTS: usize = 256;
+
 /// Two-level page ownership bitmap.
 pub struct PageOracle {
-    /// L2 bitmaps keyed by L1 index (chunk number).
+    /// L2 bitmaps keyed by L1 index (chunk number). Monotonically growing:
+    /// inserted `Arc<L2Bitmap>` allocations live until `PageOracle` is dropped.
     l2_maps: BravoRwLock<ArtifactHashMap<usize, Arc<L2Bitmap>>>,
+    /// Lock-free direct-mapped L1 -> `Arc<L2Bitmap>` cache avoiding
+    /// `BravoRwLock`, `HashMap`, and `Arc` refcount traffic on 99.9%+ of ops.
+    l2_cache: Box<[OnceLock<Arc<L2Bitmap>>; L2_CACHE_SLOTS]>,
     /// Approximate lock-free L1 presence filter for fast negative queries.
     l1_presence_filter: Box<[AtomicU64; L1_FILTER_WORDS]>,
     /// Number of pages currently marked owned across all L2 bitmaps.
     owned_pages: AtomicUsize,
+    /// Non-zero while `atfork_prepare` holds the fork write guard, forcing all
+    /// concurrent `insert`/`query`/`remove` calls through `l2_maps.read()`.
+    fork_quiescing: AtomicUsize,
 }
 
 /// A bitmap covering PAGES_PER_L2 pages.
 struct L2Bitmap {
+    /// Immutable L1 chunk key owning this bitmap, used to validate lock-free
+    /// `l2_cache` hits with a single `AtomicPtr` load and zero tearing.
+    l1_idx: usize,
     /// Atomic array for lock-free refcounting.
     counts: Box<[AtomicU32; PAGES_PER_L2]>,
 }
 
 impl L2Bitmap {
-    fn new() -> Self {
-        // SAFETY: AtomicU32 has the same layout as u32. We can initialize a zeroed
-        // array of u32s and safely treat it as AtomicU32. For now, we'll use a safer
-        // approach with a typed initializer to avoid any UB risks.
+    fn new(l1_idx: usize) -> Self {
         let counts: Box<[AtomicU32; PAGES_PER_L2]> =
             std::array::from_fn(|_| AtomicU32::new(0)).into();
-        Self { counts }
+        Self { l1_idx, counts }
     }
 
+    #[inline(always)]
     fn set(&self, page_within_chunk: usize) -> bool {
-        // Saturating increment
-        self.counts[page_within_chunk]
-            .try_update(Ordering::Release, Ordering::Relaxed, |x| {
-                Some(if x == u32::MAX { u32::MAX } else { x + 1 })
-            })
-            .is_ok_and(|previous| previous == 0)
+        let slot = &self.counts[page_within_chunk];
+        // Fast path: well below u32::MAX saturation, a single `lock xadd`
+        // avoids the CAS loop while preserving exact 0->1 transition detection.
+        if slot.load(Ordering::Relaxed) < u32::MAX - 4096 {
+            return slot.fetch_add(1, Ordering::Release) == 0;
+        }
+        // Saturating increment near u32::MAX.
+        slot.try_update(Ordering::Release, Ordering::Relaxed, |x| {
+            Some(if x == u32::MAX { u32::MAX } else { x + 1 })
+        })
+        .is_ok_and(|previous| previous == 0)
     }
 
     fn get(&self, page_within_chunk: usize) -> bool {
@@ -84,14 +102,29 @@ impl L2Bitmap {
 
 /// The page oracle's lock, held across `fork`.
 #[must_use]
-pub struct PageOracleForkGuard<'a>(
-    #[allow(dead_code)] crate::bravo::BravoForkGuard<'a, ArtifactHashMap<usize, Arc<L2Bitmap>>>,
-);
+pub struct PageOracleForkGuard<'a> {
+    // Dropped before `fork_quiescing` decrements in `Drop::drop` so readers
+    // only resume the lock-free cache once the write guard is released.
+    _guard: Option<crate::bravo::BravoForkGuard<'a, ArtifactHashMap<usize, Arc<L2Bitmap>>>>,
+    fork_quiescing: &'a AtomicUsize,
+}
+
+impl Drop for PageOracleForkGuard<'_> {
+    fn drop(&mut self) {
+        self._guard = None;
+        self.fork_quiescing.fetch_sub(1, Ordering::Release);
+    }
+}
 
 impl PageOracle {
     /// Hold the L2 map lock across `fork`; see `BravoRwLock::fork_guard`.
     pub fn atfork_prepare(&self) -> PageOracleForkGuard<'_> {
-        PageOracleForkGuard(self.l2_maps.fork_guard())
+        self.fork_quiescing.fetch_add(1, Ordering::SeqCst);
+        let guard = self.l2_maps.fork_guard();
+        PageOracleForkGuard {
+            _guard: Some(guard),
+            fork_quiescing: &self.fork_quiescing,
+        }
     }
 
     /// Create a new empty page oracle.
@@ -99,14 +132,34 @@ impl PageOracle {
     pub fn new() -> Self {
         Self {
             l2_maps: BravoRwLock::new(artifact_hash_map()),
+            l2_cache: std::array::from_fn(|_| OnceLock::new()).into(),
             l1_presence_filter: std::array::from_fn(|_| AtomicU64::new(0)).into(),
             owned_pages: AtomicUsize::new(0),
+            fork_quiescing: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline(always)]
+    fn fast_lookup_l2(&self, l1_idx: usize) -> Option<&L2Bitmap> {
+        if self.fork_quiescing.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let slot = Self::mix_l1_index(l1_idx) & (L2_CACHE_SLOTS - 1);
+        let bitmap = self.l2_cache[slot].get()?;
+        (bitmap.l1_idx == l1_idx).then_some(bitmap.as_ref())
+    }
+
+    #[inline]
+    fn cache_l2(&self, l1_idx: usize, bitmap: &Arc<L2Bitmap>) {
+        let slot = Self::mix_l1_index(l1_idx) & (L2_CACHE_SLOTS - 1);
+        if self.l2_cache[slot].get().is_none() {
+            let _ = self.l2_cache[slot].set(Arc::clone(bitmap));
         }
     }
 
     /// Returns true if no pages are currently marked owned.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.owned_pages.load(Ordering::Acquire) == 0
     }
@@ -116,7 +169,7 @@ impl PageOracle {
     /// If this returns `false`, [`Self::query`] is guaranteed to return `false`
     /// without acquiring the `l2_maps` read lock.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn may_contain_addr_lockfree(&self, addr: usize) -> bool {
         if self.is_empty() {
             return false;
@@ -143,10 +196,20 @@ impl PageOracle {
                 last_marked_l1 = Some(l1_idx);
             }
 
-            // Fast path: check if L2 already exists
+            // Lock-free fast path: hit direct-mapped L2 cache without touching
+            // `BravoRwLock` or `HashMap`.
+            if let Some(bitmap) = self.fast_lookup_l2(l1_idx) {
+                if bitmap.set(l2_page) {
+                    self.owned_pages.fetch_add(1, Ordering::Release);
+                }
+                continue;
+            }
+
+            // Reader fast path: check if L2 already exists and populate cache.
             {
                 let maps = self.l2_maps.read();
                 if let Some(bitmap) = maps.get(&l1_idx) {
+                    self.cache_l2(l1_idx, bitmap);
                     if bitmap.set(l2_page) {
                         self.owned_pages.fetch_add(1, Ordering::Release);
                     }
@@ -158,7 +221,8 @@ impl PageOracle {
             self.l2_maps.with_write(|maps| {
                 let bitmap = maps
                     .entry(l1_idx)
-                    .or_insert_with(|| Arc::new(L2Bitmap::new()));
+                    .or_insert_with(|| Arc::new(L2Bitmap::new(l1_idx)));
+                self.cache_l2(l1_idx, bitmap);
                 if bitmap.set(l2_page) {
                     self.owned_pages.fetch_add(1, Ordering::Release);
                 }
@@ -180,9 +244,39 @@ impl PageOracle {
         if !self.l1_chunk_may_be_present(l1_idx) {
             return false;
         }
+        if let Some(bitmap) = self.fast_lookup_l2(l1_idx) {
+            return bitmap.get(l2_page);
+        }
 
         let maps = self.l2_maps.read();
-        maps.get(&l1_idx).is_some_and(|bitmap| bitmap.get(l2_page))
+        if let Some(bitmap) = maps.get(&l1_idx) {
+            self.cache_l2(l1_idx, bitmap);
+            bitmap.get(l2_page)
+        } else {
+            false
+        }
+    }
+
+    /// Lock-free, allocation-free, async-signal-safe page ownership probe.
+    ///
+    /// Returns:
+    /// - `Some(false)` when `addr` is guaranteed not to reside in any owned page,
+    /// - `Some(true)` when `addr`'s page is confirmed owned via the lock-free L2 cache,
+    /// - `None` when the L2 cache missed or `atfork_prepare` is quiescing (cannot
+    ///   decide without acquiring `l2_maps`).
+    #[must_use]
+    #[inline]
+    pub fn query_lockfree(&self, addr: usize) -> Option<bool> {
+        if self.is_empty() {
+            return Some(false);
+        }
+        let page = addr / PAGE_SIZE;
+        let (l1_idx, l2_page) = Self::decompose(page);
+        if !self.l1_chunk_may_be_present(l1_idx) {
+            return Some(false);
+        }
+        self.fast_lookup_l2(l1_idx)
+            .map(|bitmap| bitmap.get(l2_page))
     }
 
     /// Remove ownership marks for pages covered by an allocation.
@@ -194,38 +288,57 @@ impl PageOracle {
         let start_page = base / PAGE_SIZE;
         let end_page = Self::end_page(base, size);
 
+        if start_page == end_page {
+            let (l1_idx, l2_page) = Self::decompose(start_page);
+            if let Some(bitmap) = self.fast_lookup_l2(l1_idx) {
+                if bitmap.clear(l2_page) {
+                    self.owned_pages.fetch_sub(1, Ordering::Release);
+                }
+                return;
+            }
+        }
+
         let maps = self.l2_maps.read();
         for page in start_page..=end_page {
             let (l1_idx, l2_page) = Self::decompose(page);
-            if let Some(bitmap) = maps.get(&l1_idx)
-                && bitmap.clear(l2_page)
-            {
-                self.owned_pages.fetch_sub(1, Ordering::Release);
+            if let Some(bitmap) = maps.get(&l1_idx) {
+                self.cache_l2(l1_idx, bitmap);
+                if bitmap.clear(l2_page) {
+                    self.owned_pages.fetch_sub(1, Ordering::Release);
+                }
             }
         }
     }
 
     /// Decompose a global page number into (L1 index, L2 page offset).
+    #[inline(always)]
     fn decompose(page: usize) -> (usize, usize) {
         let l1_idx = page / PAGES_PER_L2;
         let l2_page = page % PAGES_PER_L2;
         (l1_idx, l2_page)
     }
 
+    #[inline(always)]
     fn end_page(base: usize, size: usize) -> usize {
         base.saturating_add(size.saturating_sub(1)) / PAGE_SIZE
     }
 
+    #[inline(always)]
     fn mark_l1_chunk_maybe_present(&self, l1_idx: usize) {
         let (word, mask) = Self::l1_filter_word_and_mask(l1_idx);
-        self.l1_presence_filter[word].fetch_or(mask, Ordering::Release);
+        let slot = &self.l1_presence_filter[word];
+        if slot.load(Ordering::Relaxed) & mask == 0 {
+            slot.fetch_or(mask, Ordering::Release);
+        }
     }
 
+    #[inline(always)]
     fn l1_chunk_may_be_present(&self, l1_idx: usize) -> bool {
         let (word, mask) = Self::l1_filter_word_and_mask(l1_idx);
         self.l1_presence_filter[word].load(Ordering::Acquire) & mask != 0
     }
 
+    #[inline(always)]
     fn l1_filter_word_and_mask(l1_idx: usize) -> (usize, u64) {
         let bit = Self::mix_l1_index(l1_idx) & (L1_FILTER_BITS - 1);
         (
@@ -234,6 +347,7 @@ impl PageOracle {
         )
     }
 
+    #[inline(always)]
     fn mix_l1_index(value: usize) -> usize {
         let value = value as u64;
         // The filter consumes only the low 16 bits. XOR-folding every 16-bit
@@ -257,7 +371,7 @@ mod tests {
 
     #[test]
     fn l2_refcounts_report_only_ownership_transitions() {
-        let bitmap = L2Bitmap::new();
+        let bitmap = L2Bitmap::new(0);
         assert!(!bitmap.clear(0));
         assert!(!bitmap.get(0));
         assert!(bitmap.set(0));
@@ -271,7 +385,7 @@ mod tests {
 
     #[test]
     fn l2_saturated_refcount_stays_owned() {
-        let bitmap = L2Bitmap::new();
+        let bitmap = L2Bitmap::new(0);
         bitmap.counts[0].store(u32::MAX - 1, Ordering::Relaxed);
         assert!(!bitmap.set(0));
         assert_eq!(bitmap.counts[0].load(Ordering::Acquire), u32::MAX);

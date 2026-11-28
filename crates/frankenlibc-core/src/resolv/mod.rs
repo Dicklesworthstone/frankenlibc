@@ -641,8 +641,8 @@ fn nss_netdb_number(field: &[u8], auto_base: bool) -> (Option<u32>, bool) {
 }
 
 /// Parse the five non-account `_nss_files_parse_*` contracts without pointers,
-/// allocation, or input mutation. A bad network number is the GNU sentinel
-/// INADDR_NONE in an otherwise valid record; it is not a skipped record.
+/// allocation, or input mutation. Empty lines and invalid or `INADDR_NONE`
+/// network numbers are skipped (matching glibc 2.42+ `files-network.c`).
 #[must_use]
 pub fn parse_nss_netdb_line(kind: NssNetdbKind, input: &[u8]) -> NssNetdbParse {
     let line_end = input
@@ -655,7 +655,7 @@ pub fn parse_nss_netdb_line(kind: NssNetdbKind, input: &[u8]) -> NssNetdbParse {
         line_end,
         overflowed: false,
     };
-    if line.is_empty() && kind != NssNetdbKind::Network {
+    if line.is_empty() {
         return parsed;
     }
     let mut cursor = 0;
@@ -697,9 +697,20 @@ pub fn parse_nss_netdb_line(kind: NssNetdbKind, input: &[u8]) -> NssNetdbParse {
     let field = nss_netdb_word(line, &mut cursor);
     let value = match kind {
         NssNetdbKind::Network => {
-            let number = parse_network_number_components(&line[field.clone()])
-                .map(|(value, components)| value << (8 * (4 - components)))
-                .unwrap_or(u32::MAX);
+            // Upstream glibc 2.42+ rejects missing/unparseable network fields
+            // and INADDR_NONE (u32::MAX), skipping the line (rc=0) instead of
+            // returning a synthetic record.
+            if field.is_empty() {
+                return parsed;
+            }
+            let Some((value, components)) = parse_network_number_components(&line[field.clone()])
+            else {
+                return parsed;
+            };
+            let number = value << (8 * (4 - components));
+            if number == u32::MAX {
+                return parsed;
+            }
             NssNetdbValue::Network(number)
         }
         NssNetdbKind::Protocol | NssNetdbKind::Rpc => {
@@ -778,18 +789,29 @@ mod nss_netdb_tests {
     use super::{NssNetdbKind as Kind, NssNetdbValue as Value, *};
 
     #[test]
-    fn network_parser_keeps_invalid_number_records_and_classful_prefixes() {
+    fn network_parser_rejects_invalid_number_records_and_keeps_classful_prefixes() {
         for (line, number) in [
             (&b"loop 127 lo"[..], 0x7f00_0000),
             (&b"local 0x7f.01 alias"[..], 0x7f01_0000),
-            (&b"bad 09 alias"[..], u32::MAX),
-            (&b"bad 256 alias"[..], u32::MAX),
-            (&b"missing"[..], u32::MAX),
-            (&b"# comment"[..], u32::MAX),
-            (&b""[..], u32::MAX),
+            (&b"zero 0"[..], 0x0000_0000),
         ] {
             let record = parse_nss_netdb_line(Kind::Network, line).record.unwrap();
             assert_eq!(record.value, Value::Network(number), "{line:?}");
+        }
+        for skipped in [
+            &b"bad 09 alias"[..],
+            &b"bad 256 alias"[..],
+            &b"bad 255.255.255.255"[..],
+            &b"missing"[..],
+            &b"# comment"[..],
+            &b""[..],
+        ] {
+            assert!(
+                parse_nss_netdb_line(Kind::Network, skipped)
+                    .record
+                    .is_none(),
+                "expected skip for {skipped:?}"
+            );
         }
     }
 

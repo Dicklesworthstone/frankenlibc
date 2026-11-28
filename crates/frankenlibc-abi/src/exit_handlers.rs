@@ -290,11 +290,21 @@ pub(crate) fn finalize_cxa_handlers(dso: *mut c_void) {
 /// while initial/hosted threads use host or compiler-TLS fallback queues.
 /// Do not put this in finalize_cxa_handlers: dlclose is not thread termination.
 fn run_exiting_thread_dtors() {
-    if frankenlibc_core::pthread::thread::current_thread_handle().is_some() {
+    if let Some(handle) = frankenlibc_core::pthread::thread::current_thread_handle() {
         // Keep the handle and its scratch storage live through every callback.
         // The drain removes one entry before invoking it, so registration and
         // recursive exit resume this same owner's remaining queue.
         crate::dlfcn_abi::drain_current_thread_tls_destructors();
+        // Native threads with an owned CLONE_SETTLS TCB may also hold host-DSO
+        // thread_local destructors on their own `%fs` / `tpidr_el0` list.
+        if unsafe { (*handle).has_owned_tls } {
+            #[cfg(not(feature = "standalone"))]
+            if let Some(address) = crate::host_resolve::resolve_host_symbol_raw("__call_tls_dtors")
+            {
+                let drain: unsafe extern "C" fn() = unsafe { std::mem::transmute(address) };
+                unsafe { drain() };
+            }
+        }
         return;
     }
     if frankenlibc_core::pthread::tls::current_thread_is_exiting_native() {

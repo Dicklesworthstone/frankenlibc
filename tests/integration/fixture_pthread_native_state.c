@@ -649,6 +649,7 @@ struct attribute_worker {
     _Atomic int command;
     _Atomic int stage;
     uintptr_t tp;
+    uintptr_t self_id;
     pid_t tid;
     cpu_set_t affinity;
     uint64_t signal_mask;
@@ -720,9 +721,22 @@ static void verify_attribute_snapshot(pthread_t thread, pid_t tid, int inheritan
     CHECK(pthread_attr_destroy(&snapshot) == 0);
 }
 
+static int tp_matches_backend(uintptr_t worker_tp, uintptr_t worker_self, uintptr_t parent_tp) {
+    const char *native = getenv("FRANKENLIBC_THREAD_NATIVE");
+    int expect_native = native && !strcmp(native, "1");
+    if (worker_tp == parent_tp) return 0;
+#if defined(__x86_64__)
+    int is_native = worker_self != worker_tp;
+#else
+    int is_native = (worker_tp - worker_self) >= 4096;
+#endif
+    return is_native == expect_native;
+}
+
 static void *attribute_worker_entry(void *argument) {
     struct attribute_worker *w = argument;
     w->tp = (uintptr_t)__builtin_thread_pointer();
+    w->self_id = (uintptr_t)pthread_self();
     w->tid = (pid_t)syscall(SYS_gettid);
     current_affinity(&w->affinity);
     w->policy = (int)syscall(SYS_sched_getscheduler, 0);
@@ -744,9 +758,7 @@ static void *attribute_worker_entry(void *argument) {
 }
 
 static void verify_attribute_backend(const struct attribute_worker *w, uintptr_t parent_tp) {
-    const char *native = getenv("FRANKENLIBC_THREAD_NATIVE");
-    int expected_same_tp = native && !strcmp(native, "1");
-    CHECK((w->tp == parent_tp) == expected_same_tp);
+    CHECK(tp_matches_backend(w->tp, w->self_id, parent_tp));
 }
 
 static void foreign_attributes(const char *name) {
@@ -948,6 +960,7 @@ struct publication_probe {
     _Atomic int signal_seen;
     pid_t tid;
     uintptr_t tp;
+    uintptr_t self_id;
     int self_detach;
     int created_detached;
     int explicit_exit;
@@ -975,6 +988,7 @@ static void *publication_entry(void *argument) {
     struct publication_probe *probe = argument;
     probe->tid = (pid_t)syscall(SYS_gettid);
     probe->tp = (uintptr_t)__builtin_thread_pointer();
+    probe->self_id = (uintptr_t)pthread_self();
     if (probe->self_detach || probe->created_detached)
         probe->detach_result = pthread_detach(pthread_self());
     pthread_attr_t attr;
@@ -1039,8 +1053,7 @@ static void publication_lifecycle(const char *name) {
         }
         CHECK(result == 0);
         wait_at_least(&publication.entered, 1);
-        const char *native = getenv("FRANKENLIBC_THREAD_NATIVE");
-        CHECK((publication.tp == parent_tp) == (native && !strcmp(native, "1")));
+        CHECK(tp_matches_backend(publication.tp, publication.self_id, parent_tp));
         if (publication.created_detached ||
             (publication.self_detach && publication.detach_result == 0)) {
             pid_t tid = publication.tid;
@@ -1076,6 +1089,7 @@ static void publication_lifecycle(const char *name) {
 struct dlerror_worker {
     pthread_t thread;
     uintptr_t tp;
+    uintptr_t self_id;
     int initially_clear;
     int made_error;
     int first_error;
@@ -1116,14 +1130,13 @@ static int clear_dlerror_with_success(void) {
 }
 
 static void verify_dlerror_backend(const struct dlerror_worker *w, uintptr_t parent_tp) {
-    const char *native = getenv("FRANKENLIBC_THREAD_NATIVE");
-    int expected_same_tp = native && !strcmp(native, "1");
-    CHECK((w->tp == parent_tp) == expected_same_tp);
+    CHECK(tp_matches_backend(w->tp, w->self_id, parent_tp));
 }
 
 static void *dlerror_first_worker(void *argument) {
     struct dlerror_worker *w = argument;
     w->tp = (uintptr_t)__builtin_thread_pointer();
+    w->self_id = (uintptr_t)pthread_self();
     w->initially_clear = dlerror() == NULL;
     w->consumed = dlerror() == NULL;
     return w;
@@ -1156,6 +1169,7 @@ static void dlerror_first_child(void) {
 static void *dlerror_sibling_worker(void *argument) {
     struct dlerror_worker *w = argument;
     w->tp = (uintptr_t)__builtin_thread_pointer();
+    w->self_id = (uintptr_t)pthread_self();
     w->initially_clear = dlerror() == NULL;
     publish(&w->stage, 1);
     wait_at_least(&w->command, 1);
@@ -1219,6 +1233,7 @@ static void dlerror_destructor(void *argument) {
 static void *dlerror_exit_worker(void *argument) {
     struct dlerror_worker *w = argument;
     w->tp = (uintptr_t)__builtin_thread_pointer();
+    w->self_id = (uintptr_t)pthread_self();
     w->initially_clear = dlerror() == NULL;
     w->made_error = make_dlerror();
     if (pthread_setspecific(dlerror_key, w) != 0) return NULL;

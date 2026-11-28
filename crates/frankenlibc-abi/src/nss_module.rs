@@ -527,9 +527,9 @@ enum NetgroupMember {
 /// The three callback declarations are provided by the installed <nss.h>.
 /// The opaque pointers belong to the module; only its end callback frees them.
 #[repr(C)]
-struct NetgroupModuleState {
-    kind: c_int,
-    value: [*const c_char; 3],
+pub(crate) struct NetgroupModuleState {
+    pub(crate) kind: c_int,
+    pub(crate) value: [*const c_char; 3],
     data: *mut c_char,
     data_size: usize,
     position: usize,
@@ -958,14 +958,8 @@ impl<'a> ServiceQuery<'a> {
         let status = unsafe { self.call(out, buf, len, error) };
         match classify(status, unsafe { *error }) {
             Raw::Range => Answer::BufferTooSmall,
-            Raw::Status(Status::Success, _) => {
-                unsafe { *error = 0 };
-                Answer::Found(())
-            }
-            Raw::Status(Status::NotFound, _) => {
-                unsafe { *error = 0 };
-                Answer::NotFound
-            }
+            Raw::Status(Status::Success, _) => Answer::Found(()),
+            Raw::Status(Status::NotFound, _) => Answer::NotFound,
             Raw::Status(Status::TryAgain, error) => Answer::TryAgain(error),
             Raw::Status(Status::Unavailable, error) => Answer::Unavailable(error),
         }
@@ -1285,14 +1279,8 @@ impl<'a> ProtocolQuery<'a> {
         };
         match classify(status, unsafe { *error }) {
             Raw::Range => Answer::BufferTooSmall,
-            Raw::Status(Status::Success, _) => {
-                unsafe { *error = 0 };
-                Answer::Found(())
-            }
-            Raw::Status(Status::NotFound, _) => {
-                unsafe { *error = 0 };
-                Answer::NotFound
-            }
+            Raw::Status(Status::Success, _) => Answer::Found(()),
+            Raw::Status(Status::NotFound, _) => Answer::NotFound,
             Raw::Status(Status::TryAgain, error) => Answer::TryAgain(error),
             Raw::Status(Status::Unavailable, error) => Answer::Unavailable(error),
         }

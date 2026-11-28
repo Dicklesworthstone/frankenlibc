@@ -90,12 +90,6 @@ unsafe fn bounded_wide_string_scan(ptr: *const WcharT) -> (usize, bool) {
 }
 
 #[inline]
-unsafe fn bounded_wide_string_len(ptr: *const WcharT) -> usize {
-    let (len, _) = unsafe { bounded_wide_string_scan(ptr) };
-    len
-}
-
-#[inline]
 fn tracked_output_too_short(ptr: *mut c_void, requested: usize) -> bool {
     requested > 0 && known_remaining(ptr as usize).is_some_and(|remaining| requested > remaining)
 }
@@ -570,6 +564,65 @@ pub(crate) fn init_host_single_threaded_ptr() {
             if unsafe { (*ptr).load(std::sync::atomic::Ordering::Acquire) } == 0 {
                 crate::malloc_abi::latch_multi_threaded_before_thread_create();
             }
+        }
+    }
+}
+
+/// Clear host glibc's `__libc_single_threaded` byte (and on x86_64 mark the
+/// calling thread's `%fs:0x18` `tcbhead_t.multiple_threads = 1`) before
+/// spawning a native thread via raw `clone(CLONE_SETTLS)` or raw `clone`.
+///
+/// Without this, host `libc.so.6`'s `__libc_malloc` / `_int_malloc` still sees
+/// `__libc_single_threaded != 0` and allocates from `main_arena` without taking
+/// `av->mutex`, corrupting the host heap under concurrent hardened-mode or
+/// foreign-DSO allocations.
+pub(crate) fn clear_host_single_threaded_for_native_threads() {
+    __libc_single_threaded.store(0, std::sync::atomic::Ordering::Release);
+    #[cfg(not(feature = "standalone"))]
+    {
+        let mut host_ptr = HOST_SINGLE_THREADED_PTR.load(std::sync::atomic::Ordering::Acquire);
+        if host_ptr.is_null()
+            && let Some(addr) =
+                crate::host_resolve::resolve_host_symbol_raw("__libc_single_threaded")
+        {
+            let ptr = addr as *mut std::sync::atomic::AtomicU8;
+            if !ptr.is_null() {
+                HOST_SINGLE_THREADED_PTR.store(ptr, std::sync::atomic::Ordering::Release);
+                host_ptr = ptr;
+            }
+        }
+        if !host_ptr.is_null() {
+            // SAFETY: `host_ptr` points to host glibc's permanent `.data`
+            // `__libc_single_threaded` byte (`c_char` / `u8`). Clearing it to 0
+            // matches glibc's `create_thread` transition so host `malloc`,
+            // stdio, and internal locks switch to multi-threaded synchronization.
+            unsafe { (*host_ptr).store(0, std::sync::atomic::Ordering::Release) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: In interpose mode, `%fs:0x18` is glibc `tcbhead_t.multiple_threads`
+            // (`int`). Setting it to 1 matches glibc's `pthread_create` (`movl $1, %fs:0x18`)
+            // so the creator thread's `SINGLE_THREAD_P` / host-DSO fast paths agree
+            // that the process is multi-threaded.
+            unsafe {
+                core::arch::asm!(
+                    "mov dword ptr fs:[0x18], 1",
+                    options(nostack, preserves_flags)
+                );
+            }
+        }
+        static HOST_IO_LOCKS_PID: std::sync::atomic::AtomicI32 =
+            std::sync::atomic::AtomicI32::new(0);
+        let pid = frankenlibc_core::syscall::sys_getpid();
+        if HOST_IO_LOCKS_PID.swap(pid, std::sync::atomic::Ordering::AcqRel) != pid
+            && let Some(addr) = crate::host_resolve::resolve_host_symbol_raw("_IO_enable_locks")
+        {
+            // SAFETY: `_IO_enable_locks` is glibc's zero-arg idempotent helper
+            // called by `pthread_create` on the 1->2 thread transition to set
+            // `_IO_FLAGS2_NEED_LOCK` on existing host `FILE*` streams (and re-run
+            // after `fork()` when a child becomes multi-threaded).
+            let enable_locks: unsafe extern "C" fn() = unsafe { std::mem::transmute(addr) };
+            unsafe { enable_locks() };
         }
     }
 }
@@ -1281,13 +1334,48 @@ pub unsafe extern "C" fn wcswcs(big: *const WcharT, little: *const WcharT) -> *m
     }
     unsafe { super::wchar_abi::wcsstr(big.cast::<u32>(), little.cast::<u32>()).cast::<WcharT>() }
 }
-// wmempcpy: native — copy n wchars and return pointer past end
+// wmempcpy: native — copy n wchars via SIMD/TSM wmemcpy and return pointer past end
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn wmempcpy(dest: *mut WcharT, src: *const WcharT, n: SizeT) -> *mut WcharT {
-    if n > 0 && !dest.is_null() && !src.is_null() {
-        unsafe { std::ptr::copy_nonoverlapping(src, dest, n) };
+    if dest.is_null() {
+        return std::ptr::null_mut();
     }
-    unsafe { dest.add(n) }
+    if n == 0 || src.is_null() {
+        return dest;
+    }
+    let mut copy_n = n;
+    if !crate::runtime_policy::strict_passthrough_active()
+        && crate::runtime_policy::mode().heals_enabled()
+    {
+        let req_bytes = n.saturating_mul(std::mem::size_of::<WcharT>());
+        let dst_cap = crate::string_abi::known_remaining_for_write(dest as usize, req_bytes)
+            .map(|rem| rem / std::mem::size_of::<WcharT>());
+        let src_cap = known_remaining(src as usize).map(|rem| rem / std::mem::size_of::<WcharT>());
+        let limit = match (dst_cap, src_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(cap) = limit
+            && cap < copy_n
+        {
+            frankenlibc_membrane::heal::global_healing_policy().record(
+                "wide_string",
+                "wmempcpy",
+                &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                    requested: n,
+                    clamped: cap,
+                },
+                frankenlibc_membrane::heal::RepairLogContext::new(0, Some(dest as usize)),
+            );
+            copy_n = cap;
+        }
+    }
+    if copy_n > 0 {
+        unsafe { crate::wchar_abi::wmemcpy(dest.cast::<u32>(), src.cast::<u32>(), copy_n) };
+    }
+    unsafe { dest.add(copy_n) }
 }
 // strptime_l: native — forward to our strptime (locale ignored for C/POSIX)
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -3609,8 +3697,7 @@ pub unsafe extern "C" fn __inet_ntop_chk(
     dstsize: c_uint,
 ) -> *const c_char {
     if size > dstsize {
-        // Buffer overflow detected — abort in fortified mode
-        unsafe { crate::stdlib_abi::abort() };
+        unsafe { crate::fortify_abi::__chk_fail() }
     }
     unsafe { super::inet_abi::inet_ntop(af, src, dst, size) }
 }
@@ -3629,7 +3716,7 @@ pub unsafe extern "C" fn __inet_pton_chk(
         _ => 0,
     };
     if needed > 0 && dstsize < needed {
-        unsafe { crate::stdlib_abi::abort() };
+        unsafe { crate::fortify_abi::__chk_fail() }
     }
     unsafe { super::inet_abi::inet_pton(af, src, dst) }
 }
@@ -4725,7 +4812,8 @@ pub unsafe extern "C" fn __signbitf128(x: f128) -> c_int {
 // ==========================================================================
 // __fortify_chk extras not covered by fortify_abi.rs (8 symbols)
 // ==========================================================================
-// Fortified _chk functions: abort if size overflows destination buffer, then forward
+// Fortified _chk functions: abort via `__chk_fail` if size overflows destination buffer,
+// then forward to the canonical native SIMD/TSM implementations.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __mempcpy_chk(
     dest: *mut c_void,
@@ -4733,15 +4821,10 @@ pub unsafe extern "C" fn __mempcpy_chk(
     n: SizeT,
     destlen: SizeT,
 ) -> *mut c_void {
-    if n > destlen {
-        unsafe {
-            crate::stdlib_abi::abort();
-        }
+    if destlen != usize::MAX && n > destlen {
+        unsafe { crate::fortify_abi::__chk_fail() }
     }
-    unsafe {
-        std::ptr::copy_nonoverlapping(src.cast::<u8>(), dest.cast::<u8>(), n);
-    }
-    unsafe { dest.cast::<u8>().add(n).cast() }
+    unsafe { crate::string_abi::mempcpy(dest, src, n) }
 }
 // __mempcpy_small: native — inline small mempcpy (up to 16 bytes via register args)
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -4766,29 +4849,10 @@ pub unsafe extern "C" fn __strlcat_chk(
     size: SizeT,
     destlen: SizeT,
 ) -> SizeT {
-    if size > destlen {
-        unsafe {
-            crate::stdlib_abi::abort();
-        }
+    if destlen != usize::MAX && size > destlen {
+        unsafe { crate::fortify_abi::__chk_fail() }
     }
-    // Native strlcat: find end of dest, append src up to size
-    let mut dlen = 0usize;
-    unsafe {
-        while dlen < size && *dest.add(dlen) != 0 {
-            dlen += 1;
-        }
-    }
-    let slen = unsafe { bounded_c_string_len(src) };
-    if dlen < size {
-        let copy = std::cmp::min(slen, size - dlen - 1);
-        unsafe {
-            std::ptr::copy_nonoverlapping(src.cast::<u8>(), dest.add(dlen).cast::<u8>(), copy);
-        }
-        unsafe {
-            *dest.add(dlen + copy) = 0;
-        }
-    }
-    dlen.saturating_add(slen)
+    unsafe { crate::string_abi::strlcat(dest, src, size) }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __strlcpy_chk(
@@ -4797,23 +4861,10 @@ pub unsafe extern "C" fn __strlcpy_chk(
     size: SizeT,
     destlen: SizeT,
 ) -> SizeT {
-    if size > destlen {
-        unsafe {
-            crate::stdlib_abi::abort();
-        }
+    if destlen != usize::MAX && size > destlen {
+        unsafe { crate::fortify_abi::__chk_fail() }
     }
-    // Native strlcpy: copy src to dest up to size-1, nul-terminate
-    let slen = unsafe { bounded_c_string_len(src) };
-    if size > 0 {
-        let copy = std::cmp::min(slen, size - 1);
-        unsafe {
-            std::ptr::copy_nonoverlapping(src.cast::<u8>(), dest.cast::<u8>(), copy);
-        }
-        unsafe {
-            *dest.add(copy) = 0;
-        }
-    }
-    slen
+    unsafe { crate::string_abi::strlcpy(dest, src, size) }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __wcpcpy_chk(
@@ -4823,24 +4874,15 @@ pub unsafe extern "C" fn __wcpcpy_chk(
 ) -> *mut WcharT {
     let (len, terminated) = unsafe { bounded_wide_string_scan(src) };
     if !terminated {
-        unsafe {
-            crate::stdlib_abi::abort();
-        }
+        unsafe { crate::fortify_abi::__chk_fail() }
     }
     let Some(copy_units) = len.checked_add(1) else {
-        unsafe {
-            crate::stdlib_abi::abort();
-        }
+        unsafe { crate::fortify_abi::__chk_fail() }
     };
-    if copy_units > destlen {
-        unsafe {
-            crate::stdlib_abi::abort();
-        }
+    if destlen != usize::MAX && copy_units > destlen {
+        unsafe { crate::fortify_abi::__chk_fail() }
     }
-    unsafe {
-        std::ptr::copy_nonoverlapping(src, dest, copy_units);
-    }
-    unsafe { dest.add(len) }
+    unsafe { crate::wchar_abi::wcpcpy(dest.cast::<u32>(), src.cast::<u32>()).cast::<WcharT>() }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __wcpncpy_chk(
@@ -4849,26 +4891,12 @@ pub unsafe extern "C" fn __wcpncpy_chk(
     n: SizeT,
     destlen: SizeT,
 ) -> *mut WcharT {
-    if n > destlen {
-        unsafe {
-            crate::stdlib_abi::abort();
-        }
+    if destlen != usize::MAX && n > destlen {
+        unsafe { crate::fortify_abi::__chk_fail() }
     }
-    let mut i = 0;
-    unsafe {
-        while i < n && *src.add(i) != 0 {
-            *dest.add(i) = *src.add(i);
-            i += 1;
-        }
-        let end = i;
-        while i < n {
-            *dest.add(i) = 0;
-            i += 1;
-        }
-        dest.add(end)
-    }
+    unsafe { crate::wchar_abi::wcpncpy(dest.cast::<u32>(), src.cast::<u32>(), n).cast::<WcharT>() }
 }
-// __wcrtomb_chk: fortified wcrtomb with buffer size validation
+// __wcrtomb_chk: fortified wcrtomb with exact glibc buffer size validation
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __wcrtomb_chk(
     s: *mut c_char,
@@ -4876,12 +4904,46 @@ pub unsafe extern "C" fn __wcrtomb_chk(
     ps: *mut c_void,
     buflen: SizeT,
 ) -> SizeT {
-    // MB_LEN_MAX for UTF-8 is 4; if buffer is too small, abort
-    if !s.is_null() && buflen < 4 {
-        // Only abort if buffer definitely cannot hold the output
-        // For most characters, 4 bytes is sufficient (UTF-8 max)
+    // When `s` is NULL (shift-state reset) or `buflen >= 6` (max encoded UTF-8/C
+    // width), delegate directly; `wcrtomb` also enforces hardened TSM clamping.
+    if s.is_null() || buflen == usize::MAX || buflen >= 6 {
+        return unsafe { super::wchar_abi::wcrtomb(s, wc, ps) };
     }
-    unsafe { super::wchar_abi::wcrtomb(s, wc, ps) }
+    // Host glibc encodes into a scratch buffer when `buflen < MB_CUR_MAX` and
+    // calls `__chk_fail()` iff the actual encoded byte length exceeds `buflen`.
+    let mut scratch = [0u8; 6];
+    let n = unsafe { super::wchar_abi::wcrtomb(scratch.as_mut_ptr().cast(), wc, ps) };
+    if n == usize::MAX {
+        return usize::MAX;
+    }
+    if n > buflen {
+        unsafe { crate::fortify_abi::__chk_fail() }
+    }
+    if !crate::runtime_policy::strict_passthrough_active()
+        && crate::runtime_policy::mode().heals_enabled()
+        && let Some(rem) = crate::string_abi::known_remaining_for_write(s as usize, n)
+        && rem < n
+    {
+        // Match `wchar_abi::wcrtomb`: refuse to write a truncated multibyte
+        // sequence or report an unclamped byte count past the tracked buffer.
+        frankenlibc_membrane::heal::global_healing_policy().record(
+            "wide_string",
+            "__wcrtomb_chk",
+            &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                requested: n,
+                clamped: 0,
+            },
+            frankenlibc_membrane::heal::RepairLogContext::new(0, Some(s as usize)),
+        );
+        unsafe { set_abi_errno(libc::EILSEQ) };
+        return usize::MAX;
+    }
+    if n > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(scratch.as_ptr(), s.cast::<u8>(), n);
+        }
+    }
+    n
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __wcslcat_chk(
@@ -4890,29 +4952,10 @@ pub unsafe extern "C" fn __wcslcat_chk(
     size: SizeT,
     destlen: SizeT,
 ) -> SizeT {
-    if size > destlen {
-        unsafe {
-            crate::stdlib_abi::abort();
-        }
+    if destlen != usize::MAX && size > destlen {
+        unsafe { crate::fortify_abi::__chk_fail() }
     }
-    // Find end of dest within size
-    let mut dlen = 0;
-    unsafe {
-        while dlen < size && *dest.add(dlen) != 0 {
-            dlen += 1;
-        }
-    }
-    let slen = unsafe { bounded_wide_string_len(src) };
-    if dlen < size {
-        let copy = std::cmp::min(slen, size - dlen - 1);
-        unsafe {
-            std::ptr::copy_nonoverlapping(src, dest.add(dlen), copy);
-        }
-        unsafe {
-            *dest.add(dlen + copy) = 0;
-        }
-    }
-    dlen.saturating_add(slen)
+    unsafe { crate::wchar_abi::wcslcat(dest, src, size) }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __wcslcpy_chk(
@@ -4921,22 +4964,10 @@ pub unsafe extern "C" fn __wcslcpy_chk(
     size: SizeT,
     destlen: SizeT,
 ) -> SizeT {
-    if size > destlen {
-        unsafe {
-            crate::stdlib_abi::abort();
-        }
+    if destlen != usize::MAX && size > destlen {
+        unsafe { crate::fortify_abi::__chk_fail() }
     }
-    let slen = unsafe { bounded_wide_string_len(src) };
-    if size > 0 {
-        let copy = std::cmp::min(slen, size - 1);
-        unsafe {
-            std::ptr::copy_nonoverlapping(src, dest, copy);
-        }
-        unsafe {
-            *dest.add(copy) = 0;
-        }
-    }
-    slen
+    unsafe { crate::wchar_abi::wcslcpy(dest, src, size) }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __wmempcpy_chk(
@@ -4945,15 +4976,10 @@ pub unsafe extern "C" fn __wmempcpy_chk(
     n: SizeT,
     destlen: SizeT,
 ) -> *mut WcharT {
-    if n > destlen {
-        unsafe {
-            crate::stdlib_abi::abort();
-        }
+    if destlen != usize::MAX && n > destlen {
+        unsafe { crate::fortify_abi::__chk_fail() }
     }
-    unsafe {
-        std::ptr::copy_nonoverlapping(src, dest, n);
-    }
-    unsafe { dest.add(n) }
+    unsafe { wmempcpy(dest, src, n) }
 }
 // __syslog_chk: fortified syslog — flag validates priority, then forwards
 // Note: This is variadic in glibc but the passthrough only captures fmt
@@ -5184,6 +5210,21 @@ pub static mut mallwatch: *mut c_void = std::ptr::null_mut();
 // loader are not in that map; they report not-found (tracked on the bead).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _dl_find_object(address: *mut c_void, result: *mut c_void) -> c_int {
+    if address.is_null() || result.is_null() {
+        return -1;
+    }
+    // Check natively `dlopen`-ed objects first so C++ exception unwinding works
+    // across native plugins in both interpose and standalone builds.
+    if unsafe { crate::dlfcn_abi::native_find_object(address.cast_const(), result.cast()) } {
+        return 0;
+    }
+    #[cfg(feature = "standalone")]
+    {
+        if unsafe { crate::dlfcn_abi::standalone_find_object(address.cast_const(), result.cast()) }
+        {
+            return 0;
+        }
+    }
     #[cfg(not(feature = "standalone"))]
     {
         type HostDlFindObject = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
@@ -5206,7 +5247,6 @@ pub unsafe extern "C" fn _dl_find_object(address: *mut c_void, result: *mut c_vo
             return unsafe { host(address, result) };
         }
     }
-    let _ = (address, result);
     -1
 }
 // _dl_mcount_wrapper: profiling callback — no-op when profiling disabled
@@ -6650,8 +6690,33 @@ pub unsafe extern "C" fn getwd(buf: *mut c_char) -> *mut c_char {
         return std::ptr::null_mut();
     }
 
-    // PATH_MAX is typically 4096 on Linux
-    match unsafe { raw_syscall::sys_getcwd(buf as *mut u8, 4096) } {
+    // PATH_MAX is typically 4096 on Linux; clamp to tracked allocation capacity in hardened mode.
+    let cap = if !crate::runtime_policy::strict_passthrough_active()
+        && crate::runtime_policy::mode().heals_enabled()
+    {
+        match crate::string_abi::known_remaining_for_write(buf as usize, 4096) {
+            Some(rem) if rem < 4096 => {
+                frankenlibc_membrane::heal::global_healing_policy().record(
+                    "unistd",
+                    "getwd",
+                    &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                        requested: 4096,
+                        clamped: rem,
+                    },
+                    frankenlibc_membrane::heal::RepairLogContext::new(0, Some(buf as usize)),
+                );
+                rem
+            }
+            _ => 4096,
+        }
+    } else {
+        4096
+    };
+    if cap == 0 {
+        unsafe { set_abi_errno(libc::ERANGE) };
+        return std::ptr::null_mut();
+    }
+    match unsafe { raw_syscall::sys_getcwd(buf as *mut u8, cap) } {
         Ok(_) => buf,
         Err(e) => {
             unsafe { set_abi_errno(e) };
@@ -7056,7 +7121,11 @@ pub unsafe extern "C" fn modfl(x: f64, iptr: *mut f64) -> f64 {
     }
     x - int_part
 }
-/// modify_ldt: x86_64 only
+/// modify_ldt: Linux x86_64 `arch/x86/kernel/ldt.c` returns zero-extended
+/// `0x0000_0000_ffff_ffda` (`-ENOSYS` as `u32`), which bypasses the standard
+/// `[-4095..-1]` error range in both glibc and `syscall_result` (`Ok(-38)`,
+/// `errno` untouched), while seccomp/kernel `-errno` returns (and non-x86_64
+/// `ENOSYS`) take the standard `Err(e) => { set_abi_errno(e); -1 }` path.
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn modify_ldt(func: c_int, ptr: *mut c_void, bytecount: c_ulong) -> c_int {
@@ -9585,46 +9654,78 @@ pub unsafe extern "C" fn __inet_pton_length(
 /// `__inet6_scopeid_pton` — parse IPv6 scope ID string to numeric scope_id.
 ///
 /// Native implementation: parses numeric scope IDs directly, falls back to
-/// if_nametoindex for interface name lookup. Returns 0 on success with the
-/// scope_id written to the high 32 bits after addr, or ENOENT on failure.
+/// `__inet6_scopeid_pton` — parse IPv6 scope ID string into `*result`.
 ///
-/// In glibc, the addr parameter is `const struct in6_addr *` and the result
-/// scope_id is returned via the function return value (0 = success, or errno).
-/// The actual scope_id is written into a caller-provided location. For ABI
-/// compat with internal glibc callers, we return the scope_id directly on
-/// success (non-standard but matches glibc GLIBC_PRIVATE behavior).
+/// Matches glibc's `GLIBC_PRIVATE` ABI:
+/// `int __inet6_scopeid_pton(const struct in6_addr *address, const char *scope, uint32_t *result);`
+///
+/// For link-local (`fe80::/10`), interface-local multicast (`ff01::/16`, `ff11::/16`),
+/// and link-local multicast (`ff02::/16`, `ff12::/16`) addresses, resolves interface names
+/// via `if_nametoindex` first. Otherwise (or if interface resolution fails), parses a
+/// strict unsigned base-10 `u32` (no leading sign or whitespace). Writes `*result` and
+/// returns `0` on success; leaves `*result` untouched, sets `errno = EINVAL`, and returns
+/// `-1` on failure.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __inet6_scopeid_pton(
-    _addr: *const c_void,
+    address: *const c_void,
     scope: *const c_char,
-    scopelen: SizeT,
+    result: *mut u32,
 ) -> c_int {
-    if scope.is_null() || scopelen == 0 {
-        return libc::ENOENT;
+    if address.is_null() || scope.is_null() || result.is_null() {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
-    if scopelen > isize::MAX as usize || tracked_region_too_short_addr(scope as usize, scopelen) {
-        return libc::ENOENT;
-    }
-    // Build a byte slice from the scope string
-    let scope_bytes = unsafe { std::slice::from_raw_parts(scope as *const u8, scopelen) };
-    // Try numeric parse first
-    if let Ok(s) = core::str::from_utf8(scope_bytes)
-        && let Ok(id) = s.parse::<u32>()
-    {
-        return id as c_int;
-    }
-    // Fall back to interface name lookup via if_nametoindex
-    // We need a NUL-terminated copy for the syscall
-    if scopelen < 256 {
-        let mut buf = [0u8; 256];
-        buf[..scopelen].copy_from_slice(scope_bytes);
-        buf[scopelen] = 0;
-        let idx = unsafe { crate::inet_abi::if_nametoindex(buf.as_ptr() as *const c_char) };
+
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+
+    // SAFETY: `address` points to a 16-byte `struct in6_addr`.
+    let addr = unsafe { *(address as *const [u8; 16]) };
+    let is_linklocal = addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80;
+    let is_mc_nodelocal_or_linklocal = addr[0] == 0xff && matches!(addr[1] & 0x0f, 0x01 | 0x02);
+    if is_linklocal || is_mc_nodelocal_or_linklocal {
+        let idx = unsafe { crate::inet_abi::if_nametoindex(scope) };
         if idx != 0 {
-            return idx as c_int;
+            // SAFETY: `result` was checked non-null above; preserve caller errno.
+            unsafe {
+                *result = idx;
+                set_abi_errno(saved_errno);
+            }
+            return 0;
         }
     }
-    libc::ENOENT
+
+    // Strict unsigned decimal u32 parse (no leading sign, no whitespace, full consumption).
+    let (scope_len, terminated) =
+        unsafe { crate::util::scan_c_string(scope, known_remaining(scope as usize)) };
+    if !terminated || scope_len == 0 {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
+    }
+    // SAFETY: `scan_c_string` verified `scope[..scope_len]` is readable and NUL-terminated.
+    let bytes = unsafe { std::slice::from_raw_parts(scope.cast::<u8>(), scope_len) };
+    let mut val: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            unsafe { set_abi_errno(libc::EINVAL) };
+            return -1;
+        }
+        let digit = u32::from(b - b'0');
+        match val.checked_mul(10).and_then(|v| v.checked_add(digit)) {
+            Some(next) => val = next,
+            None => {
+                unsafe { set_abi_errno(libc::EINVAL) };
+                return -1;
+            }
+        }
+    }
+
+    // SAFETY: `result` was checked non-null above; restore caller errno so a
+    // failed `if_nametoindex` probe does not leak `ENODEV` on numeric success.
+    unsafe {
+        *result = val;
+        set_abi_errno(saved_errno);
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -9685,46 +9786,171 @@ pub unsafe extern "C-unwind" fn __twalk_r(
 // NaN parsing internals (__strtod_nan, __strtof_nan, __strtold_nan, __strtof128_nan)
 // ---------------------------------------------------------------------------
 
-/// `__strtod_nan` — parse NaN payload for double.
+/// Shared glibc-exact `__strtoX_nan(const char *str, char **endptr, char stop)`
+/// parser (`stdlib/strtod_nan_main.c`): scans ASCII `[A-Za-z0-9_]*`, writes
+/// `*endptr` to the stopping byte, and if that byte equals `stop`, parses the
+/// entire scanned token as an unsigned base-0 integer (`0x`/`0X` hex, leading
+/// `0` octal, else decimal) saturating to `u64::MAX` on overflow.
+#[inline]
+unsafe fn parse_strto_nan_payload(
+    str_ptr: *const c_char,
+    endptr: *mut *mut c_char,
+    stop: c_char,
+) -> u64 {
+    if str_ptr.is_null() {
+        return 0;
+    }
+    let max_len = known_remaining(str_ptr as usize).unwrap_or(usize::MAX);
+    let mut len = 0usize;
+    loop {
+        if len >= max_len {
+            if !endptr.is_null() {
+                // SAFETY: caller supplied writable `char **endptr`.
+                unsafe { *endptr = str_ptr.add(len) as *mut c_char };
+            }
+            return 0;
+        }
+        // SAFETY: `len < max_len` (within tracked allocation bounds if known);
+        // loop stops at NUL, non-n-char, or allocation bound.
+        let b = unsafe { *str_ptr.add(len) as u8 };
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            len += 1;
+        } else {
+            if !endptr.is_null() {
+                // SAFETY: caller supplied writable `char **endptr`.
+                unsafe { *endptr = str_ptr.add(len) as *mut c_char };
+            }
+            if b != (stop as u8) || len == 0 {
+                return 0;
+            }
+            break;
+        }
+    }
+    // SAFETY: `str_ptr[..len]` was just verified readable non-NUL ASCII bytes.
+    let seq = unsafe { std::slice::from_raw_parts(str_ptr.cast::<u8>(), len) };
+    let (radix, start): (u64, usize) =
+        if seq.len() >= 2 && seq[0] == b'0' && (seq[1] | 0x20) == b'x' {
+            if seq.len() == 2 {
+                // Bare "0x" has no hex digits after prefix -> strtoull stops at 'x', not stop.
+                return 0;
+            }
+            (16, 2)
+        } else if seq[0] == b'0' {
+            (8, 1)
+        } else {
+            (10, 0)
+        };
+    let mut acc: u64 = 0;
+    let mut overflow = false;
+    for &ch in &seq[start..] {
+        let d = match ch {
+            b'0'..=b'9' => (ch - b'0') as u64,
+            b'a'..=b'f' => (ch - b'a' + 10) as u64,
+            b'A'..=b'F' => (ch - b'A' + 10) as u64,
+            _ => return 0,
+        };
+        if d >= radix {
+            return 0;
+        }
+        match acc.checked_mul(radix).and_then(|v| v.checked_add(d)) {
+            Some(v) => acc = v,
+            None => overflow = true,
+        }
+    }
+    if overflow { u64::MAX } else { acc }
+}
+
+/// `__strtod_nan` — parse NaN payload for `double` (`GLIBC_PRIVATE`).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __strtod_nan(
-    _tagb: *const c_char,
-    _endptr: *mut *mut c_char,
-    _tag_len: SizeT,
+    tagb: *const c_char,
+    endptr: *mut *mut c_char,
+    stop: c_char,
 ) -> f64 {
-    f64::NAN
+    let payload = unsafe { parse_strto_nan_payload(tagb, endptr, stop) };
+    frankenlibc_core::stdlib::conversion::nan_f64(payload, false)
 }
 
-/// `__strtof_nan` — parse NaN payload for float.
+/// `__strtof_nan` — parse NaN payload for `float` (`GLIBC_PRIVATE`).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __strtof_nan(
-    _tagb: *const c_char,
-    _endptr: *mut *mut c_char,
-    _tag_len: SizeT,
+    tagb: *const c_char,
+    endptr: *mut *mut c_char,
+    stop: c_char,
 ) -> f32 {
-    f32::NAN
+    let payload = unsafe { parse_strto_nan_payload(tagb, endptr, stop) };
+    f32::from_bits(0x7fc0_0000u32 | ((payload as u32) & 0x003f_ffff))
 }
 
-/// `__strtold_nan` — parse NaN payload for long double.
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
+unsafe extern "C" fn strtold_nan_x87_helper(
+    tagb: *const c_char,
+    endptr: *mut *mut c_char,
+    stop: c_char,
+    out: *mut u8,
+) {
+    let payload = unsafe { parse_strto_nan_payload(tagb, endptr, stop) };
+    let sig: u64 = 0xc000_0000_0000_0000u64 | (payload & 0x3fff_ffff_ffff_ffff);
+    let mut bytes = [0u8; 10];
+    bytes[..8].copy_from_slice(&sig.to_le_bytes());
+    bytes[8..].copy_from_slice(&0x7fffu16.to_le_bytes());
+    // SAFETY: `out` points to the 16-byte stack slot allocated by `__strtold_nan`.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, 10) };
+}
+
+/// `__strtold_nan` — parse NaN payload for x87 80-bit `long double` on x86_64 (`ST(0)`).
+#[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
 pub unsafe extern "C" fn __strtold_nan(
     _tagb: *const c_char,
     _endptr: *mut *mut c_char,
-    _tag_len: SizeT,
+    _stop: c_char,
 ) -> f64 {
-    // On x86_64, long double is 80-bit but ABI passes as f64 in some contexts.
-    f64::NAN
+    std::arch::naked_asm!(
+        "sub rsp, 24",
+        "mov rcx, rsp",
+        "call {h}",
+        "fld tbyte ptr [rsp]",
+        "add rsp, 24",
+        "ret",
+        h = sym strtold_nan_x87_helper,
+    );
 }
 
-/// `__strtof128_nan` — parse NaN payload for __float128.
+/// Debug/test-safe `x86_64` definition matching `x87_math_entry` gating so direct
+/// Rust callers in debug/test builds do not corrupt `xmm0` or leak x87 `ST(0)`.
+#[cfg(all(target_arch = "x86_64", any(debug_assertions, test)))]
+pub unsafe extern "C" fn __strtold_nan(
+    tagb: *const c_char,
+    endptr: *mut *mut c_char,
+    stop: c_char,
+) -> f64 {
+    let payload = unsafe { parse_strto_nan_payload(tagb, endptr, stop) };
+    frankenlibc_core::stdlib::conversion::nan_f64(payload, false)
+}
+
+/// `__strtold_nan` — parse NaN payload for binary128 `long double` on non-x86_64 (e.g. aarch64).
+#[cfg(not(target_arch = "x86_64"))]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn __strtold_nan(
+    tagb: *const c_char,
+    endptr: *mut *mut c_char,
+    stop: c_char,
+) -> f128 {
+    let payload = unsafe { parse_strto_nan_payload(tagb, endptr, stop) };
+    f128::from_bits(0x7fff_8000_0000_0000_0000_0000_0000_0000u128 | (payload as u128))
+}
+
+/// `__strtof128_nan` — parse NaN payload for `_Float128` (`XMM0` binary128).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __strtof128_nan(
-    _tagb: *const c_char,
-    _endptr: *mut *mut c_char,
-    _tag_len: SizeT,
-) -> f64 {
-    // __float128 NaN — return regular NaN for ABI compat.
-    f64::NAN
+    tagb: *const c_char,
+    endptr: *mut *mut c_char,
+    stop: c_char,
+) -> f128 {
+    let payload = unsafe { parse_strto_nan_payload(tagb, endptr, stop) };
+    f128::from_bits(0x7fff_8000_0000_0000_0000_0000_0000_0000u128 | (payload as u128))
 }
 
 // ---------------------------------------------------------------------------
@@ -9991,26 +10217,107 @@ pub unsafe extern "C" fn __gconv_get_modules_db() -> *mut c_void {
 
 /// `__gconv` — perform gconv character conversion step. GLIBC_PRIVATE.
 ///
-/// Native safe-default: return `GCONV_NOCONV` and set `*written = 0`.
-/// The gconv step-chain is an internal glibc mechanism; our public iconv
-/// surface (`iconv_open`/`iconv`/`iconv_close`) performs conversion without
-/// invoking the step chain, so this path is only hit by code that directly
-/// calls the private API — returning NOCONV signals "conversion unavailable."
+/// Exact glibc 6-argument ABI:
+/// `int __gconv(__gconv_t cd, const unsigned char **inbuf, const unsigned char *inbufend,
+///              unsigned char **outbuf, unsigned char *outbufend, size_t *irreversible)`.
+///
+/// When `cd` is an owned conversion handle created by `__gconv_open` /
+/// `iconv_open`, dispatches directly into FrankenLibC's native `iconv` engine
+/// and maps outcomes to glibc `__GCONV_*` status codes. Unrecognized/null
+/// handles fail closed with `GCONV_NOCONV` and `*irreversible = 0`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __gconv(
-    _step: *mut c_void,
-    _step_data: *mut c_void,
-    _inbuf: *mut *const c_void,
-    _inbufend: *const c_void,
-    _outbufstart: *mut *mut c_void,
-    _outbufend: *mut c_void,
-    written: *mut SizeT,
+    cd: *mut c_void,
+    inbuf: *mut *const c_void,
+    inbufend: *const c_void,
+    outbuf: *mut *mut c_void,
+    outbufend: *mut c_void,
+    irreversible: *mut SizeT,
 ) -> c_int {
-    if !written.is_null() {
-        // SAFETY: caller-provided pointer, write zero conversion count.
-        unsafe { *written = 0 };
+    const GCONV_FULL_OUTPUT: c_int = 5;
+    const GCONV_ILLEGAL_INPUT: c_int = 6;
+    const GCONV_INCOMPLETE_INPUT: c_int = 7;
+
+    if !irreversible.is_null() {
+        // SAFETY: caller-provided 6th-register pointer, initialize irreversible count to zero.
+        unsafe { *irreversible = 0 };
     }
-    GCONV_NOCONV
+    if !super::iconv_abi::is_owned_handle(cd) {
+        return GCONV_NOCONV;
+    }
+
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+    let mut in_ptr: *mut c_char = std::ptr::null_mut();
+    let mut in_left: usize = 0;
+    let has_in = !inbuf.is_null() && !unsafe { *inbuf }.is_null();
+    if has_in {
+        let start = unsafe { *inbuf } as usize;
+        let end = inbufend as usize;
+        if end < start {
+            return GCONV_ILLEGAL_INPUT;
+        }
+        in_ptr = start as *mut c_char;
+        in_left = end - start;
+    }
+
+    let mut out_ptr: *mut c_char = std::ptr::null_mut();
+    let mut out_left: usize = 0;
+    let has_out = !outbuf.is_null() && !unsafe { *outbuf }.is_null();
+    if has_out {
+        let start = unsafe { *outbuf } as usize;
+        let end = outbufend as usize;
+        if end < start {
+            return GCONV_FULL_OUTPUT;
+        }
+        out_ptr = start as *mut c_char;
+        out_left = end - start;
+    }
+
+    let inbuf_arg = if has_in {
+        &mut in_ptr as *mut *mut c_char
+    } else {
+        std::ptr::null_mut()
+    };
+    let inleft_arg = if has_in {
+        &mut in_left as *mut usize
+    } else {
+        std::ptr::null_mut()
+    };
+    let outbuf_arg = if has_out {
+        &mut out_ptr as *mut *mut c_char
+    } else {
+        std::ptr::null_mut()
+    };
+    let outleft_arg = if has_out {
+        &mut out_left as *mut usize
+    } else {
+        std::ptr::null_mut()
+    };
+
+    unsafe { set_abi_errno(0) };
+    let rc = unsafe { super::iconv_abi::iconv(cd, inbuf_arg, inleft_arg, outbuf_arg, outleft_arg) };
+    let conv_err = unsafe { *crate::errno_abi::__errno_location() };
+    unsafe { set_abi_errno(saved_errno) };
+
+    if has_in {
+        unsafe { *inbuf = in_ptr.cast::<c_void>() };
+    }
+    if has_out {
+        unsafe { *outbuf = out_ptr.cast::<c_void>() };
+    }
+    if rc != ICONV_ERROR_VALUE {
+        if !irreversible.is_null() {
+            unsafe { *irreversible = rc };
+        }
+        // glibc `__gconv()` translates internal `__GCONV_EMPTY_INPUT` to `__GCONV_OK`.
+        return GCONV_OK;
+    }
+    match conv_err {
+        libc::E2BIG => GCONV_FULL_OUTPUT,
+        libc::EILSEQ => GCONV_ILLEGAL_INPUT,
+        libc::EINVAL => GCONV_INCOMPLETE_INPUT,
+        _ => GCONV_NOCONV,
+    }
 }
 
 /// `__gconv_close` — close a gconv conversion descriptor. GLIBC_PRIVATE.
@@ -10026,20 +10333,30 @@ pub unsafe extern "C" fn __gconv_close(handle: *mut c_void) -> c_int {
     }
 }
 
-/// `__gconv_transliterate` — transliterate a character. GLIBC_PRIVATE.
+/// `__gconv_transliterate` — transliterate an unrepresentable character for a
+/// glibc `struct __gconv_step` module chain. GLIBC_PRIVATE.
 ///
-/// Native safe-default: return `GCONV_NOCONV`.  Transliteration is a glibc
-/// internal feature for approximate character mapping when exact conversion
-/// fails.  Returning NOCONV tells the caller no transliteration is available,
-/// which is the correct fallback behaviour.
+/// Exact glibc 7-argument ABI:
+/// `int __gconv_transliterate(struct __gconv_step *step,
+///                            struct __gconv_step_data *step_data,
+///                            const unsigned char *inbufstart,
+///                            const unsigned char **inbufp,
+///                            const unsigned char *inbufend,
+///                            unsigned char **outbufstart,
+///                            size_t *irreversible)`.
+///
+/// FrankenLibC performs `//TRANSLIT` conversion natively inside `iconv` /
+/// `__gconv` rather than loading foreign glibc gconv module step structs, so
+/// calls to this private module hook fail closed with `GCONV_NOCONV`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __gconv_transliterate(
     _step: *mut c_void,
     _step_data: *mut c_void,
-    _input: *const c_void,
-    _inend: *const c_void,
-    _output: *mut *mut c_void,
-    _outend: *const c_void,
+    _inbufstart: *const c_void,
+    _inbufp: *mut *const c_void,
+    _inbufend: *const c_void,
+    _outbufstart: *mut *mut c_void,
+    _irreversible: *mut SizeT,
 ) -> c_int {
     GCONV_NOCONV
 }
@@ -11340,7 +11657,7 @@ pub static mut h_errlist: [*mut c_char; 5] = [
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __libc_malloc(size: usize) -> *mut c_void {
-    unsafe { crate::malloc_abi::raw_alloc(size) }
+    unsafe { crate::malloc_abi::malloc(size) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -11355,7 +11672,7 @@ pub unsafe extern "C" fn __libc_realloc(ptr: *mut c_void, size: usize) -> *mut c
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __libc_free(ptr: *mut c_void) {
-    unsafe { crate::malloc_abi::raw_free(ptr) }
+    unsafe { crate::malloc_abi::free(ptr) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]

@@ -11,7 +11,8 @@ use frankenlibc_membrane::runtime_math::evidence::{
     EvidenceSymbolRecord, FLAG_SYSTEMATIC, SystematicEvidenceLog,
 };
 use frankenlibc_membrane::runtime_math::{
-    ApiFamily, MembraneAction, RuntimeContext, RuntimeDecision, RuntimeMathKernel, ValidationProfile,
+    ApiFamily, MembraneAction, RuntimeContext, RuntimeDecision, RuntimeMathKernel,
+    ValidationProfile,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -383,7 +384,10 @@ fn bounded_controllers_recompute_without_heap_traffic_and_keep_duplicate_clouds(
     assert_eq!(traffic.deallocations, 0);
     assert_eq!(risk.total_calls(), CALLS);
     assert_eq!(oracle.total_calls(), CALLS);
-    assert!(valid_orderings, "null-first stage permutations remain valid");
+    assert!(
+        valid_orderings,
+        "null-first stage permutations remain valid"
+    );
     assert!(valid_budgets, "probe scheduling still respects its budget");
     let summary = persistence.last_summary();
     assert_eq!(summary.pair_count, 23);

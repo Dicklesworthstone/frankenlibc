@@ -626,42 +626,56 @@ fn dl_iterate_phdr_invokes_callback_with_host_phdr_data() {
 }
 
 #[test]
-fn dladdr_null_inputs_return_zero_and_publish_invalid_handle_error() {
+fn dladdr_null_inputs_return_zero_without_modifying_dlerror() {
     let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
 
     // SAFETY: reading/clearing thread-local dlerror state is valid.
+    // Per glibc dladdr(3), dladdr never modifies dlerror().
     unsafe {
         let _ = dlerror();
         let rc = dladdr(std::ptr::null(), std::ptr::null_mut());
         assert_eq!(rc, 0);
-        let err_ptr = dlerror();
-        assert!(!err_ptr.is_null());
-        let err = CStr::from_ptr(err_ptr).to_string_lossy();
         assert!(
-            err.contains("invalid handle"),
-            "unexpected dlerror payload: {err}"
+            dlerror().is_null(),
+            "dladdr(NULL, NULL) must not set dlerror()"
         );
     }
 }
 
 #[test]
-fn dladdr_non_null_inputs_return_zero_and_publish_unavailable_error() {
+fn dladdr_unknown_address_returns_zero_and_known_symbol_resolves() {
     let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out_slot: usize = 0;
-    let addr = (&out_slot as *const usize).cast::<c_void>();
-    let info = (&mut out_slot as *mut usize).cast::<c_void>();
+    let stack_val: usize = 0x1234_5678;
+    let stack_addr = (&stack_val as *const usize).cast::<c_void>();
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
 
-    // SAFETY: pointers refer to stack-owned storage for this test scope.
+    // SAFETY: info points to properly aligned stack Dl_info storage.
     unsafe {
         let _ = dlerror();
-        let rc = dladdr(addr, info);
-        assert_eq!(rc, 0);
-        let err_ptr = dlerror();
-        assert!(!err_ptr.is_null());
-        let err = CStr::from_ptr(err_ptr).to_string_lossy();
+        let rc = dladdr(
+            stack_addr,
+            (&mut info as *mut libc::Dl_info).cast::<c_void>(),
+        );
+        assert_eq!(rc, 0, "stack address should not resolve to a DSO symbol");
         assert!(
-            err.contains("operation unavailable"),
-            "unexpected dlerror payload: {err}"
+            dlerror().is_null(),
+            "dladdr failure must not modify dlerror()"
+        );
+
+        let sym_addr = dladdr as *const c_void;
+        let rc = dladdr(sym_addr, (&mut info as *mut libc::Dl_info).cast::<c_void>());
+        assert_ne!(rc, 0, "valid function address should resolve via dladdr");
+        assert!(
+            !info.dli_fname.is_null(),
+            "resolved Dl_info must carry dli_fname"
+        );
+        assert!(
+            !info.dli_fbase.is_null(),
+            "resolved Dl_info must carry dli_fbase"
+        );
+        assert!(
+            dlerror().is_null(),
+            "successful dladdr must not modify dlerror()"
         );
     }
 }

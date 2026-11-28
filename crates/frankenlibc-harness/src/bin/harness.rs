@@ -259,6 +259,24 @@ enum Command {
         #[arg(long, default_value_t = 128)]
         steps: u32,
     },
+    /// Generate the 6-regime golden snapshot matrix + 70-module causal ablation report.
+    RegimeMatrix {
+        /// Output directory for regime golden JSON files and regime_matrix_sha256sums.txt.
+        #[arg(long, default_value = "tests/runtime_math/golden")]
+        golden_dir: PathBuf,
+        /// Output path for the 70-module causal ablation report JSON.
+        #[arg(
+            long,
+            default_value = "tests/runtime_math/causal_ablation_70_modules.v1.json"
+        )]
+        ablation_output: PathBuf,
+        /// Root seed (decimal or 0x...).
+        #[arg(long, default_value = "0xD15EA5E520261126")]
+        seed: String,
+        /// Number of decision steps per regime.
+        #[arg(long, default_value_t = 512)]
+        steps: u32,
+    },
     /// Diff two runtime_math kernel snapshot fixtures (golden vs current).
     DiffKernelSnapshot {
         /// Golden fixture path.
@@ -2135,6 +2153,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let body = serde_json::to_string_pretty(&fixture)?;
             std::fs::write(&output, body)?;
             eprintln!("Wrote kernel snapshot fixture to {}", output.display());
+        }
+        Command::RegimeMatrix {
+            golden_dir,
+            ablation_output,
+            seed,
+            steps,
+        } => {
+            use sha2::{Digest, Sha256};
+            let seed = parse_seed(&seed)?;
+            std::fs::create_dir_all(&golden_dir)?;
+            if let Some(parent) = ablation_output.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let hex_sha = |bytes: &[u8]| -> String {
+                Sha256::digest(bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
+            };
+            let mut manifest_lines = Vec::new();
+            let smoke_path = golden_dir.join("kernel_snapshot_smoke.v1.json");
+            if smoke_path.is_file() {
+                let smoke_bytes = std::fs::read(&smoke_path)?;
+                manifest_lines.push(format!(
+                    "{}  kernel_snapshot_smoke.v1.json",
+                    hex_sha(&smoke_bytes)
+                ));
+            }
+            for &regime in frankenlibc_harness::kernel_snapshot::CanonicalRegime::ALL {
+                let fixture = frankenlibc_harness::kernel_snapshot::build_regime_snapshot_fixture(
+                    regime,
+                    seed,
+                    steps,
+                    frankenlibc_harness::kernel_snapshot::SnapshotMode::Both,
+                );
+                let serialized = format!("{}\n", serde_json::to_string_pretty(&fixture)?);
+                let digest = hex_sha(serialized.as_bytes());
+                let out_path = golden_dir.join(regime.golden_filename());
+                std::fs::write(&out_path, &serialized)?;
+                manifest_lines.push(format!("{}  {}", digest, regime.golden_filename()));
+            }
+            std::fs::write(
+                golden_dir.join("regime_matrix_sha256sums.txt"),
+                format!("{}\n", manifest_lines.join("\n")),
+            )?;
+            let ablation =
+                frankenlibc_harness::kernel_snapshot::run_causal_ablation_matrix(seed, steps);
+            std::fs::write(
+                &ablation_output,
+                format!("{}\n", serde_json::to_string_pretty(&ablation)?),
+            )?;
+            eprintln!(
+                "Wrote 6 regime goldens to {} and 70-module ablation report to {}",
+                golden_dir.display(),
+                ablation_output.display()
+            );
         }
         Command::DiffKernelSnapshot {
             golden,

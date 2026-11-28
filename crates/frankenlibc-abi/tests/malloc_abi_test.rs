@@ -11,18 +11,17 @@ use frankenlibc_abi::malloc_abi::{
     fallback_insert_sized_for_bench, fallback_remove_sized_for_bench, fallback_size_for_bench,
     free, mallinfo, mallinfo2, malloc, malloc_bump_allocation_size_for_tests,
     malloc_bump_mmap_bucket_for_tests, malloc_bump_overflow_alloc_for_tests,
-    malloc_bump_overflow_header_valid_for_tests,
-    malloc_bump_overflow_stats, malloc_current_reentry_slot_index_for_tests,
-    malloc_fallback_range_for_tests, malloc_htm_reset_for_tests, malloc_htm_snapshot_for_tests,
-    malloc_info, malloc_is_bump_ptr_for_tests, malloc_known_remaining_for_tests,
-    malloc_path_counters_full, malloc_reentry_multithreaded_latched_for_tests,
-    malloc_restore_reentry_depth_for_tests, malloc_segment_owned_for_tests,
-    malloc_segment_retire_for_tests, malloc_stats, malloc_stats_init_for_tests,
-    malloc_stats_record_alloc_for_harness, malloc_stats_record_free_for_harness,
-    malloc_stats_reset_for_harness, malloc_stats_snapshot_jsonl_for_tests,
-    malloc_swap_reentry_depth_for_tests, malloc_trim, malloc_usable_size, mallopt, memalign,
-    posix_memalign, pvalloc, realloc, signal_runtime_ready_for_tests,
-    take_last_decision_gate_for_tests, valloc,
+    malloc_bump_overflow_header_valid_for_tests, malloc_bump_overflow_stats,
+    malloc_current_reentry_slot_index_for_tests, malloc_fallback_range_for_tests,
+    malloc_htm_reset_for_tests, malloc_htm_snapshot_for_tests, malloc_info,
+    malloc_is_bump_ptr_for_tests, malloc_known_remaining_for_tests, malloc_path_counters_full,
+    malloc_reentry_multithreaded_latched_for_tests, malloc_restore_reentry_depth_for_tests,
+    malloc_segment_owned_for_tests, malloc_segment_retire_for_tests, malloc_stats,
+    malloc_stats_init_for_tests, malloc_stats_record_alloc_for_harness,
+    malloc_stats_record_free_for_harness, malloc_stats_reset_for_harness,
+    malloc_stats_snapshot_jsonl_for_tests, malloc_swap_reentry_depth_for_tests, malloc_trim,
+    malloc_usable_size, mallopt, memalign, posix_memalign, pvalloc, realloc,
+    signal_runtime_ready_for_tests, take_last_decision_gate_for_tests, valloc,
 };
 use frankenlibc_abi::unistd_abi::mprobe;
 use std::collections::HashMap;
@@ -47,11 +46,19 @@ fn native_allocator_fallbacks_keep_owned_mapping_provenance() {
             .env("FRANKENLIBC_THREAD_NATIVE", "1")
             .output()
             .unwrap();
-        assert!(output.status.success(), "native allocator child failed: {:?}\n{}\n{}",
-            output.status, String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "native allocator child failed: {:?}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
-        assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         return;
     }
     let _guard = test_lock().lock().unwrap();
@@ -61,16 +68,24 @@ fn native_allocator_fallbacks_keep_owned_mapping_provenance() {
     frankenlibc_abi::pthread_abi::pthread_threading_force_native_for_tests();
     // SAFETY: this isolated test process owns its watchdog disposition.
     unsafe { libc::alarm(15) };
-    struct Probe { retained: usize }
+    struct Probe {
+        retained: usize,
+    }
     unsafe extern "C" fn worker(argument: *mut c_void) -> *mut c_void {
-        if frankenlibc_core::pthread::thread::current_thread_handle().is_none() {
-            return 1usize as *mut c_void;
+        let Some(handle) = frankenlibc_core::pthread::thread::current_thread_handle() else {
+            return std::ptr::dangling_mut::<c_void>();
+        };
+        if unsafe { (*handle).has_owned_tls } {
+            return 12usize as *mut c_void;
         }
         // Exercise the same raw backends reached by nested allocator work and
-        // arena block allocation, without any Rust allocation on this worker.
+        // arena block allocation on a shared-TLS native clone (`has_owned_tls == false`),
+        // without any Rust allocation on this worker.
         let previous = malloc_swap_reentry_depth_for_tests(1);
         let allocation = unsafe { malloc(41) };
-        if allocation.is_null() || !unsafe { malloc_bump_overflow_header_valid_for_tests(allocation) } {
+        if allocation.is_null()
+            || !unsafe { malloc_bump_overflow_header_valid_for_tests(allocation) }
+        {
             return 2usize as *mut c_void;
         }
         if fallback_size_for_bench(allocation) != Some(41) {
@@ -103,7 +118,7 @@ fn native_allocator_fallbacks_keep_owned_mapping_provenance() {
         }
         let mut aligned = ptr::null_mut();
         if unsafe { posix_memalign(&mut aligned, 8192, 4097) } != 0
-            || (aligned as usize) % 8192 != 0
+            || !(aligned as usize).is_multiple_of(8192)
             || !unsafe { malloc_bump_overflow_header_valid_for_tests(aligned) }
         {
             return 7usize as *mut c_void;
@@ -111,7 +126,10 @@ fn native_allocator_fallbacks_keep_owned_mapping_provenance() {
         if !unsafe { calloc(usize::MAX, 2) }.is_null() {
             return 8usize as *mut c_void;
         }
-        unsafe { free(zeroed); free(resized); }
+        unsafe {
+            free(zeroed);
+            free(resized);
+        }
         malloc_restore_reentry_depth_for_tests(previous);
         // SAFETY: the parent keeps this writable probe alive through join.
         unsafe { (*argument.cast::<Probe>()).retained = aligned as usize };
@@ -119,20 +137,30 @@ fn native_allocator_fallbacks_keep_owned_mapping_provenance() {
     }
     let before = malloc_bump_overflow_stats();
     let mut probe = Probe { retained: 0 };
-    let mut thread = 0;
-    // SAFETY: valid output, C entry point and argument retained through join.
-    assert_eq!(unsafe {
-        frankenlibc_abi::pthread_abi::pthread_create(
-            &mut thread, ptr::null(), Some(worker), (&raw mut probe).cast(),
+    // Spawn a legacy shared-TLS raw native clone (`has_owned_tls == false`) so
+    // the owned-mapping fallback provenance contract remains covered directly.
+    let handle = unsafe {
+        frankenlibc_core::pthread::thread::create_thread(
+            worker as *const () as usize,
+            (&raw mut probe) as usize,
+            0,
         )
-    }, 0);
-    let mut result = ptr::null_mut();
-    assert_eq!(unsafe { frankenlibc_abi::pthread_abi::pthread_join(thread, &mut result) }, 0);
-    assert!(result.is_null(), "native allocation failure stage {}", result as usize);
+    }
+    .expect("create_thread shared-TLS worker should succeed");
+    let result = unsafe { frankenlibc_core::pthread::thread::join_thread(handle) }
+        .expect("join_thread shared-TLS worker should succeed") as *mut c_void;
+    assert!(
+        result.is_null(),
+        "native allocation failure stage {}",
+        result as usize
+    );
     let retained = probe.retained as *mut c_void;
     assert!(!retained.is_null());
     assert!(unsafe { malloc_bump_overflow_header_valid_for_tests(retained) });
-    assert_eq!(unsafe { malloc_bump_allocation_size_for_tests(retained) }, Some(4097));
+    assert_eq!(
+        unsafe { malloc_bump_allocation_size_for_tests(retained) },
+        Some(4097)
+    );
     let live = malloc_bump_overflow_stats();
     assert_eq!(live.mappings_created - before.mappings_created, 4);
     assert_eq!(live.live_mappings, before.live_mappings + 1);
@@ -142,6 +170,77 @@ fn native_allocator_fallbacks_keep_owned_mapping_provenance() {
     assert_eq!(after.live_mappings, before.live_mappings);
     assert_eq!(after.mappings_released - before.mappings_released, 4);
     assert_eq!(after.static_bytes_used, before.static_bytes_used);
+
+    // Companion CLONE_SETTLS check: native `pthread_create` now gives workers
+    // an owned TCB (`has_owned_tls == true`), so host-fallback allocations use
+    // glibc's thread-safe arena/tcache rather than exhausting bump-overflow VMAs.
+    unsafe extern "C" fn settls_worker(argument: *mut c_void) -> *mut c_void {
+        let Some(handle) = frankenlibc_core::pthread::thread::current_thread_handle() else {
+            return 20usize as *mut c_void;
+        };
+        if !unsafe { (*handle).has_owned_tls } {
+            return 21usize as *mut c_void;
+        }
+        let previous = malloc_swap_reentry_depth_for_tests(1);
+        let allocation = unsafe { malloc(41) };
+        if allocation.is_null()
+            || unsafe { malloc_bump_overflow_header_valid_for_tests(allocation) }
+        {
+            return 22usize as *mut c_void;
+        }
+        unsafe { allocation.cast::<u8>().write_bytes(0x5c, 41) };
+        let resized = unsafe { realloc(allocation, 256) };
+        if resized.is_null() {
+            return 23usize as *mut c_void;
+        }
+        for index in 0..41 {
+            if unsafe { *resized.cast::<u8>().add(index) } != 0x5c {
+                return 24usize as *mut c_void;
+            }
+        }
+        let mut aligned = ptr::null_mut();
+        if unsafe { posix_memalign(&mut aligned, 4096, 2048) } != 0
+            || !(aligned as usize).is_multiple_of(4096)
+        {
+            return 25usize as *mut c_void;
+        }
+        unsafe { free(resized) };
+        malloc_restore_reentry_depth_for_tests(previous);
+        unsafe { (*argument.cast::<Probe>()).retained = aligned as usize };
+        ptr::null_mut()
+    }
+    let before_settls = malloc_bump_overflow_stats();
+    let mut settls_probe = Probe { retained: 0 };
+    let mut thread = 0;
+    assert_eq!(
+        unsafe {
+            frankenlibc_abi::pthread_abi::pthread_create(
+                &mut thread,
+                ptr::null(),
+                Some(settls_worker),
+                (&raw mut settls_probe).cast(),
+            )
+        },
+        0
+    );
+    let mut settls_res = ptr::null_mut();
+    assert_eq!(
+        unsafe { frankenlibc_abi::pthread_abi::pthread_join(thread, &mut settls_res) },
+        0
+    );
+    assert!(
+        settls_res.is_null(),
+        "CLONE_SETTLS allocation failure stage {}",
+        settls_res as usize
+    );
+    let settls_retained = settls_probe.retained as *mut c_void;
+    assert!(!settls_retained.is_null());
+    unsafe { free(settls_retained) };
+    let after_settls = malloc_bump_overflow_stats();
+    assert_eq!(
+        after_settls.mappings_created, before_settls.mappings_created,
+        "CLONE_SETTLS worker must not fall back to per-alloc bump_alloc_overflow mappings"
+    );
     unsafe { libc::alarm(0) };
 }
 
@@ -1900,7 +1999,7 @@ fn bump_overflow_hash_distributes_across_buckets_and_interior_lookup() {
         buckets.insert(malloc_bump_mmap_bucket_for_tests(p));
         let interior = (p as usize) + 512;
         assert_eq!(
-            malloc_known_remaining_for_tests(interior),
+            malloc_known_remaining_for_tests(interior as *const c_void),
             Some(req - 512),
             "interior overflow lookup mismatch at i={i}"
         );
@@ -1914,7 +2013,7 @@ fn bump_overflow_hash_distributes_across_buckets_and_interior_lookup() {
     for (p, _) in ptrs {
         // SAFETY: `p` was allocated above.
         unsafe { free(p) };
-        assert_eq!(malloc_known_remaining_for_tests(p as usize), None);
+        assert_eq!(malloc_known_remaining_for_tests(p.cast_const()), None);
     }
 }
 
@@ -2985,4 +3084,218 @@ fn segment_class_feedback_reaches_the_runtime_without_initializing_from_malloc()
 #[test]
 fn demand_storage_fork_child_extends_inherited_mapping_without_locks() {
     frankenlibc_abi::malloc_abi::demand_storage_tests::fork_child_extends_inherited_mapping_without_locks();
+}
+
+#[test]
+fn bump_mmap_remaining_is_o1_with_10000_live_overflow_mappings() {
+    const CHILD: &str = "FRANKENLIBC_BUMP_MMAP_O1_CHILD";
+    const TEST: &str = "bump_mmap_remaining_is_o1_with_10000_live_overflow_mappings";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("FRANKENLIBC_MODE", "strict")
+            .output()
+            .expect("run isolated O(1) bump_mmap_remaining child");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success(),
+            "child failed: {}\n{stdout}\n{stderr}",
+            child.status
+        );
+        assert!(stdout.contains("1 passed"), "no test executed: {stdout}");
+        return;
+    }
+
+    use frankenlibc_abi::malloc_abi::{
+        malloc_bump_mmap_remaining_for_tests, malloc_bump_overflow_alloc_for_tests,
+        malloc_bump_overflow_stats,
+    };
+
+    const LIVE_COUNT: usize = 10_000;
+    const REQ_SIZE: usize = 256;
+    let before = malloc_bump_overflow_stats();
+    let mut ptrs = Vec::with_capacity(LIVE_COUNT);
+    for _ in 0..LIVE_COUNT {
+        // SAFETY: test hook allocates an overflow mapping freed below.
+        let p = unsafe { malloc_bump_overflow_alloc_for_tests(REQ_SIZE, 32) };
+        assert!(!p.is_null(), "overflow mapping allocation failed");
+        ptrs.push(p);
+    }
+    let after_alloc = malloc_bump_overflow_stats();
+    assert!(
+        after_alloc.live_mappings >= before.live_mappings + LIVE_COUNT,
+        "expected >= {LIVE_COUNT} live overflow mappings, got {after_alloc:?}"
+    );
+
+    // Warm one lookup and verify exact interior remaining bytes across sample indices.
+    for &idx in &[0usize, 1, 137, 4999, LIVE_COUNT - 1] {
+        let base = ptrs[idx] as usize;
+        assert_eq!(malloc_bump_mmap_remaining_for_tests(base), Some(REQ_SIZE));
+        assert_eq!(
+            malloc_bump_mmap_remaining_for_tests(base + 123),
+            Some(REQ_SIZE - 123)
+        );
+        assert_eq!(
+            malloc_bump_mmap_remaining_for_tests(base + REQ_SIZE - 1),
+            Some(1)
+        );
+        assert_eq!(malloc_bump_mmap_remaining_for_tests(base + REQ_SIZE), None);
+    }
+
+    // Measure 10,000 interior-pointer lookups across all 10,000 live mappings.
+    let start = std::time::Instant::now();
+    let mut checksum = 0usize;
+    for (i, &p) in ptrs.iter().enumerate() {
+        let off = i % REQ_SIZE;
+        let rem = malloc_bump_mmap_remaining_for_tests((p as usize) + off)
+            .expect("live overflow interior pointer must resolve");
+        assert_eq!(rem, REQ_SIZE - off);
+        checksum = checksum.wrapping_add(rem);
+    }
+    let elapsed_ns = start.elapsed().as_nanos();
+    let ns_per_lookup = elapsed_ns as f64 / LIVE_COUNT as f64;
+    eprintln!(
+        "bump_mmap_remaining(10k live): {ns_per_lookup:.1} ns/lookup (total={}ms, checksum={checksum})",
+        elapsed_ns / 1_000_000
+    );
+    // In debug builds with assertions and unoptimized code, O(1) lookup is ~500-2000 ns
+    // vs >25,000,000 ns for the old O(131K) linear scan; release builds run < 200 ns.
+    let budget_ns = if cfg!(debug_assertions) {
+        20_000.0
+    } else {
+        200.0
+    };
+    assert!(
+        ns_per_lookup < budget_ns,
+        "bump_mmap_remaining regressed: {ns_per_lookup:.1} ns/lookup >= {budget_ns} ns"
+    );
+
+    for p in ptrs {
+        // SAFETY: each pointer came from `malloc_bump_overflow_alloc_for_tests`.
+        unsafe { free(p) };
+    }
+    let after_free = malloc_bump_overflow_stats();
+    assert_eq!(
+        after_free.live_mappings, before.live_mappings,
+        "all 10,000 overflow mappings must be reclaimed: {after_free:?}"
+    );
+}
+
+#[test]
+fn hardened_arena_uses_zero_host_backing_superblocks_and_large_mmap() {
+    const CHILD: &str = "FRANKENLIBC_UNIFIED_ALLOC_HARDENED_CHILD";
+    const TEST: &str = "hardened_arena_uses_zero_host_backing_superblocks_and_large_mmap";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("FRANKENLIBC_MODE", "hardened")
+            .output()
+            .expect("run isolated hardened unified-allocator child");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success(),
+            "child failed: {}\n{stdout}\n{stderr}",
+            child.status
+        );
+        assert!(stdout.contains("1 passed"), "no test executed: {stdout}");
+        return;
+    }
+
+    use frankenlibc_abi::malloc_abi::malloc_unified_allocator_telemetry;
+    signal_runtime_ready_for_tests();
+
+    // Exercise all small size classes, alignments (including > 4096), large blocks, calloc, realloc.
+    let mut ptrs = Vec::new();
+    for size in [
+        1usize, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192,
+        16384, 24576, 32000, 65536, 262144,
+    ] {
+        // SAFETY: standard malloc + write + calloc + realloc contract.
+        let p = unsafe { malloc(size) };
+        assert!(!p.is_null(), "hardened malloc({size}) failed");
+        unsafe { std::ptr::write_bytes(p.cast::<u8>(), 0xA5, size) };
+        ptrs.push((p, size));
+    }
+
+    // Aligned allocations across small superblock classes AND >4096 large mmap trim path.
+    for &align in &[32usize, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 65536] {
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { posix_memalign(&mut out, align, 128) };
+        assert_eq!(rc, 0, "posix_memalign({align}, 128) failed");
+        assert!(!out.is_null());
+        assert_eq!((out as usize) % align, 0, "misaligned for {align}");
+        unsafe { std::ptr::write_bytes(out.cast::<u8>(), 0x5A, 128) };
+        unsafe { free(out) };
+    }
+
+    // Exercise realloc shrink, grow, and OOM-preserves-old-block.
+    let p_r = unsafe { malloc(128) };
+    assert!(!p_r.is_null());
+    unsafe { std::ptr::write_bytes(p_r.cast::<u8>(), 0x3C, 128) };
+    let p_oom = unsafe { realloc(p_r, usize::MAX / 2) };
+    assert!(p_oom.is_null());
+    assert!(
+        unsafe { std::slice::from_raw_parts(p_r.cast::<u8>(), 128) }
+            .iter()
+            .all(|&b| b == 0x3C)
+    );
+    let p_grow = unsafe { realloc(p_r, 4096) };
+    assert!(!p_grow.is_null());
+    assert!(
+        unsafe { std::slice::from_raw_parts(p_grow.cast::<u8>(), 128) }
+            .iter()
+            .all(|&b| b == 0x3C)
+    );
+    unsafe { free(p_grow) };
+
+    // Free all allocations + churn past quarantine to trigger superblock & large deallocs.
+    for (p, _) in ptrs {
+        unsafe { free(p) };
+    }
+    for _ in 0..4096 {
+        let p = unsafe { malloc(64) };
+        assert!(!p.is_null());
+        unsafe { free(p) };
+    }
+
+    // Fork child must allocate/free from inherited superblocks without deadlock.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed");
+    if pid == 0 {
+        for _ in 0..64 {
+            let p = unsafe { malloc(96) };
+            if p.is_null() {
+                unsafe { libc::_exit(2) };
+            }
+            unsafe { std::ptr::write_bytes(p.cast::<u8>(), 0x77, 96) };
+            unsafe { free(p) };
+        }
+        unsafe { libc::_exit(0) };
+    }
+    let mut status: i32 = 0;
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+
+    let stats = malloc_unified_allocator_telemetry();
+    eprintln!("hardened unified allocator telemetry: {stats:?}");
+    assert_eq!(
+        stats.arena_host_backing_calls, 0,
+        "hardened AllocationArena must make ZERO calls to host memalign/free"
+    );
+    assert!(
+        stats.arena_superblock_allocs > 0,
+        "hardened small allocations must execute native 2 MiB superblock path"
+    );
+    assert!(
+        stats.arena_superblocks_mapped > 0,
+        "at least one 2 MiB superblock must be mapped"
+    );
+    assert!(
+        stats.arena_large_mmap_allocs > 0,
+        "large/over-aligned allocations must execute native LargeAllocator mmap path"
+    );
 }

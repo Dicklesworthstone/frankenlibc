@@ -276,6 +276,11 @@ suites = ['synthetic-a', 'synthetic-b']
 assert companion_result(synthetic_run(''), [])['status'] == 'fail'
 row = companion_result(synthetic_run(positive), suites)
 assert row['status'] == 'pass' and row['passed_tests'] == 5
+rch_stream = {'stdout': '', 'stderr': positive, 'exit_code': 0, 'executed': True}
+rch_row = companion_result(rch_stream, suites)
+assert rch_row['status'] == 'pass' and rch_row['passed_tests'] == 5
+rch_failed = {'stdout': '', 'stderr': positive + 'test result: FAILED. 0 passed; 1 failed;\n', 'exit_code': 0, 'executed': True}
+assert companion_result(rch_failed, suites)['status'] == 'fail'
 for run in [synthetic_run(positive, 1), synthetic_run(positive, executed=False),
             dict(synthetic_run(positive), timed_out=True), synthetic_run(''),
             synthetic_run('test result: ok. 0 passed; 0 failed; 99 filtered out;\n' * 2),

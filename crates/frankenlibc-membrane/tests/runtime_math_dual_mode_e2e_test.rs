@@ -79,7 +79,7 @@ fn runtime_decision_rows(rows: &[Value]) -> Vec<&Value> {
 
 #[test]
 fn e2e_cold_sos_violation_enforces_both_modes_and_recovers() {
-    assert!(RUNTIME_MATH_PRODUCTION_ENABLED);
+    const { assert!(RUNTIME_MATH_PRODUCTION_ENABLED) };
     let ctx = RuntimeContext::pointer_validation(0x1234, false);
     for mode in [SafetyLevel::Strict, SafetyLevel::Hardened] {
         let kernel = RuntimeMathKernel::new_for_mode(mode);
@@ -157,7 +157,7 @@ fn e2e_real_allocation_pressure_remains_advisory_in_both_modes() {
 
 #[test]
 fn e2e_segment_class_samples_retain_cold_faults_and_recover() {
-    assert!(RUNTIME_MATH_PRODUCTION_ENABLED);
+    const { assert!(RUNTIME_MATH_PRODUCTION_ENABLED) };
     let healthy = SegmentSizeClassMapping {
         requested_size: 64,
         mapped_class_size: 64,

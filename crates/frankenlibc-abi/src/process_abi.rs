@@ -246,8 +246,14 @@ pub(crate) fn host_fork_fn() -> Option<HostForkFn> {
 /// cached tid. Its own atfork list is not ours (fl implements
 /// pthread_atfork), so no handler runs twice.
 pub(crate) fn clone_for_fork(host_fork: Option<HostForkFn>) -> Result<libc::pid_t, c_int> {
+    // Native FrankenLibC threads (both CLONE_SETTLS and shared-TLS) are not
+    // registered in glibc NPTL's `stack_used` linked list, so host glibc's
+    // `fork()` crashes inside `reclaim_stacks()` dereferencing a null `list`
+    // pointer in the child. Fork directly via `sys_clone_fork` when called
+    // from a native thread; keep host `fork` for hosted glibc threads.
+    let is_native_thread = frankenlibc_core::pthread::thread::current_thread_handle().is_some();
     let result = match host_fork {
-        Some(host_fork) => {
+        Some(host_fork) if !is_native_thread => {
             let parent_tid = raw_syscall::sys_gettid();
             // SAFETY: plain call of host fork; fl's locks are held by the caller.
             let pid = unsafe { host_fork() };
@@ -262,7 +268,8 @@ pub(crate) fn clone_for_fork(host_fork: Option<HostForkFn>) -> Result<libc::pid_
                 Ok(pid)
             }
         }
-        None => raw_syscall::sys_clone_fork(libc::SIGCHLD as usize),
+        // `sys_clone_fork` already calls `note_fork_child(parent_tid)` on `ret == 0`.
+        _ => raw_syscall::sys_clone_fork(libc::SIGCHLD as usize),
     };
     if result == Ok(0) {
         // Orphaned once initializers belong to vanished parent threads.

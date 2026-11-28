@@ -101,7 +101,11 @@ fn tracked_object_fits<T>(ptr: *const T) -> bool {
 
 #[inline]
 fn tracked_output_capacity(ptr: *mut c_char, requested: usize) -> usize {
-    known_remaining(ptr as usize).map_or(requested, |remaining| remaining.min(requested))
+    if requested == 0 {
+        return 0;
+    }
+    crate::string_abi::known_remaining_for_write(ptr as usize, requested)
+        .map_or(requested, |remaining| remaining.min(requested))
 }
 
 /// Clamp a syscall's output length to what the allocator knows about `ptr`.
@@ -133,7 +137,8 @@ fn tracked_void_output_capacity(ptr: *mut c_void, requested: usize) -> usize {
     if crate::time_abi::likely_current_stack_object(ptr) {
         return requested;
     }
-    known_remaining(ptr as usize).map_or(requested, |remaining| remaining.min(requested))
+    crate::string_abi::known_remaining_for_write(ptr as usize, requested)
+        .map_or(requested, |remaining| remaining.min(requested))
 }
 
 #[inline]
@@ -5933,16 +5938,16 @@ unsafe fn vdso_getrandom_draw_cold(
 /// path that was going to fail anyway.
 #[inline(always)]
 unsafe fn vdso_getrandom_draw(buf: *mut c_void, buflen: usize, flags: c_uint) -> isize {
-    // Native clones still inherit their creator's compiler thread pointer.
-    // A vDSO RNG state is mutable and must never be shared by concurrent
-    // threads, even when the cache itself is already initialized. Decide from
-    // kernel identity before reading VG_FAST, including the native exit tail.
-    // Hosted callers retain their existing cache and fast path after admission.
+    // Shared-TLS native clones (without CLONE_SETTLS) inherit their creator's
+    // compiler thread pointer. A vDSO RNG state is mutable and must never be
+    // shared by concurrent threads. CLONE_SETTLS native threads own an
+    // independent TCB and retain the fast vDSO RNG state.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if frankenlibc_core::pthread::tls::native_threads_may_exist() {
+    if frankenlibc_core::pthread::tls::native_threads_may_share_tls() {
         let tid = syscall::sys_gettid();
         if tid <= 0
-            || frankenlibc_core::pthread::thread::handle_for_tid(tid).is_some()
+            || frankenlibc_core::pthread::thread::handle_for_tid(tid)
+                .is_some_and(|handle| !unsafe { (*handle).has_owned_tls })
             || frankenlibc_core::pthread::tls::current_thread_is_exiting_native()
         {
             return -1;
@@ -6731,6 +6736,24 @@ pub unsafe extern "C" fn arc4random_buf(buf: *mut c_void, nbytes: usize) {
     if nbytes == 0 || buf.is_null() {
         return;
     }
+    let nbytes =
+        if !runtime_policy::strict_passthrough_active() && runtime_policy::mode().heals_enabled() {
+            let capped = tracked_void_output_capacity(buf, nbytes);
+            if capped < nbytes {
+                frankenlibc_membrane::heal::global_healing_policy().record(
+                    "unistd",
+                    "arc4random_buf",
+                    &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                        requested: nbytes,
+                        clamped: capped,
+                    },
+                    frankenlibc_membrane::heal::RepairLogContext::new(0, Some(buf as usize)),
+                );
+            }
+            capped
+        } else {
+            nbytes
+        };
     let mut written: usize = 0;
     while written < nbytes {
         let remaining = nbytes - written;
@@ -9676,23 +9699,23 @@ pub unsafe extern "C" fn posix_openpt(flags: c_int) -> c_int {
 }
 
 #[cfg(feature = "owned-tls-cache")]
-static CRYPT_BUF_OWNED_TLS: crate::owned_tls_cache::OwnedTlsCache<[u8; 256]> =
+static CRYPT_BUF_OWNED_TLS: crate::owned_tls_cache::OwnedTlsCache<[u8; CRYPT_OUTPUT_SIZE]> =
     crate::owned_tls_cache::OwnedTlsCache::new(empty_crypt_buf);
 
 #[cfg(feature = "owned-tls-cache")]
-fn empty_crypt_buf() -> [u8; 256] {
-    [0u8; 256]
+fn empty_crypt_buf() -> [u8; CRYPT_OUTPUT_SIZE] {
+    [0u8; CRYPT_OUTPUT_SIZE]
 }
 
 // Thread-local buffer for crypt() result (POSIX allows static return).
 #[cfg(not(feature = "owned-tls-cache"))]
 std::thread_local! {
-    static CRYPT_BUF: crate::util::TlsHeapCell<std::cell::RefCell<[u8; 256]>> =
+    static CRYPT_BUF: crate::util::TlsHeapCell<std::cell::RefCell<[u8; CRYPT_OUTPUT_SIZE]>> =
         const { crate::util::TlsHeapCell::new() };
 }
 
 #[inline]
-fn with_crypt_buf<R>(f: impl FnOnce(&mut [u8; 256]) -> R) -> R {
+fn with_crypt_buf<R>(f: impl FnOnce(&mut [u8; CRYPT_OUTPUT_SIZE]) -> R) -> R {
     #[cfg(feature = "owned-tls-cache")]
     {
         CRYPT_BUF_OWNED_TLS.with(f)
@@ -9701,7 +9724,7 @@ fn with_crypt_buf<R>(f: impl FnOnce(&mut [u8; 256]) -> R) -> R {
     {
         CRYPT_BUF.with(|slot| {
             slot.with_init(
-                || std::cell::RefCell::new([0u8; 256]),
+                || std::cell::RefCell::new([0u8; CRYPT_OUTPUT_SIZE]),
                 |cell| f(&mut cell.borrow_mut()),
             )
         })
@@ -9757,40 +9780,189 @@ fn host_extended_crypt() -> Option<unsafe extern "C" fn(*const c_char, *const c_
 }
 
 #[cfg(not(feature = "standalone"))]
-fn host_crypt_preferred_method() -> Option<*const c_char> {
-    type PreferredMethodFn = unsafe extern "C" fn() -> *const c_char;
-    static HOST_PREFERRED_METHOD: std::sync::LazyLock<Option<PreferredMethodFn>> =
-        std::sync::LazyLock::new(|| {
-            let symbol = host_libcrypt_symbol(c"crypt_preferred_method".as_ptr())?;
-            // SAFETY: dlsym returned libxcrypt's `crypt_preferred_method`
-            // symbol, whose ABI is exactly `PreferredMethodFn`.
-            Some(unsafe { core::mem::transmute::<*mut c_void, PreferredMethodFn>(symbol) }) // ubs:ignore — dlsym result has verified crypt_preferred_method ABI
-        });
-    let preferred_method = (*HOST_PREFERRED_METHOD)?;
-    let method = unsafe { preferred_method() };
-    (!method.is_null()).then_some(method)
-}
-
-#[cfg(feature = "standalone")]
-#[inline]
-fn host_crypt_preferred_method() -> Option<*const c_char> {
-    None
+fn host_extended_crypt_rn()
+-> Option<unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void, c_int) -> *mut c_char> {
+    type CryptRnFn =
+        unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void, c_int) -> *mut c_char;
+    static HOST_CRYPT_RN: std::sync::LazyLock<Option<CryptRnFn>> = std::sync::LazyLock::new(|| {
+        let symbol = host_libcrypt_symbol(c"crypt_rn".as_ptr())?;
+        // SAFETY: dlsym returned libxcrypt's `crypt_rn` symbol, whose ABI is
+        // exactly `CryptRnFn`.
+        Some(unsafe { core::mem::transmute::<*mut c_void, CryptRnFn>(symbol) }) // ubs:ignore — dlsym result has verified crypt_rn ABI
+    });
+    *HOST_CRYPT_RN
 }
 
 #[cfg(not(feature = "standalone"))]
-fn crypt_extended_with_host(key: *const c_char, salt: *const c_char) -> Option<Vec<u8>> {
-    let host_crypt = host_extended_crypt()?;
+fn crypt_extended_with_host(
+    key: *const c_char,
+    salt: *const c_char,
+    reentrant: bool,
+) -> Result<Vec<u8>, c_int> {
+    let saved_errno = current_abi_errno();
+    if reentrant {
+        let Some(host_crypt_rn) = host_extended_crypt_rn() else {
+            unsafe { set_abi_errno(saved_errno) };
+            return Err(errno::EINVAL);
+        };
+        // libxcrypt `struct crypt_data` is 32 KiB and contains pointer/int fields;
+        // `vec![0u64; 4096]` guarantees 8-byte alignment and `initialized == 0`.
+        let mut data = vec![0u64; 4096];
+        let data_bytes = core::mem::size_of_val(data.as_slice());
+        unsafe { set_abi_errno(0) };
+        // SAFETY: caller supplied non-null NUL-terminated C strings; `data` is
+        // aligned writable storage of length `data_bytes` (32 KiB).
+        let result = unsafe {
+            host_crypt_rn(
+                key,
+                salt,
+                data.as_mut_ptr().cast::<c_void>(),
+                data_bytes as c_int,
+            )
+        };
+        let host_err = current_abi_errno();
+        if result.is_null() {
+            unsafe { set_abi_errno(saved_errno) };
+            return Err(if host_err != 0 {
+                host_err
+            } else {
+                errno::EINVAL
+            });
+        }
+        let Some(bytes) = (unsafe { read_c_string_bytes(result) }) else {
+            unsafe { set_abi_errno(saved_errno) };
+            return Err(if host_err != 0 {
+                host_err
+            } else {
+                errno::EINVAL
+            });
+        };
+        if bytes.starts_with(b"*") {
+            unsafe { set_abi_errno(saved_errno) };
+            return Err(if host_err != 0 {
+                host_err
+            } else {
+                errno::EINVAL
+            });
+        }
+        unsafe { set_abi_errno(saved_errno) };
+        return Ok(bytes);
+    }
+    let Some(host_crypt) = host_extended_crypt() else {
+        unsafe { set_abi_errno(saved_errno) };
+        return Err(errno::EINVAL);
+    };
+    unsafe { set_abi_errno(0) };
     // SAFETY: caller already supplied non-null, NUL-terminated C strings;
     // libxcrypt's crypt contract accepts those borrowed inputs.
     let result = unsafe { host_crypt(key, salt) };
+    let host_err = current_abi_errno();
     // SAFETY: a non-null libxcrypt result is a NUL-terminated static buffer.
-    unsafe { read_c_string_bytes(result) }
+    let Some(bytes) = (unsafe { read_c_string_bytes(result) }) else {
+        unsafe { set_abi_errno(saved_errno) };
+        return Err(if host_err != 0 {
+            host_err
+        } else {
+            errno::EINVAL
+        });
+    };
+    if bytes.starts_with(b"*") {
+        unsafe { set_abi_errno(saved_errno) };
+        return Err(if host_err != 0 {
+            host_err
+        } else {
+            errno::EINVAL
+        });
+    }
+    unsafe { set_abi_errno(saved_errno) };
+    Ok(bytes)
 }
 
 #[cfg(feature = "standalone")]
 #[inline]
-fn crypt_extended_with_host(_key: *const c_char, _salt: *const c_char) -> Option<Vec<u8>> {
-    None
+fn crypt_extended_with_host(
+    _key: *const c_char,
+    _salt: *const c_char,
+    _reentrant: bool,
+) -> Result<Vec<u8>, c_int> {
+    Err(errno::EINVAL)
+}
+
+#[inline]
+fn crypt_failure_token_bytes(salt_bytes: &[u8]) -> &'static [u8; 2] {
+    if salt_bytes.starts_with(b"*0") {
+        b"*1"
+    } else {
+        b"*0"
+    }
+}
+
+/// Core reentrant password-hash computation shared by `crypt`, `crypt_r`,
+/// `crypt_rn`, and `crypt_ra`. Never touches thread-local `CRYPT_BUF`.
+unsafe fn crypt_compute_bytes(
+    key: *const c_char,
+    salt: *const c_char,
+    reentrant: bool,
+) -> Result<Vec<u8>, (&'static [u8; 2], c_int)> {
+    if key.is_null() || salt.is_null() {
+        return Err((b"*0", errno::EINVAL));
+    }
+
+    let Some(key_bytes) = (unsafe { read_c_string_bytes(key) }) else {
+        return Err((b"*0", errno::EINVAL));
+    };
+    let Some(salt_bytes) = (unsafe { read_c_string_bytes(salt) }) else {
+        return Err((b"*0", errno::EINVAL));
+    };
+    let fail_tok = crypt_failure_token_bytes(&salt_bytes);
+
+    let result = if salt_bytes.starts_with(b"$y$") {
+        // Own both acceptance and rejection of this scheme in every profile.
+        // Stored Linux shadow hashes must not depend on loading host libcrypt.
+        match frankenlibc_core::crypt::yescrypt_params::hash(&key_bytes, &salt_bytes) {
+            Ok(hash) => Some(hash),
+            Err(error) => {
+                use frankenlibc_core::crypt::yescrypt_params::Error;
+                let err = match error {
+                    Error::InvalidSetting => errno::EINVAL,
+                    Error::PasswordTooLong => errno::ERANGE,
+                    Error::ResourceLimit => errno::ENOMEM,
+                };
+                return Err((fail_tok, err));
+            }
+        }
+    } else if salt_bytes.starts_with(b"$6$") {
+        crypt_sha512(&key_bytes, &salt_bytes)
+    } else if salt_bytes.starts_with(b"$5$") {
+        crypt_sha256(&key_bytes, &salt_bytes)
+    } else if salt_bytes.starts_with(b"$1$") {
+        crypt_md5(&key_bytes, &salt_bytes)
+    } else if salt_bytes.starts_with(b"$3$") {
+        crypt_nthash(&key_bytes, &salt_bytes)
+    } else if salt_bytes.starts_with(b"$7$") {
+        crypt_scrypt(&key_bytes, &salt_bytes)
+    } else if salt_bytes.starts_with(b"$2") {
+        crypt_bcrypt(&key_bytes, &salt_bytes)
+    } else if des_setting(&salt_bytes) {
+        crypt_des(&key_bytes, &salt_bytes)
+    } else if salt_bytes.starts_with(b"_") {
+        crypt_bsdi(&key_bytes, &salt_bytes)
+    } else {
+        match crypt_extended_with_host(key, salt, reentrant) {
+            Ok(hash_bytes) => {
+                if hash_bytes.starts_with(b"*") {
+                    return Err((fail_tok, errno::EINVAL));
+                }
+                return Ok(hash_bytes);
+            }
+            Err(err) => return Err((fail_tok, err)),
+        }
+    };
+
+    match result {
+        Some(hash_string) => Ok(hash_string.into_bytes()),
+        None => Err((fail_tok, errno::EINVAL)),
+    }
 }
 
 /// POSIX `crypt` — one-way password hashing.
@@ -9801,127 +9973,36 @@ fn crypt_extended_with_host(_key: *const c_char, _salt: *const c_char) -> Option
 /// - `$5$salt$` — SHA-256
 /// - `$1$salt$` — MD5 (deprecated but supported for compatibility)
 /// - `$3$` — NTHASH (MD4 of the byte-widened password; salt ignored)
-/// - 2-char salt — Traditional DES (native; the incumbent still hashes these)
-/// - `_CCCCSSSS` — BSDI extended DES (native; same cipher, tunable count,
-///   24-bit salt, and the whole password rather than the first eight bytes)
+/// - `$7$` — scrypt
+/// - `$2a$`/`$2b$`/`$2x$`/`$2y$` — bcrypt
+/// - 2-char salt — Traditional DES
+/// - `_CCCCSSSS` — BSDI extended DES
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn crypt(key: *const c_char, salt: *const c_char) -> *mut c_char {
-    if key.is_null() || salt.is_null() {
-        // Cannot inspect the setting, so the plain token applies. (libxcrypt
-        // dereferences these and would crash; returning the token keeps the
-        // never-NULL invariant callers depend on without inventing a hash.)
-        // libxcrypt pairs that failure token with EINVAL; callers must not
-        // mistake a malformed credential request for a valid hash result.
-        unsafe { crate::errno_abi::set_abi_errno(libc::EINVAL) };
-        return crypt_failure_token(b"");
-    }
-
-    let Some(key_bytes) = (unsafe { read_c_string_bytes(key) }) else {
-        return crypt_failure_token(b"");
-    };
-    let Some(salt_bytes) = (unsafe { read_c_string_bytes(salt) }) else {
-        return crypt_failure_token(b"");
-    };
-
-    let result = if salt_bytes.starts_with(b"$y$") {
-        // Own both acceptance and rejection of this scheme in every profile.
-        // Stored Linux shadow hashes must not depend on loading host libcrypt.
-        match frankenlibc_core::crypt::yescrypt_params::hash(&key_bytes, &salt_bytes) {
-            Ok(hash) => Some(hash),
-            Err(error) => {
-                use frankenlibc_core::crypt::yescrypt_params::Error;
-                let error = match error {
-                    Error::InvalidSetting => errno::EINVAL,
-                    Error::PasswordTooLong => errno::ERANGE,
-                    Error::ResourceLimit => errno::ENOMEM,
+    match unsafe { crypt_compute_bytes(key, salt, false) } {
+        Ok(hash_bytes) => {
+            if hash_bytes.len() >= CRYPT_OUTPUT_SIZE {
+                let salt_bytes = if salt.is_null() {
+                    Vec::new()
+                } else {
+                    unsafe { read_c_string_bytes(salt) }.unwrap_or_default()
                 };
-                return crypt_failure_token_with_errno(&salt_bytes, error);
+                return crypt_failure_token_with_errno(&salt_bytes, errno::ERANGE);
             }
+            with_crypt_buf(|buf| {
+                buf[..hash_bytes.len()].copy_from_slice(&hash_bytes);
+                buf[hash_bytes.len()] = 0;
+                buf.as_mut_ptr() as *mut c_char
+            })
         }
-    } else if salt_bytes.starts_with(b"$6$") {
-        crypt_sha512(&key_bytes, &salt_bytes)
-    } else if salt_bytes.starts_with(b"$5$") {
-        crypt_sha256(&key_bytes, &salt_bytes)
-    } else if salt_bytes.starts_with(b"$1$") {
-        crypt_md5(&key_bytes, &salt_bytes)
-    } else if salt_bytes.starts_with(b"$3$") {
-        // NTHASH. Unsalted, uniterated MD4 — a compatibility scheme for Samba
-        // and MS-CHAP credential stores, not a password hash anyone should
-        // choose. libxcrypt's gensalt does accept `$3$` (probed), so fl accepts
-        // it too rather than inventing a policy the incumbent does not have.
-        crypt_nthash(&key_bytes, &salt_bytes)
-    } else if salt_bytes.starts_with(b"$7$") {
-        // scrypt. Native as of bd-c6ykz1; previously fell through to host
-        // delegation and returned the failure token wherever libxcrypt was not
-        // dlsym-able. The parameter layout was decoded from the live host
-        // rather than guessed — see crypt::scrypt_crypt's module docs.
-        crypt_scrypt(&key_bytes, &salt_bytes)
-    } else if salt_bytes.starts_with(b"$2") {
-        // bcrypt: $2a$ / $2b$ / $2y$ / $2x$. Native as of bd-c6ykz1, where it
-        // was one of five schemes fl could not hash at all — it fell through to
-        // the host-delegation arm below, and returned the failure token on any
-        // host where libxcrypt is not dlsym-able. A native path removes that
-        // silent-unverifiable-password failure mode for the bcrypt family.
-        //
-        // The prefix test is `$2` rather than the four exact variants because
-        // rejecting an unknown `$2?$` here would fall through to host
-        // delegation and produce a DIFFERENT answer for the same input
-        // depending on whether libxcrypt happened to load. bcrypt_crypt
-        // returns None for a variant it does not accept, which lands on the
-        // same failure token either way.
-        crypt_bcrypt(&key_bytes, &salt_bytes)
-    } else if des_setting(&salt_bytes) {
-        // Traditional DES, the two-character-salt scheme. This arm previously
-        // did not exist: every such setting fell through to host delegation,
-        // and the doc above claimed DES was obsolete and unsupported. The
-        // incumbent still hashes them — libcrypt.so.1 on glibc 2.42 answers
-        // `abJnggxhB/yWI` for ("password", "ab") — so an `/etc/shadow` written
-        // before the MD5 era was verifiable only where libxcrypt happened to be
-        // dlsym-able, and returned the failure token everywhere else. That is
-        // the same silent-unverifiable-password hole the bcrypt and $7$ arms
-        // were added to close.
-        //
-        // The guard claims the setting on the SALT CHARACTERS ALONE, so fl owns
-        // the rejection too: a setting like "ab:" is refused here rather than
-        // asked about, because des_crypt implements the incumbent's full
-        // acceptance rule and delegating a case we fully understand would make
-        // the answer depend on whether libxcrypt loaded. Settings fl does not
-        // claim — `_`-prefixed BSDI extended DES, `$3$` NTHASH — still fall
-        // through to the host arm below.
-        crypt_des(&key_bytes, &salt_bytes)
-    } else if salt_bytes.starts_with(b"_") {
-        // BSDI extended DES. Same reasoning as the traditional arm above: the
-        // incumbent hashes these, so delegating meant a `_`-prefixed shadow
-        // entry was verifiable only where libxcrypt happened to be dlsym-able.
-        //
-        // Claimed on the `_` prefix alone, which is total — bsdi_crypt answers
-        // every such setting, accept or reject — so fl never asks the host about
-        // a scheme it implements. A malformed one (short, or a non-base-64
-        // parameter character) yields None and lands on the failure token, which
-        // is what the incumbent returns for it.
-        crypt_bsdi(&key_bytes, &salt_bytes)
-    } else {
-        let Some(hash_bytes) = crypt_extended_with_host(key, salt) else {
-            return crypt_failure_token(&salt_bytes);
-        };
-        if hash_bytes.len() >= 256 {
-            return crypt_failure_token_with_errno(&salt_bytes, errno::ERANGE);
+        Err((tok, err)) => {
+            unsafe { set_abi_errno(err) };
+            with_crypt_buf(|buf| {
+                buf[..2].copy_from_slice(tok);
+                buf[2] = 0;
+                buf.as_mut_ptr() as *mut c_char
+            })
         }
-        return with_crypt_buf(|buf| {
-            buf[..hash_bytes.len()].copy_from_slice(&hash_bytes);
-            buf[hash_bytes.len()] = 0;
-            buf.as_mut_ptr() as *mut c_char
-        });
-    };
-
-    match result {
-        Some(hash_string) => with_crypt_buf(|buf| {
-            let len = hash_string.len().min(buf.len() - 1);
-            buf[..len].copy_from_slice(&hash_string.as_bytes()[..len]);
-            buf[len] = 0;
-            buf.as_mut_ptr() as *mut c_char
-        }),
-        None => crypt_failure_token(&salt_bytes),
     }
 }
 
@@ -9940,17 +10021,9 @@ pub unsafe extern "C" fn crypt(key: *const c_char, salt: *const c_char) -> *mut 
 ///   "$9$saltsalt$" -> *0     ""   -> *0     "x" -> *0
 ///   "!!!not-a-salt!!!" -> *0
 ///   "*0" -> *1               "*1" -> *0
-fn crypt_failure_token(salt_bytes: &[u8]) -> *mut c_char {
-    crypt_failure_token_with_errno(salt_bytes, errno::EINVAL)
-}
-
 fn crypt_failure_token_with_errno(salt_bytes: &[u8], error: c_int) -> *mut c_char {
     unsafe { set_abi_errno(error) };
-    let token: &[u8; 2] = if salt_bytes.starts_with(b"*0") {
-        b"*1"
-    } else {
-        b"*0"
-    };
+    let token = crypt_failure_token_bytes(salt_bytes);
     with_crypt_buf(|buf| {
         buf[..2].copy_from_slice(token);
         buf[2] = 0;
@@ -10176,13 +10249,11 @@ pub unsafe extern "C" fn setkey_r(key: *const c_char, data: *mut c_void) {
 static CRYPT_PREFERRED_METHOD_STATIC: [u8; 4] = *b"$y$\0";
 
 /// libcrypt `crypt_preferred_method() -> *const c_char` — return
-/// the static prefix string of the preferred crypto method
-/// supported on this system. When libxcrypt is available this returns its
-/// actual current default (normally yescrypt), matching the delegated modern
-/// `crypt` methods. Hosts without libxcrypt use native yescrypt.
+/// the static prefix string of the preferred crypto method (`"$y$"`, yescrypt)
+/// supported natively on this system without loading host libcrypt.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn crypt_preferred_method() -> *const c_char {
-    host_crypt_preferred_method().unwrap_or(CRYPT_PREFERRED_METHOD_STATIC.as_ptr() as *const c_char)
+    CRYPT_PREFERRED_METHOD_STATIC.as_ptr() as *const c_char
 }
 
 /// libcrypt `crypt_checksalt(setting) -> int` — validate that
@@ -10246,44 +10317,28 @@ const CRYPT_OUTPUT_SIZE: usize = 384;
 /// optional rounds= + base64 random + terminating NUL).
 const CRYPT_GENSALT_OUTPUT_SIZE: usize = 192;
 
-/// Copy a bounded C string into a writable byte slice; returns
-/// Some(strlen-without-NUL) on success, None if the source is
-/// unterminated within `src_limit` or the destination is too small.
+/// Copy raw hash bytes into a caller-supplied C string buffer without touching
+/// any thread-local `CRYPT_BUF`. Enforces tracked allocation bounds when known.
 #[inline]
-unsafe fn copy_bounded_cstr_into(
-    src: *const c_char,
-    src_limit: usize,
-    dst_ptr: *mut c_char,
-    dst_len: usize,
-) -> Option<usize> {
-    if src.is_null() || dst_ptr.is_null() || src_limit == 0 {
-        return None;
+unsafe fn write_crypt_output(bytes: &[u8], dst: *mut c_char, dst_len: usize) -> bool {
+    if dst.is_null() {
+        return false;
     }
-    let (len, terminated) = unsafe { scan_c_string(src, Some(src_limit)) };
-    if !terminated || len + 1 > dst_len {
-        return None;
+    let effective_len = known_remaining(dst as usize).map_or(dst_len, |rem| dst_len.min(rem));
+    if bytes.len() + 1 > effective_len {
+        return false;
     }
-    let bytes = unsafe { core::slice::from_raw_parts(src.cast::<u8>(), len) };
-    // SAFETY: caller validated dst_ptr/dst_len; len+1 <= dst_len.
     unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), dst_ptr, len);
-        *dst_ptr.add(len) = 0;
+        core::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), dst, bytes.len());
+        *dst.add(bytes.len()) = 0;
     }
-    Some(len)
+    true
 }
 
 /// libcrypt `crypt_r(key, salt, *data) -> *mut c_char` —
-/// re-entrant `crypt`. Forwards to our `crypt()` and copies the
-/// result into the first `CRYPT_OUTPUT_SIZE` bytes of `data` (the
-/// `output` field at offset 0 of both glibc and libxcrypt's
-/// `struct crypt_data`). Returns the buffer pointer on success or
-/// NULL with errno on failure.
-///
-/// # Safety
-///
-/// `data` must point to writable storage of at least
-/// `CRYPT_OUTPUT_SIZE = 384` bytes (always true for any real
-/// `struct crypt_data`).
+/// truly re-entrant `crypt` that writes directly into the first
+/// `CRYPT_OUTPUT_SIZE` bytes of `data` without clobbering `crypt()`'s
+/// thread-local buffer or truncating at 255 bytes.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn crypt_r(
     key: *const c_char,
@@ -10294,27 +10349,40 @@ pub unsafe extern "C" fn crypt_r(
         unsafe { set_abi_errno(errno::EINVAL) };
         return core::ptr::null_mut();
     }
-    let result = unsafe { crypt(key, salt) };
-    if result.is_null() {
-        return core::ptr::null_mut();
-    }
     let dst = data as *mut c_char;
-    if unsafe { copy_bounded_cstr_into(result, CRYPT_OUTPUT_SIZE, dst, CRYPT_OUTPUT_SIZE) }
-        .is_none()
-    {
-        unsafe { set_abi_errno(errno::ERANGE) };
-        return core::ptr::null_mut();
+    match unsafe { crypt_compute_bytes(key, salt, true) } {
+        Ok(hash_bytes) => {
+            if unsafe { write_crypt_output(&hash_bytes, dst, CRYPT_OUTPUT_SIZE) } {
+                dst
+            } else {
+                let salt_bytes = if salt.is_null() {
+                    Vec::new()
+                } else {
+                    unsafe { read_c_string_bytes(salt) }.unwrap_or_default()
+                };
+                let wrote = unsafe {
+                    write_crypt_output(
+                        crypt_failure_token_bytes(&salt_bytes),
+                        dst,
+                        CRYPT_OUTPUT_SIZE,
+                    )
+                };
+                unsafe { set_abi_errno(errno::ERANGE) };
+                if wrote { dst } else { core::ptr::null_mut() }
+            }
+        }
+        Err((tok, err)) => {
+            let wrote = unsafe { write_crypt_output(tok, dst, CRYPT_OUTPUT_SIZE) };
+            unsafe { set_abi_errno(err) };
+            if wrote { dst } else { core::ptr::null_mut() }
+        }
     }
-    dst
 }
 
 /// libcrypt `crypt_rn(key, salt, *data, size) -> *mut c_char` —
 /// like [`crypt_r`] but with an explicit `size` for the data
-/// buffer. Refuses if `size` is too small.
-///
-/// # Safety
-///
-/// `data` must point to at least `size` writable bytes.
+/// buffer, returning NULL with errno on error while leaving the
+/// failure token in `data` when space permits.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn crypt_rn(
     key: *const c_char,
@@ -10326,22 +10394,31 @@ pub unsafe extern "C" fn crypt_rn(
         unsafe { set_abi_errno(errno::EINVAL) };
         return core::ptr::null_mut();
     }
-    let result = unsafe { crypt(key, salt) };
-    if result.is_null() {
-        return core::ptr::null_mut();
-    }
     let dst = data as *mut c_char;
-    if unsafe { copy_bounded_cstr_into(result, CRYPT_OUTPUT_SIZE, dst, size as usize) }.is_none() {
-        unsafe { set_abi_errno(errno::ERANGE) };
-        return core::ptr::null_mut();
+    let dst_len = size as usize;
+    match unsafe { crypt_compute_bytes(key, salt, true) } {
+        Ok(hash_bytes) => {
+            if unsafe { write_crypt_output(&hash_bytes, dst, dst_len) } {
+                dst
+            } else {
+                let salt_bytes = if salt.is_null() {
+                    Vec::new()
+                } else {
+                    unsafe { read_c_string_bytes(salt) }.unwrap_or_default()
+                };
+                let _ = unsafe {
+                    write_crypt_output(crypt_failure_token_bytes(&salt_bytes), dst, dst_len)
+                };
+                unsafe { set_abi_errno(errno::ERANGE) };
+                core::ptr::null_mut()
+            }
+        }
+        Err((tok, err)) => {
+            let _ = unsafe { write_crypt_output(tok, dst, dst_len) };
+            unsafe { set_abi_errno(err) };
+            core::ptr::null_mut()
+        }
     }
-    // crypt_r preserves the failure token as its return value, whereas
-    // libxcrypt's size-aware/allocating variants return NULL and leave the
-    // token in caller storage. Preserve crypt's specific EINVAL/ERANGE/ENOMEM.
-    if unsafe { *result } == b'*' as c_char {
-        return core::ptr::null_mut();
-    }
-    dst
 }
 
 /// libcrypt `crypt_ra(key, salt, **data, *size) -> *mut c_char` —
@@ -12157,6 +12234,7 @@ pub unsafe extern "C" fn writeColdStartFile(_obj: *const c_void) -> c_int {
 // started one — the NSS dispatch layer accepts it and moves on.
 
 const NSS_STATUS_SUCCESS: c_int = 1;
+const NSS_STATUS_RETURN: c_int = 2;
 
 macro_rules! nss_files_end_stub {
     ($name:ident) => {
@@ -12167,8 +12245,18 @@ macro_rules! nss_files_end_stub {
     };
 }
 
-nss_files_end_stub!(_nss_files_endaliasent);
-nss_files_end_stub!(_nss_files_endetherent);
+/// Close the native `/etc/aliases` files cursor and discard any pending retry.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn _nss_files_endaliasent() -> c_int {
+    files_endaliasent();
+    NSS_STATUS_SUCCESS
+}
+/// Close the native `/etc/ethers` files cursor and discard any pending retry.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn _nss_files_endetherent() -> c_int {
+    files_endetherent();
+    NSS_STATUS_SUCCESS
+}
 /// Close the native networks cursor, including any short-buffer retry.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_files_endnetent() -> c_int {
@@ -12230,31 +12318,17 @@ pub unsafe extern "C" fn _nss_files_endservent() -> c_int {
     NSS_STATUS_SUCCESS
 }
 
-/// `_nss_files_endnetgrent(*result) -> nss_status` — netgroup end
-/// callbacks receive the iterator state object.
+/// `_nss_files_endnetgrent(*result) -> nss_status` — release any native
+/// `/etc/netgroup` cursor associated with `result`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _nss_files_endnetgrent(_result: *mut c_void) -> c_int {
+pub unsafe extern "C" fn _nss_files_endnetgrent(result: *mut c_void) -> c_int {
+    files_endnetgrent(result);
     NSS_STATUS_SUCCESS
 }
 
 // ---------------------------------------------------------------------------
-// _nss_files_setXX NSS plugin "begin iteration" stubs
+// _nss_files_setXX NSS plugin "begin iteration" entries
 // ---------------------------------------------------------------------------
-//
-// Each pairs with a corresponding _nss_files_endXX from the prior
-// bead. We never actually open any backing file, so returning
-// NSS_STATUS_SUCCESS (= 1) is the safe stub. Signatures vary per
-// family per the NSS files-module convention.
-
-/// No-arg `set*ent` family: `enum nss_status fn(void)`.
-macro_rules! nss_files_set_void_stub {
-    ($name:ident) => {
-        #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-        pub unsafe extern "C" fn $name() -> c_int {
-            NSS_STATUS_SUCCESS
-        }
-    };
-}
 
 /// `int stayopen` family: `enum nss_status fn(int stayopen)`.
 macro_rules! nss_files_set_stayopen_stub {
@@ -12266,8 +12340,16 @@ macro_rules! nss_files_set_stayopen_stub {
     };
 }
 
-nss_files_set_void_stub!(_nss_files_setaliasent);
-nss_files_set_stayopen_stub!(_nss_files_setetherent);
+/// Open or rewind the native `/etc/aliases` files source.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn _nss_files_setaliasent() -> c_int {
+    nss_identity_setent(files_setaliasent)
+}
+/// Open or rewind the native `/etc/ethers` files source.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn _nss_files_setetherent(_stayopen: c_int) -> c_int {
+    nss_identity_setent(files_setetherent)
+}
 /// Open or rewind the native networks source and report unavailable files.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_files_setnetent(_stayopen: c_int) -> c_int {
@@ -12337,16 +12419,14 @@ pub unsafe extern "C" fn _nss_files_setservent(_stayopen: c_int) -> c_int {
     nss_identity_setent(files_setservent)
 }
 
-/// `_nss_files_setnetgrent(*group, *result) -> nss_status` — special
-/// signature taking the netgroup name plus a `struct __netgrent`
-/// result pointer. Both ignored; returns NSS_STATUS_SUCCESS so the
-/// dispatch layer can move on to the next module.
+/// `_nss_files_setnetgrent(*group, *result) -> nss_status` — open a native
+/// `/etc/netgroup` cursor bound to `result`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_files_setnetgrent(
-    _group: *const c_char,
-    _result: *mut c_void,
+    group: *const c_char,
+    result: *mut c_void,
 ) -> c_int {
-    NSS_STATUS_SUCCESS
+    unsafe { files_setnetgrent(group, result) }
 }
 
 // ---------------------------------------------------------------------------
@@ -12781,9 +12861,29 @@ macro_rules! nss_files_get_by_int_stub {
     };
 }
 
-// Remaining unsupported plain getent_r providers.
-nss_files_get_ent_stub!(_nss_files_getaliasent_r);
-nss_files_get_ent_stub!(_nss_files_getetherent_r);
+/// Enumerate `/etc/aliases` records via the native files provider, retaining a
+/// parsed entry across `ERANGE` retries.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn _nss_files_getaliasent_r(
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
+    errnop: *mut c_int,
+) -> c_int {
+    unsafe { files_getaliasent_r(result, buffer, buflen, errnop) }
+}
+
+/// Enumerate `/etc/ethers` records via the native files provider, retaining a
+/// parsed entry across `ERANGE` retries.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn _nss_files_getetherent_r(
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
+    errnop: *mut c_int,
+) -> c_int {
+    unsafe { files_getetherent_r(result, buffer, buflen, errnop) }
+}
 /// Enumerate complete RPC records from the files provider.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_files_getrpcent_r(
@@ -13079,12 +13179,18 @@ pub unsafe extern "C" fn _nss_files_getnetent_r(
     unsafe { network_nss_result(outcome, buffer, buflen, errnop, h_errnop, saved_errno) }
 }
 
-// `_nss_files_getnetgrent_r(*result, *buf, buflen, *errnop)` —
-// special variant returning the next netgroup triple. Signature is
-// the same as the plain getent_r form (the `*result` is a struct
-// `__netgrent` rather than a pubkey type, but our stub doesn't
-// dereference it).
-nss_files_get_ent_stub!(_nss_files_getnetgrent_r);
+/// `_nss_files_getnetgrent_r(*result, *buf, buflen, *errnop)` — yield the next
+/// triple or subgroup reference from the native `/etc/netgroup` cursor bound
+/// to `result`, retaining the current item on `ERANGE`.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn _nss_files_getnetgrent_r(
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
+    errnop: *mut c_int,
+) -> c_int {
+    unsafe { files_getnetgrent_r(result, buffer, buflen, errnop) }
+}
 
 /// Resolve an exact mail alias name from `/etc/aliases` via the native files source.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -13230,9 +13336,29 @@ pub unsafe extern "C" fn _nss_files_getspnam_r(
         })
     }
 }
-// gethostton/getntohost have the *_by_str shape under the hood.
-nss_files_get_by_str_stub!(_nss_files_gethostton_r);
-nss_files_get_by_str_stub!(_nss_files_getntohost_r);
+/// Resolve a hostname to an Ethernet address in `/etc/ethers`.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn _nss_files_gethostton_r(
+    name: *const c_char,
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
+    errnop: *mut c_int,
+) -> c_int {
+    unsafe { files_gethostton_r(name, result, buffer, buflen, errnop) }
+}
+
+/// Resolve a 6-byte `struct ether_addr *` to its hostname in `/etc/ethers`.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn _nss_files_getntohost_r(
+    addr: *const c_void,
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
+    errnop: *mut c_int,
+) -> c_int {
+    unsafe { files_getntohost_r(addr, result, buffer, buflen, errnop) }
+}
 
 /// Resolve an RPC program number from the native files source.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -13888,25 +14014,25 @@ unsafe fn nss_parse_netdb_line(
 macro_rules! nss_files_parse_netdb {
     ($name:ident, $kind:ident) => {
         #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-                pub unsafe extern "C" fn $name(
-                    line: *mut c_char,
-                    result: *mut c_void,
-                    data: *mut c_void,
-                    buflen: usize,
-                    errnop: *mut c_int,
-                ) -> c_int {
-                    // SAFETY: forward the NSS parser's mutable line/output contract.
-                    unsafe {
-                        nss_parse_netdb_line(
-                            frankenlibc_core::resolv::NssNetdbKind::$kind,
-                            line,
-                            result,
-                            data,
-                            buflen,
-                            errnop,
-                        )
-                    }
-                }
+        pub unsafe extern "C" fn $name(
+            line: *mut c_char,
+            result: *mut c_void,
+            data: *mut c_void,
+            buflen: usize,
+            errnop: *mut c_int,
+        ) -> c_int {
+            // SAFETY: forward the NSS parser's mutable line/output contract.
+            unsafe {
+                nss_parse_netdb_line(
+                    frankenlibc_core::resolv::NssNetdbKind::$kind,
+                    line,
+                    result,
+                    data,
+                    buflen,
+                    errnop,
+                )
+            }
+        }
     };
 }
 
@@ -19002,7 +19128,22 @@ pub unsafe extern "C" fn getlogin_r(buf: *mut c_char, bufsize: usize) -> c_int {
         runtime_policy::observe(ApiFamily::Resolver, decision.profile, 10, true);
         return errno::ERANGE;
     };
-    if bytes.len() > bufsize {
+    let effective_bufsize = tracked_output_capacity(buf, bufsize);
+    if effective_bufsize < bufsize
+        && !runtime_policy::strict_passthrough_active()
+        && runtime_policy::mode().heals_enabled()
+    {
+        frankenlibc_membrane::heal::global_healing_policy().record(
+            "resolver",
+            "getlogin_r",
+            &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                requested: bufsize,
+                clamped: effective_bufsize,
+            },
+            frankenlibc_membrane::heal::RepairLogContext::new(0, Some(buf as usize)),
+        );
+    }
+    if bytes.len() > effective_bufsize {
         runtime_policy::observe(
             ApiFamily::Resolver,
             decision.profile,
@@ -19120,19 +19261,61 @@ pub unsafe extern "C" fn ttyname_r(fd: c_int, buf: *mut c_char, buflen: usize) -
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn ctermid(s: *mut c_char) -> *mut c_char {
-    let dst = if s.is_null() {
-        std::ptr::addr_of_mut!(CTERMID_FALLBACK).cast::<c_char>()
-    } else {
-        s
-    };
+    if s.is_null() {
+        let dst = std::ptr::addr_of_mut!(CTERMID_FALLBACK).cast::<c_char>();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                CTERMID_PATH.as_ptr().cast::<c_char>(),
+                dst,
+                CTERMID_PATH.len(),
+            );
+        }
+        return dst;
+    }
+    if !runtime_policy::strict_passthrough_active()
+        && runtime_policy::mode().heals_enabled()
+        && let Some(rem) =
+            crate::string_abi::known_remaining_for_write(s as usize, CTERMID_PATH.len())
+        && rem < CTERMID_PATH.len()
+    {
+        if rem == 0 {
+            frankenlibc_membrane::heal::global_healing_policy().record(
+                "unistd",
+                "ctermid",
+                &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                    requested: CTERMID_PATH.len(),
+                    clamped: 0,
+                },
+                frankenlibc_membrane::heal::RepairLogContext::new(0, Some(s as usize)),
+            );
+            return s;
+        }
+        let copy_len = rem - 1;
+        frankenlibc_membrane::heal::global_healing_policy().record(
+            "unistd",
+            "ctermid",
+            &frankenlibc_membrane::heal::HealingAction::TruncateWithNull {
+                requested: CTERMID_PATH.len(),
+                truncated: copy_len,
+            },
+            frankenlibc_membrane::heal::RepairLogContext::new(0, Some(s as usize)),
+        );
+        unsafe {
+            if copy_len > 0 {
+                std::ptr::copy_nonoverlapping(CTERMID_PATH.as_ptr().cast::<c_char>(), s, copy_len);
+            }
+            *s.add(copy_len) = 0;
+        }
+        return s;
+    }
     unsafe {
         std::ptr::copy_nonoverlapping(
             CTERMID_PATH.as_ptr().cast::<c_char>(),
-            dst,
+            s,
             CTERMID_PATH.len(),
         );
     }
-    dst
+    s
 }
 
 /// Maximum password length for getpass.
@@ -20270,6 +20453,24 @@ pub unsafe extern "C" fn memfrob(s: *mut c_void, n: usize) -> *mut c_void {
     if s.is_null() {
         return s;
     }
+    let n =
+        if !runtime_policy::strict_passthrough_active() && runtime_policy::mode().heals_enabled() {
+            let capped = tracked_void_output_capacity(s, n);
+            if capped < n {
+                frankenlibc_membrane::heal::global_healing_policy().record(
+                    "string",
+                    "memfrob",
+                    &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                        requested: n,
+                        clamped: capped,
+                    },
+                    frankenlibc_membrane::heal::RepairLogContext::new(0, Some(s as usize)),
+                );
+            }
+            capped
+        } else {
+            n
+        };
     let p = s as *mut u8;
     for i in 0..n {
         unsafe { *p.add(i) ^= 42 };
@@ -20437,9 +20638,40 @@ pub unsafe extern "C" fn cuserid(s: *mut c_char) -> *mut c_char {
     // CUSERID_BUFSIZE - 1, not a bare 8: the caller-supplied buffer is
     // documented to be at least L_cuserid bytes, and the stub's `.min(8)` would
     // have truncated any longer login name.
-    let len = name.len().min(CUSERID_BUFSIZE - 1);
+    let mut len = name.len().min(CUSERID_BUFSIZE - 1);
+    if !runtime_policy::strict_passthrough_active()
+        && runtime_policy::mode().heals_enabled()
+        && let Some(rem) = crate::string_abi::known_remaining_for_write(s as usize, len + 1)
+        && rem < len + 1
+    {
+        if rem == 0 {
+            frankenlibc_membrane::heal::global_healing_policy().record(
+                "unistd",
+                "cuserid",
+                &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                    requested: len + 1,
+                    clamped: 0,
+                },
+                frankenlibc_membrane::heal::RepairLogContext::new(0, Some(s as usize)),
+            );
+            return s;
+        }
+        let truncated = rem - 1;
+        frankenlibc_membrane::heal::global_healing_policy().record(
+            "unistd",
+            "cuserid",
+            &frankenlibc_membrane::heal::HealingAction::TruncateWithNull {
+                requested: len + 1,
+                truncated,
+            },
+            frankenlibc_membrane::heal::RepairLogContext::new(0, Some(s as usize)),
+        );
+        len = truncated;
+    }
     unsafe {
-        std::ptr::copy_nonoverlapping(name.as_ptr().cast::<c_char>(), s, len);
+        if len > 0 {
+            std::ptr::copy_nonoverlapping(name.as_ptr().cast::<c_char>(), s, len);
+        }
         *s.add(len) = 0;
     };
     s
@@ -25530,6 +25762,288 @@ pub unsafe extern "C-unwind" fn versionsort64(
 
 const ETHERS_PATH: &str = "/etc/ethers";
 
+struct EtherIterState {
+    reader: Option<std::io::BufReader<std::fs::File>>,
+    line_buf: Vec<u8>,
+    pending: Option<([u8; 6], Vec<u8>)>,
+}
+
+impl EtherIterState {
+    const fn new() -> Self {
+        Self {
+            reader: None,
+            line_buf: Vec::new(),
+            pending: None,
+        }
+    }
+}
+
+static NSS_FILES_ETHER_ITER: std::sync::OnceLock<std::sync::Mutex<EtherIterState>> =
+    std::sync::OnceLock::new();
+
+fn ether_iter_lock() -> std::sync::MutexGuard<'static, EtherIterState> {
+    NSS_FILES_ETHER_ITER
+        .get_or_init(|| std::sync::Mutex::new(EtherIterState::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn files_setetherent() -> c_int {
+    let mut state = ether_iter_lock();
+    state.pending = None;
+    match std::fs::File::open(ETHERS_PATH) {
+        Ok(f) => {
+            state.reader = Some(std::io::BufReader::new(f));
+            0
+        }
+        Err(err) => {
+            state.reader = None;
+            err.raw_os_error().unwrap_or(libc::ENOENT)
+        }
+    }
+}
+
+fn files_endetherent() {
+    let mut state = ether_iter_lock();
+    state.reader = None;
+    state.pending = None;
+}
+
+unsafe fn pack_etherent_into_buffer(
+    host: &[u8],
+    octet: [u8; 6],
+    result: *mut c_void,
+    buffer: *mut c_char,
+    capacity: usize,
+) -> c_int {
+    if !tracked_object_fits::<NssParsedEther>(result.cast()) {
+        return libc::EINVAL;
+    }
+    let Some(needed) = host.len().checked_add(1) else {
+        return libc::ERANGE;
+    };
+    if needed > capacity {
+        return libc::ERANGE;
+    }
+    // SAFETY: `needed <= capacity` and `result` fits `NssParsedEther`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(host.as_ptr(), buffer.cast::<u8>(), host.len());
+        *buffer.cast::<u8>().add(host.len()) = 0;
+        std::ptr::write_unaligned(
+            result.cast::<NssParsedEther>(),
+            NssParsedEther {
+                name: buffer,
+                address: EtherAddrBytes { octet },
+            },
+        );
+    }
+    0
+}
+
+unsafe fn files_getetherent_r(
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
+    errnop: *mut c_int,
+) -> c_int {
+    use std::io::BufRead;
+    if result.is_null() || buffer.is_null() {
+        unsafe { nss_set_errnop_enoent(errnop) };
+        return NSS_STATUS_NOTFOUND;
+    }
+    let saved_errno = current_abi_errno();
+    let capacity = tracked_output_capacity(buffer, buflen);
+    let mut state = ether_iter_lock();
+    if state.reader.is_none() && state.pending.is_none() {
+        match std::fs::File::open(ETHERS_PATH) {
+            Ok(f) => state.reader = Some(std::io::BufReader::new(f)),
+            Err(err) => {
+                let code = err.raw_os_error().unwrap_or(libc::ENOENT);
+                unsafe {
+                    set_abi_errno(code);
+                    nss_set_errnop(errnop, code);
+                }
+                return if code == libc::EAGAIN {
+                    NSS_STATUS_TRYAGAIN
+                } else {
+                    NSS_STATUS_UNAVAIL
+                };
+            }
+        }
+    }
+    loop {
+        if let Some((octet, ref host)) = state.pending {
+            let rc = unsafe { pack_etherent_into_buffer(host, octet, result, buffer, capacity) };
+            if rc == 0 {
+                state.pending = None;
+                unsafe { set_abi_errno(saved_errno) };
+                return NSS_STATUS_SUCCESS;
+            }
+            unsafe {
+                set_abi_errno(rc);
+                nss_set_errnop(errnop, rc);
+            }
+            return if rc == libc::ERANGE {
+                NSS_STATUS_TRYAGAIN
+            } else {
+                NSS_STATUS_UNAVAIL
+            };
+        }
+        let EtherIterState {
+            reader,
+            line_buf,
+            pending,
+        } = &mut *state;
+        let Some(reader) = reader.as_mut() else {
+            unsafe { set_abi_errno(saved_errno) };
+            return NSS_STATUS_NOTFOUND;
+        };
+        line_buf.clear();
+        match reader.read_until(b'\n', line_buf) {
+            Ok(0) => {
+                unsafe { set_abi_errno(saved_errno) };
+                return NSS_STATUS_NOTFOUND;
+            }
+            Err(err) => {
+                let code = err.raw_os_error().unwrap_or(libc::EIO);
+                unsafe {
+                    set_abi_errno(code);
+                    nss_set_errnop(errnop, code);
+                }
+                return if code == libc::EAGAIN {
+                    NSS_STATUS_TRYAGAIN
+                } else {
+                    NSS_STATUS_UNAVAIL
+                };
+            }
+            Ok(_) => {}
+        }
+        if let Some((octet, host)) = frankenlibc_core::ether::parse_ether_line(line_buf) {
+            *pending = Some((octet, host.to_vec()));
+        }
+    }
+}
+
+unsafe fn files_gethostton_r(
+    name: *const c_char,
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
+    errnop: *mut c_int,
+) -> c_int {
+    if name.is_null() || result.is_null() || buffer.is_null() {
+        unsafe { nss_set_errnop_enoent(errnop) };
+        return NSS_STATUS_NOTFOUND;
+    }
+    let Some(needle) = (unsafe { read_c_string_bytes(name) }) else {
+        unsafe {
+            set_abi_errno(libc::EINVAL);
+            nss_set_errnop(errnop, libc::EINVAL);
+        }
+        return NSS_STATUS_UNAVAIL;
+    };
+    let saved_errno = current_abi_errno();
+    let content = match std::fs::read(ETHERS_PATH) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let code = err.raw_os_error().unwrap_or(libc::ENOENT);
+            unsafe {
+                set_abi_errno(code);
+                nss_set_errnop(errnop, code);
+            }
+            return if code == libc::EAGAIN {
+                NSS_STATUS_TRYAGAIN
+            } else {
+                NSS_STATUS_UNAVAIL
+            };
+        }
+    };
+    let capacity = tracked_output_capacity(buffer, buflen);
+    for line in content.split(|&b| b == b'\n') {
+        if let Some((octet, host)) = frankenlibc_core::ether::parse_ether_line(line)
+            && host.eq_ignore_ascii_case(&needle)
+        {
+            let rc = unsafe { pack_etherent_into_buffer(host, octet, result, buffer, capacity) };
+            if rc == 0 {
+                unsafe { set_abi_errno(saved_errno) };
+                return NSS_STATUS_SUCCESS;
+            }
+            unsafe {
+                set_abi_errno(rc);
+                nss_set_errnop(errnop, rc);
+            }
+            return if rc == libc::ERANGE {
+                NSS_STATUS_TRYAGAIN
+            } else {
+                NSS_STATUS_UNAVAIL
+            };
+        }
+    }
+    unsafe { set_abi_errno(saved_errno) };
+    NSS_STATUS_NOTFOUND
+}
+
+unsafe fn files_getntohost_r(
+    addr: *const c_void,
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
+    errnop: *mut c_int,
+) -> c_int {
+    if addr.is_null() || result.is_null() || buffer.is_null() {
+        unsafe { nss_set_errnop_enoent(errnop) };
+        return NSS_STATUS_NOTFOUND;
+    }
+    if known_remaining(addr as usize).is_some_and(|rem| rem < 6) {
+        unsafe {
+            set_abi_errno(libc::EINVAL);
+            nss_set_errnop(errnop, libc::EINVAL);
+        }
+        return NSS_STATUS_UNAVAIL;
+    }
+    // SAFETY: `addr` is non-null and holds 6 readable Ethernet address bytes.
+    let needle = unsafe { std::ptr::read_unaligned(addr.cast::<EtherAddrBytes>()).octet };
+    let saved_errno = current_abi_errno();
+    let content = match std::fs::read(ETHERS_PATH) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let code = err.raw_os_error().unwrap_or(libc::ENOENT);
+            unsafe {
+                set_abi_errno(code);
+                nss_set_errnop(errnop, code);
+            }
+            return if code == libc::EAGAIN {
+                NSS_STATUS_TRYAGAIN
+            } else {
+                NSS_STATUS_UNAVAIL
+            };
+        }
+    };
+    let capacity = tracked_output_capacity(buffer, buflen);
+    for line in content.split(|&b| b == b'\n') {
+        if let Some((octet, host)) = frankenlibc_core::ether::parse_ether_line(line)
+            && octet == needle
+        {
+            let rc = unsafe { pack_etherent_into_buffer(host, octet, result, buffer, capacity) };
+            if rc == 0 {
+                unsafe { set_abi_errno(saved_errno) };
+                return NSS_STATUS_SUCCESS;
+            }
+            unsafe {
+                set_abi_errno(rc);
+                nss_set_errnop(errnop, rc);
+            }
+            return if rc == libc::ERANGE {
+                NSS_STATUS_TRYAGAIN
+            } else {
+                NSS_STATUS_UNAVAIL
+            };
+        }
+    }
+    unsafe { set_abi_errno(saved_errno) };
+    NSS_STATUS_NOTFOUND
+}
+
 /// `ether_line` — parse an /etc/ethers format line into addr + hostname.
 ///
 /// Native implementation. Line format: "XX:XX:XX:XX:XX:XX hostname".
@@ -27294,6 +27808,7 @@ const ALIASES_PATH: &str = "/etc/aliases";
 struct AliasIterState {
     reader: Option<std::io::BufReader<std::fs::File>>,
     line_buf: Vec<u8>,
+    pending: Option<frankenlibc_core::aliases::AliasEntry>,
     entry_buf: [u8; 4096],
     member_ptrs: [*mut c_char; 64],
 }
@@ -27303,6 +27818,7 @@ impl AliasIterState {
         Self {
             reader: None,
             line_buf: Vec::new(),
+            pending: None,
             entry_buf: [0u8; 4096],
             member_ptrs: [std::ptr::null_mut(); 64],
         }
@@ -27429,12 +27945,192 @@ unsafe fn alias_iter_next(state: &mut AliasIterState) -> *mut c_void {
     }
 }
 
+fn files_setaliasent() -> c_int {
+    with_alias_iter_state(|state| {
+        state.pending = None;
+        match std::fs::File::open(ALIASES_PATH) {
+            Ok(f) => {
+                state.reader = Some(std::io::BufReader::new(f));
+                0
+            }
+            Err(err) => {
+                state.reader = None;
+                err.raw_os_error().unwrap_or(libc::ENOENT)
+            }
+        }
+    })
+}
+
+fn files_endaliasent() {
+    with_alias_iter_state(|state| {
+        state.reader = None;
+        state.pending = None;
+    });
+}
+
+/// Pack a parsed `AliasEntry` into caller-provided `struct aliasent` + string buffer.
+/// Aligns the absolute address of the `char **` array and sets `alias_local = 1`.
+unsafe fn pack_aliasent_into_buffer(
+    entry: &frankenlibc_core::aliases::AliasEntry,
+    result_buf: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
+) -> c_int {
+    // sizeof(struct aliasent) == 32 on LP64 (3 pointers/usize + c_int + 4B pad).
+    if !tracked_object_fits(result_buf.cast::<[u8; 32]>()) {
+        return libc::EINVAL;
+    }
+    let pname = &entry.name;
+    let members = &entry.members;
+    let ptr_size = core::mem::size_of::<*mut c_char>();
+    let Some(mut needed) = pname.len().checked_add(1) else {
+        return libc::ERANGE;
+    };
+    for m in members {
+        let Some(next) = m.len().checked_add(1).and_then(|n| needed.checked_add(n)) else {
+            return libc::ERANGE;
+        };
+        needed = next;
+    }
+    let Some(raw_end) = (buffer as usize).checked_add(needed) else {
+        return libc::ERANGE;
+    };
+    let pad = raw_end.wrapping_neg() & (ptr_size - 1);
+    let Some(ptrs_offset) = needed.checked_add(pad) else {
+        return libc::ERANGE;
+    };
+    let Some(ptrs_bytes) = members
+        .len()
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(ptr_size))
+    else {
+        return libc::ERANGE;
+    };
+    let Some(total) = ptrs_offset.checked_add(ptrs_bytes) else {
+        return libc::ERANGE;
+    };
+    if total > buflen {
+        return libc::ERANGE;
+    }
+
+    let buf_u8 = buffer as *mut u8;
+    let name_ptr = buffer;
+    unsafe {
+        std::ptr::copy_nonoverlapping(pname.as_ptr(), buf_u8, pname.len());
+        *buf_u8.add(pname.len()) = 0;
+    }
+    let mut off = pname.len() + 1;
+    let member_ptrs_base = unsafe { buf_u8.add(ptrs_offset) } as *mut *mut c_char;
+    for (i, m) in members.iter().enumerate() {
+        unsafe {
+            *(member_ptrs_base.add(i)) = buf_u8.add(off) as *mut c_char;
+            std::ptr::copy_nonoverlapping(m.as_ptr(), buf_u8.add(off), m.len());
+            *buf_u8.add(off + m.len()) = 0;
+        }
+        off += m.len() + 1;
+    }
+    unsafe { *(member_ptrs_base.add(members.len())) = std::ptr::null_mut() };
+
+    let ent = result_buf as *mut u8;
+    unsafe {
+        std::ptr::write_unaligned(ent as *mut *mut c_char, name_ptr);
+        std::ptr::write_unaligned(ent.add(8) as *mut usize, members.len());
+        std::ptr::write_unaligned(ent.add(16) as *mut *mut *mut c_char, member_ptrs_base);
+        std::ptr::write_unaligned(ent.add(24) as *mut c_int, 1);
+    }
+    0
+}
+
+unsafe fn files_getaliasent_r(
+    result_buf: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
+    errnop: *mut c_int,
+) -> c_int {
+    use std::io::BufRead;
+    if result_buf.is_null() || buffer.is_null() {
+        unsafe { nss_set_errnop_enoent(errnop) };
+        return NSS_STATUS_NOTFOUND;
+    }
+    let saved_errno = current_abi_errno();
+    let capacity = tracked_output_capacity(buffer, buflen);
+    with_alias_iter_state(|state| {
+        if state.reader.is_none() && state.pending.is_none() {
+            match std::fs::File::open(ALIASES_PATH) {
+                Ok(f) => state.reader = Some(std::io::BufReader::new(f)),
+                Err(err) => {
+                    let code = err.raw_os_error().unwrap_or(libc::ENOENT);
+                    unsafe {
+                        set_abi_errno(code);
+                        nss_set_errnop(errnop, code);
+                    }
+                    return if code == libc::EAGAIN {
+                        NSS_STATUS_TRYAGAIN
+                    } else {
+                        NSS_STATUS_UNAVAIL
+                    };
+                }
+            }
+        }
+        loop {
+            if let Some(ref entry) = state.pending {
+                let rc = unsafe { pack_aliasent_into_buffer(entry, result_buf, buffer, capacity) };
+                if rc == 0 {
+                    state.pending = None;
+                    unsafe { set_abi_errno(saved_errno) };
+                    return NSS_STATUS_SUCCESS;
+                }
+                unsafe {
+                    set_abi_errno(rc);
+                    nss_set_errnop(errnop, rc);
+                }
+                return if rc == libc::ERANGE {
+                    NSS_STATUS_TRYAGAIN
+                } else {
+                    NSS_STATUS_UNAVAIL
+                };
+            }
+            let AliasIterState {
+                reader,
+                line_buf,
+                pending,
+                ..
+            } = state;
+            let Some(reader) = reader.as_mut() else {
+                unsafe { set_abi_errno(saved_errno) };
+                return NSS_STATUS_NOTFOUND;
+            };
+            line_buf.clear();
+            match reader.read_until(b'\n', line_buf) {
+                Ok(0) => {
+                    unsafe { set_abi_errno(saved_errno) };
+                    return NSS_STATUS_NOTFOUND;
+                }
+                Err(err) => {
+                    let code = err.raw_os_error().unwrap_or(libc::EIO);
+                    unsafe {
+                        set_abi_errno(code);
+                        nss_set_errnop(errnop, code);
+                    }
+                    return if code == libc::EAGAIN {
+                        NSS_STATUS_TRYAGAIN
+                    } else {
+                        NSS_STATUS_UNAVAIL
+                    };
+                }
+                Ok(_) => {}
+            }
+            if let Some(entry) = frankenlibc_core::aliases::parse_aliases_line(line_buf) {
+                *pending = Some(entry);
+            }
+        }
+    })
+}
+
 /// `endaliasent` — close alias database iteration.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn endaliasent() {
-    with_alias_iter_state(|state| {
-        state.reader = None;
-    });
+    files_endaliasent();
 }
 
 /// `getaliasbyname` — look up alias by name in /etc/aliases.
@@ -27495,78 +28191,16 @@ unsafe fn files_getaliasbyname_r(
             return code;
         }
     };
+    let capacity = tracked_output_capacity(buffer, buflen);
     for line in content.split(|&b| b == b'\n') {
         if let Some(entry) = frankenlibc_core::aliases::parse_aliases_line(line)
             && entry.name.eq_ignore_ascii_case(&needle)
         {
-            let pname = &entry.name;
-            let members = &entry.members;
-
-            // Pack into caller buffer: name + NUL + members + NULs + aligned ptr array.
-            // Align the ABSOLUTE address `(buffer as usize) + needed` so `char **` is
-            // pointer-aligned even when `buffer` starts at an odd stack address.
-            let ptr_size = core::mem::size_of::<*mut c_char>();
-            let Some(mut needed) = pname.len().checked_add(1) else {
-                return libc::ERANGE;
-            };
-            for m in members {
-                let Some(next) = m.len().checked_add(1).and_then(|n| needed.checked_add(n)) else {
-                    return libc::ERANGE;
-                };
-                needed = next;
-            }
-            let Some(raw_end) = (buffer as usize).checked_add(needed) else {
-                return libc::ERANGE;
-            };
-            let pad = raw_end.wrapping_neg() & (ptr_size - 1);
-            let Some(ptrs_offset) = needed.checked_add(pad) else {
-                return libc::ERANGE;
-            };
-            let Some(ptrs_bytes) = members
-                .len()
-                .checked_add(1)
-                .and_then(|n| n.checked_mul(ptr_size))
-            else {
-                return libc::ERANGE;
-            };
-            let Some(total) = ptrs_offset.checked_add(ptrs_bytes) else {
-                return libc::ERANGE;
-            };
-            if total > buflen {
-                return libc::ERANGE;
-            }
-
-            let buf_u8 = buffer as *mut u8;
-
-            let name_ptr = buffer;
-            unsafe {
-                std::ptr::copy_nonoverlapping(pname.as_ptr(), buf_u8, pname.len());
-                *buf_u8.add(pname.len()) = 0;
-            }
-            let mut off = pname.len() + 1;
-
-            let member_ptrs_base = unsafe { buf_u8.add(ptrs_offset) } as *mut *mut c_char;
-            for (i, m) in members.iter().enumerate() {
-                unsafe {
-                    *(member_ptrs_base.add(i)) = buf_u8.add(off) as *mut c_char;
-                    std::ptr::copy_nonoverlapping(m.as_ptr(), buf_u8.add(off), m.len());
-                    *buf_u8.add(off + m.len()) = 0;
-                }
-                off += m.len() + 1;
-            }
-            unsafe { *(member_ptrs_base.add(members.len())) = std::ptr::null_mut() };
-
-            let ent = result_buf as *mut u8;
-            unsafe {
-                std::ptr::write_unaligned(ent as *mut *mut c_char, name_ptr);
-                std::ptr::write_unaligned(ent.add(8) as *mut usize, members.len());
-                std::ptr::write_unaligned(ent.add(16) as *mut *mut *mut c_char, member_ptrs_base);
-                std::ptr::write_unaligned(ent.add(24) as *mut c_int, 1);
-            }
-            if !result.is_null() {
+            let rc = unsafe { pack_aliasent_into_buffer(&entry, result_buf, buffer, capacity) };
+            if rc == 0 && !result.is_null() {
                 unsafe { *result = result_buf };
             }
-            return 0;
+            return rc;
         }
     }
     libc::ENOENT
@@ -27627,65 +28261,42 @@ pub unsafe extern "C" fn getaliasent_r(
         return libc::EINVAL;
     }
 
+    let capacity = tracked_output_capacity(buffer, buflen);
     with_alias_iter_state(|state| {
-        if state.reader.is_none() {
+        if state.reader.is_none() && state.pending.is_none() {
             match std::fs::File::open(ALIASES_PATH) {
                 Ok(f) => state.reader = Some(std::io::BufReader::new(f)),
                 Err(_) => return libc::ENOENT,
             }
         }
-        let reader = match state.reader.as_mut() {
-            Some(reader) => reader,
-            None => return libc::ENOENT,
-        };
         loop {
-            state.line_buf.clear();
-            match reader.read_until(b'\n', &mut state.line_buf) {
+            if let Some(ref entry) = state.pending {
+                let rc = unsafe { pack_aliasent_into_buffer(entry, result_buf, buffer, capacity) };
+                if rc == 0 {
+                    state.pending = None;
+                    if !result.is_null() {
+                        unsafe { *result = result_buf };
+                    }
+                }
+                return rc;
+            }
+            let AliasIterState {
+                reader,
+                line_buf,
+                pending,
+                ..
+            } = state;
+            let Some(reader) = reader.as_mut() else {
+                return libc::ENOENT;
+            };
+            line_buf.clear();
+            match reader.read_until(b'\n', line_buf) {
                 Ok(0) => return libc::ENOENT,
                 Err(_) => return libc::ENOENT,
                 Ok(_) => {}
             }
-            if let Some(entry) = frankenlibc_core::aliases::parse_aliases_line(&state.line_buf) {
-                let pname = &entry.name;
-                let members = &entry.members;
-                let ptr_size = core::mem::size_of::<*mut c_char>();
-                let mut needed = pname.len() + 1;
-                for m in members {
-                    needed += m.len() + 1;
-                }
-                let ptrs_offset = (needed + (ptr_size - 1)) & !(ptr_size - 1);
-                let total = ptrs_offset + (members.len() + 1) * ptr_size;
-                if total > buflen {
-                    return libc::ERANGE;
-                }
-                let buf_u8 = buffer as *mut u8;
-                let name_ptr = buffer;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(pname.as_ptr(), buf_u8, pname.len());
-                    *buf_u8.add(pname.len()) = 0;
-                }
-                let mut off = pname.len() + 1;
-                let member_ptrs_base = unsafe { buf_u8.add(ptrs_offset) } as *mut *mut c_char;
-                for (i, m) in members.iter().enumerate() {
-                    unsafe {
-                        *(member_ptrs_base.add(i)) = buf_u8.add(off) as *mut c_char;
-                        std::ptr::copy_nonoverlapping(m.as_ptr(), buf_u8.add(off), m.len());
-                        *buf_u8.add(off + m.len()) = 0;
-                    }
-                    off += m.len() + 1;
-                }
-                unsafe { *(member_ptrs_base.add(members.len())) = std::ptr::null_mut() };
-                let ent = result_buf as *mut u8;
-                unsafe {
-                    *(ent as *mut *mut c_char) = name_ptr;
-                    *(ent.add(8) as *mut usize) = members.len();
-                    *(ent.add(16) as *mut *mut *mut c_char) = member_ptrs_base;
-                    *(ent.add(24) as *mut c_int) = 0;
-                }
-                if !result.is_null() {
-                    unsafe { *result = result_buf };
-                }
-                return 0;
+            if let Some(entry) = frankenlibc_core::aliases::parse_aliases_line(line_buf) {
+                *pending = Some(entry);
             }
         }
     })
@@ -27711,7 +28322,182 @@ pub unsafe extern "C" fn endfsent() {
 
 pub(crate) const NETGROUP_PATH: &str = "/etc/netgroup";
 
-use crate::nss_module::{NetgroupSession, NetgroupTriple};
+use crate::nss_module::{NetgroupModuleState, NetgroupSession, NetgroupTriple};
+
+struct FilesNetgroupCursor {
+    triples: std::collections::VecDeque<frankenlibc_core::netgroup::NetgroupTriple>,
+    groups: std::collections::VecDeque<Vec<u8>>,
+}
+
+static NSS_FILES_NETGROUP_CURSORS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<usize, FilesNetgroupCursor>>,
+> = std::sync::OnceLock::new();
+
+fn files_netgroup_cursors()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<usize, FilesNetgroupCursor>> {
+    NSS_FILES_NETGROUP_CURSORS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+unsafe fn files_setnetgrent(group: *const c_char, result: *mut c_void) -> c_int {
+    if group.is_null() || result.is_null() {
+        return NSS_STATUS_UNAVAIL;
+    }
+    let Some(group_bytes) = (unsafe { read_c_string_bytes(group) }) else {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return NSS_STATUS_UNAVAIL;
+    };
+    let saved_errno = current_abi_errno();
+    let content = match std::fs::read(NETGROUP_PATH) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let code = err.raw_os_error().unwrap_or(libc::ENOENT);
+            unsafe { set_abi_errno(code) };
+            return if matches!(code, libc::EAGAIN | libc::ENOMEM) {
+                NSS_STATUS_TRYAGAIN
+            } else {
+                NSS_STATUS_UNAVAIL
+            };
+        }
+    };
+    let mut cursors = files_netgroup_cursors();
+    match frankenlibc_core::netgroup::netgroup_record(&content, &group_bytes) {
+        Some(record) => {
+            cursors.insert(
+                result as usize,
+                FilesNetgroupCursor {
+                    triples: record.triples.into(),
+                    groups: record.groups.into(),
+                },
+            );
+            unsafe { set_abi_errno(saved_errno) };
+            NSS_STATUS_SUCCESS
+        }
+        None => {
+            cursors.remove(&(result as usize));
+            unsafe { set_abi_errno(saved_errno) };
+            NSS_STATUS_NOTFOUND
+        }
+    }
+}
+
+fn files_endnetgrent(result: *mut c_void) {
+    if !result.is_null() {
+        files_netgroup_cursors().remove(&(result as usize));
+    }
+}
+
+unsafe fn files_getnetgrent_r(
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
+    errnop: *mut c_int,
+) -> c_int {
+    if result.is_null() || buffer.is_null() {
+        unsafe { nss_set_errnop_enoent(errnop) };
+        return NSS_STATUS_NOTFOUND;
+    }
+    if !tracked_object_fits::<NetgroupModuleState>(result.cast()) {
+        unsafe {
+            set_abi_errno(libc::EINVAL);
+            nss_set_errnop(errnop, libc::EINVAL);
+        }
+        return NSS_STATUS_UNAVAIL;
+    }
+    let saved_errno = current_abi_errno();
+    let capacity = tracked_output_capacity(buffer, buflen);
+    let mut cursors = files_netgroup_cursors();
+    let Some(cursor) = cursors.get_mut(&(result as usize)) else {
+        unsafe { nss_set_errnop_enoent(errnop) };
+        return NSS_STATUS_NOTFOUND;
+    };
+    if let Some(triple) = cursor.triples.front() {
+        let fields = [&triple.host, &triple.user, &triple.domain];
+        let mut needed = 0usize;
+        for f in fields {
+            if !f.is_empty() {
+                let Some(next) = f.len().checked_add(1).and_then(|n| needed.checked_add(n)) else {
+                    unsafe {
+                        set_abi_errno(libc::ERANGE);
+                        nss_set_errnop(errnop, libc::ERANGE);
+                    }
+                    return NSS_STATUS_TRYAGAIN;
+                };
+                needed = next;
+            }
+        }
+        if needed > capacity {
+            unsafe {
+                set_abi_errno(libc::ERANGE);
+                nss_set_errnop(errnop, libc::ERANGE);
+            }
+            return NSS_STATUS_TRYAGAIN;
+        }
+        let triple = cursor.triples.pop_front().unwrap();
+        let buf_u8 = buffer.cast::<u8>();
+        let mut off = 0usize;
+        let mut ptrs = [std::ptr::null::<c_char>(); 3];
+        for (idx, field) in [&triple.host, &triple.user, &triple.domain]
+            .into_iter()
+            .enumerate()
+        {
+            if !field.is_empty() {
+                // SAFETY: `off + field.len() + 1 <= needed <= capacity`.
+                unsafe {
+                    let dst = buf_u8.add(off);
+                    std::ptr::copy_nonoverlapping(field.as_ptr(), dst, field.len());
+                    *dst.add(field.len()) = 0;
+                    ptrs[idx] = dst.cast::<c_char>();
+                }
+                off += field.len() + 1;
+            }
+        }
+        // SAFETY: `result` fits `NetgroupModuleState`; use unaligned field writes
+        // so caller buffers without 8-byte alignment never trigger `&mut` UB.
+        unsafe {
+            let state_ptr = result.cast::<NetgroupModuleState>();
+            std::ptr::write_unaligned(core::ptr::addr_of_mut!((*state_ptr).kind), 0);
+            std::ptr::write_unaligned(core::ptr::addr_of_mut!((*state_ptr).value), ptrs);
+            set_abi_errno(saved_errno);
+        }
+        return NSS_STATUS_SUCCESS;
+    }
+    if let Some(group) = cursor.groups.front() {
+        let Some(needed) = group.len().checked_add(1) else {
+            unsafe {
+                set_abi_errno(libc::ERANGE);
+                nss_set_errnop(errnop, libc::ERANGE);
+            }
+            return NSS_STATUS_TRYAGAIN;
+        };
+        if needed > capacity {
+            unsafe {
+                set_abi_errno(libc::ERANGE);
+                nss_set_errnop(errnop, libc::ERANGE);
+            }
+            return NSS_STATUS_TRYAGAIN;
+        }
+        let group = cursor.groups.pop_front().unwrap();
+        let buf_u8 = buffer.cast::<u8>();
+        // SAFETY: `group.len() + 1 <= capacity` and `result` fits `NetgroupModuleState`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(group.as_ptr(), buf_u8, group.len());
+            *buf_u8.add(group.len()) = 0;
+            let state_ptr = result.cast::<NetgroupModuleState>();
+            std::ptr::write_unaligned(core::ptr::addr_of_mut!((*state_ptr).kind), 1);
+            std::ptr::write_unaligned(
+                core::ptr::addr_of_mut!((*state_ptr).value),
+                [buf_u8.cast::<c_char>(), std::ptr::null(), std::ptr::null()],
+            );
+            set_abi_errno(saved_errno);
+        }
+        return NSS_STATUS_SUCCESS;
+    }
+    unsafe { set_abi_errno(saved_errno) };
+    NSS_STATUS_RETURN
+}
 
 struct NetgroupIteration {
     session: Option<NetgroupSession>,
@@ -28233,7 +29019,9 @@ struct RpcLookupBuffer(Vec<u8>);
 
 impl RpcLookupBuffer {
     fn take() -> Self {
-        Self(with_rpc_entry_state(|state| std::mem::take(&mut state.buffer)))
+        Self(with_rpc_entry_state(|state| {
+            std::mem::take(&mut state.buffer)
+        }))
     }
 }
 
@@ -28432,14 +29220,17 @@ unsafe fn rpc_configured_lookup_r(
             unsafe {
                 if source.name() != b"files" {
                     return crate::nss_module::rpc_entry_r(
-                        source.name(), key, result_buf.cast(), buffer, capacity,
+                        source.name(),
+                        key,
+                        result_buf.cast(),
+                        buffer,
+                        capacity,
                     );
                 }
                 let saved_errno = current_abi_errno();
                 let mut files_result = std::ptr::null_mut();
-                let outcome = rpc_lookup_result(
-                    key, result_buf, buffer, capacity, &mut files_result,
-                );
+                let outcome =
+                    rpc_lookup_result(key, result_buf, buffer, capacity, &mut files_result);
                 let status = rpc_nss_status(
                     outcome,
                     crate::errno_abi::__errno_location(),
@@ -28744,11 +29535,7 @@ pub unsafe extern "C" fn getrpcbyname_r(
         unsafe { set_abi_errno(libc::EINVAL) };
         return libc::EINVAL;
     };
-    unsafe {
-        rpc_configured_lookup_r(
-            RpcLookup::Name(&name), result_buf, buffer, buflen, result,
-        )
-    }
+    unsafe { rpc_configured_lookup_r(RpcLookup::Name(&name), result_buf, buffer, buflen, result) }
 }
 
 /// Find a configured RPC program number without truncating long aliases.
@@ -28769,7 +29556,11 @@ pub unsafe extern "C" fn getrpcbynumber_r(
     // SAFETY: the shared dispatcher validates all caller output objects.
     unsafe {
         rpc_configured_lookup_r(
-            RpcLookup::Number(number), result_buf, buffer, buflen, result,
+            RpcLookup::Number(number),
+            result_buf,
+            buffer,
+            buflen,
+            result,
         )
     }
 }
@@ -33755,8 +34546,12 @@ unsafe fn protocol_lookup_result_r(
     };
     match answer {
         Answer::Found(()) => {
-            // SAFETY: only the final successful provider publishes the result.
-            unsafe { *result = result_buf };
+            // SAFETY: only the final successful provider publishes the result;
+            // GNU clears errno after a definitive keyed lookup hit.
+            unsafe {
+                *result = result_buf;
+                set_abi_errno(0);
+            }
             0
         }
         Answer::NotFound => {
@@ -34134,6 +34929,24 @@ pub(crate) unsafe fn strfmon_emit(
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     }
+    let maxsize =
+        if !runtime_policy::strict_passthrough_active() && runtime_policy::mode().heals_enabled() {
+            let capped = tracked_output_capacity(s, maxsize);
+            if capped < maxsize {
+                frankenlibc_membrane::heal::global_healing_policy().record(
+                    "locale",
+                    "strfmon",
+                    &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                        requested: maxsize,
+                        clamped: capped,
+                    },
+                    frankenlibc_membrane::heal::RepairLogContext::new(0, Some(s as usize)),
+                );
+            }
+            capped
+        } else {
+            maxsize
+        };
 
     let monetary_locale = crate::locale_abi::monetary_format_locale();
     if monetary_locale.is_some() || maxsize == 0 {

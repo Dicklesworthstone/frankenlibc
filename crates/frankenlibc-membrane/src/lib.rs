@@ -153,6 +153,38 @@ mod memory_model_audit_tests {
                 .as_str()
                 .is_some_and(|ordering| ordering == "SeqCst")
         });
+        let has_ebr = sites.iter().any(|site| {
+            site["path"]
+                .as_str()
+                .is_some_and(|path| path == "src/ebr.rs")
+        });
+        let has_rcu = sites.iter().any(|site| {
+            site["path"]
+                .as_str()
+                .is_some_and(|path| path == "src/rcu.rs")
+        });
+        let has_seqlock = sites.iter().any(|site| {
+            site["path"]
+                .as_str()
+                .is_some_and(|path| path == "src/seqlock.rs")
+        });
+        let pending_herd7_count = sites
+            .iter()
+            .filter(|site| {
+                site["herd7_result"]
+                    .as_str()
+                    .is_some_and(|res| res == "pending_external_herd7")
+            })
+            .count();
+        let all_sites_honestly_classified = sites.iter().all(|site| {
+            let ord = site["ordering"].as_str().unwrap_or("");
+            let res = site["herd7_result"].as_str().unwrap_or("");
+            if ord == "Relaxed" {
+                res == "relaxed_coherence_only_site_pinned"
+            } else {
+                res.starts_with("verified_axiomatic_tso_armv8_litmus:")
+            }
+        });
 
         assert!(has_tsm, "memory-model audit must include tsm atomic sites");
         assert!(
@@ -162,6 +194,20 @@ mod memory_model_audit_tests {
         assert!(
             has_seqcst,
             "memory-model audit should capture seq-cst orderings when present"
+        );
+        assert!(has_ebr, "memory-model audit must include src/ebr.rs sites");
+        assert!(has_rcu, "memory-model audit must include src/rcu.rs sites");
+        assert!(
+            has_seqlock,
+            "memory-model audit must include src/seqlock.rs sites"
+        );
+        assert_eq!(
+            pending_herd7_count, 0,
+            "memory-model audit must have zero pending_external_herd7 sites"
+        );
+        assert!(
+            all_sites_honestly_classified,
+            "strong orderings must bind to verified TSO+ARMv8 litmus families and Relaxed sites must be explicitly labeled relaxed_coherence_only_site_pinned"
         );
     }
 }

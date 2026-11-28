@@ -618,7 +618,7 @@ fn reservation_rejects_invalid_sizes_congruence_alignment_and_overflow() {
     assert!(R::new(4096, 0, [(4096, 0, 65536)]).is_none());
     assert!(R::new(4096, 0, [(1, 0, 0)]).is_none());
     assert!(R::new(4096, 1, [(0, 0, 4096)]).is_none());
-    assert!(R::new(4096, u64::MAX & !4095, [(0, 0, 4096)]).is_none());
+    assert!(R::new(4096, !4095u64, [(0, 0, 4096)]).is_none());
     let layout = R::new(4096, 0, [(0, 0, 65536)]).unwrap();
     assert!(layout.place(1).is_none());
     assert!(layout.place(usize::MAX & !4095).is_none());
@@ -684,7 +684,7 @@ fn mapping_nonzero_origins_preserve_relocations_tls_callbacks_and_unwind() {
             static FINALIZED: AtomicI32 = AtomicI32::new(0);
             extern "C" fn finalized(event: c_int) {
                 FINALIZED
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |previous| {
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |previous| {
                         Some(previous * 10 + event)
                     })
                     .unwrap();
