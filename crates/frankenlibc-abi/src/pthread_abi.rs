@@ -2507,15 +2507,6 @@ fn futex_wait_absolute_clock(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn futex_wait_timed_private(
-    word: &AtomicI32,
-    expected: i32,
-    abstime: *const libc::timespec,
-) -> c_int {
-    futex_wait_timed(word, expected, abstime, true)
-}
-
 #[cfg(all(
     not(feature = "standalone"),
     any(target_arch = "x86_64", target_arch = "aarch64")

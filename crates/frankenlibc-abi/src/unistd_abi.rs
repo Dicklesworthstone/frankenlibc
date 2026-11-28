@@ -26560,6 +26560,8 @@ pub unsafe extern "C-unwind" fn versionsort64(
 #[path = "ethers_files.rs"]
 mod ethers_files;
 
+const ETHERS_PATH: &str = "/etc/ethers";
+
 struct EtherIterState {
     reader: Option<std::io::BufReader<std::fs::File>>,
     line_buf: Vec<u8>,
