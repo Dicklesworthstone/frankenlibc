@@ -10,6 +10,8 @@ on:
       - 'crates/frankenlibc-abi/src/string_abi*'
       - 'crates/frankenlibc-abi/src/time_abi*'
       - 'crates/frankenlibc-abi/src/wchar_abi*'
+      - 'crates/frankenlibc-abi/tests/wchar_abi_test.rs'
+      - 'crates/frankenlibc-abi/tests/mbsnrtowcs_resume_differential_fuzz.rs'
       - 'crates/frankenlibc-abi/src/stdio_abi*'
       - 'crates/frankenlibc-abi/src/unistd_abi*'
       - 'crates/frankenlibc-abi/tests/conformance_diff_c_locale_codec.rs'
@@ -107,6 +109,16 @@ jobs:
               --test conformance_diff_glob_locale --test conformance_diff_glob_altdirfunc \
               --test conformance_diff_glob_flags --test conformance_diff_fnmatch_collation \
               --test conformance_diff_timegm_normalize
+          done
+      - name: Check bounded multibyte conversion and resumable state
+        run: |
+          cargo test -p frankenlibc-abi --test wchar_abi_test \
+            mbsnrtowcs_tracked_source_bounds_preserve_streaming_state -- --exact --nocapture
+          for mode in strict hardened; do
+            FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi --test wchar_abi_test \
+              mbsnrtowcs_stops_before_prot_none_guard_page -- --exact --nocapture
+            FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi \
+              --test mbsnrtowcs_resume_differential_fuzz -- --nocapture
           done
       - name: Compare explicit wide locales, case folding, and thread isolation
         run: |

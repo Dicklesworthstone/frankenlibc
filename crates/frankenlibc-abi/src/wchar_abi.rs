@@ -10687,8 +10687,9 @@ pub unsafe extern "C" fn mbsnrtowcs(
 /// cursors for count-only calls; write calls retain the streaming postconditions.
 ///
 /// # Safety
-/// `src` and non-null `ps` must be live writable objects; `*src` must provide the
-/// readable input window. A non-null `dst` must contain `len` writable wide chars.
+/// `src` and non-null `ps` must be live writable objects. Strict or untracked
+/// input must provide the readable window; hardened tracked input is bounded by
+/// its allocation. A non-null `dst` must contain `len` writable wide chars.
 unsafe fn mbsnrtowcs_convert(
     dst: *mut libc::wchar_t,
     src: *mut *const c_char,
@@ -10696,7 +10697,34 @@ unsafe fn mbsnrtowcs_convert(
     len: usize,
     ps: *mut c_void,
 ) -> usize {
+    if nms == 0 || (!dst.is_null() && len == 0) {
+        return 0;
+    }
+    // SAFETY: src is a live pointer cursor supplied by the ABI wrapper.
     let mut s = unsafe { *src };
+    // The requested byte limit is not proof that a tracked source is readable.
+    // Bound both SIMD lookahead and scalar partial-sequence reads before either
+    // path touches the source. Strict mode retains its ordinary caller contract.
+    let (nms, source_clamped) =
+        if runtime_policy::strict_passthrough_active() || !runtime_policy::mode().heals_enabled() {
+            (nms, false)
+        } else {
+            match known_remaining(s as usize) {
+                Some(remaining) if remaining < nms => {
+                    global_healing_policy().record(
+                        "wide_string",
+                        "mbsnrtowcs",
+                        &HealingAction::ClampSize {
+                            requested: nms,
+                            clamped: remaining,
+                        },
+                        RepairLogContext::new(0, Some(s as usize)),
+                    );
+                    (remaining, true)
+                }
+                _ => (nms, false),
+            }
+        };
     let mut written = 0usize;
     let mut consumed = 0usize;
     // The SIMD ASCII fast path is valid only from an INITIAL conversion state.
@@ -10802,7 +10830,8 @@ unsafe fn mbsnrtowcs_convert(
                 unsafe { *src = std::ptr::null() };
                 return written;
             }
-            r if r <= remaining => {
+            // Error sentinels are not byte counts, even when nms is SIZE_MAX.
+            r if r < usize::MAX - 1 && r <= remaining => {
                 if !dst.is_null() {
                     unsafe { *dst.add(written) = wc };
                 }
@@ -10820,6 +10849,14 @@ unsafe fn mbsnrtowcs_convert(
                 // partial sequence), advances *src to the nms boundary, and
                 // returns the count of fully converted characters. (bd-2g7oyh.186)
                 unsafe { *src = s.add(remaining) };
+                if source_clamped {
+                    // The caller requested more bytes than the allocation owns.
+                    // Retain the consumed prefix in ps so another buffer can
+                    // resume it, but do not report a successful full window.
+                    // SAFETY: errno is thread-local ABI storage.
+                    unsafe { set_abi_errno(libc::EILSEQ) };
+                    return usize::MAX;
+                }
                 return written;
             }
             _ => {
@@ -10830,6 +10867,13 @@ unsafe fn mbsnrtowcs_convert(
         }
     }
     unsafe { *src = s };
+    if source_clamped && (dst.is_null() || written < len) {
+        // As in decode_string_windows, exhausting tracked storage without a
+        // terminator is an error. A full destination remains a normal stop.
+        // SAFETY: errno is thread-local ABI storage.
+        unsafe { set_abi_errno(libc::EILSEQ) };
+        return usize::MAX;
+    }
     written
 }
 

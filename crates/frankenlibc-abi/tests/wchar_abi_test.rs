@@ -3339,3 +3339,330 @@ fn wcstod_wcstof_wcstold_stop_before_prot_none_guard_page() {
         run_cases("C");
     }
 }
+
+#[test]
+fn mbsnrtowcs_tracked_source_bounds_preserve_streaming_state() {
+    const CHILD: &str = "FRANKENLIBC_MBSNRTOWCS_BOUNDS_CHILD";
+    const NAME: &str = "mbsnrtowcs_tracked_source_bounds_preserve_streaming_state";
+    if std::env::var(CHILD).as_deref() != Ok(NAME) {
+        // The runtime mode is process-immutable. Exercise both modes without
+        // changing the environment or locale of concurrently running tests.
+        for mode in ["strict", "hardened"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD, NAME)
+                .env("FRANKENLIBC_MODE", mode)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("start bounded conversion child");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut timed_out = false;
+            while child.try_wait().unwrap().is_none() {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let output = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !timed_out && output.status.success() && stdout.contains("1 passed;"),
+                "{NAME}/{mode}: timeout={timed_out} status={}\n{stdout}\n{stderr}",
+                output.status
+            );
+        }
+        return;
+    }
+    let mode = std::env::var("FRANKENLIBC_MODE").unwrap();
+    assert!(matches!(mode.as_str(), "strict" | "hardened"));
+    let hardened = mode == "hardened";
+    let _utf8 = utf8_locale();
+    const CANARY: libc::wchar_t = 0x5a5a_5a5a;
+
+    // SAFETY: only the two requested malloc bytes are initialized. Oversized
+    // source windows are deliberate hardened-mode probes; strict cases stop at
+    // their exact byte limit, destination limit, or a real NUL. All outputs
+    // include canaries outside the four writable elements.
+    unsafe {
+        let input = malloc(2).cast::<u8>();
+        assert!(!input.is_null());
+        std::ptr::copy_nonoverlapping([b'A', 0xc3].as_ptr(), input, 2);
+        assert_eq!(
+            frankenlibc_abi::malloc_abi::known_remaining_for_tests(input as usize),
+            Some(2),
+            "the regression requires an exact allocator-tracked source extent"
+        );
+        let start = input.cast::<c_char>().cast_const();
+        for nms in [2, 3, usize::MAX] {
+            if nms > 2 && !hardened {
+                continue;
+            }
+            let mut source = start;
+            let mut state = [0u64; 1];
+            let mut output = [CANARY; 6];
+            set_errno(0);
+            let rc = mbsnrtowcs(
+                output.as_mut_ptr().add(1),
+                &mut source,
+                nms,
+                4,
+                state.as_mut_ptr().cast(),
+            );
+            assert_eq!(rc, if nms == 2 { 1 } else { usize::MAX }, "nms={nms}");
+            assert_eq!(errno_value(), if nms == 2 { 0 } else { libc::EILSEQ });
+            assert_eq!(source, start.add(2));
+            assert_eq!(mbsinit(state.as_ptr().cast()), 0);
+            assert_eq!(output, [CANARY, b'A' as i32, CANARY, CANARY, CANARY, CANARY]);
+
+            // Both an ordinary byte limit and a healed allocation boundary
+            // retain the partial character. Sizing must not consume that state.
+            let pending = state;
+            let continuation = [0xa9u8, 0];
+            let next = continuation.as_ptr().cast::<c_char>();
+            let mut rest = next;
+            set_errno(0);
+            assert_eq!(
+                mbsnrtowcs(
+                    std::ptr::null_mut(),
+                    &mut rest,
+                    continuation.len(),
+                    0,
+                    state.as_mut_ptr().cast(),
+                ),
+                1
+            );
+            assert_eq!(errno_value(), 0);
+            assert_eq!(rest, next);
+            assert_eq!(state, pending);
+
+            output.fill(CANARY);
+            assert_eq!(
+                mbsnrtowcs(
+                    output.as_mut_ptr().add(1),
+                    &mut rest,
+                    continuation.len(),
+                    4,
+                    state.as_mut_ptr().cast(),
+                ),
+                1
+            );
+            assert!(rest.is_null());
+            assert_ne!(mbsinit(state.as_ptr().cast()), 0);
+            assert_eq!(output, [CANARY, 0xe9, 0, CANARY, CANARY, CANARY]);
+        }
+
+        if hardened {
+            // An interior source has one byte left, not the allocation's full
+            // size. Count-only errors must preserve both caller-owned cursors.
+            for count_only in [false, true] {
+                let initial_source = start.add(1);
+                let mut source = initial_source;
+                let mut state = [0u64; 1];
+                let mut output = [CANARY; 6];
+                let dst = if count_only {
+                    std::ptr::null_mut()
+                } else {
+                    output.as_mut_ptr().add(1)
+                };
+                set_errno(0);
+                assert_eq!(
+                    mbsnrtowcs(dst, &mut source, usize::MAX, 4, state.as_mut_ptr().cast()),
+                    usize::MAX
+                );
+                assert_eq!(errno_value(), libc::EILSEQ);
+                assert_eq!(output, [CANARY; 6]);
+                if count_only {
+                    assert_eq!(source, initial_source);
+                    assert_eq!(state, [0]);
+                } else {
+                    assert_eq!(source, start.add(2));
+                    assert_eq!(mbsinit(state.as_ptr().cast()), 0);
+                }
+            }
+        }
+
+        // Zero input or output capacity must preserve an already-pending prefix.
+        let mut state = [0u64; 1];
+        assert_eq!(
+            mbrtowc(std::ptr::null_mut(), start.add(1), 1, state.as_mut_ptr().cast()),
+            usize::MAX - 1
+        );
+        let pending = state;
+        for (nms, len) in [(0, 4), (usize::MAX, 0)] {
+            let mut source = start;
+            let mut output = [CANARY; 6];
+            set_errno(0);
+            assert_eq!(
+                mbsnrtowcs(
+                    output.as_mut_ptr().add(1),
+                    &mut source,
+                    nms,
+                    len,
+                    state.as_mut_ptr().cast(),
+                ),
+                0
+            );
+            assert_eq!(source, start);
+            assert_eq!(state, pending);
+            assert_eq!(output, [CANARY; 6]);
+            assert_eq!(errno_value(), 0);
+        }
+
+        // Filling the destination is a successful stop even if the requested
+        // input window extends past the tracked allocation.
+        let mut source = start;
+        let mut state = [0u64; 1];
+        let mut output = [CANARY; 6];
+        set_errno(0);
+        assert_eq!(
+            mbsnrtowcs(
+                output.as_mut_ptr().add(1),
+                &mut source,
+                usize::MAX,
+                1,
+                state.as_mut_ptr().cast(),
+            ),
+            1
+        );
+        assert_eq!(source, start.add(1));
+        assert_ne!(mbsinit(state.as_ptr().cast()), 0);
+        assert_eq!(errno_value(), 0);
+        assert_eq!(output, [CANARY, b'A' as i32, CANARY, CANARY, CANARY, CANARY]);
+
+        if hardened {
+            // Entirely ASCII input reaches the post-loop exhaustion check,
+            // independently of the scalar incomplete-character return path.
+            std::ptr::copy_nonoverlapping(b"AB".as_ptr(), input, 2);
+            for nms in [2, 3, usize::MAX] {
+                for count_only in [false, true] {
+                    let mut source = start;
+                    let mut state = [0u64; 1];
+                    let mut output = [CANARY; 6];
+                    let dst = if count_only {
+                        std::ptr::null_mut()
+                    } else {
+                        output.as_mut_ptr().add(1)
+                    };
+                    set_errno(0);
+                    assert_eq!(
+                        mbsnrtowcs(dst, &mut source, nms, 4, state.as_mut_ptr().cast()),
+                        if nms == 2 { 2 } else { usize::MAX },
+                        "ASCII nms={nms} count_only={count_only}"
+                    );
+                    assert_eq!(errno_value(), if nms == 2 { 0 } else { libc::EILSEQ });
+                    assert_eq!(state, [0]);
+                    if count_only {
+                        assert_eq!(source, start);
+                        assert_eq!(output, [CANARY; 6]);
+                    } else {
+                        assert_eq!(source, start.add(2));
+                        assert_eq!(
+                            output,
+                            [CANARY, b'A' as i32, b'B' as i32, CANARY, CANARY, CANARY]
+                        );
+                    }
+                }
+            }
+        }
+
+        if hardened {
+            let mut source = start;
+            let mut state = [0u64; 1];
+            let mut output = [CANARY; 6];
+            set_errno(0);
+            assert_eq!(
+                mbsnrtowcs(
+                    output.as_mut_ptr().add(1),
+                    &mut source,
+                    usize::MAX,
+                    2,
+                    state.as_mut_ptr().cast(),
+                ),
+                2
+            );
+            assert_eq!(source, start.add(2));
+            assert_eq!(errno_value(), 0);
+            assert_eq!(state, [0]);
+            assert_eq!(
+                output,
+                [CANARY, b'A' as i32, b'B' as i32, CANARY, CANARY, CANARY]
+            );
+        }
+
+        // A NUL before the allocation boundary still terminates normally.
+        *input.add(1) = 0;
+        source = start;
+        output.fill(CANARY);
+        set_errno(0);
+        assert_eq!(
+            mbsnrtowcs(
+                output.as_mut_ptr().add(1),
+                &mut source,
+                usize::MAX,
+                4,
+                state.as_mut_ptr().cast(),
+            ),
+            1
+        );
+        assert!(source.is_null());
+        assert_eq!(errno_value(), 0);
+        assert_eq!(output, [CANARY, b'A' as i32, 0, CANARY, CANARY, CANARY]);
+        free(input.cast());
+
+        // SIZE_MAX and SIZE_MAX-1 must never turn mbrtowc's error sentinel
+        // into a successful byte count, output write, or pointer advance.
+        let invalid = [0x80u8, 0];
+        for nms in [usize::MAX - 1, usize::MAX] {
+            let mut source = invalid.as_ptr().cast::<c_char>();
+            let mut state = [0u64; 1];
+            let mut output = [CANARY; 6];
+            set_errno(0);
+            assert_eq!(
+                mbsnrtowcs(
+                    output.as_mut_ptr().add(1),
+                    &mut source,
+                    nms,
+                    4,
+                    state.as_mut_ptr().cast(),
+                ),
+                usize::MAX
+            );
+            assert_eq!(errno_value(), libc::EILSEQ);
+            assert_eq!(source, invalid.as_ptr().cast::<c_char>());
+            assert_eq!(output, [CANARY; 6]);
+        }
+    }
+
+    // A valid incomplete window at a real guard page must neither read the
+    // guard nor lose its resumable prefix in either runtime mode.
+    let pages = GuardedPages::new(1);
+    let edge = pages.guard_edge();
+    // SAFETY: exactly two readable bytes precede the PROT_NONE page; the
+    // conversion receives that exact input bound and a live state/output.
+    unsafe {
+        let start = edge.sub(2);
+        std::ptr::copy_nonoverlapping([b'A', 0xc3].as_ptr(), start, 2);
+        let mut source = start.cast::<c_char>().cast_const();
+        let mut state = [0u64; 1];
+        let mut output = [CANARY; 6];
+        set_errno(0);
+        assert_eq!(
+            mbsnrtowcs(
+                output.as_mut_ptr().add(1),
+                &mut source,
+                2,
+                4,
+                state.as_mut_ptr().cast(),
+            ),
+            1
+        );
+        assert_eq!(errno_value(), 0);
+        assert_eq!(source, edge.cast::<c_char>().cast_const());
+        assert_eq!(mbsinit(state.as_ptr().cast()), 0);
+        assert_eq!(output, [CANARY, b'A' as i32, CANARY, CANARY, CANARY, CANARY]);
+    }
+}
