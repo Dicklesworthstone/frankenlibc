@@ -5836,47 +5836,26 @@ pub unsafe extern "C" fn on_exit(
     result
 }
 
-/// Exit handler entries for `at_quick_exit`.
-static QUICK_EXIT_HANDLERS: std::sync::Mutex<Vec<unsafe extern "C" fn()>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// `at_quick_exit` — register a function to be called at quick_exit.
+/// C11 `at_quick_exit` — register a process-wide quick-exit callback.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn at_quick_exit(func: Option<unsafe extern "C" fn()>) -> c_int {
-    let (_, decision) = runtime_policy::decide(ApiFamily::Stdlib, 0, 0, true, func.is_none(), 0);
-    let Some(f) = func else {
-        runtime_policy::observe(ApiFamily::Stdlib, decision.profile, 4, true);
-        return -1;
-    };
-    let mut handlers = QUICK_EXIT_HANDLERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    handlers.push(f);
-    runtime_policy::observe(ApiFamily::Stdlib, decision.profile, 4, false);
-    0
+    register_quick_exit_handler(func, ptr::null_mut())
 }
 
-/// `quick_exit` — rapid process termination, calling at_quick_exit handlers.
+fn register_quick_exit_handler(func: Option<unsafe extern "C" fn()>, dso: *mut c_void) -> c_int {
+    let (_, decision) = runtime_policy::decide(ApiFamily::Stdlib, 0, 0, true, func.is_none(), 0);
+    let result = match func {
+        Some(func) => exit_handlers::register_quick(func, dso),
+        None => -1,
+    };
+    runtime_policy::observe(ApiFamily::Stdlib, decision.profile, 4, result != 0);
+    result
+}
+
+/// C11 `quick_exit` — run the pending quick-exit callbacks and terminate.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn quick_exit(status: c_int) -> ! {
-    // Call registered quick_exit handlers in reverse order.
-    // Swap-extract under the lock, release, then iterate. Invoking user
-    // callbacks while holding QUICK_EXIT_HANDLERS would self-deadlock if a
-    // handler transitively called at_quick_exit (bd-3jpoz).
-    loop {
-        let batch: Vec<unsafe extern "C" fn()> = {
-            let mut guard = QUICK_EXIT_HANDLERS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if guard.is_empty() {
-                break;
-            }
-            std::mem::take(&mut *guard)
-        };
-        for func in batch.into_iter().rev() {
-            unsafe { func() };
-        }
-    }
+    exit_handlers::run_quick_handlers();
     frankenlibc_core::syscall::sys_exit_group(status)
 }
 
@@ -7216,10 +7195,13 @@ pub unsafe extern "C" fn __assert(assertion: *const c_char, file: *const c_char,
     unsafe { __assert_fail(assertion, file, line as c_uint, core::ptr::null()) }
 }
 
-/// `__cxa_at_quick_exit` — C++ runtime alias for at_quick_exit.
+/// GNU registration used by the C runtime to associate a quick-exit callback with its DSO.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __cxa_at_quick_exit(func: Option<unsafe extern "C" fn()>) -> c_int {
-    unsafe { at_quick_exit(func) }
+pub unsafe extern "C" fn __cxa_at_quick_exit(
+    func: Option<unsafe extern "C" fn()>,
+    dso: *mut c_void,
+) -> c_int {
+    register_quick_exit_handler(func, dso)
 }
 
 // insque / remque — defined in search_abi.rs (canonical module)
