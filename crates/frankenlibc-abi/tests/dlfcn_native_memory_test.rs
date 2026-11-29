@@ -1098,11 +1098,7 @@ __asm__(".symver foreign_marker,regexec@FRANKEN_REGEX_TEST_1");
 "#,
             )
             .unwrap();
-            std::fs::write(
-                &map,
-                "FRANKEN_REGEX_TEST_1 { global: regexec; local: *; };",
-            )
-            .unwrap();
+            std::fs::write(&map, "FRANKEN_REGEX_TEST_1 { global: regexec; local: *; };").unwrap();
             compile(
                 &source,
                 &object,
@@ -1478,7 +1474,7 @@ fn memory_runtime_adjacent_property_rejects_inconsistent_frames() {
         |api| {
             let prepared = adjacent_unwind_fixture();
             let name = CString::new(prepared.fixture.path.as_os_str().as_bytes()).unwrap();
-            for case in 0..9 {
+            for case in 0..12 {
                 let mut bytes = prepared.bytes.clone();
                 match case {
                     0 => {
@@ -1520,6 +1516,23 @@ fn memory_runtime_adjacent_property_rejects_inconsistent_frames() {
                         // independently declared GNU property boundary.
                         bytes[prepared.property_ph..prepared.property_ph + 4]
                             .copy_from_slice(&4_u32.to_le_bytes()); // PT_NOTE
+                    }
+                    9 => {
+                        // A zero count must not bypass the real frame stream.
+                        bytes[prepared.header + 8..prepared.header + 12].fill(0);
+                        for field in [32, 40] {
+                            bytes[prepared.header_ph + field..prepared.header_ph + field + 8]
+                                .copy_from_slice(&12_u64.to_le_bytes());
+                        }
+                    }
+                    10 => bytes[prepared.header + 3] = 0x7f, // invalid table encoding
+                    11 => {
+                        // Both pairs still name real frames, but a reversed
+                        // search index cannot be published as a sorted table.
+                        let first = bytes[prepared.header + 12..prepared.header + 20].to_vec();
+                        let second = bytes[prepared.header + 20..prepared.header + 28].to_vec();
+                        bytes[prepared.header + 12..prepared.header + 20].copy_from_slice(&second);
+                        bytes[prepared.header + 20..prepared.header + 28].copy_from_slice(&first);
                     }
                     _ => unreachable!(),
                 }

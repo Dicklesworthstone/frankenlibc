@@ -93,9 +93,18 @@ impl Frames {
         let limit = readable_end(object, mapping, offset)?;
         // SAFETY: the checked stream range is inside one readable page span.
         let stream = unsafe { std::slice::from_raw_parts(start as *const u8, limit - offset) };
-        let Some(plan) = validate_stream(stream, count)? else {
+        let boundary = property_boundary(object, mapping, start, stream.len());
+        let plan = validate_stream(stream, count, start, boundary)?;
+        let indexed = validate_header_table(header, cursor, count, header_address, &plan)?;
+        if plan.fdes.is_empty() {
             return Some(Self::default());
-        };
+        }
+        // Only a verified index and an independently declared note can bound
+        // a stream without its own terminator. Ordinary terminated streams
+        // retain their existing CFI contract; copying needs a narrower one.
+        if !plan.terminated_in_place && (!indexed || !plan.copy_safe) {
+            return None;
+        }
         let (registered_start, synthetic) = if plan.terminated_in_place {
             (start, None)
         } else {
@@ -191,6 +200,188 @@ fn readable_end(object: &LoadedObject, mapping: &Mapping, offset: usize) -> Opti
     end.map(|end| end.min(next_boundary))
 }
 
+/// Only an independently declared, file-backed GNU property note can bound
+/// the unterminated-copy path. A generic PT_NOTE or arbitrary readable tail
+/// is not evidence that the last counted FDE was the end of the stream.
+/// This fallback accepts aligned ELF64 notes with equal file/memory spans.
+fn property_boundary(
+    object: &LoadedObject,
+    mapping: &Mapping,
+    start: usize,
+    stream_len: usize,
+) -> Option<usize> {
+    object
+        .program_headers
+        .iter()
+        .filter(|header| header.p_type == ProgramType::GnuProperty)
+        .filter_map(|header| {
+            if header.p_filesz != header.p_memsz || header.p_filesz < 16 {
+                return None;
+            }
+            let offset = mapping.offset(object, header.p_vaddr)?;
+            let address = mapping.base.checked_add(offset)?;
+            let boundary = address.checked_sub(start)?;
+            if boundary > stream_len || !address.is_multiple_of(8) {
+                return None;
+            }
+            let length = usize::try_from(header.p_filesz).ok()?;
+            let end = offset.checked_add(length)?;
+            if end > readable_end(object, mapping, offset)? {
+                return None;
+            }
+            // Padding and BSS are not an independently stored note. The
+            // note's file and virtual ranges must describe the same load bytes.
+            let backed = object.program_headers.iter().any(|load| {
+                if !load.is_load() {
+                    return false;
+                }
+                let Some(delta) = header.p_vaddr.checked_sub(load.p_vaddr) else {
+                    return false;
+                };
+                delta
+                    .checked_add(header.p_filesz)
+                    .is_some_and(|end| end <= load.p_filesz)
+                    && load.p_offset.checked_add(delta) == Some(header.p_offset)
+            });
+            if !backed {
+                return None;
+            }
+            // SAFETY: the complete note is in file-backed, readable owned
+            // pages, checked independently of the EH header's claimed count.
+            let note = unsafe { std::slice::from_raw_parts(address as *const u8, length) };
+            valid_property_note(note)?;
+            Some(boundary)
+        })
+        .min()
+}
+
+/// ELF64 NT_GNU_PROPERTY_TYPE_0 contains a GNU owner and an aligned sequence
+/// of (property type, data size, data) records in increasing type order.
+/// Unknown property types do not affect framing; truncation or duplicates do.
+fn valid_property_note(note: &[u8]) -> Option<()> {
+    let namesz = u32::from_le_bytes(note.get(..4)?.try_into().ok()?);
+    let descsz = u32::from_le_bytes(note.get(4..8)?.try_into().ok()?) as usize;
+    let kind = u32::from_le_bytes(note.get(8..12)?.try_into().ok()?);
+    if namesz != 4 || kind != 5 || note.get(12..16)? != b"GNU\0" {
+        return None;
+    }
+    let end = 16usize.checked_add(descsz)?;
+    if end != note.len() || !descsz.is_multiple_of(8) {
+        return None;
+    }
+    let mut cursor = 16usize;
+    let mut previous = None;
+    while cursor < end {
+        let size_at = cursor.checked_add(4)?;
+        let data_at = cursor.checked_add(8)?;
+        let kind = u32::from_le_bytes(note.get(cursor..size_at)?.try_into().ok()?);
+        if previous.is_some_and(|previous| previous >= kind) {
+            return None;
+        }
+        previous = Some(kind);
+        let size = u32::from_le_bytes(note.get(size_at..data_at)?.try_into().ok()?) as usize;
+        let data_end = data_at.checked_add(size)?;
+        // Both payload and its ELF64 alignment padding belong to descsz.
+        cursor = data_end.checked_add(7)? & !7;
+        if cursor > end {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Match the public header index against independently parsed frame records.
+/// The table can be omitted by either encoding byte. That remains valid for
+/// an in-place terminated stream, but cannot authorize synthesizing a copy.
+fn validate_header_table(
+    header: &[u8],
+    mut cursor: usize,
+    count: Option<usize>,
+    address: usize,
+    plan: &StreamPlan,
+) -> Option<bool> {
+    let encoding = *header.get(3)?;
+    let Some(count) = count.filter(|_| encoding != 0xff) else {
+        return Some(false);
+    };
+    if !matches!(encoding & 0xf0, 0x00 | 0x10 | 0x30)
+        || !matches!(encoding & 0x0f, 0x00..=0x04 | 0x09..=0x0c)
+        || count != plan.fdes.len()
+        || count > header.len().checked_sub(cursor)? / 2
+    {
+        return None;
+    }
+    let mut seen = Vec::new();
+    seen.try_reserve_exact(count).ok()?;
+    seen.resize(count, false);
+    let mut previous = None;
+    for _ in 0..count {
+        // datarel is based at the EH header, while pcrel uses each field.
+        let initial_location = pointer(header, &mut cursor, encoding, address)?;
+        let fde_address = pointer(header, &mut cursor, encoding, address)?;
+        if previous.is_some_and(|previous| previous >= initial_location) {
+            return None;
+        }
+        previous = Some(initial_location);
+        // Frames are recorded in stream/address order, independently of the
+        // header's PC order. A CIE or an interior address cannot match.
+        let index = plan
+            .fdes
+            .binary_search_by_key(&fde_address, |fde| fde.address)
+            .ok()?;
+        if seen[index] || plan.fdes[index].initial_location != initial_location {
+            return None;
+        }
+        seen[index] = true;
+    }
+    // Every advertised pair is bounded by the header slice. Exact count and
+    // distinct matched records guarantee that no actual frame is omitted.
+    Some(true)
+}
+
+/// Copy only CFI whose operands carry no unhandled locations or expressions.
+/// Parse operands rather than searching for opcode-valued bytes: e.g. a
+/// register number or offset of 1/15/16/22 is ordinary relocation-safe data.
+fn copy_safe_cfi(bytes: &[u8]) -> Option<()> {
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let opcode = *bytes.get(cursor)?;
+        cursor = cursor.checked_add(1)?;
+        match opcode & 0xc0 {
+            0x40 | 0xc0 => continue, // primary advance_loc / restore
+            0x80 => {
+                leb(bytes, &mut cursor, false)?; // primary offset
+                continue;
+            }
+            _ => {}
+        }
+        match opcode {
+            0x00 | 0x0a | 0x0b => {} // nop / remember_state / restore_state
+            0x02 => cursor = cursor.checked_add(1)?,
+            0x03 => cursor = cursor.checked_add(2)?,
+            0x04 => cursor = cursor.checked_add(4)?,
+            0x05 | 0x09 | 0x0c | 0x14 | 0x2f => {
+                leb(bytes, &mut cursor, false)?;
+                leb(bytes, &mut cursor, false)?;
+            }
+            0x06 | 0x07 | 0x08 | 0x0d | 0x0e | 0x2e => {
+                leb(bytes, &mut cursor, false)?;
+            }
+            0x11 | 0x12 | 0x15 => {
+                leb(bytes, &mut cursor, false)?;
+                leb(bytes, &mut cursor, true)?;
+            }
+            0x13 => {
+                leb(bytes, &mut cursor, true)?;
+            }
+            // set_loc and the three expression forms require a different
+            // relocation proof. Other unsupported forms are also not copied.
+            _ => return None,
+        }
+    }
+    (cursor == bytes.len()).then_some(())
+}
+
 fn pointer(bytes: &[u8], cursor: &mut usize, encoding: u8, base: usize) -> Option<usize> {
     let at = *cursor;
     let raw = encoded(bytes, cursor, encoding)?;
@@ -258,6 +449,7 @@ struct Cie {
     fde_encoding: u8,
     lsda_encoding: u8,
     augmentation: bool,
+    instructions: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,10 +460,18 @@ struct PcrelFixup {
 }
 
 #[derive(Debug)]
+struct FdeEntry {
+    address: usize,
+    initial_location: usize,
+}
+
+#[derive(Debug)]
 struct StreamPlan {
     byte_len: usize,
     terminated_in_place: bool,
     pcrel_fixups: Vec<PcrelFixup>,
+    fdes: Vec<FdeEntry>,
+    copy_safe: bool,
 }
 
 fn frame_encoding(encoding: u8) -> bool {
@@ -322,6 +522,7 @@ fn cie_record(
         fde_encoding: 0,
         lsda_encoding: 0xff,
         augmentation: !augmentation.is_empty(),
+        instructions: cursor,
     };
     if augmentation.is_empty() {
         return Some(cie);
@@ -332,6 +533,7 @@ fn cie_record(
     let length = usize::try_from(leb(record, &mut cursor, false)?).ok()?;
     let aug_start = cursor;
     let data = record.get(aug_start..aug_start.checked_add(length)?)?;
+    cie.instructions = aug_start.checked_add(length)?;
     let mut data_cursor = 0usize;
     let mut seen = 0u8;
     for (index, byte) in augmentation[1..].iter().enumerate() {
@@ -387,10 +589,27 @@ fn cie_record(
     Some(cie)
 }
 
-fn fde_record(record: &[u8], id_at: usize, cie: &Cie, fixups: &mut Vec<PcrelFixup>) -> Option<()> {
+fn fde_record(
+    record: &[u8],
+    id_at: usize,
+    cie: &Cie,
+    start: usize,
+    fixups: &mut Vec<PcrelFixup>,
+) -> Option<(usize, usize)> {
     let mut cursor = 4;
     let init_pos = id_at.checked_add(cursor)?;
     let init_raw = encoded(record, &mut cursor, cie.fde_encoding)?;
+    let base = match cie.fde_encoding & 0x70 {
+        0x00 => 0,
+        0x10 => start.checked_add(init_pos)?,
+        _ => return None,
+    };
+    // Encoded zero is a null/dead entry, not the address of a pcrel field.
+    let initial_location = if init_raw == 0 {
+        0
+    } else {
+        usize::try_from(base as i128 + init_raw).ok()?
+    };
     if cie.fde_encoding & 0x70 == 0x10 && init_raw != 0 {
         fixups.try_reserve(1).ok()?;
         fixups.push(PcrelFixup {
@@ -406,6 +625,7 @@ fn fde_record(record: &[u8], id_at: usize, cie: &Cie, fixups: &mut Vec<PcrelFixu
         let length = usize::try_from(leb(record, &mut cursor, false)?).ok()?;
         let aug_start = cursor;
         let data = record.get(aug_start..aug_start.checked_add(length)?)?;
+        cursor = aug_start.checked_add(length)?;
         if cie.lsda_encoding != 0xff {
             let mut data_cursor = 0;
             let lsda_pos = id_at.checked_add(aug_start)?;
@@ -420,28 +640,48 @@ fn fde_record(record: &[u8], id_at: usize, cie: &Cie, fixups: &mut Vec<PcrelFixu
             }
         }
     }
-    Some(())
+    Some((initial_location, cursor))
 }
 
-fn validate_stream(bytes: &[u8], expected: Option<usize>) -> Option<Option<StreamPlan>> {
-    if expected == Some(0) {
-        return Some(None);
-    }
+fn validate_stream(
+    bytes: &[u8],
+    expected: Option<usize>,
+    start: usize,
+    boundary: Option<usize>,
+) -> Option<StreamPlan> {
+    // A property note provides an independent upper bound, never permission
+    // to stop early at an untrusted header count or to consume note bytes.
+    let bytes = bytes.get(..boundary.unwrap_or(bytes.len()))?;
     let mut at = 0usize;
-    let mut fdes = 0usize;
+    let mut fdes = Vec::new();
     let mut cies = Vec::new();
     let mut pcrel_fixups = Vec::new();
+    let mut copy_safe = true;
     loop {
-        let length = u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?);
-        if length == 0 {
-            if !expected.is_none_or(|count| count == fdes) {
+        if boundary == Some(at) {
+            if expected != Some(fdes.len()) {
                 return None;
             }
-            return Some((fdes != 0).then_some(StreamPlan {
+            return Some(StreamPlan {
+                byte_len: at,
+                terminated_in_place: false,
+                pcrel_fixups,
+                fdes,
+                copy_safe,
+            });
+        }
+        let length = u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?);
+        if length == 0 {
+            if !expected.is_none_or(|count| count == fdes.len()) {
+                return None;
+            }
+            return Some(StreamPlan {
                 byte_len: at,
                 terminated_in_place: true,
                 pcrel_fixups,
-            }));
+                fdes,
+                copy_safe,
+            });
         }
         // The process registration ABI consumes ordinary 32-bit EH records.
         // Refuse extended/truncated records before handing it any pointers.
@@ -453,22 +693,25 @@ fn validate_stream(bytes: &[u8], expected: Option<usize>) -> Option<Option<Strea
         let record = bytes.get(id_at..end)?;
         let cie = u32::from_le_bytes(record.get(..4)?.try_into().ok()?) as usize;
         if cie == 0 {
+            let cie = cie_record(record, at, id_at, &mut pcrel_fixups)?;
+            copy_safe &= copy_safe_cfi(record.get(cie.instructions..)?).is_some();
             cies.try_reserve(1).ok()?;
-            cies.push(cie_record(record, at, id_at, &mut pcrel_fixups)?);
+            cies.push(cie);
         } else {
             let target = id_at.checked_sub(cie)?;
             let cie = &cies[cies.binary_search_by_key(&target, |cie| cie.offset).ok()?];
-            fde_record(record, id_at, cie, &mut pcrel_fixups)?;
-            fdes = fdes.checked_add(1)?;
-            if expected == Some(fdes) {
-                let terminated_in_place = bytes
-                    .get(end..end.checked_add(4)?)
-                    .is_some_and(|tail| tail == [0, 0, 0, 0]);
-                return Some(Some(StreamPlan {
-                    byte_len: end,
-                    terminated_in_place,
-                    pcrel_fixups,
-                }));
+            let (initial_location, instructions) =
+                fde_record(record, id_at, cie, start, &mut pcrel_fixups)?;
+            // The narrow copy path does not normalize null/dead FDEs.
+            copy_safe &=
+                initial_location != 0 && copy_safe_cfi(record.get(instructions..)?).is_some();
+            fdes.try_reserve(1).ok()?;
+            fdes.push(FdeEntry {
+                address: start.checked_add(at)?,
+                initial_location,
+            });
+            if expected.is_some_and(|count| fdes.len() > count) {
+                return None;
             }
         }
         at = end;
