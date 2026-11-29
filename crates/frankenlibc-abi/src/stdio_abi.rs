@@ -50,7 +50,7 @@ type HostUngetcFn = unsafe extern "C" fn(c_int, *mut c_void) -> c_int;
 type HostFseekFn = unsafe extern "C-unwind" fn(*mut c_void, c_long, c_int) -> c_int;
 type HostFtellFn = unsafe extern "C-unwind" fn(*mut c_void) -> c_long;
 type HostFflushFn = unsafe extern "C-unwind" fn(*mut c_void) -> c_int;
-type HostSetvbufFn = unsafe extern "C" fn(*mut c_void, *mut c_char, c_int, usize) -> c_int;
+type HostSetvbufFn = unsafe extern "C-unwind" fn(*mut c_void, *mut c_char, c_int, usize) -> c_int;
 type HostGetdelimFn =
     unsafe extern "C-unwind" fn(*mut *mut c_char, *mut usize, c_int, *mut c_void) -> isize;
 type HostGetlineFn =
@@ -9124,12 +9124,10 @@ pub unsafe extern "C-unwind" fn setvbuf(
             -1
         }
     } else {
-        #[cfg(not(feature = "standalone"))]
-        if host_stream_io_started(id) {
-            unsafe { set_abi_errno(errno::EINVAL) };
-            return -1;
-        }
-        // Host delegation path - not available in standalone mode
+        // GNU permits changing buffering after I/O. The owning host must
+        // flush its pending output or restore unread input before replacing
+        // its buffer; rejecting an already-used host FILE here also broke
+        // setbuf, setbuffer, and setlinebuf, which all route through setvbuf.
         #[cfg(not(feature = "standalone"))]
         if !is_fl_issued_stream_id(id)
             && let Some(host_fn) = unsafe { host_setvbuf_fn() }

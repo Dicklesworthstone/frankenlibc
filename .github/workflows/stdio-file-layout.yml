@@ -33,6 +33,7 @@ on:
       - 'crates/frankenlibc-abi/tests/conformance_diff_shadow_lines.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_fgetpos.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_wide_stdio_write.rs'
+      - 'crates/frankenlibc-abi/tests/conformance_diff_stdio_ext.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_fopencookie.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_stdio_eof.rs'
       - 'crates/frankenlibc-abi/tests/open_wmemstream_differential_test.rs'
@@ -123,6 +124,29 @@ jobs:
             log="artifacts/stdio-regressions/$regression.log"
             FRANKENLIBC_MODE=strict cargo test -p frankenlibc-abi "${features[@]}" \
               --test stdio_abi_test "$regression" \
+              -- --exact --test-threads=1 --nocapture 2>&1 | tee "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+          done
+      - name: Preserve midstream buffering on native and host streams
+        if: always()
+        env:
+          CACHE: ${{ matrix.cache }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/stdio-regressions
+          features=()
+          if [[ "$CACHE" == owned ]]; then
+            features+=(--features owned-tls-cache)
+          fi
+          for regression in \
+              midstream_buffering_preserves_pending_output_and_caller_storage \
+              midstream_buffering_preserves_unread_input_and_logical_offset \
+              midstream_host_buffering_propagates_flush_errors \
+              midstream_host_buffering_unwinds_cookie_callbacks; do
+            log="artifacts/stdio-regressions/$regression.log"
+            # Each parent regression executes isolated strict/hardened children.
+            cargo test -p frankenlibc-abi "${features[@]}" \
+              --test conformance_diff_stdio_ext "$regression" \
               -- --exact --test-threads=1 --nocapture 2>&1 | tee "$log"
             grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
           done

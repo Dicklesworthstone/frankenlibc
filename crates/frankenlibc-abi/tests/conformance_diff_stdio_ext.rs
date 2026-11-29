@@ -491,6 +491,445 @@ fn a_null_buffer_never_yields_an_effectively_unbuffered_stream() {
     }
 }
 
+// A host FILE remains owned by glibc when interposed I/O has already touched
+// it. Rebuffering must reach that same provider so its pending output and
+// unread input are synchronized before a caller-owned buffer is installed.
+type SetbufFn = unsafe extern "C-unwind" fn(*mut File, *mut c_char);
+type SetbufferFn = unsafe extern "C-unwind" fn(*mut File, *mut c_char, usize);
+type SetlinebufFn = unsafe extern "C-unwind" fn(*mut File);
+type FgetcFn = unsafe extern "C-unwind" fn(*mut File) -> c_int;
+type FtellFn = unsafe extern "C-unwind" fn(*mut File) -> libc::c_long;
+type FlbfFn = unsafe extern "C" fn(*mut File) -> c_int;
+type ErrnoLocationFn = unsafe extern "C" fn() -> *mut c_int;
+
+struct RebufferArm {
+    stdio: StdioArm,
+    setbuf: SetbufFn,
+    setbuffer: SetbufferFn,
+    setlinebuf: SetlinebufFn,
+    fgetc: FgetcFn,
+    ftell: FtellFn,
+    fbufsize: FpendingFn,
+    flbf: FlbfFn,
+    errno_location: ErrnoLocationFn,
+}
+
+impl RebufferArm {
+    unsafe fn change(&self, f: *mut File, buffer: *mut c_char, action: &str) -> c_int {
+        // SAFETY: callers keep the FILE and the selected buffer live.
+        unsafe {
+            match action {
+                "unbuffered" => (self.stdio.setvbuf)(f, std::ptr::null_mut(), libc::_IONBF, 0),
+                "full" => (self.stdio.setvbuf)(f, std::ptr::null_mut(), libc::_IOFBF, 0),
+                "line" => (self.stdio.setvbuf)(f, std::ptr::null_mut(), libc::_IOLBF, 0),
+                "user" => (self.stdio.setvbuf)(f, buffer, libc::_IOFBF, 256),
+                "setbuf-null" => {
+                    (self.setbuf)(f, std::ptr::null_mut());
+                    0
+                }
+                "setbuf-user" => {
+                    (self.setbuf)(f, buffer);
+                    0
+                }
+                "setbuffer-null" => {
+                    (self.setbuffer)(f, std::ptr::null_mut(), 256);
+                    0
+                }
+                "setbuffer-user" => {
+                    (self.setbuffer)(f, buffer, 256);
+                    0
+                }
+                "setlinebuf" => {
+                    (self.setlinebuf)(f);
+                    0
+                }
+                _ => panic!("unknown buffering action {action}"),
+            }
+        }
+    }
+}
+
+fn rebuffer_arm(candidate: bool) -> RebufferArm {
+    if candidate {
+        RebufferArm {
+            stdio: fl_arm(),
+            setbuf: fl::setbuf,
+            setbuffer: fl::setbuffer,
+            setlinebuf: fl::setlinebuf,
+            fgetc: fl::fgetc,
+            ftell: fl::ftell,
+            fbufsize: fle::__fbufsize,
+            flbf: fle::__flbf,
+            errno_location: frankenlibc_abi::errno_abi::__errno_location,
+        }
+    } else {
+        // SAFETY: each pointer has the named symbol's C signature. Resolving
+        // every reference entry independently prevents release interposition
+        // from turning a host comparison into two calls to the candidate.
+        unsafe {
+            RebufferArm {
+                stdio: host_arm(),
+                setbuf: dlsym_oracle::host_fn(c"setbuf", fl::setbuf as *const ()),
+                setbuffer: dlsym_oracle::host_fn(c"setbuffer", fl::setbuffer as *const ()),
+                setlinebuf: dlsym_oracle::host_fn(c"setlinebuf", fl::setlinebuf as *const ()),
+                fgetc: dlsym_oracle::host_fn(c"fgetc", fl::fgetc as *const ()),
+                ftell: dlsym_oracle::host_fn(c"ftell", fl::ftell as *const ()),
+                fbufsize: dlsym_oracle::host_fn(c"__fbufsize", fle::__fbufsize as *const ()),
+                flbf: dlsym_oracle::host_fn(c"__flbf", fle::__flbf as *const ()),
+                errno_location: dlsym_oracle::host_fn(
+                    c"__errno_location",
+                    frankenlibc_abi::errno_abi::__errno_location as *const (),
+                ),
+            }
+        }
+    }
+}
+
+const REBUFFER_ACTIONS: &[&str] = &[
+    "unbuffered",
+    "full",
+    "line",
+    "user",
+    "setbuf-null",
+    "setbuf-user",
+    "setbuffer-null",
+    "setbuffer-user",
+    "setlinebuf",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+struct RebufferOutcome {
+    rc: c_int,
+    errno: c_int,
+    position: libc::c_long,
+    pending: usize,
+    line_buffered: bool,
+    visible_after_change: Option<u64>,
+    pending_after_write: usize,
+    visible_after_write: Option<u64>,
+    contents: Vec<u8>,
+}
+
+fn midstream_rebuffer(
+    arm: &RebufferArm,
+    opener: FopenFn,
+    host_owned: bool,
+    case: &str,
+    action: &str,
+) -> RebufferOutcome {
+    let path = temp_path("midstream-buffer");
+    let os_path = std::path::Path::new(path.to_str().unwrap());
+    // Includes canaries around the largest buffer setbuf may use (BUFSIZ).
+    // Its storage must stay alive through fclose, including a failed flush.
+    let mut storage = [0xa5u8; 8194];
+    // SAFETY: all function pointers have their actual ABI signatures; FILE is
+    // closed once by its provider-compatible API and storage outlives it.
+    unsafe {
+        let f = opener(
+            if case == "error" {
+                c"/dev/full".as_ptr()
+            } else {
+                path.as_ptr()
+            },
+            if case == "input" {
+                c"r".as_ptr()
+            } else {
+                c"w".as_ptr()
+            },
+        );
+        assert!(!f.is_null(), "{case}/{action}: fopen");
+        assert_eq!(stdio_may_delegate_to_host_for_tests(f), host_owned);
+        assert_eq!(
+            (arm.stdio.setvbuf)(f, std::ptr::null_mut(), libc::_IOFBF, 0),
+            0
+        );
+        if case == "input" {
+            // fgetc fills the buffer but advances the logical position only
+            // one byte. Replacing it must seek back over all unread bytes.
+            assert_eq!((arm.fgetc)(f), b's' as c_int);
+            assert_eq!((arm.ftell)(f), 1);
+        } else {
+            assert_eq!((arm.stdio.fwrite)(b"queued".as_ptr().cast(), 1, 6, f), 6);
+            assert_eq!((arm.stdio.fpending)(f), 6);
+        }
+        let buffer = storage.as_mut_ptr().add(1).cast::<c_char>();
+        let errno_slot = (arm.errno_location)();
+        *errno_slot = 177;
+        let rc = arm.change(f, buffer, action);
+        let saved_errno = *errno_slot;
+        if host_owned
+            && case != "error"
+            && matches!(action, "user" | "setbuf-user" | "setbuffer-user")
+        {
+            assert_eq!(
+                (arm.fbufsize)(f),
+                if action == "setbuf-user" { 8192 } else { 256 },
+                "host caller-buffer capacity"
+            );
+        }
+        let mut outcome = RebufferOutcome {
+            rc,
+            errno: saved_errno,
+            position: (arm.ftell)(f),
+            pending: (arm.stdio.fpending)(f),
+            line_buffered: (arm.flbf)(f) != 0,
+            visible_after_change: if case == "output" {
+                Some(std::fs::metadata(os_path).unwrap().len())
+            } else {
+                None
+            },
+            pending_after_write: 0,
+            visible_after_write: None,
+            contents: Vec::new(),
+        };
+        assert_eq!(stdio_may_delegate_to_host_for_tests(f), host_owned);
+        if case == "input" {
+            for &byte in b"eed-data\n" {
+                let next = (arm.fgetc)(f);
+                assert_eq!(next, byte as c_int, "{action}: unread input was lost");
+                outcome.contents.push(next as u8);
+            }
+            assert_eq!((arm.fgetc)(f), -1);
+            assert_eq!((arm.ftell)(f), 10);
+        } else if case == "output" {
+            assert_eq!((arm.stdio.fwrite)(b"next\n".as_ptr().cast(), 1, 5, f), 5);
+            outcome.pending_after_write = (arm.stdio.fpending)(f);
+            outcome.visible_after_write = Some(std::fs::metadata(os_path).unwrap().len());
+            if host_owned && matches!(action, "user" | "setbuf-user" | "setbuffer-user") {
+                assert_eq!(&storage[1..6], b"next\n", "host ignored the caller buffer");
+            }
+            assert_eq!((arm.stdio.fflush)(f), 0);
+        }
+        let closed = (arm.stdio.fclose)(f);
+        if case != "error" {
+            assert_eq!(closed, 0);
+            assert_eq!(outcome.rc, 0);
+            assert_eq!(outcome.errno, 177, "{action}: success changed errno");
+        }
+        if case == "output" {
+            outcome.contents = std::fs::read(os_path).unwrap();
+            assert_eq!(outcome.contents, b"queuednext\n");
+        }
+        assert_eq!(storage[0], 0xa5);
+        assert_eq!(storage[8193], 0xa5);
+        outcome
+    }
+}
+
+fn host_rebuffer_callback_unwind() {
+    struct Cookie {
+        panic_on_write: bool,
+        writes: usize,
+        closes: usize,
+        output: Vec<u8>,
+    }
+
+    unsafe extern "C-unwind" fn write(
+        opaque: *mut c_void,
+        bytes: *const c_char,
+        count: usize,
+    ) -> isize {
+        // SAFETY: each stream's stack cookie and callback span remain live.
+        let state = unsafe { &mut *opaque.cast::<Cookie>() };
+        state.writes += 1;
+        if state.panic_on_write {
+            state.panic_on_write = false;
+            panic!("unwind from midstream setvbuf flush");
+        }
+        state
+            .output
+            .extend_from_slice(unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), count) });
+        count as isize
+    }
+
+    unsafe extern "C-unwind" fn close(opaque: *mut c_void) -> c_int {
+        // SAFETY: fclose runs before the stack cookie goes out of scope.
+        unsafe { (*opaque.cast::<Cookie>()).closes += 1 };
+        0
+    }
+
+    type OpenCookieFn =
+        unsafe extern "C" fn(*mut c_void, *const c_char, fl::CookieIoFuncs) -> *mut File;
+    type TryLockFn = unsafe extern "C" fn(*mut File) -> c_int;
+    type UnlockFn = unsafe extern "C" fn(*mut File);
+    // SAFETY: the independently resolved GNU entry points have these exact ABIs.
+    let (open, try_lock, unlock): (OpenCookieFn, TryLockFn, UnlockFn) = unsafe {
+        (
+            dlsym_oracle::host_fn(c"fopencookie", fl::fopencookie as *const ()),
+            dlsym_oracle::host_fn(c"ftrylockfile", fl::ftrylockfile as *const ()),
+            dlsym_oracle::host_fn(c"funlockfile", fl::funlockfile as *const ()),
+        )
+    };
+    for arm in [rebuffer_arm(false), rebuffer_arm(true)] {
+        for action in [
+            "unbuffered",
+            "user",
+            "setbuf-null",
+            "setbuf-user",
+            "setbuffer-null",
+            "setbuffer-user",
+        ] {
+            let mut state = Cookie {
+                panic_on_write: false,
+                writes: 0,
+                closes: 0,
+                output: Vec::new(),
+            };
+            let mut buffer = [0u8; 8192];
+            // SAFETY: host FILE, callbacks, cookie, and optional caller buffer
+            // all remain live through the unwind, retry, and final close.
+            unsafe {
+                let f = open(
+                    (&raw mut state).cast(),
+                    c"w".as_ptr(),
+                    fl::CookieIoFuncs {
+                        write: Some(write),
+                        close: Some(close),
+                        ..Default::default()
+                    },
+                );
+                assert!(!f.is_null());
+                assert!(stdio_may_delegate_to_host_for_tests(f));
+                assert_eq!(
+                    (arm.stdio.setvbuf)(f, std::ptr::null_mut(), libc::_IOFBF, 0),
+                    0
+                );
+                assert_eq!((arm.stdio.fwrite)(b"queued".as_ptr().cast(), 1, 6, f), 6);
+                assert_eq!((arm.stdio.fpending)(f), 6);
+                assert_eq!(state.writes, 0);
+                state.panic_on_write = true;
+                let saved_hook = std::panic::take_hook();
+                std::panic::set_hook(Box::new(|_| {}));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    arm.change(f, buffer.as_mut_ptr().cast(), action)
+                }));
+                std::panic::set_hook(saved_hook);
+                assert!(result.is_err(), "{action}: callback did not unwind");
+                assert_eq!(state.writes, 1);
+
+                // Reacquiring on this same thread would hide a leaked
+                // recursive lock. A different thread must acquire it too.
+                let address = f as usize;
+                assert_eq!(
+                    std::thread::spawn(move || {
+                        let f = address as *mut File;
+                        let rc = try_lock(f);
+                        if rc == 0 {
+                            unlock(f);
+                        }
+                        rc
+                    })
+                    .join()
+                    .unwrap(),
+                    0,
+                    "{action}: FILE lock leaked during unwind"
+                );
+                assert_eq!(arm.change(f, buffer.as_mut_ptr().cast(), action), 0);
+                assert_eq!((arm.stdio.fclose)(f), 0);
+                assert_eq!(state.closes, 1);
+                assert_eq!(state.output, b"queued");
+            }
+        }
+    }
+}
+
+fn run_midstream_rebuffer_case(case: &str, mode: &str) {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "midstream_rebuffer_subprocess",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FL_STDIO_REBUFFER_CASE", case)
+        .env("FRANKENLIBC_MODE", mode)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let output = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let ran = stdout
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;"));
+            assert!(
+                status.success() && ran,
+                "{case}/{mode}: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "{case}/{mode}: rebuffering exceeded 20s: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn midstream_buffering_preserves_pending_output_and_caller_storage() {
+    for mode in ["strict", "hardened"] {
+        run_midstream_rebuffer_case("output", mode);
+    }
+}
+
+#[test]
+fn midstream_buffering_preserves_unread_input_and_logical_offset() {
+    for mode in ["strict", "hardened"] {
+        run_midstream_rebuffer_case("input", mode);
+    }
+}
+
+#[test]
+fn midstream_host_buffering_propagates_flush_errors() {
+    for mode in ["strict", "hardened"] {
+        run_midstream_rebuffer_case("error", mode);
+    }
+}
+
+#[test]
+fn midstream_host_buffering_unwinds_cookie_callbacks() {
+    for mode in ["strict", "hardened"] {
+        run_midstream_rebuffer_case("unwind", mode);
+    }
+}
+
+#[test]
+#[ignore = "invoked in isolated strict/hardened subprocesses by the buffering gates"]
+fn midstream_rebuffer_subprocess() {
+    let case = std::env::var("FL_STDIO_REBUFFER_CASE").unwrap();
+    if case == "unwind" {
+        host_rebuffer_callback_unwind();
+        return;
+    }
+    let reference = rebuffer_arm(false);
+    let candidate = rebuffer_arm(true);
+    for action in REBUFFER_ACTIONS {
+        let expected = midstream_rebuffer(&reference, reference.stdio.fopen, true, &case, action);
+        let foreign = midstream_rebuffer(&candidate, reference.stdio.fopen, true, &case, action);
+        assert_eq!(
+            foreign, expected,
+            "{case}/{action}: host FILE through candidate"
+        );
+        if case != "error" {
+            let native = midstream_rebuffer(&candidate, candidate.stdio.fopen, false, &case, action);
+            assert_eq!(native, expected, "{case}/{action}: native FILE");
+        }
+    }
+}
+
 // Global stream flushing and stdout reassignment must run in subprocesses:
 // libtest's parallel tests and capture streams are otherwise part of the input.
 // The parent deadline also makes a FILE/cell lock-order regression fail boundedly.
