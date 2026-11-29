@@ -1722,17 +1722,17 @@ fn hardened_fwrite_admits_tracked_source_before_dispatch() {
             .env("FRANKENLIBC_MODE", "hardened")
             .output()
             .expect("run isolated hardened fwrite contract");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let child_stdout = String::from_utf8_lossy(&output.stdout);
+        let child_stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
-            "hardened fwrite child failed:\nstdout={stdout}\nstderr={stderr}"
+            "hardened fwrite child failed:\nstdout={child_stdout}\nstderr={child_stderr}"
         );
         assert!(
-            stdout
+            child_stdout
                 .lines()
                 .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
-            "hardened fwrite child did not execute its exact test:\n{stdout}\n{stderr}"
+            "hardened fwrite child did not execute its exact test:\n{child_stdout}\n{child_stderr}"
         );
         return;
     }
@@ -1875,6 +1875,280 @@ fn fwrite_rejects_unrepresentable_spans_before_reading() {
         assert_eq!(unsafe { ferror(stream) }, 0);
     }
     assert_eq!(unsafe { fclose(stream) }, 0);
+}
+
+fn fread_bounds_in_fresh_modes(test: &str) -> bool {
+    const CHILD: &str = "FRANKENLIBC_FREAD_BOUNDS_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return false;
+    }
+    for mode in ["strict", "hardened"] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, test)
+            .env("FRANKENLIBC_MODE", mode)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run isolated fread contract");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut timed_out = false;
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                timed_out = true;
+                let _ = child.kill();
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        let child_stdout = String::from_utf8_lossy(&output.stdout);
+        let child_stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !timed_out && output.status.success() && child_stdout.contains("1 passed;"),
+            "{test}/{mode}: timeout={timed_out} status={}\n{child_stdout}\n{child_stderr}",
+            output.status
+        );
+    }
+    true
+}
+
+#[test]
+fn fread_admits_tracked_destination_before_dispatch() {
+    if fread_bounds_in_fresh_modes("fread_admits_tracked_destination_before_dispatch") {
+        return;
+    }
+    signal_runtime_ready_for_tests();
+    let hardened = std::env::var("FRANKENLIBC_MODE").unwrap() == "hardened";
+    type Reader = unsafe extern "C-unwind" fn(*mut c_void, usize, usize, *mut c_void) -> usize;
+    let readers: [(&str, Reader); 3] = [
+        ("fread", fread),
+        ("fread_unlocked", fread_unlocked),
+        ("_IO_fread", _IO_fread),
+    ];
+    assert_ne!(libc::fread as usize, fread as usize, "distinct GNU oracle");
+    let policy = frankenlibc_membrane::heal::global_healing_policy();
+    let destination = unsafe { frankenlibc_abi::malloc_abi::malloc(13).cast::<u8>() };
+    assert!(!destination.is_null());
+    assert_eq!(
+        frankenlibc_abi::malloc_abi::known_remaining_for_tests(destination as usize),
+        Some(13),
+        "the regression requires the allocator's exact live destination extent"
+    );
+    for (name, read) in readers {
+        for backing in 0..5 {
+            for warm in [false, true] {
+                let mut input: Vec<u8> = (0..=255).collect();
+                let mut reference_input = input.clone();
+                let mut cookie = CookieState {
+                    data: input.clone(),
+                    ..CookieState::default()
+                };
+                // Host descriptor/memory, native descriptor/fixed memory,
+                // and a real callback stream share one public read contract.
+                // Descriptor payloads are prepared without any stdio read,
+                // so the cold cases have not populated the native caches.
+                let stream = unsafe {
+                    match backing {
+                        0 | 2 => {
+                            let fd =
+                                libc::memfd_create(c"fread-admission".as_ptr(), libc::MFD_CLOEXEC);
+                            assert!(fd >= 0);
+                            assert_eq!(libc::write(fd, input.as_ptr().cast(), input.len()), 256);
+                            assert_eq!(libc::lseek(fd, 0, libc::SEEK_SET), 0);
+                            if backing == 0 {
+                                libc::fdopen(fd, c"r".as_ptr()).cast()
+                            } else {
+                                fdopen(fd, c"r".as_ptr())
+                            }
+                        }
+                        1 => libc::fmemopen(
+                            input.as_mut_ptr().cast(),
+                            input.len(),
+                            c"r".as_ptr(),
+                        )
+                        .cast(),
+                        3 => fmemopen(input.as_mut_ptr().cast(), input.len(), c"r".as_ptr()),
+                        _ => fopencookie(
+                            (&mut cookie as *mut CookieState).cast(),
+                            c"r".as_ptr(),
+                            CookieIoFuncs {
+                                read: Some(cookie_read),
+                                seek: Some(cookie_seek),
+                                close: Some(cookie_close),
+                                ..CookieIoFuncs::default()
+                            },
+                        ),
+                    }
+                };
+                assert!(!stream.is_null(), "{name}: backing={backing}");
+                assert_eq!(
+                    frankenlibc_abi::stdio_abi::stdio_may_delegate_to_host_for_tests(stream),
+                    backing < 2,
+                    "the test must exercise its declared FILE provider"
+                );
+                // Only valid, admitted reads reach the independent GNU
+                // reference. Oversized requests are the hardened policy probe.
+                let reference = unsafe {
+                    libc::fmemopen(
+                        reference_input.as_mut_ptr().cast(),
+                        reference_input.len(),
+                        c"r".as_ptr(),
+                    )
+                };
+                assert!(!reference.is_null());
+                if warm {
+                    assert_eq!(unsafe { fgetc(stream) }, unsafe { libc::fgetc(reference) });
+                }
+                for (offset, size, requested, admitted) in
+                    [(0, 1, 18, 13), (3, 4, 4, 2), (11, 4, 1, 0), (1, 3, 4, 4)]
+                {
+                    // SAFETY: only the 13 live destination bytes are reset or
+                    // inspected. An original faulty host route can overwrite
+                    // the allocator canary; the isolated test fails on its
+                    // returned count before reusing or freeing that allocation.
+                    unsafe { std::ptr::write_bytes(destination, 0xa5, 13) };
+                    let mut expected = [0xa5_u8; 13];
+                    let ptr = unsafe { destination.add(offset) };
+                    assert_eq!(
+                        frankenlibc_abi::malloc_abi::known_remaining_for_tests(ptr as usize),
+                        Some(13 - offset)
+                    );
+                    let before = policy.size_clamps.load(Ordering::Relaxed);
+                    let count = if hardened { requested } else { admitted };
+                    let actual = unsafe { read(ptr.cast(), size, count, stream) };
+                    let wanted = unsafe {
+                        libc::fread(
+                            expected.as_mut_ptr().add(offset).cast(),
+                            size,
+                            admitted,
+                            reference,
+                        )
+                    };
+                    assert_eq!(
+                        actual, wanted,
+                        "{name}: backing={backing}, warm={warm}, offset={offset}"
+                    );
+                    assert_eq!(wanted, admitted);
+                    assert_eq!(
+                        unsafe { std::slice::from_raw_parts(destination, 13) },
+                        expected
+                    );
+                    assert_eq!(unsafe { ferror(stream) }, unsafe { libc::ferror(reference) });
+                    assert_eq!(unsafe { feof(stream) }, unsafe { libc::feof(reference) });
+                    assert_eq!(unsafe { ftell(stream) }, unsafe { libc::ftell(reference) });
+                    // This catches consuming an incomplete final element even
+                    // when the returned item count accidentally looks correct.
+                    assert_eq!(unsafe { fgetc(stream) }, unsafe { libc::fgetc(reference) });
+                    if hardened && requested > admitted {
+                        assert!(policy.size_clamps.load(Ordering::Relaxed) > before);
+                    } else {
+                        assert_eq!(policy.size_clamps.load(Ordering::Relaxed), before);
+                    }
+                }
+                // EOF may return a complete element plus a partial element.
+                // A valid request still preserves those bytes and GNU status.
+                assert_eq!(unsafe { fseek(stream, -5, libc::SEEK_END) }, 0);
+                assert_eq!(unsafe { libc::fseek(reference, -5, libc::SEEK_END) }, 0);
+                unsafe { std::ptr::write_bytes(destination, 0xa5, 13) };
+                let mut expected = [0xa5_u8; 13];
+                assert_eq!(unsafe { read(destination.cast(), 4, 3, stream) }, 1);
+                assert_eq!(
+                    unsafe { libc::fread(expected.as_mut_ptr().cast(), 4, 3, reference) },
+                    1
+                );
+                assert_eq!(
+                    unsafe { std::slice::from_raw_parts(destination, 13) },
+                    expected
+                );
+                assert_ne!(unsafe { feof(stream) }, 0);
+                assert_ne!(unsafe { libc::feof(reference) }, 0);
+                assert_eq!(unsafe { ferror(stream) }, 0);
+                assert_eq!(unsafe { fclose(stream) }, 0);
+                assert_eq!(unsafe { libc::fclose(reference) }, 0);
+                if backing == 4 {
+                    assert!(cookie.closed);
+                }
+            }
+        }
+    }
+    unsafe { frankenlibc_abi::malloc_abi::free(destination.cast()) };
+}
+
+#[test]
+fn fread_rejects_unrepresentable_spans_before_consuming() {
+    if fread_bounds_in_fresh_modes("fread_rejects_unrepresentable_spans_before_consuming") {
+        return;
+    }
+    signal_runtime_ready_for_tests();
+    type Reader = unsafe extern "C-unwind" fn(*mut c_void, usize, usize, *mut c_void) -> usize;
+    let readers: [(&str, Reader); 3] = [
+        ("fread", fread),
+        ("fread_unlocked", fread_unlocked),
+        ("_IO_fread", _IO_fread),
+    ];
+    for (name, read) in readers {
+        for host in [false, true] {
+            // A finite input keeps the pre-fix failure bounded; the initial
+            // oversized-length probe can read five bytes into our 16-byte
+            // storage, then fails on the incorrect nonzero result.
+            let mut input = *b"input";
+            let stream = unsafe {
+                if host {
+                    libc::fmemopen(input.as_mut_ptr().cast(), input.len(), c"r".as_ptr()).cast()
+                } else {
+                    fmemopen(input.as_mut_ptr().cast(), input.len(), c"r".as_ptr())
+                }
+            };
+            assert!(!stream.is_null());
+            assert_eq!(
+                frankenlibc_abi::stdio_abi::stdio_may_delegate_to_host_for_tests(stream),
+                host
+            );
+            let mut destination = [0x5a_u8; 16];
+            for (pointer, size, count) in [
+                (destination.as_mut_ptr().cast::<c_void>(), usize::MAX, 2),
+                (
+                    destination.as_mut_ptr().cast::<c_void>(),
+                    1,
+                    isize::MAX as usize + 1,
+                ),
+                ((usize::MAX - 1) as *mut c_void, 1, 4),
+            ] {
+                unsafe { *frankenlibc_abi::errno_abi::__errno_location() = 0 };
+                assert_eq!(
+                    unsafe { read(pointer, size, count, stream) },
+                    0,
+                    "{name}: host={host}"
+                );
+                assert_eq!(
+                    unsafe { *frankenlibc_abi::errno_abi::__errno_location() },
+                    libc::EOVERFLOW
+                );
+                assert_eq!(destination, [0x5a; 16]);
+                assert_eq!(unsafe { ftell(stream) }, 0);
+                assert_eq!(unsafe { ferror(stream) }, 0);
+                assert_eq!(unsafe { feof(stream) }, 0);
+            }
+            for (size, count) in [(0, usize::MAX), (usize::MAX, 0)] {
+                unsafe { *frankenlibc_abi::errno_abi::__errno_location() = libc::ENOENT };
+                assert_eq!(
+                    unsafe { read(destination.as_mut_ptr().cast(), size, count, stream) },
+                    0
+                );
+                assert_eq!(
+                    unsafe { *frankenlibc_abi::errno_abi::__errno_location() },
+                    libc::ENOENT
+                );
+                assert_eq!(destination, [0x5a; 16]);
+                assert_eq!(unsafe { ftell(stream) }, 0);
+                assert_eq!(unsafe { ferror(stream) }, 0);
+                assert_eq!(unsafe { feof(stream) }, 0);
+            }
+            assert_eq!(unsafe { fgetc(stream) }, c_int::from(b'i'));
+            assert_eq!(unsafe { fclose(stream) }, 0);
+        }
+    }
 }
 
 #[test]

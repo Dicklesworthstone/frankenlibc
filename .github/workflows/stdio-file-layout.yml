@@ -105,7 +105,7 @@ jobs:
             cargo test -p frankenlibc-abi "${features[@]}" \
               --test conformance_diff_scanf_malloc legacy_ -- --test-threads=1
           done
-      - name: Admit fwrite source bounds before cached or delegated writes
+      - name: Admit fread and fwrite bounds before cached or delegated I/O
         env:
           CACHE: ${{ matrix.cache }}
         run: |
@@ -117,6 +117,8 @@ jobs:
           fi
           for regression in hardened_fwrite_admits_tracked_source_before_dispatch \
               fwrite_rejects_unrepresentable_spans_before_reading \
+              fread_admits_tracked_destination_before_dispatch \
+              fread_rejects_unrepresentable_spans_before_consuming \
               strict_hot_stdio_writes_skip_runtime_policy_gate; do
             log="artifacts/stdio-regressions/$regression.log"
             FRANKENLIBC_MODE=strict cargo test -p frankenlibc-abi "${features[@]}" \

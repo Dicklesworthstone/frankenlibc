@@ -7805,13 +7805,46 @@ pub(crate) unsafe fn fread_unlocked_for_caller(
     stream: *mut c_void,
     caller: usize,
 ) -> usize {
-    let Some(total) = size.checked_mul(nmemb) else {
+    let Some(requested) = size.checked_mul(nmemb) else {
         unsafe { set_abi_errno(errno::EOVERFLOW) };
         return 0;
     };
-    if ptr.is_null() || total == 0 {
+    if ptr.is_null() || requested == 0 {
         return 0;
     }
+    if requested > isize::MAX as usize || (ptr as usize).checked_add(requested).is_none() {
+        // Reject unrepresentable destinations before accessing memory or
+        // consuming input, including when a host FILE owns the read buffer.
+        unsafe { set_abi_errno(errno::EOVERFLOW) };
+        return 0;
+    }
+
+    let hardened =
+        !runtime_policy::bootstrap_passthrough_active() && runtime_policy::mode().heals_enabled();
+    // Admission belongs to this read, not to an enclosing caller's cached
+    // certificate. A FILE cache proves nothing about the destination extent.
+    let _trace_scope = hardened.then(|| runtime_policy::entrypoint_scope("fread"));
+    let total = if hardened
+        && let Some(bound) = known_remaining(ptr as usize)
+        && requested > bound
+    {
+        // Admit whole elements only: consuming a partial element would lose
+        // input even though it could not contribute to the returned count.
+        let clamped = (bound / size) * size;
+        global_healing_policy().record(
+            "stdio",
+            "fread",
+            &HealingAction::ClampSize { requested, clamped },
+            RepairLogContext::new(0, Some(ptr as usize)),
+        );
+        clamped
+    } else {
+        requested
+    };
+    if total == 0 {
+        return 0;
+    }
+    let nmemb = total / size;
 
     // Single-threaded inline fast path: fill the whole request from the cached fd stream's
     // buffer if it's all there (skip membrane + lock + lookup + host check). Pointer-keyed
@@ -7856,8 +7889,7 @@ pub(crate) unsafe fn fread_unlocked_for_caller(
         }
         return rc;
     }
-    let (safety_mode, decision) =
-        runtime_policy::decide(ApiFamily::Stdio, id, total, true, false, 0);
+    let (_, decision) = runtime_policy::decide(ApiFamily::Stdio, id, total, true, false, 0);
     if matches!(decision.action, MembraneAction::Deny) {
         runtime_policy::observe(
             ApiFamily::Stdio,
@@ -7867,37 +7899,8 @@ pub(crate) unsafe fn fread_unlocked_for_caller(
         );
         return 0;
     }
-    let mut total = total;
-    if repair_enabled(safety_mode.heals_enabled(), decision.action)
-        && let Some(bound) = known_remaining(ptr as usize)
-        && total > bound
-    {
-        let clamped = (bound / size) * size;
-        global_healing_policy().record(
-            "stdio",
-            "fread",
-            &HealingAction::ClampSize {
-                requested: total,
-                clamped,
-            },
-            RepairLogContext::new(0, Some(ptr as usize)),
-        );
-        if clamped == 0 {
-            runtime_policy::observe(
-                ApiFamily::Stdio,
-                decision.profile,
-                runtime_policy::scaled_cost(15, total),
-                true,
-            );
-            return 0;
-        }
-        total = clamped;
-    }
-    let max_addr_span = usize::MAX - (ptr as usize);
-    total = total.min(isize::MAX as usize).min(max_addr_span);
-    if total == 0 {
-        return 0;
-    }
+    // SAFETY: representability and tracked allocation bounds were admitted
+    // before every cache and host path; the remaining range is caller-owned.
     let dst = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, total) };
 
     // Read-only fmemopen uses the shared refill-aware cursor. Cache it by FILE*
