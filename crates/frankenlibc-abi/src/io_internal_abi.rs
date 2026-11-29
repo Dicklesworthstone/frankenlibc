@@ -5397,13 +5397,27 @@ pub unsafe extern "C" fn _IO_wdefault_xsputn(
     written
 }
 
-/// `_IO_wdo_write` — flush wide write buffer to fd.
+/// `_IO_wdo_write` — encode and write a counted wide-character sequence.
 ///
-/// Native: returns -1 since wide buffer flushing at vtable level
-/// requires internal wide-to-narrow conversion state we do not maintain.
+/// Use the FILE's bound codec and descriptor write path. Successful writes
+/// synchronize its pending output; failures retain the previous pending queue
+/// while accounting for bytes the descriptor already accepted.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _IO_wdo_write(_fp: *mut c_void, _buf: *const c_void, _n: usize) -> c_int {
-    -1 // wide write not supported at vtable level
+pub unsafe extern "C-unwind" fn _IO_wdo_write(
+    fp: *mut c_void,
+    buf: *const c_void,
+    n: usize,
+) -> c_int {
+    // SAFETY: the caller supplies a live FILE and n readable wchar_t values.
+    // The shared boundary validates the span before converting or dispatching.
+    unsafe {
+        stdio_abi::direct_wide_write_for_caller(
+            fp,
+            buf.cast::<u32>(),
+            n,
+            core::intrinsics::return_address() as usize,
+        )
+    }
 }
 
 /// `_IO_wdoallocbuf` — allocate wide FILE internal buffer.

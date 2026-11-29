@@ -1349,6 +1349,45 @@ impl StdioStream {
         result
     }
 
+    /// Encode a caller-owned wide output batch without changing the FILE's
+    /// queued characters. GNU's direct wide writer consumes a separate span:
+    /// failed descriptor output must retain the original pending FILE buffer,
+    /// not replace it with that span. Share its conversion and transliteration
+    /// rules with ordinary buffered flushing.
+    pub fn encode_direct_wide_output(
+        &self,
+        data: &[u32],
+        utf8_transliteration: bool,
+        byte_limit: usize,
+        output: &mut Vec<u8>,
+    ) -> Result<usize, i32> {
+        output.clear();
+        let codec = self
+            .wide_codec
+            .unwrap_or(crate::iconv::MultibyteCodec::Ascii);
+        for (index, &value) in data.iter().enumerate() {
+            let previous = output.len();
+            if let Err(error) =
+                WideOutputBuffer::append_character(output, codec, value, utf8_transliteration)
+            {
+                // Retain complete earlier characters for the direct writer,
+                // but never publish a partly encoded replacement character.
+                output.truncate(previous);
+                return Err(error);
+            }
+            if output.len() > byte_limit && previous != 0 {
+                output.truncate(previous);
+                return Ok(index);
+            }
+            if output.len() >= byte_limit.max(1) {
+                // A single character wider than the byte buffer still needs
+                // one complete conversion, never a zero-progress retry loop.
+                return Ok(index + 1);
+            }
+        }
+        Ok(data.len())
+    }
+
     /// Remaining external bytes of the staged wide batch. The stream owns this
     /// slice across cancellable writes, including partially written characters.
     #[must_use]

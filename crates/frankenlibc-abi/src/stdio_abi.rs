@@ -4164,6 +4164,155 @@ pub(crate) fn with_wide_fd_write_unlocked(
     Some(write(&mut destination))
 }
 
+/// GNU's low-level wide writer converts the supplied span immediately. It
+/// does not append to, or first flush, the FILE's pending wide characters.
+/// Complete success resets those windows (including a zero-length request);
+/// an error leaves the pre-existing pending characters available for retry.
+/// Foreign FILEs retain their provider's codec and private buffer machinery.
+pub(crate) unsafe fn direct_wide_write_for_caller(
+    stream: *mut c_void,
+    data: *const u32,
+    count: usize,
+    caller: usize,
+) -> c_int {
+    // SAFETY: errno is the calling thread's live ABI cell.
+    let entry_errno = unsafe { *crate::errno_abi::__errno_location() };
+    let Some(bytes) = count.checked_mul(std::mem::size_of::<u32>()) else {
+        unsafe { set_abi_errno(errno::EOVERFLOW) };
+        return libc::EOF;
+    };
+    if (data as usize).checked_add(bytes).is_none() {
+        unsafe { set_abi_errno(errno::EOVERFLOW) };
+        return libc::EOF;
+    }
+    if stream.is_null() || (count != 0 && data.is_null()) || bytes > isize::MAX as usize {
+        unsafe { set_abi_errno(errno::EINVAL) };
+        return libc::EOF;
+    }
+    if count != 0 && known_remaining(data as usize).is_some_and(|remaining| bytes > remaining) {
+        unsafe { set_abi_errno(errno::EFAULT) };
+        return libc::EOF;
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        static HOST_WDO_WRITE: OnceLock<usize> = OnceLock::new();
+        // SAFETY: ownership is checked before the matching provider operation;
+        // the caller's initialized wchar_t span remains live throughout it.
+        if let Some(result) = unsafe {
+            crate::wchar_abi::try_host_wide_io(
+                stream,
+                &HOST_WDO_WRITE,
+                "_IO_wdo_write",
+                libc::EOF,
+                |address| {
+                    let write: unsafe extern "C-unwind" fn(*mut c_void, *const u32, usize) -> c_int =
+                        std::mem::transmute(address);
+                    write(stream, data, count)
+                },
+            )
+        } {
+            return result;
+        }
+    }
+    // SAFETY: the caller supplies a live native FILE. This recursive guard is
+    // compatible with libio callers that already hold its ordinary FILE lock.
+    let _file_lock = unsafe { StdioLockGuard::acquire(stream) };
+    let Some(cell) = stream_cell(canonical_stream_id(stream)) else {
+        unsafe { set_abi_errno(errno::EBADF) };
+        return libc::EOF;
+    };
+    let mut destination = cell.lock();
+    if destination.is_mem_backed() || destination.effective_orientation() <= 0 {
+        unsafe { set_abi_errno(errno::EINVAL) };
+        return libc::EOF;
+    }
+    let (_, decision) =
+        runtime_policy::decide(ApiFamily::Stdio, stream as usize, bytes, true, false, 0);
+    if matches!(decision.action, MembraneAction::Deny) {
+        unsafe { set_abi_errno(errno::EACCES) };
+        return libc::EOF;
+    }
+
+    let caller = stream_io_caller(&destination, caller);
+    let mut converted = Vec::new();
+    let mut accepted = 0;
+    let mut success = true;
+    while accepted < count {
+        // Use the FILE's byte-buffer bound, not an arbitrary wchar count:
+        // syscall batching affects observable partial writes on nonblocking
+        // descriptors. A complete conversion never crosses batches.
+        let byte_limit = destination.buffer_capacity().max(1);
+        // SAFETY: the ABI caller supplies count initialized wchar_t elements;
+        // multiplication and any known allocation bounds were checked above.
+        let input = unsafe { std::slice::from_raw_parts(data.add(accepted), count - accepted) };
+        let utf8 = matches!(
+            crate::locale_abi::active_charset(),
+            crate::locale_abi::Charset::Utf8
+        );
+        let (chunk, conversion_error) =
+            match destination.encode_direct_wide_output(input, utf8, byte_limit, &mut converted) {
+                Ok(chunk) => (chunk, None),
+                Err(error) => (0, Some(error)),
+            };
+        let mut written = 0;
+        while written < converted.len() {
+            // SAFETY: the bounded conversion batch and both stream locks
+            // remain live across this cancellation-aware descriptor write.
+            let result = unsafe {
+                stream_write_fd(
+                    caller,
+                    destination.fd(),
+                    converted[written..].as_ptr().cast(),
+                    converted.len() - written,
+                )
+            };
+            if result <= 0 {
+                destination.set_error();
+                if result == 0 {
+                    unsafe { set_abi_errno(errno::EIO) };
+                }
+                success = false;
+                break;
+            }
+            written += result as usize;
+            let offset = destination.offset().saturating_add(result as i64);
+            destination.set_offset(offset);
+        }
+        if !success {
+            break;
+        }
+        if let Some(error) = conversion_error {
+            // Complete converted characters reach the descriptor before the
+            // encoding error. A descriptor failure above takes precedence.
+            destination.set_error();
+            unsafe { set_abi_errno(error) };
+            success = false;
+            break;
+        }
+        accepted += chunk;
+    }
+    if success {
+        destination.purge();
+        if count != 0
+            && destination.is_appending()
+            && destination.fd() >= 0
+            && let Ok(position) = raw_syscall::sys_lseek(destination.fd(), 0, libc::SEEK_CUR)
+        {
+            destination.set_offset(position);
+        }
+        // SAFETY: successful conversion and output preserve the entry errno,
+        // including zero-length requests which perform no descriptor I/O.
+        unsafe { set_abi_errno(entry_errno) };
+    }
+    runtime_policy::observe(
+        ApiFamily::Stdio,
+        decision.profile,
+        runtime_policy::scaled_cost(8, count),
+        !success,
+    );
+    if success { 0 } else { libc::EOF }
+}
+
 /// Admit wchar_t values without converting them. Overflow and unbuffered
 /// writes convert immediately; line-buffered frontends finish their complete
 /// operation separately so fputws/fwprintf flush the suffix after a newline.

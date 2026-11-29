@@ -7285,7 +7285,7 @@ unsafe fn swprintf_direct_wide_string(
 // not a valid implementation of wide I/O. Resolve the matching wide operation
 // only for a foreign handle, before taking any native FILE lock.
 #[cfg(not(feature = "standalone"))]
-unsafe fn try_host_wide_io<R>(
+pub(crate) unsafe fn try_host_wide_io<R>(
     stream: *mut c_void,
     slot: &OnceLock<usize>,
     symbol: &'static str,

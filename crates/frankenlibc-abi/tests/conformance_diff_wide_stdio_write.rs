@@ -24,6 +24,7 @@ struct HostWideApi {
     putwc_unlocked: unsafe extern "C" fn(u32, *mut c_void) -> u32,
     putws: unsafe extern "C" fn(*const i32, *mut c_void) -> c_int,
     putws_unlocked: unsafe extern "C" fn(*const i32, *mut c_void) -> c_int,
+    direct_write: unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> c_int,
     format: unsafe extern "C" fn(*mut c_void, *const i32, ...) -> c_int,
     orient: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
     set_buffer: unsafe extern "C" fn(*mut c_void, *mut c_char, c_int, usize) -> c_int,
@@ -69,6 +70,10 @@ fn host_api() -> &'static HostWideApi {
                 putws_unlocked: dlsym_oracle::host_fn(
                     c"fputws_unlocked",
                     flw::fputws_unlocked as *const (),
+                ),
+                direct_write: dlsym_oracle::host_fn(
+                    c"_IO_wdo_write",
+                    frankenlibc_abi::io_internal_abi::_IO_wdo_write as *const (),
                 ),
                 format: dlsym_oracle::host_fn(c"fwprintf", flw::fwprintf as *const ()),
                 orient: dlsym_oracle::host_fn(
@@ -712,6 +717,29 @@ impl BufferedWideOutput {
         self.observe(returns, errno)
     }
 
+    fn direct_write(&mut self, units: &[i32], through_native: bool) -> BufferedWideObservation {
+        let host_call = self.host && !through_native;
+        // SAFETY: the selected operation receives a live wide FILE and the
+        // complete initialized element span. Empty writes deliberately use
+        // NULL, exercising the no-input-read contract.
+        let result = unsafe {
+            *wide_write_errno(host_call) = 731;
+            let data = if units.is_empty() {
+                std::ptr::null()
+            } else {
+                units.as_ptr().cast()
+            };
+            if host_call {
+                (host_api().direct_write)(self.stream, data, units.len())
+            } else {
+                frankenlibc_abi::io_internal_abi::_IO_wdo_write(self.stream, data, units.len())
+            }
+        };
+        // SAFETY: capture errno before querying FILE state or observing bytes.
+        let errno = unsafe { *wide_write_errno(host_call) };
+        self.observe(vec![i64::from(result)], errno)
+    }
+
     fn finish(&mut self, operation: WideOutputFinish) -> BufferedWideObservation {
         // SAFETY: every operation uses this provider's still-live FILE; Close
         // transfers ownership once and nulls the handle before observation.
@@ -782,6 +810,183 @@ impl Drop for BufferedWideOutput {
         if !self.stream.is_null() {
             close(self.stream, self.host);
         }
+    }
+}
+
+#[test]
+fn internal_wide_direct_output_matches_glibc() {
+    if isolated_wide_write_test("internal_wide_direct_output_matches_glibc") {
+        return;
+    }
+    // Embedded NUL is data, invalid scalar values use the FILE's GNU
+    // transliteration, and a later LC_CTYPE change does not replace its codec.
+    let units = [0x41, 0, 0x20ac, 0x0301, 0xd800, 0x5a].repeat(100);
+    for (initial, conversion, mode) in [
+        ("C.UTF-8", "C", "w+"),
+        ("C", "C.UTF-8", "w+"),
+        ("C", "C.UTF-8", "w+,ccs=ASCII"),
+        ("C", "C", "w+,ccs=ISO-8859-1"),
+        ("C", "C.UTF-8", "w+,ccs=IBM1047"),
+    ] {
+        for buffering in [libc::_IOFBF, libc::_IOLBF, libc::_IONBF] {
+            for size in [16, 4096] {
+                let run = |host, through_native| {
+                    wide_write_locale(initial, host);
+                    let mut output = BufferedWideOutput::new(mode, buffering, size, host);
+                    let prefix = output.write(&[0x50], WideWriter::Character);
+                    wide_write_locale(conversion, host);
+                    let direct = output.direct_write(&units, through_native);
+                    assert_eq!(direct.returns, [0]);
+                    assert_eq!(direct.errno, 731);
+                    assert_eq!(direct.error, Some(false));
+                    assert_eq!(direct.pending, Some(0));
+                    assert!(!direct.bytes.is_empty(), "direct output must reach the fd");
+                    let position = output.tell();
+                    let flushed = output.finish(WideOutputFinish::Flush);
+                    assert_eq!(
+                        flushed.bytes, direct.bytes,
+                        "old pending output must not replay"
+                    );
+                    (prefix, direct, position, flushed)
+                };
+                let expected = run(true, false);
+                assert_eq!(
+                    run(false, false),
+                    expected,
+                    "native {initial}/{conversion}, {mode}, buffering={buffering}, size={size}"
+                );
+                assert_eq!(
+                    run(true, true),
+                    expected,
+                    "foreign FILE {initial}/{conversion}, {mode}, buffering={buffering}, size={size}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn internal_wide_direct_error_preserves_only_original_pending_output() {
+    if isolated_wide_write_test("internal_wide_direct_error_preserves_only_original_pending_output") {
+        return;
+    }
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    for empty in [false, true] {
+        let run = |host, through_native| {
+            wide_write_locale("C.UTF-8", host);
+            let mut output = BufferedWideOutput::new("w+", libc::_IOFBF, 4096, host);
+            let prefix = output.write(&[0x50], WideWriter::Character);
+            assert_eq!(prefix.pending, Some(1));
+            output.redirect(full.as_raw_fd());
+            let direct = output.direct_write(
+                if empty { &[] } else { &[0x41, 0x20ac] },
+                through_native,
+            );
+            assert_eq!(direct.returns, [if empty { 0 } else { -1 }]);
+            assert_eq!(direct.errno, if empty { 731 } else { libc::ENOSPC });
+            assert_eq!(direct.error, Some(!empty));
+            assert_eq!(direct.pending, Some(usize::from(!empty)));
+            output.redirect(output.file.as_raw_fd());
+            let recovered = output.finish(WideOutputFinish::Flush);
+            assert_eq!(recovered.returns, [0]);
+            assert_eq!(recovered.bytes, if empty { &b""[..] } else { &b"P"[..] });
+            assert_eq!(recovered.pending, Some(0));
+            (direct, recovered)
+        };
+        let expected = run(true, false);
+        assert_eq!(run(false, false), expected, "native empty={empty}");
+        assert_eq!(run(true, true), expected, "foreign FILE empty={empty}");
+    }
+
+    // E13B has digits but cannot encode the fallback '?'. An unrepresentable
+    // letter therefore reaches EILSEQ after two complete converted digits.
+    for size in [1, 16, 4096] {
+        let run = |host, through_native| {
+            wide_write_locale("C", host);
+            let mut output = BufferedWideOutput::new("w+,ccs=E13B", libc::_IOFBF, size, host);
+            let prefix = output.write(&[0x39], WideWriter::Character);
+            assert_eq!(prefix.pending, Some(1));
+            let direct = output.direct_write(&[0x31, 0x32, 0x41, 0x33], through_native);
+            assert_eq!(direct.returns, [-1]);
+            assert_eq!(direct.errno, libc::EILSEQ);
+            assert_eq!(
+                direct.bytes, b"12",
+                "valid conversion prefix must be visible"
+            );
+            let recovered = output.finish(WideOutputFinish::Flush);
+            assert_eq!(recovered.returns, [0]);
+            // Compare error flags, pending characters, and recovery bytes
+            // against the same host operation, including conversion failure.
+            (direct, recovered)
+        };
+        let expected = run(true, false);
+        assert_eq!(
+            run(false, false),
+            expected,
+            "native EILSEQ byte buffer size={size}"
+        );
+        assert_eq!(
+            run(true, true),
+            expected,
+            "foreign FILE EILSEQ byte buffer size={size}"
+        );
+    }
+}
+
+#[test]
+fn internal_wide_direct_partial_writes_match_glibc() {
+    if isolated_wide_write_test("internal_wide_direct_partial_writes_match_glibc") {
+        return;
+    }
+    for size in [1, 16, 128, 256, 4096, 32768] {
+        let run = |host, through_native| {
+            let mut descriptors = [-1; 2];
+            // SAFETY: successful pipe2 initializes two descriptors, each
+            // transferred into one owning File below.
+            assert_eq!(
+                unsafe {
+                    libc::pipe2(descriptors.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC)
+                },
+                0
+            );
+            let mut reader = unsafe { std::fs::File::from_raw_fd(descriptors[0]) };
+            let mut writer = unsafe { std::fs::File::from_raw_fd(descriptors[1]) };
+            // SAFETY: this is a live Linux pipe's capacity query.
+            let capacity = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETPIPE_SZ) };
+            assert!(capacity >= 8192);
+            let filler = vec![b'x'; capacity as usize - 4096];
+            writer.write_all(&filler).unwrap();
+            wide_write_locale("C", host);
+            let mut output = BufferedWideOutput::new("w+,ccs=ASCII", libc::_IOFBF, size, host);
+            let prefix = output.write(&[0x50], WideWriter::Character);
+            assert_eq!(prefix.pending, Some(1));
+            output.redirect(writer.as_raw_fd());
+            // EUR expands to three bytes. The configured byte buffer affects
+            // which complete conversions reach the nonblocking descriptor.
+            let direct = output.direct_write(&vec![0x20ac; 2048], through_native);
+            assert_eq!(direct.returns, [-1]);
+            assert_eq!(direct.errno, libc::EAGAIN);
+            assert_eq!(direct.error, Some(true));
+            assert_eq!(direct.pending, Some(1));
+            let bytes = drain_wide_output_pipe(&mut reader);
+            assert_eq!(&bytes[..filler.len()], filler);
+            let payload = bytes[filler.len()..].to_vec();
+            assert!(!payload.is_empty());
+            assert_eq!(payload, b"EUR".repeat(2048)[..payload.len()]);
+            output.redirect(output.file.as_raw_fd());
+            let recovered = output.finish(WideOutputFinish::Flush);
+            assert_eq!(
+                recovered.bytes, b"P",
+                "submitted input must not enter pending FILE state"
+            );
+            (direct, payload, recovered)
+        };
+        let expected = run(true, false);
+        assert_eq!(run(false, false), expected, "native byte buffer size={size}");
+        assert_eq!(run(true, true), expected, "foreign FILE byte buffer size={size}");
     }
 }
 
