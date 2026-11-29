@@ -867,7 +867,8 @@ fn internal_wide_direct_output_matches_glibc() {
 
 #[test]
 fn internal_wide_direct_error_preserves_only_original_pending_output() {
-    if isolated_wide_write_test("internal_wide_direct_error_preserves_only_original_pending_output") {
+    if isolated_wide_write_test("internal_wide_direct_error_preserves_only_original_pending_output")
+    {
         return;
     }
     let full = std::fs::OpenOptions::new()
@@ -881,10 +882,8 @@ fn internal_wide_direct_error_preserves_only_original_pending_output() {
             let prefix = output.write(&[0x50], WideWriter::Character);
             assert_eq!(prefix.pending, Some(1));
             output.redirect(full.as_raw_fd());
-            let direct = output.direct_write(
-                if empty { &[] } else { &[0x41, 0x20ac] },
-                through_native,
-            );
+            let direct =
+                output.direct_write(if empty { &[] } else { &[0x41, 0x20ac] }, through_native);
             assert_eq!(direct.returns, [if empty { 0 } else { -1 }]);
             assert_eq!(direct.errno, if empty { 731 } else { libc::ENOSPC });
             assert_eq!(direct.error, Some(!empty));
@@ -901,38 +900,83 @@ fn internal_wide_direct_error_preserves_only_original_pending_output() {
         assert_eq!(run(true, true), expected, "foreign FILE empty={empty}");
     }
 
-    // E13B has digits but cannot encode the fallback '?'. An unrepresentable
-    // letter therefore reaches EILSEQ after two complete converted digits.
+    // E13B has digits but cannot encode the fallback '?'. GNU's direct writer
+    // emits complete converted characters before an unrepresentable letter,
+    // then returns -1 without changing errno or ferror and clears pending
+    // output. A descriptor failure while writing that prefix takes precedence
+    // and retains the original pending characters for recovery.
     for size in [1, 16, 4096] {
-        let run = |host, through_native| {
-            wide_write_locale("C", host);
-            let mut output = BufferedWideOutput::new("w+,ccs=E13B", libc::_IOFBF, size, host);
-            let prefix = output.write(&[0x39], WideWriter::Character);
-            assert_eq!(prefix.pending, Some(1));
-            let direct = output.direct_write(&[0x31, 0x32, 0x41, 0x33], through_native);
-            assert_eq!(direct.returns, [-1]);
-            assert_eq!(direct.errno, libc::EILSEQ);
-            assert_eq!(
-                direct.bytes, b"12",
-                "valid conversion prefix must be visible"
-            );
-            let recovered = output.finish(WideOutputFinish::Flush);
-            assert_eq!(recovered.returns, [0]);
-            // Compare error flags, pending characters, and recovery bytes
-            // against the same host operation, including conversion failure.
-            (direct, recovered)
-        };
-        let expected = run(true, false);
-        assert_eq!(
-            run(false, false),
-            expected,
-            "native EILSEQ byte buffer size={size}"
-        );
-        assert_eq!(
-            run(true, true),
-            expected,
-            "foreign FILE EILSEQ byte buffer size={size}"
-        );
+        for (units, expected_prefix) in [
+            (&[0x41, 0x31][..], &b""[..]),
+            (&[0x31, 0x32, 0x41, 0x33][..], &b"12"[..]),
+            (&[0x31, 0x32, 0x41][..], &b"12"[..]),
+        ] {
+            for fail_write in [false, true] {
+                let run = |host, through_native| {
+                    wide_write_locale("C", host);
+                    let mut output =
+                        BufferedWideOutput::new("w+,ccs=E13B", libc::_IOFBF, size, host);
+                    let prefix = output.write(&[0x39], WideWriter::Character);
+                    assert_eq!(prefix.pending, Some(1));
+                    if fail_write {
+                        output.redirect(full.as_raw_fd());
+                    }
+                    let direct = output.direct_write(units, through_native);
+                    let write_error = fail_write && !expected_prefix.is_empty();
+                    assert_eq!(direct.returns, [-1]);
+                    assert_eq!(direct.errno, if write_error { libc::ENOSPC } else { 731 });
+                    assert_eq!(direct.error, Some(write_error));
+                    assert_eq!(direct.pending, Some(usize::from(write_error)));
+                    assert_eq!(
+                        direct.bytes,
+                        if write_error {
+                            &b""[..]
+                        } else {
+                            expected_prefix
+                        },
+                        "valid converted prefix must reach the descriptor"
+                    );
+                    if fail_write {
+                        output.redirect(output.file.as_raw_fd());
+                    }
+                    let recovered = output.finish(WideOutputFinish::Flush);
+                    let mut expected_bytes = if write_error {
+                        b"9".to_vec()
+                    } else {
+                        expected_prefix.to_vec()
+                    };
+                    assert_eq!(recovered.returns, [0]);
+                    assert_eq!(recovered.bytes, expected_bytes);
+                    assert_eq!(recovered.error, Some(write_error));
+                    assert_eq!(recovered.pending, Some(0));
+                    let invalid_again = output.direct_write(&[0x41], through_native);
+                    assert_eq!(invalid_again.returns, [-1]);
+                    assert_eq!(invalid_again.errno, 731);
+                    assert_eq!(invalid_again.error, Some(write_error));
+                    assert_eq!(invalid_again.pending, Some(0));
+                    assert_eq!(invalid_again.bytes, expected_bytes);
+                    let retry = output.direct_write(&[0x34], through_native);
+                    expected_bytes.push(b'4');
+                    assert_eq!(retry.returns, [0]);
+                    assert_eq!(retry.errno, 731);
+                    assert_eq!(retry.error, Some(write_error));
+                    assert_eq!(retry.pending, Some(0));
+                    assert_eq!(retry.bytes, expected_bytes);
+                    (direct, recovered, invalid_again, retry)
+                };
+                let expected = run(true, false);
+                assert_eq!(
+                    run(false, false),
+                    expected,
+                    "native conversion failure, size={size}, units={units:?}, full={fail_write}"
+                );
+                assert_eq!(
+                    run(true, true),
+                    expected,
+                    "foreign conversion failure, size={size}, units={units:?}, full={fail_write}"
+                );
+            }
+        }
     }
 }
 
@@ -985,8 +1029,16 @@ fn internal_wide_direct_partial_writes_match_glibc() {
             (direct, payload, recovered)
         };
         let expected = run(true, false);
-        assert_eq!(run(false, false), expected, "native byte buffer size={size}");
-        assert_eq!(run(true, true), expected, "foreign FILE byte buffer size={size}");
+        assert_eq!(
+            run(false, false),
+            expected,
+            "native byte buffer size={size}"
+        );
+        assert_eq!(
+            run(true, true),
+            expected,
+            "foreign FILE byte buffer size={size}"
+        );
     }
 }
 
@@ -1309,9 +1361,8 @@ fn buffered_wide_capacity_and_positions_match_glibc() {
                 }
             };
             assert!(descriptor >= 0);
-            let cursor = || {
-                frankenlibc_core::syscall::sys_lseek(descriptor, 0, libc::SEEK_CUR).unwrap()
-            };
+            let cursor =
+                || frankenlibc_core::syscall::sys_lseek(descriptor, 0, libc::SEEK_CUR).unwrap();
             assert_eq!(cursor(), 0);
             wide_write_locale("C.UTF-8", host);
             let written = output.write(&[0x0301], WideWriter::Character);

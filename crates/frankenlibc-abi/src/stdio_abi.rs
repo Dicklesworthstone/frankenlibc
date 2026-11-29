@@ -4166,8 +4166,9 @@ pub(crate) fn with_wide_fd_write_unlocked(
 
 /// GNU's low-level wide writer converts the supplied span immediately. It
 /// does not append to, or first flush, the FILE's pending wide characters.
-/// Complete success resets those windows (including a zero-length request);
-/// an error leaves the pre-existing pending characters available for retry.
+/// Success and an unconvertible character reset those windows; conversion
+/// failure preserves errno and the FILE error indicator. Descriptor errors
+/// retain the pre-existing pending characters for retry instead.
 /// Foreign FILEs retain their provider's codec and private buffer machinery.
 pub(crate) unsafe fn direct_wide_write_for_caller(
     stream: *mut c_void,
@@ -4205,8 +4206,11 @@ pub(crate) unsafe fn direct_wide_write_for_caller(
                 "_IO_wdo_write",
                 libc::EOF,
                 |address| {
-                    let write: unsafe extern "C-unwind" fn(*mut c_void, *const u32, usize) -> c_int =
-                        std::mem::transmute(address);
+                    let write: unsafe extern "C-unwind" fn(
+                        *mut c_void,
+                        *const u32,
+                        usize,
+                    ) -> c_int = std::mem::transmute(address);
                     write(stream, data, count)
                 },
             )
@@ -4237,6 +4241,7 @@ pub(crate) unsafe fn direct_wide_write_for_caller(
     let mut converted = Vec::new();
     let mut accepted = 0;
     let mut success = true;
+    let mut invalid_character = false;
     while accepted < count {
         // Use the FILE's byte-buffer bound, not an arbitrary wchar count:
         // syscall batching affects observable partial writes on nonblocking
@@ -4284,14 +4289,21 @@ pub(crate) unsafe fn direct_wide_write_for_caller(
         if let Some(error) = conversion_error {
             // Complete converted characters reach the descriptor before the
             // encoding error. A descriptor failure above takes precedence.
-            destination.set_error();
-            unsafe { set_abi_errno(error) };
+            // GNU's direct writer reports an unconvertible character only
+            // through its return value, then resets the pending windows.
+            // Allocation failure remains an ordinary stream error.
+            if error == errno::EILSEQ {
+                invalid_character = true;
+            } else {
+                destination.set_error();
+                unsafe { set_abi_errno(error) };
+            }
             success = false;
             break;
         }
         accepted += chunk;
     }
-    if success {
+    if success || invalid_character {
         destination.purge();
         if count != 0
             && destination.is_appending()
@@ -4300,8 +4312,8 @@ pub(crate) unsafe fn direct_wide_write_for_caller(
         {
             destination.set_offset(position);
         }
-        // SAFETY: successful conversion and output preserve the entry errno,
-        // including zero-length requests which perform no descriptor I/O.
+        // SAFETY: completed descriptor output preserves the entry errno,
+        // including conversion failure and zero-length requests.
         unsafe { set_abi_errno(entry_errno) };
     }
     runtime_policy::observe(
@@ -17703,8 +17715,8 @@ pub unsafe extern "C-unwind" fn vasprintf(
 // ===========================================================================
 
 use frankenlibc_core::stdio::scanf::{
-    ScanDirective, ScanDirectives, ScanResult, ScanValue, parse_scanf_format_with_dialect, scan_input,
-    scan_input_with_radix,
+    ScanDirective, ScanDirectives, ScanResult, ScanValue, parse_scanf_format_with_dialect,
+    scan_input, scan_input_with_radix,
 };
 
 pub fn x86_extended80_bytes_from_f64(value: f64) -> [u8; 16] {
@@ -18417,7 +18429,8 @@ pub(crate) unsafe fn vsscanf_with_dialect(
         return libc::EOF;
     };
     // SAFETY: `ap` is the caller's live, unconsumed va_list.
-    if let Some(result) = unsafe { scan_narrow_buffer_with_session(input, directives.as_slice(), ap) }
+    if let Some(result) =
+        unsafe { scan_narrow_buffer_with_session(input, directives.as_slice(), ap) }
     {
         runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, result == libc::EOF);
         return result;

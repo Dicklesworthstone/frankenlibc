@@ -5399,9 +5399,9 @@ pub unsafe extern "C" fn _IO_wdefault_xsputn(
 
 /// `_IO_wdo_write` — encode and write a counted wide-character sequence.
 ///
-/// Use the FILE's bound codec and descriptor write path. Successful writes
-/// synchronize its pending output; failures retain the previous pending queue
-/// while accounting for bytes the descriptor already accepted.
+/// Use the FILE's bound codec and descriptor write path. Completed descriptor
+/// output resets pending windows even when conversion stops at an invalid
+/// character. Descriptor errors retain the previous queue for a later retry.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn _IO_wdo_write(
     fp: *mut c_void,
