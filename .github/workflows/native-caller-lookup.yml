@@ -15,6 +15,10 @@ on:
       - 'crates/frankenlibc-abi/src/signal_abi.rs'
       - 'crates/frankenlibc-abi/src/pthread_abi.rs'
       - 'crates/frankenlibc-abi/src/stdio_abi.rs'
+      - 'crates/frankenlibc-abi/src/wchar_abi.rs'
+      - 'crates/frankenlibc-abi/src/fortify_abi.rs'
+      - 'crates/frankenlibc-abi/src/isoc_abi.rs'
+      - 'crates/frankenlibc-abi/src/locale_abi.rs'
       - 'crates/frankenlibc-abi/src/io_internal_abi.rs'
       - 'crates/frankenlibc-abi/src/process_abi.rs'
       - 'crates/frankenlibc-abi/src/spawn_protocol.rs'
@@ -55,6 +59,10 @@ on:
       - 'crates/frankenlibc-abi/src/signal_abi.rs'
       - 'crates/frankenlibc-abi/src/pthread_abi.rs'
       - 'crates/frankenlibc-abi/src/stdio_abi.rs'
+      - 'crates/frankenlibc-abi/src/wchar_abi.rs'
+      - 'crates/frankenlibc-abi/src/fortify_abi.rs'
+      - 'crates/frankenlibc-abi/src/isoc_abi.rs'
+      - 'crates/frankenlibc-abi/src/locale_abi.rs'
       - 'crates/frankenlibc-abi/src/io_internal_abi.rs'
       - 'crates/frankenlibc-abi/src/process_abi.rs'
       - 'crates/frankenlibc-abi/src/spawn_protocol.rs'
@@ -127,6 +135,23 @@ jobs:
             fi
           done
           exit "$status"
+      - name: Execute wide FILE plugins with owned TLS storage
+        if: always()
+        env:
+          CARGO_BUILD_JOBS: 1
+          CARGO_INCREMENTAL: 0
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/native-caller
+          for suite in dlfcn_native_stdio_test:3 dlfcn_native_memstream_test:1; do
+            target="${suite%:*}"
+            expected="${suite##*:}"
+            log="artifacts/native-caller/${target}-wide-owned-${FRANKENLIBC_MODE}.log"
+            cargo test -p frankenlibc-abi --features owned-tls-cache \
+              --test "$target" wide_ -- --nocapture --test-threads=1 \
+              2>&1 | tee "$log"
+            grep -Eq "^test result: ok\\. $expected passed; 0 failed; 0 ignored;" "$log"
+          done
       - name: Diagnose native admission failures without changing the gate
         if: failure()
         run: |

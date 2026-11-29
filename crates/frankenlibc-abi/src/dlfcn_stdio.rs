@@ -6,7 +6,10 @@
 //! or adding a second stream registry. Native preemption is handled by the
 //! caller before this runtime fallback; backend/mode policy is unchanged.
 
-use crate::{isoc_abi as isoc, stdio_abi as stdio};
+use crate::{
+    fortify_abi as checked, glibc_internal_abi as internal, isoc_abi as isoc, stdio_abi as stdio,
+    wchar_abi as wide,
+};
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     let baseline = if cfg!(target_arch = "aarch64") {
@@ -21,13 +24,31 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         // C headers redirect scanf calls to these names. The C99 namespace
         // predates AArch64's baseline, while C23 postdates both baselines.
         "__isoc99_scanf" | "__isoc99_fscanf" | "__isoc99_sscanf" | "__isoc99_vscanf"
-        | "__isoc99_vfscanf" | "__isoc99_vsscanf"
+        | "__isoc99_vfscanf" | "__isoc99_vsscanf" | "__isoc99_wscanf" | "__isoc99_fwscanf"
+        | "__isoc99_swscanf" | "__isoc99_vwscanf" | "__isoc99_vfwscanf" | "__isoc99_vswscanf"
             if cfg!(target_arch = "x86_64") =>
         {
             "GLIBC_2.7"
         }
         "__isoc23_scanf" | "__isoc23_fscanf" | "__isoc23_sscanf" | "__isoc23_vscanf"
-        | "__isoc23_vfscanf" | "__isoc23_vsscanf" => "GLIBC_2.38",
+        | "__isoc23_vfscanf" | "__isoc23_vsscanf" | "__isoc23_wscanf" | "__isoc23_fwscanf"
+        | "__isoc23_swscanf" | "__isoc23_vwscanf" | "__isoc23_vfwscanf" | "__isoc23_vswscanf" => {
+            "GLIBC_2.38"
+        }
+        // GNU introduced wide memory streams and checked wide I/O together.
+        "open_wmemstream"
+        | "__fgetws_chk"
+        | "__fgetws_unlocked_chk"
+        | "__fwprintf_chk"
+        | "__vfwprintf_chk"
+        | "__wprintf_chk"
+        | "__vwprintf_chk"
+        | "__swprintf_chk"
+        | "__vswprintf_chk"
+            if cfg!(target_arch = "x86_64") =>
+        {
+            "GLIBC_2.4"
+        }
         _ => baseline,
     };
     if version.is_some_and(|version| version != introduced) {
@@ -128,6 +149,61 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "__isoc23_vscanf" => isoc::__isoc23_vscanf as *const (),
         "__isoc23_vfscanf" => isoc::__isoc23_vfscanf as *const (),
         "__isoc23_vsscanf" => isoc::__isoc23_vsscanf as *const (),
+        // Wide and byte operations must see the same FILE, orientation,
+        // saved codec state and locks, including dynamically obtained calls.
+        "fwide" => internal::fwide as *const (),
+        "fgetwc" => wide::fgetwc as *const (),
+        "getwc" => wide::getwc as *const (),
+        "getwchar" => wide::getwchar as *const (),
+        "fputwc" => wide::fputwc as *const (),
+        "putwc" => wide::putwc as *const (),
+        "putwchar" => wide::putwchar as *const (),
+        "fgetws" => wide::fgetws as *const (),
+        "fputws" => wide::fputws as *const (),
+        "ungetwc" => wide::ungetwc as *const (),
+        "fgetwc_unlocked" => wide::fgetwc_unlocked as *const (),
+        "getwc_unlocked" => wide::getwc_unlocked as *const (),
+        "getwchar_unlocked" => wide::getwchar_unlocked as *const (),
+        "fputwc_unlocked" => wide::fputwc_unlocked as *const (),
+        "putwc_unlocked" => wide::putwc_unlocked as *const (),
+        "putwchar_unlocked" => wide::putwchar_unlocked as *const (),
+        "fgetws_unlocked" => wide::fgetws_unlocked as *const (),
+        "fputws_unlocked" => wide::fputws_unlocked as *const (),
+        "open_wmemstream" => wide::open_wmemstream as *const (),
+        "fwprintf" => wide::fwprintf as *const (),
+        "vfwprintf" => wide::vfwprintf as *const (),
+        "wprintf" => wide::wprintf as *const (),
+        "vwprintf" => wide::vwprintf as *const (),
+        "swprintf" => wide::swprintf as *const (),
+        "vswprintf" => wide::vswprintf as *const (),
+        "fwscanf" => wide::fwscanf as *const (),
+        "vfwscanf" => wide::vfwscanf as *const (),
+        "wscanf" => wide::wscanf as *const (),
+        "vwscanf" => wide::vwscanf as *const (),
+        "swscanf" => wide::swscanf as *const (),
+        "vswscanf" => wide::vswscanf as *const (),
+        "__isoc99_fwscanf" => isoc::__isoc99_fwscanf as *const (),
+        "__isoc99_vfwscanf" => isoc::__isoc99_vfwscanf as *const (),
+        "__isoc99_wscanf" => isoc::__isoc99_wscanf as *const (),
+        "__isoc99_vwscanf" => isoc::__isoc99_vwscanf as *const (),
+        "__isoc99_swscanf" => isoc::__isoc99_swscanf as *const (),
+        "__isoc99_vswscanf" => isoc::__isoc99_vswscanf as *const (),
+        "__isoc23_fwscanf" => isoc::__isoc23_fwscanf as *const (),
+        "__isoc23_vfwscanf" => isoc::__isoc23_vfwscanf as *const (),
+        "__isoc23_wscanf" => isoc::__isoc23_wscanf as *const (),
+        "__isoc23_vwscanf" => isoc::__isoc23_vwscanf as *const (),
+        "__isoc23_swscanf" => isoc::__isoc23_swscanf as *const (),
+        "__isoc23_vswscanf" => isoc::__isoc23_vswscanf as *const (),
+        // Compiler-generated checked calls retain the checked ABI body; a
+        // fortified plugin must not fall back to host FILE or locale state.
+        "__fgetws_chk" => checked::__fgetws_chk as *const (),
+        "__fgetws_unlocked_chk" => checked::__fgetws_unlocked_chk as *const (),
+        "__fwprintf_chk" => checked::__fwprintf_chk as *const (),
+        "__vfwprintf_chk" => checked::__vfwprintf_chk as *const (),
+        "__wprintf_chk" => checked::__wprintf_chk as *const (),
+        "__vwprintf_chk" => checked::__vwprintf_chk as *const (),
+        "__swprintf_chk" => checked::__swprintf_chk as *const (),
+        "__vswprintf_chk" => checked::__vswprintf_chk as *const (),
         // These are addresses of FILE* variables, not FILE* values or
         // function pointers. GCC's inline vprintf reads stdout directly.
         "stdin" => (&raw mut stdio::stdin) as *const (),

@@ -1,9 +1,10 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use frankenlibc_abi::{dlfcn_abi as dl, stdio_abi as stdio};
@@ -23,6 +24,7 @@ const SOURCE: &str = r#"#define _GNU_SOURCE
 #include <stdarg.h>
 #include <string.h>
 #include <stdint.h>
+#include <wchar.h>
 #include <dlfcn.h>
 #include <unistd.h>
 #define REQUIRE(x,n) do { if (!(x)) return (n); } while (0)
@@ -31,10 +33,12 @@ extern void *malloc(size_t) __attribute__((weak));
 #endif
 int version_anchor(void) { return 1; }
 int fmem_version_anchor(void) { return 1; }
+int wide_memory_version_anchor(void) { return 1; }
 void *memory_malloc_address(void) { return (void *)(uintptr_t)&malloc; }
 #define FUNCTIONS(X) X(fmemopen) X(open_memstream) X(getline) X(getdelim) \
  X(printf) X(vprintf) X(fprintf) X(vfprintf) X(snprintf) X(vsnprintf) \
- X(sprintf) X(vsprintf) X(asprintf) X(vasprintf) X(__getdelim)
+ X(sprintf) X(vsprintf) X(asprintf) X(vasprintf) X(__getdelim) \
+ X(open_wmemstream) X(realloc) X(free)
 #define STR(x) #x,
 static const char *const names[] = {FUNCTIONS(STR)};
 #define PTR(x) (void *)(uintptr_t)&x,
@@ -60,6 +64,9 @@ static int format_vf(FILE *s,const char *fmt,...) {
 }
 static int format_vp(const char *fmt,...) {
     va_list ap;va_start(ap,fmt);int r=vprintf(fmt,ap);va_end(ap);return r;
+}
+static int format_vwf(FILE *s,const wchar_t *fmt,...) {
+    va_list ap;va_start(ap,fmt);int r=vfwprintf(s,fmt,ap);va_end(ap);return r;
 }
 int memory_format_protocol(void) {
     const char *expected="v:-7:9:feed:1.25";
@@ -106,6 +113,42 @@ int memory_growing_stream(void) {
     char *grown=realloc(buf,64);REQUIRE(grown,7);
     REQUIRE(memcmp(grown,"hello\0\0\0Z\0",10)==0,8);free(grown);return 0;
 }
+int memory_wide_stream(void) {
+    const wchar_t expected[]=L"\u03a9\u20ac:-7:\u03bb:1.25/end:9";
+    const size_t n=sizeof expected/sizeof expected[0]-1;
+    wchar_t *buf=0;size_t len=777;FILE *s=open_wmemstream(&buf,&len);REQUIRE(s,1);
+    REQUIRE(fwide(s,0)>0 && fwide(s,-1)>0,2);
+    REQUIRE(fputwc(L'\u03a9',s)==L'\u03a9' && fputws(L"\u20ac",s)>=0,3);
+    REQUIRE(fwprintf(s,L":%d:%ls:%.2f",-7,L"\u03bb",1.25)==10,4);
+    REQUIRE(format_vwf(s,L"/%s:%zu","end",(size_t)9)==6,5);
+    REQUIRE(fflush(s)==0 && len==n && ftell(s)==(long)n,6);
+    REQUIRE(buf && memcmp(buf,expected,sizeof expected)==0,7);
+    REQUIRE(fseek(s,2,SEEK_SET)==0 && fputws(L"XY",s)>=0 && fflush(s)==0,8);
+    REQUIRE(len==4 && buf[0]==expected[0] && buf[1]==expected[1],9);
+    REQUIRE(buf[2]==L'X' && buf[3]==L'Y',10);
+    REQUIRE(fseek(s,0,SEEK_END)==0 && ftell(s)==4,11);
+    REQUIRE(fseek(s,(long)n+5,SEEK_SET)==0 && fputwc(L'Z',s)==L'Z',12);
+    REQUIRE(fflush(s)==0 && len==n+6 && buf[len]==0,13);
+    REQUIRE(buf[0]==expected[0] && buf[1]==expected[1] && buf[2]==L'X' && buf[3]==L'Y',14);
+    for(size_t i=4;i<n;++i) REQUIRE(buf[i]==expected[i],15);
+    for(size_t i=n;i<n+5;++i) REQUIRE(buf[i]==0,16);
+    REQUIRE(buf[n+5]==L'Z',17);
+    wchar_t block[4097];
+    for(size_t i=0;i<4096;++i) block[i]=(wchar_t)(0x410+i%32);
+    block[4096]=0;
+    REQUIRE(fputws(block,s)>=0 && fflush(s)==0 && len==n+6+4096,18);
+    REQUIRE(memcmp(buf+n+6,block,sizeof block)==0,19);
+    REQUIRE(fclose(s)==0 && len==n+6+4096 && buf[len]==0,20);
+    wchar_t *grown=realloc(buf,(len+32)*sizeof *buf);REQUIRE(grown,21);
+    REQUIRE(grown[0]==expected[0] && grown[2]==L'X' && grown[n+5]==L'Z',22);
+    REQUIRE(grown[len-1]==block[4095] && grown[len]==0,23);free(grown);
+    buf=0;len=777;s=open_wmemstream(&buf,&len);REQUIRE(s,24);
+    REQUIRE(fputws(L"abcdef",s)>=0 && fseek(s,2,SEEK_SET)==0,25);
+    REQUIRE(fclose(s)==0 && len==2 && buf[0]==L'a' && buf[1]==L'b' && buf[2]==0,26);
+    free(buf);buf=0;len=777;s=open_wmemstream(&buf,&len);REQUIRE(s,27);
+    REQUIRE(fflush(s)==0 && len==0 && buf && buf[0]==0,28);
+    REQUIRE(fclose(s)==0 && len==0 && buf[0]==0,29);free(buf);return 0;
+}
 int memory_line_protocol(void) {
     char input[]="a\0b:second\ntail";
     FILE *s=fmemopen(input,sizeof input-1,"r");REQUIRE(s,1);
@@ -141,8 +184,8 @@ void *memory_standard_address(size_t i,int dynamic) {
 }
 "#;
 
-const VERSIONS: &str =
-    "GLIBC_2.22 { global: fmem_version_anchor; }; GLIBC_2.34 { global: version_anchor; };\n";
+const VERSIONS: &str = "GLIBC_2.4 { global: wide_memory_version_anchor; }; \
+GLIBC_2.22 { global: fmem_version_anchor; }; GLIBC_2.34 { global: version_anchor; };\n";
 
 fn frontends() -> Vec<(&'static str, *const ())> {
     vec![
@@ -161,6 +204,12 @@ fn frontends() -> Vec<(&'static str, *const ())> {
         ("asprintf", stdio::asprintf as *const ()),
         ("vasprintf", stdio::vasprintf as *const ()),
         ("__getdelim", stdio::getdelim as *const ()),
+        (
+            "open_wmemstream",
+            frankenlibc_abi::wchar_abi::open_wmemstream as *const (),
+        ),
+        ("realloc", frankenlibc_abi::malloc_abi::realloc as *const ()),
+        ("free", frankenlibc_abi::malloc_abi::free as *const ()),
     ]
 }
 
@@ -345,6 +394,7 @@ impl Fixture {
             String::from_utf8_lossy(&output.stderr)
         );
         version_import(&library, "fmemopen", "fmem_version_anchor");
+        version_import(&library, "open_wmemstream", "wide_memory_version_anchor");
         if impossible_malloc {
             version_import(&library, "malloc", "version_anchor");
         }
@@ -358,6 +408,14 @@ impl Fixture {
         for name in [
             "fmemopen",
             "open_memstream",
+            "open_wmemstream",
+            "fwide",
+            "fputwc",
+            "fputws",
+            "fwprintf",
+            "vfwprintf",
+            "realloc",
+            "free",
             "vasprintf",
             "vsnprintf",
             "stdout",
@@ -428,21 +486,47 @@ fn isolated(name: &str, native_only: bool, scenario: fn(Api)) {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env("FRANKENLIBC_MEMSTREAM_CHILD", mode)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        // Drain both pipes while the child runs so a verbose failure cannot
+        // block on a full pipe and turn into an unrelated timeout.
+        let mut stdout = child.stdout.take().unwrap();
+        let stdout = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let mut stderr = child.stderr.take().unwrap();
+        let stderr = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
         let start = Instant::now();
-        loop {
+        let (status, timed_out) = loop {
             if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "{name}: {mode}: {status}");
-                break;
+                break (status, false);
             }
             if start.elapsed() > Duration::from_secs(45) {
                 child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("{name}: {mode}: timeout");
+                break (child.wait().unwrap(), true);
             }
             std::thread::sleep(Duration::from_millis(10));
-        }
+        };
+        let stdout = stdout.join().unwrap();
+        let stderr = stderr.join().unwrap();
+        let stdout = String::from_utf8_lossy(&stdout);
+        let stderr = String::from_utf8_lossy(&stderr);
+        let executed = stdout
+            .lines()
+            .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;"));
+        assert!(
+            !timed_out && status.success() && executed,
+            "{name}: {mode}: {status}, timed_out={timed_out}, executed={executed}\n\
+             stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 }
 
@@ -460,10 +544,10 @@ fn memstream_direct_dynamic_and_versioned_frontends_agree() {
                 assert_eq!(unsafe { count() }, frontends().len());
                 let query = api.frontend(h);
                 for (index, (name, expected)) in frontends().into_iter().enumerate() {
-                    let version = if name == "fmemopen" {
-                        c"GLIBC_2.22"
-                    } else {
-                        c"GLIBC_2.2.5"
+                    let version = match name {
+                        "fmemopen" => c"GLIBC_2.22",
+                        "open_wmemstream" => c"GLIBC_2.4",
+                        _ => c"GLIBC_2.2.5",
                     };
                     let direct = unsafe { query(index, 0, std::ptr::null()) };
                     assert!(!direct.is_null());
@@ -537,6 +621,23 @@ fn memstream_growth_holes_and_allocator_ownership() {
     );
 }
 #[test]
+fn memstream_wide_format_publication_seek_growth_and_ownership() {
+    isolated(
+        "memstream_wide_format_publication_seek_growth_and_ownership",
+        false,
+        |api| {
+            for options in [&[][..], &["-fno-plt"][..]] {
+                let fixture = Fixture::new(options, false);
+                let handle = api.open(&fixture.library, 0);
+                let call: unsafe extern "C" fn() -> c_int =
+                    unsafe { std::mem::transmute(api.symbol(handle, c"memory_wide_stream")) };
+                assert_eq!(unsafe { call() }, 0, "wide memstream options={options:?}");
+                api.close(handle);
+            }
+        },
+    );
+}
+#[test]
 fn memstream_delimiters_embedded_nuls_and_line_reallocation() {
     isolated(
         "memstream_delimiters_embedded_nuls_and_line_reallocation",
@@ -558,13 +659,21 @@ fn memstream_strong_runtime_version_mismatch_rejects_load() {
         "memstream_strong_runtime_version_mismatch_rejects_load",
         false,
         |api| {
-            let f = Fixture::new(&[], true);
-            let name = CString::new(f.library.as_os_str().as_bytes()).unwrap();
-            unsafe { (api.error)() };
-            assert!(unsafe { (api.open)(name.as_ptr(), libc::RTLD_NOW) }.is_null());
-            assert!(!unsafe { (api.error)() }.is_null());
-            assert!(!api.loaded(&f.library));
-            protocol(api, c"memory_format_protocol");
+            for symbol in ["malloc", "open_wmemstream"] {
+                let f = Fixture::new(&[], symbol == "malloc");
+                if symbol == "open_wmemstream" {
+                    version_import(&f.library, symbol, "fmem_version_anchor");
+                }
+                let name = CString::new(f.library.as_os_str().as_bytes()).unwrap();
+                unsafe { (api.error)() };
+                assert!(
+                    unsafe { (api.open)(name.as_ptr(), libc::RTLD_NOW) }.is_null(),
+                    "unsupported version of {symbol}"
+                );
+                assert!(!unsafe { (api.error)() }.is_null());
+                assert!(!api.loaded(&f.library));
+                protocol(api, c"memory_format_protocol");
+            }
         },
     );
 }

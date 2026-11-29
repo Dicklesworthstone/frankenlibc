@@ -3,11 +3,12 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use frankenlibc_abi::{
-    dlfcn_abi as dl, isoc_abi as isoc, malloc_abi as allocation, stdio_abi as stdio,
+    dlfcn_abi as dl, fortify_abi as checked, glibc_internal_abi as internal, isoc_abi as isoc,
+    malloc_abi as allocation, stdio_abi as stdio, wchar_abi as wide,
 };
 use frankenlibc_core::elf::ElfLoader;
 #[path = "common/dlsym_oracle.rs"]
@@ -506,6 +507,205 @@ char *scan_allocate(unsigned route, int stream) {
 void scan_release(void *pointer) { free(pointer); }
 #endif
 
+#ifdef WIDE_STREAMS
+#include <wchar.h>
+#include <locale.h>
+#include <stdarg.h>
+#define WCHECK(x) EXPECT(x, __LINE__)
+
+/* Select the actual scanner dialect instead of the host header's redirect. */
+#define DECLARE_WSCANNERS(P, S) \
+ extern int P##wscanf(const wchar_t *, ...) __asm__(S "wscanf"); \
+ extern int P##fwscanf(FILE *, const wchar_t *, ...) __asm__(S "fwscanf"); \
+ extern int P##swscanf(const wchar_t *, const wchar_t *, ...) __asm__(S "swscanf"); \
+ extern int P##vwscanf(const wchar_t *, va_list) __asm__(S "vwscanf"); \
+ extern int P##vfwscanf(FILE *, const wchar_t *, va_list) __asm__(S "vfwscanf"); \
+ extern int P##vswscanf(const wchar_t *, const wchar_t *, va_list) __asm__(S "vswscanf")
+DECLARE_WSCANNERS(oldw_, "");
+DECLARE_WSCANNERS(c99w_, "__isoc99_");
+DECLARE_WSCANNERS(c23w_, "__isoc23_");
+extern int checked_fwprintf(FILE *, int, const wchar_t *, ...) __asm__("__fwprintf_chk");
+extern int checked_vfwprintf(FILE *, int, const wchar_t *, va_list) __asm__("__vfwprintf_chk");
+extern int checked_wprintf(int, const wchar_t *, ...) __asm__("__wprintf_chk");
+extern int checked_vwprintf(int, const wchar_t *, va_list) __asm__("__vwprintf_chk");
+extern int checked_swprintf(wchar_t *, size_t, int, size_t, const wchar_t *, ...)
+    __asm__("__swprintf_chk");
+extern int checked_vswprintf(wchar_t *, size_t, int, size_t, const wchar_t *, va_list)
+    __asm__("__vswprintf_chk");
+extern wchar_t *checked_fgetws(wchar_t *, size_t, int, FILE *) __asm__("__fgetws_chk");
+extern wchar_t *checked_fgetws_unlocked(wchar_t *, size_t, int, FILE *)
+    __asm__("__fgetws_unlocked_chk");
+
+#define WIDE_FRONTENDS(X) \
+ X(fwide,"fwide") X(fgetwc,"fgetwc") X(getwc,"getwc") X(getwchar,"getwchar") \
+ X(fputwc,"fputwc") X(putwc,"putwc") X(putwchar,"putwchar") \
+ X(fgetws,"fgetws") X(fputws,"fputws") X(ungetwc,"ungetwc") \
+ X(fgetwc_unlocked,"fgetwc_unlocked") X(getwc_unlocked,"getwc_unlocked") \
+ X(getwchar_unlocked,"getwchar_unlocked") X(fputwc_unlocked,"fputwc_unlocked") \
+ X(putwc_unlocked,"putwc_unlocked") X(putwchar_unlocked,"putwchar_unlocked") \
+ X(fgetws_unlocked,"fgetws_unlocked") X(fputws_unlocked,"fputws_unlocked") \
+ X(fwprintf,"fwprintf") X(vfwprintf,"vfwprintf") X(wprintf,"wprintf") \
+ X(vwprintf,"vwprintf") X(swprintf,"swprintf") X(vswprintf,"vswprintf") \
+ X(oldw_fwscanf,"fwscanf") X(oldw_vfwscanf,"vfwscanf") X(oldw_wscanf,"wscanf") \
+ X(oldw_vwscanf,"vwscanf") X(oldw_swscanf,"swscanf") X(oldw_vswscanf,"vswscanf") \
+ X(c99w_fwscanf,"__isoc99_fwscanf") X(c99w_vfwscanf,"__isoc99_vfwscanf") \
+ X(c99w_wscanf,"__isoc99_wscanf") X(c99w_vwscanf,"__isoc99_vwscanf") \
+ X(c99w_swscanf,"__isoc99_swscanf") X(c99w_vswscanf,"__isoc99_vswscanf") \
+ X(c23w_fwscanf,"__isoc23_fwscanf") X(c23w_vfwscanf,"__isoc23_vfwscanf") \
+ X(c23w_wscanf,"__isoc23_wscanf") X(c23w_vwscanf,"__isoc23_vwscanf") \
+ X(c23w_swscanf,"__isoc23_swscanf") X(c23w_vswscanf,"__isoc23_vswscanf") \
+ X(checked_fgetws,"__fgetws_chk") X(checked_fgetws_unlocked,"__fgetws_unlocked_chk") \
+ X(checked_fwprintf,"__fwprintf_chk") X(checked_vfwprintf,"__vfwprintf_chk") \
+ X(checked_wprintf,"__wprintf_chk") X(checked_vwprintf,"__vwprintf_chk") \
+ X(checked_swprintf,"__swprintf_chk") X(checked_vswprintf,"__vswprintf_chk")
+#define WIDE_NAME(F,N) N,
+#define WIDE_ADDRESS(F,N) (void *)(uintptr_t)&F,
+static const char *const wide_names[] = { WIDE_FRONTENDS(WIDE_NAME) };
+static void *const wide_addresses[] = { WIDE_FRONTENDS(WIDE_ADDRESS) };
+size_t wide_frontend_count(void) { return sizeof wide_addresses / sizeof wide_addresses[0]; }
+void *wide_frontend(size_t index, int dynamic, const char *version) {
+    if (index >= wide_frontend_count()) return 0;
+    if (!dynamic) return wide_addresses[index];
+    void *result = version ? dlvsym(RTLD_DEFAULT, wide_names[index], version)
+                           : dlsym(RTLD_DEFAULT, wide_names[index]);
+    __asm__ __volatile__("" : "+r"(result));
+    return result;
+}
+
+static int wide_vfile(FILE *s, const wchar_t *format, ...) {
+    va_list ap; va_start(ap, format);
+    int result = vfwprintf(s, format, ap); va_end(ap); return result;
+}
+static int wide_voutput(int checked, const wchar_t *format, ...) {
+    va_list ap; va_start(ap, format);
+    int result = checked ? checked_vwprintf(1, format, ap) : vwprintf(format, ap);
+    va_end(ap); return result;
+}
+static int wide_vstring(wchar_t *out, size_t size, int checked, const wchar_t *format, ...) {
+    va_list ap; va_start(ap, format);
+    int result = checked ? checked_vswprintf(out, size, 1, size, format, ap)
+                         : vswprintf(out, size, format, ap);
+    va_end(ap); return result;
+}
+static int wide_checked_vfile(FILE *s, const wchar_t *format, ...) {
+    va_list ap; va_start(ap, format);
+    int result = checked_vfwprintf(s, 1, format, ap); va_end(ap); return result;
+}
+
+int wide_roundtrip(const char *path) {
+    locale_t utf = newlocale(LC_CTYPE_MASK, "C.UTF-8", (locale_t)0);
+    locale_t plain = newlocale(LC_CTYPE_MASK, "C", (locale_t)0);
+    WCHECK(utf && plain);
+    locale_t previous = uselocale(utf); WCHECK(previous != (locale_t)0);
+    FILE *s = fopen(path, "w+"); WCHECK(s);
+    WCHECK(setvbuf(s, 0, _IOFBF, 0) == 0 && fwide(s, 1) > 0);
+    WCHECK(fputwc(L'A', s) == L'A' && fputws(L"\u03bb\n", s) >= 0);
+    /* A stream retains the conversion rule selected when it became wide. */
+    WCHECK(uselocale(plain) == utf);
+    WCHECK(fwprintf(s, L"%ls %d %.1f\n", L"\u03a9", 17, 2.5) == 9);
+    WCHECK(wide_vfile(s, L"%lc/%d\n", L'\u0416', 23) == 5);
+    WCHECK(fflush(s) == 0 && ftello(s) == 20);
+    rewind(s); WCHECK(getwc(s) == L'A');
+    fpos_t saved; WCHECK(fgetpos(s, &saved) == 0 && ftello(s) == 1);
+    WCHECK(fgetwc_unlocked(s) == L'\u03bb');
+    WCHECK(ungetwc(L'\u03a9', s) == L'\u03a9' && getwc_unlocked(s) == L'\u03a9');
+    WCHECK(fsetpos(s, &saved) == 0 && fgetwc(s) == L'\u03bb');
+    wchar_t line[32]; WCHECK(fgetws(line, 32, s) == line && line[0] == L'\n');
+    WCHECK(fgetws_unlocked(line, 32, s) == line && wcscmp(line, L"\u03a9 17 2.5\n") == 0);
+    WCHECK(fgetws(line, 32, s) == line && wcscmp(line, L"\u0416/23\n") == 0);
+    WCHECK(fgetwc(s) == WEOF && feof(s) && !ferror(s));
+    WCHECK(fclose(s) == 0 && uselocale(previous) == plain);
+    freelocale(utf); freelocale(plain);
+    s = tmpfile(); WCHECK(s && fwide(s, -1) < 0 && fwide(s, 1) < 0);
+    WCHECK(fclose(s) == 0);
+    return 0;
+}
+
+#define WSCAN_ADAPTERS(P) \
+ static int P##string_v(const wchar_t *input, const wchar_t *format, ...) { \
+    va_list ap; va_start(ap, format); \
+    int result = P##vswscanf(input, format, ap); va_end(ap); return result; \
+ } \
+ static int P##file_v(FILE *s, const wchar_t *format, ...) { \
+    va_list ap; va_start(ap, format); \
+    int result = P##vfwscanf(s, format, ap); va_end(ap); return result; \
+ } \
+ static int P##input_v(const wchar_t *format, ...) { \
+    va_list ap; va_start(ap, format); \
+    int result = P##vwscanf(format, ap); va_end(ap); return result; \
+ }
+WSCAN_ADAPTERS(oldw_)
+WSCAN_ADAPTERS(c99w_)
+WSCAN_ADAPTERS(c23w_)
+typedef int (*WideStringScan)(const wchar_t *, const wchar_t *, ...);
+typedef int (*WideFileScan)(FILE *, const wchar_t *, ...);
+typedef int (*WideInputScan)(const wchar_t *, ...);
+static WideStringScan const wide_string_scanners[] = {
+    oldw_swscanf, oldw_string_v, c99w_swscanf, c99w_string_v, c23w_swscanf, c23w_string_v
+};
+static WideFileScan const wide_file_scanners[] = {
+    oldw_fwscanf, oldw_file_v, c99w_fwscanf, c99w_file_v, c23w_fwscanf, c23w_file_v
+};
+static WideInputScan const wide_input_scanners[] = {
+    oldw_wscanf, oldw_input_v, c99w_wscanf, c99w_input_v, c23w_wscanf, c23w_input_v
+};
+int wide_scanners(const char *path, unsigned route) {
+    WCHECK(route < 6);
+    int a = 0, consumed = -1; unsigned b = 0; long c = 0; unsigned long long d = 0;
+    short e = 0; unsigned char f = 0; double g = 0; wchar_t word[4] = {0};
+    int n = wide_string_scanners[route](L"17 23 31 47 59 61 2.5 xyz!",
+        L"%d %u %ld %llu %hd %hhu %lf %3ls%n", &a, &b, &c, &d, &e, &f, &g, word, &consumed);
+    WCHECK(n == 8 && consumed == 25 && a == 17 && b == 23 && c == 31 && d == 47);
+    WCHECK(e == 59 && f == 61 && g == 2.5 && wcscmp(word, L"xyz") == 0);
+    for (int standard = 0; standard < 2; ++standard) {
+        FILE *s = fopen(path, "w+"); WCHECK(s);
+        WCHECK(fputws(L"0b101!", s) >= 0); rewind(s);
+        a = -1; consumed = -1;
+        FILE *saved = stdin;
+        if (standard) stdin = s;
+        n = standard ? wide_input_scanners[route](L"%i%n", &a, &consumed)
+                     : wide_file_scanners[route](s, L"%i%n", &a, &consumed);
+        stdin = saved;
+        WCHECK(n == 1 && a == (route >= 4 ? 5 : 0) && consumed == (route >= 4 ? 5 : 1));
+        WCHECK(ftello(s) == consumed && fgetwc(s) == (route >= 4 ? L'!' : L'b'));
+        WCHECK(fclose(s) == 0);
+    }
+    return 0;
+}
+
+int wide_standard_and_checked(const char *path) {
+    wchar_t out[32];
+    WCHECK(swprintf(out, 32, L"%ls:%d", L"wide", 17) == 7 && wcscmp(out, L"wide:17") == 0);
+    WCHECK(wide_vstring(out, 32, 0, L"%lc/%.1f", L'Q', 2.5) == 5 && wcscmp(out, L"Q/2.5") == 0);
+    WCHECK(checked_swprintf(out, 32, 1, 32, L"%d %ls", 23, L"checked") == 10);
+    WCHECK(wcscmp(out, L"23 checked") == 0);
+    WCHECK(wide_vstring(out, 32, 1, L"%ls/%d", L"checked", 31) == 10);
+    WCHECK(wcscmp(out, L"checked/31") == 0);
+    FILE *s = fopen(path, "w+"); WCHECK(s);
+    FILE *saved = stdout; stdout = s;
+    int a = wprintf(L"wide %d\n", 7);
+    int b = wide_voutput(0, L"va %d\n", 8);
+    wint_t c = putwchar(L'X'), d = putwchar_unlocked(L'Y');
+    int e = checked_wprintf(1, L"%lc\n", L'Z');
+    int f = wide_voutput(1, L"checked %d\n", 9);
+    stdout = saved;
+    WCHECK(a == 7 && b == 5 && c == L'X' && d == L'Y' && e == 2 && f == 10);
+    WCHECK(checked_fwprintf(s, 1, L"file %d\n", 10) == 8);
+    WCHECK(wide_checked_vfile(s, L"vfile %d\n", 11) == 9);
+    WCHECK(putwc(L'A', s) == L'A' && fputwc_unlocked(L'B', s) == L'B');
+    WCHECK(putwc_unlocked(L'C', s) == L'C' && fputws_unlocked(L"\n", s) >= 0);
+    WCHECK(fflush(s) == 0); rewind(s);
+    WCHECK(checked_fgetws(out, 32, 32, s) == out && wcscmp(out, L"wide 7\n") == 0);
+    WCHECK(checked_fgetws_unlocked(out, 32, 32, s) == out && wcscmp(out, L"va 8\n") == 0);
+    saved = stdin; stdin = s;
+    c = getwchar(); d = getwchar_unlocked();
+    stdin = saved;
+    WCHECK(c == L'X' && d == L'Y' && getwc(s) == L'Z');
+    WCHECK(fclose(s) == 0);
+    return 0;
+}
+#endif
+
 #ifdef LIFECYCLE_PATH
 static int init_result;
 __attribute__((constructor)) static void initialize(void) {
@@ -636,6 +836,40 @@ fn scan_frontends() -> Vec<(&'static CStr, *const (), &'static CStr)> {
             c23,
         ),
     ]
+}
+
+fn wide_frontends() -> Vec<(&'static CStr, *const (), &'static CStr)> {
+    let mut entries = Vec::new();
+    macro_rules! add {
+        ($module:ident, $version:expr; $($name:ident),+ $(,)?) => {
+            $(entries.push((
+                CStr::from_bytes_with_nul(concat!(stringify!($name), "\0").as_bytes()).unwrap(),
+                $module::$name as *const (),
+                $version,
+            ));)+
+        };
+    }
+    add!(internal, c"GLIBC_2.2.5"; fwide);
+    add!(wide, c"GLIBC_2.2.5";
+        fgetwc, getwc, getwchar, fputwc, putwc, putwchar, fgetws, fputws, ungetwc,
+        fgetwc_unlocked, getwc_unlocked, getwchar_unlocked, fputwc_unlocked,
+        putwc_unlocked, putwchar_unlocked, fgetws_unlocked, fputws_unlocked,
+        fwprintf, vfwprintf, wprintf, vwprintf, swprintf, vswprintf,
+        fwscanf, vfwscanf, wscanf, vwscanf, swscanf, vswscanf
+    );
+    add!(isoc, c"GLIBC_2.7";
+        __isoc99_fwscanf, __isoc99_vfwscanf, __isoc99_wscanf, __isoc99_vwscanf,
+        __isoc99_swscanf, __isoc99_vswscanf
+    );
+    add!(isoc, c"GLIBC_2.38";
+        __isoc23_fwscanf, __isoc23_vfwscanf, __isoc23_wscanf, __isoc23_vwscanf,
+        __isoc23_swscanf, __isoc23_vswscanf
+    );
+    add!(checked, c"GLIBC_2.4";
+        __fgetws_chk, __fgetws_unlocked_chk, __fwprintf_chk, __vfwprintf_chk,
+        __wprintf_chk, __vwprintf_chk, __swprintf_chk, __vswprintf_chk
+    );
+    entries
 }
 
 #[derive(Clone, Copy)]
@@ -821,6 +1055,17 @@ impl Fixture {
                 );
             }
         }
+        if extra.contains(&"-DWIDE_STREAMS") {
+            for (name, _, _) in wide_frontends() {
+                let name = name.to_str().unwrap();
+                assert!(
+                    object
+                        .undefined_symbols()
+                        .any(|(_, symbol)| object.symbol_name(symbol) == Some(name)),
+                    "compiler elided wide stream import {name}"
+                );
+            }
+        }
         Self { dir, library }
     }
     fn path(&self, name: &str) -> CString {
@@ -861,7 +1106,9 @@ fn check_frontend(
     );
     for unsupported in [
         c"GLIBC_2.2.5",
+        c"GLIBC_2.4",
         c"GLIBC_2.7",
+        c"GLIBC_2.34",
         c"GLIBC_2.38",
         c"GLIBC_PRIVATE",
         c"GLIBC_9.99",
@@ -899,22 +1146,128 @@ fn isolated(name: &str, native_only: bool, scenario: fn(Api)) {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env("FRANKENLIBC_STREAM_CHILD", mode)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let start = Instant::now();
         loop {
             if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "{name}: {mode}: {status}");
+                let output = child.wait_with_output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let ran = stdout
+                    .lines()
+                    .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;"));
+                assert!(
+                    status.success() && ran,
+                    "{name}: {mode}: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
                 break;
             }
             if start.elapsed() > Duration::from_secs(45) {
                 child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("{name}: {mode}: timeout");
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "{name}: {mode}: timeout\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
             }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+#[test]
+fn stream_wide_frontends_bind_native_providers() {
+    isolated(
+        "stream_wide_frontends_bind_native_providers",
+        false,
+        |api| {
+            for options in [&["-DWIDE_STREAMS"][..], &["-DWIDE_STREAMS", "-fno-plt"][..]] {
+                let fixture = Fixture::new(options);
+                let handle = api.open(&fixture.library, 0);
+                // SAFETY: the generated query exports have these exact signatures.
+                let count: unsafe extern "C" fn() -> usize =
+                    unsafe { std::mem::transmute(api.symbol(handle, c"wide_frontend_count")) };
+                let query: Frontend =
+                    unsafe { std::mem::transmute(api.symbol(handle, c"wide_frontend")) };
+                assert_eq!(unsafe { count() }, 50);
+                assert_eq!(wide_frontends().len(), 50);
+                for (index, (name, expected, version)) in wide_frontends().into_iter().enumerate() {
+                    check_frontend(api, query, index, name, expected, version);
+                }
+                api.close(handle);
+            }
+        },
+    );
+}
+
+#[test]
+fn stream_wide_io_retains_codec_positions_and_stdio_state() {
+    isolated(
+        "stream_wide_io_retains_codec_positions_and_stdio_state",
+        false,
+        |api| {
+            for options in [
+                &["-DWIDE_STREAMS"][..],
+                &["-DWIDE_STREAMS", "-fno-plt"][..],
+                &["-DWIDE_STREAMS", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=2"][..],
+            ] {
+                let fixture = Fixture::new(options);
+                let handle = api.open(&fixture.library, 0);
+                for (name, expected) in [
+                    (c"wide_roundtrip", "Aλ\nΩ 17 2.5\nЖ/23\n".as_bytes()),
+                    (
+                        c"wide_standard_and_checked",
+                        b"wide 7\nva 8\nXYZ\nchecked 9\nfile 10\nvfile 11\nABC\n".as_slice(),
+                    ),
+                ] {
+                    // SAFETY: the C protocol owns and closes its FILE; it also
+                    // restores locale and standard-stream pointers before return.
+                    let call: OnePath = unsafe { std::mem::transmute(api.symbol(handle, name)) };
+                    assert_eq!(
+                        unsafe { call(fixture.path("wide-output").as_ptr()) },
+                        0,
+                        "{name:?}: C assertion line"
+                    );
+                    assert_eq!(
+                        std::fs::read(fixture.dir.join("wide-output")).unwrap(),
+                        expected,
+                        "{name:?}: encoded file bytes"
+                    );
+                }
+                api.close(handle);
+            }
+        },
+    );
+}
+
+#[test]
+fn stream_wide_scanners_share_dialects_and_file_ownership() {
+    isolated(
+        "stream_wide_scanners_share_dialects_and_file_ownership",
+        false,
+        |api| {
+            for options in [&["-DWIDE_STREAMS"][..], &["-DWIDE_STREAMS", "-fno-plt"][..]] {
+                let fixture = Fixture::new(options);
+                let handle = api.open(&fixture.library, 0);
+                // SAFETY: exact generated prototype; each route closes its
+                // stream and restores stdin before this DSO is unloaded.
+                let call: unsafe extern "C" fn(*const c_char, libc::c_uint) -> c_int =
+                    unsafe { std::mem::transmute(api.symbol(handle, c"wide_scanners")) };
+                for route in 0..6 {
+                    assert_eq!(
+                        unsafe { call(fixture.path("wide-input").as_ptr(), route) },
+                        0,
+                        "wide scanner route {route}: C assertion line"
+                    );
+                }
+                api.close(handle);
+            }
+        },
+    );
 }
 
 #[test]
