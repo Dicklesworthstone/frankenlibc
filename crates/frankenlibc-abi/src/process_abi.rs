@@ -877,6 +877,60 @@ struct SpawnFileActions {
     actions: Vec<SpawnFileAction>,
 }
 
+impl SpawnFileActions {
+    /// Publish an action only after its storage is available. Dropping an
+    /// uncommitted path-owning action also releases its copy on ENOMEM.
+    fn append(&mut self, action: SpawnFileAction) -> c_int {
+        if self.actions.try_reserve(1).is_err() {
+            return libc::ENOMEM;
+        }
+        self.actions.push(action);
+        0
+    }
+}
+
+/// These C interfaces return ENOMEM; the ordinary Box constructor aborts on
+/// allocation failure before the caller can recover. Use the same global
+/// allocation layout as Box so the existing destroy paths retain ownership.
+fn try_spawn_box<T>(value: T) -> Result<Box<T>, c_int> {
+    let layout = std::alloc::Layout::new::<T>();
+    let ptr = if layout.size() == 0 {
+        std::ptr::NonNull::<T>::dangling().as_ptr()
+    } else {
+        // SAFETY: Layout::new supplies T's nonzero size and alignment.
+        unsafe { std::alloc::alloc(layout).cast::<T>() }
+    };
+    if ptr.is_null() {
+        return Err(libc::ENOMEM);
+    }
+    // SAFETY: ptr is aligned, uniquely owned storage for T (or the valid
+    // dangling representation for a zero-sized T). Initialize it exactly
+    // once, then transfer it to Box with the matching global allocator.
+    unsafe {
+        ptr.write(value);
+        Ok(Box::from_raw(ptr))
+    }
+}
+
+/// Snapshot the caller's pathname, including its terminator, without an
+/// infallible Vec growth. Nothing is appended to the action list on failure.
+unsafe fn copy_spawn_path(path: *const c_char) -> Result<Vec<u8>, c_int> {
+    let (path_len, terminated) = unsafe {
+        crate::util::scan_c_string(path, crate::malloc_abi::known_remaining(path as usize))
+    };
+    if !terminated {
+        return Err(libc::EINVAL);
+    }
+    let capacity = path_len.checked_add(1).ok_or(libc::ENOMEM)?;
+    let mut owned = Vec::new();
+    owned.try_reserve_exact(capacity).map_err(|_| libc::ENOMEM)?;
+    // SAFETY: the scan established path_len readable bytes. The owned Vec
+    // has room for all bytes and the terminator before either append.
+    owned.extend_from_slice(unsafe { std::slice::from_raw_parts(path.cast::<u8>(), path_len) });
+    owned.push(0);
+    Ok(owned)
+}
+
 /// Internal spawn attributes (flags + signal masks, etc.)
 struct SpawnAttrs {
     flags: libc::c_short,
@@ -913,9 +967,12 @@ pub unsafe extern "C" fn posix_spawn_file_actions_init(file_actions: *mut c_void
     if file_actions.is_null() {
         return libc::EINVAL;
     }
-    let fa = Box::new(SpawnFileActions {
+    let fa = match try_spawn_box(SpawnFileActions {
         actions: Vec::new(),
-    });
+    }) {
+        Ok(fa) => fa,
+        Err(error) => return error,
+    };
     let raw = Box::into_raw(fa);
     let p = file_actions as *mut u8;
     unsafe {
@@ -954,7 +1011,7 @@ pub unsafe extern "C" fn posix_spawnattr_init(attrp: *mut c_void) -> c_int {
     if attrp.is_null() {
         return libc::EINVAL;
     }
-    let attr = Box::new(SpawnAttrs {
+    let attr = match try_spawn_box(SpawnAttrs {
         flags: 0,
         pgroup: 0,
         sigdefault: 0,
@@ -962,7 +1019,10 @@ pub unsafe extern "C" fn posix_spawnattr_init(attrp: *mut c_void) -> c_int {
         schedpolicy: 0,
         schedparam_priority: 0,
         cgroup_fd: 0,
-    });
+    }) {
+        Ok(attr) => attr,
+        Err(error) => return error,
+    };
     let raw = Box::into_raw(attr);
     let p = attrp as *mut u8;
     unsafe {
@@ -1957,8 +2017,7 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addclose(
     let Some(fa) = (unsafe { read_file_actions_mut(file_actions) }) else {
         return libc::EINVAL;
     };
-    fa.actions.push(SpawnFileAction::Close(fd));
-    0
+    fa.append(SpawnFileAction::Close(fd))
 }
 
 /// POSIX `posix_spawn_file_actions_adddup2` — add a dup2 action.
@@ -1977,8 +2036,7 @@ pub unsafe extern "C" fn posix_spawn_file_actions_adddup2(
     let Some(fa) = (unsafe { read_file_actions_mut(file_actions) }) else {
         return libc::EINVAL;
     };
-    fa.actions.push(SpawnFileAction::Dup2 { oldfd, newfd });
-    0
+    fa.append(SpawnFileAction::Dup2 { oldfd, newfd })
 }
 
 /// POSIX `posix_spawn_file_actions_addopen` — add an open action.
@@ -1999,22 +2057,16 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addopen(
     let Some(fa) = (unsafe { read_file_actions_mut(file_actions) }) else {
         return libc::EINVAL;
     };
-    let (path_len, terminated) = unsafe {
-        crate::util::scan_c_string(path, crate::malloc_abi::known_remaining(path as usize))
+    let owned_path = match unsafe { copy_spawn_path(path) } {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    if !terminated {
-        return libc::EINVAL;
-    }
-    let path_bytes = unsafe { std::slice::from_raw_parts(path as *const u8, path_len) };
-    let mut vec_bytes = path_bytes.to_vec();
-    vec_bytes.push(0); // NUL terminate for later syscall
-    fa.actions.push(SpawnFileAction::Open {
+    fa.append(SpawnFileAction::Open {
         fd,
-        path: vec_bytes,
+        path: owned_path,
         oflag,
         mode,
-    });
-    0
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2033,17 +2085,11 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addchdir_np(
     let Some(fa) = (unsafe { read_file_actions_mut(file_actions) }) else {
         return libc::EINVAL;
     };
-    let (path_len, terminated) = unsafe {
-        crate::util::scan_c_string(path, crate::malloc_abi::known_remaining(path as usize))
+    let owned_path = match unsafe { copy_spawn_path(path) } {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    if !terminated {
-        return libc::EINVAL;
-    }
-    let path_bytes = unsafe { std::slice::from_raw_parts(path as *const u8, path_len) };
-    let mut vec_bytes = path_bytes.to_vec();
-    vec_bytes.push(0); // NUL terminate
-    fa.actions.push(SpawnFileAction::Chdir { path: vec_bytes });
-    0
+    fa.append(SpawnFileAction::Chdir { path: owned_path })
 }
 
 // ---------------------------------------------------------------------------
@@ -2068,8 +2114,7 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addfchdir_np(
     let Some(fa) = (unsafe { read_file_actions_mut(file_actions) }) else {
         return libc::EINVAL;
     };
-    fa.actions.push(SpawnFileAction::Fchdir(fd));
-    0
+    fa.append(SpawnFileAction::Fchdir(fd))
 }
 
 pub unsafe fn posix_spawn_file_actions_addclosefrom_np_impl(
@@ -2085,8 +2130,7 @@ pub unsafe fn posix_spawn_file_actions_addclosefrom_np_impl(
     let Some(fa) = (unsafe { read_file_actions_mut(file_actions) }) else {
         return libc::EINVAL;
     };
-    fa.actions.push(SpawnFileAction::CloseFrom(from));
-    0
+    fa.append(SpawnFileAction::CloseFrom(from))
 }
 
 pub unsafe fn posix_spawn_file_actions_addtcsetpgrp_np_impl(
@@ -2102,8 +2146,7 @@ pub unsafe fn posix_spawn_file_actions_addtcsetpgrp_np_impl(
     let Some(fa) = (unsafe { read_file_actions_mut(file_actions) }) else {
         return libc::EINVAL;
     };
-    fa.actions.push(SpawnFileAction::TcSetPgrp(fd));
-    0
+    fa.append(SpawnFileAction::TcSetPgrp(fd))
 }
 
 pub unsafe fn posix_spawnattr_getcgroup_np_impl(attrp: *const c_void, cgroup: *mut c_int) -> c_int {

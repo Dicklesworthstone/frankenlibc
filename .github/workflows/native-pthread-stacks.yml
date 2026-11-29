@@ -313,6 +313,22 @@ jobs:
             grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
               "artifacts/signal-waits/exec/named-null-$mode.log"
           done
+      - name: Preserve spawn objects and actions after allocation failure
+        if: always()
+        env:
+          FEATURE: ${{ matrix.feature }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/signal-waits/exec
+          args=()
+          if [[ "$FEATURE" != default ]]; then args=(--features "$FEATURE"); fi
+          cargo test -p frankenlibc-abi "${args[@]}" \
+            --test process_abi_test spawn_allocation_failures_preserve_objects_and_actions \
+            -- --exact --nocapture --test-threads=1 \
+            2>&1 | tee artifacts/signal-waits/exec/allocation-failures.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
+            artifacts/signal-waits/exec/allocation-failures.log
       - name: Preserve process syscalls while native cancellation is pending
         if: always()
         env:

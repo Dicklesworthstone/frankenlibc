@@ -30,6 +30,118 @@ use frankenlibc_abi::unistd_abi::{
 /// every test that runs afterwards (bd-9ri7g1).
 static FORK_WAIT_ANY_LOCK: Mutex<()> = Mutex::new(());
 
+// Allocation-failure injection is a direct Rust-linked ABI test. Keep its
+// allocator out of release binaries whose libc exports may be interposed.
+#[cfg(debug_assertions)]
+mod spawn_allocation_fault {
+    use super::c_int;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicUsize, Ordering};
+
+    // Fail a real Rust allocation in exactly one test thread. Other tests and
+    // libtest continue using System. The fault window includes only a single C
+    // entrypoint, never assertion formatting or process-launch test machinery.
+    static ALLOCATION_FAULT_TID: AtomicI32 = AtomicI32::new(0);
+    static ALLOCATION_FAULT_AFTER: AtomicUsize = AtomicUsize::new(0);
+    static ALLOCATION_FAULT_HITS: AtomicUsize = AtomicUsize::new(0);
+    static ALLOCATION_FAULT_LIVE: AtomicIsize = AtomicIsize::new(0);
+
+    struct SpawnFaultAllocator;
+
+    fn allocation_fault_active() -> bool {
+        let tid = ALLOCATION_FAULT_TID.load(Ordering::Acquire);
+        tid != 0 && tid == frankenlibc_core::syscall::sys_gettid()
+    }
+
+    fn reject_spawn_allocation() -> bool {
+        if !allocation_fault_active() {
+            return false;
+        }
+        let remaining = ALLOCATION_FAULT_AFTER.load(Ordering::Relaxed);
+        if remaining == 0 {
+            ALLOCATION_FAULT_HITS.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            ALLOCATION_FAULT_AFTER.store(remaining - 1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    // SAFETY: rejected allocations return null without altering existing storage.
+    // Every other request is forwarded to System with the original arguments.
+    unsafe impl GlobalAlloc for SpawnFaultAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if reject_spawn_allocation() {
+                return std::ptr::null_mut();
+            }
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() && allocation_fault_active() {
+                ALLOCATION_FAULT_LIVE.fetch_add(1, Ordering::Relaxed);
+            }
+            ptr
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            if reject_spawn_allocation() {
+                return std::ptr::null_mut();
+            }
+            let ptr = unsafe { System.alloc_zeroed(layout) };
+            if !ptr.is_null() && allocation_fault_active() {
+                ALLOCATION_FAULT_LIVE.fetch_add(1, Ordering::Relaxed);
+            }
+            ptr
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            if reject_spawn_allocation() {
+                return std::ptr::null_mut();
+            }
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if allocation_fault_active() {
+                ALLOCATION_FAULT_LIVE.fetch_sub(1, Ordering::Relaxed);
+            }
+            unsafe { System.dealloc(ptr, layout) };
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: SpawnFaultAllocator = SpawnFaultAllocator;
+
+    struct AllocationFault;
+
+    impl Drop for AllocationFault {
+        fn drop(&mut self) {
+            ALLOCATION_FAULT_TID.store(0, Ordering::Release);
+        }
+    }
+
+    pub(super) fn fail_allocation_after(
+        allowed: usize,
+        call: impl FnOnce() -> c_int,
+    ) -> (c_int, usize, isize) {
+        assert_eq!(ALLOCATION_FAULT_TID.load(Ordering::Acquire), 0);
+        ALLOCATION_FAULT_AFTER.store(allowed, Ordering::Relaxed);
+        ALLOCATION_FAULT_HITS.store(0, Ordering::Relaxed);
+        ALLOCATION_FAULT_LIVE.store(0, Ordering::Relaxed);
+        let tid = frankenlibc_core::syscall::sys_gettid();
+        ALLOCATION_FAULT_TID.store(tid, Ordering::Release);
+        let fault = AllocationFault;
+        let result = call();
+        drop(fault);
+        (
+            result,
+            ALLOCATION_FAULT_HITS.load(Ordering::Relaxed),
+            ALLOCATION_FAULT_LIVE.load(Ordering::Relaxed),
+        )
+    }
+}
+
+#[cfg(debug_assertions)]
+use spawn_allocation_fault::fail_allocation_after;
+
 // ===========================================================================
 // posix_spawnattr lifecycle: init / destroy
 // ===========================================================================
@@ -1615,4 +1727,227 @@ fn capital_exit_terminates_child_with_status_in_fork() {
         "child should exit normally via _Exit"
     );
     assert_eq!(libc::WEXITSTATUS(status), 73);
+}
+
+/// POSIX requires ENOMEM from spawn object construction and action addition.
+/// Force actual allocator refusal, then run the previously prepared action
+/// sequence to distinguish a transactional failure from a damaged object or
+/// a silently committed action. No process-wide memory limit or mocks of the
+/// implementation's helpers are involved.
+#[cfg(debug_assertions)]
+#[test]
+fn spawn_allocation_failures_preserve_objects_and_actions() {
+    const CHILD_ENV: &str = "FRANKENLIBC_SPAWN_ALLOCATION_CHILD";
+    const TEST: &str = "spawn_allocation_failures_preserve_objects_and_actions";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let executable = std::env::current_exe().unwrap();
+        for mode in ["strict", "hardened"] {
+            let output = std::process::Command::new(&executable)
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(CHILD_ENV, "1")
+                .env("FRANKENLIBC_MODE", mode)
+                .output()
+                .expect("launch allocation-failure regression");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "{mode}: {}\n{stdout}\n{stderr}",
+                output.status
+            );
+            assert!(
+                stdout.contains("test result: ok. 1 passed; 0 failed;"),
+                "{mode}: child did not execute the requested test\n{stdout}\n{stderr}"
+            );
+        }
+        return;
+    }
+    let _lock = FORK_WAIT_ANY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // The exact child runs no other tests. Bound a broken spawn/wait or pipe
+    // protocol without weakening any of the required observations below.
+    unsafe { libc::alarm(45) };
+    frankenlibc_abi::malloc_abi::signal_runtime_ready_for_tests();
+    // Warm ordinary validation outside the fault window. No helper is
+    // replaced: the subsequent allocation request must still return null.
+    assert!(unsafe { frankenlibc_abi::unistd_abi::sysconf(libc::_SC_OPEN_MAX) } > 3);
+    let mut warm = AlignedBuf::new();
+    unsafe {
+        assert_eq!(posix_spawn_file_actions_init(warm.as_mut_ptr().cast()), 0);
+        assert_eq!(
+            posix_spawn_file_actions_addchdir_np(warm.as_mut_ptr().cast(), c"/".as_ptr()),
+            0
+        );
+        assert_eq!(posix_spawn_file_actions_destroy(warm.as_mut_ptr().cast()), 0);
+    }
+
+    for attributes in [false, true] {
+        let mut object = AlignedBuf([0xa7; 512]);
+        let outcome = fail_allocation_after(0, || unsafe {
+            if attributes {
+                posix_spawnattr_init(object.as_mut_ptr().cast())
+            } else {
+                posix_spawn_file_actions_init(object.as_mut_ptr().cast())
+            }
+        });
+        assert_eq!(outcome, (libc::ENOMEM, 1, 0), "attributes={attributes}");
+        assert_eq!(object.0, [0xa7; 512], "failed init modified caller storage");
+        // The same caller storage can be initialized and used after failure.
+        unsafe {
+            if attributes {
+                assert_eq!(posix_spawnattr_init(object.as_mut_ptr().cast()), 0);
+                assert_eq!(
+                    posix_spawnattr_setpgroup(object.as_mut_ptr().cast(), 73),
+                    0
+                );
+                let mut group = 0;
+                assert_eq!(
+                    posix_spawnattr_getpgroup(object.as_ptr().cast(), &mut group),
+                    0
+                );
+                assert_eq!(group, 73);
+                assert_eq!(posix_spawnattr_destroy(object.as_mut_ptr().cast()), 0);
+            } else {
+                assert_eq!(posix_spawn_file_actions_init(object.as_mut_ptr().cast()), 0);
+                assert_eq!(
+                    posix_spawn_file_actions_addclose(object.as_mut_ptr().cast(), 3),
+                    0
+                );
+                assert_eq!(
+                    posix_spawn_file_actions_destroy(object.as_mut_ptr().cast()),
+                    0
+                );
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Action {
+        Close,
+        Dup2,
+        Open,
+        Chdir,
+        Fchdir,
+        CloseFrom,
+        TcSetPgrp,
+    }
+    let mut checked = 0;
+    for action in [
+        Action::Close,
+        Action::Dup2,
+        Action::Open,
+        Action::Chdir,
+        Action::Fchdir,
+        Action::CloseFrom,
+        Action::TcSetPgrp,
+    ] {
+        // Path-owning actions can fail before copying any bytes or after a
+        // successful copy when growing the action array. Both must roll back.
+        let stages = if matches!(action, Action::Open | Action::Chdir) {
+            2
+        } else {
+            1
+        };
+        for allowed in 0..stages {
+            let mut pipe = [-1; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            let missing_fd = unsafe { libc::fcntl(pipe[0], libc::F_DUPFD_CLOEXEC, 64) };
+            assert!(missing_fd >= 64);
+            assert_eq!(unsafe { libc::close(missing_fd) }, 0);
+            let mut actions = AlignedBuf::new();
+            let fa = actions.as_mut_ptr().cast();
+            unsafe {
+                assert_eq!(posix_spawn_file_actions_init(fa), 0);
+                assert_eq!(posix_spawn_file_actions_adddup2(fa, pipe[1], 1), 0);
+                assert_eq!(posix_spawn_file_actions_addclose(fa, pipe[0]), 0);
+                assert_eq!(posix_spawn_file_actions_addclose(fa, pipe[1]), 0);
+            }
+            // Reach a genuine growth boundary without assuming Vec's
+            // capacity policy or the size of an internal action. Repeated
+            // close actions on this in-range closed fd are harmless.
+            let mut full = false;
+            for _ in 0..128 {
+                let outcome = fail_allocation_after(0, || unsafe {
+                    posix_spawn_file_actions_addclose(fa, missing_fd)
+                });
+                if outcome.0 == libc::ENOMEM {
+                    assert_eq!(outcome, (libc::ENOMEM, 1, 0));
+                    full = true;
+                    break;
+                }
+                assert_eq!(outcome, (0, 0, 0));
+            }
+            assert!(full, "failed to reach an action storage boundary");
+
+            let outcome = fail_allocation_after(allowed, || unsafe {
+                match action {
+                    Action::Close => posix_spawn_file_actions_addclose(fa, 1),
+                    Action::Dup2 => posix_spawn_file_actions_adddup2(fa, missing_fd, 1),
+                    Action::Open => posix_spawn_file_actions_addopen(
+                        fa,
+                        1,
+                        c"/proc/self/frankenlibc-spawn-absent".as_ptr(),
+                        libc::O_RDONLY,
+                        0,
+                    ),
+                    Action::Chdir => posix_spawn_file_actions_addchdir_np(
+                        fa,
+                        c"/proc/self/frankenlibc-spawn-absent".as_ptr(),
+                    ),
+                    Action::Fchdir => posix_spawn_file_actions_addfchdir_np(fa, missing_fd),
+                    Action::CloseFrom => posix_spawn_file_actions_addclosefrom_np(fa, 0),
+                    Action::TcSetPgrp => posix_spawn_file_actions_addtcsetpgrp_np(fa, 1),
+                }
+            });
+            assert_eq!(
+                outcome,
+                (libc::ENOMEM, 1, 0),
+                "{action:?} stage={allowed}"
+            );
+            // A failed call must leave enough state to append again and to
+            // execute the original redirection. Any accidentally committed
+            // action above either breaks the pipe or fails child setup.
+            assert_eq!(
+                unsafe { posix_spawn_file_actions_addclose(fa, missing_fd) },
+                0
+            );
+            let argv = [
+                c"sh".as_ptr().cast_mut(),
+                c"-c".as_ptr().cast_mut(),
+                c"printf retained".as_ptr().cast_mut(),
+                std::ptr::null_mut(),
+            ];
+            let envp = [std::ptr::null_mut()];
+            let mut pid = -1;
+            let spawned = unsafe {
+                posix_spawn(
+                    &mut pid,
+                    c"/bin/sh".as_ptr(),
+                    fa,
+                    std::ptr::null(),
+                    argv.as_ptr(),
+                    envp.as_ptr(),
+                )
+            };
+            assert_eq!(spawned, 0, "{action:?} stage={allowed}");
+            unsafe {
+                assert_eq!(posix_spawn_file_actions_destroy(fa), 0);
+                assert_eq!(libc::close(pipe[1]), 0);
+            }
+            let mut status = -1;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            assert_eq!(status, 0, "{action:?} stage={allowed}");
+            let mut output = [0_u8; 32];
+            let count =
+                unsafe { libc::read(pipe[0], output.as_mut_ptr().cast(), output.len()) };
+            assert_eq!(unsafe { libc::close(pipe[0]) }, 0);
+            assert_eq!(count, 8, "{action:?} stage={allowed}");
+            assert_eq!(&output[..8], b"retained");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 9);
+    unsafe { libc::alarm(0) };
 }
