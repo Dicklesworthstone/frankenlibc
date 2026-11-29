@@ -26,6 +26,9 @@ mod netdb;
 #[path = "dlfcn_calendar.rs"]
 mod calendar;
 
+#[path = "dlfcn_math.rs"]
+mod math;
+
 #[path = "dlfcn_stdio.rs"]
 mod stdio;
 
@@ -69,6 +72,9 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         return Some(address);
     }
     if let Some(address) = calendar::address(name, version) {
+        return Some(address);
+    }
+    if let Some(address) = math::address(name, version) {
         return Some(address);
     }
     if let Some(address) = semaphore::address(name, version) {
