@@ -3,9 +3,13 @@
 //! Keep getaddrinfo and freeaddrinfo in one ownership domain. A native lookup
 //! must never pair FrankenLibC's address-list allocator with the host's release
 //! function. The existing resolver owns numeric, hosts-file and DNS policy;
-//! this table only makes that implementation reachable by native DSOs.
+//! this table only makes that implementation reachable by native DSOs. Raw DNS
+//! clients also keep their public resolver state, error cells, query transport
+//! and wire-message parser in this same runtime.
 
-use crate::{inet_abi as inet, resolv_abi as resolv};
+use crate::{
+    glibc_internal_abi as internal, inet_abi as inet, resolv_abi as resolv, unistd_abi as unistd,
+};
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     let baseline = if cfg!(target_arch = "aarch64") {
@@ -13,19 +17,54 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     } else {
         "GLIBC_2.2.5"
     };
-    if version.is_some_and(|version| version != baseline) {
-        return None;
-    }
-    let function = match name {
-        "getaddrinfo" => resolv::getaddrinfo as *const (),
-        "freeaddrinfo" => resolv::freeaddrinfo as *const (),
-        "getnameinfo" => resolv::getnameinfo as *const (),
-        "gai_strerror" => resolv::gai_strerror as *const (),
-        "inet_pton" => inet::inet_pton as *const (),
-        "inet_ntop" => inet::inet_ntop as *const (),
+    let parser_version = if cfg!(target_arch = "aarch64") {
+        baseline
+    } else {
+        "GLIBC_2.9"
+    };
+    // GNU moved the public query and presentation-name APIs into libc at
+    // GLIBC_2.34. The header-facing state hooks retain the target baseline;
+    // packet parsers retain their libresolv versions. Compatibility-only
+    // __res_query/__dn_expand names are not unversioned GNU exports, so this
+    // table does not advertise them as interchangeable public entry points.
+    let (function, expected_version) = match name {
+        "getaddrinfo" => (resolv::getaddrinfo as *const (), baseline),
+        "freeaddrinfo" => (resolv::freeaddrinfo as *const (), baseline),
+        "getnameinfo" => (resolv::getnameinfo as *const (), baseline),
+        "gai_strerror" => (resolv::gai_strerror as *const (), baseline),
+        "inet_pton" => (inet::inet_pton as *const (), baseline),
+        "inet_ntop" => (inet::inet_ntop as *const (), baseline),
+        "__res_state" => (internal::__res_state as *const (), baseline),
+        "__res_init" => (internal::__res_init as *const (), baseline),
+        "__res_ninit" => (internal::__res_ninit as *const (), baseline),
+        "__res_nclose" => (internal::__res_nclose as *const (), baseline),
+        "__res_close" => (resolv::__res_close as *const (), baseline),
+        "res_mkquery" => (internal::res_mkquery as *const (), "GLIBC_2.34"),
+        "res_query" => (unistd::res_query as *const (), "GLIBC_2.34"),
+        "res_querydomain" => (internal::res_querydomain as *const (), "GLIBC_2.34"),
+        "res_search" => (unistd::res_search as *const (), "GLIBC_2.34"),
+        "res_send" => (internal::res_send as *const (), "GLIBC_2.34"),
+        "res_nmkquery" => (internal::res_nmkquery as *const (), "GLIBC_2.34"),
+        "res_nquery" => (internal::res_nquery as *const (), "GLIBC_2.34"),
+        "res_nquerydomain" => (internal::res_nquerydomain as *const (), "GLIBC_2.34"),
+        "res_nsearch" => (internal::res_nsearch as *const (), "GLIBC_2.34"),
+        "res_nsend" => (internal::res_nsend as *const (), "GLIBC_2.34"),
+        "dn_comp" => (unistd::dn_comp as *const (), "GLIBC_2.34"),
+        "dn_expand" => (unistd::dn_expand as *const (), "GLIBC_2.34"),
+        "dn_skipname" => (unistd::dn_skipname as *const (), "GLIBC_2.34"),
+        "ns_initparse" => (resolv::ns_initparse as *const (), parser_version),
+        "ns_parserr" => (resolv::ns_parserr as *const (), parser_version),
+        "ns_skiprr" => (resolv::ns_skiprr as *const (), parser_version),
+        "ns_msg_getflag" => (resolv::ns_msg_getflag as *const (), parser_version),
+        "ns_get16" => (resolv::ns_get16 as *const (), parser_version),
+        "ns_get32" => (resolv::ns_get32 as *const (), parser_version),
+        "ns_put16" => (resolv::ns_put16 as *const (), parser_version),
+        "ns_put32" => (resolv::ns_put32 as *const (), parser_version),
         _ => return None,
     };
-    Some(function as usize as u64)
+    version
+        .is_none_or(|version| version == expected_version)
+        .then_some(function as usize as u64)
 }
 
 #[cfg(test)]

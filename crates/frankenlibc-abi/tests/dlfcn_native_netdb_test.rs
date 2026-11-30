@@ -1,9 +1,13 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io::{Read, Write};
+use std::net::{TcpListener, UdpSocket};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use frankenlibc_abi::{
@@ -795,4 +799,580 @@ fn native_netdb_selected_nss_module_matches_gnu() {
             }
         },
     );
+}
+
+const DNS_SOURCE: &str = r#"#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <arpa/nameser.h>
+#include <resolv.h>
+#include <netdb.h>
+#include <stdint.h>
+#include <string.h>
+#include <errno.h>
+#include <dlfcn.h>
+
+#define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
+
+void *dns_function(unsigned index) {
+    void *functions[] = {
+        (void *)__res_state, (void *)res_init, (void *)res_ninit,
+        (void *)res_nclose, (void *)res_close,
+        (void *)res_mkquery, (void *)res_query, (void *)res_querydomain,
+        (void *)res_search, (void *)res_send, (void *)res_nmkquery,
+        (void *)res_nquery, (void *)res_nquerydomain, (void *)res_nsearch,
+        (void *)res_nsend, (void *)dn_comp, (void *)dn_expand, (void *)dn_skipname,
+        (void *)ns_initparse, (void *)ns_parserr, (void *)ns_skiprr,
+        (void *)ns_msg_getflag, (void *)ns_get16, (void *)ns_get32,
+        (void *)ns_put16, (void *)ns_put32
+    };
+    if (index >= sizeof functions / sizeof functions[0]) return NULL;
+    return functions[index];
+}
+
+void *dns_dynamic(const char *name, const char *version) {
+    return version ? dlvsym(RTLD_DEFAULT, name, version)
+                   : dlsym(RTLD_DEFAULT, name);
+}
+
+void *dns_state(void) { return __res_state(); }
+
+int dns_wire(void) {
+    const char *name = "probe.native.invalid";
+    unsigned char encoded[256], query[512], bytes[6];
+    char expanded[256];
+    int length = dn_comp(name, encoded, sizeof encoded, NULL, NULL);
+    CHECK(length > 0);
+    CHECK(dn_skipname(encoded, encoded + length) == length);
+    CHECK(dn_expand(encoded, encoded + length, encoded,
+                    expanded, sizeof expanded) == length);
+    CHECK(strcmp(expanded, name) == 0);
+    ns_put16(0xabcdU, bytes);
+    ns_put32(0x89abcdefUL, bytes + 2);
+    CHECK(memcmp(bytes, "\xab\xcd\x89\xab\xcd\xef", sizeof bytes) == 0);
+    CHECK(ns_get16(bytes) == 0xabcdU);
+    CHECK(ns_get32(bytes + 2) == 0x89abcdefUL);
+
+    struct __res_state state = {0};
+    CHECK(res_ninit(&state) == 0);
+    int query_length = res_nmkquery(&state, ns_o_query, name, ns_c_in, ns_t_a,
+                                    NULL, 0, NULL, query, sizeof query);
+    res_nclose(&state);
+    CHECK(query_length > NS_HFIXEDSZ);
+    ns_msg message;
+    ns_rr record;
+    CHECK(ns_initparse(query, query_length, &message) == 0);
+    CHECK(ns_msg_count(message, ns_s_qd) == 1);
+    CHECK(ns_msg_getflag(message, ns_f_qr) == 0);
+    CHECK(ns_skiprr(query + NS_HFIXEDSZ, query + query_length, ns_s_qd, 1)
+          == query_length - NS_HFIXEDSZ);
+    CHECK(ns_parserr(&message, ns_s_qd, 0, &record) == 0);
+    CHECK(strcmp(ns_rr_name(record), name) == 0);
+    CHECK(ns_rr_type(record) == ns_t_a && ns_rr_class(record) == ns_c_in);
+    errno = 0;
+    CHECK(ns_initparse(query, NS_HFIXEDSZ - 1, &message) == -1 && errno == EMSGSIZE);
+    errno = 0;
+    CHECK(dn_expand(encoded, encoded + length, encoded, expanded, 1) == -1
+          && errno == EMSGSIZE);
+    return 0;
+}
+
+int dns_exchange(unsigned short port, int operation, int transport) {
+    CHECK(operation >= 0 && operation <= 8);
+    CHECK(transport >= 0 && transport <= 2);
+    struct __res_state owned = {0};
+    int global = operation & 1;
+    res_state state = global ? __res_state() : &owned;
+    CHECK(state != NULL);
+    if (global) {
+        CHECK(res_init() == 0);
+    } else {
+        CHECK(res_ninit(state) == 0);
+    }
+    res_nclose(state);
+    memset(state, 0, sizeof *state);
+    state->retrans = 1;
+    state->retry = 1;
+    state->options = RES_INIT | RES_RECURSE | RES_DEFNAMES | RES_DNSRCH;
+    if (transport == 1) state->options |= RES_USEVC;
+    state->_vcsock = -1;
+    for (int index = 0; index < MAXNS; ++index)
+        state->_u._ext.nssocks[index] = -1;
+    state->nscount = 1;
+    state->nsaddr_list[0].sin_family = AF_INET;
+    state->nsaddr_list[0].sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    state->nsaddr_list[0].sin_port = htons(port);
+    state->ndots = 1;
+    char domain[] = "native.invalid";
+    state->dnsrch[0] = domain;
+    const char *label = operation == 8 ? "missing"
+                      : transport == 2 ? "fallback" : "probe";
+    const char *name = operation == 8 ? "missing.native.invalid"
+                     : transport == 2 ? "fallback.native.invalid"
+                     : "probe.native.invalid";
+    unsigned char query[512], answer[1024];
+    int length, result;
+    switch (operation) {
+    case 0:
+        result = res_nquery(state, name, ns_c_in, ns_t_a, answer, sizeof answer);
+        break;
+    case 1:
+        result = res_query(name, ns_c_in, ns_t_a, answer, sizeof answer);
+        break;
+    case 2:
+        result = res_nquerydomain(state, label, domain, ns_c_in, ns_t_a,
+                                 answer, sizeof answer);
+        break;
+    case 3:
+        result = res_querydomain(label, domain, ns_c_in, ns_t_a, answer, sizeof answer);
+        break;
+    case 4:
+        result = res_nsearch(state, label, ns_c_in, ns_t_a, answer, sizeof answer);
+        break;
+    case 5:
+        result = res_search(label, ns_c_in, ns_t_a, answer, sizeof answer);
+        break;
+    case 6:
+        length = res_nmkquery(state, ns_o_query, name, ns_c_in, ns_t_a,
+                             NULL, 0, NULL, query, sizeof query);
+        CHECK(length > NS_HFIXEDSZ);
+        result = res_nsend(state, query, length, answer, sizeof answer);
+        break;
+    case 7:
+        length = res_mkquery(ns_o_query, name, ns_c_in, ns_t_a,
+                            NULL, 0, NULL, query, sizeof query);
+        CHECK(length > NS_HFIXEDSZ);
+        result = res_send(query, length, answer, sizeof answer);
+        break;
+    default:
+        result = res_nquery(state, name, ns_c_in, ns_t_a, answer, sizeof answer);
+        break;
+    }
+    int error = state->res_h_errno;
+    res_nclose(state);
+    if (global) res_close();
+    if (operation == 8) {
+        CHECK(result == -1 && error == HOST_NOT_FOUND);
+        return 0;
+    }
+
+    CHECK(result > NS_HFIXEDSZ);
+    ns_msg message;
+    ns_rr record;
+    CHECK(ns_initparse(answer, result, &message) == 0);
+    CHECK(ns_msg_getflag(message, ns_f_qr) == 1);
+    CHECK(ns_msg_getflag(message, ns_f_tc) == 0);
+    CHECK(ns_msg_count(message, ns_s_an) == 1);
+    CHECK(ns_parserr(&message, ns_s_an, 0, &record) == 0);
+    CHECK(strcmp(ns_rr_name(record), name) == 0);
+    CHECK(ns_rr_type(record) == ns_t_a && ns_rr_class(record) == ns_c_in);
+    CHECK(ns_rr_ttl(record) == 60 && ns_rr_rdlen(record) == 4);
+    CHECK(memcmp(ns_rr_rdata(record), "\xc6\x33\x64\x07", 4) == 0);
+    return 0;
+}
+"#;
+
+fn dns_symbols() -> [(&'static str, &'static str, *const ()); 26] {
+    [
+        (
+            "__res_state",
+            "GLIBC_2.2.5",
+            internal::__res_state as *const (),
+        ),
+        (
+            "__res_init",
+            "GLIBC_2.2.5",
+            internal::__res_init as *const (),
+        ),
+        (
+            "__res_ninit",
+            "GLIBC_2.2.5",
+            internal::__res_ninit as *const (),
+        ),
+        (
+            "__res_nclose",
+            "GLIBC_2.2.5",
+            internal::__res_nclose as *const (),
+        ),
+        (
+            "__res_close",
+            "GLIBC_2.2.5",
+            resolv::__res_close as *const (),
+        ),
+        (
+            "res_mkquery",
+            "GLIBC_2.34",
+            internal::res_mkquery as *const (),
+        ),
+        ("res_query", "GLIBC_2.34", unistd::res_query as *const ()),
+        (
+            "res_querydomain",
+            "GLIBC_2.34",
+            internal::res_querydomain as *const (),
+        ),
+        ("res_search", "GLIBC_2.34", unistd::res_search as *const ()),
+        ("res_send", "GLIBC_2.34", internal::res_send as *const ()),
+        (
+            "res_nmkquery",
+            "GLIBC_2.34",
+            internal::res_nmkquery as *const (),
+        ),
+        (
+            "res_nquery",
+            "GLIBC_2.34",
+            internal::res_nquery as *const (),
+        ),
+        (
+            "res_nquerydomain",
+            "GLIBC_2.34",
+            internal::res_nquerydomain as *const (),
+        ),
+        (
+            "res_nsearch",
+            "GLIBC_2.34",
+            internal::res_nsearch as *const (),
+        ),
+        ("res_nsend", "GLIBC_2.34", internal::res_nsend as *const ()),
+        ("dn_comp", "GLIBC_2.34", unistd::dn_comp as *const ()),
+        ("dn_expand", "GLIBC_2.34", unistd::dn_expand as *const ()),
+        (
+            "dn_skipname",
+            "GLIBC_2.34",
+            unistd::dn_skipname as *const (),
+        ),
+        (
+            "ns_initparse",
+            "GLIBC_2.9",
+            resolv::ns_initparse as *const (),
+        ),
+        ("ns_parserr", "GLIBC_2.9", resolv::ns_parserr as *const ()),
+        ("ns_skiprr", "GLIBC_2.9", resolv::ns_skiprr as *const ()),
+        (
+            "ns_msg_getflag",
+            "GLIBC_2.9",
+            resolv::ns_msg_getflag as *const (),
+        ),
+        ("ns_get16", "GLIBC_2.9", resolv::ns_get16 as *const ()),
+        ("ns_get32", "GLIBC_2.9", resolv::ns_get32 as *const ()),
+        ("ns_put16", "GLIBC_2.9", resolv::ns_put16 as *const ()),
+        ("ns_put32", "GLIBC_2.9", resolv::ns_put32 as *const ()),
+    ]
+}
+
+fn dns_reply(query: &[u8], tcp: bool) -> Vec<u8> {
+    assert!(query.len() >= 12, "complete DNS query header");
+    assert_eq!(&query[4..6], &[0, 1], "one DNS question");
+    let mut cursor = 12;
+    let mut labels = Vec::new();
+    loop {
+        assert!(cursor < query.len(), "bounded DNS label");
+        let length = query[cursor] as usize;
+        cursor += 1;
+        if length == 0 {
+            break;
+        }
+        assert!(length <= 63 && cursor + length <= query.len());
+        labels.push(&query[cursor..cursor + length]);
+        cursor += length;
+    }
+    assert_eq!(labels.len(), 3);
+    assert!(labels[0] == b"probe" || labels[0] == b"fallback" || labels[0] == b"missing");
+    assert_eq!(labels[1], b"native");
+    assert_eq!(labels[2], b"invalid");
+    assert_eq!(query.len(), cursor + 4);
+    assert_eq!(&query[cursor..], &[0, 1, 0, 1], "A/IN question");
+    let missing = labels[0] == b"missing";
+    let truncated = labels[0] == b"fallback" && !tcp;
+    let flags: u16 = if missing {
+        0x8183
+    } else if truncated {
+        0x8380
+    } else {
+        0x8180
+    };
+    let mut response = query.to_vec();
+    response[2..4].copy_from_slice(&flags.to_be_bytes());
+    response[6..12].fill(0);
+    if !missing && !truncated {
+        response[7] = 1;
+        response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 7]);
+    }
+    response
+}
+
+struct LoopbackDns {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    udp_count: Arc<AtomicUsize>,
+    tcp_count: Arc<AtomicUsize>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl LoopbackDns {
+    fn new() -> Self {
+        let tcp = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let udp = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        udp.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let udp_count = Arc::new(AtomicUsize::new(0));
+        let tcp_count = Arc::new(AtomicUsize::new(0));
+        let udp_worker = {
+            let stop = stop.clone();
+            let count = udp_count.clone();
+            std::thread::spawn(move || {
+                let mut buffer = [0; 4096];
+                while !stop.load(Ordering::Relaxed) {
+                    match udp.recv_from(&mut buffer) {
+                        Ok((length, sender)) => {
+                            let reply = dns_reply(&buffer[..length], false);
+                            count.fetch_add(1, Ordering::Relaxed);
+                            udp.send_to(&reply, sender).unwrap();
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(error) => panic!("UDP fixture: {error}"),
+                    }
+                }
+            })
+        };
+        let tcp_worker = {
+            let stop = stop.clone();
+            let count = tcp_count.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match tcp.accept() {
+                        Ok((mut stream, _)) => {
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(2)))
+                                .unwrap();
+                            stream
+                                .set_write_timeout(Some(Duration::from_secs(2)))
+                                .unwrap();
+                            let mut prefix = [0; 2];
+                            stream.read_exact(&mut prefix).unwrap();
+                            let length = usize::from(u16::from_be_bytes(prefix));
+                            assert!((12..=4096).contains(&length));
+                            let mut query = vec![0; length];
+                            stream.read_exact(&mut query).unwrap();
+                            let reply = dns_reply(&query, true);
+                            count.fetch_add(1, Ordering::Relaxed);
+                            stream
+                                .write_all(&(reply.len() as u16).to_be_bytes())
+                                .unwrap();
+                            stream.write_all(&reply[..7]).unwrap();
+                            stream.write_all(&reply[7..]).unwrap();
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("TCP fixture: {error}"),
+                    }
+                }
+            })
+        };
+        Self {
+            port,
+            stop,
+            udp_count,
+            tcp_count,
+            workers: vec![udp_worker, tcp_worker],
+        }
+    }
+}
+
+impl Drop for LoopbackDns {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for worker in self.workers.drain(..) {
+            if let Err(panic) = worker.join() {
+                if !std::thread::panicking() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn native_dns_clients_parse_packets_and_query_owned_state() {
+    const TEST: &str = "native_dns_clients_parse_packets_and_query_owned_state";
+    if let Ok(mode) = std::env::var("FRANKENLIBC_NATIVE_DNS_CHILD") {
+        assert!(matches!(mode.as_str(), "gnu" | "native"));
+        let api = Api::new(mode == "native");
+        let directory =
+            PathBuf::from(std::env::var_os("FRANKENLIBC_NATIVE_DNS_DIRECTORY").unwrap());
+        let server = LoopbackDns::new();
+        unsafe {
+            // GNU's packet parser symbols live in libresolv. A native child
+            // loads no host resolver; every import must bind to this runtime.
+            let oracle = if api.native {
+                std::ptr::null_mut()
+            } else {
+                let handle = (api.open)(
+                    c"libresolv.so.2".as_ptr(),
+                    libc::RTLD_NOW | libc::RTLD_GLOBAL,
+                );
+                assert!(!handle.is_null(), "GNU resolver oracle unavailable");
+                handle
+            };
+            for name in ["dns-plt.so", "dns-got.so"] {
+                let handle = api.open(&directory.join(name));
+                let imported: Function = std::mem::transmute(api.symbol(handle, c"dns_function"));
+                let dynamic: Dynamic = std::mem::transmute(api.symbol(handle, c"dns_dynamic"));
+                for (index, (symbol, version, candidate)) in dns_symbols().into_iter().enumerate() {
+                    let symbol = CString::new(symbol).unwrap();
+                    let expected = if api.native {
+                        candidate.cast_mut().cast::<c_void>()
+                    } else {
+                        let reference = (api.sym)(oracle, symbol.as_ptr());
+                        assert!(!reference.is_null(), "GNU symbol {symbol:?}");
+                        assert_ne!(reference as *const (), candidate, "collapsed GNU oracle");
+                        reference
+                    };
+                    assert_eq!(imported(index as u32), expected, "provider {symbol:?}");
+                    assert_eq!(
+                        dynamic(symbol.as_ptr(), std::ptr::null()),
+                        expected,
+                        "unversioned {symbol:?}"
+                    );
+                    let requested = CString::new(version).unwrap();
+                    assert_eq!(
+                        dynamic(symbol.as_ptr(), requested.as_ptr()),
+                        expected,
+                        "versioned {symbol:?}"
+                    );
+                    for rejected in [
+                        "GLIBC_2.2.5",
+                        "GLIBC_2.9",
+                        "GLIBC_2.34",
+                        "GLIBC_PRIVATE",
+                        "FAKE",
+                    ] {
+                        if rejected != version {
+                            let rejected = CString::new(rejected).unwrap();
+                            assert!(
+                                dynamic(symbol.as_ptr(), rejected.as_ptr()).is_null(),
+                                "{symbol:?} accepted wrong version {rejected:?}"
+                            );
+                        }
+                    }
+                }
+                type State = unsafe extern "C" fn() -> *mut c_void;
+                let state: State = std::mem::transmute(api.symbol(handle, c"dns_state"));
+                let expected = if api.native {
+                    internal::__res_state()
+                } else {
+                    let address = (api.sym)(oracle, c"__res_state".as_ptr());
+                    assert!(!address.is_null());
+                    let state: State = std::mem::transmute(address);
+                    state()
+                };
+                assert_eq!(state(), expected, "public resolver state owner");
+                assert_eq!(
+                    api.run(handle, c"dns_wire"),
+                    0,
+                    "{mode}: {name}: wire helpers"
+                );
+                type Exchange = unsafe extern "C" fn(u16, c_int, c_int) -> c_int;
+                let exchange: Exchange = std::mem::transmute(api.symbol(handle, c"dns_exchange"));
+                for transport in 0..3 {
+                    for operation in 0..8 {
+                        assert_eq!(
+                            exchange(server.port, operation, transport),
+                            0,
+                            "{mode}: {name}: operation {operation}, transport {transport}"
+                        );
+                    }
+                }
+                assert_eq!(exchange(server.port, 8, 0), 0, "{mode}: {name}: NXDOMAIN");
+                api.close(handle);
+            }
+            assert_eq!(server.udp_count.load(Ordering::Relaxed), 34);
+            assert_eq!(server.tcp_count.load(Ordering::Relaxed), 32);
+            if !oracle.is_null() {
+                api.close(oracle);
+            }
+        }
+        return;
+    }
+
+    let directory = std::env::temp_dir().join(format!(
+        "frankenlibc-native-dns-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let source = directory.join("dns.c");
+    std::fs::write(&source, DNS_SOURCE).unwrap();
+    for (name, flags) in [("dns-plt.so", &[][..]), ("dns-got.so", &["-fno-plt"][..])] {
+        let path = directory.join(name);
+        compile(&source, &path, flags, true);
+        let object = ElfLoader::new(0)
+            .parse(&std::fs::read(&path).unwrap())
+            .unwrap();
+        assert!(
+            object.needed_libraries.is_empty(),
+            "no imported host runtime"
+        );
+        for (symbol, _, _) in dns_symbols() {
+            assert!(
+                object
+                    .dynsym
+                    .iter()
+                    .any(|entry| object.symbol_name(entry) == Some(symbol)),
+                "{name}: missing import {symbol}"
+            );
+        }
+    }
+    for (mode, policy) in [
+        ("gnu", "strict"),
+        ("native", "strict"),
+        ("native", "hardened"),
+    ] {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("FRANKENLIBC_NATIVE_DNS_CHILD", mode)
+            .env("FRANKENLIBC_NATIVE_DNS_DIRECTORY", &directory)
+            .env("FRANKENLIBC_MODE", policy)
+            .env_remove("HOSTALIASES")
+            .env_remove("LOCALDOMAIN")
+            .env_remove("RES_OPTIONS")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                let output = child.wait_with_output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{mode}/{policy}: {}\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(
+                    String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed; 0 failed;"),
+                    "{mode}/{policy}: no executed child scenario"
+                );
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(30) {
+                child.kill().unwrap();
+                let _ = child.wait_with_output();
+                panic!("{mode}/{policy}: DNS fixture timeout");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }

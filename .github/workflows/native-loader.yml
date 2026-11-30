@@ -6,6 +6,8 @@ on:
     paths:
       - 'crates/frankenlibc-abi/src/dlfcn*'
       - 'crates/frankenlibc-abi/src/glibc_internal_abi.rs'
+      - 'crates/frankenlibc-abi/src/resolv_abi.rs'
+      - 'crates/frankenlibc-abi/tests/resolv_abi_test.rs'
       - 'crates/frankenlibc-abi/src/malloc_abi.rs'
       - 'crates/frankenlibc-abi/tests/dlfcn*'
       - 'tests/integration/fixture_native_find_object.c'
@@ -15,12 +17,16 @@ on:
       - 'crates/frankenlibc-abi/examples/dlfcn_native_process_exit_probe.rs'
       - 'crates/frankenlibc-abi/tests/fixtures/tlsdesc_state_probe.S'
       - 'crates/frankenlibc-core/src/elf/**'
+      - 'crates/frankenlibc-core/src/resolv/**'
+      - 'crates/frankenlibc-abi/tests/conformance_diff_resolver_validators.rs'
       - '.github/workflows/native-loader.yml'
       - 'Cargo.lock'
   pull_request:
     paths:
       - 'crates/frankenlibc-abi/src/dlfcn*'
       - 'crates/frankenlibc-abi/src/glibc_internal_abi.rs'
+      - 'crates/frankenlibc-abi/src/resolv_abi.rs'
+      - 'crates/frankenlibc-abi/tests/resolv_abi_test.rs'
       - 'crates/frankenlibc-abi/src/malloc_abi.rs'
       - 'crates/frankenlibc-abi/tests/dlfcn*'
       - 'tests/integration/fixture_native_find_object.c'
@@ -30,6 +36,8 @@ on:
       - 'crates/frankenlibc-abi/examples/dlfcn_native_process_exit_probe.rs'
       - 'crates/frankenlibc-abi/tests/fixtures/tlsdesc_state_probe.S'
       - 'crates/frankenlibc-core/src/elf/**'
+      - 'crates/frankenlibc-core/src/resolv/**'
+      - 'crates/frankenlibc-abi/tests/conformance_diff_resolver_validators.rs'
       - '.github/workflows/native-loader.yml'
   workflow_dispatch:
 
@@ -67,7 +75,55 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: public-dynamic-tls-${{ matrix.storage }}
+      - name: Execute bounded DNS wire and name predicate regressions
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/public-dynamic-tls
+          rustc --edition=2024 --test crates/frankenlibc-core/src/resolv/dns_name.rs \
+            -o "$RUNNER_TEMP/frankenlibc-dns-name-tests"
+          "$RUNNER_TEMP/frankenlibc-dns-name-tests" --nocapture \
+            2>&1 | tee artifacts/public-dynamic-tls/dns-name-core.log
+          grep -Eq '^test result: ok\. 62 passed; 0 failed; 0 ignored;' \
+            artifacts/public-dynamic-tls/dns-name-core.log
+      - name: Execute GNU resolver predicate return and errno comparisons
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/public-dynamic-tls
+          for mode in strict hardened; do
+            FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi --features "$ABI_FEATURES" \
+              --test conformance_diff_resolver_validators -- --nocapture --test-threads=1 \
+              2>&1 | tee "artifacts/public-dynamic-tls/resolver-predicates-$mode.log"
+            grep -Eq '^test result: ok\. 7 passed; 0 failed; 0 ignored;' \
+              "artifacts/public-dynamic-tls/resolver-predicates-$mode.log"
+          done
+      - name: Execute C by-value resolver parser ABI regression
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/public-dynamic-tls
+          for mode in strict hardened; do
+            FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi --features "$ABI_FEATURES" \
+              --test resolv_abi_test ns_msg_getflag_c_by_value_abi_matches_gnu \
+              -- --exact --nocapture --test-threads=1 \
+              2>&1 | tee "artifacts/public-dynamic-tls/resolver-c-abi-$mode.log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
+              "artifacts/public-dynamic-tls/resolver-c-abi-$mode.log"
+          done
+      - name: Execute native DNS clients and resolver symbol bindings
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/public-dynamic-tls
+          for mode in strict hardened; do
+            FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi --features "$ABI_FEATURES" \
+              --test dlfcn_native_netdb_test -- --nocapture --test-threads=1 \
+              2>&1 | tee "artifacts/public-dynamic-tls/native-dns-$mode.log"
+            grep -Eq '^test result: ok\. 5 passed; 0 failed; 0 ignored;' \
+              "artifacts/public-dynamic-tls/native-dns-$mode.log"
+          done
       - name: Execute public dispatch and owned resolver component regressions
+        if: always()
         run: |
           set -euo pipefail
           mkdir -p artifacts/public-dynamic-tls
