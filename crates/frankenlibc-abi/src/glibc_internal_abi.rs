@@ -1697,7 +1697,9 @@ pub unsafe extern "C" fn res_dnok(dn: *const c_char) -> c_int {
     let Some(bytes) = (unsafe { dns_c_string_bytes(dn) }) else {
         return 0;
     };
-    resolver_predicate_result(frankenlibc_core::resolv::dns_name::check_domain_name(&bytes))
+    resolver_predicate_result(frankenlibc_core::resolv::dns_name::check_domain_name(
+        &bytes,
+    ))
 }
 
 // res_mailok: root, or a mailbox label followed by a nonempty hostname domain.
@@ -1706,7 +1708,9 @@ pub unsafe extern "C" fn res_mailok(dn: *const c_char) -> c_int {
     let Some(bytes) = (unsafe { dns_c_string_bytes(dn) }) else {
         return 0;
     };
-    resolver_predicate_result(frankenlibc_core::resolv::dns_name::check_mailbox_name(&bytes))
+    resolver_predicate_result(frankenlibc_core::resolv::dns_name::check_mailbox_name(
+        &bytes,
+    ))
 }
 // res_mkquery: public alias for __res_mkquery (RFC 1035 query construction)
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -2110,17 +2114,21 @@ pub unsafe extern "C" fn ns_name_ntop(
 /// `ns_name_pton` — convert dotted text to uncompressed wire-format labels (RFC 1035).
 ///
 /// Thin shim over `frankenlibc_core::resolv::dns_name::name_pton`.
-/// Matches glibc/BIND `ns_name_pton`: returns -1 on error (errno EMSGSIZE for
-/// buffer-too-small, EINVAL for malformed input), `1` if the name was fully
-/// qualified (unescaped trailing dot), `0` otherwise. The wire bytes are
-/// written to `dst` in both success cases.
+/// Returns -1 with errno EMSGSIZE for malformed DNS presentation, wire-length
+/// violations or an insufficient destination buffer. Returns `1` for a fully
+/// qualified name (unescaped trailing dot), `0` otherwise. Both success cases
+/// write the wire bytes to `dst` and preserve errno, matching glibc/BIND.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn ns_name_pton(
     src: *const c_char,
     dst: *mut c_void,
     dstsiz: SizeT,
 ) -> c_int {
-    if src.is_null() || dst.is_null() || dstsiz == 0 {
+    if src.is_null() || dst.is_null() {
+        return -1;
+    }
+    if dstsiz == 0 {
+        unsafe { crate::errno_abi::set_abi_errno(libc::EMSGSIZE) };
         return -1;
     }
     let Some(name_bytes) = (unsafe { dns_c_string_bytes(src) }) else {
@@ -2134,11 +2142,10 @@ pub unsafe extern "C" fn ns_name_pton(
         // input ended in an unescaped root dot) and 0 otherwise — NOT the
         // wire byte count.
         Ok(_) => i32::from(dns_name_fully_qualified(&name_bytes)),
-        Err(frankenlibc_core::resolv::dns_name::NameError::OutputTooSmall) => {
+        Err(_) => {
             unsafe { crate::errno_abi::set_abi_errno(libc::EMSGSIZE) };
             -1
         }
-        Err(_) => -1,
     }
 }
 
@@ -10714,17 +10721,21 @@ pub unsafe extern "C" fn __ns_name_ntop(src: *const u8, dst: *mut c_char, dstsiz
 
 /// `__ns_name_pton` — convert presentation (dotted) DNS name to wire format.
 ///
-/// Returns the number of bytes written, or -1 on error. Returns 1 if
-/// the input was a fully-qualified name (trailing dot), 0 otherwise.
+/// Returns 1 for an unescaped trailing root dot, 0 otherwise, or -1 with
+/// errno EMSGSIZE for malformed presentation, wire-length or buffer errors.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __ns_name_pton(src: *const c_char, dst: *mut u8, dstsiz: SizeT) -> c_int {
     // Glibc-internal __ns_name_pton uses the BSD return semantic
-    // (different from the public ns_name_pton):
+    // shared with the public ns_name_pton:
     //   -1 on error, 1 if the name was fully qualified (ends with `.`),
     //   0 if not fully qualified.
     // The wire-format bytes are written to `dst` in either success case.
-    if src.is_null() || dst.is_null() || dstsiz == 0 {
+    if src.is_null() || dst.is_null() {
         unsafe { crate::errno_abi::set_abi_errno(libc::EINVAL) };
+        return -1;
+    }
+    if dstsiz == 0 {
+        unsafe { crate::errno_abi::set_abi_errno(libc::EMSGSIZE) };
         return -1;
     }
     let Some(name_bytes) = (unsafe { dns_c_string_bytes(src) }) else {
@@ -10738,11 +10749,12 @@ pub unsafe extern "C" fn __ns_name_pton(src: *const c_char, dst: *mut u8, dstsiz
         // trailing dot (e.g. "x\\.") is a literal label byte, not a root
         // separator, so it reports 0.
         Ok(_) => i32::from(dns_name_fully_qualified(&name_bytes)),
-        Err(frankenlibc_core::resolv::dns_name::NameError::OutputTooSmall) => {
+        Err(_) => {
+            // GNU reports malformed escapes and invalid wire lengths using
+            // the same error as an insufficient destination buffer.
             unsafe { crate::errno_abi::set_abi_errno(libc::EMSGSIZE) };
             -1
         }
-        Err(_) => -1,
     }
 }
 

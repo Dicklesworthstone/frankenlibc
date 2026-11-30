@@ -186,8 +186,15 @@ fn resolver_limits_count_decoded_labels_and_wire_bytes() {
 
 #[test]
 fn resolver_name_parser_rejects_malformed_numeric_escapes_like_glibc() {
-    for raw in [
-        br"a\1".as_slice(),
+    let mut names: Vec<Vec<u8>> = [
+        b"".as_slice(),
+        b".",
+        b"a",
+        b"a.",
+        b"a b.test",
+        br"a\.",
+        br"a\..",
+        br"a\1",
         br"a\12",
         br"a\1x3.test",
         br"a\12x.test",
@@ -199,22 +206,68 @@ fn resolver_name_parser_rejects_malformed_numeric_escapes_like_glibc() {
         br"a\1234.test",
         b"a..",
         b"a.b..",
+        b"abc\\",
+    ]
+    .into_iter()
+    .map(Vec::from)
+    .collect();
+    for lengths in [
+        vec![63],
+        vec![64],
+        vec![63, 63, 63, 61],
+        vec![63, 63, 63, 62],
     ] {
-        let name = CString::new(raw).unwrap();
-        let mut host = [0xa5u8; 255];
-        let mut candidate = [0xa5u8; 255];
-        // SAFETY: both buffers have the declared size and the source is a
-        // live C string. Compare full output only on successful conversion;
-        // bytes written before a rejected escape are not a success contract.
-        let (host_rc, candidate_rc) = unsafe {
-            (
-                ns_name_pton(name.as_ptr(), host.as_mut_ptr(), host.len()),
-                fl::ns_name_pton(name.as_ptr(), candidate.as_mut_ptr(), candidate.len()),
-            )
-        };
-        assert_eq!(candidate_rc, host_rc, "ns_name_pton({raw:?})");
-        if host_rc >= 0 {
-            assert_eq!(candidate, host, "wire encoding for {raw:?}");
+        names.push(
+            lengths
+                .into_iter()
+                .map(|len| "a".repeat(len))
+                .collect::<Vec<_>>()
+                .join(".")
+                .into_bytes(),
+        );
+    }
+    for raw in names {
+        let name = CString::new(raw.clone()).unwrap();
+        for capacity in [0, 1, 2, 5, 254, 255, 256] {
+            let mut host = [0xa5u8; 256];
+            let mut candidate = [0xa5u8; 256];
+            let mut alias = [0xa5u8; 256];
+            // SAFETY: all three buffers contain at least capacity bytes and
+            // the input is a live C string. Seed each provider's own errno.
+            let (host_result, candidate_result, alias_result) = unsafe {
+                *libc::__errno_location() = libc::E2BIG;
+                let host_result = (
+                    ns_name_pton(name.as_ptr(), host.as_mut_ptr(), capacity),
+                    *libc::__errno_location(),
+                );
+                *frankenlibc_abi::errno_abi::__errno_location() = libc::E2BIG;
+                let candidate_result = (
+                    fl::ns_name_pton(name.as_ptr(), candidate.as_mut_ptr().cast(), capacity),
+                    *frankenlibc_abi::errno_abi::__errno_location(),
+                );
+                *frankenlibc_abi::errno_abi::__errno_location() = libc::E2BIG;
+                let alias_result = (
+                    fl::__ns_name_pton(name.as_ptr(), alias.as_mut_ptr(), capacity),
+                    *frankenlibc_abi::errno_abi::__errno_location(),
+                );
+                (host_result, candidate_result, alias_result)
+            };
+            assert_eq!(
+                candidate_result, host_result,
+                "ns_name_pton({raw:?}, {capacity})"
+            );
+            assert_eq!(
+                alias_result, host_result,
+                "__ns_name_pton({raw:?}, {capacity})"
+            );
+            assert!(candidate[capacity..].iter().all(|byte| *byte == 0xa5));
+            assert!(alias[capacity..].iter().all(|byte| *byte == 0xa5));
+            // Partial output before a rejected name is not a success
+            // contract. Successful output includes untouched buffer bytes.
+            if host_result.0 >= 0 {
+                assert_eq!(candidate, host, "wire encoding for {raw:?}");
+                assert_eq!(alias, host, "alias wire encoding for {raw:?}");
+            }
         }
     }
 }
