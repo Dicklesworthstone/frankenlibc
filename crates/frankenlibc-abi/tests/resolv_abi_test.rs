@@ -4762,15 +4762,136 @@ fn ns_msg_getflag_reads_header_bits() {
     );
 
     // Flag 0 = QR (we set bit 15 → 1)
-    assert_eq!(unsafe { ns_msg_getflag(&mut handle, 0) }, 1);
+    assert_eq!(ns_msg_getflag(handle, 0), 1);
     // Flag 4 = RD (bit 8 → 1)
-    assert_eq!(unsafe { ns_msg_getflag(&mut handle, 4) }, 1);
+    assert_eq!(ns_msg_getflag(handle, 4), 1);
     // Flag 5 = RA (bit 7 → 1)
-    assert_eq!(unsafe { ns_msg_getflag(&mut handle, 5) }, 1);
+    assert_eq!(ns_msg_getflag(handle, 5), 1);
     // Flag 9 = RCODE (low 4 bits → 0)
-    assert_eq!(unsafe { ns_msg_getflag(&mut handle, 9) }, 0);
+    assert_eq!(ns_msg_getflag(handle, 9), 0);
     // Flag 1 = opcode (bits 11-14 → 0)
-    assert_eq!(unsafe { ns_msg_getflag(&mut handle, 1) }, 0);
+    assert_eq!(ns_msg_getflag(handle, 1), 0);
+}
+
+#[test]
+fn ns_msg_getflag_c_by_value_abi_matches_gnu() {
+    const SOURCE: &str = r#"
+#include <arpa/nameser.h>
+#include <stdint.h>
+
+typedef int (*getflag_fn)(ns_msg, int);
+
+int check_ns_msg_getflag(getflag_fn candidate, getflag_fn reference,
+                        unsigned *comparisons) {
+    unsigned char packet[64] = {0};
+    ns_msg handle = {
+        ._msg = packet,
+        ._eom = packet + sizeof(packet),
+        ._id = 0xa17d,
+        ._counts = {3, 5, 7, 11},
+        ._sections = {packet + 12, packet + 20, packet + 28, packet + 36},
+        ._sect = ns_s_an,
+        ._rrnum = 2,
+        ._msg_ptr = packet + 44
+    };
+    *comparisons = 0;
+    for (unsigned bits = 0; bits <= UINT16_MAX; ++bits) {
+        handle._flags = (uint16_t)bits;
+        for (int flag = 0; flag < ns_f_max; ++flag) {
+            int expected = reference(handle, flag);
+            int actual = candidate(handle, flag);
+            ++*comparisons;
+            if (actual != expected || handle._flags != bits ||
+                handle._id != 0xa17d)
+                return 1;
+        }
+    }
+    return 0;
+}
+"#;
+    type Getflag = unsafe extern "C" fn(resolv_abi::CNsMsg, c_int) -> c_int;
+    type Check = unsafe extern "C" fn(Getflag, Getflag, *mut u32) -> c_int;
+    type Dlopen = unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void;
+    type Dlsym = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+    type Dlclose = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after UNIX epoch")
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "frankenlibc-ns-msg-getflag-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).expect("create C ABI fixture directory");
+    let source = directory.join("ns_msg_getflag.c");
+    let library = directory.join("ns_msg_getflag.so");
+    std::fs::write(&source, SOURCE).expect("write C ABI fixture");
+    let output = std::process::Command::new("cc")
+        .args([
+            "-shared",
+            "-fPIC",
+            "-nostdlib",
+            "-fno-builtin",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg(&source)
+        .arg("-o")
+        .arg(&library)
+        .output()
+        .expect("compile C ABI fixture");
+    assert!(
+        output.status.success(),
+        "C ABI fixture compilation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let path = CString::new(library.as_os_str().as_encoded_bytes()).expect("library path");
+
+    // Resolve host loader functions independently, then resolve the oracle from
+    // an explicit libresolv handle. Both C calls use the system header's
+    // aggregate-by-value prototype, so a matching Rust-only typo cannot pass.
+    unsafe {
+        let dlopen: Dlopen = dlsym_oracle::host_fn(
+            c"dlopen",
+            frankenlibc_abi::dlfcn_abi::dlopen as *const (),
+        );
+        let dlsym: Dlsym = dlsym_oracle::host_fn(
+            c"dlsym",
+            frankenlibc_abi::dlfcn_abi::dlsym as *const (),
+        );
+        let dlclose: Dlclose = dlsym_oracle::host_fn(
+            c"dlclose",
+            frankenlibc_abi::dlfcn_abi::dlclose as *const (),
+        );
+        let oracle = dlopen(c"libresolv.so.2".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        assert!(!oracle.is_null(), "GNU libresolv oracle unavailable");
+        let reference = dlsym(oracle, c"ns_msg_getflag".as_ptr());
+        assert!(!reference.is_null(), "GNU ns_msg_getflag oracle unavailable");
+        assert_ne!(
+            reference as *const (),
+            resolv_abi::ns_msg_getflag as *const (),
+            "ns_msg_getflag oracle collapsed onto the candidate"
+        );
+
+        let probe = dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        assert!(!probe.is_null(), "load C ABI fixture");
+        let check_address = dlsym(probe, c"check_ns_msg_getflag".as_ptr());
+        assert!(!check_address.is_null(), "resolve C ABI fixture");
+        let check: Check = mem::transmute(check_address);
+        let reference: Getflag = mem::transmute(reference);
+        let mut comparisons = 0;
+        let result = check(resolv_abi::ns_msg_getflag, reference, &mut comparisons);
+        assert_eq!(dlclose(probe), 0, "close C ABI fixture");
+        assert_eq!(dlclose(oracle), 0, "close GNU resolver oracle");
+        assert_eq!(
+            result, 0,
+            "C by-value ABI differs from GNU after {comparisons} comparisons"
+        );
+        assert_eq!(comparisons, 65_536 * 10, "all flag words were compared");
+    }
 }
 
 #[test]

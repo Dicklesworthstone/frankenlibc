@@ -7474,6 +7474,7 @@ const NS_OPCODE_UPDATE: u16 = 5;
 ///   72: _msg_ptr        8
 /// Total: 80 bytes.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct CNsMsg {
     pub _msg: *const u8,
     pub _eom: *const u8,
@@ -7875,17 +7876,11 @@ pub unsafe extern "C" fn ns_parserr(
 /// `flag` is the [`ns_flag`] enum value (0 = QR, 1 = opcode, 2 = AA,
 /// 3 = TC, 4 = RD, 5 = RA, 6 = Z, 7 = AD, 8 = CD, 9 = RCODE).
 ///
-/// # Safety
-///
-/// `handle` must be a [`CNsMsg`] previously initialized by
-/// [`ns_initparse`].
+/// GNU's C ABI passes the complete `ns_msg` aggregate by value. No embedded
+/// packet pointers are dereferenced when extracting header bits.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn ns_msg_getflag(handle: *mut CNsMsg, flag: c_int) -> c_int {
-    if handle.is_null() {
-        return 0;
-    }
-    // SAFETY: caller-supplied initialized handle.
-    let f = unsafe { (*handle)._flags };
+pub extern "C" fn ns_msg_getflag(handle: CNsMsg, flag: c_int) -> c_int {
+    let f = handle._flags;
     match flag {
         0 => ((f >> 15) & 0x01) as c_int, // QR
         1 => ((f >> 11) & 0x0F) as c_int, // opcode (4 bits)
