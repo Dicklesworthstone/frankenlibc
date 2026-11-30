@@ -9,7 +9,7 @@
 //! whole encoded name is at most 255 bytes including length bytes.
 //!
 //! The presentation format is dot-separated labels, with backslash
-//! escaping for the literal `.` and `\` characters, and `\DDD` octal
+//! escaping for the literal `.` and `\` characters, and `\DDD` decimal
 //! escaping for non-printable bytes (anything outside `0x20..0x7F`).
 
 /// Maximum length of a single uncompressed label (RFC 1035 §2.3.4).
@@ -155,7 +155,7 @@ pub fn name_pton(text: &[u8], dst: &mut [u8]) -> Result<usize, NameError> {
     while si < text.len() {
         let ch = text[si];
         if ch == b'.' {
-            if label_len == 0 && si + 1 < text.len() {
+            if label_len == 0 {
                 return Err(NameError::EmptyLabelInMiddle);
             }
             if label_len as usize > NS_MAXLABEL {
@@ -181,11 +181,13 @@ pub fn name_pton(text: &[u8], dst: &mut [u8]) -> Result<usize, NameError> {
         let byte = if ch == b'\\' && si + 1 < text.len() {
             si += 1;
             // \DDD escape: three decimal digits.
-            if text[si].is_ascii_digit()
-                && si + 2 < text.len()
-                && text[si + 1].is_ascii_digit()
-                && text[si + 2].is_ascii_digit()
-            {
+            if text[si].is_ascii_digit() {
+                if si + 2 >= text.len()
+                    || !text[si + 1].is_ascii_digit()
+                    || !text[si + 2].is_ascii_digit()
+                {
+                    return Err(NameError::InvalidEscape);
+                }
                 let val = (text[si] - b'0') as u16 * 100
                     + (text[si + 1] - b'0') as u16 * 10
                     + (text[si + 2] - b'0') as u16;
@@ -232,6 +234,88 @@ pub fn name_pton(text: &[u8], dst: &mut [u8]) -> Result<usize, NameError> {
     dst[oi] = 0;
     oi += 1;
     Ok(oi)
+}
+
+/// Parse the printable presentation accepted by the GNU resolver predicates.
+/// Escapes are decoded before applying label rules or wire-length limits;
+/// \000 is valid presentation even though a literal NUL is not.
+fn predicate_wire_name(text: &[u8]) -> Result<Option<[u8; NS_MAXCDNAME]>, NameError> {
+    if !text.iter().all(|byte| (b'!'..=b'~').contains(byte)) {
+        return Ok(None);
+    }
+    let mut wire = [0u8; NS_MAXCDNAME];
+    name_pton(text, &mut wire)?;
+    Ok(Some(wire))
+}
+
+/// Check decoded hostname characters without imposing a first-name rule on
+/// each label. GNU permits a hyphen at the start of a later label.
+fn hostname_wire_labels_ok(mut wire: &[u8]) -> bool {
+    loop {
+        let Some((&len, rest)) = wire.split_first() else {
+            return false;
+        };
+        if len == 0 {
+            return true;
+        }
+        let Some((label, tail)) = rest.split_at_checked(usize::from(len)) else {
+            return false;
+        };
+        if !label
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return false;
+        }
+        wire = tail;
+    }
+}
+
+/// GNU res_dnok: printable presentation of any structurally valid DNS name.
+/// Escaped binary label data is allowed; hostname character rules do not apply.
+/// Syntax/length errors are distinct from character rejection so the ABI can
+/// preserve GNU's EMSGSIZE side effect without changing errno on other paths.
+pub fn check_domain_name(text: &[u8]) -> Result<bool, NameError> {
+    Ok(predicate_wire_name(text)?.is_some())
+}
+
+/// GNU res_hnok: decoded letters, digits, underscores and hyphens, except
+/// that the first byte of the entire name cannot be a hyphen. Root is valid.
+pub fn check_hostname(text: &[u8]) -> Result<bool, NameError> {
+    let Some(wire) = predicate_wire_name(text)? else {
+        return Ok(false);
+    };
+    Ok(wire[1] != b'-' && hostname_wire_labels_ok(&wire))
+}
+
+/// GNU res_mailok: root, or an arbitrary mailbox label followed by at least
+/// one hostname label. An escaped dot belongs to the mailbox, not its domain.
+pub fn check_mailbox_name(text: &[u8]) -> Result<bool, NameError> {
+    let Some(wire) = predicate_wire_name(text)? else {
+        return Ok(false);
+    };
+    if wire[0] == 0 {
+        return Ok(true);
+    }
+    let domain = &wire[usize::from(wire[0]) + 1..];
+    Ok(domain[0] != 0 && hostname_wire_labels_ok(domain))
+}
+
+/// GNU res_ownok: hostname rules with an optional initial wildcard label.
+/// The wildcard must occupy its entire decoded label; escaped * is equivalent.
+pub fn check_owner_name(text: &[u8]) -> Result<bool, NameError> {
+    let Some(wire) = predicate_wire_name(text)? else {
+        return Ok(false);
+    };
+    if wire[1] == b'-' {
+        return Ok(false);
+    }
+    let labels = if wire[0] == 1 && wire[1] == b'*' {
+        &wire[2..]
+    } else {
+        &wire[..]
+    };
+    Ok(hostname_wire_labels_ok(labels))
 }
 
 /// Decompress a DNS name from a wire message starting at `src_offset`,
@@ -682,6 +766,92 @@ mod tests {
         }
         out.push(0);
         out
+    }
+
+    #[test]
+    fn resolver_predicates_distinguish_decoded_name_contracts() {
+        // Independent GNU probes: columns are hostname, domain, mailbox,
+        // owner. In particular a wildcard is not arbitrary owner-label data,
+        // and a mailbox needs a domain after its first decoded label.
+        for (text, expected) in [
+            (b"".as_slice(), [true, true, true, true]),
+            (b".".as_slice(), [true, true, true, true]),
+            (b"host".as_slice(), [true, true, false, true]),
+            (b"host.".as_slice(), [true, true, false, true]),
+            (b"-host.test".as_slice(), [false, true, true, false]),
+            (b"mail.-host".as_slice(), [true, true, true, true]),
+            (b"mail._host".as_slice(), [true, true, true, true]),
+            (b"*.".as_slice(), [false, true, false, true]),
+            (br"\*._tcp.test".as_slice(), [false, true, true, true]),
+            (b"*.*.test".as_slice(), [false, true, false, false]),
+            (br"a\.b.test".as_slice(), [false, true, true, false]),
+            (br"a\.b".as_slice(), [false, true, false, false]),
+            (br"a\000b.test".as_slice(), [false, true, true, false]),
+            (br"\097.test".as_slice(), [true, true, true, true]),
+            (b"bad name.test".as_slice(), [false; 4]),
+            (b"a..".as_slice(), [false; 4]),
+            (br"a\12.test".as_slice(), [false; 4]),
+        ] {
+            assert_eq!(
+                [
+                    check_hostname(text),
+                    check_domain_name(text),
+                    check_mailbox_name(text),
+                    check_owner_name(text),
+                ]
+                .map(|result| result.unwrap_or(false)),
+                expected,
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolver_predicates_measure_decoded_wire_lengths() {
+        let longest = label_text(&[63, 63, 63, 61]);
+        let absolute = [longest.as_slice(), b"."].concat();
+        let escaped = longest
+            .iter()
+            .flat_map(|byte| {
+                if *byte == b'.' {
+                    b".".as_slice()
+                } else {
+                    br"\097".as_slice()
+                }
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(escaped.len(), 1003);
+        for name in [&longest, &absolute, &escaped] {
+            assert_eq!(check_hostname(name), Ok(true));
+            assert_eq!(check_domain_name(name), Ok(true));
+            assert_eq!(check_mailbox_name(name), Ok(true));
+            assert_eq!(check_owner_name(name), Ok(true));
+        }
+        for name in [label_text(&[63, 63, 63, 62]), label_text(&[64, 1])] {
+            assert!(check_hostname(&name).is_err());
+            assert!(check_domain_name(&name).is_err());
+            assert!(check_mailbox_name(&name).is_err());
+            assert!(check_owner_name(&name).is_err());
+        }
+    }
+
+    #[test]
+    fn pton_rejects_incomplete_decimal_escapes_and_empty_final_labels() {
+        for text in [br"\1".as_slice(), br"\12", br"\1ab", br"\12x", br"\256"] {
+            assert_eq!(
+                name_pton(text, &mut [0; NS_MAXCDNAME]),
+                Err(NameError::InvalidEscape),
+                "{text:?}"
+            );
+        }
+        for text in [b"a..".as_slice(), b"a.b..", b"a..."] {
+            assert_eq!(
+                name_pton(text, &mut [0; NS_MAXCDNAME]),
+                Err(NameError::EmptyLabelInMiddle),
+                "{text:?}"
+            );
+        }
     }
 
     // ---- name_ntop ----

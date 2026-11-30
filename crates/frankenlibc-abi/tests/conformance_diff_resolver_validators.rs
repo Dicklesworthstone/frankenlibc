@@ -15,6 +15,39 @@ unsafe extern "C" {
     fn res_hnok(name: *const c_char) -> c_int;
     fn res_mailok(name: *const c_char) -> c_int;
     fn res_ownok(name: *const c_char) -> c_int;
+    fn ns_name_pton(name: *const c_char, dst: *mut u8, size: usize) -> c_int;
+}
+
+fn assert_predicates_match_host(raw: &[u8]) {
+    let name = CString::new(raw).unwrap();
+    type Predicate = unsafe extern "C" fn(*const c_char) -> c_int;
+    let predicates: [(&str, Predicate, Predicate, Predicate); 4] = [
+        ("res_hnok", res_hnok, fl::res_hnok, fl::__res_hnok),
+        ("res_dnok", res_dnok, fl::res_dnok, fl::__res_dnok),
+        ("res_mailok", res_mailok, fl::res_mailok, fl::__res_mailok),
+        ("res_ownok", res_ownok, fl::res_ownok, fl::__res_ownok),
+    ];
+    for (symbol, host_fn, candidate_fn, alias_fn) in predicates {
+        // SAFETY: each predicate receives the same live C string. Each errno
+        // pointer belongs to this thread and is reset before its provider call.
+        let (host, candidate, alias) = unsafe {
+            *libc::__errno_location() = libc::E2BIG;
+            let host = (host_fn(name.as_ptr()), *libc::__errno_location());
+            *frankenlibc_abi::errno_abi::__errno_location() = libc::E2BIG;
+            let candidate = (
+                candidate_fn(name.as_ptr()),
+                *frankenlibc_abi::errno_abi::__errno_location(),
+            );
+            *frankenlibc_abi::errno_abi::__errno_location() = libc::E2BIG;
+            let alias = (
+                alias_fn(name.as_ptr()),
+                *frankenlibc_abi::errno_abi::__errno_location(),
+            );
+            (host, candidate, alias)
+        };
+        assert_eq!(candidate, host, "{symbol}({raw:?}) return/errno");
+        assert_eq!(alias, host, "__{symbol}({raw:?}) return/errno");
+    }
 }
 
 #[test]
@@ -64,5 +97,136 @@ fn resolver_mail_and_owner_predicates_match_glibc() {
             unsafe { res_ownok(name.as_ptr()) },
             "res_ownok({raw:?})"
         );
+    }
+}
+
+#[test]
+fn resolver_escaped_labels_root_mailboxes_and_wildcards_match_glibc() {
+    for raw in [
+        b"".as_slice(),
+        b".",
+        b"..",
+        b"a..",
+        b"host",
+        b"host.",
+        b"-lead.test",
+        b"a.-lead.test",
+        b"mail._host",
+        b"mail.-host",
+        b"*",
+        b"*.",
+        b"*._tcp.test",
+        b"*.*.test",
+        b"prefix*.test",
+        br"\*._tcp.test",
+        br"\042._tcp.test",
+        br"a\.b.test",
+        br"a\.b",
+        br"a\000b.test",
+        br"\045lead.test",
+        br"*.\045host.test",
+        br"a.\045b",
+        br"a\ b.test",
+        br"a\\b.test",
+        br"a\999b.test",
+        br"a\1.test",
+        br"a\12.test",
+        br"a\12x.test",
+        b"abc\\",
+    ] {
+        assert_predicates_match_host(raw);
+    }
+}
+
+#[test]
+fn resolver_literal_and_decimal_label_octets_match_glibc() {
+    for byte in 1u8..=u8::MAX {
+        for (prefix, suffix) in [
+            (b"".as_slice(), b"a.test".as_slice()),
+            (b"a".as_slice(), b"b.test".as_slice()),
+            (b"mail.".as_slice(), b"a.test".as_slice()),
+            (b"*.".as_slice(), b"a.test".as_slice()),
+        ] {
+            let mut raw = prefix.to_vec();
+            raw.push(byte);
+            raw.extend_from_slice(suffix);
+            assert_predicates_match_host(&raw);
+        }
+    }
+    for value in 0..=999 {
+        for prefix in ["", "mail.", "*."] {
+            let raw = format!("{prefix}\\{value:03}a.test");
+            assert_predicates_match_host(raw.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn resolver_limits_count_decoded_labels_and_wire_bytes() {
+    for lengths in [
+        vec![63, 63, 63, 61],
+        vec![63, 63, 63, 62],
+        vec![63, 63, 63, 63],
+        vec![63, 1],
+        vec![64, 1],
+        vec![1; 127],
+        vec![1; 128],
+    ] {
+        for escaped in [false, true] {
+            let name = lengths
+                .iter()
+                .map(|len| if escaped { "\\097" } else { "a" }.repeat(*len))
+                .collect::<Vec<_>>()
+                .join(".");
+            assert_predicates_match_host(name.as_bytes());
+            assert_predicates_match_host(format!("{name}.").as_bytes());
+        }
+    }
+}
+
+#[test]
+fn resolver_name_parser_rejects_malformed_numeric_escapes_like_glibc() {
+    for raw in [
+        br"a\1".as_slice(),
+        br"a\12",
+        br"a\1x3.test",
+        br"a\12x.test",
+        br"a\256.test",
+        br"a\999.test",
+        br"a\000.test",
+        br"a\255.test",
+        br"a\097.test",
+        br"a\1234.test",
+        b"a..",
+        b"a.b..",
+    ] {
+        let name = CString::new(raw).unwrap();
+        let mut host = [0xa5u8; 255];
+        let mut candidate = [0xa5u8; 255];
+        // SAFETY: both buffers have the declared size and the source is a
+        // live C string. Compare full output only on successful conversion;
+        // bytes written before a rejected escape are not a success contract.
+        let (host_rc, candidate_rc) = unsafe {
+            (
+                ns_name_pton(name.as_ptr(), host.as_mut_ptr(), host.len()),
+                fl::ns_name_pton(name.as_ptr(), candidate.as_mut_ptr(), candidate.len()),
+            )
+        };
+        assert_eq!(candidate_rc, host_rc, "ns_name_pton({raw:?})");
+        if host_rc >= 0 {
+            assert_eq!(candidate, host, "wire encoding for {raw:?}");
+        }
+    }
+}
+
+#[test]
+fn resolver_predicates_keep_null_rejection_at_the_abi_boundary() {
+    // This is FrankenLibC's existing invalid-input policy, not a GNU oracle
+    // call: passing null to the host predicates is outside their contract.
+    unsafe {
+        assert_eq!(fl::res_hnok(std::ptr::null()), 0);
+        assert_eq!(fl::res_dnok(std::ptr::null()), 0);
+        assert_eq!(fl::res_mailok(std::ptr::null()), 0);
+        assert_eq!(fl::res_ownok(std::ptr::null()), 0);
     }
 }

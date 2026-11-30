@@ -1393,12 +1393,12 @@ pub unsafe extern "C" fn strptime_l(
 // ==========================================================================
 // __res_* resolver internals (33 symbols)
 // ==========================================================================
-// __res_dnok: check if domain name is valid (RFC 1035 + underscores)
+// __res_dnok: validate escaped DNS presentation and wire-name limits.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __res_dnok(dn: *const c_char) -> c_int {
     unsafe { res_dnok(dn) }
 }
-// __res_hnok: check if hostname is valid (RFC 952 - letters, digits, hyphens)
+// __res_hnok: GNU hostname predicate over decoded DNS labels.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __res_hnok(dn: *const c_char) -> c_int {
     unsafe { res_hnok(dn) }
@@ -1532,7 +1532,7 @@ pub unsafe extern "C" fn __res_nsend(
     // SAFETY: the native boundary validates the caller-owned state and buffers.
     unsafe { crate::resolv_state::send(_statp, msg, msglen, answer, anslen) }
 }
-// __res_ownok: check if owner name is valid (like dnok)
+// __res_ownok: hostname predicate with an optional initial wildcard label.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __res_ownok(dn: *const c_char) -> c_int {
     unsafe { res_ownok(dn) }
@@ -1664,87 +1664,22 @@ pub unsafe extern "C" fn __res_state() -> *mut c_void {
 }
 
 // ==========================================================================
-// res_*ok: DNS name validation (RFC 1035/952 character checks)
+// res_*ok: GNU DNS presentation predicates over decoded RFC 1035 labels
 // ==========================================================================
 
-/// The `res_hnok` label rules, derived from host glibc 2.42 by probe rather than
-/// from RFC 1035 — the two disagree, and the ABI contract is glibc's.
-///
-/// Every clause below is a measured row, and three of them were fl defects:
-///
-/// ```text
-/// ""            -> valid      "."        -> valid   (the root; fl rejected it)
-/// ".host"       -> invalid    "host."    -> valid
-/// ".."          -> invalid    "a..b"     -> invalid
-/// "-lead.com"   -> invalid    "trail-.com" -> valid
-/// "a\b.com"     -> valid     (backslash mid-label; fl rejected it)
-/// 63-char label -> valid      64-char label -> invalid
-/// 253-char name -> valid      254-char name -> invalid  (fl had no total limit)
-/// ```
-///
-/// Character classes by POSITION in the label, probed one character at a time:
-///
-/// ```text
-/// start:  alphanumeric, '_', '\'          (NOT '-')
-/// middle: alphanumeric, '_', '\', '-'
-/// end:    alphanumeric, '_', '-'          (NOT '\')
-/// ```
-///
-/// A hand-written validator gets several of these backwards in the same
-/// direction the old one did: rejecting the empty name, rejecting the backslash,
-/// and rejecting a trailing hyphen are all defensible and all
-/// ABI-incompatible.
-fn hostname_labels_ok(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return true;
-    }
-    // The root name. A lone period is valid where ".." and ".host" are not, so
-    // it cannot fall out of the label walk below and is taken first.
-    if bytes == b"." {
-        return true;
-    }
-    // Total length, measured: 253 accepted, 254 rejected. This is the wire-format
-    // limit showing through, and fl had no equivalent at all.
-    if bytes.len() > 253 {
-        return false;
-    }
-
-    let is_start = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'\\';
-    let is_middle = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'\\' || c == b'-';
-    let is_end = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
-
-    // Split on '.', allowing ONE empty label at the very end (a trailing dot).
-    let labels: Vec<&[u8]> = bytes.split(|&c| c == b'.').collect();
-    for (index, label) in labels.iter().enumerate() {
-        let last = index + 1 == labels.len();
-        if label.is_empty() {
-            // Only a trailing dot may produce an empty label.
-            if last {
-                continue;
-            }
-            return false;
-        }
-        if label.len() > 63 {
-            return false;
-        }
-        if !is_start(label[0]) {
-            return false;
-        }
-        if !is_end(label[label.len() - 1]) {
-            return false;
-        }
-        // A one-character label has no middle, and `[1..0]` is an invalid range
-        // rather than an empty one — slicing it aborts the process, which is how
-        // this was caught.
-        if label.len() >= 2 {
-            for &c in &label[1..label.len() - 1] {
-                if !is_middle(c) {
-                    return false;
-                }
-            }
+fn resolver_predicate_result(
+    result: Result<bool, frankenlibc_core::resolv::dns_name::NameError>,
+) -> c_int {
+    match result {
+        Ok(valid) => c_int::from(valid),
+        Err(_) => {
+            // SAFETY: updates only this thread's ABI errno. GNU's name parser
+            // reports malformed escapes and wire-length violations as EMSGSIZE;
+            // character-only rejection and successful checks leave errno alone.
+            unsafe { set_abi_errno(libc::EMSGSIZE) };
+            0
         }
     }
-    true
 }
 
 // res_hnok: glibc-compatible hostname-label predicate.
@@ -1753,71 +1688,25 @@ pub unsafe extern "C" fn res_hnok(dn: *const c_char) -> c_int {
     let Some(bytes) = (unsafe { dns_c_string_bytes(dn) }) else {
         return 0;
     };
-    c_int::from(hostname_labels_ok(&bytes))
+    resolver_predicate_result(frankenlibc_core::resolv::dns_name::check_hostname(&bytes))
 }
 
-// res_dnok: domain name — like hostname but allows underscores
+// res_dnok: structurally valid DNS presentation, including escaped binary labels.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn res_dnok(dn: *const c_char) -> c_int {
     let Some(bytes) = (unsafe { dns_c_string_bytes(dn) }) else {
         return 0;
     };
-    let mut len: usize = 0;
-    for &c in &bytes {
-        if c == b'.' {
-            if len == 0 {
-                return 0;
-            }
-            len = 0;
-        } else if c.is_ascii_alphanumeric() || c == b'-' || c == b'_' {
-            len += 1;
-            if len > 63 {
-                return 0;
-            }
-        } else {
-            return 0;
-        }
-    }
-    1
+    resolver_predicate_result(frankenlibc_core::resolv::dns_name::check_domain_name(&bytes))
 }
 
-// res_mailok: mail domain — allows first label to have more chars (mailbox)
+// res_mailok: root, or a mailbox label followed by a nonempty hostname domain.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn res_mailok(dn: *const c_char) -> c_int {
-    // For mail, the first label (mailbox) is more permissive,
-    // remaining labels follow hostname rules
     let Some(bytes) = (unsafe { dns_c_string_bytes(dn) }) else {
         return 0;
     };
-    let mut len: usize = 0;
-    let mut first_label = true;
-    for &c in &bytes {
-        if c == b'.' {
-            if len == 0 {
-                return 0;
-            }
-            len = 0;
-            first_label = false;
-        } else if first_label {
-            // Mailbox label: glibc accepts any printable ASCII byte.
-            if c > 0x20 && c < 0x7F {
-                len += 1;
-                if len > 63 {
-                    return 0;
-                }
-            } else {
-                return 0;
-            }
-        } else if c.is_ascii_alphanumeric() || c == b'-' {
-            len += 1;
-            if len > 63 {
-                return 0;
-            }
-        } else {
-            return 0;
-        }
-    }
-    1
+    resolver_predicate_result(frankenlibc_core::resolv::dns_name::check_mailbox_name(&bytes))
 }
 // res_mkquery: public alias for __res_mkquery (RFC 1035 query construction)
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -1902,10 +1791,13 @@ pub unsafe extern "C" fn res_nsend(
 ) -> c_int {
     unsafe { __res_nsend(statp, msg, msglen, answer, anslen) }
 }
-// res_ownok: owner name — same rules as dnok (allows underscores)
+// res_ownok: hostname predicate with an optional initial wildcard label.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn res_ownok(dn: *const c_char) -> c_int {
-    unsafe { res_dnok(dn) }
+    let Some(bytes) = (unsafe { dns_c_string_bytes(dn) }) else {
+        return 0;
+    };
+    resolver_predicate_result(frankenlibc_core::resolv::dns_name::check_owner_name(&bytes))
 }
 // res_querydomain: public alias for __res_querydomain
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
