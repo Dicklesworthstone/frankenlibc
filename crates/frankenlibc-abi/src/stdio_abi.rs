@@ -10564,6 +10564,12 @@ impl DescriptorPrintfOutput {
                 } else {
                     errno::EIO
                 };
+                // GNU descriptor formatting retries interrupted writes, unlike
+                // ordinary FILE output. Resume this pending suffix without
+                // replaying bytes already committed by this or earlier flushes.
+                if written < 0 && error == errno::EINTR {
+                    continue;
+                }
                 // A callback or cleanup can ask to write again. Preserve the
                 // first failure without replaying any acknowledged prefix.
                 self.failure = Some(error);

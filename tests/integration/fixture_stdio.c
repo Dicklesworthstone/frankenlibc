@@ -886,6 +886,7 @@ static int test_fd_read_errors(void) {
 
 static volatile sig_atomic_t write_error_signals;
 static volatile sig_atomic_t write_error_reader = -1;
+static volatile sig_atomic_t write_error_drained;
 
 static ssize_t drain_write_pipe(int fd) {
     char bytes[4096];
@@ -899,7 +900,8 @@ static void interrupt_stdio_write(int signal_number) {
     int saved_errno = errno;
     /* A forbidden EINTR retry is released by the second alarm, and fails the
      * result, signal-count and data checks instead of hanging the fixture. */
-    if (++write_error_signals == 2) (void)drain_write_pipe(write_error_reader);
+    if (++write_error_signals == 2)
+        write_error_drained = (sig_atomic_t)drain_write_pipe(write_error_reader);
     errno = saved_errno;
 }
 
@@ -998,6 +1000,145 @@ static int test_fd_write_error(int interrupted, int operation, int partial) {
            first, retry, retry_errno, retry_error, replay, closed, close_replay);
     if (failed) fprintf(stderr, "FAIL: descriptor write error case %d/%d/%d\n",
                         interrupted, operation, partial);
+    return failed;
+}
+
+static int write_fd_vdprintf(int fd, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int result = vdprintf(fd, format, args);
+    va_end(args);
+    return result;
+}
+
+/* Exact integer formats take a different native path from ordinary dprintf.
+ * GNU retries descriptor-formatting EINTR even though ordinary FILE writes
+ * report it. The second alarm releases the pipe after an interrupted attempt;
+ * both paths must finish once, keep errno, and leave the descriptor usable. */
+static int test_descriptor_printf_error(int interrupted, int use_va_list, int format_index) {
+    static const char *const formats[] = {
+        "%d", "%d\n", "%x", "%x\n", "%u", "%u\n",
+        "%03d", "%03d\n", "%08x", "%08x\n", "%010u", "%010u\n"
+    };
+    static const char *const expected[] = {
+        "-17", "-17\n", "89abcdef", "89abcdef\n", "2309737967", "2309737967\n"
+    };
+    int fds[2];
+    if (pipe2(fds, O_NONBLOCK) != 0) return 1;
+    char filler[4096];
+    memset(filler, 'P', sizeof(filler));
+    if (fcntl(fds[1], F_SETPIPE_SZ, 4096) != 4096 ||
+        syscall(SYS_write, fds[1], filler, sizeof(filler)) != (ssize_t)sizeof(filler) ||
+        (interrupted && fcntl(fds[1], F_SETFL, 0) != 0)) {
+        close(fds[0]);
+        close(fds[1]);
+        return 1;
+    }
+    int (*print)(int, const char *, ...) = use_va_list ? write_fd_vdprintf : dprintf;
+    write_error_signals = 0;
+    write_error_reader = fds[0];
+    struct itimerval timer = {0};
+    if (interrupted) {
+        timer.it_value.tv_usec = 50000;
+        timer.it_interval.tv_usec = 250000;
+        if (setitimer(ITIMER_REAL, &timer, NULL) != 0) {
+            close(fds[0]);
+            close(fds[1]);
+            write_error_reader = -1;
+            return 1;
+        }
+    }
+    errno = 0;
+    int result = format_index % 6 < 2 ? print(fds[1], formats[format_index], -17)
+                                      : print(fds[1], formats[format_index], 0x89abcdefu);
+    int saved_errno = errno;
+    memset(&timer, 0, sizeof(timer));
+    if (setitimer(ITIMER_REAL, &timer, NULL) != 0) _exit(2);
+    int signals = write_error_signals;
+    ssize_t first = drain_write_pipe(fds[0]);
+
+    /* A dprintf never owns its descriptor. A later call must emit exactly one
+     * intact result, with no replay of failed or already committed output. */
+    errno = 0;
+    int retry = format_index % 6 < 2 ? print(fds[1], formats[format_index], -17)
+                                     : print(fds[1], formats[format_index], 0x89abcdefu);
+    int retry_errno = errno;
+    char actual[16] = {0};
+    ssize_t received = syscall(SYS_read, fds[0], actual, sizeof(actual));
+    ssize_t extra = drain_write_pipe(fds[0]);
+    int closed = close(fds[1]);
+    int reader_closed = close(fds[0]);
+    write_error_reader = -1;
+    size_t expected_length = strlen(expected[format_index % 6]);
+    int failed = result != (interrupted ? (int)expected_length : -1) ||
+                 saved_errno != (interrupted ? EINTR : EAGAIN) ||
+                 signals != (interrupted ? 2 : 0) ||
+                 first != (interrupted ? (ssize_t)expected_length : 4096) ||
+                 retry != (int)expected_length || retry_errno ||
+                 received != (ssize_t)expected_length ||
+                 memcmp(actual, expected[format_index % 6], expected_length) ||
+                 extra || closed || reader_closed;
+    printf("fd-printf:%s:%d:%s result=%d errno=%d signals=%d first=%zd retry=%d retry_errno=%d bytes=%zd extra=%zd close=%d\n",
+           use_va_list ? "vdprintf" : "dprintf", format_index,
+           interrupted ? "EINTR" : "EAGAIN", result, saved_errno, signals, first,
+           retry, retry_errno, received, extra, closed);
+    if (failed) fprintf(stderr, "FAIL: descriptor printf error case %d/%d/%d\n",
+                        interrupted, use_va_list, format_index);
+    return failed;
+}
+
+/* Force two descriptor-buffer flushes to commit before the next one blocks.
+ * EINTR must resume that pending span without duplicating the prefix; EAGAIN
+ * must stop conversion before reaching the trailing count store. */
+static int test_descriptor_printf_partial(int interrupted, int use_va_list) {
+    int fds[2];
+    if (pipe2(fds, O_NONBLOCK) != 0) return 1;
+    if (fcntl(fds[1], F_SETPIPE_SZ, 4096) != 4096 ||
+        (interrupted && fcntl(fds[1], F_SETFL, 0) != 0)) {
+        close(fds[0]);
+        close(fds[1]);
+        return 1;
+    }
+    int (*print)(int, const char *, ...) = use_va_list ? write_fd_vdprintf : dprintf;
+    write_error_signals = 0;
+    write_error_reader = fds[0];
+    write_error_drained = 0;
+    struct itimerval timer = {0};
+    if (interrupted) {
+        timer.it_value.tv_usec = 50000;
+        timer.it_interval.tv_usec = 250000;
+        if (setitimer(ITIMER_REAL, &timer, NULL) != 0) {
+            close(fds[0]);
+            close(fds[1]);
+            write_error_reader = -1;
+            return 1;
+        }
+    }
+    int before = -111, after = -222;
+    errno = 0;
+    int result = print(fds[1], "%n%8192s%n", &before, "", &after);
+    int saved_errno = errno;
+    memset(&timer, 0, sizeof(timer));
+    if (setitimer(ITIMER_REAL, &timer, NULL) != 0) _exit(2);
+    int signals = write_error_signals, drained = write_error_drained;
+    char actual[4096];
+    ssize_t received = syscall(SYS_read, fds[0], actual, sizeof(actual));
+    ssize_t extra = drain_write_pipe(fds[0]);
+    int closed = close(fds[1]);
+    int reader_closed = close(fds[0]);
+    write_error_reader = -1;
+    int failed = result != (interrupted ? 8192 : -1) ||
+                 saved_errno != (interrupted ? EINTR : EAGAIN) || before != 0 ||
+                 after != (interrupted ? 8192 : -222) ||
+                 signals != (interrupted ? 2 : 0) ||
+                 drained != (interrupted ? 4096 : 0) || received != 4096 ||
+                 extra || closed || reader_closed;
+    for (ssize_t i = 0; i < received; ++i) failed |= actual[i] != ' ';
+    printf("fd-printf-partial:%s:%s result=%d errno=%d before=%d after=%d signals=%d drained=%d bytes=%zd extra=%zd close=%d\n",
+           use_va_list ? "vdprintf" : "dprintf", interrupted ? "EINTR" : "EAGAIN",
+           result, saved_errno, before, after, signals, drained, received, extra, closed);
+    if (failed) fprintf(stderr, "FAIL: partial descriptor printf case %d/%d\n",
+                        interrupted, use_va_list);
     return failed;
 }
 
@@ -1476,6 +1617,15 @@ static int test_fd_write_errors(void) {
         }
     failed += test_fd_write_error(0, WRITE_ERROR_FFLUSH, 1);
     ++cases;
+    for (int interrupted = 0; interrupted <= 1; ++interrupted)
+        for (int use_va_list = 0; use_va_list < 2; ++use_va_list) {
+            for (int format_index = 0; format_index < 12; ++format_index) {
+                failed += test_descriptor_printf_error(interrupted, use_va_list, format_index);
+                ++cases;
+            }
+            failed += test_descriptor_printf_partial(interrupted, use_va_list);
+            ++cases;
+        }
     if (sigaction(SIGALRM, &previous, NULL)) ++failed;
     const int positions[][4] = {
         {0, 0, 0, 4}, {0, 7, 5, 9}, {0, 7, 7, 7},
@@ -3172,7 +3322,7 @@ int main(int argc, char **argv) {
     }
     if (argc >= 2 && strcmp(argv[1], "write-errors") == 0) {
         const char *symbols[] = {"fdopen", "fwrite", "fputs", "fputs_unlocked", "fputc", "fputc_unlocked",
-                                 "putc", "putc_unlocked", "fprintf", "vfprintf", "fflush", "ftell", "fseek", "fseeko", "setvbuf",
+                                 "putc", "putc_unlocked", "fprintf", "vfprintf", "dprintf", "vdprintf", "fflush", "ftell", "fseek", "fseeko", "setvbuf",
                                  "fread", "fgetc", "ungetc", "clearerr", "ferror", "feof", "fclose", "fopencookie", "__fpending",
                                  "fwrite_unlocked", "ftrylockfile", "funlockfile", "malloc", "free"};
         if (argc == 3 && check_stdio_providers(argv[2], symbols,
