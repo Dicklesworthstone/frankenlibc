@@ -3329,6 +3329,25 @@ mod tests {
     }
 
     #[test]
+    fn cold_ungetc_preserves_input_when_the_read_window_cannot_be_allocated() {
+        let flags = OpenFlags {
+            readable: true,
+            ..Default::default()
+        };
+        let mut stream = StdioStream::new(3, flags);
+        assert!(stream.set_buffering(BufMode::Full, usize::MAX));
+        stream.set_eof();
+        assert!(stream.ungetc(b'A'));
+        assert!(!stream.is_eof());
+        assert!(stream.ungetc(b'B'));
+        assert_eq!(stream.readable_buffered(), 2);
+        let mut output = [0; 3];
+        assert_eq!(stream.buffered_read_into(&mut output), 2);
+        assert_eq!(&output, b"BA\0");
+        assert!(!stream.is_error());
+    }
+
+    #[test]
     fn test_stream_read_ungetc() {
         let flags = OpenFlags {
             readable: true,

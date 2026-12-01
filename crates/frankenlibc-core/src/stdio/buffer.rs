@@ -482,6 +482,11 @@ impl StreamBuffer {
             self.data[self.read_pos] = byte;
             true
         } else if self.read_filled < self.capacity {
+            // The stream also has an inline pushback slot. Let it use that
+            // slot when a cold buffer cannot grow to its configured size.
+            if self.try_reserve_storage().is_err() {
+                return false;
+            }
             self.ensure_storage();
             // Shift buffer right by 1 to make room.
             if self.read_filled > 0 {
