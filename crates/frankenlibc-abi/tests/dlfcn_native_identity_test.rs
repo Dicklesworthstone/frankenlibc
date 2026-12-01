@@ -35,6 +35,7 @@ fl-native-other:x:52003:fl-native-carol\n";
 const SOURCE: &str = r#"#define _GNU_SOURCE
 #include <pwd.h>
 #include <grp.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -85,6 +86,58 @@ static int group_record(const struct group *record, const char *buffer, size_t s
         && buffered_string(record->gr_mem[0], buffer, size, "fl-native-alice")
         && buffered_string(record->gr_mem[1], buffer, size, "fl-native-bob")
         && record->gr_mem[2] == NULL;
+}
+
+int identity_credentials(void) {
+    uid_t users[3];
+    gid_t groups[3];
+    errno = E2BIG;
+    CHECK(getresuid(&users[0], &users[1], &users[2]) == 0);
+    CHECK(getresgid(&groups[0], &groups[1], &groups[2]) == 0);
+    CHECK(users[0] == getuid() && users[1] == geteuid());
+    CHECK(groups[0] == getgid() && groups[1] == getegid());
+    CHECK(errno == E2BIG);
+
+    int count = getgroups(0, NULL);
+    CHECK(count >= 0 && count <= 65536);
+    gid_t membership[count + 2];
+    membership[0] = membership[count + 1] = (gid_t)0xA5A5A5A5u;
+    CHECK(getgroups(count, membership + 1) == count);
+    CHECK(membership[0] == (gid_t)0xA5A5A5A5u);
+    CHECK(membership[count + 1] == (gid_t)0xA5A5A5A5u);
+    errno = 0;
+    CHECK(getgroups(-1, NULL) == -1 && errno == EINVAL);
+    if (count > 1) {
+        errno = 0;
+        CHECK(getgroups(count - 1, membership + 1) == -1 && errno == EINVAL);
+    }
+
+    /* These requests preserve every real/effective/saved ID. The separate
+       credential regression observes process-wide delivery on real threads. */
+    errno = E2BIG;
+    CHECK(seteuid(users[1]) == 0 && setegid(groups[1]) == 0);
+    CHECK(setreuid((uid_t)-1, (uid_t)-1) == 0);
+    CHECK(setregid((gid_t)-1, (gid_t)-1) == 0);
+    CHECK(setresuid((uid_t)-1, (uid_t)-1, (uid_t)-1) == 0);
+    CHECK(setresgid((gid_t)-1, (gid_t)-1, (gid_t)-1) == 0);
+    CHECK(errno == E2BIG);
+    errno = 0;
+    CHECK(setuid((uid_t)-1) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(setgid((gid_t)-1) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(seteuid((uid_t)-1) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(setegid((gid_t)-1) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(setgroups(SIZE_MAX, NULL) == -1 && (errno == EINVAL || errno == EPERM));
+    uid_t after_users[3];
+    gid_t after_groups[3];
+    CHECK(getresuid(&after_users[0], &after_users[1], &after_users[2]) == 0);
+    CHECK(getresgid(&after_groups[0], &after_groups[1], &after_groups[2]) == 0);
+    CHECK(memcmp(users, after_users, sizeof users) == 0);
+    CHECK(memcmp(groups, after_groups, sizeof groups) == 0);
+    return 0;
 }
 
 int identity_files(void) {
@@ -239,6 +292,23 @@ void *identity_function(unsigned index) {
         case 14: return (void *)getgrent_r;
         case 15: return (void *)endgrent;
         case 16: return (void *)getgrouplist;
+        case 17: return (void *)getuid;
+        case 18: return (void *)geteuid;
+        case 19: return (void *)getgid;
+        case 20: return (void *)getegid;
+        case 21: return (void *)getresuid;
+        case 22: return (void *)getresgid;
+        case 23: return (void *)getgroups;
+        case 24: return (void *)setuid;
+        case 25: return (void *)seteuid;
+        case 26: return (void *)setreuid;
+        case 27: return (void *)setresuid;
+        case 28: return (void *)setgid;
+        case 29: return (void *)setegid;
+        case 30: return (void *)setregid;
+        case 31: return (void *)setresgid;
+        case 32: return (void *)setgroups;
+        case 33: return (void *)initgroups;
         default: return NULL;
     }
 }
@@ -247,7 +317,7 @@ void *identity_dynamic(const char *name, const char *version) {
 }
 "#;
 
-fn symbols() -> [(&'static str, *const ()); 17] {
+fn symbols() -> [(&'static str, *const ()); 34] {
     [
         ("getpwnam", passwd::getpwnam as *const ()),
         ("getpwuid", passwd::getpwuid as *const ()),
@@ -266,6 +336,23 @@ fn symbols() -> [(&'static str, *const ()); 17] {
         ("getgrent_r", group::getgrent_r as *const ()),
         ("endgrent", group::endgrent as *const ()),
         ("getgrouplist", unistd::getgrouplist as *const ()),
+        ("getuid", unistd::getuid as *const ()),
+        ("geteuid", unistd::geteuid as *const ()),
+        ("getgid", unistd::getgid as *const ()),
+        ("getegid", unistd::getegid as *const ()),
+        ("getresuid", unistd::getresuid as *const ()),
+        ("getresgid", unistd::getresgid as *const ()),
+        ("getgroups", unistd::getgroups as *const ()),
+        ("setuid", unistd::setuid as *const ()),
+        ("seteuid", unistd::seteuid as *const ()),
+        ("setreuid", unistd::setreuid as *const ()),
+        ("setresuid", unistd::setresuid as *const ()),
+        ("setgid", unistd::setgid as *const ()),
+        ("setegid", unistd::setegid as *const ()),
+        ("setregid", unistd::setregid as *const ()),
+        ("setresgid", unistd::setresgid as *const ()),
+        ("setgroups", unistd::setgroups as *const ()),
+        ("initgroups", unistd::initgroups as *const ()),
     ]
 }
 
@@ -529,6 +616,7 @@ fn native_identity_files_plt_and_got_use_owned_sources() {
             for path in [&fixture.plt, &fixture.got] {
                 let handle = api.open(path);
                 assert_providers(api, handle);
+                assert_eq!(api.run(handle, c"identity_credentials"), 0);
                 assert_eq!(api.run(handle, c"identity_files"), 0);
                 api.close(handle);
             }
@@ -545,6 +633,7 @@ fn native_identity_versions_and_providers_match_gnu() {
         |api, fixture| {
             let handle = api.open(&fixture.plt);
             assert_providers(api, handle);
+            assert_eq!(api.run(handle, c"identity_credentials"), 0);
             let imported: Function =
                 unsafe { std::mem::transmute(api.symbol(handle, c"identity_function")) };
             let dynamic: Dynamic =

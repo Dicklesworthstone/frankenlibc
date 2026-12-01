@@ -1,4 +1,4 @@
-//! Native account lookup, enumeration, and supplementary-group bindings.
+//! Native account lookup, enumeration, and process credential bindings.
 //!
 //! Keep selected NSS sources, borrowed result storage, enumeration cursors, and
 //! caller-buffer retries in the same runtime as ordinary ABI callers.
@@ -32,6 +32,25 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "getgrent_r" => group::getgrent_r as *const (),
         "endgrent" => group::endgrent as *const (),
         "getgrouplist" => unistd::getgrouplist as *const (),
+        "getuid" => unistd::getuid as *const (),
+        "geteuid" => unistd::geteuid as *const (),
+        "getgid" => unistd::getgid as *const (),
+        "getegid" => unistd::getegid as *const (),
+        "getresuid" => unistd::getresuid as *const (),
+        "getresgid" => unistd::getresgid as *const (),
+        "getgroups" => unistd::getgroups as *const (),
+        // Use the ABI's backend selection and process-wide host rendezvous;
+        // native import binding must not introduce a per-task syscall shim.
+        "setuid" => unistd::setuid as *const (),
+        "seteuid" => unistd::seteuid as *const (),
+        "setreuid" => unistd::setreuid as *const (),
+        "setresuid" => unistd::setresuid as *const (),
+        "setgid" => unistd::setgid as *const (),
+        "setegid" => unistd::setegid as *const (),
+        "setregid" => unistd::setregid as *const (),
+        "setresgid" => unistd::setresgid as *const (),
+        "setgroups" => unistd::setgroups as *const (),
+        "initgroups" => unistd::initgroups as *const (),
         _ => return None,
     };
     Some(function as usize as u64)
