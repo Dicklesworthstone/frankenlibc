@@ -577,6 +577,16 @@ fn native_host_lookups_honor_edns_configuration_and_preserve_no_aaaa() {
             true,
             true,
         ),
+        // No TCP listener exists: clearing use-vc must reach the UDP fixture.
+        // It also checks the actual AD bit and OPT count for every A/AAAA/PTR.
+        (
+            "file-flags-cleared",
+            "use-vc trust-ad edns0 no-aaaa",
+            "-use-vc -trust-ad -edns0 -no-aaaa",
+            "strict",
+            false,
+            false,
+        ),
         ("no-aaaa", "edns0 no-aaaa", "", "strict", true, false),
     ] {
         let stamp = std::time::SystemTime::now()

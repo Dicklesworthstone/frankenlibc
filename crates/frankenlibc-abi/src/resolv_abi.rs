@@ -3286,16 +3286,12 @@ fn hosts_lookup_error_code(
 
 /// Resolve interface names with the native ioctl backend. Zero denotes an
 /// unknown interface in both numeric hosts and nameserver configuration.
-fn interface_index(zone: &[u8]) -> u32 {
+pub(crate) fn interface_index(zone: &[u8]) -> u32 {
     let Ok(name) = std::ffi::CString::new(zone) else {
         return 0;
     };
     // SAFETY: the CString owns its NUL-terminated name for this call.
     unsafe { crate::inet_abi::if_nametoindex(name.as_ptr()) }
-}
-
-pub(crate) fn parse_resolver_config(content: &[u8]) -> frankenlibc_core::resolv::ResolverConfig {
-    frankenlibc_core::resolv::ResolverConfig::parse_with_interfaces(content, interface_index)
 }
 
 /// Use the normal resolver configuration unless an explicit backend override

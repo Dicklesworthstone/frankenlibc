@@ -534,77 +534,31 @@ fn random_id() -> Result<u16, c_int> {
     Ok(u16::from_ne_bytes(bytes))
 }
 
-fn initial_config(source: &ConfigSource) -> (ResolverConfig, c_ulong, [bool; 2], bool) {
-    let ConfigSource {
-        content,
-        localdomain,
-        options,
-    } = source;
-    let mut config = crate::resolv_abi::parse_resolver_config(content);
+// Apply options in the order used by GNU res_init: inherited public state,
+// then resolv.conf, then RES_OPTIONS. Reentrant initialization starts fresh.
+fn initial_config(source: &ConfigSource, flags: c_ulong, legacy: Option<&State>) -> ResolverConfig {
+    let mut config = ResolverConfig::empty();
+    config.rotate = flags & RES_ROTATE != 0;
+    config.use_vc = flags & RES_USEVC != 0;
+    config.trust_ad = flags & RES_TRUSTAD != 0;
+    config.edns0 = flags & RES_USE_EDNS0 != 0;
+    config.no_aaaa = flags & RES_NOAAAA != 0;
+    if let Some(state) = legacy {
+        // Carry the public int fields' bits through the parser. Absent a
+        // timing directive even a negative nonzero caller value survives.
+        if state.retrans != 0 {
+            config.timeout = state.retrans as u32;
+        }
+        if state.retry != 0 {
+            config.attempts = state.retry as u32;
+        }
+    }
+    config.apply_file_with_interfaces(&source.content, crate::resolv_abi::interface_index);
     config.apply_overrides(
-        localdomain.as_ref().map(|value| value.as_bytes()),
-        options.as_ref().map(|value| value.as_bytes()),
+        source.localdomain.as_ref().map(|value| value.as_bytes()),
+        source.options.as_ref().map(|value| value.as_bytes()),
     );
-    // Read the public res_state options from the same fresh file/environment
-    // snapshot. Retain this API's existing tokenization while hostname
-    // lookups also honor EDNS through ResolverConfig.
-    // glibc accepts the "edns0" prefix and does not recognize "no-edns0".
-    let mut edns0 = false;
-    let mut explicit_timing = [false; 2];
-    let mut explicit_no_aaaa = false;
-    let mut observe_option = |word: &[u8]| {
-        edns0 |= word.starts_with(b"edns0");
-        explicit_no_aaaa |= word.starts_with(b"no-aaaa") || word.starts_with(b"-no-aaaa");
-        for (index, prefix) in [b"timeout:".as_slice(), b"attempts:".as_slice()]
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(value) = word.strip_prefix(prefix) {
-                // Match the core config parser: a leading '+' is valid,
-                // while empty, negative, nondecimal and overflowing values
-                // do not override the legacy caller's nonzero timing.
-                let digits = value.strip_prefix(b"+").unwrap_or(value);
-                let valid = !digits.is_empty()
-                    && digits
-                        .iter()
-                        .try_fold(0u32, |number, &byte| {
-                            if byte.is_ascii_digit() {
-                                number.checked_mul(10)?.checked_add(u32::from(byte - b'0'))
-                            } else {
-                                None
-                            }
-                        })
-                        .is_some();
-                explicit_timing[index] |= valid;
-            }
-        }
-    };
-    for line in content.split(|&byte| byte == b'\n') {
-        let mut words = line
-            .split(u8::is_ascii_whitespace)
-            .filter(|word| !word.is_empty());
-        if words.next() != Some(b"options".as_slice()) {
-            continue;
-        }
-        for word in words {
-            observe_option(word);
-        }
-    }
-    if let Some(options) = options {
-        for word in options
-            .as_bytes()
-            .split(u8::is_ascii_whitespace)
-            .filter(|part| !part.is_empty())
-        {
-            observe_option(word);
-        }
-    }
-    (
-        config,
-        if edns0 { RES_USE_EDNS0 } else { 0 },
-        explicit_timing,
-        explicit_no_aaaa,
-    )
+    config
 }
 
 /// Initialize a caller-owned state from a fresh configuration read. Never
@@ -624,7 +578,12 @@ unsafe fn init_impl(pointer: *mut c_void, legacy_global: bool) -> c_int {
         Err(error) => return fail(error),
     };
     let source = ConfigSource::read();
-    let (config, extended_options, explicit_timing, explicit_no_aaaa) = initial_config(&source);
+    let flags = if legacy_global && state.options & RES_INIT != 0 {
+        state.options
+    } else {
+        RES_DEFAULT
+    };
+    let config = initial_config(&source, flags, legacy_global.then_some(&*state));
     let id = if legacy_global || state.id == 0 {
         match random_id() {
             Ok(id) => id,
@@ -634,25 +593,16 @@ unsafe fn init_impl(pointer: *mut c_void, legacy_global: bool) -> c_int {
         state.id
     };
     let mut next = State::zeroed();
-    next.retrans = if legacy_global && state.retrans != 0 && !explicit_timing[0] {
-        state.retrans
-    } else {
-        config.timeout as c_int
-    };
-    next.retry = if legacy_global && state.retry != 0 && !explicit_timing[1] {
-        state.retry
-    } else {
-        config.attempts as c_int
-    };
+    next.retrans = config.timeout as c_int;
+    next.retry = config.attempts as c_int;
     next.id = id;
-    next.options = RES_INIT
-        | extended_options
-        | if legacy_global && state.options & RES_INIT != 0 {
-            state.options
-        } else {
-            RES_DEFAULT
-        };
+    next.options = RES_INIT | flags;
     for (setting, flag) in [
+        (Some(config.use_vc), RES_USEVC),
+        (Some(config.rotate), RES_ROTATE),
+        (Some(config.trust_ad), RES_TRUSTAD),
+        (Some(config.edns0), RES_USE_EDNS0),
+        (Some(config.no_aaaa), RES_NOAAAA),
         (config.no_tld_query, RES_NOTLDQUERY),
         (config.no_reload, RES_NORELOAD),
     ] {
@@ -661,21 +611,6 @@ unsafe fn init_impl(pointer: *mut c_void, legacy_global: bool) -> c_int {
             Some(false) => next.options &= !flag,
             None => {}
         }
-    }
-    if config.use_vc {
-        next.options |= RES_USEVC;
-    }
-    if config.rotate {
-        next.options |= RES_ROTATE;
-    }
-    if config.trust_ad {
-        next.options |= RES_TRUSTAD;
-    }
-    if explicit_no_aaaa {
-        next.options &= !RES_NOAAAA;
-    }
-    if config.no_aaaa {
-        next.options |= RES_NOAAAA;
     }
     for (entry, rule) in next.sort_list.iter_mut().zip(&config.sort_list) {
         entry.addr.s_addr = u32::from_ne_bytes(rule.address.octets());

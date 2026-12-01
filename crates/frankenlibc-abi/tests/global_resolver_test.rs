@@ -898,6 +898,44 @@ fn global_host_lookup_refreshes_files_and_environment_until_caller_override() {
 }
 
 #[test]
+fn global_init_applies_ordered_flag_overrides_to_caller_state_like_glibc() {
+    use frankenlibc_abi::resolv_state::{RES_NOALIASES, RES_ROTATE, RES_USE_EDNS0, RES_USEVC};
+    if host_lookup_child("global_init_applies_ordered_flag_overrides_to_caller_state_like_glibc") {
+        return;
+    }
+    let configurable = RES_ROTATE | RES_USE_EDNS0 | RES_USEVC | RES_TRUSTAD;
+    for api in host_apis() {
+        // SAFETY: the test runs in an isolated child. Each API owns its own
+        // TLS state; no borrow or non-owned pointer crosses an init call.
+        unsafe {
+            let state = (api.state)().cast::<State>();
+            let _cleanup = ApiCleanup(state.cast(), api.close);
+            (api.close)(state.cast());
+            *state = State::zeroed();
+            for (before, options, after) in [
+                (configurable, "-rotate -edns0 -use-vc -trust-ad", 0),
+                (
+                    0,
+                    "rotate=yes edns0=1 use-vc-extra trust-ad=yes",
+                    configurable,
+                ),
+                (
+                    configurable,
+                    "-rotate -edns0 -trust-ad -use-vc use-vc",
+                    RES_USEVC,
+                ),
+            ] {
+                (*state).options = RES_INIT | RES_NOALIASES | before;
+                std::env::set_var("RES_OPTIONS", options);
+                assert_eq!((api.init)(), 0);
+                assert_eq!((*state).options & configurable, after, "{options}");
+                assert_ne!((*state).options & RES_NOALIASES, 0, "{options}");
+            }
+        }
+    }
+}
+
+#[test]
 fn global_host_lookup_preserves_timing_selected_before_implicit_init() {
     if host_lookup_child("global_host_lookup_preserves_timing_selected_before_implicit_init") {
         return;

@@ -193,27 +193,32 @@ impl ResolverConfig {
     /// scope IDs still work and unknown interface names retain scope zero.
     pub fn parse_with_interfaces(
         content: &[u8],
-        mut interface_index: impl FnMut(&[u8]) -> u32,
+        interface_index: impl FnMut(&[u8]) -> u32,
     ) -> Self {
         let mut config = Self::empty();
-
-        for line in content.split(|&b| b == b'\n') {
-            config.parse_line(line, &mut interface_index);
-        }
-
-        // Apply defaults if no nameservers were specified
-        if config.nameservers.is_empty() {
-            config.nameservers.push("127.0.0.1".parse().unwrap());
-        }
-
-        // If domain is set but search is empty, use domain as search
-        if config.search.is_empty()
-            && let Some(ref domain) = config.domain
-        {
-            config.search.push(domain.clone());
-        }
-
+        config.apply_file_with_interfaces(content, interface_index);
         config
+    }
+
+    /// Read the configuration file after seeding any caller-owned resolver
+    /// options. Later file directives and environment overrides win in order.
+    pub fn apply_file_with_interfaces(
+        &mut self,
+        content: &[u8],
+        mut interface_index: impl FnMut(&[u8]) -> u32,
+    ) {
+        for line in content.split(|&b| b == b'\n') {
+            self.parse_line(line, &mut interface_index);
+        }
+
+        if self.nameservers.is_empty() {
+            self.nameservers.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        }
+        if self.search.is_empty()
+            && let Some(ref domain) = self.domain
+        {
+            self.search.push(domain.clone());
+        }
     }
 
     /// Apply a caller-supplied snapshot of the standard resolver environment.
@@ -344,18 +349,20 @@ impl ResolverConfig {
             && let Ok(n) = parse_u32(val)
         {
             self.attempts = n.clamp(1, 5);
-        } else if opt == b"rotate" {
-            self.rotate = true;
-        } else if opt == b"use-vc" {
-            self.use_vc = true;
-        } else if opt == b"trust-ad" {
-            self.trust_ad = true;
-        } else if opt.starts_with(b"edns0") {
-            self.edns0 = true;
         } else {
+            // GNU boolean options match a prefix, with one leading dash
+            // clearing the corresponding flag. Process tokens in input order.
             let name = opt.strip_prefix(b"-").unwrap_or(opt);
             let enabled = name.len() == opt.len();
-            if name.starts_with(b"no-aaaa") {
+            if name.starts_with(b"rotate") {
+                self.rotate = enabled;
+            } else if name.starts_with(b"use-vc") {
+                self.use_vc = enabled;
+            } else if name.starts_with(b"trust-ad") {
+                self.trust_ad = enabled;
+            } else if name.starts_with(b"edns0") {
+                self.edns0 = enabled;
+            } else if name.starts_with(b"no-aaaa") {
                 self.no_aaaa = enabled;
             } else if name.starts_with(b"no-tld-query") || name.starts_with(b"no_tld_query") {
                 self.no_tld_query = Some(enabled);
