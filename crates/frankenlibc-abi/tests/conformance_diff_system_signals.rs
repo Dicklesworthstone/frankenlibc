@@ -71,7 +71,50 @@ fn system_reports_shell_launch_errors_in_the_parent() {
             (expected, error)
         );
         assert_eq!(fl::system(c"exit 23".as_ptr()), 23 << 8);
+
+        // Only this isolated child loses the ability to create a process.
+        // Older GNU releases also encoded resource failures as exit 127.
+        deny_process_creation(libc::EAGAIN as u32);
+        assert_eq!(fl::system(c"exit 0".as_ptr()), -1);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EAGAIN
+        );
+        let pipe = frankenlibc_abi::stdio_abi::popen(c"exit 0".as_ptr(), c"r".as_ptr());
+        assert!(pipe.is_null());
+        assert_eq!(*frankenlibc_abi::errno_abi::__errno_location(), libc::EAGAIN);
     });
+}
+
+fn deny_process_creation(error: u32) {
+    // seccomp_data.nr is the first 32-bit field. Both native launch paths
+    // must return the chosen error without creating a child.
+    let insn = |code: u32, jt, jf, k| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let compare = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    let ret = libc::BPF_RET | libc::BPF_K;
+    let mut filter = [
+        insn(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+        insn(compare, 1, 0, libc::SYS_clone3 as u32),
+        insn(compare, 0, 1, libc::SYS_clone as u32),
+        insn(ret, 0, 0, libc::SECCOMP_RET_ERRNO | error),
+        insn(ret, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        assert_eq!(
+            libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
+            0
+        );
+    }
 }
 
 extern "C" fn on_sigint(_sig: c_int) {

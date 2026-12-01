@@ -4172,7 +4172,13 @@ unsafe fn system_command(command: *const c_char) -> c_int {
             drop(signals);
             runtime_policy::observe(ApiFamily::Stdlib, decision.profile, 50, true);
             unsafe { set_abi_errno(error) };
-            return 127 << 8;
+            // Resource exhaustion can prevent the creation of any child.
+            // Other pre-exec failures use the shell's encoded exit status.
+            return if matches!(error, libc::EAGAIN | libc::ENOMEM) {
+                -1
+            } else {
+                127 << 8
+            };
         }
     };
 

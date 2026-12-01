@@ -20628,9 +20628,6 @@ pub unsafe extern "C-unwind" fn popen(command: *const c_char, typ: *const c_char
     // allocate after a child has started. pid 0 denotes this unpublished child.
     let launch = guard.reserve_slot().and_then(|()| {
         guard.insert(id, PopenChild { pid: 0, fd: our_fd });
-        if !close_on_exec {
-            unsafe { raw_syscall::sys_fcntl(our_fd, libc::F_SETFD, 0) }?;
-        }
         let target = if reading {
             libc::STDOUT_FILENO
         } else {
@@ -20661,6 +20658,18 @@ pub unsafe extern "C-unwind" fn popen(command: *const c_char, typ: *const c_char
     };
     let _ = raw_syscall::sys_close(child_fd);
     guard.insert(id, PopenChild { pid, fd: our_fd });
+    // Keep the parent endpoint close-on-exec throughout launch. A fork and
+    // exec in another thread must not inherit an unpublished pipe on failure.
+    if !close_on_exec
+        && let Err(error) = unsafe { raw_syscall::sys_fcntl(our_fd, libc::F_SETFD, 0) }
+    {
+        drop(guard);
+        // The shell is running. fclose owns its descriptor and wait status.
+        unsafe { fclose(fp) };
+        runtime_policy::observe(ApiFamily::Stdio, decision.profile, 50, true);
+        unsafe { set_abi_errno(error) };
+        return std::ptr::null_mut();
+    }
     drop(guard);
 
     runtime_policy::observe(ApiFamily::Stdio, decision.profile, 50, false);
