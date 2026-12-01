@@ -199,6 +199,61 @@ fn wide_keys_and_order_use_the_explicit_collation_category() {
 }
 
 #[test]
+fn narrow_position_distances_match_gnu_and_preserve_c_string_order() {
+    use frankenlibc_abi::{locale_abi, unistd_abi};
+    use std::ffi::CStr;
+
+    let name = c"en_US.UTF-8";
+    let host =
+        unsafe { host_newlocale()(libc::LC_COLLATE_MASK, name.as_ptr(), std::ptr::null_mut()) };
+    if host.is_null() {
+        eprintln!("GNU locale {name:?} is not installed");
+        return;
+    }
+    let owned = unsafe {
+        locale_abi::newlocale(libc::LC_COLLATE_MASK, name.as_ptr(), std::ptr::null_mut())
+    };
+    assert!(!owned.is_null());
+    let host_xfrm = host_strxfrm_l();
+
+    // '中' carries no weight on the final, positional level of en_US.
+    for skipped in [126, 127, 254, 255, 256, 2047] {
+        let prefix = "中".repeat(skipped);
+        let inputs = ["a", "a-"].map(|suffix| CString::new(format!("{prefix}{suffix}")).unwrap());
+        let keys = inputs.each_ref().map(|input| {
+            let expected_len = unsafe { host_xfrm(std::ptr::null_mut(), input.as_ptr(), 0, host) };
+            let size = expected_len + 1;
+            let mut expected = vec![FILL; size];
+            let mut actual = vec![FILL; size];
+            unsafe {
+                assert_eq!(
+                    unistd_abi::strxfrm_l(std::ptr::null_mut(), input.as_ptr(), 0, owned),
+                    expected_len
+                );
+                assert_eq!(
+                    host_xfrm(expected.as_mut_ptr().cast(), input.as_ptr(), size, host),
+                    expected_len
+                );
+                assert_eq!(
+                    unistd_abi::strxfrm_l(actual.as_mut_ptr().cast(), input.as_ptr(), size, owned),
+                    expected_len
+                );
+            }
+            assert_eq!(actual, expected, "{skipped} ignorables");
+            CStr::from_bytes_with_nul(&actual).expect("exactly one trailing NUL");
+            actual
+        });
+        let order = unsafe { unistd_abi::strcoll_l(inputs[0].as_ptr(), inputs[1].as_ptr(), owned) };
+        assert!(order < 0);
+        assert!(keys[0] < keys[1]);
+    }
+    unsafe {
+        host_freelocale()(host);
+        locale_abi::freelocale(owned);
+    }
+}
+
+#[test]
 fn strxfrm_l_matches_glibc() {
     let strxfrm_l = host_strxfrm_l();
     let freelocale = host_freelocale();

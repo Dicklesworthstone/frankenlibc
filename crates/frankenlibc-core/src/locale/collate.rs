@@ -489,7 +489,7 @@ impl<'a> CollateTables<'a> {
 impl<'a> CollateTables<'a> {
     /// `strxfrm`'s sort key: each level's weights in comparison order,
     /// levels separated by `0x01`; on a position level every weight
-    /// sequence is preceded by its count byte (1 + ignorables skipped).
+    /// sequence is preceded by its encoded distance (1 + ignorables skipped).
     pub fn sort_key(&self, s: &[u8]) -> Vec<u8> {
         if s.is_empty() {
             return Vec::new();
@@ -504,17 +504,17 @@ impl<'a> CollateTables<'a> {
             }
             last_level_start = key.len();
             let position = self.rule_flags(rule, pass) & SORT_POSITION != 0;
-            let mut val: u8 = 0;
+            let mut distance = 0usize;
             for seq in self.emitted::<false>(&entries, pass) {
-                val = val.wrapping_add(1);
+                distance += 1;
                 if seq.is_empty() {
                     continue;
                 }
                 if position {
-                    key.push(val);
+                    push_position_weight(&mut key, distance);
                 }
                 key.extend_from_slice(seq);
-                val = 0;
+                distance = 0;
             }
             rule = entries.first().map_or(0, |e| e.0);
         }
@@ -523,6 +523,29 @@ impl<'a> CollateTables<'a> {
             key.pop();
         }
         key
+    }
+}
+
+/// Position weights are integers, including values in the surrogate range.
+/// GNU encodes its positive signed-int distances in one to six bytes.
+fn push_position_weight(key: &mut Vec<u8>, distance: usize) {
+    if distance < 0x80 {
+        key.push(distance as u8);
+        return;
+    }
+    let (prefix, trailing) = match distance {
+        ..0x800 => (0xc0, 1),
+        ..0x1_0000 => (0xe0, 2),
+        ..0x20_0000 => (0xf0, 3),
+        ..0x400_0000 => (0xf8, 4),
+        ..0x8000_0000 => (0xfc, 5),
+        // Beyond the GNU signed-int domain, keep keys NUL-free and ordered.
+        // The reserved prefix precedes a fixed-width base-64 representation.
+        _ => (0xfe, usize::BITS.div_ceil(6)),
+    };
+    key.push(prefix | distance.checked_shr(6 * trailing).unwrap_or(0) as u8);
+    for group in (0..trailing).rev() {
+        key.push(0x80 | ((distance >> (group * 6)) & 0x3f) as u8);
     }
 }
 
@@ -621,6 +644,66 @@ mod tests {
         assert_eq!(tables.sort_key(b"a"), [42]);
         assert_eq!(tables.wide_sort_key(&[0x100, 0x101]), [0x100, 0x101]);
         assert!(tables.wide_compare(&[0x100], &[0x101]) < 0);
+    }
+
+    #[test]
+    fn positional_byte_keys_encode_distances_without_nul_or_wraparound() {
+        // At the only level 'x' is ignorable, while 'a' has one weight.
+        let mut table = [0; 256 * 4];
+        let a = usize::from(b'a') * 4;
+        table[a..a + 4].copy_from_slice(&1i32.to_ne_bytes());
+        let tables = CollateTables {
+            nrules: 1,
+            rulesets: &[1 | SORT_POSITION],
+            table: &table,
+            weights: &[0, 1, 42],
+            extra: &[],
+            indirect: &[],
+            wide_table: &[],
+            wide_weights: &[],
+            wide_extra: &[],
+            wide_indirect: &[],
+            collseq_mb: &[],
+            collseq_wc: &[],
+        };
+        for (distance, prefix) in [
+            (127, &[0x7f][..]),
+            (128, &[0xc2, 0x80]),
+            (255, &[0xc3, 0xbf]),
+            (256, &[0xc4, 0x80]),
+            (2048, &[0xe0, 0xa0, 0x80]),
+        ] {
+            let mut input = vec![b'x'; distance - 1];
+            input.push(b'a');
+            let mut expected = prefix.to_vec();
+            expected.push(42);
+            assert_eq!(tables.sort_key(&input), expected);
+        }
+    }
+
+    #[test]
+    fn position_weights_cover_non_unicode_distances_and_remain_ordered() {
+        let mut previous = Vec::new();
+        for (distance, expected) in [
+            (0xd800, &[0xed, 0xa0, 0x80][..]),
+            (0x1_0000, &[0xf0, 0x90, 0x80, 0x80]),
+            (0x20_0000, &[0xf8, 0x88, 0x80, 0x80, 0x80]),
+            (0x400_0000, &[0xfc, 0x84, 0x80, 0x80, 0x80, 0x80]),
+            (0x7fff_ffff, &[0xfd, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf]),
+        ] {
+            let mut key = Vec::new();
+            push_position_weight(&mut key, distance);
+            assert_eq!(key, expected);
+            assert!(previous < key);
+            previous = key;
+        }
+        for distance in [0x8000_0000, 0x8000_0001, usize::MAX] {
+            let mut key = Vec::new();
+            push_position_weight(&mut key, distance);
+            assert!(!key.contains(&0));
+            assert!(previous < key);
+            previous = key;
+        }
     }
 
     #[test]
