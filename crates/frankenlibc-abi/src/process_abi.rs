@@ -24,29 +24,6 @@ unsafe extern "C" {
     static mut environ: *mut *mut c_char;
 }
 
-/// Execute a system/popen command in the fork child. Keep the command an
-/// operand even when its first byte is '-', and expose the GNU shell name
-/// through $0. Only stack data and raw syscalls are safe here.
-pub(crate) unsafe fn exec_shell_command(command: *const c_char, envp: *mut *mut c_char) -> ! {
-    let argv = [
-        c"sh".as_ptr(),
-        c"-c".as_ptr(),
-        c"--".as_ptr(),
-        command,
-        std::ptr::null(),
-    ];
-    // SAFETY: the caller supplies the terminated command and environment.
-    // The argument vector lives until exec replaces the process image.
-    unsafe {
-        let _ = raw_syscall::sys_execve(
-            c"/bin/sh".as_ptr().cast(),
-            argv.as_ptr().cast(),
-            envp.cast(),
-        );
-    }
-    raw_syscall::sys_exit_group(127)
-}
-
 /// Snapshot PATH under the same lock as setenv. A spawn child can scan this
 /// immutable copy after applying file actions without allocating or taking locks.
 fn process_search_path() -> Result<std::borrow::Cow<'static, [u8]>, c_int> {
@@ -1954,6 +1931,35 @@ unsafe fn spawn_shell(
         let error = unsafe { spawn_program(program, &mut pid, std::ptr::null_mut()) };
         if error == 0 { Ok(pid) } else { Err(error) }
     })
+}
+
+/// Install the new pipe and close all previous process streams in the shell.
+pub(crate) unsafe fn spawn_pipe_shell(
+    command: *const c_char,
+    child_fd: c_int,
+    target: c_int,
+    close_fds: impl Iterator<Item = c_int>,
+) -> Result<libc::pid_t, c_int> {
+    let mut actions = SpawnFileActions {
+        actions: Vec::new(),
+    };
+    for fd in close_fds {
+        let error = actions.append(SpawnFileAction::Close(fd));
+        if error != 0 {
+            return Err(error);
+        }
+    }
+    // Old pipe ends may occupy target. Install the child end last; the
+    // same-fd spawn action clears CLOEXEC in the child only. The original
+    // child_fd is already CLOEXEC when it is distinct from target.
+    let error = actions.append(SpawnFileAction::Dup2 {
+        oldfd: child_fd,
+        newfd: target,
+    });
+    if error != 0 {
+        return Err(error);
+    }
+    unsafe { spawn_shell(command, None, Some(&actions)) }
 }
 
 pub(crate) unsafe fn spawn_system_shell(

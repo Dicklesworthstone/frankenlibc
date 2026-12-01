@@ -20333,6 +20333,13 @@ impl PopenPidTable {
         }
     }
 
+    fn reserve_slot(&mut self) -> Result<(), c_int> {
+        if self.inline.iter().all(Option::is_some) {
+            self.overflow.try_reserve(1).map_err(|_| errno::ENOMEM)?;
+        }
+        Ok(())
+    }
+
     fn insert(&mut self, id: usize, child: PopenChild) {
         for slot in &mut self.inline {
             if let Some((slot_id, slot_child)) = slot
@@ -20430,7 +20437,7 @@ fn close_stream_descriptor(id: usize, fd: c_int) -> (Option<i32>, Result<(), c_i
         return (None, raw_syscall::sys_close(fd));
     }
     let closed = raw_syscall::sys_close(fd);
-    (child.map(|child| child.pid), closed)
+    (child.map(|child| child.pid).filter(|&pid| pid > 0), closed)
 }
 
 /// Replace an association without exposing an untracked process-pipe end to
@@ -20619,85 +20626,39 @@ pub unsafe extern "C-unwind" fn popen(command: *const c_char, typ: *const c_char
     let mut guard = lock_popen_pids();
     // Reserve the entry before forking so the parent publication cannot
     // allocate after a child has started. pid 0 denotes this unpublished child.
-    guard.insert(id, PopenChild { pid: 0, fd: our_fd });
-    if !close_on_exec && let Err(e) = unsafe { raw_syscall::sys_fcntl(our_fd, libc::F_SETFD, 0) } {
-        guard.remove(id);
-        drop(guard);
-        let _ = raw_syscall::sys_close(child_fd);
-        unsafe { fclose(fp) };
-        runtime_policy::observe(ApiFamily::Stdio, decision.profile, 50, true);
-        unsafe { set_abi_errno(e) };
-        return std::ptr::null_mut();
-    }
-
-    // Fork via clone(SIGCHLD).
-    let pid = match raw_syscall::sys_clone_fork(libc::SIGCHLD as usize) {
-        Ok(p) => p,
-        Err(e) => {
-            guard.remove(id);
+    let launch = guard.reserve_slot().and_then(|()| {
+        guard.insert(id, PopenChild { pid: 0, fd: our_fd });
+        if !close_on_exec {
+            unsafe { raw_syscall::sys_fcntl(our_fd, libc::F_SETFD, 0) }?;
+        }
+        let target = if reading {
+            libc::STDOUT_FILENO
+        } else {
+            libc::STDIN_FILENO
+        };
+        unsafe {
+            crate::process_abi::spawn_pipe_shell(
+                command,
+                child_fd,
+                target,
+                guard.iter_children().map(|child| child.fd),
+            )
+        }
+    });
+    let pid = match launch {
+        Ok(pid) => pid,
+        Err(error) => {
+            // Keep the unpublished descriptor in the table until fclose
+            // closes it. A racing popen must still exclude our pipe end;
+            // pid 0 has no child to wait for.
             drop(guard);
             let _ = raw_syscall::sys_close(child_fd);
             unsafe { fclose(fp) };
             runtime_policy::observe(ApiFamily::Stdio, decision.profile, 50, true);
-            unsafe { set_abi_errno(e) };
+            unsafe { set_abi_errno(error) };
             return std::ptr::null_mut();
         }
     };
-
-    if pid == 0 {
-        // Child process.
-        let child_exit = || -> ! { raw_syscall::sys_exit_group(127) };
-
-        // The child only reads the fork snapshot: no allocation, locking or
-        // destructors before exec. Close old pipes before installing stdio,
-        // because an older popen descriptor can itself occupy fd 0 or fd 1.
-        for child in guard.iter_children() {
-            if child.pid != 0 {
-                let _ = raw_syscall::sys_close(child.fd);
-            }
-        }
-
-        // Move the child's pipe end onto `target`. If the pipe already landed
-        // there (the parent had closed stdin/stdout, so pipe2 returned fd 0 or
-        // 1), dup2 is a no-op and the old close-after-dup2 closed the child's
-        // own stdio (gnulib test-popen); only the inherited close-on-exec ("e"
-        // mode) has to be cleared, which dup2 would otherwise have done.
-        let install = |fd: c_int, target: c_int| {
-            if fd == target {
-                if unsafe { raw_syscall::sys_fcntl(fd, libc::F_SETFD, 0) }.is_err() {
-                    child_exit();
-                }
-                return;
-            }
-            if raw_syscall::sys_dup2(fd, target).is_err() {
-                child_exit();
-            }
-            if raw_syscall::sys_close(fd).is_err() {
-                child_exit();
-            }
-        };
-        if reading {
-            // Parent reads from child's stdout: dup write end to stdout.
-            if raw_syscall::sys_close(pipe_fds[0]).is_err() {
-                child_exit();
-            }
-            install(pipe_fds[1], libc::STDOUT_FILENO);
-        } else {
-            // Parent writes to child's stdin: dup read end to stdin.
-            if raw_syscall::sys_close(pipe_fds[1]).is_err() {
-                child_exit();
-            }
-            install(pipe_fds[0], libc::STDIN_FILENO);
-        }
-
-        // Pass the current process environment so the child inherits PATH, etc.
-        unsafe extern "C" {
-            static mut environ: *mut *mut c_char;
-        }
-        // SAFETY: the child inherited the command and environment at fork.
-        unsafe { crate::process_abi::exec_shell_command(command, environ) }
-    }
-
     let _ = raw_syscall::sys_close(child_fd);
     guard.insert(id, PopenChild { pid, fd: our_fd });
     drop(guard);

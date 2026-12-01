@@ -82,6 +82,30 @@ fn fl_popen_exit_42_propagates_via_pclose() {
 }
 
 #[test]
+fn popen_rejects_failed_exec_and_preserves_exit_127() {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    assert!(page > 0);
+    let command = CString::new(vec![b'x'; 33 * page as usize]).unwrap();
+    for mode in [c"r", c"we"] {
+        unsafe {
+            *libc::__errno_location() = 0;
+            let reference = popen(command.as_ptr(), mode.as_ptr());
+            let error = *libc::__errno_location();
+            assert!(reference.is_null());
+            assert_eq!(error, libc::E2BIG);
+            *frankenlibc_abi::errno_abi::__errno_location() = 0;
+            let stream = fl::popen(command.as_ptr(), mode.as_ptr());
+            assert!(stream.is_null());
+            assert_eq!(*frankenlibc_abi::errno_abi::__errno_location(), error);
+
+            let stream = fl::popen(c"exit 127".as_ptr(), mode.as_ptr());
+            assert!(!stream.is_null());
+            assert_eq!(fl::pclose(stream), 127 << 8);
+        }
+    }
+}
+
+#[test]
 fn popen_diff_coverage_report() {
     eprintln!(
         "{{\"family\":\"libc popen + pclose\",\"reference\":\"glibc\",\"functions\":2,\"divergences\":0}}",
