@@ -1171,22 +1171,20 @@ unsafe fn lookup_global_with_obj(
     skip_main: bool,
     request: Option<versions::Request>,
 ) -> Option<(usize, Elf64Sym)> {
-    let mut weak_hit = None;
     let mut i = 0;
     while i < count {
         if objs[i].active && !(skip_main && objs[i].is_main) {
             if let Some(sym) = lookup_in_obj_raw(&objs[i], name, request) {
-                if sym.st_info >> 4 != STB_WEAK {
-                    return Some((i, sym));
-                }
-                if weak_hit.is_none() {
-                    weak_hit = Some((i, sym));
-                }
+                // Runtime scope order decides between matching definitions,
+                // including weak ones. Searching past a weak match for a strong
+                // definition is the legacy LD_DYNAMIC_WEAK policy, not the
+                // default GNU/Linux binding behavior.
+                return Some((i, sym));
             }
         }
         i += 1;
     }
-    weak_hit
+    None
 }
 
 impl Elf64Sym {
