@@ -19,7 +19,7 @@ def main():
             subprocess.run([*cc, "-nostdlib", "-fno-stack-protector", *flags],
                            cwd=tmp, check=True)
 
-        build("-shared", "-fPIC", "-DBASE", str(source), "-Wl,-init,legacy_init",
+        build("-shared", "-fPIC", "-DBASE", str(source), "-Wl,-init,legacy_init,-fini,legacy_fini",
               "-Wl,-soname,libbase.so", "-o", "libbase.so")
         build("-shared", "-fPIC", "-DPARENT", str(source), "-L.", "-lbase",
               "-Wl,-rpath,$ORIGIN", "-Wl,-soname,libparent.so", "-o", "libparent.so")
@@ -29,10 +29,12 @@ def main():
             build("-fPIE", "-pie", str(source), "-L.", "-Wl,--no-as-needed",
                   "-lbase", "-lparent", "-Wl,-rpath,$ORIGIN", "-Wl,-E",
                   "-Wl,--dynamic-linker," + str(loader), "-o", "program")
-            result = subprocess.run(["./program", "x"], cwd=tmp, env={"MARKER": "yes"},
-                                    capture_output=True, timeout=5, check=True)
-            assert result.stdout == b"PBCDM", (str(loader), result.stdout, result.stderr)
-            print(f"{loader}: {result.stdout.decode()}")
+            for arg, expected in [("x", b"PBCDM"), ("xf", b"PBCDMmdcbf"),
+                                  ("xf2", b"PBCDMmdcbf")]:
+                result = subprocess.run(["./program", arg], cwd=tmp, env={"MARKER": "yes"},
+                                        capture_output=True, timeout=5, check=True)
+                assert result.stdout == expected, (str(loader), result.stdout, result.stderr)
+                print(f"{loader}: {result.stdout.decode()}")
 
 
 if __name__ == "__main__":

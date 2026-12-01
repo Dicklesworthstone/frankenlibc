@@ -14,6 +14,7 @@
 
 use core::arch::naked_asm;
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -148,10 +149,13 @@ const DT_SYMTAB: i64 = 6;
 const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
 const DT_INIT: i64 = 12;
+const DT_FINI: i64 = 13;
 const DT_RPATH: i64 = 15;
 const DT_JMPREL: i64 = 23;
 const DT_INIT_ARRAY: i64 = 25;
+const DT_FINI_ARRAY: i64 = 26;
 const DT_INIT_ARRAYSZ: i64 = 27;
+const DT_FINI_ARRAYSZ: i64 = 28;
 const DT_RUNPATH: i64 = 29;
 const DT_PREINIT_ARRAY: i64 = 32;
 const DT_PREINIT_ARRAYSZ: i64 = 33;
@@ -572,10 +576,11 @@ pub unsafe extern "C" fn _start() -> ! {
         "and rsp, -16",
         "call {entry}",
         "mov rsp, rbp",
-        "xor edx, edx",
+        "lea rdx, [rip + {fini}]",
         "xor ebp, ebp",
         "jmp rax",
         entry = sym ld_bootstrap,
+        fini = sym run_finalizers,
     );
 }
 
@@ -589,10 +594,12 @@ pub unsafe extern "C" fn _start() -> ! {
         "bl {entry}",
         "mov x16, x0",
         "mov sp, x19",
-        "mov x0, #0",
+        "adrp x0, {fini}",
+        "add x0, x0, :lo12:{fini}",
         "mov x29, #0",
         "br x16",
         entry = sym ld_bootstrap,
+        fini = sym run_finalizers,
     );
 }
 
@@ -700,6 +707,7 @@ struct LoadedObj {
     jmprel_count: usize,
     preinit_array: *const usize,
     preinit_array_count: usize,
+    finalizers: ObjectFinalizers,
     init_fn: usize,
     init_array: *const usize,
     init_array_count: usize,
@@ -738,6 +746,7 @@ impl LoadedObj {
             jmprel_count: 0,
             preinit_array: core::ptr::null(),
             preinit_array_count: 0,
+            finalizers: ObjectFinalizers::EMPTY,
             init_fn: 0,
             init_array: core::ptr::null(),
             init_array_count: 0,
@@ -793,6 +802,11 @@ impl LoadedObj {
                 DT_PREINIT_ARRAYSZ if self.is_main => {
                     self.preinit_array_count = val / core::mem::size_of::<usize>();
                 }
+                DT_FINI if val != 0 => self.finalizers.function = self.base.wrapping_add(val),
+                DT_FINI_ARRAY if val != 0 => {
+                    self.finalizers.array = self.base.wrapping_add(val) as *const usize;
+                }
+                DT_FINI_ARRAYSZ => self.finalizers.count = val / core::mem::size_of::<usize>(),
                 DT_INIT => {
                     if val != 0 {
                         self.init_fn = self.base.wrapping_add(val);
@@ -1748,6 +1762,56 @@ unsafe fn apply_rela_table(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ObjectFinalizers {
+    function: usize,
+    array: *const usize,
+    count: usize,
+}
+
+impl ObjectFinalizers {
+    const EMPTY: Self = Self {
+        function: 0,
+        array: core::ptr::null(),
+        count: 0,
+    };
+}
+
+// The loader's stack frame goes away before libc registers the rtld_fini hook.
+// Publish the startup objects once, keeping only pointers into their live ELF mappings.
+static mut FINALIZERS: [ObjectFinalizers; MAX_OBJECTS] = [ObjectFinalizers::EMPTY; MAX_OBJECTS];
+static FINALIZER_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn publish_finalizers(objs: &[LoadedObj], order: &[u8]) {
+    let slots = (&raw mut FINALIZERS).cast::<ObjectFinalizers>();
+    for (i, &index) in order.iter().enumerate() {
+        slots.add(i).write(objs[index as usize].finalizers);
+    }
+    FINALIZER_COUNT.store(order.len(), Ordering::Release);
+}
+
+unsafe fn call_finalizer(addr: usize) {
+    if addr != 0 && addr != usize::MAX {
+        let callback: unsafe extern "C" fn() = core::mem::transmute(addr);
+        callback();
+    }
+}
+
+unsafe extern "C" fn run_finalizers() {
+    // Claim the immutable table before calling user code, which can re-enter exit.
+    let count = FINALIZER_COUNT.swap(0, Ordering::AcqRel);
+    let slots = (&raw const FINALIZERS).cast::<ObjectFinalizers>();
+    for i in (0..count).rev() {
+        let obj = *slots.add(i);
+        if !obj.array.is_null() {
+            for k in (0..obj.count).rev() {
+                call_finalizer(*obj.array.add(k));
+            }
+        }
+        call_finalizer(obj.function);
+    }
+}
+
 /// Visit each object once. A dependency reached through two paths must finish
 /// before either dependent, even when the main program requested it directly.
 fn initialization_order(objs: &[LoadedObj], order: &mut [u8; MAX_OBJECTS]) -> usize {
@@ -2063,6 +2127,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     );
     let mut order = [0; MAX_OBJECTS];
     let count = initialization_order(&objs[..obj_count], &mut order);
+    publish_finalizers(&objs[..obj_count], &order[..count]);
     for &index in &order[..count] {
         let obj = &objs[index as usize];
         if !obj.is_main {
