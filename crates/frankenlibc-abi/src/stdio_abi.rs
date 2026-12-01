@@ -2417,6 +2417,19 @@ fn publish_read_window(stream: &StdioStream) {
             },
             line,
         );
+        if let Some((base, capacity)) = stream.borrowed_buffer_window() {
+            // A caller buffer exists before I/O starts and also on read-only
+            // streams. Publish after retiring the preceding write window,
+            // whose cleanup clears the old buffer bounds.
+            // SAFETY: the registered header and caller buffer remain live
+            // under the owning FILE lock until replacement or close.
+            unsafe {
+                read_window_word(handle, io_internal_abi::IO_BUF_BASE_OFFSET)
+                    .store(base, Ordering::Relaxed);
+                read_window_word(handle, io_internal_abi::IO_BUF_END_OFFSET)
+                    .store(base + capacity, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -6188,6 +6201,7 @@ fn try_fclose_fast_static_fmemopen(stream: *mut c_void) -> Option<c_int> {
             return None;
         }
         retire_read_window(&mut s);
+        s.release_borrowed_buffer();
         drop(s);
         reg.remove_stream(id)?
     };
@@ -6279,6 +6293,7 @@ pub(crate) unsafe fn fclose_for_caller(stream: *mut c_void, caller: usize) -> c_
         // Keep status queries usable from the close callback as well. The
         // public FILE lock and local Arc retain the association until it ends.
         let rc = unsafe { cookie_stream_close(id) };
+        cell.lock().release_borrowed_buffer();
         registry()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -9192,6 +9207,34 @@ pub unsafe extern "C-unwind" fn fileno(stream: *mut c_void) -> c_int {
 // setvbuf / setbuf
 // ---------------------------------------------------------------------------
 
+/// The FILE owns this small provider, while the caller owns its byte storage.
+/// Keeping only an address between C calls avoids extending a Rust reference
+/// across caller accesses to the buffer or across a cookie callback.
+#[derive(Debug)]
+struct NativeUserBuffer {
+    address: usize,
+    length: usize,
+}
+
+impl frankenlibc_core::stdio::buffer::UserBuffer for NativeUserBuffer {
+    fn storage_window(&self) -> (usize, usize) {
+        (self.address, self.length)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: setvbuf initializes and validates this span before attaching
+        // it. Its C lifetime extends until replacement/close; FILE locking
+        // protects this short-lived shared borrow.
+        unsafe { std::slice::from_raw_parts(self.address as *const u8, self.length) }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the same lifetime contract applies, and the stream guard
+        // grants exclusive access for this buffer operation.
+        unsafe { std::slice::from_raw_parts_mut(self.address as *mut u8, self.length) }
+    }
+}
+
 /// POSIX `setvbuf`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn setvbuf(
@@ -9224,15 +9267,45 @@ pub unsafe extern "C-unwind" fn setvbuf(
     let id = canonical_stream_id(stream);
     if let Some(cell) = stream_cell(id) {
         let mut s = cell.lock();
-        let requested_size = if matches!(buf_mode, BufMode::None) {
+        let mut requested_size = if matches!(buf_mode, BufMode::None) {
             0
         } else if _buf.is_null() {
             glibc_stream_bufsize(s.fd())
         } else {
             size
         };
-        // Note: we ignore the caller's buffer pointer; we always use internal allocation.
-        //
+        if !_buf.is_null()
+            && (requested_size > isize::MAX as usize
+                || (_buf as usize).checked_add(requested_size).is_none())
+        {
+            // SAFETY: only the calling thread's errno slot is modified.
+            unsafe { set_abi_errno(errno::EINVAL) };
+            return -1;
+        }
+        if !_buf.is_null()
+            && requested_size != 0
+            && !runtime_policy::explicit_strict_passthrough_resolved()
+            && runtime_policy::mode().heals_enabled()
+            && let Some(bound) = known_remaining_for_write(_buf as usize, requested_size)
+            && bound < requested_size
+        {
+            if bound == 0 {
+                // An exhausted or quarantined allocation cannot back a FILE.
+                // Reject before flushing or changing the previous buffer.
+                unsafe { set_abi_errno(errno::EINVAL) };
+                return -1;
+            }
+            global_healing_policy().record(
+                "stdio",
+                "setvbuf",
+                &HealingAction::ClampSize {
+                    requested: requested_size,
+                    clamped: bound,
+                },
+                RepairLogContext::new(0, Some(_buf as usize)),
+            );
+            requested_size = bound;
+        }
         // glibc also accepts setvbuf on a stream already in use (iosetvbuf.c):
         // with no caller buffer, _IOFBF/_IOLBF only flip the mode; otherwise
         // `_IO_SETBUF` syncs the stream (flushes staged output, seeks back
@@ -9275,9 +9348,29 @@ pub unsafe extern "C-unwind" fn setvbuf(
                 let prefetch = if matches!(buf_mode, BufMode::None) {
                     1
                 } else {
-                    requested_size.max(1)
+                    // NULL-buffer mode changes retain the existing capacity.
+                    // The cursor must not silently prefetch a larger default
+                    // than the caller buffer still attached to this stream.
+                    s.buffer_capacity().max(1)
                 };
                 memory.read_capacity.store(prefetch, Ordering::Release);
+            }
+            if !_buf.is_null() && requested_size != 0 && !s.is_mem_backed() {
+                // A read-only fmemopen cursor bypasses ordinary stdio storage.
+                // Return its logical position and retire that optimization
+                // before installing the buffer requested by the caller.
+                sync_and_unregister_fast_fixed_mem_read(id, &mut s);
+                // C permits uninitialized storage here. Initialize it before
+                // the safe core creates any u8 slice; setvbuf makes buffer
+                // contents indeterminate to the caller. The provider owns
+                // only metadata and will never free these bytes.
+                // SAFETY: the caller supplies requested_size writable bytes,
+                // and the checked range fits one Rust slice.
+                unsafe { std::ptr::write_bytes(_buf.cast::<u8>(), 0, requested_size) };
+                s.use_borrowed_buffer(Box::new(NativeUserBuffer {
+                    address: _buf as usize,
+                    length: requested_size,
+                }));
             }
             sync_native_stdio_buffering(stream, buf_mode, _buf, requested_size);
             0
@@ -21196,7 +21289,7 @@ unsafe fn cookie_read_into(id: usize, stream: &mut StreamGuard<'_>, dst: &mut [u
         return 0;
     }
 
-    let fixed_memory = fixed_mem_cookie(id).is_some();
+    let fixed_memory = fixed_mem_cookie(id).is_some() && !stream.has_borrowed_buffer();
     let mut scratch: Option<RefillTmpGuard> = None;
     let mut read_total = 0;
     while read_total < dst.len() {

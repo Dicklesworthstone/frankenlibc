@@ -11,6 +11,7 @@
 //! has occurred (POSIX: setvbuf must be called before any I/O).
 
 use std::borrow::Cow;
+use std::ops::{Deref, DerefMut};
 
 /// Default buffer size (POSIX BUFSIZ).
 pub const BUFSIZ: usize = 8192;
@@ -43,6 +44,54 @@ impl BufMode {
     }
 }
 
+/// A provider for caller-supplied setvbuf storage. The ABI retains the raw
+/// pointer and validates its lifetime; slices are borrowed only for the
+/// current buffer operation, so no Rust reference spans calls from C.
+pub trait UserBuffer: std::fmt::Debug + Send {
+    /// Raw address and extent for publication to C. Do not derive a writable
+    /// FILE window from a temporary shared slice.
+    fn storage_window(&self) -> (usize, usize);
+    fn bytes(&self) -> &[u8];
+    fn bytes_mut(&mut self) -> &mut [u8];
+}
+
+/// The ABI may lend storage supplied by setvbuf instead of asking the core
+/// to allocate it. Dropping a provider must not free the caller's storage.
+#[derive(Debug)]
+enum BufferStorage {
+    Owned(Vec<u8>),
+    Borrowed(Box<dyn UserBuffer>),
+}
+
+impl BufferStorage {
+    fn storage_window(&self) -> (usize, usize) {
+        match self {
+            Self::Owned(bytes) => (bytes.as_ptr() as usize, bytes.len()),
+            Self::Borrowed(buffer) => buffer.storage_window(),
+        }
+    }
+}
+
+impl Deref for BufferStorage {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Borrowed(buffer) => buffer.bytes(),
+        }
+    }
+}
+
+impl DerefMut for BufferStorage {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Borrowed(buffer) => buffer.bytes_mut(),
+        }
+    }
+}
+
 /// Stream buffer state for a single direction (read or write).
 ///
 /// Invariants:
@@ -52,7 +101,7 @@ impl BufMode {
 /// - non-empty readable/writable state implies materialized `data`
 #[derive(Debug)]
 pub struct StreamBuffer {
-    data: Vec<u8>,
+    data: BufferStorage,
     /// Logical buffer capacity reported to callers.
     capacity: usize,
     /// Current read cursor position.
@@ -76,7 +125,7 @@ impl StreamBuffer {
             capacity.max(1)
         };
         Self {
-            data: Vec::new(),
+            data: BufferStorage::Owned(Vec::new()),
             capacity: cap,
             read_pos: 0,
             read_filled: 0,
@@ -105,10 +154,9 @@ impl StreamBuffer {
     /// any existing heap allocation up to `64 KiB`.
     #[inline]
     pub fn reset_for_reuse(&mut self, mode: BufMode, capacity: usize) {
-        if self.data.capacity() > 64 * 1024 {
-            self.data = Vec::new();
-        } else {
-            self.data.clear();
+        match &mut self.data {
+            BufferStorage::Owned(bytes) if bytes.capacity() <= 64 * 1024 => bytes.clear(),
+            _ => self.data = BufferStorage::Owned(Vec::new()),
         }
         self.capacity = if matches!(mode, BufMode::None) {
             0
@@ -132,6 +180,37 @@ impl StreamBuffer {
         self.capacity
     }
 
+    /// Install caller storage after the stream has synchronized its previous
+    /// buffer. Full and line buffering share the same borrowed allocation.
+    pub fn use_borrowed_storage(&mut self, bytes: Box<dyn UserBuffer>) {
+        assert!(!matches!(self.mode, BufMode::None));
+        assert_eq!(bytes.storage_window().1, self.capacity);
+        assert_eq!(self.readable(), 0);
+        assert_eq!(self.write_len, 0);
+        self.data = BufferStorage::Borrowed(bytes);
+    }
+
+    /// Whether setvbuf supplied this buffer's storage.
+    pub fn has_borrowed_storage(&self) -> bool {
+        matches!(self.data, BufferStorage::Borrowed(_))
+    }
+
+    /// Address and extent exposed in the native FILE header for caller storage.
+    pub fn borrowed_storage_window(&self) -> Option<(usize, usize)> {
+        match &self.data {
+            BufferStorage::Borrowed(bytes) => Some(bytes.storage_window()),
+            BufferStorage::Owned(_) => None,
+        }
+    }
+
+    /// End a caller-storage lease even if a closed stream cell remains cached.
+    pub fn release_borrowed_storage(&mut self) {
+        if self.has_borrowed_storage() {
+            self.data = BufferStorage::Owned(Vec::new());
+            self.reset();
+        }
+    }
+
     /// Change buffering mode and optionally resize.
     ///
     /// Returns `false` if I/O has already occurred (POSIX disallows this).
@@ -146,7 +225,10 @@ impl StreamBuffer {
             size.max(1)
         };
         self.capacity = cap;
-        self.data.clear();
+        match &mut self.data {
+            BufferStorage::Owned(bytes) => bytes.clear(),
+            BufferStorage::Borrowed(_) => self.data = BufferStorage::Owned(Vec::new()),
+        }
         self.read_pos = 0;
         self.read_filled = 0;
         self.write_len = 0;
@@ -360,13 +442,11 @@ impl StreamBuffer {
     /// (setvbuf after I/O); both run under the stream lock, whose release
     /// republishes the window, so a published address is never stale.
     pub fn write_window(&self) -> Option<(usize, usize, usize)> {
-        if matches!(self.mode, BufMode::None)
-            || self.capacity == 0
-            || self.data.len() < self.capacity
-        {
+        let (address, length) = self.data.storage_window();
+        if matches!(self.mode, BufMode::None) || self.capacity == 0 || length < self.capacity {
             return None;
         }
-        Some((self.data.as_ptr() as usize, self.write_len, self.capacity))
+        Some((address, self.write_len, self.capacity))
     }
 
     /// Account for bytes the caller stored in place through
@@ -426,8 +506,12 @@ impl StreamBuffer {
     /// cursor positions. Retain exclusive access until fill completes so the
     /// configured capacity cannot change between reservation and use.
     pub fn try_reserve_storage(&mut self) -> Result<(), std::collections::TryReserveError> {
-        self.data
-            .try_reserve(self.capacity.saturating_sub(self.data.len()))
+        match &mut self.data {
+            BufferStorage::Owned(bytes) => {
+                bytes.try_reserve(self.capacity.saturating_sub(bytes.len()))
+            }
+            BufferStorage::Borrowed(_) => Ok(()),
+        }
     }
 
     /// Read directly into the configured buffer. A short read publishes only
@@ -443,8 +527,9 @@ impl StreamBuffer {
         count
     }
 
-    /// Install bytes already obtained from a callback without allocating
-    /// or copying them. The caller gets the exhausted allocation for reuse.
+    /// Install callback input without allocating. Owned storage swaps its
+    /// exhausted allocation into the scratch slot; caller storage stays
+    /// attached and receives a copy from the callback's independent scratch.
     pub(super) fn install_read_window(&mut self, bytes: &mut Vec<u8>, count: usize) -> bool {
         if self.readable() != 0
             || self.write_len != 0
@@ -453,8 +538,15 @@ impl StreamBuffer {
         {
             return false;
         }
-        bytes.truncate(self.capacity);
-        std::mem::swap(bytes, &mut self.data);
+        match &mut self.data {
+            BufferStorage::Owned(storage) => {
+                bytes.truncate(self.capacity);
+                std::mem::swap(bytes, storage);
+            }
+            BufferStorage::Borrowed(storage) => {
+                storage.bytes_mut()[..count].copy_from_slice(&bytes[..count]);
+            }
+        }
         self.read_pos = 0;
         self.read_filled = count;
         true
@@ -523,7 +615,9 @@ impl StreamBuffer {
     #[cold]
     #[inline(never)]
     fn grow_storage(&mut self) {
-        self.data.resize(self.capacity, 0);
+        if let BufferStorage::Owned(bytes) = &mut self.data {
+            bytes.resize(self.capacity, 0);
+        }
     }
 
     fn write_full<'a>(&mut self, data: &'a [u8]) -> WriteResult<'a> {
@@ -668,6 +762,128 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use proptest::test_runner::Config as ProptestConfig;
+
+    #[derive(Debug)]
+    struct TestUserBuffer {
+        bytes: &'static mut [u8],
+        address: usize,
+        released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl UserBuffer for TestUserBuffer {
+        fn storage_window(&self) -> (usize, usize) {
+            (self.address, self.bytes.len())
+        }
+
+        fn bytes(&self) -> &[u8] {
+            self.bytes
+        }
+
+        fn bytes_mut(&mut self) -> &mut [u8] {
+            self.bytes
+        }
+    }
+
+    impl Drop for TestUserBuffer {
+        fn drop(&mut self) {
+            self.released
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn user_buffer(
+        size: usize,
+    ) -> (
+        Box<dyn UserBuffer>,
+        usize,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let bytes = Box::leak(vec![0; size].into_boxed_slice());
+        let address = bytes.as_mut_ptr() as usize;
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            Box::new(TestUserBuffer {
+                bytes,
+                address,
+                released: released.clone(),
+            }),
+            address,
+            released,
+        )
+    }
+
+    #[test]
+    fn user_storage_supplies_write_read_and_refill_windows() {
+        let (storage, address, released) = user_buffer(16);
+        let mut buffer = StreamBuffer::new(BufMode::Full, 16);
+        buffer.use_borrowed_storage(storage);
+        assert_eq!(buffer.borrowed_storage_window(), Some((address, 16)));
+        assert!(buffer.fast_putc(b'A'));
+        assert!(buffer.fast_write(b"BC"));
+        assert_eq!(buffer.pending_write_data(), b"ABC");
+        assert_eq!(buffer.pending_write_data().as_ptr() as usize, address);
+        buffer.mark_flushed();
+        assert_eq!(
+            buffer.refill_with(|destination| {
+                assert_eq!(destination.as_ptr() as usize, address);
+                destination[..3].copy_from_slice(b"DEF");
+                3
+            }),
+            3
+        );
+        assert_eq!(buffer.fast_getc(), Some(b'D'));
+        assert_eq!(buffer.peek(), b"EF");
+        assert_eq!(buffer.peek().as_ptr() as usize, address + 1);
+        drop(buffer);
+        assert_eq!(released.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn user_storage_keeps_cookie_scratch_separate() {
+        let (storage, address, _) = user_buffer(8);
+        let mut buffer = StreamBuffer::new(BufMode::Full, 8);
+        buffer.use_borrowed_storage(storage);
+        let mut scratch = b"abcdefgh".to_vec();
+        let scratch_address = scratch.as_ptr() as usize;
+        assert!(buffer.install_read_window(&mut scratch, 6));
+        assert_eq!(buffer.peek(), b"abcdef");
+        assert_eq!(buffer.peek().as_ptr() as usize, address);
+        assert_eq!(scratch.as_ptr() as usize, scratch_address);
+        assert_eq!(scratch, b"abcdefgh");
+    }
+
+    #[test]
+    fn user_storage_is_retained_on_mode_change_and_released_on_replacement() {
+        let (storage, address, released) = user_buffer(8);
+        let mut buffer = StreamBuffer::new(BufMode::Full, 8);
+        buffer.use_borrowed_storage(storage);
+        assert!(buffer.fast_write(b"ABC"));
+        buffer.switch_mode_in_place(BufMode::Line, 128);
+        assert_eq!(buffer.borrowed_storage_window(), Some((address, 8)));
+        assert_eq!(buffer.pending_write_data(), b"ABC");
+        assert!(!buffer.rebuild_after_sync(BufMode::None, 0));
+        assert_eq!(released.load(std::sync::atomic::Ordering::Relaxed), 0);
+        buffer.mark_flushed();
+        assert!(buffer.rebuild_after_sync(BufMode::None, 0));
+        assert!(!buffer.has_borrowed_storage());
+        assert_eq!(released.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let (storage, _, released) = user_buffer(8);
+        assert!(buffer.rebuild_after_sync(BufMode::Full, 8));
+        buffer.use_borrowed_storage(storage);
+        buffer.fill(b"input");
+        buffer.release_borrowed_storage();
+        assert_eq!(buffer.readable(), 0);
+        assert!(!buffer.has_borrowed_storage());
+        assert_eq!(released.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let (storage, _, released) = user_buffer(8);
+        buffer.use_borrowed_storage(storage);
+        buffer.reset_for_reuse(BufMode::Full, 64);
+        assert!(!buffer.has_borrowed_storage());
+        assert_eq!(released.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(buffer.fast_putc(b'Z'));
+    }
 
     /// glibc's overflow split: fill to capacity, flush the full buffer plus
     /// whole blocks of the rest, buffer the tail (4096-byte buffer as glibc

@@ -1342,6 +1342,213 @@ fn fgets_reads_a_line_and_nul_terminates() {
 }
 
 #[test]
+fn setvbuf_uses_caller_storage_for_fd_cookie_and_fixed_memory() {
+    for backend in 0..3 {
+        let mut cookie = CookieState {
+            data: b"ABCDEFGHIJ".to_vec(),
+            ..CookieState::default()
+        };
+        let mut memory = *b"ABCDEFGHIJ";
+        // SAFETY: cookie and memory outlive their streams; each stream is
+        // closed before either caller-provided buffering array leaves scope.
+        let stream = unsafe {
+            match backend {
+                0 => {
+                    let stream = tmpfile();
+                    assert!(!stream.is_null());
+                    assert_eq!(fwrite(memory.as_ptr().cast(), 1, memory.len(), stream), 10);
+                    assert_eq!(fseek(stream, 0, libc::SEEK_SET), 0);
+                    stream
+                }
+                1 => fopencookie(
+                    (&mut cookie as *mut CookieState).cast(),
+                    c"r+".as_ptr(),
+                    CookieIoFuncs {
+                        read: Some(cookie_read),
+                        write: Some(cookie_write),
+                        seek: Some(cookie_seek),
+                        close: Some(cookie_close),
+                    },
+                ),
+                _ => fmemopen(memory.as_mut_ptr().cast(), memory.len(), c"r+".as_ptr()),
+            }
+        };
+        assert!(!stream.is_null());
+        let mut storage = [0x5au8; 18];
+        let mut replacement = [0x6bu8; 18];
+        unsafe {
+            assert_eq!(
+                setvbuf(stream, storage.as_mut_ptr().add(1).cast(), IOFBF, 16),
+                0
+            );
+            assert_eq!(fgetc(stream), c_int::from(b'A'), "backend {backend}");
+            assert_eq!(&storage[1..11], b"ABCDEFGHIJ", "backend {backend}");
+            assert_eq!(ftell(stream), 1);
+            assert_eq!(ungetc(c_int::from(b'Z'), stream), c_int::from(b'Z'));
+            assert_eq!(fgetc(stream), c_int::from(b'Z'));
+            assert_eq!(fgetc(stream), c_int::from(b'B'));
+            assert_eq!(ftell(stream), 2);
+
+            // A NULL-buffer mode change retains this same borrowed storage.
+            assert_eq!(setvbuf(stream, std::ptr::null_mut(), libc::_IOLBF, 0), 0);
+            assert_eq!(fseek(stream, 0, libc::SEEK_SET), 0);
+            assert_eq!(fputc(c_int::from(b'X'), stream), c_int::from(b'X'));
+            assert_eq!(fputc(c_int::from(b'Y'), stream), c_int::from(b'Y'));
+            assert_eq!(&storage[1..3], b"XY", "backend {backend}");
+
+            // Replacing a used buffer flushes its output, then subsequent
+            // input refills the new array instead of a hidden allocation.
+            assert_eq!(
+                setvbuf(stream, replacement.as_mut_ptr().add(1).cast(), IOFBF, 16),
+                0
+            );
+            assert_eq!(fseek(stream, 0, libc::SEEK_SET), 0);
+            assert_eq!(fgetc(stream), c_int::from(b'X'));
+            assert_eq!(&replacement[1..11], b"XYCDEFGHIJ", "backend {backend}");
+            assert_eq!(fclose(stream), 0);
+        }
+        assert_eq!((storage[0], storage[17]), (0x5a, 0x5a));
+        assert_eq!((replacement[0], replacement[17]), (0x6b, 0x6b));
+    }
+}
+
+#[test]
+fn setvbuf_readonly_fmemopen_keeps_caller_prefetch_extent_after_mode_change() {
+    let mut source = *b"0ABCDEFGHIJKL";
+    let mut storage = [0u8; 4];
+    // SAFETY: backing and buffering storage stay live through fclose. The
+    // caller may edit fmemopen backing outside bytes already prefetched.
+    unsafe {
+        let stream = fmemopen(source.as_mut_ptr().cast(), source.len(), c"r".as_ptr());
+        assert!(!stream.is_null());
+        // Exercise retirement of an already-used read-only cursor as well.
+        assert_eq!(fgetc(stream), c_int::from(b'0'));
+        assert_eq!(
+            setvbuf(stream, storage.as_mut_ptr().cast(), IOFBF, storage.len()),
+            0
+        );
+        assert_eq!(fgetc(stream), c_int::from(b'A'));
+        assert_eq!(&storage, b"ABCD");
+        assert_eq!(setvbuf(stream, std::ptr::null_mut(), libc::_IOLBF, 0), 0);
+        for byte in b"BCDE" {
+            assert_eq!(fgetc(stream), c_int::from(*byte));
+        }
+        assert_eq!(&storage, b"EFGH");
+        source[9] = b'Z';
+        for byte in b"FGHZ" {
+            assert_eq!(fgetc(stream), c_int::from(*byte));
+        }
+        assert_eq!(storage[0], b'Z');
+        assert_eq!(fclose(stream), 0);
+    }
+}
+
+#[test]
+fn setvbuf_replacement_releases_old_storage_and_flushes_pending_bytes() {
+    let mut original = vec![0u8; 256].into_boxed_slice();
+    let mut replacement = vec![0u8; 256].into_boxed_slice();
+    // SAFETY: both buffers outlive their associations. The old one is freed
+    // only after replacement; the new one remains live through fclose.
+    unsafe {
+        let stream = tmpfile();
+        assert!(!stream.is_null());
+        assert_eq!(
+            setvbuf(stream, original.as_mut_ptr().cast(), IOFBF, original.len()),
+            0
+        );
+        assert_eq!(fputc(c_int::from(b'A'), stream), c_int::from(b'A'));
+        assert_eq!(fputc(c_int::from(b'B'), stream), c_int::from(b'B'));
+        assert_eq!(&original[..2], b"AB");
+        assert_eq!(
+            setvbuf(
+                stream,
+                replacement.as_mut_ptr().cast(),
+                IOFBF,
+                replacement.len()
+            ),
+            0
+        );
+        drop(original);
+        assert_eq!(setvbuf(stream, std::ptr::null_mut(), libc::_IOLBF, 0), 0);
+        assert_eq!(fputc(c_int::from(b'C'), stream), c_int::from(b'C'));
+        assert_eq!(replacement[0], b'C');
+        assert_eq!(fflush(stream), 0);
+        assert_eq!(fseek(stream, 0, libc::SEEK_SET), 0);
+        let mut output = [0u8; 3];
+        assert_eq!(
+            fread(output.as_mut_ptr().cast(), 1, output.len(), stream),
+            3
+        );
+        assert_eq!(&output, b"ABC");
+        assert_eq!(fclose(stream), 0);
+    }
+    // The FILE releases its provider, never the caller's allocation.
+    replacement.fill(0x7f);
+    assert_eq!(replacement[255], 0x7f);
+}
+
+#[test]
+fn setvbuf_hardened_clamps_tracked_caller_storage() {
+    const CHILD: &str = "FRANKENLIBC_HARDENED_SETVBUF_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "setvbuf_hardened_clamps_tracked_caller_storage",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("FRANKENLIBC_MODE", "hardened")
+            .output()
+            .expect("run isolated hardened setvbuf contract");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "setvbuf child failed:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
+            "setvbuf child did not execute its test:\n{stdout}\n{stderr}"
+        );
+        return;
+    }
+
+    signal_runtime_ready_for_tests();
+    let policy = frankenlibc_membrane::heal::global_healing_policy();
+    // SAFETY: the deliberately oversized length tests repair admission;
+    // caller storage is freed only after its stream has closed.
+    unsafe {
+        let storage = frankenlibc_abi::malloc_abi::malloc(16).cast::<u8>();
+        assert!(!storage.is_null());
+        assert_eq!(
+            frankenlibc_abi::malloc_abi::known_remaining_for_tests(storage as usize),
+            Some(16)
+        );
+        let stream = tmpfile();
+        assert!(!stream.is_null());
+        let before = policy.size_clamps.load(Ordering::Relaxed);
+        assert_eq!(setvbuf(stream, storage.cast(), IOFBF, 64), 0);
+        assert_eq!(frankenlibc_abi::glibc_internal_abi::__fbufsize(stream), 16);
+        assert!(policy.size_clamps.load(Ordering::Relaxed) > before);
+        assert_eq!(fputc(c_int::from(b'A'), stream), c_int::from(b'A'));
+        assert_eq!(*storage, b'A');
+        assert_eq!(setvbuf(stream, storage.cast(), IOFBF, usize::MAX), -1);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EINVAL
+        );
+        assert_eq!(libc::lseek(fileno(stream), 0, libc::SEEK_CUR), 0);
+        assert_eq!(frankenlibc_abi::glibc_internal_abi::__fbufsize(stream), 16);
+        assert_eq!(fclose(stream), 0);
+        frankenlibc_abi::malloc_abi::free(storage.cast());
+    }
+}
+
+#[test]
 fn fileno_and_setvbuf_contracts_hold() {
     let path = temp_path("buf");
     let _ = fs::remove_file(&path);
@@ -1962,12 +2169,8 @@ fn fread_admits_tracked_destination_before_dispatch() {
                                 fdopen(fd, c"r".as_ptr())
                             }
                         }
-                        1 => libc::fmemopen(
-                            input.as_mut_ptr().cast(),
-                            input.len(),
-                            c"r".as_ptr(),
-                        )
-                        .cast(),
+                        1 => libc::fmemopen(input.as_mut_ptr().cast(), input.len(), c"r".as_ptr())
+                            .cast(),
                         3 => fmemopen(input.as_mut_ptr().cast(), input.len(), c"r".as_ptr()),
                         _ => fopencookie(
                             (&mut cookie as *mut CookieState).cast(),
@@ -2034,7 +2237,9 @@ fn fread_admits_tracked_destination_before_dispatch() {
                         unsafe { std::slice::from_raw_parts(destination, 13) },
                         expected
                     );
-                    assert_eq!(unsafe { ferror(stream) }, unsafe { libc::ferror(reference) });
+                    assert_eq!(unsafe { ferror(stream) }, unsafe {
+                        libc::ferror(reference)
+                    });
                     assert_eq!(unsafe { feof(stream) }, unsafe { libc::feof(reference) });
                     assert_eq!(unsafe { ftell(stream) }, unsafe { libc::ftell(reference) });
                     // This catches consuming an incomplete final element even

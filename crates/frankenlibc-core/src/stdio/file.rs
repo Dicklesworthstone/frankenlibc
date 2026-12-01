@@ -1235,6 +1235,27 @@ impl StdioStream {
         self.buffer.set_mode(mode, size)
     }
 
+    /// Attach the caller's setvbuf storage after synchronizing and replacing
+    /// the preceding buffer. The ABI owns validation and the storage lease.
+    pub fn use_borrowed_buffer(&mut self, bytes: Box<dyn super::buffer::UserBuffer>) {
+        self.buffer.use_borrowed_storage(bytes);
+    }
+
+    /// Whether input/output must use storage lent by the caller.
+    pub fn has_borrowed_buffer(&self) -> bool {
+        self.buffer.has_borrowed_storage()
+    }
+
+    /// Expose only the address and capacity of the caller's live buffer.
+    pub fn borrowed_buffer_window(&self) -> Option<(usize, usize)> {
+        self.buffer.borrowed_storage_window()
+    }
+
+    /// Release caller storage at close, before cached stream cells can linger.
+    pub fn release_borrowed_buffer(&mut self) {
+        self.buffer.release_borrowed_storage();
+    }
+
     /// `setvbuf` on a stream already in use, which glibc accepts. With
     /// `keep_buffer` (no caller buffer, Full or Line) the mode flips in place
     /// and buffered bytes stay; otherwise the caller has synced the stream
@@ -2179,8 +2200,8 @@ impl StdioStream {
         self.buffer.refill_with(read)
     }
 
-    /// Publish a completed cookie read. The callback already consumed these
-    /// bytes, so reuse its allocation even if it replaced the FILE's buffer.
+    /// Publish a completed cookie read. Retain bytes already consumed by the
+    /// callback even if it replaced the FILE's buffer while running.
     pub fn install_cookie_read(&mut self, bytes: &mut Vec<u8>, count: usize) {
         let count = count.min(bytes.len());
         if count == 0 {
@@ -2285,6 +2306,7 @@ impl StdioStream {
     pub fn prepare_close(&mut self) -> Vec<u8> {
         let pending = self.buffer.pending_write_data().to_vec();
         self.buffer.mark_flushed();
+        self.buffer.release_borrowed_storage();
         pending
     }
 
