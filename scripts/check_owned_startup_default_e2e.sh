@@ -125,6 +125,30 @@ check_legacy_crt() {
 check_legacy_crt || exit 1
 if [[ "${LEGACY_CRT_ONLY}" -eq 1 ]]; then exit 0; fi
 
+# A hosted fallback can also reach main. Require the candidate's phase-0
+# snapshot to agree with the actual process vectors for every owned run.
+vector_fixture="${OUT_DIR}/fixture_exec_vectors"
+"${CC:-cc}" -O2 -Wall -Wextra -Werror \
+  "${REPO_ROOT}/tests/integration/fixture_startup.c" -o "${vector_fixture}" || exit 1
+python3 - "${vector_fixture}" "${LIB_PATH}" <<'PY' || exit 1
+import subprocess
+import sys
+
+fixture, lib = sys.argv[1:]
+for argc, envc in [(4095, 3), (4096, 3), (3, 4096), (8192, 8192)]:
+    for mode in ("host", "strict", "hardened"):
+        env = {} if mode == "host" else {"LD_PRELOAD": lib, "FRANKENLIBC_MODE": mode}
+        env.update({f"PAD_{i}": "x" for i in range(envc - len(env) - 1)})
+        env["LAST_ENV"] = "last-env"
+        source = "host" if mode == "host" else "owned"
+        args = [fixture, f"--check-{source}-exec-vectors", *(["x"] * (argc - 3)), "last-arg"]
+        result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=20)
+        if result.returncode or result.stdout != f"{argc} {envc}\n" or result.stderr:
+            raise SystemExit(f"FAIL {mode} argc={argc} envc={envc}: exit={result.returncode} "
+                             f"stdout={result.stdout!r} stderr={result.stderr!r}")
+print("PASS: kernel startup vectors and auxv (4 GNU, 8 owned cases)")
+PY
+
 # Create C fixture to test owned startup
 FIXTURE_SRC="${OUT_DIR}/fixture_owned_startup.c"
 FIXTURE_BIN="${OUT_DIR}/fixture_owned_startup"

@@ -146,6 +146,8 @@ int main(int argc, char **argv, char **envp) {
 
 #else
 
+#include <sys/auxv.h>
+
 extern int __frankenlibc_startup_phase0(startup_main_fn_t main, int argc, char **ubp_av,
                                      startup_init_fn_t init, startup_fini_fn_t fini,
                                      startup_fini_fn_t rtld_fini, void *stack_end)
@@ -278,7 +280,33 @@ static int test_startup_rejects_null_main(void) {
     return 0;
 }
 
-int main(void) {
+static int check_exec_vectors(int argc, char **argv, char **envp, int require_owned) {
+    size_t env_count = 0;
+    while (envp[env_count])
+        ++env_count;
+    if (argc < 3 || argv[argc] || strcmp(argv[argc - 1], "last-arg") ||
+        !env_count || strcmp(envp[env_count - 1], "LAST_ENV=last-env") ||
+        !getauxval(AT_PHDR) || !getauxval(AT_PAGESZ))
+        return 11;
+    if (require_owned) {
+        startup_snapshot_t snap = {0};
+        if (!__frankenlibc_startup_snapshot || __frankenlibc_startup_snapshot(&snap) ||
+            snap.argc != (size_t)argc || snap.argv_count != (size_t)argc ||
+            snap.env_count != env_count || !snap.auxv_count) {
+            fprintf(stderr, "owned startup counted %zu args, %zu envs, %zu auxv\n",
+                    snap.argv_count, snap.env_count, snap.auxv_count);
+            return 12;
+        }
+    }
+    printf("%d %zu\n", argc, env_count);
+    return 0;
+}
+
+int main(int argc, char **argv, char **envp) {
+    if (argc > 1 && !strcmp(argv[1], "--check-owned-exec-vectors"))
+        return check_exec_vectors(argc, argv, envp, 1);
+    if (argc > 1 && !strcmp(argv[1], "--check-host-exec-vectors"))
+        return check_exec_vectors(argc, argv, envp, 0);
     int fails = 0;
 
     fails += test_startup_happy_path();

@@ -47,6 +47,10 @@ type HostStartMainFn = unsafe extern "C" fn(
 static OWNED_HOST_MAIN: AtomicUsize = AtomicUsize::new(0);
 
 const PROGRAM_NAME_SCAN_LIMIT: usize = MAX_STARTUP_SCAN * 32;
+// Linux execve admits up to MAX_ARG_STRINGS (INT_MAX) strings in a
+// vector. Include its terminating NULL slot. Kernel argument-byte limits
+// normally make the actual vector far smaller.
+const EXEC_VECTOR_SLOTS: usize = c_int::MAX as usize + 1;
 
 unsafe extern "C" {
     static mut environ: *mut *mut c_char;
@@ -449,8 +453,6 @@ pub unsafe fn __frankenlibc_startup_phase0_value_enabled_for_tests(ptr: *const c
 }
 
 pub(crate) fn startup_env_var_equals_one(key_eq: &[u8]) -> bool {
-    const MAX_SCAN: usize = 4096;
-
     // Read process environment directly from `environ` to avoid calling any
     // interposed ABI symbol or allocating on the heap during startup.
     let mut envp = unsafe { environ };
@@ -458,7 +460,7 @@ pub(crate) fn startup_env_var_equals_one(key_eq: &[u8]) -> bool {
         return false;
     }
 
-    for _ in 0..MAX_SCAN {
+    for _ in 0..EXEC_VECTOR_SLOTS {
         // SAFETY: `envp` is a null-terminated vector of C string pointers.
         let entry = unsafe { *envp };
         if entry.is_null() {
@@ -491,34 +493,7 @@ fn startup_delegate_env_requested() -> bool {
 
 #[cfg(debug_assertions)]
 fn startup_return_to_caller_for_tests() -> bool {
-    const KEY_EQ: &[u8] = b"FRANKENLIBC_STARTUP_RETURN_FOR_TESTS=";
-    const MAX_SCAN: usize = 4096;
-
-    let mut envp = unsafe { environ };
-    if envp.is_null() {
-        return false;
-    }
-
-    for _ in 0..MAX_SCAN {
-        // SAFETY: `envp` is a null-terminated vector of C string pointers.
-        let entry = unsafe { *envp };
-        if entry.is_null() {
-            return false;
-        }
-
-        // SAFETY: `entry` points to a NUL-terminated env string.
-        if unsafe { cstr_has_byte_prefix(entry, KEY_EQ) } {
-            // SAFETY: KEY_EQ matched exactly; value pointer is in-bounds.
-            let value = unsafe { entry.add(KEY_EQ.len()) };
-            // SAFETY: value is a valid C string tail of entry.
-            return unsafe { cstr_eq_bytes(value, b"1") };
-        }
-
-        // SAFETY: advance to next env pointer slot.
-        envp = unsafe { envp.add(1) };
-    }
-
-    false
+    startup_env_var_equals_one(b"FRANKENLIBC_STARTUP_RETURN_FOR_TESTS=")
 }
 
 #[cfg(not(debug_assertions))]
@@ -1341,8 +1316,16 @@ unsafe fn startup_phase0_impl(
     }
 
     path.push(StartupCheckpoint::ScanArgvVector);
+    // execve has already validated the process vectors. Its argc identifies
+    // the exact terminator slot, even when there are thousands of operands.
+    // Synthetic phase-0 callers still get their bounded diagnostic scan.
+    let (argv_slots, env_slots) = if auxv_from_kernel_stack && publish_environment {
+        (normalized_argc + 1, EXEC_VECTOR_SLOTS)
+    } else {
+        (MAX_STARTUP_SCAN, MAX_STARTUP_SCAN)
+    };
     // SAFETY: `ubp_av` is validated non-null above.
-    let argv_count = match unsafe { count_c_string_vector(ubp_av, MAX_STARTUP_SCAN) } {
+    let argv_count = match unsafe { count_c_string_vector(ubp_av, argv_slots) } {
         Some(v) => v,
         None => {
             path.push(StartupCheckpoint::Deny);
@@ -1382,7 +1365,7 @@ unsafe fn startup_phase0_impl(
     let envp = unsafe { ubp_av.add(normalized_argc.saturating_add(1)) };
     path.push(StartupCheckpoint::ScanEnvpVector);
     // SAFETY: `envp` points at the null-terminated env vector in phase-0 fixtures.
-    let env_count = match unsafe { count_c_string_vector(envp, MAX_STARTUP_SCAN) } {
+    let env_count = match unsafe { count_c_string_vector(envp, env_slots) } {
         Some(v) => v,
         None => {
             path.push(StartupCheckpoint::Deny);
@@ -1609,7 +1592,12 @@ pub(crate) unsafe fn preseed_auxv_from_init_array(
     if !envp_on_initial_stack {
         return;
     }
-    if let Some(env_count) = unsafe { count_c_string_vector(envp, MAX_STARTUP_SCAN) } {
+    unsafe { seed_auxv_after_initial_envp(envp) };
+}
+
+/// `envp` must be the null-terminated initial environment followed by auxv.
+unsafe fn seed_auxv_after_initial_envp(envp: *mut *mut c_char) {
+    if let Some(env_count) = unsafe { count_c_string_vector(envp, EXEC_VECTOR_SLOTS) } {
         let auxv_ptr = unsafe { envp.add(env_count + 1).cast::<usize>() };
         unsafe { crate::stdlib_abi::seed_auxv_cache_from_raw_ptr(auxv_ptr, MAX_STARTUP_SCAN) };
     }
@@ -1636,16 +1624,11 @@ pub unsafe extern "C" fn __libc_start_main(
     if use_owned_startup() {
         if publish_environment && !ubp_av.is_null() && argc >= 0 {
             let normalized_argc = normalize_argc(argc);
-            if let Some(argv_count) = unsafe { count_c_string_vector(ubp_av, MAX_STARTUP_SCAN) }
-                && argv_count >= normalized_argc
+            if unsafe { count_c_string_vector(ubp_av, normalized_argc + 1) }
+                == Some(normalized_argc)
             {
-                let envp = unsafe { ubp_av.add(normalized_argc.saturating_add(1)) };
-                if let Some(env_count) = unsafe { count_c_string_vector(envp, MAX_STARTUP_SCAN) } {
-                    let auxv_ptr = unsafe { envp.add(env_count + 1).cast::<usize>() };
-                    unsafe {
-                        crate::stdlib_abi::seed_auxv_cache_from_raw_ptr(auxv_ptr, MAX_STARTUP_SCAN)
-                    };
-                }
+                let envp = unsafe { ubp_av.add(normalized_argc + 1) };
+                unsafe { seed_auxv_after_initial_envp(envp) };
             }
         }
         // SAFETY: owned startup path (default since bd-73h55.1).
