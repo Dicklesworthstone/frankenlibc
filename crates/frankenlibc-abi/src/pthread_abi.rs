@@ -4559,6 +4559,17 @@ unsafe fn ext_mutex_unlock(mutex: *mut libc::pthread_mutex_t, raw_type: i32) -> 
     0
 }
 
+/// Positive values count readers. A negative value is the owning writer's
+/// kernel TID, so recursive writer/read acquisition can report EDEADLK without
+/// a separate owner field or a publication race after taking the lock.
+fn rwlock_writer_state(private: bool) -> i32 {
+    -if private {
+        core_cached_tid()
+    } else {
+        core_self_tid()
+    }
+}
+
 fn futex_rwlock_rdlock(
     word: &AtomicI32,
     private: bool,
@@ -4567,6 +4578,9 @@ fn futex_rwlock_rdlock(
 ) -> c_int {
     loop {
         let state = word.load(Ordering::Acquire);
+        if state < 0 && state == rwlock_writer_state(private) {
+            return libc::EDEADLK;
+        }
         // A queued writer can time out without changing the owner word. Wait
         // on the counter that excluded us, using that same positive snapshot
         // so a dequeue before FUTEX_WAIT cannot leave us asleep on an empty queue.
@@ -4655,16 +4669,20 @@ impl Drop for WaitingWriter<'_> {
 }
 
 fn futex_rwlock_wrlock(word: &AtomicI32, private: bool, wpref: Option<&AtomicI32>) -> c_int {
+    let owner = rwlock_writer_state(private);
     let mut waiter = WaitingWriter::new(private);
     loop {
         if word
-            .compare_exchange(0, -1, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(0, owner, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
             return 0;
         }
 
         let state = word.load(Ordering::Acquire);
+        if state == owner {
+            return libc::EDEADLK;
+        }
         if state == 0 {
             // Released since the CAS. Waiting for "still 0" sleeps on a free
             // lock whose unlock already woke everyone, until some later unlock
@@ -4699,9 +4717,9 @@ fn futex_rwlock_unlock(word: &AtomicI32, private: bool) -> c_int {
         if state == 0 {
             return libc::EPERM;
         }
-        if state == -1 {
+        if state < 0 {
             if word
-                .compare_exchange(-1, 0, Ordering::Release, Ordering::Relaxed)
+                .compare_exchange(state, 0, Ordering::Release, Ordering::Relaxed)
                 .is_ok()
             {
                 #[cfg(target_os = "linux")]
@@ -4746,8 +4764,13 @@ fn futex_rwlock_tryrdlock(word: &AtomicI32, wpref: Option<&AtomicI32>) -> c_int 
     }
 }
 
-fn futex_rwlock_trywrlock(word: &AtomicI32) -> c_int {
-    match word.compare_exchange(0, -1, Ordering::Acquire, Ordering::Relaxed) {
+fn futex_rwlock_trywrlock(word: &AtomicI32, private: bool) -> c_int {
+    match word.compare_exchange(
+        0,
+        rwlock_writer_state(private),
+        Ordering::Acquire,
+        Ordering::Relaxed,
+    ) {
         Ok(_) => 0,
         Err(_) => libc::EBUSY,
     }
@@ -4765,6 +4788,9 @@ fn futex_rwlock_timed_rdlock(
 ) -> c_int {
     loop {
         let state = word.load(Ordering::Acquire);
+        if state < 0 && state == rwlock_writer_state(private) {
+            return libc::EDEADLK;
+        }
         // Writer preference: see futex_rwlock_rdlock.
         let writer_wait = if state >= 0 {
             wpref.and_then(|waiting| {
@@ -4806,15 +4832,19 @@ fn futex_rwlock_timed_wrlock(
     private: bool,
     wpref: Option<&AtomicI32>,
 ) -> c_int {
+    let owner = rwlock_writer_state(private);
     let mut waiter = WaitingWriter::new(private);
     loop {
         if word
-            .compare_exchange(0, -1, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(0, owner, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
             return 0;
         }
         let state = word.load(Ordering::Acquire);
+        if state == owner {
+            return libc::EDEADLK;
+        }
         if state == 0 {
             // Released since the CAS; see futex_rwlock_wrlock.
             continue;
@@ -6103,8 +6133,8 @@ pub unsafe extern "C" fn pthread_rwlock_init(
     if rwlock.is_null() {
         return libc::EINVAL;
     }
-    // A valid attribute is honoured for process sharing. The reader/writer
-    // preference kind is accepted; fl's rwlock has one fairness policy.
+    // Process sharing selects the futex scope; the preference kind controls
+    // whether queued writers exclude new readers.
     let mut pshared = libc::PTHREAD_PROCESS_PRIVATE;
     if !attr.is_null() && unsafe { pthread_rwlockattr_getpshared(attr, &mut pshared) } != 0 {
         clear_managed_rwlock(rwlock);
@@ -6279,7 +6309,7 @@ pub unsafe extern "C" fn pthread_rwlock_trywrlock(rwlock: *mut libc::pthread_rwl
     };
     // SAFETY: `word_ptr` is alignment-checked and points to caller-owned rwlock storage.
     let word = unsafe { &*word_ptr };
-    futex_rwlock_trywrlock(word)
+    futex_rwlock_trywrlock(word, rwlock_is_private(rwlock))
 }
 
 // ===========================================================================

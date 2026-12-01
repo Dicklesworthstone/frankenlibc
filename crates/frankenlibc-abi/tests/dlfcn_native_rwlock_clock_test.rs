@@ -45,6 +45,30 @@ static struct timespec future(clockid_t clock, long ns) {
     ts.tv_nsec %= 1000000000;
     return ts;
 }
+static int writer_recursion(pthread_rwlock_t *rw) {
+    struct timespec past = {0, 0};
+    for (int acquire = 0; acquire < 5; ++acquire) {
+        if (acquire == 0) CHECK(!pthread_rwlock_wrlock(rw));
+        else if (acquire == 1) CHECK(!pthread_rwlock_trywrlock(rw));
+        else CHECK(!lock_until(rw, acquire == 2 ? 1 : 3,
+                              acquire < 4 ? CLOCK_REALTIME : CLOCK_MONOTONIC, &past));
+        /* Detect the owner before considering a valid expired deadline. */
+        for (int op = 0; op < 4; ++op)
+            CHECK(lock_until(rw, op, CLOCK_MONOTONIC, &past) == EDEADLK);
+        CHECK(pthread_rwlock_rdlock(rw) == EDEADLK);
+        CHECK(pthread_rwlock_wrlock(rw) == EDEADLK);
+        CHECK(pthread_rwlock_tryrdlock(rw) == EBUSY);
+        CHECK(pthread_rwlock_trywrlock(rw) == EBUSY);
+        struct timespec invalid = {0, -1};
+        CHECK(pthread_rwlock_clockrdlock(rw, CLOCK_MONOTONIC, &invalid) == EINVAL);
+        CHECK(pthread_rwlock_clockwrlock(rw, CLOCK_BOOTTIME, &past) == EINVAL);
+        CHECK(!pthread_rwlock_unlock(rw));
+        /* Both owner identity and the write state must be gone. */
+        CHECK(!pthread_rwlock_rdlock(rw));
+        CHECK(!pthread_rwlock_unlock(rw));
+    }
+    return 0;
+}
 int deadline_matrix(void) {
     for (int shared = 0; shared < 2; ++shared) {
         pthread_rwlockattr_t attr;
@@ -53,6 +77,7 @@ int deadline_matrix(void) {
         CHECK(!pthread_rwlockattr_setpshared(&attr, shared ? PTHREAD_PROCESS_SHARED : PTHREAD_PROCESS_PRIVATE));
         CHECK(!pthread_rwlock_init(&rw, &attr));
         CHECK(!pthread_rwlockattr_destroy(&attr));
+        CHECK(!writer_recursion(&rw));
         for (int clock = 0; clock < 2; ++clock) for (int op = 0; op < 4; ++op) {
             if (op < 2 && clock) continue;
             const int64_t seconds[] = {0, -1, INT64_MIN, INT64_MAX};
@@ -82,7 +107,11 @@ int deadline_matrix(void) {
     CHECK(!pthread_rwlock_unlock(&rw));
     CHECK(!pthread_rwlock_clockwrlock(&rw, CLOCK_MONOTONIC, &ts));
     CHECK(!pthread_rwlock_unlock(&rw));
+    CHECK(!writer_recursion(&rw));
     CHECK(!pthread_rwlock_destroy(&rw));
+    pthread_rwlock_t writer_first = PTHREAD_RWLOCK_WRITER_NONRECURSIVE_INITIALIZER_NP;
+    CHECK(!writer_recursion(&writer_first));
+    CHECK(!pthread_rwlock_destroy(&writer_first));
     return 0;
 }
 struct task {
