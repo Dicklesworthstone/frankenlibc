@@ -193,7 +193,6 @@ unsafe fn cstr_has_byte_prefix(ptr: *const c_char, expected: &[u8]) -> bool {
 
 fn parse_mode_from_envp(mut envp: *mut *mut c_char) -> Result<Option<SafetyLevel>, ()> {
     const KEY_EQ: &[u8] = b"FRANKENLIBC_MODE=";
-    const MAX_SCAN: usize = 4096;
 
     if envp.is_null() {
         if RUNTIME_READY.load(AtomicOrdering::Acquire) == RUNTIME_STATE_ACTIVE {
@@ -202,7 +201,7 @@ fn parse_mode_from_envp(mut envp: *mut *mut c_char) -> Result<Option<SafetyLevel
         return Err(());
     }
 
-    for _ in 0..MAX_SCAN {
+    for _ in 0..crate::startup_helpers::EXEC_VECTOR_SLOTS {
         // SAFETY: envp points to a readable pointer slot in env vector.
         let entry = unsafe { *envp };
         if entry.is_null() {
@@ -272,7 +271,6 @@ fn mode_name(level: SafetyLevel) -> &'static str {
 pub(crate) fn seed_membrane_runtime_log_from_environ() {
     const HEAL_LOG_KEY: &[u8] = b"FRANKENLIBC_HEAL_LOG=";
     const LOG_PATH_KEY: &[u8] = b"FRANKENLIBC_LOG=";
-    const MAX_SCAN: usize = 4096;
 
     // SAFETY: reading process-owned environment pointer table.
     let mut envp = unsafe { environ };
@@ -284,7 +282,7 @@ pub(crate) fn seed_membrane_runtime_log_from_environ() {
 
     let mut heal_log_enabled = true;
     let mut has_log_path = false;
-    for _ in 0..MAX_SCAN {
+    for _ in 0..crate::startup_helpers::EXEC_VECTOR_SLOTS {
         // SAFETY: `envp` is a null-terminated vector of C string pointers.
         let entry = unsafe { *envp };
         if entry.is_null() {
@@ -321,7 +319,6 @@ pub(crate) fn seed_membrane_runtime_log_from_environ() {
 /// Invalid values log a warning and fall back to on.
 fn parse_runtime_math_from_environ() -> bool {
     const KEY_EQ: &[u8] = b"FRANKENLIBC_RUNTIME_MATH=";
-    const MAX_SCAN: usize = 4096;
 
     // SAFETY: process-owned env pointer table.
     let mut envp = unsafe { environ };
@@ -329,7 +326,7 @@ fn parse_runtime_math_from_environ() -> bool {
         return true; // Default ON
     }
 
-    for _ in 0..MAX_SCAN {
+    for _ in 0..crate::startup_helpers::EXEC_VECTOR_SLOTS {
         // SAFETY: envp points to a readable pointer slot.
         let entry = unsafe { *envp };
         if entry.is_null() {
@@ -5973,6 +5970,17 @@ mod tests {
                 b"FRANKENLIBC_MODE="
             ));
         }
+    }
+
+    #[test]
+    fn parse_mode_reads_keys_after_four_thousand_environment_entries() {
+        let mut envp = vec![c"PAD=x".as_ptr().cast_mut(); 8192];
+        envp.push(c"FRANKENLIBC_MODE=hardened".as_ptr().cast_mut());
+        envp.push(std::ptr::null_mut());
+        assert_eq!(
+            parse_mode_from_envp(envp.as_mut_ptr()),
+            Ok(Some(SafetyLevel::Hardened))
+        );
     }
 
     #[test]

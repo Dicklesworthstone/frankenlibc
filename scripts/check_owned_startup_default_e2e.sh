@@ -129,7 +129,7 @@ if [[ "${LEGACY_CRT_ONLY}" -eq 1 ]]; then exit 0; fi
 # snapshot to agree with the actual process vectors for every owned run.
 vector_fixture="${OUT_DIR}/fixture_exec_vectors"
 "${CC:-cc}" -O2 -Wall -Wextra -Werror \
-  "${REPO_ROOT}/tests/integration/fixture_startup.c" -o "${vector_fixture}" || exit 1
+  "${REPO_ROOT}/tests/integration/fixture_startup.c" -o "${vector_fixture}" -ldl || exit 1
 python3 - "${vector_fixture}" "${LIB_PATH}" <<'PY' || exit 1
 import subprocess
 import sys
@@ -147,6 +147,18 @@ for argc, envc in [(4095, 3), (4096, 3), (3, 4096), (8192, 8192)]:
             raise SystemExit(f"FAIL {mode} argc={argc} envc={envc}: exit={result.returncode} "
                              f"stdout={result.stdout!r} stderr={result.stderr!r}")
 print("PASS: kernel startup vectors and auxv (4 GNU, 8 owned cases)")
+
+padding = {f"PAD_{i}": "x" for i in range(8192)}
+for mode in ("strict", "hardened"):
+    for math in ("on", "off"):
+        settings = {"FRANKENLIBC_MODE": mode, "FRANKENLIBC_RUNTIME_MATH": math}
+        for placement in ("early", "late"):
+            env = {"LD_PRELOAD": lib}
+            for group in ((settings, padding) if placement == "early" else (padding, settings)):
+                env.update(group)
+            subprocess.run([fixture, "--check-runtime-config", mode, math],
+                           env=env, check=True, timeout=20)
+print("PASS: strict/hardened and runtime math before and after 8,192 environment entries")
 PY
 
 # Create C fixture to test owned startup

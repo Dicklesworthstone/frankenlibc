@@ -5,6 +5,10 @@ use std::ffi::c_int;
 /// Maximum number of argv/envp/auxv entries scanned in phase-0 startup.
 pub const MAX_STARTUP_SCAN: usize = 4096;
 
+/// Maximum number of slots in a kernel-supplied argv or envp, including
+/// the trailing NULL. Linux limits each to MAX_ARG_STRINGS (INT_MAX) strings.
+pub(crate) const EXEC_VECTOR_SLOTS: usize = c_int::MAX as usize + 1;
+
 /// Native ELF64 file-header size, shared by raw startup reads and validation.
 pub(crate) const EXECUTABLE_ELF_HEADER_BYTES: usize = 64;
 

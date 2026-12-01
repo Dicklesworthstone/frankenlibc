@@ -15,9 +15,9 @@ use crate::errno_abi::set_abi_errno;
 use crate::malloc_abi::known_remaining;
 use crate::runtime_policy;
 use crate::startup_helpers::{
-    AT_NULL, EXECUTABLE_ELF_HEADER_BYTES, MAX_STARTUP_SCAN, SecureModeState, StartupCheckpoint,
-    StartupInvariants, build_invariants, classify_secure_mode, executable_load_bias_from_header,
-    normalize_argc, startup_path_respects_dag,
+    AT_NULL, EXEC_VECTOR_SLOTS, EXECUTABLE_ELF_HEADER_BYTES, MAX_STARTUP_SCAN, SecureModeState,
+    StartupCheckpoint, StartupInvariants, build_invariants, classify_secure_mode,
+    executable_load_bias_from_header, normalize_argc, startup_path_respects_dag,
 };
 use crate::util::scan_c_string;
 
@@ -47,10 +47,6 @@ type HostStartMainFn = unsafe extern "C" fn(
 static OWNED_HOST_MAIN: AtomicUsize = AtomicUsize::new(0);
 
 const PROGRAM_NAME_SCAN_LIMIT: usize = MAX_STARTUP_SCAN * 32;
-// Linux execve admits up to MAX_ARG_STRINGS (INT_MAX) strings in a
-// vector. Include its terminating NULL slot. Kernel argument-byte limits
-// normally make the actual vector far smaller.
-const EXEC_VECTOR_SLOTS: usize = c_int::MAX as usize + 1;
 
 unsafe extern "C" {
     static mut environ: *mut *mut c_char;

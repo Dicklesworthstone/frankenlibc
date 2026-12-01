@@ -146,6 +146,8 @@ int main(int argc, char **argv, char **envp) {
 
 #else
 
+#include <dlfcn.h>
+#include <stdint.h>
 #include <sys/auxv.h>
 
 extern int __frankenlibc_startup_phase0(startup_main_fn_t main, int argc, char **ubp_av,
@@ -160,6 +162,8 @@ typedef struct startup_snapshot_t {
     int secure_mode;
 } startup_snapshot_t;
 extern int __frankenlibc_startup_snapshot(startup_snapshot_t *out) __attribute__((weak));
+extern int __frankenlibc_runtime_decision_snapshot(void *out) __attribute__((weak));
+extern int __frankenlibc_is_runtime_math_enabled(void) __attribute__((weak));
 
 static int g_main_called = 0;
 static int g_init_called = 0;
@@ -303,6 +307,23 @@ static int check_exec_vectors(int argc, char **argv, char **envp, int require_ow
 }
 
 int main(int argc, char **argv, char **envp) {
+    if (argc == 4 && !strcmp(argv[1], "--check-runtime-config")) {
+        /* dladdr records its decision in hardened mode. Reading the last
+         * 32-byte decision does not manufacture a record in strict mode. */
+        Dl_info info;
+        uint64_t snapshot[4];
+        if (!__frankenlibc_runtime_decision_snapshot || !__frankenlibc_is_runtime_math_enabled ||
+            !dladdr((void *)__frankenlibc_runtime_decision_snapshot, &info))
+            return 13;
+        int recorded = __frankenlibc_runtime_decision_snapshot(snapshot);
+        int math = __frankenlibc_is_runtime_math_enabled();
+        if (recorded != !strcmp(argv[2], "hardened") || math != !strcmp(argv[3], "on")) {
+            fprintf(stderr, "requested %s/%s, observed decision=%d math=%d\n",
+                    argv[2], argv[3], recorded, math);
+            return 14;
+        }
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--check-owned-exec-vectors"))
         return check_exec_vectors(argc, argv, envp, 1);
     if (argc > 1 && !strcmp(argv[1], "--check-host-exec-vectors"))
