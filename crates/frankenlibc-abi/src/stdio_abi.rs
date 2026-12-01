@@ -19301,15 +19301,17 @@ pub unsafe extern "C-unwind" fn freopen(
         drop(old_guard);
         let _ = unsafe { cookie_stream_close(id) };
     }
-    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-
-    // Close the old stream under registry → cell. The public FILE lock above
-    // excludes ordinary reads on this same stream, including prompt flushes
-    // that inspect the registry while borrowing their input cell. Unlocked
-    // and BYCALLER operations require equivalent caller synchronization.
+    // Detach under the registry mutex, then keep only this FILE's lock while
+    // flushing or opening its replacement. A blocked pipe write or FIFO open
+    // must leave unrelated streams usable by the thread that will release it.
+    // Global-flush snapshots reject this detached cell before taking its lock.
+    let old_cell = registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove_stream(id);
     let mut target_fd = -1;
     let mut process_child = None;
-    let removed_old_stream = if let Some(old_cell) = reg.remove_stream(id) {
+    let removed_old_stream = if let Some(old_cell) = old_cell {
         let mut old_guard = old_cell.lock();
         let old = &mut *old_guard;
         retire_read_window(old);
@@ -19379,7 +19381,6 @@ pub unsafe extern "C-unwind" fn freopen(
         if target_fd < 0 {
             // No descriptor to reopen through (memory-backed stream, or one
             // whose fd was already gone).
-            drop(reg);
             drop(file_lock);
             if removed_old_stream
                 && id != STDIN_SENTINEL
@@ -19416,7 +19417,6 @@ pub unsafe extern "C-unwind" fn freopen(
     }) {
         Ok(opened) => opened,
         Err(e) => {
-            drop(reg);
             // Failure closes the original descriptor, including stdin/out/err;
             // the old stream was already removed and cannot own it any more.
             if target_fd >= 0 {
@@ -19455,7 +19455,6 @@ pub unsafe extern "C-unwind" fn freopen(
             let _ = raw_syscall::sys_close(fd);
         }
         if let Err(e) = replacement {
-            drop(reg);
             drop(file_lock);
             if removed_old_stream
                 && id != STDIN_SENTINEL
@@ -19524,8 +19523,10 @@ pub unsafe extern "C-unwind" fn freopen(
         }
         std_word
     };
-    reg.insert_stream_with_handle(id, new_stream, handle);
-    drop(reg);
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert_stream_with_handle(id, new_stream, handle);
     drop(file_lock);
     if let Some(pid) = process_child {
         let _ = wait_popen_child(pid);
