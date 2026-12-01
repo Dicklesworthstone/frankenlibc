@@ -104,6 +104,22 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "putchar" => stdio::putchar as *const (),
         "getc_unlocked" => stdio::getc_unlocked as *const (),
         "putc_unlocked" => stdio::putc_unlocked as *const (),
+        // Optimized GNU headers access the FILE windows directly and import
+        // only these helpers on refill/overflow. They must use the same
+        // registry as ordinary stdio and the stdio_ext.h operations below.
+        "__uflow" => internal::__uflow as *const (),
+        "__underflow" => internal::__underflow as *const (),
+        "__overflow" => internal::__overflow as *const (),
+        "__fbufsize" => internal::__fbufsize as *const (),
+        "__freading" => internal::__freading as *const (),
+        "__fwriting" => internal::__fwriting as *const (),
+        "__freadable" => internal::__freadable as *const (),
+        "__fwritable" => internal::__fwritable as *const (),
+        "__flbf" => internal::__flbf as *const (),
+        "__fpurge" => internal::__fpurge as *const (),
+        "__fpending" => internal::__fpending as *const (),
+        "_flushlbf" => internal::_flushlbf as *const (),
+        "__fsetlocking" => internal::__fsetlocking as *const (),
         "fgetc_unlocked" => stdio::fgetc_unlocked as *const (),
         "fputc_unlocked" => stdio::fputc_unlocked as *const (),
         "getchar_unlocked" => stdio::getchar_unlocked as *const (),

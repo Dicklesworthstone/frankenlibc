@@ -148,13 +148,17 @@ int stream_large_offsets(const char *path) {
 }
 
 #ifdef EXTENDED_STREAMS
+#include <stdio_ext.h>
+extern int __underflow(FILE *);
 #define EXTENDED_FRONTENDS(X) \
  X(fopencookie) X(tmpfile) X(tmpfile64) X(popen) X(pclose) \
  X(getc) X(putc) X(getchar) X(putchar) \
  X(getc_unlocked) X(putc_unlocked) X(fgetc_unlocked) X(fputc_unlocked) \
  X(getchar_unlocked) X(putchar_unlocked) X(fread_unlocked) X(fwrite_unlocked) \
  X(fgets_unlocked) X(fputs_unlocked) X(fflush_unlocked) X(feof_unlocked) \
- X(ferror_unlocked) X(clearerr_unlocked) X(fileno_unlocked)
+ X(ferror_unlocked) X(clearerr_unlocked) X(fileno_unlocked) \
+ X(__uflow) X(__underflow) X(__overflow) X(__fbufsize) X(__freading) X(__fwriting) \
+ X(__freadable) X(__fwritable) X(__flbf) X(__fpurge) X(__fpending) X(_flushlbf) X(__fsetlocking)
 static const char *const extended_names[] = { EXTENDED_FRONTENDS(NAME) };
 static void *const extended_addresses[] = { EXTENDED_FRONTENDS(ADDRESS) };
 size_t extended_frontend_count(void) {
@@ -200,6 +204,40 @@ int stream_temporary_unlocked(int large) {
     funlockfile(s);
     EXPECT(fclose(s) == 0, 11);
     errno = 0; EXPECT(fcntl(fd, F_GETFD) == -1 && errno == EBADF, 12);
+    return 0;
+}
+
+/* Use the real optimized header inlines. Crossing several small buffers
+   mixes direct FILE cursor updates with the imported overflow/refill bodies. */
+int stream_header_unlocked(void) {
+    FILE *s = tmpfile(); EXPECT(s, 1);
+    char buffer[128];
+    EXPECT(setvbuf(s, buffer, _IOFBF, sizeof buffer) == 0, 2);
+    EXPECT(__freadable(s) && __fwritable(s) && !__flbf(s), 3);
+    EXPECT(__fbufsize(s) == sizeof buffer, 4);
+    EXPECT(__fsetlocking(s, FSETLOCKING_BYCALLER) == FSETLOCKING_INTERNAL, 5);
+    EXPECT(putc_unlocked('?', s) == '?' && __fpending(s) == 1, 6);
+    __fpurge(s);
+    EXPECT(__fpending(s) == 0, 7);
+    for (int i = 0; i < 513; ++i)
+        EXPECT(putc_unlocked(i, s) == (unsigned char)i, 8);
+    EXPECT(__fwriting(s) && ftell(s) == 513, 9);
+    rewind(s);
+    EXPECT(__underflow(s) == 0, 10);
+    for (int i = 0; i < 513; ++i)
+        EXPECT(getc_unlocked(s) == (unsigned char)i, 11);
+    EXPECT(__freading(s) && getc_unlocked(s) == EOF, 12);
+    EXPECT(feof_unlocked(s) && !ferror_unlocked(s), 13);
+    EXPECT(__fsetlocking(s, FSETLOCKING_INTERNAL) == FSETLOCKING_BYCALLER, 14);
+    EXPECT(fclose(s) == 0, 15);
+
+    s = tmpfile(); EXPECT(s, 16);
+    EXPECT(setvbuf(s, buffer, _IOLBF, sizeof buffer) == 0 && __flbf(s), 17);
+    EXPECT(putc_unlocked('X', s) == 'X' && __fpending(s) == 1, 18);
+    _flushlbf();
+    EXPECT(__fpending(s) == 0, 19);
+    rewind(s); EXPECT(getc_unlocked(s) == 'X', 20);
+    EXPECT(fclose(s) == 0, 21);
     return 0;
 }
 
@@ -793,6 +831,19 @@ fn extended_frontends() -> Vec<(&'static CStr, *const ())> {
         (c"ferror_unlocked", stdio::ferror_unlocked as *const ()),
         (c"clearerr_unlocked", stdio::clearerr_unlocked as *const ()),
         (c"fileno_unlocked", stdio::fileno_unlocked as *const ()),
+        (c"__uflow", internal::__uflow as *const ()),
+        (c"__underflow", internal::__underflow as *const ()),
+        (c"__overflow", internal::__overflow as *const ()),
+        (c"__fbufsize", internal::__fbufsize as *const ()),
+        (c"__freading", internal::__freading as *const ()),
+        (c"__fwriting", internal::__fwriting as *const ()),
+        (c"__freadable", internal::__freadable as *const ()),
+        (c"__fwritable", internal::__fwritable as *const ()),
+        (c"__flbf", internal::__flbf as *const ()),
+        (c"__fpurge", internal::__fpurge as *const ()),
+        (c"__fpending", internal::__fpending as *const ()),
+        (c"_flushlbf", internal::_flushlbf as *const ()),
+        (c"__fsetlocking", internal::__fsetlocking as *const ()),
     ]
 }
 
@@ -1344,7 +1395,11 @@ fn stream_extended_streams_share_file_state() {
         for large in [0, 1] {
             assert_eq!(unsafe { temporary(large) }, 0, "tmpfile variant {large}");
         }
-        for name in [c"stream_cookie_unlocked", c"stream_process_unlocked"] {
+        for name in [
+            c"stream_header_unlocked",
+            c"stream_cookie_unlocked",
+            c"stream_process_unlocked",
+        ] {
             let call: unsafe extern "C" fn() -> c_int =
                 unsafe { std::mem::transmute(api.symbol(handle, name)) };
             assert_eq!(unsafe { call() }, 0, "{name:?}");
