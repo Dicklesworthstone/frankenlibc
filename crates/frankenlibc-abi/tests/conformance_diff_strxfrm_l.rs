@@ -103,6 +103,102 @@ fn c_locales() -> (*mut c_void, *mut c_void) {
 const FILL: u8 = 0x7e;
 
 #[test]
+fn wide_keys_and_order_use_the_explicit_collation_category() {
+    use frankenlibc_abi::{locale_abi, wchar_abi};
+    type Compare = unsafe extern "C" fn(*const wchar_t, *const wchar_t, *mut c_void) -> c_int;
+    let host_compare: Compare = unsafe {
+        std::mem::transmute(host_symbol(
+            c"wcscoll_l",
+            wchar_abi::wcscoll_l as *const () as usize,
+        ))
+    };
+    let host_xfrm = host_wcsxfrm_l();
+    // Include Thai contraction ranges, Czech and Hungarian
+    // contractions, combining marks, and a position count beyond one byte.
+    let mut inputs: Vec<Vec<wchar_t>> = [
+        "",
+        "A",
+        "a",
+        "ä",
+        "a\u{301}",
+        "中",
+        "ch",
+        "h",
+        "i",
+        "cs",
+        "ccs",
+        "เอก",
+        "เก",
+        "เห",
+        "l·",
+        "-",
+    ]
+    .iter()
+    .map(|s| s.chars().map(|c| c as wchar_t).chain([0]).collect())
+    .collect();
+    inputs.push(
+        std::iter::repeat_n('中' as wchar_t, 255)
+            .chain(['a' as wchar_t, 0])
+            .collect(),
+    );
+    for name in [
+        c"C",
+        c"en_US.UTF-8",
+        c"de_DE",
+        c"cs_CZ.UTF-8",
+        c"hu_HU.UTF-8",
+        c"th_TH.UTF-8",
+    ] {
+        // Keep LC_CTYPE at C. Wide collation must not depend on its codeset.
+        let host =
+            unsafe { host_newlocale()(libc::LC_COLLATE_MASK, name.as_ptr(), std::ptr::null_mut()) };
+        if host.is_null() {
+            assert_ne!(name, c"C", "the baseline C locale must be available");
+            eprintln!("GNU locale {name:?} is not installed");
+            continue;
+        }
+        let owned = unsafe {
+            locale_abi::newlocale(libc::LC_COLLATE_MASK, name.as_ptr(), std::ptr::null_mut())
+        };
+        assert!(!owned.is_null(), "native newlocale({name:?})");
+        for a in &inputs {
+            let required = unsafe { host_xfrm(std::ptr::null_mut(), a.as_ptr(), 0, host) };
+            let size = required + 1;
+            let mut expected = vec![-1; size + 1];
+            let mut actual = expected.clone();
+            unsafe {
+                assert_eq!(
+                    wchar_abi::wcsxfrm_l(std::ptr::null_mut(), a.as_ptr(), 0, owned),
+                    required
+                );
+                assert_eq!(
+                    host_xfrm(expected.as_mut_ptr(), a.as_ptr(), size, host),
+                    required
+                );
+                assert_eq!(
+                    wchar_abi::wcsxfrm_l(actual.as_mut_ptr(), a.as_ptr(), size, owned),
+                    required
+                );
+            }
+            assert_eq!(actual, expected, "{name:?}: key for {a:?}");
+            for b in &inputs {
+                let expected = unsafe { host_compare(a.as_ptr(), b.as_ptr(), host) };
+                let actual = unsafe { wchar_abi::wcscoll_l(a.as_ptr(), b.as_ptr(), owned) };
+                assert_eq!(
+                    actual.signum(),
+                    expected.signum(),
+                    "{name:?}: order of {a:?}, {b:?}"
+                );
+            }
+        }
+        unsafe {
+            host_freelocale()(host);
+            locale_abi::freelocale(owned)
+        };
+    }
+}
+
+#[test]
 fn strxfrm_l_matches_glibc() {
     let strxfrm_l = host_strxfrm_l();
     let freelocale = host_freelocale();
