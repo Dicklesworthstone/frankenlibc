@@ -3336,6 +3336,111 @@ fn gethostbyaddr_unsupported_af_sets_thread_local_h_errno() {
 }
 
 #[test]
+fn reverse_hosts_preserves_aliases() {
+    const CHILD: &str = "FRANKENLIBC_REVERSE_ALIAS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let hosts = temp_resolver_path("reverse-aliases-hosts");
+        let policy = temp_resolver_path("reverse-aliases-nsswitch");
+        std::fs::write(
+            &hosts,
+            b"192.0.2.41 FirstCanon alias-1 ALIAS-2 alias-1 # ignored\n\
+            192.0.2.41 second other\n\
+            2001:0DB8:0000:0000:0000:0000:0000:0041 V6Canon v6-alias MiXed\n\
+            2001:db8::41 later6 ignored\n192.0.2.42 noaliases\n",
+        )
+        .unwrap();
+        for sources in ["files", "files missingtestmodule"] {
+            std::fs::write(&policy, format!("hosts: {sources}\n")).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "reverse_hosts_preserves_aliases", "--nocapture"])
+                .env(CHILD, "1")
+                .env(HOSTS_PATH_ENV, &hosts)
+                .env("FRANKENLIBC_NSSWITCH_CONF", &policy)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{sources}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+        let _ = std::fs::remove_file(hosts);
+        let _ = std::fs::remove_file(policy);
+        return;
+    }
+    for (text, name, aliases) in [
+        (
+            "192.0.2.41",
+            "FirstCanon",
+            &["alias-1", "ALIAS-2", "alias-1"][..],
+        ),
+        ("2001:db8::41", "V6Canon", &["v6-alias", "MiXed"][..]),
+        ("192.0.2.42", "noaliases", &[][..]),
+    ] {
+        let (family, bytes): (_, Vec<u8>) = match text.parse::<std::net::IpAddr>().unwrap() {
+            std::net::IpAddr::V4(ip) => (libc::AF_INET, ip.octets().to_vec()),
+            std::net::IpAddr::V6(ip) => (libc::AF_INET6, ip.octets().to_vec()),
+        };
+        let addr = bytes.as_ptr().cast();
+        let len = bytes.len() as libc::socklen_t;
+        // Both forms must copy the original address and the first matching row.
+        unsafe {
+            let tls = resolv_abi::gethostbyaddr(addr, len, family).cast::<libc::hostent>();
+            assert!(!tls.is_null());
+            let mut record: libc::hostent = mem::zeroed();
+            let mut scratch = [0 as c_char; 512];
+            let mut result = ptr::null_mut();
+            let mut herr = 0;
+            assert_eq!(
+                inet_abi::gethostbyaddr_r(
+                    addr,
+                    len,
+                    family,
+                    (&raw mut record).cast(),
+                    scratch.as_mut_ptr(),
+                    8,
+                    &mut result,
+                    &mut herr
+                ),
+                libc::ERANGE
+            );
+            assert!(result.is_null());
+            assert_eq!(
+                inet_abi::gethostbyaddr_r(
+                    addr,
+                    len,
+                    family,
+                    (&raw mut record).cast(),
+                    scratch.as_mut_ptr(),
+                    scratch.len(),
+                    &mut result,
+                    &mut herr
+                ),
+                0
+            );
+            assert_eq!(result, (&raw mut record).cast());
+            for entry in [&*tls, &record] {
+                assert_eq!(CStr::from_ptr(entry.h_name).to_bytes(), name.as_bytes());
+                assert_eq!(
+                    hostent_alias_bytes(entry),
+                    aliases.iter().map(|s| s.as_bytes()).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    (entry.h_addrtype, entry.h_length),
+                    (family, bytes.len() as i32)
+                );
+                assert_eq!(
+                    std::slice::from_raw_parts((*entry.h_addr_list).cast::<u8>(), bytes.len()),
+                    bytes
+                );
+                assert!((*entry.h_addr_list.add(1)).is_null());
+            }
+        }
+    }
+}
+
+#[test]
 fn gethostbyaddr_uses_overridden_hosts_backend() {
     with_resolver_backends(
         Some(b"203.0.113.7 fixture-host fixture-alias\n"),

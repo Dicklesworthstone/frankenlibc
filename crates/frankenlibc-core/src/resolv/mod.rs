@@ -299,6 +299,13 @@ fn hosts_line_match<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
 
 /// Borrowed core of [`for_each_hosts_match_entry`].
 fn hosts_line_match_entry<'a>(line: &'a [u8], name: &[u8]) -> Option<HostsMatch<'a>> {
+    let entry = hosts_line_fields(line)?;
+    (entry.names().any(|field| eq_ignore_ascii_case(field, name))
+        && valid_hosts_address(entry.address))
+    .then_some(entry)
+}
+
+fn hosts_line_fields(line: &[u8]) -> Option<HostsMatch<'_>> {
     // Strip comments (as `parse_hosts_line`).
     let line = if let Some(pos) = line.iter().position(|&b| b == b'#') {
         &line[..pos]
@@ -312,40 +319,30 @@ fn hosts_line_match_entry<'a>(line: &'a [u8], name: &[u8]) -> Option<HostsMatch<
 
     let addr_field = fields.next()?;
 
-    // `parse_hosts_line` rejects a line with no hostnames; `lookup_hosts` then accepts the line
-    // only if some hostname matches. Both conditions must hold, so test them together.
     let names_start = (addr_field.as_ptr() as usize - line.as_ptr() as usize) + addr_field.len();
     let names = &line[names_start..];
-    let mut names_iter = names
-        .split(|&b| is_resolver_field_separator(b))
-        .filter(|field| !field.is_empty());
-    let canonical_name = names_iter.next()?;
-    if !eq_ignore_ascii_case(canonical_name, name)
-        && !names_iter.any(|field| eq_ignore_ascii_case(field, name))
-    {
-        return None;
-    }
+    fields.next()?; // A hostname is required.
 
-    // Same address validation as `parse_hosts_line`.
-    let valid_addr = is_valid_ipv4_addr_bytes(addr_field)
-        || core::str::from_utf8(addr_field)
-            .ok()
-            .is_some_and(|addr| addr.parse::<Ipv6Addr>().is_ok());
-    valid_addr.then_some(HostsMatch {
+    Some(HostsMatch {
         address: addr_field,
         names,
     })
 }
 
-/// Allocation-free analogue of [`reverse_lookup_hosts`] for the only shape its callers use: the
-/// FIRST hostname of the FIRST line whose address denotes the same IP as `addr`.
-///
-/// `reverse_lookup_hosts` skips lines that fail [`parse_hosts_line`] (invalid address, or no
-/// hostnames), takes the first line whose address matches, and returns that line's hostnames —
-/// and every deployed caller then uses `[0]` / `.first()`. This preserves that order without
-/// building an owned address `Vec`, a `Vec<Vec<u8>>` of hostnames per line, or the result vector.
-/// The returned slice aliases `content`.
+fn valid_hosts_address(addr: &[u8]) -> bool {
+    is_valid_ipv4_addr_bytes(addr)
+        || core::str::from_utf8(addr)
+            .ok()
+            .is_some_and(|addr| addr.parse::<Ipv6Addr>().is_ok())
+}
+
+/// Canonical name of the first matching reverse hosts entry, borrowed from the file.
 pub fn first_reverse_hosts_hostname<'a>(content: &'a [u8], addr: &[u8]) -> Option<&'a [u8]> {
+    first_reverse_hosts_entry(content, addr).map(HostsMatch::canonical_name)
+}
+
+/// First matching hosts row, including its ordered aliases, without allocating.
+pub fn first_reverse_hosts_entry<'a>(content: &'a [u8], addr: &[u8]) -> Option<HostsMatch<'a>> {
     // Different IPv6 spellings denote the same address. Keep the direct byte
     // comparison, but do not let compression or case bypass a files entry.
     let parse = |bytes: &[u8]| {
@@ -357,37 +354,16 @@ pub fn first_reverse_hosts_hostname<'a>(content: &'a [u8], addr: &[u8]) -> Optio
     };
     let address = parse(addr);
     for line in content.split(|&b| b == b'\n') {
-        if let Some((line_addr, first_hostname)) = hosts_line_addr_and_first_hostname(line)
-            && (line_addr == addr || (address.is_some() && parse(line_addr) == address))
+        if let Some(entry) = hosts_line_fields(line)
+            && ((entry.address == addr && valid_hosts_address(addr))
+                || (address.is_some() && parse(entry.address) == address))
         {
-            return Some(first_hostname);
+            return Some(entry);
         }
     }
     None
 }
 
-/// Borrowed core of [`first_reverse_hosts_hostname`]: `(address, first hostname)` iff `line` is a
-/// valid hosts entry per [`parse_hosts_line`] (valid IPv4/IPv6 address AND at least one hostname).
-fn hosts_line_addr_and_first_hostname(line: &[u8]) -> Option<(&[u8], &[u8])> {
-    let line = if let Some(pos) = line.iter().position(|&b| b == b'#') {
-        &line[..pos]
-    } else {
-        line
-    };
-
-    let mut fields = line
-        .split(|&b| is_resolver_field_separator(b))
-        .filter(|f| !f.is_empty());
-
-    let addr_field = fields.next()?;
-    let first_hostname = fields.next()?; // `parse_hosts_line` rejects an empty hostname list.
-
-    let valid_addr = is_valid_ipv4_addr_bytes(addr_field)
-        || core::str::from_utf8(addr_field)
-            .ok()
-            .is_some_and(|addr| addr.parse::<Ipv6Addr>().is_ok());
-    valid_addr.then_some((addr_field, first_hostname))
-}
 
 /// Reverse lookup: find hostnames for an IP address in /etc/hosts content.
 pub fn reverse_lookup_hosts(content: &[u8], addr: &[u8]) -> Vec<Vec<u8>> {

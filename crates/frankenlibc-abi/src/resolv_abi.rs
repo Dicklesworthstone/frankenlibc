@@ -2227,17 +2227,9 @@ unsafe fn native_reentrant_host_backend(
             })
         }
         HostLookup::Address(address) => {
-            let write = |answer: ReverseHostAnswer<'_>| unsafe {
-                write_reentrant_reverse_hostent(
-                    answer.name(),
-                    address,
-                    output.record,
-                    output.buffer,
-                    output.capacity,
-                    output.result,
-                )
-            };
-            native_reverse_hosts_backend(address, dns, write)
+            native_reverse_hosts_backend(address, dns, |answer| unsafe {
+                answer.write_reentrant(address, output)
+            })
         }
     }
 }
@@ -2762,6 +2754,35 @@ pub(crate) unsafe fn write_reentrant_hostent_family(
     buflen: usize,
     result: *mut *mut c_void,
 ) -> Result<(), c_int> {
+    unsafe {
+        pack_hostent_family(
+            name,
+            aliases.iter().map(Vec::as_slice),
+            addresses,
+            af,
+            ReentrantHostOutput {
+                record: result_buf,
+                buffer: buf,
+                capacity: buflen,
+                result,
+            },
+        )
+    }
+}
+
+unsafe fn pack_hostent_family<'a>(
+    name: &[u8],
+    aliases: impl Iterator<Item = &'a [u8]>,
+    addresses: &[&[u8]],
+    af: c_int,
+    output: ReentrantHostOutput,
+) -> Result<(), c_int> {
+    let ReentrantHostOutput {
+        record: result_buf,
+        buffer: buf,
+        capacity: buflen,
+        result,
+    } = output;
     let addr_len = if af == libc::AF_INET6 { 16 } else { 4 };
     if result_buf.is_null() || buf.is_null() || result.is_null() {
         return Err(libc::EINVAL);
@@ -2789,7 +2810,7 @@ pub(crate) unsafe fn write_reentrant_hostent_family(
     };
 
     let name_ptr = copy_string(name, &mut offset)?;
-    let mut alias_values = Vec::with_capacity(aliases.len());
+    let mut alias_values = Vec::with_capacity(aliases.size_hint().0);
     for alias in aliases {
         alias_values.push(copy_string(alias, &mut offset)?);
     }
@@ -2814,7 +2835,7 @@ pub(crate) unsafe fn write_reentrant_hostent_family(
     offset = addresses_end;
 
     offset = aligned_buffer_offset(buf, offset, align_of::<*mut c_char>()).ok_or(libc::ERANGE)?;
-    let aliases_bytes = (aliases.len() + 1)
+    let aliases_bytes = (alias_values.len() + 1)
         .checked_mul(size_of::<*mut c_char>())
         .ok_or(libc::ERANGE)?;
     let aliases_end = offset.checked_add(aliases_bytes).ok_or(libc::ERANGE)?;
@@ -2828,7 +2849,7 @@ pub(crate) unsafe fn write_reentrant_hostent_family(
         unsafe { *aliases_ptr.add(index) = *alias };
     }
     // SAFETY: the final aliases-table slot is within the reserved terminator slot.
-    unsafe { *aliases_ptr.add(aliases.len()) = ptr::null_mut() };
+    unsafe { *aliases_ptr.add(alias_values.len()) = ptr::null_mut() };
     offset = aliases_end;
 
     offset = aligned_buffer_offset(buf, offset, align_of::<*mut c_char>()).ok_or(libc::ERANGE)?;
@@ -3372,8 +3393,8 @@ fn native_dns_resolve(
         })
 }
 
-enum ReverseHostAnswer<'a> {
-    Name(&'a [u8]),
+enum ReverseHostAnswer<'a> {    Name(&'a [u8]),
+    Files(frankenlibc_core::resolv::HostsMatch<'a>),
     Module(&'a crate::nss_module::HostEntry),
 }
 
@@ -3381,7 +3402,49 @@ impl ReverseHostAnswer<'_> {
     fn name(&self) -> &[u8] {
         match self {
             Self::Name(name) => name,
+            Self::Files(entry) => entry.canonical_name(),
             Self::Module(entry) => &entry.name,
+        }
+    }
+
+    unsafe fn write_reentrant(
+        self,
+        address: std::net::IpAddr,
+        output: ReentrantHostOutput,
+    ) -> Result<(), c_int> {
+        let ReentrantHostOutput {
+            record,
+            buffer,
+            capacity,
+            result,
+        } = output;
+        unsafe {
+            match self {
+                Self::Module(entry) => {
+                    write_reentrant_module_hostent(entry, address, record, buffer, capacity, result)
+                }
+                Self::Files(entry) if entry.aliases().next().is_some() => {
+                    let (family, octets): (_, &[u8]) = match address {
+                        std::net::IpAddr::V4(ip) => (libc::AF_INET, &ip.octets()),
+                        std::net::IpAddr::V6(ip) => (libc::AF_INET6, &ip.octets()),
+                    };
+                    pack_hostent_family(
+                        entry.canonical_name(),
+                        entry.aliases(),
+                        &[octets],
+                        family,
+                        output,
+                    )
+                }
+                _ => write_reentrant_reverse_hostent(
+                    self.name(),
+                    address,
+                    record,
+                    buffer,
+                    capacity,
+                    result,
+                ),
+            }
         }
     }
 }
@@ -3409,8 +3472,8 @@ fn native_reverse_hosts_backend<T>(
         }
     };
     match with_hosts_backend_snapshot(|content, _generation| {
-        frankenlibc_core::resolv::first_reverse_hosts_hostname(content, ip_str)
-            .map(|name| write(ReverseHostAnswer::Name(name)))
+        frankenlibc_core::resolv::first_reverse_hosts_entry(content, ip_str)
+            .map(|entry| write(ReverseHostAnswer::Files(entry)))
     }) {
         Ok(Some(written)) => BackendResult::Success(written),
         Ok(None) => BackendResult::NotFound(libc::EAI_NONAME),
@@ -5681,37 +5744,47 @@ pub(crate) unsafe fn read_reverse_host_address(
     })
 }
 
-unsafe fn populate_tls_reverse_hostent(name: &[u8], address: std::net::IpAddr) -> *mut c_void {
-    match address {
-        std::net::IpAddr::V4(ip) => {
-            // SAFETY: the existing IPv4 writer copies into stable TLS storage.
-            unsafe { populate_tls_hostent(name, ip) }
-        }
-        std::net::IpAddr::V6(ip) => with_tls_hostent(|storage| {
-            storage.name = cchar_string(name);
-            storage.alias_names.clear();
-            storage.aliases.clear();
-            storage.aliases.push(ptr::null_mut());
-            storage.reverse_ipv6_address.s6_addr = ip.octets();
-            storage.addr_list.clear();
-            storage.addr_list.push(
-                storage
-                    .reverse_ipv6_address
-                    .s6_addr
-                    .as_mut_ptr()
-                    .cast::<c_char>(),
-            );
-            storage.addr_list.push(ptr::null_mut());
+fn populate_tls_reverse_hostent<'a>(
+    name: &[u8],
+    aliases: impl Iterator<Item = &'a [u8]>,
+    address: std::net::IpAddr,
+) -> *mut c_void {
+    with_tls_hostent(|storage| {
+        storage.name = cchar_string(name);
+        storage.alias_names = aliases.map(cchar_string).collect();
+        storage.aliases = storage
+            .alias_names
+            .iter_mut()
+            .map(|a| a.as_mut_ptr())
+            .collect();
+        storage.aliases.push(ptr::null_mut());
+        let (family, width, addr) = match address {
+            std::net::IpAddr::V4(ip) => {
+                storage.addresses.clear();
+                storage.addresses.push(ip.octets());
+                (libc::AF_INET, 4, storage.addresses[0].as_mut_ptr())
+            }
+            std::net::IpAddr::V6(ip) => {
+                storage.reverse_ipv6_address.s6_addr = ip.octets();
+                (
+                    libc::AF_INET6,
+                    16,
+                    storage.reverse_ipv6_address.s6_addr.as_mut_ptr(),
+                )
+            }
+        };
+        storage.addr_list.clear();
+        storage.addr_list.push(addr.cast());
+        storage.addr_list.push(ptr::null_mut());
             storage.hostent = libc::hostent {
                 h_name: storage.name.as_mut_ptr(),
                 h_aliases: storage.aliases.as_mut_ptr(),
-                h_addrtype: libc::AF_INET6,
-                h_length: 16,
+                h_addrtype: family,
+                h_length: width,
                 h_addr_list: storage.addr_list.as_mut_ptr(),
             };
-            (&mut storage.hostent as *mut libc::hostent).cast::<c_void>()
-        }),
-    }
+        (&mut storage.hostent as *mut libc::hostent).cast::<c_void>()
+    })
 }
 
 /// Preserve the module's complete hostent, including reverse aliases and
@@ -5903,14 +5976,7 @@ pub(crate) unsafe fn gethostbyaddr_r_impl(
     let written = match lookup_reverse_host(address, files_only, |answer| {
         // SAFETY: caller-provided output buffers; the writer checks their bounds.
         unsafe {
-            match answer {
-                ReverseHostAnswer::Name(name) => {
-                    write_reentrant_reverse_hostent(name, address, result_buf, buf, buflen, result)
-                }
-                ReverseHostAnswer::Module(entry) => {
-                    write_reentrant_module_hostent(entry, address, result_buf, buf, buflen, result)
-                }
-            }
+            answer.write_reentrant(address, ReentrantHostOutput {record: result_buf, buffer: buf, capacity: buflen, result})
         }
     }) {
         Ok(written) => written,
@@ -5992,7 +6058,8 @@ pub unsafe extern "C" fn gethostbyaddr(
         // borrowed hosts backend. No returned pointer refers to stack storage.
         unsafe {
             match answer {
-                ReverseHostAnswer::Name(name) => populate_tls_reverse_hostent(name, address),
+                ReverseHostAnswer::Name(name) => populate_tls_reverse_hostent(name, std::iter::empty(), address),
+                ReverseHostAnswer::Files(entry) => populate_tls_reverse_hostent(entry.canonical_name(), entry.aliases(), address),
                 ReverseHostAnswer::Module(entry) => populate_tls_module_hostent(entry, address),
             }
         }
