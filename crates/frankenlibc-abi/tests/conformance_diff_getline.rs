@@ -149,6 +149,129 @@ fn diff_getline_empty_input() {
 }
 
 #[test]
+fn native_line_buffer_is_published_on_first_eof_or_read_error() {
+    use frankenlibc_abi::{malloc_abi as malloc, stdio_abi as fl};
+
+    for native in [false, true] {
+        for write_only in [false, true] {
+            let mode = if write_only { c"w" } else { c"r" };
+            // /dev/null supplies either immediate EOF or a write-only FILE.
+            unsafe {
+                let stream = if native {
+                    fl::fopen(c"/dev/null".as_ptr(), mode.as_ptr())
+                } else {
+                    libc::fopen(c"/dev/null".as_ptr(), mode.as_ptr()).cast()
+                };
+                assert!(!stream.is_null());
+                let mut line = std::ptr::null_mut();
+                let mut capacity = std::mem::MaybeUninit::<usize>::uninit();
+                let errno_slot = if native {
+                    frankenlibc_abi::errno_abi::__errno_location()
+                } else {
+                    libc::__errno_location()
+                };
+                *errno_slot = 0;
+                let result = if native {
+                    fl::getdelim(&mut line, capacity.as_mut_ptr(), 0, stream)
+                } else {
+                    getdelim(&mut line, capacity.as_mut_ptr(), 0, stream.cast())
+                };
+                let saved_errno = *errno_slot;
+                assert_eq!(result, -1);
+                assert!(!line.is_null(), "native={native}, write_only={write_only}");
+                assert!(capacity.assume_init() > 0);
+                let (error, eof) = if native {
+                    (fl::ferror(stream), fl::feof(stream))
+                } else {
+                    (libc::ferror(stream.cast()), libc::feof(stream.cast()))
+                };
+                assert_eq!(error != 0, write_only);
+                assert_eq!(eof != 0, !write_only);
+                if write_only {
+                    assert_eq!(saved_errno, libc::EBADF);
+                }
+                if native {
+                    malloc::free(line.cast());
+                    assert_eq!(fl::fclose(stream), 0);
+                } else {
+                    libc::free(line.cast());
+                    assert_eq!(libc::fclose(stream.cast()), 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn line_input_keeps_exact_capacity_on_eof() {
+    use frankenlibc_abi::{malloc_abi as malloc, stdio_abi as fl};
+
+    for native in [false, true] {
+        for memory in [false, true] {
+            for len in [0usize, 1] {
+                let mut data = [b'X'];
+                unsafe {
+                    let stream = if memory {
+                        if native {
+                            fl::fmemopen(data.as_mut_ptr().cast(), len, c"r".as_ptr())
+                        } else {
+                            fmemopen(data.as_mut_ptr().cast(), len, c"r".as_ptr()).cast()
+                        }
+                    } else {
+                        let mut fds = [-1; 2];
+                        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+                        assert_eq!(libc::write(fds[1], data.as_ptr().cast(), len), len as isize);
+                        assert_eq!(libc::close(fds[1]), 0);
+                        if native {
+                            fl::fdopen(fds[0], c"r".as_ptr())
+                        } else {
+                            libc::fdopen(fds[0], c"r".as_ptr()).cast()
+                        }
+                    };
+                    assert!(!stream.is_null());
+                    let mut capacity = len + 1;
+                    let initial = if native {
+                        malloc::malloc(capacity)
+                    } else {
+                        libc::malloc(capacity)
+                    };
+                    assert!(!initial.is_null());
+                    let mut line = initial.cast::<c_char>();
+                    let result = if native {
+                        assert_eq!(
+                            fl::setvbuf(stream, std::ptr::null_mut(), libc::_IONBF, 0),
+                            0
+                        );
+                        fl::getline(&mut line, &mut capacity, stream)
+                    } else {
+                        assert_eq!(
+                            libc::setvbuf(stream.cast(), std::ptr::null_mut(), libc::_IONBF, 0),
+                            0
+                        );
+                        getline(&mut line, &mut capacity, stream.cast())
+                    };
+                    assert_eq!(result, if len == 0 { -1 } else { 1 });
+                    assert_eq!(line.cast::<c_void>(), initial);
+                    assert_eq!(capacity, len + 1);
+                    if len != 0 {
+                        assert_eq!(std::slice::from_raw_parts(line.cast::<u8>(), 2), b"X\0");
+                    }
+                    if native {
+                        malloc::free(line.cast());
+                        assert_ne!(fl::feof(stream), 0);
+                        assert_eq!(fl::fclose(stream), 0);
+                    } else {
+                        libc::free(line.cast());
+                        assert_ne!(libc::feof(stream.cast()), 0);
+                        assert_eq!(libc::fclose(stream.cast()), 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn diff_getline_single_long_line() {
     // 200-char line forces buffer growth in both impls.
     let line: Vec<u8> = std::iter::repeat_n(b'x', 200)
@@ -619,7 +742,12 @@ fn getline_allocation_failure_is_a_stream_error() {
         ) -> *mut c_void;
     }
 
-    unsafe extern "C-unwind" fn zero_cookie_read(
+    const COOKIE_LEN: usize = 128 * 1024 * 1024;
+    fn cookie_byte(index: usize) -> u8 {
+        b'0' + (index % 8) as u8
+    }
+
+    unsafe extern "C-unwind" fn patterned_cookie_read(
         cookie: *mut c_void,
         output: *mut c_char,
         capacity: usize,
@@ -628,7 +756,15 @@ fn getline_allocation_failure_is_a_stream_error() {
         // providers supply capacity writable bytes to the read callback.
         let remaining = unsafe { &mut *cookie.cast::<usize>() };
         let count = capacity.min(*remaining);
-        unsafe { std::ptr::write_bytes(output.cast::<u8>(), 0, count) };
+        let first = COOKIE_LEN - *remaining;
+        for index in 0..count {
+            unsafe {
+                output
+                    .cast::<u8>()
+                    .add(index)
+                    .write(cookie_byte(first + index))
+            };
+        }
         *remaining -= count;
         count as isize
     }
@@ -697,10 +833,10 @@ fn getline_allocation_failure_is_a_stream_error() {
     // allocation loop that never reports failure must not hang the test.
     unsafe { libc::alarm(45) };
 
-    let mut remaining = 128 * 1024 * 1024usize;
+    let mut remaining = COOKIE_LEN;
     let stream = if kind == "cookie" {
         let funcs = fl::CookieIoFuncs {
-            read: Some(zero_cookie_read),
+            read: Some(patterned_cookie_read),
             ..Default::default()
         };
         // SAFETY: remaining outlives the stream and the read callback writes
@@ -738,7 +874,7 @@ fn getline_allocation_failure_is_a_stream_error() {
                 libc::fgetc(stream.cast())
             }
         };
-        assert_eq!(first, 0);
+        assert_eq!(first, c_int::from(cookie_byte(0)));
     }
 
     if kind == "unbuffered" {
@@ -753,8 +889,6 @@ fn getline_allocation_failure_is_a_stream_error() {
         assert_eq!(result, 0);
     }
 
-    let mut line = std::ptr::null_mut();
-    let mut capacity = 0usize;
     let scan = |lineptr, size| unsafe {
         match (native, use_getline) {
             (true, true) => fl::getline(lineptr, size, stream),
@@ -764,9 +898,23 @@ fn getline_allocation_failure_is_a_stream_error() {
         }
     };
 
+    // Give both providers room for the first refill before restricting
+    // mappings. A cold allocator may otherwise fail its very first segment
+    // mapping, never reaching the line growth this case is meant to test.
+    let mut capacity = 16 * 1024 + 1;
+    let mut line: *mut c_char = unsafe {
+        if native {
+            malloc::malloc(capacity)
+        } else {
+            libc::malloc(capacity)
+        }
+        .cast()
+    };
+    assert!(!line.is_null());
+    unsafe { std::ptr::write_bytes(line, 0x5a, capacity) };
+
     if kind == "cached" {
-        // A real successful line warms both the reusable scratch buffer and
-        // descriptor-stream cache before the allocation-failure call.
+        // A real successful line warms the caller buffer and descriptor cache.
         let pushed = unsafe {
             if native {
                 fl::ungetc(b'\n' as c_int, stream)
@@ -782,6 +930,17 @@ fn getline_allocation_failure_is_a_stream_error() {
             b"\n\0"
         );
     }
+
+    // A distinctive, valid pushed-back prefix makes it possible to distinguish
+    // an incrementally published caller buffer from discarded private scratch.
+    let pushed = unsafe {
+        if native {
+            fl::ungetc(b'P' as c_int, stream)
+        } else {
+            libc::ungetc(b'P' as c_int, stream.cast())
+        }
+    };
+    assert_eq!(pushed, b'P' as c_int);
 
     // Resolve errno and prepare all test bookkeeping before constraining
     // allocations. Failure assertions and formatted output wait until the
@@ -813,7 +972,7 @@ fn getline_allocation_failure_is_a_stream_error() {
     let limited = libc::rlimit {
         rlim_cur: mapped
             // A small headroom keeps per-byte debug cookie reads bounded
-            // while still requiring real scratch growth before ENOMEM.
+            // while still requiring real line growth before ENOMEM.
             .checked_add(512 * 1024)
             .expect("bounded test limit")
             .min(original.rlim_cur),
@@ -854,9 +1013,17 @@ fn getline_allocation_failure_is_a_stream_error() {
         "{case}: allocation failure must not report a partial line"
     );
     assert_eq!(saved_errno, libc::ENOMEM, "{case}: allocation errno");
+    assert!(!line.is_null(), "{case}: retain the last allocation");
+    assert!(capacity >= 16 * 1024 + 1, "{case}: retain caller capacity");
+    // Each provider accepted the prefix before its later failed growth.
+    assert_eq!(
+        unsafe { *line.cast::<u8>() },
+        b'P',
+        "{case}: retained prefix"
+    );
     if kind == "cookie" {
         assert!(
-            128 * 1024 * 1024usize - remaining >= 16 * 1024,
+            COOKIE_LEN - remaining >= 16 * 1024,
             "{case}: exercise line growth beyond callback-buffer setup"
         );
     }
@@ -889,7 +1056,23 @@ fn getline_allocation_failure_is_a_stream_error() {
             (next, closed)
         }
     };
-    assert_eq!(next, 0, "{case}: recover unread input after clearerr");
+    if kind == "cookie" {
+        if native {
+            // The first cookie byte was consumed before the call; pushed-back
+            // 'P' occupied its slot in the caller's line. The next byte after
+            // a failed one-byte append is exactly at capacity - 1.
+            assert_eq!(
+                next,
+                c_int::from(cookie_byte(capacity - 1)),
+                "{case}: recover the rejected byte"
+            );
+        } else {
+            // GNU commits whole buffered spans before a failed grow.
+            assert!((c_int::from(b'0')..=c_int::from(b'7')).contains(&next));
+        }
+    } else {
+        assert_eq!(next, 0, "{case}: recover unread input after clearerr");
+    }
     assert_eq!(closed, 0);
 }
 
@@ -916,13 +1099,11 @@ fn getline_cold_refill_allocation_failure_is_a_stream_error() {
 
         let executable = std::env::current_exe().expect("current test executable");
         let mut executed = 0;
-        for case in ["bounce", "storage"] {
+        for case in ["prefix", "storage"] {
             let output = std::process::Command::new(&executable)
                 .args(["--exact", TEST_NAME, "--nocapture", "--test-threads=1"])
                 .env(CHILD_ENV, case)
                 .env("GLIBC_TUNABLES", "glibc.malloc.arena_max=1")
-                // The storage case deliberately reuses a warmed TLS bounce
-                // buffer; native-thread admission disables that reuse.
                 .env("FRANKENLIBC_THREAD_NATIVE", "0")
                 .output()
                 .expect("start isolated cold-refill child");
@@ -943,7 +1124,7 @@ fn getline_cold_refill_allocation_failure_is_a_stream_error() {
         return;
     };
 
-    assert!(matches!(case.as_str(), "bounce" | "storage"));
+    assert!(matches!(case.as_str(), "prefix" | "storage"));
     malloc::signal_runtime_ready_for_tests();
     unsafe { libc::alarm(45) };
 
@@ -957,21 +1138,12 @@ fn getline_cold_refill_allocation_failure_is_a_stream_error() {
         stream
     };
     let stream = open_input();
-    let warm_stream = if case == "storage" {
-        let auxiliary = open_input();
-        // A real descriptor refill warms REFILL_TMP, but the target FILE
-        // still has no allocated core read-buffer storage.
-        assert_eq!(unsafe { fl::fgetc(auxiliary) }, b'A' as c_int);
-        auxiliary
-    } else {
-        stream
-    };
+    let warm_stream = open_input();
 
     let mut line = std::ptr::null_mut();
     let mut capacity = 0usize;
-    // Pushback warms the line scratch, caller buffer and stream cache without
-    // a descriptor read. In the bounce case it also allocates the target's
-    // core storage, isolating the still-cold refill bounce buffer.
+    // Warm the caller's allocation on a different FILE. The target must keep
+    // its read storage cold until the first attempted refill under pressure.
     assert_eq!(
         unsafe { fl::ungetc(b'\n' as c_int, warm_stream) },
         b'\n' as c_int
@@ -985,13 +1157,7 @@ fn getline_cold_refill_allocation_failure_is_a_stream_error() {
         unsafe { std::slice::from_raw_parts(line.cast::<u8>(), 2) },
         b"\n\0"
     );
-    if case == "storage" {
-        assert_eq!(unsafe { fl::fclose(warm_stream) }, 0);
-    } else {
-        // Returning ordinary I/O failure from refill would incorrectly turn
-        // this prefix into a successful partial line instead of ENOMEM.
-        assert_eq!(unsafe { fl::ungetc(b'P' as c_int, stream) }, b'P' as c_int);
-    }
+    assert_eq!(unsafe { fl::fclose(warm_stream) }, 0);
 
     let original_line = line;
     let original_capacity = capacity;
@@ -1029,7 +1195,7 @@ fn getline_cold_refill_allocation_failure_is_a_stream_error() {
     // No assertions, formatting, or test-side heap growth occur until the
     // original limit has been restored. A fixture that fails to exhaust its
     // bounded allocation slots is a failure, never a skipped positive result.
-    let (exhausted, result, saved_errno, error, eof, restored) = unsafe {
+    let (exhausted, prefix_ok, result, saved_errno, error, eof, restored) = unsafe {
         let mut exhausted = false;
         while retained.len() < retained.capacity() {
             let allocation = libc::malloc(refill_size);
@@ -1039,6 +1205,10 @@ fn getline_cold_refill_allocation_failure_is_a_stream_error() {
             }
             retained.push(allocation);
         }
+        // With a cold read buffer and its allocation denied, ungetc uses the
+        // inline pushback byte. getline must publish that byte before its
+        // failed refill, without turning the failure into partial success.
+        let prefix_ok = case != "prefix" || fl::ungetc(b'P' as c_int, stream) == b'P' as c_int;
         *errno_slot = 0;
         let result = if exhausted {
             fl::getline(&mut line, &mut capacity, stream)
@@ -1050,12 +1220,24 @@ fn getline_cold_refill_allocation_failure_is_a_stream_error() {
         let eof = fl::feof(stream);
         let restored = libc::setrlimit(libc::RLIMIT_AS, &original);
         libc::alarm(0);
-        (exhausted, result, saved_errno, error, eof, restored)
+        (
+            exhausted,
+            prefix_ok,
+            result,
+            saved_errno,
+            error,
+            eof,
+            restored,
+        )
     };
     for allocation in retained {
         unsafe { libc::free(allocation) };
     }
     assert_eq!(restored, 0, "restore child address-space limit");
+    assert!(
+        prefix_ok,
+        "{case}: retain a byte without a refill allocation"
+    );
     assert!(
         exhausted,
         "{case}: allocation pressure did not reach ENOMEM"
@@ -1065,12 +1247,15 @@ fn getline_cold_refill_allocation_failure_is_a_stream_error() {
     assert_ne!(error, 0, "{case}: allocation failure must set ferror");
     assert_eq!(eof, 0, "{case}: allocation failure is not EOF");
     assert_eq!(line, original_line, "{case}: retain the caller buffer");
+    if case == "prefix" {
+        assert_eq!(unsafe { *line.cast::<u8>() }, b'P');
+    }
     assert_eq!(
         capacity, original_capacity,
         "{case}: retain caller capacity"
     );
 
-    // Both reserves must happen before the syscall. Exact nonzero bytes make
+    // The refill reserve must precede the syscall. Exact nonzero bytes make
     // lost descriptor input visible, unlike an inexhaustible zero-filled fd.
     let (first, second, end, closed) = unsafe {
         fl::clearerr(stream);

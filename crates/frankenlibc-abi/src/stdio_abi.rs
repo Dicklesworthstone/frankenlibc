@@ -19689,64 +19689,117 @@ pub unsafe extern "C" fn remove(pathname: *const c_char) -> c_int {
 // Reads from `stream` until `delim` is found or EOF. Dynamically (re)allocates
 // `*lineptr` using `malloc`/`realloc`. Stores the buffer capacity in `*n`.
 // Returns the number of bytes read (including delim), or -1 on error/EOF.
-thread_local! {
-    /// Reusable getdelim scratch buffer — avoids a fresh `Vec::with_capacity(128)` (a per-line
-    /// fl-malloc, ~61ns, that glibc doesn't pay) on every getdelim/getline call. Retains its
-    /// capacity across calls; a drop guard restores it on every return path.
-    static GETDELIM_SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+struct LineBuffer {
+    lineptr: *mut *mut c_char,
+    n: *mut usize,
+    ptr: *mut u8,
+    capacity: usize,
+    len: usize,
 }
 
-struct GetdelimScratchGuard(Vec<u8>);
-impl GetdelimScratchGuard {
-    #[inline]
-    fn take() -> Self {
-        if !compiler_tls_caches_available() || crate::malloc_abi::native_thread_backend_active() {
-            return Self(Vec::new());
+impl LineBuffer {
+    /// The caller owns both output slots and any supplied allocation throughout
+    /// this operation. A null pointer permits an uninitialized capacity slot.
+    unsafe fn new(lineptr: *mut *mut c_char, n: *mut usize) -> Result<Self, c_int> {
+        let ptr = unsafe { *lineptr };
+        let mut line = Self {
+            lineptr,
+            n,
+            ptr: ptr.cast(),
+            capacity: unsafe { getdelim_capacity(ptr, n) },
+            len: 0,
+        };
+        if line.capacity == 0 {
+            // GNU supplies an initial buffer even when the first read hits EOF.
+            line.grow(120)?;
         }
-        Self(GETDELIM_SCRATCH.try_with(|c| c.take()).unwrap_or_default())
+        Ok(line)
     }
-}
-impl Drop for GetdelimScratchGuard {
-    fn drop(&mut self) {
-        // Do not republish into inherited TLS after native-thread admission,
-        // including when admission happened inside an application callback.
-        if compiler_tls_caches_available() && !crate::malloc_abi::native_thread_backend_active() {
-            let _ = GETDELIM_SCRATCH.try_with(|c| c.set(std::mem::take(&mut self.0)));
+
+    fn grow(&mut self, capacity: usize) -> Result<(), c_int> {
+        // SAFETY: new admitted a compatible allocator's pointer (or null).
+        let ptr = unsafe { crate::malloc_abi::realloc(self.ptr.cast(), capacity) };
+        if ptr.is_null() {
+            return Err(errno::ENOMEM);
         }
+        self.ptr = ptr.cast();
+        self.capacity = capacity;
+        // Publish each successful allocation, including if a later grow fails.
+        unsafe {
+            *self.lineptr = ptr.cast();
+            *self.n = capacity;
+        }
+        Ok(())
+    }
+
+    fn reserve(&mut self, extra: usize) -> Result<(), c_int> {
+        let needed = self
+            .len
+            .checked_add(extra)
+            .and_then(|v| v.checked_add(1))
+            .filter(|&v| v <= isize::MAX as usize)
+            .ok_or(errno::EOVERFLOW)?;
+        if needed > self.capacity {
+            let doubled = self.capacity.saturating_mul(2).min(isize::MAX as usize);
+            self.grow(needed.max(doubled))?;
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<(), c_int> {
+        self.reserve(bytes.len())?;
+        // SAFETY: the source is private stream data; reserve admitted the
+        // complete destination span and its trailing NUL.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(self.len), bytes.len())
+        };
+        self.len += bytes.len();
+        Ok(())
+    }
+
+    fn finish(self) -> isize {
+        if self.len == 0 {
+            return -1;
+        }
+        // SAFETY: each append reserved one extra byte for this terminator.
+        unsafe { self.ptr.add(self.len).write(0) };
+        self.len as isize
     }
 }
 
-/// Shared getdelim read loop: fill `buf` from `s` through the first `delim_byte`, or EOF/
-/// error. Bulk-scans the stream buffer via read_until_delim (no per-char re-lock), refilling
-/// the fd. Extracted verbatim from the original loop so both the slow path (registry lock
-/// held) and the ST pointer-keyed fast path (cache-gated) share one implementation.
+/// Append buffered spans directly to the caller's allocation until reaching
+/// the delimiter, EOF or a read error. Both cached and uncached native
+/// descriptor streams use this loop.
 ///
 /// # Safety
-/// `s` must be uniquely borrowed for this call (registry lock held, or ST cache-gated).
+/// The stream is uniquely borrowed, and the output slots meet the
+/// requirements of `LineBuffer::new`.
 unsafe fn getdelim_fill_stream(
     s: &mut StdioStream,
     delim_byte: u8,
-    buf: &mut Vec<u8>,
+    lineptr: *mut *mut c_char,
+    n: *mut usize,
     caller: usize,
-) -> Result<(), std::collections::TryReserveError> {
+) -> Result<isize, c_int> {
     // GNU line input stops on an existing error, even when ungetc or scanf
     // left readable bytes. Check before read_until_delim consumes that input;
     // clearerr must leave it available to the next successful read.
     if s.is_error() {
-        return Ok(());
+        return Ok(-1);
+    }
+    let mut line = unsafe { LineBuffer::new(lineptr, n) }?;
+    if !s.is_readable() {
+        return Err(errno::EBADF);
     }
     let io_caller = stream_io_caller(s, caller);
     loop {
-        match s.read_until_delim(delim_byte, &mut *buf)? {
+        match s.read_until_delim_with(delim_byte, |bytes| line.append(bytes))? {
             ReadUntil::Found | ReadUntil::Eof => break,
             ReadUntil::NeedRefill => {
                 if s.is_eof() || s.is_error() {
                     break;
                 }
                 if s.buffer_capacity() == 0 {
-                    // Reserve before the syscall so ENOMEM does not consume
-                    // a byte that cannot be retained in the partial line.
-                    buf.try_reserve(1)?;
                     // Unbuffered fd stream: read a byte directly.
                     let mut b = [0u8; 1];
                     let fd = s.fd();
@@ -19754,7 +19807,14 @@ unsafe fn getdelim_fill_stream(
                     let rc = unsafe { stream_read_fd(io_caller, fd, b.as_mut_ptr().cast(), 1) };
                     if rc > 0 {
                         s.set_offset(s.offset().saturating_add(1));
-                        buf.push(b[0]);
+                        if let Err(error) = line.append(&b) {
+                            // read_until_delim_with drained all pushback before
+                            // asking for a refill. The inline slot can retain
+                            // the observed byte without allocating.
+                            let restored = s.ungetc(b[0]);
+                            debug_assert!(restored);
+                            return Err(error);
+                        }
                         if b[0] == delim_byte {
                             break;
                         }
@@ -19765,13 +19825,13 @@ unsafe fn getdelim_fill_stream(
                         s.set_error();
                         break;
                     }
-                } else if unsafe { refill_stream(s, caller) }? <= 0 {
+                } else if unsafe { refill_stream(s, caller) }.map_err(|_| errno::ENOMEM)? <= 0 {
                     break;
                 }
             }
         }
     }
-    Ok(())
+    Ok(line.finish())
 }
 
 /// The capacity is an input only when the caller supplied a buffer. In the
@@ -19788,62 +19848,18 @@ unsafe fn getdelim_capacity(buffer: *mut c_char, capacity: *const usize) -> usiz
     }
 }
 
-/// Report allocation failure without turning a partial line into success.
+/// Publish a line-input error without returning partial success.
 ///
 /// # Safety
 /// `stream` is live and its explicit FILE lock is held; no StreamCell lock
 /// may be held because set_stream_error acquires that lock itself.
-unsafe fn getdelim_alloc_failed(stream: *mut c_void) -> isize {
+unsafe fn getdelim_failed(stream: *mut c_void, error: c_int) -> isize {
     // SAFETY: the caller holds the live stream's explicit lock.
     unsafe {
         set_stream_error(stream);
-        set_abi_errno(errno::ENOMEM);
+        set_abi_errno(error);
     }
     -1
-}
-
-/// Shared getdelim tail: (re)allocate `*lineptr` to fit `buf` + NUL, copy, NUL-terminate.
-/// Returns the line length, or -1 (empty read / ENOMEM). No observe/membrane — the caller
-/// handles telemetry (the fast path skips it).
-///
-/// # Safety
-/// `lineptr`/`n` are valid getdelim out-params; `*lineptr` (if non-null) was
-/// returned by a compatible allocator entrypoint. The live stream's explicit
-/// FILE lock is held, and no StreamCell lock is held.
-unsafe fn getdelim_finish(
-    buf: &[u8],
-    lineptr: *mut *mut c_char,
-    n: *mut usize,
-    stream: *mut c_void,
-) -> isize {
-    if buf.is_empty() {
-        return -1;
-    }
-    let needed = buf.len() + 1; // +1 for NUL terminator
-    let current_buf = unsafe { *lineptr };
-    // SAFETY: a non-null input buffer has an initialized capacity; otherwise
-    // n is only an output and must not be read.
-    let current_size = unsafe { getdelim_capacity(current_buf, n) };
-    let out_buf = if current_buf.is_null() || current_size < needed {
-        let new_size = needed.max(128);
-        // SAFETY: FrankenLibC realloc routes segment, fallback-tracked host,
-        // and unknown host pointers through their matching ownership path.
-        let new_buf = unsafe { crate::malloc_abi::realloc(current_buf.cast(), new_size) };
-        if new_buf.is_null() {
-            // SAFETY: the caller holds only the explicit FILE lock.
-            return unsafe { getdelim_alloc_failed(stream) };
-        }
-        unsafe { *lineptr = new_buf.cast() };
-        unsafe { *n = new_size };
-        new_buf as *mut u8
-    } else {
-        current_buf as *mut u8
-    };
-    unsafe {
-        std::ptr::copy_nonoverlapping(buf.as_ptr(), out_buf, buf.len());
-        *out_buf.add(buf.len()) = 0; // NUL terminate
-    }
-    buf.len() as isize
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -19883,16 +19899,10 @@ pub(crate) unsafe fn getdelim_for_caller(
     // skipping canonical_stream_id's native lock + registry_contains + registry().lock() +
     // decide/observe per line (getline is hot for file processing). Byte-identical.
     if let Some(p) = write_cache_lookup_by_stream(stream) {
-        let mut scratch = GetdelimScratchGuard::take();
-        let buf = &mut scratch.0;
-        buf.clear();
         // SAFETY: ST-gated + gen-valid ⇒ unique &mut for this call.
-        if unsafe { getdelim_fill_stream(&mut *p, delim_byte, buf, caller) }.is_err() {
-            // SAFETY: the explicit FILE lock is held, with no StreamCell lock.
-            return unsafe { getdelim_alloc_failed(stream) };
-        }
+        let filled = unsafe { getdelim_fill_stream(&mut *p, delim_byte, lineptr, n, caller) };
         mirror_raw_cached(stream, p);
-        return unsafe { getdelim_finish(buf, lineptr, n, stream) };
+        return filled.unwrap_or_else(|error| unsafe { getdelim_failed(stream, error) });
     }
     // MT-safe cell-cache fast path (see fgets): the ST cache above is `__libc_single_threaded`-
     // gated, so a threaded getline/getdelim loop otherwise pays the registry map lock +
@@ -19902,19 +19912,12 @@ pub(crate) unsafe fn getdelim_for_caller(
     if let Some(cell) = stream_cell_cache_lookup(stream) {
         let mut s = cell.lock();
         if !s.is_mem_backed() {
-            let mut scratch = GetdelimScratchGuard::take();
-            let buf = &mut scratch.0;
-            buf.clear();
             // SAFETY: the cell lock gives unique access to this stream for the fill's duration.
-            let filled = unsafe { getdelim_fill_stream(&mut s, delim_byte, buf, caller) };
+            let filled = unsafe { getdelim_fill_stream(&mut s, delim_byte, lineptr, n, caller) };
             // The error path reacquires the cell to publish the FILE error
             // flag. Retain the explicit FILE lock, but release this borrow.
             drop(s);
-            if filled.is_err() {
-                // SAFETY: the explicit FILE lock is still held.
-                return unsafe { getdelim_alloc_failed(stream) };
-            }
-            return unsafe { getdelim_finish(buf, lineptr, n, stream) };
+            return filled.unwrap_or_else(|error| unsafe { getdelim_failed(stream, error) });
         }
     }
 
@@ -19980,41 +19983,37 @@ pub(crate) unsafe fn getdelim_for_caller(
         return -1;
     }
 
-    // Reuse the thread-local scratch (retains capacity) instead of a fresh per-call Vec.
-    let mut scratch = GetdelimScratchGuard::take();
-    let buf = &mut scratch.0;
-    buf.clear();
-
     if is_cookie_stream(id) {
         // Cookie streams have no descriptor. Reuse the callback-aware reader,
         // including the fixed-memory cursor and scanf/ungetc pushback.
         // Unlike fgetc, GNU getdelim stops on a pre-existing error indicator.
-        let stopped = stream_cell(id).is_some_and(|cell| {
-            let s = cell.lock();
-            s.is_eof() || s.is_error()
-        });
-        if stopped {
+        if stream_cell(id).is_some_and(|cell| cell.lock().is_error()) {
             runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, true);
             return -1;
         }
+        let mut line = match unsafe { LineBuffer::new(lineptr, n) } {
+            Ok(line) => line,
+            Err(error) => return unsafe { getdelim_failed(stream, error) },
+        };
         loop {
-            // Reserve before invoking the callback-aware reader: allocation
-            // failure must leave its next byte and pushback state unread.
-            if buf.try_reserve(1).is_err() {
-                runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, true);
-                // SAFETY: no StreamCell lock is held; the FILE lock is live.
-                return unsafe { getdelim_alloc_failed(stream) };
-            }
-            let byte = unsafe { fgetc_for_caller(stream, caller) };
+            let byte = unsafe { fgetc_unlocked_for_caller(stream, caller) };
             if byte == libc::EOF {
                 break;
             }
-            buf.push(byte as u8);
+            if let Err(error) = line.append(&[byte as u8]) {
+                // A successful fgetc frees the first pushback slot. ungetc
+                // also reconciles the fixed-memory fast cursor, so the byte
+                // remains readable after clearerr even if growth failed.
+                let restored = unsafe { ungetc_without_lock(byte, stream) };
+                debug_assert_eq!(restored, byte);
+                runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, true);
+                return unsafe { getdelim_failed(stream, error) };
+            }
             if byte as u8 == delim_byte {
                 break;
             }
         }
-        return unsafe { getdelim_finish(buf, lineptr, n, stream) };
+        return line.finish();
     }
 
     // Read the whole line under the stream's OWN lock + the policy decision above (bulk
@@ -20045,17 +20044,16 @@ pub(crate) unsafe fn getdelim_for_caller(
             stream_cell_cache_store(stream, &cell);
         }
         // SAFETY: `s` uniquely borrowed under the stream lock.
-        unsafe { getdelim_fill_stream(s, delim_byte, buf, caller) }
+        unsafe { getdelim_fill_stream(s, delim_byte, lineptr, n, caller) }
     };
-    if filled.is_err() {
-        runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, true);
-        // SAFETY: the StreamCell guard was dropped; the FILE lock is held.
-        return unsafe { getdelim_alloc_failed(stream) };
-    }
-
-    let r = unsafe { getdelim_finish(buf, lineptr, n, stream) };
-    runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, r < 0);
-    r
+    runtime_policy::observe(
+        ApiFamily::Stdio,
+        decision.profile,
+        15,
+        !matches!(filled, Ok(n) if n >= 0),
+    );
+    // SAFETY: the StreamCell guard was dropped; the FILE lock is held.
+    filled.unwrap_or_else(|error| unsafe { getdelim_failed(stream, error) })
 }
 
 /// POSIX `getline` — read a complete line, dynamically allocating the buffer.

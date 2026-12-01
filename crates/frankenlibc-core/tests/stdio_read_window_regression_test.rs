@@ -361,6 +361,32 @@ fn memory_eof_recovers_through_pushback_and_seek_for_both_readers() {
 }
 
 #[test]
+fn delimited_read_keeps_a_rejected_span_and_its_offset() {
+    use frankenlibc_core::stdio::ReadUntil;
+
+    let mut stream = input();
+    let start = stream.offset();
+    stream.pushback_read_bytes(b"P");
+    let mut accepted = Vec::new();
+    let result = stream.read_until_delim_with(b'\n', |span| {
+        if !accepted.is_empty() {
+            return Err("destination full");
+        }
+        accepted.extend_from_slice(span);
+        Ok(())
+    });
+    assert_eq!(result, Err("destination full"));
+    assert_eq!(accepted, b"P");
+    assert_eq!(stream.read_window(), Some(b"123456789\n".as_slice()));
+    assert_eq!(stream.offset(), start + 1);
+    assert_eq!(
+        stream.read_until_delim(b'\n', &mut accepted).unwrap(),
+        ReadUntil::Found
+    );
+    assert_eq!(accepted, b"P123456789\n");
+}
+
+#[test]
 fn delimited_read_error_and_descriptor_refill_are_not_eof_observations() {
     use frankenlibc_core::stdio::ReadUntil;
     let mut output = Vec::new();

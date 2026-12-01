@@ -1946,6 +1946,21 @@ impl StdioStream {
         delim: u8,
         out: &mut Vec<u8>,
     ) -> Result<ReadUntil, std::collections::TryReserveError> {
+        self.read_until_delim_with(delim, |bytes| {
+            out.try_reserve(bytes.len())?;
+            out.extend_from_slice(bytes);
+            Ok(())
+        })
+    }
+
+    /// Deliver each contiguous span to the destination before advancing the
+    /// stream. A destination that cannot grow leaves the entire rejected
+    /// span available for the next read, including pushed-back bytes.
+    pub fn read_until_delim_with<E>(
+        &mut self,
+        delim: u8,
+        mut append: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<ReadUntil, E> {
         if !self.open_flags.readable {
             self.flags.error = true;
             return Ok(ReadUntil::Eof);
@@ -1956,9 +1971,8 @@ impl StdioStream {
         // Reserve before consuming any source, including pushback: a failed
         // allocation must not silently discard the next unread byte.
         if let Some(b) = self.ungetc_byte {
-            out.try_reserve(1)?;
+            append(std::slice::from_ref(&b))?;
             self.ungetc_byte = None;
-            out.push(b);
             self.advance_offset(1);
             if b == delim {
                 return Ok(ReadUntil::Found);
@@ -1966,9 +1980,8 @@ impl StdioStream {
         }
 
         while let Some(&b) = self.read_pushback.front() {
-            out.try_reserve(1)?;
+            append(std::slice::from_ref(&b))?;
             let _ = self.read_pushback.pop_front();
-            out.push(b);
             self.advance_offset(1);
             if b == delim {
                 return Ok(ReadUntil::Found);
@@ -1983,15 +1996,13 @@ impl StdioStream {
             }
             let outcome = match crate::string::mem::memchr(rem, delim, rem.len()) {
                 Some(k) => {
-                    out.try_reserve(k + 1)?;
-                    out.extend_from_slice(&rem[..=k]);
+                    append(&rem[..=k])?;
                     backing.consume(k + 1);
                     ReadUntil::Found
                 }
                 None => {
                     let n = rem.len();
-                    out.try_reserve(n)?;
-                    out.extend_from_slice(rem);
+                    append(rem)?;
                     backing.consume(n);
                     // Unlike a bounded read, getdelim keeps looking until
                     // the delimiter or an attempted read past the end. The
@@ -2009,16 +2020,14 @@ impl StdioStream {
             }
             let outcome = match crate::string::mem::memchr(buffered, delim, buffered.len()) {
                 Some(k) => {
-                    out.try_reserve(k + 1)?;
-                    out.extend_from_slice(&buffered[..=k]);
+                    append(&buffered[..=k])?;
                     self.buffer.consume(k + 1);
                     self.advance_offset(k + 1);
                     ReadUntil::Found
                 }
                 None => {
                     let n = buffered.len();
-                    out.try_reserve(n)?;
-                    out.extend_from_slice(buffered);
+                    append(buffered)?;
                     self.buffer.consume(n);
                     self.advance_offset(n);
                     ReadUntil::NeedRefill
