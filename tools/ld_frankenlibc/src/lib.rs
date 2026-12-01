@@ -730,8 +730,10 @@ fn pf_to_prot(flags: u32) -> usize {
 // Loaded object descriptor
 // ---------------------------------------------------------------------------
 
-const MAX_OBJECTS: usize = 32;
-const MAX_NEEDED_PER_OBJ: usize = 32;
+// Object indices in dependency rows and initializer order occupy one byte.
+const MAX_OBJECTS: usize = u8::MAX as usize + 1;
+// Standalone pthread reproduces each initial TLS module in its own DTV.
+const MAX_STATIC_TLS_MODULES: usize = 64;
 const MAX_PATH_BUF: usize = 4096;
 
 #[derive(Clone, Copy)]
@@ -760,9 +762,10 @@ struct LoadedObj {
     init_array_count: usize,
     rpath_off: usize,
     runpath_off: usize,
-    needed_offs: [usize; MAX_NEEDED_PER_OBJ],
     needed_count: usize,
-    dependencies: [u8; MAX_NEEDED_PER_OBJ],
+    dependencies: *mut u8,
+    parent: usize,
+    identity: Option<(u64, u64)>,
     relro_start: usize,
     relro_len: usize,
     tls_vaddr: usize,
@@ -804,9 +807,10 @@ impl LoadedObj {
             init_array_count: 0,
             rpath_off: usize::MAX,
             runpath_off: usize::MAX,
-            needed_offs: [0; MAX_NEEDED_PER_OBJ],
             needed_count: 0,
-            dependencies: [0; MAX_NEEDED_PER_OBJ],
+            dependencies: core::ptr::null_mut(),
+            parent: 0,
+            identity: None,
             relro_start: 0,
             relro_len: 0,
             tls_vaddr: 0,
@@ -838,12 +842,7 @@ impl LoadedObj {
             let val = d.d_val as usize;
             version_tags.read(d.d_tag, val);
             match d.d_tag {
-                DT_NEEDED => {
-                    if self.needed_count < MAX_NEEDED_PER_OBJ {
-                        self.needed_offs[self.needed_count] = val;
-                        self.needed_count += 1;
-                    }
-                }
+                DT_NEEDED => self.needed_count += 1,
                 DT_SYMTAB => self.symtab = (self.base.wrapping_add(val)) as *const Elf64Sym,
                 DT_STRTAB => self.strtab = (self.base.wrapping_add(val)) as *const u8,
                 DT_GNU_HASH => self.gnu_hash = (self.base.wrapping_add(val)) as *const u32,
@@ -1175,7 +1174,7 @@ unsafe fn lookup_in_obj_raw(
 }
 
 unsafe fn lookup_global_with_obj(
-    objs: &[LoadedObj; MAX_OBJECTS],
+    objs: &[LoadedObj],
     count: usize,
     name: &[u8],
     skip_main: bool,
@@ -1314,7 +1313,6 @@ unsafe fn open_needed(
     soname: &[u8],
     objs: &[LoadedObj],
     paths: &[SearchPath],
-    parents: &[usize],
     requester: usize,
     environment: &[u8],
     secure: bool,
@@ -1354,7 +1352,7 @@ unsafe fn open_needed(
             if owner == 0 {
                 break;
             }
-            owner = parents[owner];
+            owner = objs[owner].parent;
         }
     }
     if !secure && let Some(fd) = path.search(environment, name, origin(0), true, false) {
@@ -1595,7 +1593,7 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
 // ---------------------------------------------------------------------------
 
 unsafe fn setup_initial_tls(
-    objs: &mut [LoadedObj; MAX_OBJECTS],
+    objs: &mut [LoadedObj],
     count: usize,
     at_random: usize,
     page_size: usize,
@@ -1780,7 +1778,7 @@ enum RelocationPhase<'a> {
 // The reference in the requesting object may simply be STT_FUNC. It is the
 // selected definition (including interposition) that determines whether to call a resolver.
 unsafe fn symbolic_address(
-    objs: &[LoadedObj; MAX_OBJECTS],
+    objs: &[LoadedObj],
     count: usize,
     obj: &LoadedObj,
     sym_idx: usize,
@@ -1815,7 +1813,7 @@ unsafe fn symbolic_address(
 }
 
 unsafe fn apply_rela_table(
-    objs: &[LoadedObj; MAX_OBJECTS],
+    objs: &[LoadedObj],
     count: usize,
     obj_idx: usize,
     table: *const Elf64Rela,
@@ -2029,32 +2027,48 @@ unsafe extern "C" fn run_finalizers() {
 
 /// Visit each object once. A dependency reached through two paths must finish
 /// before either dependent, even when the main program requested it directly.
-fn initialization_order(objs: &[LoadedObj], order: &mut [u8; MAX_OBJECTS]) -> usize {
-    fn visit(
-        objs: &[LoadedObj],
-        index: usize,
-        visited: &mut u32,
-        order: &mut [u8; MAX_OBJECTS],
-        count: &mut usize,
-    ) {
-        let bit = 1u32 << index;
-        if *visited & bit != 0 {
-            return;
-        }
-        // Mark on entry to break cycles. Traverse siblings in reverse NEEDED
-        // order, preserving the existing order for independent libraries.
-        *visited |= bit;
-        let obj = &objs[index];
-        for &child in obj.dependencies[..obj.needed_count].iter().rev() {
-            visit(objs, child as usize, visited, order, count);
-        }
-        order[*count] = index as u8;
-        *count += 1;
-    }
+unsafe fn initialization_order(objs: &[LoadedObj], order: &mut [u8; MAX_OBJECTS]) -> usize {
+    // Mark on entry to break cycles. Each frame remembers which dependency
+    // to visit next, in reverse NEEDED order as in the recursive traversal.
+    let mut visited = [false; MAX_OBJECTS];
+    let mut stack = [(0u8, 0usize); MAX_OBJECTS];
+    stack[0] = (0, objs[0].needed_count);
+    visited[0] = true;
+    let mut depth = 1;
     let mut count = 0;
-    let mut visited = 0;
-    visit(objs, 0, &mut visited, order, &mut count);
+    while depth != 0 {
+        let (index, remaining) = stack[depth - 1];
+        if remaining == 0 {
+            order[count] = index;
+            count += 1;
+            depth -= 1;
+        } else {
+            stack[depth - 1].1 = remaining - 1;
+            // Discovery fills exactly needed_count child indices per row.
+            let child = *objs[index as usize].dependencies.add(remaining - 1);
+            if !visited[child as usize] {
+                visited[child as usize] = true;
+                stack[depth] = (child, objs[child as usize].needed_count);
+                depth += 1;
+            }
+        }
+    }
     count
+}
+
+unsafe fn startup_storage(bytes: usize) -> *mut u8 {
+    let addr = sys_mmap(
+        0,
+        bytes,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if addr < 0 {
+        fail(b"cannot allocate startup dependency graph");
+    }
+    addr as *mut u8
 }
 
 unsafe fn call_initializer(addr: usize, argc: i32, argv: *const *const u8, envp: *const *const u8) {
@@ -2174,7 +2188,12 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     }
 
     // Inspect main executable's program headers
-    let mut objs = [LoadedObj::empty(); MAX_OBJECTS];
+    // Reserve virtual address space, but touch only the descriptors actually
+    // discovered. Each appended descriptor is written before extending the slice.
+    let object_bytes = core::mem::size_of::<[LoadedObj; MAX_OBJECTS]>();
+    let storage = startup_storage(object_bytes).cast::<LoadedObj>();
+    storage.write(LoadedObj::empty());
+    let mut objs = core::slice::from_raw_parts_mut(storage, 1);
     let main_phdrs = at_phdr as *const Elf64Phdr;
     let main_base = main_image::load_bias(
         core::slice::from_raw_parts(main_phdrs, at_phnum),
@@ -2236,31 +2255,34 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         // The pathname arena is needed only for discovery. A full Linux path
         // for each object would otherwise consume over 128 KiB of initial stack.
         let arena_size = core::mem::size_of::<SearchPath>() * MAX_OBJECTS;
-        let arena = sys_mmap(
-            0,
-            arena_size,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0,
-        );
-        if arena < 0 {
-            fail(b"cannot allocate dependency paths");
-        }
+        let arena = startup_storage(arena_size);
         let paths = core::slice::from_raw_parts_mut(arena as *mut SearchPath, MAX_OBJECTS);
         let exe_len = sys_readlink_exe(&mut paths[0].bytes);
         if exe_len < MAX_PATH_BUF {
             paths[0].len = exe_len;
         }
-        let mut parents = [0usize; MAX_OBJECTS];
-        let mut identities = [None; MAX_OBJECTS];
         let mut scan = 0usize;
         while scan < obj_count {
             let n_needed = objs[scan].needed_count;
+            if n_needed == 0 {
+                scan += 1;
+                continue;
+            }
+            // Dynamic tags remain mapped until exit. Keep only the resolved
+            // object index of each edge, including repeated names and aliases.
+            objs[scan].dependencies = startup_storage(n_needed);
+            let mut tag = objs[scan].dyn_ptr;
             let mut n = 0;
             while n < n_needed {
-                let off = objs[scan].needed_offs[n];
-                let p = objs[scan].strtab.add(off);
+                let entry = *tag;
+                tag = tag.add(1);
+                if entry.d_tag == DT_NULL {
+                    fail(b"inconsistent DT_NEEDED count");
+                }
+                if entry.d_tag != DT_NEEDED {
+                    continue;
+                }
+                let p = objs[scan].strtab.add(entry.d_val as usize);
                 let soname = core::slice::from_raw_parts(p, cstr_len(p));
                 let needs_interpreter = interpreter.active
                     && !soname.is_empty()
@@ -2283,9 +2305,10 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                         if obj_count >= MAX_OBJECTS {
                             fail(b"too many DT_NEEDED objects");
                         }
-                        objs[j] = interpreter;
-                        objs[j].set_name(soname);
+                        storage.add(j).write(interpreter);
                         obj_count += 1;
+                        objs = core::slice::from_raw_parts_mut(storage, obj_count);
+                        objs[j].set_name(soname);
                     } else {
                         let mut path = SearchPath {
                             bytes: [0; MAX_PATH_BUF],
@@ -2295,7 +2318,6 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                             soname,
                             &objs[..obj_count],
                             paths,
-                            &parents,
                             scan,
                             ld_library_path,
                             secure,
@@ -2307,25 +2329,27 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                             sys_exit_group(127)
                         };
                         let identity = file_identity(fd);
-                        if let Some(index) = identities[..obj_count]
+                        if let Some(index) = objs[..obj_count]
                             .iter()
-                            .position(|id| identity.is_some() && *id == identity)
+                            .position(|obj| identity.is_some() && obj.identity == identity)
                         {
                             j = index;
                         } else {
                             if obj_count >= MAX_OBJECTS {
                                 fail(b"too many DT_NEEDED objects");
                             }
-                            objs[j] = map_dso_from_fd(fd, at_pagesz, soname);
-                            paths[j] = path;
-                            parents[j] = scan;
-                            identities[j] = identity;
+                            let mut mapped = map_dso_from_fd(fd, at_pagesz, soname);
+                            mapped.parent = scan;
+                            mapped.identity = identity;
+                            storage.add(j).write(mapped);
                             obj_count += 1;
+                            objs = core::slice::from_raw_parts_mut(storage, obj_count);
+                            paths[j] = path;
                         }
                         sys_close(fd);
                     }
                 }
-                objs[scan].dependencies[n] = j as u8;
+                objs[scan].dependencies.add(n).write(j as u8);
                 n += 1;
             }
             scan += 1;
@@ -2345,7 +2369,10 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     }
 
     // Allocate initial static TLS + TCB and set thread pointer (%fs / tpidr_el0)
-    let thread_pointer = setup_initial_tls(&mut objs, obj_count, at_random, at_pagesz);
+    if objs.iter().filter(|obj| obj.tls_memsz != 0).count() > MAX_STATIC_TLS_MODULES {
+        fail(b"too many startup static TLS modules");
+    }
+    let thread_pointer = setup_initial_tls(objs, obj_count, at_random, at_pagesz);
 
     // Resolve ordinary references everywhere before invoking indirect resolvers.
     // Only tables containing named IFUNC definitions need a second symbol lookup.
@@ -2353,7 +2380,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     for phase in [RelocationPhase::RelativeAndTls, RelocationPhase::Symbols] {
         for idx in (0..obj_count).rev() {
             for (slot, (table, len)) in objs[idx].rela_tables().into_iter().enumerate() {
-                deferred[idx][slot] |= apply_rela_table(&objs, obj_count, idx, table, len, phase);
+                deferred[idx][slot] |= apply_rela_table(objs, obj_count, idx, table, len, phase);
             }
         }
     }
@@ -2361,12 +2388,17 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     // copied data object may itself contain an IFUNC-selected function pointer.
     let mut order = [0; MAX_OBJECTS];
     let count = initialization_order(&objs[..obj_count], &mut order);
+    for obj in &objs[..obj_count] {
+        if obj.needed_count != 0 {
+            syscall3(sysnr::MUNMAP, obj.dependencies as usize, obj.needed_count, 0);
+        }
+    }
     for &index in &order[..count] {
         let idx = index as usize;
         let obj = &objs[idx];
         if obj.is_main {
             for (table, len) in obj.rela_tables() {
-                apply_rela_table(&objs, obj_count, idx, table, len, RelocationPhase::Copy);
+                apply_rela_table(objs, obj_count, idx, table, len, RelocationPhase::Copy);
             }
         }
         for (slot, (table, len)) in obj.rela_tables().into_iter().enumerate() {
@@ -2374,7 +2406,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                 named: deferred[idx][slot],
                 args: &ifunc_args,
             };
-            apply_rela_table(&objs, obj_count, idx, table, len, phase);
+            apply_rela_table(objs, obj_count, idx, table, len, phase);
         }
     }
 
@@ -2434,5 +2466,6 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         }
     }
 
+    syscall3(sysnr::MUNMAP, storage as usize, object_bytes, 0);
     at_entry
 }

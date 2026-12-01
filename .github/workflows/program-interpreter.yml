@@ -15,6 +15,7 @@ on:
       - 'tests/integration/ld_search_paths.sh'
       - 'tests/integration/ld_load_segments.sh'
       - 'tests/integration/ld_main_phdr.py'
+      - 'tests/integration/ld_large_graph.py'
       - 'tests/integration/ld_debug_map.sh'
       - 'tests/integration/ld_startup_map.sh'
       - 'tests/integration/ld_symbol_scope.py'
@@ -59,6 +60,7 @@ jobs:
             bash tests/integration/ld_search_paths.sh "$loader"
             bash tests/integration/ld_load_segments.sh "$loader"
             python3 tests/integration/ld_main_phdr.py "$loader"
+            python3 tests/integration/ld_large_graph.py "$loader"
             bash tests/integration/ld_debug_map.sh "$loader"
             bash tests/integration/ld_startup_map.sh "$loader"
           } 2>&1 | tee target/interpreter-evidence/execution.log
