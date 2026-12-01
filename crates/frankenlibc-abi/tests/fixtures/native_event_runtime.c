@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mqueue.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -23,6 +24,7 @@
 /* This historical entry remains exported even when modern feature-test
    macros hide its declaration. Its ABI is the ordinary BSD signal ABI. */
 extern void (*bsd_signal(int, void (*)(int)))(int);
+extern mqd_t __mq_open_2(const char *, int);
 
 int event_readiness_protocol(void) {
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -378,6 +380,95 @@ int event_aio_protocol(int fd) {
     return 0;
 }
 
+int event_mqueue_protocol(const char *name) {
+    struct mq_attr requested = {.mq_maxmsg = 3, .mq_msgsize = 64};
+    mqd_t queue = mq_open(name, O_CREAT | O_EXCL | O_RDWR | O_NONBLOCK, 0600, &requested);
+    CHECK(queue != (mqd_t)-1);
+    /* Unlink even if the fortified reopen fails: this regression must not
+       leave a named kernel object behind after exposing the original bug. */
+    mqd_t reopened = __mq_open_2(name, O_RDWR | O_NONBLOCK);
+    int removed = mq_unlink(name);
+    CHECK(removed == 0 && reopened != (mqd_t)-1);
+    CHECK(mq_close(reopened) == 0);
+    errno = 0;
+    CHECK(mq_open(name, O_RDWR) == (mqd_t)-1 && errno == ENOENT);
+    CHECK((fcntl(queue, F_GETFD) & FD_CLOEXEC) != 0);
+
+    struct mq_attr observed;
+    CHECK(mq_getattr(queue, &observed) == 0);
+    CHECK((observed.mq_flags & O_NONBLOCK) && observed.mq_maxmsg == 3);
+    CHECK(observed.mq_msgsize == 64 && observed.mq_curmsgs == 0);
+    const struct timespec past = {0, 0};
+    CHECK(mq_send(queue, "low", 4, 1) == 0);
+    CHECK(mq_timedsend(queue, "high-a", 7, 9, &past) == 0);
+    CHECK(mq_send(queue, "high-b", 7, 9) == 0);
+    errno = 0;
+    CHECK(mq_send(queue, "full", 5, 2) == -1 && errno == EAGAIN);
+    CHECK(mq_getattr(queue, &observed) == 0 && observed.mq_curmsgs == 3);
+    char buffer[65] = {0};
+    unsigned priority = 0;
+    errno = 0;
+    CHECK(mq_receive(queue, buffer, 63, &priority) == -1 && errno == EMSGSIZE);
+    CHECK(mq_receive(queue, buffer, 64, &priority) == 7 && priority == 9);
+    CHECK(memcmp(buffer, "high-a", 7) == 0);
+    CHECK(mq_timedreceive(queue, buffer, 64, &priority, &past) == 7 && priority == 9);
+    CHECK(memcmp(buffer, "high-b", 7) == 0);
+    CHECK(mq_receive(queue, buffer, 64, &priority) == 4 && priority == 1);
+    CHECK(memcmp(buffer, "low", 4) == 0);
+    errno = 0;
+    CHECK(mq_receive(queue, buffer, 64, 0) == -1 && errno == EAGAIN);
+    errno = 0;
+    CHECK(mq_send(queue, buffer, sizeof(buffer), 0) == -1 && errno == EMSGSIZE);
+    CHECK(mq_send(queue, "", 0, 4) == 0);
+    CHECK(mq_receive(queue, buffer, 64, &priority) == 0 && priority == 4);
+
+    /* Only the flags change: the creation attributes and queued records
+       belong to the existing object, even through its unlinked descriptor. */
+    requested.mq_flags = 0;
+    requested.mq_maxmsg = 99;
+    requested.mq_msgsize = 99;
+    CHECK(mq_setattr(queue, &requested, &observed) == 0);
+    CHECK((observed.mq_flags & O_NONBLOCK) && observed.mq_maxmsg == 3);
+    CHECK(mq_getattr(queue, &observed) == 0 && observed.mq_flags == 0);
+    CHECK(observed.mq_maxmsg == 3 && observed.mq_msgsize == 64);
+    errno = 0;
+    CHECK(mq_timedreceive(queue, buffer, 64, &priority, &past) == -1 && errno == ETIMEDOUT);
+    for (int i = 0; i < 3; ++i) CHECK(mq_timedsend(queue, "x", 2, 0, &past) == 0);
+    errno = 0;
+    CHECK(mq_timedsend(queue, "x", 2, 0, &past) == -1 && errno == ETIMEDOUT);
+    for (int i = 0; i < 3; ++i) CHECK(mq_receive(queue, buffer, 64, 0) == 2);
+
+    sigset_t selected, original;
+    CHECK(sigemptyset(&selected) == 0 && sigaddset(&selected, SIGUSR1) == 0);
+    CHECK(sigprocmask(SIG_BLOCK, &selected, &original) == 0);
+    struct sigevent notification = {0};
+    notification.sigev_notify = SIGEV_SIGNAL;
+    notification.sigev_signo = SIGUSR1;
+    notification.sigev_value.sival_ptr = (void *)(uintptr_t)0x123456789abc;
+    CHECK(mq_notify(queue, &notification) == 0);
+    errno = 0;
+    CHECK(mq_notify(queue, &notification) == -1 && errno == EBUSY);
+    CHECK(mq_send(queue, "notice", 7, 0) == 0);
+    CHECK(mq_send(queue, "once", 5, 0) == 0);
+    siginfo_t info;
+    const struct timespec timeout = {2, 0};
+    CHECK(sigtimedwait(&selected, &info, &timeout) == SIGUSR1);
+    CHECK(info.si_code == SI_MESGQ && info.si_value.sival_ptr == notification.sigev_value.sival_ptr);
+    errno = 0;
+    CHECK(sigtimedwait(&selected, &info, &past) == -1 && errno == EAGAIN);
+    CHECK(mq_receive(queue, buffer, 64, 0) == 7 && memcmp(buffer, "notice", 7) == 0);
+    CHECK(mq_receive(queue, buffer, 64, 0) == 5 && memcmp(buffer, "once", 5) == 0);
+    CHECK(mq_notify(queue, &notification) == 0);
+    CHECK(mq_notify(queue, 0) == 0);
+    CHECK(mq_send(queue, "removed", 8, 0) == 0);
+    errno = 0;
+    CHECK(sigtimedwait(&selected, &info, &past) == -1 && errno == EAGAIN);
+    CHECK(mq_receive(queue, buffer, 64, 0) == 8 && memcmp(buffer, "removed", 8) == 0);
+    CHECK(sigprocmask(SIG_SETMASK, &original, 0) == 0);
+    CHECK(mq_close(queue) == 0);
+    return 0;
+}
+
 void *event_function(unsigned index) {
     switch (index) {
         case 0: return (void *)poll;
@@ -445,6 +536,17 @@ void *event_function(unsigned index) {
         case 62: return (void *)aio_cancel64;
         case 63: return (void *)aio_fsync64;
         case 64: return (void *)lio_listio64;
+        case 65: return (void *)mq_open;
+        case 66: return (void *)mq_close;
+        case 67: return (void *)mq_unlink;
+        case 68: return (void *)mq_send;
+        case 69: return (void *)mq_receive;
+        case 70: return (void *)mq_getattr;
+        case 71: return (void *)mq_setattr;
+        case 72: return (void *)mq_timedsend;
+        case 73: return (void *)mq_timedreceive;
+        case 74: return (void *)mq_notify;
+        case 75: return (void *)__mq_open_2;
         default: return 0;
     }
 }

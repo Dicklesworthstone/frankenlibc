@@ -10,7 +10,8 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use frankenlibc_abi::{
-    dlfcn_abi as dl, poll_abi as poll, signal_abi as signal, unistd_abi as unistd,
+    dlfcn_abi as dl, glibc_internal_abi as internal, poll_abi as poll, signal_abi as signal,
+    unistd_abi as unistd,
 };
 use frankenlibc_core::elf::ElfLoader;
 
@@ -144,7 +145,7 @@ fn symbols() -> Vec<(&'static str, &'static str, *const ())> {
     .collect()
 }
 
-fn asynchronous_symbols() -> [(&'static str, &'static str, *const ()); 22] {
+fn asynchronous_symbols() -> [(&'static str, &'static str, *const ()); 33] {
     [
         (
             "timer_create",
@@ -219,6 +220,29 @@ fn asynchronous_symbols() -> [(&'static str, &'static str, *const ()); 22] {
             "lio_listio64",
             "GLIBC_2.4",
             unistd::lio_listio64 as *const (),
+        ),
+        ("mq_open", "GLIBC_2.3.4", unistd::mq_open as *const ()),
+        ("mq_close", "GLIBC_2.3.4", unistd::mq_close as *const ()),
+        ("mq_unlink", "GLIBC_2.3.4", unistd::mq_unlink as *const ()),
+        ("mq_send", "GLIBC_2.3.4", unistd::mq_send as *const ()),
+        ("mq_receive", "GLIBC_2.3.4", unistd::mq_receive as *const ()),
+        ("mq_getattr", "GLIBC_2.3.4", unistd::mq_getattr as *const ()),
+        ("mq_setattr", "GLIBC_2.3.4", unistd::mq_setattr as *const ()),
+        (
+            "mq_timedsend",
+            "GLIBC_2.3.4",
+            unistd::mq_timedsend as *const (),
+        ),
+        (
+            "mq_timedreceive",
+            "GLIBC_2.3.4",
+            unistd::mq_timedreceive as *const (),
+        ),
+        ("mq_notify", "GLIBC_2.3.4", unistd::mq_notify as *const ()),
+        (
+            "__mq_open_2",
+            "GLIBC_2.7",
+            internal::__mq_open_2 as *const (),
         ),
     ]
 }
@@ -415,6 +439,26 @@ fn exercise(native: bool) {
         type RunAio = unsafe extern "C" fn(c_int) -> c_int;
         let run: RunAio = unsafe { std::mem::transmute(api.symbol(handle, c"event_aio_protocol")) };
         assert_eq!(unsafe { run(file.as_raw_fd()) }, 0, "AIO protocol line");
+        let queue_name = CString::new(format!(
+            "/{}",
+            fixture
+                .path
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        ))
+        .unwrap();
+        type RunQueue = unsafe extern "C" fn(*const c_char) -> c_int;
+        let queue: RunQueue =
+            unsafe { std::mem::transmute(api.symbol(handle, c"event_mqueue_protocol")) };
+        assert_eq!(
+            unsafe { queue(queue_name.as_ptr()) },
+            0,
+            "message queue protocol line"
+        );
         assert_eq!(unsafe { (api.close)(handle) }, 0);
     }
 }

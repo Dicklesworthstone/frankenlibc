@@ -4876,14 +4876,10 @@ pub unsafe extern "C" fn __mq_open_2(name: *const c_char, oflag: c_int) -> c_int
         // O_CREAT requires mode and attr args — missing is a bug
         unsafe { crate::stdlib_abi::abort() };
     }
-    // mq_open without O_CREAT: mode/attr are ignored, pass 0/0
-    match unsafe { raw_syscall::sys_mq_open(name as *const u8, oflag, 0, 0) } {
-        Ok(fd) => fd,
-        Err(e) => {
-            unsafe { set_abi_errno(e) };
-            -1
-        }
-    }
+    // The public frontend validates the POSIX name and removes its leading
+    // slash for Linux's internal mqueue mount, just as an ordinary open does.
+    // No variadic arguments are needed after rejecting O_CREAT above.
+    unsafe { crate::unistd_abi::mq_open(name, oflag) }
 }
 
 // ==========================================================================

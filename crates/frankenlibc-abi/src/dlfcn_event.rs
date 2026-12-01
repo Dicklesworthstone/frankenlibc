@@ -5,7 +5,10 @@
 //! frontends. Both native relocation binding and caller-relative lookup consume
 //! this table.
 
-use crate::{poll_abi as poll, signal_abi as signal, time_abi as time, unistd_abi as unistd};
+use crate::{
+    glibc_internal_abi as internal, poll_abi as poll, signal_abi as signal, time_abi as time,
+    unistd_abi as unistd,
+};
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     if let Some(address) = asynchronous_address(name, version) {
@@ -84,6 +87,17 @@ fn asynchronous_address(name: &str, version: Option<&str>) -> Option<u64> {
         "aio_cancel64" => (unistd::aio_cancel64 as *const (), "GLIBC_2.2.5"),
         "aio_fsync64" => (unistd::aio_fsync64 as *const (), "GLIBC_2.2.5"),
         "lio_listio64" => (unistd::lio_listio64 as *const (), "GLIBC_2.4"),
+        "mq_open" => (unistd::mq_open as *const (), "GLIBC_2.3.4"),
+        "mq_close" => (unistd::mq_close as *const (), "GLIBC_2.3.4"),
+        "mq_unlink" => (unistd::mq_unlink as *const (), "GLIBC_2.3.4"),
+        "mq_send" => (unistd::mq_send as *const (), "GLIBC_2.3.4"),
+        "mq_receive" => (unistd::mq_receive as *const (), "GLIBC_2.3.4"),
+        "mq_getattr" => (unistd::mq_getattr as *const (), "GLIBC_2.3.4"),
+        "mq_setattr" => (unistd::mq_setattr as *const (), "GLIBC_2.3.4"),
+        "mq_timedsend" => (unistd::mq_timedsend as *const (), "GLIBC_2.3.4"),
+        "mq_timedreceive" => (unistd::mq_timedreceive as *const (), "GLIBC_2.3.4"),
+        "mq_notify" => (unistd::mq_notify as *const (), "GLIBC_2.3.4"),
+        "__mq_open_2" => (internal::__mq_open_2 as *const (), "GLIBC_2.7"),
         _ => return None,
     };
     let baseline = if cfg!(target_arch = "aarch64") {
