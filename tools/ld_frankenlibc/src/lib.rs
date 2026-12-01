@@ -153,6 +153,8 @@ const DT_JMPREL: i64 = 23;
 const DT_INIT_ARRAY: i64 = 25;
 const DT_INIT_ARRAYSZ: i64 = 27;
 const DT_RUNPATH: i64 = 29;
+const DT_PREINIT_ARRAY: i64 = 32;
+const DT_PREINIT_ARRAYSZ: i64 = 33;
 const DT_GNU_HASH: i64 = 0x6fff_fef5;
 
 const AT_NULL: usize = 0;
@@ -693,6 +695,8 @@ struct LoadedObj {
     rela_count: usize,
     jmprel: *const Elf64Rela,
     jmprel_count: usize,
+    preinit_array: *const usize,
+    preinit_array_count: usize,
     init_fn: usize,
     init_array: *const usize,
     init_array_count: usize,
@@ -700,6 +704,7 @@ struct LoadedObj {
     runpath_off: usize,
     needed_offs: [usize; MAX_NEEDED_PER_OBJ],
     needed_count: usize,
+    dependencies: [u8; MAX_NEEDED_PER_OBJ],
     relro_start: usize,
     relro_len: usize,
     tls_vaddr: usize,
@@ -728,6 +733,8 @@ impl LoadedObj {
             rela_count: 0,
             jmprel: core::ptr::null(),
             jmprel_count: 0,
+            preinit_array: core::ptr::null(),
+            preinit_array_count: 0,
             init_fn: 0,
             init_array: core::ptr::null(),
             init_array_count: 0,
@@ -735,6 +742,7 @@ impl LoadedObj {
             runpath_off: usize::MAX,
             needed_offs: [0; MAX_NEEDED_PER_OBJ],
             needed_count: 0,
+            dependencies: [0; MAX_NEEDED_PER_OBJ],
             relro_start: 0,
             relro_len: 0,
             tls_vaddr: 0,
@@ -775,6 +783,12 @@ impl LoadedObj {
                 DT_RELASZ => self.rela_count = val / core::mem::size_of::<Elf64Rela>(),
                 DT_JMPREL => self.jmprel = (self.base.wrapping_add(val)) as *const Elf64Rela,
                 DT_PLTRELSZ => self.jmprel_count = val / core::mem::size_of::<Elf64Rela>(),
+                DT_PREINIT_ARRAY if self.is_main && val != 0 => {
+                    self.preinit_array = self.base.wrapping_add(val) as *const usize;
+                }
+                DT_PREINIT_ARRAYSZ if self.is_main => {
+                    self.preinit_array_count = val / core::mem::size_of::<usize>();
+                }
                 DT_INIT => {
                     if val != 0 {
                         self.init_fn = self.base.wrapping_add(val);
@@ -1648,6 +1662,58 @@ unsafe fn apply_rela_table(
     }
 }
 
+/// Visit each object once. A dependency reached through two paths must finish
+/// before either dependent, even when the main program requested it directly.
+fn initialization_order(objs: &[LoadedObj], order: &mut [u8; MAX_OBJECTS]) -> usize {
+    fn visit(
+        objs: &[LoadedObj],
+        index: usize,
+        visited: &mut u32,
+        order: &mut [u8; MAX_OBJECTS],
+        count: &mut usize,
+    ) {
+        let bit = 1u32 << index;
+        if *visited & bit != 0 {
+            return;
+        }
+        // Mark on entry to break cycles. Traverse siblings in reverse NEEDED
+        // order, preserving the existing order for independent libraries.
+        *visited |= bit;
+        let obj = &objs[index];
+        for &child in obj.dependencies[..obj.needed_count].iter().rev() {
+            visit(objs, child as usize, visited, order, count);
+        }
+        order[*count] = index as u8;
+        *count += 1;
+    }
+    let mut count = 0;
+    let mut visited = 0;
+    visit(objs, 0, &mut visited, order, &mut count);
+    count
+}
+
+unsafe fn call_initializer(addr: usize, argc: i32, argv: *const *const u8, envp: *const *const u8) {
+    if addr != 0 && addr != usize::MAX {
+        let callback: unsafe extern "C" fn(i32, *const *const u8, *const *const u8) =
+            core::mem::transmute(addr);
+        callback(argc, argv, envp);
+    }
+}
+
+unsafe fn call_init_array(
+    array: *const usize,
+    count: usize,
+    argc: i32,
+    argv: *const *const u8,
+    envp: *const *const u8,
+) {
+    if !array.is_null() {
+        for i in 0..count {
+            call_initializer(*array.add(i), argc, argv, envp);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Main bootstrap routine
 // ---------------------------------------------------------------------------
@@ -1813,16 +1879,14 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
             let off = objs[scan].needed_offs[n];
             let p = objs[scan].strtab.add(off);
             let soname = core::slice::from_raw_parts(p, cstr_len(p));
-            let mut dup = false;
             let mut j = 1;
             while j < obj_count {
                 if objs[j].matches_name(soname) {
-                    dup = true;
                     break;
                 }
                 j += 1;
             }
-            if !dup {
+            if j == obj_count {
                 if obj_count >= MAX_OBJECTS {
                     fail(b"too many DT_NEEDED objects");
                 }
@@ -1838,6 +1902,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                 objs[obj_count] = mapped;
                 obj_count += 1;
             }
+            objs[scan].dependencies[n] = j as u8;
             n += 1;
         }
         scan += 1;
@@ -1883,26 +1948,23 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         i += 1;
     }
 
-    // Phase 4: Run DSO DT_INIT & DT_INIT_ARRAY in reverse load order (dependencies first).
-    // Main executable's init_array is run by __libc_start_main.
-    i = obj_count;
-    while i > 1 {
-        i -= 1;
-        if objs[i].init_fn != 0 {
-            let f: unsafe extern "C" fn() = core::mem::transmute(objs[i].init_fn);
-            f();
-        }
-        if !objs[i].init_array.is_null() {
-            let mut k = 0;
-            while k < objs[i].init_array_count {
-                let addr = *objs[i].init_array.add(k);
-                if addr != 0 && addr != usize::MAX {
-                    let f: unsafe extern "C" fn(i32, *const *const u8, *const *const u8) =
-                        core::mem::transmute(addr);
-                    f(argc as i32, argv, envp);
-                }
-                k += 1;
-            }
+    // An interpreted executable leaves preinit to the loader. Its ordinary
+    // constructors belong to the CRT and run after all DSO constructors.
+    let argc = argc as i32;
+    call_init_array(
+        objs[0].preinit_array,
+        objs[0].preinit_array_count,
+        argc,
+        argv,
+        envp,
+    );
+    let mut order = [0; MAX_OBJECTS];
+    let count = initialization_order(&objs[..obj_count], &mut order);
+    for &index in &order[..count] {
+        let obj = &objs[index as usize];
+        if !obj.is_main {
+            call_initializer(obj.init_fn, argc, argv, envp);
+            call_init_array(obj.init_array, obj.init_array_count, argc, argv, envp);
         }
     }
 
