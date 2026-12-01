@@ -13,6 +13,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 mod debug_map;
+mod main_image;
 mod tls_handoff;
 mod versions;
 
@@ -2175,19 +2176,11 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     // Inspect main executable's program headers
     let mut objs = [LoadedObj::empty(); MAX_OBJECTS];
     let main_phdrs = at_phdr as *const Elf64Phdr;
-    let mut main_base = 0usize;
-    let mut found_pt_phdr = false;
-    let mut p_idx = 0;
-    while p_idx < at_phnum {
-        let ph = *main_phdrs.add(p_idx);
-        if ph.p_type == PT_PHDR {
-            main_base = at_phdr.wrapping_sub(ph.p_vaddr as usize);
-            found_pt_phdr = true;
-            break;
-        }
-        p_idx += 1;
-    }
-    let _ = found_pt_phdr;
+    let main_base = main_image::load_bias(
+        core::slice::from_raw_parts(main_phdrs, at_phnum),
+        at_entry,
+        at_pagesz,
+    );
 
     let mut interp_path: &[u8] = &[];
     objs[0].active = true;
@@ -2195,7 +2188,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     objs[0].base = main_base;
     objs[0].phdr = main_phdrs;
     objs[0].phnum = at_phnum;
-    p_idx = 0;
+    let mut p_idx = 0;
     while p_idx < at_phnum {
         let ph = *main_phdrs.add(p_idx);
         match ph.p_type {
