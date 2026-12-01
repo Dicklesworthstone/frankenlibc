@@ -1755,21 +1755,17 @@ unsafe fn spawn_program(
         .filter(|attr| attr.flags & POSIX_SPAWN_SETCGROUP != 0)
         .map(|attr| attr.cgroup_fd);
 
-    // How the child reports a pre-exec failure errno. On x86_64 it is a
-    // CLONE_VM | CLONE_VFORK child (`clone_spawn_child`): it stores the errno in
-    // `child_error`, which the parent reads once the clone returns -- after the
-    // child exec'd or exited -- as glibc does. Elsewhere the child is a full
-    // fork and writes to an O_CLOEXEC pipe whose EOF means success.
-    //
-    // The pipe is not used on x86_64 because its write end leaks into any
-    // fork() another thread makes while the child runs, and the parent's EOF
-    // then waits for that unrelated process to exit: a multithreaded hardened
-    // parent hung in read_child_error with no spawn child left (bd-vgvlej).
+    // CLONE_VFORK makes both parent paths resume after exec or exit. The
+    // x86_64 child publishes its errno in shared memory. The separate-VM
+    // child writes to a nonblocking pipe; an unrelated fork may inherit
+    // that writer, so success cannot depend on observing pipe EOF.
     let child_error = std::sync::atomic::AtomicI32::new(0);
     let use_pipe = cfg!(not(target_arch = "x86_64"));
     let mut err_pipe = [-1_i32; 2];
     if use_pipe
-        && let Err(e) = unsafe { raw_syscall::sys_pipe2(err_pipe.as_mut_ptr(), libc::O_CLOEXEC) }
+        && let Err(e) = unsafe {
+            raw_syscall::sys_pipe2(err_pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK)
+        }
     {
         return e;
     }
@@ -1832,9 +1828,11 @@ unsafe fn spawn_program(
         unsafe { clone_spawn_child(&child_context, extra_flags, &mut child_pidfd, cgroup) };
     #[cfg(not(target_arch = "x86_64"))]
     let spawned = {
+        // Keep the forked address space and stack private. CLONE_VFORK alone
+        // supplies the completion barrier for the child's status write.
         let result = if want_pidfd || cgroup.is_some() {
             let args = raw_syscall::CloneArgs {
-                flags: extra_flags,
+                flags: extra_flags | libc::CLONE_VFORK as u64,
                 pidfd: (&mut child_pidfd as *mut i32).cast::<()>() as u64,
                 exit_signal: libc::SIGCHLD as u64,
                 cgroup: cgroup.map_or(0, |fd| fd as u64),
@@ -1842,7 +1840,7 @@ unsafe fn spawn_program(
             };
             unsafe { raw_syscall::sys_clone3(&args, std::mem::size_of::<raw_syscall::CloneArgs>()) }
         } else {
-            raw_syscall::sys_clone_fork(libc::SIGCHLD as usize)
+            unsafe { spawn_protocol::clone_for_spawn() }
         };
         if result == Ok(0) {
             // --- Child process (full fork) ---
@@ -1865,12 +1863,12 @@ unsafe fn spawn_program(
     };
 
     // --- Parent process ---
-    // The child does not share this address space. Restore the calling thread's
-    // mask now, not after potentially blocking in the error-pipe read.
+    // The child has exec'd or exited. Restore the calling thread's mask
+    // before collecting the launch result.
     drop(signal_guard);
     let child_status = if use_pipe {
         let _ = raw_syscall::sys_close(err_pipe[1]);
-        let status = spawn_protocol::read_child_error(err_pipe[0]);
+        let status = spawn_protocol::read_completed_child_error(err_pipe[0]);
         let _ = raw_syscall::sys_close(err_pipe[0]);
         status
     } else {

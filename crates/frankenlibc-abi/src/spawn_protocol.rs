@@ -20,7 +20,7 @@ fn syscall_result(raw: usize) -> Result<usize, c_int> {
 
 #[inline]
 fn fcntl(fd: c_int, command: c_int, argument: usize) -> Result<c_int, c_int> {
-    // SAFETY: these callers use integer-only F_GETFD/F_SETFD/F_DUPFD_CLOEXEC.
+    // SAFETY: all callers pass an integer argument for a descriptor or status flag operation.
     syscall_result(unsafe {
         raw_syscall::syscall3(
             libc::SYS_fcntl as usize,
@@ -206,9 +206,30 @@ fn close_from_directory(directory: c_int, from: c_int, keep: c_int) -> Result<()
     }
 }
 
-/// None means a clean EOF before any status byte (exec closed CLOEXEC).
-/// A partial record is never decoded as a successful spawn or a valid errno.
-pub(super) fn read_child_error(fd: c_int) -> Result<Option<c_int>, c_int> {
+/// Clone with a private VM and the parent's stack address. The child only
+/// runs the raw pre-exec path and never needs to rebuild the pthread registry.
+///
+/// # Safety
+/// The child must only call post-fork-safe functions until exec or _exit.
+#[cfg(any(test, not(target_arch = "x86_64")))]
+pub(super) unsafe fn clone_for_spawn() -> Result<c_int, c_int> {
+    syscall_result(unsafe {
+        raw_syscall::syscall5(
+            libc::SYS_clone as usize,
+            (libc::CLONE_VFORK | libc::SIGCHLD) as usize,
+            0,
+            0,
+            0,
+            0,
+        )
+    })
+    .map(|pid| pid as c_int)
+}
+
+/// Read the nonblocking pipe after CLONE_VFORK has released the parent.
+/// At this point a successful exec can leave an empty pipe with unrelated
+/// writers still open. A complete child errno always fits in one atomic write.
+pub(super) fn read_completed_child_error(fd: c_int) -> Result<Option<c_int>, c_int> {
     let mut bytes = [0_u8; std::mem::size_of::<c_int>()];
     let mut received = 0;
     while received < bytes.len() {
@@ -216,8 +237,8 @@ pub(super) fn read_child_error(fd: c_int) -> Result<Option<c_int>, c_int> {
         match unsafe {
             raw_syscall::sys_read(fd, bytes.as_mut_ptr().add(received), bytes.len() - received)
         } {
-            Ok(0) if received == 0 => return Ok(None),
-            Ok(0) => return Err(libc::EIO),
+            Ok(0) | Err(libc::EAGAIN) if received == 0 => return Ok(None),
+            Ok(0) | Err(libc::EAGAIN) => return Err(libc::EIO),
             Ok(count) => received += count,
             Err(libc::EINTR) => continue,
             Err(error) => return Err(error),
@@ -350,4 +371,57 @@ pub(super) fn reset_child_signals(defaults: u64) -> Result<(), c_int> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn completed_spawn_does_not_wait_for_an_inherited_writer() {
+        let (read, mut write) = std::io::pipe().unwrap();
+        let fd = read.as_raw_fd();
+        fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK as usize).unwrap();
+
+        // Keep the parent's writer open just as an unrelated fork would.
+        let writer = write.as_raw_fd();
+        for expected in [None, Some(libc::ENOENT)] {
+            // SAFETY: the child uses only syscalls before exiting or execing.
+            let pid = unsafe { clone_for_spawn() }.unwrap();
+            if pid == 0 {
+                if let Some(error) = expected {
+                    child_fail(writer, error);
+                }
+                let args = [c"true".as_ptr(), std::ptr::null()];
+                let env = [std::ptr::null::<std::ffi::c_char>()];
+                let error = unsafe {
+                    raw_syscall::sys_execve(
+                        c"/bin/true".as_ptr().cast(),
+                        args.as_ptr().cast(),
+                        env.as_ptr().cast(),
+                    )
+                };
+                child_fail(writer, error.err().unwrap_or(libc::EIO));
+            }
+            let reported = read_completed_child_error(fd);
+            let mut status = 0;
+            let waited = loop {
+                let result = unsafe {
+                    raw_syscall::sys_wait4(pid, &mut status, 0, std::ptr::null_mut())
+                };
+                if result != Err(libc::EINTR) {
+                    break result;
+                }
+            };
+            assert_eq!(waited, Ok(pid));
+            assert_eq!(status, if expected.is_some() { 127 << 8 } else { 0 });
+            assert_eq!(reported, Ok(expected));
+        }
+        write.write_all(&[1]).unwrap();
+        assert_eq!(read_completed_child_error(fd), Err(libc::EIO));
+        drop(write);
+        assert_eq!(read_completed_child_error(fd), Ok(None));
+    }
 }
