@@ -132,6 +132,7 @@ pub extern "C" fn rust_eh_personality() {}
 const EI_MAG0: u8 = 0x7f;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
 const PT_PHDR: u32 = 6;
 const PT_TLS: u32 = 7;
 const PT_GNU_RELRO: u32 = 0x6474_e552;
@@ -150,6 +151,7 @@ const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
 const DT_INIT: i64 = 12;
 const DT_FINI: i64 = 13;
+const DT_SONAME: i64 = 14;
 const DT_RPATH: i64 = 15;
 const DT_JMPREL: i64 = 23;
 const DT_INIT_ARRAY: i64 = 25;
@@ -616,6 +618,34 @@ unsafe extern "C" fn tlsdesc_static_resolver() {
     naked_asm!("ldr x0, [x0, #8]", "ret");
 }
 
+/// Resolve a traditional general/local-dynamic TLS index against the calling
+/// thread's DTV. Native dlopen binds its own resolver for lazily allocated TLS.
+///
+/// # Safety
+/// A non-null index must point to an ELF TLS module/offset pair, and the calling
+/// thread must have an installed FrankenLibC TCB.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __tls_get_addr(index: *const [usize; 2]) -> *mut u8 {
+    if index.is_null() {
+        return core::ptr::null_mut();
+    }
+    let [module, offset] = core::ptr::read_unaligned(index);
+    let dtv: *const usize;
+    #[cfg(target_arch = "x86_64")]
+    core::arch::asm!("mov {}, fs:[8]", out(reg) dtv, options(nostack, readonly, preserves_flags));
+    #[cfg(target_arch = "aarch64")]
+    core::arch::asm!("mrs {0}, tpidr_el0", "ldr {0}, [{0}]", out(reg) dtv,
+                     options(nostack, readonly, preserves_flags));
+    if dtv.is_null() || module == 0 || module > *dtv.add(1) {
+        return core::ptr::null_mut();
+    }
+    let block = *dtv.add(2 * module);
+    if block == 0 || block == usize::MAX {
+        return core::ptr::null_mut();
+    }
+    block.wrapping_add(offset) as *mut u8
+}
+
 // ---------------------------------------------------------------------------
 // Freestanding byte/string helpers (avoid relying on compiler memset/memcpy)
 // ---------------------------------------------------------------------------
@@ -970,9 +1000,9 @@ impl RelrTable {
 // Stage 0: Self-relocation of ld-frankenlibc itself
 // ---------------------------------------------------------------------------
 
-unsafe fn self_relocate(at_base: usize) {
+unsafe fn self_relocate(at_base: usize) -> *const Elf64Dyn {
     if at_base == 0 {
-        return;
+        return core::ptr::null();
     }
     let ehdr = &*(at_base as *const Elf64Ehdr);
     if ehdr.e_ident[0] != EI_MAG0
@@ -980,7 +1010,7 @@ unsafe fn self_relocate(at_base: usize) {
         || ehdr.e_ident[2] != b'L'
         || ehdr.e_ident[3] != b'F'
     {
-        return;
+        return core::ptr::null();
     }
     let phdrs = (at_base + ehdr.e_phoff as usize) as *const Elf64Phdr;
     let mut dyn_ptr: *const Elf64Dyn = core::ptr::null();
@@ -994,7 +1024,7 @@ unsafe fn self_relocate(at_base: usize) {
         i += 1;
     }
     if dyn_ptr.is_null() {
-        return;
+        return core::ptr::null();
     }
     let mut rela: *const Elf64Rela = core::ptr::null();
     let mut relasz = 0usize;
@@ -1021,7 +1051,7 @@ unsafe fn self_relocate(at_base: usize) {
         core::slice::from_raw_parts(phdrs, ehdr.e_phnum as usize),
     );
     if rela.is_null() {
-        return;
+        return dyn_ptr;
     }
     let count = relasz / core::mem::size_of::<Elf64Rela>();
     let mut r = 0usize;
@@ -1034,6 +1064,7 @@ unsafe fn self_relocate(at_base: usize) {
         }
         r += 1;
     }
+    dyn_ptr
 }
 
 // ---------------------------------------------------------------------------
@@ -1318,6 +1349,39 @@ unsafe fn open_needed(
     -1
 }
 
+// The kernel has already mapped and bootstrapped PT_INTERP. When a DSO links
+// against its exports, add those symbols at the ordinary DT_NEEDED position
+// without mapping a second interpreter or replaying its relocations.
+unsafe fn interpreter_scope(base: usize, mut dynamic: *const Elf64Dyn) -> LoadedObj {
+    let mut obj = LoadedObj::empty();
+    if dynamic.is_null() {
+        return obj;
+    }
+    obj.active = true;
+    obj.base = base;
+    let mut soname = None;
+    while (*dynamic).d_tag != DT_NULL {
+        let entry = *dynamic;
+        let value = entry.d_val as usize;
+        match entry.d_tag {
+            DT_SYMTAB => obj.symtab = base.wrapping_add(value) as *const Elf64Sym,
+            DT_STRTAB => obj.strtab = base.wrapping_add(value) as *const u8,
+            DT_GNU_HASH => obj.gnu_hash = base.wrapping_add(value) as *const u32,
+            DT_HASH => obj.sysv_hash = base.wrapping_add(value) as *const u32,
+            DT_SONAME => soname = Some(value),
+            _ => {}
+        }
+        dynamic = dynamic.add(1);
+    }
+    if let Some(offset) = soname
+        && !obj.strtab.is_null()
+    {
+        let p = obj.strtab.add(offset);
+        obj.set_name(core::slice::from_raw_parts(p, cstr_len(p)));
+    }
+    obj
+}
+
 unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedObj {
     let mut hdr_buf = [0u8; 4096];
     if !sys_read_all(fd, hdr_buf.as_mut_ptr(), core::mem::size_of::<Elf64Ehdr>()) {
@@ -1510,6 +1574,7 @@ unsafe fn setup_initial_tls(
         let tcb = align_up((mem as usize) + tls_total, max_align);
         let dtv = (tcb + tcb_bytes) as *mut usize;
         *dtv = 1; // generation = 1
+        *dtv.add(1) = next_modid - 1; // static module capacity (ThreadDtv header)
         // Publish the module addresses. Their initialization images still await relocation.
         let mut j = 0;
         while j < count {
@@ -1582,6 +1647,7 @@ unsafe fn setup_initial_tls(
         let tcb = align_up(mem as usize, max_align);
         let dtv = (tcb + dtv_off) as *mut usize;
         *dtv = 1; // generation = 1
+        *dtv.add(1) = next_modid - 1; // static module capacity (ThreadDtv header)
         *(tcb as *mut usize) = dtv as usize;
         let mut j = 0;
         while j < count {
@@ -2009,7 +2075,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     }
 
     // Stage 0: relocate ld-frankenlibc itself before using any global/const refs.
-    self_relocate(at_base);
+    let interp_dynamic = self_relocate(at_base);
 
     if at_phdr == 0
         || at_phnum == 0
@@ -2049,6 +2115,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     }
     let _ = found_pt_phdr;
 
+    let mut interp_path: &[u8] = &[];
     objs[0].active = true;
     objs[0].is_main = true;
     objs[0].base = main_base;
@@ -2056,6 +2123,15 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     while p_idx < at_phnum {
         let ph = *main_phdrs.add(p_idx);
         match ph.p_type {
+            PT_INTERP if ph.p_filesz > 0 => {
+                let bytes = core::slice::from_raw_parts(
+                    main_base.wrapping_add(ph.p_vaddr as usize) as *const u8,
+                    ph.p_filesz as usize,
+                );
+                if let Some(path) = bytes.strip_suffix(&[0]) {
+                    interp_path = path;
+                }
+            }
             PT_DYNAMIC => {
                 objs[0].dyn_ptr = (main_base.wrapping_add(ph.p_vaddr as usize)) as *const Elf64Dyn;
             }
@@ -2081,6 +2157,11 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     objs[0].parse_dynamic(core::slice::from_raw_parts(main_phdrs, at_phnum));
     let mut obj_count = 1usize;
 
+    let interpreter = interpreter_scope(at_base, interp_dynamic);
+    let interp_basename = interp_path
+        .rsplit(|&b| b == b'/')
+        .next()
+        .unwrap_or_default();
     // BFS load of all DT_NEEDED shared libraries
     let mut scan = 0usize;
     while scan < obj_count {
@@ -2102,9 +2183,14 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
             let off = objs[scan].needed_offs[n];
             let p = objs[scan].strtab.add(off);
             let soname = core::slice::from_raw_parts(p, cstr_len(p));
+            let needs_interpreter = interpreter.active
+                && !soname.is_empty()
+                && (soname == interp_path
+                    || soname == interp_basename
+                    || (!soname.contains(&b'/') && interpreter.matches_name(soname)));
             let mut j = 1;
             while j < obj_count {
-                if objs[j].matches_name(soname) {
+                if (needs_interpreter && objs[j].base == at_base) || objs[j].matches_name(soname) {
                     break;
                 }
                 j += 1;
@@ -2113,16 +2199,21 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                 if obj_count >= MAX_OBJECTS {
                     fail(b"too many DT_NEEDED objects");
                 }
-                let fd = open_needed(soname, ld_library_path, rpath, runpath, origin);
-                if fd < 0 {
-                    sys_write_stderr(b"ld-frankenlibc: cannot open shared object: ");
-                    sys_write_stderr(soname);
-                    sys_write_stderr(b"\n");
-                    sys_exit_group(127)
+                if needs_interpreter {
+                    objs[obj_count] = interpreter;
+                    objs[obj_count].set_name(soname);
+                } else {
+                    let fd = open_needed(soname, ld_library_path, rpath, runpath, origin);
+                    if fd < 0 {
+                        sys_write_stderr(b"ld-frankenlibc: cannot open shared object: ");
+                        sys_write_stderr(soname);
+                        sys_write_stderr(b"\n");
+                        sys_exit_group(127)
+                    }
+                    let mapped = map_dso_from_fd(fd, at_pagesz, soname);
+                    sys_close(fd);
+                    objs[obj_count] = mapped;
                 }
-                let mapped = map_dso_from_fd(fd, at_pagesz, soname);
-                sys_close(fd);
-                objs[obj_count] = mapped;
                 obj_count += 1;
             }
             objs[scan].dependencies[n] = j as u8;
