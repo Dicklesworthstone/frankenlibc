@@ -23,6 +23,36 @@ use std::time::{Duration, Instant};
 
 static SIGINT_FIRED: AtomicI32 = AtomicI32::new(0);
 
+#[test]
+fn shell_command_operands_and_availability_match_glibc() {
+    isolated(
+        "shell_command_operands_and_availability_match_glibc",
+        || unsafe {
+            for command in [
+                c"test \"$0\" = sh",
+                c"-missing-command 2>/dev/null; exit 42",
+            ] {
+                assert_eq!(fl::system(command.as_ptr()), libc::system(command.as_ptr()));
+                let pipe = frankenlibc_abi::stdio_abi::popen(command.as_ptr(), c"r".as_ptr());
+                assert!(!pipe.is_null());
+                let reference = libc::popen(command.as_ptr(), c"r".as_ptr());
+                assert!(!reference.is_null());
+                assert_eq!(
+                    frankenlibc_abi::stdio_abi::pclose(pipe),
+                    libc::pclose(reference)
+                );
+            }
+            assert_ne!(libc::system(std::ptr::null()), 0);
+            assert_ne!(fl::system(std::ptr::null()), 0);
+            // Ignoring SIGCHLD makes even a successfully exec'd shell unwaitable.
+            // This unprivileged case distinguishes a real probe from a constant.
+            assert_ne!(libc::signal(libc::SIGCHLD, libc::SIG_IGN), libc::SIG_ERR);
+            assert_eq!(libc::system(std::ptr::null()), 0);
+            assert_eq!(fl::system(std::ptr::null()), 0);
+        },
+    );
+}
+
 extern "C" fn on_sigint(_sig: c_int) {
     SIGINT_FIRED.fetch_add(1, Ordering::SeqCst);
 }

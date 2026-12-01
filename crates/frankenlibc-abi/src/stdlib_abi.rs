@@ -4127,6 +4127,15 @@ pub unsafe extern "C-unwind" fn system(command: *const c_char) -> c_int {
 
 #[inline(always)]
 pub(crate) unsafe fn system_cp(command: *const c_char) -> c_int {
+    if command.is_null() {
+        // A chroot or a process limit can leave an existing /bin/sh unusable.
+        // GNU tests whether the shell can actually execute a command.
+        return c_int::from(unsafe { system_command(c"exit 0".as_ptr()) } == 0);
+    }
+    unsafe { system_command(command) }
+}
+
+unsafe fn system_command(command: *const c_char) -> c_int {
     let (mode, decision) = runtime_policy::decide(
         ApiFamily::Stdlib,
         command as usize,
@@ -4139,11 +4148,6 @@ pub(crate) unsafe fn system_cp(command: *const c_char) -> c_int {
         unsafe { set_abi_errno(libc::EPERM) };
         runtime_policy::observe(ApiFamily::Stdlib, decision.profile, 50, true);
         return -1;
-    }
-
-    if command.is_null() {
-        runtime_policy::observe(ApiFamily::Stdlib, decision.profile, 5, false);
-        return 1; // shell is available
     }
 
     let repair = repair_enabled(mode.heals_enabled(), decision.action);
@@ -4199,19 +4203,8 @@ pub(crate) unsafe fn system_cp(command: *const c_char) -> c_int {
                 KSIG_SETSIZE,
             );
         }
-        let sh = c"/bin/sh".as_ptr();
-        let dash_c = c"-c".as_ptr();
-        let argv: [*const c_char; 4] = [sh, dash_c, command, ptr::null()];
-        // SAFETY: argv is well-formed null-terminated array.
-        unsafe {
-            let _ = raw_syscall::sys_execve(
-                sh as *const u8,
-                argv.as_ptr() as *const *const u8,
-                HOST_ENVIRON as *const *const u8,
-            );
-            // If execve returns, exit with 127.
-            raw_syscall::sys_exit_group(127);
-        }
+        // SAFETY: the command was validated before fork.
+        unsafe { crate::process_abi::exec_shell_command(command, HOST_ENVIRON) }
     }
 
     // Parent: wait for child. Armed only while cancellation can unwind out

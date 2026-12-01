@@ -20690,21 +20690,12 @@ pub unsafe extern "C-unwind" fn popen(command: *const c_char, typ: *const c_char
             install(pipe_fds[0], libc::STDIN_FILENO);
         }
 
-        let sh = c"/bin/sh".as_ptr();
-        let dash_c = c"-c".as_ptr();
-        let argv: [*const c_char; 4] = [sh, dash_c, command, std::ptr::null()];
         // Pass the current process environment so the child inherits PATH, etc.
         unsafe extern "C" {
             static mut environ: *mut *mut c_char;
         }
-        let _ = unsafe {
-            raw_syscall::sys_execve(
-                sh as *const u8,
-                argv.as_ptr() as *const *const u8,
-                environ as *const *const u8,
-            )
-        };
-        child_exit();
+        // SAFETY: the child inherited the command and environment at fork.
+        unsafe { crate::process_abi::exec_shell_command(command, environ) }
     }
 
     let _ = raw_syscall::sys_close(child_fd);

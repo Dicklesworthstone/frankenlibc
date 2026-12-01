@@ -24,6 +24,29 @@ unsafe extern "C" {
     static mut environ: *mut *mut c_char;
 }
 
+/// Execute a system/popen command in the fork child. Keep the command an
+/// operand even when its first byte is '-', and expose the GNU shell name
+/// through $0. Only stack data and raw syscalls are safe here.
+pub(crate) unsafe fn exec_shell_command(command: *const c_char, envp: *mut *mut c_char) -> ! {
+    let argv = [
+        c"sh".as_ptr(),
+        c"-c".as_ptr(),
+        c"--".as_ptr(),
+        command,
+        std::ptr::null(),
+    ];
+    // SAFETY: the caller supplies the terminated command and environment.
+    // The argument vector lives until exec replaces the process image.
+    unsafe {
+        let _ = raw_syscall::sys_execve(
+            c"/bin/sh".as_ptr().cast(),
+            argv.as_ptr().cast(),
+            envp.cast(),
+        );
+    }
+    raw_syscall::sys_exit_group(127)
+}
+
 /// Snapshot PATH under the same lock as setenv. A spawn child can scan this
 /// immutable copy after applying file actions without allocating or taking locks.
 fn process_search_path() -> Result<std::borrow::Cow<'static, [u8]>, c_int> {
