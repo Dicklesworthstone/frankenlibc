@@ -9,6 +9,9 @@ description = "Clean-room freestanding ELF64 PT_INTERP dynamic loader for standa
 [lib]
 crate-type = ["cdylib"]
 
+[profile.dev]
+panic = "abort"
+
 [profile.release]
 opt-level = 2
 lto = true
