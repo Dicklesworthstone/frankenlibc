@@ -186,6 +186,8 @@ impl From<io::Error> for QueryError {
 #[derive(Debug)]
 pub struct QueryReply {
     pub records: Vec<DnsRecord>,
+    /// Wire answer count before filtering records by class, type and owner.
+    pub answer_count: u16,
     pub rcode: u8,
     /// Application hostname selected from the query and its CNAME chain.
     /// DNS permits binary labels (RFC 2181 section 11); a DNS-valid target
@@ -197,6 +199,7 @@ pub struct QueryReply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveError {
     NotFound,
+    NoData,
     Temporary,
     Failure,
 }
@@ -507,6 +510,7 @@ fn address_answer(
         rcode::NXDOMAIN => {
             return Ok(AddressAnswer::Complete(QueryReply {
                 records: Vec::new(),
+                answer_count: message.header.ancount,
                 rcode: rcode::NXDOMAIN,
                 canonical_name: None,
             }));
@@ -629,6 +633,7 @@ fn address_answer(
         } else if !addresses.is_empty() || !followed {
             return Ok(AddressAnswer::Complete(QueryReply {
                 records: addresses,
+                answer_count: message.header.ancount,
                 rcode: rcode::NOERROR,
                 canonical_name: matches!(record_type, qtype::A | qtype::AAAA)
                     .then(|| canonical_name.clone()),
@@ -839,6 +844,7 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NameOutcome {
     NotFound,
+    NoData,
     ServFail,
     Temporary,
     Failure,
@@ -901,13 +907,15 @@ where
     //   pending is tried;
     // - only after every configured server refuses is there no server:
     //   TRY_AGAIN then stops the search, without discarding a positive family;
-    // - otherwise the last name tried decides.
+    // - otherwise a search suffix returning NODATA precedes a saved SERVFAIL,
+    //   and the last candidate decides when neither occurred.
     // Before this, a timeout on ANY name made the whole lookup TRY_AGAIN, so
     // a missing name whose search-suffixed form timed out was "try again"
     // where glibc says "not found" (bd-f7qzp8).
     let as_is_first = names.first().is_some_and(|(_, bare)| *bare);
     let mut first_outcome = None;
     let mut last_outcome = NameOutcome::NotFound;
+    let mut saw_nodata = false;
     let mut saw_servfail = false;
     let mut search_stopped = false;
     let mut root_searched = false;
@@ -929,6 +937,7 @@ where
         // so NXDOMAIN and temporary server failures retain their distinction.
         let mut done = [!want_v4, !want_v6 || (config.no_aaaa && want_v4)];
         let mut failures = [None, None];
+        let mut negative = None;
         let mut servfail = [false, false];
         // A refused endpoint is unavailable for this candidate, not proof
         // that every configured nameserver is unavailable. Skip it for the
@@ -957,6 +966,11 @@ where
                             done[index] = true;
                             failures[index] = None;
                             servfail[index] = false;
+                            if reply.rcode == rcode::NXDOMAIN {
+                                negative = Some(NameOutcome::NotFound);
+                            } else if reply.rcode == rcode::NOERROR && reply.answer_count == 0 {
+                                negative.get_or_insert(NameOutcome::NoData);
+                            }
                             if reply.rcode == rcode::NOERROR {
                                 for record in reply.records {
                                     if index == 0 {
@@ -1030,12 +1044,14 @@ where
                 canonical_name: canonical_name.unwrap_or(name),
             });
         }
-        if refused_servers.iter().all(|&value| value) {
+        if negative.is_none() && refused_servers.iter().all(|&value| value) {
             return Err(ResolveError::Temporary);
         }
-        // A successful definitive reply supersedes errors from earlier
-        // attempts of that family. Only unresolved failures affect the result.
-        let outcome = if failures.contains(&Some(ResolveError::Temporary)) {
+        // With no addresses, a definitive negative also supersedes a
+        // temporary failure of the sibling address family.
+        let outcome = if let Some(outcome) = negative {
+            outcome
+        } else if failures.contains(&Some(ResolveError::Temporary)) {
             let only_servfail =
                 (0..2).all(|i| failures[i] != Some(ResolveError::Temporary) || servfail[i]);
             if only_servfail {
@@ -1054,6 +1070,7 @@ where
         } else if !is_as_is {
             match outcome {
                 NameOutcome::NotFound => {}
+                NameOutcome::NoData => saw_nodata = true,
                 NameOutcome::ServFail => saw_servfail = true,
                 NameOutcome::Temporary | NameOutcome::Failure => search_stopped = true,
             }
@@ -1061,11 +1078,13 @@ where
     }
     let outcome = match first_outcome {
         Some(outcome) => outcome,
+        None if saw_nodata => NameOutcome::NoData,
         None if saw_servfail => NameOutcome::ServFail,
         None => last_outcome,
     };
     Err(match outcome {
         NameOutcome::NotFound => ResolveError::NotFound,
+        NameOutcome::NoData => ResolveError::NoData,
         NameOutcome::ServFail | NameOutcome::Temporary => ResolveError::Temporary,
         NameOutcome::Failure => ResolveError::Failure,
     })
@@ -1207,6 +1226,9 @@ where
             ) {
                 Ok(reply) if reply.rcode == rcode::NXDOMAIN => return Err(ResolveError::NotFound),
                 Ok(reply) if reply.rcode == rcode::NOERROR => {
+                    if reply.answer_count == 0 {
+                        return Err(ResolveError::NoData);
+                    }
                     for record in reply.records {
                         if record.rtype != qtype::PTR || record.rclass != qclass::IN {
                             continue;
@@ -1470,6 +1492,7 @@ mod tests {
                     return Err(QueryError::RetryableResponse(rcode::REFUSED));
                 }
                 Ok(QueryReply {
+                    answer_count: 0,
                     records: vec![],
                     rcode: rcode::NXDOMAIN,
                     canonical_name: None,
@@ -1500,12 +1523,13 @@ mod tests {
         );
         assert_eq!(
             reverse_with(ip, &config, |_, _, _, _, _, _| Ok(QueryReply {
+                answer_count: 0,
                 records: vec![],
                 rcode: rcode::NOERROR,
                 canonical_name: None,
             }))
             .unwrap_err(),
-            ResolveError::NotFound
+            ResolveError::NoData
         );
     }
 
@@ -1779,6 +1803,7 @@ mod tests {
 
     fn address_reply() -> QueryReply {
         QueryReply {
+            answer_count: 1,
             records: DnsMessage::decode(&answer(&query_wire())).unwrap().answers,
             rcode: 0,
             canonical_name: None,
@@ -1838,6 +1863,7 @@ mod tests {
                     Err(QueryError::Io(io::Error::from(io::ErrorKind::TimedOut)))
                 } else {
                     Ok(QueryReply {
+                        answer_count: 1,
                         records: vec![DnsRecord {
                             name: owner.to_vec(),
                             rtype: qtype::PTR,
@@ -1869,6 +1895,7 @@ mod tests {
                 resolve_with_config(hostname, true, false, &config, |owner, _, _, _, _, _| {
                     seen.push(owner.to_vec());
                     Ok(QueryReply {
+                        answer_count: 0,
                         records: vec![],
                         rcode: rcode::NXDOMAIN,
                         canonical_name: None,
@@ -1889,6 +1916,7 @@ mod tests {
                         Err(QueryError::Io(io::Error::from(io::ErrorKind::TimedOut)))
                     } else {
                         Ok(QueryReply {
+                            answer_count: 0,
                             records: vec![],
                             rcode: rcode::NXDOMAIN,
                             canonical_name: None,
@@ -2000,6 +2028,7 @@ mod tests {
             calls.push(name.to_vec());
             if name.ends_with(b"missing.test") {
                 Ok(QueryReply {
+                    answer_count: 0,
                     records: vec![],
                     rcode: rcode::NXDOMAIN,
                     canonical_name: None,
@@ -2046,6 +2075,7 @@ mod tests {
                         // The native transport returns a projected AAAA
                         // NODATA packet even when the server supplied A.
                         Ok(QueryReply {
+                            answer_count: 0,
                             records: vec![],
                             rcode: rcode::NOERROR,
                             canonical_name: None,
@@ -2059,7 +2089,7 @@ mod tests {
                 if failure {
                     ResolveError::Temporary
                 } else {
-                    ResolveError::NotFound
+                    ResolveError::NoData
                 }
             );
         }
@@ -2081,6 +2111,7 @@ mod tests {
                 calls.push((kind, server));
                 if kind == qtype::AAAA {
                     return Ok(QueryReply {
+                        answer_count: 0,
                         records: vec![],
                         rcode: 0,
                         canonical_name: None,
@@ -2118,6 +2149,7 @@ mod tests {
             calls.push(name.to_vec());
             if name.ends_with(b"missing.test") {
                 Ok(QueryReply {
+                    answer_count: 0,
                     records: vec![],
                     rcode: rcode::NXDOMAIN,
                     canonical_name: None,
@@ -2152,6 +2184,7 @@ mod tests {
             &config,
             |_, _, _, _, _, _| {
                 Ok(QueryReply {
+                    answer_count: 0,
                     records: vec![],
                     rcode: rcode::NXDOMAIN,
                     canonical_name: None,
@@ -2167,6 +2200,7 @@ mod tests {
     fn search_failures_follow_glibc_res_search_rules() {
         fn nx() -> Result<QueryReply, QueryError> {
             Ok(QueryReply {
+                answer_count: 0,
                 records: vec![],
                 rcode: rcode::NXDOMAIN,
                 canonical_name: None,
@@ -2239,6 +2273,65 @@ mod tests {
         });
         assert_eq!(result.unwrap_err(), ResolveError::Temporary);
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn nodata_search_precedence_matches_gnu() {
+        let config = ResolverConfig {
+            search: vec!["one.test".into(), "two.test".into()],
+            attempts: 1,
+            ..ResolverConfig::default()
+        };
+        use rcode::{NOERROR, NXDOMAIN, SERVFAIL};
+        for (hostname, bare, suffixes, expected) in [
+            ("host", NXDOMAIN, [NOERROR, SERVFAIL], ResolveError::NoData),
+            ("host", NXDOMAIN, [SERVFAIL, NOERROR], ResolveError::NoData),
+            (
+                "host",
+                NOERROR,
+                [SERVFAIL, NXDOMAIN],
+                ResolveError::Temporary,
+            ),
+            ("host", NOERROR, [NXDOMAIN, NXDOMAIN], ResolveError::NoData),
+            (
+                "host.x",
+                NXDOMAIN,
+                [NOERROR, NOERROR],
+                ResolveError::NotFound,
+            ),
+            (
+                "host.x",
+                NOERROR,
+                [NXDOMAIN, SERVFAIL],
+                ResolveError::NoData,
+            ),
+        ] {
+            let result = resolve_with(
+                hostname.as_bytes(),
+                true,
+                false,
+                &config,
+                |owner, _, _, _, _, _| {
+                    let code = if owner == hostname.as_bytes() {
+                        bare
+                    } else if owner.ends_with(b".one.test") {
+                        suffixes[0]
+                    } else {
+                        suffixes[1]
+                    };
+                    if code == SERVFAIL {
+                        return Err(QueryError::RetryableResponse(code));
+                    }
+                    Ok(QueryReply {
+                        answer_count: 0,
+                        records: Vec::new(),
+                        rcode: code,
+                        canonical_name: None,
+                    })
+                },
+            );
+            assert_eq!(result.unwrap_err(), expected);
+        }
     }
 
     #[test]
@@ -2987,6 +3080,7 @@ mod tests {
                     Err(QueryError::RetryableResponse(rcode::SERVFAIL))
                 } else {
                     Ok(QueryReply {
+                        answer_count: 0,
                         records: vec![],
                         rcode: rcode::NXDOMAIN,
                         canonical_name: None,

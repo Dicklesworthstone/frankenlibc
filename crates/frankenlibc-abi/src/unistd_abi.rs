@@ -14467,7 +14467,11 @@ unsafe fn nss_dns_limit_ttl(slot: *mut i32, ttl: u32) {
 
 unsafe fn nss_dns_lookup_error(code: c_int, errnop: *mut c_int, h_errnop: *mut c_int) -> c_int {
     match code {
-        libc::EAI_NONAME => unsafe { nss_hostent_notfound(errnop, h_errnop) },
+        libc::EAI_NONAME | libc::EAI_NODATA => {
+            // A definitive DNS reply only sets the resolver error slot.
+            unsafe { nss_set_herr(h_errnop, if code == libc::EAI_NODATA { 4 } else { 1 }) };
+            NSS_STATUS_NOTFOUND
+        }
         libc::EAI_AGAIN => {
             unsafe {
                 nss_set_errnop(errnop, libc::EAGAIN);

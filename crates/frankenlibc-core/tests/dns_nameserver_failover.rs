@@ -200,6 +200,7 @@ fn positive(owner: &[u8], kind: u16) -> QueryReply {
         _ => panic!("unexpected query type {kind}"),
     };
     QueryReply {
+        answer_count: 1,
         records: vec![DnsRecord {
             name: owner.to_vec(),
             rtype: kind,
@@ -369,6 +370,7 @@ fn fallback_definitive_negative_supersedes_primary_refusal() {
                     Err(refused())
                 } else {
                     Ok(QueryReply {
+                        answer_count: 0,
                         records: vec![],
                         rcode: code,
                         canonical_name: None,
@@ -376,7 +378,14 @@ fn fallback_definitive_negative_supersedes_primary_refusal() {
                 }
             },
         );
-        assert_eq!(result.unwrap_err(), ResolveError::NotFound);
+        assert_eq!(
+            result.unwrap_err(),
+            if code == rcode::NOERROR {
+                ResolveError::NoData
+            } else {
+                ResolveError::NotFound
+            }
+        );
         assert_eq!(calls, config.nameservers);
     }
 }
@@ -398,6 +407,7 @@ fn refusal_state_does_not_leak_to_the_next_search_candidate() {
                     Err(refused())
                 } else {
                     Ok(QueryReply {
+                        answer_count: 0,
                         records: vec![],
                         rcode: rcode::NXDOMAIN,
                         canonical_name: None,

@@ -175,14 +175,15 @@ impl AddressPolicy {
                 if !result.ipv6.is_empty() {
                     return Ok(result);
                 }
-                // The current transport groups NXDOMAIN and NODATA together.
-                // Preserve that existing error granularity. A definitive miss
-                // takes precedence over the other family's transient failure.
+                // GNU gives NXDOMAIN precedence over NODATA when siblings
+                // disagree. Either definitive reply supersedes TRY_AGAIN.
                 let e6 = v6.err().unwrap_or(ResolveError::NotFound);
                 let e4 = v4.err().unwrap_or(ResolveError::NotFound);
                 Err(
                     if e6 == ResolveError::NotFound || e4 == ResolveError::NotFound {
                         ResolveError::NotFound
+                    } else if e6 == ResolveError::NoData || e4 == ResolveError::NoData {
+                        ResolveError::NoData
                     } else if e6 == ResolveError::Temporary || e4 == ResolveError::Temporary {
                         ResolveError::Temporary
                     } else {

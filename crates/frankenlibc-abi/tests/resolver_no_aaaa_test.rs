@@ -328,7 +328,7 @@ fn no_aaaa_configuration_controls_dns_without_disabling_local_ipv6() {
         assert_eq!(
             addresses(Some(c"dns.test."), libc::AF_INET6, 0),
             if enabled {
-                (libc::EAI_NONAME, vec![])
+                (libc::EAI_NODATA, vec![])
             } else {
                 (0, vec![ipv6.clone()])
             }

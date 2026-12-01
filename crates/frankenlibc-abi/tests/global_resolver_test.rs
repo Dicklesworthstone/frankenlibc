@@ -269,6 +269,9 @@ struct HostApi {
     lookup: Getaddrinfo,
     free: unsafe extern "C" fn(*mut libc::addrinfo),
     legacy: unsafe extern "C" fn(*const libc::c_char) -> *mut c_void,
+    legacy_reverse:
+        unsafe extern "C" fn(*const c_void, libc::socklen_t, libc::c_int) -> *mut c_void,
+    h_error: unsafe extern "C" fn() -> *mut libc::c_int,
     reverse: Getnameinfo,
 }
 
@@ -282,6 +285,8 @@ fn host_apis() -> [HostApi; 2] {
         lookup: resolver::getaddrinfo,
         free: resolver::freeaddrinfo,
         legacy: resolver::gethostbyname,
+        legacy_reverse: resolver::gethostbyaddr,
+        h_error: resolver::__h_errno_location,
         reverse: resolver::getnameinfo,
     };
     // SAFETY: each function type matches its public C declaration, and the
@@ -295,6 +300,11 @@ fn host_apis() -> [HostApi; 2] {
             lookup: dlsym_oracle::host_fn(c"getaddrinfo", native.lookup as *const ()),
             free: dlsym_oracle::host_fn(c"freeaddrinfo", native.free as *const ()),
             legacy: dlsym_oracle::host_fn(c"gethostbyname", native.legacy as *const ()),
+            legacy_reverse: dlsym_oracle::host_fn(
+                c"gethostbyaddr",
+                native.legacy_reverse as *const (),
+            ),
+            h_error: dlsym_oracle::host_fn(c"__h_errno_location", native.h_error as *const ()),
             reverse: dlsym_oracle::host_fn(c"getnameinfo", native.reverse as *const ()),
         }
     };
@@ -426,6 +436,67 @@ fn host_reply(query: &[u8], code: u8, marker: u8) -> Vec<u8> {
         response.extend_from_slice(&data);
     }
     response
+}
+
+#[test]
+fn dns_negative_addresses_and_ptr_preserve_gnu_error_codes() {
+    if host_lookup_child("dns_negative_addresses_and_ptr_preserve_gnu_error_codes") {
+        return;
+    }
+    for api in host_apis() {
+        for (a, aaaa, combined) in [
+            (0, 0, libc::EAI_NODATA),
+            (0, 3, libc::EAI_NONAME),
+            (3, 0, libc::EAI_NONAME),
+            (2, 0, libc::EAI_NODATA),
+            (0, 2, libc::EAI_NODATA),
+        ] {
+            let server = HostServer::new(move |query| {
+                let kind = DnsMessage::decode(query).unwrap().questions[0].qtype;
+                let mut empty = host_reply(query, 3, 0);
+                empty[3] = 0x80 | if kind == 28 { aaaa } else { a };
+                empty
+            });
+            let _cleanup = configure_host(api, server.endpoint);
+            // SAFETY: each call uses this provider's state, error slot and
+            // initialized caller storage. No hostent is returned on failure.
+            unsafe {
+                for (family, flags, expected) in [
+                    (libc::AF_UNSPEC, 0, combined),
+                    (libc::AF_INET6, libc::AI_V4MAPPED, combined),
+                    (libc::AF_INET6, libc::AI_V4MAPPED | libc::AI_ALL, combined),
+                ] {
+                    let mut hints: libc::addrinfo = std::mem::zeroed();
+                    hints.ai_family = family;
+                    hints.ai_flags = flags;
+                    hints.ai_socktype = libc::SOCK_STREAM;
+                    let mut result = std::ptr::null_mut();
+                    assert_eq!(
+                        (api.lookup)(
+                            c"negative.test.".as_ptr(),
+                            c"80".as_ptr(),
+                            &hints,
+                            &mut result
+                        ),
+                        expected,
+                        "A={a} AAAA={aaaa} family={family} flags={flags}"
+                    );
+                    assert!(result.is_null());
+                }
+                let expected = match a {
+                    0 => 4,
+                    3 => 1,
+                    _ => 2,
+                };
+                assert!((api.legacy)(c"negative.test.".as_ptr()).is_null());
+                assert_eq!(*(api.h_error)(), expected);
+                let address = [192_u8, 0, 2, 1];
+                assert!((api.legacy_reverse)(address.as_ptr().cast(), 4, libc::AF_INET).is_null());
+                assert_eq!(*(api.h_error)(), expected);
+            }
+            assert!(!server.finish().is_empty());
+        }
+    }
 }
 
 struct HostServer {
@@ -1143,7 +1214,9 @@ fn global_host_canonical_names_match_gnu_for_binary_cname_labels() {
         assert_eq!(observations[1], (expected.to_vec(), expected.to_vec()));
     }
     check_direct_dns_forward_provider(host_apis()[0]);
-    check_direct_dns_negative_answers(host_apis()[0]);
+    for rcode in [0, 3] {
+        check_direct_dns_negative_answers(host_apis()[0], rcode);
+    }
     for (index, api) in host_apis().into_iter().enumerate() {
         check_direct_dns_tuple_provider(api, index == 0);
     }
@@ -1376,11 +1449,15 @@ fn check_direct_dns_tuple_provider(api: HostApi, candidate: bool) {
     assert_eq!(server.finish(), vec![b"tuples.provider.invalid".to_vec(); 4]);
 }
 
-fn check_direct_dns_negative_answers(api: HostApi) {
+fn check_direct_dns_negative_answers(api: HostApi, rcode: u8) {
     use frankenlibc_abi::unistd_abi::{
         _nss_dns_gethostbyaddr_r, _nss_dns_gethostbyname_r, _nss_dns_gethostbyname4_r,
     };
-    let server = HostServer::new(|query| host_reply(query, 3, 0));
+    let server = HostServer::new(move |query| {
+        let mut reply = host_reply(query, 3, 0);
+        reply[3] = 0x80 | rcode;
+        reply
+    });
     let _cleanup = configure_host(api, server.endpoint);
     let mut entry = std::mem::MaybeUninit::<libc::hostent>::uninit();
     let mut buffer = [0u8; 4096];
@@ -1388,9 +1465,9 @@ fn check_direct_dns_negative_answers(api: HostApi) {
     let address = [192u8, 0, 2, 18];
     let mut head = std::ptr::null_mut();
     for operation in 0..3 {
-        let (mut error, mut host_error) = (0, 0);
+        let (mut error, mut host_error) = (123, 87);
         // SAFETY: each operation has valid caller-owned output and scratch
-        // space, so its failure must come from the loopback server's NXDOMAIN.
+        // space, so its failure comes from the loopback server's DNS reply.
         let status = unsafe {
             match operation {
                 0 => _nss_dns_gethostbyname_r(
@@ -1407,7 +1484,10 @@ fn check_direct_dns_negative_answers(api: HostApi) {
                 ),
             }
         };
-        assert_eq!((status, error, host_error), (0, libc::ENOENT, 1));
+        assert_eq!(
+            (status, error, host_error),
+            (0, 123, if rcode == 0 { 4 } else { 1 })
+        );
     }
     assert!(head.is_null());
     let queries = server.finish();

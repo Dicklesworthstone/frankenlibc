@@ -3383,6 +3383,7 @@ fn native_dns_resolve(
         .map(|addresses| (addresses, canonical_name))
         .map_err(|error| match error {
             ResolveError::NotFound => libc::EAI_NONAME,
+            ResolveError::NoData => libc::EAI_NODATA,
             ResolveError::Temporary => libc::EAI_AGAIN,
             ResolveError::Failure => libc::EAI_FAIL,
         })
@@ -3467,6 +3468,7 @@ pub(crate) fn native_dns_ptr(address: std::net::IpAddr) -> Result<(Vec<u8>, u32)
     )
     .map_err(|error| match error {
         ResolveError::NotFound => libc::EAI_NONAME,
+        ResolveError::NoData => libc::EAI_NODATA,
         ResolveError::Temporary => libc::EAI_AGAIN,
         ResolveError::Failure => libc::EAI_FAIL,
     })
