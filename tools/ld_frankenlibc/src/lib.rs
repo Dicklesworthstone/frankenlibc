@@ -12,6 +12,7 @@
 #![no_main]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod tls_handoff;
 mod versions;
 
 use core::arch::naked_asm;
@@ -2383,6 +2384,8 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
             );
         }
     }
+
+    tls_handoff::publish(&objs[..obj_count]);
 
     for obj in &mut objs[..obj_count] {
         obj.versions.release_index();

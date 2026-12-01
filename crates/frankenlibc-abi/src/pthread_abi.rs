@@ -2721,6 +2721,13 @@ mod native_settls {
     feature = "standalone",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+#[path = "pthread_startup_tls.rs"]
+mod startup_tls;
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod native_settls {
     use super::*;
     use frankenlibc_core::pthread::thread::{
@@ -2741,6 +2748,57 @@ mod native_settls {
             align: 1,
             first_byte_offset: 0,
         }; MAX_STATIC_TLS_MODULES];
+        let loader =
+            unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_BASE) } as usize;
+        let count = match unsafe { super::startup_tls::modules(loader, &mut modules) }? {
+            Some(count) => count,
+            None => discover_legacy_modules(&mut modules)?,
+        };
+
+        let (variant, sysinfo, stack_guard, pointer_guard) = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let sysinfo: usize;
+                let stack_guard: usize;
+                let pointer_guard: usize;
+                unsafe {
+                    core::arch::asm!(
+                        "mov {sysinfo}, qword ptr fs:[0x20]",
+                        "mov {stack_guard}, qword ptr fs:[0x28]",
+                        "mov {pointer_guard}, qword ptr fs:[0x30]",
+                        sysinfo = out(reg) sysinfo,
+                        stack_guard = out(reg) stack_guard,
+                        pointer_guard = out(reg) pointer_guard,
+                        options(nostack, preserves_flags, readonly)
+                    );
+                }
+                (
+                    TlsVariant::Variant2X86_64,
+                    sysinfo,
+                    stack_guard,
+                    pointer_guard,
+                )
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                (TlsVariant::Variant1Aarch64, 0usize, 0usize, 0usize)
+            }
+        };
+
+        let page_size = (unsafe { crate::unistd_abi::getpagesize() } as usize).max(4096);
+        unsafe {
+            allocate_standalone_thread_tls(
+                variant,
+                &modules[..count],
+                page_size,
+                page_size,
+                sysinfo,
+                stack_guard,
+                pointer_guard,
+            )
+        }
+    }
+    fn discover_legacy_modules(modules: &mut [StaticTlsModule]) -> Result<usize, c_int> {
         let mut count = 0usize;
 
         let mut push_object_tls = |base: usize, phdrs: &[libc::Elf64_Phdr]| -> Result<(), c_int> {
@@ -2831,48 +2889,7 @@ mod native_settls {
             }
         }
 
-        let (variant, sysinfo, stack_guard, pointer_guard) = {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let sysinfo: usize;
-                let stack_guard: usize;
-                let pointer_guard: usize;
-                unsafe {
-                    core::arch::asm!(
-                        "mov {sysinfo}, qword ptr fs:[0x20]",
-                        "mov {stack_guard}, qword ptr fs:[0x28]",
-                        "mov {pointer_guard}, qword ptr fs:[0x30]",
-                        sysinfo = out(reg) sysinfo,
-                        stack_guard = out(reg) stack_guard,
-                        pointer_guard = out(reg) pointer_guard,
-                        options(nostack, preserves_flags, readonly)
-                    );
-                }
-                (
-                    TlsVariant::Variant2X86_64,
-                    sysinfo,
-                    stack_guard,
-                    pointer_guard,
-                )
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                (TlsVariant::Variant1Aarch64, 0usize, 0usize, 0usize)
-            }
-        };
-
-        let page_size = (unsafe { crate::unistd_abi::getpagesize() } as usize).max(4096);
-        unsafe {
-            allocate_standalone_thread_tls(
-                variant,
-                &modules[..count],
-                page_size,
-                page_size,
-                sysinfo,
-                stack_guard,
-                pointer_guard,
-            )
-        }
+        Ok(count)
     }
 }
 #[allow(unsafe_code)]
