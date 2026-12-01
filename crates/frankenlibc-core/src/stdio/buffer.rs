@@ -443,6 +443,23 @@ impl StreamBuffer {
         count
     }
 
+    /// Install bytes already obtained from a callback without allocating
+    /// or copying them. The caller gets the exhausted allocation for reuse.
+    pub(super) fn install_read_window(&mut self, bytes: &mut Vec<u8>, count: usize) -> bool {
+        if self.readable() != 0
+            || self.write_len != 0
+            || count > self.capacity
+            || self.capacity > bytes.len()
+        {
+            return false;
+        }
+        bytes.truncate(self.capacity);
+        std::mem::swap(bytes, &mut self.data);
+        self.read_pos = 0;
+        self.read_filled = count;
+        true
+    }
+
     /// Fill the read buffer with data from an external source.
     /// Resets position to 0. Returns the number of bytes accepted.
     pub fn fill(&mut self, data: &[u8]) -> usize {

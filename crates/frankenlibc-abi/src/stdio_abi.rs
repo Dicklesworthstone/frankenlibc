@@ -21245,15 +21245,11 @@ unsafe fn cookie_read_into(id: usize, stream: &mut StreamGuard<'_>, dst: &mut [u
                 .saturating_add(received.min(i64::MAX as usize) as i64);
             stream.set_offset(new_offset);
         } else {
-            let bytes = &scratch.as_ref().expect("buffered read owns scratch").0[..received];
-            if stream.readable_buffered() == 0 && stream.buffer_capacity() >= received {
-                stream.fill_read_buffer(bytes);
-            } else {
-                // A reentrant callback may change buffering or supply its own
-                // input. Do not truncate this completed read to a new capacity
-                // or overwrite that live input; retain the returned bytes.
-                stream.pushback_read_bytes(bytes);
-            }
+            let bytes = &mut scratch.as_mut().expect("buffered read owns scratch").0;
+            // A reentrant callback may have published a new FILE cursor. Empty both
+            // windows before the old allocation can move into the scratch cache.
+            absorb_and_clear_read_window(stream);
+            stream.install_cookie_read(bytes, received);
         }
     }
     read_total

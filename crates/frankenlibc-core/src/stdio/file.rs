@@ -2179,6 +2179,27 @@ impl StdioStream {
         self.buffer.refill_with(read)
     }
 
+    /// Publish a completed cookie read. The callback already consumed these
+    /// bytes, so reuse its allocation even if it replaced the FILE's buffer.
+    pub fn install_cookie_read(&mut self, bytes: &mut Vec<u8>, count: usize) {
+        let count = count.min(bytes.len());
+        if count == 0 {
+            return;
+        }
+        if self.readable_buffered() == 0 && self.buffer.install_read_window(bytes, count) {
+            return;
+        }
+        if self.read_pushback.is_empty() {
+            bytes.truncate(count);
+            self.read_pushback = std::mem::take(bytes).into();
+            self.flags.eof = false;
+        } else {
+            // Reentry supplied a separate queued prefix. Keep the same order
+            // as scanner lookahead and preserve the ungetc single-byte slot.
+            self.pushback_read_bytes(&bytes[..count]);
+        }
+    }
+
     /// Fill the read buffer with externally-fetched data.
     /// Returns the number of bytes actually buffered.
     pub fn fill_read_buffer(&mut self, data: &[u8]) -> usize {
@@ -3281,6 +3302,30 @@ mod tests {
         assert_eq!(stream.offset(), 18);
         assert!(!stream.buffer_write(b"fresh").unwrap().flush_needed);
         assert_eq!(stream.pending_flush(), b"fresh");
+    }
+
+    #[test]
+    fn cookie_refill_adopts_storage_across_buffer_changes() {
+        let flags = OpenFlags {
+            readable: true,
+            ..Default::default()
+        };
+        for capacity in [3, 8, 16, usize::MAX] {
+            let mut stream = StdioStream::new(3, flags);
+            assert!(stream.set_buffering(BufMode::Full, capacity));
+            let mut callback = b"abcdefg!".to_vec();
+            let storage = callback.as_ptr();
+            stream.install_cookie_read(&mut callback, 7);
+            if capacity == 8 {
+                assert_eq!(stream.buffer.peek().as_ptr(), storage);
+            } else {
+                assert_eq!(stream.read_pushback.as_slices().0.as_ptr(), storage);
+            }
+            assert_eq!(stream.unread_bytes_for_position(), 7);
+            let mut dst = [0; 8];
+            assert_eq!(stream.buffered_read_into(&mut dst), 7);
+            assert_eq!(&dst, b"abcdefg\0");
+        }
     }
 
     #[test]
