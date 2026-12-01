@@ -75,7 +75,7 @@ pub(super) unsafe fn publish(objects: &[LoadedObj]) {
     (*table).count.store(count, Ordering::Release);
 }
 
-/// Locate type 2 of the FrankenLibC TLS note family. Only a recognized
+/// Install the TLS resolver (type 2) and startup object getter (type 3). Only a recognized
 /// descriptor inside this very object can name one of its own writable slots.
 pub(super) unsafe fn install_resolver(base: usize, headers: &[super::Elf64Phdr]) {
     const PT_NOTE: u32 = 4;
@@ -112,7 +112,7 @@ pub(super) unsafe fn install_resolver(base: usize, headers: &[super::Elf64Phdr])
                 break;
             };
             notes = rest;
-            if word(8) != 2 || namesz != 12 || &name[..namesz] != b"FrankenLibC\0" || descsz != 16 {
+            if namesz != 12 || &name[..namesz] != b"FrankenLibC\0" || descsz != 16 {
                 continue;
             }
             if u32::from_ne_bytes(desc[0..4].try_into().unwrap()) != 1
@@ -120,6 +120,11 @@ pub(super) unsafe fn install_resolver(base: usize, headers: &[super::Elf64Phdr])
             {
                 continue;
             }
+            let function = match word(8) {
+                2 => super::__tls_get_addr as *const () as usize,
+                3 => super::debug_map::startup_map_v1 as *const () as usize,
+                _ => continue,
+            };
             let displacement = isize::from_ne_bytes(desc[8..16].try_into().unwrap());
             let from = desc[8..].as_ptr() as usize;
             let Some(slot) = from.checked_add_signed(displacement) else {
@@ -134,7 +139,7 @@ pub(super) unsafe fn install_resolver(base: usize, headers: &[super::Elf64Phdr])
             // A valid v1 cell starts at zero and carries no dynamic relocations.
             let _ = cell.compare_exchange(
                 0,
-                super::__tls_get_addr as *const () as usize,
+                function,
                 Ordering::Release,
                 Ordering::Relaxed,
             );
