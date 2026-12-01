@@ -561,6 +561,22 @@ fn initial_config(source: &ConfigSource, flags: c_ulong, legacy: Option<&State>)
     config
 }
 
+/// GNU derives a single search suffix from the kernel hostname when neither
+/// the file nor LOCALDOMAIN supplies a list. Keep its terminating NUL for
+/// publication in the ordinary caller-owned resolver state.
+fn hostname_search_domain() -> Option<Box<[u8]>> {
+    let mut uts = std::mem::MaybeUninit::<libc::utsname>::uninit();
+    // SAFETY: sys_uname initializes the Linux utsname on success, including
+    // a NUL-terminated nodename. No resolver or NSS lookup is involved.
+    let hostname = unsafe {
+        frankenlibc_core::syscall::sys_uname(uts.as_mut_ptr().cast()).ok()?;
+        std::ffi::CStr::from_ptr((*uts.as_ptr()).nodename.as_ptr())
+    };
+    let bytes = hostname.to_bytes_with_nul();
+    let dot = bytes.iter().position(|&byte| byte == b'.')?;
+    Some(bytes[dot + 1..].into())
+}
+
 /// Initialize a caller-owned state from a fresh configuration read. Never
 /// reuse the process-global LazyLock: explicit reinitialization must see edits.
 pub unsafe fn init(pointer: *mut c_void) -> c_int {
@@ -670,6 +686,12 @@ unsafe fn init_impl(pointer: *mut c_void, legacy_global: bool) -> c_int {
         }
         bytes.push(0);
         owned.search.push(bytes.into_boxed_slice());
+    }
+    if config.search.is_empty()
+        && owned.source.localdomain.is_none()
+        && let Some(domain) = hostname_search_domain()
+    {
+        owned.search.push(domain);
     }
     let mut inline_offset = 0;
     for (index, domain) in owned.search.iter_mut().take(MAXDNSRCH).enumerate() {

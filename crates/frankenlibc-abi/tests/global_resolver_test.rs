@@ -936,6 +936,63 @@ fn global_init_applies_ordered_flag_overrides_to_caller_state_like_glibc() {
 }
 
 #[test]
+fn hostname_supplies_search_domain_only_without_an_explicit_list() {
+    use std::ffi::CStr;
+
+    if host_lookup_child("hostname_supplies_search_domain_only_without_an_explicit_list") {
+        return;
+    }
+    // Where permitted, force a dotted kernel name in a private UTS namespace
+    // so a build worker's ordinary short hostname cannot mask the regression.
+    // On restricted workers exercise the same public ABI with their actual name.
+    if unsafe { libc::unshare(libc::CLONE_NEWUTS) } == 0 {
+        let name = b"build.eng.example.test";
+        assert_eq!(
+            unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) },
+            0
+        );
+    }
+    let mut uts = std::mem::MaybeUninit::<libc::utsname>::uninit();
+    // SAFETY: uname initializes the complete destination on success.
+    assert_eq!(unsafe { libc::uname(uts.as_mut_ptr()) }, 0);
+    let hostname = unsafe { CStr::from_ptr((*uts.as_ptr()).nodename.as_ptr()) }.to_bytes();
+    let implicit = hostname
+        .iter()
+        .position(|&byte| byte == b'.')
+        .map(|dot| &hostname[dot + 1..]);
+    let api = host_apis()[0];
+    for (setting, expected) in [
+        (None, implicit),
+        (Some(""), Some(b"".as_slice())),
+        (Some("configured.test"), Some(b"configured.test".as_slice())),
+    ] {
+        // SAFETY: this isolated child exclusively owns its environment and
+        // TLS resolver state. The file is /dev/null and no DNS traffic occurs.
+        unsafe {
+            if let Some(value) = setting {
+                std::env::set_var("LOCALDOMAIN", value);
+            } else {
+                std::env::remove_var("LOCALDOMAIN");
+            }
+            assert_eq!((api.init)(), 0);
+            let pointer = (api.state)();
+            let _cleanup = ApiCleanup(pointer, api.close);
+            let state = &*pointer.cast::<State>();
+            let first = state.dnsrch[0];
+            assert_eq!(
+                (!first.is_null()).then(|| CStr::from_ptr(first).to_bytes()),
+                expected
+            );
+            assert!(state.dnsrch[1].is_null());
+            assert_eq!(
+                CStr::from_ptr(state.defdname.as_ptr()).to_bytes(),
+                expected.unwrap_or_default()
+            );
+        }
+    }
+}
+
+#[test]
 fn global_host_lookup_preserves_timing_selected_before_implicit_init() {
     if host_lookup_child("global_host_lookup_preserves_timing_selected_before_implicit_init") {
         return;
