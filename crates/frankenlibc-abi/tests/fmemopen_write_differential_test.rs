@@ -1121,3 +1121,217 @@ fn fmemopen_flush_preserves_pending_bytes_when_buffers_overlap() {
     }
     assert_eq!(&storage[12..24], b"A0123456789\0");
 }
+
+#[derive(Debug, PartialEq)]
+struct FixedWriteObservation {
+    elements: usize,
+    write_errno: i32,
+    position: i64,
+    error: bool,
+    immediate: Vec<u8>,
+    flush: i32,
+    flush_errno: i32,
+    flushed: Vec<u8>,
+    close: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WriteStart {
+    Fresh,
+    Primed,
+    Flushed,
+    Repositioned,
+}
+
+fn fixed_bulk_write(
+    native: bool,
+    start: WriteStart,
+    capacity: usize,
+    buffer: usize,
+    size: usize,
+    requested: usize,
+    append: bool,
+) -> FixedWriteObservation {
+    let mut backing = vec![b'-'; capacity];
+    if append {
+        let end = 2.min(capacity - 1);
+        backing[end] = 0;
+    }
+    let mut storage = vec![0u8; buffer];
+    let data: Vec<u8> = (0..requested)
+        .map(|n| {
+            if n % 23 == 17 {
+                0
+            } else {
+                b'a' + (n % 26) as u8
+            }
+        })
+        .collect();
+    let mode = if append { c"a+" } else { c"w+" };
+    // SAFETY: each provider owns its FILE, the two writable buffers are
+    // disjoint and live until close, and the source covers every whole item.
+    unsafe {
+        let stream = if native {
+            fl::fmemopen(backing.as_mut_ptr().cast(), capacity, mode.as_ptr())
+        } else {
+            fmemopen(backing.as_mut_ptr().cast(), capacity, mode.as_ptr()).cast()
+        };
+        assert!(!stream.is_null());
+        if buffer != 0 {
+            let rc = if native {
+                fl::setvbuf(stream, storage.as_mut_ptr().cast(), libc::_IOFBF, buffer)
+            } else {
+                setvbuf(
+                    stream.cast(),
+                    storage.as_mut_ptr().cast(),
+                    libc::_IOFBF,
+                    buffer,
+                )
+            };
+            assert_eq!(rc, 0);
+        }
+        if !matches!(start, WriteStart::Fresh) {
+            let byte = i32::from(b'!');
+            let rc = if native {
+                fl::fputc(byte, stream)
+            } else {
+                libc::fputc(byte, stream.cast())
+            };
+            assert_eq!(rc, byte);
+        }
+        if matches!(start, WriteStart::Flushed) {
+            let rc = if native {
+                fl::fflush(stream)
+            } else {
+                fflush(stream.cast())
+            };
+            assert_eq!(rc, 0);
+        } else if matches!(start, WriteStart::Repositioned) {
+            let rc = if native {
+                fl::fseek(stream, 0, libc::SEEK_SET)
+            } else {
+                fseek(stream.cast(), 0, libc::SEEK_SET)
+            };
+            assert_eq!(rc, 0);
+        }
+        let errno = if native {
+            frankenlibc_abi::errno_abi::__errno_location()
+        } else {
+            libc::__errno_location()
+        };
+        *errno = 0x5eed;
+        let elements = if native {
+            fl::fwrite(data.as_ptr().cast(), size, requested / size, stream)
+        } else {
+            fwrite(data.as_ptr().cast(), size, requested / size, stream.cast())
+        };
+        let write_errno = *errno;
+        let position = if native {
+            fl::ftell(stream)
+        } else {
+            ftell(stream.cast())
+        };
+        let error = if native {
+            fl::ferror(stream)
+        } else {
+            ferror(stream.cast())
+        } != 0;
+        let immediate = backing.clone();
+        *errno = 0x5eed;
+        let flush = if native {
+            fl::fflush(stream)
+        } else {
+            fflush(stream.cast())
+        };
+        let flush_errno = *errno;
+        let close = if native {
+            fl::fclose(stream)
+        } else {
+            fclose(stream.cast())
+        };
+        FixedWriteObservation {
+            elements,
+            write_errno,
+            position,
+            error,
+            immediate,
+            flush,
+            flush_errno,
+            flushed: backing,
+            close,
+        }
+    }
+}
+
+#[test]
+fn fmemopen_bulk_write_reports_complete_elements_at_buffer_boundaries() {
+    for (capacity, buffer, size, requested, append) in [
+        (4, 8, 1, 6, false),
+        (4, 8, 3, 6, false),
+        (4, 8, 2, 20, false),
+        (4, 127, 4, 132, false),
+        (4, 128, 4, 128, false),
+        (4, 128, 4, 124, false),
+        (10, 256, 2, 260, true),
+        (96, 8, 3, 12, true),
+        (10, 8, 3, 18, false),
+        (384, 128, 4, 300, false),
+        (4, 0, 3, 6, false),
+        (4, 0, 4, 8192, false),
+    ] {
+        for start in [
+            WriteStart::Fresh,
+            WriteStart::Primed,
+            WriteStart::Flushed,
+            WriteStart::Repositioned,
+        ] {
+            let host = fixed_bulk_write(false, start, capacity, buffer, size, requested, append);
+            if capacity == 4 && buffer == 8 && size == 3 && matches!(start, WriteStart::Fresh) {
+                assert_eq!((host.elements, host.position, host.error), (1, 4, true));
+                assert_eq!(host.immediate, b"abc\0");
+            }
+            let own = fixed_bulk_write(true, start, capacity, buffer, size, requested, append);
+            assert_eq!(
+                own, host,
+                "{start:?}, destination {capacity}, setvbuf {buffer}, element {size}, request {requested}, append {append}"
+            );
+        }
+    }
+    // With room only for a terminator the backend accepts no byte and sets ENOSPC.
+    let host = fixed_bulk_write(false, WriteStart::Fresh, 1, 8, 2, 6, false);
+    assert_eq!(
+        (host.elements, host.write_errno, host.error),
+        (0, libc::ENOSPC, true)
+    );
+    assert_eq!(
+        fixed_bulk_write(true, WriteStart::Fresh, 1, 8, 2, 6, false),
+        host
+    );
+}
+
+#[test]
+fn fmemopen_direct_write_preserves_an_overlapping_source() {
+    let mut backing = *b"abcdefghijklmnop";
+    let mut write_buffer = [0i8; 8];
+    // SAFETY: the complete source and destination are in the caller's live
+    // fmemopen backing. Reading bytes 0..8 must finish before overwriting the
+    // overlapping destination at 4..12.
+    unsafe {
+        let file = fl::fmemopen(backing.as_mut_ptr().cast(), backing.len(), c"r+".as_ptr());
+        assert!(!file.is_null());
+        assert_eq!(
+            fl::setvbuf(
+                file,
+                write_buffer.as_mut_ptr(),
+                libc::_IOFBF,
+                write_buffer.len()
+            ),
+            0
+        );
+        assert_eq!(fl::fseek(file, 4, libc::SEEK_SET), 0);
+        assert_eq!(fl::fwrite(backing.as_ptr().cast(), 2, 4, file), 4);
+        assert_eq!(fl::ftell(file), 12);
+        assert_eq!(fl::fclose(file), 0);
+    }
+    assert_eq!(&backing, b"abcdabcdefghmnop");
+}

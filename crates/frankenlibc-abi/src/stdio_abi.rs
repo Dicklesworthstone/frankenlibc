@@ -5037,9 +5037,19 @@ fn write_memstream_chunk(stream: &mut StdioStream, bytes: &[u8]) -> usize {
 // that choice on the strict/bootstrap path as well as the membrane path.
 unsafe fn write_bytes_without_runtime_policy(
     id: usize,
+    stream: *mut c_void,
+    bytes: &[u8],
+    caller: usize,
+) -> usize {
+    unsafe { write_bytes_with_cookie_writer(id, stream, bytes, caller, cookie_buffer_write) }
+}
+
+unsafe fn write_bytes_with_cookie_writer(
+    id: usize,
     _stream: *mut c_void,
     bytes: &[u8],
     caller: usize,
+    cookie_write: unsafe fn(usize, &mut StreamGuard<'_>, &[u8]) -> usize,
 ) -> usize {
     if bytes.is_empty() {
         return 0;
@@ -5063,7 +5073,7 @@ unsafe fn write_bytes_without_runtime_policy(
             }
             let _ = stream_obj.set_orientation(-1);
         }
-        return unsafe { cookie_buffer_write(id, &mut stream_obj, bytes) };
+        return unsafe { cookie_write(id, &mut stream_obj, bytes) };
     }
 
     // RESOLVED (bd-h0n1mf, was PERF bd-hqo6b6): the write path now resolves the per-stream
@@ -8274,7 +8284,8 @@ pub(crate) unsafe fn fwrite_unlocked_for_caller(
     let id = canonical_stream_id(stream);
 
     if !hardened {
-        let written = unsafe { write_bytes_without_runtime_policy(id, stream, src, caller) };
+        let written =
+            unsafe { write_bytes_with_cookie_writer(id, stream, src, caller, cookie_fwrite) };
         return written.checked_div(size).unwrap_or(0);
     }
 
@@ -8305,7 +8316,7 @@ pub(crate) unsafe fn fwrite_unlocked_for_caller(
             }
             let _ = s.set_orientation(-1);
         }
-        let written_total = unsafe { cookie_buffer_write(id, &mut s, src) };
+        let written_total = unsafe { cookie_fwrite(id, &mut s, src) };
         let adverse = written_total < total;
         let complete_items = written_total.checked_div(size).unwrap_or(0);
         runtime_policy::observe(
@@ -8634,6 +8645,9 @@ pub unsafe extern "C-unwind" fn fseek(stream: *mut c_void, offset: c_long, whenc
 
         let _ = s.prepare_seek();
         s.set_offset(cookie_off);
+        if let Some(memory) = fixed_mem_cookie(id) {
+            memory.write_window_open.store(false, Ordering::Relaxed);
+        }
         if let Some(cursor) = fast_fixed_mem_read(id) {
             cursor.set_eof(false);
         }
@@ -9357,6 +9371,7 @@ pub unsafe extern "C-unwind" fn setvbuf(
                 // still synchronize their position and drop prefetched input.
                 if !_buf.is_null() || matches!(buf_mode, BufMode::None) {
                     flush_fixed_mem_input(id, &mut s);
+                    memory.write_window_open.store(false, Ordering::Relaxed);
                 }
                 let prefetch = if matches!(buf_mode, BufMode::None) {
                     1
@@ -20877,6 +20892,7 @@ struct FixedMemCookie {
     owner_tls: AtomicUsize,
     read_capacity: AtomicUsize,
     readable: AtomicBool,
+    write_window_open: AtomicBool,
 }
 
 // SAFETY: `inner` is accessed exclusively either while `!is_multi_threaded()`
@@ -21203,7 +21219,7 @@ unsafe fn write_fixed_mem_output(inner: &mut FixedMemCookieInner, src: &[u8]) ->
             }
         }
     });
-    if written < src.len() {
+    if written == 0 && !src.is_empty() {
         unsafe { set_abi_errno(errno::ENOSPC) };
     }
     written as isize
@@ -21482,6 +21498,9 @@ unsafe fn cookie_buffer_write(id: usize, stream: &mut StreamGuard<'_>, bytes: &[
         unsafe { set_abi_errno(errno::EBADF) };
         return 0;
     };
+    if let Some(memory) = &fixed_memory {
+        memory.write_window_open.store(true, Ordering::Relaxed);
+    }
     let flush_needed = result.flush_needed;
     let flushed_from_buffer = result.flushed_from_buffer;
     if !flush_needed {
@@ -21541,6 +21560,87 @@ unsafe fn cookie_buffer_write(id: usize, stream: &mut StreamGuard<'_>, bytes: &[
     current
 }
 
+/// GNU starts a fully buffered FILE with an empty put area. Once open, a
+/// bulk write first fills its remaining space. Only after that flush succeeds
+/// can direct blocks reach the fixed destination, followed by a buffered tail.
+unsafe fn cookie_fwrite(id: usize, stream: &mut StreamGuard<'_>, bytes: &[u8]) -> usize {
+    let Some(memory) = fixed_mem_cookie(id) else {
+        return unsafe { cookie_buffer_write(id, stream, bytes) };
+    };
+    if stream.buf_mode() != BufMode::Full || !stream.is_writable() {
+        return unsafe { cookie_buffer_write(id, stream, bytes) };
+    }
+    let capacity = stream.buffer_capacity();
+    let prefix = if stream.last_was_write() && memory.write_window_open.load(Ordering::Relaxed) {
+        bytes.len().min(capacity - stream.pending_flush().len())
+    } else {
+        0
+    };
+    if prefix != 0 {
+        // Exactly enough room remains. Filling it does not invoke the sink.
+        unsafe { cookie_buffer_write(id, stream, &bytes[..prefix]) };
+    }
+    if prefix == bytes.len() || !unsafe { flush_cookie_stream(id, stream) } {
+        // Even when that flush fails, fwrite accepted this call's prefix
+        // into the buffer. Its public entrypoint counts complete elements.
+        return prefix;
+    }
+    let remaining = &bytes[prefix..];
+    let direct = if capacity < 128 {
+        remaining.len()
+    } else {
+        remaining.len() - remaining.len() % capacity
+    };
+    if direct != 0 {
+        // Select write direction even when every byte goes directly to the
+        // backend or the fixed destination accepts no bytes.
+        let _ = stream.buffer_write(&[]);
+        memory.write_window_open.store(true, Ordering::Relaxed);
+        let Some(mut inner) = memory.try_lock_inner() else {
+            stream.set_error();
+            unsafe { set_abi_errno(errno::EAGAIN) };
+            return prefix;
+        };
+        let mut block = &remaining[..direct];
+        let mut snapshot = Vec::new();
+        if fixed_mem_output_overlaps(&inner, stream.is_appending(), block) {
+            if snapshot.try_reserve_exact(direct).is_err() {
+                stream.set_error();
+                unsafe { set_abi_errno(errno::ENOMEM) };
+                return prefix;
+            }
+            snapshot.extend_from_slice(block);
+            block = &snapshot;
+        }
+        // SAFETY: the source is readable and separate from the destination,
+        // and the private fixed-memory backend cannot reenter the FILE.
+        let written = unsafe { write_fixed_mem_output(&mut inner, block) } as usize;
+        stream.set_offset(inner.cursor.position() as i64);
+        if written < direct {
+            stream.set_error();
+            return prefix + written;
+        }
+    }
+    let tail = &remaining[direct..];
+    if tail.is_empty() {
+        return bytes.len();
+    }
+    prefix + direct + unsafe { cookie_buffer_write(id, stream, tail) }
+}
+
+fn fixed_mem_output_overlaps(inner: &FixedMemCookieInner, append: bool, bytes: &[u8]) -> bool {
+    let start = bytes.as_ptr() as usize;
+    let destination = inner.borrowed.saturating_add(if append {
+        inner.cursor.content_end()
+    } else {
+        inner.cursor.position()
+    });
+    // Include the trailing NUL which fmemopen can append after the payload.
+    inner.owned.is_none()
+        && start < destination.saturating_add(bytes.len()).saturating_add(1)
+        && destination < start.saturating_add(bytes.len())
+}
+
 /// Flush pending cookie output through its callback.
 unsafe fn flush_cookie_stream(id: usize, stream: &mut StreamGuard<'_>) -> bool {
     let pending = stream.pending_flush();
@@ -21556,18 +21656,8 @@ unsafe fn flush_cookie_stream(id: usize, stream: &mut StreamGuard<'_>) -> bool {
     let memory = fixed_mem_cookie(id);
     let direct = memory.as_ref().and_then(|memory| {
         let mut inner = memory.try_lock_inner()?;
-        let start = pending.as_ptr() as usize;
-        let destination = inner.borrowed.saturating_add(if stream.is_appending() {
-            inner.cursor.content_end()
-        } else {
-            inner.cursor.position()
-        });
-        // Caller-supplied setvbuf storage may overlap this write, including
-        // its trailing NUL. Preserve such output with a stable snapshot.
-        if inner.owned.is_none()
-            && start < destination.saturating_add(expected).saturating_add(1)
-            && destination < start.saturating_add(expected)
-        {
+        // Caller-supplied setvbuf storage may overlap the destination.
+        if fixed_mem_output_overlaps(&inner, stream.is_appending(), pending) {
             return None;
         }
         // SAFETY: fixed-memory output runs no user code, both locks are held
@@ -22320,6 +22410,7 @@ pub unsafe extern "C" fn fmemopen(
         inner.owned = owned.take();
         *mem_mut.owner_tls.get_mut() = tls_anchor;
         *mem_mut.st_busy.get_mut() = 0;
+        *mem_mut.write_window_open.get_mut() = false;
         *mem_mut.read_capacity.get_mut() = 8192;
         *mem_mut.readable.get_mut() = open_flags.readable;
         *cell_mut.slow_touched.get_mut() = false;
@@ -22355,6 +22446,7 @@ pub unsafe extern "C" fn fmemopen(
             st_busy: std::sync::atomic::AtomicU8::new(0),
             mt_lock: parking_lot::Mutex::new(()),
             owner_tls: AtomicUsize::new(tls_anchor),
+            write_window_open: AtomicBool::new(false),
             read_capacity: AtomicUsize::new(8192),
             readable: AtomicBool::new(open_flags.readable),
         });
