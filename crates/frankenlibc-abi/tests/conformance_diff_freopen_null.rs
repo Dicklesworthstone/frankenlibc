@@ -40,6 +40,7 @@ mod g {
             mode: *const c_char,
             stream: *mut c_void,
         ) -> *mut c_void;
+        pub fn fwrite(data: *const c_void, size: usize, count: usize, fp: *mut c_void) -> usize;
         pub fn fputs(s: *const c_char, f: *mut c_void) -> c_int;
         pub fn fgets(buf: *mut c_char, n: c_int, f: *mut c_void) -> *mut c_char;
         pub fn fflush(f: *mut c_void) -> c_int;
@@ -214,6 +215,8 @@ fn freopen_null_does_not_truncate_matches_glibc() {
 mod blocking_reopen {
     use super::g as host;
     use super::*;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::FileExt;
     use std::time::{Duration, Instant};
 
     #[derive(Clone, Copy)]
@@ -226,6 +229,7 @@ mod blocking_reopen {
         fileno: unsafe extern "C-unwind" fn(*mut c_void) -> c_int,
         get: unsafe extern "C-unwind" fn(*mut c_void) -> c_int,
         put: unsafe extern "C-unwind" fn(c_int, *mut c_void) -> c_int,
+        write: unsafe extern "C-unwind" fn(*const c_void, usize, usize, *mut c_void) -> usize,
         setvbuf: unsafe extern "C-unwind" fn(*mut c_void, *mut c_char, c_int, usize) -> c_int,
     }
 
@@ -241,6 +245,9 @@ mod blocking_reopen {
                     .args(["--exact", test, "--nocapture", "--test-threads=1"])
                     .env(CHILD, provider)
                     .env("FRANKENLIBC_MODE", mode)
+                    // A private GNU malloc arena can reserve address space
+                    // before the bounded-memory case installs its limit.
+                    .env("GLIBC_TUNABLES", "glibc.malloc.arena_max=1")
                     .env_remove("LD_PRELOAD")
                     .env_remove("LD_AUDIT")
                     .output()
@@ -267,6 +274,7 @@ mod blocking_reopen {
                 fileno: fl::fileno,
                 get: fl::fgetc,
                 put: fl::fputc,
+                write: fl::fwrite,
                 setvbuf: fl::setvbuf,
             },
             "glibc" => Api {
@@ -277,6 +285,7 @@ mod blocking_reopen {
                 fileno: host::fileno,
                 get: host::fgetc,
                 put: host::fputc,
+                write: host::fwrite,
                 setvbuf: host::setvbuf,
             },
             other => panic!("unexpected provider {other}"),
@@ -315,6 +324,70 @@ mod blocking_reopen {
             assert!(!other.is_null(), "unrelated fopen must remain usable");
             assert_eq!((api.close)(other), 0);
         }
+    }
+
+    #[test]
+    fn large_buffer_flushes_on_reopen_under_memory_pressure() {
+        isolated(
+            "blocking_reopen::large_buffer_flushes_on_reopen_under_memory_pressure",
+            |api| {
+                const LENGTH: usize = 8 * 1024 * 1024;
+                let mut storage = vec![0u8; LENGTH + 64];
+                let payload = vec![b'Z'; LENGTH];
+                // SAFETY: both caller allocations outlive the stdio calls.
+                // A duplicate descriptor keeps the original file readable
+                // after freopen redirects the FILE to a fresh destination.
+                unsafe {
+                    let fd = libc::memfd_create(c"freopen-output".as_ptr(), libc::MFD_CLOEXEC);
+                    assert!(fd >= 0);
+                    let observer = libc::dup(fd);
+                    assert!(observer >= 0);
+                    let original_file = std::fs::File::from_raw_fd(observer);
+                    let fp = (api.fdopen)(fd, c"w".as_ptr());
+                    assert!(!fp.is_null());
+                    assert_eq!(
+                        (api.setvbuf)(fp, storage.as_mut_ptr().cast(), libc::_IOFBF, storage.len()),
+                        0
+                    );
+                    // Prime the write window to avoid GNU's initial direct write.
+                    assert_eq!((api.put)(i32::from(b'A'), fp), i32::from(b'A'));
+                    assert_eq!(
+                        (api.write)(payload.as_ptr().cast(), 1, payload.len(), fp),
+                        payload.len()
+                    );
+                    assert_eq!(original_file.metadata().unwrap().len(), 0);
+
+                    let mut original: libc::rlimit = std::mem::zeroed();
+                    assert_eq!(libc::getrlimit(libc::RLIMIT_AS, &mut original), 0);
+                    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+                    let pages = statm
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap();
+                    let page_size = libc::sysconf(libc::_SC_PAGESIZE);
+                    assert!(page_size > 0);
+                    let limited = libc::rlimit {
+                        rlim_cur: (pages * page_size as u64 + 512 * 1024).min(original.rlim_cur),
+                        rlim_max: original.rlim_max,
+                    };
+                    assert_eq!(libc::setrlimit(libc::RLIMIT_AS, &limited), 0);
+                    let result = (api.reopen)(c"/dev/null".as_ptr(), c"w".as_ptr(), fp);
+                    let restored = libc::setrlimit(libc::RLIMIT_AS, &original);
+                    assert_eq!(restored, 0);
+                    assert_eq!(result, fp);
+                    assert_eq!((api.fileno)(result), fd);
+                    assert_eq!((api.close)(result), 0);
+                    assert_eq!(original_file.metadata().unwrap().len(), LENGTH as u64 + 1);
+                    original_file
+                        .read_exact_at(&mut storage[..LENGTH + 1], 0)
+                        .unwrap();
+                    assert_eq!(storage[0], b'A');
+                    assert!(storage[1..=LENGTH].iter().all(|&b| b == b'Z'));
+                }
+            },
+        );
     }
 
     #[test]

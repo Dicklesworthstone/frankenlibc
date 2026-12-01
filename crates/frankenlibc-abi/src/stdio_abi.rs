@@ -32,7 +32,6 @@ use crate::locale_abi::NumericLocale;
 use crate::malloc_abi::{free, known_remaining, malloc};
 use crate::runtime_policy;
 use crate::string_abi::known_remaining_for_write;
-use crate::unistd_abi::sys_write_fd;
 use crate::util::{ArtifactHashMap, artifact_hash_map};
 
 type HostFcloseFn = unsafe extern "C-unwind" fn(*mut c_void) -> c_int;
@@ -19420,32 +19419,13 @@ pub unsafe extern "C-unwind" fn freopen(
             }
             crate::wchar_abi::unregister_open_wmemstream(id);
         }
-        // freopen bypasses the ordinary flush helper while replacing the
-        // registry entry. Drain wide output before detaching its source batch;
-        // zero caller keeps this internal reopen phase non-cancelling.
-        if old.fd() >= 0 {
-            // SAFETY: the reopen operation exclusively holds the old stream.
-            let _ = unsafe { flush_wide_stream_for_caller(old, 0) };
-        }
-        let pending = old.prepare_close();
         let old_fd = old.fd();
-        if !pending.is_empty() && old_fd >= 0 {
-            let mut written = 0usize;
-            while written < pending.len() {
-                let rc = unsafe {
-                    sys_write_fd(
-                        old_fd,
-                        pending[written..].as_ptr().cast(),
-                        pending.len() - written,
-                    )
-                };
-                if rc <= 0 {
-                    break;
-                }
-                written += rc as usize;
-            }
-        }
         if old_fd >= 0 {
+            // The detached stream cell owns its pending buffers until this
+            // flush returns. Drain them in place before releasing setvbuf
+            // storage, even when no memory remains for a second copy.
+            // SAFETY: the reopen operation exclusively holds the old stream.
+            let _ = unsafe { flush_stream_for_caller(old, 0) };
             // Retain every descriptor number until its replacement is open,
             // not just 0/1/2 and NULL-path reopens. Closing first can make the
             // new open select a lower free descriptor, changing fileno(FILE).
@@ -19453,6 +19433,7 @@ pub unsafe extern "C-unwind" fn freopen(
             // concurrent popen child cannot inherit an untracked pipe end.
             target_fd = old_fd;
         }
+        old.release_borrowed_buffer();
         true
     } else {
         false
