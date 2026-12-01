@@ -265,6 +265,9 @@ pub struct StaticTlsModule {
     pub memsz: usize,
     /// Required power-of-two alignment (0 is normalized to 1).
     pub align: usize,
+    /// Address of the first TLS byte modulo the segment alignment (ELF p_vaddr % p_align).
+    /// This also applies to modules containing only zero-initialized storage.
+    pub first_byte_offset: usize,
 }
 
 /// Resolved TP-relative placement for a single static TLS module.
@@ -370,7 +373,7 @@ impl StaticTlsLayout {
                 return Err(EINVAL);
             }
             let align = module.align.max(1);
-            if !align.is_power_of_two() {
+            if !align.is_power_of_two() || module.first_byte_offset >= align {
                 return Err(EINVAL);
             }
             if align > max_align {
@@ -381,12 +384,14 @@ impl StaticTlsLayout {
         match variant {
             TlsVariant::Variant2X86_64 => {
                 // Variant II: module k occupies [tp - off_k, tp - off_k + memsz_k)
-                // where off_k = align_up(off_{k-1} + memsz_k, align_k).
+                // Choose the smallest distance whose negation has the ELF residue.
                 let mut cursor = 0usize;
                 for (idx, module) in modules.iter().enumerate() {
                     let align = module.align.max(1);
                     let needed = cursor.checked_add(module.memsz).ok_or(ENOMEM)?;
-                    let off = align_up_checked(needed, align).ok_or(ENOMEM)?;
+                    let padding =
+                        module.first_byte_offset.wrapping_neg().wrapping_sub(needed) & (align - 1);
+                    let off = needed.checked_add(padding).ok_or(ENOMEM)?;
                     if off > isize::MAX as usize {
                         return Err(ENOMEM);
                     }
@@ -422,7 +427,8 @@ impl StaticTlsLayout {
                 let mut cursor = TCB_HEAD_SIZE_AARCH64;
                 for (idx, module) in modules.iter().enumerate() {
                     let align = module.align.max(1);
-                    let off = align_up_checked(cursor, align).ok_or(ENOMEM)?;
+                    let padding = module.first_byte_offset.wrapping_sub(cursor) & (align - 1);
+                    let off = cursor.checked_add(padding).ok_or(ENOMEM)?;
                     if off > isize::MAX as usize {
                         return Err(ENOMEM);
                     }
@@ -657,7 +663,7 @@ impl ThreadDtv {
             return Err(EINVAL);
         }
         let align = module.align.max(1);
-        if !align.is_power_of_two() {
+        if !align.is_power_of_two() || module.first_byte_offset >= align {
             return Err(EINVAL);
         }
         let mut dtv = unsafe { *dtv_slot };
@@ -677,7 +683,9 @@ impl ThreadDtv {
         }
 
         let meta_size = core::mem::size_of::<DynamicTlsBlockMeta>();
-        let data_offset = align_up_checked(meta_size, align).ok_or(ENOMEM)?;
+        let data_offset = align_up_checked(meta_size, align)
+            .and_then(|n| n.checked_add(module.first_byte_offset))
+            .ok_or(ENOMEM)?;
         let map_extra = align.saturating_sub(GUARD_PAGE_SIZE);
         let raw_len = data_offset
             .checked_add(module.memsz.max(1))
@@ -697,12 +705,14 @@ impl ThreadDtv {
         if base.is_null() {
             return Err(ENOMEM);
         }
-        let min_data = (base as usize).checked_add(meta_size).ok_or(ENOMEM)?;
-        let data_addr = align_up_checked(min_data, align).ok_or(ENOMEM)?;
-        if data_addr + module.memsz > base as usize + raw_len {
-            let _ = unsafe { syscall::sys_munmap(base, raw_len) };
-            return Err(ENOMEM);
-        }
+        // The mapping includes space for both the alignment padding and the
+        // ELF residue. The image can start after the aligned base.
+        let data_addr = align_up_checked(base as usize + meta_size, align)
+            .and_then(|n| n.checked_add(module.first_byte_offset))
+            .ok_or_else(|| {
+                let _ = unsafe { syscall::sys_munmap(base, raw_len) };
+                ENOMEM
+            })?;
         let meta_ptr = base.cast::<DynamicTlsBlockMeta>();
         unsafe {
             meta_ptr.write(DynamicTlsBlockMeta {
@@ -3595,6 +3605,7 @@ mod tests {
                 filesz: img1.len(),
                 memsz: 12,
                 align: 16,
+                first_byte_offset: 0,
             },
             StaticTlsModule {
                 modid: 2,
@@ -3602,6 +3613,7 @@ mod tests {
                 filesz: img2.len(),
                 memsz: 20,
                 align: 32,
+                first_byte_offset: 0,
             },
             StaticTlsModule {
                 modid: 3,
@@ -3609,6 +3621,7 @@ mod tests {
                 filesz: 0,
                 memsz: 7,
                 align: 1,
+                first_byte_offset: 0,
             },
             StaticTlsModule {
                 modid: 4,
@@ -3616,6 +3629,7 @@ mod tests {
                 filesz: img3.len(),
                 memsz: 17,
                 align: 4096,
+                first_byte_offset: 0,
             },
         ];
 
@@ -3667,6 +3681,7 @@ mod tests {
                 filesz: img1.len(),
                 memsz: 12,
                 align: 16,
+                first_byte_offset: 0,
             },
             StaticTlsModule {
                 modid: 2,
@@ -3674,6 +3689,7 @@ mod tests {
                 filesz: img2.len(),
                 memsz: 20,
                 align: 32,
+                first_byte_offset: 0,
             },
             StaticTlsModule {
                 modid: 3,
@@ -3681,6 +3697,7 @@ mod tests {
                 filesz: 0,
                 memsz: 9,
                 align: 4096,
+                first_byte_offset: 0,
             },
         ];
 
@@ -3709,6 +3726,41 @@ mod tests {
     }
 
     #[test]
+    fn static_tls_first_byte_offsets_include_tbss_and_do_not_overlap() {
+        let module = StaticTlsModule {
+            modid: 1,
+            image: core::ptr::null(),
+            filesz: 0,
+            memsz: 13,
+            align: 32,
+            first_byte_offset: 7,
+        };
+        let modules = [module, StaticTlsModule { modid: 2, ..module }];
+        for (variant, expected) in [
+            (TlsVariant::Variant2X86_64, [-25, -57]),
+            (TlsVariant::Variant1Aarch64, [39, 71]),
+        ] {
+            let layout = StaticTlsLayout::compute(variant, &modules).unwrap();
+            assert_eq!(layout.placements()[0].tp_offset, expected[0]);
+            assert_eq!(layout.placements()[1].tp_offset, expected[1]);
+            assert_eq!(
+                StaticTlsLayout::compute(
+                    variant,
+                    &[StaticTlsModule {
+                        first_byte_offset: 32,
+                        ..module
+                    }],
+                ),
+                Err(22)
+            );
+            assert_eq!(
+                StaticTlsLayout::compute(variant, &[module; MAX_STATIC_TLS_MODULES + 1]),
+                Err(12)
+            );
+        }
+    }
+
+    #[test]
     fn static_tls_layout_rejects_invalid_modules() {
         let img = [1u8; 8];
         // filesz > memsz
@@ -3721,6 +3773,7 @@ mod tests {
                     filesz: 8,
                     memsz: 4,
                     align: 8,
+                    first_byte_offset: 0,
                 }],
             ),
             Err(22)
@@ -3735,10 +3788,84 @@ mod tests {
                     filesz: 4,
                     memsz: 8,
                     align: 24,
+                    first_byte_offset: 0,
                 }],
             ),
             Err(22)
         );
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn standalone_tls_is_installed_in_cloned_workers() {
+        unsafe extern "C" fn write_tls(expected_tp: usize) -> usize {
+            let tp: usize;
+            #[cfg(target_arch = "x86_64")]
+            let dtv_offset = {
+                unsafe {
+                    core::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, readonly, preserves_flags))
+                };
+                8
+            };
+            #[cfg(target_arch = "aarch64")]
+            let dtv_offset = {
+                unsafe {
+                    core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nostack, nomem, preserves_flags))
+                };
+                0
+            };
+            if tp != expected_tp {
+                return 0;
+            }
+            // SAFETY: the creator installed this TCB and module 1 is live until join.
+            let dtv = unsafe { *((tp + dtv_offset) as *const *const DtvEntry) };
+            let slot = unsafe { (*dtv.add(1)).val } as *mut u8;
+            if slot as usize % 256 != 216 || unsafe { slot.read() } != 0 {
+                return 0;
+            }
+            unsafe { slot.write(91) };
+            1
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let variant = TlsVariant::Variant2X86_64;
+        #[cfg(target_arch = "aarch64")]
+        let variant = TlsVariant::Variant1Aarch64;
+        let module = StaticTlsModule {
+            modid: 1,
+            image: core::ptr::null(),
+            filesz: 0,
+            memsz: 13,
+            align: 256,
+            first_byte_offset: 216,
+        };
+        let page = unsafe { host_page_size() } as usize;
+        let allocate = || unsafe {
+            allocate_standalone_thread_tls(variant, &[module], page, page, 0, 0, 0).unwrap()
+        };
+        // Keep both allocations live before starting either worker. Reuse of an
+        // unmapped address cannot disguise an accidentally shared block.
+        let workers = [allocate(), allocate()];
+        assert_ne!(workers[0].tp, workers[1].tp);
+        for tls in workers {
+            let handle = unsafe {
+                create_thread_with_startup(
+                    write_tls as *const () as usize,
+                    tls.tp,
+                    ThreadStack::Allocated {
+                        size: 128 * 1024,
+                        guard_size: page,
+                        page_size: page,
+                    },
+                    ThreadStartup {
+                        tls: Some(tls),
+                        ..ThreadStartup::default()
+                    },
+                )
+            }
+            .unwrap();
+            assert_eq!(unsafe { join_thread(handle) }, Ok(1));
+        }
     }
 
     #[test]
@@ -3752,6 +3879,7 @@ mod tests {
                 filesz: img_a.len(),
                 memsz: 24,
                 align: 16,
+                first_byte_offset: 5,
             },
             StaticTlsModule {
                 modid: 2,
@@ -3759,6 +3887,7 @@ mod tests {
                 filesz: img_b.len(),
                 memsz: 32,
                 align: 4096,
+                first_byte_offset: 4090,
             },
         ];
         let page_size = unsafe { host_page_size() } as usize;
@@ -3799,7 +3928,7 @@ mod tests {
             // Verify .tdata bytes copied and .tbss bytes zeroed for every static module.
             for (module, placement) in modules.iter().zip(layout.placements().iter()) {
                 let addr = (tls.tp as isize).wrapping_add(placement.tp_offset) as usize;
-                assert_eq!(addr % placement.align, 0);
+                assert_eq!(addr % placement.align, module.first_byte_offset);
                 let slice = unsafe { core::slice::from_raw_parts(addr as *const u8, module.memsz) };
                 let expected = unsafe { core::slice::from_raw_parts(module.image, module.filesz) };
                 assert_eq!(&slice[..module.filesz], expected);
@@ -3814,11 +3943,12 @@ mod tests {
                 image: dyn_img.as_ptr(),
                 filesz: dyn_img.len(),
                 memsz: 40,
-                align: 64,
+                align: 8192,
+                first_byte_offset: 8185,
             };
             let dyn_addr =
                 unsafe { ThreadDtv::resolve_or_allocate_dynamic(dtv_slot, &dyn_mod, 2) }.unwrap();
-            assert_eq!(dyn_addr % 64, 0);
+            assert_eq!(dyn_addr % dyn_mod.align, dyn_mod.first_byte_offset);
             assert_eq!(unsafe { ThreadDtv::generation(*dtv_slot) }, 2);
             assert!(unsafe { ThreadDtv::capacity(*dtv_slot) } >= 19);
             let dyn_slice = unsafe { core::slice::from_raw_parts(dyn_addr as *const u8, 40) };

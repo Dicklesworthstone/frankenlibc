@@ -2737,7 +2737,7 @@ mod native_settls {
     /// `mmap` for `clone(CLONE_SETTLS)` on x86_64 (Variant II) and aarch64
     /// (Variant I) with zero host loader dependency.
     #[allow(unsafe_code)]
-    pub(super) fn allocate() -> Option<OwnedThreadTls> {
+    pub(super) fn allocate() -> Result<OwnedThreadTls, c_int> {
         debug_assert_ne!(CLONE_SETTLS, 0);
         let mut modules = [StaticTlsModule {
             modid: 0,
@@ -2745,31 +2745,34 @@ mod native_settls {
             filesz: 0,
             memsz: 0,
             align: 1,
+            first_byte_offset: 0,
         }; MAX_STATIC_TLS_MODULES];
         let mut count = 0usize;
 
-        let mut push_object_tls = |base: usize, phdrs: &[libc::Elf64_Phdr]| {
-            if count >= MAX_STATIC_TLS_MODULES {
-                return;
-            }
+        let mut push_object_tls = |base: usize, phdrs: &[libc::Elf64_Phdr]| -> Result<(), c_int> {
             for header in phdrs {
                 if header.p_type == libc::PT_TLS && header.p_memsz > 0 {
+                    let slot = modules.get_mut(count).ok_or(libc::EAGAIN)?;
+                    let align = (header.p_align as usize).max(1);
                     let image = if header.p_filesz > 0 {
-                        base.wrapping_add(header.p_vaddr as usize) as *const u8
+                        base.checked_add(header.p_vaddr as usize)
+                            .ok_or(libc::EINVAL)? as *const u8
                     } else {
                         std::ptr::null()
                     };
-                    modules[count] = StaticTlsModule {
+                    *slot = StaticTlsModule {
                         modid: count + 1,
                         image,
                         filesz: header.p_filesz as usize,
                         memsz: header.p_memsz as usize,
-                        align: (header.p_align as usize).max(1),
+                        align,
+                        first_byte_offset: header.p_vaddr as usize % align,
                     };
                     count += 1;
                     break;
                 }
             }
+            Ok(())
         };
 
         let objects = crate::dlfcn_abi::standalone_phdr_objects();
@@ -2794,25 +2797,20 @@ mod native_settls {
             //   1. Main executable (if it has PT_TLS),
             //   2. FrankenLibC's own shared object (libfrankenlibc_replace.so),
             //   3. Any other loaded DSOs carrying PT_TLS.
-            let mut visited = [false; 256];
-            if let Some(first) = objects.first()
-                && first.name == [0]
-            {
-                push_object_tls(first.base, &first.phdrs);
-                visited[0] = true;
+            let main = objects.first().filter(|first| first.name == [0]);
+            if let Some(first) = main {
+                push_object_tls(first.base, &first.phdrs)?;
             }
             if let Some(idx) = self_idx
-                && idx < visited.len()
-                && !visited[idx]
+                && (idx != 0 || main.is_none())
             {
-                push_object_tls(objects[idx].base, &objects[idx].phdrs);
-                visited[idx] = true;
+                push_object_tls(objects[idx].base, &objects[idx].phdrs)?;
             }
             for (idx, obj) in objects.iter().enumerate() {
-                if idx < visited.len() && visited[idx] {
+                if Some(idx) == self_idx || (idx == 0 && main.is_some()) {
                     continue;
                 }
-                push_object_tls(obj.base, &obj.phdrs);
+                push_object_tls(obj.base, &obj.phdrs)?;
             }
         } else {
             let phdr =
@@ -2831,11 +2829,11 @@ mod native_settls {
                     unsafe { std::slice::from_raw_parts(phdr as *const libc::Elf64_Phdr, phnum) };
                 let entry = unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_ENTRY) }
                     as usize;
-                if let Ok(base) =
-                    crate::startup_abi::executable_load_bias(phdr, headers, Some(entry))
-                {
-                    push_object_tls(base, headers);
-                }
+                let base = crate::startup_abi::executable_load_bias(phdr, headers, Some(entry))
+                    .map_err(|_| libc::EINVAL)?;
+                push_object_tls(base, headers)?;
+            } else {
+                return Err(libc::EINVAL);
             }
         }
 
@@ -2880,7 +2878,6 @@ mod native_settls {
                 stack_guard,
                 pointer_guard,
             )
-            .ok()
         }
     }
 }
@@ -3019,11 +3016,18 @@ unsafe fn native_pthread_create(
     // Allocate an independent TCB + static PT_TLS + DTV block for `CLONE_SETTLS`
     // so each native worker gets its own `%fs:0` / `TPIDR_EL0` and persistent
     // `TLS_CACHE`, `CACHED_TID`, `KEY_SLOT_DIR`, and `errno` stay fast and
-    // thread-private. Only fall back to shared-TLS suppression if TCB
-    // allocation is unavailable.
+    // thread-private. Standalone must fail creation if private TLS is
+    // unavailable: arbitrary application TLS cannot be shared by two threads.
     let owned_tls = {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
+            #[cfg(feature = "standalone")]
+            match native_settls::allocate() {
+                Ok(tls) => Some(tls),
+                Err(libc::ENOMEM) => return libc::EAGAIN,
+                Err(error) => return error,
+            }
+            #[cfg(not(feature = "standalone"))]
             native_settls::allocate()
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
