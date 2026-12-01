@@ -11150,6 +11150,10 @@ fn host_tls_get_addr() -> Option<HostTlsGetAddr> {
     Some(unsafe { core::mem::transmute::<usize, HostTlsGetAddr>(addr) })
 }
 
+#[cfg(all(feature = "standalone", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[path = "startup_tls_resolver.rs"]
+mod startup_tls_resolver;
+
 #[cfg(any(feature = "standalone", feature = "conformance-testing"))]
 unsafe fn owned_tls_get_addr(ti: *const TlsIndex) -> *mut c_void {
     if ti.is_null() {
@@ -11164,6 +11168,11 @@ unsafe fn owned_tls_get_addr(ti: *const TlsIndex) -> *mut c_void {
     ) else {
         return std::ptr::null_mut();
     };
+
+    #[cfg(all(feature = "standalone", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    if module <= frankenlibc_core::pthread::thread::MAX_STATIC_TLS_MODULES {
+        return unsafe { startup_tls_resolver::resolve(ti.cast()) };
+    }
     crate::dlfcn_abi::native_tls_address(module, offset)
 }
 

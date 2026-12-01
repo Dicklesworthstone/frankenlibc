@@ -376,7 +376,13 @@ struct PreparedDso {
 }
 
 static NATIVE_DSOS: OnceLock<Mutex<Vec<NativeDso>>> = OnceLock::new();
-static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+// The standalone public __tls_get_addr accepts both startup DTV IDs and
+// native dlopen IDs. Keep these namespaces disjoint, including future loads.
+#[cfg(all(feature = "standalone", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const FIRST_NATIVE_ID: usize = frankenlibc_core::pthread::thread::MAX_STATIC_TLS_MODULES + 1;
+#[cfg(not(all(feature = "standalone", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+const FIRST_NATIVE_ID: usize = 1;
+static NEXT_ID: AtomicUsize = AtomicUsize::new(FIRST_NATIVE_ID);
 
 fn registry() -> &'static Mutex<Vec<NativeDso>> {
     NATIVE_DSOS.get_or_init(|| Mutex::new(Vec::new()))

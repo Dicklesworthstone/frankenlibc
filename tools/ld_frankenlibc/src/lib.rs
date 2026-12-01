@@ -813,6 +813,7 @@ impl LoadedObj {
     }
 
     unsafe fn parse_dynamic(&mut self, phdrs: &[Elf64Phdr]) {
+        tls_handoff::install_resolver(self.base, phdrs);
         if self.dyn_ptr.is_null() {
             return;
         }
