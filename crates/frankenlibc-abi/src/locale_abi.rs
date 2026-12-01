@@ -595,10 +595,40 @@ fn category_file(category: c_int) -> Option<&'static [u8]> {
     })
 }
 
-/// Load one category of locale `name`, as glibc does: with `LOCPATH` set,
-/// only its directories; otherwise the locale archive, then the unpacked
-/// `/usr/lib/locale/<name>/` directory. Each source is tried with the name
-/// as given and with its codeset normalized (`en_US.UTF-8` -> `en_US.utf8`).
+/// Map a validated category from one unpacked locale directory.
+fn directory_category(
+    dir: &[u8],
+    candidate: &[u8],
+    file: &[u8],
+    category: c_int,
+) -> Option<CategoryBlob<'static>> {
+    let total_len = dir.len() + 1 + candidate.len() + 1 + file.len();
+    let mut stack_path = [0u8; 512];
+    let bytes = if total_len <= stack_path.len() {
+        let mut pos = 0;
+        stack_path[pos..pos + dir.len()].copy_from_slice(dir);
+        pos += dir.len();
+        stack_path[pos] = b'/';
+        pos += 1;
+        stack_path[pos..pos + candidate.len()].copy_from_slice(candidate);
+        pos += candidate.len();
+        stack_path[pos] = b'/';
+        pos += 1;
+        stack_path[pos..pos + file.len()].copy_from_slice(file);
+        map_file(&stack_path[..total_len])
+    } else {
+        let mut path = Vec::with_capacity(total_len);
+        path.extend_from_slice(dir);
+        path.push(b'/');
+        path.extend_from_slice(candidate);
+        path.push(b'/');
+        path.extend_from_slice(file);
+        map_file(&path)
+    };
+    CategoryBlob::parse(category as usize, bytes?)
+}
+
+/// Load a named category from the archive or unpacked locale directories.
 fn load_category(category: c_int, name: &[u8]) -> Option<&'static NamedCategory> {
     if name.contains(&b'/') || name == b"." || name == b".." {
         return None;
@@ -624,7 +654,7 @@ fn load_category(category: c_int, name: &[u8]) -> Option<&'static NamedCategory>
     let locpath_bytes: Option<&[u8]> = locpath_os
         .as_deref()
         .map(std::os::unix::ffi::OsStrExt::as_bytes);
-    let system_source = locpath_bytes.is_none();
+    let mut system_source = true;
     let mut blob = None;
     let mut norm_buf = [0u8; 128];
     let norm_heap: Option<Vec<u8>>;
@@ -693,48 +723,24 @@ fn load_category(category: c_int, name: &[u8]) -> Option<&'static NamedCategory>
         }
     }
     if blob.is_none() {
-        let search_dir = |dir: &[u8]| -> Option<CategoryBlob<'static>> {
-            for candidate in candidates.into_iter().flatten() {
-                let total_len = dir.len() + 1 + candidate.len() + 1 + file.len();
-                let mut stack_path = [0u8; 512];
-                let bytes = if total_len <= stack_path.len() {
-                    let mut pos = 0;
-                    stack_path[pos..pos + dir.len()].copy_from_slice(dir);
-                    pos += dir.len();
-                    stack_path[pos] = b'/';
-                    pos += 1;
-                    stack_path[pos..pos + candidate.len()].copy_from_slice(candidate);
-                    pos += candidate.len();
-                    stack_path[pos] = b'/';
-                    pos += 1;
-                    stack_path[pos..pos + file.len()].copy_from_slice(file);
-                    map_file(&stack_path[..total_len])
-                } else {
-                    let mut path = Vec::with_capacity(total_len);
-                    path.extend_from_slice(dir);
-                    path.push(b'/');
-                    path.extend_from_slice(candidate);
-                    path.push(b'/');
-                    path.extend_from_slice(file);
-                    map_file(&path)
-                };
-                if let Some(bytes) = bytes
-                    && let Some(b) = CategoryBlob::parse(category as usize, bytes)
-                {
-                    return Some(b);
-                }
+        // glibc searches all directories for one spelling before trying the
+        // normalized spelling. The system directory is last even with LOCPATH
+        // set; only the packed archive is disabled by an explicit search path.
+        for candidate in candidates.into_iter().flatten() {
+            blob = locpath_bytes.and_then(|paths| {
+                paths
+                    .split(|&b| b == b':')
+                    .filter(|dir| !dir.is_empty())
+                    .find_map(|dir| directory_category(dir, candidate, file, category))
+            });
+            if blob.is_some() {
+                system_source = false;
+                break;
             }
-            None
-        };
-        if let Some(paths) = locpath_bytes {
-            for dir in paths.split(|&b| b == b':').filter(|d| !d.is_empty()) {
-                if let Some(b) = search_dir(dir) {
-                    blob = Some(b);
-                    break;
-                }
+            blob = directory_category(b"/usr/lib/locale", candidate, file, category);
+            if blob.is_some() {
+                break;
             }
-        } else {
-            blob = search_dir(b"/usr/lib/locale");
         }
     }
     let blob = blob?;

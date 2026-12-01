@@ -439,3 +439,67 @@ fn restore_composites_and_construct_masked_objects_like_glibc() {
         );
     }
 }
+
+#[test]
+fn locpath_overlays_individual_system_categories_in_gnu_search_order() {
+    use std::path::Path;
+    const NAME: &str = "locpath_overlays_individual_system_categories_in_gnu_search_order";
+    const CHILD: &str = "FRANKENLIBC_LOCPATH_TEST_RADIX";
+    if let Some(expected) = std::env::var_os(CHILD) {
+        let (actual, reference) = set_both(LC_ALL, c"en_US.UTF-8");
+        assert_eq!(reference.as_deref(), Some("en_US.UTF-8"));
+        assert_eq!(actual, reference);
+        type Info = unsafe extern "C" fn(libc::nl_item) -> *const c_char;
+        use frankenlibc_abi::locale_abi::nl_langinfo;
+        // SAFETY: matching GNU signature and string-valued RADIXCHAR item.
+        unsafe {
+            let host_info: Info = host_fn(c"nl_langinfo", nl_langinfo as *const ());
+            let radix = text(host_info(libc::RADIXCHAR));
+            assert_eq!(radix.as_deref(), expected.to_str());
+            assert_eq!(text(nl_langinfo(libc::RADIXCHAR)), radix);
+        }
+        return;
+    }
+
+    let system = Path::new("/usr/lib/locale");
+    let comma = system.join("de_DE.utf8/LC_NUMERIC");
+    let dot = system.join("en_US.utf8/LC_NUMERIC");
+    if !(comma.exists() && dot.exists()) {
+        eprintln!("SKIP: requires unpacked de_DE.utf8 and en_US.utf8");
+        return;
+    }
+
+    let mut template = std::ffi::CString::new(
+        std::env::temp_dir()
+            .join("fl-locpath-XXXXXX")
+            .as_os_str()
+            .as_encoded_bytes(),
+    )
+    .unwrap()
+    .into_bytes_with_nul();
+    // SAFETY: writable, NUL-terminated template ending in six Xs.
+    let root = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+    assert!(!root.is_null());
+    use std::os::unix::ffi::OsStrExt;
+    let root = Path::new(std::ffi::OsStr::from_bytes(
+        unsafe { CStr::from_ptr(root) }.to_bytes(),
+    ));
+    let first = root.join("first");
+    let second = root.join("second");
+    std::fs::create_dir_all(first.join("en_US.utf8")).unwrap();
+    std::fs::copy(comma, first.join("en_US.utf8/LC_NUMERIC")).unwrap();
+    std::fs::create_dir_all(second.join("en_US.UTF-8")).unwrap();
+    std::fs::copy(dot, second.join("en_US.UTF-8/LC_NUMERIC")).unwrap();
+    // A normalized override can supply just LC_NUMERIC; all other categories
+    // come from the system. An exact spelling in a later directory wins.
+    for (paths, radix) in [(vec![&first], ","), (vec![&first, &second], ".")] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD, radix)
+            .env("LOCPATH", std::env::join_paths(paths).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mixed-source locale with radix {radix}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
