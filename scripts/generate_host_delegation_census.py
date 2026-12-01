@@ -15,13 +15,14 @@ import hashlib
 import json
 import os
 import re
+import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "host_delegation_census.v1"
 BEAD_ID = "bd-smp21.1"
-DETECTOR_VERSION = 27
+DETECTOR_VERSION = 28
 
 PROFILE_INTERPOSE = "interpose-release-linux-x86_64"
 PROFILE_STANDALONE = "standalone-release-linux-x86_64"
@@ -1645,8 +1646,11 @@ def parse_generated_macro_functions(path: Path, text: str) -> list[FunctionInfo]
             delimiter,
             closing_delimiters[delimiter],
         )
+        nss_declarations = (path.name, macro_name) in {
+            ("unistd_abi.rs", "nss_compat_forward"), ("nss_compat.rs", "callbacks"),
+        }
         if end is None:
-            if macro_name in {
+            if nss_declarations or macro_name in {
                 "avx2_dispatch",
                 *math_bulk_macros,
                 *math_helper_macros,
@@ -1668,6 +1672,46 @@ def parse_generated_macro_functions(path: Path, text: str) -> list[FunctionInfo]
         body_start = opening + 1
         body = text[body_start : end - 1]
         body_mask = mask[body_start : end - 1]
+
+        if nss_declarations:
+            # Expand the actual definitions: the public veneer and the private
+            # provider bodies must both contribute their normal Rust call edges.
+            line_no = text.count("\n", 0, body_start) + 1
+            parts = split_top_level(body)
+            definition = definition_bodies.get(macro_name, "")
+            arm = re.fullmatch(r"\{.*?=>\s*\{(.*)\}\s*;?\s*\}", definition, re.DOTALL)
+            if not arm:
+                raise ValueError(f"unsupported {macro_name}! definition at {path}:{line_no}")
+            expansion = arm.group(1)
+            if macro_name == "callbacks":
+                keys = ["set", "end", "next", "name", "database", "layout"]
+            else:
+                keys = ["name", "operation", "args", "errnop", "valid"]
+            if len(parts) != len(keys):
+                raise ValueError(f"unrecognized {macro_name}! declaration at {path}:{line_no}")
+            values = dict(zip(keys, parts))
+            if "args" in values:
+                args = require_match(r"\((.*)\)", values.pop("args"), macro_name, line_no).group(1)
+                parameters = [
+                    require_match(r"([A-Za-z_]\w*)\s*:\s*(.+)", param, macro_name, line_no)
+                    for param in split_top_level(args) if param
+                ]
+                values["valid"] = f"({values['valid']})"
+                values["errnop"] = f"({values['errnop']})"
+                expansion = expansion.replace("$($arg: $ty),*", args).replace(
+                    "$($arg),*", ", ".join(param.group(1) for param in parameters)
+                )
+            for key, value in values.items():
+                expansion = re.sub(rf"\${key}\b", lambda _: value, expansion)
+            if "$" in expansion:
+                raise ValueError(f"unexpanded parameter in {macro_name}! at {path}:{line_no}")
+            for function in parse_functions(path, textwrap.dedent(expansion)):
+                shift = line_no - function.start_line
+                function.start_line = line_no
+                function.body_start_line += shift
+                function.lines = [(n + shift, line) for n, line in function.lines]
+                functions.append(function)
+            continue
 
         if macro_name == "avx2_dispatch":
             declaration = AVX2_DISPATCH_DECL_RE.search(body_mask)
@@ -5843,6 +5887,26 @@ pub extern "C" fn reaches_reexported_libc() -> i32 { native::forwarded_helper() 
         ),
         "full dependency graph did not fail closed on an unresolved local path",
     )
+    # Follow an actual public NSS veneer through its private generated provider.
+    # Changing either declaration must change the graph, including new host edges.
+    abi_sources = root / "crates/frankenlibc-abi/src"
+    veneers = {f.name: f for f in parse_generated_macro_functions(
+        abi_sources / "unistd_abi.rs", (abi_sources / "unistd_abi.rs").read_text()
+    ) if f.name.startswith("_nss_compat_")}
+    private = {f.name: f for f in parse_generated_macro_functions(
+        abi_sources / "nss_compat.rs", (abi_sources / "nss_compat.rs").read_text()
+    )}
+    def body_of(function: FunctionInfo) -> str:
+        return "\n".join(line for _, _, line in function_body_lines(function))
+
+    require(len(veneers) == 15 and all(f.is_exported_abi for f in veneers.values())
+            and all(f"crate::nss_compat::{name.removeprefix('_nss_compat_')}("
+                    in body_of(f) for name, f in veneers.items()),
+            "NSS compat veneers did not retain their typed native targets")
+    require(len(private) == 12 and "validated_call(" in body_of(private["getpwent_r"])
+            and "get(Db::Passwd" in body_of(private["getpwent_r"]),
+            "NSS callback declaration lost its underlying provider calls")
+
     # Macro expansion models must match the actual rpc_abi.rs invocation
     # syntax. A prior census stopped at xdr_i32_prim!(xdr_int, c_int).
     rpc_macro_path = root / "crates/frankenlibc-abi/src/rpc_abi.rs"

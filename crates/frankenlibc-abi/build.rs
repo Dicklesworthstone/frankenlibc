@@ -7,7 +7,7 @@ use std::process::Command;
 
 const HOST_DELEGATION_CENSUS_REL: &str = "tests/conformance/host_delegation_census.v1.json";
 const HOST_DELEGATION_CENSUS_SCHEMA: &str = "host_delegation_census.v1";
-const HOST_DELEGATION_DETECTOR_VERSION: u64 = 27;
+const HOST_DELEGATION_DETECTOR_VERSION: u64 = 28;
 const STANDALONE_CENSUS_PROFILE_X86_64: &str = "standalone-release-linux-x86_64";
 const STANDALONE_REPLACE_CENSUS_PROFILE_X86_64: &str = "standalone-replace-release-linux-x86_64";
 const STANDALONE_REPLACE_CENSUS_PROFILE_AARCH64: &str = "standalone-replace-release-linux-aarch64";

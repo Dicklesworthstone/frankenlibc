@@ -1018,13 +1018,13 @@ unsafe fn get(database: Db, key: Option<Key<'_>>, output: *mut c_void, call: Cal
 
 macro_rules! callbacks {
     ($set:ident, $end:ident, $next:ident, $name:ident, $database:ident, $layout:ty) => {
-        unsafe extern "C" fn $set(stayopen: c_int) -> c_int {
+        pub(crate) unsafe extern "C" fn $set(stayopen: c_int) -> c_int {
             set(Db::$database, stayopen)
         }
-        unsafe extern "C" fn $end() -> c_int {
+        pub(crate) unsafe extern "C" fn $end() -> c_int {
             end(Db::$database)
         }
-        unsafe extern "C" fn $next(
+        pub(crate) unsafe extern "C" fn $next(
             output: *mut $layout,
             buffer: *mut c_char,
             capacity: usize,
@@ -1036,7 +1036,7 @@ macro_rules! callbacks {
             };
             unsafe { get(Db::$database, None, output.cast(), call) }
         }
-        unsafe extern "C" fn $name(
+        pub(crate) unsafe extern "C" fn $name(
             name: *const c_char,
             output: *mut $layout,
             buffer: *mut c_char,
@@ -1081,7 +1081,7 @@ callbacks!(
     libc::spwd
 );
 
-unsafe extern "C" fn getpwuid_r(
+pub(crate) unsafe extern "C" fn getpwuid_r(
     id: libc::uid_t,
     output: *mut libc::passwd,
     buffer: *mut c_char,
@@ -1093,7 +1093,7 @@ unsafe extern "C" fn getpwuid_r(
     };
     unsafe { get(Db::Passwd, Some(Key::Id(id)), output.cast(), call) }
 }
-unsafe extern "C" fn getgrgid_r(
+pub(crate) unsafe extern "C" fn getgrgid_r(
     id: libc::gid_t,
     output: *mut libc::group,
     buffer: *mut c_char,
@@ -1133,7 +1133,7 @@ fn group_reply(
     }
 }
 
-unsafe extern "C" fn initgroups_dyn(
+pub(crate) unsafe extern "C" fn initgroups_dyn(
     user: *const c_char,
     base: libc::gid_t,
     start: *mut c_long,

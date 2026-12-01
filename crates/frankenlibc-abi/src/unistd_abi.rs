@@ -37240,18 +37240,8 @@ pub extern "C" fn _time_to_time64(t: libc::time_t) -> i64 {
 // implementations also serve nsswitch's compat source, so neither route
 // depends on loading a second implementation from libnss_compat.so.2.
 
-fn nss_compat_provider(function: &'static str) -> Option<usize> {
-    let saved_errno = current_abi_errno();
-    let address = crate::nss_module::compat_function(function);
-    // Provider discovery is internal bookkeeping. Preserve the incoming
-    // error state before the callback runs, as the public NSS dispatcher does.
-    // SAFETY: the current thread owns its errno storage.
-    unsafe { set_abi_errno(saved_errno) };
-    address
-}
-
 macro_rules! nss_compat_forward {
-    ($name:ident, $operation:literal, ($($arg:ident: $ty:ty),*), $errnop:expr, $valid:expr) => {
+    ($name:ident, $operation:ident, ($($arg:ident: $ty:ty),*), $errnop:expr, $valid:expr) => {
         #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $name($($arg: $ty),*) -> c_int {
@@ -37262,91 +37252,80 @@ macro_rules! nss_compat_forward {
                 unsafe { nss_set_errnop($errnop, libc::EINVAL) };
                 return NSS_STATUS_UNAVAIL;
             }
-            let Some(address) = nss_compat_provider($operation) else {
-                // An absent provider is UNAVAIL, not a searched-but-missing
-                // account. The caller's nsswitch status action must decide.
-                // SAFETY: the NSS ABI supplies a writable errnop when nonnull.
-                unsafe { nss_set_errnop($errnop, libc::ENOSYS) };
-                return NSS_STATUS_UNAVAIL;
-            };
-            type Callback = unsafe extern "C" fn($($ty),*) -> c_int;
-            // SAFETY: this operation name has the GNU NSS callback signature
-            // written in this invocation. The internal table returns only
-            // hidden provider bodies, independent of ELF symbol preemption.
-            let callback: Callback = unsafe { core::mem::transmute(address) };
-            // SAFETY: caller-owned buffers and cursor arguments retain their
-            // documented NSS lifetime for the entire delegated operation.
-            unsafe { callback($($arg),*) }
+            // The native NSS module table uses this same hidden function.
+            // Direct calls keep the argument types checked and do not perform
+            // symbol discovery or disturb errno before the operation.
+            unsafe { crate::nss_compat::$operation($($arg),*) }
         }
     };
 }
 
 nss_compat_forward!(
     _nss_compat_endgrent,
-    "endgrent",
+    endgrent,
     (),
     std::ptr::null_mut(),
     true
 );
 nss_compat_forward!(
     _nss_compat_endpwent,
-    "endpwent",
+    endpwent,
     (),
     std::ptr::null_mut(),
     true
 );
 nss_compat_forward!(
     _nss_compat_endspent,
-    "endspent",
+    endspent,
     (),
     std::ptr::null_mut(),
     true
 );
-nss_compat_forward!(_nss_compat_setgrent, "setgrent", (stayopen: c_int), std::ptr::null_mut(), true);
-nss_compat_forward!(_nss_compat_setpwent, "setpwent", (stayopen: c_int), std::ptr::null_mut(), true);
-nss_compat_forward!(_nss_compat_setspent, "setspent", (stayopen: c_int), std::ptr::null_mut(), true);
+nss_compat_forward!(_nss_compat_setgrent, setgrent, (stayopen: c_int), std::ptr::null_mut(), true);
+nss_compat_forward!(_nss_compat_setpwent, setpwent, (stayopen: c_int), std::ptr::null_mut(), true);
+nss_compat_forward!(_nss_compat_setspent, setspent, (stayopen: c_int), std::ptr::null_mut(), true);
 nss_compat_forward!(
-    _nss_compat_getgrent_r, "getgrent_r",
+    _nss_compat_getgrent_r, getgrent_r,
     (entry: *mut libc::group, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
     !entry.is_null() && !buffer.is_null() && !errnop.is_null()
 );
 nss_compat_forward!(
-    _nss_compat_getpwent_r, "getpwent_r",
+    _nss_compat_getpwent_r, getpwent_r,
     (entry: *mut libc::passwd, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
     !entry.is_null() && !buffer.is_null() && !errnop.is_null()
 );
 nss_compat_forward!(
-    _nss_compat_getspent_r, "getspent_r",
+    _nss_compat_getspent_r, getspent_r,
     (entry: *mut libc::spwd, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
     !entry.is_null() && !buffer.is_null() && !errnop.is_null()
 );
 nss_compat_forward!(
-    _nss_compat_getgrnam_r, "getgrnam_r",
+    _nss_compat_getgrnam_r, getgrnam_r,
     (name: *const c_char, entry: *mut libc::group, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
     !name.is_null() && !entry.is_null() && !buffer.is_null() && !errnop.is_null()
 );
 nss_compat_forward!(
-    _nss_compat_getpwnam_r, "getpwnam_r",
+    _nss_compat_getpwnam_r, getpwnam_r,
     (name: *const c_char, entry: *mut libc::passwd, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
     !name.is_null() && !entry.is_null() && !buffer.is_null() && !errnop.is_null()
 );
 nss_compat_forward!(
-    _nss_compat_getspnam_r, "getspnam_r",
+    _nss_compat_getspnam_r, getspnam_r,
     (name: *const c_char, entry: *mut libc::spwd, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
     !name.is_null() && !entry.is_null() && !buffer.is_null() && !errnop.is_null()
 );
 nss_compat_forward!(
-    _nss_compat_getgrgid_r, "getgrgid_r",
+    _nss_compat_getgrgid_r, getgrgid_r,
     (gid: libc::gid_t, entry: *mut libc::group, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
     !entry.is_null() && !buffer.is_null() && !errnop.is_null()
 );
 nss_compat_forward!(
-    _nss_compat_getpwuid_r, "getpwuid_r",
+    _nss_compat_getpwuid_r, getpwuid_r,
     (uid: libc::uid_t, entry: *mut libc::passwd, buffer: *mut c_char, length: usize, errnop: *mut c_int), errnop,
     !entry.is_null() && !buffer.is_null() && !errnop.is_null()
 );
 nss_compat_forward!(
-    _nss_compat_initgroups_dyn, "initgroups_dyn",
+    _nss_compat_initgroups_dyn, initgroups_dyn,
     (user: *const c_char, gid: libc::gid_t, start: *mut c_long, size: *mut c_long,
      groupsp: *mut *mut libc::gid_t, limit: c_long, errnop: *mut c_int), errnop,
     !user.is_null() && !start.is_null() && !size.is_null() && !groupsp.is_null() && !errnop.is_null()

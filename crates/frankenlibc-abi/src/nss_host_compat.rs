@@ -9,6 +9,7 @@
 
 use std::ffi::{c_char, c_int, c_void};
 
+#[cfg(not(feature = "standalone"))]
 fn resolve(symbol: &'static str) -> Option<usize> {
     // SAFETY: the canonical errno cell belongs to this calling thread.
     let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
@@ -20,6 +21,12 @@ fn resolve(symbol: &'static str) -> Option<usize> {
     // SAFETY: discovering the host must not alter the callback's input errno.
     unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
     address
+}
+
+// These private callbacks require GNU-owned FILE/action-list/cursor objects.
+#[cfg(feature = "standalone")]
+fn resolve(_symbol: &'static str) -> Option<usize> {
+    None
 }
 
 unsafe fn fail(error: c_int, errnop: *mut c_int) {

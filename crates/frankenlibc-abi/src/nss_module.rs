@@ -473,12 +473,6 @@ pub(crate) fn module_function(service: &[u8], function: &'static str) -> Option<
     (addr != 0).then_some(addr)
 }
 
-/// Resolve an owned compatibility-provider entry point. The exported NSS
-/// veneers and configured service dispatcher share these hidden bodies.
-pub(crate) fn compat_function(function: &'static str) -> Option<usize> {
-    module_function(b"compat", function)
-}
-
 /// Whether the module for `service` has already been loaded (successfully).
 /// Used by `end*ent`, which must not load a module just to close it.
 fn module_loaded(service: &[u8]) -> bool {
