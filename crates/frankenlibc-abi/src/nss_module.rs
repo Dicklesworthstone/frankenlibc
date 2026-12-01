@@ -105,21 +105,11 @@ const INITIAL_SCRATCH: usize = 1024;
 /// Maximum growth for internally owned module scratch buffers.
 const MAX_SCRATCH: usize = 1 << 24;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Fingerprint {
-    len: u64,
-    mtime_sec: i64,
-    mtime_nsec: i64,
-    ino: u64,
-}
-
 const DATABASE_COUNT: usize = 16;
 
 struct ConfigCache {
     path: Vec<u8>,
-    fingerprint: Option<Fingerprint>,
-    /// Whether `fingerprint`/`parsed` describe the current `path` at all.
-    loaded: bool,
+    fingerprint: Option<FilesFingerprint>,
     /// Source lists per database, parsed from the cached image.
     parsed: [Option<Arc<Vec<Service>>>; DATABASE_COUNT],
     /// Whether the image has its own `initgroups:` line.
@@ -138,7 +128,6 @@ struct ConfigCache {
 static CONFIG: Mutex<ConfigCache> = Mutex::new(ConfigCache {
     path: Vec::new(),
     fingerprint: None,
-    loaded: false,
     parsed: [const { None }; DATABASE_COUNT],
     initgroups_explicit: None,
     overrides: [const { None }; DATABASE_COUNT],
@@ -160,8 +149,8 @@ pub(crate) fn configure_lookup(database: &[u8], line: &[u8]) -> Result<(), Confi
     if database == b"hosts" {
         let policy = frankenlibc_core::addrinfo::hosts_policy::HostsPolicy::from_service_line(line)
             .map_err(|_| ConfigureError::InvalidServiceLine)?;
-        with_current_config(|cache, read| {
-            freeze_config(cache, read);
+        with_current_config(|cache| {
+            cache.frozen = true;
             cache.hosts_override = Some(Arc::new(policy));
         });
         return Ok(());
@@ -187,8 +176,8 @@ pub(crate) fn configure_lookup(database: &[u8], line: &[u8]) -> Result<(), Confi
     };
     let services = frankenlibc_core::nss::parse_sources(line)
         .map_err(|_| ConfigureError::InvalidServiceLine)?;
-    with_current_config(|cache, read| {
-        freeze_config(cache, read);
+    with_current_config(|cache| {
+        cache.frozen = true;
         cache.overrides[database_slot(database)] = Some(Arc::new(services));
         // Implicit initgroups follows later group overrides. Shadow's fallback
         // comes from the configuration file, not a runtime passwd override.
@@ -199,19 +188,9 @@ pub(crate) fn configure_lookup(database: &[u8], line: &[u8]) -> Result<(), Confi
     Ok(())
 }
 
-fn freeze_config(cache: &mut ConfigCache, read: fn(&ConfigCache) -> Option<Vec<u8>>) {
-    if !cache.frozen {
-        cache.snapshot = read(cache);
-        cache.frozen = true;
-        cache.parsed = [const { None }; DATABASE_COUNT];
-        cache.initgroups_explicit = None;
-        cache.hosts_parsed = None;
-    }
-}
-
 /// Hosts and accounts share one configuration image and override lifetime.
 pub(crate) fn hosts_policy() -> Arc<frankenlibc_core::addrinfo::hosts_policy::HostsPolicy> {
-    with_current_config(|cache, read| {
+    with_current_config(|cache| {
         if let Some(policy) = cache
             .hosts_override
             .as_ref()
@@ -220,9 +199,11 @@ pub(crate) fn hosts_policy() -> Arc<frankenlibc_core::addrinfo::hosts_policy::Ho
             return Arc::clone(policy);
         }
         let policy = Arc::new(
-            read(cache)
+            cache
+                .snapshot
+                .as_deref()
                 .and_then(|content| {
-                    frankenlibc_core::addrinfo::hosts_policy::HostsPolicy::parse(&content).ok()
+                    frankenlibc_core::addrinfo::hosts_policy::HostsPolicy::parse(content).ok()
                 })
                 .unwrap_or_default(),
         );
@@ -262,7 +243,7 @@ fn config_path() -> Vec<u8> {
         .unwrap_or_else(|| NSSWITCH_PATH.as_bytes().to_vec())
 }
 
-fn fingerprint(path: &[u8]) -> Option<Fingerprint> {
+fn fingerprint(path: &[u8]) -> Option<FilesFingerprint> {
     let mut cpath = path.to_vec();
     cpath.push(0);
     let mut st = MaybeUninit::<libc::stat>::uninit();
@@ -278,12 +259,7 @@ fn fingerprint(path: &[u8]) -> Option<Fingerprint> {
     .ok()?;
     // SAFETY: the syscall succeeded, so the stat buffer is initialized.
     let st = unsafe { st.assume_init() };
-    Some(Fingerprint {
-        len: st.st_size as u64,
-        mtime_sec: st.st_mtime,
-        mtime_nsec: st.st_mtime_nsec,
-        ino: st.st_ino,
-    })
+    FilesFingerprint::from_stat(&st)
 }
 
 /// The configured sources for `database`. nsswitch.conf is re-read and
@@ -291,14 +267,10 @@ fn fingerprint(path: &[u8]) -> Option<Fingerprint> {
 /// runtime override freezes the image. A missing or unreadable file means the
 /// built-in default (`nis nisplus` for publickey and `files` for accounts).
 pub(crate) fn services(database: Database) -> Arc<Vec<Service>> {
-    with_current_config(|cache, read| configured_services(cache, read, database))
+    with_current_config(|cache| configured_services(cache, database))
 }
 
-fn configured_services(
-    cache: &mut ConfigCache,
-    read: fn(&ConfigCache) -> Option<Vec<u8>>,
-    database: Database,
-) -> Arc<Vec<Service>> {
+fn configured_services(cache: &mut ConfigCache, database: Database) -> Arc<Vec<Service>> {
     let slot = database_slot(database);
     if let Some(selected) = &cache.overrides[slot] {
         return Arc::clone(selected);
@@ -306,12 +278,12 @@ fn configured_services(
     if let Some(parsed) = &cache.parsed[slot] {
         return Arc::clone(parsed);
     }
-    let content = read(cache);
+    let content = cache.snapshot.as_deref();
     let fallback = match database {
         Database::Initgroups => {
             // Derive sources and the SUCCESS rule from the same file read,
             // including before a runtime override freezes the image.
-            let explicit = frankenlibc_core::nss::has_database_line(content.as_deref(), database);
+            let explicit = frankenlibc_core::nss::has_database_line(content, database);
             cache.initgroups_explicit = Some(explicit);
             (!explicit).then_some(Database::Group)
         }
@@ -324,10 +296,7 @@ fn configured_services(
         cache.parsed[slot] = Some(Arc::clone(&selected));
         return selected;
     }
-    let parsed = Arc::new(frankenlibc_core::nss::services_for(
-        content.as_deref(),
-        database,
-    ));
+    let parsed = Arc::new(frankenlibc_core::nss::services_for(content, database));
     cache.parsed[slot] = Some(Arc::clone(&parsed));
     parsed
 }
@@ -336,8 +305,8 @@ fn configured_services(
 /// A concurrent override must not combine an old source list with the new
 /// list's explicit/implicit policy.
 pub(crate) fn initgroups_policy() -> (Arc<Vec<Service>>, bool) {
-    with_current_config(|cache, read| {
-        let services = configured_services(cache, read, Database::Initgroups);
+    with_current_config(|cache| {
+        let services = configured_services(cache, Database::Initgroups);
         if cache.overrides[database_slot(Database::Initgroups)].is_some() {
             return (services, true);
         }
@@ -348,30 +317,30 @@ pub(crate) fn initgroups_policy() -> (Arc<Vec<Service>>, bool) {
 }
 
 /// Run `f` on the configuration cache after revalidating it against the
-/// file's current fingerprint. `f` gets a reader for the file image.
-fn with_current_config<R>(
-    f: impl FnOnce(&mut ConfigCache, fn(&ConfigCache) -> Option<Vec<u8>>) -> R,
-) -> R {
+/// file's current fingerprint. All databases parse the same descriptor image.
+fn with_current_config<R>(f: impl FnOnce(&mut ConfigCache) -> R) -> R {
+    use std::os::unix::ffi::OsStrExt;
+
     let path = config_path();
-    let now = fingerprint(&path);
     let mut cache = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-    if !cache.frozen && !(cache.loaded && cache.path == path && cache.fingerprint == now) {
+    if !cache.frozen
+        && !(cache.path == path
+            && cache.fingerprint.is_some()
+            && cache.fingerprint == fingerprint(&path))
+    {
+        let file = std::path::Path::new(std::ffi::OsStr::from_bytes(&path));
+        let (snapshot, fingerprint) = match read_files_snapshot(file) {
+            Ok((bytes, fingerprint)) => (Some(bytes), fingerprint),
+            Err(_) => (None, None),
+        };
         cache.path = path;
-        cache.fingerprint = now;
-        cache.loaded = true;
+        cache.snapshot = snapshot;
+        cache.fingerprint = fingerprint;
         cache.parsed = [const { None }; DATABASE_COUNT];
         cache.initgroups_explicit = None;
         cache.hosts_parsed = None;
     }
-    fn read(cache: &ConfigCache) -> Option<Vec<u8>> {
-        use std::os::unix::ffi::OsStrExt;
-        if cache.frozen {
-            return cache.snapshot.clone();
-        }
-        cache.fingerprint?;
-        std::fs::read(std::ffi::OsStr::from_bytes(&cache.path)).ok()
-    }
-    f(&mut cache, read)
+    f(&mut cache)
 }
 
 /// True when `services` is exactly the native files source, the default and

@@ -101,6 +101,72 @@ unsafe fn hostent_ipv4_addresses(ptr: *mut c_void) -> Vec<[u8; 4]> {
 }
 
 #[test]
+fn nsswitch_reloads_in_place_edits_and_freezes_one_image() {
+    use frankenlibc_abi::{glibc_internal_abi, grp_abi, pwd_abi};
+    use std::fs::File;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const TEST: &str = "nsswitch_reloads_in_place_edits_and_freezes_one_image";
+    const CHILD: &str = "FRANKENLIBC_TEST_NSSWITCH_RELOAD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let config = Path::new(&path);
+        let passwd_found = || unsafe { !pwd_abi::getpwnam(c"alice".as_ptr()).is_null() };
+        let group_found = || unsafe { !grp_abi::getgrnam(c"staff".as_ptr()).is_null() };
+        let write_policy = |line: &[u8]| {
+            write_file(config, line);
+            File::open(config)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000))
+                .unwrap();
+        };
+        // Missing config uses files. Creating it must invalidate that decision.
+        assert!(passwd_found());
+        write_policy(b"passwd: flabsent\ngroup: files   \n");
+        assert!(!passwd_found());
+        // Keep the inode, length and mtime identical while exchanging providers.
+        write_policy(b"passwd: files   \ngroup: flabsent\n");
+        assert!(passwd_found(), "re-read the edited passwd policy");
+        // A successful override freezes untouched databases from this same
+        // image, even when the backing pathname is subsequently replaced.
+        assert_eq!(
+            unsafe {
+                glibc_internal_abi::__nss_configure_lookup(c"passwd".as_ptr(), c"files".as_ptr())
+            },
+            0
+        );
+        atomic_replace(config, b"passwd: flabsent\ngroup: files   \n");
+        assert!(passwd_found());
+        assert!(
+            !group_found(),
+            "group must see the snapshot from override time"
+        );
+        return;
+    }
+
+    for mode in ["strict", "hardened"] {
+        let dir = temp_path("nsswitch-reload");
+        fs::create_dir(&dir).unwrap();
+        let config = dir.join("nsswitch.conf");
+        write_file(
+            &dir.join("passwd"),
+            b"alice:x:1001:1001::/home/alice:/bin/sh\n",
+        );
+        write_file(&dir.join("group"), b"staff:x:1001:alice\n");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, &config)
+            .env("FRANKENLIBC_NSSWITCH_CONF", &config)
+            .env("FRANKENLIBC_MODE", mode)
+            .env(PASSWD_ENV, dir.join("passwd"))
+            .env(GROUP_ENV, dir.join("group"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "{mode} NSS policy reload");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 fn passwd_cache_invalidation_resets_iteration_on_file_change() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = temp_path("passwd-cache-policy");
