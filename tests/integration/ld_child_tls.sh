@@ -4,6 +4,7 @@
 set -euo pipefail
 interp=$(realpath "${1:?usage: ld_child_tls.sh /path/to/interpreter /path/to/libc.so}")
 runtime=$(realpath "${2:?missing libc shared object}")
+root=$(cd "$(dirname "$0")/../.." && pwd)
 cc=${CC:-cc}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -49,17 +50,16 @@ int main(void) {
 }
 C
 soname=$(readelf -dW "$runtime" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
-if [[ -n $soname ]]; then ln -s "$runtime" "$soname"; fi
+if [[ -n $soname ]]; then ln -s "$runtime" "$soname"; runtime="$work/$soname"; fi
 for name in first second; do
     marker=47
     if [[ $name == second ]]; then marker=93; fi
     "$cc" -std=gnu11 -Wall -Wextra -Werror -O2 -fPIC -nostdlib -shared -ftls-model=initial-exec \
         -DNAME="$name" -DMARKER="$marker" -Wl,-soname,"lib$name.so" provider.c -o "lib$name.so"
 done
-# The compiler's PIE startup object invokes the selected __libc_start_main.
 # Keep libc after both TLS DSOs so address-order and libc-first guesses differ.
-"$cc" -std=gnu11 -Wall -Wextra -Werror -O2 -fPIE -pie -nostdlib \
-    "$("$cc" -print-file-name=Scrt1.o)" child.c -L. -lfirst -lsecond "$runtime" \
-    -Wl,-rpath,"$work",--dynamic-linker,"$interp" -o child
+python3 "$root/scripts/link_standalone.py" --interpreter "$interp" --libc "$runtime" \
+    --library "$work/libfirst.so" --library "$work/libsecond.so" -o child -- \
+    -std=gnu11 -Wall -Wextra -Werror -O2 child.c
 env -u LD_PRELOAD -u LD_LIBRARY_PATH ./child
 echo "PASS compiled pthread child TLS with $interp"

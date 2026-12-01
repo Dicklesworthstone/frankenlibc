@@ -5,6 +5,9 @@ on:
     branches: [main]
     paths:
       - 'tools/ld_frankenlibc/**'
+      - 'tools/crt/start.S'
+      - 'scripts/link_standalone.py'
+      - 'tests/integration/ld_c_start.sh'
       - 'scripts/check_program_interpreter_search.py'
       - 'scripts/check_interp_tls_init.sh'
       - 'tests/integration/fixture_program_interpreter_search.c'
@@ -36,6 +39,7 @@ jobs:
         with:
           sparse-checkout: |
             tools/ld_frankenlibc
+            tools/crt
             scripts
             tests/integration
       - uses: dtolnay/rust-toolchain@stable
@@ -63,6 +67,7 @@ jobs:
             python3 tests/integration/ld_large_graph.py "$loader"
             bash tests/integration/ld_debug_map.sh "$loader"
             bash tests/integration/ld_startup_map.sh "$loader"
+            bash tests/integration/ld_c_start.sh "$loader"
           } 2>&1 | tee target/interpreter-evidence/execution.log
       - uses: actions/upload-artifact@v4
         if: always()
