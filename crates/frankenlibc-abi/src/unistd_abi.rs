@@ -1363,8 +1363,56 @@ pub unsafe extern "C" fn setsid() -> libc::pid_t {
 // Credential operations: setuid, seteuid, setreuid, setgid, setegid, setregid
 // ---------------------------------------------------------------------------
 
+/// Linux credentials belong to kernel tasks. Hosted pthread processes must
+/// enter the host libc's setxid rendezvous, which applies a change to every
+/// host thread and excludes concurrent pthread creation. A direct syscall
+/// silently leaves sibling threads with their old privileges.
+///
+/// Native threads are not members of the host's thread list and must never be
+/// handed to that protocol. Their raw-syscall path below remains separate
+/// until the native runtime supplies its own process-wide rendezvous.
+/// Hosted errno already uses the canonical hardware-TLS slot, so returning
+/// directly from the host call preserves both successful and failed-call errno
+/// without resolving another accessor on a cold signal-handler path.
+#[inline]
+fn host_credential_symbol(
+    cache: &std::sync::atomic::AtomicUsize,
+    symbol: &str,
+    interposer: usize,
+) -> Option<usize> {
+    #[cfg(feature = "standalone")]
+    {
+        let _ = (cache, symbol, interposer);
+        None
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        use std::sync::atomic::Ordering;
+        if !crate::pthread_abi::host_credential_thread() {
+            return None;
+        }
+        let cached = cache.load(Ordering::Acquire);
+        if cached != 0 {
+            return Some(cached);
+        }
+        // Read the host ELF symbol directly. Calling an interposed dlsym or
+        // the public libc symbol here can resolve straight back to this ABI.
+        let address = crate::host_resolve::resolve_host_function_in_memory(symbol, interposer)?;
+        cache.store(address, Ordering::Release);
+        Some(address)
+    }
+}
+
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn setuid(uid: libc::uid_t) -> c_int {
+    static HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if let Some(address) = host_credential_symbol(&HOST, "setuid", setuid as *const () as usize) {
+        // SAFETY: the host symbol has this exact POSIX signature, and the
+        // backend check admitted only a thread with a host-owned TCB.
+        let host: unsafe extern "C" fn(libc::uid_t) -> c_int =
+            unsafe { std::mem::transmute(address) };
+        return unsafe { host(uid) };
+    }
     match syscall::sys_setuid(uid) {
         Ok(()) => 0,
         Err(e) => {
@@ -1382,6 +1430,13 @@ pub unsafe extern "C" fn seteuid(euid: libc::uid_t) -> c_int {
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     }
+    static HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if let Some(address) = host_credential_symbol(&HOST, "seteuid", seteuid as *const () as usize) {
+        // SAFETY: resolved host seteuid has this signature; this is a host thread.
+        let host: unsafe extern "C" fn(libc::uid_t) -> c_int =
+            unsafe { std::mem::transmute(address) };
+        return unsafe { host(euid) };
+    }
     // setresuid(-1, euid, -1), NOT setreuid(-1, euid): setreuid also moves the
     // saved-set-user-ID to the new euid whenever euid differs from the old real
     // UID, which would destroy the caller's ability to regain the dropped
@@ -1397,6 +1452,14 @@ pub unsafe extern "C" fn seteuid(euid: libc::uid_t) -> c_int {
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn setreuid(ruid: libc::uid_t, euid: libc::uid_t) -> c_int {
+    static HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if let Some(address) = host_credential_symbol(&HOST, "setreuid", setreuid as *const () as usize)
+    {
+        // SAFETY: resolved host setreuid has this signature; this is a host thread.
+        let host: unsafe extern "C" fn(libc::uid_t, libc::uid_t) -> c_int =
+            unsafe { std::mem::transmute(address) };
+        return unsafe { host(ruid, euid) };
+    }
     match syscall::sys_setreuid(ruid, euid) {
         Ok(()) => 0,
         Err(e) => {
@@ -1408,6 +1471,13 @@ pub unsafe extern "C" fn setreuid(ruid: libc::uid_t, euid: libc::uid_t) -> c_int
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn setgid(gid: libc::gid_t) -> c_int {
+    static HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if let Some(address) = host_credential_symbol(&HOST, "setgid", setgid as *const () as usize) {
+        // SAFETY: resolved host setgid has this signature; this is a host thread.
+        let host: unsafe extern "C" fn(libc::gid_t) -> c_int =
+            unsafe { std::mem::transmute(address) };
+        return unsafe { host(gid) };
+    }
     match syscall::sys_setgid(gid) {
         Ok(()) => 0,
         Err(e) => {
@@ -1424,6 +1494,13 @@ pub unsafe extern "C" fn setegid(egid: libc::gid_t) -> c_int {
     if egid == libc::gid_t::MAX {
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
+    }
+    static HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if let Some(address) = host_credential_symbol(&HOST, "setegid", setegid as *const () as usize) {
+        // SAFETY: resolved host setegid has this signature; this is a host thread.
+        let host: unsafe extern "C" fn(libc::gid_t) -> c_int =
+            unsafe { std::mem::transmute(address) };
+        return unsafe { host(egid) };
     }
     match syscall::sys_setresgid(libc::gid_t::MAX, egid, libc::gid_t::MAX) {
         Ok(()) => 0,
@@ -1482,6 +1559,14 @@ pub unsafe extern "C" fn __setsid() -> libc::pid_t {
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn setregid(rgid: libc::gid_t, egid: libc::gid_t) -> c_int {
+    static HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if let Some(address) = host_credential_symbol(&HOST, "setregid", setregid as *const () as usize)
+    {
+        // SAFETY: resolved host setregid has this signature; this is a host thread.
+        let host: unsafe extern "C" fn(libc::gid_t, libc::gid_t) -> c_int =
+            unsafe { std::mem::transmute(address) };
+        return unsafe { host(rgid, egid) };
+    }
     match syscall::sys_setregid(rgid, egid) {
         Ok(()) => 0,
         Err(e) => {
@@ -1508,6 +1593,16 @@ pub unsafe extern "C" fn getgroups(size: c_int, list: *mut libc::gid_t) -> c_int
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn setgroups(size: usize, list: *const libc::gid_t) -> c_int {
+    static HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if let Some(address) =
+        host_credential_symbol(&HOST, "setgroups", setgroups as *const () as usize)
+    {
+        // SAFETY: resolved host setgroups has this signature; the caller's
+        // group buffer remains borrowed for the complete host rendezvous.
+        let host: unsafe extern "C" fn(usize, *const libc::gid_t) -> c_int =
+            unsafe { std::mem::transmute(address) };
+        return unsafe { host(size, list) };
+    }
     match unsafe { syscall::sys_setgroups(size, list) } {
         Ok(()) => 0,
         Err(e) => {
@@ -19200,7 +19295,8 @@ pub unsafe extern "C" fn getgrouplist(
 /// POSIX `initgroups` — initialize supplementary group access list.
 ///
 /// Reads /etc/group to find all groups the user belongs to, then calls
-/// SYS_setgroups with the resulting list plus the primary group.
+/// setgroups with the resulting list plus the primary group, preserving its
+/// process-wide host-thread coordination.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn initgroups(user: *const c_char, group: libc::gid_t) -> c_int {
     if user.is_null() {
@@ -19217,13 +19313,9 @@ pub unsafe extern "C" fn initgroups(user: *const c_char, group: libc::gid_t) -> 
     let mut groups = super::grp_abi::initgroups_list(&user_name, group, NGROUPS_MAX as i64);
     groups.truncate(NGROUPS_MAX);
 
-    match unsafe { syscall::sys_setgroups(groups.len(), groups.as_ptr()) } {
-        Ok(()) => 0,
-        Err(e) => {
-            unsafe { set_abi_errno(e) };
-            -1
-        }
-    }
+    // SAFETY: the owned group vector remains live throughout setgroups and
+    // the host's synchronous per-thread credential rendezvous.
+    unsafe { setgroups(groups.len(), groups.as_ptr()) }
 }
 
 // ---------------------------------------------------------------------------
@@ -20038,6 +20130,15 @@ pub unsafe extern "C" fn setresuid(
     euid: libc::uid_t,
     suid: libc::uid_t,
 ) -> c_int {
+    static HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if let Some(address) =
+        host_credential_symbol(&HOST, "setresuid", setresuid as *const () as usize)
+    {
+        // SAFETY: resolved host setresuid has this signature; this is a host thread.
+        let host: unsafe extern "C" fn(libc::uid_t, libc::uid_t, libc::uid_t) -> c_int =
+            unsafe { std::mem::transmute(address) };
+        return unsafe { host(ruid, euid, suid) };
+    }
     match syscall::sys_setresuid(ruid, euid, suid) {
         Ok(()) => 0,
         Err(e) => {
@@ -20053,6 +20154,15 @@ pub unsafe extern "C" fn setresgid(
     egid: libc::gid_t,
     sgid: libc::gid_t,
 ) -> c_int {
+    static HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if let Some(address) =
+        host_credential_symbol(&HOST, "setresgid", setresgid as *const () as usize)
+    {
+        // SAFETY: resolved host setresgid has this signature; this is a host thread.
+        let host: unsafe extern "C" fn(libc::gid_t, libc::gid_t, libc::gid_t) -> c_int =
+            unsafe { std::mem::transmute(address) };
+        return unsafe { host(rgid, egid, sgid) };
+    }
     match syscall::sys_setresgid(rgid, egid, sgid) {
         Ok(()) => 0,
         Err(e) => {

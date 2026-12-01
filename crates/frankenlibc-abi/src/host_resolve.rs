@@ -252,6 +252,14 @@ fn find_image_via_link_map(needle: &[u8]) -> Option<(usize, [u8; 512])> {
 /// `find_image_via_link_map` plus the object's dynamic section (`l_ld`).
 #[cfg(not(feature = "standalone"))]
 fn find_object_via_link_map(needle: &[u8]) -> Option<(usize, [u8; 512], usize)> {
+    find_object_via_link_map_matching(needle, false)
+}
+
+#[cfg(not(feature = "standalone"))]
+fn find_object_via_link_map_matching(
+    needle: &[u8],
+    exact_basename: bool,
+) -> Option<(usize, [u8; 512], usize)> {
     // SAFETY: `_r_debug` is ld.so's statically allocated debugger interface;
     // r_map and every l_next/l_name it reaches stay valid while their objects
     // are loaded (all of the initial objects, for the process lifetime).
@@ -267,7 +275,12 @@ fn find_object_via_link_map(needle: &[u8]) -> Option<(usize, [u8; 512], usize)> 
         {
             // SAFETY: bounded_c_string_len found a terminator within `len + 1`.
             let name = unsafe { std::slice::from_raw_parts(entry.l_name.cast::<u8>(), len) };
-            if entry.l_addr != 0 && contains_bytes(name, needle) {
+            let matches = if exact_basename {
+                name.rsplit(|byte| *byte == b'/').next() == Some(needle)
+            } else {
+                contains_bytes(name, needle)
+            };
+            if entry.l_addr != 0 && matches {
                 let mut path = [0u8; 512];
                 path[..len.min(511)].copy_from_slice(&name[..len.min(511)]);
                 return Some((entry.l_addr, path, entry.l_ld as usize));
@@ -956,6 +969,34 @@ static LOADED_LOADER_TABLES: LoadedTablesCache = LoadedTablesCache {
     gnu_hash_ptr: AtomicUsize::new(0),
     gnu_hash_len: AtomicUsize::new(0),
 };
+
+/// Resolve an ordinary host function without allocation, file access, loader
+/// calls, IFUNC execution, or a blocking initialization lock. Async-signal-safe
+/// ABI entry points use this bounded read of the already-loaded libc image.
+pub(crate) fn resolve_host_function_in_memory(symbol: &str, interposer: usize) -> Option<usize> {
+    #[cfg(feature = "standalone")]
+    {
+        let _ = (symbol, interposer);
+        None
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        // Do not reuse the general substring cache: libfrankenlibc.so (or a
+        // directory containing libc.so) can precede the real host in r_map.
+        let (base, _, dynamic) = find_object_via_link_map_matching(b"libc.so.6", true)?;
+        // SAFETY: the exact host libc link-map object is a permanent process
+        // dependency; parsing its dynamic section neither allocates nor locks.
+        let (tables, _) = unsafe { DynamicSymbols::from_loaded(base, dynamic, 0) }?;
+        let entry = tables.find_defined(symbol.as_bytes(), true)?;
+        // STT_FUNC. An IFUNC resolver is arbitrary code and cannot satisfy the
+        // no-allocation/no-lock contract merely because its ELF lookup can.
+        if entry.st_info & 0xf != 2 {
+            return None;
+        }
+        let address = base.checked_add(entry.st_value as usize)?;
+        (address != interposer).then_some(address)
+    }
+}
 
 pub(crate) fn resolve_host_symbol_raw(symbol: &str) -> Option<usize> {
     #[cfg(feature = "standalone")]
