@@ -1391,7 +1391,12 @@ unsafe fn interpreter_scope(base: usize, mut dynamic: *const Elf64Dyn) -> Loaded
 }
 
 unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedObj {
-    let mut hdr_buf = [0u8; 4096];
+    // The program header slice must remain aligned even in unoptimized builds.
+    let mut storage = [0u64; 512];
+    let hdr_buf = core::slice::from_raw_parts_mut(
+        storage.as_mut_ptr().cast::<u8>(),
+        core::mem::size_of_val(&storage),
+    );
     if !sys_read_all(fd, hdr_buf.as_mut_ptr(), core::mem::size_of::<Elf64Ehdr>()) {
         fail(b"short ELF header read");
     }
@@ -1403,7 +1408,11 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
     {
         fail(b"bad ELF magic in DSO");
     }
-    let ph_end = ehdr.e_phoff as usize + (ehdr.e_phnum as usize) * (ehdr.e_phentsize as usize);
+    let phoff = ehdr.e_phoff as usize;
+    let ph_end = phoff
+        .checked_add(usize::from(ehdr.e_phnum) * usize::from(ehdr.e_phentsize))
+        .filter(|_| phoff.is_multiple_of(core::mem::align_of::<Elf64Phdr>()))
+        .unwrap_or_else(|| fail(b"invalid phdr offset"));
     if ph_end > hdr_buf.len() || ehdr.e_phentsize as usize != core::mem::size_of::<Elf64Phdr>() {
         fail(b"unsupported phdr table size");
     }
@@ -1417,12 +1426,26 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
 
     let mut min_vaddr = usize::MAX;
     let mut max_vaddr = 0usize;
+    let mut load_align = page_size;
     let mut i = 0;
     while i < phnum {
         let ph = *phdrs.add(i);
         if ph.p_type == PT_LOAD && ph.p_memsz > 0 {
+            let alignment = (ph.p_align as usize).max(1);
+            if !alignment.is_power_of_two()
+                || ph.p_vaddr % alignment as u64 != ph.p_offset % alignment as u64
+                || ph.p_vaddr % page_size as u64 != ph.p_offset % page_size as u64
+                || ph.p_filesz > ph.p_memsz
+            {
+                fail(b"invalid PT_LOAD geometry");
+            }
+            load_align = load_align.max(alignment);
             let lo = align_down(ph.p_vaddr as usize, page_size);
-            let hi = align_up((ph.p_vaddr + ph.p_memsz) as usize, page_size);
+            let hi = (ph.p_vaddr as usize)
+                .checked_add(ph.p_memsz as usize)
+                .and_then(|end| end.checked_add(page_size - 1))
+                .map(|end| align_down(end, page_size))
+                .unwrap_or_else(|| fail(b"PT_LOAD range overflow"));
             if lo < min_vaddr {
                 min_vaddr = lo;
             }
@@ -1437,11 +1460,26 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
     }
 
     let span = max_vaddr - min_vaddr;
-    let res = sys_mmap(0, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    // p_align constrains the load bias, even when only one segment contains
+    // over-aligned data. Reserve slack, then trim to the selected image span.
+    let reserve_len = span
+        .checked_add(load_align - page_size)
+        .unwrap_or_else(|| fail(b"DSO reservation overflow"));
+    let res = sys_mmap(0, reserve_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if res < 0 {
         fail(b"mmap reservation failed");
     }
-    let base = (res as usize).wrapping_sub(min_vaddr);
+    let reservation = res as usize;
+    let prefix = min_vaddr.wrapping_sub(reservation) & (load_align - 1);
+    let start = reservation + prefix;
+    let suffix = reserve_len - prefix - span;
+    if prefix > 0 {
+        syscall2(sysnr::MUNMAP, reservation, prefix);
+    }
+    if suffix > 0 {
+        syscall2(sysnr::MUNMAP, start + span, suffix);
+    }
+    let base = start.wrapping_sub(min_vaddr);
 
     let mut obj = LoadedObj::empty();
     obj.active = true;
@@ -1482,7 +1520,20 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
                         file_end
                     };
                     if tail_end > bss_start {
+                        // Only the final file-backed page needs explicit zeroing.
+                        // Honor the segment's final permissions before any code runs.
+                        let tail_page = align_down(bss_start, page_size);
+                        if prot & PROT_WRITE == 0
+                            && sys_mprotect(tail_page, page_size, PROT_READ | PROT_WRITE) != 0
+                        {
+                            fail(b"cannot initialize read-only BSS");
+                        }
                         mem_zero(bss_start as *mut u8, tail_end - bss_start);
+                        if prot & PROT_WRITE == 0
+                            && sys_mprotect(tail_page, page_size, prot) != 0
+                        {
+                            fail(b"cannot restore BSS permissions");
+                        }
                     }
                     if mem_map_len > file_map_len {
                         let extra = sys_mmap(
