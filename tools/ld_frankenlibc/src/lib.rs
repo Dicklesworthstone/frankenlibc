@@ -188,6 +188,7 @@ const MAP_ANONYMOUS: usize = 0x20;
 
 const STB_LOCAL: u8 = 0;
 const STB_WEAK: u8 = 2;
+const STT_GNU_IFUNC: u8 = 10;
 const SHN_UNDEF: u16 = 0;
 const SHN_ABS: u16 = 0xfff1;
 
@@ -830,6 +831,13 @@ impl LoadedObj {
         relr.apply(self.base, phdrs);
     }
 
+    fn rela_tables(&self) -> [(*const Elf64Rela, usize); 2] {
+        [
+            (self.rela, self.rela_count),
+            (self.jmprel, self.jmprel_count),
+        ]
+    }
+
     fn set_name(&mut self, name: &[u8]) {
         let mut start = 0;
         let mut i = 0;
@@ -1057,7 +1065,7 @@ fn sysv_hash(name: &[u8]) -> u32 {
     h
 }
 
-unsafe fn lookup_in_obj_raw(obj: &LoadedObj, name: &[u8]) -> Option<(usize, usize, u8)> {
+unsafe fn lookup_in_obj_raw(obj: &LoadedObj, name: &[u8]) -> Option<Elf64Sym> {
     if obj.symtab.is_null() || obj.strtab.is_null() {
         return None;
     }
@@ -1082,7 +1090,7 @@ unsafe fn lookup_in_obj_raw(obj: &LoadedObj, name: &[u8]) -> Option<(usize, usiz
                         && bind != STB_LOCAL
                         && cstr_eq_bytes(obj.strtab.add(sym.st_name as usize), name)
                     {
-                        return Some((sym.st_value as usize, sym.st_size as usize, bind));
+                        return Some(sym);
                     }
                 }
                 if chain & 1 != 0 {
@@ -1109,7 +1117,7 @@ unsafe fn lookup_in_obj_raw(obj: &LoadedObj, name: &[u8]) -> Option<(usize, usiz
                     && bind != STB_LOCAL
                     && cstr_eq_bytes(obj.strtab.add(sym.st_name as usize), name)
                 {
-                    return Some((sym.st_value as usize, sym.st_size as usize, bind));
+                    return Some(sym);
                 }
                 idx = *chains.add(idx) as usize;
                 guard += 1;
@@ -1124,17 +1132,17 @@ unsafe fn lookup_global_with_obj(
     count: usize,
     name: &[u8],
     skip_main: bool,
-) -> Option<(usize, usize, usize)> {
-    let mut weak_hit: Option<(usize, usize, usize)> = None;
+) -> Option<(usize, Elf64Sym)> {
+    let mut weak_hit = None;
     let mut i = 0;
     while i < count {
         if objs[i].active && !(skip_main && objs[i].is_main) {
-            if let Some((st_val, size, bind)) = lookup_in_obj_raw(&objs[i], name) {
-                if bind != STB_WEAK {
-                    return Some((i, st_val, size));
+            if let Some(sym) = lookup_in_obj_raw(&objs[i], name) {
+                if sym.st_info >> 4 != STB_WEAK {
+                    return Some((i, sym));
                 }
                 if weak_hit.is_none() {
-                    weak_hit = Some((i, st_val, size));
+                    weak_hit = Some((i, sym));
                 }
             }
         }
@@ -1143,14 +1151,14 @@ unsafe fn lookup_global_with_obj(
     weak_hit
 }
 
-unsafe fn lookup_global(
-    objs: &[LoadedObj; MAX_OBJECTS],
-    count: usize,
-    name: &[u8],
-    skip_main: bool,
-) -> Option<(usize, usize)> {
-    lookup_global_with_obj(objs, count, name, skip_main)
-        .map(|(idx, st_val, size)| (objs[idx].base.wrapping_add(st_val), size))
+impl Elf64Sym {
+    fn address(&self, base: usize) -> usize {
+        if self.st_shndx == SHN_ABS {
+            self.st_value as usize
+        } else {
+            base.wrapping_add(self.st_value as usize)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1594,8 +1602,77 @@ unsafe fn setup_initial_tls(
 }
 
 // ---------------------------------------------------------------------------
-// Relocations (2 phases: relative+TLS first, then symbolic+COPY)
+// ELF relocations and indirect function selection
 // ---------------------------------------------------------------------------
+
+/// Linux/AArch64 passes the kernel hardware capabilities to both forms of
+/// indirect resolver. x86-64 resolvers have no parameters.
+#[derive(Default)]
+struct IfuncArgs {
+    #[cfg(target_arch = "aarch64")]
+    hwcaps: [u64; 4],
+}
+
+impl IfuncArgs {
+    unsafe fn invoke(&self, address: usize) -> usize {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let [h1, h2, h3, h4] = self.hwcaps;
+            let info = [40u64, h1, h2, h3, h4];
+            let resolver: unsafe extern "C" fn(u64, *const u64) -> usize =
+                core::mem::transmute(address);
+            resolver(h1 | (1 << 62), info.as_ptr())
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let resolver: unsafe extern "C" fn() -> usize = core::mem::transmute(address);
+            resolver()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RelocationPhase<'a> {
+    RelativeAndTls,
+    Symbols,
+    Copy,
+    Indirect { named: bool, args: &'a IfuncArgs },
+}
+
+// The reference in the requesting object may simply be STT_FUNC. It is the
+// selected definition (including interposition) that determines whether to call a resolver.
+unsafe fn symbolic_address(
+    objs: &[LoadedObj; MAX_OBJECTS],
+    count: usize,
+    obj: &LoadedObj,
+    sym_idx: usize,
+) -> (usize, bool) {
+    if sym_idx == 0 {
+        return (0, false);
+    }
+    let reference = *obj.symtab.add(sym_idx);
+    let bind = reference.st_info >> 4;
+    let (base, definition) = if bind == STB_LOCAL && reference.st_shndx != SHN_UNDEF {
+        (obj.base, reference)
+    } else {
+        let name_ptr = obj.strtab.add(reference.st_name as usize);
+        let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
+        if let Some((index, definition)) = lookup_global_with_obj(objs, count, name, false) {
+            (objs[index].base, definition)
+        } else if bind == STB_WEAK {
+            return (0, false);
+        } else {
+            sys_write_stderr(b"ld-frankenlibc: unresolved symbol: ");
+            sys_write_stderr(name);
+            sys_write_stderr(b"\n");
+            sys_exit_group(127)
+        }
+    };
+    (
+        definition.address(base),
+        definition.st_info & 0xf == STT_GNU_IFUNC,
+    )
+}
 
 unsafe fn apply_rela_table(
     objs: &[LoadedObj; MAX_OBJECTS],
@@ -1603,14 +1680,15 @@ unsafe fn apply_rela_table(
     obj_idx: usize,
     table: *const Elf64Rela,
     rel_count: usize,
-    phase: u8,
-) {
+    phase: RelocationPhase<'_>,
+) -> bool {
     if table.is_null() || rel_count == 0 {
-        return;
+        return false;
     }
     let obj = &objs[obj_idx];
     let tlsdesc_fn = tlsdesc_static_resolver as *const () as usize;
 
+    let mut deferred = false;
     let mut i = 0;
     while i < rel_count {
         let rel = *table.add(i);
@@ -1618,7 +1696,7 @@ unsafe fn apply_rela_table(
         let sym_idx = (rel.r_info >> 32) as usize;
         let target = obj.base.wrapping_add(rel.r_offset as usize);
 
-        if phase == 0 {
+        if matches!(phase, RelocationPhase::RelativeAndTls) {
             // Phase 0: RELATIVE, TPOFF64, TLSDESC
             if rtype == arch_reloc::R_RELATIVE {
                 *(target as *mut usize) =
@@ -1632,10 +1710,10 @@ unsafe fn apply_rela_table(
                     } else {
                         let name_ptr = obj.strtab.add(sym.st_name as usize);
                         let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
-                        if let Some((def_idx, st_val, _)) =
+                        if let Some((def_idx, definition)) =
                             lookup_global_with_obj(objs, count, name, false)
                         {
-                            (objs[def_idx].tls_modid, st_val as isize)
+                            (objs[def_idx].tls_modid, definition.st_value as isize)
                         } else if sym.st_shndx != SHN_UNDEF {
                             (obj.tls_modid, sym.st_value as isize)
                         } else {
@@ -1659,10 +1737,10 @@ unsafe fn apply_rela_table(
                     } else {
                         let name_ptr = obj.strtab.add(sym.st_name as usize);
                         let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
-                        if let Some((def_idx, st_val, _)) =
+                        if let Some((def_idx, definition)) =
                             lookup_global_with_obj(objs, count, name, false)
                         {
-                            (objs[def_idx].tls_tp_offset, st_val as isize)
+                            (objs[def_idx].tls_tp_offset, definition.st_value as isize)
                         } else if sym.st_shndx != SHN_UNDEF {
                             (obj.tls_tp_offset, sym.st_value as isize)
                         } else {
@@ -1683,45 +1761,33 @@ unsafe fn apply_rela_table(
                     *slot.add(1) = tpoff as usize;
                 }
             }
-        } else if phase == 1 {
-            // Phase 1: GLOB_DAT, JUMP_SLOT, ABS64 (non-COPY symbolic relocs)
-            if rtype == arch_reloc::R_GLOB_DAT
-                || rtype == arch_reloc::R_JUMP_SLOT
-                || rtype == arch_reloc::R_ABS64
-            {
-                let val = if sym_idx == 0 {
-                    0
-                } else {
-                    let sym = *obj.symtab.add(sym_idx);
-                    let bind = sym.st_info >> 4;
-                    if bind == STB_LOCAL && sym.st_shndx != SHN_UNDEF {
-                        if sym.st_shndx == SHN_ABS {
-                            sym.st_value as usize
-                        } else {
-                            obj.base.wrapping_add(sym.st_value as usize)
-                        }
-                    } else {
-                        let name_ptr = obj.strtab.add(sym.st_name as usize);
-                        let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
-                        if let Some((addr, _)) = lookup_global(objs, count, name, false) {
-                            addr
-                        } else if bind == STB_WEAK {
-                            0
-                        } else {
-                            sys_write_stderr(b"ld-frankenlibc: unresolved symbol: ");
-                            sys_write_stderr(name);
-                            sys_write_stderr(b"\n");
-                            sys_exit_group(127)
-                        }
-                    }
-                };
-                let addend = if rtype == arch_reloc::R_ABS64 {
-                    rel.r_addend as isize
+        } else if matches!(
+            phase,
+            RelocationPhase::Symbols | RelocationPhase::Indirect { named: true, .. }
+        ) && (rtype == arch_reloc::R_GLOB_DAT
+            || rtype == arch_reloc::R_JUMP_SLOT
+            || rtype == arch_reloc::R_ABS64)
+        {
+            let (address, ifunc) = symbolic_address(objs, count, obj, sym_idx);
+            let value = match (phase, ifunc) {
+                (RelocationPhase::Symbols, true) => {
+                    deferred = true;
+                    None
+                }
+                (RelocationPhase::Symbols, false) => Some(address),
+                (RelocationPhase::Indirect { args, .. }, true) => Some(args.invoke(address)),
+                _ => None,
+            };
+            if let Some(value) = value {
+                let addend = if cfg!(target_arch = "aarch64") || rtype == arch_reloc::R_ABS64 {
+                    rel.r_addend as usize
                 } else {
                     0
                 };
-                *(target as *mut usize) = (val as isize).wrapping_add(addend) as usize;
-            } else if rtype != arch_reloc::R_NONE
+                *(target as *mut usize) = value.wrapping_add(addend);
+            }
+        } else if matches!(phase, RelocationPhase::Symbols) {
+            if rtype != arch_reloc::R_NONE
                 && rtype != arch_reloc::R_RELATIVE
                 && rtype != arch_reloc::R_DTPMOD64
                 && rtype != arch_reloc::R_DTPOFF64
@@ -1732,34 +1798,33 @@ unsafe fn apply_rela_table(
             {
                 fail(b"unsupported relocation type");
             }
-        } else {
-            // Phase 2: COPY relocations (main executable) and IRELATIVE resolvers
-            if rtype == arch_reloc::R_COPY {
-                let sym = *obj.symtab.add(sym_idx);
-                let name_ptr = obj.strtab.add(sym.st_name as usize);
-                let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
-                if let Some((src_addr, _)) = lookup_global(objs, count, name, true) {
-                    mem_copy(
-                        target as *mut u8,
-                        src_addr as *const u8,
-                        sym.st_size as usize,
-                    );
-                } else {
-                    sys_write_stderr(b"ld-frankenlibc: unresolved COPY symbol: ");
-                    sys_write_stderr(name);
-                    sys_write_stderr(b"\n");
-                    sys_exit_group(127)
-                }
-            } else if rtype == arch_reloc::R_IRELATIVE {
-                let resolver_addr =
-                    (obj.base as isize).wrapping_add(rel.r_addend as isize) as usize;
-                let resolver: unsafe extern "C" fn() -> usize = core::mem::transmute(resolver_addr);
-                *(target as *mut usize) = resolver();
+        } else if matches!(phase, RelocationPhase::Copy) && rtype == arch_reloc::R_COPY {
+            let sym = *obj.symtab.add(sym_idx);
+            let name_ptr = obj.strtab.add(sym.st_name as usize);
+            let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
+            if let Some((idx, definition)) = lookup_global_with_obj(objs, count, name, true) {
+                let src_addr = definition.address(objs[idx].base);
+                mem_copy(
+                    target as *mut u8,
+                    src_addr as *const u8,
+                    sym.st_size as usize,
+                );
+            } else {
+                sys_write_stderr(b"ld-frankenlibc: unresolved COPY symbol: ");
+                sys_write_stderr(name);
+                sys_write_stderr(b"\n");
+                sys_exit_group(127)
             }
+        } else if let RelocationPhase::Indirect { args, .. } = phase
+            && rtype == arch_reloc::R_IRELATIVE
+        {
+            let resolver_addr = obj.base.wrapping_add(rel.r_addend as usize);
+            *(target as *mut usize) = args.invoke(resolver_addr);
         }
 
         i += 1;
     }
+    deferred
 }
 
 #[derive(Clone, Copy)]
@@ -1911,6 +1976,8 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     let mut at_base = 0usize;
     let mut at_entry = 0usize;
     let mut at_random = 0usize;
+    #[cfg_attr(target_arch = "x86_64", allow(unused_mut))]
+    let mut ifunc_args = IfuncArgs::default();
 
     loop {
         let tag = *aux;
@@ -1930,6 +1997,12 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
             AT_BASE => at_base = val,
             AT_ENTRY => at_entry = val,
             AT_RANDOM => at_random = val,
+            #[cfg(target_arch = "aarch64")]
+            16 => ifunc_args.hwcaps[0] = val as u64, // AT_HWCAP
+            #[cfg(target_arch = "aarch64")]
+            26 => ifunc_args.hwcaps[1] = val as u64, // AT_HWCAP2
+            #[cfg(target_arch = "aarch64")]
+            29 | 30 => ifunc_args.hwcaps[tag - 27] = val as u64, // AT_HWCAP3/4
             _ => {}
         }
         aux = aux.add(2);
@@ -2061,28 +2134,35 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     // Allocate initial static TLS + TCB and set thread pointer (%fs / tpidr_el0)
     let thread_pointer = setup_initial_tls(&mut objs, obj_count, at_random, at_pagesz);
 
-    // Phase 0: RELATIVE + TPOFF64 + TLSDESC on all objects
-    let mut i = 0;
-    while i < obj_count {
-        apply_rela_table(&objs, obj_count, i, objs[i].rela, objs[i].rela_count, 0);
-        apply_rela_table(&objs, obj_count, i, objs[i].jmprel, objs[i].jmprel_count, 0);
-        i += 1;
+    // Resolve ordinary references everywhere before invoking indirect resolvers.
+    // Only tables containing named IFUNC definitions need a second symbol lookup.
+    let mut deferred = [[false; 2]; MAX_OBJECTS];
+    for phase in [RelocationPhase::RelativeAndTls, RelocationPhase::Symbols] {
+        for idx in (0..obj_count).rev() {
+            for (slot, (table, len)) in objs[idx].rela_tables().into_iter().enumerate() {
+                deferred[idx][slot] |= apply_rela_table(&objs, obj_count, idx, table, len, phase);
+            }
+        }
     }
-
-    // Phase 1: Symbolic relocations (GLOB_DAT, JUMP_SLOT, ABS64) on DSOs first, then main
-    i = obj_count;
-    while i > 0 {
-        i -= 1;
-        apply_rela_table(&objs, obj_count, i, objs[i].rela, objs[i].rela_count, 1);
-        apply_rela_table(&objs, obj_count, i, objs[i].jmprel, objs[i].jmprel_count, 1);
-    }
-
-    // Phase 2: COPY relocations (main) and IRELATIVE resolvers (DSOs first, then main)
-    i = obj_count;
-    while i > 0 {
-        i -= 1;
-        apply_rela_table(&objs, obj_count, i, objs[i].rela, objs[i].rela_count, 2);
-        apply_rela_table(&objs, obj_count, i, objs[i].jmprel, objs[i].jmprel_count, 2);
+    // Complete the providers before the executable's COPY relocations: a
+    // copied data object may itself contain an IFUNC-selected function pointer.
+    let mut order = [0; MAX_OBJECTS];
+    let count = initialization_order(&objs[..obj_count], &mut order);
+    for &index in &order[..count] {
+        let idx = index as usize;
+        let obj = &objs[idx];
+        if obj.is_main {
+            for (table, len) in obj.rela_tables() {
+                apply_rela_table(&objs, obj_count, idx, table, len, RelocationPhase::Copy);
+            }
+        }
+        for (slot, (table, len)) in obj.rela_tables().into_iter().enumerate() {
+            let phase = RelocationPhase::Indirect {
+                named: deferred[idx][slot],
+                args: &ifunc_args,
+            };
+            apply_rela_table(&objs, obj_count, idx, table, len, phase);
+        }
     }
 
     // PT_TLS is a template in the mapped object. It can contain RELATIVE,
@@ -2103,7 +2183,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     }
 
     // Phase 3: Enforce PT_GNU_RELRO
-    i = 0;
+    let mut i = 0;
     while i < obj_count {
         if objs[i].relro_len > 0 {
             let lo = align_down(objs[i].relro_start, at_pagesz);
@@ -2125,8 +2205,6 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         argv,
         envp,
     );
-    let mut order = [0; MAX_OBJECTS];
-    let count = initialization_order(&objs[..obj_count], &mut order);
     publish_finalizers(&objs[..obj_count], &order[..count]);
     for &index in &order[..count] {
         let obj = &objs[index as usize];
