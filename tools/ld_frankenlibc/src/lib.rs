@@ -176,6 +176,7 @@ const AT_PAGESZ: usize = 6;
 const AT_BASE: usize = 7;
 const AT_ENTRY: usize = 9;
 const AT_RANDOM: usize = 25;
+const AT_SECURE: usize = 23;
 
 const AT_FDCWD: isize = -100;
 const O_RDONLY: usize = 0;
@@ -458,6 +459,7 @@ mod sysnr {
     pub const READ: usize = 0;
     pub const WRITE: usize = 1;
     pub const CLOSE: usize = 3;
+    pub const FSTAT: usize = 5;
     pub const MMAP: usize = 9;
     pub const MPROTECT: usize = 10;
     pub const MUNMAP: usize = 11;
@@ -471,6 +473,7 @@ mod sysnr {
 mod sysnr {
     pub const OPENAT: usize = 56;
     pub const CLOSE: usize = 57;
+    pub const FSTAT: usize = 80;
     pub const READ: usize = 63;
     pub const WRITE: usize = 64;
     pub const READLINKAT: usize = 78;
@@ -724,7 +727,7 @@ fn pf_to_prot(flags: u32) -> usize {
 
 const MAX_OBJECTS: usize = 32;
 const MAX_NEEDED_PER_OBJ: usize = 32;
-const MAX_PATH_BUF: usize = 512;
+const MAX_PATH_BUF: usize = 4096;
 
 #[derive(Clone, Copy)]
 struct LoadedObj {
@@ -761,7 +764,8 @@ struct LoadedObj {
     tls_align: usize,
     tls_modid: usize,
     tls_tp_offset: isize,
-    name_buf: [u8; 128],
+    needed_name: *const u8,
+    soname_off: usize,
     name_len: usize,
 }
 
@@ -801,7 +805,8 @@ impl LoadedObj {
             tls_align: 1,
             tls_modid: 0,
             tls_tp_offset: 0,
-            name_buf: [0; 128],
+            needed_name: core::ptr::null(),
+            soname_off: usize::MAX,
             name_len: 0,
         }
     }
@@ -860,6 +865,7 @@ impl LoadedObj {
                 DT_RELR => relr.offset = Some(val),
                 DT_RELRSZ => relr.size = val,
                 DT_RELRENT => relr.entry_size = val,
+                DT_SONAME => self.soname_off = val,
                 DT_RPATH => self.rpath_off = val,
                 DT_RUNPATH => self.runpath_off = val,
                 _ => {}
@@ -877,50 +883,27 @@ impl LoadedObj {
         ]
     }
 
-    fn set_name(&mut self, name: &[u8]) {
-        let mut start = 0;
-        let mut i = 0;
-        while i < name.len() {
-            if name[i] == b'/' {
-                start = i + 1;
-            }
-            i += 1;
+    // The NEEDED or SONAME string is in an object mapped for the entire process.
+    unsafe fn set_name(&mut self, name: &[u8]) {
+        self.needed_name = name.as_ptr();
+        self.name_len = name.len();
+    }
+
+    unsafe fn dynamic_string(&self, off: usize) -> Option<&[u8]> {
+        if off == usize::MAX || self.strtab.is_null() {
+            return None;
         }
-        let base = &name[start..];
-        let n = if base.len() < self.name_buf.len() {
-            base.len()
-        } else {
-            self.name_buf.len()
-        };
-        let mut j = 0;
-        while j < n {
-            self.name_buf[j] = base[j];
-            j += 1;
-        }
-        self.name_len = n;
+        let start = self.strtab.add(off);
+        Some(core::slice::from_raw_parts(start, cstr_len(start)))
     }
 
     fn matches_name(&self, name: &[u8]) -> bool {
-        let mut start = 0;
-        let mut i = 0;
-        while i < name.len() {
-            if name[i] == b'/' {
-                start = i + 1;
-            }
-            i += 1;
+        // set_name accepts only process-lifetime ELF strings.
+        unsafe {
+            (!self.needed_name.is_null()
+                && core::slice::from_raw_parts(self.needed_name, self.name_len) == name)
+                || self.dynamic_string(self.soname_off) == Some(name)
         }
-        let base = &name[start..];
-        if base.len() != self.name_len {
-            return false;
-        }
-        let mut j = 0;
-        while j < base.len() {
-            if self.name_buf[j] != base[j] {
-                return false;
-            }
-            j += 1;
-        }
-        true
     }
 }
 
@@ -1218,157 +1201,167 @@ impl Elf64Sym {
 // Path resolution & DSO mapping
 // ---------------------------------------------------------------------------
 
-unsafe fn try_open_in_search_list(list: &[u8], soname: &[u8], origin: &[u8]) -> isize {
-    let mut buf = [0u8; MAX_PATH_BUF];
-    let mut pos = 0usize;
-    while pos <= list.len() {
-        let start = pos;
-        while pos < list.len() && list[pos] != b':' {
-            pos += 1;
+/// Storage for one accepted pathname. Keep the paths used to open DSOs (including
+/// symlinks) so each object's dynamic strings expand against its own directory.
+struct SearchPath {
+    bytes: [u8; MAX_PATH_BUF],
+    len: usize,
+}
+
+impl SearchPath {
+    fn origin(&self) -> Option<&[u8]> {
+        let path = &self.bytes[..self.len];
+        if path.is_empty() {
+            return None;
         }
-        let dir = &list[start..pos];
-        pos += 1;
-        if dir.is_empty() {
-            continue;
+        Some(match path.iter().rposition(|&b| b == b'/') {
+            Some(0) => b"/",
+            Some(index) => &path[..index],
+            None => b".",
+        })
+    }
+
+    fn append(&mut self, part: &[u8]) -> Option<()> {
+        let end = self.len.checked_add(part.len())?;
+        if end >= self.bytes.len() {
+            return None;
         }
-        let mut out = 0usize;
-        let mut d = 0usize;
-        let mut overflow = false;
-        while d < dir.len() {
-            if d + 7 <= dir.len()
-                && dir[d] == b'$'
-                && dir[d + 1] == b'O'
-                && dir[d + 2] == b'R'
-                && dir[d + 3] == b'I'
-                && dir[d + 4] == b'G'
-                && dir[d + 5] == b'I'
-                && dir[d + 6] == b'N'
-            {
-                if out + origin.len() >= MAX_PATH_BUF - 2 {
-                    overflow = true;
-                    break;
-                }
-                let mut k = 0;
-                while k < origin.len() {
-                    buf[out] = origin[k];
-                    out += 1;
-                    k += 1;
-                }
-                d += 7;
+        self.bytes[self.len..end].copy_from_slice(part);
+        self.len = end;
+        Some(())
+    }
+
+    fn expand(&mut self, mut input: &[u8], origin: Option<&[u8]>) -> Option<()> {
+        self.len = 0;
+        while let Some(pos) = input.iter().position(|&c| c == b'$') {
+            self.append(&input[..pos])?;
+            input = &input[pos + 1..];
+            let expanded = input.strip_prefix(b"{ORIGIN}").or_else(|| {
+                let rest = input.strip_prefix(b"ORIGIN")?;
+                (!rest
+                    .first()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_'))
+                .then_some(rest)
+            });
+            if let Some(rest) = expanded {
+                self.append(origin?)?;
+                input = rest;
             } else {
-                if out + 1 >= MAX_PATH_BUF - 2 {
-                    overflow = true;
-                    break;
-                }
-                buf[out] = dir[d];
-                out += 1;
-                d += 1;
+                self.append(b"$")?;
             }
         }
-        if overflow {
-            continue;
-        }
-        if out > 0 && buf[out - 1] != b'/' {
-            buf[out] = b'/';
-            out += 1;
-        }
-        if out + soname.len() + 1 >= MAX_PATH_BUF {
-            continue;
-        }
-        let mut k = 0;
-        while k < soname.len() {
-            buf[out] = soname[k];
-            out += 1;
-            k += 1;
-        }
-        buf[out] = 0;
-        let fd = sys_openat(buf.as_ptr());
-        if fd >= 0 {
-            return fd;
-        }
+        self.append(input)
     }
-    -1
+
+    unsafe fn open(&mut self) -> Option<isize> {
+        if self.len == 0 {
+            return None;
+        }
+        self.bytes[self.len] = 0;
+        let fd = sys_openat(self.bytes.as_ptr());
+        (fd >= 0).then_some(fd)
+    }
+
+    unsafe fn search(
+        &mut self,
+        list: &[u8],
+        soname: &[u8],
+        origin: Option<&[u8]>,
+        environment: bool,
+        secure: bool,
+    ) -> Option<isize> {
+        if list.is_empty() {
+            return None;
+        }
+        for dir in list.split(|&c| c == b':' || (environment && c == b';')) {
+            if self.expand(dir, origin).is_none()
+                || (secure && !self.bytes[..self.len].starts_with(b"/"))
+            {
+                continue;
+            }
+            if self.len != 0 && self.bytes[self.len - 1] != b'/' && self.append(b"/").is_none() {
+                continue;
+            }
+            if self.append(soname).is_some()
+                && let Some(fd) = self.open()
+            {
+                return Some(fd);
+            }
+        }
+        None
+    }
+}
+
+// st_dev and st_ino are the first two 64-bit fields in both supported Linux
+// kernel fstat ABIs. Reserve space for the entire kernel stat structure.
+unsafe fn file_identity(fd: isize) -> Option<(u64, u64)> {
+    let mut stat = [0u64; 32];
+    (syscall3(sysnr::FSTAT, fd as usize, stat.as_mut_ptr() as usize, 0) == 0)
+        .then(|| (stat[0], stat[1]))
 }
 
 unsafe fn open_needed(
     soname: &[u8],
-    ld_library_path: &[u8],
-    rpath: &[u8],
-    runpath: &[u8],
-    origin: &[u8],
-) -> isize {
-    let mut has_slash = false;
-    let mut i = 0;
-    while i < soname.len() {
-        if soname[i] == b'/' {
-            has_slash = true;
-            break;
+    objs: &[LoadedObj],
+    paths: &[SearchPath],
+    parents: &[usize],
+    requester: usize,
+    environment: &[u8],
+    secure: bool,
+    path: &mut SearchPath,
+) -> Option<isize> {
+    let origin = |index: usize| if secure { None } else { paths[index].origin() };
+    // Expand the dependency itself before deciding whether it needs a search.
+    // With a slash the expanded path is authoritative, even when open fails.
+    let mut name = SearchPath {
+        bytes: [0; MAX_PATH_BUF],
+        len: 0,
+    };
+    name.expand(soname, origin(requester))?;
+    let name = &name.bytes[..name.len];
+    if name.contains(&b'/') {
+        if secure && !name.starts_with(b"/") {
+            return None;
         }
-        i += 1;
+        path.len = 0;
+        path.append(name)?;
+        return path.open();
     }
-    if has_slash {
-        let mut buf = [0u8; MAX_PATH_BUF];
-        if soname.len() + 1 < MAX_PATH_BUF {
-            let mut k = 0;
-            while k < soname.len() {
-                buf[k] = soname[k];
-                k += 1;
+    if name.is_empty() {
+        return None;
+    }
+    let runpath = objs[requester].dynamic_string(objs[requester].runpath_off);
+    if runpath.is_none() {
+        let mut owner = requester;
+        loop {
+            let obj = &objs[owner];
+            if obj.runpath_off == usize::MAX
+                && let Some(list) = obj.dynamic_string(obj.rpath_off)
+                && let Some(fd) = path.search(list, name, origin(owner), false, secure)
+            {
+                return Some(fd);
             }
-            buf[soname.len()] = 0;
-            let fd = sys_openat(buf.as_ptr());
-            if fd >= 0 {
-                return fd;
+            if owner == 0 {
+                break;
             }
-        }
-        // Fallback: look up by basename in LD_LIBRARY_PATH / RUNPATH (e.g.
-        // when a test probe recorded a build-dir path in DT_NEEDED).
-        let mut base_start = 0;
-        let mut j = 0;
-        while j < soname.len() {
-            if soname[j] == b'/' {
-                base_start = j + 1;
-            }
-            j += 1;
-        }
-        let base_name = &soname[base_start..];
-        if !ld_library_path.is_empty() {
-            let fd = try_open_in_search_list(ld_library_path, base_name, origin);
-            if fd >= 0 {
-                return fd;
-            }
-        }
-        if !runpath.is_empty() {
-            let fd = try_open_in_search_list(runpath, base_name, origin);
-            if fd >= 0 {
-                return fd;
-            }
-        }
-        return -1;
-    }
-
-    if runpath.is_empty() && !rpath.is_empty() {
-        let fd = try_open_in_search_list(rpath, soname, origin);
-        if fd >= 0 {
-            return fd;
+            owner = parents[owner];
         }
     }
-    if !ld_library_path.is_empty() {
-        let fd = try_open_in_search_list(ld_library_path, soname, origin);
-        if fd >= 0 {
-            return fd;
-        }
+    if !secure && let Some(fd) = path.search(environment, name, origin(0), true, false) {
+        return Some(fd);
     }
-    if !runpath.is_empty() {
-        let fd = try_open_in_search_list(runpath, soname, origin);
-        if fd >= 0 {
-            return fd;
-        }
+    if let Some(list) = runpath
+        && let Some(fd) = path.search(list, name, origin(requester), false, secure)
+    {
+        return Some(fd);
     }
-    let fd = try_open_in_search_list(b"/usr/lib/frankenlibc:/lib/frankenlibc", soname, origin);
-    if fd >= 0 {
-        return fd;
-    }
-    -1
+    path.search(
+        b"/usr/lib/frankenlibc:/lib/frankenlibc",
+        name,
+        None,
+        false,
+        secure,
+    )
 }
 
 // The kernel has already mapped and bootstrapped PT_INTERP. When a DSO links
@@ -1381,7 +1374,6 @@ unsafe fn interpreter_scope(base: usize, mut dynamic: *const Elf64Dyn) -> Loaded
     }
     obj.active = true;
     obj.base = base;
-    let mut soname = None;
     while (*dynamic).d_tag != DT_NULL {
         let entry = *dynamic;
         let value = entry.d_val as usize;
@@ -1390,16 +1382,10 @@ unsafe fn interpreter_scope(base: usize, mut dynamic: *const Elf64Dyn) -> Loaded
             DT_STRTAB => obj.strtab = base.wrapping_add(value) as *const u8,
             DT_GNU_HASH => obj.gnu_hash = base.wrapping_add(value) as *const u32,
             DT_HASH => obj.sysv_hash = base.wrapping_add(value) as *const u32,
-            DT_SONAME => soname = Some(value),
+            DT_SONAME => obj.soname_off = value,
             _ => {}
         }
         dynamic = dynamic.add(1);
-    }
-    if let Some(offset) = soname
-        && !obj.strtab.is_null()
-    {
-        let p = obj.strtab.add(offset);
-        obj.set_name(core::slice::from_raw_parts(p, cstr_len(p)));
     }
     obj
 }
@@ -2076,6 +2062,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     let mut at_base = 0usize;
     let mut at_entry = 0usize;
     let mut at_random = 0usize;
+    let mut secure = true;
     #[cfg_attr(target_arch = "x86_64", allow(unused_mut))]
     let mut ifunc_args = IfuncArgs::default();
 
@@ -2097,6 +2084,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
             AT_BASE => at_base = val,
             AT_ENTRY => at_entry = val,
             AT_RANDOM => at_random = val,
+            AT_SECURE => secure = val != 0,
             #[cfg(target_arch = "aarch64")]
             16 => ifunc_args.hwcaps[0] = val as u64, // AT_HWCAP
             #[cfg(target_arch = "aarch64")]
@@ -2118,19 +2106,6 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     {
         fail(b"missing required auxv entries");
     }
-
-    // Determine $ORIGIN from /proc/self/exe
-    let mut exe_buf = [0u8; MAX_PATH_BUF];
-    let exe_len = sys_readlink_exe(&mut exe_buf);
-    let mut origin_len = 0usize;
-    let mut k = 0;
-    while k < exe_len {
-        if exe_buf[k] == b'/' {
-            origin_len = k;
-        }
-        k += 1;
-    }
-    let origin = &exe_buf[..origin_len];
 
     // Inspect main executable's program headers
     let mut objs = [LoadedObj::empty(); MAX_OBJECTS];
@@ -2196,64 +2171,106 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         .rsplit(|&b| b == b'/')
         .next()
         .unwrap_or_default();
-    // BFS load of all DT_NEEDED shared libraries
-    let mut scan = 0usize;
-    while scan < obj_count {
-        let rpath = if objs[scan].rpath_off != usize::MAX && !objs[scan].strtab.is_null() {
-            let p = objs[scan].strtab.add(objs[scan].rpath_off);
-            core::slice::from_raw_parts(p, cstr_len(p))
-        } else {
-            &[]
-        };
-        let runpath = if objs[scan].runpath_off != usize::MAX && !objs[scan].strtab.is_null() {
-            let p = objs[scan].strtab.add(objs[scan].runpath_off);
-            core::slice::from_raw_parts(p, cstr_len(p))
-        } else {
-            &[]
-        };
-        let n_needed = objs[scan].needed_count;
-        let mut n = 0;
-        while n < n_needed {
-            let off = objs[scan].needed_offs[n];
-            let p = objs[scan].strtab.add(off);
-            let soname = core::slice::from_raw_parts(p, cstr_len(p));
-            let needs_interpreter = interpreter.active
-                && !soname.is_empty()
-                && (soname == interp_path
-                    || soname == interp_basename
-                    || (!soname.contains(&b'/') && interpreter.matches_name(soname)));
-            let mut j = 1;
-            while j < obj_count {
-                if (needs_interpreter && objs[j].base == at_base) || objs[j].matches_name(soname) {
-                    break;
-                }
-                j += 1;
-            }
-            if j == obj_count {
-                if obj_count >= MAX_OBJECTS {
-                    fail(b"too many DT_NEEDED objects");
-                }
-                if needs_interpreter {
-                    objs[obj_count] = interpreter;
-                    objs[obj_count].set_name(soname);
-                } else {
-                    let fd = open_needed(soname, ld_library_path, rpath, runpath, origin);
-                    if fd < 0 {
-                        sys_write_stderr(b"ld-frankenlibc: cannot open shared object: ");
-                        sys_write_stderr(soname);
-                        sys_write_stderr(b"\n");
-                        sys_exit_group(127)
-                    }
-                    let mapped = map_dso_from_fd(fd, at_pagesz, soname);
-                    sys_close(fd);
-                    objs[obj_count] = mapped;
-                }
-                obj_count += 1;
-            }
-            objs[scan].dependencies[n] = j as u8;
-            n += 1;
+    if objs[0].needed_count != 0 {
+        // The pathname arena is needed only for discovery. A full Linux path
+        // for each object would otherwise consume over 128 KiB of initial stack.
+        let arena_size = core::mem::size_of::<SearchPath>() * MAX_OBJECTS;
+        let arena = sys_mmap(
+            0,
+            arena_size,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if arena < 0 {
+            fail(b"cannot allocate dependency paths");
         }
-        scan += 1;
+        let paths = core::slice::from_raw_parts_mut(arena as *mut SearchPath, MAX_OBJECTS);
+        let exe_len = sys_readlink_exe(&mut paths[0].bytes);
+        if exe_len < MAX_PATH_BUF {
+            paths[0].len = exe_len;
+        }
+        let mut parents = [0usize; MAX_OBJECTS];
+        let mut identities = [None; MAX_OBJECTS];
+        let mut scan = 0usize;
+        while scan < obj_count {
+            let n_needed = objs[scan].needed_count;
+            let mut n = 0;
+            while n < n_needed {
+                let off = objs[scan].needed_offs[n];
+                let p = objs[scan].strtab.add(off);
+                let soname = core::slice::from_raw_parts(p, cstr_len(p));
+                let needs_interpreter = interpreter.active
+                    && !soname.is_empty()
+                    && (soname == interp_path
+                        || soname == interp_basename
+                        || (!soname.contains(&b'/') && interpreter.matches_name(soname)));
+                let mut j = 1;
+                while j < obj_count {
+                    if (needs_interpreter && objs[j].base == at_base)
+                        || (!soname.contains(&b'/')
+                            && !soname.contains(&b'$')
+                            && objs[j].matches_name(soname))
+                    {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j == obj_count {
+                    if needs_interpreter {
+                        if obj_count >= MAX_OBJECTS {
+                            fail(b"too many DT_NEEDED objects");
+                        }
+                        objs[j] = interpreter;
+                        objs[j].set_name(soname);
+                        obj_count += 1;
+                    } else {
+                        let mut path = SearchPath {
+                            bytes: [0; MAX_PATH_BUF],
+                            len: 0,
+                        };
+                        let Some(fd) = open_needed(
+                            soname,
+                            &objs[..obj_count],
+                            paths,
+                            &parents,
+                            scan,
+                            ld_library_path,
+                            secure,
+                            &mut path,
+                        ) else {
+                            sys_write_stderr(b"ld-frankenlibc: cannot open shared object: ");
+                            sys_write_stderr(soname);
+                            sys_write_stderr(b"\n");
+                            sys_exit_group(127)
+                        };
+                        let identity = file_identity(fd);
+                        if let Some(index) = identities[..obj_count]
+                            .iter()
+                            .position(|id| identity.is_some() && *id == identity)
+                        {
+                            j = index;
+                        } else {
+                            if obj_count >= MAX_OBJECTS {
+                                fail(b"too many DT_NEEDED objects");
+                            }
+                            objs[j] = map_dso_from_fd(fd, at_pagesz, soname);
+                            paths[j] = path;
+                            parents[j] = scan;
+                            identities[j] = identity;
+                            obj_count += 1;
+                        }
+                        sys_close(fd);
+                    }
+                }
+                objs[scan].dependencies[n] = j as u8;
+                n += 1;
+            }
+            scan += 1;
+        }
+
+        syscall3(sysnr::MUNMAP, arena as usize, arena_size, 0);
     }
 
     for obj in &objs[..obj_count] {
