@@ -14,11 +14,14 @@ mod dlsym_oracle;
 fn bindings() -> Vec<(&'static str, &'static str, Option<&'static str>, *const ())> {
     macro_rules! row {
         ($f:ident, $v:literal, $m:literal) => {
+            row!(pthread::$f, $v, $m)
+        };
+        ($module:ident::$f:ident, $v:literal, $m:literal) => {
             (
                 stringify!($f),
                 $v,
                 if $m { Some("GLIBC_2.34") } else { None },
-                pthread::$f as *const (),
+                $module::$f as *const (),
             )
         };
     }
@@ -133,8 +136,13 @@ fn bindings() -> Vec<(&'static str, &'static str, Option<&'static str>, *const (
         row!(pthread_mutexattr_setpshared, "GLIBC_2.2.5", true),
         row!(pthread_mutexattr_getprotocol, "GLIBC_2.4", true),
         row!(pthread_mutexattr_setprotocol, "GLIBC_2.4", true),
+        row!(internal::pthread_mutex_getprioceiling, "GLIBC_2.4", true),
+        row!(internal::pthread_mutex_setprioceiling, "GLIBC_2.4", true),
+        row!(internal::pthread_mutexattr_getprioceiling, "GLIBC_2.4", true),
+        row!(internal::pthread_mutexattr_setprioceiling, "GLIBC_2.4", true),
         row!(pthread_mutexattr_getrobust, "GLIBC_2.12", true),
         row!(pthread_mutexattr_setrobust, "GLIBC_2.12", true),
+        row!(pthread_mutex_clocklock, "GLIBC_2.30", true),
         row!(pthread_mutex_consistent, "GLIBC_2.12", true),
         row!(pthread_condattr_init, "GLIBC_2.2.5", false),
         row!(pthread_condattr_destroy, "GLIBC_2.2.5", false),
@@ -146,6 +154,8 @@ fn bindings() -> Vec<(&'static str, &'static str, Option<&'static str>, *const (
         row!(pthread_rwlockattr_destroy, "GLIBC_2.2.5", true),
         row!(pthread_rwlockattr_getpshared, "GLIBC_2.2.5", true),
         row!(pthread_rwlockattr_setpshared, "GLIBC_2.2.5", true),
+        row!(internal::pthread_rwlockattr_getkind_np, "GLIBC_2.2.5", true),
+        row!(internal::pthread_rwlockattr_setkind_np, "GLIBC_2.2.5", true),
         row!(pthread_rwlock_timedrdlock, "GLIBC_2.2.5", true),
         row!(pthread_rwlock_timedwrlock, "GLIBC_2.2.5", true),
         row!(pthread_cancel, "GLIBC_2.2.5", true),
@@ -453,6 +463,13 @@ int mutex_types(void) {
     CHECK(pthread_mutex_init(&m,&a)==0);
     CHECK(pthread_mutex_lock(&m)==0 && pthread_mutex_trylock(&m)==0);
     CHECK(pthread_mutex_unlock(&m)==0 && pthread_mutex_unlock(&m)==0);
+    CHECK(pthread_mutex_destroy(&m)==0);
+    CHECK(pthread_mutexattr_setprotocol(&a,PTHREAD_PRIO_PROTECT)==0);
+    CHECK(pthread_mutexattr_setprioceiling(&a,3)==0);
+    CHECK(pthread_mutexattr_getprioceiling(&a,&v)==0 && v==3);
+    CHECK(pthread_mutex_init(&m,&a)==0);
+    CHECK(pthread_mutex_setprioceiling(&m,5,&v)==0 && v==3);
+    CHECK(pthread_mutex_getprioceiling(&m,&v)==0 && v==5);
     CHECK(pthread_mutex_destroy(&m)==0 && pthread_mutexattr_destroy(&a)==0);
     return 0;
 }
@@ -500,6 +517,8 @@ int deadlines(void) {
     CHECK(pthread_mutex_unlock(&m)==0 && pthread_mutex_destroy(&m)==0 && pthread_cond_destroy(&c)==0);
     struct held s; atomic_init(&s.phase,0); pthread_rwlockattr_t ra;
     CHECK(pthread_rwlockattr_init(&ra)==0);
+    CHECK(pthread_rwlockattr_setkind_np(&ra,PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP)==0);
+    CHECK(pthread_rwlockattr_getkind_np(&ra,&v)==0 && v==PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
     CHECK(pthread_rwlockattr_setpshared(&ra,PTHREAD_PROCESS_PRIVATE)==0);
     CHECK(pthread_rwlockattr_getpshared(&ra,&v)==0 && v==PTHREAD_PROCESS_PRIVATE);
     CHECK(pthread_rwlock_init(&s.rw,&ra)==0 && pthread_rwlockattr_destroy(&ra)==0);
@@ -507,13 +526,14 @@ int deadlines(void) {
     pthread_t t; CHECK(pthread_create(&t,0,hold_locks,&s)==0);
     while(atomic_load(&s.phase)==0) { }
     CHECK(atomic_load(&s.phase)==1);
-    int r[3];
+    int r[4];
     r[0]=pthread_mutex_timedlock(&s.mutex,&expired);
     r[1]=pthread_rwlock_timedrdlock(&s.rw,&expired);
     r[2]=pthread_rwlock_timedwrlock(&s.rw,&expired);
+    r[3]=pthread_mutex_clocklock(&s.mutex,CLOCK_MONOTONIC,&expired);
     atomic_store(&s.phase,2); void *result;
     CHECK(pthread_join(t,&result)==0 && result==0);
-    for(int i=0;i<3;++i) CHECK(r[i]==ETIMEDOUT);
+    for(int i=0;i<4;++i) CHECK(r[i]==ETIMEDOUT);
     CHECK(pthread_mutex_lock(&s.mutex)==0 && pthread_mutex_unlock(&s.mutex)==0);
     CHECK(pthread_rwlock_rdlock(&s.rw)==0 && pthread_rwlock_unlock(&s.rw)==0);
     CHECK(pthread_mutex_destroy(&s.mutex)==0 && pthread_rwlock_destroy(&s.rw)==0);

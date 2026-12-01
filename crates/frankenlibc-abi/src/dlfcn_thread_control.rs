@@ -4,15 +4,18 @@
 //! of host synchronization objects. Native clone-backend limitations remain
 //! the responsibility of those frontends; this does not claim to remove them.
 
-use crate::pthread_abi as pthread;
+use crate::{glibc_internal_abi as internal, pthread_abi as pthread};
 #[cfg(any(target_arch = "x86_64", not(debug_assertions)))]
 use crate::setjmp_abi;
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     macro_rules! entry {
         ($function:ident, $first:literal, $merged:literal) => {
+            entry!(pthread::$function, $first, $merged)
+        };
+        ($function:path, $first:literal, $merged:literal) => {
             (
-                pthread::$function as *const (),
+                $function as *const (),
                 $first,
                 if $merged { Some("GLIBC_2.34") } else { None },
             )
@@ -111,9 +114,22 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "pthread_mutexattr_setpshared" => entry!(pthread_mutexattr_setpshared, "GLIBC_2.2.5", true),
         "pthread_mutexattr_getprotocol" => entry!(pthread_mutexattr_getprotocol, "GLIBC_2.4", true),
         "pthread_mutexattr_setprotocol" => entry!(pthread_mutexattr_setprotocol, "GLIBC_2.4", true),
+        "pthread_mutex_getprioceiling" => {
+            entry!(internal::pthread_mutex_getprioceiling, "GLIBC_2.4", true)
+        }
+        "pthread_mutex_setprioceiling" => {
+            entry!(internal::pthread_mutex_setprioceiling, "GLIBC_2.4", true)
+        }
+        "pthread_mutexattr_getprioceiling" => {
+            entry!(internal::pthread_mutexattr_getprioceiling, "GLIBC_2.4", true)
+        }
+        "pthread_mutexattr_setprioceiling" => {
+            entry!(internal::pthread_mutexattr_setprioceiling, "GLIBC_2.4", true)
+        }
         "pthread_mutexattr_getrobust" => entry!(pthread_mutexattr_getrobust, "GLIBC_2.12", true),
         "pthread_mutexattr_setrobust" => entry!(pthread_mutexattr_setrobust, "GLIBC_2.12", true),
         "pthread_mutex_consistent" => entry!(pthread_mutex_consistent, "GLIBC_2.12", true),
+        "pthread_mutex_clocklock" => entry!(pthread_mutex_clocklock, "GLIBC_2.30", true),
         "pthread_cond_clockwait" => entry!(pthread_cond_clockwait, "GLIBC_2.30", true),
         "pthread_condattr_init" => entry!(pthread_condattr_init, "GLIBC_2.2.5", false),
         "pthread_condattr_destroy" => entry!(pthread_condattr_destroy, "GLIBC_2.2.5", false),
@@ -128,6 +144,12 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         }
         "pthread_rwlockattr_setpshared" => {
             entry!(pthread_rwlockattr_setpshared, "GLIBC_2.2.5", true)
+        }
+        "pthread_rwlockattr_getkind_np" => {
+            entry!(internal::pthread_rwlockattr_getkind_np, "GLIBC_2.2.5", true)
+        }
+        "pthread_rwlockattr_setkind_np" => {
+            entry!(internal::pthread_rwlockattr_setkind_np, "GLIBC_2.2.5", true)
         }
         "pthread_rwlock_timedrdlock" => entry!(pthread_rwlock_timedrdlock, "GLIBC_2.2.5", true),
         "pthread_rwlock_timedwrlock" => entry!(pthread_rwlock_timedwrlock, "GLIBC_2.2.5", true),
