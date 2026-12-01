@@ -7,13 +7,14 @@
 // of the pointer crashed. fuser (psmisc) parses /proc/net/unix with
 // "%*x: %*x %*x %*x %*x %*d %llu %ms" and died with SIGSEGV on `--version`.
 //
-// glibc also stores NULL through the `char **` of a %m conversion that fails
-// when the call does not return EOF; on EOF the pointer is left alone.
+// Reached and unreached assignments have different ownership on failure.
 #define _GNU_SOURCE
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -43,6 +44,42 @@ static int via_vsscanf(const char *in, const char *fmt, ...) {
     int n = vsscanf(in, fmt, ap);
     va_end(ap);
     return n;
+}
+
+// Allocate the input first, then allow enough headroom for the first string
+// and format parsing, but too little for the second output. Each call runs
+// in a fresh child so the allocator cannot reuse a previous large buffer.
+static int allocation_failure_case(int via_list) {
+    const size_t size = 32 * 1024 * 1024;
+    char *input = malloc(size + 1);
+    if (!input) return 1;
+    memcpy(input, "7 A ", 4);
+    memset(input + 4, 'x', size - 4);
+    input[size] = '\0';
+
+    FILE *statm = fopen("/proc/self/statm", "r");
+    unsigned long pages;
+    if (!statm || fscanf(statm, "%lu", &pages) != 1 || fclose(statm) != 0) return 1;
+    struct rlimit original;
+    if (getrlimit(RLIMIT_AS, &original) != 0) return 1;
+    struct rlimit limit = original;
+    rlim_t ceiling = (rlim_t)pages * sysconf(_SC_PAGESIZE) + 256 * 1024;
+    if (ceiling < limit.rlim_cur) limit.rlim_cur = ceiling;
+    if (setrlimit(RLIMIT_AS, &limit) != 0) return 1;
+
+    char *first = UNTOUCHED, *second = UNTOUCHED;
+    int value = -1, before = -1, after = -1;
+    errno = 0;
+    int rc = via_list
+        ? via_vsscanf(input, "%d %ms%n %m[x]%n", &value, &first, &before, &second, &after)
+        : sscanf(input, "%d %ms%n %ms%n", &value, &first, &before, &second, &after);
+    int error = errno;
+    if (setrlimit(RLIMIT_AS, &original) != 0) return 1;
+    printf("%s ENOMEM rc=%d error=%d value=%d before=%d cleared=%d/%d after=%d\n",
+           via_list ? "vsscanf" : "sscanf", rc, error, value, before,
+           first == NULL, second == NULL, after);
+    return !(rc == EOF && error == ENOMEM && value == 7 && before == 3 &&
+             first == NULL && second == NULL && after == -1);
 }
 
 int main(void) {
@@ -138,5 +175,17 @@ int main(void) {
         free(b);
         fclose(f);
     });
+    for (int via_list = 0; via_list <= 1; ++via_list) {
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            int result = allocation_failure_case(via_list);
+            fflush(stdout);
+            _exit(result);
+        }
+        int status;
+        if (pid < 0 || waitpid(pid, &status, 0) != pid ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0) return 1;
+    }
     return 0;
 }

@@ -17855,9 +17855,10 @@ fn scanf_core(input: &[u8], directives: &[ScanDirective]) -> ScanResult {
     }
 }
 
-/// Numbered fields need lazy argument lookup. Wide text fields need the
-/// locale decoder even when assignment is suppressed: their widths count
-/// decoded characters while `%n` counts the external bytes consumed.
+/// Assignment allocation must happen as its directive is reached: on ENOMEM,
+/// release this call's earlier allocations and leave later destinations alone.
+/// Numbered fields need lazy argument lookup. Wide text fields need the locale
+/// decoder even when suppressed, as their widths count decoded characters.
 unsafe fn scan_narrow_buffer_with_session(
     input: &[u8],
     directives: &[ScanDirective],
@@ -17868,7 +17869,7 @@ unsafe fn scan_narrow_buffer_with_session(
             // Keep format errors ordered with earlier conversions and failures.
             return matches!(directive, ScanDirective::InvalidBitWidth);
         };
-        spec.legacy_alloc
+        spec.alloc
             || spec.argument_index.is_some()
             || (spec.length == LengthMod::L
                 && (spec.writes_char_buffer() || spec.writes_string_buffer()))
