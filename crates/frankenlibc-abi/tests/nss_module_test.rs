@@ -2452,41 +2452,37 @@ fn assert_module_hosts(include_ipv6: bool, has_canonp: bool) {
             IpAddr::V6(_) => unreachable!(),
         })
         .collect();
-    let mapped_address = Ipv4Addr::new(192, 0, 2, 41).to_ipv6_mapped();
-    let mapped_bytes = mapped_address.octets();
-    let mapped_reverse = unsafe {
-        host_answer(
-            frankenlibc_abi::resolv_abi::gethostbyaddr(
-                mapped_bytes.as_ptr().cast(),
-                mapped_bytes.len() as libc::socklen_t,
-                libc::AF_INET6,
+    // The provider owns the interpretation of mapped keys. Its .41 record
+    // exists only under AF_INET and its .99 record only under AF_INET6.
+    for (last, found) in [(41, false), (99, true)] {
+        let address = Ipv4Addr::new(192, 0, 2, last).to_ipv6_mapped();
+        let bytes = address.octets();
+        let query = ReentrantModuleHost::Address(&bytes, libc::AF_INET6);
+        let measured = reentrant_module_host(true, query, 8192);
+        let actual = reentrant_module_host(false, query, 8192);
+        assert_eq!(actual, measured, "mapped reverse {address}");
+        let expected = found.then(|| HostAnswer {
+            name: b"fltest-mapped.example".to_vec(),
+            aliases: answer.aliases.clone(),
+            addresses: vec![address.into(), v6[1]],
+        });
+        assert_eq!(measured.3, expected);
+        let legacy = unsafe {
+            host_answer(
+                frankenlibc_abi::resolv_abi::gethostbyaddr(
+                    bytes.as_ptr().cast(),
+                    bytes.len() as libc::socklen_t,
+                    libc::AF_INET6,
+                )
+                .cast(),
             )
-            .cast(),
-        )
+        };
+        assert_eq!(legacy, expected);
+        assert_eq!(
+            reverse_name(address.into()),
+            expected.map(|entry| entry.name).ok_or(libc::EAI_NONAME)
+        );
     }
-    .unwrap();
-    assert_eq!(mapped_reverse.name, b"fltest-host.example");
-    assert_eq!(mapped_reverse.addresses, mapped);
-    assert_eq!(mapped_reverse.aliases, answer.aliases);
-    assert_eq!(
-        unsafe {
-            frankenlibc_abi::inet_abi::gethostbyaddr_r(
-                mapped_bytes.as_ptr().cast(),
-                mapped_bytes.len() as libc::socklen_t,
-                libc::AF_INET6,
-                (&mut host as *mut libc::hostent).cast(),
-                buffer.as_mut_ptr(),
-                buffer.len(),
-                &mut result,
-                &mut h_errno,
-            )
-        },
-        0
-    );
-    assert_eq!(
-        unsafe { host_answer(result.cast()) }.as_ref(),
-        Some(&mapped_reverse)
-    );
     if include_ipv6 {
         mapped.extend(v6);
     }

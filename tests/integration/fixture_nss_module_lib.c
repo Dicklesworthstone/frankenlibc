@@ -952,6 +952,17 @@ static enum nss_status host_by_address(const void *address, socklen_t address_le
   if ((family != AF_INET && family != AF_INET6) ||
       address_len != (socklen_t)(family == AF_INET ? 4 : 16))
     return host_failure(NSS_STATUS_UNAVAIL, EAFNOSUPPORT, errnop, h_errnop);
+  /* Only this exact 16-byte mapped key names the provider's IPv6 record. */
+  static const unsigned char mapped_key[16] = {
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 99
+  };
+  if (family == AF_INET6 && memcmp(address, mapped_key, sizeof mapped_key) == 0) {
+    status = fill_host_record("fltest-mapped.example", AF_INET6, 0,
+                              host, buf, len, errnop, h_errnop);
+    if (status == NSS_STATUS_SUCCESS)
+      memcpy(host->h_addr_list[0], mapped_key, sizeof mapped_key);
+    return status;
+  }
   for (size_t i = 0; i < 2; ++i) {
     const unsigned char *expected = family == AF_INET ? host_v4[i] : host_v6[i];
     if (memcmp(address, expected, address_len) == 0)

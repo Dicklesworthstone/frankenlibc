@@ -353,6 +353,7 @@ pub fn first_reverse_hosts_hostname<'a>(content: &'a [u8], addr: &[u8]) -> Optio
             .ok()?
             .parse::<std::net::IpAddr>()
             .ok()
+            .map(|address| address.to_canonical())
     };
     let address = parse(addr);
     for line in content.split(|&b| b == b'\n') {
@@ -1697,17 +1698,23 @@ mod tests {
     }
 
     #[test]
-    fn reverse_hosts_keeps_family_identity_and_skips_invalid_rows() {
-        let content = b"not-an-ip bad.test\n192.0.2.9\n::ffff:192.0.2.9 mapped.test\n192.0.2.9 v4.test alias\n";
-        assert_eq!(
-            first_reverse_hosts_hostname(content, b"192.0.2.9"),
-            Some(b"v4.test".as_slice())
-        );
-        assert_eq!(
-            first_reverse_hosts_hostname(content, b"::ffff:c000:209"),
-            Some(b"mapped.test".as_slice())
-        );
-        assert_eq!(first_reverse_hosts_hostname(content, b"not-an-ip"), None);
+    fn reverse_hosts_matches_ipv4_and_mapped_rows_in_file_order() {
+        for (content, expected) in [
+            (
+                b"not-an-ip bad.test\n192.0.2.9\n::ffff:192.0.2.9 mapped.test\n192.0.2.9 v4.test alias\n".as_slice(),
+                b"mapped.test".as_slice(),
+            ),
+            (
+                b"192.0.2.9 v4.test alias\n::ffff:192.0.2.9 mapped.test\n".as_slice(),
+                b"v4.test".as_slice(),
+            ),
+        ] {
+            for key in [b"192.0.2.9".as_slice(), b"::ffff:c000:209".as_slice()] {
+                assert_eq!(first_reverse_hosts_hostname(content, key), Some(expected));
+            }
+            assert_eq!(first_reverse_hosts_hostname(content, b"not-an-ip"), None);
+            assert_eq!(first_reverse_hosts_hostname(content, b"::c000:209"), None);
+        }
     }
 
     fn fuzz_proptest_config(default_cases: u32) -> ProptestConfig {

@@ -2227,13 +2227,6 @@ unsafe fn native_reentrant_host_backend(
             })
         }
         HostLookup::Address(address) => {
-            let lookup_address = match address {
-                std::net::IpAddr::V6(ip) => ip
-                    .to_ipv4_mapped()
-                    .map(std::net::IpAddr::V4)
-                    .unwrap_or(address),
-                _ => address,
-            };
             let write = |answer: ReverseHostAnswer<'_>| unsafe {
                 write_reentrant_reverse_hostent(
                     answer.name(),
@@ -2244,17 +2237,7 @@ unsafe fn native_reentrant_host_backend(
                     output.result,
                 )
             };
-            match lookup_address {
-                std::net::IpAddr::V4(ip) => {
-                    let mut text = [0u8; 15];
-                    let text = write_ipv4_text(ip, &mut text);
-                    native_reverse_hosts_backend(lookup_address, text, dns, write)
-                }
-                std::net::IpAddr::V6(ip) => {
-                    let text = ip.to_string();
-                    native_reverse_hosts_backend(lookup_address, text.as_bytes(), dns, write)
-                }
-            }
+            native_reverse_hosts_backend(address, dns, write)
         }
     }
 }
@@ -3405,15 +3388,26 @@ impl ReverseHostAnswer<'_> {
 
 fn native_reverse_hosts_backend<T>(
     address: std::net::IpAddr,
-    ip_str: &[u8],
     dns: bool,
     write: impl Fn(ReverseHostAnswer<'_>) -> T,
 ) -> frankenlibc_core::addrinfo::hosts_policy::BackendResult<T, c_int> {
     use frankenlibc_core::addrinfo::hosts_policy::BackendResult;
+    // The built-in files and DNS providers accept IPv4-mapped keys as IPv4.
+    // External NSS modules receive the unmodified query family and bytes.
+    let address = address.to_canonical();
     if dns {
         return dns_backend_result(native_dns_reverse_host(address))
             .map(|hostname| write(ReverseHostAnswer::Name(&hostname)));
     }
+    let mut ipv4_text = [0; 15];
+    let ipv6_text;
+    let ip_str = match address {
+        std::net::IpAddr::V4(ip) => write_ipv4_text(ip, &mut ipv4_text),
+        std::net::IpAddr::V6(ip) => {
+            ipv6_text = ip.to_string();
+            ipv6_text.as_bytes()
+        }
+    };
     match with_hosts_backend_snapshot(|content, _generation| {
         frankenlibc_core::resolv::first_reverse_hosts_hostname(content, ip_str)
             .map(|name| write(ReverseHostAnswer::Name(name)))
@@ -3428,17 +3422,16 @@ fn native_reverse_hosts_backend<T>(
 /// (bd-rc0923-epic-eeuy4f.19). `write` stores the found hostname; the files
 /// source calls it inside the hosts-file borrow, so a hit stays
 /// allocation-free.
-fn reverse_hosts_lookup<T>(
+fn lookup_reverse_host<T>(
     address: std::net::IpAddr,
-    ip_str: &[u8],
     files_only: bool,
     write: impl Fn(ReverseHostAnswer<'_>) -> T,
 ) -> Result<T, c_int> {
     use frankenlibc_core::addrinfo::hosts_policy::Backend;
     hosts_policy_for(files_only)
         .lookup(|backend| match backend {
-            Backend::Files => native_reverse_hosts_backend(address, ip_str, false, &write),
-            Backend::Dns => native_reverse_hosts_backend(address, ip_str, true, &write),
+            Backend::Files => native_reverse_hosts_backend(address, false, &write),
+            Backend::Dns => native_reverse_hosts_backend(address, true, &write),
             Backend::Module(service) => observe_module_hosts_result(
                 crate::nss_module::gethostbyaddr(service, address)
                     .map(|entry| write(ReverseHostAnswer::Module(&entry))),
@@ -4566,20 +4559,7 @@ unsafe fn getnameinfo_strict_fast(
 /// Files-first reverse resolution shared by the protocol-independent ABI.
 /// A failed DNS lookup never manufactures a hostname, even in hardened mode.
 fn native_reverse_name(address: std::net::IpAddr) -> Result<Vec<u8>, c_int> {
-    let address = match address {
-        std::net::IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map(std::net::IpAddr::V4)
-            .unwrap_or(address),
-        _ => address,
-    };
-    let numeric = address.to_string();
-    // The same nsswitch `hosts:` policy and resolver config as the other
-    // host lookups (bd-rc0923-epic-eeuy4f.19); this path had read
-    // /etc/resolv.conf directly, ignoring FRANKENLIBC_RESOLV_CONF.
-    reverse_hosts_lookup(address, numeric.as_bytes(), false, |answer| {
-        answer.name().to_vec()
-    })
+    lookup_reverse_host(address, false, |answer| answer.name().to_vec())
 }
 
 /// NI_NOFQDN shortens a name only in this machine's domain, not every FQDN.
@@ -5701,35 +5681,6 @@ pub(crate) unsafe fn read_reverse_host_address(
     })
 }
 
-/// Use the existing NSS/files/native-DNS pipeline for both address families.
-/// A mapped IPv6 address is looked up as IPv4, but the caller still returns the
-/// original AF_INET6 address and its sixteen bytes in the hostent.
-fn lookup_reverse_host<T>(
-    address: std::net::IpAddr,
-    files_only: bool,
-    write: impl Fn(ReverseHostAnswer<'_>) -> T,
-) -> Result<T, c_int> {
-    let lookup_address = match address {
-        std::net::IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map(std::net::IpAddr::V4)
-            .unwrap_or(address),
-        _ => address,
-    };
-    match lookup_address {
-        std::net::IpAddr::V4(ip) => {
-            // Preserve the allocation-free formatting of the IPv4 fast path.
-            let mut text = [0u8; 15];
-            let text = write_ipv4_text(ip, &mut text);
-            reverse_hosts_lookup(lookup_address, text, files_only, write)
-        }
-        std::net::IpAddr::V6(ip) => {
-            let text = ip.to_string();
-            reverse_hosts_lookup(lookup_address, text.as_bytes(), files_only, write)
-        }
-    }
-}
-
 unsafe fn populate_tls_reverse_hostent(name: &[u8], address: std::net::IpAddr) -> *mut c_void {
     match address {
         std::net::IpAddr::V4(ip) => {
@@ -5763,21 +5714,6 @@ unsafe fn populate_tls_reverse_hostent(name: &[u8], address: std::net::IpAddr) -
     }
 }
 
-fn module_reverse_addresses(
-    entry: &crate::nss_module::HostEntry,
-    requested: std::net::IpAddr,
-) -> impl Iterator<Item = std::net::IpAddr> + '_ {
-    let mapped = matches!(requested, std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some());
-    entry
-        .addresses
-        .iter()
-        .copied()
-        .map(move |address| match address {
-            std::net::IpAddr::V4(ip) if mapped => std::net::IpAddr::V6(ip.to_ipv6_mapped()),
-            address => address,
-        })
-}
-
 /// Preserve the module's complete hostent, including reverse aliases and
 /// additional addresses. Every exposed pointer belongs to this thread's TLS.
 unsafe fn populate_tls_module_hostent(
@@ -5799,7 +5735,7 @@ unsafe fn populate_tls_module_hostent(
         storage.aliases.push(ptr::null_mut());
         storage.addresses.clear();
         storage.module_ipv6_addresses.clear();
-        for address in module_reverse_addresses(entry, requested) {
+        for address in &entry.addresses {
             match address {
                 std::net::IpAddr::V4(ip) => storage.addresses.push(ip.octets()),
                 std::net::IpAddr::V6(ip) => storage.module_ipv6_addresses.push(ip.octets()),
@@ -5847,7 +5783,9 @@ unsafe fn write_reentrant_module_hostent(
     } else {
         (libc::AF_INET, 4)
     };
-    let octets: Vec<[u8; 16]> = module_reverse_addresses(entry, requested)
+    let octets: Vec<[u8; 16]> = entry
+        .addresses
+        .iter()
         .map(|address| match address {
             std::net::IpAddr::V6(ip) => ip.octets(),
             std::net::IpAddr::V4(ip) => {
