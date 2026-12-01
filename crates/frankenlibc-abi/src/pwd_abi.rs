@@ -1788,32 +1788,32 @@ impl GshadowReadError {
     }
 }
 
-fn read_gshadow_file() -> Result<Vec<u8>, GshadowReadError> {
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(gshadow_source_path())
-        .map_err(|error| GshadowReadError::Open(error.raw_os_error().unwrap_or(libc::EIO)))?;
-    let mut content = Vec::new();
-    file.read_to_end(&mut content)
-        .map_err(|error| GshadowReadError::Read(error.raw_os_error().unwrap_or(libc::EIO)))?;
-    Ok(content)
-}
-
 fn lookup_gshadow_record(
     name: &[u8],
     capacity: Option<usize>,
 ) -> Result<Option<GshadowRecord>, GshadowReadError> {
-    let content = read_gshadow_file()?;
+    use std::io::{BufRead, BufReader, Read};
+
+    let file = std::fs::File::open(gshadow_source_path())
+        .map_err(|error| GshadowReadError::Open(error.raw_os_error().unwrap_or(libc::EIO)))?;
     if capacity.is_some_and(|capacity| capacity < 3) {
         return Err(GshadowReadError::Read(libc::ERANGE));
     }
-    for physical_line in content.split_inclusive(|&byte| byte == b'\n') {
-        if capacity.is_some_and(|capacity| {
-            physical_line
-                .len()
-                .checked_add(2)
-                .is_none_or(|needed| needed > capacity)
-        }) {
+    // GNU reserves two bytes beyond the physical line. One extra byte is
+    // enough to detect a short caller buffer, even without a newline or EOF.
+    let read_limit = capacity.map_or(u64::MAX, |capacity| (capacity - 1) as u64);
+    let mut reader = BufReader::new(file);
+    let mut physical_line = Vec::new();
+    loop {
+        physical_line.clear();
+        let length = (&mut reader)
+            .take(read_limit)
+            .read_until(b'\n', &mut physical_line)
+            .map_err(|error| GshadowReadError::Read(error.raw_os_error().unwrap_or(libc::EIO)))?;
+        if length == 0 {
+            return Ok(None);
+        }
+        if capacity.is_some_and(|capacity| length > capacity - 2) {
             return Err(GshadowReadError::Read(libc::ERANGE));
         }
         let line = physical_line
@@ -1825,11 +1825,10 @@ fn lookup_gshadow_record(
         {
             return Ok(Some(GshadowRecord {
                 entry,
-                input_len: physical_line.len(),
+                input_len: length,
             }));
         }
     }
-    Ok(None)
 }
 
 fn gshadow_errno() -> c_int {
@@ -2156,7 +2155,14 @@ pub unsafe extern "C" fn getsgnam_r(
 ) -> c_int {
     let mut open_failure = false;
     // SAFETY: the public and files-provider callers use the same output ABI.
-    unsafe { files_getsgnam_r(name, result_buf, buffer, buflen, result, &mut open_failure) }
+    let rc =
+        unsafe { files_getsgnam_r(name, result_buf, buffer, buflen, result, &mut open_failure) };
+    if rc == 0 {
+        // The public keyed lookup clears errno after a hit or definitive
+        // miss. The direct files callback keeps its provider errno contract.
+        unsafe { set_abi_errno(0) };
+    }
+    rc
 }
 
 pub(crate) unsafe fn files_getsgnam_r(

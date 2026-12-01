@@ -2499,6 +2499,63 @@ fn gshadow_stream_long_records_retry_and_eof() {
 }
 
 #[test]
+fn gshadow_keyed_lookup_finishes_at_match_or_buffer_limit() {
+    use frankenlibc_abi::pwd_abi::getsgnam_r;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    const TEST: &str = "gshadow_keyed_lookup_finishes_at_match_or_buffer_limit";
+    const CHILD: &str = "FRANKENLIBC_GSHADOW_PIPE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    // Bound a regression that reads until EOF on a pipe whose writer stays
+    // open. The alarm and fixture environment belong to this one-test child.
+    unsafe { libc::alarm(10) };
+    for (data, capacity, expected) in [
+        (b"# comment\nops:!:alice:bob\n".as_slice(), 512, 0),
+        (b"#unterminated-comment".as_slice(), 16, libc::ERANGE),
+    ] {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(data).unwrap();
+        let path = format!("/proc/self/fd/{}", reader.as_raw_fd());
+        let mut entry = std::mem::MaybeUninit::<TestSgrp>::uninit();
+        let mut buffer = [0u8; 512];
+        let mut result = ptr::null_mut();
+        unsafe {
+            std::env::set_var("FRANKENLIBC_GSHADOW_PATH", path);
+            *__errno_location() = 733;
+            let rc = getsgnam_r(
+                c"ops".as_ptr(),
+                entry.as_mut_ptr().cast(),
+                buffer.as_mut_ptr().cast(),
+                capacity,
+                &mut result,
+            );
+            assert_eq!((rc, *__errno_location()), (expected, expected));
+            if expected == 0 {
+                assert_eq!(result, entry.as_mut_ptr().cast());
+                let record = entry.assume_init_ref();
+                assert_eq!(CStr::from_ptr(record.sg_namp).to_bytes(), b"ops");
+                assert_eq!(CStr::from_ptr(*record.sg_adm).to_bytes(), b"alice");
+                assert_eq!(CStr::from_ptr(*record.sg_mem).to_bytes(), b"bob");
+            } else {
+                assert!(result.is_null());
+            }
+        }
+        drop(writer);
+    }
+    unsafe { libc::alarm(0) };
+}
+
+#[test]
 fn gshadow_files_provider_preserves_retry_and_lookup_cursor() {
     use frankenlibc_abi::pwd_abi::getsgent_r;
     use frankenlibc_abi::unistd_abi::{
