@@ -216,7 +216,7 @@ where
     let query = replacement.as_deref().unwrap_or(query);
     let count = config.nameservers.len();
     let mut refused = vec![false; count];
-    let mut last_error = QueryError::Io(io::ErrorKind::TimedOut.into());
+    let mut last_error = QueryError::Io(io::ErrorKind::ConnectionRefused.into());
     let mut last_rejection = None;
     for _ in 0..config.attempts.max(1) {
         for offset in 0..count {
@@ -265,7 +265,16 @@ where
                 Err(QueryError::InvalidQuery) => return Err(QueryError::InvalidQuery),
                 Err(QueryError::Io(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
                     refused[index] = true;
-                    last_error = QueryError::Io(error);
+                    // A refused endpoint does not erase a preceding UDP
+                    // timeout or validated rejection. Reporting all-refused
+                    // here would make res_search abandon its bare-name
+                    // fallback. Explicit TCP keeps its last socket error.
+                    if config.use_vc
+                        || !matches!(&last_error, QueryError::Io(previous)
+                            if previous.kind() == io::ErrorKind::TimedOut)
+                    {
+                        last_error = QueryError::Io(error);
+                    }
                 }
                 Err(error) => last_error = error,
             }
@@ -420,6 +429,85 @@ mod tests {
             calls,
             [cfg.nameservers[0], cfg.nameservers[1], cfg.nameservers[1]]
         );
+    }
+
+    #[test]
+    fn udp_timeout_survives_either_server_order() {
+        let mut cfg = config();
+        cfg.attempts = 1;
+        for start in 0..cfg.nameservers.len() {
+            let result = send_with(&[], &cfg, start, |server, _, _, _, _| {
+                Err(QueryError::Io(if server == cfg.nameservers[0] {
+                    io::ErrorKind::TimedOut.into()
+                } else {
+                    io::ErrorKind::ConnectionRefused.into()
+                }))
+            });
+            assert!(matches!(result, Err(QueryError::Io(error))
+                if error.kind() == io::ErrorKind::TimedOut));
+        }
+    }
+
+    #[test]
+    fn udp_rejections_survive_a_later_socket_refusal() {
+        let mut cfg = config();
+        cfg.attempts = 1;
+        for code in [rcode::SERVFAIL, rcode::NOTIMP, rcode::REFUSED] {
+            for retain_rejection in [false, true] {
+                let result = send_inner(
+                    &[],
+                    &cfg,
+                    0,
+                    |server, _, _, _, _| {
+                        if server == cfg.nameservers[0] {
+                            Ok(reply(code, Transport::Udp))
+                        } else {
+                            Err(QueryError::Io(io::ErrorKind::ConnectionRefused.into()))
+                        }
+                    },
+                    retain_rejection,
+                );
+                if retain_rejection {
+                    assert_eq!(result.unwrap().packet[3] & 15, code);
+                } else {
+                    assert!(matches!(result, Err(QueryError::Io(error))
+                        if error.kind() == io::ErrorKind::TimedOut));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn later_retry_refusals_preserve_udp_timeout_but_tcp_keeps_its_last_error() {
+        for use_vc in [false, true] {
+            let mut cfg = config();
+            cfg.use_vc = use_vc;
+            let mut calls = 0;
+            let result = send_with(&[], &cfg, 0, |_, _, _, _, _| {
+                calls += 1;
+                Err(QueryError::Io(if calls == 1 {
+                    io::ErrorKind::TimedOut.into()
+                } else {
+                    io::ErrorKind::ConnectionRefused.into()
+                }))
+            });
+            assert_eq!(calls, 3);
+            let expected = if use_vc {
+                io::ErrorKind::ConnectionRefused
+            } else {
+                io::ErrorKind::TimedOut
+            };
+            assert!(matches!(result, Err(QueryError::Io(error)) if error.kind() == expected));
+
+            calls = 0;
+            let result = send_with(&[], &cfg, 0, |_, _, _, _, _| {
+                calls += 1;
+                Err(QueryError::Io(io::ErrorKind::ConnectionRefused.into()))
+            });
+            assert_eq!(calls, 2, "all-refused must stop without another round");
+            assert!(matches!(result, Err(QueryError::Io(error))
+                if error.kind() == io::ErrorKind::ConnectionRefused));
+        }
     }
 
     #[test]
