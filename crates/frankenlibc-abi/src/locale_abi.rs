@@ -922,22 +922,52 @@ fn env_name_for_category(category: c_int) -> Vec<u8> {
         .unwrap_or_else(|| b"C".to_vec())
 }
 
-/// Parse glibc's `LC_CTYPE=..;LC_NUMERIC=..;...` composite name into one
-/// name per category (in `COMPOSITE_ORDER` slots), or `None` if malformed.
-fn parse_composite(name: &[u8]) -> Option<Vec<(c_int, Vec<u8>)>> {
-    let mut out = Vec::new();
-    for field in name.split(|&b| b == b';') {
-        let eq = field.iter().position(|&b| b == b'=')?;
-        let (key, value) = (&field[..eq], &field[eq + 1..]);
-        let (_, cat) = locale_core::COMPOSITE_ORDER
-            .iter()
-            .find(|(n, _)| n.as_bytes() == key)?;
-        if value.is_empty() {
-            return None;
+/// Resolve all selected categories before publishing any state. A semicolon
+/// distinguishes GNU composite names from ordinary locale names. In a composite
+/// every selected category must occur, and the last assignment to a category wins.
+fn resolve_categories(
+    mask: c_int,
+    name: &[u8],
+    mut categories: LocaleCategories,
+) -> Result<LocaleCategories, c_int> {
+    let mut names = [name; locale_core::CATEGORY_COUNT];
+    if name.contains(&b';') {
+        let mut assigned = 0;
+        let mut rest = name;
+        while let Some(eq) = rest.iter().position(|&b| b == b'=') {
+            let slot = locale_core::COMPOSITE_ORDER
+                .iter()
+                .position(|(key, _)| key.as_bytes() == &rest[..eq])
+                .ok_or(libc::EINVAL)?;
+            let value = &rest[eq + 1..];
+            let end = value.iter().position(|&b| b == b';').unwrap_or(value.len());
+            names[slot] = &value[..end];
+            assigned |= 1 << locale_core::COMPOSITE_ORDER[slot].1;
+            rest = value.get(end + 1..).unwrap_or_default();
         }
-        out.push((*cat, value.to_vec()));
+        if assigned & mask != mask {
+            return Err(libc::EINVAL);
+        }
     }
-    (!out.is_empty()).then_some(out)
+
+    for (slot, ((_, cat), name)) in locale_core::COMPOSITE_ORDER
+        .into_iter()
+        .zip(names)
+        .enumerate()
+    {
+        if mask & (1 << cat) == 0 {
+            continue;
+        }
+        let env_name;
+        let request = if name.is_empty() {
+            env_name = env_name_for_category(cat);
+            env_name.as_slice()
+        } else {
+            name
+        };
+        categories[slot] = resolve_category(cat, request).ok_or(libc::ENOENT)?;
+    }
+    Ok(categories)
 }
 
 /// Static `struct lconv` for the C locale.
@@ -1066,56 +1096,16 @@ pub unsafe extern "C" fn setlocale(category: c_int, locale: *const c_char) -> *c
         return category_name(category).as_ptr() as *const c_char;
     }
 
-    if !name.is_empty() && !name.contains(&b'=') {
-        let mut resolved =
-            [(0 as c_int, Resolved::Builtin(Charset::Ascii)); locale_core::COMPOSITE_ORDER.len()];
-        for (slot, &(_, cat)) in locale_core::COMPOSITE_ORDER.iter().enumerate() {
-            let Some(r) = resolve_category(cat, name) else {
-                unsafe { set_abi_errno(libc::ENOENT) };
-                runtime_policy::observe(ApiFamily::Locale, decision.profile, 8, true);
-                return std::ptr::null();
-            };
-            resolved[slot] = (cat, r);
-        }
-        for (cat, r) in resolved {
-            apply_category(cat, r);
-        }
-        bump_catalog_counter();
-        runtime_policy::observe(ApiFamily::Locale, decision.profile, 8, false);
-        return lc_all_report();
-    }
-
-    // Resolve every affected category first and apply only if all load:
-    // glibc leaves the locale untouched when any part of a request fails.
-    let requests: Vec<(c_int, Vec<u8>)> = if name.is_empty() {
-        locale_core::COMPOSITE_ORDER
-            .iter()
-            .map(|(_, cat)| (*cat, env_name_for_category(*cat)))
-            .collect()
-    } else {
-        match parse_composite(name) {
-            Some(fields) => fields,
-            None => {
-                unsafe { set_abi_errno(libc::ENOENT) };
-                runtime_policy::observe(ApiFamily::Locale, decision.profile, 8, true);
-                return std::ptr::null();
-            }
+    let resolved = match resolve_categories(libc::LC_ALL_MASK, name, C_CATEGORIES) {
+        Ok(categories) => categories,
+        Err(error) => {
+            unsafe { set_abi_errno(error) };
+            runtime_policy::observe(ApiFamily::Locale, decision.profile, 8, true);
+            return std::ptr::null();
         }
     };
-
-    let mut resolved = Vec::with_capacity(requests.len());
-    for (cat, req) in &requests {
-        match resolve_category(*cat, req) {
-            Some(r) => resolved.push((*cat, r)),
-            None => {
-                unsafe { set_abi_errno(libc::ENOENT) };
-                runtime_policy::observe(ApiFamily::Locale, decision.profile, 8, true);
-                return std::ptr::null();
-            }
-        }
-    }
-    for (cat, r) in resolved {
-        apply_category(cat, r);
+    for ((_, cat), category) in locale_core::COMPOSITE_ORDER.into_iter().zip(resolved) {
+        apply_category(cat, category);
     }
     bump_catalog_counter();
     runtime_policy::observe(ApiFamily::Locale, decision.profile, 8, false);
@@ -3250,7 +3240,7 @@ pub unsafe extern "C" fn newlocale(
         runtime_policy::observe(ApiFamily::Locale, decision.profile, 6, true);
         return std::ptr::null_mut();
     };
-    let mut categories = if base.is_null() {
+    let categories = if base.is_null() {
         C_CATEGORIES
     } else if let Some(categories) = categories_for_handle(base) {
         categories
@@ -3268,30 +3258,7 @@ pub unsafe extern "C" fn newlocale(
         };
     }
 
-    // Resolve all selected categories before publishing or consuming base.
-    // Missing locale data is not an unsafe input to "repair" by claiming a
-    // different locale succeeded: return ENOENT in both runtime modes.
-    for &(_, category) in &locale_core::COMPOSITE_ORDER {
-        if mask & (1 << category) == 0 {
-            continue;
-        }
-        let env_req;
-        let request: &[u8] = if name.is_empty() {
-            env_req = env_name_for_category(category);
-            &env_req
-        } else {
-            name
-        };
-        let Some(resolved) = resolve_category(category, request) else {
-            unsafe { set_abi_errno(libc::ENOENT) };
-            runtime_policy::observe(ApiFamily::Locale, decision.profile, 6, true);
-            return std::ptr::null_mut();
-        };
-        if let Some(slot) = locale_core::category_slot(category) {
-            categories[slot] = resolved;
-        }
-    }
-    let result = match store_locale(categories) {
+    let result = match resolve_categories(mask, name, categories).and_then(store_locale) {
         Ok(handle) => handle,
         Err(error) => {
             unsafe { set_abi_errno(error) };

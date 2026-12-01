@@ -333,3 +333,109 @@ fn swprintf_percent_s_honours_lc_ctype() {
         }
     }
 }
+
+#[test]
+fn restore_composites_and_construct_masked_objects_like_glibc() {
+    use frankenlibc_abi::locale_abi::{LocaleT, freelocale, newlocale, nl_langinfo_l};
+    use std::ffi::CString;
+
+    type New = unsafe extern "C" fn(c_int, *const c_char, LocaleT) -> LocaleT;
+    type Free = unsafe extern "C" fn(LocaleT);
+    type Info = unsafe extern "C" fn(libc::nl_item, LocaleT) -> *const c_char;
+
+    let _lock = locale_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = Restore;
+    // SAFETY: matching GNU function signatures, each compared with its own fl export.
+    let (host_new, host_free, host_info): (New, Free, Info) = unsafe {
+        (
+            host_fn(c"newlocale", newlocale as *const ()),
+            host_fn(c"freelocale", freelocale as *const ()),
+            host_fn(c"nl_langinfo_l", nl_langinfo_l as *const ()),
+        )
+    };
+    let fl_errno = frankenlibc_abi::errno_abi::__errno_location;
+    let host_errno = host_errno_location();
+
+    set_both(LC_ALL, c"C");
+    set_both(LC_CTYPE, c"C.UTF-8");
+    let mixed = query_both(LC_ALL).1.unwrap();
+    assert!(mixed.contains(';'));
+    for name in [
+        mixed.clone(),
+        mixed.split(';').rev().collect::<Vec<_>>().join(";"),
+        format!("{mixed};"),
+        format!("LC_CTYPE=missing_locale;{mixed}"),
+        format!("{mixed};LC_CTYPE=C"),
+        format!("{mixed};LC_ALL=C"),
+        mixed.replace("LC_NUMERIC=C", "LC_NUMERIC=missing_locale"),
+        "LC_CTYPE=C.UTF-8;LC_TIME=C".into(),
+        "LC_CTYPE=C.UTF-8".into(),
+        "LC_CTYPE=C.UTF-8;;LC_NUMERIC=C".into(),
+    ] {
+        let request = CString::new(name.as_str()).unwrap();
+        set_both(LC_ALL, c"C");
+        // SAFETY: request is NUL-terminated and locale queries are copied before mutation.
+        unsafe {
+            *host_errno() = 0;
+            let reference = text(host()(LC_ALL, request.as_ptr()));
+            let error = *host_errno();
+            *fl_errno() = 0;
+            let actual = text(fl_setlocale(LC_ALL, request.as_ptr()));
+            assert_eq!(actual, reference, "setlocale({name})");
+            if reference.is_none() {
+                assert_eq!(*fl_errno(), error, "setlocale errno for {name}");
+            }
+        }
+        let (actual, reference) = query_both(LC_ALL);
+        assert_eq!(actual, reference, "process state after setlocale({name})");
+
+        for mask in [
+            libc::LC_ALL_MASK,
+            libc::LC_CTYPE_MASK,
+            libc::LC_NUMERIC_MASK,
+        ] {
+            // Start from an independently owned mixed base. newlocale consumes the
+            // base on success and must leave it usable on failure.
+            for_host_and_fl(
+                (host_new, host_free, host_info, host_errno),
+                (newlocale, freelocale, nl_langinfo_l, fl_errno),
+                mask,
+                &request,
+            );
+        }
+    }
+
+    fn for_host_and_fl(
+        host_api: (New, Free, Info, ErrnoLocationFn),
+        fl_api: (New, Free, Info, ErrnoLocationFn),
+        mask: c_int,
+        name: &CStr,
+    ) {
+        let outcome = |(new, free, info, errno): (New, Free, Info, ErrnoLocationFn)| {
+            // SAFETY: both handles and the selected functions belong to the same implementation.
+            unsafe {
+                let base = new(
+                    libc::LC_TIME_MASK,
+                    c"C.UTF-8".as_ptr(),
+                    std::ptr::null_mut(),
+                );
+                assert!(!base.is_null());
+                *errno() = 0;
+                let updated = new(mask, name.as_ptr(), base);
+                let error = updated.is_null().then(|| *errno());
+                let live = if updated.is_null() { base } else { updated };
+                let names = (0..=LC_IDENTIFICATION)
+                    .filter(|cat| *cat != LC_ALL)
+                    .map(|cat| text(info((cat << 16) | 0xffff, live)).unwrap())
+                    .collect::<Vec<_>>();
+                free(live);
+                (error, names)
+            }
+        };
+        assert_eq!(
+            outcome(fl_api),
+            outcome(host_api),
+            "newlocale({mask}, {name:?})"
+        );
+    }
+}
