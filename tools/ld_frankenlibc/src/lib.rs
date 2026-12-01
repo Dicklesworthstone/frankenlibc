@@ -12,6 +12,8 @@
 #![no_main]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod versions;
+
 use core::arch::naked_asm;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -458,6 +460,7 @@ mod sysnr {
     pub const CLOSE: usize = 3;
     pub const MMAP: usize = 9;
     pub const MPROTECT: usize = 10;
+    pub const MUNMAP: usize = 11;
     pub const ARCH_PRCTL: usize = 158;
     pub const EXIT_GROUP: usize = 231;
     pub const OPENAT: usize = 257;
@@ -474,6 +477,7 @@ mod sysnr {
     pub const EXIT_GROUP: usize = 94;
     pub const MMAP: usize = 222;
     pub const MPROTECT: usize = 226;
+    pub const MUNMAP: usize = 215;
 }
 
 fn sys_exit_group(code: usize) -> ! {
@@ -730,6 +734,7 @@ struct LoadedObj {
     dyn_ptr: *const Elf64Dyn,
     symtab: *const Elf64Sym,
     strtab: *const u8,
+    versions: versions::Versions,
     gnu_hash: *const u32,
     sysv_hash: *const u32,
     rela: *const Elf64Rela,
@@ -769,6 +774,7 @@ impl LoadedObj {
             dyn_ptr: core::ptr::null(),
             symtab: core::ptr::null(),
             strtab: core::ptr::null(),
+            versions: versions::Versions::EMPTY,
             gnu_hash: core::ptr::null(),
             sysv_hash: core::ptr::null(),
             rela: core::ptr::null(),
@@ -805,6 +811,7 @@ impl LoadedObj {
             return;
         }
         let mut relr = RelrTable::default();
+        let mut version_tags = versions::Tags::default();
         let mut p = self.dyn_ptr;
         loop {
             let d = *p;
@@ -812,6 +819,7 @@ impl LoadedObj {
                 break;
             }
             let val = d.d_val as usize;
+            version_tags.read(d.d_tag, val);
             match d.d_tag {
                 DT_NEEDED => {
                     if self.needed_count < MAX_NEEDED_PER_OBJ {
@@ -858,6 +866,7 @@ impl LoadedObj {
             }
             p = p.add(1);
         }
+        self.versions = versions::Versions::load(self.base, phdrs, self.strtab, version_tags);
         relr.apply(self.base, phdrs);
     }
 
@@ -1096,15 +1105,39 @@ fn sysv_hash(name: &[u8]) -> u32 {
     h
 }
 
-unsafe fn lookup_in_obj_raw(obj: &LoadedObj, name: &[u8]) -> Option<Elf64Sym> {
+unsafe fn lookup_in_obj_raw(
+    obj: &LoadedObj,
+    name: &[u8],
+    request: Option<versions::Request>,
+) -> Option<Elf64Sym> {
     if obj.symtab.is_null() || obj.strtab.is_null() {
         return None;
     }
+    let mut fallback = None;
+    let mut ambiguous = false;
+    let mut candidate = |idx: usize| -> Option<Elf64Sym> {
+        let sym = *obj.symtab.add(idx);
+        if sym.st_shndx == SHN_UNDEF
+            || sym.st_info >> 4 == STB_LOCAL
+            || !cstr_eq_bytes(obj.strtab.add(sym.st_name as usize), name)
+        {
+            return None;
+        }
+        match obj.versions.match_symbol(idx, request) {
+            versions::VersionMatch::Exact => Some(sym),
+            versions::VersionMatch::Fallback => {
+                ambiguous |= fallback.is_some();
+                fallback = Some(sym);
+                None
+            }
+            versions::VersionMatch::Reject => None,
+        }
+    };
     if !obj.gnu_hash.is_null() {
-        let nbuckets = *obj.gnu_hash.add(0) as usize;
+        let nbuckets = *obj.gnu_hash as usize;
         let symoffset = *obj.gnu_hash.add(1) as usize;
         let bloom_size = *obj.gnu_hash.add(2) as usize;
-        if nbuckets > 0 {
+        if nbuckets != 0 {
             let buckets = (obj.gnu_hash as *const u8).add(16 + bloom_size * 8) as *const u32;
             let chains = buckets.add(nbuckets);
             let h = gnu_hash(name);
@@ -1114,48 +1147,36 @@ unsafe fn lookup_in_obj_raw(obj: &LoadedObj, name: &[u8]) -> Option<Elf64Sym> {
             }
             loop {
                 let chain = *chains.add(idx - symoffset);
-                if (chain | 1) == (h | 1) {
-                    let sym = *obj.symtab.add(idx);
-                    let bind = sym.st_info >> 4;
-                    if sym.st_shndx != SHN_UNDEF
-                        && bind != STB_LOCAL
-                        && cstr_eq_bytes(obj.strtab.add(sym.st_name as usize), name)
-                    {
-                        return Some(sym);
-                    }
+                if (chain | 1) == (h | 1)
+                    && let Some(sym) = candidate(idx)
+                {
+                    return Some(sym);
                 }
                 if chain & 1 != 0 {
                     break;
                 }
                 idx += 1;
             }
-            return None;
         }
-    }
-    if !obj.sysv_hash.is_null() {
-        let nbucket = *obj.sysv_hash.add(0) as usize;
+    } else if !obj.sysv_hash.is_null() {
+        let nbucket = *obj.sysv_hash as usize;
         let nchain = *obj.sysv_hash.add(1) as usize;
-        if nbucket > 0 && nchain > 0 {
+        if nbucket != 0 && nchain != 0 {
             let buckets = obj.sysv_hash.add(2);
             let chains = buckets.add(nbucket);
-            let h = sysv_hash(name);
-            let mut idx = *buckets.add((h as usize) % nbucket) as usize;
-            let mut guard = 0usize;
-            while idx != 0 && idx < nchain && guard < 4096 {
-                let sym = *obj.symtab.add(idx);
-                let bind = sym.st_info >> 4;
-                if sym.st_shndx != SHN_UNDEF
-                    && bind != STB_LOCAL
-                    && cstr_eq_bytes(obj.strtab.add(sym.st_name as usize), name)
-                {
+            let mut idx = *buckets.add((sysv_hash(name) as usize) % nbucket) as usize;
+            for _ in 0..nchain {
+                if idx == 0 || idx >= nchain {
+                    break;
+                }
+                if let Some(sym) = candidate(idx) {
                     return Some(sym);
                 }
                 idx = *chains.add(idx) as usize;
-                guard += 1;
             }
         }
     }
-    None
+    if ambiguous { None } else { fallback }
 }
 
 unsafe fn lookup_global_with_obj(
@@ -1163,12 +1184,13 @@ unsafe fn lookup_global_with_obj(
     count: usize,
     name: &[u8],
     skip_main: bool,
+    request: Option<versions::Request>,
 ) -> Option<(usize, Elf64Sym)> {
     let mut weak_hit = None;
     let mut i = 0;
     while i < count {
         if objs[i].active && !(skip_main && objs[i].is_main) {
-            if let Some(sym) = lookup_in_obj_raw(&objs[i], name) {
+            if let Some(sym) = lookup_in_obj_raw(&objs[i], name, request) {
                 if sym.st_info >> 4 != STB_WEAK {
                     return Some((i, sym));
                 }
@@ -1723,7 +1745,9 @@ unsafe fn symbolic_address(
     } else {
         let name_ptr = obj.strtab.add(reference.st_name as usize);
         let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
-        if let Some((index, definition)) = lookup_global_with_obj(objs, count, name, false) {
+        if let Some((index, definition)) =
+            lookup_global_with_obj(objs, count, name, false, obj.versions.request(sym_idx))
+        {
             (objs[index].base, definition)
         } else if bind == STB_WEAK {
             return (0, false);
@@ -1776,9 +1800,13 @@ unsafe fn apply_rela_table(
                     } else {
                         let name_ptr = obj.strtab.add(sym.st_name as usize);
                         let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
-                        if let Some((def_idx, definition)) =
-                            lookup_global_with_obj(objs, count, name, false)
-                        {
+                        if let Some((def_idx, definition)) = lookup_global_with_obj(
+                            objs,
+                            count,
+                            name,
+                            false,
+                            obj.versions.request(sym_idx),
+                        ) {
                             (objs[def_idx].tls_modid, definition.st_value as isize)
                         } else if sym.st_shndx != SHN_UNDEF {
                             (obj.tls_modid, sym.st_value as isize)
@@ -1803,9 +1831,13 @@ unsafe fn apply_rela_table(
                     } else {
                         let name_ptr = obj.strtab.add(sym.st_name as usize);
                         let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
-                        if let Some((def_idx, definition)) =
-                            lookup_global_with_obj(objs, count, name, false)
-                        {
+                        if let Some((def_idx, definition)) = lookup_global_with_obj(
+                            objs,
+                            count,
+                            name,
+                            false,
+                            obj.versions.request(sym_idx),
+                        ) {
                             (objs[def_idx].tls_tp_offset, definition.st_value as isize)
                         } else if sym.st_shndx != SHN_UNDEF {
                             (obj.tls_tp_offset, sym.st_value as isize)
@@ -1868,7 +1900,9 @@ unsafe fn apply_rela_table(
             let sym = *obj.symtab.add(sym_idx);
             let name_ptr = obj.strtab.add(sym.st_name as usize);
             let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
-            if let Some((idx, definition)) = lookup_global_with_obj(objs, count, name, true) {
+            if let Some((idx, definition)) =
+                lookup_global_with_obj(objs, count, name, true, obj.versions.request(sym_idx))
+            {
                 let src_addr = definition.address(objs[idx].base);
                 mem_copy(
                     target as *mut u8,
@@ -2222,6 +2256,15 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         scan += 1;
     }
 
+    for obj in &objs[..obj_count] {
+        obj.versions.check_requirements(|library| {
+            objs[..obj_count]
+                .iter()
+                .find(|obj| obj.matches_name(library))
+                .map(|obj| obj.versions)
+        });
+    }
+
     // Allocate initial static TLS + TCB and set thread pointer (%fs / tpidr_el0)
     let thread_pointer = setup_initial_tls(&mut objs, obj_count, at_random, at_pagesz);
 
@@ -2271,6 +2314,10 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                 obj.tls_filesz,
             );
         }
+    }
+
+    for obj in &mut objs[..obj_count] {
+        obj.versions.release_index();
     }
 
     // Phase 3: Enforce PT_GNU_RELRO
