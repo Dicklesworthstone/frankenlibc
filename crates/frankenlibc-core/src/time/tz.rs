@@ -65,11 +65,26 @@ pub struct Zone {
     transitions: Vec<i64>,
     transition_types: Vec<u8>,
     types: Vec<LocalType>,
+    leaps: Vec<LeapSecond>,
     footer: Option<PosixTz>,
     /// Returned when the zone has no usable type (never for parsed files).
     fallback: LocalType,
     /// `tzname[1]` is empty (see [`Zone::utc_named`]).
     unnamed_dst: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LeapSecond {
+    instant: i64,
+    correction: i32,
+    inserted: bool,
+}
+
+impl LeapSecond {
+    /// First ordinary POSIX second to which the new correction applies.
+    fn civil_start(&self) -> i128 {
+        i128::from(self.instant) - i128::from(self.correction) + i128::from(self.inserted)
+    }
 }
 
 /// The values `tzset` publishes (`tzname`, `timezone`, `daylight`).
@@ -501,6 +516,34 @@ pub fn parse_tzif(b: &[u8]) -> Option<Zone> {
         types.push(LocalType { utoff, isdst, abbr });
     }
 
+    let mut leaps = Vec::<LeapSecond>::with_capacity(h.leapcnt);
+    let mut previous = 0;
+    for k in 0..h.leapcnt {
+        let at = chars_at + h.charcnt + k * (time_size + 4);
+        let instant = if time_size == 8 {
+            be_i64(block, at)?
+        } else {
+            i64::from(be_i32(block, at)?)
+        };
+        let correction = be_i32(block, at + time_size)?;
+        let change = i64::from(correction) - i64::from(previous);
+        // Version 4 permits an initially truncated table and an expiration
+        // marker with the same correction as the preceding record.
+        if instant < 0
+            || leaps.last().is_some_and(|prior| instant <= prior.instant)
+            || !(change.abs() == 1
+                || h.version == b'4' && (k == 0 || (k + 1 == h.leapcnt && change == 0)))
+        {
+            return None;
+        }
+        leaps.push(LeapSecond {
+            instant,
+            correction,
+            inserted: change > 0,
+        });
+        previous = correction;
+    }
+
     let footer = if time_size == 8 {
         let rest = b.get(data_at + block_len..)?;
         match rest {
@@ -522,6 +565,7 @@ pub fn parse_tzif(b: &[u8]) -> Option<Zone> {
         transitions,
         transition_types,
         types,
+        leaps,
         footer,
         fallback: LocalType::utc(),
         unnamed_dst: false,
@@ -563,6 +607,7 @@ impl Zone {
             transitions: Vec::new(),
             transition_types: Vec::new(),
             types: Vec::new(),
+            leaps: Vec::new(),
             footer: Some(tz),
             fallback: LocalType::utc(),
             unnamed_dst: false,
@@ -574,6 +619,57 @@ impl Zone {
             .iter()
             .find(|t| !t.isdst)
             .or_else(|| self.types.first())
+    }
+
+    /// Whether the file uses UNIX leap time rather than ordinary POSIX time.
+    #[must_use]
+    pub fn has_leap_seconds(&self) -> bool {
+        !self.leaps.is_empty()
+    }
+
+    /// Ordinary POSIX seconds and a one-second display adjustment at the
+    /// instant of an insertion (23:59:59 plus one is displayed as 23:59:60).
+    #[must_use]
+    pub fn civil_time(&self, instant: i64) -> Option<(i64, i32)> {
+        let n = self.leaps.partition_point(|l| l.instant <= instant);
+        let Some(leap) = self.leaps[..n].last() else {
+            return Some((instant, 0));
+        };
+        Some((
+            instant.checked_sub(i64::from(leap.correction))?,
+            i32::from(leap.inserted && instant == leap.instant),
+        ))
+    }
+
+    /// Resolve an ordinary POSIX second on the zone's time scale. A deleted
+    /// second has no corresponding instant. At a positive leap, the ordinary
+    /// :59 is selected; adding one elapsed second then selects :60.
+    #[must_use]
+    pub fn leap_time(&self, civil: i64) -> Option<i64> {
+        let (correction, next) = self.correction_at_civil(civil);
+        let instant = civil.checked_add(i64::from(correction))?;
+        if next.is_some_and(|next| instant >= next.instant) {
+            return None;
+        }
+        Some(instant)
+    }
+
+    fn correction_at_civil(&self, civil: i64) -> (i32, Option<&LeapSecond>) {
+        let n = self
+            .leaps
+            .partition_point(|l| l.civil_start() <= i128::from(civil));
+        let correction = self.leaps[..n].last().map_or(0, |l| l.correction);
+        (correction, self.leaps.get(n))
+    }
+
+    /// The DST solver probes in civil seconds. TZif transition instants use
+    /// the file's leap scale, including immediately around a DST transition.
+    fn lookup_civil(&self, civil: i64) -> &LocalType {
+        if self.leaps.is_empty() {
+            return self.lookup(civil);
+        }
+        let (correction, _) = self.correction_at_civil(civil);
+        self.lookup(civil.saturating_add(i64::from(correction)))
     }
 
     /// The local-time type in effect at UTC instant `t`.
@@ -775,7 +871,7 @@ impl Zone {
         let mut prior_guess = None;
         let mut prior_type: Option<&LocalType> = None;
         for _ in 0..8 {
-            let ty = self.lookup(local - i64::from(off));
+            let ty = self.lookup_civil(local - i64::from(off));
             if ty.utoff == off {
                 converged = Some(ty.isdst);
                 break;
@@ -825,7 +921,7 @@ impl Zone {
             }
             None => {
                 // Skipped hour: interpret with the offset in force before the gap.
-                let before = self.lookup(local - SECS_PER_DAY).utoff;
+                let before = self.lookup_civil(local - SECS_PER_DAY).utoff;
                 (local - i64::from(before), before)
             }
         }
@@ -842,9 +938,9 @@ impl Zone {
     fn consistent_offset(&self, local: i64, want_dst: bool) -> Option<i32> {
         [local - SECS_PER_DAY, local, local + SECS_PER_DAY]
             .into_iter()
-            .map(|probe| self.lookup(probe).utoff)
+            .map(|probe| self.lookup_civil(probe).utoff)
             .find(|&off| {
-                let ty = self.lookup(local - i64::from(off));
+                let ty = self.lookup_civil(local - i64::from(off));
                 ty.utoff == off && ty.isdst == want_dst
             })
     }
@@ -855,7 +951,7 @@ impl Zone {
         let step = 7 * SECS_PER_DAY;
         (0..=53).find_map(|k| {
             for probe in [local - k * step, local + k * step] {
-                let ty = self.lookup(probe);
+                let ty = self.lookup_civil(probe);
                 if ty.isdst == want_dst {
                     return Some(ty.utoff);
                 }
@@ -1150,5 +1246,33 @@ mod tests {
         let mut h = b"TZif2".to_vec();
         h.resize(44, 0);
         assert!(parse_tzif(&h).is_none(), "typecnt 0 must be rejected");
+    }
+
+    #[test]
+    fn tzif_v4_uses_64_bit_leap_table_and_recognizes_expiration() {
+        fn block(leaps: u32) -> Vec<u8> {
+            let mut bytes = b"TZif4".to_vec();
+            bytes.resize(20, 0);
+            for count in [0, 0, leaps, 0, 1, 4] {
+                bytes.extend(count.to_be_bytes());
+            }
+            bytes.extend(b"\0\0\0\0\0\0UTC\0");
+            bytes
+        }
+        let mut bytes = block(0);
+        bytes.extend(block(2));
+        let insertion = 4_102_444_800_i64;
+        let expires = insertion + 31_536_001;
+        for instant in [insertion, expires] {
+            bytes.extend(instant.to_be_bytes());
+            bytes.extend(1_i32.to_be_bytes());
+        }
+        bytes.extend(b"\n\n");
+        let z = parse_tzif(&bytes).unwrap();
+        assert_eq!(z.civil_time(insertion - 1), Some((insertion - 1, 0)));
+        assert_eq!(z.civil_time(insertion), Some((insertion - 1, 1)));
+        assert_eq!(z.leap_time(insertion), Some(insertion + 1));
+        assert_eq!(z.civil_time(expires), Some((expires - 1, 0)));
+        assert_eq!(z.leap_time(expires), Some(expires + 1));
     }
 }

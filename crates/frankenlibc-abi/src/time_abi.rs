@@ -1092,10 +1092,29 @@ fn local_broken_down_in(
 ) -> Option<(time_core::BrokenDownTime, i64, *const std::ffi::c_char)> {
     publish_tz_names_at(state, epoch);
     let ty = state.zone.lookup(epoch);
-    let mut bd = time_core::epoch_to_broken_down_checked(epoch.checked_add(i64::from(ty.utoff))?)?;
+    let mut bd = zone_calendar(&state.zone, epoch, ty.utoff)?;
     bd.tm_isdst = i32::from(ty.isdst);
     bd.tm_gmtoff = i64::from(ty.utoff);
     Some((bd, i64::from(ty.utoff), state.abbr_ptr(ty)))
+}
+
+fn zone_calendar(
+    zone: &tz_core::Zone,
+    epoch: i64,
+    offset: i32,
+) -> Option<time_core::BrokenDownTime> {
+    let (civil, inserted) = zone.civil_time(epoch)?;
+    let mut bd = time_core::epoch_to_broken_down_checked(civil.checked_add(i64::from(offset))?)?;
+    bd.tm_sec += inserted;
+    Some(bd)
+}
+
+/// Resolve an ordinary second first, then apply the caller's extra elapsed
+/// seconds. This preserves :60 at an insertion and correctly normalizes :61.
+fn calendar_second_base(fields: &mut time_core::BrokenDownTime) -> i64 {
+    let second = fields.tm_sec;
+    fields.tm_sec = second.clamp(0, 59);
+    i64::from(second) - i64::from(fields.tm_sec)
 }
 
 /// Write a local broken-down time (from [`local_broken_down`]) into `result`.
@@ -1274,7 +1293,7 @@ pub unsafe extern "C" fn localtime_r(timer: *const i64, result: *mut libc::tm) -
 
 /// POSIX `gmtime_r` — converts epoch seconds to broken-down UTC time.
 ///
-/// Identical to `localtime_r` since we only support UTC.
+/// Uses the active TZif leap table, with a zero UTC offset.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn gmtime_r(timer: *const i64, result: *mut libc::tm) -> *mut libc::tm {
     if timer.is_null() || result.is_null() {
@@ -1293,7 +1312,7 @@ pub unsafe extern "C" fn gmtime_r(timer: *const i64, result: *mut libc::tm) -> *
     }
 
     let epoch = unsafe { *timer };
-    let Some(bd) = time_core::epoch_to_broken_down_checked(epoch) else {
+    let Some(bd) = zone_calendar(&current_tz(false).zone, epoch, 0) else {
         // Year would overflow `tm_year` (c_int). Match glibc's NULL return.
         unsafe { set_abi_errno(errno::EOVERFLOW) };
         return std::ptr::null_mut();
@@ -1364,14 +1383,27 @@ pub unsafe extern "C" fn mktime(tm: *mut libc::tm) -> i64 {
 unsafe fn local_normalize_to_epoch(tm: *mut libc::tm) -> i64 {
     let isdst = unsafe { (*tm).tm_isdst };
     // Normalize the wall-clock fields as if they were UTC ("local seconds").
-    let fields = unsafe { read_calendar_fields(tm) };
-    let local = time_core::broken_down_to_epoch(&fields);
     let state = current_tz(true);
+    let mut fields = unsafe { read_calendar_fields(tm) };
+    let extra = if state.zone.has_leap_seconds() {
+        calendar_second_base(&mut fields)
+    } else {
+        0
+    };
+    let local = time_core::broken_down_to_epoch(&fields);
     // glibc's mktime starts from the offset its previous call used
     // (process-wide, initially 0); mirror it so repeated-hour results agree.
     static LAST_MKTIME_OFFSET: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
     let hint = LAST_MKTIME_OFFSET.load(Ordering::Relaxed);
-    let (epoch, used) = state.zone.local_to_utc_with_hint(local, isdst, hint);
+    let (civil, used) = state.zone.local_to_utc_with_hint(local, isdst, hint);
+    let Some(epoch) = state
+        .zone
+        .leap_time(civil)
+        .and_then(|t| t.checked_add(extra))
+    else {
+        unsafe { set_abi_errno(errno::EOVERFLOW) };
+        return -1;
+    };
     match local_broken_down_in(epoch, state) {
         Some(out) => {
             LAST_MKTIME_OFFSET.store(used, Ordering::Relaxed);
@@ -1413,7 +1445,24 @@ pub unsafe extern "C" fn timegm(tm: *mut libc::tm) -> i64 {
 /// # Safety
 /// `tm` must be a valid, writable `libc::tm`.
 unsafe fn utc_normalize_to_epoch(tm: *mut libc::tm) -> i64 {
-    let bd = unsafe { read_calendar_fields(tm) };
+    let mut bd = unsafe { read_calendar_fields(tm) };
+    let zone = &current_tz(false).zone;
+    if zone.has_leap_seconds() {
+        let extra = calendar_second_base(&mut bd);
+        let Some((epoch, normalized)) = zone
+            .leap_time(time_core::broken_down_to_epoch(&bd))
+            .and_then(|t| t.checked_add(extra))
+            .and_then(|t| Some((t, zone_calendar(zone, t, 0)?)))
+        else {
+            unsafe { set_abi_errno(errno::EOVERFLOW) };
+            return -1;
+        };
+        unsafe {
+            write_tm(tm, &normalized);
+            (*tm).tm_zone = c"GMT".as_ptr();
+        }
+        return epoch;
+    }
     let year = bd.tm_year as i64 + 1900;
     let mon = bd.tm_mon as i64;
 
