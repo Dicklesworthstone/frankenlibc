@@ -1441,7 +1441,7 @@ unsafe fn setup_initial_tls(
     count: usize,
     at_random: usize,
     page_size: usize,
-) {
+) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
         // Variant II (x86_64): static TLS modules sit BELOW the TCB (%fs:0).
@@ -1488,18 +1488,11 @@ unsafe fn setup_initial_tls(
         let tcb = align_up((mem as usize) + tls_total, max_align);
         let dtv = (tcb + tcb_bytes) as *mut usize;
         *dtv = 1; // generation = 1
-        // Copy .tdata initializers and populate static DTV entries
+        // Publish the module addresses. Their initialization images still await relocation.
         let mut j = 0;
         while j < count {
             if objs[j].active && objs[j].tls_memsz > 0 {
                 let block_addr = (tcb as isize + objs[j].tls_tp_offset) as usize;
-                if objs[j].tls_filesz > 0 {
-                    mem_copy(
-                        block_addr as *mut u8,
-                        objs[j].tls_vaddr as *const u8,
-                        objs[j].tls_filesz,
-                    );
-                }
                 let mid = objs[j].tls_modid;
                 if mid > 0 && mid < dtv_entries {
                     *dtv.add(mid * 2) = block_addr;
@@ -1520,6 +1513,7 @@ unsafe fn setup_initial_tls(
             *((tcb + 0x30) as *mut u64) = 0x6a7b_8c9d_ae1f_2345u64;
         }
         install_thread_pointer(tcb);
+        tcb
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -1571,13 +1565,6 @@ unsafe fn setup_initial_tls(
         while j < count {
             if objs[j].active && objs[j].tls_memsz > 0 {
                 let block_addr = (tcb as isize + objs[j].tls_tp_offset) as usize;
-                if objs[j].tls_filesz > 0 {
-                    mem_copy(
-                        block_addr as *mut u8,
-                        objs[j].tls_vaddr as *const u8,
-                        objs[j].tls_filesz,
-                    );
-                }
                 let mid = objs[j].tls_modid;
                 if mid > 0 && mid < dtv_entries {
                     *dtv.add(mid * 2) = block_addr;
@@ -1588,6 +1575,7 @@ unsafe fn setup_initial_tls(
         }
         let _ = at_random;
         install_thread_pointer(tcb);
+        tcb
     }
 }
 
@@ -2007,7 +1995,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     }
 
     // Allocate initial static TLS + TCB and set thread pointer (%fs / tpidr_el0)
-    setup_initial_tls(&mut objs, obj_count, at_random, at_pagesz);
+    let thread_pointer = setup_initial_tls(&mut objs, obj_count, at_random, at_pagesz);
 
     // Phase 0: RELATIVE + TPOFF64 + TLSDESC on all objects
     let mut i = 0;
@@ -2031,6 +2019,23 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         i -= 1;
         apply_rela_table(&objs, obj_count, i, objs[i].rela, objs[i].rela_count, 2);
         apply_rela_table(&objs, obj_count, i, objs[i].jmprel, objs[i].jmprel_count, 2);
+    }
+
+    // PT_TLS is a template in the mapped object. It can contain RELATIVE,
+    // symbolic and IRELATIVE relocations for C thread-local pointers. Copy
+    // the final image into the initial thread before any DSO constructor.
+    // The mmap-backed .tbss tail already has its required zero fill.
+    for obj in &objs[..obj_count] {
+        if obj.tls_filesz > obj.tls_memsz {
+            fail(b"TLS initialization image exceeds its memory size");
+        }
+        if obj.tls_filesz != 0 {
+            mem_copy(
+                thread_pointer.wrapping_add_signed(obj.tls_tp_offset) as *mut u8,
+                obj.tls_vaddr as *const u8,
+                obj.tls_filesz,
+            );
+        }
     }
 
     // Phase 3: Enforce PT_GNU_RELRO
