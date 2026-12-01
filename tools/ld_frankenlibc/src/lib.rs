@@ -12,6 +12,7 @@
 #![no_main]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod debug_map;
 mod tls_handoff;
 mod versions;
 
@@ -156,6 +157,7 @@ const DT_INIT: i64 = 12;
 const DT_FINI: i64 = 13;
 const DT_SONAME: i64 = 14;
 const DT_RPATH: i64 = 15;
+const DT_DEBUG: i64 = 21;
 const DT_JMPREL: i64 = 23;
 const DT_INIT_ARRAY: i64 = 25;
 const DT_FINI_ARRAY: i64 = 26;
@@ -178,6 +180,7 @@ const AT_BASE: usize = 7;
 const AT_ENTRY: usize = 9;
 const AT_RANDOM: usize = 25;
 const AT_SECURE: usize = 23;
+const AT_SYSINFO_EHDR: usize = 33;
 
 const AT_FDCWD: isize = -100;
 const O_RDONLY: usize = 0;
@@ -735,6 +738,9 @@ struct LoadedObj {
     active: bool,
     is_main: bool,
     base: usize,
+    phdr: *const Elf64Phdr,
+    phnum: usize,
+    debug_name: *const u8,
     dyn_ptr: *const Elf64Dyn,
     symtab: *const Elf64Sym,
     strtab: *const u8,
@@ -776,6 +782,9 @@ impl LoadedObj {
             active: false,
             is_main: false,
             base: 0,
+            phdr: core::ptr::null(),
+            phnum: 0,
+            debug_name: c"".as_ptr().cast(),
             dyn_ptr: core::ptr::null(),
             symtab: core::ptr::null(),
             strtab: core::ptr::null(),
@@ -1573,7 +1582,10 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
         idx += 1;
     }
 
-    obj.parse_dynamic(core::slice::from_raw_parts(phdrs, phnum));
+    let headers = core::slice::from_raw_parts(phdrs, phnum);
+    obj.phdr = debug_map::retained_phdrs(fd, base, phoff, ph_end, headers);
+    obj.phnum = phnum;
+    obj.parse_dynamic(headers);
     obj
 }
 
@@ -2111,6 +2123,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     let mut at_phnum = 0usize;
     let mut at_pagesz = 4096usize;
     let mut at_base = 0usize;
+    let mut at_vdso = 0usize;
     let mut at_entry = 0usize;
     let mut at_random = 0usize;
     let mut secure = true;
@@ -2133,6 +2146,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                 }
             }
             AT_BASE => at_base = val,
+            AT_SYSINFO_EHDR => at_vdso = val,
             AT_ENTRY => at_entry = val,
             AT_RANDOM => at_random = val,
             AT_SECURE => secure = val != 0,
@@ -2179,6 +2193,8 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     objs[0].active = true;
     objs[0].is_main = true;
     objs[0].base = main_base;
+    objs[0].phdr = main_phdrs;
+    objs[0].phnum = at_phnum;
     p_idx = 0;
     while p_idx < at_phnum {
         let ph = *main_phdrs.add(p_idx);
@@ -2215,6 +2231,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         p_idx += 1;
     }
     objs[0].parse_dynamic(core::slice::from_raw_parts(main_phdrs, at_phnum));
+    debug_map::begin(&objs[0], at_base);
     let mut obj_count = 1usize;
 
     let interpreter = interpreter_scope(at_base, interp_dynamic);
@@ -2321,6 +2338,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
             scan += 1;
         }
 
+        debug_map::retain_names(&mut objs[..obj_count], paths);
         syscall3(sysnr::MUNMAP, arena as usize, arena_size, 0);
     }
 
@@ -2384,6 +2402,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         }
     }
 
+    debug_map::finish(&objs[..obj_count], at_base, at_vdso, interp_path);
     tls_handoff::publish(&objs[..obj_count]);
 
     for obj in &mut objs[..obj_count] {
