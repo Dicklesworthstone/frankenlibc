@@ -6630,8 +6630,9 @@ impl WideScanWriter {
             // Failed realloc leaves the old allocation available for cleanup.
             let mut output =
                 unsafe { crate::malloc_abi::realloc(text.output.cast(), capacity).cast::<u8>() };
-            if output.is_null() && spec.legacy_alloc && capacity > needed {
-                // GNU first retries the smallest reservation for the next unit.
+            if output.is_null() && capacity > needed {
+                // A failed geometric reservation does not mean the next unit
+                // and its terminator cannot fit. GNU retries that exact size.
                 capacity = needed;
                 output = unsafe { crate::malloc_abi::realloc(text.output.cast(), capacity).cast() };
             }
