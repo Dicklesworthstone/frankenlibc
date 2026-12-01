@@ -2372,3 +2372,158 @@ fn cookie_callbacks_can_query_and_clear_their_stream() {
         }
     }
 }
+
+#[test]
+fn flush_large_cookie_output_under_memory_pressure() {
+    const NAME: &str = "flush_large_cookie_output_under_memory_pressure";
+    const CHILD: &str = "FRANKENLIBC_COOKIE_FLUSH_LIMIT_CASE";
+    const LEN: usize = 8 * 1024 * 1024;
+
+    let Ok(case) = std::env::var(CHILD) else {
+        for provider in ["host", "native"] {
+            for kind in ["memory-flush", "memory-close", "callback"] {
+                let case = format!("{provider}:{kind}");
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                    .env(CHILD, &case)
+                    // Additional GNU malloc arenas can pre-reserve the space
+                    // needed for the otherwise-failing 8 MiB snapshot.
+                    .env("GLIBC_TUNABLES", "glibc.malloc.arena_max=1")
+                    .output()
+                    .unwrap();
+                assert!(
+                    child.status.success()
+                        && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                    "{case}: {}\n{}",
+                    child.status,
+                    String::from_utf8_lossy(&child.stderr)
+                );
+            }
+        }
+        return;
+    };
+
+    struct Sink {
+        calls: usize,
+        valid: bool,
+    }
+    unsafe extern "C-unwind" fn write(
+        cookie: *mut c_void,
+        src: *const c_char,
+        count: usize,
+    ) -> isize {
+        // SAFETY: both providers supply their pending bytes, and the test's
+        // sink stays live through close. Checking the input cannot allocate.
+        let sink = unsafe { &mut *cookie.cast::<Sink>() };
+        let data = unsafe { std::slice::from_raw_parts(src.cast::<u8>(), count) };
+        sink.calls += 1;
+        sink.valid = count == LEN && data[0] == b'A' && data[1..].iter().all(|&b| b == b'Z');
+        count as isize
+    }
+
+    let (provider, kind) = case.split_once(':').unwrap();
+    let native = provider == "native";
+    let mut backing = vec![0u8; LEN + 1];
+    let mut storage = vec![0u8; LEN + 64];
+    let data = vec![b'Z'; LEN - 1];
+    let mut sink = Sink {
+        calls: 0,
+        valid: false,
+    };
+    let set = if native { fl::setvbuf } else { g::setvbuf };
+    let put = if native { fl::fputc } else { g::fputc };
+    let fwrite = if native { fl::fwrite } else { g::fwrite };
+    let flush = if native { fl::fflush } else { g::fflush };
+    let close = if native { fl::fclose } else { g::fclose };
+    let error = if native { fl::ferror } else { g::ferror };
+    let clear = if native { fl::clearerr } else { g::clearerr };
+
+    // SAFETY: the isolated child owns its limits, callback, destination and
+    // stream buffer. All storage stays live until close returns.
+    unsafe {
+        let stream = if kind == "callback" {
+            let open = if native {
+                fl::fopencookie
+            } else {
+                g::fopencookie
+            };
+            open(
+                (&raw mut sink).cast(),
+                c"w".as_ptr(),
+                CookieIoFuncs {
+                    read: None,
+                    write: Some(write),
+                    seek: None,
+                    close: None,
+                },
+            )
+        } else if native {
+            fl::fmemopen(backing.as_mut_ptr().cast(), backing.len(), c"w".as_ptr())
+        } else {
+            libc::fmemopen(backing.as_mut_ptr().cast(), backing.len(), c"w".as_ptr()).cast()
+        };
+        assert!(!stream.is_null());
+        assert_eq!(
+            set(
+                stream,
+                storage.as_mut_ptr().cast(),
+                libc::_IOFBF,
+                storage.len()
+            ),
+            0
+        );
+        assert_eq!(put(i32::from(b'A'), stream), i32::from(b'A'));
+        assert_eq!(
+            fwrite(data.as_ptr().cast(), 1, data.len(), stream),
+            data.len()
+        );
+        assert_eq!(backing[0], 0);
+        assert_eq!(sink.calls, 0);
+
+        let errno = reentrant_errno_slot(native);
+        let mut original: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_AS, &mut original), 0);
+        let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+        let pages = statm
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let page_size = libc::sysconf(libc::_SC_PAGESIZE);
+        assert!(page_size > 0);
+        let limited = libc::rlimit {
+            rlim_cur: (pages * page_size as u64 + 512 * 1024).min(original.rlim_cur),
+            rlim_max: original.rlim_max,
+        };
+        assert_eq!(libc::setrlimit(libc::RLIMIT_AS, &limited), 0);
+        let result = if kind == "memory-close" {
+            close(stream)
+        } else {
+            flush(stream)
+        };
+        let saved_errno = *errno;
+        let restored = libc::setrlimit(libc::RLIMIT_AS, &original);
+        assert_eq!(restored, 0);
+        if result != 0 {
+            assert!(native && kind == "callback");
+            assert_eq!(
+                (result, saved_errno, sink.calls),
+                (libc::EOF, libc::ENOMEM, 0)
+            );
+            assert_ne!(error(stream), 0);
+            clear(stream);
+            assert_eq!(flush(stream), 0);
+        }
+        if kind == "callback" {
+            assert_eq!((sink.calls, sink.valid), (1, true));
+        } else {
+            assert_eq!(backing[0], b'A');
+            assert_eq!(&backing[1..LEN], &data[..]);
+            assert_eq!(backing[LEN], 0);
+        }
+        if kind != "memory-close" {
+            assert_eq!(close(stream), 0);
+        }
+    }
+}

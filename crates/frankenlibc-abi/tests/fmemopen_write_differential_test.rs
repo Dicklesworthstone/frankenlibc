@@ -1093,3 +1093,31 @@ fn freopen_on_fopencookie_clears_cookie_metadata_and_failed_freopen_reclaims_slo
     }
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn fmemopen_flush_preserves_pending_bytes_when_buffers_overlap() {
+    // The output provider is internal, but both memory regions can belong to
+    // the caller. Keep the staged bytes stable even when their destination
+    // starts inside the setvbuf storage.
+    let mut storage = [b'-'; 64];
+    let payload = b"0123456789";
+    // SAFETY: storage is writable and stays in scope through close. The
+    // fputc/fwrite sources are independent of the FILE's memory regions.
+    unsafe {
+        let stream = fl::fmemopen(storage.as_mut_ptr().cast(), storage.len(), c"w+".as_ptr());
+        assert!(!stream.is_null());
+        assert_eq!(
+            fl::setvbuf(stream, storage.as_mut_ptr().add(8).cast(), libc::_IOFBF, 32),
+            0
+        );
+        assert_eq!(fl::fseek(stream, 12, libc::SEEK_SET), 0);
+        assert_eq!(fl::fputc(i32::from(b'A'), stream), i32::from(b'A'));
+        assert_eq!(
+            fl::fwrite(payload.as_ptr().cast(), 1, payload.len(), stream),
+            payload.len()
+        );
+        assert_eq!(fl::fflush(stream), 0);
+        assert_eq!(fl::fclose(stream), 0);
+    }
+    assert_eq!(&storage[12..24], b"A0123456789\0");
+}

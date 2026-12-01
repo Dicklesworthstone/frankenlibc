@@ -21163,11 +21163,16 @@ unsafe extern "C-unwind" fn fixed_mem_cookie_write(
         unsafe { set_abi_errno(errno::EAGAIN) };
         return -1;
     };
+    unsafe { write_fixed_mem_output(&mut inner, src) }
+}
+
+// The caller has excluded overlap with the stream's output destination.
+unsafe fn write_fixed_mem_output(inner: &mut FixedMemCookieInner, src: &[u8]) -> isize {
     let FixedMemCookieInner {
         cursor,
         borrowed,
         owned,
-    } = &mut *inner;
+    } = inner;
     let written = cursor.write(src, |start, bytes| {
         if let Some(data) = owned {
             data[start..start + bytes.len()].copy_from_slice(bytes);
@@ -21184,7 +21189,7 @@ unsafe extern "C-unwind" fn fixed_mem_cookie_write(
             }
         }
     });
-    if written < count {
+    if written < src.len() {
         unsafe { set_abi_errno(errno::ENOSPC) };
     }
     written as isize
@@ -21534,11 +21539,42 @@ unsafe fn flush_cookie_stream(id: usize, stream: &mut StreamGuard<'_>) -> bool {
     let expected = pending.len();
     // User callbacks can query or mutate their FILE. Keep their input owned,
     // not borrowed from the buffer protected by the mutex being released.
-    let pending = pending.to_vec();
-    // SAFETY: pending remains readable until the callback returns, and the
-    // caller retains the FILE lock and its stream Arc throughout this call.
-    let written =
-        stream.with_callback(|| unsafe { cookie_stream_write(id, pending.as_ptr(), expected) });
+    let memory = fixed_mem_cookie(id);
+    let direct = memory.as_ref().and_then(|memory| {
+        let mut inner = memory.try_lock_inner()?;
+        let start = pending.as_ptr() as usize;
+        let destination = inner.borrowed.saturating_add(if stream.is_appending() {
+            inner.cursor.content_end()
+        } else {
+            inner.cursor.position()
+        });
+        // Caller-supplied setvbuf storage may overlap this write, including
+        // its trailing NUL. Preserve such output with a stable snapshot.
+        if inner.owned.is_none()
+            && start < destination.saturating_add(expected).saturating_add(1)
+            && destination < start.saturating_add(expected)
+        {
+            return None;
+        }
+        // SAFETY: fixed-memory output runs no user code, both locks are held
+        // and the destination cannot overlap the pending bytes.
+        Some(unsafe { write_fixed_mem_output(&mut inner, pending) })
+    });
+    let written = if let Some(written) = direct {
+        written
+    } else {
+        let mut snapshot = Vec::new();
+        if snapshot.try_reserve_exact(expected).is_err() {
+            // No callback ran. Keep all buffered output for a later fflush.
+            stream.set_error();
+            unsafe { set_abi_errno(errno::ENOMEM) };
+            return false;
+        }
+        snapshot.extend_from_slice(pending);
+        // SAFETY: the private copy stays readable while reentry can change
+        // the FILE's buffer. The public FILE lock remains held.
+        stream.with_callback(|| unsafe { cookie_stream_write(id, snapshot.as_ptr(), expected) })
+    };
     stream.mark_flushed();
     if let Some(memory) = fixed_mem_cookie(id)
         && let Some(inner) = memory.try_lock_inner()
