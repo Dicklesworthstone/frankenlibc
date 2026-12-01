@@ -12272,7 +12272,7 @@ pub unsafe extern "C" fn _nss_files_endrpcent() -> c_int {
 /// Close the native group-security database cursor.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_files_endsgent() -> c_int {
-    unsafe { crate::pwd_abi::endsgent() };
+    crate::pwd_abi::files_endsgent();
     NSS_STATUS_SUCCESS
 }
 /// Close the native hosts cursor, including any record pending a buffer retry.
@@ -13279,7 +13279,15 @@ pub unsafe extern "C" fn _nss_files_gethostton_r(
         unsafe { nss_set_errnop(errnop, libc::EINVAL) };
         return NSS_STATUS_UNAVAIL;
     };
-    unsafe { ethers_files::lookup(ethers_files::Key::Name(&name), result, buffer, buflen, errnop) }
+    unsafe {
+        ethers_files::lookup(
+            ethers_files::Key::Name(&name),
+            result,
+            buffer,
+            buflen,
+            errnop,
+        )
+    }
 }
 
 /// Look up a six-octet address in the native ethers source.
@@ -23292,6 +23300,7 @@ impl NetdbIteration {
                 crate::nss_module::NetdbDatabase::Passwd => crate::pwd_abi::files_setpwent(),
                 crate::nss_module::NetdbDatabase::Group => crate::grp_abi::files_setgrent(),
                 crate::nss_module::NetdbDatabase::Shadow => crate::pwd_abi::files_setspent(),
+                crate::nss_module::NetdbDatabase::Gshadow => crate::pwd_abi::files_setsgent(),
                 crate::nss_module::NetdbDatabase::Networks => files_setnetent(),
                 crate::nss_module::NetdbDatabase::Aliases => crate::aliases_abi::files_setent(),
             };
@@ -23365,6 +23374,7 @@ impl NetdbIteration {
                     crate::nss_module::NetdbDatabase::Passwd => crate::pwd_abi::files_endpwent(),
                     crate::nss_module::NetdbDatabase::Group => crate::grp_abi::files_endgrent(),
                     crate::nss_module::NetdbDatabase::Shadow => crate::pwd_abi::files_endspent(),
+                    crate::nss_module::NetdbDatabase::Gshadow => crate::pwd_abi::files_endsgent(),
                     crate::nss_module::NetdbDatabase::Networks => files_endnetent(),
                     crate::nss_module::NetdbDatabase::Aliases => crate::aliases_abi::files_endent(),
                 }
@@ -23482,6 +23492,7 @@ impl NetdbIteration {
                 crate::nss_module::NetdbDatabase::Passwd
                     | crate::nss_module::NetdbDatabase::Group
                     | crate::nss_module::NetdbDatabase::Shadow
+                    | crate::nss_module::NetdbDatabase::Gshadow
             ) {
                 // Direct files callbacks enter files_only helpers, sharing the
                 // native cursor without reacquiring the public account lease.
@@ -23490,12 +23501,18 @@ impl NetdbIteration {
                 unsafe {
                     let error = crate::errno_abi::__errno_location();
                     match self.database {
-                        crate::nss_module::NetdbDatabase::Passwd =>
-                            _nss_files_getpwent_r(output, buffer, capacity, error),
-                        crate::nss_module::NetdbDatabase::Group =>
-                            _nss_files_getgrent_r(output, buffer, capacity, error),
-                        crate::nss_module::NetdbDatabase::Shadow =>
-                            _nss_files_getspent_r(output, buffer, capacity, error),
+                        crate::nss_module::NetdbDatabase::Passwd => {
+                            _nss_files_getpwent_r(output, buffer, capacity, error)
+                        }
+                        crate::nss_module::NetdbDatabase::Group => {
+                            _nss_files_getgrent_r(output, buffer, capacity, error)
+                        }
+                        crate::nss_module::NetdbDatabase::Shadow => {
+                            _nss_files_getspent_r(output, buffer, capacity, error)
+                        }
+                        crate::nss_module::NetdbDatabase::Gshadow => {
+                            _nss_files_getsgent_r(output, buffer, capacity, error)
+                        }
                         _ => unreachable!("account databases handled above"),
                     }
                 }
@@ -23563,10 +23580,15 @@ impl NetdbIteration {
                     }),
                     crate::nss_module::NetdbDatabase::Hosts => unreachable!("hosts handled above"),
                     crate::nss_module::NetdbDatabase::Rpc => unreachable!("RPC handled above"),
-                    crate::nss_module::NetdbDatabase::Aliases => unreachable!("aliases handled above"),
+                    crate::nss_module::NetdbDatabase::Aliases => {
+                        unreachable!("aliases handled above")
+                    }
                     crate::nss_module::NetdbDatabase::Passwd
                     | crate::nss_module::NetdbDatabase::Group
-                    | crate::nss_module::NetdbDatabase::Shadow => unreachable!("accounts handled above"),
+                    | crate::nss_module::NetdbDatabase::Shadow
+                    | crate::nss_module::NetdbDatabase::Gshadow => {
+                        unreachable!("accounts handled above")
+                    }
                     crate::nss_module::NetdbDatabase::Networks => {
                         unreachable!("networks handled above")
                     }
@@ -26910,7 +26932,13 @@ unsafe fn lookup_ether(
     for source in sources.iter() {
         if source.name() == b"files" {
             status = unsafe {
-                ethers_files::lookup(key, result_ptr, buffer.as_mut_ptr().cast(), buffer.len(), errnop)
+                ethers_files::lookup(
+                    key,
+                    result_ptr,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    errnop,
+                )
             };
         } else {
             let before_lookup = current_abi_errno();
@@ -26927,7 +26955,13 @@ unsafe fn lookup_ether(
                 break;
             };
             status = unsafe {
-                call(key_ptr, result_ptr, buffer.as_mut_ptr().cast(), buffer.len(), errnop)
+                call(
+                    key_ptr,
+                    result_ptr,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    errnop,
+                )
             };
         }
         // GNU's ethers wrappers use __nss_next2 directly. Only RETURN stops

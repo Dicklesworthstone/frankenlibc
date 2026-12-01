@@ -23,6 +23,7 @@
 #include <nss.h>
 #include <pwd.h>
 #include <shadow.h>
+#include <gshadow.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1023,7 +1024,7 @@ static void trace(const char *what, const char *arg) {
   const char *private_account = getenv("FLTEST_ACCOUNT_ENUM_PRIVATE");
   if (private_account && *private_account == '1' &&
       (!strcmp(what, "getpwent_r") || !strcmp(what, "getgrent_r") ||
-       !strcmp(what, "getspent_r"))) return;
+       !strcmp(what, "getspent_r") || !strcmp(what, "getsgent_r"))) return;
   char line[256];
   size_t n = 0;
   const char *parts[] = {STR(SERVICE), ":", what, arg ? "(" : "", arg ? arg : "", arg ? ")" : "", "\n"};
@@ -1162,7 +1163,7 @@ enum nss_status FN(getpwuid_r)(uid_t uid, struct passwd *pw, char *buf, size_t l
   return NSS_STATUS_NOTFOUND;
 }
 
-static size_t pw_cursor, gr_cursor, sp_cursor;
+static size_t pw_cursor, gr_cursor, sp_cursor, sg_cursor;
 
 /* Enumeration has a separate scratch requirement from keyed lookups. A short
  * caller buffer must not be hidden by a libc-private retry or consume a row. */
@@ -1327,6 +1328,84 @@ enum nss_status FN(getspent_r)(struct spwd *sp, char *buf, size_t len, int *errn
   }
   st = fill_spwd(&users[sp_cursor], sp, buf, len, errnop);
   if (st == NSS_STATUS_SUCCESS) sp_cursor++;
+  return st;
+}
+
+/* Use separate pointer vectors for administrators and members. The embedded
+ * comma is deliberate: public NSS dispatch must retain module lists exactly,
+ * rather than round-tripping them through the textual gshadow file format. */
+static enum nss_status fill_sgrp(const struct grp *g, struct sgrp *sg, char *buf,
+                                 size_t len, int *errnop) {
+  size_t nmem = 0;
+  while (g->mem[nmem]) nmem++;
+  size_t nadm = g->gid == 4302 ? 0 : 2;
+  size_t pad = (sizeof(char *) - ((uintptr_t)buf % sizeof(char *))) % sizeof(char *);
+  size_t vec = pad + (nadm + nmem + 2) * sizeof(char *);
+  if (len < vec) {
+    *errnop = ERANGE;
+    return NSS_STATUS_TRYAGAIN;
+  }
+  char **adm = (char **)(buf + pad);
+  char **mem = adm + nadm + 1;
+  char *cur = buf + vec, *end = buf + len;
+  sg->sg_namp = put(&cur, end, g->name);
+  sg->sg_passwd = put(&cur, end, STR(SERVICE));
+  if (nadm) {
+    adm[0] = put(&cur, end, "owner");
+    adm[1] = put(&cur, end, "admin,with-comma");
+  }
+  for (size_t i = 0; i < nmem; i++) mem[i] = put(&cur, end, g->mem[i]);
+  if (cur == NULL) {
+    *errnop = ERANGE;
+    return NSS_STATUS_TRYAGAIN;
+  }
+  adm[nadm] = NULL;
+  mem[nmem] = NULL;
+  sg->sg_adm = adm;
+  sg->sg_mem = mem;
+  return NSS_STATUS_SUCCESS;
+}
+
+enum nss_status FN(getsgnam_r)(const char *name, struct sgrp *sg, char *buf,
+                               size_t len, int *errnop) {
+  enum nss_status st;
+  trace("getsgnam_r", name);
+  if (account_scratch_too_small(len, errnop)) return NSS_STATUS_TRYAGAIN;
+  if (account_errno_failure(errnop)) return NSS_STATUS_UNAVAIL;
+  if (forced(&st, errnop)) return st;
+  for (size_t i = 0; i < COUNT(groups); i++)
+    if (!strcmp(groups[i].name, name)) return fill_sgrp(&groups[i], sg, buf, len, errnop);
+  *errnop = ENOENT;
+  return NSS_STATUS_NOTFOUND;
+}
+
+#ifndef NO_ACCOUNT_SET
+enum nss_status FN(setsgent)(int stayopen) {
+  trace("setsgent", account_enum_set_arg(stayopen));
+  sg_cursor = 0;
+  return netdb_enum_status("FLTEST_ACCOUNT_ENUM", "set", &errno);
+}
+#endif
+#ifndef NO_ACCOUNT_END
+enum nss_status FN(endsgent)(void) {
+  trace("endsgent", NULL);
+  sg_cursor = 0;
+  return NSS_STATUS_SUCCESS;
+}
+#endif
+enum nss_status FN(getsgent_r)(struct sgrp *sg, char *buf, size_t len, int *errnop) {
+  enum nss_status st;
+  trace("getsgent_r", NULL);
+  if (forced(&st, errnop)) return st;
+  st = netdb_enum_status("FLTEST_ACCOUNT_ENUM", "get", errnop);
+  if (st != NSS_STATUS_SUCCESS) return st;
+  if (account_enum_scratch_too_small(len, errnop)) return NSS_STATUS_TRYAGAIN;
+  if (sg_cursor >= COUNT(groups)) {
+    *errnop = ENOENT;
+    return NSS_STATUS_NOTFOUND;
+  }
+  st = fill_sgrp(&groups[sg_cursor], sg, buf, len, errnop);
+  if (st == NSS_STATUS_SUCCESS) sg_cursor++;
   return st;
 }
 
@@ -1618,3 +1697,4 @@ FN(getntohost_r)(const unsigned char *address, struct fl_etherent *record,
         return NSS_STATUS_NOTFOUND;
     return ether_record(record, scratch, size, errnop);
 }
+

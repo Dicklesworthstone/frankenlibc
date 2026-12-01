@@ -113,7 +113,7 @@ struct Fingerprint {
     ino: u64,
 }
 
-const DATABASE_COUNT: usize = 15;
+const DATABASE_COUNT: usize = 16;
 
 struct ConfigCache {
     path: Vec<u8>,
@@ -170,6 +170,7 @@ pub(crate) fn configure_lookup(database: &[u8], line: &[u8]) -> Result<(), Confi
         b"passwd" => Database::Passwd,
         b"group" => Database::Group,
         b"shadow" => Database::Shadow,
+        b"gshadow" => Database::Gshadow,
         b"initgroups" => Database::Initgroups,
         b"publickey" => Database::Publickey,
         b"services" => Database::Services,
@@ -247,6 +248,7 @@ fn database_slot(database: Database) -> usize {
         Database::PasswdCompat => 12,
         Database::GroupCompat => 13,
         Database::ShadowCompat => 14,
+        Database::Gshadow => 15,
     }
 }
 
@@ -1153,6 +1155,7 @@ pub(crate) enum NetdbDatabase {
     Passwd,
     Group,
     Shadow,
+    Gshadow,
     Networks,
     Aliases,
 }
@@ -1167,6 +1170,7 @@ impl NetdbDatabase {
             Self::Passwd => services(Database::Passwd),
             Self::Group => services(Database::Group),
             Self::Shadow => services(Database::Shadow),
+            Self::Gshadow => services(Database::Gshadow),
             Self::Networks => services(Database::Networks),
             Self::Aliases => services(Database::Aliases),
         }
@@ -1188,6 +1192,7 @@ impl NetdbDatabase {
             Self::Passwd => ("setpwent", "getpwent_r", "endpwent"),
             Self::Group => ("setgrent", "getgrent_r", "endgrent"),
             Self::Shadow => ("setspent", "getspent_r", "endspent"),
+            Self::Gshadow => ("setsgent", "getsgent_r", "endsgent"),
             Self::Networks => ("setnetent", "getnetent_r", "endnetent"),
             Self::Aliases => ("setaliasent", "getaliasent_r", "endaliasent"),
         }
@@ -1239,6 +1244,10 @@ impl NetdbEnumeration {
                 }
                 NetdbDatabase::Shadow => {
                     let next: GetEntFn<libc::spwd> = core::mem::transmute(self.next);
+                    next(output.cast(), buffer, capacity, error)
+                }
+                NetdbDatabase::Gshadow => {
+                    let next: GetEntFn<crate::pwd_abi::Sgrp> = core::mem::transmute(self.next);
                     next(output.cast(), buffer, capacity, error)
                 }
                 NetdbDatabase::Aliases => {
@@ -1460,16 +1469,15 @@ pub(crate) unsafe fn host_entry_r(
 
 /// Both keyed ethers callbacks receive a key pointer, an etherent header and
 /// caller-owned scratch. The key points to either a C name or six octets.
-pub(crate) type EtherLookupFn = unsafe extern "C" fn(
-    *const c_void,
-    *mut c_void,
-    *mut c_char,
-    usize,
-    *mut c_int,
-) -> c_int;
+pub(crate) type EtherLookupFn =
+    unsafe extern "C" fn(*const c_void, *mut c_void, *mut c_char, usize, *mut c_int) -> c_int;
 
 pub(crate) fn ether_lookup_function(service: &[u8], by_name: bool) -> Option<EtherLookupFn> {
-    let function = if by_name { "gethostton_r" } else { "getntohost_r" };
+    let function = if by_name {
+        "gethostton_r"
+    } else {
+        "getntohost_r"
+    };
     let address = module_function(service, function)?;
     // SAFETY: these two NSS symbols have the keyed ethers provider ABI.
     Some(unsafe { core::mem::transmute::<usize, EtherLookupFn>(address) })
@@ -2363,7 +2371,7 @@ type EndEntFn = unsafe extern "C" fn() -> c_int;
 /// Preserve the exact caller-owned account buffer, including its alignment.
 /// ERANGE stops a public `_r` call regardless of the configured TRYAGAIN
 /// action; only non-reentrant entry points may grow their scratch buffer.
-fn account_caller_answer(status: c_int, error: c_int) -> Answer<()> {
+pub(crate) fn account_caller_answer(status: c_int, error: c_int) -> Answer<()> {
     match classify(status, error) {
         Raw::Range => Answer::BufferTooSmall,
         Raw::Status(Status::Success, _) => Answer::Found(()),
@@ -2619,6 +2627,7 @@ pub(crate) enum EntDb {
     Passwd,
     Group,
     Shadow,
+    Gshadow,
 }
 
 impl EntDb {
@@ -2627,6 +2636,7 @@ impl EntDb {
             Self::Passwd => 0,
             Self::Group => 1,
             Self::Shadow => 2,
+            Self::Gshadow => 3,
         }
     }
 
@@ -2635,6 +2645,7 @@ impl EntDb {
             Self::Passwd => NetdbDatabase::Passwd,
             Self::Group => NetdbDatabase::Group,
             Self::Shadow => NetdbDatabase::Shadow,
+            Self::Gshadow => NetdbDatabase::Gshadow,
         }
     }
 }
@@ -2644,6 +2655,7 @@ union AccountEnumerationOutput {
     passwd: MaybeUninit<libc::passwd>,
     group: MaybeUninit<libc::group>,
     shadow: MaybeUninit<libc::spwd>,
+    gshadow: MaybeUninit<crate::pwd_abi::Sgrp>,
 }
 
 struct AccountEnumerationState {
@@ -2677,27 +2689,29 @@ impl AccountEnumerationState {
                 EntDb::Passwd => self.output.passwd.as_mut_ptr().cast(),
                 EntDb::Group => self.output.group.as_mut_ptr().cast(),
                 EntDb::Shadow => self.output.shadow.as_mut_ptr().cast(),
+                EntDb::Gshadow => self.output.gshadow.as_mut_ptr().cast(),
             }
         }
     }
 
-    fn all() -> [Self; 3] {
+    fn all() -> [Self; 4] {
         [
             Self::new(EntDb::Passwd),
             Self::new(EntDb::Group),
             Self::new(EntDb::Shadow),
+            Self::new(EntDb::Gshadow),
         ]
     }
 }
 
 static ACCOUNT_ENUMERATION_OWNED_TLS: crate::owned_tls_cache::OwnedTlsCache<
-    [AccountEnumerationState; 3],
+    [AccountEnumerationState; 4],
 > = crate::owned_tls_cache::OwnedTlsCache::new(AccountEnumerationState::all);
 
 #[cfg(not(feature = "owned-tls-cache"))]
 std::thread_local! {
     static ACCOUNT_ENUMERATION: crate::util::TlsHeapCell<
-        std::cell::UnsafeCell<[AccountEnumerationState; 3]>,
+        std::cell::UnsafeCell<[AccountEnumerationState; 4]>,
     > = const { crate::util::TlsHeapCell::new() };
 }
 
@@ -2893,6 +2907,10 @@ pub(crate) fn account_getgrent() -> *mut libc::group {
 
 pub(crate) fn account_getspent() -> *mut libc::spwd {
     account_getent_static::<libc::spwd>(EntDb::Shadow)
+}
+
+pub(crate) fn account_getsgent() -> *mut crate::pwd_abi::Sgrp {
+    account_getent_static::<crate::pwd_abi::Sgrp>(EntDb::Gshadow)
 }
 
 /// initgroups' module fallback owns scratch independently of public traversal.

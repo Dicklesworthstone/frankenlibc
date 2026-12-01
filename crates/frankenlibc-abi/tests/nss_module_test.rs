@@ -571,6 +571,233 @@ fn accounts_reentrant_module_buffers_match_glibc() {
     eprintln!("account buffers: {compared} GNU/candidate comparisons, all five reentrant lookups");
 }
 
+#[repr(C)]
+struct GshadowEntry {
+    name: *mut c_char,
+    password: *mut c_char,
+    administrators: *mut *mut c_char,
+    members: *mut *mut c_char,
+}
+
+unsafe extern "C" {
+    #[link_name = "getsgnam"]
+    fn host_getsgnam(name: *const c_char) -> *mut c_void;
+    #[link_name = "getsgnam_r"]
+    fn host_getsgnam_r(
+        name: *const c_char,
+        output: *mut c_void,
+        buffer: *mut c_char,
+        capacity: usize,
+        result: *mut *mut c_void,
+    ) -> c_int;
+    #[link_name = "setsgent"]
+    fn host_setsgent();
+    #[link_name = "getsgent"]
+    fn host_getsgent() -> *mut c_void;
+    #[link_name = "getsgent_r"]
+    fn host_getsgent_r(
+        output: *mut c_void,
+        buffer: *mut c_char,
+        capacity: usize,
+        result: *mut *mut c_void,
+    ) -> c_int;
+    #[link_name = "endsgent"]
+    fn host_endsgent();
+}
+
+unsafe fn gshadow_line(result: *mut c_void) -> String {
+    if result.is_null() {
+        return "NULL".into();
+    }
+    let entry = unsafe { &*result.cast::<GshadowEntry>() };
+    let list = |mut pointer: *mut *mut c_char| {
+        let mut values = Vec::new();
+        if !pointer.is_null() {
+            while !unsafe { *pointer }.is_null() {
+                values.push(unsafe { cstr(*pointer) });
+                pointer = unsafe { pointer.add(1) };
+                assert!(values.len() < 256, "unterminated group-security list");
+            }
+        }
+        values
+    };
+    format!(
+        "{}:{}:{:?}:{:?}",
+        s(&unsafe { cstr(entry.name) }),
+        s(&unsafe { cstr(entry.password) }),
+        list(entry.administrators),
+        list(entry.members),
+    )
+}
+
+fn gshadow_keyed_transcript(host: bool) -> String {
+    let mut transcript = String::new();
+    for name in ["fltestgrp", "fltestgrp2", "fltestmany", "fl-no-such-group"] {
+        let name = CString::new(name).unwrap();
+        for capacity in [0, 1, 8, 64, 128, 4095, 4096] {
+            for offset in [0, 1] {
+                let mut storage = AccountCallerBuffer([0xa5; 4160]);
+                let start = 16 + offset;
+                let mut output = std::mem::MaybeUninit::<GshadowEntry>::uninit();
+                let output = output.as_mut_ptr().cast::<c_void>();
+                let mut result = output;
+                let (rc, error, value) = unsafe {
+                    let errno = if host {
+                        libc::__errno_location()
+                    } else {
+                        frankenlibc_abi::errno_abi::__errno_location()
+                    };
+                    *errno = 619;
+                    let buffer = storage.0.as_mut_ptr().add(start).cast();
+                    let rc = if host {
+                        host_getsgnam_r(name.as_ptr(), output, buffer, capacity, &mut result)
+                    } else {
+                        frankenlibc_abi::pwd_abi::getsgnam_r(
+                            name.as_ptr(),
+                            output,
+                            buffer,
+                            capacity,
+                            &mut result,
+                        )
+                    };
+                    assert!(result.is_null() || (rc == 0 && result == output));
+                    (rc, *errno, gshadow_line(result))
+                };
+                assert!(storage.0[..start].iter().all(|byte| *byte == 0xa5));
+                assert!(
+                    storage.0[start + capacity..]
+                        .iter()
+                        .all(|byte| *byte == 0xa5)
+                );
+                writeln!(
+                    transcript,
+                    "{:?}/{capacity}/{offset}={rc}:{error}:{value}",
+                    name
+                )
+                .unwrap();
+            }
+        }
+        let (error, value) = unsafe {
+            let errno = if host {
+                libc::__errno_location()
+            } else {
+                frankenlibc_abi::errno_abi::__errno_location()
+            };
+            *errno = 619;
+            let result = if host {
+                host_getsgnam(name.as_ptr())
+            } else {
+                frankenlibc_abi::pwd_abi::getsgnam(name.as_ptr())
+            };
+            (*errno, gshadow_line(result))
+        };
+        writeln!(transcript, "static-{:?}={error}:{value}", name).unwrap();
+    }
+    transcript
+}
+
+fn gshadow_static_key_alias_survives_growth(host: bool) {
+    let lookup = if host {
+        host_getsgnam
+    } else {
+        frankenlibc_abi::pwd_abi::getsgnam
+    };
+    let first = unsafe { lookup(c"fltestgrp".as_ptr()) };
+    assert!(!first.is_null());
+    let expected = unsafe { gshadow_line(first) };
+    let aliased_name = unsafe { (*first.cast::<GshadowEntry>()).name };
+    // The module now needs 4 KiB despite returning the same small record.
+    // Its lookup key points into libc's previous static answer allocation.
+    unsafe { std::env::set_var("FLTEST_ACCOUNT_SCRATCH", "fltest") };
+    let repeated = unsafe { lookup(aliased_name) };
+    unsafe { std::env::remove_var("FLTEST_ACCOUNT_SCRATCH") };
+    assert!(
+        !repeated.is_null(),
+        "static lookup key was invalidated by growth"
+    );
+    assert_eq!(unsafe { gshadow_line(repeated) }, expected);
+}
+
+#[test]
+fn gshadow_module_lookups_match_glibc() {
+    const TEST: &str = "gshadow_module_lookups_match_glibc";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let host = std::env::var("FLTEST_ACCOUNT_PROVIDER").unwrap() == "host";
+        let sources = CString::new(std::env::var("FLTEST_ACCOUNT_SOURCES").unwrap()).unwrap();
+        let rc = unsafe {
+            if host {
+                unsafe extern "C" {
+                    fn __nss_configure_lookup(
+                        database: *const c_char,
+                        sources: *const c_char,
+                    ) -> c_int;
+                }
+                __nss_configure_lookup(c"gshadow".as_ptr(), sources.as_ptr())
+            } else {
+                frankenlibc_abi::glibc_internal_abi::__nss_configure_lookup(
+                    c"gshadow".as_ptr(),
+                    sources.as_ptr(),
+                )
+            }
+        };
+        assert_eq!(rc, 0, "gshadow runtime source override");
+        unsafe { libc::alarm(15) };
+        let transcript = gshadow_keyed_transcript(host);
+        if sources.as_bytes() == b"fltest" {
+            gshadow_static_key_alias_survives_growth(host);
+        }
+        unsafe { libc::alarm(0) };
+        println!("GSHADOW_BEGIN\n{transcript}GSHADOW_END");
+        return;
+    }
+
+    let dir = scratch_dir("gshadow-keyed");
+    build_modules(&dir);
+    let cases = [
+        ("fltest", false, false),
+        ("fltest [SUCCESS=continue] fltestnoig", false, false),
+        ("fltest [SUCCESS=merge] fltestnoig", false, false),
+        ("flmissing fltest", false, false),
+        ("flmissing [UNAVAIL=return] fltest", false, false),
+        ("fltest [TRYAGAIN=continue] fltestnoig", true, false),
+        ("fltest [TRYAGAIN=return] fltestnoig", true, false),
+        ("fltest fltestnoig", false, true),
+    ];
+    for (index, (sources, scratch, errno_probe)) in cases.into_iter().enumerate() {
+        let mut oracle = None;
+        for (provider, mode) in [("host", "strict"), ("fl", "strict"), ("fl", "hardened")] {
+            let label = format!("gshadow-keyed-{index}-{provider}-{mode}");
+            // The override, not an incidental machine nsswitch.conf, must select
+            // the module. An independent group line must not supply this DB.
+            let mut child = host_module_child(TEST, &dir, "group: files\ngshadow: files\n", &label);
+            child
+                .env("FLTEST_ACCOUNT_PROVIDER", provider)
+                .env("FLTEST_ACCOUNT_SOURCES", sources)
+                .env("FRANKENLIBC_MODE", mode)
+                .env("FLTEST_ACCOUNT_ERRNO", if errno_probe { "1" } else { "0" });
+            if scratch {
+                child.env("FLTEST_ACCOUNT_SCRATCH", "fltest");
+            } else {
+                child.env_remove("FLTEST_ACCOUNT_SCRATCH");
+            }
+            let result = run_child(child, &label);
+            let stdout = std::str::from_utf8(&result.stdout).unwrap();
+            let transcript = stdout
+                .split_once("GSHADOW_BEGIN\n")
+                .and_then(|(_, text)| text.split_once("GSHADOW_END"))
+                .map(|(text, _)| text)
+                .expect("group-security transcript")
+                .to_owned();
+            assert_eq!(transcript.lines().count(), 60);
+            if let Some(expected) = &oracle {
+                assert_eq!(&transcript, expected, "{label}: sources={sources}");
+            } else {
+                oracle = Some(transcript);
+            }
+        }
+    }
+}
+
 unsafe fn account_enumeration_value(database: &str, result: *mut c_void) -> Option<String> {
     if result.is_null() {
         return None;
@@ -583,6 +810,7 @@ unsafe fn account_enumeration_value(database: &str, result: *mut c_void) -> Opti
                 let (name, password, changed) = spwd_fields(result.cast()).unwrap();
                 format!("{}:{}:{changed}", s(&name), s(&password))
             }
+            "gshadow" => gshadow_line(result),
             _ => unreachable!(),
         }
     })
@@ -612,10 +840,12 @@ fn account_enumeration_read(
         let mut pw: libc::passwd = std::mem::zeroed();
         let mut gr: libc::group = std::mem::zeroed();
         let mut sp: libc::spwd = std::mem::zeroed();
+        let mut sg: GshadowEntry = std::mem::zeroed();
         let output: *mut c_void = match database {
             "passwd" => (&raw mut pw).cast(),
             "group" => (&raw mut gr).cast(),
             "shadow" => (&raw mut sp).cast(),
+            "gshadow" => (&raw mut sg).cast(),
             _ => unreachable!(),
         };
         let mut result = output;
@@ -639,6 +869,8 @@ fn account_enumeration_read(
                     libc::getspent_r(output.cast(), buffer, capacity, (&raw mut result).cast())
                 }
                 (false, "shadow") => passwd::getspent_r(output, buffer, capacity, &mut result),
+                (true, "gshadow") => host_getsgent_r(output, buffer, capacity, &mut result),
+                (false, "gshadow") => passwd::getsgent_r(output, buffer, capacity, &mut result),
                 _ => unreachable!(),
             }
         } else {
@@ -649,6 +881,8 @@ fn account_enumeration_read(
                 (false, "group") => group::getgrent().cast(),
                 (true, "shadow") => libc::getspent().cast(),
                 (false, "shadow") => passwd::getspent(),
+                (true, "gshadow") => host_getsgent(),
+                (false, "gshadow") => passwd::getsgent(),
                 _ => unreachable!(),
             };
             if result.is_null() { -1 } else { 0 }
@@ -695,6 +929,10 @@ fn account_enumeration_lifecycle(host: bool, database: &str, rewind: bool) -> c_
             (false, "shadow", true) => passwd::setspent(),
             (true, "shadow", false) => libc::endspent(),
             (false, "shadow", false) => passwd::endspent(),
+            (true, "gshadow", true) => host_setsgent(),
+            (false, "gshadow", true) => passwd::setsgent(),
+            (true, "gshadow", false) => host_endsgent(),
+            (false, "gshadow", false) => passwd::endsgent(),
             _ => unreachable!(),
         }
         *errno
@@ -879,7 +1117,7 @@ fn accounts_enumeration_matches_glibc_module_policy() {
         ("fltest flaccountgetonly fltestnoig", "normal", false),
     ];
     let mut compared = 0;
-    for database in ["passwd", "group", "shadow"] {
+    for database in ["passwd", "group", "shadow", "gshadow"] {
         for (index, (sources, scenario, scratch)) in cases.into_iter().enumerate() {
             let mut oracle = None;
             for (provider, mode) in [("host", "strict"), ("fl", "strict"), ("fl", "hardened")] {
@@ -942,7 +1180,7 @@ fn accounts_enumeration_matches_glibc_module_policy() {
             }
         }
     }
-    assert_eq!(compared, 144);
+    assert_eq!(compared, 192);
     eprintln!("account enumeration: {compared} independent GNU/candidate comparisons");
 }
 
@@ -4205,14 +4443,9 @@ fn public_files_services_transcript(host: bool) -> String {
             let mut result: *mut libc::servent = std::ptr::dangling_mut();
             let rc = unsafe {
                 match (host, port) {
-                    (true, Some(p)) => getservbyport_r(
-                        p,
-                        proto.as_ptr(),
-                        &mut out,
-                        buf,
-                        capacity,
-                        &mut result,
-                    ),
+                    (true, Some(p)) => {
+                        getservbyport_r(p, proto.as_ptr(), &mut out, buf, capacity, &mut result)
+                    }
                     (true, None) => getservbyname_r(
                         name.as_ptr(),
                         proto.as_ptr(),
@@ -4248,11 +4481,17 @@ fn public_files_services_transcript(host: bool) -> String {
                     enumerated_service(result.cast(), Some((buf as usize, buf as usize + capacity)))
                 }
             };
-            assert!(bytes[..offset]
-                .iter()
-                .chain(&bytes[offset + capacity..])
-                .all(|&b| b == 0xab));
-            writeln!(transcript, "{name:?} {port:?} {proto:?} {capacity}/{offset} {rc} {record:?}").unwrap();
+            assert!(
+                bytes[..offset]
+                    .iter()
+                    .chain(&bytes[offset + capacity..])
+                    .all(|&b| b == 0xab)
+            );
+            writeln!(
+                transcript,
+                "{name:?} {port:?} {proto:?} {capacity}/{offset} {rc} {record:?}"
+            )
+            .unwrap();
         }
     }
     transcript
@@ -4268,9 +4507,7 @@ fn services_enumeration_files_retry_and_provider_isolation() {
             let host = provider == "host";
             if !host {
                 assert_eq!(
-                    unsafe {
-                        g::__nss_configure_lookup(c"services".as_ptr(), c"fltest".as_ptr())
-                    },
+                    unsafe { g::__nss_configure_lookup(c"services".as_ptr(), c"fltest".as_ptr()) },
                     0
                 );
             }
@@ -4334,9 +4571,7 @@ fn services_enumeration_files_retry_and_provider_isolation() {
         assert_eq!(unsafe { (api.files_set)(0) }, 1);
         error = 717;
         assert_eq!(
-            unsafe {
-                (api.files_get)((&raw mut raw).cast(), storage.as_mut_ptr(), 1, &mut error)
-            },
+            unsafe { (api.files_get)((&raw mut raw).cast(), storage.as_mut_ptr(), 1, &mut error) },
             -2
         );
         assert_eq!(error, libc::ERANGE);
@@ -8341,12 +8576,23 @@ fn ethers_lookups_match_glibc_module_policy() {
         } else {
             frankenlibc_abi::glibc_internal_abi::__nss_configure_lookup
         };
-        let forward = if host { ether_hostton } else { fl::ether_hostton };
-        let reverse = if host { ether_ntohost } else { fl::ether_ntohost };
+        let forward = if host {
+            ether_hostton
+        } else {
+            fl::ether_hostton
+        };
+        let reverse = if host {
+            ether_ntohost
+        } else {
+            fl::ether_ntohost
+        };
         println!("ETHER_BEGIN");
         for policy in policies {
             let sources = CString::new(policy).unwrap();
-            assert_eq!(unsafe { configure(c"ethers".as_ptr(), sources.as_ptr()) }, 0);
+            assert_eq!(
+                unsafe { configure(c"ethers".as_ptr(), sources.as_ptr()) },
+                0
+            );
             for name in [c"candidate", c"absent"] {
                 let mut address = [99u8; 6];
                 let rc = unsafe { forward(name.as_ptr(), address.as_mut_ptr().cast()) };
@@ -8376,7 +8622,10 @@ fn ethers_lookups_match_glibc_module_policy() {
         println!("ETHER_END");
         if !host {
             // Only the candidate receives the malformed module result.
-            assert_eq!(unsafe { configure(c"ethers".as_ptr(), c"fltest".as_ptr()) }, 0);
+            assert_eq!(
+                unsafe { configure(c"ethers".as_ptr(), c"fltest".as_ptr()) },
+                0
+            );
             let address = [3u8; 6];
             let mut name = [b'?' as c_char; 64];
             let rc = unsafe { reverse(name.as_mut_ptr(), address.as_ptr().cast()) };
@@ -8405,7 +8654,9 @@ fn ethers_lookups_match_glibc_module_policy() {
             .env_remove("LD_AUDIT");
         let output = run_child(child, &label);
         let stdout = std::str::from_utf8(&output.stdout).unwrap();
-        let (_, tail) = stdout.split_once("ETHER_BEGIN\n").expect("ethers child ran");
+        let (_, tail) = stdout
+            .split_once("ETHER_BEGIN\n")
+            .expect("ethers child ran");
         let (observations, _) = tail.split_once("ETHER_END").unwrap();
         assert_eq!(observations.lines().count(), 45);
         if let Some(expected) = &oracle {

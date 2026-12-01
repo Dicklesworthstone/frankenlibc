@@ -1100,7 +1100,11 @@ unsafe fn getpwent_r_impl(
         // been validated. Direct files providers take the branch below.
         return unsafe {
             nss_module::account_getent_r(
-                EntDb::Passwd, pwd, buf, effective_buffer_len(buf, buflen), result,
+                EntDb::Passwd,
+                pwd,
+                buf,
+                effective_buffer_len(buf, buflen),
+                result,
             )
         };
     }
@@ -1602,7 +1606,11 @@ unsafe fn getspent_r_impl(
     // were checked above. Direct files callbacks never acquire this lease.
     unsafe {
         nss_module::account_getent_r(
-            EntDb::Shadow, spbuf.cast::<libc::spwd>(), buf, capacity, result.cast(),
+            EntDb::Shadow,
+            spbuf.cast::<libc::spwd>(),
+            buf,
+            capacity,
+            result.cast(),
         )
     }
 }
@@ -1618,14 +1626,15 @@ unsafe fn getspent_r_impl(
 // Format: groupname:password:admins:members
 // struct sgrp { sg_namp, sg_passwd, *sg_adm, *sg_mem } (glibc)
 //
-// Implementation reads /etc/gshadow using the core parser from
-// frankenlibc_core::pwd::gshadow.
+// Public lookups traverse configured NSS sources. The native files provider
+// reads /etc/gshadow using the core parser from frankenlibc_core::pwd::gshadow.
 
 use frankenlibc_core::pwd::gshadow::{Gshadow, parse_gshadow_file_line, parse_gshadow_line};
 
 /// C-compatible struct sgrp layout (matches glibc <gshadow.h>).
 #[repr(C)]
-struct Sgrp {
+#[derive(Clone, Copy)]
+pub(crate) struct Sgrp {
     sg_namp: *mut c_char,
     sg_passwd: *mut c_char,
     sg_adm: *mut *mut c_char,
@@ -2016,14 +2025,15 @@ pub(crate) fn files_setsgent() -> c_int {
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn setsgent() {
-    let saved_errno = gshadow_errno();
-    let error = files_setsgent();
-    // SAFETY: preserve errno on a successful rewind.
-    unsafe { set_abi_errno(if error == 0 { saved_errno } else { error }) };
+    nss_module::account_setent(EntDb::Gshadow);
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn endsgent() {
+    nss_module::account_endent(EntDb::Gshadow);
+}
+
+pub(crate) fn files_endsgent() {
     let saved_errno = gshadow_errno();
     with_gshadow_storage(GshadowTlsStorage::close_files);
     // SAFETY: closing the iterator does not alter the caller's errno.
@@ -2032,32 +2042,7 @@ pub unsafe extern "C" fn endsgent() {
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn getsgent() -> *mut c_void {
-    let saved_errno = gshadow_errno();
-    let outcome = with_gshadow_storage(|storage| {
-        if storage.open_files().is_err() {
-            // GNU public enumeration maps an unavailable database to EOF.
-            return Ok(ptr::null_mut());
-        }
-        let Some(entry) = storage.next_files_entry(None)? else {
-            return Ok(ptr::null_mut());
-        };
-        let answer = pack_gshadow_into_static_storage(storage, &entry);
-        if answer.is_err() {
-            storage.pending = Some(entry);
-        }
-        answer
-    });
-    match outcome {
-        Ok(result) => {
-            // SAFETY: success and ordinary EOF preserve the caller's errno.
-            unsafe { set_abi_errno(saved_errno) };
-            result
-        }
-        Err(error) => {
-            gshadow_error(error);
-            ptr::null_mut()
-        }
-    }
+    nss_module::account_getsgent().cast()
 }
 
 /// The NSS files contract represents ordinary EOF as zero with a null result,
@@ -2111,38 +2096,76 @@ pub unsafe extern "C" fn getsgent_r(
     buflen: usize,
     result: *mut *mut c_void,
 ) -> c_int {
-    let saved_errno = gshadow_errno();
-    let mut open_failure = false;
-    // SAFETY: forward the same reentrant caller-storage contract.
-    let rc = unsafe { files_getsgent_r(result_buf, buffer, buflen, result, &mut open_failure) };
-    if open_failure {
-        unsafe { set_abi_errno(saved_errno) };
-        libc::ENOENT
-    } else if rc == 0 && unsafe { (*result).is_null() } {
-        libc::ENOENT
-    } else {
-        rc
-    }
+    // SAFETY: validate the complete output and retain the caller's capacity.
+    let capacity = match unsafe { prepare_gshadow_output(result_buf, buffer, buflen, result) } {
+        Ok(capacity) => capacity,
+        Err(error) => return gshadow_error(error),
+    };
+    // SAFETY: the generic account traversal selects the sgrp callback ABI.
+    unsafe { nss_module::account_getent_r(EntDb::Gshadow, result_buf, buffer, capacity, result) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn getsgnam(name: *const c_char) -> *mut c_void {
+    let saved_errno = gshadow_errno();
     let Some(name_bytes) = (unsafe { bounded_cstr_bytes(name) }) else {
         gshadow_error(libc::EINVAL);
         return ptr::null_mut();
     };
-    let saved_errno = gshadow_errno();
-    let entry = match lookup_gshadow_record(name_bytes, None) {
-        Ok(entry) => entry,
-        Err(error) => {
-            gshadow_error(error.code());
-            return ptr::null_mut();
-        }
-    };
+    // A caller may pass a name from the previous static result. Preserve it
+    // before the scratch buffer can be overwritten or reallocated on ERANGE.
+    let mut name = name_bytes.to_vec();
+    name.push(0);
+    // The scratch allocation is leased out of TLS before entering a foreign
+    // provider. A provider may reenter account APIs without a RefCell borrow
+    // spanning the callback; keyed results also leave enumeration untouched.
+    let mut buffer = with_gshadow_storage(|storage| std::mem::take(&mut storage.buf));
+    let mut output = MaybeUninit::<Sgrp>::uninit();
+    let mut capacity = buffer.len().max(1024);
     unsafe { set_abi_errno(saved_errno) };
-    entry
-        .as_ref()
-        .map_or(ptr::null_mut(), gshadow_to_static_sgrp)
+    let (found, error) = loop {
+        if capacity > buffer.len() {
+            if buffer.try_reserve_exact(capacity - buffer.len()).is_err() {
+                break (false, libc::ENOMEM);
+            }
+            buffer.resize(capacity, 0);
+        }
+        let mut result = ptr::null_mut();
+        // SAFETY: output and the leased allocation remain valid for the full
+        // call; only this nonreentrant wrapper may enlarge private storage.
+        let rc = unsafe {
+            getsgnam_r(
+                name.as_ptr().cast(),
+                output.as_mut_ptr().cast(),
+                buffer.as_mut_ptr().cast(),
+                capacity,
+                &mut result,
+            )
+        };
+        if rc != libc::ERANGE {
+            break (!result.is_null(), gshadow_errno());
+        }
+        let Some(next) = capacity
+            .checked_mul(2)
+            .filter(|size| *size <= isize::MAX as usize)
+        else {
+            break (false, libc::ENOMEM);
+        };
+        capacity = next;
+    };
+    let result = with_gshadow_storage(|storage| {
+        storage.buf = buffer;
+        if found {
+            // SAFETY: a published NSS SUCCESS initialized the complete sgrp;
+            // its pointer fields still address the restored backing buffer.
+            storage.entry = unsafe { output.assume_init() };
+            (&raw mut storage.entry).cast()
+        } else {
+            ptr::null_mut()
+        }
+    });
+    unsafe { set_abi_errno(error) };
+    result
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -2153,16 +2176,50 @@ pub unsafe extern "C" fn getsgnam_r(
     buflen: usize,
     result: *mut *mut c_void,
 ) -> c_int {
-    let mut open_failure = false;
-    // SAFETY: the public and files-provider callers use the same output ABI.
-    let rc =
-        unsafe { files_getsgnam_r(name, result_buf, buffer, buflen, result, &mut open_failure) };
-    if rc == 0 {
-        // The public keyed lookup clears errno after a hit or definitive
-        // miss. The direct files callback keeps its provider errno contract.
-        unsafe { set_abi_errno(0) };
-    }
-    rc
+    // SAFETY: validate the complete output before dispatching any provider.
+    let capacity = match unsafe { prepare_gshadow_output(result_buf, buffer, buflen, result) } {
+        Ok(capacity) => capacity,
+        Err(error) => return gshadow_error(error),
+    };
+    let Some(name_bytes) = (unsafe { bounded_cstr_bytes(name) }) else {
+        return gshadow_error(libc::EINVAL);
+    };
+    let answer = frankenlibc_core::nss::lookup(
+        &nss_module::services(Database::Gshadow),
+        |service| {
+            if service.name() == b"files" {
+                // SAFETY: direct files callbacks retain their own cursor and
+                // provider errno contract; no public dispatcher is reentered.
+                let status = unsafe {
+                    crate::unistd_abi::_nss_files_getsgnam_r(
+                        name,
+                        result_buf,
+                        buffer,
+                        capacity,
+                        crate::errno_abi::__errno_location(),
+                    )
+                };
+                nss_module::account_caller_answer(status, gshadow_errno())
+            } else {
+                // SAFETY: getsgnam_r uses the complete public sgrp layout and
+                // receives the exact caller buffer, including its alignment.
+                unsafe {
+                    nss_module::account_by_name_r(
+                        service.name(),
+                        "getsgnam_r",
+                        name_bytes,
+                        result_buf.cast::<Sgrp>(),
+                        buffer,
+                        capacity,
+                    )
+                    .answer
+                }
+            }
+        },
+        None,
+    );
+    // SAFETY: only a final selected SUCCESS may publish the caller object.
+    unsafe { nss_module::finish_account_r(answer, result_buf, result) }
 }
 
 pub(crate) unsafe fn files_getsgnam_r(

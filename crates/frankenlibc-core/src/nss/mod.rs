@@ -165,6 +165,7 @@ pub enum Database {
     Passwd,
     Group,
     Shadow,
+    Gshadow,
     Initgroups,
     Publickey,
     Services,
@@ -185,6 +186,7 @@ impl Database {
             Self::Passwd => b"passwd",
             Self::Group => b"group",
             Self::Shadow => b"shadow",
+            Self::Gshadow => b"gshadow",
             Self::Initgroups => b"initgroups",
             Self::Publickey => b"publickey",
             Self::Services => b"services",
@@ -230,6 +232,7 @@ pub fn services_for(config: Option<&[u8]>, database: Database) -> Vec<Service> {
         Database::Shadow => Some(Database::Passwd),
         Database::Passwd
         | Database::Group
+        | Database::Gshadow
         | Database::Publickey
         | Database::Services
         | Database::Protocols
@@ -533,6 +536,7 @@ mod tests {
                 "passwd" => Database::Passwd,
                 "group" => Database::Group,
                 "shadow" => Database::Shadow,
+                "gshadow" => Database::Gshadow,
                 "publickey" => Database::Publickey,
                 "services" => Database::Services,
                 "protocols" => Database::Protocols,
@@ -550,6 +554,31 @@ mod tests {
 
     fn names(services: &[Service]) -> Vec<&[u8]> {
         services.iter().map(Service::name).collect()
+    }
+
+    #[test]
+    fn gshadow_has_independent_sources_and_ordinary_status_actions() {
+        let config = b"group: group_provider\ngshadow: remote [NOTFOUND=return] files\n";
+        let sources = services_for(Some(config), Database::Gshadow);
+        assert_eq!(names(&sources), [b"remote".as_slice(), b"files"]);
+        assert_eq!(sources[0].action(Status::NotFound), Action::Return);
+        assert_eq!(sources[0].action(Status::Unavailable), Action::Continue);
+        assert!(has_database_line(Some(config), Database::Gshadow));
+        assert_eq!(names(&services_for(None, Database::Gshadow)), [b"files"]);
+        assert!(services_for(Some(b"gshadow:\n"), Database::Gshadow).is_empty());
+        let mut called = 0;
+        assert_eq!(
+            lookup::<()>(
+                &sources,
+                |_| {
+                    called += 1;
+                    Answer::NotFound
+                },
+                None
+            ),
+            Answer::NotFound,
+        );
+        assert_eq!(called, 1);
     }
 
     #[test]
