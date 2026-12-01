@@ -155,6 +155,9 @@ const DT_INIT_ARRAYSZ: i64 = 27;
 const DT_RUNPATH: i64 = 29;
 const DT_PREINIT_ARRAY: i64 = 32;
 const DT_PREINIT_ARRAYSZ: i64 = 33;
+const DT_RELRSZ: i64 = 35;
+const DT_RELR: i64 = 36;
+const DT_RELRENT: i64 = 37;
 const DT_GNU_HASH: i64 = 0x6fff_fef5;
 
 const AT_NULL: usize = 0;
@@ -757,10 +760,11 @@ impl LoadedObj {
         }
     }
 
-    unsafe fn parse_dynamic(&mut self) {
+    unsafe fn parse_dynamic(&mut self, phdrs: &[Elf64Phdr]) {
         if self.dyn_ptr.is_null() {
             return;
         }
+        let mut relr = RelrTable::default();
         let mut p = self.dyn_ptr;
         loop {
             let d = *p;
@@ -800,12 +804,16 @@ impl LoadedObj {
                     }
                 }
                 DT_INIT_ARRAYSZ => self.init_array_count = val / core::mem::size_of::<usize>(),
+                DT_RELR => relr.offset = Some(val),
+                DT_RELRSZ => relr.size = val,
+                DT_RELRENT => relr.entry_size = val,
                 DT_RPATH => self.rpath_off = val,
                 DT_RUNPATH => self.runpath_off = val,
                 _ => {}
             }
             p = p.add(1);
         }
+        relr.apply(self.base, phdrs);
     }
 
     fn set_name(&mut self, name: &[u8]) {
@@ -855,6 +863,87 @@ impl LoadedObj {
     }
 }
 
+/// ELF64 RELR words encode either a virtual address or a bitmap of the next
+/// 63 pointer slots. The addend lives in the slot itself, unlike ELF64 RELA.
+#[derive(Default)]
+struct RelrTable {
+    offset: Option<usize>,
+    size: usize,
+    entry_size: usize,
+}
+
+impl RelrTable {
+    unsafe fn apply(&self, base: usize, phdrs: &[Elf64Phdr]) {
+        if self.size == 0 {
+            return;
+        }
+        let word = core::mem::size_of::<usize>();
+        let Some(table_offset) = self.offset else {
+            fail(b"missing DT_RELR");
+        };
+        if self.entry_size != word || !self.size.is_multiple_of(word) {
+            fail(b"invalid DT_RELR entry size");
+        }
+        // The table must be file-backed, and writable targets must fit
+        // completely in a PT_LOAD (RELRO has not yet been sealed).
+        let contains_table = phdrs.iter().any(|ph| {
+            ph.p_type == PT_LOAD
+                && ph.p_flags & PF_R != 0
+                && table_offset
+                    .checked_sub(ph.p_vaddr as usize)
+                    .and_then(|delta| delta.checked_add(self.size))
+                    .is_some_and(|end| end <= ph.p_filesz as usize)
+        });
+        if !contains_table {
+            fail(b"DT_RELR outside load segment");
+        }
+        let table = base.wrapping_add(table_offset) as *const usize;
+        let mut writable = 0..0;
+        let mut relocate = |offset: usize| {
+            let Some(end) = offset.checked_add(word) else {
+                fail(b"invalid RELR target");
+            };
+            if offset < writable.start || end > writable.end {
+                writable = phdrs
+                    .iter()
+                    .find_map(|ph| {
+                        let start = ph.p_vaddr as usize;
+                        let limit = start.checked_add(ph.p_memsz as usize)?;
+                        (ph.p_type == PT_LOAD
+                            && ph.p_flags & PF_W != 0
+                            && start <= offset
+                            && end <= limit)
+                            .then_some(start..limit)
+                    })
+                    .unwrap_or_else(|| fail(b"RELR target outside writable load segment"));
+            }
+            let slot = base.wrapping_add(offset) as *mut usize;
+            slot.write_unaligned(slot.read_unaligned().wrapping_add(base));
+        };
+        let mut next = None;
+        for index in 0..self.size / word {
+            let entry = table.add(index).read_unaligned();
+            if entry & 1 == 0 {
+                relocate(entry);
+                next = entry.checked_add(word);
+            } else {
+                let Some(start) = next else {
+                    fail(b"RELR bitmap without valid base");
+                };
+                let Some(end) = start.checked_add(63 * word) else {
+                    fail(b"invalid RELR bitmap");
+                };
+                let mut bits = entry >> 1;
+                while bits != 0 {
+                    relocate(start + bits.trailing_zeros() as usize * word);
+                    bits &= bits - 1;
+                }
+                next = Some(end);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stage 0: Self-relocation of ld-frankenlibc itself
 // ---------------------------------------------------------------------------
@@ -887,19 +976,28 @@ unsafe fn self_relocate(at_base: usize) {
     }
     let mut rela: *const Elf64Rela = core::ptr::null();
     let mut relasz = 0usize;
+    let mut relr = RelrTable::default();
     let mut p = dyn_ptr;
     loop {
         let d = *p;
         if d.d_tag == DT_NULL {
             break;
         }
-        if d.d_tag == DT_RELA {
-            rela = (at_base + d.d_val as usize) as *const Elf64Rela;
-        } else if d.d_tag == DT_RELASZ {
-            relasz = d.d_val as usize;
+        let val = d.d_val as usize;
+        match d.d_tag {
+            DT_RELA => rela = (at_base + val) as *const Elf64Rela,
+            DT_RELASZ => relasz = val,
+            DT_RELR => relr.offset = Some(val),
+            DT_RELRSZ => relr.size = val,
+            DT_RELRENT => relr.entry_size = val,
+            _ => {}
         }
         p = p.add(1);
     }
+    relr.apply(
+        at_base,
+        core::slice::from_raw_parts(phdrs, ehdr.e_phnum as usize),
+    );
     if rela.is_null() {
         return;
     }
@@ -1330,7 +1428,7 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
         idx += 1;
     }
 
-    obj.parse_dynamic();
+    obj.parse_dynamic(core::slice::from_raw_parts(phdrs, phnum));
     obj
 }
 
@@ -1855,7 +1953,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         }
         p_idx += 1;
     }
-    objs[0].parse_dynamic();
+    objs[0].parse_dynamic(core::slice::from_raw_parts(main_phdrs, at_phnum));
     let mut obj_count = 1usize;
 
     // BFS load of all DT_NEEDED shared libraries
