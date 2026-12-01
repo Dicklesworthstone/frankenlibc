@@ -219,9 +219,27 @@ const MUTEX_EXTENDED_FLAGS: i32 =
 const SCHED_FIFO_PRIO_MIN: c_int = 1;
 const SCHED_FIFO_PRIO_MAX: c_int = 99;
 
+#[derive(Clone, Copy)]
 struct ManagedThreadRecord {
-    handle_raw: usize,
+    tid: c_int,
     detach_state: c_int,
+    stack_addr: usize,
+    stack_size: usize,
+    guard_size: usize,
+    inherit_sched: c_int,
+}
+
+impl ManagedThreadRecord {
+    fn live_tid(self, handle_addr: usize) -> Option<c_int> {
+        use frankenlibc_core::pthread::thread::tid_has_handle;
+        if tid_has_handle(self.tid, handle_addr) {
+            return Some(self.tid);
+        }
+        // fork rekeys the surviving worker to the new process leader's TID.
+        // Its immutable stack snapshot and pthread_t survive that change.
+        let leader = raw_syscall::sys_getpid();
+        (leader != self.tid && tid_has_handle(leader, handle_addr)).then_some(leader)
+    }
 }
 
 #[cfg_attr(feature = "standalone", allow(dead_code))]
@@ -284,7 +302,7 @@ static MANAGED_THREAD_TOMBSTONES: LazyLock<Mutex<ArtifactHashSet<usize>>> =
     LazyLock::new(|| Mutex::new(artifact_hash_set()));
 static DETACHED_THREAD_TOMBSTONES: LazyLock<Mutex<ArtifactHashSet<usize>>> =
     LazyLock::new(|| Mutex::new(artifact_hash_set()));
-static DETACHED_THREAD_TID_SNAPSHOTS: LazyLock<Mutex<ArtifactHashMap<usize, i32>>> =
+static DETACHED_THREAD_SNAPSHOTS: LazyLock<Mutex<ArtifactHashMap<usize, ManagedThreadRecord>>> =
     LazyLock::new(|| Mutex::new(artifact_hash_map()));
 static HOST_THREAD_TID_REGISTRY: LazyLock<Mutex<ArtifactHashMap<usize, i32>>> =
     LazyLock::new(|| Mutex::new(artifact_hash_map()));
@@ -2173,42 +2191,8 @@ pub(crate) fn resolve_thread_tid(thread: libc::pthread_t) -> Option<i32> {
     }
 
     let thread_key = thread as usize;
-    let handle_ptr = thread as *mut ThreadHandle;
-
-    // Check if it's a managed thread handle.
-    // We check the registry to ensure the pointer is still live and managed.
-    let is_managed = {
-        let registry = THREAD_HANDLE_REGISTRY
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        registry.contains_key(&thread_key)
-    };
-
-    if is_managed {
-        // SAFETY: handle_ptr is validated.
-        let tid = unsafe { (*handle_ptr).tid.load(Ordering::Acquire) };
-        if tid > 0 {
-            return Some(tid);
-        }
-        let self_tid = unsafe { (*handle_ptr).self_tid.load(Ordering::Acquire) };
-        if self_tid > 0 {
-            return Some(self_tid);
-        }
-    }
-
-    let detached_snapshot_tid = DETACHED_THREAD_TID_SNAPSHOTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&thread_key)
-        .copied();
-    if let Some(tid) = detached_snapshot_tid {
-        if tid > 0 && thread_tid_appears_alive(tid) {
-            return Some(tid);
-        }
-        DETACHED_THREAD_TID_SNAPSHOTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&thread_key);
+    if let Some((_, tid)) = managed_thread_snapshot(thread_key) {
+        return tid;
     }
 
     if let Some(tid) = resolve_registered_host_thread_tid(thread) {
@@ -2432,16 +2416,26 @@ fn parse_maps_range(line: &str) -> Option<(usize, usize)> {
     frankenlibc_core::proc_maps::parse_maps_range(line)
 }
 
-fn detached_thread_tid_snapshot(handle_ptr: *mut ThreadHandle) -> Option<i32> {
-    if handle_ptr.is_null() {
-        return None;
+/// Read only registry-owned data. A foreign thread can finish and reclaim
+/// its native handle while a query is preparing its scheduler syscalls.
+fn managed_thread_snapshot(thread_key: usize) -> Option<(ManagedThreadRecord, Option<c_int>)> {
+    if let Some(record) = THREAD_HANDLE_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&thread_key)
+        .copied()
+    {
+        return Some((record, record.live_tid(thread_key)));
     }
-    let tid = unsafe { (*handle_ptr).tid.load(Ordering::Acquire) };
-    if tid > 0 {
-        return Some(tid);
+    let mut detached = DETACHED_THREAD_SNAPSHOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let record = *detached.get(&thread_key)?;
+    let tid = record.live_tid(thread_key);
+    if tid.is_none() {
+        detached.remove(&thread_key);
     }
-    let self_tid = unsafe { (*handle_ptr).self_tid.load(Ordering::Acquire) };
-    (self_tid > 0).then_some(self_tid)
+    Some((record, tid))
 }
 
 fn clock_gettime_checked(clockid: c_int) -> Result<libc::timespec, c_int> {
@@ -3080,41 +3074,21 @@ unsafe fn native_pthread_create(
         // allowing a callback or leaving a running unregistered thread.
         return libc::EAGAIN;
     }
-    MANAGED_THREAD_TOMBSTONES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&thread_key);
-    DETACHED_THREAD_TOMBSTONES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&thread_key);
-    registry.insert(
-        thread_key,
-        ManagedThreadRecord {
-            handle_raw: handle_ptr as usize,
-            detach_state,
-        },
-    );
-    drop(registry);
-
-    // SAFETY: thread_out validated non-null above.
-    unsafe { *thread_out = thread_key as libc::pthread_t };
-
-    // Prepare detached ownership before application entry, while the creator
-    // still exclusively owns the parked child's handle and stack mappings.
+    // SAFETY: preparation parked the child; start below transfers ownership.
+    let handle = unsafe { &*handle_ptr };
+    let record = ManagedThreadRecord {
+        tid: handle.tid.load(Ordering::Acquire),
+        detach_state,
+        stack_addr: handle.stack_addr,
+        stack_size: handle.stack_size,
+        guard_size: handle.guard_size,
+        inherit_sched: i32::from(handle.explicit_scheduling),
+    };
     if detach_state == libc::PTHREAD_CREATE_DETACHED {
-        {
-            let mut registry = THREAD_HANDLE_REGISTRY
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            registry.remove(&thread_key);
-        }
-        if let Some(tid) = detached_thread_tid_snapshot(handle_ptr) {
-            DETACHED_THREAD_TID_SNAPSHOTS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(thread_key, tid);
-        }
+        DETACHED_THREAD_SNAPSHOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(thread_key, record);
         MANAGED_THREAD_TOMBSTONES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3123,7 +3097,24 @@ unsafe fn native_pthread_create(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(thread_key);
+    } else {
+        DETACHED_THREAD_SNAPSHOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&thread_key);
+        MANAGED_THREAD_TOMBSTONES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&thread_key);
+        DETACHED_THREAD_TOMBSTONES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&thread_key);
+        registry.insert(thread_key, record);
     }
+    drop(registry);
+    // SAFETY: thread_out was validated before preparing the child.
+    unsafe { *thread_out = thread_key as libc::pthread_t };
 
     // This is the final handle access by the creator. The guard is disarmed
     // before its release-store, so even an immediate detached exit is safe.
@@ -3527,7 +3518,7 @@ unsafe fn native_pthread_join_common(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             registry.remove(&thread_key);
-            DETACHED_THREAD_TID_SNAPSHOTS
+            DETACHED_THREAD_SNAPSHOTS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&thread_key);
@@ -3564,29 +3555,24 @@ unsafe fn native_pthread_detach(thread: libc::pthread_t) -> c_int {
     // BEFORE dereferencing it. Callers may pass arbitrary `pthread_t`
     // values (including garbage from buggy code or test fuzzers); we must
     // not dereference until the registry confirms the handle is live.
-    let is_managed = {
-        let registry = THREAD_HANDLE_REGISTRY
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        registry.contains_key(&thread_key)
+    let record = THREAD_HANDLE_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&thread_key)
+        .copied();
+    let Some(mut record) = record else {
+        return libc::ESRCH;
     };
 
-    if !is_managed {
-        return libc::ESRCH;
-    }
-
-    // Now safe to dereference: registry membership proves the handle is a
-    // live, properly aligned ThreadHandle owned by the runtime.
-    let detached_tid_snapshot = detached_thread_tid_snapshot(handle_ptr);
-
+    // SAFETY: the caller owns the joinable handle's detach operation. Once
+    // core accepts it, the target may reclaim its handle at any time.
     match unsafe { core_detach_thread(handle_ptr) } {
         Ok(()) => {
-            if let Some(tid) = detached_tid_snapshot {
-                DETACHED_THREAD_TID_SNAPSHOTS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(thread_key, tid);
-            }
+            record.detach_state = libc::PTHREAD_CREATE_DETACHED;
+            DETACHED_THREAD_SNAPSHOTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(thread_key, record);
             // Remove from registry after successful detach.
             let mut registry = THREAD_HANDLE_REGISTRY
                 .lock()
@@ -9731,54 +9717,19 @@ pub unsafe extern "C" fn pthread_getattr_np(
     };
     // Look up managed thread metadata captured at native create time.
     let thread_key = thread as usize;
-    let registry = THREAD_HANDLE_REGISTRY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(record) = registry.get(&thread_key) {
-        let handle_ptr = record.handle_raw as *mut ThreadHandle;
-        // SAFETY: registry only stores live handles from the core creator.
-        let state = unsafe { (*handle_ptr).state.load(Ordering::Acquire) };
-        let detach_state = if state == THREAD_DETACHED {
-            libc::PTHREAD_CREATE_DETACHED
-        } else {
-            record.detach_state
-        };
-        // SAFETY: pointer is non-null and aligned; we initialized it above.
-        unsafe {
-            (*data).detach_state = detach_state;
-            (*data).stack_size = (*handle_ptr).stack_size;
-            (*data).guard_size = (*handle_ptr).guard_size;
-            (*data).stack_addr = (*handle_ptr).stack_addr;
-            (*data).inherit_sched = i32::from((*handle_ptr).explicit_scheduling);
+    if let Some((record, tid)) = managed_thread_snapshot(thread_key) {
+        if tid.is_none() && record.detach_state == libc::PTHREAD_CREATE_DETACHED {
+            return libc::ESRCH;
         }
-        let tid = unsafe { (*handle_ptr).tid.load(Ordering::Acquire) };
-        drop(registry);
-        return unsafe { finish_thread_attr_snapshot(attr, tid) };
-    }
-    drop(registry);
-
-    if is_managed_thread_handle(thread)
-        && let Some(tid) = resolve_thread_tid(thread)
-    {
-        let handle_ptr = thread as *mut ThreadHandle;
-        // SAFETY: a managed detached thread keeps its handle alive until it
-        // exits and self-cleans. `resolve_thread_tid(thread).is_some()` above
-        // established that the thread still appears live, so the handle fields
-        // remain readable here.
-        let state = unsafe { (*handle_ptr).state.load(Ordering::Acquire) };
-        let detach_state = if state == THREAD_DETACHED {
-            libc::PTHREAD_CREATE_DETACHED
-        } else {
-            libc::PTHREAD_CREATE_JOINABLE
-        };
+        // SAFETY: pthread_attr_init established caller-owned output storage.
         unsafe {
-            (*data).detach_state = detach_state;
-            (*data).stack_size = (*handle_ptr).stack_size;
-            (*data).guard_size = (*handle_ptr).guard_size;
-            (*data).stack_addr = (*handle_ptr).stack_addr;
-            (*data).inherit_sched = i32::from((*handle_ptr).explicit_scheduling);
+            (*data).detach_state = record.detach_state;
+            (*data).stack_size = record.stack_size;
+            (*data).guard_size = record.guard_size;
+            (*data).stack_addr = record.stack_addr;
+            (*data).inherit_sched = record.inherit_sched;
         }
-        return unsafe { finish_thread_attr_snapshot(attr, tid) };
+        return unsafe { finish_thread_attr_snapshot(attr, tid.unwrap_or(0)) };
     }
 
     if let Some(self_handle) = core_handle_for_tid(core_self_tid())
@@ -12165,9 +12116,9 @@ pub unsafe extern "C" fn pthread_tryjoin_np(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match registry.get(&thread_key) {
-            Some(record) => {
-                let handle_ptr = record.handle_raw as *mut ThreadHandle;
-                // SAFETY: registry stores valid handles.
+            Some(_) => {
+                // SAFETY: concurrent join or detach of the same handle is
+                // outside the pthread contract. The caller owns this tryjoin.
                 let state = unsafe { (*handle_ptr).state.load(Ordering::Acquire) };
                 match state {
                     s if s == THREAD_FINISHED => {

@@ -2674,6 +2674,16 @@ pub fn take_current_cancellation() -> bool {
     super::tls::take_thread_cancellation(syscall::sys_gettid())
 }
 
+/// Check a published native identity without borrowing its reclaimable handle.
+/// A kernel thread ID alone may have been reused after the owner exited.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn tid_has_handle(tid: i32, handle_addr: usize) -> bool {
+    let registered = super::tls::native_table_lookup(tid);
+    !registered.is_null()
+        && handle_addr.checked_add(core::mem::offset_of!(ThreadHandle, tls_values))
+            == Some(registered as usize)
+}
+
 /// Resolve a kernel TID to a `ThreadHandle` pointer.
 ///
 /// Uses the TLS registration table to find the handle associated with the TID.

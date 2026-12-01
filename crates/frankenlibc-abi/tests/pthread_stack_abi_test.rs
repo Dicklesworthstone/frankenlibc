@@ -188,6 +188,14 @@ unsafe extern "C" fn probe_stack(arg: *mut c_void) -> *mut c_void {
     0x51acusize as *mut c_void
 }
 
+fn wait_for_kernel_exit(tid: i32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while syscall::sys_tgkill(syscall::sys_getpid(), tid, 0).is_ok() {
+        assert!(std::time::Instant::now() < deadline, "native worker did not exit");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 unsafe fn run_joinable_probe(attr: *const libc::pthread_attr_t) -> StackAttrs {
     let probe = Probe::new();
     let mut thread = 0;
@@ -204,7 +212,15 @@ unsafe fn run_joinable_probe(attr: *const libc::pthread_attr_t) -> StackAttrs {
     );
     probe.wait();
     let parent = unsafe { stack_attrs(thread) };
+    let tid = probe.tid.load(Ordering::Acquire);
+    let published_tid = unsafe { pthread_gettid_np(thread) };
     probe.release.store(1, Ordering::Release);
+    wait_for_kernel_exit(tid);
+    // The joinable object still owns its stack metadata, but its saved
+    // creation TID no longer denotes a live worker.
+    assert_eq!(published_tid, tid);
+    assert_eq!(unsafe { pthread_gettid_np(thread) }, -1);
+    assert_eq!(unsafe { stack_attrs(thread) }, parent);
     let mut result = ptr::null_mut();
     assert_eq!(unsafe { pthread_join(thread, &mut result) }, 0);
     assert_eq!(result as usize, 0x51ac);
@@ -383,55 +399,57 @@ fn native_stack_borrowed_detached_child_leaves_reclamation_to_caller() {
     let _mode = NativeMode::enter();
     let stack = CallerStack::new();
     let address = stack.base as usize + stack.page;
-    unsafe {
-        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
-        assert_eq!(pthread_attr_init(&mut attr), 0);
-        assert_eq!(
-            pthread_attr_setstack(&mut attr, address as *mut c_void, 256 * 1024),
-            0
-        );
-        assert_eq!(pthread_attr_setguardsize(&mut attr, stack.page + 1), 0);
-        assert_eq!(
-            pthread_attr_setdetachstate(&mut attr, libc::PTHREAD_CREATE_DETACHED),
-            0
-        );
-        let probe = Probe::new();
-        let mut thread = 0;
-        assert_eq!(
-            pthread_create(
-                &mut thread,
-                &attr,
-                Some(probe_stack),
-                (&probe as *const Probe).cast_mut().cast()
-            ),
-            0
-        );
-        probe.wait();
-        let actual = stack_attrs(thread);
-        let tid = probe.tid.load(Ordering::Acquire);
-        probe.release.store(1, Ordering::Release);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while syscall::sys_tgkill(syscall::sys_getpid(), tid, 0).is_ok() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "detached native thread did not exit"
+    for initial in [true, false] {
+        unsafe {
+            let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+            assert_eq!(pthread_attr_init(&mut attr), 0);
+            assert_eq!(
+                pthread_attr_setstack(&mut attr, address as *mut c_void, 256 * 1024),
+                0
             );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert_eq!(pthread_attr_destroy(&mut attr), 0);
-        assert_eq!(probe.result.load(Ordering::Acquire), 0);
-        assert_eq!(
-            actual.unwrap(),
-            StackAttrs {
-                address,
-                size: 256 * 1024,
-                guard: 0,
-                detached: libc::PTHREAD_CREATE_DETACHED,
+            assert_eq!(pthread_attr_setguardsize(&mut attr, stack.page + 1), 0);
+            if initial {
+                assert_eq!(
+                    pthread_attr_setdetachstate(&mut attr, libc::PTHREAD_CREATE_DETACHED),
+                    0
+                );
             }
-        );
-        stack.assert_preserved();
-        (address as *mut u8).write(0xa7);
-        assert_eq!((address as *const u8).read(), 0xa7);
+            let probe = Probe::new();
+            let mut thread = 0;
+            assert_eq!(
+                pthread_create(
+                    &mut thread,
+                    &attr,
+                    Some(probe_stack),
+                    (&probe as *const Probe).cast_mut().cast()
+                ),
+                0
+            );
+            probe.wait();
+            if !initial {
+                assert_eq!(pthread_detach(thread), 0);
+            }
+            let actual = stack_attrs(thread);
+            let live_tid = pthread_gettid_np(thread);
+            let tid = probe.tid.load(Ordering::Acquire);
+            probe.release.store(1, Ordering::Release);
+            wait_for_kernel_exit(tid);
+            assert_eq!(live_tid, tid);
+            assert_eq!(pthread_attr_destroy(&mut attr), 0);
+            assert_eq!(probe.result.load(Ordering::Acquire), 0);
+            assert_eq!(
+                actual.unwrap(),
+                StackAttrs {
+                    address,
+                    size: 256 * 1024,
+                    guard: 0,
+                    detached: libc::PTHREAD_CREATE_DETACHED,
+                }
+            );
+            stack.assert_preserved();
+            (address as *mut u8).write(0xa7);
+            assert_eq!((address as *const u8).read(), 0xa7);
+        }
     }
 }
 
