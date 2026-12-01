@@ -395,8 +395,9 @@ fn extend_memstream<T: Default + Copy>(data: &mut Vec<T>, extent: usize) -> Resu
 }
 
 impl MemBacking {
-    /// Write data at the current position. Returns bytes actually written.
-    pub fn write(&mut self, src: &[u8]) -> usize {
+    /// Write data at the current position. Growth failures preserve the
+    /// previous contents and position and return the allocation error.
+    pub fn write(&mut self, src: &[u8]) -> Result<usize, i32> {
         match self {
             MemBacking::Fixed {
                 data,
@@ -412,24 +413,17 @@ impl MemBacking {
                         *content_end = *pos;
                     }
                 }
-                n
+                Ok(n)
             }
             MemBacking::Dynamic { data, pos } => {
-                let Some(end) = pos.checked_add(src.len()) else {
-                    return 0;
-                };
-                if end > data.len() {
-                    if data.try_reserve(end - data.len()).is_err() {
-                        return 0;
-                    }
-                    data.resize(end, 0);
-                }
+                let end = pos.checked_add(src.len()).ok_or(crate::errno::ENOMEM)?;
+                extend_memstream(data, end)?;
                 data[*pos..end].copy_from_slice(src);
                 *pos = end;
-                src.len()
+                Ok(src.len())
             }
             // Byte I/O is not admitted on a wide-oriented memory stream.
-            MemBacking::WideDynamic { .. } => 0,
+            MemBacking::WideDynamic { .. } => Err(crate::errno::EBADF),
         }
     }
 
@@ -2333,18 +2327,25 @@ impl StdioStream {
         self.mem_backing.is_some()
     }
 
-    /// Write data to a memory-backed stream. Returns bytes written.
-    /// For fd-backed streams, returns 0 (caller should use buffer_write).
-    pub fn mem_write(&mut self, data: &[u8]) -> usize {
+    /// Write data to a memory-backed stream. Allocation failures set the
+    /// stream error indicator and preserve contents and position.
+    /// For fd-backed streams, returns EBADF (caller should use buffer_write).
+    pub fn mem_write(&mut self, data: &[u8]) -> Result<usize, i32> {
         if !self.open_flags.writable {
             self.flags.error = true;
-            return 0;
+            return Err(crate::errno::EBADF);
         }
         self.flags.io_started = true;
         self.flags.last_write = true;
         self.flags.eof = false;
         if let Some(ref mut backing) = self.mem_backing {
-            let n = backing.write(data);
+            let n = match backing.write(data) {
+                Ok(written) => written,
+                Err(error) => {
+                    self.flags.error = true;
+                    return Err(error);
+                }
+            };
             if self.open_flags.truncate
                 && let MemBacking::Fixed { data, pos, .. } = backing
                 && *pos == data.len()
@@ -2358,7 +2359,7 @@ impl StdioStream {
                 if n == data.len() && self.mem_pending_overflow == 0 {
                     self.mem_pending_write = next_pending % BUFSIZ;
                     self.offset = backing.position() as i64;
-                    return data.len();
+                    return Ok(data.len());
                 }
                 if next_pending <= BUFSIZ {
                     self.mem_pending_write = next_pending;
@@ -2366,7 +2367,7 @@ impl StdioStream {
                         self.mem_pending_overflow.saturating_add(data.len() - n);
                     self.offset =
                         backing.position().saturating_add(self.mem_pending_overflow) as i64;
-                    return data.len();
+                    return Ok(data.len());
                 }
                 // Write exceeds glibc's 8192-byte (`BUFSIZ`) FILE buffer: flush
                 // immediately and report the short write / overflow at write time.
@@ -2374,12 +2375,13 @@ impl StdioStream {
                 self.mem_pending_overflow = 0;
                 self.flags.error = true;
                 self.offset = backing.position() as i64;
-                return n;
+                return Ok(n);
             }
             self.offset = backing.position() as i64;
-            n
+            Ok(n)
         } else {
-            0
+            self.flags.error = true;
+            Err(crate::errno::EBADF)
         }
     }
 
@@ -3560,7 +3562,7 @@ mod tests {
             pos: 0,
             content_end: 0,
         };
-        assert_eq!(b.write(b"hello"), 5);
+        assert_eq!(b.write(b"hello"), Ok(5));
         assert_eq!(b.position(), 5);
         // Seek back to start.
         assert_eq!(b.seek(0, 0), Some(0));
@@ -3577,7 +3579,7 @@ mod tests {
             content_end: 0,
         };
         // Writing more than capacity truncates.
-        assert_eq!(b.write(b"abcdef"), 4);
+        assert_eq!(b.write(b"abcdef"), Ok(4));
         assert_eq!(b.data(), b"abcd");
     }
 
@@ -3599,8 +3601,8 @@ mod tests {
             data: Vec::new(),
             pos: 0,
         };
-        assert_eq!(b.write(b"hello"), 5);
-        assert_eq!(b.write(b" world"), 6);
+        assert_eq!(b.write(b"hello"), Ok(5));
+        assert_eq!(b.write(b" world"), Ok(6));
         assert_eq!(b.data(), b"hello world");
         assert_eq!(b.position(), 11);
     }
@@ -3640,10 +3642,10 @@ mod tests {
             data: Vec::new(),
             pos: 0,
         };
-        b.write(b"hello world");
+        b.write(b"hello world").unwrap();
         // Seek to position 5 and overwrite.
         assert_eq!(b.seek(5, 0), Some(5));
-        b.write(b"_RUST");
+        b.write(b"_RUST").unwrap();
         assert_eq!(b.data(), b"hello_RUSTd");
     }
 
@@ -3653,21 +3655,21 @@ mod tests {
             data: Vec::new(),
             pos: 0,
         };
-        backing.write(b"hi");
+        backing.write(b"hi").unwrap();
         assert_eq!(backing.seek(5, 0), Some(5));
         assert_eq!(backing.data(), b"hi\0\0\0");
-        assert_eq!(backing.write(b"!"), 1);
+        assert_eq!(backing.write(b"!"), Ok(1));
         assert_eq!(backing.data(), b"hi\0\0\0!");
     }
 
     #[test]
     fn test_unallocatable_memory_seek_preserves_position_and_contents() {
         let mut byte = StdioStream::new_mem_dynamic();
-        byte.mem_write(b"abc");
+        byte.mem_write(b"abc").unwrap();
         assert_eq!(byte.try_mem_seek(i64::MAX, 0), Err(crate::errno::ENOMEM));
         assert_eq!(byte.offset(), 3);
         assert_eq!(byte.mem_data(), Some(b"abc".as_slice()));
-        assert_eq!(byte.mem_write(b"!"), 1);
+        assert_eq!(byte.mem_write(b"!"), Ok(1));
         assert_eq!(byte.mem_data(), Some(b"abc!".as_slice()));
 
         let mut wide = StdioStream::new_mem_wide_dynamic();
@@ -3675,6 +3677,34 @@ mod tests {
         assert_eq!(wide.try_mem_seek(i64::MAX, 0), Err(crate::errno::ENOMEM));
         assert_eq!(wide.offset(), 1);
         assert_eq!(wide.mem_wide_data(), Some([0x20ac].as_slice()));
+    }
+
+    #[test]
+    fn test_unallocatable_memory_write_reports_error_and_recovers() {
+        // Exercise both usize arithmetic overflow and Vec's allocation-size
+        // ceiling without depending on the machine's available memory.
+        for position in [usize::MAX, isize::MAX as usize] {
+            let mut stream = StdioStream::new_mem_dynamic();
+            stream.mem_write(b"seed").unwrap();
+            let Some(MemBacking::Dynamic { pos, .. }) = &mut stream.mem_backing else {
+                unreachable!();
+            };
+            *pos = position;
+            let previous_offset = stream.offset();
+
+            assert_eq!(stream.mem_write(b"!"), Err(crate::errno::ENOMEM));
+            assert!(stream.is_error());
+            assert_eq!(stream.offset(), previous_offset);
+            assert_eq!(stream.mem_data(), Some(b"seed".as_slice()));
+            assert_eq!(stream.mem_backing.as_ref().unwrap().position(), position);
+
+            stream.clear_err();
+            assert_eq!(stream.try_mem_seek(4, 0), Ok(4));
+            assert_eq!(stream.mem_write(b"!"), Ok(1));
+            assert!(!stream.is_error());
+            assert_eq!(stream.offset(), 5);
+            assert_eq!(stream.mem_data(), Some(b"seed!".as_slice()));
+        }
     }
 
     #[test]
@@ -3738,7 +3768,7 @@ mod tests {
         assert!(!s.is_closed());
 
         // Write.
-        assert_eq!(s.mem_write(b"POSIX"), 5);
+        assert_eq!(s.mem_write(b"POSIX"), Ok(5));
         assert_eq!(s.offset(), 5);
 
         // Seek back.
@@ -3762,7 +3792,7 @@ mod tests {
         assert_eq!(&out, b"Hello");
 
         // Writing should fail (not writable).
-        assert_eq!(s.mem_write(b"x"), 0);
+        assert_eq!(s.mem_write(b"x"), Err(crate::errno::EBADF));
         assert!(s.is_error());
     }
 
@@ -3785,8 +3815,8 @@ mod tests {
         let mut s = StdioStream::new_mem_dynamic();
         assert!(s.is_mem_backed());
 
-        assert_eq!(s.mem_write(b"dynamic"), 7);
-        assert_eq!(s.mem_write(b" stream"), 7);
+        assert_eq!(s.mem_write(b"dynamic"), Ok(7));
+        assert_eq!(s.mem_write(b" stream"), Ok(7));
         assert_eq!(s.offset(), 14);
 
         let data = s.mem_data().unwrap();
@@ -3796,7 +3826,7 @@ mod tests {
     #[test]
     fn test_stream_mem_dynamic_data_clone() {
         let mut s = StdioStream::new_mem_dynamic();
-        s.mem_write(b"test");
+        s.mem_write(b"test").unwrap();
         let cloned = s.mem_data_clone().unwrap();
         assert_eq!(&cloned, b"test");
     }

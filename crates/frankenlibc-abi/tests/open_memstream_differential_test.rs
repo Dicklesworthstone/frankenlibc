@@ -138,6 +138,212 @@ fn open_memstream_matches_glibc() {
 }
 
 #[test]
+fn memory_stream_growth_allocation_failure() {
+    const NAME: &str = "memory_stream_growth_allocation_failure";
+    const CHILD: &str = "FRANKENLIBC_MEMSTREAM_GROWTH_CHILD";
+    let Ok(operation) = std::env::var(CHILD) else {
+        for mode in ["strict", "hardened"] {
+            for operation in [
+                "fputc",
+                "fputc_unlocked",
+                "fwrite",
+                "fwrite_unlocked",
+                "fputs",
+                "fputs_unlocked",
+                "fprintf",
+                "fprintf_newline",
+                "fputwc",
+                "fputws",
+            ] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", NAME, "--nocapture"])
+                    .env(CHILD, operation)
+                    .env("FRANKENLIBC_MODE", mode)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{mode}/{operation}: {:?}\n{}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+            }
+        }
+        return;
+    };
+
+    use frankenlibc_abi::{errno_abi, malloc_abi, wchar_abi};
+    const STORAGE_BYTES: usize = 16 * 1024 * 1024;
+    const WIDE_TEXT: [libc::wchar_t; 3] = [0x20ac, 0x1f600, 0];
+    fn write(operation: &str, stream: *mut libc::c_void) -> i64 {
+        // SAFETY: the child owns this live stream, and each source is a
+        // complete constant with its required byte or wide terminator.
+        unsafe {
+            match operation {
+                "fputc" => fl::fputc(b'!' as libc::c_int, stream) as i64,
+                "fputc_unlocked" => fl::fputc_unlocked(b'!' as libc::c_int, stream) as i64,
+                "fwrite" => fl::fwrite(c"tail".as_ptr().cast(), 1, 4, stream) as i64,
+                "fwrite_unlocked" => {
+                    fl::fwrite_unlocked(c"tail".as_ptr().cast(), 1, 4, stream) as i64
+                }
+                "fputs" => fl::fputs(c"tail".as_ptr(), stream) as i64,
+                "fputs_unlocked" => fl::fputs_unlocked(c"tail".as_ptr(), stream) as i64,
+                "fprintf" => fl::fprintf(stream, c"%s".as_ptr(), c"tail".as_ptr()) as i64,
+                "fprintf_newline" => fl::fprintf(stream, c"%s\n".as_ptr(), c"tail".as_ptr()) as i64,
+                "fputwc" => wchar_abi::fputwc(0x20ac, stream) as i64,
+                "fputws" => wchar_abi::fputws(WIDE_TEXT.as_ptr(), stream) as i64,
+                _ => libc::_exit(99),
+            }
+        }
+    }
+    let wide = matches!(operation.as_str(), "fputwc" | "fputws");
+    let extent = STORAGE_BYTES / if wide { std::mem::size_of::<u32>() } else { 1 };
+    let added = match operation.as_str() {
+        "fputc" | "fputc_unlocked" | "fputwc" => 1,
+        "fputws" => 2,
+        "fprintf_newline" => 5,
+        _ => 4,
+    };
+    let failure = match operation.as_str() {
+        "fwrite" | "fwrite_unlocked" => 0,
+        "fputwc" => u32::MAX as i64,
+        _ => libc::EOF as i64,
+    };
+    unsafe { libc::alarm(30) };
+    let mut pointer: *mut u8 = std::ptr::null_mut();
+    let mut size = 0;
+    let stream = if wide {
+        unsafe { wchar_abi::open_wmemstream(std::ptr::from_mut(&mut pointer).cast(), &mut size) }
+    } else {
+        unsafe { fl::open_memstream(std::ptr::from_mut(&mut pointer).cast(), &mut size) }
+    };
+    assert!(!stream.is_null());
+    // Warm the exact output path before constraining memory. A forward seek
+    // then fills the dynamic backing to a large allocation boundary, so the
+    // next small output must grow it without allocating a large input string.
+    assert_ne!(write(&operation, stream), failure);
+    assert_eq!(
+        unsafe { fl::fseek(stream, extent as libc::c_long, libc::SEEK_SET) },
+        0
+    );
+    assert_eq!(unsafe { fl::fflush(stream) }, 0);
+    assert_eq!(unsafe { fl::ftell(stream) }, extent as libc::c_long);
+    assert_eq!(unsafe { fl::ferror(stream) }, 0);
+    assert_eq!(size, extent);
+    let previous_pointer = pointer;
+
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let vm_kib = status
+        .lines()
+        .find(|line| line.starts_with("VmSize:"))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .expect("Linux supplies VmSize")
+        .parse::<libc::rlim_t>()
+        .unwrap();
+    let mut previous = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut previous) },
+        0
+    );
+    let constrained = libc::rlimit {
+        rlim_cur: (vm_kib * 1024 + 1024 * 1024).min(previous.rlim_cur),
+        rlim_max: previous.rlim_max,
+    };
+    // Probe the same Rust allocator used by Vec, retaining successful probes
+    // so no already-mapped large block can make the output accidentally pass.
+    // Unlike the publication test below, this constrains the private backing
+    // allocation rather than the caller-owned C allocation made by fflush.
+    let layout = std::alloc::Layout::from_size_align(STORAGE_BYTES * 2, 4).unwrap();
+    let mut retained = [std::ptr::null_mut(); 64];
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &constrained) }, 0);
+    let (allocation_failed, result, error, stream_error, position) = unsafe {
+        let mut allocation_failed = false;
+        for probe in &mut retained {
+            *probe = std::alloc::alloc(layout);
+            if probe.is_null() {
+                allocation_failed = true;
+                break;
+            }
+        }
+        *errno_abi::__errno_location() = libc::EDOM;
+        let result = write(&operation, stream);
+        let error = *errno_abi::__errno_location();
+        let stream_error = fl::ferror(stream);
+        let position = fl::ftell(stream);
+        (allocation_failed, result, error, stream_error, position)
+    };
+    // Restore the process limit before assertions or reporting can allocate.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &previous) }, 0);
+    for probe in retained {
+        if !probe.is_null() {
+            unsafe { std::alloc::dealloc(probe, layout) };
+        }
+    }
+    assert!(
+        allocation_failed,
+        "the bounded allocation must actually fail"
+    );
+    assert_eq!(result, failure, "{operation} must report growth failure");
+    assert_eq!(
+        error,
+        libc::ENOMEM,
+        "{operation} must report the allocation error"
+    );
+    assert_ne!(
+        stream_error, 0,
+        "{operation} must set the stream error indicator"
+    );
+    assert_eq!(
+        position, extent as libc::c_long,
+        "failed output must not advance"
+    );
+    assert_eq!(pointer, previous_pointer);
+    assert_eq!(size, extent);
+
+    unsafe { fl::clearerr(stream) };
+    assert_eq!(unsafe { fl::ferror(stream) }, 0);
+    assert_ne!(
+        write(&operation, stream),
+        failure,
+        "retry after recovery must succeed"
+    );
+    assert_eq!(unsafe { fl::fflush(stream) }, 0);
+    assert_eq!(size, extent + added);
+    // Both the initial prefix and the retried suffix must survive. The wide
+    // branch also verifies that positions and publication sizes count wchar_t
+    // elements, not the number of bytes in their backing allocation.
+    if wide {
+        let values = unsafe { std::slice::from_raw_parts(pointer.cast::<u32>(), size + 1) };
+        let expected = [0x20ac, 0x1f600];
+        assert_eq!(&values[..added], &expected[..added]);
+        assert!(values[added..extent].iter().all(|&value| value == 0));
+        assert_eq!(&values[extent..size], &expected[..added]);
+        assert_eq!(values[size], 0);
+    } else {
+        let bytes = unsafe { std::slice::from_raw_parts(pointer, size + 1) };
+        let expected: &[u8] = match operation.as_str() {
+            "fputc" | "fputc_unlocked" => b"!",
+            "fprintf_newline" => b"tail\n",
+            _ => b"tail",
+        };
+        assert_eq!(&bytes[..added], expected);
+        assert!(bytes[added..extent].iter().all(|&byte| byte == 0));
+        assert_eq!(&bytes[extent..size], expected);
+        assert_eq!(bytes[size], 0);
+    }
+    assert_eq!(unsafe { fl::fclose(stream) }, 0);
+    unsafe {
+        malloc_abi::free(pointer.cast());
+        libc::alarm(0);
+    }
+}
+
+#[test]
 fn open_memstream_publication_allocation_failure() {
     const NAME: &str = "open_memstream_publication_allocation_failure";
     const CHILD: &str = "FRANKENLIBC_MEMSTREAM_ALLOCATION_CHILD";

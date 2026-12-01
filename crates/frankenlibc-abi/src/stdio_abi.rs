@@ -5018,6 +5018,20 @@ fn stream_exists(id: usize) -> bool {
     registry_contains_stream(id)
 }
 
+/// Preserve the core's allocation error for every byte-output entrypoint,
+/// including strict fast paths and hardened writes. The core sets ferror
+/// before returning a failure and leaves dynamic contents and position intact.
+fn write_memstream_chunk(stream: &mut StdioStream, bytes: &[u8]) -> usize {
+    match stream.mem_write(bytes) {
+        Ok(written) => written,
+        Err(error) => {
+            // SAFETY: only the calling thread's errno is modified.
+            unsafe { set_abi_errno(error) };
+            0
+        }
+    }
+}
+
 // Callers either hold the public FILE lock for the complete operation or
 // deliberately implement an unlocked entrypoint. The host sink must preserve
 // that choice on the strict/bootstrap path as well as the membrane path.
@@ -5092,7 +5106,7 @@ unsafe fn write_bytes_without_runtime_policy(
             unsafe { set_abi_errno(errno::EBADF) };
             return 0;
         }
-        let written = stream_obj.mem_write(bytes);
+        let written = write_memstream_chunk(stream_obj, bytes);
         if written < bytes.len() {
             stream_obj.set_error();
         }
@@ -6932,7 +6946,7 @@ pub(crate) unsafe fn fputc_unlocked_for_caller(
 
     // Memory-backed streams: write directly to backing.
     if s.is_mem_backed() {
-        let n = s.mem_write(&[byte]);
+        let n = write_memstream_chunk(s, &[byte]);
         if n == 0 {
             runtime_policy::observe(ApiFamily::Stdio, decision.profile, 5, true);
             return libc::EOF;
@@ -7697,7 +7711,7 @@ pub(crate) unsafe fn fputs_unlocked_for_caller(
     }
 
     if stream_obj.is_mem_backed() {
-        let written = stream_obj.mem_write(bytes);
+        let written = write_memstream_chunk(stream_obj, bytes);
         let adverse = written < bytes.len();
         if adverse {
             stream_obj.set_error();
@@ -8342,7 +8356,7 @@ pub(crate) unsafe fn fwrite_unlocked_for_caller(
             unsafe { set_abi_errno(errno::EBADF) };
             return 0;
         }
-        let written = s.mem_write(src);
+        let written = write_memstream_chunk(s, src);
         let complete_items = written.checked_div(size).unwrap_or(0);
         runtime_policy::observe(
             ApiFamily::Stdio,
@@ -15058,9 +15072,9 @@ unsafe fn try_write_direct_s_newline_stream(id: usize, payload: &[u8]) -> Option
     }
 
     if s.is_mem_backed() {
-        let mut written = s.mem_write(payload);
+        let mut written = write_memstream_chunk(s, payload);
         if written == payload.len() {
-            written = written.saturating_add(s.mem_write(b"\n"));
+            written = written.saturating_add(write_memstream_chunk(s, b"\n"));
         }
         let adverse = written < total_len;
         if adverse {
@@ -15711,7 +15725,7 @@ pub unsafe extern "C-unwind" fn fprintf(
             let _ = s.set_orientation(-1);
         }
         if s.is_mem_backed() {
-            let written = s.mem_write(bytes);
+            let written = write_memstream_chunk(s, bytes);
             let adverse = written < total_len;
             if adverse {
                 s.set_error();
@@ -16026,7 +16040,7 @@ pub unsafe extern "C-unwind" fn printf(format: *const c_char, mut args: ...) -> 
             let _ = s.set_orientation(-1);
         }
         if s.is_mem_backed() {
-            let written = s.mem_write(bytes);
+            let written = write_memstream_chunk(s, bytes);
             let adverse = written < total_len;
             if adverse {
                 s.set_error();
@@ -17289,7 +17303,7 @@ pub(crate) unsafe fn vfprintf_for_caller(
             let _ = s.set_orientation(-1);
         }
         if s.is_mem_backed() {
-            let written = s.mem_write(bytes);
+            let written = write_memstream_chunk(s, bytes);
             let adverse = written < total_len;
             if adverse {
                 s.set_error();
@@ -17560,7 +17574,7 @@ pub(crate) unsafe fn vprintf_for_caller(
             let _ = s.set_orientation(-1);
         }
         if s.is_mem_backed() {
-            let written = s.mem_write(bytes);
+            let written = write_memstream_chunk(s, bytes);
             let adverse = written < total_len;
             if adverse {
                 s.set_error();
