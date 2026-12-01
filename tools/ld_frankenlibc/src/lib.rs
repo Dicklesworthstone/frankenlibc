@@ -198,6 +198,9 @@ const MAP_ANONYMOUS: usize = 0x20;
 
 const STB_LOCAL: u8 = 0;
 const STB_WEAK: u8 = 2;
+const STV_INTERNAL: u8 = 1;
+const STV_HIDDEN: u8 = 2;
+const STV_PROTECTED: u8 = 3;
 const STT_GNU_IFUNC: u8 = 10;
 const SHN_UNDEF: u16 = 0;
 const SHN_ABS: u16 = 0xfff1;
@@ -1197,6 +1200,17 @@ unsafe fn lookup_global_with_obj(
 }
 
 impl Elf64Sym {
+    fn binds_locally(&self) -> bool {
+        // Protected definitions remain exported, but references made by their
+        // defining object must use that object's own storage or function.
+        self.st_shndx != SHN_UNDEF
+            && (self.st_info >> 4 == STB_LOCAL
+                || matches!(
+                    self.st_other & 0x3,
+                    STV_INTERNAL | STV_HIDDEN | STV_PROTECTED
+                ))
+    }
+
     fn address(&self, base: usize) -> usize {
         if self.st_shndx == SHN_ABS {
             self.st_value as usize
@@ -1473,7 +1487,14 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
     let reserve_len = span
         .checked_add(load_align - page_size)
         .unwrap_or_else(|| fail(b"DSO reservation overflow"));
-    let res = sys_mmap(0, reserve_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let res = sys_mmap(
+        0,
+        reserve_len,
+        PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0,
+    );
     if res < 0 {
         fail(b"mmap reservation failed");
     }
@@ -1537,9 +1558,7 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
                             fail(b"cannot initialize read-only BSS");
                         }
                         mem_zero(bss_start as *mut u8, tail_end - bss_start);
-                        if prot & PROT_WRITE == 0
-                            && sys_mprotect(tail_page, page_size, prot) != 0
-                        {
+                        if prot & PROT_WRITE == 0 && sys_mprotect(tail_page, page_size, prot) != 0 {
                             fail(b"cannot restore BSS permissions");
                         }
                     }
@@ -1788,7 +1807,7 @@ unsafe fn symbolic_address(
     }
     let reference = *obj.symtab.add(sym_idx);
     let bind = reference.st_info >> 4;
-    let (base, definition) = if bind == STB_LOCAL && reference.st_shndx != SHN_UNDEF {
+    let (base, definition) = if reference.binds_locally() {
         (obj.base, reference)
     } else {
         let name_ptr = obj.strtab.add(reference.st_name as usize);
@@ -1842,8 +1861,7 @@ unsafe fn apply_rela_table(
             } else if rtype == arch_reloc::R_DTPMOD64 || rtype == arch_reloc::R_DTPOFF64 {
                 let (def_modid, sym_val) = if sym_idx != 0 && !obj.symtab.is_null() {
                     let sym = *obj.symtab.add(sym_idx);
-                    let bind = sym.st_info >> 4;
-                    if sym.st_shndx != SHN_UNDEF && bind == STB_LOCAL {
+                    if sym.binds_locally() {
                         (obj.tls_modid, sym.st_value as isize)
                     } else {
                         let name_ptr = obj.strtab.add(sym.st_name as usize);
@@ -1873,8 +1891,7 @@ unsafe fn apply_rela_table(
             } else if rtype == arch_reloc::R_TPOFF64 || rtype == arch_reloc::R_TLSDESC {
                 let (def_tp_off, sym_val) = if sym_idx != 0 && !obj.symtab.is_null() {
                     let sym = *obj.symtab.add(sym_idx);
-                    let bind = sym.st_info >> 4;
-                    if sym.st_shndx != SHN_UNDEF && bind == STB_LOCAL {
+                    if sym.binds_locally() {
                         (obj.tls_tp_offset, sym.st_value as isize)
                     } else {
                         let name_ptr = obj.strtab.add(sym.st_name as usize);

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Compare default ELF weak-symbol scope with GNU's interpreter.
+"""Compare ELF weak-symbol scope and protected TLS with GNU's interpreter.
 
 ld.so(8), LD_DYNAMIC_WEAK: modern GNU resolves the first matching definition;
 the old weak-then-strong search requires an explicit environment setting.
 https://man7.org/linux/man-pages/man8/ld.so.8.html
+Protected references within their defining object bind locally; external
+references retain ordinary scope: https://gabi.xinuos.com/elf/05-symtab.html
 
 The executables and DSOs are freestanding. Each executable is linked once,
 then copied with only its reserved PT_INTERP bytes changed. This keeps the
@@ -92,6 +94,57 @@ __asm__(".text\n.global _start\n_start:\nbl probe\nmov x8,#93\nsvc #0");
 #endif
 """
 
+PROTECTED_PROVIDER = r"""
+__thread int collision __attribute__((visibility("protected"))) = 'P';
+int read_owner(void) { return collision; }
+void write_owner(int value) { collision = value; }
+"""
+
+PROTECTED_READER = r"""
+extern __thread int collision;
+int read_external(void) { return collision; }
+"""
+
+PROTECTED_PROGRAM = r"""
+extern int read_owner(void), read_external(void);
+extern void write_owner(int);
+#ifdef MAIN_DEFINITION
+__thread int collision = 'M';
+#else
+extern __thread int collision;
+#endif
+__attribute__((used)) static int probe(void) {
+    char output[7];
+    output[0] = read_owner();
+    output[1] = collision;
+    output[2] = read_external();
+    write_owner('Q');
+    output[3] = read_owner();
+    output[4] = collision;
+    output[5] = read_external();
+    output[6] = '\n';
+#if defined(__x86_64__)
+    long result;
+    __asm__ volatile("syscall" : "=a"(result)
+                     : "0"(1L), "D"(1L), "S"(output), "d"(sizeof output)
+                     : "rcx", "r11", "memory");
+#elif defined(__aarch64__)
+    register long result __asm__("x0") = 1;
+    register const char *buffer __asm__("x1") = output;
+    register unsigned long length __asm__("x2") = sizeof output;
+    register long number __asm__("x8") = 64;
+    __asm__ volatile("svc #0" : "+r"(result)
+                     : "r"(buffer), "r"(length), "r"(number) : "memory");
+#endif
+    return result == (long)sizeof output ? 0 : 91;
+}
+#if defined(__x86_64__)
+__asm__(".text\n.global _start\n_start:\ncall probe\nmov %eax,%edi\nmov $60,%eax\nsyscall");
+#elif defined(__aarch64__)
+__asm__(".text\n.global _start\n_start:\nbl probe\nmov x8,#93\nsvc #0");
+#endif
+"""
+
 
 def command(args, work):
     result = subprocess.run(args, cwd=work, text=True, capture_output=True, timeout=30)
@@ -154,6 +207,9 @@ def main():
     (work / "reader.c").write_text(READER)
     (work / "undefined.c").write_text(UNDEFINED_READER)
     (work / "program.c").write_text(PROGRAM)
+    (work / "protected.c").write_text(PROTECTED_PROVIDER)
+    (work / "external.c").write_text(PROTECTED_READER)
+    (work / "protected_program.c").write_text(PROTECTED_PROGRAM)
     environment = {key: value for key, value in os.environ.items() if not key.startswith("LD_")}
     placeholder = "/" + "x" * max(511, len(os.fsencode(host)), len(os.fsencode(candidate)))
     observations = []
@@ -226,6 +282,71 @@ def main():
                       f"status={result.returncode} stdout={result.stdout!r}")
                 if not good:
                     failures.append(record)
+
+        dialects = ("gnu", "gnu2") if platform.machine() == "x86_64" else ("trad", "desc")
+        for model, extra_flags, relocation_types in [
+            ("initial_exec", [], ["(?:TPOFF64|TLS_TPREL(?:64)?)"]),
+            ("traditional_gd", ["-ftls-model=global-dynamic", f"-mtls-dialect={dialects[0]}"],
+             ["(?:DTPMOD64|TLS_DTPMOD(?:64)?)", "(?:DTPOFF64|TLS_DTPREL(?:64)?)"]),
+            ("tlsdesc", ["-ftls-model=global-dynamic", f"-mtls-dialect={dialects[1]}"], ["TLSDESC"]),
+        ]:
+            protected = directory / f"protected_{model}"
+            protected.mkdir(exist_ok=True)
+            command(compiler + flags + dynamic + ["-shared", str(work / "external.c"),
+                    "-Wl,-soname,libexternal.so", "-o", "libexternal.so"], protected)
+            providers = {}
+            for engine, interpreter in [("gnu", host), ("candidate", candidate)]:
+                provider = protected / f"{engine}_provider"
+                provider.mkdir(exist_ok=True)
+                # Traditional GD calls the actual interpreter's resolver. The
+                # provider has the same protected TLS relocations on each side;
+                # only this interpreter dependency differs.
+                resolver = [str(interpreter)] if model == "traditional_gd" else []
+                command(compiler + flags + dynamic + extra_flags + ["-shared",
+                        str(work / "protected.c"), *resolver, "-Wl,-soname,libprotected.so",
+                        "-o", "libprotected.so"], provider)
+                symbols = command(["readelf", "--dyn-syms", "-W", "libprotected.so"], provider)
+                relocations = command(["readelf", "-rW", "libprotected.so"], provider)
+                (provider / "symbols.txt").write_text(symbols)
+                (provider / "relocations.txt").write_text(relocations)
+                if not re.search(r"\bTLS\s+GLOBAL\s+PROTECTED\s+\d+\s+collision$", symbols, re.M):
+                    raise RuntimeError("provider must export a protected TLS definition")
+                for relocation in relocation_types:
+                    if not re.search(rf"{relocation}.*\bcollision\b", relocations):
+                        raise RuntimeError(f"missing protected {relocation} relocation")
+                providers[engine] = provider
+            for name, definitions, expected in [
+                ("executable_interposition", ["-DMAIN_DEFINITION"], "PMMQMM\n"),
+                ("external_access", [], "PPPQQQ\n"),
+            ]:
+                case = protected / name
+                case.mkdir(exist_ok=True)
+                template = case / "template"
+                command(compiler + flags + dynamic + definitions + ["-pie",
+                        str(work / "protected_program.c"), "-Wl,--export-dynamic,--no-as-needed",
+                        "-Wl,--allow-shlib-undefined", f"-Wl,--dynamic-linker,{placeholder}",
+                        "-Wl,-rpath,$ORIGIN/..", f"-L{providers['gnu']}", f"-L{protected}",
+                        "-lprotected", "-lexternal", "-o", str(template)], case)
+                needed = command(["readelf", "-dW", str(template)], case)
+                (case / "dynamic.txt").write_text(needed)
+                if re.findall(r"\(NEEDED\).*\[([^\]]+)\]", needed) != ["libprotected.so", "libexternal.so"]:
+                    raise RuntimeError("protected fixture must have only its two libc-free dependencies")
+                binaries = interpreter_pair(template, host, candidate, case)
+                for engine, executable in binaries.items():
+                    scoped_environment = dict(environment, LD_LIBRARY_PATH=str(providers[engine]))
+                    result = subprocess.run([str(executable)], cwd=case, env=scoped_environment,
+                                            capture_output=True, text=True, timeout=10)
+                    (case / f"{engine}.stdout").write_text(result.stdout)
+                    (case / f"{engine}.stderr").write_text(result.stderr)
+                    record = {"hash": hash_style, "case": f"protected_{model}/{name}",
+                              "engine": engine, "status": result.returncode,
+                              "stdout": result.stdout, "stderr": result.stderr, "expected": expected}
+                    observations.append(record)
+                    good = result.returncode == 0 and result.stdout == expected and not result.stderr
+                    print(f"{'PASS' if good else 'FAIL'} {hash_style}/protected_{model}/{name}/{engine}: "
+                          f"status={result.returncode} stdout={result.stdout!r}")
+                    if not good:
+                        failures.append(record)
     (work / "results.json").write_text(json.dumps(observations, indent=2) + "\n")
     print(f"Retained artifacts: {work}")
     return 1 if failures else 0
