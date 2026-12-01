@@ -53,6 +53,27 @@ fn shell_command_operands_and_availability_match_glibc() {
     );
 }
 
+#[test]
+fn system_reports_shell_launch_errors_in_the_parent() {
+    isolated("system_reports_shell_launch_errors_in_the_parent", || unsafe {
+        // One argument longer than Linux MAX_ARG_STRLEN cannot reach /bin/sh.
+        let page = libc::sysconf(libc::_SC_PAGESIZE);
+        assert!(page > 0);
+        let command = std::ffi::CString::new(vec![b'x'; 33 * page as usize]).unwrap();
+        *libc::__errno_location() = 0;
+        let expected = libc::system(command.as_ptr());
+        let error = *libc::__errno_location();
+        assert_eq!((expected, error), (127 << 8, libc::E2BIG));
+        *frankenlibc_abi::errno_abi::__errno_location() = 0;
+        let actual = fl::system(command.as_ptr());
+        assert_eq!(
+            (actual, *frankenlibc_abi::errno_abi::__errno_location()),
+            (expected, error)
+        );
+        assert_eq!(fl::system(c"exit 23".as_ptr()), 23 << 8);
+    });
+}
+
 extern "C" fn on_sigint(_sig: c_int) {
     SIGINT_FIRED.fetch_add(1, Ordering::SeqCst);
 }

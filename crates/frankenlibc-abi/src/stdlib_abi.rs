@@ -3994,24 +3994,6 @@ unsafe fn system_restore_signal(sig: c_int, act: &KernelSigaction) {
     };
 }
 
-/// Reset `sig` to SIG_DFL (used in the child before exec).
-unsafe fn system_default_signal(sig: c_int) {
-    let act = KernelSigaction {
-        handler: libc::SIG_DFL,
-        flags: 0,
-        restorer: 0,
-        mask: 0,
-    };
-    let _ = unsafe {
-        raw_syscall::sys_rt_sigaction(
-            sig,
-            &act as *const _ as *const u8,
-            ptr::null_mut(),
-            KSIG_SETSIZE,
-        )
-    };
-}
-
 /// Signal dispositions belong to the process, whereas the SIGCHLD mask
 /// belongs to each calling thread. Overlapping system calls must retain the
 /// dispositions from the first entrant until the last waiter leaves, including
@@ -4173,39 +4155,26 @@ unsafe fn system_command(command: *const c_char) -> c_int {
         }
     };
 
-    // SAFETY: fork via clone(SIGCHLD).
-    let pid = match raw_syscall::sys_clone_fork(libc::SIGCHLD as usize) {
-        Ok(p) => p,
-        Err(e) => {
+    // The parent temporarily ignores interrupts. The shell needs the
+    // original calling thread's mask, and SIG_DFL for each interrupt which
+    // wasn't already ignored before the first concurrent system() call.
+    let mut defaults = 0u64;
+    for (sig, action) in [libc::SIGINT, libc::SIGQUIT].into_iter().zip(&signals.saved) {
+        if action.handler != libc::SIG_IGN {
+            defaults |= 1u64 << (sig - 1);
+        }
+    }
+    let pid = match unsafe {
+        crate::process_abi::spawn_system_shell(command, signals.saved_mask, defaults)
+    } {
+        Ok(pid) => pid,
+        Err(error) => {
             drop(signals);
-            unsafe { set_abi_errno(e) };
             runtime_policy::observe(ApiFamily::Stdlib, decision.profile, 50, true);
-            return -1;
+            unsafe { set_abi_errno(error) };
+            return 127 << 8;
         }
     };
-
-    if pid == 0 {
-        // The child inherits ignored actions unchanged, as fork+exec requires.
-        // Only previously caught/default actions become SIG_DFL; consult the
-        // first concurrent caller's snapshot, not the temporary shared SIG_IGN.
-        // No inherited mutex is acquired before the raw exec/exit below.
-        unsafe {
-            if signals.saved[0].handler != libc::SIG_IGN {
-                system_default_signal(libc::SIGINT);
-            }
-            if signals.saved[1].handler != libc::SIG_IGN {
-                system_default_signal(libc::SIGQUIT);
-            }
-            let _ = raw_syscall::sys_rt_sigprocmask(
-                libc::SIG_SETMASK,
-                std::ptr::from_ref(&signals.saved_mask).cast(),
-                ptr::null_mut(),
-                KSIG_SETSIZE,
-            );
-        }
-        // SAFETY: the command was validated before fork.
-        unsafe { crate::process_abi::exec_shell_command(command, HOST_ENVIRON) }
-    }
 
     // Parent: wait for child. Armed only while cancellation can unwind out
     // of the wait; disarmed before the normal restore below.

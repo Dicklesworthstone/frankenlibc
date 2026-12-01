@@ -955,6 +955,7 @@ unsafe fn copy_spawn_path(path: *const c_char) -> Result<Vec<u8>, c_int> {
 }
 
 /// Internal spawn attributes (flags + signal masks, etc.)
+#[derive(Default)]
 struct SpawnAttrs {
     flags: libc::c_short,
     pgroup: libc::pid_t,
@@ -1034,15 +1035,7 @@ pub unsafe extern "C" fn posix_spawnattr_init(attrp: *mut c_void) -> c_int {
     if attrp.is_null() {
         return libc::EINVAL;
     }
-    let attr = match try_spawn_box(SpawnAttrs {
-        flags: 0,
-        pgroup: 0,
-        sigdefault: 0,
-        sigmask: 0,
-        schedpolicy: 0,
-        schedparam_priority: 0,
-        cgroup_fd: 0,
-    }) {
+    let attr = match try_spawn_box(SpawnAttrs::default()) {
         Ok(attr) => attr,
         Err(error) => return error,
     };
@@ -1503,13 +1496,17 @@ unsafe fn child_spawn_fail(
 /// Everything the spawn child reads. It lives in the parent's frame, which a
 /// `CLONE_VM | CLONE_VFORK` child shares (read-only, by convention) until it
 /// execs or exits; the parent is suspended until then.
-struct SpawnChildContext<'a> {
-    spawn_attrs: Option<&'static SpawnAttrs>,
-    spawn_actions: Option<&'static SpawnFileActions>,
+struct SpawnProgram<'a> {
+    spawn_attrs: Option<&'a SpawnAttrs>,
+    spawn_actions: Option<&'a SpawnFileActions>,
     file: &'a std::ffi::CStr,
     search_path: Option<&'a [u8]>,
     argv: *const *mut c_char,
     envp: *const *mut c_char,
+}
+
+struct SpawnChildContext<'a> {
+    program: SpawnProgram<'a>,
     original_mask: u64,
     /// Write end of the error pipe, or -1 when `err_slot` is used.
     err_fd: c_int,
@@ -1523,10 +1520,11 @@ unsafe extern "C" fn spawn_child_main(ctx: *const SpawnChildContext<'_>) -> ! {
     // SAFETY: the parent keeps the context alive and unmodified until this
     // child execs or exits.
     let ctx = unsafe { &*ctx };
+    let program = &ctx.program;
     let err_fd = ctx.err_fd;
     let err_slot = ctx.err_slot;
 
-    let defaults = ctx
+    let defaults = program
         .spawn_attrs
         .filter(|attr| c_int::from(attr.flags) & libc::POSIX_SPAWN_SETSIGDEF != 0)
         .map_or(0, |attr| attr.sigdefault);
@@ -1535,7 +1533,7 @@ unsafe extern "C" fn spawn_child_main(ctx: *const SpawnChildContext<'_>) -> ! {
     }
 
     // Apply spawn attributes if provided
-    if let Some(attr) = ctx.spawn_attrs {
+    if let Some(attr) = program.spawn_attrs {
         let err = unsafe { apply_spawn_attrs(attr) };
         if err != 0 {
             unsafe { child_spawn_fail(err_fd, err_slot, err) };
@@ -1543,14 +1541,14 @@ unsafe extern "C" fn spawn_child_main(ctx: *const SpawnChildContext<'_>) -> ! {
     }
 
     // Apply file actions if provided
-    if let Some(fa) = ctx.spawn_actions {
+    if let Some(fa) = program.spawn_actions {
         let err = unsafe { apply_file_actions(fa, err_fd) };
         if err != 0 {
             unsafe { child_spawn_fail(err_fd, err_slot, err) };
         }
     }
 
-    let final_mask = ctx
+    let final_mask = program
         .spawn_attrs
         .filter(|attr| c_int::from(attr.flags) & libc::POSIX_SPAWN_SETSIGMASK != 0)
         .map_or(ctx.original_mask, |attr| attr.sigmask);
@@ -1558,13 +1556,13 @@ unsafe extern "C" fn spawn_child_main(ctx: *const SpawnChildContext<'_>) -> ! {
         unsafe { child_spawn_fail(err_fd, err_slot, error) };
     }
 
-    let argv = ctx.argv.cast::<*const c_char>();
-    let envp = ctx.envp.cast::<*const c_char>();
+    let argv = program.argv.cast::<*const c_char>();
+    let envp = program.envp.cast::<*const c_char>();
     // Linux treats a NULL envp as an empty environment. The inherited PATH
     // is only a search input and must never replace the child's envp.
-    let error = match ctx.search_path {
-        Some(path) => unsafe { search_exec_path::<false>(ctx.file.to_bytes(), path, argv, envp) },
-        None => unsafe { execve_error(ctx.file.as_ptr(), argv, envp) },
+    let error = match program.search_path {
+        Some(path) => unsafe { search_exec_path::<false>(program.file.to_bytes(), path, argv, envp) },
+        None => unsafe { execve_error(program.file.as_ptr(), argv, envp) },
     };
     unsafe { child_spawn_fail(err_fd, err_slot, error) };
 }
@@ -1732,10 +1730,6 @@ unsafe fn posix_spawn_impl(request: SpawnRequest) -> c_int {
             None => return libc::EINVAL,
         }
     };
-    let cgroup = spawn_attrs
-        .filter(|attr| attr.flags & POSIX_SPAWN_SETCGROUP != 0)
-        .map(|attr| attr.cgroup_fd);
-
     let (path_len, terminated) = unsafe {
         crate::util::scan_c_string(path, crate::malloc_abi::known_remaining(path as usize))
     };
@@ -1763,6 +1757,27 @@ unsafe fn posix_spawn_impl(request: SpawnRequest) -> c_int {
         None
     };
 
+    let program = SpawnProgram {
+        spawn_attrs,
+        spawn_actions,
+        file: file_cstr,
+        search_path: search_dirs.as_deref(),
+        argv,
+        envp,
+    };
+    // SAFETY: the validated action lists and argument storage outlive launch.
+    unsafe { spawn_program(program, pid, pidfd_out) }
+}
+
+unsafe fn spawn_program(
+    program: SpawnProgram<'_>,
+    pid: *mut libc::pid_t,
+    pidfd_out: *mut c_int,
+) -> c_int {
+    let cgroup = program.spawn_attrs
+        .filter(|attr| attr.flags & POSIX_SPAWN_SETCGROUP != 0)
+        .map(|attr| attr.cgroup_fd);
+
     // How the child reports a pre-exec failure errno. On x86_64 it is a
     // CLONE_VM | CLONE_VFORK child (`clone_spawn_child`): it stores the errno in
     // `child_error`, which the parent reads once the clone returns -- after the
@@ -1787,7 +1802,7 @@ unsafe fn posix_spawn_impl(request: SpawnRequest) -> c_int {
     if use_pipe
         && let Err(error) = spawn_protocol::reserve_error_fd(&mut err_pipe[1], |fd| {
             cgroup == Some(fd)
-                || spawn_actions.is_some_and(|fa| {
+                || program.spawn_actions.is_some_and(|fa| {
                     fa.actions.iter().any(|action| match action {
                         SpawnFileAction::Close(value)
                         | SpawnFileAction::Fchdir(value)
@@ -1818,12 +1833,7 @@ unsafe fn posix_spawn_impl(request: SpawnRequest) -> c_int {
     let want_pidfd = !pidfd_out.is_null();
 
     let child_context = SpawnChildContext {
-        spawn_attrs,
-        spawn_actions,
-        file: file_cstr,
-        search_path: search_dirs.as_deref(),
-        argv,
-        envp,
+        program,
         original_mask: signal_guard.original,
         err_fd: err_pipe[1],
         err_slot: (!use_pipe).then_some(&child_error),
@@ -1914,6 +1924,50 @@ unsafe fn posix_spawn_impl(request: SpawnRequest) -> c_int {
             error
         }
     }
+}
+
+/// Launch the shell with the same pre-exec error and signal protocol as
+/// posix_spawn. The environment remains stable until the kernel consumes it.
+unsafe fn spawn_shell(
+    command: *const c_char,
+    attrs: Option<&SpawnAttrs>,
+    actions: Option<&SpawnFileActions>,
+) -> Result<libc::pid_t, c_int> {
+    let argv = [
+        c"sh".as_ptr().cast_mut(),
+        c"-c".as_ptr().cast_mut(),
+        c"--".as_ptr().cast_mut(),
+        command.cast_mut(),
+        std::ptr::null_mut(),
+    ];
+    crate::stdlib_abi::with_environ_locked(|envp| {
+        let program = SpawnProgram {
+            spawn_attrs: attrs,
+            spawn_actions: actions,
+            file: c"/bin/sh",
+            search_path: None,
+            argv: argv.as_ptr(),
+            envp,
+        };
+        let mut pid = 0;
+        // SAFETY: command and the borrowed vectors stay live through exec.
+        let error = unsafe { spawn_program(program, &mut pid, std::ptr::null_mut()) };
+        if error == 0 { Ok(pid) } else { Err(error) }
+    })
+}
+
+pub(crate) unsafe fn spawn_system_shell(
+    command: *const c_char,
+    sigmask: u64,
+    sigdefault: u64,
+) -> Result<libc::pid_t, c_int> {
+    let attrs = SpawnAttrs {
+        flags: (libc::POSIX_SPAWN_SETSIGMASK | libc::POSIX_SPAWN_SETSIGDEF) as libc::c_short,
+        sigmask,
+        sigdefault,
+        ..SpawnAttrs::default()
+    };
+    unsafe { spawn_shell(command, Some(&attrs), None) }
 }
 
 /// GNU `pidfd_spawn`/`pidfd_spawnp` implementation shared by the ABI aliases.
