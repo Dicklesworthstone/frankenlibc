@@ -8,6 +8,9 @@
 use crate::{poll_abi as poll, signal_abi as signal, time_abi as time, unistd_abi as unistd};
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
+    if let Some(address) = asynchronous_address(name, version) {
+        return Some(address);
+    }
     if let Some(address) = clock_address(name, version) {
         return Some(address);
     }
@@ -50,6 +53,49 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "timerfd_gettime" => poll::timerfd_gettime as *const (),
         _ => return None,
     };
+    Some(function as usize as u64)
+}
+
+fn asynchronous_address(name: &str, version: Option<&str>) -> Option<u64> {
+    let (function, introduced) = match name {
+        // The older x86-64 GLIBC_2.2.5 timer entry points use integer handles,
+        // not the pointer-sized timer_t accepted by the native frontends.
+        "timer_create" => (unistd::timer_create as *const (), "GLIBC_2.3.3"),
+        "timer_delete" => (unistd::timer_delete as *const (), "GLIBC_2.3.3"),
+        "timer_settime" => (unistd::timer_settime as *const (), "GLIBC_2.3.3"),
+        "timer_gettime" => (unistd::timer_gettime as *const (), "GLIBC_2.3.3"),
+        "timer_getoverrun" => (unistd::timer_getoverrun as *const (), "GLIBC_2.3.3"),
+        "aio_read" => (unistd::aio_read as *const (), "GLIBC_2.2.5"),
+        "aio_write" => (unistd::aio_write as *const (), "GLIBC_2.2.5"),
+        "aio_error" => (unistd::aio_error as *const (), "GLIBC_2.2.5"),
+        "aio_return" => (unistd::aio_return as *const (), "GLIBC_2.2.5"),
+        "aio_suspend" => (unistd::aio_suspend as *const (), "GLIBC_2.2.5"),
+        "aio_cancel" => (unistd::aio_cancel as *const (), "GLIBC_2.2.5"),
+        "aio_fsync" => (unistd::aio_fsync as *const (), "GLIBC_2.2.5"),
+        "aio_init" => (unistd::aio_init as *const (), "GLIBC_2.2.5"),
+        // GLIBC_2.4 introduced the current list completion semantics. Keep
+        // the distinct compatibility implementation out of this provider.
+        "lio_listio" => (unistd::lio_listio as *const (), "GLIBC_2.4"),
+        "aio_read64" => (unistd::aio_read64 as *const (), "GLIBC_2.2.5"),
+        "aio_write64" => (unistd::aio_write64 as *const (), "GLIBC_2.2.5"),
+        "aio_error64" => (unistd::aio_error64 as *const (), "GLIBC_2.2.5"),
+        "aio_return64" => (unistd::aio_return64 as *const (), "GLIBC_2.2.5"),
+        "aio_suspend64" => (unistd::aio_suspend64 as *const (), "GLIBC_2.2.5"),
+        "aio_cancel64" => (unistd::aio_cancel64 as *const (), "GLIBC_2.2.5"),
+        "aio_fsync64" => (unistd::aio_fsync64 as *const (), "GLIBC_2.2.5"),
+        "lio_listio64" => (unistd::lio_listio64 as *const (), "GLIBC_2.4"),
+        _ => return None,
+    };
+    let baseline = if cfg!(target_arch = "aarch64") {
+        "GLIBC_2.17"
+    } else {
+        introduced
+    };
+    // The librt interfaces moved into libc at GLIBC_2.34. Both versions
+    // share the same native state, errno and cancellation frontends.
+    if version.is_some_and(|requested| requested != baseline && requested != "GLIBC_2.34") {
+        return None;
+    }
     Some(function as usize as u64)
 }
 

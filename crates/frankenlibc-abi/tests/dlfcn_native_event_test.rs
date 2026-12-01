@@ -2,6 +2,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ type Sym = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
 type Function = unsafe extern "C" fn(u32) -> *mut c_void;
 type Dynamic = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_int) -> *mut c_void;
 
-fn symbols() -> [(&'static str, &'static str, *const ()); 43] {
+fn symbols() -> Vec<(&'static str, &'static str, *const ())> {
     [
         ("poll", "GLIBC_2.2.5", poll::poll as *const ()),
         ("ppoll", "GLIBC_2.4", poll::ppoll as *const ()),
@@ -138,6 +139,88 @@ fn symbols() -> [(&'static str, &'static str, *const ()); 43] {
         ),
         ("bsd_signal", "GLIBC_2.2.5", unistd::bsd_signal as *const ()),
     ]
+    .into_iter()
+    .chain(asynchronous_symbols())
+    .collect()
+}
+
+fn asynchronous_symbols() -> [(&'static str, &'static str, *const ()); 22] {
+    [
+        (
+            "timer_create",
+            "GLIBC_2.3.3",
+            unistd::timer_create as *const (),
+        ),
+        (
+            "timer_delete",
+            "GLIBC_2.3.3",
+            unistd::timer_delete as *const (),
+        ),
+        (
+            "timer_settime",
+            "GLIBC_2.3.3",
+            unistd::timer_settime as *const (),
+        ),
+        (
+            "timer_gettime",
+            "GLIBC_2.3.3",
+            unistd::timer_gettime as *const (),
+        ),
+        (
+            "timer_getoverrun",
+            "GLIBC_2.3.3",
+            unistd::timer_getoverrun as *const (),
+        ),
+        ("aio_read", "GLIBC_2.2.5", unistd::aio_read as *const ()),
+        ("aio_write", "GLIBC_2.2.5", unistd::aio_write as *const ()),
+        ("aio_error", "GLIBC_2.2.5", unistd::aio_error as *const ()),
+        ("aio_return", "GLIBC_2.2.5", unistd::aio_return as *const ()),
+        (
+            "aio_suspend",
+            "GLIBC_2.2.5",
+            unistd::aio_suspend as *const (),
+        ),
+        ("aio_cancel", "GLIBC_2.2.5", unistd::aio_cancel as *const ()),
+        ("aio_fsync", "GLIBC_2.2.5", unistd::aio_fsync as *const ()),
+        ("aio_init", "GLIBC_2.2.5", unistd::aio_init as *const ()),
+        ("lio_listio", "GLIBC_2.4", unistd::lio_listio as *const ()),
+        ("aio_read64", "GLIBC_2.2.5", unistd::aio_read64 as *const ()),
+        (
+            "aio_write64",
+            "GLIBC_2.2.5",
+            unistd::aio_write64 as *const (),
+        ),
+        (
+            "aio_error64",
+            "GLIBC_2.2.5",
+            unistd::aio_error64 as *const (),
+        ),
+        (
+            "aio_return64",
+            "GLIBC_2.2.5",
+            unistd::aio_return64 as *const (),
+        ),
+        (
+            "aio_suspend64",
+            "GLIBC_2.2.5",
+            unistd::aio_suspend64 as *const (),
+        ),
+        (
+            "aio_cancel64",
+            "GLIBC_2.2.5",
+            unistd::aio_cancel64 as *const (),
+        ),
+        (
+            "aio_fsync64",
+            "GLIBC_2.2.5",
+            unistd::aio_fsync64 as *const (),
+        ),
+        (
+            "lio_listio64",
+            "GLIBC_2.4",
+            unistd::lio_listio64 as *const (),
+        ),
+    ]
 }
 
 struct Api {
@@ -195,7 +278,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(got: bool) -> Self {
+    fn new(got: bool, native: bool) -> Self {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -212,7 +295,6 @@ impl Fixture {
         command.args([
             "-shared",
             "-fPIC",
-            "-nostdlib",
             "-O2",
             "-fno-builtin",
             "-Wall",
@@ -220,6 +302,13 @@ impl Fixture {
             "-Werror",
             "-Wl,--hash-style=both",
         ]);
+        if native {
+            command.arg("-nostdlib");
+        }
+        // The GNU oracle links normally so its imports acquire the current
+        // header ABI versions. Unversioned glibc timer/list-I/O relocations
+        // select older compatibility implementations with different ABIs.
+        // The native fixture stays dependency-free to prohibit host fallback.
         if got {
             command.arg("-fno-plt");
         }
@@ -236,10 +325,12 @@ impl Fixture {
         );
         let bytes = std::fs::read(&path).unwrap();
         let object = ElfLoader::new(0).parse(&bytes).unwrap();
-        assert!(
-            object.needed_libraries.is_empty(),
-            "host dependencies would mask missing bindings"
-        );
+        if native {
+            assert!(
+                object.needed_libraries.is_empty(),
+                "host dependencies would mask missing bindings"
+            );
+        }
         for (name, _, _) in symbols() {
             assert!(
                 object
@@ -255,13 +346,17 @@ impl Fixture {
 fn exercise(native: bool) {
     let api = Api::new(native);
     for got in [false, true] {
-        let fixture = Fixture::new(got);
+        let fixture = Fixture::new(got, native);
         let handle = api.open(&fixture.path);
         let direct: Function =
             unsafe { std::mem::transmute(api.symbol(handle, c"event_function")) };
         let dynamic: Dynamic = unsafe { std::mem::transmute(api.symbol(handle, c"event_dynamic")) };
         for (index, (name, version, expected)) in symbols().into_iter().enumerate() {
             let actual = unsafe { direct(index as u32) };
+            let merged = asynchronous_symbols()
+                .iter()
+                .any(|(entry, _, _)| *entry == name);
+            let old_compatibility = merged && matches!(version, "GLIBC_2.3.3" | "GLIBC_2.4");
             let name = CString::new(name).unwrap();
             let version = CString::new(version).unwrap();
             let expected = if native {
@@ -278,10 +373,24 @@ fn exercise(native: bool) {
                 );
                 assert_eq!(error, 0);
             }
-            for rejected in [c"GLIBC_2.34", c"FRANKENLIBC_EVENT_MISSING_VERSION"] {
+            for requested in [c"GLIBC_2.34", c"FRANKENLIBC_EVENT_MISSING_VERSION"] {
                 let mut error = -1;
-                assert!(unsafe { dynamic(name.as_ptr(), rejected.as_ptr(), &mut error) }.is_null());
-                assert_eq!(error, 1, "version rejection must set dlerror");
+                let resolved = unsafe { dynamic(name.as_ptr(), requested.as_ptr(), &mut error) };
+                if merged && requested == c"GLIBC_2.34" {
+                    assert_eq!(resolved, actual);
+                    assert_eq!(error, 0);
+                } else {
+                    assert!(resolved.is_null());
+                    assert_eq!(error, 1, "version rejection must set dlerror");
+                }
+            }
+            if native && old_compatibility {
+                let mut error = -1;
+                assert!(
+                    unsafe { dynamic(name.as_ptr(), c"GLIBC_2.2.5".as_ptr(), &mut error) }
+                        .is_null()
+                );
+                assert_eq!(error, 1, "incompatible historical ABI must be rejected");
             }
         }
         type Run = unsafe extern "C" fn() -> c_int;
@@ -292,10 +401,20 @@ fn exercise(native: bool) {
             c"event_signal_sets_protocol",
             c"event_signal_wait_protocol",
             c"event_signal_handler_protocol",
+            c"event_posix_timer_protocol",
         ] {
             let run: Run = unsafe { std::mem::transmute(api.symbol(handle, name)) };
             assert_eq!(unsafe { run() }, 0, "{name:?}: failing C protocol line");
         }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(fixture.path.with_extension("data"))
+            .unwrap();
+        type RunAio = unsafe extern "C" fn(c_int) -> c_int;
+        let run: RunAio = unsafe { std::mem::transmute(api.symbol(handle, c"event_aio_protocol")) };
+        assert_eq!(unsafe { run(file.as_raw_fd()) }, 0, "AIO protocol line");
         assert_eq!(unsafe { (api.close)(handle) }, 0);
     }
 }

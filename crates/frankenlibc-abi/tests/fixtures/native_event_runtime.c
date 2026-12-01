@@ -1,7 +1,9 @@
 /* No libc dependency: sockets, waits and timers must share one native runtime. */
 #define _GNU_SOURCE
+#include <aio.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -13,6 +15,7 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(test) do { if (!(test)) return __LINE__; } while (0)
@@ -260,6 +263,121 @@ int event_signal_handler_protocol(void) {
     return 0;
 }
 
+int event_posix_timer_protocol(void) {
+    sigset_t selected, original;
+    CHECK(sigemptyset(&selected) == 0 && sigaddset(&selected, SIGUSR1) == 0);
+    CHECK(sigprocmask(SIG_BLOCK, &selected, &original) == 0);
+    struct sigevent event = {0};
+    event.sigev_notify = SIGEV_SIGNAL;
+    event.sigev_signo = SIGUSR1;
+    event.sigev_value.sival_ptr = (void *)(uintptr_t)0x123456789abc;
+    timer_t timer;
+    CHECK(timer_create(CLOCK_MONOTONIC, &event, &timer) == 0);
+    struct itimerspec observed, setting = {{0, 0}, {1, 0}};
+    CHECK(timer_gettime(timer, &observed) == 0);
+    CHECK(observed.it_value.tv_sec == 0 && observed.it_value.tv_nsec == 0);
+    CHECK(timer_settime(timer, TIMER_ABSTIME, &setting, &observed) == 0);
+    CHECK(observed.it_value.tv_sec == 0 && observed.it_value.tv_nsec == 0);
+    const struct timespec timeout = {2, 0};
+    siginfo_t info;
+    CHECK(sigtimedwait(&selected, &info, &timeout) == SIGUSR1);
+    CHECK(info.si_code == SI_TIMER && info.si_value.sival_ptr == event.sigev_value.sival_ptr);
+    CHECK(timer_getoverrun(timer) == 0);
+    CHECK(timer_gettime(timer, &observed) == 0);
+    CHECK(observed.it_value.tv_sec == 0 && observed.it_value.tv_nsec == 0);
+    CHECK(timer_delete(timer) == 0);
+    CHECK(sigprocmask(SIG_SETMASK, &original, 0) == 0);
+
+    event.sigev_notify = SIGEV_NONE;
+    CHECK(timer_create(CLOCK_MONOTONIC, &event, &timer) == 0);
+    setting.it_value.tv_sec = 60;
+    CHECK(timer_settime(timer, 0, &setting, 0) == 0);
+    setting.it_value.tv_sec = 0;
+    CHECK(timer_settime(timer, 0, &setting, &observed) == 0);
+    CHECK(observed.it_value.tv_sec > 0 && observed.it_value.tv_sec <= 60);
+    CHECK(timer_gettime(timer, &observed) == 0);
+    CHECK(observed.it_value.tv_sec == 0 && observed.it_value.tv_nsec == 0);
+    CHECK(timer_delete(timer) == 0);
+    return 0;
+}
+
+static int await_aio(struct aiocb *request) {
+    const struct aiocb *waiting[] = {request};
+    const struct timespec timeout = {2, 0};
+    while (aio_error(request) == EINPROGRESS) {
+        int result = aio_suspend(waiting, 1, &timeout);
+        CHECK(result == 0 || (result == -1 && errno == EINTR));
+    }
+    CHECK(aio_error(request) == 0);
+    return 0;
+}
+
+static int await_aio64(struct aiocb64 *request) {
+    const struct aiocb64 *waiting[] = {request};
+    const struct timespec timeout = {2, 0};
+    while (aio_error64(request) == EINPROGRESS) {
+        int result = aio_suspend64(waiting, 1, &timeout);
+        CHECK(result == 0 || (result == -1 && errno == EINTR));
+    }
+    CHECK(aio_error64(request) == 0);
+    return 0;
+}
+
+int event_aio_protocol(int fd) {
+    struct aioinit init = {0};
+    init.aio_threads = 2;
+    init.aio_num = 8;
+    init.aio_idle_time = 1;
+    aio_init(&init);
+    const char payload[] = "native asynchronous file I/O";
+    char output[sizeof(payload)] = {0};
+    struct aiocb request = {0};
+    request.aio_fildes = fd;
+    request.aio_buf = (void *)payload;
+    request.aio_nbytes = sizeof(payload);
+    request.aio_offset = 4;
+    request.aio_sigevent.sigev_notify = SIGEV_NONE;
+    CHECK(aio_write(&request) == 0 && await_aio(&request) == 0);
+    CHECK(aio_return(&request) == (ssize_t)sizeof(payload));
+    CHECK(aio_cancel(fd, &request) == AIO_ALLDONE);
+
+    request.aio_buf = output;
+    request.aio_lio_opcode = LIO_READ;
+    struct aiocb *list[] = {0, &request};
+    CHECK(lio_listio(LIO_WAIT, list, 2, 0) == 0);
+    CHECK(aio_error(&request) == 0 && aio_return(&request) == (ssize_t)sizeof(output));
+    CHECK(memcmp(output, payload, sizeof(payload)) == 0);
+    CHECK(aio_fsync(O_SYNC, &request) == 0 && await_aio(&request) == 0);
+    CHECK(aio_return(&request) == 0);
+    memset(output, 0, sizeof(output));
+    CHECK(aio_read(&request) == 0 && await_aio(&request) == 0);
+    CHECK(aio_return(&request) == (ssize_t)sizeof(output));
+    CHECK(memcmp(output, payload, sizeof(payload)) == 0);
+
+    struct aiocb64 wide = {0};
+    wide.aio_fildes = fd;
+    wide.aio_buf = (void *)payload;
+    wide.aio_nbytes = sizeof(payload);
+    wide.aio_offset = 128;
+    wide.aio_sigevent.sigev_notify = SIGEV_NONE;
+    CHECK(aio_write64(&wide) == 0 && await_aio64(&wide) == 0);
+    CHECK(aio_return64(&wide) == (ssize_t)sizeof(payload));
+    CHECK(aio_cancel64(fd, &wide) == AIO_ALLDONE);
+    wide.aio_buf = output;
+    wide.aio_lio_opcode = LIO_READ;
+    struct aiocb64 *wide_list[] = {&wide, 0};
+    CHECK(lio_listio64(LIO_WAIT, wide_list, 2, 0) == 0);
+    CHECK(aio_error64(&wide) == 0 && aio_return64(&wide) == (ssize_t)sizeof(output));
+    CHECK(memcmp(output, payload, sizeof(payload)) == 0);
+    CHECK(aio_fsync64(O_DSYNC, &wide) == 0 && await_aio64(&wide) == 0);
+    CHECK(aio_return64(&wide) == 0);
+    memset(output, 0, sizeof(output));
+    CHECK(aio_read64(&wide) == 0 && await_aio64(&wide) == 0);
+    CHECK(aio_return64(&wide) == (ssize_t)sizeof(output));
+    CHECK(memcmp(output, payload, sizeof(payload)) == 0);
+    return 0;
+}
+
 void *event_function(unsigned index) {
     switch (index) {
         case 0: return (void *)poll;
@@ -305,6 +423,28 @@ void *event_function(unsigned index) {
         case 40: return (void *)__libc_current_sigrtmin;
         case 41: return (void *)__libc_current_sigrtmax;
         case 42: return (void *)bsd_signal;
+        case 43: return (void *)timer_create;
+        case 44: return (void *)timer_delete;
+        case 45: return (void *)timer_settime;
+        case 46: return (void *)timer_gettime;
+        case 47: return (void *)timer_getoverrun;
+        case 48: return (void *)aio_read;
+        case 49: return (void *)aio_write;
+        case 50: return (void *)aio_error;
+        case 51: return (void *)aio_return;
+        case 52: return (void *)aio_suspend;
+        case 53: return (void *)aio_cancel;
+        case 54: return (void *)aio_fsync;
+        case 55: return (void *)aio_init;
+        case 56: return (void *)lio_listio;
+        case 57: return (void *)aio_read64;
+        case 58: return (void *)aio_write64;
+        case 59: return (void *)aio_error64;
+        case 60: return (void *)aio_return64;
+        case 61: return (void *)aio_suspend64;
+        case 62: return (void *)aio_cancel64;
+        case 63: return (void *)aio_fsync64;
+        case 64: return (void *)lio_listio64;
         default: return 0;
     }
 }
