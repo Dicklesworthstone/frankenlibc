@@ -13,8 +13,9 @@ INTERNAL_LINES_ONLY=0
 LOCKS_ONLY=0
 FLUSH_ALL_ONLY=0
 EXIT_FLUSH_ONLY=0
+INPUT_FLUSH_ONLY=0
 if [[ "$#" -gt 1 ]]; then
-  echo "usage: $0 [--gnu-printf|--globals-only|--read-errors|--write-errors|--popen|--fmemopen|--cookie-lines|--internal-lines|--locks|--flush-all|--exit-flush]" >&2
+  echo "usage: $0 [--gnu-printf|--globals-only|--read-errors|--write-errors|--popen|--fmemopen|--cookie-lines|--internal-lines|--locks|--flush-all|--exit-flush|--input-flush]" >&2
   exit 2
 fi
 if [[ "${1:-}" == "--gnu-printf" ]]; then
@@ -39,8 +40,10 @@ elif [[ "${1:-}" == "--flush-all" ]]; then
   FLUSH_ALL_ONLY=1
 elif [[ "${1:-}" == "--exit-flush" ]]; then
   EXIT_FLUSH_ONLY=1
+elif [[ "${1:-}" == "--input-flush" ]]; then
+  INPUT_FLUSH_ONLY=1
 elif [[ "$#" -ne 0 ]]; then
-  echo "usage: $0 [--gnu-printf|--globals-only|--read-errors|--write-errors|--popen|--fmemopen|--cookie-lines|--internal-lines|--locks|--flush-all|--exit-flush]" >&2
+  echo "usage: $0 [--gnu-printf|--globals-only|--read-errors|--write-errors|--popen|--fmemopen|--cookie-lines|--internal-lines|--locks|--flush-all|--exit-flush|--input-flush]" >&2
   exit 2
 fi
 BEAD_ID="bd-zh1y.4"
@@ -48,7 +51,7 @@ if [[ "${GNU_ONLY}" -eq 1 ]]; then
   BEAD_ID="bd-rc0923-epic-eeuy4f.34"
 elif [[ "${GLOBALS_ONLY}" -eq 1 ]]; then
   BEAD_ID="bd-reality-202609-lx578q.6.2.1"
-elif [[ "${READ_ERRORS_ONLY}" -eq 1 || "${WRITE_ERRORS_ONLY}" -eq 1 || "${POPEN_ONLY}" -eq 1 || "${COOKIE_LINES_ONLY}" -eq 1 || "${LOCKS_ONLY}" -eq 1 || "${FLUSH_ALL_ONLY}" -eq 1 || "${EXIT_FLUSH_ONLY}" -eq 1 ]]; then
+elif [[ "${READ_ERRORS_ONLY}" -eq 1 || "${WRITE_ERRORS_ONLY}" -eq 1 || "${POPEN_ONLY}" -eq 1 || "${COOKIE_LINES_ONLY}" -eq 1 || "${LOCKS_ONLY}" -eq 1 || "${FLUSH_ALL_ONLY}" -eq 1 || "${EXIT_FLUSH_ONLY}" -eq 1 || "${INPUT_FLUSH_ONLY}" -eq 1 ]]; then
   BEAD_ID="bd-reality-202609-lx578q.6.2"
 elif [[ "${FMEMOPEN_ONLY}" -eq 1 ]]; then
   BEAD_ID="bd-reality-202609-lx578q.7.5"
@@ -88,6 +91,66 @@ if [[ ! -f "${LIB}" ]]; then
 fi
 LIB="$(realpath "${LIB}")"
 LIB_SHA256="$(sha256sum "${LIB}" | awk '{print $1}')"
+
+if [[ "${INPUT_FLUSH_ONLY}" -eq 1 ]]; then
+  input_bin="${BIN_DIR}/fixture_stdio_input_flush.bin"
+  "${CC:-cc}" -std=c11 -O2 -fno-builtin -Wall -Wextra -Werror \
+    "${ROOT}/tests/integration/fixture_stdio_flush_points.c" -ldl -o "${input_bin}"
+  host_provider="$(env -u LD_PRELOAD ldd "${input_bin}" | awk '$1 == "libc.so.6" { print $3 }')"
+  if [[ ! -f "${host_provider}" ]]; then
+    echo "FAIL: cannot identify live GNU stdio provider" >&2
+    exit 1
+  fi
+  input_cases=(
+    getc-line getc-unbuffered gets-line gets-unbuffered-warm
+    getdelim-line getdelim-unbuffered-warm getwc-line getws-unbuffered-warm
+    fread-underflow fread-tail fread-direct fread-unbuffered buffered-hit
+    fully-buffered-input fully-buffered-output foreign-cookie fixed-memory
+    self-stdout write-error reentrant-cookie reentrant-foreign
+    reentrant-gets-warm reentrant-getdelim-warm
+  )
+  failed=0
+  provider_status=0
+  env -u LD_PRELOAD -u FRANKENLIBC_MODE \
+    timeout --kill-after=2s 20s "${input_bin}" --input-flush getc-line "${LIB}" \
+    > "${OUT_DIR}/input-flush.provider-negative.stdout.log" \
+    2> "${OUT_DIR}/input-flush.provider-negative.stderr.log" || provider_status=$?
+  printf '%s\n' "${provider_status}" > "${OUT_DIR}/input-flush.provider-negative.status"
+  if [[ "${provider_status}" -ne 86 || -s "${OUT_DIR}/input-flush.provider-negative.stdout.log" ]] || \
+    ! grep -qx 'stdio-input-flush:provider-mismatch:fdopen' "${OUT_DIR}/input-flush.provider-negative.stderr.log"; then
+    echo "FAIL: omitted-preload input-flush provider control" >&2
+    failed=1
+  fi
+  for case in "${input_cases[@]}"; do
+    host_prefix="${OUT_DIR}/input-flush.${case}.host"
+    host_status=0
+    env -u LD_PRELOAD -u FRANKENLIBC_MODE \
+      timeout --kill-after=2s 20s "${input_bin}" --input-flush "${case}" "${host_provider}" \
+      > "${host_prefix}.stdout.log" 2> "${host_prefix}.stderr.log" || host_status=$?
+    printf '%s\n' "${host_status}" > "${host_prefix}.status"
+    if [[ "${host_status}" -ne 0 || -s "${host_prefix}.stderr.log" ]] || \
+      ! grep -Eq "^input-flush:${case}:read=[0-9]+:flush=[01]:error=[01]:reentry=[01]$" "${host_prefix}.stdout.log"; then
+      echo "FAIL: live GNU input-flush case ${case} (status ${host_status})" >&2
+      failed=1
+    fi
+    for mode in strict hardened; do
+      prefix="${OUT_DIR}/input-flush.${case}.${mode}"
+      status=0
+      timeout --kill-after=2s 20s env LD_PRELOAD="${LIB}" FRANKENLIBC_MODE="${mode}" \
+        "${input_bin}" --input-flush "${case}" "${LIB}" \
+        > "${prefix}.stdout.log" 2> "${prefix}.stderr.log" || status=$?
+      printf '%s\n' "${status}" > "${prefix}.status"
+      if [[ "${status}" -ne 0 || -s "${prefix}.stderr.log" ]] || \
+        ! cmp -s "${host_prefix}.stdout.log" "${prefix}.stdout.log"; then
+        echo "FAIL: ${mode} input-flush case ${case} (status ${status})" >&2
+        failed=1
+      fi
+    done
+  done
+  if [[ "${failed}" -ne 0 ]]; then exit 1; fi
+  echo "check_stdio_native --input-flush: PASS (23 live GNU cases, 46 native cases, 1 provider negative)"
+  exit 0
+fi
 
 if [[ "${EXIT_FLUSH_ONLY}" -eq 1 ]]; then
   exit_bin="${BIN_DIR}/fixture_exit_sequence.bin"

@@ -3886,13 +3886,12 @@ pub unsafe fn bench_fgets_oldpath(
         return std::ptr::null_mut();
     };
     let mut s = cell.lock();
-    let s = &mut *s;
     let max = (size - 1) as usize;
     if s.is_mem_backed() {
-        sync_and_unregister_fast_fixed_mem_read(id, s);
+        sync_and_unregister_fast_fixed_mem_read(id, &mut s);
     }
     let dst = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, max) };
-    let (written, had_error) = unsafe { fgets_fill_stream(s, dst, 0) };
+    let (written, had_error) = unsafe { fgets_fill_stream(&mut s, dst, 0) };
     if (written == 0 && max > 0) || had_error {
         return std::ptr::null_mut();
     }
@@ -3907,10 +3906,13 @@ pub unsafe fn bench_fgets_newpath(
     size: c_int,
     stream: *mut c_void,
 ) -> *mut c_char {
-    if let Some(p) = write_cache_lookup_by_stream(stream) {
+    if let Some(p) = write_cache_lookup_by_stream(stream)
+        && unsafe { matches!((*p).buf_mode(), BufMode::Full) }
+    {
         let max = (size - 1) as usize;
         let dst = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, max) };
-        let (written, had_error) = unsafe { fgets_fill_stream(&mut *p, dst, 0) };
+        let mut cached = unsafe { &mut *p };
+        let (written, had_error) = unsafe { fgets_fill_stream(&mut cached, dst, 0) };
         mirror_raw_cached(stream, p);
         if (written == 0 && max > 0) || had_error {
             return std::ptr::null_mut();
@@ -5384,51 +5386,79 @@ fn flush_input_position(stream: &mut StdioStream) -> bool {
     }
 }
 
-/// GNU descriptor underflow flushes line-buffered stdout before reading from a
-/// line-buffered or unbuffered input stream. Buffered hits and fread's direct
-/// descriptor path do not pass through this operation.
-///
-/// The caller excludes concurrent close/reopen of the input with its public
-/// FILE lock, a single-threaded cache proof, or caller-provided synchronization.
-unsafe fn flush_native_stdout_before_input(stream: &StdioStream, caller: usize) {
-    if !matches!(stream.buf_mode(), BufMode::Line | BufMode::None)
-        || stream.fd() < 0
-        || REGISTRY_PTR.load(Ordering::Acquire).is_null()
-    {
-        return;
+/// Descriptor readers retain their guard until underflow so a stdout cookie
+/// callback can reenter the input without aliasing its private Rust state.
+/// Raw cached readers are admitted only for fully buffered input, which never
+/// triggers this callback. Buffered hits and fread's direct descriptor path
+/// do not perform the underflow flush.
+trait DescriptorInput: std::ops::DerefMut<Target = StdioStream> {
+    unsafe fn flush_stdout_before_input(&mut self, caller: usize);
+}
+
+impl DescriptorInput for StreamGuard<'_> {
+    unsafe fn flush_stdout_before_input(&mut self, caller: usize) {
+        if !matches!(self.buf_mode(), BufMode::Line | BufMode::None) || self.fd() < 0 {
+            return;
+        }
+        let input = &**self as *const StdioStream;
+        // Keep only an identity pointer across the callback, never a reference
+        // into the input or its read buffer. The public FILE lock stays owned.
+        self.with_callback(|| unsafe { flush_stdout_before_input(input, caller) });
     }
+}
+
+impl DescriptorInput for &mut StdioStream {
+    unsafe fn flush_stdout_before_input(&mut self, _caller: usize) {
+        debug_assert!(matches!(self.buf_mode(), BufMode::Full));
+    }
+}
+
+/// Flush exactly the active stdout on GNU descriptor underflow. The input's
+/// private state is unlocked, allowing native and host cookie callbacks to
+/// query or lock it recursively. A write failure belongs to stdout and does
+/// not prevent the caller from proceeding with input.
+unsafe fn flush_stdout_before_input(input: *const StdioStream, caller: usize) {
     let output = active_stdout_stream();
     let id = canonical_stream_id(output);
     let cell = {
         let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
         reg.get_stream_ref(id).cloned()
     };
-    let Some(cell) = cell else {
-        return;
-    };
-    if std::ptr::eq(cell.stream.data_ptr(), stream) {
-        // stdout may have been reassigned to this very input FILE. Compare
-        // cell identity without dereferencing or recursively locking its data;
-        // this also handles standard-stream aliases and legacy handle tokens.
+    if let Some(cell) = cell {
+        if std::ptr::eq(cell.stream.data_ptr(), input) {
+            // stdout may alias this input, including through standard-stream
+            // aliases and legacy handles. Do not recursively flush that FILE.
+            return;
+        }
+        let Some(mut output) = lock_snapshot_stream(id, &cell) else {
+            return;
+        };
+        if !output.is_writable() || !matches!(output.buf_mode(), BufMode::Line) {
+            return;
+        }
+        let s = &mut *output;
+        if is_cookie_stream(id) {
+            let _ = unsafe { flush_cookie_stream(id, &mut output.stream) };
+        } else if s.is_mem_backed() {
+            let _ = s.mem_flush();
+            let _ = sync_fast_fixed_mem_read_to_stream(id, s);
+            let _ = unsafe { sync_memstream_to_caller(id, s, false) };
+            let _ = unsafe { crate::wchar_abi::sync_open_wmemstream_to_caller(id, s, false) };
+        } else {
+            // Apply stdout's own cancellation mode to the descriptor write.
+            let _ = unsafe { flush_stream_for_caller(s, caller) };
+        }
         return;
     }
-    let Some(mut output) = lock_snapshot_stream(id, &cell) else {
-        return;
-    };
-    // The input cell is still borrowed by the caller. Only descriptor output
-    // is safe here: cookie, memory and foreign stdout require a callback-safe
-    // handoff before invoking application code that could reenter that input.
-    if output.fd() < 0
-        || output.is_mem_backed()
-        || is_cookie_stream(id)
-        || !output.is_writable()
-        || !matches!(output.buf_mode(), BufMode::Line)
-    {
-        return;
+    #[cfg(not(feature = "standalone"))]
+    if may_delegate_to_host(output, id) {
+        let _lock = unsafe { StdioLockGuard::acquire(output) };
+        if unsafe { crate::glibc_internal_abi::__flbf(output) } != 0
+            && unsafe { crate::glibc_internal_abi::__fwritable(output) } != 0
+        {
+            let _ = unsafe { fflush_unlocked_for_caller(output, caller) };
+        }
     }
-    // A stdout write failure marks stdout's error indicator but does not stop
-    // the input operation. Apply stdout's own cancellation mode to the write.
-    let _ = unsafe { flush_stream_for_caller(&mut output, caller) };
 }
 
 thread_local! {
@@ -5463,10 +5493,9 @@ impl Drop for RefillTmpGuard {
 /// zero on EOF, or -1 on error. Allocation errors remain distinct so line
 /// input cannot turn a failed refill allocation into a successful partial line.
 unsafe fn refill_stream(
-    stream: &mut StdioStream,
+    stream: &mut impl DescriptorInput,
     caller: usize,
 ) -> Result<isize, std::collections::TryReserveError> {
-    let io_caller = stream_io_caller(stream, caller);
     if stream.buffer_capacity() == 0 {
         return Ok(0);
     }
@@ -5480,7 +5509,21 @@ unsafe fn refill_stream(
     if stream.effective_orientation() > 0 {
         stream.mark_wide_buffer_initialized();
     }
-    unsafe { flush_native_stdout_before_input(stream, caller) };
+    unsafe { stream.flush_stdout_before_input(caller) };
+    // Reentry can consume a published window or supply pushback. Continue
+    // from the live stream instead of overwriting bytes supplied by a callback.
+    if stream.readable_buffered() != 0 {
+        return Ok(stream.readable_buffered().min(isize::MAX as usize) as isize);
+    }
+    if stream.is_eof() {
+        return Ok(0);
+    }
+    if let Err(error) = stream.try_reserve_read_buffer() {
+        stream.set_error();
+        unsafe { set_abi_errno(errno::ENOMEM) };
+        return Err(error);
+    }
+    let io_caller = stream_io_caller(stream, caller);
     let fd = stream.fd();
     loop {
         // The caller already owns this stream across the descriptor read.
@@ -5509,6 +5552,39 @@ unsafe fn refill_stream(
             StreamPolicyAction::Flush => return Ok(rc.max(0)),
         }
     }
+}
+
+/// Unbuffered underflow shares the guarded stdout handoff with refills. A
+/// callback's pushback is consumed before descriptor I/O, with its offset
+/// already accounted for by the ordinary buffered-read operation.
+unsafe fn read_unbuffered_byte(
+    stream: &mut impl DescriptorInput,
+    byte: &mut [u8; 1],
+    caller: usize,
+) -> isize {
+    if stream.effective_orientation() > 0 {
+        stream.mark_wide_buffer_initialized();
+    }
+    unsafe { stream.flush_stdout_before_input(caller) };
+    if stream.buffered_read_into(byte) != 0 {
+        return 1;
+    }
+    if stream.is_eof() {
+        return 0;
+    }
+    let rc = unsafe {
+        stream_read_fd(
+            stream_io_caller(stream, caller),
+            stream.fd(),
+            byte.as_mut_ptr().cast(),
+            1,
+        )
+    };
+    if rc > 0 {
+        let offset = stream.offset().saturating_add(1);
+        stream.set_offset(offset);
+    }
+    rc
 }
 
 /// GNU fopen's `c` mode (also implicit in setmntent) suppresses cancellation
@@ -6804,34 +6880,27 @@ pub(crate) unsafe fn fgetc_unlocked_for_caller(stream: *mut c_void, caller: usiz
 
     if s.buffer_capacity() == 0 {
         let mut b = [0u8; 1];
-        let fd = s.fd();
-        if s.effective_orientation() > 0 {
-            s.mark_wide_buffer_initialized();
-        }
-        unsafe { flush_native_stdout_before_input(s, caller) };
-        let rc =
-            unsafe { stream_read_fd(stream_io_caller(s, caller), fd, b.as_mut_ptr().cast(), 1) };
+        let rc = unsafe { read_unbuffered_byte(&mut s_guard, &mut b, caller) };
         if rc > 0 {
-            s.set_offset(s.offset().saturating_add(1));
             runtime_policy::observe(ApiFamily::Stdio, decision.profile, 10, false);
             return b[0] as c_int;
         } else if rc == 0 {
-            s.set_eof();
+            s_guard.set_eof();
         } else {
-            s.set_error();
+            s_guard.set_error();
         }
         runtime_policy::observe(ApiFamily::Stdio, decision.profile, 10, true);
         return libc::EOF;
     }
 
-    let rc = unsafe { refill_stream(s, caller) }.unwrap_or(-1);
+    let rc = unsafe { refill_stream(&mut s_guard, caller) }.unwrap_or(-1);
     if rc <= 0 {
         runtime_policy::observe(ApiFamily::Stdio, decision.profile, 10, true);
         return libc::EOF;
     }
 
     let mut byte = [0u8; 1];
-    let result = if s.buffered_read_into(&mut byte) == 0 {
+    let result = if s_guard.buffered_read_into(&mut byte) == 0 {
         libc::EOF
     } else {
         byte[0] as c_int
@@ -7043,12 +7112,16 @@ pub(crate) unsafe fn fputc_unlocked_for_caller(
 /// Shared fgets fill loop: read from `s` into `dst` until '\n' (inclusive), `dst` full, EOF,
 /// or error. Returns `(bytes_written, had_error)`. Scans the stream buffer for '\n' via
 /// `read_into_slice` (bulk, no per-char Vec) and refills the fd as needed. Sound whether the
-/// caller holds the registry lock (slow path) OR has ST-unique access to a cached stream
-/// (pointer-keyed fast path). Pure stream mutation (no membrane/registry), so identical bytes.
+/// caller holds the stream guard or has ST-unique access to a fully buffered
+/// cached stream. Underflow retains the guard for callback-safe stdout flushing.
 ///
 /// # Safety
-/// `s` must be uniquely borrowed for this call (registry lock held, or ST cache-gated).
-unsafe fn fgets_fill_stream(s: &mut StdioStream, dst: &mut [u8], caller: usize) -> (usize, bool) {
+/// `s` must be guarded or a uniquely borrowed, fully buffered cached stream.
+unsafe fn fgets_fill_stream(
+    s: &mut impl DescriptorInput,
+    dst: &mut [u8],
+    caller: usize,
+) -> (usize, bool) {
     // A historical error flag does not forbid a new read, but stream access
     // mode still does even when its underlying descriptor permits reading.
     if !s.is_readable() {
@@ -7056,7 +7129,6 @@ unsafe fn fgets_fill_stream(s: &mut StdioStream, dst: &mut [u8], caller: usize) 
         unsafe { set_abi_errno(errno::EBADF) };
         return (0, true);
     }
-    let io_caller = stream_io_caller(s, caller);
     let max = dst.len();
     let mut written = 0usize;
     let mut had_error = false;
@@ -7075,11 +7147,8 @@ unsafe fn fgets_fill_stream(s: &mut StdioStream, dst: &mut [u8], caller: usize) 
                 if s.buffer_capacity() == 0 {
                     // Unbuffered fd stream: read a byte directly.
                     let mut b = [0u8; 1];
-                    let fd = s.fd();
-                    unsafe { flush_native_stdout_before_input(s, caller) };
-                    let rc = unsafe { stream_read_fd(io_caller, fd, b.as_mut_ptr().cast(), 1) };
+                    let rc = unsafe { read_unbuffered_byte(s, &mut b, caller) };
                     if rc > 0 {
-                        s.set_offset(s.offset().saturating_add(1));
                         dst[written] = b[0];
                         written += 1;
                         if b[0] == b'\n' {
@@ -7120,14 +7189,12 @@ fn fgets_read_failed(written: usize, had_error: bool) -> bool {
 }
 
 /// Shared fread read loop: fill `dst` from `s` via buffered reads + fd refill/direct reads
-/// until full, EOF, or error. Returns bytes read. Pure stream mutation (no registry/membrane),
-/// so identical bytes whether the caller holds the registry lock (slow path), a per-stream cell
-/// lock (MT cell cache), or has ST-unique access to a cached stream.
+/// until full, EOF, or error. Returns bytes read. Small requests retain the
+/// stream guard across underflow's stdout handoff; direct reads do not flush.
 ///
 /// # Safety
-/// `s` must be uniquely borrowed for this call (registry/cell lock held, or ST cache-gated).
-unsafe fn fread_fill_stream(s: &mut StdioStream, dst: &mut [u8], caller: usize) -> usize {
-    let io_caller = stream_io_caller(s, caller);
+/// `s` must be guarded or a uniquely borrowed, fully buffered cached stream.
+unsafe fn fread_fill_stream(s: &mut impl DescriptorInput, dst: &mut [u8], caller: usize) -> usize {
     let total = dst.len();
     let mut read_total = 0usize;
     while read_total < total {
@@ -7177,7 +7244,7 @@ unsafe fn fread_fill_stream(s: &mut StdioStream, dst: &mut [u8], caller: usize) 
         };
         let rc = unsafe {
             stream_read_fd(
-                io_caller,
+                stream_io_caller(s, caller),
                 fd,
                 dst[read_total..].as_mut_ptr().cast(),
                 to_read,
@@ -7193,7 +7260,8 @@ unsafe fn fread_fill_stream(s: &mut StdioStream, dst: &mut [u8], caller: usize) 
             StreamPolicyAction::Buffer | StreamPolicyAction::Flush => {
                 let bytes_read = rc as usize;
                 read_total += bytes_read;
-                s.set_offset(s.offset().saturating_add(bytes_read as i64));
+                let offset = s.offset().saturating_add(bytes_read as i64);
+                s.set_offset(offset);
                 continue;
             }
             StreamPolicyAction::Yield => {
@@ -7232,7 +7300,12 @@ unsafe fn read_cached_ascii_line_wide_inner(
     caller: usize,
 ) -> Option<(usize, bool)> {
     // SAFETY: ST-gated + generation-valid cache hit gives unique stream access.
-    let s = unsafe { &mut *p };
+    let mut s = unsafe { &mut *p };
+    // Line/unbuffered underflow can call user code through stdout. It needs
+    // the real StreamGuard's callback handoff, never a live raw cache borrow.
+    if !matches!(s.buf_mode(), BufMode::Full) {
+        return None;
+    }
     // A pushed wchar_t precedes the byte buffer even when it is not encodable
     // in the stream's locale. Let fgetwc return it before attempting a refill.
     if s.has_wide_pushback() {
@@ -7260,7 +7333,7 @@ unsafe fn read_cached_ascii_line_wide_inner(
             if s.buffer_capacity() == 0 {
                 return None;
             }
-            if unsafe { refill_stream(s, caller) }.unwrap_or(-1) <= 0 {
+            if unsafe { refill_stream(&mut s, caller) }.unwrap_or(-1) <= 0 {
                 return Some((0, s.is_error()));
             }
             match s.read_ascii_line_into_wide(dst) {
@@ -7347,8 +7420,11 @@ pub(crate) unsafe fn fgets_unlocked_for_caller(
     // ST fast path: a cache hit is a non-cookie non-mem fd stream, so the is_mem_backed
     // sync is skipped and read_into_slice runs directly — skipping canonical_stream_id's
     // native lock + registry_contains_stream + registry().lock() + decide/observe per line
-    // (hot when reading lines from a fopen'd file). Byte-identical (same bulk fill loop).
-    if let Some(p) = write_cache_lookup_by_stream(stream) {
+    // (hot when reading lines from a fopen'd file). A line/unbuffered stream
+    // falls through to a guard so stdout callbacks cannot alias this borrow.
+    if let Some(p) = write_cache_lookup_by_stream(stream)
+        && unsafe { matches!((*p).buf_mode(), BufMode::Full) }
+    {
         let max = (size - 1) as usize;
         if max == 0 {
             unsafe { *buf = 0 };
@@ -7356,7 +7432,8 @@ pub(crate) unsafe fn fgets_unlocked_for_caller(
         }
         // SAFETY: ST-gated + gen-valid ⇒ unique &mut; `buf` valid for `size` bytes.
         let dst = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, max) };
-        let (written, had_error) = unsafe { fgets_fill_stream(&mut *p, dst, caller) };
+        let mut cached = unsafe { &mut *p };
+        let (written, had_error) = unsafe { fgets_fill_stream(&mut cached, dst, caller) };
         if fgets_read_failed(written, had_error) {
             return std::ptr::null_mut();
         }
@@ -7539,7 +7616,7 @@ pub(crate) unsafe fn fgets_unlocked_for_caller(
     // heap traffic); the ABI layer owns descriptor refill since the membrane
     // policy and sys_read_fd live here.
     let dst = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, max) };
-    let (written, had_error) = unsafe { fgets_fill_stream(s, dst, caller) };
+    let (written, had_error) = unsafe { fgets_fill_stream(&mut s_guard, dst, caller) };
 
     if fgets_read_failed(written, had_error) {
         runtime_policy::observe(
@@ -8180,7 +8257,7 @@ pub(crate) unsafe fn fread_unlocked_for_caller(
     // MT-safe cell cache: a threaded fread loop warms this once then skips the map lock.
     stream_cell_cache_store(stream, &cell);
 
-    let read_total = unsafe { fread_fill_stream(s, &mut dst[..total], caller) };
+    let read_total = unsafe { fread_fill_stream(&mut s_guard, &mut dst[..total], caller) };
     read_total.checked_div(size).unwrap_or(0)
 }
 
@@ -19785,7 +19862,7 @@ impl LineBuffer {
 /// The stream is uniquely borrowed, and the output slots meet the
 /// requirements of `LineBuffer::new`.
 unsafe fn getdelim_fill_stream(
-    s: &mut StdioStream,
+    s: &mut impl DescriptorInput,
     delim_byte: u8,
     lineptr: *mut *mut c_char,
     n: *mut usize,
@@ -19801,7 +19878,6 @@ unsafe fn getdelim_fill_stream(
     if !s.is_readable() {
         return Err(errno::EBADF);
     }
-    let io_caller = stream_io_caller(s, caller);
     loop {
         match s.read_until_delim_with(delim_byte, |bytes| line.append(bytes))? {
             ReadUntil::Found | ReadUntil::Eof => break,
@@ -19812,11 +19888,8 @@ unsafe fn getdelim_fill_stream(
                 if s.buffer_capacity() == 0 {
                     // Unbuffered fd stream: read a byte directly.
                     let mut b = [0u8; 1];
-                    let fd = s.fd();
-                    unsafe { flush_native_stdout_before_input(s, caller) };
-                    let rc = unsafe { stream_read_fd(io_caller, fd, b.as_mut_ptr().cast(), 1) };
+                    let rc = unsafe { read_unbuffered_byte(s, &mut b, caller) };
                     if rc > 0 {
-                        s.set_offset(s.offset().saturating_add(1));
                         if let Err(error) = line.append(&b) {
                             // read_until_delim_with drained all pushback before
                             // asking for a refill. The inline slot can retain
@@ -19907,10 +19980,14 @@ pub(crate) unsafe fn getdelim_for_caller(
 
     // ST fast path: a cache hit is a non-cookie non-mem fd stream, so fill lock-free + finish,
     // skipping canonical_stream_id's native lock + registry_contains + registry().lock() +
-    // decide/observe per line (getline is hot for file processing). Byte-identical.
-    if let Some(p) = write_cache_lookup_by_stream(stream) {
+    // decide/observe per line (getline is hot for file processing). Only fully
+    // buffered input is safe here: other modes can invoke a stdout callback.
+    if let Some(p) = write_cache_lookup_by_stream(stream)
+        && unsafe { matches!((*p).buf_mode(), BufMode::Full) }
+    {
         // SAFETY: ST-gated + gen-valid ⇒ unique &mut for this call.
-        let filled = unsafe { getdelim_fill_stream(&mut *p, delim_byte, lineptr, n, caller) };
+        let mut cached = unsafe { &mut *p };
+        let filled = unsafe { getdelim_fill_stream(&mut cached, delim_byte, lineptr, n, caller) };
         mirror_raw_cached(stream, p);
         return filled.unwrap_or_else(|error| unsafe { getdelim_failed(stream, error) });
     }
@@ -20053,8 +20130,8 @@ pub(crate) unsafe fn getdelim_for_caller(
             // MT-safe cell cache: a threaded getline loop warms this once then skips the map lock.
             stream_cell_cache_store(stream, &cell);
         }
-        // SAFETY: `s` uniquely borrowed under the stream lock.
-        unsafe { getdelim_fill_stream(s, delim_byte, lineptr, n, caller) }
+        // SAFETY: the guard owns the stream and permits callback-safe handoff.
+        unsafe { getdelim_fill_stream(&mut s_guard, delim_byte, lineptr, n, caller) }
     };
     runtime_policy::observe(
         ApiFamily::Stdio,
