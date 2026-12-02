@@ -1469,6 +1469,8 @@ pub(super) fn reopen_native_soname(name: &[u8], flags: c_int) -> NativeReopen {
     if name.is_empty() || name.contains(&0) || name.contains(&b'/') {
         return NativeReopen::Missing;
     }
+    // Capture entry arguments before waiting for the loader operation lock.
+    let arguments = lifecycle::InitArguments::current();
     let _operation = OPERATIONS.lock();
     if process_exit::unloading() {
         return NativeReopen::Rejected;
@@ -1490,7 +1492,7 @@ pub(super) fn reopen_native_soname(name: &[u8], flags: c_int) -> NativeReopen {
     let id = dsos[index].id;
     drop(dsos);
     // Constructors may reenter the loader; never hold the registry over them.
-    if initialize(id).is_none() {
+    if initialize(id, &arguments).is_none() {
         return NativeReopen::Rejected;
     }
     NativeReopen::Opened(handle)
@@ -1724,8 +1726,8 @@ fn resolve_native_dso_symbol_inner(
 
 // Native constructor scheduling retains dependency lifetimes and supports
 // the GNU initialization-priority flag without changing FINI dependencies.
-fn initialize(root: usize) -> Option<()> {
-    initialization::initialize(root)
+fn initialize(root: usize, arguments: &lifecycle::InitArguments) -> Option<()> {
+    initialization::initialize(root, arguments)
 }
 
 fn live_ids(dsos: &[NativeDso]) -> Vec<usize> {

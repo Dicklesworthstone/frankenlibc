@@ -721,6 +721,299 @@ fn native_lifecycle_constructor_receives_argument_vectors() {
     }
 }
 
+const CONSTRUCTOR_ENVIRONMENT_READER: &str = r#"
+    static int environment_value(char **envp) {
+        const char key[] = "FL_LIFECYCLE_ENVIRONMENT=";
+        if (!envp) return -2;
+        for (; *envp; ++envp) {
+            unsigned i = 0;
+            while (key[i] && (*envp)[i] == key[i]) ++i;
+            if (!key[i]) {
+                if ((*envp)[i] >= '0' && (*envp)[i] <= '9' && !(*envp)[i+1])
+                    return (*envp)[i] - '0';
+                return -3;
+            }
+        }
+        return -1;
+    }
+"#;
+
+#[test]
+fn native_lifecycle_constructor_receives_current_environment() {
+    if !child_case("native_lifecycle_constructor_receives_current_environment") {
+        return;
+    }
+    // Compile everything before clearenv, so neither the compiler nor its
+    // children depend on the deliberately empty process environment below.
+    let source = format!(
+        "{CONSTRUCTOR_ENVIRONMENT_READER}
+         static int value;
+         __attribute__((constructor)) static void init(int argc, char **argv, char **envp) {{
+             (void)argc; (void)argv; value = environment_value(envp);
+         }}
+         int result(void) {{ return value; }}"
+    );
+    let modules = [Loader::Host, Loader::Native].map(|loader| {
+        let fixture = Fixture::new();
+        (loader, fixture.compile("environment", &source, &[], &[]))
+    });
+    for (loader, path) in &modules {
+        let check = |expected| {
+            let handle = loader.open(path, libc::RTLD_NOW);
+            assert!(!handle.is_null());
+            assert_eq!(loader.value(handle, "result"), expected);
+            loader.close(handle);
+        };
+        // Exercise host environment mutations as well as later native loads:
+        // interposition must observe the current shared environ aliases.
+        assert_eq!(
+            unsafe { libc::unsetenv(c"FL_LIFECYCLE_ENVIRONMENT".as_ptr()) },
+            0
+        );
+        check(-1);
+        assert_eq!(
+            unsafe { libc::setenv(c"FL_LIFECYCLE_ENVIRONMENT".as_ptr(), c"1".as_ptr(), 1) },
+            0
+        );
+        check(1);
+        assert_eq!(
+            unsafe { libc::setenv(c"FL_LIFECYCLE_ENVIRONMENT".as_ptr(), c"2".as_ptr(), 1) },
+            0
+        );
+        check(2);
+        let mut entry = b"FL_LIFECYCLE_ENVIRONMENT=3\0".to_vec();
+        assert_eq!(unsafe { libc::putenv(entry.as_mut_ptr().cast()) }, 0);
+        check(3);
+        let value = entry.len() - 2;
+        entry[value] = b'4';
+        check(4);
+        assert_eq!(
+            unsafe { libc::unsetenv(c"FL_LIFECYCLE_ENVIRONMENT".as_ptr()) },
+            0
+        );
+        check(-1);
+    }
+    assert_eq!(unsafe { libc::clearenv() }, 0);
+    for (loader, path) in &modules {
+        let handle = loader.open(path, libc::RTLD_NOW);
+        assert!(!handle.is_null());
+        assert_eq!(
+            loader.value(handle, "result"),
+            -2,
+            "clearenv must pass NULL envp"
+        );
+        loader.close(handle);
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "__environ"]
+    static mut CONSTRUCTOR_ENVIRON: *mut *mut libc::c_char;
+}
+
+static CONSTRUCTOR_ENVIRONMENT_REPLACEMENT: AtomicUsize = AtomicUsize::new(0);
+static NESTED_ENVIRONMENT_RESULT: AtomicI32 = AtomicI32::new(-1);
+static NESTED_ENVIRONMENT_LOAD: Mutex<Option<(Loader, PathBuf)>> = Mutex::new(None);
+
+unsafe extern "C" fn replace_environment_and_load_nested() {
+    // Both vectors and their strings are owned by this isolated child test
+    // until the complete outer dlopen returns. Replacing the pointer preserves
+    // the earlier vector without depending on setenv's allocation strategy.
+    unsafe {
+        CONSTRUCTOR_ENVIRON =
+            CONSTRUCTOR_ENVIRONMENT_REPLACEMENT.load(Ordering::Relaxed) as *mut *mut libc::c_char;
+    }
+    let (loader, path) = NESTED_ENVIRONMENT_LOAD.lock().unwrap().clone().unwrap();
+    let handle = loader.open(&path, libc::RTLD_NOW);
+    assert!(!handle.is_null());
+    NESTED_ENVIRONMENT_RESULT.store(loader.value(handle, "result"), Ordering::Relaxed);
+    loader.close(handle);
+}
+
+#[test]
+fn native_lifecycle_environment_snapshot_spans_dependencies_and_nested_loads() {
+    if !child_case("native_lifecycle_environment_snapshot_spans_dependencies_and_nested_loads") {
+        return;
+    }
+    for loader in [Loader::Host, Loader::Native] {
+        let fixture = Fixture::new();
+        let bridge = fixture.compile(
+            "environment_bridge",
+            "static void (*callback)(void); void set_callback(void (*f)(void)) { callback=f; } void event_push(int ignored) { (void)ignored; callback(); }",
+            &[],
+            &[],
+        );
+        let dependency = fixture.compile(
+            "environment_dependency",
+            &format!(
+                "{CONSTRUCTOR_ENVIRONMENT_READER}
+                 extern void event_push(int); static char **initial; static int value;
+                 __attribute__((constructor)) static void init(int argc, char **argv, char **envp) {{
+                     (void)argc; (void)argv; initial=envp; value=environment_value(envp); event_push(1);
+                 }}
+                 char **first_environment(void) {{ return initial; }}
+                 int first_value(void) {{ return value; }}"
+            ),
+            &[&bridge],
+            &[],
+        );
+        let root = fixture.compile(
+            "environment_root",
+            &format!(
+                "{CONSTRUCTOR_ENVIRONMENT_READER}
+                 extern char **first_environment(void); extern int first_value(void); static int value;
+                 __attribute__((constructor)) static void init(int argc, char **argv, char **envp) {{
+                     (void)argc; (void)argv;
+                     value = first_value()==1 && envp==first_environment() && environment_value(envp)==1;
+                 }}
+                 int result(void) {{ return value; }}"
+            ),
+            &[&dependency],
+            &[],
+        );
+        let nested = fixture.compile(
+            "environment_nested",
+            &format!(
+                "{CONSTRUCTOR_ENVIRONMENT_READER}
+                 static int value;
+                 __attribute__((constructor)) static void init(int argc, char **argv, char **envp) {{
+                     (void)argc; (void)argv; value=environment_value(envp);
+                 }}
+                 int result(void) {{ return value; }}"
+            ),
+            &[],
+            &[],
+        );
+        let bridge_handle = loader.open(&bridge, libc::RTLD_NOW);
+        assert!(!bridge_handle.is_null());
+        let set_callback: unsafe extern "C" fn(unsafe extern "C" fn()) =
+            unsafe { std::mem::transmute(loader.symbol(bridge_handle, "set_callback")) };
+        unsafe { set_callback(replace_environment_and_load_nested) };
+        *NESTED_ENVIRONMENT_LOAD.lock().unwrap() = Some((loader, nested));
+        NESTED_ENVIRONMENT_RESULT.store(-1, Ordering::Relaxed);
+        let mut before = [
+            c"FL_LIFECYCLE_ENVIRONMENT=1".as_ptr().cast_mut(),
+            std::ptr::null_mut(),
+        ];
+        let mut after = [
+            c"FL_LIFECYCLE_ENVIRONMENT=2".as_ptr().cast_mut(),
+            std::ptr::null_mut(),
+        ];
+        CONSTRUCTOR_ENVIRONMENT_REPLACEMENT.store(after.as_mut_ptr() as usize, Ordering::Relaxed);
+        let saved = unsafe { CONSTRUCTOR_ENVIRON };
+        unsafe { CONSTRUCTOR_ENVIRON = before.as_mut_ptr() };
+        let handle = loader.open(&root, libc::RTLD_NOW);
+        // No mutator reallocates saved/before/after; restore the ordinary
+        // environment before dropping either caller-owned pointer vector.
+        unsafe { CONSTRUCTOR_ENVIRON = saved };
+        assert!(!handle.is_null());
+        assert_eq!(
+            loader.value(handle, "result"),
+            1,
+            "outer group lost its envp snapshot"
+        );
+        assert_eq!(
+            NESTED_ENVIRONMENT_RESULT.load(Ordering::Relaxed),
+            2,
+            "nested dlopen did not observe the replacement environment"
+        );
+        loader.close(handle);
+        loader.close(bridge_handle);
+        *NESTED_ENVIRONMENT_LOAD.lock().unwrap() = None;
+    }
+}
+
+unsafe extern "C" fn replace_environment_from_ifunc() {
+    // SAFETY: the isolated child keeps the replacement vector alive until dlopen returns.
+    unsafe {
+        CONSTRUCTOR_ENVIRON =
+            CONSTRUCTOR_ENVIRONMENT_REPLACEMENT.load(Ordering::Acquire) as *mut *mut libc::c_char;
+    }
+}
+
+#[test]
+fn native_lifecycle_environment_snapshot_precedes_ifunc_relocations() {
+    use frankenlibc_core::elf::{ElfLoader, RelocationType};
+
+    if !child_case("native_lifecycle_environment_snapshot_precedes_ifunc_relocations") {
+        return;
+    }
+    for loader in [Loader::Host, Loader::Native] {
+        let fixture = Fixture::new();
+        let bridge = fixture.compile(
+            "ifunc_environment_bridge",
+            r#"
+                static void (*callback)(void);
+                void set_callback(void (*value)(void)) { callback = value; }
+                void event_push(int ignored) { (void)ignored; callback(); }
+            "#,
+            &[],
+            &[],
+        );
+        let source = format!(
+            "{CONSTRUCTOR_ENVIRONMENT_READER}{}",
+            r#"
+                extern void event_push(int);
+                static int resolved, value;
+                typedef int (*function)(void);
+                static int implementation(void) { return 42; }
+                static function choose(void) {
+                    ++resolved;
+                    event_push(1);
+                    return implementation;
+                }
+                int dispatch(void) __attribute__((ifunc("choose")));
+                function slot = dispatch;
+                __attribute__((constructor)) static void init(int argc, char **argv, char **envp) {
+                    (void)argc; (void)argv;
+                    value = resolved > 0 && slot() == 42 ? environment_value(envp) : -4;
+                }
+                int result(void) { return value; }
+            "#
+        );
+        // The resolver's bridge call must use an ordinary GOT relocation:
+        // GNU has not initialized this object's PLT at the eager data relocation.
+        let library = fixture.compile("ifunc_environment", &source, &[&bridge], &["-fno-plt"]);
+        let bytes = std::fs::read(&library).unwrap();
+        let elf = ElfLoader::new(0).parse(&bytes).unwrap();
+        assert!(elf.dynsym.iter().any(|symbol| symbol.is_ifunc()));
+        assert!(
+            elf.rela_dyn
+                .iter()
+                .any(|reloc| reloc.reloc_type() == RelocationType::R64)
+        );
+        let bridge_handle = loader.open(&bridge, libc::RTLD_NOW);
+        assert!(!bridge_handle.is_null());
+        let set_callback: unsafe extern "C" fn(unsafe extern "C" fn()) =
+            unsafe { std::mem::transmute(loader.symbol(bridge_handle, "set_callback")) };
+        unsafe { set_callback(replace_environment_from_ifunc) };
+        let mut before = [
+            c"FL_LIFECYCLE_ENVIRONMENT=1".as_ptr().cast_mut(),
+            std::ptr::null_mut(),
+        ];
+        let mut after = [
+            c"FL_LIFECYCLE_ENVIRONMENT=2".as_ptr().cast_mut(),
+            std::ptr::null_mut(),
+        ];
+        CONSTRUCTOR_ENVIRONMENT_REPLACEMENT.store(after.as_mut_ptr() as usize, Ordering::Release);
+        // SAFETY: this child is isolated, and both arrays live through all resolvers/constructors.
+        let saved = unsafe { CONSTRUCTOR_ENVIRON };
+        unsafe { CONSTRUCTOR_ENVIRON = before.as_mut_ptr() };
+        let handle = loader.open(&library, libc::RTLD_NOW);
+        let replaced = unsafe { CONSTRUCTOR_ENVIRON == after.as_mut_ptr() };
+        unsafe { CONSTRUCTOR_ENVIRON = saved };
+        assert!(!handle.is_null());
+        assert!(replaced, "the eager IFUNC resolver must replace environ");
+        assert_eq!(
+            loader.value(handle, "result"),
+            1,
+            "constructors must retain envp captured before IFUNC relocation"
+        );
+        loader.close(handle);
+        loader.close(bridge_handle);
+    }
+}
+
 #[test]
 fn native_lifecycle_cycle_keeps_every_mapping_until_finalizers_finish() {
     if !child_case("native_lifecycle_cycle_keeps_every_mapping_until_finalizers_finish") {

@@ -15,7 +15,7 @@ use super::super as abi;
 use super::RootParseOutcome;
 use super::{
     NativeReopen, OPERATIONS, PreparedDso, ResidentPin, SearchContext, SearchPaths, absolute_path,
-    dlfcn_core, ifunc, initialize, lookup, native_dso_id_from_handle, open_file, prepare_file,
+    dlfcn_core, ifunc, initialize, lifecycle, lookup, native_dso_id_from_handle, open_file, prepare_file,
     prepare_group, process_exit, publish_group, registry, reopen, reopen_native_soname,
 };
 use crate::runtime_policy;
@@ -279,6 +279,10 @@ pub(super) fn load(
     if ifunc::active() || process_exit::unloading() || name.is_empty() || name.contains(&0) {
         return None;
     }
+    // Capture at load entry, before relocation resolvers can run user code.
+    // GNU passes this same envp through the whole constructor group even if
+    // an IFUNC resolver replaces environ before initialization begins.
+    let arguments = lifecycle::InitArguments::current();
     if !name.contains(&b'/') {
         match reopen_native_soname(name, flags) {
             NativeReopen::Opened(handle) => return Some(handle),
@@ -322,7 +326,7 @@ pub(super) fn load(
             let handle = reopen(&mut dsos, index, flags)?;
             let id = dsos[index].id;
             drop(dsos);
-            initialize(id)?;
+            initialize(id, &arguments)?;
             return Some(handle);
         }
     }
@@ -413,6 +417,6 @@ pub(super) fn load(
     // Publication has selected the sole native owner. Any later failure must
     // not be rescued by publishing a second copy through the host loader.
     *declined = None;
-    initialize(native_dso_id_from_handle(result)?)?;
+    initialize(native_dso_id_from_handle(result)?, &arguments)?;
     Some(result)
 }

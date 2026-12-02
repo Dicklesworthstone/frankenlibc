@@ -41,7 +41,7 @@ pub(super) fn select(pending: &mut [NativeDso]) {
     }
 }
 
-fn call(id: usize) -> Option<()> {
+fn call(id: usize, arguments: &lifecycle::InitArguments) -> Option<()> {
     let callbacks = {
         let mut dsos = registry().lock().ok()?;
         let dso = dsos.iter_mut().find(|dso| dso.id == id)?;
@@ -58,7 +58,7 @@ fn call(id: usize) -> Option<()> {
         // SAFETY: the complete group's callbacks and executable providers were
         // validated before publication. The operation's root pin retains the
         // whole graph even when INITFIRST's root is already marked Live.
-        unsafe { lifecycle::call_init(address) };
+        unsafe { lifecycle::call_init(address, arguments) };
     }
     let mut dsos = registry().lock().ok()?;
     let index = dsos.iter().position(|dso| dso.id == id)?;
@@ -75,7 +75,7 @@ fn call(id: usize) -> Option<()> {
     Some(())
 }
 
-pub(super) fn initialize(root: usize) -> Option<()> {
+pub(super) fn initialize(root: usize, arguments: &lifecycle::InitArguments) -> Option<()> {
     let (order, first, _pin) = {
         let mut dsos = registry().lock().ok()?;
         let order = plan(&dsos, root)?;
@@ -105,12 +105,12 @@ pub(super) fn initialize(root: usize) -> Option<()> {
         (order, first, ResidentPin { id: root })
     };
     if let Some(first) = first {
-        call(first)?;
+        call(first, arguments)?;
     }
     // Do not restart traversal from a now-Live INITFIRST root: that would skip
     // its still-Pending dependencies. Execute the complete pre-callback plan.
     for id in order {
-        call(id)?;
+        call(id, arguments)?;
     }
     Some(())
 }

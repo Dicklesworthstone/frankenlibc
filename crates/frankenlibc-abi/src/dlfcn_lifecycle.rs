@@ -33,15 +33,13 @@ pub(super) struct Callbacks {
 // the deployed cdylib it runs when the surrounding loader initializes us.
 static ARGC: AtomicI32 = AtomicI32::new(0);
 static ARGV: AtomicUsize = AtomicUsize::new(0);
-static ENVP: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" fn capture_arguments(
     argc: c_int,
     argv: *mut *mut c_char,
-    envp: *mut *mut c_char,
+    _envp: *mut *mut c_char,
 ) {
     ARGC.store(argc, Ordering::Relaxed);
-    ENVP.store(envp as usize, Ordering::Relaxed);
     ARGV.store(argv as usize, Ordering::Release);
 }
 
@@ -50,16 +48,34 @@ unsafe extern "C" fn capture_arguments(
 static CAPTURE_ARGUMENTS: unsafe extern "C" fn(c_int, *mut *mut c_char, *mut *mut c_char) =
     capture_arguments;
 
-pub(super) unsafe fn call_init(address: usize) {
-    let argv = ARGV.load(Ordering::Acquire) as *mut *mut c_char;
-    let argc = ARGC.load(Ordering::Relaxed);
-    let envp = ENVP.load(Ordering::Relaxed) as *mut *mut c_char;
+/// One load group's argument vectors. GNU dlopen supplies the environment at
+/// load entry, before relocation resolvers, and retains that same pointer
+/// through the group's constructors. A nested load takes its own fresh snapshot.
+pub(super) struct InitArguments {
+    argc: c_int,
+    argv: *mut *mut c_char,
+    envp: *mut *mut c_char,
+}
+
+impl InitArguments {
+    pub(super) fn current() -> Self {
+        let argv = ARGV.load(Ordering::Acquire) as *mut *mut c_char;
+        let argc = ARGC.load(Ordering::Relaxed);
+        // Synchronize externally replaced environ aliases, including NULL
+        // after clearenv. Release the environment lock before any user code:
+        // constructors may mutate the environment or recursively load DSOs.
+        let envp = crate::stdlib_abi::with_environ_locked(|current| current);
+        Self { argc, argv, envp }
+    }
+}
+
+pub(super) unsafe fn call_init(address: usize, arguments: &InitArguments) {
     // SAFETY: the caller validated an executable native ELF address and pins
     // its mapping plus dependencies for the full invocation. GNU/Linux init
     // callbacks accept these arguments; ordinary void constructors ignore them.
     let callback: unsafe extern "C" fn(c_int, *mut *mut c_char, *mut *mut c_char) =
         unsafe { std::mem::transmute(address) };
-    unsafe { callback(argc, argv, envp) };
+    unsafe { callback(arguments.argc, arguments.argv, arguments.envp) };
 }
 
 pub(super) unsafe fn call_fini(address: usize) {
