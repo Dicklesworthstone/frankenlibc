@@ -42,6 +42,29 @@ static void trace(const char *what, const char *arg);
 static int forced(enum nss_status *st, int *errnop);
 static char *put(char **cur, char *end, const char *s);
 
+/* A real provider-driven ERANGE retry, adjustable without allocating inside
+ * the callback. The resource-limit probe uses this to exhaust libc-owned
+ * scratch and then verifies that a later lookup can still succeed. */
+static size_t owned_scratch_required, owned_scratch_last;
+static unsigned owned_scratch_calls;
+
+void FN(require_owned_scratch)(size_t bytes) {
+  owned_scratch_required = bytes;
+  owned_scratch_last = 0;
+  owned_scratch_calls = 0;
+}
+unsigned FN(owned_scratch_calls)(void) { return owned_scratch_calls; }
+size_t FN(owned_scratch_last)(void) { return owned_scratch_last; }
+
+static int owned_scratch_too_small(size_t len, int *errnop) {
+  if (!owned_scratch_required) return 0;
+  ++owned_scratch_calls;
+  owned_scratch_last = len;
+  if (len >= owned_scratch_required) return 0;
+  *errnop = ERANGE;
+  return 1;
+}
+
 /* Service lookups deliberately overlap /etc/services at http, return
  * different TCP/UDP ports, and require more than the usual 1 KiB scratch for
  * fltest-large-service. A libc must query the selected NSS source for each
@@ -56,6 +79,7 @@ static enum nss_status fill_service(const char *name, const char *proto,
                                    unsigned port, int large,
                                    struct servent *out, char *buf, size_t len,
                                    int *errnop) {
+  if (owned_scratch_too_small(len, errnop)) return NSS_STATUS_TRYAGAIN;
   size_t pad = (sizeof(char *) - (uintptr_t)buf % sizeof(char *)) % sizeof(char *);
   size_t count = large ? 3 : 2;
   size_t need = pad + (count + 1) * sizeof(char *) + strlen(name) + 1 +
@@ -234,6 +258,7 @@ enum nss_status FN(getservent_r)(struct servent *out, char *buf, size_t len,
 static enum nss_status fill_protocol(const char *name, int number, int large,
                                     struct protoent *out, char *buf, size_t len,
                                     int *errnop) {
+  if (owned_scratch_too_small(len, errnop)) return NSS_STATUS_TRYAGAIN;
   size_t pad = (sizeof(char *) - (uintptr_t)buf % sizeof(char *)) % sizeof(char *);
   size_t count = large ? 3 : 2;
   size_t need = pad + (count + 1) * sizeof(char *) + strlen(name) + 1 +
@@ -1087,6 +1112,7 @@ static enum nss_status fill_user(const struct user *u, struct passwd *pw, char *
  * Reentrant libc callers must pass their actual capacity, rather than retry
  * privately and squeeze a successful record back into the caller's buffer. */
 static int account_scratch_too_small(size_t len, int *errnop) {
+  if (owned_scratch_too_small(len, errnop)) return 1;
   const char *service = getenv("FLTEST_ACCOUNT_SCRATCH");
   if (service && !strcmp(service, STR(SERVICE)) && len < 4096) {
     *errnop = ERANGE;

@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -203,6 +204,129 @@ static void *service_symbol(void *handle, const char *path, const char *symbol, 
     exit(91);
   }
   return address;
+}
+
+static const char *scratch_database(const char *which) {
+  if (!strcmp(which, "getpwnam") || !strcmp(which, "getpwuid")) return "passwd";
+  if (!strcmp(which, "getgrnam") || !strcmp(which, "getgrgid")) return "group";
+  if (!strcmp(which, "getspnam")) return "shadow";
+  if (!strcmp(which, "getservbyname")) return "services";
+  if (!strcmp(which, "getprotobyname")) return "protocols";
+  return NULL;
+}
+
+static void *scratch_lookup(void *function, const char *which) {
+  if (!strcmp(which, "getpwuid"))
+    return ((struct passwd *(*)(uid_t))function)(4201);
+  if (!strcmp(which, "getgrgid"))
+    return ((struct group *(*)(gid_t))function)(4301);
+  if (!strcmp(which, "getservbyname"))
+    return ((struct servent *(*)(const char *, const char *))function)("fltest-service", "tcp");
+  if (!strcmp(which, "getprotobyname"))
+    return ((struct protoent *(*)(const char *))function)("fltest-protocol");
+  if (!strcmp(which, "getgrnam"))
+    return ((struct group *(*)(const char *))function)("fltestgrp");
+  if (!strcmp(which, "getspnam"))
+    return ((struct spwd *(*)(const char *))function)("fltest1");
+  return ((struct passwd *(*)(const char *))function)("fltest1");
+}
+
+static int scratch_valid(void *entry, const char *which) {
+  if (!entry) return 0;
+  const char *database = scratch_database(which);
+  if (!strcmp(database, "passwd")) {
+    struct passwd *pw = entry;
+    return !strcmp(pw->pw_name, "fltest1") && pw->pw_uid == 4201 && pw->pw_gid == 4301;
+  }
+  if (!strcmp(database, "group")) {
+    struct group *gr = entry;
+    return !strcmp(gr->gr_name, "fltestgrp") && gr->gr_gid == 4301 &&
+           gr->gr_mem && gr->gr_mem[0] && !strcmp(gr->gr_mem[0], "fltest1");
+  }
+  if (!strcmp(database, "shadow")) {
+    struct spwd *sp = entry;
+    return !strcmp(sp->sp_namp, "fltest1") && !strcmp(sp->sp_pwdp, "$6$fltest$hash") &&
+           sp->sp_lstchg == 19001;
+  }
+  if (!strcmp(database, "services")) {
+    struct servent *service = entry;
+    return !strcmp(service->s_name, "fltest-service") && !strcmp(service->s_proto, "tcp") &&
+           service->s_port == htons(4343) && service->s_aliases && service->s_aliases[0] &&
+           !strcmp(service->s_aliases[0], "fltest-svc");
+  }
+  struct protoent *protocol = entry;
+  return !strcmp(protocol->p_name, "fltest-protocol") && protocol->p_proto == 14501 &&
+         protocol->p_aliases && protocol->p_aliases[0] &&
+         !strcmp(protocol->p_aliases[0], "fltest-proto");
+}
+
+/* Exported for the Rust integration test as well as the provider-pinned C
+ * executable. Only an isolated child may run this resource-limit probe. */
+int nss_owned_scratch_probe(void *function, int *error, const char *which) {
+  if (!scratch_database(which)) return 110;
+  alarm(20);
+  struct rlimit no_core = {0, 0};
+  if (setrlimit(RLIMIT_CORE, &no_core)) return 110;
+  void *module = dlopen("libnss_fltest.so.2", RTLD_NOW | RTLD_LOCAL);
+  void (*require)(size_t) = module ? dlsym(module, "_nss_fltest_require_owned_scratch") : NULL;
+  unsigned (*calls)(void) = module ? dlsym(module, "_nss_fltest_owned_scratch_calls") : NULL;
+  size_t (*last)(void) = module ? dlsym(module, "_nss_fltest_owned_scratch_last") : NULL;
+  if (!require || !calls || !last) return 110;
+  require(0);
+  if (!scratch_valid(scratch_lookup(function, which), which)) return 111;
+  require(16 * 1024);
+  if (!scratch_valid(scratch_lookup(function, which), which) || calls() < 2 ||
+      last() < 16 * 1024) return 112;
+
+  /* Warm loader, configuration and result storage before constraining new
+   * address space. The provider itself only changes counters and errno. */
+  FILE *statm = fopen("/proc/self/statm", "r");
+  unsigned long pages;
+  if (!statm || fscanf(statm, "%lu", &pages) != 1) return 113;
+  fclose(statm);
+  long page_size = sysconf(_SC_PAGESIZE);
+  struct rlimit saved, limited;
+  if (page_size <= 0 || getrlimit(RLIMIT_AS, &saved)) return 113;
+  limited = saved;
+  limited.rlim_cur = (rlim_t)pages * (rlim_t)page_size + 2 * 1024 * 1024;
+  if (limited.rlim_cur > saved.rlim_cur || setrlimit(RLIMIT_AS, &limited)) return 113;
+  require(16 * 1024 * 1024);
+  *error = 0;
+  void *entry = scratch_lookup(function, which);
+  int lookup_error = *error;
+  /* Restore first, so reporting and result inspection do not need to fit in
+   * the deliberately exhausted address-space allowance. */
+  if (setrlimit(RLIMIT_AS, &saved)) return 114;
+  if (entry || lookup_error != ENOMEM) {
+    fprintf(stderr, "%s: exhausted lookup returned %p, errno=%d\n", which, entry, lookup_error);
+    return 115;
+  }
+  if (calls() < 2 || last() >= 16 * 1024 * 1024) return 116;
+  require(16 * 1024);
+  if (!scratch_valid(scratch_lookup(function, which), which) || !calls() ||
+      last() < 16 * 1024) return 117;
+  require(0);
+  alarm(0);
+  puts("owned scratch growth, ENOMEM and recovery checked");
+  return 0;
+}
+
+static int scratch_probe(int argc, char **argv) {
+  if (argc != 4 || !scratch_database(argv[3])) return 90;
+  int host = !strcmp(argv[2], "host");
+  void *gnu = dlopen("libc.so.6", RTLD_NOW | RTLD_LOCAL);
+  Dl_info info;
+  if (!gnu || !dladdr(dlsym(gnu, "getpwnam"), &info)) return 91;
+  const char *path = host ? info.dli_fname : argv[2];
+  if (!host && same_provider(path, dlsym(gnu, "getpwnam"))) return 91;
+  void *provider = host ? gnu : dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  if (!provider) return 91;
+  void *function = service_symbol(provider, path, argv[3], host);
+  int *(*error)(void) = service_symbol(provider, path, "__errno_location", host);
+  int (*configure)(const char *, const char *) = dlsym(provider, "__nss_configure_lookup");
+  if (!configure || !same_provider(path, (void *)configure) ||
+      configure(scratch_database(argv[3]), "fltest [UNAVAIL=return]")) return 92;
+  return nss_owned_scratch_probe(function, error(), argv[3]);
 }
 
 static void show_service(const char *label, int rc, struct servent *entry) {
@@ -638,6 +762,7 @@ static int configure_probe(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "scratch")) return scratch_probe(argc, argv);
   if (argc > 1 && !strcmp(argv[1], "services")) return service_probe(argc, argv);
   if (argc > 1 && !strcmp(argv[1], "configure")) return configure_probe(argc, argv);
   setvbuf(stdout, NULL, _IOLBF, 0);

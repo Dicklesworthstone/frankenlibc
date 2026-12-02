@@ -1388,6 +1388,160 @@ fn child_test_command(test_name: &str) -> Command {
     command
 }
 
+/// Exercise real provider ERANGE callbacks under an address-space limit. The
+/// C probe restores the limit before the test framework can allocate/report.
+#[test]
+fn owned_module_scratch_returns_enomem_and_recovers() {
+    const TEST: &str = "owned_module_scratch_returns_enomem_and_recovers";
+    const CHILD: &str = "FRANKENLIBC_NSS_SCRATCH_CHILD";
+    const PROVIDER: &str = "FRANKENLIBC_NSS_SCRATCH_PROVIDER";
+    const PROBE: &str = "FRANKENLIBC_NSS_SCRATCH_PROBE";
+    if let Ok(operation) = std::env::var(CHILD) {
+        use frankenlibc_abi::{errno_abi as e, grp_abi as g, pwd_abi as p, resolv_abi as r};
+        unsafe extern "C" {
+            fn __nss_configure_lookup(database: *const c_char, sources: *const c_char) -> c_int;
+            #[link_name = "getservbyname"]
+            fn host_service(name: *const c_char, protocol: *const c_char) -> *mut c_void;
+            #[link_name = "getprotobyname"]
+            fn host_protocol(name: *const c_char) -> *mut c_void;
+        }
+        let host = std::env::var(PROVIDER).unwrap() == "host";
+        let (database, host_function, fl_function): (&CStr, *const (), *const ()) =
+            match operation.as_str() {
+                "getpwnam" => (
+                    c"passwd",
+                    libc::getpwnam as *const (),
+                    p::getpwnam as *const (),
+                ),
+                "getpwuid" => (
+                    c"passwd",
+                    libc::getpwuid as *const (),
+                    p::getpwuid as *const (),
+                ),
+                "getgrnam" => (
+                    c"group",
+                    libc::getgrnam as *const (),
+                    g::getgrnam as *const (),
+                ),
+                "getgrgid" => (
+                    c"group",
+                    libc::getgrgid as *const (),
+                    g::getgrgid as *const (),
+                ),
+                "getspnam" => (
+                    c"shadow",
+                    libc::getspnam as *const (),
+                    p::getspnam as *const (),
+                ),
+                "getservbyname" => (
+                    c"services",
+                    host_service as *const (),
+                    r::getservbyname as *const (),
+                ),
+                "getprotobyname" => (
+                    c"protocols",
+                    host_protocol as *const (),
+                    r::getprotobyname as *const (),
+                ),
+                _ => panic!("unknown scratch lookup {operation}"),
+            };
+        assert_ne!(host_function, fl_function, "providers must be distinct");
+        let configure = if host {
+            __nss_configure_lookup
+        } else {
+            frankenlibc_abi::glibc_internal_abi::__nss_configure_lookup
+        };
+        assert_eq!(
+            unsafe { configure(database.as_ptr(), c"fltest [UNAVAIL=return]".as_ptr()) },
+            0
+        );
+        let error = unsafe {
+            if host {
+                libc::__errno_location()
+            } else {
+                e::__errno_location()
+            }
+        };
+        let library = CString::new(std::env::var(PROBE).unwrap()).unwrap();
+        // SAFETY: the locally compiled fixture exports this exact C signature
+        // and remains loaded until the isolated process exits.
+        let handle = unsafe { libc::dlopen(library.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        assert!(!handle.is_null(), "load resource-limit probe");
+        let symbol = unsafe { libc::dlsym(handle, c"nss_owned_scratch_probe".as_ptr()) };
+        assert!(!symbol.is_null(), "resolve resource-limit probe");
+        let probe: unsafe extern "C" fn(*mut c_void, *mut c_int, *const c_char) -> c_int =
+            unsafe { std::mem::transmute(symbol) };
+        let operation = CString::new(operation).unwrap();
+        let function = if host { host_function } else { fl_function };
+        assert_eq!(
+            unsafe { probe(function.cast_mut().cast(), error, operation.as_ptr()) },
+            0
+        );
+        return;
+    }
+
+    let dir = host_enumeration_scratch("owned-scratch");
+    let module = dir.join("libnss_fltest.so.2");
+    let probe = dir.join("nss_scratch_probe.so");
+    for (source, output) in [
+        ("fixture_nss_module_lib.c", &module),
+        ("fixture_nss_modules.c", &probe),
+    ] {
+        let output = Command::new("cc")
+            .args(["-O2", "-fPIC", "-shared"])
+            .arg(repo_root().join("tests/integration").join(source))
+            .arg("-o")
+            .arg(output)
+            .args(["-ldl", "-pthread"])
+            .output()
+            .expect("compile NSS scratch fixture");
+        assert!(
+            output.status.success(),
+            "{source}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for operation in [
+        "getpwnam",
+        "getpwuid",
+        "getgrnam",
+        "getgrgid",
+        "getspnam",
+        "getservbyname",
+        "getprotobyname",
+    ] {
+        for provider in ["host", "strict", "hardened"] {
+            let mut command = child_test_command(TEST);
+            command
+                .env(CHILD, operation)
+                .env(PROVIDER, provider)
+                .env(PROBE, &probe)
+                // Keep libtest's worker on the main malloc arena, so a large
+                // pre-reserved thread arena cannot evade the address-space cap.
+                .env("MALLOC_ARENA_MAX", "1")
+                .env(
+                    "FRANKENLIBC_MODE",
+                    if provider == "host" {
+                        "strict"
+                    } else {
+                        provider
+                    },
+                )
+                .env("LD_LIBRARY_PATH", &dir)
+                .env_remove("LD_PRELOAD")
+                .env_remove("FLTEST_STATUS")
+                .env_remove("FLTEST_TRACE")
+                .env_remove("FLTEST_ACCOUNT_SCRATCH")
+                .env_remove("FLTEST_ACCOUNT_ERRNO");
+            let output = run_child(command, &format!("{provider} {operation} scratch"));
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains("owned scratch growth, ENOMEM and recovery checked")
+            );
+        }
+    }
+}
+
 /// Exercise the production file selectors and their warmed identity caches.
 /// AT_SECURE is modeled in an isolated process; this does not claim a
 /// privileged kernel-exec test or alter the machine's account databases.

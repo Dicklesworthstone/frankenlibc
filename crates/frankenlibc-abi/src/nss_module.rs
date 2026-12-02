@@ -506,6 +506,19 @@ fn classify(status: c_int, errnop: c_int) -> Raw {
     }
 }
 
+/// Allocate before extending the initialized length so allocation failure can
+/// reach the public lookup as ENOMEM instead of invoking Rust's OOM abort.
+/// Clear the reused prefix too: each callback historically received fresh,
+/// zeroed storage, including after a partially written ERANGE result.
+fn resize_owned_scratch(scratch: &mut Vec<u8>, size: usize) -> Result<(), c_int> {
+    scratch
+        .try_reserve_exact(size.saturating_sub(scratch.len()))
+        .map_err(|_| libc::ENOMEM)?;
+    scratch.fill(0);
+    scratch.resize(size, 0);
+    Ok(())
+}
+
 /// Call `invoke(buf, len, &mut errno)` with a scratch buffer that doubles on
 /// ERANGE, then `convert` the SUCCESS result while the buffer is alive.
 fn with_scratch<T>(
@@ -513,8 +526,11 @@ fn with_scratch<T>(
     mut convert: impl FnMut() -> Option<T>,
 ) -> Answer<T> {
     let mut size = INITIAL_SCRATCH;
+    let mut scratch = Vec::new();
     loop {
-        let mut scratch = vec![0u8; size];
+        if let Err(error) = resize_owned_scratch(&mut scratch, size) {
+            return Answer::Unavailable(error);
+        }
         let mut err: c_int = 0;
         let rc = invoke(
             scratch.as_mut_ptr().cast::<c_char>(),
@@ -1066,8 +1082,11 @@ pub(crate) fn service_entry(
     let mut out = MaybeUninit::<libc::servent>::zeroed();
     let out = out.as_mut_ptr();
     let mut size = INITIAL_SCRATCH;
+    let mut scratch = Vec::new();
     loop {
-        let mut scratch = vec![0u8; size];
+        if let Err(error) = resize_owned_scratch(&mut scratch, size) {
+            return Answer::Unavailable(error);
+        }
         // SAFETY: out and this iteration's scratch buffer are live.
         match unsafe { query.answer(out, scratch.as_mut_ptr().cast(), scratch.len()) } {
             Answer::BufferTooSmall if size < MAX_SCRATCH => size *= 2,
@@ -1666,8 +1685,11 @@ pub(crate) fn protocol_entry(
     };
     let mut out = MaybeUninit::<libc::protoent>::zeroed();
     let mut size = INITIAL_SCRATCH;
+    let mut scratch = Vec::new();
     loop {
-        let mut scratch = vec![0u8; size];
+        if let Err(error) = resize_owned_scratch(&mut scratch, size) {
+            return Answer::Unavailable(error);
+        }
         // SAFETY: the result and complete scratch storage live across the call.
         match unsafe { query.answer(out.as_mut_ptr(), scratch.as_mut_ptr().cast(), size) } {
             Answer::BufferTooSmall if size < MAX_SCRATCH => size *= 2,
