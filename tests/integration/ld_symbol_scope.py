@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import resource
 import shlex
 import struct
 import subprocess
@@ -50,6 +51,94 @@ extern int missing_function(void) __attribute__((weak));
 extern int missing_data __attribute__((weak));
 int read_function(void) { return missing_function ? missing_function() : '0'; }
 int read_data(void) { return &missing_data ? missing_data : '0'; }
+"""
+
+OPTIONAL_TLS = r"""
+#if defined(__x86_64__)
+static long raw(long nr, long a, long b, long c, long d, long e) {
+    register long r10 __asm__("r10") = d, r8 __asm__("r8") = e;
+    long result;
+    __asm__ volatile("syscall" : "=a"(result)
+                     : "0"(nr), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8)
+                     : "rcx", "r11", "memory");
+    return result;
+}
+#define WRITE 1
+#define CLONE 56
+#define EXIT 60
+#define WAIT4 61
+#elif defined(__aarch64__)
+static long raw(long nr, long a, long b, long c, long d, long e) {
+    register long x0 __asm__("x0") = a, x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c, x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e, x8 __asm__("x8") = nr;
+    __asm__ volatile("svc #0" : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "memory");
+    return x0;
+}
+#define WRITE 64
+#define CLONE 220
+#define EXIT 93
+#define WAIT4 260
+#endif
+static void marker(char value) { (void)raw(WRITE, 1, (long)&value, 1, 0, 0); }
+
+#if defined(READER)
+#ifndef REQUIRED
+#define OPTIONAL __attribute__((weak))
+#else
+#define OPTIONAL
+#endif
+extern __thread int optional_tls[4] OPTIONAL;
+unsigned long optional_address(void) { return (unsigned long)optional_tls; }
+unsigned long optional_element(void) { return (unsigned long)(optional_tls + 2); }
+__attribute__((constructor)) static void init(void) { marker('C'); }
+#else
+extern unsigned long optional_address(void), optional_element(void);
+#ifdef DEFINED
+extern unsigned long provider_address(void);
+#endif
+static int check(void) {
+#ifdef DEFINED
+    unsigned long expected = provider_address() + ADDEND;
+#else
+    unsigned long expected = ADDEND;
+#endif
+    return optional_address() == expected && optional_element() == expected + 2 * sizeof(int);
+}
+__attribute__((used)) static int probe(void) {
+    if (!check()) return 81;
+#ifndef DEFINED
+    // A new hardware thread pointer must still produce null (plus addend).
+    // CLONE_VM is absent: the child keeps its own copy of this call stack.
+    static _Alignas(64) unsigned long tcb[32];
+    tcb[0] = (unsigned long)tcb;
+#if defined(__x86_64__)
+    long pid = raw(CLONE, 0x80000 | 17, 0, 0, 0, (long)tcb);
+#else
+    long pid = raw(CLONE, 0x80000 | 17, 0, 0, (long)tcb, 0);
+#endif
+    if (pid < 0) return 82;
+    if (!pid) {
+        int good = __builtin_thread_pointer() == tcb && check();
+        if (good) marker('T');
+        (void)raw(EXIT, good ? 0 : 83, 0, 0, 0, 0);
+        __builtin_unreachable();
+    }
+    int status;
+    long waited;
+    do { waited = raw(WAIT4, pid, (long)&status, 0, 0, 0); } while (waited == -4);
+    if (waited != pid || status != 0) return 84;
+#endif
+    marker('M');
+    return 0;
+}
+#if defined(__x86_64__)
+__asm__(".text\n.global _start\n_start:\ncall probe\nmov %eax,%edi\nmov $60,%eax\nsyscall");
+#elif defined(__aarch64__)
+__asm__(".text\n.global _start\n_start:\nbl probe\nmov x8,#93\nsvc #0");
+#endif
+#endif
 """
 
 PROGRAM = r"""
@@ -183,7 +272,118 @@ def interpreter_pair(template, host, candidate, work):
     return paths
 
 
+def tlsdesc_addend(path, addend):
+    """Exercise the ELF relocation addend, not only C pointer arithmetic."""
+    image = bytearray(path.read_bytes())
+    shoff = struct.unpack_from("<Q", image, 40)[0]
+    stride, count = struct.unpack_from("<HH", image, 58)
+    changed = 0
+    for index in range(count):
+        section = shoff + index * stride
+        if struct.unpack_from("<I", image, section + 4)[0] != 4:  # SHT_RELA
+            continue
+        offset, size = struct.unpack_from("<QQ", image, section + 24)
+        entry_size = struct.unpack_from("<Q", image, section + 56)[0]
+        for entry in range(offset, offset + size, entry_size):
+            kind = struct.unpack_from("<Q", image, entry + 8)[0] & 0xffffffff
+            if kind == (36 if platform.machine() == "x86_64" else 1031):
+                struct.pack_into("<q", image, entry + 16, addend)
+                changed += 1
+    if changed != 1:
+        raise RuntimeError(f"expected one optional TLSDESC, found {changed}")
+    path.write_bytes(image)
+
+
+def optional_tls_cases(work, directory, hash_style, compiler, flags, dynamic,
+                       host, candidate, placeholder, environment, observations, failures):
+    dialect = "gnu2" if platform.machine() == "x86_64" else "desc"
+    tls_flags = ["-ftls-model=global-dynamic", f"-mtls-dialect={dialect}"]
+    for name, defined, required, addend in [
+        ("missing_zero", False, False, 0),
+        ("missing_addend", False, False, 8),
+        ("defined_zero", True, False, 0),
+        ("defined_addend", True, False, 8),
+        ("missing_strong", False, True, 0),
+        ("non_tls_provider", True, False, 0),
+    ]:
+        case = directory / f"optional_tls_{name}"
+        case.mkdir(exist_ok=True)
+        reader = case / "liboptional_reader.so"
+        command(compiler + flags + dynamic + tls_flags + ["-shared", "-DREADER",
+                *(["-DREQUIRED"] if required else []), str(work / "optional_tls.c"),
+                "-Wl,-soname,liboptional_reader.so", "-o", str(reader)], case)
+        tlsdesc_addend(reader, addend)
+        symbols = command(["readelf", "--dyn-syms", "-W", str(reader)], case)
+        relocations = command(["readelf", "-rW", str(reader)], case)
+        (case / "reader.symbols").write_text(symbols)
+        (case / "reader.relocations").write_text(relocations)
+        binding = "GLOBAL" if required else "WEAK"
+        if not re.search(rf"\bTLS\s+{binding}\s+DEFAULT\s+UND\s+optional_tls$", symbols, re.M):
+            raise RuntimeError("optional reader has the wrong TLS symbol contract")
+        if not re.search(r"TLSDESC.*\boptional_tls\b", relocations):
+            raise RuntimeError("optional reader must use TLSDESC")
+        libraries = ["-loptional_reader"]
+        if defined:
+            (case / "provider.c").write_text(
+                "__thread int optional_tls[4] = {11,22,33,44}; "
+                "unsigned long provider_address(void) { return (unsigned long)optional_tls; }\n")
+            command(compiler + flags + dynamic + tls_flags + ["-shared", "provider.c",
+                    "-Wl,-soname,liboptional_provider.so", "-o", "liboptional_provider.so"], case)
+            libraries.append("-loptional_provider")
+        template = case / "template"
+        command(compiler + flags + dynamic + [f"-DADDEND={addend}",
+                *(["-DDEFINED"] if defined else []), "-pie", str(work / "optional_tls.c"),
+                "-Wl,--no-as-needed,--allow-shlib-undefined", f"-Wl,--dynamic-linker,{placeholder}",
+                "-Wl,-rpath,$ORIGIN", f"-L{case}", *libraries, "-o", str(template)], case)
+        needed = command(["readelf", "-dW", str(template)], case)
+        (case / "dynamic.txt").write_text(needed)
+        expected_needed = ["liboptional_reader.so"] + (["liboptional_provider.so"] if defined else [])
+        if re.findall(r"\(NEEDED\).*\[([^\]]+)\]", needed) != expected_needed:
+            raise RuntimeError("optional TLS fixture acquired an unexpected dependency")
+        scoped_environment = environment
+        if name == "non_tls_provider":
+            wrong = case / "wrong"
+            wrong.mkdir(exist_ok=True)
+            (wrong / "provider.c").write_text(
+                "int optional_tls[4] = {11,22,33,44}; "
+                "unsigned long provider_address(void) { return (unsigned long)optional_tls; }\n")
+            command(compiler + flags + dynamic + ["-shared", "provider.c",
+                    "-Wl,-soname,liboptional_provider.so", "-o", "liboptional_provider.so"], wrong)
+            scoped_environment = dict(environment, LD_LIBRARY_PATH=str(wrong))
+        binaries = interpreter_pair(template, host, candidate, case)
+        for engine, executable in binaries.items():
+            result = subprocess.run([str(executable)], cwd=case, env=scoped_environment,
+                                    capture_output=True, text=True, timeout=10)
+            (case / f"{engine}.stdout").write_text(result.stdout)
+            (case / f"{engine}.stderr").write_text(result.stderr)
+            if name == "missing_strong":
+                expected = "reject before constructors"
+                good = result.returncode == 127 and not result.stdout and bool(result.stderr)
+            elif name == "non_tls_provider":
+                # An incompatible TLS/data provider is not a valid-program
+                # parity case. GNU's observable failure is retained; candidate
+                # must reject it during relocation, before any constructor.
+                expected = "reject incompatible provider before constructors"
+                good = (result.returncode == 127 and not result.stdout and "non-TLS" in result.stderr
+                        if engine == "candidate" else result.returncode != 0)
+            else:
+                expected = "CM" if defined else "CTM"
+                good = result.returncode == 0 and result.stdout == expected and not result.stderr
+            record = {"hash": hash_style, "case": f"optional_tls/{name}", "engine": engine,
+                      "status": result.returncode, "stdout": result.stdout,
+                      "stderr": result.stderr, "expected": expected}
+            observations.append(record)
+            print(f"{'PASS' if good else 'FAIL'} {hash_style}/optional_tls/{name}/{engine}: "
+                  f"status={result.returncode} stdout={result.stdout!r}")
+            if not good:
+                failures.append(record)
+
+
 def main():
+    # The malformed TLS/data provider can crash GNU's interpreter. Preserve
+    # its signal/status evidence without producing a potentially large core.
+    _, core_hard_limit = resource.getrlimit(resource.RLIMIT_CORE)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, core_hard_limit))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--work-dir", type=Path)
@@ -210,6 +410,7 @@ def main():
     (work / "protected.c").write_text(PROTECTED_PROVIDER)
     (work / "external.c").write_text(PROTECTED_READER)
     (work / "protected_program.c").write_text(PROTECTED_PROGRAM)
+    (work / "optional_tls.c").write_text(OPTIONAL_TLS)
     environment = {key: value for key, value in os.environ.items() if not key.startswith("LD_")}
     placeholder = "/" + "x" * max(511, len(os.fsencode(host)), len(os.fsencode(candidate)))
     observations = []
@@ -347,6 +548,8 @@ def main():
                           f"status={result.returncode} stdout={result.stdout!r}")
                     if not good:
                         failures.append(record)
+        optional_tls_cases(work, directory, hash_style, compiler, flags, dynamic,
+                           host, candidate, placeholder, environment, observations, failures)
     (work / "results.json").write_text(json.dumps(observations, indent=2) + "\n")
     print(f"Retained artifacts: {work}")
     return 1 if failures else 0

@@ -201,6 +201,7 @@ const STB_WEAK: u8 = 2;
 const STV_INTERNAL: u8 = 1;
 const STV_HIDDEN: u8 = 2;
 const STV_PROTECTED: u8 = 3;
+const STT_TLS: u8 = 6;
 const STT_GNU_IFUNC: u8 = 10;
 const SHN_UNDEF: u16 = 0;
 const SHN_ABS: u16 = 0xfff1;
@@ -631,6 +632,28 @@ unsafe extern "C" fn tlsdesc_static_resolver() {
 #[unsafe(naked)]
 unsafe extern "C" fn tlsdesc_static_resolver() {
     naked_asm!("ldr x0, [x0, #8]", "ret");
+}
+
+// An unresolved weak TLSDESC denotes the relocation addend itself. The caller
+// adds its thread pointer to the returned offset, so compute the inverse for
+// EACH calling thread instead of capturing the initial thread's address.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn tlsdesc_undefined_weak_resolver() {
+    naked_asm!("mov rax, [rax + 8]", "sub rax, fs:[0]", "ret");
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn tlsdesc_undefined_weak_resolver() {
+    naked_asm!(
+        "str x1, [sp, #-16]!",
+        "mrs x1, tpidr_el0",
+        "ldr x0, [x0, #8]",
+        "sub x0, x0, x1",
+        "ldr x1, [sp], #16",
+        "ret",
+    );
 }
 
 /// Resolve a traditional general/local-dynamic TLS index against the calling
@@ -1831,6 +1854,52 @@ unsafe fn symbolic_address(
     )
 }
 
+/// Resolve a TLS relocation using the same visibility, version and scope
+/// rules as ordinary references. None means an absent WEAK definition, never
+/// a lookup error or a same-named non-TLS definition.
+unsafe fn tls_definition(
+    objs: &[LoadedObj],
+    count: usize,
+    obj_idx: usize,
+    sym_idx: usize,
+) -> Option<(usize, isize)> {
+    if sym_idx == 0 {
+        return Some((obj_idx, 0));
+    }
+    let obj = &objs[obj_idx];
+    if obj.symtab.is_null() || obj.strtab.is_null() {
+        fail(b"TLS relocation has no symbol table");
+    }
+    let reference = *obj.symtab.add(sym_idx);
+    if reference.st_info & 0xf != STT_TLS {
+        fail(b"TLS relocation has a non-TLS reference");
+    }
+    let (index, definition) = if reference.binds_locally() {
+        (obj_idx, reference)
+    } else {
+        let name_ptr = obj.strtab.add(reference.st_name as usize);
+        let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
+        if let Some(found) =
+            lookup_global_with_obj(objs, count, name, false, obj.versions.request(sym_idx))
+        {
+            found
+        } else if reference.st_shndx != SHN_UNDEF {
+            (obj_idx, reference)
+        } else if reference.st_info >> 4 == STB_WEAK {
+            return None;
+        } else {
+            fail(b"unresolved TLS symbol");
+        }
+    };
+    if definition.st_info & 0xf != STT_TLS {
+        fail(b"TLS relocation resolved to a non-TLS symbol");
+    }
+    if objs[index].tls_modid == 0 {
+        fail(b"TLS definition has no static TLS module");
+    }
+    Some((index, definition.st_value as isize))
+}
+
 unsafe fn apply_rela_table(
     objs: &[LoadedObj],
     count: usize,
@@ -1859,61 +1928,28 @@ unsafe fn apply_rela_table(
                 *(target as *mut usize) =
                     (obj.base as isize).wrapping_add(rel.r_addend as isize) as usize;
             } else if rtype == arch_reloc::R_DTPMOD64 || rtype == arch_reloc::R_DTPOFF64 {
-                let (def_modid, sym_val) = if sym_idx != 0 && !obj.symtab.is_null() {
-                    let sym = *obj.symtab.add(sym_idx);
-                    if sym.binds_locally() {
-                        (obj.tls_modid, sym.st_value as isize)
-                    } else {
-                        let name_ptr = obj.strtab.add(sym.st_name as usize);
-                        let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
-                        if let Some((def_idx, definition)) = lookup_global_with_obj(
-                            objs,
-                            count,
-                            name,
-                            false,
-                            obj.versions.request(sym_idx),
-                        ) {
-                            (objs[def_idx].tls_modid, definition.st_value as isize)
-                        } else if sym.st_shndx != SHN_UNDEF {
-                            (obj.tls_modid, sym.st_value as isize)
-                        } else {
-                            fail(b"unresolved DTP TLS symbol");
-                        }
-                    }
-                } else {
-                    (obj.tls_modid, 0)
+                let Some((def_idx, sym_val)) = tls_definition(objs, count, obj_idx, sym_idx) else {
+                    fail(b"unresolved DTP TLS symbol");
                 };
                 if rtype == arch_reloc::R_DTPMOD64 {
-                    *(target as *mut usize) = def_modid;
+                    *(target as *mut usize) = objs[def_idx].tls_modid;
                 } else {
                     *(target as *mut usize) = sym_val.wrapping_add(rel.r_addend as isize) as usize;
                 }
             } else if rtype == arch_reloc::R_TPOFF64 || rtype == arch_reloc::R_TLSDESC {
-                let (def_tp_off, sym_val) = if sym_idx != 0 && !obj.symtab.is_null() {
-                    let sym = *obj.symtab.add(sym_idx);
-                    if sym.binds_locally() {
-                        (obj.tls_tp_offset, sym.st_value as isize)
-                    } else {
-                        let name_ptr = obj.strtab.add(sym.st_name as usize);
-                        let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
-                        if let Some((def_idx, definition)) = lookup_global_with_obj(
-                            objs,
-                            count,
-                            name,
-                            false,
-                            obj.versions.request(sym_idx),
-                        ) {
-                            (objs[def_idx].tls_tp_offset, definition.st_value as isize)
-                        } else if sym.st_shndx != SHN_UNDEF {
-                            (obj.tls_tp_offset, sym.st_value as isize)
-                        } else {
-                            fail(b"unresolved TLS symbol");
-                        }
-                    }
-                } else {
-                    (obj.tls_tp_offset, 0)
+                let definition = tls_definition(objs, count, obj_idx, sym_idx);
+                if definition.is_none() && rtype == arch_reloc::R_TLSDESC {
+                    let slot = target as *mut usize;
+                    *slot = tlsdesc_undefined_weak_resolver as *const () as usize;
+                    *slot.add(1) = rel.r_addend as usize;
+                    i += 1;
+                    continue;
+                }
+                let Some((def_idx, sym_val)) = definition else {
+                    fail(b"unresolved TLS symbol");
                 };
-                let tpoff = def_tp_off
+                let tpoff = objs[def_idx]
+                    .tls_tp_offset
                     .wrapping_add(sym_val)
                     .wrapping_add(rel.r_addend as isize);
                 if rtype == arch_reloc::R_TPOFF64 {
