@@ -98,9 +98,40 @@ extern unsigned long optional_address(void), optional_element(void);
 #ifdef DEFINED
 extern unsigned long provider_address(void);
 #endif
+#ifdef MODULE_ANCHOR
+__thread char optional_anchor[64] = {7};
+#endif
+#if !defined(DEFINED) && !defined(MODULE_ANCHOR)
+static unsigned long current_thread_pointer(void) {
+    unsigned long tp;
+#if defined(__x86_64__)
+    __asm__ volatile("mov %%fs:0,%0" : "=r"(tp));
+#else
+    __asm__ volatile("mrs %0,tpidr_el0" : "=r"(tp));
+#endif
+    return tp;
+}
+#endif
+#if defined(TRADITIONAL_GD) && !defined(DEFINED) && !defined(MODULE_ANCHOR)
+static unsigned long *thread_dtv(void) {
+#if defined(__x86_64__)
+    unsigned long *dtv;
+    __asm__ volatile("mov %%fs:8,%0" : "=r"(dtv));
+    return dtv;
+#else
+    return *(unsigned long **)current_thread_pointer();
+#endif
+}
+#endif
 static int check(void) {
 #ifdef DEFINED
     unsigned long expected = provider_address() + ADDEND;
+#elif defined(INITIAL_EXEC)
+    unsigned long expected = current_thread_pointer() + INITIAL_WORD;
+#elif defined(MODULE_ANCHOR)
+    unsigned long expected = (unsigned long)optional_anchor + INITIAL_WORD;
+#elif defined(TRADITIONAL_GD)
+    unsigned long expected = thread_dtv()[0] + INITIAL_WORD;
 #else
     unsigned long expected = ADDEND;
 #endif
@@ -108,11 +139,23 @@ static int check(void) {
 }
 __attribute__((used)) static int probe(void) {
     if (!check()) return 81;
-#ifndef DEFINED
-    // A new hardware thread pointer must still produce null (plus addend).
+#if !defined(DEFINED) && !defined(MODULE_ANCHOR)
+    // Use a new hardware thread pointer and, for traditional GD, a distinct
+    // DTV with the current generation. Compare addresses without dereferencing
+    // absent weak TLS: IE, traditional GD and TLSDESC have different results.
     // CLONE_VM is absent: the child keeps its own copy of this call stack.
     static _Alignas(64) unsigned long tcb[32];
     tcb[0] = (unsigned long)tcb;
+#ifdef TRADITIONAL_GD
+    static _Alignas(64) unsigned long dtv[4];
+    dtv[0] = thread_dtv()[0];
+    dtv[1] = thread_dtv()[1];
+#if defined(__x86_64__)
+    tcb[1] = (unsigned long)dtv;
+#else
+    tcb[0] = (unsigned long)dtv;
+#endif
+#endif
 #if defined(__x86_64__)
     long pid = raw(CLONE, 0x80000 | 17, 0, 0, 0, (long)tcb);
 #else
@@ -120,7 +163,10 @@ __attribute__((used)) static int probe(void) {
 #endif
     if (pid < 0) return 82;
     if (!pid) {
-        int good = __builtin_thread_pointer() == tcb && check();
+        int good = current_thread_pointer() == (unsigned long)tcb && check();
+#ifdef TRADITIONAL_GD
+        good = good && thread_dtv() == dtv;
+#endif
         if (good) marker('T');
         (void)raw(EXIT, good ? 0 : 83, 0, 0, 0, 0);
         __builtin_unreachable();
@@ -272,8 +318,8 @@ def interpreter_pair(template, host, candidate, work):
     return paths
 
 
-def tlsdesc_addend(path, addend):
-    """Exercise the ELF relocation addend, not only C pointer arithmetic."""
+def tls_relocation_inputs(path, kind, addend, initial_word=None):
+    """Set the ELF addend and, optionally, the original GOT destination word."""
     image = bytearray(path.read_bytes())
     shoff = struct.unpack_from("<Q", image, 40)[0]
     stride, count = struct.unpack_from("<HH", image, 58)
@@ -285,62 +331,118 @@ def tlsdesc_addend(path, addend):
         offset, size = struct.unpack_from("<QQ", image, section + 24)
         entry_size = struct.unpack_from("<Q", image, section + 56)[0]
         for entry in range(offset, offset + size, entry_size):
-            kind = struct.unpack_from("<Q", image, entry + 8)[0] & 0xffffffff
-            if kind == (36 if platform.machine() == "x86_64" else 1031):
+            relocation_kind = struct.unpack_from("<Q", image, entry + 8)[0] & 0xffffffff
+            if relocation_kind == kind:
                 struct.pack_into("<q", image, entry + 16, addend)
+                if initial_word is not None:
+                    target = struct.unpack_from("<Q", image, entry)[0]
+                    phoff = struct.unpack_from("<Q", image, 32)[0]
+                    phstride, phcount = struct.unpack_from("<HH", image, 54)
+                    found = False
+                    for phindex in range(phcount):
+                        header = phoff + phindex * phstride
+                        if struct.unpack_from("<I", image, header)[0] != 1:  # PT_LOAD
+                            continue
+                        file_offset, vaddr = struct.unpack_from("<QQ", image, header + 8)
+                        filesz = struct.unpack_from("<Q", image, header + 32)[0]
+                        if vaddr <= target and target + 8 <= vaddr + filesz:
+                            struct.pack_into("<Q", image, file_offset + target - vaddr, initial_word)
+                            found = True
+                            break
+                    if not found:
+                        raise RuntimeError("TLS relocation destination is not file backed")
                 changed += 1
     if changed != 1:
-        raise RuntimeError(f"expected one optional TLSDESC, found {changed}")
+        raise RuntimeError(f"expected one optional TLS relocation {kind}, found {changed}")
     path.write_bytes(image)
 
 
 def optional_tls_cases(work, directory, hash_style, compiler, flags, dynamic,
-                       host, candidate, placeholder, environment, observations, failures):
-    dialect = "gnu2" if platform.machine() == "x86_64" else "desc"
-    tls_flags = ["-ftls-model=global-dynamic", f"-mtls-dialect={dialect}"]
-    for name, defined, required, addend in [
-        ("missing_zero", False, False, 0),
-        ("missing_addend", False, False, 8),
-        ("defined_zero", True, False, 0),
-        ("defined_addend", True, False, 8),
-        ("missing_strong", False, True, 0),
-        ("non_tls_provider", True, False, 0),
-    ]:
-        case = directory / f"optional_tls_{name}"
+                       host, candidate, placeholder, environment, observations, failures, model):
+    x86 = platform.machine() == "x86_64"
+    if model == "initial_exec":
+        tls_flags = ["-ftls-model=initial-exec"]
+        definitions = ["-DINITIAL_EXEC"]
+        offset_kind = 18 if x86 else 1030
+        relocation_types = ["(?:TPOFF64|TLS_TPREL(?:64)?)"]
+    elif model == "traditional_gd":
+        dialect = "gnu" if x86 else "trad"
+        tls_flags = ["-ftls-model=global-dynamic", f"-mtls-dialect={dialect}"]
+        definitions = ["-DTRADITIONAL_GD"]
+        offset_kind = 17 if x86 else 1029
+        relocation_types = ["(?:DTPMOD64|TLS_DTPMOD(?:64)?)", "(?:DTPOFF64|TLS_DTPREL(?:64)?)"]
+    else:
+        dialect = "gnu2" if x86 else "desc"
+        tls_flags = ["-ftls-model=global-dynamic", f"-mtls-dialect={dialect}"]
+        definitions = []
+        offset_kind = 36 if x86 else 1031
+        relocation_types = ["TLSDESC"]
+    prefix = "optional_tls" if model == "tlsdesc" else f"optional_tls_{model}"
+    cases = [
+        ("missing_zero", False, False, 0, 0, 0),
+        ("missing_addend", False, False, 8, 0, 0),
+        ("defined_zero", True, False, 0, 0, 0),
+        ("defined_addend", True, False, 8, 0, 0),
+        ("missing_strong", False, True, 0, 0, 0),
+        ("non_tls_provider", True, False, 0, 0, 0),
+    ]
+    if model != "tlsdesc":
+        cases.append(("missing_initial_word", False, False, 8, 24, 0))
+    if model == "traditional_gd":
+        cases.append(("missing_module_word", False, False, 8, 24, 1))
+    for name, defined, required, addend, initial_word, initial_module in cases:
+        case = directory / f"{prefix}_{name}"
         case.mkdir(exist_ok=True)
-        reader = case / "liboptional_reader.so"
-        command(compiler + flags + dynamic + tls_flags + ["-shared", "-DREADER",
-                *(["-DREQUIRED"] if required else []), str(work / "optional_tls.c"),
-                "-Wl,-soname,liboptional_reader.so", "-o", str(reader)], case)
-        tlsdesc_addend(reader, addend)
-        symbols = command(["readelf", "--dyn-syms", "-W", str(reader)], case)
-        relocations = command(["readelf", "-rW", str(reader)], case)
-        (case / "reader.symbols").write_text(symbols)
-        (case / "reader.relocations").write_text(relocations)
-        binding = "GLOBAL" if required else "WEAK"
-        if not re.search(rf"\bTLS\s+{binding}\s+DEFAULT\s+UND\s+optional_tls$", symbols, re.M):
-            raise RuntimeError("optional reader has the wrong TLS symbol contract")
-        if not re.search(r"TLSDESC.*\boptional_tls\b", relocations):
-            raise RuntimeError("optional reader must use TLSDESC")
+        readers = {}
+        for engine, interpreter in [("gnu", host), ("candidate", candidate)]:
+            # Traditional GD calls the actual interpreter's __tls_get_addr.
+            # As in the protected-GD cases, only this dependency differs.
+            reader_dir = case / f"{engine}_reader" if model == "traditional_gd" else case
+            readers[engine] = reader_dir
+            if engine == "candidate" and model != "traditional_gd":
+                continue
+            reader_dir.mkdir(exist_ok=True)
+            reader = reader_dir / "liboptional_reader.so"
+            resolver = [str(interpreter)] if model == "traditional_gd" else []
+            command(compiler + flags + dynamic + tls_flags + ["-shared", "-DREADER",
+                    *(["-DREQUIRED"] if required else []), str(work / "optional_tls.c"),
+                    *resolver, "-Wl,-soname,liboptional_reader.so", "-o", str(reader)], reader_dir)
+            tls_relocation_inputs(reader, offset_kind, addend,
+                                  initial_word if model != "tlsdesc" else None)
+            if model == "traditional_gd":
+                tls_relocation_inputs(reader, 16 if x86 else 1028, addend, initial_module)
+            symbols = command(["readelf", "--dyn-syms", "-W", str(reader)], reader_dir)
+            relocations = command(["readelf", "-rW", str(reader)], reader_dir)
+            (reader_dir / "reader.symbols").write_text(symbols)
+            (reader_dir / "reader.relocations").write_text(relocations)
+            binding = "GLOBAL" if required else "WEAK"
+            if not re.search(rf"\bTLS\s+{binding}\s+DEFAULT\s+UND\s+optional_tls$", symbols, re.M):
+                raise RuntimeError("optional reader has the wrong TLS symbol contract")
+            for relocation in relocation_types:
+                if not re.search(rf"{relocation}.*\boptional_tls\b", relocations):
+                    raise RuntimeError(f"optional reader must use {relocation}")
         libraries = ["-loptional_reader"]
         if defined:
             (case / "provider.c").write_text(
                 "__thread int optional_tls[4] = {11,22,33,44}; "
                 "unsigned long provider_address(void) { return (unsigned long)optional_tls; }\n")
-            command(compiler + flags + dynamic + tls_flags + ["-shared", "provider.c",
+            provider_flags = tls_flags if model == "tlsdesc" else []
+            command(compiler + flags + dynamic + provider_flags + ["-shared", "provider.c",
                     "-Wl,-soname,liboptional_provider.so", "-o", "liboptional_provider.so"], case)
             libraries.append("-loptional_provider")
         template = case / "template"
-        command(compiler + flags + dynamic + [f"-DADDEND={addend}",
+        command(compiler + flags + dynamic + definitions + [f"-DADDEND={addend}",
+                f"-DINITIAL_WORD={initial_word}", *(["-DMODULE_ANCHOR"] if initial_module else []),
                 *(["-DDEFINED"] if defined else []), "-pie", str(work / "optional_tls.c"),
                 "-Wl,--no-as-needed,--allow-shlib-undefined", f"-Wl,--dynamic-linker,{placeholder}",
-                "-Wl,-rpath,$ORIGIN", f"-L{case}", *libraries, "-o", str(template)], case)
+                "-Wl,-rpath,$ORIGIN", f"-L{readers['gnu']}", f"-L{case}",
+                *libraries, "-o", str(template)], case)
         needed = command(["readelf", "-dW", str(template)], case)
         (case / "dynamic.txt").write_text(needed)
         expected_needed = ["liboptional_reader.so"] + (["liboptional_provider.so"] if defined else [])
         if re.findall(r"\(NEEDED\).*\[([^\]]+)\]", needed) != expected_needed:
             raise RuntimeError("optional TLS fixture acquired an unexpected dependency")
-        scoped_environment = environment
+        wrong = None
         if name == "non_tls_provider":
             wrong = case / "wrong"
             wrong.mkdir(exist_ok=True)
@@ -349,9 +451,13 @@ def optional_tls_cases(work, directory, hash_style, compiler, flags, dynamic,
                 "unsigned long provider_address(void) { return (unsigned long)optional_tls; }\n")
             command(compiler + flags + dynamic + ["-shared", "provider.c",
                     "-Wl,-soname,liboptional_provider.so", "-o", "liboptional_provider.so"], wrong)
-            scoped_environment = dict(environment, LD_LIBRARY_PATH=str(wrong))
         binaries = interpreter_pair(template, host, candidate, case)
         for engine, executable in binaries.items():
+            search = ([str(readers[engine])] if model == "traditional_gd" else [])
+            if wrong is not None:
+                search.append(str(wrong))
+            scoped_environment = (dict(environment, LD_LIBRARY_PATH=os.pathsep.join(search))
+                                  if search else environment)
             result = subprocess.run([str(executable)], cwd=case, env=scoped_environment,
                                     capture_output=True, text=True, timeout=10)
             (case / f"{engine}.stdout").write_text(result.stdout)
@@ -367,13 +473,13 @@ def optional_tls_cases(work, directory, hash_style, compiler, flags, dynamic,
                 good = (result.returncode == 127 and not result.stdout and "non-TLS" in result.stderr
                         if engine == "candidate" else result.returncode != 0)
             else:
-                expected = "CM" if defined else "CTM"
+                expected = "CM" if defined or initial_module else "CTM"
                 good = result.returncode == 0 and result.stdout == expected and not result.stderr
-            record = {"hash": hash_style, "case": f"optional_tls/{name}", "engine": engine,
+            record = {"hash": hash_style, "case": f"{prefix}/{name}", "engine": engine,
                       "status": result.returncode, "stdout": result.stdout,
                       "stderr": result.stderr, "expected": expected}
             observations.append(record)
-            print(f"{'PASS' if good else 'FAIL'} {hash_style}/optional_tls/{name}/{engine}: "
+            print(f"{'PASS' if good else 'FAIL'} {hash_style}/{prefix}/{name}/{engine}: "
                   f"status={result.returncode} stdout={result.stdout!r}")
             if not good:
                 failures.append(record)
@@ -548,8 +654,9 @@ def main():
                           f"status={result.returncode} stdout={result.stdout!r}")
                     if not good:
                         failures.append(record)
-        optional_tls_cases(work, directory, hash_style, compiler, flags, dynamic,
-                           host, candidate, placeholder, environment, observations, failures)
+        for model in ("tlsdesc", "initial_exec", "traditional_gd"):
+            optional_tls_cases(work, directory, hash_style, compiler, flags, dynamic,
+                               host, candidate, placeholder, environment, observations, failures, model)
     (work / "results.json").write_text(json.dumps(observations, indent=2) + "\n")
     print(f"Retained artifacts: {work}")
     return 1 if failures else 0

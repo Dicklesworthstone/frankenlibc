@@ -674,7 +674,16 @@ pub unsafe extern "C" fn __tls_get_addr(index: *const [usize; 2]) -> *mut u8 {
     #[cfg(target_arch = "aarch64")]
     core::arch::asm!("mrs {0}, tpidr_el0", "ldr {0}, [{0}]", out(reg) dtv,
                      options(nostack, readonly, preserves_flags));
-    if dtv.is_null() || module == 0 || module > *dtv.add(1) {
+    if dtv.is_null() {
+        return core::ptr::null_mut();
+    }
+    // An absent weak GD reference leaves its module word at zero. GNU's
+    // traditional resolver treats that as DTV slot zero, whose value is the
+    // calling thread's generation counter, rather than TLSDESC's null address.
+    if module == 0 {
+        return (*dtv).wrapping_add(offset) as *mut u8;
+    }
+    if module > *dtv.add(1) {
         return core::ptr::null_mut();
     }
     let block = *dtv.add(2 * module);
@@ -1923,13 +1932,16 @@ unsafe fn apply_rela_table(
         let target = obj.base.wrapping_add(rel.r_offset as usize);
 
         if matches!(phase, RelocationPhase::RelativeAndTls) {
-            // Phase 0: RELATIVE, TPOFF64, TLSDESC
+            // Phase 0: RELATIVE and the static/dynamic TLS relocation forms.
             if rtype == arch_reloc::R_RELATIVE {
                 *(target as *mut usize) =
                     (obj.base as isize).wrapping_add(rel.r_addend as isize) as usize;
             } else if rtype == arch_reloc::R_DTPMOD64 || rtype == arch_reloc::R_DTPOFF64 {
                 let Some((def_idx, sym_val)) = tls_definition(objs, count, obj_idx, sym_idx) else {
-                    fail(b"unresolved DTP TLS symbol");
+                    // GNU leaves both original GOT words untouched for an
+                    // absent weak definition, including nonzero stored words.
+                    i += 1;
+                    continue;
                 };
                 if rtype == arch_reloc::R_DTPMOD64 {
                     *(target as *mut usize) = objs[def_idx].tls_modid;
@@ -1946,7 +1958,10 @@ unsafe fn apply_rela_table(
                     continue;
                 }
                 let Some((def_idx, sym_val)) = definition else {
-                    fail(b"unresolved TLS symbol");
+                    // Weak initial-exec references preserve their stored TP
+                    // offset. Unlike TLSDESC, no null-address fixup applies.
+                    i += 1;
+                    continue;
                 };
                 let tpoff = objs[def_idx]
                     .tls_tp_offset
