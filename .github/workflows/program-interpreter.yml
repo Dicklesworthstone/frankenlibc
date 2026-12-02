@@ -22,6 +22,7 @@ on:
       - 'tests/integration/ld_debug_map.sh'
       - 'tests/integration/ld_startup_map.sh'
       - 'tests/integration/ld_symbol_scope.py'
+      - 'tests/integration/ld_preload.py'
       - '.github/workflows/program-interpreter.yml'
   workflow_dispatch:
 
@@ -56,6 +57,7 @@ jobs:
           {
             python3 scripts/check_program_interpreter_search.py --interpreter "$loader" --output target/interpreter-evidence/search
             python3 tests/integration/ld_symbol_scope.py "$loader" --work-dir target/interpreter-evidence/symbol-scope
+            python3 tests/integration/ld_preload.py "$loader" --work-dir target/interpreter-evidence/preload --secure-auxv
             python3 tools/ld_frankenlibc/tests/lifecycle.py "$loader"
             bash scripts/check_interp_tls_init.sh "$loader"
             bash tests/integration/ld_ifunc.sh "$loader"

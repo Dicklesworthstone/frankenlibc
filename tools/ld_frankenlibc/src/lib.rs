@@ -471,6 +471,7 @@ mod sysnr {
     pub const WRITE: usize = 1;
     pub const CLOSE: usize = 3;
     pub const FSTAT: usize = 5;
+    pub const LSEEK: usize = 8;
     pub const MMAP: usize = 9;
     pub const MPROTECT: usize = 10;
     pub const MUNMAP: usize = 11;
@@ -485,6 +486,7 @@ mod sysnr {
     pub const OPENAT: usize = 56;
     pub const CLOSE: usize = 57;
     pub const FSTAT: usize = 80;
+    pub const LSEEK: usize = 62;
     pub const READ: usize = 63;
     pub const WRITE: usize = 64;
     pub const READLINKAT: usize = 78;
@@ -934,7 +936,7 @@ impl LoadedObj {
         ]
     }
 
-    // The NEEDED or SONAME string is in an object mapped for the entire process.
+    // ELF names and the initial LD_PRELOAD tokens outlive startup discovery.
     unsafe fn set_name(&mut self, name: &[u8]) {
         self.needed_name = name.as_ptr();
         self.name_len = name.len();
@@ -949,7 +951,7 @@ impl LoadedObj {
     }
 
     fn matches_name(&self, name: &[u8]) -> bool {
-        // set_name accepts only process-lifetime ELF strings.
+        // Startup discovery retains ELF strings or the initial environment.
         unsafe {
             (!self.needed_name.is_null()
                 && core::slice::from_raw_parts(self.needed_name, self.name_len) == name)
@@ -1421,6 +1423,150 @@ unsafe fn open_needed(
         false,
         secure,
     )
+}
+
+struct StartupSearch<'a> {
+    interpreter: &'a LoadedObj,
+    interpreter_path: &'a [u8],
+    library_path: &'a [u8],
+    page_size: usize,
+    secure: bool,
+}
+
+/// Reject ordinary invalid preload inputs before the fatal DSO mapper, then
+/// rewind the same descriptor. Malformed load segments remain mapper errors.
+unsafe fn check_preload_header(fd: isize) -> Result<(), &'static [u8]> {
+    let mut storage = [0u64; 512];
+    let bytes = core::slice::from_raw_parts_mut(
+        storage.as_mut_ptr().cast::<u8>(),
+        core::mem::size_of_val(&storage),
+    );
+    let header_size = core::mem::size_of::<Elf64Ehdr>();
+    if !sys_read_all(fd, bytes.as_mut_ptr(), header_size) {
+        return Err(b"short ELF header");
+    }
+    let header = *(bytes.as_ptr().cast::<Elf64Ehdr>());
+    let machine = if cfg!(target_arch = "x86_64") {
+        62
+    } else {
+        183
+    };
+    if &header.e_ident[..4] != b"\x7fELF"
+        || header.e_ident[4] != 2 // ELFCLASS64
+        || header.e_ident[5] != 1 // ELFDATA2LSB
+        || header.e_ident[6] != 1
+        || header.e_version != 1
+        || header.e_machine != machine
+        || header.e_type != 3 // ET_DYN
+        || header.e_ehsize as usize != header_size
+    {
+        return Err(b"incompatible ELF header");
+    }
+    let phoff = header.e_phoff as usize;
+    let ph_end = phoff
+        .checked_add(usize::from(header.e_phnum) * usize::from(header.e_phentsize))
+        .filter(|&end| {
+            phoff >= header_size
+                && phoff.is_multiple_of(core::mem::align_of::<Elf64Phdr>())
+                && end <= bytes.len()
+        });
+    let Some(ph_end) = ph_end else {
+        return Err(b"invalid ELF program headers");
+    };
+    if header.e_phnum == 0
+        || header.e_phentsize as usize != core::mem::size_of::<Elf64Phdr>()
+        || !sys_read_all(
+            fd,
+            bytes.as_mut_ptr().add(header_size),
+            ph_end - header_size,
+        )
+    {
+        return Err(b"invalid ELF program headers");
+    }
+    if syscall3(sysnr::LSEEK, fd as usize, 0, 0) != 0 {
+        return Err(b"cannot rewind shared object");
+    }
+    Ok(())
+}
+
+/// Insert one startup object using the same search and identity rules for
+/// preload roots and DT_NEEDED edges. Only preload admission errors recover.
+unsafe fn load_startup_object(
+    name: &[u8],
+    storage: *mut LoadedObj,
+    count: &mut usize,
+    paths: &mut [SearchPath],
+    requester: usize,
+    search: &StartupSearch<'_>,
+    preload: bool,
+) -> Result<usize, &'static [u8]> {
+    let objs = core::slice::from_raw_parts(storage, *count);
+    let interpreter = search.interpreter;
+    let basename = search
+        .interpreter_path
+        .rsplit(|&b| b == b'/')
+        .next()
+        .unwrap_or_default();
+    let needs_interpreter = interpreter.active
+        && !name.is_empty()
+        && (name == search.interpreter_path
+            || name == basename
+            || (!name.contains(&b'/') && interpreter.matches_name(name)));
+    if let Some(index) = (1..*count).find(|&index| {
+        (needs_interpreter && objs[index].base == interpreter.base)
+            || (!name.contains(&b'/') && !name.contains(&b'$') && objs[index].matches_name(name))
+    }) {
+        return Ok(index);
+    }
+    if needs_interpreter {
+        if *count >= MAX_OBJECTS {
+            fail(b"too many startup shared objects");
+        }
+        let index = *count;
+        storage.add(index).write(*interpreter);
+        (*storage.add(index)).set_name(name);
+        *count += 1;
+        return Ok(index);
+    }
+    let mut path = SearchPath {
+        bytes: [0; MAX_PATH_BUF],
+        len: 0,
+    };
+    let Some(fd) = open_needed(
+        name,
+        objs,
+        paths,
+        requester,
+        search.library_path,
+        search.secure,
+        &mut path,
+    ) else {
+        return Err(b"cannot open shared object");
+    };
+    let identity = file_identity(fd);
+    if let Some(index) = objs
+        .iter()
+        .position(|obj| identity.is_some() && obj.identity == identity)
+    {
+        sys_close(fd);
+        return Ok(index);
+    }
+    if preload && let Err(error) = check_preload_header(fd) {
+        sys_close(fd);
+        return Err(error);
+    }
+    if *count >= MAX_OBJECTS {
+        fail(b"too many startup shared objects");
+    }
+    let mut mapped = map_dso_from_fd(fd, search.page_size, name);
+    sys_close(fd);
+    mapped.parent = requester;
+    mapped.identity = identity;
+    let index = *count;
+    storage.add(index).write(mapped);
+    paths[index] = path;
+    *count += 1;
+    Ok(index)
 }
 
 // The kernel has already mapped and bootstrapped PT_INTERP. When a DSO links
@@ -2098,35 +2244,43 @@ unsafe extern "C" fn run_finalizers() {
     }
 }
 
-/// Visit each object once. A dependency reached through two paths must finish
-/// before either dependent, even when the main program requested it directly.
+/// Visit dependencies before their users, keeping unrelated objects in reverse
+/// mapping order. Every mapped object is a root, including standalone preloads.
 unsafe fn initialization_order(objs: &[LoadedObj], order: &mut [u8; MAX_OBJECTS]) -> usize {
-    // Mark on entry to break cycles. Each frame remembers which dependency
-    // to visit next, in reverse NEEDED order as in the recursive traversal.
+    // Mark on entry to break cycles. A frame's cursor follows its original
+    // DT_NEEDED order, including when its dependencies were earlier roots.
     let mut visited = [false; MAX_OBJECTS];
     let mut stack = [(0u8, 0usize); MAX_OBJECTS];
-    stack[0] = (0, objs[0].needed_count);
+    // Executable constructors belong to the CRT. Keep its relocation/finalizer
+    // slot last even when a dependency edge refers back to the main object.
     visited[0] = true;
-    let mut depth = 1;
     let mut count = 0;
-    while depth != 0 {
-        let (index, remaining) = stack[depth - 1];
-        if remaining == 0 {
-            order[count] = index;
-            count += 1;
-            depth -= 1;
-        } else {
-            stack[depth - 1].1 = remaining - 1;
-            // Discovery fills exactly needed_count child indices per row.
-            let child = *objs[index as usize].dependencies.add(remaining - 1);
-            if !visited[child as usize] {
-                visited[child as usize] = true;
-                stack[depth] = (child, objs[child as usize].needed_count);
-                depth += 1;
+    for root in (1..objs.len()).rev() {
+        if visited[root] {
+            continue;
+        }
+        visited[root] = true;
+        stack[0] = (root as u8, 0);
+        let mut depth = 1;
+        while depth != 0 {
+            let (index, next) = stack[depth - 1];
+            if next == objs[index as usize].needed_count {
+                order[count] = index;
+                count += 1;
+                depth -= 1;
+            } else {
+                stack[depth - 1].1 = next + 1;
+                let child = *objs[index as usize].dependencies.add(next);
+                if !visited[child as usize] {
+                    visited[child as usize] = true;
+                    stack[depth] = (child, 0);
+                    depth += 1;
+                }
             }
         }
     }
-    count
+    order[count] = 0;
+    count + 1
 }
 
 unsafe fn startup_storage(bytes: usize) -> *mut u8 {
@@ -2252,6 +2406,20 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     // Stage 0: relocate ld-frankenlibc itself before using any global/const refs.
     let interp_dynamic = self_relocate(at_base);
 
+    // This prefix can use a string literal only after self-relocation. Secure
+    // execution never admits an environment-selected preload object.
+    let mut ld_preload: &[u8] = &[];
+    if !secure {
+        let mut entry = envp;
+        while !(*entry).is_null() {
+            let bytes = core::slice::from_raw_parts(*entry, cstr_len(*entry));
+            if let Some(list) = bytes.strip_prefix(b"LD_PRELOAD=") {
+                ld_preload = list;
+            }
+            entry = entry.add(1);
+        }
+    }
+
     if at_phdr == 0
         || at_phnum == 0
         || at_phent != core::mem::size_of::<Elf64Phdr>()
@@ -2320,11 +2488,14 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     let mut obj_count = 1usize;
 
     let interpreter = interpreter_scope(at_base, interp_dynamic);
-    let interp_basename = interp_path
-        .rsplit(|&b| b == b'/')
-        .next()
-        .unwrap_or_default();
-    if objs[0].needed_count != 0 {
+    let search = StartupSearch {
+        interpreter: &interpreter,
+        interpreter_path: interp_path,
+        library_path: ld_library_path,
+        page_size: at_pagesz,
+        secure,
+    };
+    if objs[0].needed_count != 0 || !ld_preload.is_empty() {
         // The pathname arena is needed only for discovery. A full Linux path
         // for each object would otherwise consume over 128 KiB of initial stack.
         let arena_size = core::mem::size_of::<SearchPath>() * MAX_OBJECTS;
@@ -2334,6 +2505,23 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         if exe_len < MAX_PATH_BUF {
             paths[0].len = exe_len;
         }
+        // Scope is main, preload roots in list order, then ordinary breadth-
+        // first dependencies. Repeated tokens and inode aliases share a root.
+        for name in ld_preload
+            .split(|&byte| byte == b' ' || byte == b':')
+            .filter(|name| !name.is_empty())
+        {
+            if let Err(error) =
+                load_startup_object(name, storage, &mut obj_count, paths, 0, &search, true)
+            {
+                sys_write_stderr(b"ld-frankenlibc: cannot preload shared object: ");
+                sys_write_stderr(name);
+                sys_write_stderr(b" (");
+                sys_write_stderr(error);
+                sys_write_stderr(b"); ignored\n");
+            }
+        }
+        objs = core::slice::from_raw_parts_mut(storage, obj_count);
         let mut scan = 0usize;
         while scan < obj_count {
             let n_needed = objs[scan].needed_count;
@@ -2357,72 +2545,25 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                 }
                 let p = objs[scan].strtab.add(entry.d_val as usize);
                 let soname = core::slice::from_raw_parts(p, cstr_len(p));
-                let needs_interpreter = interpreter.active
-                    && !soname.is_empty()
-                    && (soname == interp_path
-                        || soname == interp_basename
-                        || (!soname.contains(&b'/') && interpreter.matches_name(soname)));
-                let mut j = 1;
-                while j < obj_count {
-                    if (needs_interpreter && objs[j].base == at_base)
-                        || (!soname.contains(&b'/')
-                            && !soname.contains(&b'$')
-                            && objs[j].matches_name(soname))
-                    {
-                        break;
-                    }
-                    j += 1;
-                }
-                if j == obj_count {
-                    if needs_interpreter {
-                        if obj_count >= MAX_OBJECTS {
-                            fail(b"too many DT_NEEDED objects");
-                        }
-                        storage.add(j).write(interpreter);
-                        obj_count += 1;
-                        objs = core::slice::from_raw_parts_mut(storage, obj_count);
-                        objs[j].set_name(soname);
-                    } else {
-                        let mut path = SearchPath {
-                            bytes: [0; MAX_PATH_BUF],
-                            len: 0,
-                        };
-                        let Some(fd) = open_needed(
-                            soname,
-                            &objs[..obj_count],
-                            paths,
-                            scan,
-                            ld_library_path,
-                            secure,
-                            &mut path,
-                        ) else {
-                            sys_write_stderr(b"ld-frankenlibc: cannot open shared object: ");
-                            sys_write_stderr(soname);
-                            sys_write_stderr(b"\n");
-                            sys_exit_group(127)
-                        };
-                        let identity = file_identity(fd);
-                        if let Some(index) = objs[..obj_count]
-                            .iter()
-                            .position(|obj| identity.is_some() && obj.identity == identity)
-                        {
-                            j = index;
-                        } else {
-                            if obj_count >= MAX_OBJECTS {
-                                fail(b"too many DT_NEEDED objects");
-                            }
-                            let mut mapped = map_dso_from_fd(fd, at_pagesz, soname);
-                            mapped.parent = scan;
-                            mapped.identity = identity;
-                            storage.add(j).write(mapped);
-                            obj_count += 1;
-                            objs = core::slice::from_raw_parts_mut(storage, obj_count);
-                            paths[j] = path;
-                        }
-                        sys_close(fd);
-                    }
-                }
-                objs[scan].dependencies.add(n).write(j as u8);
+                let index = load_startup_object(
+                    soname,
+                    storage,
+                    &mut obj_count,
+                    paths,
+                    scan,
+                    &search,
+                    false,
+                )
+                .unwrap_or_else(|error| {
+                    sys_write_stderr(b"ld-frankenlibc: ");
+                    sys_write_stderr(error);
+                    sys_write_stderr(b": ");
+                    sys_write_stderr(soname);
+                    sys_write_stderr(b"\n");
+                    sys_exit_group(127)
+                });
+                objs = core::slice::from_raw_parts_mut(storage, obj_count);
+                objs[scan].dependencies.add(n).write(index as u8);
                 n += 1;
             }
             scan += 1;
