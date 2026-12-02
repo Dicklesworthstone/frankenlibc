@@ -19,22 +19,39 @@ def main():
             subprocess.run([*cc, "-nostdlib", "-fno-stack-protector", *flags],
                            cwd=tmp, check=True)
 
-        build("-shared", "-fPIC", "-DBASE", str(source), "-Wl,-init,legacy_init,-fini,legacy_fini",
-              "-Wl,-soname,libbase.so", "-o", "libbase.so")
-        build("-shared", "-fPIC", "-DPARENT", str(source), "-L.", "-lbase",
-              "-Wl,-rpath,$ORIGIN", "-Wl,-soname,libparent.so", "-o", "libparent.so")
-        # The dependency is also requested directly, before its dependent. Reverse
-        # breadth-first load order would initialize libparent before libbase.
-        for loader in (system, candidate):
-            build("-fPIE", "-pie", str(source), "-L.", "-Wl,--no-as-needed",
-                  "-lbase", "-lparent", "-Wl,-rpath,$ORIGIN", "-Wl,-E",
-                  "-Wl,--dynamic-linker," + str(loader), "-o", "program")
-            for arg, expected in [("x", b"PBCDM"), ("xf", b"PBCDMmdcbf"),
-                                  ("xf2", b"PBCDMmdcbf")]:
-                result = subprocess.run(["./program", arg], cwd=tmp, env={"MARKER": "yes"},
-                                        capture_output=True, timeout=5, check=True)
-                assert result.stdout == expected, (str(loader), result.stdout, result.stderr)
-                print(f"{loader}: {result.stdout.decode()}")
+        # INITFIRST runs before even the executable's preinit array. Only the
+        # last newly mapped marked object receives priority; finalization still
+        # follows dependency lifetime, independently of constructor priority.
+        cases = [
+            ("unmarked", False, False, ("-lbase", "-lparent"), b"PBCDM"),
+            ("provider-first", True, False, ("-lbase", "-lparent"), b"BCPDM"),
+            ("consumer-first", False, True, ("-lbase", "-lparent"), b"DPBCM"),
+            ("both-base-parent", True, True, ("-lbase", "-lparent"), b"DPBCM"),
+            ("both-parent-base", True, True, ("-lparent", "-lbase"), b"BCPDM"),
+        ]
+        for label, base_first, parent_first, needed, initialized in cases:
+            build("-shared", "-fPIC", "-DBASE", str(source),
+                  "-Wl,-init,legacy_init,-fini,legacy_fini", "-Wl,-soname,libbase.so",
+                  *(["-Wl,-z,initfirst"] if base_first else []), "-o", "libbase.so")
+            build("-shared", "-fPIC", "-DPARENT", str(source), "-L.", "-lbase",
+                  "-Wl,-rpath,$ORIGIN", "-Wl,-soname,libparent.so",
+                  *(["-Wl,-z,initfirst"] if parent_first else []), "-o", "libparent.so")
+            for library, marked in [("libbase.so", base_first), ("libparent.so", parent_first)]:
+                dynamic = subprocess.check_output(["readelf", "-dW", library], cwd=tmp, text=True)
+                assert ("INITFIRST" in dynamic) == marked, (label, library, dynamic)
+            # The provider is also requested directly, before its dependent in
+            # most cases. Reversing mapping order is not dependency traversal.
+            for loader in (system, candidate):
+                build("-fPIE", "-pie", str(source), "-L.", "-Wl,--no-as-needed",
+                      *needed, "-Wl,-rpath,$ORIGIN", "-Wl,-E",
+                      "-Wl,--dynamic-linker," + str(loader), "-o", "program")
+                for arg, finalized in [("x", b""), ("xf", b"mdcbf"), ("xf2", b"mdcbf")]:
+                    expected = initialized + finalized
+                    result = subprocess.run(["./program", arg], cwd=tmp, env={"MARKER": "yes"},
+                                            capture_output=True, timeout=5, check=True)
+                    assert result.stdout == expected, (
+                        str(loader), label, arg, result.stdout, expected, result.stderr)
+                    print(f"{loader}: {label}: {result.stdout.decode()}")
 
 
 if __name__ == "__main__":

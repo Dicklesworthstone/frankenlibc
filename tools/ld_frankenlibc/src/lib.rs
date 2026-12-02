@@ -171,6 +171,8 @@ const DT_RELRSZ: i64 = 35;
 const DT_RELR: i64 = 36;
 const DT_RELRENT: i64 = 37;
 const DT_GNU_HASH: i64 = 0x6fff_fef5;
+const DT_FLAGS_1: i64 = 0x6fff_fffb;
+const DF_1_INITFIRST: usize = 0x20;
 
 const AT_NULL: usize = 0;
 const AT_PHDR: usize = 3;
@@ -795,6 +797,7 @@ struct LoadedObj {
     init_fn: usize,
     init_array: *const usize,
     init_array_count: usize,
+    initialize_first: bool,
     rpath_off: usize,
     runpath_off: usize,
     needed_count: usize,
@@ -840,6 +843,7 @@ impl LoadedObj {
             init_fn: 0,
             init_array: core::ptr::null(),
             init_array_count: 0,
+            initialize_first: false,
             rpath_off: usize::MAX,
             runpath_off: usize::MAX,
             needed_count: 0,
@@ -914,6 +918,7 @@ impl LoadedObj {
                 DT_SONAME => self.soname_off = val,
                 DT_RPATH => self.rpath_off = val,
                 DT_RUNPATH => self.runpath_off = val,
+                DT_FLAGS_1 => self.initialize_first = val & DF_1_INITFIRST != 0,
                 _ => {}
             }
             p = p.add(1);
@@ -2458,7 +2463,12 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     let count = initialization_order(&objs[..obj_count], &mut order);
     for obj in &objs[..obj_count] {
         if obj.needed_count != 0 {
-            syscall3(sysnr::MUNMAP, obj.dependencies as usize, obj.needed_count, 0);
+            syscall3(
+                sysnr::MUNMAP,
+                obj.dependencies as usize,
+                obj.needed_count,
+                0,
+            );
         }
     }
     for &index in &order[..count] {
@@ -2515,9 +2525,20 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         i += 1;
     }
 
+    // GNU gives the last mapped INITFIRST DSO priority over main preinit.
+    // Preserve the ordinary dependency order for finalization, and skip this
+    // object's constructors when traversing that order below.
+    let initialize_first = objs[..obj_count]
+        .iter()
+        .rposition(|obj| !obj.is_main && obj.initialize_first);
+    let argc = argc as i32;
+    if let Some(index) = initialize_first {
+        let obj = &objs[index];
+        call_initializer(obj.init_fn, argc, argv, envp);
+        call_init_array(obj.init_array, obj.init_array_count, argc, argv, envp);
+    }
     // An interpreted executable leaves preinit to the loader. Its ordinary
     // constructors belong to the CRT and run after all DSO constructors.
-    let argc = argc as i32;
     call_init_array(
         objs[0].preinit_array,
         objs[0].preinit_array_count,
@@ -2528,7 +2549,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     publish_finalizers(&objs[..obj_count], &order[..count]);
     for &index in &order[..count] {
         let obj = &objs[index as usize];
-        if !obj.is_main {
+        if !obj.is_main && initialize_first != Some(index as usize) {
             call_initializer(obj.init_fn, argc, argv, envp);
             call_init_array(obj.init_array, obj.init_array_count, argc, argv, envp);
         }
