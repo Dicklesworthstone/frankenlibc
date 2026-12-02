@@ -264,11 +264,13 @@ mod tests {
             DestinationCandidate {
                 dest: ip("127.0.0.2"),
                 source: Some(ip("127.0.0.1")),
+                source_flags: Default::default(),
                 source_prefix_len: Some(8),
             },
             DestinationCandidate {
                 dest: ip("::1"),
                 source: Some(ip("::1")),
+                source_flags: Default::default(),
                 source_prefix_len: None,
             },
         ]

@@ -199,14 +199,101 @@ impl AddressPolicy {
 // Destination address selection (RFC 3484 / glibc's getaddrinfo sort)
 // ---------------------------------------------------------------------------
 
+/// Address-lifecycle facts about the source selected by the kernel.
+///
+/// These are address flags, not interface flags. Callers that cannot obtain
+/// a matching address record leave them at their default values rather than
+/// borrowing the state of another address on the same interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceAddressFlags {
+    pub deprecated: bool,
+    pub home: bool,
+}
+
+/// Owned address metadata from one complete interface snapshot. Keeping the
+/// interface index is essential when the same scoped address occurs on two
+/// links with different lifecycle flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceAddress {
+    pub address: IpAddr,
+    pub interface_index: u32,
+    pub prefix_len: u8,
+    pub flags: SourceAddressFlags,
+}
+
+/// Extract source-address metadata from a complete RTM_GETADDR response.
+/// Malformed or interrupted dumps return an error without publishing records
+/// visited before the error. The socket parser distinguishes IFA_LOCAL from a
+/// point-to-point peer and applies the full-width IFA_FLAGS attribute.
+pub fn source_addresses_from_netlink(data: &[u8]) -> Result<Vec<SourceAddress>, i32> {
+    let mut addresses = Vec::new();
+    crate::socket::for_each_netlink_address(data, |record| {
+        let address = match i32::from(record.family) {
+            crate::socket::AF_INET => IpAddr::V4(Ipv4Addr::from(
+                <[u8; 4]>::try_from(record.local).map_err(|_| crate::errno::EIO)?,
+            )),
+            crate::socket::AF_INET6 => IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(record.local).map_err(|_| crate::errno::EIO)?,
+            )),
+            _ => return Ok(()),
+        };
+        addresses.try_reserve(1).map_err(|_| crate::errno::ENOMEM)?;
+        addresses.push(SourceAddress {
+            address,
+            interface_index: record.index,
+            prefix_len: record.prefix_len,
+            flags: SourceAddressFlags {
+                // Linux UAPI IFA_F_DEPRECATED and IFA_F_HOMEADDRESS. Other
+                // address flags do not imply either sorting property.
+                deprecated: record.flags & 0x20 != 0,
+                home: record.flags & 0x10 != 0,
+            },
+        });
+        Ok(())
+    })?;
+    Ok(addresses)
+}
+
+fn canonical_source_address(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(address, IpAddr::V4),
+        _ => address,
+    }
+}
+
+/// Match the source returned by getsockname to its address metadata.
+/// A nonzero IPv6 scope identifies the interface; mapped IPv4 sources match
+/// native IPv4 records. Without a scope, duplicate address records are usable
+/// only when their prefix and flags agree, so a different interface cannot
+/// silently supply conflicting lifecycle state. The returned interface index
+/// alone does not establish which route an unscoped duplicate used.
+pub fn source_address_metadata(
+    records: &[SourceAddress],
+    source: IpAddr,
+    scope_id: u32,
+) -> Option<&SourceAddress> {
+    let source = canonical_source_address(source);
+    let mut matching = records.iter().filter(|record| {
+        canonical_source_address(record.address) == source
+            && (scope_id == 0 || record.interface_index == scope_id)
+    });
+    let first = matching.next()?;
+    if matching.any(|record| record.prefix_len != first.prefix_len || record.flags != first.flags) {
+        None
+    } else {
+        Some(first)
+    }
+}
+
 /// One `getaddrinfo` result for [`destination_order`]: the destination,
 /// the source address a connected UDP socket would use (`None` when the
-/// destination is unreachable), and, for an IPv4 source, the prefix length
-/// of the interface address it belongs to.
+/// destination is unreachable), its lifecycle flags, and, for an IPv4 source,
+/// the prefix length of the interface address it belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DestinationCandidate {
     pub dest: IpAddr,
     pub source: Option<IpAddr>,
+    pub source_flags: SourceAddressFlags,
     pub source_prefix_len: Option<u8>,
 }
 
@@ -368,6 +455,15 @@ fn compare_destinations(
         if ma != mb {
             return if ma { O::Less } else { O::Greater };
         }
+        // Rules 3 and 4 (RFC 3484 / RFC 6724 section 6): source lifetime
+        // and home-address status precede label, precedence and prefix rules.
+        // Only a selected source has meaningful address-lifecycle flags.
+        if a.source_flags.deprecated != b.source_flags.deprecated {
+            return a.source_flags.deprecated.cmp(&b.source_flags.deprecated);
+        }
+        if a.source_flags.home != b.source_flags.home {
+            return b.source_flags.home.cmp(&a.source_flags.home);
+        }
         // Rule 5: prefer matching label.
         let la = policy.label(a.dest) == policy.label(sa);
         let lb = policy.label(b.dest) == policy.label(sb);
@@ -398,8 +494,9 @@ fn compare_destinations(
 
 /// The order in which glibc's `getaddrinfo` returns `candidates`: indices
 /// into the slice, sorted by the destination address selection rules
-/// (unusable last, matching scope and label, precedence, smaller scope,
-/// longest matching prefix, then original order).
+/// (unusable last, matching scope, nondeprecated and home sources, matching
+/// label, precedence, smaller scope, longest matching prefix, then original
+/// order).
 /// Uses one immutable `/etc/gai.conf` snapshot per call.
 pub fn destination_order(candidates: &[DestinationCandidate]) -> Vec<usize> {
     if candidates.len() < 2 {
@@ -432,6 +529,7 @@ mod tests {
         DestinationCandidate {
             dest: dest.parse().unwrap(),
             source: source.map(|s| s.parse().unwrap()),
+            source_flags: SourceAddressFlags::default(),
             source_prefix_len: Some(32),
         }
     }
@@ -468,6 +566,270 @@ mod tests {
 
     use super::*;
 
+    fn netlink_message(kind: u16, flags: u16, body: &[u8]) -> Vec<u8> {
+        let length = 16 + body.len();
+        let mut message = vec![0; (length + 3) & !3];
+        message[..4].copy_from_slice(&(length as u32).to_ne_bytes());
+        message[4..6].copy_from_slice(&kind.to_ne_bytes());
+        message[6..8].copy_from_slice(&flags.to_ne_bytes());
+        message[16..length].copy_from_slice(body);
+        message
+    }
+
+    fn address_message(
+        family: u8,
+        prefix: u8,
+        index: u32,
+        flags: u8,
+        attributes: &[(u16, &[u8])],
+    ) -> Vec<u8> {
+        let mut body = vec![family, prefix, flags, 0, 0, 0, 0, 0];
+        body[4..8].copy_from_slice(&index.to_ne_bytes());
+        for &(kind, value) in attributes {
+            let length = 4 + value.len();
+            body.extend_from_slice(&(length as u16).to_ne_bytes());
+            body.extend_from_slice(&kind.to_ne_bytes());
+            body.extend_from_slice(value);
+            body.resize((body.len() + 3) & !3, 0);
+        }
+        netlink_message(20, 0, &body)
+    }
+
+    #[test]
+    fn source_snapshot_uses_local_address_full_flags_and_exact_prefixes() {
+        let full_flags = 0x130u32.to_ne_bytes();
+        let mut dump = address_message(
+            2,
+            27,
+            9,
+            0x80,
+            &[
+                (1, &[198, 51, 100, 2]),
+                (2, &[192, 0, 2, 1]),
+                (8, &full_flags),
+            ],
+        );
+        let v6: Ipv6Addr = "fe80::1".parse().unwrap();
+        dump.extend(address_message(10, 64, 22, 0x80, &[(1, &v6.octets())]));
+        dump.extend(netlink_message(3, 0, &[]));
+        assert_eq!(
+            source_addresses_from_netlink(&dump).unwrap(),
+            [
+                SourceAddress {
+                    address: "192.0.2.1".parse().unwrap(),
+                    interface_index: 9,
+                    prefix_len: 27,
+                    flags: SourceAddressFlags {
+                        deprecated: true,
+                        home: true,
+                    },
+                },
+                SourceAddress {
+                    address: IpAddr::V6(v6),
+                    interface_index: 22,
+                    prefix_len: 64,
+                    flags: SourceAddressFlags::default(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn source_snapshot_rejects_partial_and_interrupted_results() {
+        let first = address_message(2, 24, 1, 0x20, &[(1, &[192, 0, 2, 1])]);
+        assert_eq!(
+            source_addresses_from_netlink(&first),
+            Err(crate::errno::EIO)
+        );
+
+        let mut malformed = first.clone();
+        malformed.extend(address_message(10, 64, 2, 0x10, &[(1, &[0; 15])]));
+        malformed.extend(netlink_message(3, 0, &[]));
+        assert_eq!(
+            source_addresses_from_netlink(&malformed),
+            Err(crate::errno::EIO)
+        );
+
+        let mut interrupted = first.clone();
+        interrupted.extend(netlink_message(3, 0x10, &[]));
+        assert_eq!(
+            source_addresses_from_netlink(&interrupted),
+            Err(crate::errno::EAGAIN)
+        );
+
+        let mut late_error = first;
+        late_error.extend(netlink_message(3, 0, &[]));
+        late_error.push(0);
+        assert_eq!(
+            source_addresses_from_netlink(&late_error),
+            Err(crate::errno::EIO)
+        );
+    }
+
+    #[test]
+    fn source_metadata_respects_scope_and_rejects_conflicting_duplicates() {
+        let source = "fe80::1".parse().unwrap();
+        let records = [
+            SourceAddress {
+                address: source,
+                interface_index: 3,
+                prefix_len: 64,
+                flags: SourceAddressFlags {
+                    deprecated: true,
+                    home: false,
+                },
+            },
+            SourceAddress {
+                address: source,
+                interface_index: 5,
+                prefix_len: 64,
+                flags: SourceAddressFlags {
+                    deprecated: false,
+                    home: true,
+                },
+            },
+        ];
+        assert_eq!(
+            source_address_metadata(&records, source, 3),
+            Some(&records[0])
+        );
+        assert_eq!(
+            source_address_metadata(&records, source, 5),
+            Some(&records[1])
+        );
+        assert_eq!(source_address_metadata(&records, source, 9), None);
+        assert_eq!(source_address_metadata(&records, source, 0), None);
+
+        let mut equal = records;
+        equal[1].flags = equal[0].flags;
+        assert_eq!(source_address_metadata(&equal, source, 0), Some(&equal[0]));
+        equal[1].prefix_len = 48;
+        assert_eq!(source_address_metadata(&equal, source, 0), None);
+    }
+
+    #[test]
+    fn source_metadata_matches_mapped_ipv4_and_never_other_interface_addresses() {
+        let record = SourceAddress {
+            address: "192.0.2.1".parse().unwrap(),
+            interface_index: 7,
+            prefix_len: 24,
+            flags: SourceAddressFlags::default(),
+        };
+        let records = [record];
+        for address in ["192.0.2.1", "::ffff:192.0.2.1"] {
+            assert_eq!(
+                source_address_metadata(&records, address.parse().unwrap(), 0),
+                Some(&records[0])
+            );
+        }
+        assert_eq!(
+            source_address_metadata(&records, "192.0.2.2".parse().unwrap(), 7),
+            None
+        );
+        assert_eq!(source_address_metadata(&[], record.address, 0), None);
+    }
+
+    #[test]
+    fn source_snapshot_lifecycle_flags_drive_destination_order() {
+        let source6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let mut dump = address_message(10, 64, 7, 0x20, &[(1, &source6.octets())]);
+        dump.extend(address_message(2, 24, 9, 0, &[(1, &[192, 0, 2, 1])]));
+        dump.extend(netlink_message(3, 0, &[]));
+        let records = source_addresses_from_netlink(&dump).unwrap();
+        let mut candidates = [
+            cand("2001:db8::2", Some("2001:db8::1")),
+            cand("192.0.2.2", Some("192.0.2.1")),
+        ];
+        assert_eq!(destination_order(&candidates), [0, 1]);
+        for candidate in &mut candidates {
+            let metadata = source_address_metadata(&records, candidate.source.unwrap(), 0).unwrap();
+            candidate.source_flags = metadata.flags;
+            candidate.source_prefix_len = Some(metadata.prefix_len);
+        }
+        assert_eq!(destination_order(&candidates), [1, 0]);
+        assert_eq!(candidates[0].dest, "2001:db8::2".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn nondeprecated_source_precedes_family_precedence_and_longer_prefix() {
+        let mut deprecated = cand("::1", Some("::1"));
+        deprecated.source_flags.deprecated = true;
+        let preferred = cand("127.0.0.2", Some("127.0.0.1"));
+        assert_eq!(destination_order(&[deprecated, preferred]), [1, 0]);
+        assert_eq!(destination_order(&[preferred, deprecated]), [0, 1]);
+
+        let mut exact = cand("2001:db8::1", Some("2001:db8::1"));
+        exact.source_flags.deprecated = true;
+        let farther = cand("2001:db8:ffff::1", Some("2001:db8:1::1"));
+        assert_eq!(destination_order(&[exact, farther]), [1, 0]);
+    }
+
+    #[test]
+    fn home_source_precedes_matching_label_and_longer_prefix() {
+        let ordinary = cand("2001:db8::1", Some("2001:db8::1"));
+        let mut home = cand("2001:db8:ffff::1", Some("fc00::1"));
+        home.source_flags.home = true;
+        assert_eq!(destination_order(&[ordinary, home]), [1, 0]);
+        assert_eq!(destination_order(&[home, ordinary]), [0, 1]);
+    }
+
+    #[test]
+    fn deprecation_precedes_home_address_preference() {
+        let ordinary = cand("2001:db8::2", Some("2001:db8::3"));
+        let mut home = cand("2001:db8::1", Some("2001:db8::1"));
+        home.source_flags = SourceAddressFlags {
+            deprecated: true,
+            home: true,
+        };
+        assert_eq!(destination_order(&[home, ordinary]), [1, 0]);
+        assert_eq!(destination_order(&[ordinary, home]), [0, 1]);
+    }
+
+    #[test]
+    fn reachability_and_scope_precede_source_lifecycle() {
+        let mut reachable = cand("2001:db8::1", Some("2001:db8::2"));
+        reachable.source_flags.deprecated = true;
+        let mut unreachable = cand("::1", None);
+        unreachable.source_flags.home = true;
+        assert_eq!(destination_order(&[unreachable, reachable]), [1, 0]);
+
+        let mut mismatched_scope = cand("2001:db8:ffff::1", Some("fe80::1"));
+        mismatched_scope.source_flags.home = true;
+        assert_eq!(destination_order(&[mismatched_scope, reachable]), [1, 0]);
+        assert_eq!(destination_order(&[reachable, mismatched_scope]), [0, 1]);
+    }
+
+    #[test]
+    fn absent_sources_ignore_lifecycle_flags() {
+        let mut loopback = cand("::1", None);
+        loopback.source_flags.deprecated = true;
+        let mut global = cand("2001:db8::1", None);
+        global.source_flags.home = true;
+        // With neither source available, the existing precedence table wins.
+        assert_eq!(destination_order(&[global, loopback]), [1, 0]);
+    }
+
+    #[test]
+    fn equal_lifecycle_flags_preserve_later_rules_and_stable_ties() {
+        for deprecated in [false, true] {
+            for home in [false, true] {
+                let flags = SourceAddressFlags { deprecated, home };
+                let mut loopback = cand("::1", Some("::1"));
+                loopback.source_flags = flags;
+                let mut v4 = cand("127.0.0.2", Some("127.0.0.1"));
+                v4.source_flags = flags;
+                assert_eq!(destination_order(&[v4, loopback]), [1, 0]);
+
+                let mut a = cand("2001:db8::2", Some("2001:db8::"));
+                let mut b = cand("2001:db8::3", Some("2001:db8::"));
+                a.source_flags = flags;
+                b.source_flags = flags;
+                assert_eq!(destination_order(&[a, b]), [0, 1]);
+                assert_eq!(destination_order(&[b, a]), [0, 1]);
+            }
+        }
+    }
+
     #[test]
     fn prefix_rule_prefers_on_link_over_off_link_in_either_input_order() {
         let mut on_link = cand("192.0.2.2", Some("192.0.2.1"));
@@ -497,6 +859,7 @@ mod tests {
             let candidate = DestinationCandidate {
                 dest: IpAddr::V4(Ipv4Addr::from(source ^ (1u32 << (31 - bit)))),
                 source: Some(IpAddr::V4(Ipv4Addr::from(source))),
+                source_flags: SourceAddressFlags::default(),
                 source_prefix_len: Some(0),
             };
             assert_eq!(common_prefix_bits(&candidate), Some(bit));
@@ -526,6 +889,7 @@ mod tests {
             let candidate = DestinationCandidate {
                 dest: IpAddr::V6(Ipv6Addr::from(u128::from(source) ^ (1u128 << (127 - bit)))),
                 source: Some(IpAddr::V6(source)),
+                source_flags: SourceAddressFlags::default(),
                 source_prefix_len: None,
             };
             assert_eq!(common_prefix_bits(&candidate), Some(bit));

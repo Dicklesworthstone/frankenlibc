@@ -744,7 +744,7 @@ jobs:
           mkdir -p artifacts/resolver
           cargo test -p frankenlibc-core --lib socket::tests::netlink_ -- --nocapture \
             2>&1 | tee artifacts/resolver/interface-parser.log
-          grep -Eq '^test result: ok\. 10 passed; 0 failed; 0 ignored;' artifacts/resolver/interface-parser.log
+          grep -Eq '^test result: ok\. 13 passed; 0 failed; 0 ignored;' artifacts/resolver/interface-parser.log
           for mode in strict hardened; do
             FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi --test unistd_abi_test \
               getifaddrs_materialization_tests:: -- --test-threads=1 --nocapture \

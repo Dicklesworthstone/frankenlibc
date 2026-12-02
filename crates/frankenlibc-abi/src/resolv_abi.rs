@@ -4345,8 +4345,10 @@ unsafe fn addrinfo_ip(ai: &libc::addrinfo) -> Option<std::net::IpAddr> {
 
 /// The source address the kernel would use to reach this result, found as
 /// glibc does: connect a UDP socket to it and read back the local address.
+/// Retain its interface scope so identical link-local addresses on different
+/// links do not inherit each other's deprecation or home-address flags.
 /// `None` when the destination is unreachable.
-unsafe fn probe_source_address(ai: &libc::addrinfo) -> Option<std::net::IpAddr> {
+unsafe fn probe_source_address(ai: &libc::addrinfo) -> Option<(std::net::IpAddr, u32)> {
     use frankenlibc_core::syscall as sys;
     let fd = sys::sys_socket(
         ai.ai_family,
@@ -4377,56 +4379,29 @@ unsafe fn probe_source_address(ai: &libc::addrinfo) -> Option<std::net::IpAddr> 
             let sin = unsafe {
                 &*(&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>()
             };
-            Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)).into())
+            Some((Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)).into(), 0))
         }
         libc::AF_INET6 => {
             // SAFETY: the kernel wrote a sockaddr_in6.
             let sin6 = unsafe {
                 &*(&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
             };
-            Some(Ipv6Addr::from(sin6.sin6_addr.s6_addr).into())
+            Some((
+                Ipv6Addr::from(sin6.sin6_addr.s6_addr).into(),
+                sin6.sin6_scope_id,
+            ))
         }
         _ => None,
     }
 }
 
-/// IPv4 interface addresses and their prefix lengths.
-fn ipv4_interface_prefixes() -> Vec<(Ipv4Addr, u8)> {
-    let mut out = Vec::new();
-    let mut head: *mut c_void = ptr::null_mut();
-    // SAFETY: fl's getifaddrs fills `head` with a list freed below.
-    if unsafe { crate::unistd_abi::getifaddrs(&mut head) } != 0 {
-        return out;
-    }
-    let mut cur = head.cast::<libc::ifaddrs>();
-    while let Some(ifa) = unsafe { cur.as_ref() } {
-        if !ifa.ifa_addr.is_null()
-            && !ifa.ifa_netmask.is_null()
-            && i32::from(unsafe { (*ifa.ifa_addr).sa_family }) == libc::AF_INET
-        {
-            // SAFETY: AF_INET entries carry sockaddr_in address and netmask.
-            let (addr, mask) = unsafe {
-                (
-                    &*ifa.ifa_addr.cast::<libc::sockaddr_in>(),
-                    &*ifa.ifa_netmask.cast::<libc::sockaddr_in>(),
-                )
-            };
-            out.push((
-                Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)),
-                u32::from_be(mask.sin_addr.s_addr).count_ones() as u8,
-            ));
-        }
-        cur = ifa.ifa_next;
-    }
-    unsafe { crate::unistd_abi::freeifaddrs(head) };
-    out
-}
-
 /// Reorder `nodes` the way glibc's getaddrinfo does (RFC 3484 destination
 /// address selection over the connected-socket source of each result).
 unsafe fn sort_addrinfo_nodes(nodes: &mut Vec<*mut libc::addrinfo>) {
-    use frankenlibc_core::addrinfo::{DestinationCandidate, destination_order};
-    let mut v4_prefixes: Option<Vec<(Ipv4Addr, u8)>> = None;
+    use frankenlibc_core::addrinfo::{
+        DestinationCandidate, SourceAddressFlags, destination_order, source_address_metadata,
+    };
+    let mut source_addresses = None;
     let mut candidates = Vec::with_capacity(nodes.len());
     for &node in nodes.iter() {
         // SAFETY: non-null nodes built above.
@@ -4435,18 +4410,28 @@ unsafe fn sort_addrinfo_nodes(nodes: &mut Vec<*mut libc::addrinfo>) {
             return;
         };
         let source = unsafe { probe_source_address(ai) };
-        let source_prefix_len = match source {
-            Some(std::net::IpAddr::V4(s)) => v4_prefixes
-                .get_or_insert_with(ipv4_interface_prefixes)
-                .iter()
-                .find(|(a, _)| *a == s)
-                .map(|(_, len)| *len),
-            _ => None,
+        let (source_prefix_len, source_flags) = if let Some((address, scope_id)) = source {
+            // One complete snapshot per sort, shared by IPv4 prefixes and
+            // IPv6 source flags. Failure or ambiguous interface ownership
+            // retains the existing unknown-metadata behavior.
+            let addresses = source_addresses.get_or_insert_with(|| {
+                crate::unistd_abi::source_address_snapshot().unwrap_or_default()
+            });
+            let metadata = source_address_metadata(addresses, address, scope_id);
+            (
+                metadata
+                    .filter(|_| address.is_ipv4())
+                    .map(|record| record.prefix_len),
+                metadata.map_or_else(SourceAddressFlags::default, |record| record.flags),
+            )
+        } else {
+            (None, SourceAddressFlags::default())
         };
         candidates.push(DestinationCandidate {
             dest,
-            source,
+            source: source.map(|(address, _)| address),
             source_prefix_len,
+            source_flags,
         });
     }
     let order = destination_order(&candidates);

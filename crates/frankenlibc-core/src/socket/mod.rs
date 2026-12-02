@@ -180,6 +180,9 @@ pub struct InterfaceAddress<'a> {
     pub index: u32,
     pub family: u8,
     pub prefix_len: u8,
+    /// Per-address IFA_F_* flags, distinct from the interface's IFF_* flags.
+    /// The full-width IFA_FLAGS attribute overrides ifaddrmsg's legacy byte.
+    pub flags: u32,
     pub local: &'a [u8],
     pub peer: Option<&'a [u8]>,
     pub broadcast: Option<&'a [u8]>,
@@ -356,6 +359,7 @@ pub fn for_each_netlink_address<'a>(
             return Err(crate::errno::EIO);
         }
         let (mut address, mut local, mut broadcast, mut label) = (None, None, None, None);
+        let mut flags = u32::from(header[2]);
         visit_netlink_attributes(&body[8..], |kind, value| {
             match kind {
                 1 | 2 | 4 => {
@@ -369,6 +373,10 @@ pub fn for_each_netlink_address<'a>(
                     }
                 }
                 3 => label = Some(interface_name(value)?),
+                8 => {
+                    let bytes: [u8; 4] = value.try_into().map_err(|_| crate::errno::EIO)?;
+                    flags = u32::from_ne_bytes(bytes);
+                }
                 _ => {}
             }
             Ok(())
@@ -377,6 +385,7 @@ pub fn for_each_netlink_address<'a>(
             index,
             family: header[0],
             prefix_len: header[1],
+            flags,
             local: local.or(address).ok_or(crate::errno::EIO)?,
             peer: local.and(address),
             broadcast,
@@ -625,6 +634,67 @@ mod tests {
         ] {
             local[..2].copy_from_slice(&prefix);
             assert_eq!(ipv6_interface_scope_id(&local, 22), scope);
+        }
+    }
+
+    #[test]
+    fn netlink_address_flags_preserve_the_legacy_header() {
+        for flags in [0, 0x10, 0x20, 0x30, 0xff] {
+            let mut body = address_body(AF_INET6 as u8, 64, 7);
+            body[2] = flags;
+            body.extend_from_slice(&attribute(1, &[0x20; 16]));
+            let dump = complete(message(20, 0, &body));
+            let mut seen = 0;
+            for_each_netlink_address(&dump, |address| {
+                seen += 1;
+                assert_eq!(address.flags, u32::from(flags));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(seen, 1);
+        }
+    }
+
+    #[test]
+    fn netlink_address_flags_attribute_overrides_header_without_truncation() {
+        for flags in [0u32, 0x10, 0x20, 0x30, 0x1_0020, u32::MAX] {
+            for flags_first in [false, true] {
+                let mut body = address_body(AF_INET6 as u8, 64, 7);
+                body[2] = 0xff;
+                let address = attribute(1, &[0x20; 16]);
+                let flag_attribute = attribute(8, &flags.to_ne_bytes());
+                for attr in if flags_first {
+                    [&flag_attribute, &address]
+                } else {
+                    [&address, &flag_attribute]
+                } {
+                    body.extend_from_slice(attr);
+                }
+                let dump = complete(message(20, 0, &body));
+                let mut seen = 0;
+                for_each_netlink_address(&dump, |address| {
+                    seen += 1;
+                    assert_eq!(address.flags, flags);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(seen, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn netlink_address_flags_reject_malformed_attribute_widths() {
+        for width in [0, 1, 2, 3, 5, 8] {
+            let mut body = address_body(AF_INET6 as u8, 64, 7);
+            body.extend_from_slice(&attribute(1, &[0x20; 16]));
+            body.extend_from_slice(&attribute(8, &vec![0; width]));
+            let dump = complete(message(20, 0, &body));
+            assert_eq!(
+                for_each_netlink_address(&dump, |_| panic!("malformed flags were published")),
+                Err(crate::errno::EIO),
+                "flags width {width}"
+            );
         }
     }
 

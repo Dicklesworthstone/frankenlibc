@@ -17266,6 +17266,15 @@ pub(crate) fn addrconfig_state_snapshot() -> Option<frankenlibc_core::resolv::Ad
     frankenlibc_core::resolv::addrconfig_state_from_netlink(&data)
 }
 
+/// Address lifetimes and interface prefixes for one resolver sort. Read the
+/// current network namespace on each call: procfs mtimes do not track address
+/// deprecation, and a stale snapshot can prefer a deprecated IPv6 source.
+/// An incomplete dump supplies no metadata, never a partially ranked result.
+pub(crate) fn source_address_snapshot() -> Option<Vec<frankenlibc_core::addrinfo::SourceAddress>> {
+    let data = netlink_dump(RTM_GETADDR, libc::AF_UNSPEC as u8).ok()?;
+    frankenlibc_core::addrinfo::source_addresses_from_netlink(&data).ok()
+}
+
 /// Own the unpublished list while parsing and allocating a complete snapshot.
 /// Every node is zeroed and linked before its child allocations, so Drop can
 /// release any prefix after an allocation, parse, or snapshot-consistency error.

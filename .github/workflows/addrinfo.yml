@@ -5,6 +5,7 @@ on:
     paths:
       - 'crates/frankenlibc-core/src/addrinfo.rs'
       - 'crates/frankenlibc-core/src/addrinfo/**'
+      - 'crates/frankenlibc-core/src/socket/**'
       - 'crates/frankenlibc-core/src/dns_transport.rs'
       - 'crates/frankenlibc-core/src/resolv/**'
       - 'crates/frankenlibc-core/src/nss/**'
@@ -50,6 +51,8 @@ jobs:
           mkdir -p artifacts/addrinfo
           cargo test -p frankenlibc-core --lib addrinfo:: -- --nocapture 2>&1 | tee artifacts/addrinfo/core.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed;' artifacts/addrinfo/core.log
+          cargo test -p frankenlibc-core --lib socket::tests::netlink_address_flags -- --nocapture 2>&1 | tee artifacts/addrinfo/source-flags.log
+          grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored;' artifacts/addrinfo/source-flags.log
           cargo test -p frankenlibc-core --lib resolv::tests::addrconfig_netlink -- --nocapture 2>&1 | tee artifacts/addrinfo/addrconfig.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed;' artifacts/addrinfo/addrconfig.log
           for mode in strict hardened; do
