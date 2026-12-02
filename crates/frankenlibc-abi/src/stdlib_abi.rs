@@ -1082,11 +1082,11 @@ unsafe fn native_getenv_raw(name_ptr: *const u8, name_len: usize) -> *mut c_char
 }
 
 unsafe fn native_getenv_slot(name_ptr: *const u8, name_len: usize) -> GetenvFound {
-    // Hold ENVIRON_LOCK during the array walk so a concurrent setenv that
-    // host_passthrough_realloc()s the HOST_ENVIRON array out from under us
-    // cannot turn this read into a use-after-free. The lock is released
-    // before we return the entry-value pointer; callers that retain the
-    // pointer across a subsequent setenv must accept POSIX's documented
+    // Hold ENVIRON_LOCK during the array walk so a concurrent environment
+    // mutation cannot change the live pointer or its entries mid-read.
+    // Published vectors survive growth, but their slots remain mutable.
+    // The lock is released before returning the entry-value pointer; callers
+    // retaining it across a subsequent setenv must accept POSIX's documented
     // "value may be overwritten by setenv" semantics. (REVIEW round 3.)
     //
     // Single-threaded fast path: `ENVIRON_LOCK` is a reentrant mutex whose
@@ -1380,12 +1380,12 @@ fn environ_lock_guard() -> Option<crate::util::AbiReentrantMutexGuard<'static, (
 
 /// Cross-module helper: run `f` with the environ array held stable. Other
 /// ABI modules (process_abi for PATH lookup, etc.) need to walk environ
-/// without UAFing on a concurrent setenv realloc; this acquires the same
-/// lock the mutators use.
+/// without racing a concurrent replacement or entry mutation; this acquires
+/// the same lock the mutators use.
 pub(crate) fn with_environ_locked<R>(f: impl FnOnce(*mut *mut c_char) -> R) -> R {
     let _lock = environ_lock_guard();
     // SAFETY: HOST_ENVIRON is the libc environ pointer; the lock guards the
-    // array layout against concurrent realloc by setenv/unsetenv/clearenv.
+    // array layout against concurrent changes by setenv/unsetenv/clearenv.
     unsafe { sync_external_environ() };
     let envp = unsafe { HOST_ENVIRON };
     f(envp)
@@ -1503,9 +1503,11 @@ pub(crate) fn environ_uninitialized_for_init_array() -> bool {
 
 /// Transfer ownership of the process environ array during startup (bd-zh1y.6.1).
 ///
-/// Deep-copies the host environ into our own allocation so setenv/unsetenv can
-/// safely realloc. Safe to call multiple times (idempotent). Must be called
-/// after `init_environment_globals` has set the environ aliases.
+/// Copies the host environ vector into our own allocation so mutations can
+/// safely replace or extend its entries. Published vectors remain allocated
+/// when growth moves the live environment. Safe to call multiple times
+/// (idempotent). Must be called after `init_environment_globals` has set the
+/// environ aliases.
 ///
 /// REPUBLISHES UNCONDITIONALLY, even when the array is already ours. The copy
 /// path publishes as a side effect of moving the array, but a caller that runs
@@ -1563,7 +1565,7 @@ unsafe fn ensure_environ_owned() -> bool {
 /// Three Rust statics cannot share one address, so the next-best guarantee is
 /// published here instead: all three are updated together whenever the array
 /// MOVES. Without this, the aliases keep pointing at the array handed to fl at
-/// startup while `setenv`/`putenv` realloc a new one, and a caller that
+/// startup while `setenv`/`putenv` allocate a new one, and a caller that
 /// enumerates the environment — or hands it to `execve` — silently misses every
 /// variable added after the first growth (bd-reality-202609-lx578q.7).
 ///
@@ -1715,12 +1717,11 @@ unsafe fn native_setenv(
             }
             return -1;
         };
-        let new_array = unsafe {
-            crate::malloc_abi::host_passthrough_realloc(
-                HOST_ENVIRON as *mut c_void,
-                new_array_bytes,
-            )
-        } as *mut *mut c_char;
+        // A constructor group or caller may still hold the published envp.
+        // Preserve its vector and terminator when growth moves environ,
+        // just as ensure_environ_owned does after an external replacement.
+        let new_array = unsafe { crate::malloc_abi::host_passthrough_malloc(new_array_bytes) }
+            as *mut *mut c_char;
         if new_array.is_null() {
             unsafe {
                 crate::malloc_abi::host_passthrough_free(new_entry as *mut c_void);
@@ -1728,7 +1729,15 @@ unsafe fn native_setenv(
             }
             return -1;
         }
+        // SAFETY: ENVIRON_LOCK protects the count entries and terminator.
+        // The fresh nonoverlapping allocation holds at least count + 2
+        // pointers. The old published vector remains allocated.
         unsafe {
+            if HOST_ENVIRON.is_null() {
+                *new_array = std::ptr::null_mut();
+            } else {
+                std::ptr::copy_nonoverlapping(HOST_ENVIRON, new_array, count + 1);
+            }
             HOST_ENVIRON = new_array;
         }
         OWNED_ENVIRON.store(new_array as usize, std::sync::atomic::Ordering::Release);
@@ -1849,17 +1858,23 @@ unsafe fn native_putenv_impl(string: *mut c_char, name_len: usize) -> c_int {
             unsafe { set_abi_errno(libc::ENOMEM) };
             return -1;
         };
-        let new_array = unsafe {
-            crate::malloc_abi::host_passthrough_realloc(
-                HOST_ENVIRON as *mut c_void,
-                new_array_bytes,
-            )
-        } as *mut *mut c_char;
+        // Retain previously published vectors for saved constructor envp
+        // pointers; the caller continues to own putenv's entry strings.
+        let new_array = unsafe { crate::malloc_abi::host_passthrough_malloc(new_array_bytes) }
+            as *mut *mut c_char;
         if new_array.is_null() {
             unsafe { set_abi_errno(libc::ENOMEM) };
             return -1;
         }
+        // SAFETY: ENVIRON_LOCK protects the count entries and terminator.
+        // The fresh nonoverlapping allocation holds at least count + 2
+        // pointers. The old published vector remains allocated.
         unsafe {
+            if HOST_ENVIRON.is_null() {
+                *new_array = std::ptr::null_mut();
+            } else {
+                std::ptr::copy_nonoverlapping(HOST_ENVIRON, new_array, count + 1);
+            }
             HOST_ENVIRON = new_array;
         }
         OWNED_ENVIRON.store(new_array as usize, std::sync::atomic::Ordering::Release);

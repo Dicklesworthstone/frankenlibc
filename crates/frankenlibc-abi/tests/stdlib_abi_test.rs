@@ -738,6 +738,145 @@ fn clearenv_removes_newly_set_variable() {
     assert!(unsafe { getenv(name.as_ptr()) }.is_null());
 }
 
+fn environment_vectors_survive_growth(test_name: &str, use_putenv: bool) {
+    use std::os::unix::fs::FileExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const CHILD: &str = "FLC_ENVIRON_VECTOR_LIFETIME_CHILD";
+    if std::env::var(CHILD).ok().as_deref() != Some(test_name) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, test_name)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run isolated environment-vector regression");
+        let started = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if started.elapsed() > Duration::from_secs(40) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{test_name} child timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{test_name}: {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+        return;
+    }
+
+    // Read numeric addresses through the kernel, rather than dereferencing
+    // saved Rust pointers: the unfixed implementation can free these arrays.
+    // An unmapped or overwritten vector then fails the test without test-side
+    // use-after-free. Only this child changes its process environment.
+    let memory = std::fs::File::open("/proc/self/mem").unwrap();
+    let read_vector = |address: usize, byte_len: usize| {
+        let mut bytes = vec![0u8; byte_len];
+        memory.read_exact_at(&mut bytes, address as u64).unwrap();
+        bytes
+    };
+    let published_address = || unsafe {
+        let address = frankenlibc_abi::glibc_internal_abi::environ as usize;
+        assert_eq!(frankenlibc_abi::glibc_internal_abi::_environ as usize, address);
+        assert_eq!(frankenlibc_abi::glibc_internal_abi::__environ as usize, address);
+        address
+    };
+    let set_marker = |value: &str| {
+        if use_putenv {
+            // putenv owns no strings. Keep every published assignment alive
+            // for the rest of this isolated process, including old vectors.
+            let entry = CString::new(format!("FLC_VECTOR_MARKER={value}"))
+                .unwrap()
+                .into_raw();
+            assert_eq!(unsafe { putenv(entry) }, 0);
+        } else {
+            let value = CString::new(value).unwrap();
+            assert_eq!(
+                unsafe { setenv(c"FLC_VECTOR_MARKER".as_ptr(), value.as_ptr(), 1) },
+                0
+            );
+        }
+    };
+
+    assert_eq!(unsafe { clearenv() }, 0);
+    assert_eq!(published_address(), 0);
+    set_marker("initial");
+    let initial_address = published_address();
+    set_marker("before_growth");
+    assert_eq!(published_address(), initial_address);
+
+    let width = size_of::<usize>();
+    let mut retired = Vec::new();
+    for index in 0..512 {
+        let name = CString::new(format!("FLC_VECTOR_GROW_{index}")).unwrap();
+        let before = published_address();
+        let expected = read_vector(before, (index + 2) * width);
+        let supplied = if use_putenv {
+            let entry = CString::new(format!("FLC_VECTOR_GROW_{index}=value"))
+                .unwrap()
+                .into_raw();
+            assert_eq!(unsafe { putenv(entry) }, 0);
+            Some(entry as usize)
+        } else {
+            assert_eq!(unsafe { setenv(name.as_ptr(), c"value".as_ptr(), 1) }, 0);
+            None
+        };
+        let after = published_address();
+        let appended = read_vector(after, (index + 3) * width);
+        assert_eq!(
+            &appended[..expected.len() - width],
+            &expected[..expected.len() - width]
+        );
+        assert_eq!(&appended[appended.len() - width..], &0usize.to_ne_bytes());
+        if let Some(entry) = supplied {
+            assert_eq!(
+                &appended[(index + 1) * width..(index + 2) * width],
+                &entry.to_ne_bytes()
+            );
+        }
+        let value = unsafe { getenv(name.as_ptr()) };
+        assert!(!value.is_null());
+        assert_eq!(unsafe { CStr::from_ptr(value) }.to_bytes(), b"value");
+        if after != before {
+            assert_eq!(read_vector(before, expected.len()), expected);
+            retired.push((before, expected));
+        }
+    }
+    assert!(retired.len() >= 3, "exercise repeated owned-vector growth");
+
+    set_marker("after_growth");
+    let value = unsafe { getenv(c"FLC_VECTOR_MARKER".as_ptr()) };
+    assert!(!value.is_null());
+    assert_eq!(unsafe { CStr::from_ptr(value) }.to_bytes(), b"after_growth");
+    let current = published_address();
+    retired.push((current, read_vector(current, 514 * width)));
+    assert_eq!(unsafe { clearenv() }, 0);
+    assert_eq!(published_address(), 0);
+    set_marker("after_clear");
+    assert_ne!(published_address(), current);
+    for (address, expected) in retired {
+        assert_eq!(read_vector(address, expected.len()), expected);
+    }
+}
+
+#[test]
+fn setenv_preserves_published_vectors_across_growth() {
+    environment_vectors_survive_growth("setenv_preserves_published_vectors_across_growth", false);
+}
+
+#[test]
+fn putenv_preserves_published_vectors_across_growth() {
+    environment_vectors_survive_growth("putenv_preserves_published_vectors_across_growth", true);
+}
+
 #[test]
 #[ignore = "requires real hardened mode bounds checking (bd-q3snos)"]
 fn getenv_rejects_tracked_unterminated_name() {
