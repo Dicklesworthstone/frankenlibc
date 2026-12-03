@@ -2072,6 +2072,22 @@ fn fgets_chk_exact_fit_eof_and_small_buflen_match_glibc() {
         unsafe { __fgets_chk(b.as_mut_ptr().cast(), 1, 10, fp_one) };
     });
     unsafe { frankenlibc_abi::stdio_abi::fclose(fp_one) };
+
+    // Embedded NUL bytes in an overflowing line must still trigger SIGABRT.
+    let fp_nul_over = pipe_stream_with_bytes(b"ab\0defgh");
+    assert_child_sigabrt("fgets_chk embedded NUL overflows buflen=6 n=10", || {
+        let mut b = [0u8; 6];
+        unsafe { __fgets_chk(b.as_mut_ptr().cast(), 6, 10, fp_nul_over) };
+    });
+    unsafe { frankenlibc_abi::stdio_abi::fclose(fp_nul_over) };
+
+    // Embedded NUL bytes that fit exactly at EOF succeed with intact bytes.
+    let fp_nul_fit = pipe_stream_with_bytes(b"ab\0de");
+    let mut fit_buf = [0x55u8; 8];
+    let ret = unsafe { __fgets_chk(fit_buf.as_mut_ptr().cast(), 6, 10, fp_nul_fit) };
+    assert!(!ret.is_null());
+    assert_eq!(&fit_buf[..6], b"ab\0de\0");
+    unsafe { frankenlibc_abi::stdio_abi::fclose(fp_nul_fit) };
 }
 
 #[test]
@@ -2112,6 +2128,14 @@ fn fgetws_chk_exact_fit_eof_and_small_buflen_match_glibc() {
         unsafe { __fgetws_chk(b.as_mut_ptr(), 6, 10, fp_over) };
     });
     unsafe { frankenlibc_abi::stdio_abi::fclose(fp_over) };
+
+    // Embedded wide NUL in an overflowing line must still trigger SIGABRT.
+    let fp_nul_over = pipe_stream_with_bytes(b"ab\0defgh");
+    assert_child_sigabrt("fgetws_chk embedded NUL overflows buflen=6 n=10", || {
+        let mut b = [0 as WcharT; 6];
+        unsafe { __fgetws_chk(b.as_mut_ptr(), 6, 10, fp_nul_over) };
+    });
+    unsafe { frankenlibc_abi::stdio_abi::fclose(fp_nul_over) };
 }
 
 #[test]

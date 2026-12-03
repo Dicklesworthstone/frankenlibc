@@ -567,26 +567,55 @@ unsafe fn fgets_chk_common(
     // `n` exceeds the buffer, so bound the read to what it holds. `fgets` writes
     // at most `k - 1` bytes plus a terminator for a limit of `k`, so passing
     // `buflen` can never write past the buffer whatever the content is.
+    if buf.is_null() {
+        return core::ptr::null_mut();
+    }
     let clamped = buflen.min(n as usize) as c_int;
+    let clamped_usize = clamped as usize;
+    // Detect exact capacity fill in O(1) via a non-NUL sentinel in the final
+    // slot rather than scanning for NUL, so embedded NUL bytes in the input
+    // cannot mask an overflow. Skip the sentinel only if hardened mode will
+    // clamp a tracked heap allocation below `clamped_usize`.
+    let can_use_sentinel = crate::runtime_policy::strict_passthrough_active()
+        || !crate::runtime_policy::mode().heals_enabled()
+        || crate::string_abi::known_remaining_for_write(buf as usize, clamped_usize)
+            .is_none_or(|rem| rem >= clamped_usize);
+    if !can_use_sentinel {
+        // SAFETY: hardened `fgets_unlocked_for_caller` clamps to the tracked allocation.
+        return unsafe {
+            crate::stdio_abi::fgets_unlocked_for_caller(buf, clamped, stream, caller)
+        };
+    }
+    let last_slot = unsafe { buf.add(clamped_usize - 1) };
+    let saved_last = unsafe { last_slot.cast::<core::mem::MaybeUninit<c_char>>().read() };
+    unsafe { *last_slot = 1 };
     // SAFETY: `clamped` is at most the buffer's byte capacity.
     let result =
         unsafe { crate::stdio_abi::fgets_unlocked_for_caller(buf, clamped, stream, caller) };
     if result.is_null() {
+        unsafe {
+            last_slot
+                .cast::<core::mem::MaybeUninit<c_char>>()
+                .write(saved_last)
+        };
         return result;
     }
 
-    // Truncation means the content WOULD have overflowed the caller's buffer,
-    // which is the condition glibc aborts on. A run ending in a newline, shorter
-    // than the clamp, or ending cleanly at EOF fitted without overflowing.
-    let mut len = 0usize;
-    // SAFETY: `fgets` NUL-terminates within `clamped` bytes.
-    while len < clamped as usize && unsafe { *buf.add(len) } != 0 {
-        len += 1;
+    // Truncation means `fgets` wrote the NUL terminator into `last_slot`
+    // (reading `clamped - 1` bytes). A run ending in a newline, shorter than
+    // the clamp, or ending cleanly at EOF fitted without overflowing.
+    let filled_to_capacity = unsafe { *last_slot } == 0;
+    if !filled_to_capacity {
+        unsafe {
+            last_slot
+                .cast::<core::mem::MaybeUninit<c_char>>()
+                .write(saved_last)
+        };
+        return result;
     }
-    let filled_to_capacity = len + 1 == clamped as usize;
-    // SAFETY: `len` is in bounds by the loop above.
-    let ended_with_newline = len > 0 && unsafe { *buf.add(len - 1) } == b'\n' as c_char;
-    if filled_to_capacity && !ended_with_newline {
+    // SAFETY: `clamped_usize >= 2` (since `buflen == 0` and `buflen == 1` returned above).
+    let ended_with_newline = unsafe { *buf.add(clamped_usize - 2) } == b'\n' as c_char;
+    if !ended_with_newline {
         let next = unsafe { crate::stdio_abi::fgetc_unlocked_for_caller(stream, caller) };
         if next != -1 {
             unsafe { __chk_fail() }
@@ -1428,25 +1457,49 @@ unsafe fn fgetws_chk_common(
     // (`__glibc_objsize (s) / sizeof (wchar_t)`): dividing it again bounded
     // the read at a quarter of the buffer, so `fgetws (buf[64], 100, fp)`
     // aborted on a 30-character line glibc reads (it aborts from 63).
+    if buf.is_null() {
+        return core::ptr::null_mut();
+    }
     let clamped = buflen.min(n as usize) as c_int;
+    let clamped_usize = clamped as usize;
+    let clamped_bytes = clamped_usize.saturating_mul(WCHAR_SIZE);
+    let can_use_sentinel = crate::runtime_policy::strict_passthrough_active()
+        || !crate::runtime_policy::mode().heals_enabled()
+        || crate::string_abi::known_remaining_for_write(buf as usize, clamped_bytes)
+            .is_none_or(|rem| rem >= clamped_bytes);
+    if !can_use_sentinel {
+        // SAFETY: hardened `fgetws_unlocked_for_caller` clamps to the tracked allocation.
+        return unsafe { fgetws_unlocked_for_caller(buf, clamped, stream, caller) };
+    }
+    let last_slot = unsafe { buf.add(clamped_usize - 1) };
+    let saved_last = unsafe { last_slot.cast::<core::mem::MaybeUninit<WcharT>>().read() };
+    unsafe { *last_slot = 1 };
     // SAFETY: `clamped` is at most the buffer's wide-character capacity.
     let result = unsafe { fgetws_unlocked_for_caller(buf, clamped, stream, caller) };
     if result.is_null() {
+        unsafe {
+            last_slot
+                .cast::<core::mem::MaybeUninit<WcharT>>()
+                .write(saved_last)
+        };
         return result;
     }
 
-    // Truncation means the content WOULD have overflowed the caller's buffer,
-    // which is the condition glibc aborts on. A run ending in a newline, shorter
-    // than the clamp, or ending cleanly at EOF fitted without overflowing.
-    let mut len = 0usize;
-    // SAFETY: `fgetws` NUL-terminates within `clamped` wide characters.
-    while len < clamped as usize && unsafe { *buf.add(len) } != 0 {
-        len += 1;
+    // Truncation means `fgetws` wrote the wide NUL terminator into `last_slot`
+    // (reading `clamped - 1` wide characters), even if embedded NULs appeared
+    // earlier in the line.
+    let filled_to_capacity = unsafe { *last_slot } == 0;
+    if !filled_to_capacity {
+        unsafe {
+            last_slot
+                .cast::<core::mem::MaybeUninit<WcharT>>()
+                .write(saved_last)
+        };
+        return result;
     }
-    let filled_to_capacity = len + 1 == clamped as usize;
-    // SAFETY: `len` is in bounds by the loop above.
-    let ended_with_newline = len > 0 && unsafe { *buf.add(len - 1) } == b'\n' as WcharT;
-    if filled_to_capacity && !ended_with_newline {
+    // SAFETY: `clamped_usize >= 2` (since `buflen == 0` and `buflen == 1` returned above).
+    let ended_with_newline = unsafe { *buf.add(clamped_usize - 2) } == b'\n' as WcharT;
+    if !ended_with_newline {
         let next = unsafe { crate::wchar_abi::fgetwc_unlocked_for_caller(stream, caller) };
         if next != u32::MAX {
             unsafe { __chk_fail() }
