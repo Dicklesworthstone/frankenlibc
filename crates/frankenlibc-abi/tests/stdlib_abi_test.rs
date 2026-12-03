@@ -12,12 +12,12 @@ use frankenlibc_abi::stdlib_abi::{
     drand48_r, ecvt, ecvt_r, endusershell, erand48, erand48_r, error_at_line, expand_number, fcvt,
     fcvt_r, fmtcheck, freezero, gcvt, get_avphys_pages, get_nprocs, get_nprocs_conf,
     get_phys_pages, getbsize, getenv, getenv_r, getsubopt, getusershell, humanize_number,
-    initstate, initstate_r, jrand48, l64a, lcong48, lcong48_r, lrand48, lrand48_r, mkostemp,
-    mkostemps, mkstemps, mrand48, nrand48, on_exit, putenv, qecvt_x87, qfcvt_x87, qgcvt_x87,
-    qsort_r, rand, random, random_r, reallocarray, reallocf, recallocarray, seed48, seed48_r,
-    setenv, setstate, setstate_r, setusershell, srand, srand48, srand48_r, srandom, srandom_r,
-    strpct, strspct, strtod, strtof, strtoi, strtold_into, strtoll, strtonum, strtoq, strtou,
-    strtoull, strtouq, system, unsetenv,
+    initstate, initstate_r, jrand48, jrand48_r, l64a, lcong48, lcong48_r, lrand48, lrand48_r,
+    mkostemp, mkostemps, mkstemps, mrand48, nrand48, nrand48_r, on_exit, putenv, qecvt_x87,
+    qfcvt_x87, qgcvt_x87, qsort_r, rand, random, random_r, reallocarray, reallocf, recallocarray,
+    seed48, seed48_r, setenv, setstate, setstate_r, setusershell, srand, srand48, srand48_r,
+    srandom, srandom_r, strpct, strspct, strtod, strtof, strtoi, strtold_into, strtoll, strtonum,
+    strtoq, strtou, strtoull, strtouq, system, unsetenv,
 };
 use frankenlibc_abi::unistd_abi::{
     __sched_cpualloc, __sched_cpucount, __sched_cpufree, close_range, creat64, ctermid, ether_aton,
