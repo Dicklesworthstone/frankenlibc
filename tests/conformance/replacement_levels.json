@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "bead": "bd-2bu",
-  "generated_at_utc": "2026-12-03T07:03:00Z",
-  "source_commit": "03c566bc02d9da7b59e60f2b88f3ace465ef1381",
+  "generated_at_utc": "2026-12-03T18:48:00Z",
+  "source_commit": "30d71305498e38478af63cc45fc5c45635962d5a",
   "description": "Replacement maturity model for frankenlibc. Defines four levels from LD_PRELOAD interposition to full standalone replacement, with measurable gate criteria for each level transition.",
   "levels": [
     {
