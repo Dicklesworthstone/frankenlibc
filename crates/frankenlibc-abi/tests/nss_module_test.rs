@@ -3775,6 +3775,233 @@ fn netgroup_modules_match_glibc() {
     }
 }
 
+#[test]
+fn netgroup_modules_admit_tracked_buffer_and_retry() {
+    const TEST: &str = "netgroup_modules_admit_tracked_buffer_and_retry";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        use frankenlibc_abi::{errno_abi as e, malloc_abi as m};
+        // SAFETY: bound the isolated child in case provider iteration hangs.
+        unsafe { libc::alarm(15) };
+        m::signal_runtime_ready_for_tests();
+        let hardened = std::env::var("FRANKENLIBC_MODE").unwrap() == "hardened";
+        let api = netgroup_api(false);
+        // SAFETY: request a tracked allocation for the destination-bound test.
+        let output = unsafe { m::malloc(64) }.cast::<u8>();
+        assert!(!output.is_null());
+        assert_eq!(m::known_remaining_for_tests(output as usize), Some(64));
+        let sentinel = std::ptr::dangling_mut::<c_char>();
+        // SAFETY: output remains live, every pointer slot is an aligned local,
+        // and returned fields are inspected only after successful publication.
+        unsafe {
+            assert_eq!((api.set)(c"flnet-basic".as_ptr()), 1);
+            std::ptr::write_bytes(output, 0xa5, 64);
+            for offset in [60, 51] {
+                let mut fields = [sentinel; 3];
+                let slots = fields.as_mut_ptr();
+                let destination = output.add(offset);
+                let remaining = 64 - offset;
+                assert_eq!(
+                    m::known_remaining_for_tests(destination as usize),
+                    Some(remaining)
+                );
+                *e::__errno_location() = 0;
+                let advertised = if hardened { 8192 } else { remaining };
+                let rc = (api.get_r)(
+                    slots,
+                    slots.add(1),
+                    slots.add(2),
+                    destination.cast(),
+                    advertised,
+                );
+                // Old code can overwrite the allocation's canary. Fail on the
+                // result before reading or freeing potentially damaged storage.
+                assert_eq!(rc, 0, "offset={offset}: oversized record was copied");
+                assert_eq!(*e::__errno_location(), libc::ERANGE);
+                assert_eq!(fields, [sentinel; 3]);
+                assert!(
+                    std::slice::from_raw_parts(output, 64)
+                        .iter()
+                        .all(|&byte| byte == 0xa5)
+                );
+            }
+            let mut fields = [sentinel; 3];
+            let slots = fields.as_mut_ptr();
+            // The tracked extent also bounds foreign-provider scratch, even
+            // when the advertised length cannot be allocated as a Vec.
+            let advertised = if hardened { usize::MAX } else { 64 };
+            assert_eq!(
+                (api.get_r)(
+                    slots,
+                    slots.add(1),
+                    slots.add(2),
+                    output.cast(),
+                    advertised,
+                ),
+                1
+            );
+            let expected: [&[u8]; 3] = [b"fltest-one", b"one", b"example.test"];
+            for (field, expected) in fields.into_iter().zip(expected) {
+                assert!(
+                    (field as usize) >= output as usize
+                        && (field as usize) < output as usize + 64
+                );
+                assert_eq!(CStr::from_ptr(field).to_bytes(), expected);
+            }
+            let bytes = b"fltest-one\0one\0example.test\0";
+            assert_eq!(std::slice::from_raw_parts(output, bytes.len()), bytes);
+            assert!(
+                std::slice::from_raw_parts(output.add(bytes.len()), 64 - bytes.len())
+                    .iter()
+                    .all(|&byte| byte == 0xa5)
+            );
+            let second = netgroup_read(&api, None);
+            assert_eq!(second.0, 1);
+            assert_eq!(
+                second.2.unwrap()[0].as_deref(),
+                Some(b"fltest-two".as_slice())
+            );
+            assert_eq!(netgroup_read(&api, Some(8192)).0, 0);
+            (api.end)();
+
+            // A provider may need more scratch than its final three fields.
+            // Bounding only the final copy would hide this genuine ERANGE.
+            assert_eq!((api.set)(c"flnet-scratch".as_ptr()), 1);
+            std::ptr::write_bytes(output, 0xa5, 64);
+            let mut fields = [sentinel; 3];
+            let slots = fields.as_mut_ptr();
+            *e::__errno_location() = 0;
+            assert_eq!(
+                (api.get_r)(
+                    slots,
+                    slots.add(1),
+                    slots.add(2),
+                    output.cast(),
+                    if hardened { 4096 } else { 64 },
+                ),
+                0
+            );
+            assert_eq!(*e::__errno_location(), libc::ERANGE);
+            assert_eq!(fields, [sentinel; 3]);
+            assert!(
+                std::slice::from_raw_parts(output, 64)
+                    .iter()
+                    .all(|&byte| byte == 0xa5)
+            );
+            let retry = netgroup_read(&api, Some(4096));
+            assert_eq!(retry.0, 1);
+            assert_eq!(
+                retry.2.unwrap()[0].as_deref(),
+                Some(b"scratch".as_slice())
+            );
+            assert_eq!(netgroup_read(&api, Some(4096)).0, 0);
+            (api.end)();
+            m::free(output.cast());
+            libc::alarm(0);
+        }
+        return;
+    }
+    let dir = scratch_dir("netgroup-output-bounds");
+    build_modules(&dir);
+    for mode in ["strict", "hardened"] {
+        let mut child = host_module_child(TEST, &dir, "netgroup: fltest\n", mode);
+        child.env("FRANKENLIBC_MODE", mode);
+        run_child(child, &format!("netgroup output bounds {mode}"));
+    }
+}
+
+#[test]
+fn netgroup_modules_reject_incomplete_output_slots() {
+    const TEST: &str = "netgroup_modules_reject_incomplete_output_slots";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        use frankenlibc_abi::{errno_abi as e, malloc_abi as m};
+        // SAFETY: bound the isolated child in case provider iteration hangs.
+        unsafe { libc::alarm(15) };
+        m::signal_runtime_ready_for_tests();
+        let api = netgroup_api(false);
+        let pointer_size = std::mem::size_of::<*mut c_char>();
+        // SAFETY: allocate actual tracked extents for output-slot admission.
+        let short = unsafe { m::malloc(pointer_size - 1) }.cast::<u8>();
+        // SAFETY: keep enough storage to construct an in-allocation unaligned slot.
+        let unaligned = unsafe { m::malloc(2 * pointer_size) }.cast::<u8>();
+        assert!(!short.is_null() && !unaligned.is_null());
+        assert_eq!(
+            m::known_remaining_for_tests(short as usize),
+            Some(pointer_size - 1)
+        );
+        assert_eq!(
+            m::known_remaining_for_tests(unaligned as usize),
+            Some(2 * pointer_size)
+        );
+        let sentinel = std::ptr::dangling_mut::<c_char>();
+        // SAFETY: allocations and local slots stay live. Invalid slot pointers
+        // are only passed to the admission boundary, never dereferenced here.
+        unsafe {
+            assert_eq!((api.set)(c"flnet-basic".as_ptr()), 1);
+            std::ptr::write_bytes(short, 0xa5, pointer_size - 1);
+            std::ptr::write_bytes(unaligned, 0xa5, 2 * pointer_size);
+            for bad in [
+                short.cast::<*mut c_char>(),
+                unaligned.add(1).cast::<*mut c_char>(),
+            ] {
+                for reentrant in [false, true] {
+                    for index in 0..3 {
+                        let mut fields = [sentinel; 3];
+                        let base = fields.as_mut_ptr();
+                        let mut slots = [base, base.add(1), base.add(2)];
+                        slots[index] = bad;
+                        let mut buffer = [0x5au8; 128];
+                        *e::__errno_location() = 0;
+                        let rc = if reentrant {
+                            (api.get_r)(
+                                slots[0],
+                                slots[1],
+                                slots[2],
+                                buffer.as_mut_ptr().cast(),
+                                buffer.len(),
+                            )
+                        } else {
+                            (api.get)(slots[0], slots[1], slots[2])
+                        };
+                        assert_eq!(rc, 0, "reentrant={reentrant}, slot={index}");
+                        assert_eq!(*e::__errno_location(), libc::EINVAL);
+                        assert_eq!(fields, [sentinel; 3]);
+                        assert!(buffer.iter().all(|&byte| byte == 0x5a));
+                        assert!(
+                            std::slice::from_raw_parts(short, pointer_size - 1)
+                                .iter()
+                                .all(|&byte| byte == 0xa5)
+                        );
+                        assert!(
+                            std::slice::from_raw_parts(unaligned, 2 * pointer_size)
+                                .iter()
+                                .all(|&byte| byte == 0xa5)
+                        );
+                    }
+                }
+            }
+            // Admission failures must not request or consume a provider tuple.
+            for expected in [b"fltest-one".as_slice(), b"fltest-two".as_slice()] {
+                let answer = netgroup_read(&api, Some(8192));
+                assert_eq!(answer.0, 1);
+                assert_eq!(answer.2.unwrap()[0].as_deref(), Some(expected));
+            }
+            assert_eq!(netgroup_read(&api, Some(8192)).0, 0);
+            (api.end)();
+            m::free(short.cast());
+            m::free(unaligned.cast());
+            libc::alarm(0);
+        }
+        return;
+    }
+    let dir = scratch_dir("netgroup-output-slots");
+    build_modules(&dir);
+    for mode in ["strict", "hardened"] {
+        let mut child = host_module_child(TEST, &dir, "netgroup: fltest\n", mode);
+        child.env("FRANKENLIBC_MODE", mode);
+        run_child(child, &format!("netgroup output slots {mode}"));
+    }
+}
+
 static NETGROUP_REENTRY_CALLS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 

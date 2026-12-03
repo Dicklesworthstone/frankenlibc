@@ -29371,6 +29371,16 @@ pub unsafe extern "C" fn getnetgrent(
     if hostp.is_null() || userp.is_null() || domainp.is_null() {
         return 0;
     }
+    if !tracked_object_fits(hostp)
+        || !tracked_object_fits(userp)
+        || !tracked_object_fits(domainp)
+    {
+        // Admit complete, aligned pointer slots before a provider can advance
+        // its cursor or any caller-owned output is written.
+        // SAFETY: errno belongs to the calling thread.
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return 0;
+    }
     let Some(mut lease) = NetgroupIterationLease::acquire() else {
         unsafe { set_abi_errno(libc::EDEADLK) };
         return 0;
@@ -29408,14 +29418,26 @@ pub unsafe extern "C" fn getnetgrent_r(
     if hostp.is_null() || userp.is_null() || domainp.is_null() || buffer.is_null() {
         return 0;
     }
+    if !tracked_object_fits(hostp)
+        || !tracked_object_fits(userp)
+        || !tracked_object_fits(domainp)
+    {
+        // Admit complete, aligned pointer slots before a provider can advance
+        // its cursor or any caller-owned output is written.
+        // SAFETY: errno belongs to the calling thread.
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return 0;
+    }
+    let capacity = tracked_output_capacity(buffer, buflen);
     let Some(mut lease) = NetgroupIterationLease::acquire() else {
         unsafe { set_abi_errno(libc::EDEADLK) };
         return 0;
     };
-    match netgroup_next_record(&mut lease.iteration, buflen) {
+    match netgroup_next_record(&mut lease.iteration, capacity) {
         Ok(Some(triple)) => {
-            // SAFETY: the C contract provides the checked writable slots and
-            // buflen bytes, and next_record verified the complete footprint.
+            // SAFETY: pointer slots were admitted before source traversal,
+            // capacity is bounded by the tracked destination extent, and
+            // next_record verified the complete footprint.
             unsafe { netgroup_copy_record(&triple, hostp, userp, domainp, buffer.cast()) };
             1
         }
