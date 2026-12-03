@@ -1179,10 +1179,35 @@ pub unsafe extern "C" fn __wcsncat_chk(
     if destlen != usize::MAX && total_units > destlen {
         unsafe { __chk_fail() }
     }
-    for i in 0..slen {
+    let mut write_slen = slen;
+    if !crate::runtime_policy::strict_passthrough_active()
+        && crate::runtime_policy::mode().heals_enabled()
+        && let Some(rem_bytes) = crate::string_abi::known_remaining_for_write(
+            dest as usize,
+            total_units.saturating_mul(WCHAR_SIZE),
+        )
+    {
+        let rem_units = wide_units_from_bytes(rem_bytes);
+        if rem_units < total_units {
+            frankenlibc_membrane::heal::global_healing_policy().record(
+                "fortify",
+                "__wcsncat_chk",
+                &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                    requested: total_units,
+                    clamped: rem_units,
+                },
+                frankenlibc_membrane::heal::RepairLogContext::new(0, Some(dest as usize)),
+            );
+            if rem_units <= dlen {
+                return dest;
+            }
+            write_slen = rem_units - dlen - 1;
+        }
+    }
+    for i in 0..write_slen {
         unsafe { *dest.add(dlen + i) = *src.add(i) };
     }
-    unsafe { *dest.add(dlen + slen) = 0 };
+    unsafe { *dest.add(dlen + write_slen) = 0 };
     dest
 }
 
@@ -1373,10 +1398,26 @@ unsafe fn fgetws_chk_common(
         return unsafe { fgetws_unlocked_for_caller(buf, n, stream, caller) };
     }
 
+    // Match glibc 2.42: `buflen == 0` returns NULL without reading or aborting.
+    if buflen == 0 {
+        return core::ptr::null_mut();
+    }
+
     // Inside glibc's static bound: pass through untouched.
     if (n as usize) <= buflen {
         // SAFETY: caller's contract.
         return unsafe { fgetws_unlocked_for_caller(buf, n, stream, caller) };
+    }
+
+    // `buflen == 1` has room only for the wide NUL terminator while `n >= 2`
+    // wants at least one character: empty stream returns NULL (setting EOF),
+    // any available wide character would overflow `buf` and aborts.
+    if buflen == 1 {
+        let next = unsafe { crate::wchar_abi::fgetwc_unlocked_for_caller(stream, caller) };
+        if next == u32::MAX {
+            return core::ptr::null_mut();
+        }
+        unsafe { __chk_fail() }
     }
 
     // `n` exceeds the buffer, so bound the read to what the buffer holds,
@@ -1385,12 +1426,7 @@ unsafe fn fgetws_chk_common(
     // (`__glibc_objsize (s) / sizeof (wchar_t)`): dividing it again bounded
     // the read at a quarter of the buffer, so `fgetws (buf[64], 100, fp)`
     // aborted on a 30-character line glibc reads (it aborts from 63).
-    let cap_wide = buflen;
-    if cap_wide == 0 {
-        // Not even room for the terminator.
-        unsafe { __chk_fail() }
-    }
-    let clamped = cap_wide.min(n as usize) as c_int;
+    let clamped = buflen.min(n as usize) as c_int;
     // SAFETY: `clamped` is at most the buffer's wide-character capacity.
     let result = unsafe { fgetws_unlocked_for_caller(buf, clamped, stream, caller) };
     if result.is_null() {
@@ -1398,8 +1434,8 @@ unsafe fn fgetws_chk_common(
     }
 
     // Truncation means the content WOULD have overflowed the caller's buffer,
-    // which is the condition glibc aborts on. A run ending in a newline, or
-    // shorter than the clamp, fitted.
+    // which is the condition glibc aborts on. A run ending in a newline, shorter
+    // than the clamp, or ending cleanly at EOF fitted without overflowing.
     let mut len = 0usize;
     // SAFETY: `fgetws` NUL-terminates within `clamped` wide characters.
     while len < clamped as usize && unsafe { *buf.add(len) } != 0 {
@@ -1409,7 +1445,10 @@ unsafe fn fgetws_chk_common(
     // SAFETY: `len` is in bounds by the loop above.
     let ended_with_newline = len > 0 && unsafe { *buf.add(len - 1) } == b'\n' as WcharT;
     if filled_to_capacity && !ended_with_newline {
-        unsafe { __chk_fail() }
+        let next = unsafe { crate::wchar_abi::fgetwc_unlocked_for_caller(stream, caller) };
+        if next != u32::MAX {
+            unsafe { __chk_fail() }
+        }
     }
     result
 }
