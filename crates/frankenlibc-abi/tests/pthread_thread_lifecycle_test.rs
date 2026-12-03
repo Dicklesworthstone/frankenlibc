@@ -1029,6 +1029,193 @@ mod native_settls_tests {
         std::ptr::null_mut()
     }
 
+    #[cfg(any(debug_assertions, feature = "conformance-testing"))]
+    #[test]
+    fn native_settls_allocation_failure_never_shares_creator_tls() {
+        use frankenlibc_abi::pthread_abi::{
+            TlsAllocationFaultForTests, with_tls_allocation_fault_for_tests,
+        };
+        use frankenlibc_core::pthread::tls::native_threads_may_exist;
+        use std::process::Stdio;
+
+        const CHILD: &str = "FRANKENLIBC_SETTLS_ALLOCATION_FAILURE_CHILD";
+        const NAME: &str =
+            "native_settls_tests::native_settls_allocation_failure_never_shares_creator_tls";
+        let case = match std::env::var(CHILD) {
+            Ok(case) => case,
+            Err(_) => {
+                for mode in ["strict", "hardened"] {
+                    for case in ["allocate-hook", "deallocate-hook", "allocation"] {
+                        let mut child =
+                            Command::new(std::env::current_exe().expect("test executable"))
+                                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                                .env(CHILD, case)
+                                .env("FRANKENLIBC_MODE", mode)
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::piped())
+                                .spawn()
+                                .expect("start isolated native TLS failure probe");
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        loop {
+                            if child
+                                .try_wait()
+                                .expect("poll native TLS failure probe")
+                                .is_some()
+                            {
+                                let output = child
+                                    .wait_with_output()
+                                    .expect("reap native TLS failure probe");
+                                let stdout = String::from_utf8_lossy(&output.stdout);
+                                let stderr = String::from_utf8_lossy(&output.stderr);
+                                assert!(
+                                    output.status.success(),
+                                    "native TLS {case}/{mode} failed: {}\n{stdout}\n{stderr}",
+                                    output.status
+                                );
+                                assert!(
+                                    stdout.contains("test result: ok. 1 passed; 0 failed;"),
+                                    "native TLS {case}/{mode} executed no regression: {stdout}"
+                                );
+                                break;
+                            }
+                            if Instant::now() >= deadline {
+                                child.kill().expect("terminate stuck native TLS failure probe");
+                                let status = child.wait().expect("reap native TLS failure probe");
+                                panic!("native TLS {case}/{mode} timed out: {status}");
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+                return;
+            }
+        };
+        let (fault, expected) = match case.as_str() {
+            "allocate-hook" => (TlsAllocationFaultForTests::MissingAllocateHook, libc::ENOSYS),
+            "deallocate-hook" => (
+                TlsAllocationFaultForTests::MissingDeallocateHook,
+                libc::ENOSYS,
+            ),
+            "allocation" => (TlsAllocationFaultForTests::NullAllocation, libc::EAGAIN),
+            _ => panic!("unknown native TLS fault case: {case}"),
+        };
+
+        struct Probe {
+            started: AtomicUsize,
+            owned: AtomicBool,
+            tp: AtomicUsize,
+            errno: AtomicUsize,
+        }
+        unsafe extern "C" fn worker(argument: *mut c_void) -> *mut c_void {
+            // No allocation, assertions or compiler-TLS mutation: an old
+            // implementation may incorrectly run this with its creator's TCB.
+            // SAFETY: the parent retains the probe until a successful join.
+            let probe = unsafe { &*argument.cast::<Probe>() };
+            probe.owned.store(
+                current_thread_handle().is_some_and(|handle| {
+                    // SAFETY: this is the currently running worker's live handle.
+                    unsafe { (*handle).has_owned_tls }
+                }),
+                Ordering::Release,
+            );
+            probe.tp.store(current_tp(), Ordering::Release);
+            // SAFETY: the ABI returns the current thread's live errno slot.
+            probe
+                .errno
+                .store(unsafe { __errno_location() } as usize, Ordering::Release);
+            probe.started.fetch_add(1, Ordering::AcqRel);
+            argument
+        }
+
+        let _guard = lock_and_force_native();
+        let creator_tp = current_tp();
+        let creator_tls = WORKER_TLS_CELL.with(|cell| {
+            cell.set(0x1357_2468);
+            cell as *const Cell<usize> as usize
+        });
+        // SAFETY: this caller owns the returned errno storage for the test.
+        let creator_errno = unsafe { __errno_location() };
+        let probe = Probe {
+            started: AtomicUsize::new(0),
+            owned: AtomicBool::new(false),
+            tp: AtomicUsize::new(0),
+            errno: AtomicUsize::new(0),
+        };
+        let argument = (&probe as *const Probe).cast_mut().cast::<c_void>();
+        let sentinel = 0x5a5a_a5a5usize as libc::pthread_t;
+        for attempt in 0..2 {
+            let mut thread = sentinel;
+            let native_before = native_threads_may_exist();
+            let shared_before = native_threads_may_share_compiler_tls();
+            // SAFETY: errno belongs to this caller, and no probe worker is live.
+            unsafe { *creator_errno = libc::EDOM };
+            let (result, fault_hits) = with_tls_allocation_fault_for_tests(fault, || {
+                // SAFETY: output/probe storage outlives any child, and worker
+                // has the required ABI; NULL attributes request normal defaults.
+                unsafe { pthread_create(&mut thread, std::ptr::null(), Some(worker), argument) }
+            });
+            // Capture before cleanup so the old implementation can be reaped
+            // safely without masking the actual create result or errno.
+            let observed_errno = unsafe { *creator_errno };
+            if result == 0 {
+                let mut returned = std::ptr::null_mut();
+                // SAFETY: old code incorrectly created a joinable child; reap
+                // it before reporting the failed rejection contract.
+                assert_eq!(unsafe { pthread_join(thread, &mut returned) }, 0);
+            }
+            assert_eq!(fault_hits, 1, "fault {case} was not exercised exactly once");
+            assert_eq!(result, expected, "fault {case}, attempt {attempt}");
+            assert_eq!(thread, sentinel, "failed creation published a handle");
+            assert_eq!(observed_errno, libc::EDOM, "pthread failure changed errno");
+            assert_eq!(
+                probe.started.load(Ordering::Acquire),
+                0,
+                "failed creation ran the callback"
+            );
+            assert_eq!(current_tp(), creator_tp);
+            assert_eq!(
+                WORKER_TLS_CELL.with(|cell| cell as *const Cell<usize> as usize),
+                creator_tls
+            );
+            assert_eq!(WORKER_TLS_CELL.with(Cell::get), 0x1357_2468);
+            assert_eq!(
+                native_threads_may_exist(),
+                native_before,
+                "failed creation published native ownership"
+            );
+            assert_eq!(
+                native_threads_may_share_compiler_tls(),
+                shared_before,
+                "failed creation enabled shared-TLS fallback"
+            );
+        }
+
+        // The scoped fault must not poison loader discovery or leave a
+        // process-wide fallback latch behind. Exercise a real private TCB.
+        let shared_before = native_threads_may_share_compiler_tls();
+        let mut thread = sentinel;
+        // SAFETY: the parent retains writable outputs and the probe through join.
+        assert_eq!(
+            unsafe { pthread_create(&mut thread, std::ptr::null(), Some(worker), argument) },
+            0,
+            "native creation did not recover after removing the fault"
+        );
+        let mut returned = std::ptr::null_mut();
+        // SAFETY: thread is the live joinable handle just returned by create.
+        assert_eq!(unsafe { pthread_join(thread, &mut returned) }, 0);
+        assert_eq!(returned, argument);
+        assert_eq!(probe.started.load(Ordering::Acquire), 1);
+        assert!(
+            probe.owned.load(Ordering::Acquire),
+            "recovery worker lacked CLONE_SETTLS"
+        );
+        assert_ne!(probe.tp.load(Ordering::Acquire), creator_tp);
+        assert_ne!(probe.errno.load(Ordering::Acquire), creator_errno as usize);
+        assert_eq!(current_tp(), creator_tp);
+        assert_eq!(WORKER_TLS_CELL.with(Cell::get), 0x1357_2468);
+        assert_eq!(native_threads_may_share_compiler_tls(), shared_before);
+    }
+
     #[test]
     fn native_settls_sixteen_concurrent_threads_and_persistent_tls_cache() {
         const CHILD: &str = "FRANKENLIBC_SETTLS_CONCURRENT_CHILD";

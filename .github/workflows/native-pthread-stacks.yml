@@ -416,6 +416,18 @@ jobs:
               failed=1
             fi
           done
+          fault_features=conformance-testing
+          if [[ "$FEATURE" != default ]]; then fault_features="$fault_features,$FEATURE"; fi
+          log="artifacts/signal-waits/admission/tls-allocation-errors.log"
+          if ! cargo test --release -p frankenlibc-abi --features "$fault_features" \
+              --test pthread_thread_lifecycle_test \
+              native_settls_tests::native_settls_allocation_failure_never_shares_creator_tls \
+              -- --exact --nocapture --test-threads=1 2>&1 | tee "$log"; then
+            failed=1
+          fi
+          if ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"; then
+            failed=1
+          fi
           exit "$failed"
       - name: Preserve native loader-error ownership and consumption
         if: always()

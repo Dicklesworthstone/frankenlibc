@@ -2514,6 +2514,50 @@ mod native_settls {
 
     const UNAVAILABLE: usize = 1;
 
+    #[cfg(any(debug_assertions, feature = "conformance-testing"))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TlsAllocationFaultForTests {
+        MissingAllocateHook,
+        MissingDeallocateHook,
+        NullAllocation,
+    }
+
+    #[cfg(any(debug_assertions, feature = "conformance-testing"))]
+    thread_local! {
+        static ALLOCATION_FAULT: Cell<Option<TlsAllocationFaultForTests>> =
+            const { Cell::new(None) };
+        static ALLOCATION_FAULT_HITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Restrict fault injection to this calling thread and restore it on unwind.
+    #[cfg(any(debug_assertions, feature = "conformance-testing"))]
+    pub fn with_tls_allocation_fault_for_tests<R>(
+        fault: TlsAllocationFaultForTests,
+        run: impl FnOnce() -> R,
+    ) -> (R, usize) {
+        struct Reset(Option<TlsAllocationFaultForTests>, usize);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ALLOCATION_FAULT.with(|slot| slot.set(self.0));
+                ALLOCATION_FAULT_HITS.with(|slot| slot.set(self.1));
+            }
+        }
+        let _reset = Reset(
+            ALLOCATION_FAULT.with(|slot| slot.replace(Some(fault))),
+            ALLOCATION_FAULT_HITS.with(|slot| slot.replace(0)),
+        );
+        let result = run();
+        (result, ALLOCATION_FAULT_HITS.with(Cell::get))
+    }
+
+    #[cfg(any(debug_assertions, feature = "conformance-testing"))]
+    unsafe extern "C" fn null_tls_allocation_for_tests(_: *mut c_void) -> *mut c_void {
+        // Exercise the real NULL-result path, including errno restoration.
+        ALLOCATION_FAULT_HITS.with(|slot| slot.set(slot.get() + 1));
+        unsafe { set_abi_errno(libc::ENOMEM) };
+        std::ptr::null_mut()
+    }
+
     static HOST_DL_ALLOCATE_TLS: AtomicUsize = AtomicUsize::new(0);
     static HOST_DL_DEALLOCATE_TLS: AtomicUsize = AtomicUsize::new(0);
     static HOST_CALL_TLS_DTORS: AtomicUsize = AtomicUsize::new(0);
@@ -2536,6 +2580,28 @@ mod native_settls {
         let _ = slot.compare_exchange(0, resolved, Ordering::AcqRel, Ordering::Acquire);
         let final_val = slot.load(Ordering::Acquire);
         (final_val != 0 && final_val != UNAVAILABLE).then_some(final_val)
+    }
+
+    fn resolve_allocation_hook(slot: &AtomicUsize, symbol: &str) -> Option<usize> {
+        #[cfg(any(debug_assertions, feature = "conformance-testing"))]
+        if ALLOCATION_FAULT.with(|fault| {
+            matches!(
+                (fault.get(), symbol),
+                (
+                    Some(TlsAllocationFaultForTests::MissingAllocateHook),
+                    "_dl_allocate_tls"
+                ) | (
+                    Some(TlsAllocationFaultForTests::MissingDeallocateHook),
+                    "_dl_deallocate_tls"
+                )
+            )
+        }) {
+            // A scoped admission fault must neither poison discovery caches
+            // nor prevent reclaiming an already-owned TLS allocation.
+            ALLOCATION_FAULT_HITS.with(|slot| slot.set(slot.get() + 1));
+            return None;
+        }
+        resolve_loader_cached(slot, symbol)
     }
 
     fn resolve_host_call_tls_dtors() -> Option<usize> {
@@ -2679,11 +2745,21 @@ mod native_settls {
     /// Allocate a glibc-compatible owned TCB + static `PT_TLS` + DTV block for
     /// `clone(CLONE_SETTLS)` on x86_64 and aarch64 in interpose mode.
     #[allow(unsafe_code)]
-    pub(super) fn allocate() -> Option<OwnedThreadTls> {
+    pub(super) fn allocate() -> Result<OwnedThreadTls, c_int> {
         debug_assert_ne!(CLONE_SETTLS, 0);
         let _errno_guard = SavedErrnoGuard::capture();
-        let alloc_addr = resolve_loader_cached(&HOST_DL_ALLOCATE_TLS, "_dl_allocate_tls")?;
-        let _dealloc_addr = resolve_loader_cached(&HOST_DL_DEALLOCATE_TLS, "_dl_deallocate_tls")?;
+        let alloc_addr = resolve_allocation_hook(&HOST_DL_ALLOCATE_TLS, "_dl_allocate_tls")
+            .ok_or(libc::ENOSYS)?;
+        let _dealloc_addr = resolve_allocation_hook(&HOST_DL_DEALLOCATE_TLS, "_dl_deallocate_tls")
+            .ok_or(libc::ENOSYS)?;
+        #[cfg(any(debug_assertions, feature = "conformance-testing"))]
+        let alloc_addr = if ALLOCATION_FAULT
+            .with(|slot| slot.get() == Some(TlsAllocationFaultForTests::NullAllocation))
+        {
+            null_tls_allocation_for_tests as *const () as usize
+        } else {
+            alloc_addr
+        };
         if resolve_host_call_tls_dtors().is_some() {
             frankenlibc_core::pthread::tls::install_native_owned_tls_drain_hook(
                 drain_host_owned_tls_dtors,
@@ -2696,7 +2772,7 @@ mod native_settls {
         let alloc: DlAllocateTls = unsafe { std::mem::transmute(alloc_addr) };
         let tcb = unsafe { alloc(std::ptr::null_mut()) } as usize;
         if tcb == 0 {
-            return None;
+            return Err(libc::ENOMEM);
         }
         unsafe { initialize_tcb_header(tcb) };
         if let Some((rseq_offset, rseq_size)) = rseq_info
@@ -2709,13 +2785,21 @@ mod native_settls {
             let cpu_id_ptr = (tcb as isize).wrapping_add(rseq_offset).wrapping_add(4) as *mut i32;
             unsafe { cpu_id_ptr.write(-1) };
         }
-        Some(OwnedThreadTls {
+        Ok(OwnedThreadTls {
             tp: tcb,
             reclaim: reclaim_interpose_tls,
             reclaim_arg: tcb,
         })
     }
 }
+
+#[cfg(all(
+    not(feature = "standalone"),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(debug_assertions, feature = "conformance-testing")
+))]
+#[doc(hidden)]
+pub use native_settls::{TlsAllocationFaultForTests, with_tls_allocation_fault_for_tests};
 
 #[cfg(all(
     feature = "standalone",
@@ -3020,37 +3104,23 @@ unsafe fn native_pthread_create(
 
     // Resolve and retain process-lifetime TLS destructor owners and resident
     // forced-unwind entrypoints while a host creator can safely inspect the
-    // loader, before any native clone shares `%fs`.
+    // loader, before starting a native clone with its independent TLS.
     crate::dlfcn_abi::prepare_native_public_tls_destructors();
     prepare_native_forced_unwind();
 
-    // Allocate an independent TCB + static PT_TLS + DTV block for `CLONE_SETTLS`
-    // so each native worker gets its own `%fs:0` / `TPIDR_EL0` and persistent
-    // `TLS_CACHE`, `CACHED_TID`, `KEY_SLOT_DIR`, and `errno` stay fast and
-    // thread-private. Standalone must fail creation if private TLS is
-    // unavailable: arbitrary application TLS cannot be shared by two threads.
-    let owned_tls = {
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        {
-            #[cfg(feature = "standalone")]
-            match native_settls::allocate() {
-                Ok(tls) => Some(tls),
-                Err(libc::ENOMEM) => return libc::EAGAIN,
-                Err(error) => return error,
-            }
-            #[cfg(not(feature = "standalone"))]
-            native_settls::allocate()
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            None
-        }
+    // Every native worker needs an independent compiler/host TLS owner. A
+    // failed allocation must not turn an ordinary resource error into a
+    // successful clone sharing the creator's TCB.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let allocation = native_settls::allocate();
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let allocation: Result<OwnedThreadTls, c_int> = Err(libc::ENOSYS);
+    let owned_tls = match allocation {
+        Ok(tls) => tls,
+        Err(libc::ENOMEM) => return libc::EAGAIN,
+        Err(error) => return error,
     };
-    if owned_tls.is_some() {
-        crate::malloc_abi::note_native_settls_thread_backend();
-    } else {
-        crate::malloc_abi::note_native_thread_backend();
-    }
+    crate::malloc_abi::note_native_settls_thread_backend();
     let stack = if !caller_stack {
         ThreadStack::Allocated {
             size: stack_size,
@@ -3073,7 +3143,7 @@ unsafe fn native_pthread_create(
                 affinity: affinity.as_deref(),
                 signal_mask,
                 scheduling,
-                tls: owned_tls,
+                tls: Some(owned_tls),
             },
         )
     } {
