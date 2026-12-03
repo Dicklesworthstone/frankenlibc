@@ -216,3 +216,157 @@ fn dn_comp_matches_glibc() {
         mismatches.join("\n")
     );
 }
+
+type ErrnoFn = unsafe extern "C" fn() -> *mut c_int;
+
+fn gnu_comp_and_errno() -> (DnCompFn, ErrnoFn) {
+    // SAFETY: the declared signatures match the live GNU resolver and errno
+    // providers, whose library handle is retained for the process lifetime.
+    unsafe {
+        let library = dlopen(c"libc.so.6".as_ptr(), RTLD_NOW);
+        assert!(!library.is_null());
+        let comp = dlsym(library, c"dn_comp".as_ptr());
+        let errno = dlsym(library, c"__errno_location".as_ptr());
+        assert!(!comp.is_null() && !errno.is_null());
+        assert_ne!(comp as *const (), flu::dn_comp as *const ());
+        assert_ne!(
+            errno as *const (),
+            frankenlibc_abi::errno_abi::__errno_location as *const ()
+        );
+        (
+            std::mem::transmute::<*mut c_void, DnCompFn>(comp),
+            std::mem::transmute::<*mut c_void, ErrnoFn>(errno),
+        )
+    }
+}
+
+#[test]
+fn dn_comp_escaped_binary_labels_and_suffix_reuse_match_gnu() {
+    let (gnu, _) = gnu_comp_and_errno();
+    let fixed: &[&[&str]] = &[
+        &[r"a\.b.example", r"x.a\.b.example", r"a\046b.example"],
+        &[r"a\\b.example", r"x.a\\b.example", r"a\092b.example"],
+        &[r"nul\000label.example", r"x.nul\000label.example"],
+        &[r"tail\.", r"tail\046", r"x.tail\."],
+        &[r"\032\034\040\041\059\064\036.example", r"x.\032\034\040\041\059\064\036.example"],
+    ];
+    for names in fixed {
+        assert_eq!(build(flu::dn_comp, names), build(gnu, names), "{names:?}");
+    }
+    for byte in 0..=u8::MAX {
+        let name = format!(r"label\{byte:03}.example");
+        let prefixed = format!("x.{name}");
+        let names = [name.as_str(), prefixed.as_str(), name.as_str()];
+        assert_eq!(build(flu::dn_comp, &names), build(gnu, &names), "{byte}");
+    }
+}
+
+#[test]
+fn dn_comp_rejects_invalid_names_without_publishing_dictionary_entries() {
+    let (gnu, gnu_errno) = gnu_comp_and_errno();
+    let mut names = vec![
+        "".to_owned(),
+        ".".to_owned(),
+        r"a\.".to_owned(),
+        r"a\".to_owned(),
+        r"a\1".to_owned(),
+        r"a\12x".to_owned(),
+        r"a\256".to_owned(),
+        "a..b".to_owned(),
+        ".a".to_owned(),
+        "a".repeat(64),
+    ];
+    for last_label in [61usize, 62, 63] {
+        names.push(
+            [63usize, 63, 63, last_label]
+                .map(|length| "a".repeat(length))
+                .join("."),
+        );
+    }
+    for name in names {
+        let input = CString::new(name.as_str()).unwrap();
+        for capacity in [0usize, 1, 2, 3, 64, 255, 256, 512] {
+            let mut expected = [0xa5u8; 520];
+            let mut actual = expected;
+            let mut expected_dictionary = [std::ptr::null_mut::<u8>(); 8];
+            let mut actual_dictionary = expected_dictionary;
+            expected_dictionary[0] = expected.as_mut_ptr();
+            actual_dictionary[0] = actual.as_mut_ptr();
+            unsafe { *gnu_errno() = libc::EDOM };
+            // SAFETY: input is terminated, both buffers have capacity bytes,
+            // and both compression dictionaries are terminated and bounded.
+            let expected_rc = unsafe {
+                gnu(
+                    input.as_ptr(),
+                    expected.as_mut_ptr(),
+                    capacity as c_int,
+                    expected_dictionary.as_mut_ptr(),
+                    expected_dictionary.as_mut_ptr().add(8),
+                )
+            };
+            let expected_errno = unsafe { *gnu_errno() };
+            unsafe { frankenlibc_abi::errno_abi::set_abi_errno(libc::EDOM) };
+            let actual_rc = unsafe {
+                flu::dn_comp(
+                    input.as_ptr(),
+                    actual.as_mut_ptr(),
+                    capacity as c_int,
+                    actual_dictionary.as_mut_ptr(),
+                    actual_dictionary.as_mut_ptr().add(8),
+                )
+            };
+            let actual_errno = unsafe { *frankenlibc_abi::errno_abi::__errno_location() };
+            assert_eq!(
+                (actual_rc, actual_errno),
+                (expected_rc, expected_errno),
+                "{name:?}, capacity={capacity}"
+            );
+            assert!(actual[capacity..].iter().all(|byte| *byte == 0xa5));
+            if expected_rc >= 0 {
+                assert_eq!(
+                    actual[..actual_rc as usize],
+                    expected[..expected_rc as usize],
+                    "{name:?}, capacity={capacity}"
+                );
+            } else {
+                assert!(
+                    actual_dictionary[1..].iter().all(|pointer| pointer.is_null()),
+                    "failed packing published a dictionary entry: {name:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn dn_comp_bounds_a_tracked_destination_before_packing() {
+    use frankenlibc_abi::{errno_abi, malloc_abi};
+
+    malloc_abi::signal_runtime_ready_for_tests();
+    // SAFETY: the tracked allocation is initialized in full; only its last
+    // byte is offered as a destination, with an intentionally overstated size.
+    unsafe {
+        let allocation = malloc_abi::malloc(32).cast::<u8>();
+        assert!(!allocation.is_null());
+        assert_eq!(
+            malloc_abi::known_remaining_for_tests(allocation as usize),
+            Some(32)
+        );
+        allocation.write_bytes(0xa5, 32);
+        errno_abi::set_abi_errno(0);
+        let result = flu::dn_comp(
+            c"label.example".as_ptr(),
+            allocation.add(31),
+            512,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        let error = *errno_abi::__errno_location();
+        let prefix_intact = std::slice::from_raw_parts(allocation, 31)
+            .iter()
+            .all(|byte| *byte == 0xa5);
+        malloc_abi::free(allocation.cast());
+        assert_eq!((result, error), (-1, libc::EMSGSIZE));
+        assert!(prefix_intact);
+    }
+}

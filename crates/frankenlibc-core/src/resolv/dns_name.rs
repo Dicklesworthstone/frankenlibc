@@ -8,9 +8,9 @@
 //! by a zero-length label (root). Each label is at most 63 bytes; the
 //! whole encoded name is at most 255 bytes including length bytes.
 //!
-//! The presentation format is dot-separated labels, with backslash
-//! escaping for the literal `.` and `\` characters, and `\DDD` decimal
-//! escaping for non-printable bytes (anything outside `0x20..0x7F`).
+//! The presentation format uses dot-separated labels. Zone-file
+//! metacharacters are quoted with a backslash; whitespace and non-printable
+//! octets (anything outside `0x21..0x7F`) use decimal `\DDD` escapes.
 
 /// Maximum length of a single uncompressed label (RFC 1035 §2.3.4).
 pub const NS_MAXLABEL: usize = 63;
@@ -20,9 +20,6 @@ pub const NS_MAXCDNAME: usize = 255;
 pub const NS_MAXDNAME: usize = 1025;
 /// Top two bits of a label-length byte that indicate a compression pointer.
 pub const NS_CMPRSFLGS: u8 = 0xC0;
-/// Maximum number of compression-pointer follows during decompression
-/// (defends against malicious circular pointer chains).
-pub const NS_MAX_JUMPS: u32 = 128;
 
 /// Errors returned by [`name_ntop`] and [`name_pton`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +45,8 @@ pub enum NameError {
 /// Decode an uncompressed wire-format DNS name into the dotted
 /// presentation form, NUL-terminating the result.
 ///
-/// Returns the number of bytes written **excluding** the NUL
-/// terminator (same as `ns_name_ntop`).
+/// Returns the number of bytes written **excluding** the NUL terminator.
+/// The public `ns_name_ntop` ABI adds one to include that terminator.
 pub fn name_ntop(wire: &[u8], dst: &mut [u8]) -> Result<usize, NameError> {
     if dst.is_empty() {
         return Err(NameError::OutputTooSmall);
@@ -96,14 +93,14 @@ pub fn name_ntop(wire: &[u8], dst: &mut [u8]) -> Result<usize, NameError> {
         si += 1;
         for j in 0..label_len {
             let ch = *wire.get(si + j).ok_or(NameError::InvalidLabel)?;
-            if ch == b'.' || ch == b'\\' {
+            if matches!(ch, b'"' | b'.' | b';' | b'\\' | b'(' | b')' | b'@' | b'$') {
                 if oi + 2 >= dst.len() {
                     return Err(NameError::OutputTooSmall);
                 }
                 dst[oi] = b'\\';
                 dst[oi + 1] = ch;
                 oi += 2;
-            } else if !(0x20..0x7F).contains(&ch) {
+            } else if !(0x21..0x7F).contains(&ch) {
                 if oi + 4 >= dst.len() {
                     return Err(NameError::OutputTooSmall);
                 }
@@ -331,8 +328,9 @@ pub fn check_owner_name(text: &[u8]) -> Result<bool, NameError> {
 ///     end-of-message, infinite-loop chain)
 ///   - `OutputTooSmall` if `dst` can't fit the decompressed name
 ///
-/// Per glibc: the compression-pointer follow loop is bounded by
-/// [`NS_MAX_JUMPS`] (128) to defend against malicious circular chains.
+/// Compression traversals are bounded by message length, counting labels and
+/// pointer bytes. Reaching the full message extent while following a pointer
+/// rejects loops without excluding long acyclic chains.
 pub fn name_unpack(msg: &[u8], src_offset: usize, dst: &mut [u8]) -> Result<usize, NameError> {
     if dst.is_empty() || src_offset >= msg.len() {
         return Err(NameError::OutputTooSmall);
@@ -341,7 +339,7 @@ pub fn name_unpack(msg: &[u8], src_offset: usize, dst: &mut [u8]) -> Result<usiz
     let mut pos = src_offset;
     let mut oi = 0usize;
     let mut wire_len: Option<usize> = None;
-    let mut jumps = 0u32;
+    let mut checked = 0usize;
 
     loop {
         if pos >= msg.len() {
@@ -373,8 +371,11 @@ pub fn name_unpack(msg: &[u8], src_offset: usize, dst: &mut [u8]) -> Result<usiz
             if target >= msg.len() {
                 return Err(NameError::CompressionPointer);
             }
-            jumps += 1;
-            if jumps > NS_MAX_JUMPS {
+            // Count traversed bytes rather than imposing a fixed pointer cap.
+            // Cycles exhaust the message budget; long acyclic chains can still
+            // reach their terminating name.
+            checked = checked.checked_add(2).ok_or(NameError::CompressionPointer)?;
+            if checked >= msg.len() {
                 return Err(NameError::CompressionPointer);
             }
             pos = target;
@@ -407,6 +408,9 @@ pub fn name_unpack(msg: &[u8], src_offset: usize, dst: &mut [u8]) -> Result<usiz
         dst[oi..oi + label_len].copy_from_slice(&msg[pos + 1..label_end]);
         oi += label_len;
         pos = label_end;
+        checked = checked
+            .checked_add(label_len + 1)
+            .ok_or(NameError::CompressionPointer)?;
     }
 }
 
@@ -898,13 +902,12 @@ mod tests {
     }
 
     #[test]
-    fn ntop_octal_escape_for_non_printable() {
-        // Non-printable byte 0x07 (BEL) → \007.
+    fn ntop_decimal_escape_for_control_and_space() {
         let wire = b"\x05a\x07b c\x00";
         let mut dst = [0u8; 32];
         let n = name_ntop(wire, &mut dst).unwrap();
-        // 'a' (0x61), 0x07->\\007, 'b' (0x62), ' ' (0x20), 'c' (0x63).
-        assert_eq!(&dst[..n], b"a\\007b c");
+        assert_eq!(&dst[..n], br"a\007b\032c");
+        assert_eq!(dst[n], 0);
     }
 
     #[test]
@@ -967,6 +970,70 @@ mod tests {
         let wire = label_wire(&[63, 63, 63, 63]);
         let mut dst = [0u8; NS_MAXDNAME];
         assert_eq!(name_ntop(&wire, &mut dst), Err(NameError::InvalidLabel));
+    }
+
+    #[test]
+    fn ntop_quotes_zone_file_metacharacters() {
+        let wire = b"\x08\".;\\()@$\x00";
+        let expected = br#"\"\.\;\\\(\)\@\$"#;
+        let mut dst = [0xa5u8; 18];
+        let n = name_ntop(wire, &mut dst[..17]).unwrap();
+        assert_eq!(n, expected.len());
+        assert_eq!(&dst[..n], expected);
+        assert_eq!(dst[n], 0);
+        assert_eq!(dst[17], 0xa5);
+        assert_eq!(
+            name_ntop(wire, &mut dst[..16]),
+            Err(NameError::OutputTooSmall)
+        );
+    }
+
+    #[test]
+    fn ntop_maximum_binary_name_round_trips() {
+        let mut wire = Vec::new();
+        for len in [63usize, 63, 63, 61] {
+            wire.push(len as u8);
+            wire.extend(std::iter::repeat_n(0u8, len));
+        }
+        wire.push(0);
+        assert_eq!(wire.len(), NS_MAXCDNAME);
+        let mut text = [0xa5u8; NS_MAXDNAME];
+        let n = name_ntop(&wire, &mut text).unwrap();
+        assert_eq!(n, 1003);
+        assert_eq!(text[n], 0);
+        assert!(text[n + 1..].iter().all(|&byte| byte == 0xa5));
+        let mut restored = [0u8; NS_MAXCDNAME];
+        let written = name_pton(&text[..n], &mut restored).unwrap();
+        assert_eq!(written, wire.len());
+        assert_eq!(&restored[..written], wire);
+    }
+
+    #[test]
+    fn unpack_accepts_long_acyclic_pointer_chain() {
+        let name = b"\x03www\x07example\x03com\x00";
+        let mut msg = name.to_vec();
+        let mut offset = 0usize;
+        for _ in 0..129 {
+            let next = msg.len();
+            msg.extend_from_slice(&[0xc0 | (offset >> 8) as u8, offset as u8]);
+            offset = next;
+        }
+        let mut dst = [0xa5u8; NS_MAXCDNAME];
+        assert_eq!(name_unpack(&msg, offset, &mut dst), Ok(2));
+        assert_eq!(&dst[..name.len()], name);
+        assert!(dst[name.len()..].iter().all(|&byte| byte == 0xa5));
+    }
+
+    #[test]
+    fn unpack_rejects_padded_pointer_cycle() {
+        // This cycle contains no labels, so only the traversal budget stops it.
+        let msg = [0xc0, 2, 0xc0, 0, 0, 0, 0, 0];
+        let mut dst = [0xa5u8; NS_MAXCDNAME];
+        assert_eq!(
+            name_unpack(&msg, 0, &mut dst),
+            Err(NameError::CompressionPointer)
+        );
+        assert!(dst.iter().all(|&byte| byte == 0xa5));
     }
 
     // ---- name_pton ----

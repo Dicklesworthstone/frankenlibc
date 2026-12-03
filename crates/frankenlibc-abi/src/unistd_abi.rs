@@ -28411,12 +28411,12 @@ pub unsafe extern "C" fn dn_skipname(comp_dn: *const u8, eom: *const u8) -> c_in
     }
 }
 
-/// `dn_expand` — expand a compressed domain name to dotted form (RFC 1035).
+/// `dn_expand` — expand a compressed domain name to presentation form (RFC 1035).
 ///
-/// Native implementation: follows label-length bytes and compression pointers
-/// within the DNS message `[msg, eomorig)` to produce a dotted ASCII name
-/// in the caller's buffer `exp_dn[..length]`.
-/// Returns the number of bytes consumed from `comp_dn` in the wire message.
+/// The safe core first validates and unpacks the complete name, then escapes
+/// label data without losing embedded dots, backslashes or binary octets.
+/// Returns the bytes consumed at `comp_dn`, or -1 with `EMSGSIZE` for a
+/// malformed name or insufficient output. The root is the empty string.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn dn_expand(
     msg: *const u8,
@@ -28425,88 +28425,40 @@ pub unsafe extern "C" fn dn_expand(
     exp_dn: *mut c_char,
     length: c_int,
 ) -> c_int {
+    use frankenlibc_core::resolv::dns_name::{NS_MAXCDNAME, name_ntop, name_unpack};
+
+    let malformed = || {
+        // SAFETY: errno belongs to the calling thread.
+        unsafe { set_abi_errno(libc::EMSGSIZE) };
+        -1
+    };
     if msg.is_null() || eomorig.is_null() || comp_dn.is_null() || exp_dn.is_null() || length < 1 {
-        return -1;
+        return malformed();
     }
     let Some((msg_len, comp_offset)) = dns_message_span_offsets(msg, eomorig, comp_dn) else {
-        return -1;
+        return malformed();
     };
-    let msg_slice = unsafe { std::slice::from_raw_parts(msg, msg_len) };
-    let effective_length = tracked_output_capacity(exp_dn, length as usize);
-    if effective_length == 0 {
-        return -1;
+    // SAFETY: the message span and source offset were checked above.
+    let message = unsafe { std::slice::from_raw_parts(msg, msg_len) };
+    let mut wire = [0u8; NS_MAXCDNAME];
+    let consumed = match name_unpack(message, comp_offset, &mut wire) {
+        Ok(consumed) => consumed,
+        Err(_) => return malformed(),
+    };
+
+    let capacity = tracked_output_capacity(exp_dn, length as usize);
+    // SAFETY: the caller supplies length writable bytes; tracked allocations
+    // further limit that promise before any mutable output slice is formed.
+    let output = unsafe { std::slice::from_raw_parts_mut(exp_dn.cast::<u8>(), capacity) };
+    if name_ntop(&wire, output).is_err() {
+        return malformed();
     }
-    let out = unsafe { std::slice::from_raw_parts_mut(exp_dn as *mut u8, effective_length) };
-
-    let mut pos = comp_offset; // current read position in msg
-    let mut out_off = 0usize; // write offset in output
-    let mut wire_len: Option<usize> = None; // bytes consumed from comp_dn (set on first pointer)
-    let mut jumps = 0u32;
-    const MAX_JUMPS: u32 = 128; // prevent infinite pointer loops
-
-    loop {
-        if pos >= msg_len {
-            return -1;
-        }
-        let b = msg_slice[pos];
-        if b == 0 {
-            // Root label. If we haven't followed any pointers, wire_len includes this byte.
-            if wire_len.is_none() {
-                wire_len = Some(pos + 1 - comp_offset);
-            }
-            break;
-        }
-        if b & 0xC0 == 0xC0 {
-            // Compression pointer.
-            if pos + 1 >= msg_len {
-                return -1;
-            }
-            // Record wire consumption before first jump.
-            if wire_len.is_none() {
-                wire_len = Some(pos + 2 - comp_offset);
-            }
-            let target = ((b as usize & 0x3F) << 8) | msg_slice[pos + 1] as usize;
-            if target >= msg_len {
-                return -1;
-            }
-            jumps += 1;
-            if jumps > MAX_JUMPS {
-                return -1;
-            }
-            pos = target;
-            continue;
-        }
-        if b & 0xC0 != 0 {
-            return -1; // Reserved label type.
-        }
-        let label_len = b as usize;
-        if pos + 1 + label_len > msg_len {
-            return -1;
-        }
-        // Add dot separator before labels (except the first).
-        if out_off > 0 {
-            if out_off >= out.len() {
-                return -1;
-            }
-            out[out_off] = b'.';
-            out_off += 1;
-        }
-        // Copy label bytes.
-        if out_off + label_len >= out.len() {
-            return -1; // No room for label + NUL.
-        }
-        out[out_off..out_off + label_len].copy_from_slice(&msg_slice[pos + 1..pos + 1 + label_len]);
-        out_off += label_len;
-        pos += 1 + label_len;
+    // GNU dn_expand renders root as "", whereas ns_name_ntop renders ".".
+    // Perform this adjustment after conversion, preserving its buffer contract.
+    if wire[0] == 0 {
+        output[0] = 0;
     }
-
-    // NUL-terminate. If name is root (empty), output is just "\0".
-    if out_off >= out.len() {
-        return -1;
-    }
-    out[out_off] = 0;
-
-    wire_len.unwrap_or(0) as c_int
+    consumed as c_int
 }
 
 /// Shared engine for resolver name packers that receive an uncompressed DNS
@@ -28588,65 +28540,12 @@ pub(crate) unsafe fn pack_name_with_dnptrs(
     }
 }
 
-/// `dn_comp` — compress a domain name into DNS wire format (RFC 1035).
+/// `dn_comp` — convert a presentation name to compressed DNS wire format.
 ///
-/// Native implementation: converts a dotted domain name (`exp_dn`) into
-/// wire-format labels in `comp_dn[..length]`, optionally adding compression
-/// pointers using previously seen names in `dnptrs`.
-/// Returns the number of bytes written to `comp_dn`, or -1 on error.
-/// Compare the name stored in the message at `off` against `want` (a list of
-/// labels), case-insensitively, following compression pointers.
-///
-/// `base` is the message start (`dnptrs[0]`). The walk is bounded: an offset
-/// must be below the 14-bit pointer limit and each hop must move strictly
-/// backwards, so a malformed or hostile message cannot loop here.
-unsafe fn dn_name_at_offset_equals(base: *const u8, mut off: usize, want: &[&[u8]]) -> bool {
-    let mut wi = 0usize;
-    let mut hops = 0usize;
-    loop {
-        if off >= 0x4000 {
-            return false;
-        }
-        // SAFETY: `off` is bounded above and the caller guarantees the message
-        // holds every offset it recorded in `dnptrs`.
-        let len = unsafe { *base.add(off) };
-        if len & 0xC0 == 0xC0 {
-            let lo = unsafe { *base.add(off + 1) } as usize;
-            let next = (((len & 0x3F) as usize) << 8) | lo;
-            // Pointers must go strictly backwards; anything else is malformed.
-            if next >= off {
-                return false;
-            }
-            hops += 1;
-            if hops > 128 {
-                return false;
-            }
-            off = next;
-            continue;
-        }
-        if len == 0 {
-            // End of the stored name: equal iff we consumed all of `want`.
-            return wi == want.len();
-        }
-        if len > 63 || wi >= want.len() {
-            return false;
-        }
-        let label = want[wi];
-        if label.len() != len as usize {
-            return false;
-        }
-        for (k, &wb) in label.iter().enumerate() {
-            // SAFETY: bounded by `len`, which the message declares.
-            let mb = unsafe { *base.add(off + 1 + k) };
-            if !mb.eq_ignore_ascii_case(&wb) {
-                return false;
-            }
-        }
-        wi += 1;
-        off += 1 + len as usize;
-    }
-}
-
+/// Escapes are decoded before enforcing the 63-byte label and 255-byte name
+/// limits. Suffix compression uses the same bounded message-prefix engine as
+/// `ns_name_pack`; a failed pack does not publish dictionary entries.
+/// Returns bytes written, or -1 with `EMSGSIZE` for syntax/capacity errors.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn dn_comp(
     exp_dn: *const c_char,
@@ -28655,145 +28554,39 @@ pub unsafe extern "C" fn dn_comp(
     dnptrs: *mut *mut u8,
     lastdnptr: *mut *mut u8,
 ) -> c_int {
+    use frankenlibc_core::resolv::dns_name::{NS_MAXCDNAME, name_pton};
+
     if exp_dn.is_null() || comp_dn.is_null() || length < 1 {
+        // SAFETY: errno belongs to the calling thread.
+        unsafe { set_abi_errno(libc::EMSGSIZE) };
         return -1;
     }
+    // SAFETY: snapshot the presentation input before writing any output.
     let Some(name_bytes) = (unsafe { read_c_string_bytes(exp_dn) }) else {
+        // SAFETY: errno belongs to the calling thread.
         unsafe { set_abi_errno(errno::EINVAL) };
         return -1;
     };
-    let name_bytes = name_bytes.as_slice();
-    let out = unsafe { std::slice::from_raw_parts_mut(comp_dn, length as usize) };
-
-    // Handle root domain ("" or ".").
-    if name_bytes.is_empty() || (name_bytes.len() == 1 && name_bytes[0] == b'.') {
-        if out.is_empty() {
+    let mut wire = [0u8; NS_MAXCDNAME];
+    let wire_len = match name_pton(name_bytes.as_slice(), &mut wire) {
+        Ok(wire_len) => wire_len,
+        Err(_) => {
+            // SAFETY: errno belongs to the calling thread.
+            unsafe { set_abi_errno(libc::EMSGSIZE) };
             return -1;
         }
-        out[0] = 0;
-        return 1;
-    }
-
-    let name_str = if name_bytes.last() == Some(&b'.') {
-        &name_bytes[..name_bytes.len() - 1]
-    } else {
-        name_bytes
     };
-
-    let labels: Vec<&[u8]> = name_str.split(|&b| b == b'.').collect();
-    for label in &labels {
-        if label.is_empty() || label.len() > 63 {
-            return -1;
-        }
-    }
-
-    // Message base for compression offsets. glibc's convention: dnptrs[0] is
-    // the start of the message being built, and the entries after it are names
-    // already written into it. With no dnptrs there is nothing to point at, so
-    // the name is emitted in full — which is what fl used to do unconditionally.
-    let base: *const u8 = if dnptrs.is_null() {
-        std::ptr::null()
-    } else {
-        unsafe { *dnptrs as *const u8 }
+    let capacity = tracked_output_capacity(comp_dn.cast(), length as usize);
+    // SAFETY: wire is a complete validated name, the output is bounded by its
+    // tracked allocation, and the caller supplies the compression dictionary.
+    let written = unsafe {
+        pack_name_with_dnptrs(&wire[..wire_len], comp_dn, capacity, dnptrs, lastdnptr)
     };
-    let have_dict = !base.is_null();
-
-    // Number of names already recorded when this call began. The suffix search
-    // below must consider ONLY these: glibc records each suffix of the name it
-    // is currently writing, but never points the name at itself. fl matched
-    // against the entries it had just added, so "mail.a.a" compressed its own
-    // second "a" against its first and came out as
-    //   04 6d 61 69 6c 01 61 c0 05   (9 bytes)
-    // where glibc writes the name in full (10 bytes) and only later names may
-    // point into it. bd-50his3.
-    let existing = if have_dict {
-        let mut n = 0usize;
-        // SAFETY: the array is NUL-terminated by contract, bounded by lastdnptr.
-        unsafe {
-            let mut slot = dnptrs;
-            while (lastdnptr.is_null() || slot < lastdnptr) && !(*slot).is_null() {
-                n += 1;
-                slot = slot.add(1);
-            }
-        }
-        n
-    } else {
-        0
-    };
-
-    let mut out_off = 0usize;
-    for s in 0..labels.len() {
-        // Longest-suffix match against every name already recorded.
-        if have_dict {
-            // SAFETY: bounded by `existing`, counted from the NUL-terminated
-            // array before any of this call's own offsets were appended.
-            unsafe {
-                // Slot 0 is the MESSAGE BASE, not a searchable name: glibc does
-                // `msg = *dnptrs++` and starts its scan after it. Including it
-                // let the first name in a message point at itself — "y.y" came
-                // out as `01 79 c0 00` where glibc writes it in full. bd-50his3.
-                for i in 1..existing {
-                    let slot = dnptrs.add(i);
-                    let cand = *slot as *const u8;
-                    let cand_off = cand.offset_from(base);
-                    if cand_off >= 0
-                        && (cand_off as usize) < 0x4000
-                        && dn_name_at_offset_equals(base, cand_off as usize, &labels[s..])
-                    {
-                        // Emit the 2-byte pointer. Needs room for both bytes.
-                        if out_off + 2 > out.len() {
-                            return -1;
-                        }
-                        let off = cand_off as usize;
-                        out[out_off] = 0xC0 | ((off >> 8) as u8);
-                        out[out_off + 1] = (off & 0xFF) as u8;
-                        return (out_off + 2) as c_int;
-                    }
-                }
-            }
-        }
-
-        // No match for this suffix: record where it starts, then write it.
-        if have_dict && !lastdnptr.is_null() {
-            // SAFETY: walk to the first free slot, staying below lastdnptr.
-            unsafe {
-                let mut slot = dnptrs;
-                while slot < lastdnptr && !(*slot).is_null() {
-                    slot = slot.add(1);
-                }
-                if slot < lastdnptr {
-                    let here = comp_dn.add(out_off);
-                    // Only record offsets a pointer can actually reach.
-                    if (here as *const u8).offset_from(base) < 0x4000 {
-                        *slot = here;
-                        let next = slot.add(1);
-                        if next < lastdnptr {
-                            *next = std::ptr::null_mut();
-                        }
-                    }
-                }
-            }
-        }
-
-        let label = labels[s];
-        // 1 length byte + the label + at least 1 more for the root terminator.
-        if out_off + 1 + label.len() + 1 > out.len() {
-            return -1;
-        }
-        out[out_off] = label.len() as u8;
-        out_off += 1;
-        out[out_off..out_off + label.len()].copy_from_slice(label);
-        out_off += label.len();
+    if written < 0 {
+        // SAFETY: errno belongs to the calling thread.
+        unsafe { set_abi_errno(libc::EMSGSIZE) };
     }
-
-    // Root terminator (only reached when no suffix could be pointed at).
-    if out_off >= out.len() {
-        return -1;
-    }
-    out[out_off] = 0;
-    out_off += 1;
-
-    out_off as c_int
+    written
 }
 
 // ===========================================================================

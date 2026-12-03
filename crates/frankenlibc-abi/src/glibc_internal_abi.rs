@@ -2095,7 +2095,7 @@ fn dns_name_fully_qualified(name: &[u8]) -> bool {
 
 /// `ns_name_ntop` — convert uncompressed wire-format labels to dotted text (RFC 1035).
 ///
-/// Walks length-prefixed labels, emits "label1.label2." with escaping for
+/// Walks length-prefixed labels and emits dot-separated text with escaping for
 /// special characters. Returns the number of bytes written INCLUDING the NUL
 /// terminator (matching glibc/BIND `ns_name_ntop`), or -1.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -2104,29 +2104,40 @@ pub unsafe extern "C" fn ns_name_ntop(
     dst: *mut c_char,
     dstsiz: SizeT,
 ) -> c_int {
-    if src.is_null() || dst.is_null() || dstsiz == 0 {
+    if src.is_null() || dst.is_null() {
+        // SAFETY: errno belongs to the calling thread.
+        unsafe { crate::errno_abi::set_abi_errno(libc::EINVAL) };
         return -1;
     }
+    if dstsiz == 0 {
+        // SAFETY: errno belongs to the calling thread.
+        unsafe { crate::errno_abi::set_abi_errno(libc::EMSGSIZE) };
+        return -1;
+    }
+    // SAFETY: the bounded walker validates each label before advancing.
     let Some(wire_len) = (unsafe {
         bounded_dns_wire_name_len(
             src as *const u8,
             frankenlibc_core::resolv::dns_name::NS_MAXDNAME,
         )
     }) else {
+        // SAFETY: errno belongs to the calling thread.
+        unsafe { crate::errno_abi::set_abi_errno(libc::EMSGSIZE) };
         return -1;
     };
+    // SAFETY: the walker established a complete readable wire name.
     let wire = unsafe { std::slice::from_raw_parts(src as *const u8, wire_len) };
     let effective_dstsiz = effective_output_len(dst.cast(), dstsiz);
+    // SAFETY: the caller's writable extent is further bounded for tracked memory.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, effective_dstsiz) };
     match frankenlibc_core::resolv::dns_name::name_ntop(wire, out) {
-        // glibc/BIND returns the byte count INCLUDING the NUL terminator;
-        // core name_ntop reports the string length (NUL index), so add 1.
+        // The public ABI includes the NUL; the core result is its index.
         Ok(n) => (n + 1) as c_int,
-        Err(frankenlibc_core::resolv::dns_name::NameError::OutputTooSmall) => {
+        Err(_) => {
+            // SAFETY: errno belongs to the calling thread.
             unsafe { crate::errno_abi::set_abi_errno(libc::EMSGSIZE) };
             -1
         }
-        Err(_) => -1,
     }
 }
 
@@ -10748,29 +10759,8 @@ const NS_MAXCDNAME: usize = 255;
 /// Returns the number of bytes written (including NUL), or -1 on error.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __ns_name_ntop(src: *const u8, dst: *mut c_char, dstsiz: SizeT) -> c_int {
-    // Glibc-internal duplicate of ns_name_ntop — same shim logic.
-    if src.is_null() || dst.is_null() || dstsiz == 0 {
-        unsafe { crate::errno_abi::set_abi_errno(libc::EINVAL) };
-        return -1;
-    }
-    let Some(wire_len) = (unsafe {
-        bounded_dns_wire_name_len(src, frankenlibc_core::resolv::dns_name::NS_MAXDNAME)
-    }) else {
-        unsafe { crate::errno_abi::set_abi_errno(libc::EMSGSIZE) };
-        return -1;
-    };
-    let wire = unsafe { std::slice::from_raw_parts(src, wire_len) };
-    let effective_dstsiz = effective_output_len(dst.cast(), dstsiz);
-    let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, effective_dstsiz) };
-    match frankenlibc_core::resolv::dns_name::name_ntop(wire, out) {
-        // glibc returns the byte count INCLUDING the NUL terminator.
-        Ok(n) => (n + 1) as c_int,
-        Err(frankenlibc_core::resolv::dns_name::NameError::OutputTooSmall) => {
-            unsafe { crate::errno_abi::set_abi_errno(libc::EMSGSIZE) };
-            -1
-        }
-        Err(_) => -1,
-    }
+    // SAFETY: the internal alias has the same input, output and errno contract.
+    unsafe { ns_name_ntop(src.cast(), dst, dstsiz) }
 }
 
 /// `__ns_name_pton` — convert presentation (dotted) DNS name to wire format.
