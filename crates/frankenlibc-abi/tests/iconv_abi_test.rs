@@ -834,10 +834,27 @@ fn iconv_koi8r_cyrillic_to_utf8() {
 }
 
 #[test]
-fn iconv_iso2022jp_remains_explicitly_unsupported() {
+fn iconv_iso2022jp_converts_jis_to_utf8() {
+    // ISO-2022-JP is natively implemented in frankenlibc-core: ESC $ B enters
+    // JIS X 0208, 0x24 0x22 is hiragana 'あ' (U+3042), ESC ( B returns to ASCII.
+    let input = b"A\x1b$B$\"\x1b(BZ";
+    let (rc, output, in_left, out_left, errno) =
+        convert_via_abi(b"UTF-8\0", b"ISO-2022-JP\0", input, 16);
+    assert_eq!(rc, 0);
+    assert_eq!(in_left, 0);
+    assert_eq!(out_left, 16 - "AあZ".len());
+    assert_eq!(errno, 0);
+    assert_eq!(output, "AあZ".as_bytes());
+}
+
+#[test]
+fn iconv_unknown_charset_remains_explicitly_unsupported() {
     unsafe {
         *__errno_location() = 0;
-        let cd = iconv_open(c_str(b"UTF-8\0"), c_str(b"ISO-2022-JP\0"));
+        let cd = iconv_open(
+            c_str(b"UTF-8\0"),
+            c_str(b"X-FRANKENLIBC-UNSUPPORTED-CODEC\0"),
+        );
         assert_eq!(cd, iconv_error_handle());
         assert_eq!(*__errno_location(), core_iconv::ICONV_EINVAL);
     }
