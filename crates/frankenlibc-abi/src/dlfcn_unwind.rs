@@ -339,6 +339,48 @@ fn validate_header_table(
     Some(true)
 }
 
+/// Validate a DWARF expression block as strictly relocation-free and copy-safe.
+///
+/// GNU `ld` emits a `DW_CFA_def_cfa_expression` in the `.plt` FDE on x86-64
+/// using only `DW_OP_breg*`, `DW_OP_lit*`, and integer arithmetic/comparison
+/// ops (`and`, `ge`, `shl`, `plus`). Such expressions depend only on live
+/// unwind-time registers, never on the `.eh_frame` stream's own address.
+/// Reject empty, truncated, address-bearing (`DW_OP_addr`), memory-deref, and
+/// unrecognized opcodes.
+fn copy_safe_dwarf_expr(expr: &[u8]) -> Option<()> {
+    if expr.is_empty() {
+        return None;
+    }
+    let mut cursor = 0usize;
+    while cursor < expr.len() {
+        let op = *expr.get(cursor)?;
+        cursor = cursor.checked_add(1)?;
+        match op {
+            0x08 | 0x09 | 0x15 => cursor = cursor.checked_add(1)?, // const1u/s, pick
+            0x0a | 0x0b => cursor = cursor.checked_add(2)?,        // const2u/s
+            0x0c | 0x0d => cursor = cursor.checked_add(4)?,        // const4u/s
+            0x0e | 0x0f => cursor = cursor.checked_add(8)?,        // const8u/s
+            0x10 | 0x23 => {
+                leb(expr, &mut cursor, false)?; // constu, plus_uconst
+            }
+            0x11 | 0x70..=0x8f => {
+                leb(expr, &mut cursor, true)?; // consts, breg0..=breg31
+            }
+            0x92 => {
+                leb(expr, &mut cursor, false)?; // bregx reg
+                leb(expr, &mut cursor, true)?; // bregx offset
+            }
+            // Stack manipulation, arithmetic, comparisons, and lit0..=lit31.
+            0x12..=0x14 | 0x16..=0x22 | 0x24..=0x27 | 0x29..=0x2e | 0x30..=0x4f => {}
+            _ => return None,
+        }
+        if cursor > expr.len() {
+            return None;
+        }
+    }
+    (cursor == expr.len()).then_some(())
+}
+
 /// Copy only CFI whose operands carry no unhandled locations or expressions.
 /// Parse operands rather than searching for opcode-valued bytes: e.g. a
 /// register number or offset of 1/15/16/22 is ordinary relocation-safe data.
@@ -367,6 +409,21 @@ fn copy_safe_cfi(bytes: &[u8]) -> Option<()> {
             0x06 | 0x07 | 0x08 | 0x0d | 0x0e | 0x2e => {
                 leb(bytes, &mut cursor, false)?;
             }
+            0x0f => {
+                // DW_CFA_def_cfa_expression
+                let len = usize::try_from(leb(bytes, &mut cursor, false)?).ok()?;
+                let end = cursor.checked_add(len)?;
+                copy_safe_dwarf_expr(bytes.get(cursor..end)?)?;
+                cursor = end;
+            }
+            0x10 | 0x16 => {
+                // DW_CFA_expression / DW_CFA_val_expression
+                leb(bytes, &mut cursor, false)?;
+                let len = usize::try_from(leb(bytes, &mut cursor, false)?).ok()?;
+                let end = cursor.checked_add(len)?;
+                copy_safe_dwarf_expr(bytes.get(cursor..end)?)?;
+                cursor = end;
+            }
             0x11 | 0x12 | 0x15 => {
                 leb(bytes, &mut cursor, false)?;
                 leb(bytes, &mut cursor, true)?;
@@ -374,8 +431,8 @@ fn copy_safe_cfi(bytes: &[u8]) -> Option<()> {
             0x13 => {
                 leb(bytes, &mut cursor, true)?;
             }
-            // set_loc and the three expression forms require a different
-            // relocation proof. Other unsupported forms are also not copied.
+            // set_loc and other unsupported forms require a different
+            // relocation proof and are not copied.
             _ => return None,
         }
     }
@@ -862,4 +919,35 @@ fn rebase_pcrel_fixup(
         _ => return None,
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_safe_cfi_accepts_gnu_ld_plt_def_cfa_expression() {
+        // Exact x86-64 GNU ld `.plt` FDE CFA expression:
+        // DW_CFA_def_cfa_expression(breg7 +8; breg16 +0; lit15; and; lit9; ge; lit3; shl; plus)
+        let plt_cfi = [
+            0x0e, 0x10, 0x46, 0x0e, 0x18, 0x4a, 0x0f, 0x0b, 0x77, 0x08, 0x80, 0x00, 0x3f, 0x1a,
+            0x39, 0x2a, 0x33, 0x24, 0x22, 0x00, 0x00,
+        ];
+        assert!(copy_safe_cfi(&plt_cfi).is_some());
+        // DW_CFA_expression(r6, breg7 +16) and DW_CFA_val_expression(r7, breg7 +8)
+        assert!(copy_safe_cfi(&[0x10, 0x06, 0x02, 0x77, 0x10]).is_some());
+        assert!(copy_safe_cfi(&[0x16, 0x07, 0x02, 0x77, 0x08]).is_some());
+    }
+
+    #[test]
+    fn copy_safe_cfi_rejects_unsafe_empty_or_truncated_dwarf_expressions() {
+        // Empty expression block.
+        assert!(copy_safe_cfi(&[0x0f, 0x00]).is_none());
+        // Truncated expression block (matches adjacent-property negative control).
+        assert!(copy_safe_cfi(&[0x0f, 0x07, 0x08, 0x90, 0x01, 0x00, 0x00]).is_none());
+        // Address-bearing DW_OP_addr (0x03).
+        assert!(copy_safe_cfi(&[0x0f, 0x09, 0x03, 0, 0, 0, 0, 0, 0, 0, 0]).is_none());
+        // Memory-deref DW_OP_deref (0x06).
+        assert!(copy_safe_cfi(&[0x0f, 0x03, 0x77, 0x08, 0x06]).is_none());
+    }
 }
