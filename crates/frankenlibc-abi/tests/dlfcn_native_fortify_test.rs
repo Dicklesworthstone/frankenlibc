@@ -395,3 +395,293 @@ fn native_fortification_still_terminates_invalid_operations() {
         }
     }
 }
+
+#[test]
+fn native_fortified_extended_symbols_and_versions() {
+    if let Ok(backend) = std::env::var("FL_FORTIFY_BACKEND") {
+        assert_eq!(backend, "native");
+        use frankenlibc_abi::glibc_internal_abi as internal;
+        let extended: &[(&str, &str, *const ())] = &[
+            (
+                "__gets_chk",
+                "GLIBC_2.3.4",
+                checked::__gets_chk as *const (),
+            ),
+            (
+                "__realpath_chk",
+                "GLIBC_2.4",
+                checked::__realpath_chk as *const (),
+            ),
+            (
+                "__getwd_chk",
+                "GLIBC_2.4",
+                checked::__getwd_chk as *const (),
+            ),
+            (
+                "__gethostname_chk",
+                "GLIBC_2.4",
+                checked::__gethostname_chk as *const (),
+            ),
+            (
+                "__getdomainname_chk",
+                "GLIBC_2.4",
+                checked::__getdomainname_chk as *const (),
+            ),
+            (
+                "__getlogin_r_chk",
+                "GLIBC_2.4",
+                checked::__getlogin_r_chk as *const (),
+            ),
+            (
+                "__ttyname_r_chk",
+                "GLIBC_2.4",
+                checked::__ttyname_r_chk as *const (),
+            ),
+            (
+                "__confstr_chk",
+                "GLIBC_2.4",
+                checked::__confstr_chk as *const (),
+            ),
+            (
+                "__getgroups_chk",
+                "GLIBC_2.4",
+                checked::__getgroups_chk as *const (),
+            ),
+            (
+                "__ptsname_r_chk",
+                "GLIBC_2.4",
+                checked::__ptsname_r_chk as *const (),
+            ),
+            (
+                "__syslog_chk",
+                "GLIBC_2.4",
+                checked::__syslog_chk as *const (),
+            ),
+            (
+                "__vsyslog_chk",
+                "GLIBC_2.4",
+                checked::__vsyslog_chk as *const (),
+            ),
+            (
+                "__wcscpy_chk",
+                "GLIBC_2.4",
+                checked::__wcscpy_chk as *const (),
+            ),
+            (
+                "__wcsncpy_chk",
+                "GLIBC_2.4",
+                checked::__wcsncpy_chk as *const (),
+            ),
+            (
+                "__wcscat_chk",
+                "GLIBC_2.4",
+                checked::__wcscat_chk as *const (),
+            ),
+            (
+                "__wcsncat_chk",
+                "GLIBC_2.4",
+                checked::__wcsncat_chk as *const (),
+            ),
+            (
+                "__wcpcpy_chk",
+                "GLIBC_2.4",
+                internal::__wcpcpy_chk as *const (),
+            ),
+            (
+                "__wcpncpy_chk",
+                "GLIBC_2.4",
+                internal::__wcpncpy_chk as *const (),
+            ),
+            (
+                "__wmemcpy_chk",
+                "GLIBC_2.4",
+                checked::__wmemcpy_chk as *const (),
+            ),
+            (
+                "__wmemmove_chk",
+                "GLIBC_2.4",
+                checked::__wmemmove_chk as *const (),
+            ),
+            (
+                "__wmempcpy_chk",
+                "GLIBC_2.4",
+                internal::__wmempcpy_chk as *const (),
+            ),
+            (
+                "__wmemset_chk",
+                "GLIBC_2.4",
+                checked::__wmemset_chk as *const (),
+            ),
+            (
+                "__swprintf_chk",
+                "GLIBC_2.4",
+                checked::__swprintf_chk as *const (),
+            ),
+            (
+                "__vswprintf_chk",
+                "GLIBC_2.4",
+                checked::__vswprintf_chk as *const (),
+            ),
+            (
+                "__wprintf_chk",
+                "GLIBC_2.4",
+                checked::__wprintf_chk as *const (),
+            ),
+            (
+                "__vwprintf_chk",
+                "GLIBC_2.4",
+                checked::__vwprintf_chk as *const (),
+            ),
+            (
+                "__fwprintf_chk",
+                "GLIBC_2.4",
+                checked::__fwprintf_chk as *const (),
+            ),
+            (
+                "__vfwprintf_chk",
+                "GLIBC_2.4",
+                checked::__vfwprintf_chk as *const (),
+            ),
+            (
+                "__fgetws_chk",
+                "GLIBC_2.4",
+                checked::__fgetws_chk as *const (),
+            ),
+            (
+                "__fgetws_unlocked_chk",
+                "GLIBC_2.4",
+                checked::__fgetws_unlocked_chk as *const (),
+            ),
+            (
+                "__mbstowcs_chk",
+                "GLIBC_2.4",
+                checked::__mbstowcs_chk as *const (),
+            ),
+            (
+                "__wcstombs_chk",
+                "GLIBC_2.4",
+                checked::__wcstombs_chk as *const (),
+            ),
+            (
+                "__mbsrtowcs_chk",
+                "GLIBC_2.4",
+                checked::__mbsrtowcs_chk as *const (),
+            ),
+            (
+                "__wcsrtombs_chk",
+                "GLIBC_2.4",
+                checked::__wcsrtombs_chk as *const (),
+            ),
+            (
+                "__mbsnrtowcs_chk",
+                "GLIBC_2.4",
+                checked::__mbsnrtowcs_chk as *const (),
+            ),
+            (
+                "__wcsnrtombs_chk",
+                "GLIBC_2.4",
+                checked::__wcsnrtombs_chk as *const (),
+            ),
+            (
+                "__wcrtomb_chk",
+                "GLIBC_2.4",
+                internal::__wcrtomb_chk as *const (),
+            ),
+            (
+                "__wctomb_chk",
+                "GLIBC_2.4",
+                checked::__wctomb_chk as *const (),
+            ),
+            (
+                "__obstack_printf_chk",
+                "GLIBC_2.8",
+                internal::__obstack_printf_chk as *const (),
+            ),
+            (
+                "__obstack_vprintf_chk",
+                "GLIBC_2.8",
+                internal::__obstack_vprintf_chk as *const (),
+            ),
+            (
+                "__longjmp_chk",
+                "GLIBC_2.11",
+                checked::__longjmp_chk as *const (),
+            ),
+            (
+                "__strlcpy_chk",
+                "GLIBC_2.38",
+                internal::__strlcpy_chk as *const (),
+            ),
+            (
+                "__strlcat_chk",
+                "GLIBC_2.38",
+                internal::__strlcat_chk as *const (),
+            ),
+            (
+                "__wcslcpy_chk",
+                "GLIBC_2.38",
+                internal::__wcslcpy_chk as *const (),
+            ),
+            (
+                "__wcslcat_chk",
+                "GLIBC_2.38",
+                internal::__wcslcat_chk as *const (),
+            ),
+            (
+                "__inet_ntop_chk",
+                "GLIBC_2.42",
+                internal::__inet_ntop_chk as *const (),
+            ),
+            (
+                "__inet_pton_chk",
+                "GLIBC_2.42",
+                internal::__inet_pton_chk as *const (),
+            ),
+        ];
+        let library = Library::new(true, false);
+        type Dynamic =
+            unsafe extern "C" fn(*const c_char, *const c_char, *mut c_int) -> *mut c_void;
+        unsafe {
+            let dynamic: Dynamic = std::mem::transmute(library.symbol(c"checked_dynamic"));
+            for &(name, version, expected) in extended {
+                let cname = CString::new(name).unwrap();
+                let cver = CString::new(version).unwrap();
+                let expected = expected.cast_mut().cast::<c_void>();
+                for ver in [std::ptr::null(), cver.as_ptr()] {
+                    let mut failed = -1;
+                    assert_eq!(
+                        dynamic(cname.as_ptr(), ver, &mut failed),
+                        expected,
+                        "extended fortify binding mismatch: {name}@{version}"
+                    );
+                    assert_eq!(failed, 0);
+                }
+                for wrong in [
+                    c"GLIBC_2.2.5",
+                    c"GLIBC_2.34",
+                    c"FRANKENLIBC_MISSING_VERSION",
+                ] {
+                    let mut failed = -1;
+                    assert!(
+                        dynamic(cname.as_ptr(), wrong.as_ptr(), &mut failed).is_null(),
+                        "expected wrong version rejection for {name}@{wrong:?}"
+                    );
+                    assert_eq!(failed, 1);
+                }
+            }
+        }
+        return;
+    }
+    for mode in ["strict", "hardened"] {
+        assert!(
+            child(
+                "native_fortified_extended_symbols_and_versions",
+                "native",
+                mode,
+                None
+            )
+            .success(),
+            "native/{mode}"
+        );
+    }
+}

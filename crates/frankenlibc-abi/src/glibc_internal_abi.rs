@@ -2676,27 +2676,26 @@ pub unsafe extern "C" fn _obstack_memory_used(h: *mut c_void) -> SizeT {
     total
 }
 
-// __obstack_printf_chk: fortified printf to obstack. The flag is fortify
-// metadata; obstack growth is bounds-checked by the native obstack path.
+// __obstack_printf_chk / __obstack_vprintf_chk: fortified printf to obstack.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __obstack_printf_chk(
     h: *mut c_void,
-    _flag: c_int,
+    flag: c_int,
     fmt: *const c_char,
     mut args: ...
 ) -> c_int {
+    unsafe { crate::fortify_abi::fortify_check_format_narrow(flag, fmt) };
     let ap = (&mut args) as *mut _ as *mut c_void;
     unsafe { super::unistd_abi::obstack_vprintf(h, fmt, ap) }
 }
-
-// __obstack_vprintf_chk: vprintf to obstack with overflow checking
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __obstack_vprintf_chk(
     h: *mut c_void,
-    _flag: c_int,
+    flag: c_int,
     fmt: *const c_char,
     ap: *mut c_void,
 ) -> c_int {
+    unsafe { crate::fortify_abi::fortify_check_format_narrow(flag, fmt) };
     unsafe { super::unistd_abi::obstack_vprintf(h, fmt, ap) }
 }
 

@@ -9899,6 +9899,16 @@ pub(crate) fn printf_extensions_active() -> bool {
 }
 
 #[inline]
+pub(crate) fn printf_extension_specifier_registered(spec: u8) -> bool {
+    if !printf_extensions_active() {
+        return false;
+    }
+    lock_printf_extensions()
+        .as_ref()
+        .is_some_and(|ext| ext.conversions[spec as usize].is_some())
+}
+
+#[inline]
 fn lock_printf_extensions() -> std::sync::MutexGuard<'static, Option<PrintfExtensions>> {
     crate::runtime_policy::lock_std_mutex_preserving_errno(&PRINTF_EXTENSIONS)
 }

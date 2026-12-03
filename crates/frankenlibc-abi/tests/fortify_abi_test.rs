@@ -2822,3 +2822,416 @@ fn poll_chk_overflow_aborts_child_process() {
         }
     });
 }
+
+#[test]
+fn fgets_chk_and_fgetws_chk_null_buf_and_peek_errors_return_null() {
+    // `buf == NULL` with `buflen == 1` must return NULL without reading or aborting.
+    let mut backing = *b"hello";
+    let fp = unsafe {
+        frankenlibc_abi::stdio_abi::fmemopen(
+            backing.as_mut_ptr().cast(),
+            backing.len(),
+            c"r".as_ptr(),
+        )
+    };
+    assert!(!fp.is_null());
+    assert!(unsafe { __fgets_chk(std::ptr::null_mut(), 1, 4, fp) }.is_null());
+    assert_eq!(unsafe { frankenlibc_abi::stdio_abi::feof_unlocked(fp) }, 0);
+    assert!(unsafe { __fgetws_chk(std::ptr::null_mut(), 1, 4, fp) }.is_null());
+    assert_eq!(unsafe { frankenlibc_abi::stdio_abi::feof_unlocked(fp) }, 0);
+    unsafe { frankenlibc_abi::stdio_abi::fclose(fp) };
+
+    // Narrow exact-fit peek hitting EIO must return NULL with ferror=1, feof=0.
+    unsafe extern "C-unwind" fn eio_after_abc(
+        cookie: *mut c_void,
+        buf: *mut c_char,
+        size: usize,
+    ) -> isize {
+        let state = unsafe { &mut *(cookie as *mut u8) };
+        if *state == 0 {
+            *state = 1;
+            let src = b"abc";
+            let n = src.len().min(size);
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().cast(), buf, n) };
+            n as isize
+        } else {
+            unsafe { *__errno_location() = libc::EIO };
+            -1
+        }
+    }
+    let mut cookie_state = 0u8;
+    let funcs = frankenlibc_abi::stdio_abi::CookieIoFuncs {
+        read: Some(eio_after_abc),
+        write: None,
+        seek: None,
+        close: None,
+    };
+    let cfp = unsafe {
+        frankenlibc_abi::stdio_abi::fopencookie(
+            (&mut cookie_state as *mut u8).cast(),
+            c"r".as_ptr(),
+            funcs,
+        )
+    };
+    assert!(!cfp.is_null());
+    let mut narrow_buf = [0 as c_char; 4];
+    let r = unsafe { __fgets_chk(narrow_buf.as_mut_ptr(), 4, 10, cfp) };
+    assert!(
+        r.is_null(),
+        "__fgets_chk must return NULL when peek hits EIO"
+    );
+    assert_ne!(
+        unsafe { frankenlibc_abi::stdio_abi::ferror_unlocked(cfp) },
+        0
+    );
+    assert_eq!(unsafe { frankenlibc_abi::stdio_abi::feof_unlocked(cfp) }, 0);
+    unsafe { frankenlibc_abi::stdio_abi::fclose(cfp) };
+
+    // Wide exact-fit peek hitting invalid UTF-8 (`EILSEQ`) must return NULL.
+    let _fork_guard = FORK_LOCK.lock();
+    let pid = unsafe { fl_fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        drop(_fork_guard);
+        unsafe {
+            frankenlibc_abi::locale_abi::setlocale(libc::LC_ALL, c"C.UTF-8".as_ptr());
+            let mut raw = *b"abc\xff";
+            let wfp = frankenlibc_abi::stdio_abi::fmemopen(
+                raw.as_mut_ptr().cast(),
+                raw.len(),
+                c"r".as_ptr(),
+            );
+            if wfp.is_null() {
+                libc::_exit(11);
+            }
+            let mut wbuf = [0 as libc::wchar_t; 4];
+            *__errno_location() = 0;
+            let wr = __fgetws_chk(wbuf.as_mut_ptr(), 4, 10, wfp);
+            let ferr = frankenlibc_abi::stdio_abi::ferror_unlocked(wfp);
+            let feof = frankenlibc_abi::stdio_abi::feof_unlocked(wfp);
+            let err = *__errno_location();
+            frankenlibc_abi::stdio_abi::fclose(wfp);
+            if !wr.is_null() || ferr == 0 || feof != 0 || err != libc::EILSEQ {
+                libc::_exit(12);
+            }
+            libc::_exit(0);
+        }
+    }
+    let mut status: c_int = 0;
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    drop(_fork_guard);
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "wide EILSEQ child failed with status={status:#x}"
+    );
+}
+
+#[test]
+fn fortify_printf_flag_positive_allows_valid_formats_and_rodata_percent_n() {
+    let mut out = [0 as c_char; 64];
+    let mut count: c_int = 0;
+    // `%n` in read-only string literal is allowed with flag > 0.
+    let rc = unsafe {
+        __snprintf_chk(
+            out.as_mut_ptr(),
+            out.len(),
+            1,
+            out.len(),
+            c"hi%n".as_ptr(),
+            &mut count as *mut c_int,
+        )
+    };
+    assert_eq!(rc, 2);
+    assert_eq!(count, 2);
+
+    // Writable `%n` is allowed when flag <= 0, and writable `%%n` is allowed when flag > 0.
+    let mut rw_n = std::hint::black_box(*b"hi%n\0");
+    let mut count0: c_int = 0;
+    assert_eq!(
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                0,
+                out.len(),
+                rw_n.as_mut_ptr().cast(),
+                &mut count0 as *mut c_int,
+            )
+        },
+        2
+    );
+    assert_eq!(count0, 2);
+    assert_eq!(
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                -1,
+                out.len(),
+                rw_n.as_mut_ptr().cast(),
+                &mut count0 as *mut c_int,
+            )
+        },
+        2
+    );
+    let mut rw_pctpctn = std::hint::black_box(*b"hi%%n\0");
+    assert_eq!(
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                rw_pctpctn.as_mut_ptr().cast(),
+            )
+        },
+        4
+    );
+
+    // Valid contiguous positional specs, mixed sequential + positional specs, and truncated `%w`.
+    assert_eq!(
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                c"%2$d:%1$d".as_ptr(),
+                10 as c_int,
+                20 as c_int,
+            )
+        },
+        5
+    );
+    assert_eq!(
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                c"%3$*1$.*2$d".as_ptr(),
+                4 as c_int,
+                2 as c_int,
+                7 as c_int,
+            )
+        },
+        4
+    );
+    assert_eq!(
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                c"%*2$d".as_ptr(),
+                7 as c_int,
+                4 as c_int,
+            )
+        },
+        4
+    );
+    assert_eq!(
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                c"%2$d %d".as_ptr(),
+                1 as c_int,
+                2 as c_int,
+            )
+        },
+        3
+    );
+    let mut short_w = std::hint::black_box(*b"%w\0");
+    let _ = unsafe {
+        __snprintf_chk(
+            out.as_mut_ptr(),
+            out.len(),
+            1,
+            out.len(),
+            short_w.as_mut_ptr().cast(),
+        )
+    };
+
+    // Wide `.rodata` `%n` with flag = 1 succeeds.
+    static WIDE_RO_N: [libc::wchar_t; 5] = [
+        b'h' as libc::wchar_t,
+        b'i' as libc::wchar_t,
+        b'%' as libc::wchar_t,
+        b'n' as libc::wchar_t,
+        0,
+    ];
+    let mut wout = [0 as libc::wchar_t; 32];
+    let mut wcount: c_int = 0;
+    let wrc = unsafe {
+        __swprintf_chk(
+            wout.as_mut_ptr(),
+            wout.len(),
+            1,
+            wout.len(),
+            WIDE_RO_N.as_ptr(),
+            &mut wcount as *mut c_int,
+        )
+    };
+    assert_eq!(wrc, 2);
+    assert_eq!(wcount, 2);
+}
+
+#[test]
+fn fortify_printf_flag_positive_aborts_on_writable_n_and_positional_gaps() {
+    assert_child_sigabrt("stack %n with flag=1", || {
+        let mut out = [0 as c_char; 32];
+        let mut fmt = std::hint::black_box(*b"hi%n\0");
+        let mut n: c_int = 0;
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                fmt.as_mut_ptr().cast(),
+                &mut n as *mut c_int,
+            );
+        }
+    });
+
+    assert_child_sigabrt("stack length-modified %h%n bypass with flag=1", || {
+        let mut out = [0 as c_char; 32];
+        let mut fmt = std::hint::black_box(*b"%h%n\0");
+        let mut n: c_int = 0;
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                fmt.as_mut_ptr().cast(),
+                &mut n as *mut c_int,
+            );
+        }
+    });
+
+    assert_child_sigabrt("heap %hn with flag=1", || {
+        let mut out = [0 as c_char; 32];
+        let fmt = CString::new("hi%hn").unwrap();
+        let mut n: i16 = 0;
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                fmt.as_ptr(),
+                &mut n as *mut i16,
+            );
+        }
+    });
+
+    assert_child_sigabrt("positional gap %2$d with flag=1", || {
+        let mut out = [0 as c_char; 32];
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                c"%2$d".as_ptr(),
+                1 as c_int,
+                2 as c_int,
+            );
+        }
+    });
+
+    assert_child_sigabrt("incomplete positional %1$ with flag=1", || {
+        let mut out = [0 as c_char; 32];
+        unsafe {
+            __snprintf_chk(out.as_mut_ptr(), out.len(), 1, out.len(), c"%1$".as_ptr());
+        }
+    });
+
+    assert_child_sigabrt("no-arg positional %1$m with flag=1", || {
+        let mut out = [0 as c_char; 32];
+        unsafe {
+            __snprintf_chk(out.as_mut_ptr(), out.len(), 1, out.len(), c"%1$m".as_ptr());
+        }
+    });
+
+    assert_child_sigabrt("width positional gap %1$*3$d with flag=1", || {
+        let mut out = [0 as c_char; 32];
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                c"%1$*3$d".as_ptr(),
+                1 as c_int,
+                2 as c_int,
+                3 as c_int,
+            );
+        }
+    });
+
+    assert_child_sigabrt("invalid spec %2$d %1$Z with flag=1", || {
+        let mut out = [0 as c_char; 32];
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                c"%2$d %1$Z".as_ptr(),
+                1 as c_int,
+                2 as c_int,
+            );
+        }
+    });
+
+    assert_child_sigabrt("wide stack L\"%n\" with flag=1", || {
+        let mut wout = [0 as libc::wchar_t; 32];
+        let mut wfmt = std::hint::black_box([
+            b'h' as libc::wchar_t,
+            b'i' as libc::wchar_t,
+            b'%' as libc::wchar_t,
+            b'n' as libc::wchar_t,
+            0,
+        ]);
+        let mut n: c_int = 0;
+        unsafe {
+            __swprintf_chk(
+                wout.as_mut_ptr(),
+                wout.len(),
+                1,
+                wout.len(),
+                wfmt.as_mut_ptr(),
+                &mut n as *mut c_int,
+            );
+        }
+    });
+
+    assert_child_sigabrt("wide positional gap L\"%2$d\" with flag=1", || {
+        let mut wout = [0 as libc::wchar_t; 32];
+        static WIDE_GAP: [libc::wchar_t; 5] = [
+            b'%' as libc::wchar_t,
+            b'2' as libc::wchar_t,
+            b'$' as libc::wchar_t,
+            b'd' as libc::wchar_t,
+            0,
+        ];
+        unsafe {
+            __swprintf_chk(
+                wout.as_mut_ptr(),
+                wout.len(),
+                1,
+                wout.len(),
+                WIDE_GAP.as_ptr(),
+                1 as c_int,
+                2 as c_int,
+            );
+        }
+    });
+}

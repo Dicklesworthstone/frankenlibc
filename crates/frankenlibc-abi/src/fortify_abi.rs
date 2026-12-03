@@ -349,6 +349,396 @@ pub unsafe extern "C" fn __stpncpy_chk(
     unsafe { crate::string_abi::stpncpy(dest, src, n) }
 }
 
+// ── Format-string fortification (`_FORTIFY_SOURCE=2`, flag > 0) ────────────
+//
+// When `flag > 0`, glibc enforces two format-string hardening invariants:
+// 1. `%n` (with any flags/width/precision/length modifier) is forbidden when
+//    the format string resides in writable memory.
+// 2. Positional `%N$` arguments must form a contiguous `1..=max` range with no
+//    unused gaps (including `*M$` width and `.*P$` precision references).
+
+fn parse_pos_dollar(read_unit: &impl Fn(usize) -> u32, start: usize) -> Option<(usize, usize)> {
+    let first = read_unit(start);
+    if !(b'1' as u32..=b'9' as u32).contains(&first) {
+        return None;
+    }
+    let mut idx = (first - b'0' as u32) as usize;
+    let mut pos = start + 1;
+    loop {
+        let ch = read_unit(pos);
+        if (b'0' as u32..=b'9' as u32).contains(&ch) {
+            idx = idx
+                .saturating_mul(10)
+                .saturating_add((ch - b'0' as u32) as usize);
+            pos += 1;
+        } else if ch == b'$' as u32 {
+            return Some((idx, pos + 1));
+        } else {
+            return None;
+        }
+    }
+}
+
+fn check_maps_line_readonly(line: &[u8], cursor: &mut usize, end: usize) -> Option<bool> {
+    let text = match core::str::from_utf8(line) {
+        Ok(s) => s,
+        Err(err) => {
+            // The first 5 fields (`start-end perms offset dev inode`) are ASCII;
+            // non-UTF-8 bytes can only appear in the trailing mapped pathname.
+            core::str::from_utf8(&line[..err.valid_up_to()]).ok()?
+        }
+    };
+    let entry = frankenlibc_core::proc_maps::parse_maps_line(text)?;
+    if entry.start > *cursor {
+        return Some(false);
+    }
+    if entry.start <= *cursor && *cursor < entry.end {
+        if !entry.perms.contains('r') || entry.perms.contains('w') {
+            return Some(false);
+        }
+        *cursor = entry.end.min(end);
+        if *cursor >= end {
+            return Some(true);
+        }
+    }
+    None
+}
+
+/// Verify via `/proc/self/maps` (using raw syscalls with zero heap allocation
+/// and zero `errno` mutation) that every byte in `[start, end)` lies in
+/// readable, non-writable mappings. Fails closed on read/parse error.
+fn range_is_readonly_mapped(start: usize, end: usize) -> bool {
+    if start >= end {
+        return true;
+    }
+    let path = b"/proc/self/maps\0";
+    // SAFETY: `path` is a NUL-terminated static byte slice.
+    let Ok(fd) = (unsafe {
+        raw_syscall::sys_openat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+            0,
+        )
+    }) else {
+        return false;
+    };
+
+    let mut cursor = start;
+    let mut buf = [0u8; 4096];
+    let mut carry = 0usize;
+    let mut discard_to_nl = false;
+    let mut verdict: Option<bool> = None;
+
+    loop {
+        // SAFETY: `buf[carry..]` is a valid writable slice.
+        let read_res =
+            unsafe { raw_syscall::sys_read(fd, buf.as_mut_ptr().add(carry), buf.len() - carry) };
+        let n = match read_res {
+            Ok(0) => {
+                if !discard_to_nl && carry > 0 {
+                    verdict = check_maps_line_readonly(&buf[..carry], &mut cursor, end);
+                }
+                break;
+            }
+            Ok(n) => n,
+            Err(err) if err == libc::EINTR => continue,
+            Err(_) => {
+                verdict = Some(false);
+                break;
+            }
+        };
+
+        let total = carry + n;
+        let mut line_start = 0usize;
+        for pos in 0..total {
+            if buf[pos] == b'\n' {
+                if discard_to_nl {
+                    discard_to_nl = false;
+                } else if let Some(done) =
+                    check_maps_line_readonly(&buf[line_start..pos], &mut cursor, end)
+                {
+                    verdict = Some(done);
+                    break;
+                }
+                line_start = pos + 1;
+            }
+        }
+        if verdict.is_some() {
+            break;
+        }
+        let rem = total - line_start;
+        if rem == buf.len() {
+            // Line exceeds 4 KiB (very long mapped filename): parse its ASCII
+            // header prefix now and discard bytes until the terminating newline.
+            if !discard_to_nl
+                && let Some(done) = check_maps_line_readonly(&buf[..rem], &mut cursor, end)
+            {
+                verdict = Some(done);
+                break;
+            }
+            discard_to_nl = true;
+            carry = 0;
+        } else {
+            if rem > 0 && line_start > 0 {
+                buf.copy_within(line_start..total, 0);
+            }
+            carry = rem;
+        }
+    }
+
+    let _ = raw_syscall::sys_close(fd);
+    verdict.unwrap_or(cursor >= end)
+}
+
+fn scan_fortify_format(read_unit: impl Fn(usize) -> u32, start_addr: usize, unit_bytes: usize) {
+    let mut seen_low = [0u64; 4]; // 1-based slots 1..=256
+    let mut seen_high: Option<Vec<usize>> = None;
+    let mut has_positional = false;
+    let mut max_pos = 0usize;
+    let mut next_arg = 1usize;
+    let mut total_seen_refs = 0usize;
+    let mut saw_percent_n = false;
+
+    let mut record_seen = |idx: usize| {
+        total_seen_refs = total_seen_refs.saturating_add(1);
+        if (1..=256).contains(&idx) {
+            let bit = idx - 1;
+            seen_low[bit / 64] |= 1u64 << (bit % 64);
+        } else if idx > 256 && idx < usize::MAX {
+            seen_high.get_or_insert_with(Vec::new).push(idx);
+        }
+    };
+
+    let mut i = 0usize;
+    loop {
+        let ch = read_unit(i);
+        if ch == 0 {
+            break;
+        }
+        if ch != b'%' as u32 {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let next = read_unit(i);
+        if next == 0 {
+            break;
+        }
+        if next == b'%' as u32 {
+            i += 1;
+            continue;
+        }
+
+        // Optional leading positional argument `N$`. Update `max_pos`
+        // immediately so incomplete or no-arg positional directives (`%1$`,
+        // `%1$%`, `%1$m`, `%1$Z`) still fail if their slot is never filled.
+        let mut conv_pos = None;
+        if let Some((n, after)) = parse_pos_dollar(&read_unit, i) {
+            conv_pos = Some(n);
+            has_positional = true;
+            max_pos = max_pos.max(n);
+            i = after;
+        }
+
+        // Flags: '-', '+', ' ', '#', '0', '\'', 'I'.
+        while matches!(read_unit(i), 0x2d | 0x2b | 0x20 | 0x23 | 0x30 | 0x27 | 0x49) {
+            i += 1;
+        }
+
+        // Width: `*`, `*M$`, or decimal digits. `*`/`*M$` always consume an
+        // argument regardless of the trailing specifier.
+        if read_unit(i) == b'*' as u32 {
+            i += 1;
+            if let Some((n, after)) = parse_pos_dollar(&read_unit, i) {
+                has_positional = true;
+                max_pos = max_pos.max(n);
+                record_seen(n);
+                i = after;
+            } else {
+                record_seen(next_arg);
+                next_arg = next_arg.saturating_add(1);
+            }
+        } else {
+            while (b'0' as u32..=b'9' as u32).contains(&read_unit(i)) {
+                i += 1;
+            }
+        }
+
+        // Precision: `.`, `.*`, `.*P$`, or `.digits`. `.*`/`.*P$` always
+        // consume an argument regardless of the trailing specifier.
+        if read_unit(i) == b'.' as u32 {
+            i += 1;
+            if read_unit(i) == b'*' as u32 {
+                i += 1;
+                if let Some((n, after)) = parse_pos_dollar(&read_unit, i) {
+                    has_positional = true;
+                    max_pos = max_pos.max(n);
+                    record_seen(n);
+                    i = after;
+                } else {
+                    record_seen(next_arg);
+                    next_arg = next_arg.saturating_add(1);
+                }
+            } else {
+                while (b'0' as u32..=b'9' as u32).contains(&read_unit(i)) {
+                    i += 1;
+                }
+            }
+        }
+
+        // Length modifiers (POSIX + GNU + C23 wN/wfN + decimal float H/D/DD).
+        let len_start = i;
+        match read_unit(i) {
+            0x68 => {
+                // 'h' or 'hh'
+                i += 1;
+                if read_unit(i) == b'h' as u32 {
+                    i += 1;
+                }
+            }
+            0x6c => {
+                // 'l' or 'll'
+                i += 1;
+                if read_unit(i) == b'l' as u32 {
+                    i += 1;
+                }
+            }
+            0x44 => {
+                // 'D' or 'DD'
+                i += 1;
+                if read_unit(i) == b'D' as u32 {
+                    i += 1;
+                }
+            }
+            0x4c | 0x71 | 0x6a | 0x7a | 0x5a | 0x74 | 0x48 => {
+                // 'L', 'q', 'j', 'z', 'Z', 't', 'H'
+                i += 1;
+            }
+            0x77 => {
+                // C23 'w8'/'w16'/'w32'/'w64' or 'wf8'/'wf16'/'wf32'/'wf64'
+                let mut probe = i + 1;
+                if read_unit(probe) == b'f' as u32 {
+                    probe += 1;
+                }
+                let d0 = read_unit(probe);
+                if d0 == b'8' as u32 {
+                    i = probe + 1;
+                } else if matches!(d0, 0x31 | 0x33 | 0x36) {
+                    let d1 = read_unit(probe + 1);
+                    if (d0 == b'1' as u32 && d1 == b'6' as u32)
+                        || (d0 == b'3' as u32 && d1 == b'2' as u32)
+                        || (d0 == b'6' as u32 && d1 == b'4' as u32)
+                    {
+                        i = probe + 2;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let has_length_mod = i != len_start;
+
+        let spec = read_unit(i);
+        if spec == 0 {
+            break;
+        }
+        // `printf`'s parser rejects length-modified `%%` (e.g. `%h%n`, `%ll%n`,
+        // `%w8%n`) and backtracks so the second `%` begins a real directive.
+        // Leave `i` at the second `%` so the next iteration inspects it.
+        if has_length_mod && spec == b'%' as u32 {
+            continue;
+        }
+        i += 1;
+
+        if spec == b'n' as u32 {
+            saw_percent_n = true;
+        }
+
+        let takes_arg = matches!(
+            spec,
+            0x64 | 0x69 // d, i
+                | 0x6f | 0x75 | 0x78 | 0x58 | 0x62 | 0x42 // o, u, x, X, b, B
+                | 0x65 | 0x45 | 0x66 | 0x46 | 0x67 | 0x47 | 0x61 | 0x41 // e, E, f, F, g, G, a, A
+                | 0x63 | 0x43 | 0x73 | 0x53 | 0x70 | 0x6e // c, C, s, S, p, n
+        ) || (spec <= 255
+            && crate::stdio_abi::printf_extension_specifier_registered(spec as u8));
+
+        if takes_arg {
+            if let Some(c) = conv_pos {
+                record_seen(c);
+            } else {
+                record_seen(next_arg);
+                next_arg = next_arg.saturating_add(1);
+            }
+        }
+    }
+
+    if has_positional && max_pos > 0 {
+        let mut has_gap = max_pos == usize::MAX || max_pos > total_seen_refs;
+        if !has_gap {
+            let low_limit = max_pos.min(256);
+            for slot in 1..=low_limit {
+                let bit = slot - 1;
+                if (seen_low[bit / 64] & (1u64 << (bit % 64))) == 0 {
+                    has_gap = true;
+                    break;
+                }
+            }
+        }
+        if !has_gap && max_pos > 256 {
+            if let Some(mut high) = seen_high {
+                high.sort_unstable();
+                high.dedup();
+                if high.len() != max_pos - 256
+                    || high.first().copied() != Some(257)
+                    || high.last().copied() != Some(max_pos)
+                {
+                    has_gap = true;
+                }
+            } else {
+                has_gap = true;
+            }
+        }
+        if has_gap {
+            unsafe { __fortify_fail(c"invalid %N$ use detected".as_ptr()) }
+        }
+    }
+
+    if saw_percent_n {
+        let byte_len = i.saturating_add(1).saturating_mul(unit_bytes);
+        let end_addr = start_addr.saturating_add(byte_len);
+        if !range_is_readonly_mapped(start_addr, end_addr) {
+            unsafe { __fortify_fail(c"%n in writable segments detected".as_ptr()) }
+        }
+    }
+}
+
+/// Enforce `_FORTIFY_SOURCE=2` format-string hardening for narrow `*_chk` APIs.
+///
+/// # Safety
+/// When `fmt` is non-null, it must point to a NUL-terminated C string.
+pub(crate) unsafe fn fortify_check_format_narrow(flag: c_int, fmt: *const c_char) {
+    if flag <= 0 || fmt.is_null() {
+        return;
+    }
+    scan_fortify_format(|idx| unsafe { *fmt.add(idx) as u8 as u32 }, fmt as usize, 1);
+}
+
+/// Enforce `_FORTIFY_SOURCE=2` format-string hardening for wide `*wprintf_chk` APIs.
+///
+/// # Safety
+/// When `fmt` is non-null, it must point to a NUL-terminated wide string.
+pub(crate) unsafe fn fortify_check_format_wide(flag: c_int, fmt: *const WcharT) {
+    if flag <= 0 || fmt.is_null() {
+        return;
+    }
+    scan_fortify_format(
+        |idx| unsafe { *fmt.add(idx) as u32 },
+        fmt as usize,
+        WCHAR_SIZE,
+    );
+}
+
 // ── printf family (variadic → va_list forwarding) ──────────────────────────
 // Registered render/arginfo/type callbacks may unwind. Each forwarding frame
 // must preserve that ABI so the formatting engine's stream/buffer guards run.
@@ -356,11 +746,12 @@ pub unsafe extern "C" fn __stpncpy_chk(
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __sprintf_chk(
     buf: *mut c_char,
-    _flag: c_int,
+    flag: c_int,
     buflen: usize,
     fmt: *const c_char,
     mut args: ...
 ) -> c_int {
+    unsafe { fortify_check_format_narrow(flag, fmt) };
     let ap = &mut args as *mut _ as *mut c_void;
     let ret = unsafe { vsnprintf(buf, buflen, fmt, ap) };
     if ret >= 0 && ret as usize >= buflen {
@@ -373,7 +764,7 @@ pub unsafe extern "C-unwind" fn __sprintf_chk(
 pub unsafe extern "C-unwind" fn __snprintf_chk(
     buf: *mut c_char,
     maxlen: usize,
-    _flag: c_int,
+    flag: c_int,
     buflen: usize,
     fmt: *const c_char,
     mut args: ...
@@ -381,6 +772,7 @@ pub unsafe extern "C-unwind" fn __snprintf_chk(
     if buflen != usize::MAX && maxlen > buflen {
         unsafe { __chk_fail() }
     }
+    unsafe { fortify_check_format_narrow(flag, fmt) };
     let ap = &mut args as *mut _ as *mut c_void;
     unsafe { vsnprintf(buf, maxlen, fmt, ap) }
 }
@@ -388,11 +780,12 @@ pub unsafe extern "C-unwind" fn __snprintf_chk(
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __vsprintf_chk(
     buf: *mut c_char,
-    _flag: c_int,
+    flag: c_int,
     buflen: usize,
     fmt: *const c_char,
     ap: *mut c_void,
 ) -> c_int {
+    unsafe { fortify_check_format_narrow(flag, fmt) };
     let ret = unsafe { vsnprintf(buf, buflen, fmt, ap) };
     if ret >= 0 && ret as usize >= buflen {
         unsafe { __chk_fail() }
@@ -404,7 +797,7 @@ pub unsafe extern "C-unwind" fn __vsprintf_chk(
 pub unsafe extern "C-unwind" fn __vsnprintf_chk(
     buf: *mut c_char,
     maxlen: usize,
-    _flag: c_int,
+    flag: c_int,
     buflen: usize,
     fmt: *const c_char,
     ap: *mut c_void,
@@ -412,16 +805,18 @@ pub unsafe extern "C-unwind" fn __vsnprintf_chk(
     if buflen != usize::MAX && maxlen > buflen {
         unsafe { __chk_fail() }
     }
+    unsafe { fortify_check_format_narrow(flag, fmt) };
     unsafe { vsnprintf(buf, maxlen, fmt, ap) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __fprintf_chk(
     stream: *mut c_void,
-    _flag: c_int,
+    flag: c_int,
     fmt: *const c_char,
     mut args: ...
 ) -> c_int {
+    unsafe { fortify_check_format_narrow(flag, fmt) };
     let ap = &mut args as *mut _ as *mut c_void;
     unsafe { vfprintf_for_caller(stream, fmt, ap, core::intrinsics::return_address() as usize) }
 }
@@ -429,39 +824,43 @@ pub unsafe extern "C-unwind" fn __fprintf_chk(
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __vfprintf_chk(
     stream: *mut c_void,
-    _flag: c_int,
+    flag: c_int,
     fmt: *const c_char,
     ap: *mut c_void,
 ) -> c_int {
+    unsafe { fortify_check_format_narrow(flag, fmt) };
     unsafe { vfprintf_for_caller(stream, fmt, ap, core::intrinsics::return_address() as usize) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __printf_chk(
-    _flag: c_int,
+    flag: c_int,
     fmt: *const c_char,
     mut args: ...
 ) -> c_int {
+    unsafe { fortify_check_format_narrow(flag, fmt) };
     let ap = &mut args as *mut _ as *mut c_void;
     unsafe { vprintf_for_caller(fmt, ap, core::intrinsics::return_address() as usize) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __vprintf_chk(
-    _flag: c_int,
+    flag: c_int,
     fmt: *const c_char,
     ap: *mut c_void,
 ) -> c_int {
+    unsafe { fortify_check_format_narrow(flag, fmt) };
     unsafe { vprintf_for_caller(fmt, ap, core::intrinsics::return_address() as usize) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __dprintf_chk(
     fd: c_int,
-    _flag: c_int,
+    flag: c_int,
     fmt: *const c_char,
     mut args: ...
 ) -> c_int {
+    unsafe { fortify_check_format_narrow(flag, fmt) };
     let ap = &mut args as *mut _ as *mut c_void;
     unsafe { vdprintf_for_caller(fd, fmt, ap, core::intrinsics::return_address() as usize) }
 }
@@ -469,20 +868,22 @@ pub unsafe extern "C-unwind" fn __dprintf_chk(
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __vdprintf_chk(
     fd: c_int,
-    _flag: c_int,
+    flag: c_int,
     fmt: *const c_char,
     ap: *mut c_void,
 ) -> c_int {
+    unsafe { fortify_check_format_narrow(flag, fmt) };
     unsafe { vdprintf_for_caller(fd, fmt, ap, core::intrinsics::return_address() as usize) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __asprintf_chk(
     strp: *mut *mut c_char,
-    _flag: c_int,
+    flag: c_int,
     fmt: *const c_char,
     mut args: ...
 ) -> c_int {
+    unsafe { fortify_check_format_narrow(flag, fmt) };
     let ap = &mut args as *mut _ as *mut c_void;
     unsafe { vasprintf(strp, fmt, ap) }
 }
@@ -490,10 +891,11 @@ pub unsafe extern "C-unwind" fn __asprintf_chk(
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __vasprintf_chk(
     strp: *mut *mut c_char,
-    _flag: c_int,
+    flag: c_int,
     fmt: *const c_char,
     ap: *mut c_void,
 ) -> c_int {
+    unsafe { fortify_check_format_narrow(flag, fmt) };
     unsafe { vasprintf(strp, fmt, ap) }
 }
 
@@ -543,7 +945,7 @@ unsafe fn fgets_chk_common(
     }
 
     // Match glibc 2.42: `buflen == 0` returns NULL without reading or aborting.
-    if buflen == 0 {
+    if buflen == 0 || buf.is_null() {
         return core::ptr::null_mut();
     }
 
@@ -567,9 +969,6 @@ unsafe fn fgets_chk_common(
     // `n` exceeds the buffer, so bound the read to what it holds. `fgets` writes
     // at most `k - 1` bytes plus a terminator for a limit of `k`, so passing
     // `buflen` can never write past the buffer whatever the content is.
-    if buf.is_null() {
-        return core::ptr::null_mut();
-    }
     let clamped = buflen.min(n as usize) as c_int;
     let clamped_usize = clamped as usize;
     // Detect exact capacity fill in O(1) via a non-NUL sentinel in the final
@@ -619,6 +1018,11 @@ unsafe fn fgets_chk_common(
         let next = unsafe { crate::stdio_abi::fgetc_unlocked_for_caller(stream, caller) };
         if next != -1 {
             unsafe { __chk_fail() }
+        }
+        if unsafe { crate::stdio_abi::ferror_unlocked(stream) } != 0
+            && unsafe { crate::stdio_abi::feof_unlocked(stream) } == 0
+        {
+            return core::ptr::null_mut();
         }
     }
     result
@@ -1308,7 +1712,7 @@ pub unsafe extern "C" fn __wmemset_chk(
 pub unsafe extern "C-unwind" fn __swprintf_chk(
     buf: *mut WcharT,
     maxlen: usize,
-    _flag: c_int,
+    flag: c_int,
     buflen: usize,
     fmt: *const WcharT,
     mut args: ...
@@ -1320,6 +1724,7 @@ pub unsafe extern "C-unwind" fn __swprintf_chk(
     if maxlen > buflen {
         unsafe { __chk_fail() }
     }
+    unsafe { fortify_check_format_wide(flag, fmt) };
     let ap = &mut args as *mut _ as *mut c_void;
     unsafe { vswprintf(buf, maxlen, fmt, ap) }
 }
@@ -1328,7 +1733,7 @@ pub unsafe extern "C-unwind" fn __swprintf_chk(
 pub unsafe extern "C-unwind" fn __vswprintf_chk(
     buf: *mut WcharT,
     maxlen: usize,
-    _flag: c_int,
+    flag: c_int,
     buflen: usize,
     fmt: *const WcharT,
     ap: *mut c_void,
@@ -1337,35 +1742,39 @@ pub unsafe extern "C-unwind" fn __vswprintf_chk(
     if maxlen > buflen {
         unsafe { __chk_fail() }
     }
+    unsafe { fortify_check_format_wide(flag, fmt) };
     unsafe { vswprintf(buf, maxlen, fmt, ap) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __wprintf_chk(
-    _flag: c_int,
+    flag: c_int,
     fmt: *const WcharT,
     mut args: ...
 ) -> c_int {
+    unsafe { fortify_check_format_wide(flag, fmt) };
     let ap = &mut args as *mut _ as *mut c_void;
     unsafe { vwprintf_for_caller(fmt, ap, core::intrinsics::return_address() as usize) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __vwprintf_chk(
-    _flag: c_int,
+    flag: c_int,
     fmt: *const WcharT,
     ap: *mut c_void,
 ) -> c_int {
+    unsafe { fortify_check_format_wide(flag, fmt) };
     unsafe { vwprintf_for_caller(fmt, ap, core::intrinsics::return_address() as usize) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __fwprintf_chk(
     stream: *mut c_void,
-    _flag: c_int,
+    flag: c_int,
     fmt: *const WcharT,
     mut args: ...
 ) -> c_int {
+    unsafe { fortify_check_format_wide(flag, fmt) };
     let ap = &mut args as *mut _ as *mut c_void;
     unsafe { vfwprintf_for_caller(stream, fmt, ap, core::intrinsics::return_address() as usize) }
 }
@@ -1373,10 +1782,11 @@ pub unsafe extern "C-unwind" fn __fwprintf_chk(
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __vfwprintf_chk(
     stream: *mut c_void,
-    _flag: c_int,
+    flag: c_int,
     fmt: *const WcharT,
     ap: *mut c_void,
 ) -> c_int {
+    unsafe { fortify_check_format_wide(flag, fmt) };
     unsafe { vfwprintf_for_caller(stream, fmt, ap, core::intrinsics::return_address() as usize) }
 }
 
@@ -1430,7 +1840,7 @@ unsafe fn fgetws_chk_common(
     }
 
     // Match glibc 2.42: `buflen == 0` returns NULL without reading or aborting.
-    if buflen == 0 {
+    if buflen == 0 || buf.is_null() {
         return core::ptr::null_mut();
     }
 
@@ -1457,9 +1867,6 @@ unsafe fn fgetws_chk_common(
     // (`__glibc_objsize (s) / sizeof (wchar_t)`): dividing it again bounded
     // the read at a quarter of the buffer, so `fgetws (buf[64], 100, fp)`
     // aborted on a 30-character line glibc reads (it aborts from 63).
-    if buf.is_null() {
-        return core::ptr::null_mut();
-    }
     let clamped = buflen.min(n as usize) as c_int;
     let clamped_usize = clamped as usize;
     let clamped_bytes = clamped_usize.saturating_mul(WCHAR_SIZE);
@@ -1503,6 +1910,11 @@ unsafe fn fgetws_chk_common(
         let next = unsafe { crate::wchar_abi::fgetwc_unlocked_for_caller(stream, caller) };
         if next != u32::MAX {
             unsafe { __chk_fail() }
+        }
+        if unsafe { crate::stdio_abi::ferror_unlocked(stream) } != 0
+            && unsafe { crate::stdio_abi::feof_unlocked(stream) } == 0
+        {
+            return core::ptr::null_mut();
         }
     }
     result
@@ -1859,10 +2271,11 @@ pub unsafe extern "C" fn __fdelt_chk(d: c_long) -> c_long {
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __syslog_chk(
     priority: c_int,
-    _flag: c_int,
+    flag: c_int,
     fmt: *const c_char,
     mut args: ...
 ) {
+    unsafe { fortify_check_format_narrow(flag, fmt) };
     let ap = &mut args as *mut _ as *mut c_void;
     unsafe { vsyslog(priority, fmt, ap) }
 }
@@ -1870,10 +2283,11 @@ pub unsafe extern "C" fn __syslog_chk(
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __vsyslog_chk(
     priority: c_int,
-    _flag: c_int,
+    flag: c_int,
     fmt: *const c_char,
     ap: *mut c_void,
 ) {
+    unsafe { fortify_check_format_narrow(flag, fmt) };
     unsafe { vsyslog(priority, fmt, ap) }
 }
 
