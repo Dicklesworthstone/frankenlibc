@@ -180,8 +180,10 @@ pub unsafe extern "C" fn __fortify_fail(msg: *const c_char) -> ! {
     let suffix = b" ***: terminated\n";
     unsafe {
         let _ = frankenlibc_core::syscall::sys_write(2, prefix.as_ptr().cast(), prefix.len());
-        let len = crate::string_abi::strlen(msg);
-        let _ = frankenlibc_core::syscall::sys_write(2, msg.cast(), len);
+        if !msg.is_null() {
+            let len = crate::string_abi::strlen(msg);
+            let _ = frankenlibc_core::syscall::sys_write(2, msg.cast(), len);
+        }
         let _ = frankenlibc_core::syscall::sys_write(2, suffix.as_ptr().cast(), suffix.len());
         crate::stdlib_abi::abort()
     }
@@ -250,7 +252,9 @@ pub unsafe extern "C" fn __strcpy_chk(
     src: *const c_char,
     destlen: usize,
 ) -> *mut c_char {
-    let len = unsafe { crate::string_abi::strlen(src) } + 1;
+    let Some(len) = unsafe { crate::string_abi::strlen(src) }.checked_add(1) else {
+        unsafe { __chk_fail() }
+    };
     if destlen != usize::MAX && len > destlen {
         unsafe { __chk_fail() }
     }
@@ -342,15 +346,7 @@ pub unsafe extern "C" fn __stpncpy_chk(
     if destlen != usize::MAX && n > destlen {
         unsafe { __chk_fail() }
     }
-    unsafe { crate::string_abi::strncpy(dest, src, n) };
-    let mut i = 0;
-    while i < n {
-        if unsafe { *dest.add(i) } == 0 {
-            return unsafe { dest.add(i) };
-        }
-        i += 1;
-    }
-    unsafe { dest.add(n) }
+    unsafe { crate::string_abi::stpncpy(dest, src, n) }
 }
 
 // ── printf family (variadic → va_list forwarding) ──────────────────────────
@@ -546,10 +542,26 @@ unsafe fn fgets_chk_common(
         return unsafe { crate::stdio_abi::fgets_unlocked_for_caller(buf, n, stream, caller) };
     }
 
+    // Match glibc 2.42: `buflen == 0` returns NULL without reading or aborting.
+    if buflen == 0 {
+        return core::ptr::null_mut();
+    }
+
     // Inside glibc's bound: pass through untouched, which is what it does.
     if (n as usize) <= buflen {
         // SAFETY: caller's contract.
         return unsafe { crate::stdio_abi::fgets_unlocked_for_caller(buf, n, stream, caller) };
+    }
+
+    // `buflen == 1` has room only for a NUL terminator while `n >= 2` wants at
+    // least one byte: empty stream returns NULL (setting EOF), any available
+    // byte would overflow `buf` and aborts — matching glibc 2.42.
+    if buflen == 1 {
+        let next = unsafe { crate::stdio_abi::fgetc_unlocked_for_caller(stream, caller) };
+        if next == -1 {
+            return core::ptr::null_mut();
+        }
+        unsafe { __chk_fail() }
     }
 
     // `n` exceeds the buffer, so bound the read to what it holds. `fgets` writes
@@ -564,8 +576,8 @@ unsafe fn fgets_chk_common(
     }
 
     // Truncation means the content WOULD have overflowed the caller's buffer,
-    // which is the condition glibc aborts on. A run ending in a newline, or
-    // shorter than the clamp, fitted.
+    // which is the condition glibc aborts on. A run ending in a newline, shorter
+    // than the clamp, or ending cleanly at EOF fitted without overflowing.
     let mut len = 0usize;
     // SAFETY: `fgets` NUL-terminates within `clamped` bytes.
     while len < clamped as usize && unsafe { *buf.add(len) } != 0 {
@@ -575,7 +587,10 @@ unsafe fn fgets_chk_common(
     // SAFETY: `len` is in bounds by the loop above.
     let ended_with_newline = len > 0 && unsafe { *buf.add(len - 1) } == b'\n' as c_char;
     if filled_to_capacity && !ended_with_newline {
-        unsafe { __chk_fail() }
+        let next = unsafe { crate::stdio_abi::fgetc_unlocked_for_caller(stream, caller) };
+        if next != -1 {
+            unsafe { __chk_fail() }
+        }
     }
     result
 }
