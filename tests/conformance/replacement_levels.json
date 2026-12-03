@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "bead": "bd-2bu",
-  "generated_at_utc": "2026-11-27T08:33:45Z",
-  "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+  "generated_at_utc": "2026-12-03T01:53:30Z",
+  "source_commit": "2c4f31f4aa05c1f17be837967c36447fa5c5be4c",
   "description": "Replacement maturity model for frankenlibc. Defines four levels from LD_PRELOAD interposition to full standalone replacement, with measurable gate criteria for each level transition.",
   "levels": [
     {
@@ -287,12 +287,12 @@
   "current_level": "L1",
   "current_assessment": {
     "total_symbols": 4736,
-    "implemented": 4075,
+    "implemented": 4074,
     "raw_syscall": 408,
-    "native": 4483,
-    "wraps_host_libc": 253,
+    "native": 4482,
+    "wraps_host_libc": 254,
     "glibc_call_through": 0,
-    "callthrough": 253,
+    "callthrough": 254,
     "stub": 0,
     "implemented_pct": 86,
     "raw_syscall_pct": 9,
@@ -313,7 +313,7 @@
       "rpc_abi": 2,
       "setjmp_abi": 1,
       "startup_abi": 3,
-      "stdio_abi": 91,
+      "stdio_abi": 92,
       "stdlib_abi": 5,
       "unistd_abi": 11,
       "wchar_abi": 16
@@ -330,7 +330,7 @@
       "rpc_abi": 2,
       "setjmp_abi": 1,
       "startup_abi": 3,
-      "stdio_abi": 91,
+      "stdio_abi": 92,
       "stdlib_abi": 5,
       "unistd_abi": 11,
       "wchar_abi": 16

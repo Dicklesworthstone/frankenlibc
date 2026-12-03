@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "generated_at_utc": "2026-11-27T08:33:45Z",
-  "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
+  "generated_at_utc": "2026-12-03T01:53:30Z",
+  "source_commit": "2c4f31f4aa05c1f17be837967c36447fa5c5be4c",
   "library": "source-derived:crates/frankenlibc-abi/src",
   "total_exported": 4736,
   "taxonomy": {
@@ -27415,11 +27415,11 @@
     },
     {
       "symbol": "perror",
-      "status": "Implemented",
+      "status": "WrapsHostLibc",
       "module": "stdio_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "Native errno-to-message mapping with direct write to stderr fd; no host glibc delegation",
-      "hardened_semantics": "Native implementation; membrane validates optional prefix string, logs TruncateWithNull for unterminated strings",
+      "strict_semantics": "Native errno-to-message formatting routed through active stderr FILE* (fwide/fdopen/fwrite/fwprintf, honoring host-owned stderr in interpose mode)",
+      "hardened_semantics": "Native errno-to-message formatting with membrane validation of optional prefix string and active stderr FILE* routing",
       "default_stub": false,
       "standalone_ready": true
     },
@@ -38860,22 +38860,22 @@
   ],
   "summary": {
     "total": 4736,
-    "implemented": 4075,
+    "implemented": 4074,
     "raw_syscall": 408,
-    "wraps_host_libc": 253,
+    "wraps_host_libc": 254,
     "glibc_call_through": 0,
     "stub": 0
   },
-  "implemented": 4075,
+  "implemented": 4074,
   "raw_syscall": 408,
   "glibc_call_through": 0,
   "stub": 0,
   "counts": {
-    "implemented": 4075,
+    "implemented": 4074,
     "raw_syscall": 408,
-    "wraps_host_libc": 253,
+    "wraps_host_libc": 254,
     "glibc_call_through": 0,
     "stub": 0
   },
-  "wraps_host_libc": 253
+  "wraps_host_libc": 254
 }
