@@ -113,6 +113,7 @@ READ_CASES = tuple(
         "timeout", "signal", "signal-restart", "competing", "lowat", "eof",
         "errors", "length-zero", "pipe-fallback", "datagram-fallback",
         "probe-enosys", "probe-eperm", "probe-eacces",
+        "denied-blocked", "denied-disabled", "denied-ready-late",
     )
 ) + tuple(
     f"read-{entry}-{case}"
@@ -128,6 +129,7 @@ READV_CASES = tuple(
         "probe-enosys", "probe-eperm", "probe-eacces", "alias-blocked", "alias-pending",
         "alias-competing", "alias-errors", "mapped-blocked", "mapped-pending",
         "mapped-ready-late", "mapped-competing", "mapped-length-zero",
+        "denied-blocked", "denied-disabled", "denied-ready-late", "mapped-denied-blocked",
     )
 )
 WRITE_CASES = tuple(
@@ -139,12 +141,13 @@ WRITE_CASES = tuple(
         "peer-closed", "partial", "partial-error", "seqpacket", "pipe-fallback",
         "datagram-fallback", "probe-enosys", "probe-eperm", "probe-eacces",
         "alias-blocked", "alias-pending", "alias-partial", "alias-partial-error", "alias-errors",
+        "denied-blocked", "denied-disabled", "denied-ready-late",
     )
 ) + tuple(
     f"writev-{case}"
     for case in (
         "iov-max", "descriptor-errors", "mapped-blocked", "mapped-pending",
-        "mapped-ready-late", "mapped-partial",
+        "mapped-ready-late", "mapped-partial", "mapped-denied-blocked",
     )
 )
 FD_REUSE_CASES = tuple(
@@ -283,7 +286,8 @@ RECVMMSG_CASES = tuple(
         "blocked", "pending", "disabled", "ready", "ready-late", "prefix",
         "single", "single-blocked", "fullbatch", "nonblock", "dontwait", "timeout",
         "finite-timeout", "trunc-empty", "output-fault", "errors", "count-zero", "reuse",
-        "rights", "signal", "signal-restart",
+        "rights", "signal", "signal-restart", "poll-denied-blocked", "poll-denied-ready-late",
+        "poll-denied-reuse",
     )
 ) + tuple(
     f"recvmmsg-{transport}-explicit-{case}"
@@ -294,6 +298,8 @@ RECVMMSG_CASES = tuple(
         "timeout", "zero-timeout", "output-fault", "errors", "count-zero", "reuse", "rights",
         "readonly-ready", "readonly-ready-late", "readonly-timeout", "readonly-count-zero",
         "readonly-output-fault", "unaligned-ready", "alias-ready", "denied-ready-late", "fullbatch",
+        "denied-blocked", "denied-single-blocked", "denied-reuse", "denied-output-fault",
+        "poll-denied-blocked", "poll-denied-ready-late",
         "signal", "signal-restart", "nonblock", "dontwait", "trunc-empty",
     )
 )
@@ -515,7 +521,7 @@ def main() -> int:
         "backend-negative", "poll-blocked", host,
         dict(env, FRANKENLIBC_THREAD_NATIVE="1"), 1,
         "pthread-native-poll:poll-blocked:FAIL:"
-        "thread backend does not match inherited/native or hosted TP\n",
+        "thread backend does not match CLONE_SETTLS native or hosted TP\n",
     )
 
     expected_rows = len(cases) + candidate_cases + 2

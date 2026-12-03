@@ -1762,7 +1762,7 @@ enum receive_kind {
 struct receive_probe {
     struct state observed;
     enum receive_kind kind;
-    int fd, from, fortified, flags, message, mapped, reading, vector_read;
+    int fd, from, fortified, flags, message, mapped, reading, vector_read, probe_denied;
     size_t length;
     unsigned char data[8];
     struct sockaddr_storage address;
@@ -1983,8 +1983,9 @@ static void *receive_worker(void *argument) {
     sigemptyset(&mask);
     sigaddset(&mask, SIGUSR2);
     REQUIRE(pthread_sigmask(SIG_SETMASK, &mask, NULL) == 0, "receive entry signal mask");
-    if (read_probe_denial(probe->kind))
-        deny_io_probe(probe->vector_read ? SYS_recvmsg : SYS_recvfrom, read_probe_denial(probe->kind));
+    int denial = probe->probe_denied ? EPERM : read_probe_denial(probe->kind);
+    if (denial)
+        deny_io_probe(probe->vector_read ? SYS_recvmsg : SYS_recvfrom, denial);
     pthread_cleanup_push(receive_cleanup, probe);
     atomic_store_explicit(&state->ready, 1, memory_order_release);
     while (!atomic_load_explicit(&state->release, memory_order_acquire))
@@ -2033,7 +2034,7 @@ static void observe_receive_parked(struct receive_probe *probe, int memory) {
                  probe->kind != RECEIVE_LOWAT && probe->kind != RECEIVE_SIGNAL &&
                  probe->kind != RECEIVE_SIGNAL_RESTART &&
                  probe->kind != RECEIVE_READ_PIPE &&
-                 !read_probe_denial(probe->kind);
+                 !read_probe_denial(probe->kind) && !probe->probe_denied;
     int64_t deadline = monotonic_ns() + 2000000000;
     while (monotonic_ns() < deadline) {
         REQUIRE(!atomic_load_explicit(&state->returned, memory_order_acquire),
@@ -2214,6 +2215,8 @@ static int receive_contract_main(char **argv) {
     }
     int timed = strncmp(suffix, "timed-", 6) == 0;
     if (timed) suffix += 6;
+    int probe_denied = reading && strncmp(suffix, "denied-", 7) == 0;
+    if (probe_denied) suffix += 7;
     const char *names[] = {"blocked", "pending", "disabled", "ready", "ready-late", "peek",
                           "nonblock", "dontwait", "timeout", "signal", "signal-restart",
                           "competing", "waitall", "lowat", "eof", "zero", "errors",
@@ -2300,6 +2303,7 @@ static int receive_contract_main(char **argv) {
     if (memory < 0) skip("socket-wait-snapshot-unavailable");
     struct receive_probe probe;
     receive_initialize(&probe, kind, pair[0], from, fortified, message, mapped, reading, vector_read);
+    probe.probe_denied = probe_denied;
     size_t sent_length = kind == RECEIVE_LENGTH_ZERO ? 1 : probe.length;
     int rights[2] = {-1, -1};
     if (kind >= RECEIVE_RIGHTS) {
@@ -2528,7 +2532,7 @@ enum send_kind {
 struct send_probe {
     struct state observed;
     enum send_kind kind;
-    int fd, to, message_api, writing, flags, socket_type;
+    int fd, to, message_api, writing, flags, socket_type, probe_denied;
     size_t length;
     unsigned char data[65536];
     struct sockaddr_in address;
@@ -2680,8 +2684,9 @@ static void *send_worker(void *argument) {
     sigaddset(&mask, SIGUSR2);
     if (probe->writing && probe->kind == SEND_PEER_CLOSED) sigaddset(&mask, SIGPIPE);
     REQUIRE(pthread_sigmask(SIG_SETMASK, &mask, NULL) == 0, "send entry signal mask");
-    if (write_probe_denial(probe->kind))
-        deny_io_probe(probe->writing == 2 ? SYS_sendmsg : SYS_sendto, write_probe_denial(probe->kind));
+    int denial = probe->probe_denied ? EPERM : write_probe_denial(probe->kind);
+    if (denial)
+        deny_io_probe(probe->writing == 2 ? SYS_sendmsg : SYS_sendto, denial);
     pthread_cleanup_push(send_cleanup, probe);
     atomic_store_explicit(&state->ready, 1, memory_order_release);
     while (!atomic_load_explicit(&state->release, memory_order_acquire))
@@ -2913,7 +2918,8 @@ static void observe_send_parked(struct send_probe *probe, int memory) {
     int sliced = expect_native && probe->kind != SEND_DISABLED &&
                  probe->kind != SEND_TIMEOUT && probe->kind != SEND_SIGNAL &&
                  probe->kind != SEND_SIGNAL_RESTART &&
-                 probe->kind != SEND_PIPE_FALLBACK && !write_probe_denial(probe->kind);
+                 probe->kind != SEND_PIPE_FALLBACK && !write_probe_denial(probe->kind) &&
+                 !probe->probe_denied;
     int64_t deadline = monotonic_ns() + 2000000000;
     while (monotonic_ns() < deadline) {
         REQUIRE(!atomic_load_explicit(&state->returned, memory_order_acquire),
@@ -2986,6 +2992,8 @@ static int send_contract_main(char **argv) {
     if (datagram) suffix += 9;
     int timed = strncmp(suffix, "timed-", 6) == 0;
     if (timed) suffix += 6;
+    int probe_denied = writing && strncmp(suffix, "denied-", 7) == 0;
+    if (probe_denied) suffix += 7;
     int partial_timeout = timed && strcmp(suffix, "partial-timeout") == 0;
     if (partial_timeout) suffix = "partial";
     const char *names[] = {"blocked", "pending", "disabled", "ready", "ready-late",
@@ -3090,6 +3098,7 @@ static int send_contract_main(char **argv) {
         REQUIRE(close(pair[1]) == 0, "close send peer");
     struct send_probe probe;
     send_initialize(&probe, kind, pair[0], entry, mapped);
+    probe.probe_denied = probe_denied;
     probe.socket_type = type;
     if (kind == SEND_ADDRESS) {
         probe.address = address;
@@ -3819,7 +3828,7 @@ struct batch_receive_probe {
     struct state observed;
     enum batch_receive_kind kind;
     int fd, flags, expected_right, fault_after_prefix;
-    int deferred_result, deferred_error, explicit_timeout, copy_denied;
+    int deferred_result, deferred_error, explicit_timeout, copy_denied, poll_denied;
     unsigned count;
     struct timespec timeout, *timeout_argument;
     unsigned char timeout_bytes[sizeof(struct timespec) + 1];
@@ -3874,6 +3883,7 @@ static void *batch_receive_worker(void *argument) {
     while (!atomic_load_explicit(&state->release, memory_order_acquire))
         (void)syscall(SYS_sched_yield);
     if (probe->copy_denied) deny_io_probe(SYS_process_vm_readv, EPERM);
+    if (probe->poll_denied) deny_io_probe(SYS_ppoll, EPERM);
     errno = EDOM;
     int64_t started = monotonic_ns();
     if (probe->kind == BATCH_RECEIVE_ERRORS) {
@@ -3970,6 +3980,8 @@ static int batch_receive_contract_once(char **argv, int fault_after_prefix, int 
     if (aliased_timeout) suffix += 6;
     int copy_denied = explicit_timeout && strncmp(suffix, "denied-", 7) == 0;
     if (copy_denied) suffix += 7;
+    int poll_denied = strncmp(suffix, "poll-denied-", 12) == 0;
+    if (poll_denied) suffix += 12;
     const char *names[] = {
         "blocked", "pending", "disabled", "ready", "ready-late", "prefix",
         "single", "single-blocked", "fullbatch", "nonblock", "dontwait", "timeout",
@@ -4031,6 +4043,7 @@ static int batch_receive_contract_once(char **argv, int fault_after_prefix, int 
     probe.fault_after_prefix = fault_after_prefix;
     probe.explicit_timeout = explicit_timeout;
     probe.copy_denied = copy_denied;
+    probe.poll_denied = poll_denied;
     probe.flags = kind == BATCH_RECEIVE_SINGLE || kind == BATCH_RECEIVE_SINGLE_BLOCKED ||
                   kind == BATCH_RECEIVE_FULL ? 0 : MSG_WAITFORONE;
     if (kind == BATCH_RECEIVE_DONTWAIT) probe.flags |= MSG_DONTWAIT;
