@@ -87,8 +87,23 @@ jobs:
             -o "$RUNNER_TEMP/frankenlibc-dns-name-tests"
           "$RUNNER_TEMP/frankenlibc-dns-name-tests" --nocapture \
             2>&1 | tee artifacts/public-dynamic-tls/dns-name-core.log
-          grep -Eq '^test result: ok\. 62 passed; 0 failed; 0 ignored;' \
+          grep -Eq '^test result: ok\. 66 passed; 0 failed; 0 ignored;' \
             artifacts/public-dynamic-tls/dns-name-core.log
+      - name: Compare escaped DNS names and error contracts with GNU
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/public-dynamic-tls
+          for mode in strict hardened; do
+            for suite in conformance_diff_dn_comp:5 conformance_diff_dn_expand:3 conformance_diff_ns_name:2; do
+              target="${suite%:*}"
+              count="${suite#*:}"
+              log="artifacts/public-dynamic-tls/$target-$mode.log"
+              FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi --features "$ABI_FEATURES" \
+                --test "$target" -- --nocapture --test-threads=1 2>&1 | tee "$log"
+              grep -Eq "^test result: ok\\. $count passed; 0 failed; 0 ignored;" "$log"
+            done
+          done
       - name: Execute GNU resolver predicate return and errno comparisons
         if: always()
         run: |

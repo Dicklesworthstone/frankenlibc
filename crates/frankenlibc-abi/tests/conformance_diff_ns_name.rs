@@ -130,3 +130,73 @@ fn cstr_text(buf: &[u8]) -> Vec<u8> {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     buf[..end].to_vec()
 }
+
+#[path = "common/dlsym_oracle.rs"]
+mod dlsym_oracle;
+
+#[test]
+fn ns_name_ntop_all_octets_and_capacities_match_glibc() {
+    type HostNtop = unsafe extern "C" fn(*const u8, *mut c_char, usize) -> c_int;
+    type HostErrno = unsafe extern "C" fn() -> *mut c_int;
+    // SAFETY: these signatures match the GNU entrypoints. Resolution rejects
+    // the candidate's address so the oracle remains independent.
+    let (host, host_errno): (HostNtop, HostErrno) = unsafe {
+        (
+            dlsym_oracle::host_fn(c"ns_name_ntop", fl::ns_name_ntop as *const ()),
+            dlsym_oracle::host_fn(
+                c"__errno_location",
+                frankenlibc_abi::errno_abi::__errno_location as *const (),
+            ),
+        )
+    };
+    const SENTINEL: u8 = 0xa5;
+    for byte in 0u8..=u8::MAX {
+        // NUL is legal label data; root is the separate final byte.
+        let wire = [1, byte, 0];
+        for capacity in 0..=8 {
+            let mut reference = [SENTINEL; 16];
+            // SAFETY: a complete name and the declared writable capacity are
+            // provided; errno is accessed only on this test thread.
+            let (expected_rc, expected_errno) = unsafe {
+                *host_errno() = 717;
+                let rc = host(wire.as_ptr(), reference.as_mut_ptr().cast(), capacity);
+                (rc, *host_errno())
+            };
+            assert!(reference[capacity..].iter().all(|&value| value == SENTINEL));
+            for internal in [false, true] {
+                let mut candidate = [SENTINEL; 16];
+                // SAFETY: both wrappers receive a complete name and a live
+                // output allocation; only their source pointer types differ.
+                let (actual_rc, actual_errno) = unsafe {
+                    *frankenlibc_abi::errno_abi::__errno_location() = 717;
+                    let rc = if internal {
+                        fl::__ns_name_ntop(wire.as_ptr(), candidate.as_mut_ptr().cast(), capacity)
+                    } else {
+                        fl::ns_name_ntop(
+                            wire.as_ptr().cast(),
+                            candidate.as_mut_ptr().cast(),
+                            capacity,
+                        )
+                    };
+                    (rc, *frankenlibc_abi::errno_abi::__errno_location())
+                };
+                assert_eq!(
+                    (actual_rc, actual_errno),
+                    (expected_rc, expected_errno),
+                    "octet={byte:#04x} capacity={capacity} internal={internal}"
+                );
+                assert!(
+                    candidate[capacity..].iter().all(|&value| value == SENTINEL),
+                    "write past capacity: octet={byte:#04x} capacity={capacity} internal={internal}"
+                );
+                if expected_rc >= 0 {
+                    assert_eq!(
+                        &candidate[..expected_rc as usize],
+                        &reference[..expected_rc as usize],
+                        "presentation: octet={byte:#04x} capacity={capacity} internal={internal}"
+                    );
+                }
+            }
+        }
+    }
+}
