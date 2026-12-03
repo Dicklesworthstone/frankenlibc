@@ -2481,3 +2481,122 @@ fn memory_runtime_primitive_versions_bind_got_to_owned_providers() {
         |api| exercise_primitive_versions(api, true),
     );
 }
+
+#[test]
+fn memory_runtime_extended_allocator_symbols_bind_to_owned_providers() {
+    isolated(
+        "memory_runtime_extended_allocator_symbols_bind_to_owned_providers",
+        false,
+        |api| {
+            if !api.native {
+                return;
+            }
+            type VersionedDynamic =
+                unsafe extern "C" fn(*const c_char, *const c_char, *mut c_int) -> *mut c_void;
+            let fixture = primitive_version_fixture(false);
+            let handle = api.open(&fixture.path, 0);
+            let dynamic: VersionedDynamic =
+                unsafe { std::mem::transmute(api.symbol(handle, c"primitive_dynamic")) };
+            let bindings: &[(&CStr, &CStr, *const ())] = &[
+                (
+                    c"posix_memalign",
+                    c"GLIBC_2.2.5",
+                    allocation::posix_memalign as *const (),
+                ),
+                (
+                    c"aligned_alloc",
+                    c"GLIBC_2.16",
+                    allocation::aligned_alloc as *const (),
+                ),
+                (
+                    c"memalign",
+                    c"GLIBC_2.2.5",
+                    allocation::memalign as *const (),
+                ),
+                (c"valloc", c"GLIBC_2.2.5", allocation::valloc as *const ()),
+                (c"pvalloc", c"GLIBC_2.2.5", allocation::pvalloc as *const ()),
+                (
+                    c"reallocarray",
+                    c"GLIBC_2.26",
+                    stdlib::reallocarray as *const (),
+                ),
+                (c"cfree", c"GLIBC_2.2.5", allocation::cfree as *const ()),
+                (c"mallopt", c"GLIBC_2.2.5", allocation::mallopt as *const ()),
+                (
+                    c"malloc_trim",
+                    c"GLIBC_2.2.5",
+                    allocation::malloc_trim as *const (),
+                ),
+                (
+                    c"mallinfo",
+                    c"GLIBC_2.2.5",
+                    allocation::mallinfo as *const (),
+                ),
+                (
+                    c"mallinfo2",
+                    c"GLIBC_2.33",
+                    allocation::mallinfo2 as *const (),
+                ),
+                (
+                    c"malloc_stats",
+                    c"GLIBC_2.2.5",
+                    allocation::malloc_stats as *const (),
+                ),
+                (
+                    c"malloc_info",
+                    c"GLIBC_2.10",
+                    allocation::malloc_info as *const (),
+                ),
+            ];
+            for &(name, version, native) in bindings {
+                let expected = native.cast_mut().cast::<c_void>();
+                let mut error = -1;
+                assert_eq!(
+                    unsafe { dynamic(name.as_ptr(), version.as_ptr(), &mut error) },
+                    expected,
+                    "allocator lookup {name:?}/{version:?}"
+                );
+                assert_eq!(error, 0);
+                assert_eq!(
+                    unsafe { dynamic(name.as_ptr(), std::ptr::null(), &mut error) },
+                    expected,
+                    "allocator default lookup {name:?}"
+                );
+                assert_eq!(error, 0);
+                for wrong in [c"GLIBC_2.3", c"GLIBC_2.34", c"FRANKENLIBC_NO_SUCH_VERSION"] {
+                    assert!(
+                        unsafe { dynamic(name.as_ptr(), wrong.as_ptr(), &mut error).is_null() },
+                        "allocator wrong version {name:?}/{wrong:?}"
+                    );
+                    assert_eq!(error, 1);
+                }
+            }
+            // Exercise live allocation -> FrankenLibC `free` round-trip via bound pointers.
+            unsafe {
+                let mut error = -1;
+                let pm: unsafe extern "C" fn(*mut *mut c_void, usize, usize) -> c_int =
+                    std::mem::transmute(dynamic(
+                        c"posix_memalign".as_ptr(),
+                        c"GLIBC_2.2.5".as_ptr(),
+                        &mut error,
+                    ));
+                assert_eq!(error, 0);
+                let ra: unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut c_void =
+                    std::mem::transmute(dynamic(
+                        c"reallocarray".as_ptr(),
+                        c"GLIBC_2.26".as_ptr(),
+                        &mut error,
+                    ));
+                assert_eq!(error, 0);
+                let mut ptr: *mut c_void = std::ptr::null_mut();
+                assert_eq!(pm(&mut ptr, 64, 128), 0);
+                assert!(!ptr.is_null());
+                assert_eq!((ptr as usize) % 64, 0);
+                let grown = ra(ptr, 8, 64);
+                assert!(!grown.is_null());
+                allocation::free(grown);
+            }
+            api.close(handle);
+        },
+    );
+}

@@ -378,9 +378,15 @@ struct PreparedDso {
 static NATIVE_DSOS: OnceLock<Mutex<Vec<NativeDso>>> = OnceLock::new();
 // The standalone public __tls_get_addr accepts both startup DTV IDs and
 // native dlopen IDs. Keep these namespaces disjoint, including future loads.
-#[cfg(all(feature = "standalone", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 const FIRST_NATIVE_ID: usize = frankenlibc_core::pthread::thread::MAX_STATIC_TLS_MODULES + 1;
-#[cfg(not(all(feature = "standalone", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(not(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 const FIRST_NATIVE_ID: usize = 1;
 static NEXT_ID: AtomicUsize = AtomicUsize::new(FIRST_NATIVE_ID);
 
@@ -1515,6 +1521,7 @@ pub(super) fn load_native_dso_with_declined(
 /// Libraries owned by the host dynamic linker in an interpose (L0/L1)
 /// process. An object that links against any of them cannot be isolated from
 /// the host link map, so the native loader is not the right owner for it.
+#[cfg(not(feature = "standalone"))]
 const HOST_RUNTIME_SONAMES: &[&str] = &[
     "libc.so.6",
     "libm.so.6",

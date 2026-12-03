@@ -362,6 +362,111 @@ unsafe fn host_query(handle: *mut c_void, request: c_int, result: *mut c_void) -
     if failed { Err(ERR_QUERY) } else { Ok(rc) }
 }
 
+#[cfg(feature = "standalone")]
+struct StandaloneMainInfo {
+    map: Box<LinkMap>,
+    origin: Option<CString>,
+    phdr_addr: usize,
+    phdr_count: usize,
+}
+
+#[cfg(feature = "standalone")]
+static STANDALONE_MAIN_INFO: std::sync::OnceLock<Option<StandaloneMainInfo>> =
+    std::sync::OnceLock::new();
+
+#[cfg(feature = "standalone")]
+fn standalone_main_info() -> Option<&'static StandaloneMainInfo> {
+    static MAIN_NAME: [u8; 1] = [0];
+    if let Some(cached) = STANDALONE_MAIN_INFO.get() {
+        return cached.as_ref();
+    }
+    if crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
+        return None;
+    }
+    STANDALONE_MAIN_INFO
+        .get_or_init(|| {
+            let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+            let objects = abi::standalone_phdr_objects();
+            let main = objects
+                .into_iter()
+                .find(|obj| obj.name == [0] && obj.source_table != 0 && !obj.phdrs.is_empty());
+            let origin = std::fs::read_link("/proc/self/exe").ok().and_then(|exe| {
+                let parent = exe.parent()?;
+                let bytes = if parent.as_os_str().is_empty() {
+                    b"/".as_slice()
+                } else {
+                    parent.as_os_str().as_bytes()
+                };
+                CString::new(bytes).ok()
+            });
+            unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+            let main = main?;
+            let dynamic = main
+                .phdrs
+                .iter()
+                .find(|phdr| phdr.p_type == libc::PT_DYNAMIC)
+                .and_then(|phdr| main.base.checked_add(phdr.p_vaddr as usize))
+                .unwrap_or(0);
+            let map = Box::new(LinkMap {
+                l_addr: main.base,
+                l_name: MAIN_NAME.as_ptr() as usize,
+                l_ld: dynamic,
+                l_next: 0,
+                l_prev: 0,
+            });
+            Some(StandaloneMainInfo {
+                map,
+                origin,
+                phdr_addr: main.source_table,
+                phdr_count: main.phdrs.len(),
+            })
+        })
+        .as_ref()
+}
+
+#[cfg(feature = "standalone")]
+fn is_standalone_main_handle(handle: *mut c_void) -> bool {
+    abi::is_main_program_handle(handle)
+        || STANDALONE_MAIN_INFO
+            .get()
+            .and_then(Option::as_ref)
+            .is_some_and(|info| (std::ptr::from_ref(info.map.as_ref()) as *mut c_void) == handle)
+}
+
+#[cfg(feature = "standalone")]
+unsafe fn standalone_main_query(request: c_int, result: *mut c_void) -> Outcome {
+    match request {
+        1 => unsafe { store(result, 0 as c_long) }, // RTLD_DI_LMID
+        2 => {
+            // RTLD_DI_LINKMAP
+            let info = standalone_main_info().ok_or(ERR_QUERY)?;
+            let ptr = std::ptr::from_ref(info.map.as_ref())
+                .cast_mut()
+                .cast::<c_void>();
+            unsafe { store(result, ptr) }
+        }
+        6 => {
+            // RTLD_DI_ORIGIN
+            let info = standalone_main_info().ok_or(ERR_QUERY)?;
+            let origin = info.origin.as_ref().ok_or(ERR_QUERY)?;
+            let bytes = origin.as_bytes_with_nul();
+            if !output_fits(result, bytes.len()) {
+                return Err(ERR_OUTPUT);
+            }
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), result.cast(), bytes.len()) };
+            Ok(0)
+        }
+        11 => {
+            // RTLD_DI_PHDR returns the program header count on success.
+            let info = standalone_main_info().ok_or(ERR_QUERY)?;
+            let count = c_int::try_from(info.phdr_count).map_err(|_| ERR_QUERY)?;
+            unsafe { store(result, info.phdr_addr as *const libc::Elf64_Phdr) }?;
+            Ok(count)
+        }
+        _ => Err(ERR_REQUEST),
+    }
+}
+
 /// Native-plugin dlinfo routing for native, synthetic-main and host handles.
 /// Native imports and caller-relative lookups bind here; the older direct
 /// public compatibility export is a separate integration surface.
@@ -405,10 +510,8 @@ pub unsafe extern "C" fn query(handle: *mut c_void, request: c_int, result: *mut
         }
         #[cfg(feature = "standalone")]
         {
-            // Main-object PHDR/origin/TLS integration is not inferred from a
-            // host process or hardcoded placeholders in standalone builds.
-            if abi::is_main_program_handle(handle) && request == 1 {
-                unsafe { store(result, 0 as c_long) }
+            if is_standalone_main_handle(handle) {
+                unsafe { standalone_main_query(request, result) }
             } else {
                 Err(core::ERR_INVALID_HANDLE)
             }

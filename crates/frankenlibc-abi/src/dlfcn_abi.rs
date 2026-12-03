@@ -227,6 +227,7 @@ pub(super) fn hosted_dlerror_pointer_outstanding() -> bool {
     }
 }
 
+#[cfg(not(feature = "standalone"))]
 #[inline]
 pub(crate) unsafe fn dlvsym_next(symbol: *const c_char, version: *const c_char) -> *mut c_void {
     // SAFETY: callers provide symbol/version pointers for host-side symbol lookup.
@@ -394,15 +395,14 @@ unsafe fn host_dlsym(handle: *mut c_void, symbol: *const c_char) -> Option<*mut 
 /// the global scope (the executable, then fl itself when preloaded), unless
 /// that is host libc's own copy — which only happens when neither the
 /// program nor fl exports the symbol (e.g. unit-test binaries) and must not
-/// shadow fl's statics. Null when there is no such definition, and in
-/// standalone builds. Used for program-settable variables such as
-/// `argp_program_version_hook`, whose executable definition interposes fl's
-/// copy for every reference except fl's own direct ones.
+/// shadow fl's statics. Null when there is no such definition. Used for
+/// program-settable variables such as `argp_program_version_hook`, whose
+/// executable definition interposes fl's copy for every reference except fl's
+/// own direct ones.
 pub(crate) unsafe fn program_data_symbol(name: &core::ffi::CStr) -> *mut c_void {
     #[cfg(feature = "standalone")]
     {
-        let _ = name;
-        std::ptr::null_mut()
+        standalone_program_data_symbol(name.to_bytes()).unwrap_or(std::ptr::null_mut())
     }
     #[cfg(not(feature = "standalone"))]
     {
@@ -1651,7 +1651,7 @@ const STANDALONE_DL_ITERATE_MAX_PHDRS: usize = 4096;
 #[cfg(feature = "standalone")]
 pub(crate) struct StandalonePhdrObject {
     pub(crate) base: usize,
-    source_table: usize,
+    pub(crate) source_table: usize,
     pub(crate) name: Vec<u8>,
     pub(crate) phdrs: Vec<libc::Elf64_Phdr>,
 }
@@ -2560,6 +2560,33 @@ fn standalone_process_lookup_symbol(symbol: &[u8]) -> Option<*mut c_void> {
     let objects = standalone_phdr_objects();
     let mut found = None;
     for obj in &objects {
+        if let Some(ptr) = standalone_object_lookup_symbol(obj, symbol) {
+            found = Some(ptr);
+            break;
+        }
+    }
+    unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+    found
+}
+
+#[cfg(feature = "standalone")]
+fn standalone_is_host_libc_soname(name: &[u8]) -> bool {
+    let trimmed = name.strip_suffix(b"\0").unwrap_or(name);
+    trimmed == b"libc.so.6" || trimmed.ends_with(b"/libc.so.6")
+}
+
+#[cfg(feature = "standalone")]
+fn standalone_program_data_symbol(symbol: &[u8]) -> Option<*mut c_void> {
+    if crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
+        return None;
+    }
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+    let objects = standalone_phdr_objects();
+    let mut found = None;
+    for obj in &objects {
+        if standalone_is_host_libc_soname(&obj.name) {
+            continue;
+        }
         if let Some(ptr) = standalone_object_lookup_symbol(obj, symbol) {
             found = Some(ptr);
             break;

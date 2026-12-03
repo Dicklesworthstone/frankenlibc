@@ -55,7 +55,15 @@ unsafe extern "C" fn regexec_compat(
     use frankenlibc_core::string::regex::{REG_NOTBOL, REG_NOTEOL};
 
     // SAFETY: the caller supplies the ordinary regexec objects and a terminated string.
-    unsafe { strings::regexec(compiled, text, nmatch, matches, flags & (REG_NOTBOL | REG_NOTEOL)) }
+    unsafe {
+        strings::regexec(
+            compiled,
+            text,
+            nmatch,
+            matches,
+            flags & (REG_NOTBOL | REG_NOTEOL),
+        )
+    }
 }
 
 /// Only the real baseline symbol version for this target is advertised. A
@@ -129,6 +137,24 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
                 "GLIBC_2.3.4"
             },
         )),
+        "aligned_alloc" => Some((
+            allocation::aligned_alloc as *const (),
+            if cfg!(target_arch = "aarch64") {
+                baseline
+            } else {
+                "GLIBC_2.16"
+            },
+        )),
+        "malloc_info" => Some((
+            allocation::malloc_info as *const (),
+            if cfg!(target_arch = "aarch64") {
+                baseline
+            } else {
+                "GLIBC_2.10"
+            },
+        )),
+        "reallocarray" => Some((stdlib::reallocarray as *const (), "GLIBC_2.26")),
+        "mallinfo2" => Some((allocation::mallinfo2 as *const (), "GLIBC_2.33")),
         "mlock2" => Some((mapping::mlock2 as *const (), "GLIBC_2.27")),
         "secure_getenv" => Some((stdlib::secure_getenv as *const (), "GLIBC_2.17")),
         "qsort_r" => Some((
@@ -260,7 +286,16 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "free" => allocation::free as *const (),
         "calloc" => allocation::calloc as *const (),
         "realloc" => allocation::realloc as *const (),
+        "posix_memalign" => allocation::posix_memalign as *const (),
+        "memalign" => allocation::memalign as *const (),
+        "valloc" => allocation::valloc as *const (),
+        "pvalloc" => allocation::pvalloc as *const (),
+        "cfree" => allocation::cfree as *const (),
+        "mallopt" => allocation::mallopt as *const (),
         "malloc_usable_size" => allocation::malloc_usable_size as *const (),
+        "malloc_trim" => allocation::malloc_trim as *const (),
+        "mallinfo" => allocation::mallinfo as *const (),
+        "malloc_stats" => allocation::malloc_stats as *const (),
         // Native plugins share the ABI's VM policy, syscall and errno paths.
         // Taking the real function address also retains msync's unwind ABI.
         "getpagesize" => unistd::getpagesize as *const (),
