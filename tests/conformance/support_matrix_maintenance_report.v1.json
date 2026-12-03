@@ -1,11 +1,11 @@
 {
   "schema_version": "v1",
   "bead": "bd-3g4p",
-  "generated_at": "2026-12-03T02:07:03Z",
-  "source_commit": "2c4f31f4aa05c1f17be837967c36447fa5c5be4c",
-  "source_generated_at_utc": "2026-12-03T01:53:30Z",
-  "newest_abi_commit": "2c4f31f4aa05c1f17be837967c36447fa5c5be4c",
-  "newest_abi_commit_time": "2026-12-02T20:38:29-05:00",
+  "generated_at": "2026-12-03T03:40:45Z",
+  "source_commit": "2773a045853d003c3252acb4632a34eb57373e7a",
+  "source_generated_at_utc": "2026-12-03T03:37:00Z",
+  "newest_abi_commit": "f3d7290a3c1d74a45a3b33afd804465e282b889f",
+  "newest_abi_commit_time": "2026-12-02T22:10:15-05:00",
   "summary": {
     "total_symbols": 4736,
     "status_validated": 4736,
@@ -68,13 +68,13 @@
     "promotion_triage_manifest_loaded": false,
     "status_count_delta": {
       "GlibcCallThrough": 0,
-      "Implemented": -1,
+      "Implemented": 0,
       "RawSyscall": 0,
       "Stub": 0,
-      "WrapsHostLibc": 1
+      "WrapsHostLibc": 0
     },
-    "native_coverage_pct_delta": -0.06,
-    "reclassified_symbol_count": 1,
+    "native_coverage_pct_delta": 0.04,
+    "reclassified_symbol_count": 0,
     "new_symbol_count": 0,
     "removed_symbol_count": 0,
     "new_symbols": [],
@@ -94,7 +94,7 @@
     "reclassification_requires_conformance": {
       "status": "pass",
       "baseline_symbol_map_loaded": true,
-      "total_reclassified": 1,
+      "total_reclassified": 0,
       "violations": []
     },
     "fixture_coverage_ratchet": {
@@ -126,10 +126,10 @@
       "stub_generator_macros": [],
       "host_census": {
         "path": "/data/projects/frankenlibc/tests/conformance/host_delegation_census.v1.json",
-        "artifact_sha256": "2a165a909a8917e2be06732fcc56430e516056616df04efeb2f085ca06390567",
+        "artifact_sha256": "1e2e8aea9cb51a896ca6b747bbf0562056d4e6e609df14731be41e6c7f319343",
         "schema_version": "host_delegation_census.v1",
         "detector_version": 28,
-        "source_tree_sha256": "b7622603d966ab0f8a08d3667c8ef52729f5201301e5d3699adb0377ce72095f"
+        "source_tree_sha256": "6b5488f83abe3fcb1bcb4baf38a475542ea061c993d5e5cc6918455ea179d4b0"
       }
     },
     "summary": {
@@ -58441,33 +58441,7 @@
     "yperr_string": "Implemented",
     "ypprot_err": "Implemented"
   },
-  "reclassified_symbols": [
-    {
-      "symbol": "perror",
-      "module": "stdio_abi",
-      "previous_status": "Implemented",
-      "current_status": "WrapsHostLibc",
-      "promotion_requires_evidence": false,
-      "strict_fixture_count": 3,
-      "hardened_fixture_count": 3,
-      "strict_conformance": {
-        "total": 3,
-        "passed": 3,
-        "failed": 0,
-        "errors": 0,
-        "pass_rate_percent": 100.0
-      },
-      "hardened_conformance": {
-        "total": 3,
-        "passed": 3,
-        "failed": 0,
-        "errors": 0,
-        "pass_rate_percent": 100.0
-      },
-      "conformance_evidence_passed": true,
-      "missing_evidence": []
-    }
-  ],
+  "reclassified_symbols": [],
   "status_validation_issues": [
     {
       "symbol": "_Exit",
