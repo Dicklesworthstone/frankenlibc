@@ -2200,3 +2200,284 @@ int _start(void) { return 0; }
         },
     );
 }
+
+// A real GNU VERNEED consumer must bind its primitive imports to the owned
+// runtime. The link-only provider supplies symbol versions for GNU ld; the
+// runtime dependency supplies those version nodes but no primitive bodies.
+// This exercises native fallback without importing a host-runtime DT_NEEDED.
+#[allow(dead_code)]
+#[path = "../src/dlfcn_versions.rs"]
+mod primitive_versions;
+
+const PRIMITIVE_VERSION_SOURCE: &str = r#"#define _GNU_SOURCE
+#include <stddef.h>
+#include <dlfcn.h>
+
+#if defined(LINK_PRIMITIVE_PROVIDER)
+void *copy_new(void *d, const void *s, size_t n) { (void)s; (void)n; return d; }
+void *copy_old(void *d, const void *s, size_t n) { (void)s; (void)n; return d; }
+__asm__(".symver copy_new,memcpy@@GLIBC_2.14");
+__asm__(".symver copy_old,memcpy@GLIBC_2.2.5");
+void *memmove(void *d, const void *s, size_t n) { (void)s; (void)n; return d; }
+void *memset(void *d, int c, size_t n) { (void)c; (void)n; return d; }
+size_t strlen(const char *s) { (void)s; return 0; }
+int strcmp(const char *a, const char *b) { (void)a; (void)b; return 0; }
+#elif defined(RUNTIME_PRIMITIVE_PROVIDER)
+int primitive_legacy_marker(void) { return 1; }
+int primitive_current_marker(void) { return 2; }
+#else
+extern void *copy_new(void *, const void *, size_t);
+extern void *copy_old(void *, const void *, size_t);
+extern void *move_base(void *, const void *, size_t);
+extern void *fill_base(void *, int, size_t);
+extern size_t length_base(const char *);
+extern int compare_base(const char *, const char *);
+__asm__(".symver copy_new,memcpy@GLIBC_2.14");
+__asm__(".symver copy_old,memcpy@GLIBC_2.2.5");
+__asm__(".symver move_base,memmove@GLIBC_2.2.5");
+__asm__(".symver fill_base,memset@GLIBC_2.2.5");
+__asm__(".symver length_base,strlen@GLIBC_2.2.5");
+__asm__(".symver compare_base,strcmp@GLIBC_2.2.5");
+
+#define CHECK(c) do { if (!(c)) return __LINE__; } while (0)
+int primitive_values(void) {
+    unsigned char output[12], input[] = {0, 1, 2, 127, 128, 255};
+    CHECK(fill_base(output, 0xA5, sizeof output) == output);
+    CHECK(copy_new(output + 1, input, sizeof input) == output + 1);
+    CHECK(output[0] == 0xA5);
+    for (size_t i = 0; i < sizeof input; ++i) CHECK(output[i + 1] == input[i]);
+    for (size_t i = 7; i < sizeof output; ++i) CHECK(output[i] == 0xA5);
+    CHECK(copy_new(output, input, 0) == output && output[0] == 0xA5);
+
+    /* The old GNU ABI explicitly provides overlap-safe compatibility. */
+    char overlap[] = "0123456789X";
+    CHECK(copy_old(overlap + 2, overlap, 8) == overlap + 2);
+    CHECK(compare_base(overlap, "0101234567X") == 0);
+    CHECK(copy_old(overlap, overlap + 2, 8) == overlap);
+    CHECK(compare_base(overlap, "0123456767X") == 0);
+    CHECK(move_base(overlap + 1, overlap, 9) == overlap + 1);
+    CHECK(compare_base(overlap, "0012345676X") == 0);
+    CHECK(move_base(overlap, overlap + 1, 9) == overlap);
+    CHECK(compare_base(overlap, "0123456766X") == 0);
+    CHECK(length_base(overlap) == 11 && length_base("") == 0);
+    CHECK(compare_base("a\200", "a\177") > 0);
+    CHECK(compare_base("prefix", "prefix!") < 0);
+    return 0;
+}
+
+void *primitive_dynamic(const char *name, const char *version, int *error) {
+    (void)dlerror();
+    void *value = version ? dlvsym(RTLD_DEFAULT, name, version) : dlsym(RTLD_DEFAULT, name);
+    *error = dlerror() != NULL;
+    return value;
+}
+#endif
+"#;
+
+fn primitive_version_fixture(got: bool) -> Fixture {
+    let dir = std::env::temp_dir().join(format!(
+        "frankenlibc-primitive-versions-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let link = dir.join("link");
+    std::fs::create_dir_all(&link).unwrap();
+    let source = dir.join("primitive.c");
+    let map = dir.join("primitive.map");
+    let soname = "libfrankenlibc_primitive_versions_fixture.so";
+    std::fs::write(&source, PRIMITIVE_VERSION_SOURCE).unwrap();
+    std::fs::write(
+        &map,
+        "GLIBC_2.2.5 { global: memcpy; memmove; memset; strlen; strcmp; primitive_legacy_marker; local: *; };\nGLIBC_2.14 { global: memcpy; primitive_current_marker; } GLIBC_2.2.5;\n",
+    )
+    .unwrap();
+    let version_map = format!("-Wl,--version-script={}", map.display());
+    let soname_flag = format!("-Wl,-soname,{soname}");
+    compile(
+        &source,
+        &link.join(soname),
+        &["-DLINK_PRIMITIVE_PROVIDER", &version_map, &soname_flag],
+    );
+    let provider = dir.join(soname);
+    compile(
+        &source,
+        &provider,
+        &["-DRUNTIME_PRIMITIVE_PROVIDER", &version_map, &soname_flag],
+    );
+    let provider_object = ElfLoader::new(0)
+        .parse(&std::fs::read(&provider).unwrap())
+        .unwrap();
+    assert!(provider_object.needed_libraries.is_empty());
+    assert!(
+        provider_object.dynsym.iter().all(|symbol| !matches!(
+            provider_object.symbol_name(symbol),
+            Some("memcpy" | "memmove" | "memset" | "strlen" | "strcmp")
+        )),
+        "runtime dependency must not supply the tested primitive bodies"
+    );
+    let path = dir.join("primitive.so");
+    let link_path = format!("-L{}", link.display());
+    compile(
+        &source,
+        &path,
+        &[
+            if got { "-fno-plt" } else { "-fplt" },
+            &link_path,
+            "-Wl,--no-as-needed",
+            "-lfrankenlibc_primitive_versions_fixture",
+            "-Wl,-rpath,$ORIGIN",
+        ],
+    );
+    let object = ElfLoader::new(0)
+        .parse(&std::fs::read(&path).unwrap())
+        .unwrap();
+    assert_eq!(object.needed_libraries, vec![soname.to_owned()]);
+    Fixture { dir, path }
+}
+
+fn primitive_bindings() -> [(&'static CStr, &'static CStr, *const ()); 6] {
+    [
+        (c"memcpy", c"GLIBC_2.14", strings::memcpy as *const ()),
+        (c"memcpy", c"GLIBC_2.2.5", strings::memmove as *const ()),
+        (c"memmove", c"GLIBC_2.2.5", strings::memmove as *const ()),
+        (c"memset", c"GLIBC_2.2.5", strings::memset as *const ()),
+        (c"strlen", c"GLIBC_2.2.5", strings::strlen as *const ()),
+        (c"strcmp", c"GLIBC_2.2.5", strings::strcmp as *const ()),
+    ]
+}
+
+fn exercise_primitive_versions(api: Api, got: bool) {
+    type Locate = unsafe extern "C" fn(*const c_void, *mut c_void) -> c_int;
+    type VersionedDynamic =
+        unsafe extern "C" fn(*const c_char, *const c_char, *mut c_int) -> *mut c_void;
+    let fixture = primitive_version_fixture(got);
+    let bytes = std::fs::read(&fixture.path).unwrap();
+    let object = ElfLoader::new(0).parse(&bytes).unwrap();
+    let versions = primitive_versions::Table::parse(&bytes, &object).unwrap();
+    let handle = api.open(&fixture.path, 0);
+    let protocol = api.symbol(handle, c"primitive_values");
+    let locate: Locate = if api.native {
+        dl::dladdr
+    } else {
+        // SAFETY: resolve GNU's independent definition with the exact C ABI.
+        unsafe { dlsym_oracle::host_fn(c"dladdr", dl::dladdr as *const ()) }
+    };
+    let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
+    // SAFETY: the retained fixture owns protocol and writable Dl_info storage.
+    assert_eq!(unsafe { locate(protocol, info.as_mut_ptr().cast()) }, 1);
+    // SAFETY: successful dladdr initialized the complete output object.
+    let base = unsafe { info.assume_init() }.dli_fbase as usize;
+    let bindings = primitive_bindings();
+    let mut seen = [false; 6];
+    for relocation in object.rela_dyn.iter().chain(&object.rela_plt) {
+        let index = relocation.symbol_index() as usize;
+        let symbol = &object.dynsym[index];
+        let name = object.symbol_name(symbol).unwrap();
+        let Some(position) = bindings.iter().position(|(expected_name, version, _)| {
+            name.as_bytes() == expected_name.to_bytes()
+                && versions.name(index).map(str::as_bytes) == Some(version.to_bytes())
+        }) else {
+            continue;
+        };
+        assert!(!seen[position], "duplicate primitive import {name}");
+        seen[position] = true;
+        assert_eq!(
+            relocation.reloc_type(),
+            if got {
+                frankenlibc_core::elf::RelocationType::GlobDat
+            } else {
+                frankenlibc_core::elf::RelocationType::JumpSlot
+            },
+            "fixture must exercise the requested relocation kind"
+        );
+        let (name, version, native) = bindings[position];
+        let expected = if api.native {
+            native.cast_mut().cast::<c_void>()
+        } else {
+            // SAFETY: resolve the GNU implementation of this exact version.
+            unsafe { dlsym_oracle::host_addr_versioned(name, version, native) }
+        };
+        // SAFETY: these are pointer-sized GOT slots in a retained, compiler-
+        // generated DSO. RTLD_NOW has completed every relocation before entry.
+        let actual = unsafe {
+            ((base + relocation.r_offset as usize) as *const *mut c_void).read_unaligned()
+        };
+        assert_eq!(actual, expected, "import {name:?}/{version:?}");
+    }
+    assert!(
+        seen.into_iter().all(|present| present),
+        "all six versioned imports must execute"
+    );
+    assert_eq!(api.run(handle, c"primitive_values"), 0);
+    // SAFETY: the fixture exports this exact C prototype and remains loaded.
+    let dynamic: VersionedDynamic =
+        unsafe { std::mem::transmute(api.symbol(handle, c"primitive_dynamic")) };
+    for (name, version, native) in bindings {
+        let expected = if api.native {
+            native.cast_mut().cast::<c_void>()
+        } else {
+            // SAFETY: independent GNU symbol/version provider.
+            unsafe { dlsym_oracle::host_addr_versioned(name, version, native) }
+        };
+        let mut error = -1;
+        // SAFETY: all strings and the error output are live and correctly typed.
+        assert_eq!(
+            unsafe { dynamic(name.as_ptr(), version.as_ptr(), &mut error) },
+            expected,
+            "lookup {name:?}/{version:?}"
+        );
+        assert_eq!(error, 0);
+        if name != c"memcpy" || version == c"GLIBC_2.14" {
+            let expected = if api.native {
+                expected
+            } else {
+                // SAFETY: independent GNU default provider.
+                unsafe { dlsym_oracle::host_addr(name, native) }
+            };
+            // SAFETY: a NULL version selects ordinary dlsym in the fixture.
+            assert_eq!(
+                unsafe { dynamic(name.as_ptr(), std::ptr::null(), &mut error) },
+                expected,
+                "default {name:?}"
+            );
+            assert_eq!(error, 0);
+        }
+        for unsupported in [
+            c"GLIBC_2.3",
+            c"GLIBC_2.17",
+            c"GLIBC_2.34",
+            c"GLIBC_PRIVATE",
+            c"FRANKENLIBC_NO_SUCH_VERSION",
+        ] {
+            // SAFETY: an unsupported version must produce a consumable miss,
+            // never a pointer from the generic builtin or host fallback.
+            assert!(
+                unsafe { dynamic(name.as_ptr(), unsupported.as_ptr(), &mut error).is_null() },
+                "{name:?}/{unsupported:?}"
+            );
+            assert_eq!(error, 1);
+        }
+    }
+    api.close(handle);
+}
+
+#[test]
+fn memory_runtime_primitive_versions_bind_plt_to_owned_providers() {
+    isolated(
+        "memory_runtime_primitive_versions_bind_plt_to_owned_providers",
+        false,
+        |api| exercise_primitive_versions(api, false),
+    );
+}
+
+#[test]
+fn memory_runtime_primitive_versions_bind_got_to_owned_providers() {
+    isolated(
+        "memory_runtime_primitive_versions_bind_got_to_owned_providers",
+        false,
+        |api| exercise_primitive_versions(api, true),
+    );
+}

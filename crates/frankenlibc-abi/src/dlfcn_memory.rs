@@ -104,6 +104,21 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     // version must stay rejected by runtime_export, rather than escaping into
     // host lookup and a different errno, environment or callback domain.
     let versioned = match name {
+        // x86-64 kept the pre-2.14 memcpy ABI as an overlap-safe memmove
+        // alias. Default/new imports use memcpy; other architectures retain
+        // their own baseline. Recognizing the name here also prevents an
+        // unsupported version from escaping into the generic builtin table
+        // or the host's dynamic-lookup namespace.
+        #[cfg(target_arch = "x86_64")]
+        "memcpy" if version == Some(baseline) => Some((strings::memmove as *const (), baseline)),
+        "memcpy" => Some((
+            strings::memcpy as *const (),
+            if cfg!(target_arch = "x86_64") {
+                "GLIBC_2.14"
+            } else {
+                baseline
+            },
+        )),
         #[cfg(target_arch = "x86_64")]
         "regexec" if version == Some(baseline) => Some((regexec_compat as *const (), baseline)),
         "regexec" => Some((
@@ -318,6 +333,12 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "toascii" => ctype::toascii as *const (),
         "tolower" => ctype::tolower as *const (),
         "toupper" => ctype::toupper as *const (),
+        // These original builtins need the same authoritative, per-symbol
+        // version policy as the rest of the owned memory/string runtime.
+        "memmove" => strings::memmove as *const (),
+        "memset" => strings::memset as *const (),
+        "strlen" => strings::strlen as *const (),
+        "strcmp" => strings::strcmp as *const (),
         "memchr" => strings::memchr as *const (),
         "memrchr" => strings::memrchr as *const (),
         "memcmp" => strings::memcmp as *const (),
