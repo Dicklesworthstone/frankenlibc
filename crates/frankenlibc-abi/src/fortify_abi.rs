@@ -917,6 +917,31 @@ pub unsafe extern "C" fn __getwd_chk(buf: *mut c_char, buflen: usize) -> *mut c_
     if buflen != usize::MAX && needed > buflen {
         unsafe { __chk_fail() }
     }
+    if !crate::runtime_policy::strict_passthrough_active()
+        && crate::runtime_policy::mode().heals_enabled()
+        && let Some(rem) = crate::string_abi::known_remaining_for_write(buf as usize, needed)
+        && rem < needed
+    {
+        frankenlibc_membrane::heal::global_healing_policy().record(
+            "fortify",
+            "__getwd_chk",
+            &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                requested: needed,
+                clamped: rem,
+            },
+            frankenlibc_membrane::heal::RepairLogContext::new(0, Some(buf as usize)),
+        );
+        if rem == 0 {
+            unsafe { crate::errno_abi::set_abi_errno(libc::ERANGE) };
+            return core::ptr::null_mut();
+        }
+        let copy = rem - 1;
+        unsafe {
+            core::ptr::copy_nonoverlapping(scratch.as_ptr(), buf, copy);
+            *buf.add(copy) = 0;
+        }
+        return buf;
+    }
     // SAFETY: `needed` bytes fit in the caller's buffer by the check above, and in
     // `scratch` by construction.
     unsafe { core::ptr::copy_nonoverlapping(scratch.as_ptr(), buf, needed) };
@@ -1002,7 +1027,12 @@ pub unsafe extern "C" fn __confstr_chk(
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __getgroups_chk(size: c_int, list: *mut u32, listlen: usize) -> c_int {
-    if size > 0 && (size as usize) * 4 > listlen {
+    if size > 0
+        && listlen != usize::MAX
+        && (size as usize)
+            .checked_mul(core::mem::size_of::<libc::gid_t>())
+            .is_none_or(|bytes| bytes > listlen)
+    {
         unsafe { __chk_fail() }
     }
     unsafe { crate::unistd_abi::getgroups(size, list.cast::<libc::gid_t>()) }
@@ -1062,9 +1092,29 @@ pub unsafe extern "C" fn __wcsncpy_chk(
     if destlen != usize::MAX && n > destlen {
         unsafe { __chk_fail() }
     }
+    let mut write_n = n;
+    if !crate::runtime_policy::strict_passthrough_active()
+        && crate::runtime_policy::mode().heals_enabled()
+        && let Some(rem_bytes) =
+            crate::string_abi::known_remaining_for_write(dest as usize, n.saturating_mul(WCHAR_SIZE))
+    {
+        let rem_units = wide_units_from_bytes(rem_bytes);
+        if rem_units < write_n {
+            frankenlibc_membrane::heal::global_healing_policy().record(
+                "fortify",
+                "__wcsncpy_chk",
+                &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                    requested: write_n,
+                    clamped: rem_units,
+                },
+                frankenlibc_membrane::heal::RepairLogContext::new(0, Some(dest as usize)),
+            );
+            write_n = rem_units;
+        }
+    }
     let mut i = 0;
     let src_units = known_remaining(src as usize).map(wide_units_from_bytes);
-    while i < n {
+    while i < write_n {
         if src_units.is_some_and(|units| i >= units) {
             unsafe { __chk_fail() }
         }
@@ -1075,7 +1125,7 @@ pub unsafe extern "C" fn __wcsncpy_chk(
         unsafe { *dest.add(i) = ch };
         i += 1;
     }
-    while i < n {
+    while i < write_n {
         unsafe { *dest.add(i) = 0 };
         i += 1;
     }
