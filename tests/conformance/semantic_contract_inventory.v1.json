@@ -689,7 +689,7 @@
     "source_tree_sha256": "e8fb4906de904912570b5133ee96a40cdfda4b79e3674683fbf518d618e929fa",
     "version_script_sha256": "4c8e751ac3df1773f551056609e1f189dbf0b2d86da6fba534f0808bf84bb410",
     "support_rows_sha256": "5786728278b99c7b7ad0454f1a3e7379ad210be4ebaaecf1557bbe07ebc5c653",
-    "contract_rows_sha256": "38d034fe407c6cc0029cbdb0d5911b92fad49a24d13cc4b44aac46b57f4c7774",
+    "contract_rows_sha256": "1b6fc939175eb54c2e583ed4ba9fef839bc18f5d8a202d2bcf1e273ce4ec2097",
     "summary": {
       "declared_symbol_count": 4736,
       "raw_source_symbol_count": 4736,
