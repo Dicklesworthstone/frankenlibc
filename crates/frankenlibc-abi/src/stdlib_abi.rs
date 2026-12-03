@@ -821,7 +821,7 @@ struct StdlibTls {
     shell_idx: Cell<usize>,
     shell_cache: RefCell<Vec<String>>,
     qecvt_buf: RefCell<[u8; 128]>,
-    qfcvt_buf: RefCell<[u8; 128]>,
+    qfcvt_buf: RefCell<Vec<u8>>,
 }
 
 #[cfg(feature = "owned-tls-cache")]
@@ -830,7 +830,7 @@ fn new_stdlib_tls() -> StdlibTls {
         shell_idx: Cell::new(0),
         shell_cache: RefCell::new(Vec::new()),
         qecvt_buf: RefCell::new([0u8; 128]),
-        qfcvt_buf: RefCell::new([0u8; 128]),
+        qfcvt_buf: RefCell::new(Vec::with_capacity(128)),
     }
 }
 
@@ -7477,13 +7477,14 @@ unsafe fn rand48_write_state(data: *mut c_void, state: u64) {
     }
 }
 
-unsafe fn rand48_params(data: *const c_void) -> (u64, u16) {
-    let initialized = unsafe { rand48_read_u16(data, DRAND48_INIT_OFFSET) };
-    if initialized == DRAND48_INIT_MARKER {
-        let a = unsafe { rand48_read_u64(data, DRAND48_A_OFFSET) } & DRAND48_MASK;
-        let c = unsafe { rand48_read_u16(data, DRAND48_C_OFFSET) };
+unsafe fn rand48_params(data: *mut c_void) -> (u64, u16) {
+    let initialized = unsafe { rand48_read_u16(data.cast_const(), DRAND48_INIT_OFFSET) };
+    if initialized != 0 {
+        let a = unsafe { rand48_read_u64(data.cast_const(), DRAND48_A_OFFSET) } & DRAND48_MASK;
+        let c = unsafe { rand48_read_u16(data.cast_const(), DRAND48_C_OFFSET) };
         (a, c)
     } else {
+        unsafe { rand48_write_params(data, DRAND48_A, DRAND48_C) };
         (DRAND48_A, DRAND48_C)
     }
 }
@@ -7498,15 +7499,16 @@ unsafe fn rand48_write_params(data: *mut c_void, a: u64, c: u16) {
 
 unsafe fn drand48_step(data: *mut c_void) {
     let xi = unsafe { rand48_state(data.cast_const()) };
-    let (a, c) = unsafe { rand48_params(data.cast_const()) };
+    let (a, c) = unsafe { rand48_params(data) };
     let next = xi.wrapping_mul(a).wrapping_add(c as u64) & DRAND48_MASK;
     unsafe { rand48_write_state(data, next) };
 }
 
 /// Advance a caller-supplied 48-bit `xsubi` state using `data`'s `(a, c)`
 /// parameters without mutating `data->__x` (matching glibc `erand48_r` /
-/// `nrand48_r` / `jrand48_r`).
-unsafe fn rand48_step_xsubi(xsubi: *mut u16, data: *const c_void) -> u64 {
+/// `nrand48_r` / `jrand48_r`, including lazy default-parameter initialization
+/// when `data->__init == 0`).
+unsafe fn rand48_step_xsubi(xsubi: *mut u16, data: *mut c_void) -> u64 {
     let x0 = unsafe { rand48_read_word(xsubi.cast_const(), 0) } as u64;
     let x1 = unsafe { rand48_read_word(xsubi.cast_const(), 1) } as u64;
     let x2 = unsafe { rand48_read_word(xsubi.cast_const(), 2) } as u64;
@@ -7567,7 +7569,7 @@ pub unsafe extern "C" fn erand48_r(
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     }
-    let next = unsafe { rand48_step_xsubi(xsubi, data.cast_const()) };
+    let next = unsafe { rand48_step_xsubi(xsubi, data) };
     unsafe { ptr::write_unaligned(result, next as f64 / (1u64 << 48) as f64) };
     0
 }
@@ -7603,7 +7605,7 @@ pub unsafe extern "C" fn nrand48_r(
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     }
-    let next = unsafe { rand48_step_xsubi(xsubi, data.cast_const()) };
+    let next = unsafe { rand48_step_xsubi(xsubi, data) };
     unsafe { ptr::write_unaligned(result, (next >> 17) as c_long) };
     0
 }
@@ -7639,7 +7641,7 @@ pub unsafe extern "C" fn jrand48_r(
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     }
-    let next = unsafe { rand48_step_xsubi(xsubi, data.cast_const()) };
+    let next = unsafe { rand48_step_xsubi(xsubi, data) };
     unsafe { ptr::write_unaligned(result, ((next >> 16) as i32) as c_long) };
     0
 }
@@ -7814,7 +7816,7 @@ pub unsafe extern "C" fn random_r(buf: *mut c_void, result: *mut i32) -> c_int {
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     }
-    let n = (rd.deg as usize + 1).min(RANDOM_R_MAX_WORDS);
+    let n = (rd.deg.max(1) as usize + 1).min(RANDOM_R_MAX_WORDS);
     let mut words = [0i32; RANDOM_R_MAX_WORDS];
     unsafe { read_state_words(rd.statebuf, n, &mut words) };
     let mut st = rd_to_state(&rd);
@@ -7840,7 +7842,7 @@ pub unsafe extern "C" fn srandom_r(seed: c_uint, buf: *mut c_void) -> c_int {
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     }
-    let n = (rd.deg as usize + 1).min(RANDOM_R_MAX_WORDS);
+    let n = (rd.deg.max(1) as usize + 1).min(RANDOM_R_MAX_WORDS);
     let mut words = [0i32; RANDOM_R_MAX_WORDS];
     unsafe { read_state_words(rd.statebuf, n, &mut words) };
     let mut st = rd_to_state(&rd);
@@ -7878,7 +7880,7 @@ pub unsafe extern "C" fn initstate_r(
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     };
-    let used = (st.deg as usize + 1).min(nwords);
+    let used = (st.deg.max(1) as usize + 1).min(nwords);
     let sb = statebuf as *mut i32;
     unsafe { write_state_words(sb, &words[..used]) };
     let mut rd = FlRandomData {
@@ -7918,6 +7920,11 @@ pub unsafe extern "C" fn setstate_r(statebuf: *mut c_char, buf: *mut c_void) -> 
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     };
+    let required_bytes = (st.deg.max(1) as usize + 1) * core::mem::size_of::<i32>();
+    if !tracked_region_fits(statebuf.cast_const().cast(), required_bytes) {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
+    }
     rd.statebuf = sb;
     rd.magic = FL_RANDOM_MAGIC;
     state_into_rd(&mut rd, &st);
@@ -7977,18 +7984,18 @@ fn with_qecvt_buf<R>(f: impl FnOnce(&RefCell<[u8; 128]>) -> R) -> R {
     }
 }
 
-fn with_qfcvt_buf<R>(f: impl FnOnce(&RefCell<[u8; 128]>) -> R) -> R {
+fn with_qfcvt_buf<R>(f: impl FnOnce(&RefCell<Vec<u8>>) -> R) -> R {
     #[cfg(feature = "owned-tls-cache")]
     {
         STDLIB_OWNED_TLS.with(|tls| f(&tls.qfcvt_buf))
     }
     #[cfg(not(feature = "owned-tls-cache"))]
     {
-        fn init_cvt_buf() -> RefCell<[u8; 128]> {
-            RefCell::new([0u8; 128])
+        fn init_cvt_buf() -> RefCell<Vec<u8>> {
+            RefCell::new(Vec::with_capacity(128))
         }
         thread_local! {
-            static BUF: crate::util::TlsHeapCell<RefCell<[u8; 128]>> =
+            static BUF: crate::util::TlsHeapCell<RefCell<Vec<u8>>> =
                 const { crate::util::TlsHeapCell::new() };
         }
         BUF.with(|b| b.with_init(init_cvt_buf, f))
@@ -8326,8 +8333,18 @@ pub unsafe extern "C" fn qfcvt_x87(
     let (digits, dp, negative) = frankenlibc_core::float128::x87_fcvt(&bytes, want);
     with_qfcvt_buf(|b| {
         let mut buf = b.borrow_mut();
-        // SAFETY: caller-supplied out-pointers; the buffer is ours.
-        unsafe { write_qcvt(&digits, dp, negative, decpt, sign, &mut buf[..]) }
+        buf.clear();
+        buf.extend_from_slice(&digits);
+        buf.push(0);
+        if !decpt.is_null() {
+            // SAFETY: non-null by the branch, writable by contract.
+            unsafe { *decpt = dp };
+        }
+        if !sign.is_null() {
+            // SAFETY: as above.
+            unsafe { *sign = c_int::from(negative) };
+        }
+        buf.as_mut_ptr() as *mut c_char
     })
 }
 

@@ -4303,6 +4303,73 @@ fn erand48_nrand48_jrand48_r_preserve_data_state_and_seed48_r_saves_old_x() {
     }
 }
 
+#[test]
+fn drand48_r_lazy_init_on_zeroed_data_and_non_one_init_marker() {
+    unsafe {
+        // Zero-initialized `drand48_data`: `erand48_r` must lazily initialize
+        // `__init = 1`, `__a = 0x5deece66d`, `__c = 0xb` while keeping `__x == 0`.
+        let mut data = [0u16; 12];
+        let mut xsubi = [1u16, 2, 3];
+        let mut out = 0.0;
+        assert_eq!(
+            erand48_r(xsubi.as_mut_ptr(), data.as_mut_ptr().cast(), &mut out),
+            0
+        );
+        assert_eq!([data[0], data[1], data[2]], [0, 0, 0]);
+        assert_eq!(data[6], 0x000b); // __c
+        assert_eq!(data[7], 1); // __init
+        let a = (data[8] as u64)
+            | ((data[9] as u64) << 16)
+            | ((data[10] as u64) << 32)
+            | ((data[11] as u64) << 48);
+        assert_eq!(a, 0x5deece66d);
+
+        // Non-1 non-zero `__init` marker (e.g. 2): glibc honors custom `(__a, __c)`.
+        let mut custom = [0u16; 12];
+        custom[0] = 10; // __x[0] = 10
+        custom[6] = 7; // __c = 7
+        custom[7] = 2; // __init = 2 (non-zero, non-1)
+        custom[8] = 1; // __a = 1
+        let mut lout: libc::c_long = 0;
+        assert_eq!(lrand48_r(custom.as_mut_ptr().cast(), &mut lout), 0);
+        assert_eq!(custom[0], 17);
+        assert_eq!(custom[1], 0);
+        assert_eq!(custom[2], 0);
+    }
+}
+
+#[test]
+fn random_r_type0_initstate_step_srandom_and_setstate() {
+    unsafe {
+        let mut rd = [0u8; 48];
+        let mut st8 = [0 as c_char; 8];
+        assert_eq!(
+            initstate_r(1, st8.as_mut_ptr(), st8.len(), rd.as_mut_ptr().cast()),
+            0
+        );
+        let mut first = 0i32;
+        assert_eq!(random_r(rd.as_mut_ptr().cast(), &mut first), 0);
+        // Matches host glibc TYPE_0 seed=1 first draw: ((1 * 1103515245) + 12345) & 0x7fffffff.
+        assert_eq!(first, 1_103_527_590);
+
+        let mut second = 0i32;
+        assert_eq!(random_r(rd.as_mut_ptr().cast(), &mut second), 0);
+        assert_ne!(second, first);
+
+        assert_eq!(srandom_r(1, rd.as_mut_ptr().cast()), 0);
+        let mut reseeded = 0i32;
+        assert_eq!(random_r(rd.as_mut_ptr().cast(), &mut reseeded), 0);
+        assert_eq!(reseeded, first);
+
+        // Rebinding TYPE_0 via `setstate_r` continues the stream cleanly.
+        let mut rd2 = [0u8; 48];
+        assert_eq!(setstate_r(st8.as_mut_ptr(), rd2.as_mut_ptr().cast()), 0);
+        let mut next_after_rebind = 0i32;
+        assert_eq!(random_r(rd2.as_mut_ptr().cast(), &mut next_after_rebind), 0);
+        assert_eq!(next_after_rebind, second);
+    }
+}
+
 // ===========================================================================
 // random family tests
 //

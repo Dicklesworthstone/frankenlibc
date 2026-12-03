@@ -387,6 +387,23 @@ fn fl_reads_the_stack_argument_not_a_register() {
     );
 }
 
+#[test]
+fn qfcvt_large_exponents_do_not_truncate_at_128_bytes() {
+    for (digits, dexp) in [(b"1".as_slice(), 200), (b"314159".as_slice(), 345)] {
+        let v = x87(digits, dexp);
+        let got = fl_qfcvt(&v, 0);
+        let want = host_call(host_qfcvt(), &v, 0);
+        assert_eq!(got.decpt, want.decpt, "qfcvt decpt for 1e{dexp}");
+        assert_eq!(got.sign, want.sign, "qfcvt sign for 1e{dexp}");
+        assert_eq!(
+            got.digits.len(),
+            want.digits.len(),
+            "qfcvt must not truncate outputs past 127 bytes (dexp={dexp})"
+        );
+        assert_eq!(got.digits, want.digits, "qfcvt digits for dexp={dexp}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // qgcvt. Its two siblings above reach `float128::x87_ecvt`/`x87_fcvt` and carry
 // the value's own digits; `qgcvt_x87` alone still converted to `f64` first, so

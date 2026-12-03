@@ -982,7 +982,7 @@ impl<T: 'static> TlsHeapCell<T> {
         }
     }
 
-    #[cfg(not(feature = "owned-tls-cache"))]
+    #[cfg_attr(feature = "owned-tls-cache", allow(dead_code))]
     #[inline]
     pub(crate) fn with_init<R>(&self, init: fn() -> T, f: impl FnOnce(&T) -> R) -> R {
         self.try_with_init(init, None, f)
