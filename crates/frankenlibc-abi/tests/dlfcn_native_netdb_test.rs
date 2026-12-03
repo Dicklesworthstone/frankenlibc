@@ -37,6 +37,7 @@ fl-native-second 198.51.100.0\n\
 fl-native-third 198.18.0.0\n";
 
 const SOURCE: &str = r#"#define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -318,6 +319,144 @@ int netdb_module(void) {
     return 0;
 }
 
+static int database_names_in(const char *name, char **aliases, const char *expected,
+                             size_t count, const char *buffer, size_t size) {
+    if (!string_in(name, buffer, size) || strcmp(name, expected)
+        || !vector_in(aliases, count, buffer, size)) return 0;
+    for (size_t i = 0; i < count; ++i)
+        if (!string_in(aliases[i], buffer, size)) return 0;
+    return 1;
+}
+#define DATABASE_RANGE(call, result, capacity) do { \
+    memset(&storage, 0xA5, sizeof storage); \
+    result = (void *)1; \
+    CHECK((call) == ERANGE && result == NULL); \
+    CHECK(untouched_after(&storage, capacity)); \
+} while (0)
+
+int netdb_databases_module(void) {
+    struct guarded storage;
+    char *buffer = storage.buffer + 1;
+    size_t size = sizeof storage.buffer - 1;
+    struct servent service, *s;
+    struct protoent protocol, *p;
+    struct rpcent rpc, *r;
+
+    s = getservbyname("fltest-svc", "tcp");
+    CHECK(s && !strcmp(s->s_name, "fltest-service") && s->s_port == htons(4343));
+    s = getservbyport(htons(4344), NULL);
+    CHECK(s && !strcmp(s->s_name, "fltest-service") && !strcmp(s->s_proto, "udp"));
+    s = getservbyname("fltest-large-service", "tcp");
+    CHECK(s && s->s_port == htons(4345) && strlen(s->s_aliases[2]) == 3072);
+    DATABASE_RANGE(getservbyname_r("fltest-large-service", "tcp", &service,
+                                  storage.buffer, 1, &s), s, 1);
+    CHECK(getservbyname_r("fltest-large-service", "tcp", &service, buffer, size, &s) == 0);
+    CHECK(s == &service && database_names_in(s->s_name, s->s_aliases,
+          "fltest-service", 3, buffer, size));
+    CHECK(string_in(s->s_proto, buffer, size) && !strcmp(s->s_proto, "tcp")
+          && s->s_port == htons(4345) && strlen(s->s_aliases[2]) == 3072 && guards(&storage));
+    CHECK(getservbyport_r(htons(4344), "udp", &service, buffer, size, &s) == 0);
+    CHECK(s == &service && database_names_in(s->s_name, s->s_aliases,
+          "fltest-service", 2, buffer, size));
+    CHECK(string_in(s->s_proto, buffer, size) && !strcmp(s->s_proto, "udp")
+          && s->s_port == htons(4344) && guards(&storage));
+
+    p = getprotobyname("fltest-proto");
+    CHECK(p && !strcmp(p->p_name, "fltest-protocol") && p->p_proto == 14501);
+    p = getprotobynumber(70000);
+    CHECK(p && !strcmp(p->p_name, "wide") && p->p_proto == 70000);
+    p = getprotobyname("fltest-large-protocol");
+    CHECK(p && p->p_proto == 14502 && strlen(p->p_aliases[2]) == 3072);
+    DATABASE_RANGE(getprotobyname_r("fltest-large-protocol", &protocol,
+                                   storage.buffer, 1, &p), p, 1);
+    CHECK(getprotobyname_r("fltest-large-protocol", &protocol, buffer, size, &p) == 0);
+    CHECK(p == &protocol && database_names_in(p->p_name, p->p_aliases,
+          "fltest-protocol", 3, buffer, size));
+    CHECK(p->p_proto == 14502 && strlen(p->p_aliases[2]) == 3072 && guards(&storage));
+    CHECK(getprotobynumber_r(-7, &protocol, buffer, size, &p) == 0);
+    CHECK(p == &protocol && p->p_proto == -7 && database_names_in(p->p_name,
+          p->p_aliases, "negative", 2, buffer, size) && guards(&storage));
+
+    r = getrpcbyname("fltest-rpc");
+    CHECK(r && !strcmp(r->r_name, "fltest-rpc-record") && r->r_number == 145001);
+    r = getrpcbynumber(2147483647);
+    CHECK(r && !strcmp(r->r_name, "wide") && r->r_number == 2147483647);
+    r = getrpcbyname("fltest-large-rpc");
+    CHECK(r && r->r_number == 145002 && strlen(r->r_aliases[2]) == 3072);
+    DATABASE_RANGE(getrpcbyname_r("fltest-large-rpc", &rpc, storage.buffer, 1, &r), r, 1);
+    CHECK(getrpcbyname_r("fltest-large-rpc", &rpc, buffer, size, &r) == 0);
+    CHECK(r == &rpc && database_names_in(r->r_name, r->r_aliases,
+          "fltest-rpc-record", 3, buffer, size));
+    CHECK(r->r_number == 145002 && strlen(r->r_aliases[2]) == 3072 && guards(&storage));
+    CHECK(getrpcbynumber_r(-7, &rpc, buffer, size, &r) == 0);
+    CHECK(r == &rpc && r->r_number == -7 && database_names_in(r->r_name,
+          r->r_aliases, "negative", 2, buffer, size) && guards(&storage));
+
+    setservent(1);
+    s = getservent();
+    CHECK(s && !strcmp(s->s_name, "fltest-enum-small") && s->s_port == htons(4501));
+    DATABASE_RANGE(getservent_r(&service, storage.buffer, 1024, &s), s, 1024);
+    CHECK(getservent_r(&service, buffer, size, &s) == 0);
+    CHECK(s == &service && database_names_in(s->s_name, s->s_aliases,
+          "fltest-enum-large", 3, buffer, size));
+    CHECK(string_in(s->s_proto, buffer, size) && !strcmp(s->s_proto, "udp")
+          && s->s_port == htons(4502) && strlen(s->s_aliases[2]) == 3072 && guards(&storage));
+    CHECK(getservent() == NULL);
+    setservent(0);
+    CHECK(getservent_r(&service, buffer, size, &s) == 0
+          && s == &service && !strcmp(s->s_name, "fltest-enum-small"));
+    endservent();
+
+    setprotoent(1);
+    p = getprotoent();
+    CHECK(p && !strcmp(p->p_name, "fltest-proto-small") && p->p_proto == 14501);
+    DATABASE_RANGE(getprotoent_r(&protocol, storage.buffer, 1024, &p), p, 1024);
+    CHECK(getprotoent_r(&protocol, buffer, size, &p) == 0);
+    CHECK(p == &protocol && database_names_in(p->p_name, p->p_aliases,
+          "fltest-proto-large", 3, buffer, size));
+    CHECK(p->p_proto == 14502 && strlen(p->p_aliases[2]) == 3072 && guards(&storage));
+    CHECK(getprotoent() == NULL);
+    setprotoent(0);
+    CHECK(getprotoent_r(&protocol, buffer, size, &p) == 0
+          && p == &protocol && !strcmp(p->p_name, "fltest-proto-small"));
+    endprotoent();
+
+    setrpcent(1);
+    r = getrpcent();
+    CHECK(r && !strcmp(r->r_name, "fltest-rpc-small") && r->r_number == 145001);
+    DATABASE_RANGE(getrpcent_r(&rpc, storage.buffer, 1024, &r), r, 1024);
+    CHECK(getrpcent_r(&rpc, buffer, size, &r) == 0);
+    CHECK(r == &rpc && database_names_in(r->r_name, r->r_aliases,
+          "fltest-rpc-large", 3, buffer, size));
+    CHECK(r->r_number == 145002 && strlen(r->r_aliases[2]) == 3072 && guards(&storage));
+    CHECK(getrpcent() == NULL);
+    setrpcent(0);
+    CHECK(getrpcent_r(&rpc, buffer, size, &r) == 0
+          && r == &rpc && !strcmp(r->r_name, "fltest-rpc-small"));
+    endrpcent();
+    return 0;
+}
+#undef DATABASE_RANGE
+
+int netdb_databases_policy(int found) {
+    CHECK((getservbyname("fltest-service", "tcp") != NULL) == found);
+    CHECK((getservbyport(htons(4343), "tcp") != NULL) == found);
+    CHECK((getprotobyname("fltest-protocol") != NULL) == found);
+    CHECK((getprotobynumber(14501) != NULL) == found);
+    CHECK((getrpcbyname("fltest-rpc-record") != NULL) == found);
+    CHECK((getrpcbynumber(145001) != NULL) == found);
+    setservent(0);
+    CHECK((getservent() != NULL) == found);
+    endservent();
+    setprotoent(0);
+    CHECK((getprotoent() != NULL) == found);
+    endprotoent();
+    setrpcent(0);
+    CHECK((getrpcent() != NULL) == found);
+    endrpcent();
+    return 0;
+}
+
 void *netdb_function(unsigned index) {
     switch (index) {
         case 0: return (void *)__h_errno_location;
@@ -341,6 +480,30 @@ void *netdb_function(unsigned index) {
         case 18: return (void *)getnetbyaddr_r;
         case 19: return (void *)setnetent;
         case 20: return (void *)endnetent;
+        case 21: return (void *)getservbyname;
+        case 22: return (void *)getservbyport;
+        case 23: return (void *)getservbyname_r;
+        case 24: return (void *)getservbyport_r;
+        case 25: return (void *)setservent;
+        case 26: return (void *)getservent;
+        case 27: return (void *)getservent_r;
+        case 28: return (void *)endservent;
+        case 29: return (void *)getprotobyname;
+        case 30: return (void *)getprotobynumber;
+        case 31: return (void *)getprotobyname_r;
+        case 32: return (void *)getprotobynumber_r;
+        case 33: return (void *)setprotoent;
+        case 34: return (void *)getprotoent;
+        case 35: return (void *)getprotoent_r;
+        case 36: return (void *)endprotoent;
+        case 37: return (void *)getrpcbyname;
+        case 38: return (void *)getrpcbynumber;
+        case 39: return (void *)getrpcbyname_r;
+        case 40: return (void *)getrpcbynumber_r;
+        case 41: return (void *)setrpcent;
+        case 42: return (void *)getrpcent;
+        case 43: return (void *)getrpcent_r;
+        case 44: return (void *)endrpcent;
         default: return NULL;
     }
 }
@@ -349,7 +512,7 @@ void *netdb_dynamic(const char *name, const char *version) {
 }
 "#;
 
-fn symbols() -> [(&'static str, *const ()); 21] {
+fn symbols() -> [(&'static str, *const ()); 45] {
     [
         (
             "__h_errno_location",
@@ -375,6 +538,30 @@ fn symbols() -> [(&'static str, *const ()); 21] {
         ("getnetbyaddr_r", unistd::getnetbyaddr_r as *const ()),
         ("setnetent", unistd::setnetent as *const ()),
         ("endnetent", unistd::endnetent as *const ()),
+        ("getservbyname", resolv::getservbyname as *const ()),
+        ("getservbyport", resolv::getservbyport as *const ()),
+        ("getservbyname_r", inet::getservbyname_r as *const ()),
+        ("getservbyport_r", inet::getservbyport_r as *const ()),
+        ("setservent", unistd::setservent as *const ()),
+        ("getservent", unistd::getservent as *const ()),
+        ("getservent_r", unistd::getservent_r as *const ()),
+        ("endservent", unistd::endservent as *const ()),
+        ("getprotobyname", resolv::getprotobyname as *const ()),
+        ("getprotobynumber", resolv::getprotobynumber as *const ()),
+        ("getprotobyname_r", unistd::getprotobyname_r as *const ()),
+        ("getprotobynumber_r", unistd::getprotobynumber_r as *const ()),
+        ("setprotoent", unistd::setprotoent as *const ()),
+        ("getprotoent", unistd::getprotoent as *const ()),
+        ("getprotoent_r", unistd::getprotoent_r as *const ()),
+        ("endprotoent", unistd::endprotoent as *const ()),
+        ("getrpcbyname", unistd::getrpcbyname as *const ()),
+        ("getrpcbynumber", unistd::getrpcbynumber as *const ()),
+        ("getrpcbyname_r", unistd::getrpcbyname_r as *const ()),
+        ("getrpcbynumber_r", unistd::getrpcbynumber_r as *const ()),
+        ("setrpcent", unistd::setrpcent as *const ()),
+        ("getrpcent", unistd::getrpcent as *const ()),
+        ("getrpcent_r", unistd::getrpcent_r as *const ()),
+        ("endrpcent", unistd::endrpcent as *const ()),
     ]
 }
 
@@ -444,7 +631,7 @@ impl Api {
                 )
             }
         };
-        for database in [c"hosts", c"networks"] {
+        for database in [c"hosts", c"networks", c"services", c"protocols", c"rpc"] {
             assert_eq!(unsafe { configure(database.as_ptr(), sources.as_ptr()) }, 0);
         }
     }
@@ -576,6 +763,10 @@ fn isolated(name: &str, native_only: bool, module: bool, scenario: fn(Api, &Fixt
             .env("FLTEST_STATUS", "")
             .env("FLTEST_HOST_ENUM", "")
             .env("FLTEST_NETWORK_ENUM", "")
+            .env("FLTEST_SERVICE_ENUM", "")
+            .env("FLTEST_PROTOCOL_ENUM", "")
+            .env("FLTEST_RPC_ENUM", "")
+            .env_remove("FLTEST_SERVICE_REENTER")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -791,6 +982,44 @@ fn native_netdb_selected_nss_module_matches_gnu() {
                     api.configure(sources);
                     assert_eq!(
                         unsafe { calls(capacity, result, found, error) },
+                        0,
+                        "source transition {sources:?}"
+                    );
+                }
+                api.close(handle);
+            }
+        },
+    );
+}
+
+#[test]
+fn native_netdb_services_protocols_rpc_share_selected_sources() {
+    isolated(
+        "native_netdb_services_protocols_rpc_share_selected_sources",
+        false,
+        true,
+        |api, fixture| {
+            for path in [&fixture.plt, &fixture.got] {
+                let handle = api.open(path);
+                assert_providers(api, handle);
+                api.configure(c"fltest");
+                assert_eq!(api.run(handle, c"netdb_databases_module"), 0);
+                type Policy = unsafe extern "C" fn(c_int) -> c_int;
+                let policy: Policy =
+                    unsafe { std::mem::transmute(api.symbol(handle, c"netdb_databases_policy")) };
+                for (sources, found) in [
+                    (
+                        c"frankenlibc_missing_netdb_provider [UNAVAIL=return] fltest",
+                        0,
+                    ),
+                    (
+                        c"frankenlibc_missing_netdb_provider [UNAVAIL=continue] fltest",
+                        1,
+                    ),
+                ] {
+                    api.configure(sources);
+                    assert_eq!(
+                        unsafe { policy(found) },
                         0,
                         "source transition {sources:?}"
                     );

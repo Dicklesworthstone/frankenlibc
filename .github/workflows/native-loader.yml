@@ -138,7 +138,7 @@ jobs:
             FRANKENLIBC_MODE="$mode" cargo test -p frankenlibc-abi --features "$ABI_FEATURES" \
               --test dlfcn_native_netdb_test -- --nocapture --test-threads=1 \
               2>&1 | tee "artifacts/public-dynamic-tls/native-dns-$mode.log"
-            grep -Eq '^test result: ok\. 5 passed; 0 failed; 0 ignored;' \
+            grep -Eq '^test result: ok\. 6 passed; 0 failed; 0 ignored;' \
               "artifacts/public-dynamic-tls/native-dns-$mode.log"
           done
       - name: Execute public dispatch and owned resolver component regressions

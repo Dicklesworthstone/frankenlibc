@@ -1,4 +1,4 @@
-//! Hosts and networks database entry points for native ELF plugins.
+//! Network database entry points for native ELF plugins.
 //!
 //! Lookups, enumeration cursors, borrowed answers, and h_errno must remain in
 //! the same owned runtime as ordinary ABI callers and configured NSS sources.
@@ -36,6 +36,30 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "getnetbyaddr_r" => unistd::getnetbyaddr_r as *const (),
         "setnetent" => unistd::setnetent as *const (),
         "endnetent" => unistd::endnetent as *const (),
+        "getservbyname" => resolv::getservbyname as *const (),
+        "getservbyport" => resolv::getservbyport as *const (),
+        "getservbyname_r" => inet::getservbyname_r as *const (),
+        "getservbyport_r" => inet::getservbyport_r as *const (),
+        "setservent" => unistd::setservent as *const (),
+        "getservent" => unistd::getservent as *const (),
+        "getservent_r" => unistd::getservent_r as *const (),
+        "endservent" => unistd::endservent as *const (),
+        "getprotobyname" => resolv::getprotobyname as *const (),
+        "getprotobynumber" => resolv::getprotobynumber as *const (),
+        "getprotobyname_r" => unistd::getprotobyname_r as *const (),
+        "getprotobynumber_r" => unistd::getprotobynumber_r as *const (),
+        "setprotoent" => unistd::setprotoent as *const (),
+        "getprotoent" => unistd::getprotoent as *const (),
+        "getprotoent_r" => unistd::getprotoent_r as *const (),
+        "endprotoent" => unistd::endprotoent as *const (),
+        "getrpcbyname" => unistd::getrpcbyname as *const (),
+        "getrpcbynumber" => unistd::getrpcbynumber as *const (),
+        "getrpcbyname_r" => unistd::getrpcbyname_r as *const (),
+        "getrpcbynumber_r" => unistd::getrpcbynumber_r as *const (),
+        "setrpcent" => unistd::setrpcent as *const (),
+        "getrpcent" => unistd::getrpcent as *const (),
+        "getrpcent_r" => unistd::getrpcent_r as *const (),
+        "endrpcent" => unistd::endrpcent as *const (),
         _ => return None,
     };
     Some(function as usize as u64)
