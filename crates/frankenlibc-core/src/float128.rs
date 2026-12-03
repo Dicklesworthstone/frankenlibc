@@ -942,8 +942,20 @@ pub fn hex_to_binary(
 pub fn x87_ecvt(bytes: &[u8; 10], ndigit: usize) -> (Vec<u8>, i32, bool) {
     match classify_binary128(x87_to_binary128(bytes)) {
         F128Class::Zero { negative } => (vec![b'0'; ndigit], 1, negative),
-        F128Class::Infinity { negative } => (nonfinite_digits(negative, b"inf"), 0, false),
-        F128Class::Nan { negative, .. } => (nonfinite_digits(negative, b"nan"), 0, false),
+        F128Class::Infinity { negative } => {
+            if ndigit == 0 {
+                (Vec::new(), 1, false)
+            } else {
+                (nonfinite_digits(negative, b"inf"), 0, false)
+            }
+        }
+        F128Class::Nan { negative, .. } => {
+            if ndigit == 0 {
+                (Vec::new(), 1, false)
+            } else {
+                (nonfinite_digits(negative, b"nan"), 0, false)
+            }
+        }
         F128Class::Finite {
             negative,
             digits,
@@ -965,14 +977,19 @@ pub fn x87_ecvt(bytes: &[u8; 10], ndigit: usize) -> (Vec<u8>, i32, bool) {
 }
 
 /// `fcvt`-style digits for an x87 `long double`: `ndigit` digits AFTER the
-/// decimal point.
+/// decimal point (negative `ndigit` rounds the integer part to `10^|ndigit|`).
 ///
 /// Expressed through [`x87_ecvt`], because "n digits after the point" is "the
 /// digits before the point, plus n, significant digits" — the count is only
 /// knowable after the exact expansion places the point.
-pub fn x87_fcvt(bytes: &[u8; 10], ndigit: usize) -> (Vec<u8>, i32, bool) {
+pub fn x87_fcvt(bytes: &[u8; 10], ndigit: i32) -> (Vec<u8>, i32, bool) {
     match classify_binary128(x87_to_binary128(bytes)) {
-        F128Class::Zero { negative } => (vec![b'0'; ndigit], 1, negative),
+        F128Class::Zero { negative } => {
+            // glibc `qfcvt(±0.0L, nd)` emits one leading zero plus `max(0, nd)`
+            // fractional zeros (`nd <= 0 -> "0"`, `nd == 1 -> "00"`, `dp == 1`).
+            let count = (ndigit.max(0) as usize).saturating_add(1);
+            (vec![b'0'; count], 1, negative)
+        }
         F128Class::Infinity { negative } => (nonfinite_digits(negative, b"inf"), 0, false),
         F128Class::Nan { negative, .. } => (nonfinite_digits(negative, b"nan"), 0, false),
         F128Class::Finite {
@@ -981,7 +998,22 @@ pub fn x87_fcvt(bytes: &[u8; 10], ndigit: usize) -> (Vec<u8>, i32, bool) {
             exp10,
         } => {
             let point = exp10 + digits.len() as i32;
-            let significant = point + ndigit as i32;
+            if ndigit < 0 {
+                // Negative `ndigit` rounds the integer part to the 10^|ndigit|
+                // place while keeping at least the leading significant digit
+                // (matching glibc `qfcvt(123456.0L, -3) = "123000"`,
+                // `qfcvt(1234.0L, -4) = "1000"`). Values with |x| < 1 collapse
+                // to "0" at decpt 1.
+                if point <= 0 {
+                    return (vec![b'0'], 1, negative);
+                }
+                let sig = point.saturating_add(ndigit).max(1) as usize;
+                let (mut rounded, rexp) = round_to_sig_digits(&digits, exp10, sig);
+                let decpt = rexp + rounded.len() as i32;
+                rounded.resize(decpt.max(0) as usize, b'0');
+                return (rounded, decpt, negative);
+            }
+            let significant = point.saturating_add(ndigit);
             if significant <= 0 {
                 // Below the requested place the whole value rounds to 0 or to a
                 // single 1, and glibc's rendering of that is not the obvious
@@ -996,20 +1028,20 @@ pub fn x87_fcvt(bytes: &[u8; 10], ndigit: usize) -> (Vec<u8>, i32, bool) {
                 // at ndigit 0, where it is "0" at decpt 1, the same shape as a
                 // true zero. Ties go to even, which is why 0.5 and 0.005 round
                 // DOWN.
-                let rounds_up = rounds_up_to_one(&digits, point, ndigit as i32);
+                let rounds_up = rounds_up_to_one(&digits, point, ndigit);
                 return if rounds_up {
-                    (vec![b'1'], 1 - ndigit as i32, negative)
+                    (vec![b'1'], 1 - ndigit, negative)
                 } else if ndigit == 0 {
                     (vec![b'0'], 1, negative)
                 } else {
-                    (Vec::new(), -(ndigit as i32), negative)
+                    (Vec::new(), -ndigit, negative)
                 };
             }
             let (mut rounded, rexp) = round_to_sig_digits(&digits, exp10, significant as usize);
             let decpt = rexp + rounded.len() as i32;
             // Rounding can carry a place (0.99 -> 1.0), which changes how many
             // digits sit after the point.
-            let want = (decpt + ndigit as i32).max(0) as usize;
+            let want = decpt.saturating_add(ndigit).max(0) as usize;
             rounded.resize(want, b'0');
             (rounded, decpt, negative)
         }

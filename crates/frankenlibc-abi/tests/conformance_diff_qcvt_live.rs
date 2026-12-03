@@ -549,3 +549,212 @@ fn qgcvt_negative_ndigit_is_the_default_precision_not_zero() {
     assert_eq!(fl_qgcvt(&pi, -1), negative);
     assert_eq!(fl_qgcvt(&pi, 0), zero);
 }
+
+// ---------------------------------------------------------------------------
+// qecvt_r / qfcvt_r — reentrant x87 long-double ABI live differential checks.
+// ---------------------------------------------------------------------------
+
+type HostQcvtR = unsafe extern "C" fn() -> c_int;
+
+#[repr(C)]
+struct HostQcvtRCall {
+    ndigit: c_int,
+    _pad: c_int,
+    decpt: *mut c_int,
+    sign: *mut c_int,
+    buf: *mut c_char,
+    buflen: usize,
+    value: *const u8,
+    host: HostQcvtR,
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn call_host_qcvt_r(_args: *const HostQcvtRCall) -> c_int {
+    core::arch::naked_asm!(
+        "sub rsp, 24",
+        "mov rax, rdi",
+        "mov r10, [rax + 40]", // value
+        "movups xmm0, [r10]",
+        "movups [rsp], xmm0",
+        "mov r11, [rax + 48]", // host
+        "mov edi, [rax + 0]",  // ndigit
+        "mov rsi, [rax + 8]",  // decpt
+        "mov rdx, [rax + 16]", // sign
+        "mov rcx, [rax + 24]", // buf
+        "mov r8,  [rax + 32]", // buflen
+        "call r11",
+        "add rsp, 24",
+        "ret",
+    )
+}
+
+fn host_symbol_r(name: &CStr) -> HostQcvtR {
+    unsafe {
+        let handle = libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        assert!(!handle.is_null(), "dlopen libc.so.6");
+        let sym = libc::dlsym(handle, name.as_ptr());
+        assert!(!sym.is_null(), "dlsym {name:?}");
+        assert_ne!(
+            sym as usize,
+            frankenlibc_abi::stdlib_abi::qecvt_r_x87 as *const () as usize
+        );
+        std::mem::transmute::<*mut c_void, HostQcvtR>(sym)
+    }
+}
+
+fn host_qecvt_r() -> HostQcvtR {
+    static H: OnceLock<HostQcvtR> = OnceLock::new();
+    *H.get_or_init(|| host_symbol_r(c"qecvt_r"))
+}
+
+fn host_qfcvt_r() -> HostQcvtR {
+    static H: OnceLock<HostQcvtR> = OnceLock::new();
+    *H.get_or_init(|| host_symbol_r(c"qfcvt_r"))
+}
+
+fn call_r(
+    host: Option<HostQcvtR>,
+    is_fcvt: bool,
+    value: &[u8; 16],
+    ndigit: c_int,
+    buflen: usize,
+) -> (c_int, Answer) {
+    let mut buf = [0x55u8; 128];
+    let (mut decpt, mut sign) = (-999, -999);
+    let rc = if let Some(h) = host {
+        let args = HostQcvtRCall {
+            ndigit,
+            _pad: 0,
+            decpt: &mut decpt,
+            sign: &mut sign,
+            buf: buf.as_mut_ptr().cast(),
+            buflen,
+            value: value.as_ptr(),
+            host: h,
+        };
+        unsafe { call_host_qcvt_r(&args) }
+    } else if is_fcvt {
+        unsafe {
+            frankenlibc_abi::stdlib_abi::qfcvt_r_x87(
+                ndigit,
+                &mut decpt,
+                &mut sign,
+                buf.as_mut_ptr().cast(),
+                buflen,
+                value.as_ptr(),
+            )
+        }
+    } else {
+        unsafe {
+            frankenlibc_abi::stdlib_abi::qecvt_r_x87(
+                ndigit,
+                &mut decpt,
+                &mut sign,
+                buf.as_mut_ptr().cast(),
+                buflen,
+                value.as_ptr(),
+            )
+        }
+    };
+    let digits = if rc == 0 {
+        unsafe { CStr::from_ptr(buf.as_ptr().cast()) }
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        String::new()
+    };
+    (
+        rc,
+        Answer {
+            digits,
+            decpt,
+            sign,
+        },
+    )
+}
+
+#[test]
+fn qecvt_r_matches_live_glibc() {
+    assert_eq!(std::mem::offset_of!(HostQcvtRCall, decpt), 8);
+    assert_eq!(std::mem::offset_of!(HostQcvtRCall, sign), 16);
+    assert_eq!(std::mem::offset_of!(HostQcvtRCall, buf), 24);
+    assert_eq!(std::mem::offset_of!(HostQcvtRCall, buflen), 32);
+    assert_eq!(std::mem::offset_of!(HostQcvtRCall, value), 40);
+    assert_eq!(std::mem::offset_of!(HostQcvtRCall, host), 48);
+
+    let pi = x87(b"314159265358979323846264338327950288", -35);
+    let cases = [
+        ("pi", pi),
+        ("0.1", x87(b"1", -1)),
+        ("1e400", x87(b"1", 400)),
+        ("0.0", x87(b"0", 0)),
+        ("-0.0", x87_raw(0, 0x8000)),
+        ("inf", x87_raw(1 << 63, 0x7fff)),
+        ("-inf", x87_raw(1 << 63, 0xffff)),
+        ("nan", x87_raw((1 << 63) | (1 << 62), 0x7fff)),
+    ];
+    for (name, val) in cases {
+        for ndigit in [0, 1, 6, 17] {
+            let (hrc, h) = call_r(Some(host_qecvt_r()), false, &val, ndigit, 64);
+            let (frc, f) = call_r(None, false, &val, ndigit, 64);
+            assert_eq!(frc, hrc, "qecvt_r rc({name}, {ndigit})");
+            assert_eq!(f.sign, h.sign, "qecvt_r sign({name}, {ndigit})");
+            assert_eq!(f.decpt, h.decpt, "qecvt_r decpt({name}, {ndigit})");
+            assert_eq!(f.digits, h.digits, "qecvt_r digits({name}, {ndigit})");
+        }
+    }
+    // Past f64 precision & past the 21-digit long-double cap.
+    for ndigit in [21, 30] {
+        let (hrc, h) = call_r(Some(host_qecvt_r()), false, &pi, ndigit, 64);
+        let (frc, f) = call_r(None, false, &pi, ndigit, 64);
+        assert_eq!(
+            (frc, f.digits, f.decpt, f.sign),
+            (hrc, h.digits, h.decpt, h.sign)
+        );
+    }
+    // Buffer too small: returns -1 and leaves decpt untouched.
+    let v = x87(b"314159", -5);
+    let (hrc, h) = call_r(Some(host_qecvt_r()), false, &v, 6, 7);
+    let (frc, f) = call_r(None, false, &v, 6, 7);
+    assert_eq!((frc, f.decpt, f.sign), (hrc, h.decpt, h.sign));
+    assert_eq!(frc, -1);
+    assert_eq!(f.decpt, -999);
+    // Exact minimum capacity (ndigit + 2 = 8) succeeds.
+    let (hrc, h) = call_r(Some(host_qecvt_r()), false, &v, 6, 8);
+    let (frc, f) = call_r(None, false, &v, 6, 8);
+    assert_eq!(
+        (frc, f.digits, f.decpt, f.sign),
+        (hrc, h.digits, h.decpt, h.sign)
+    );
+    assert_eq!(frc, 0);
+}
+
+#[test]
+fn qfcvt_r_matches_live_glibc() {
+    let cases = [
+        ("123.456", x87(b"123456", -3)),
+        ("123456", x87(b"123456", 0)),
+        ("1234", x87(b"1234", 0)),
+        ("0.0", x87(b"0", 0)),
+        ("-0.0", x87_raw(0, 0x8000)),
+        ("inf", x87_raw(1 << 63, 0x7fff)),
+        ("-inf", x87_raw(1 << 63, 0xffff)),
+        ("nan", x87_raw((1 << 63) | (1 << 62), 0x7fff)),
+    ];
+    for (name, val) in cases {
+        for ndigit in [-4, -3, -1, 0, 1, 4] {
+            let (hrc, h) = call_r(Some(host_qfcvt_r()), true, &val, ndigit, 64);
+            let (frc, f) = call_r(None, true, &val, ndigit, 64);
+            assert_eq!(frc, hrc, "qfcvt_r rc({name}, {ndigit})");
+            assert_eq!(f.sign, h.sign, "qfcvt_r sign({name}, {ndigit})");
+            assert_eq!(f.decpt, h.decpt, "qfcvt_r decpt({name}, {ndigit})");
+            assert_eq!(f.digits, h.digits, "qfcvt_r digits({name}, {ndigit})");
+        }
+    }
+    // 1e400 overflows a 64-byte buffer -> returns -1.
+    let big = x87(b"1", 400);
+    let (hrc, h) = call_r(Some(host_qfcvt_r()), true, &big, 2, 64);
+    let (frc, f) = call_r(None, true, &big, 2, 64);
+    assert_eq!((frc, f.decpt, f.sign), (hrc, h.decpt, h.sign));
+    assert_eq!(frc, -1);
+}

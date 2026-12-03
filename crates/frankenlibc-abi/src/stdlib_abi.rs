@@ -4174,7 +4174,10 @@ unsafe fn system_command(command: *const c_char) -> c_int {
     // original calling thread's mask, and SIG_DFL for each interrupt which
     // wasn't already ignored before the first concurrent system() call.
     let mut defaults = 0u64;
-    for (sig, action) in [libc::SIGINT, libc::SIGQUIT].into_iter().zip(&signals.saved) {
+    for (sig, action) in [libc::SIGINT, libc::SIGQUIT]
+        .into_iter()
+        .zip(&signals.saved)
+    {
         if action.handler != libc::SIG_IGN {
             defaults |= 1u64 << (sig - 1);
         }
@@ -8265,7 +8268,7 @@ pub unsafe extern "C" fn qfcvt_x87(
 ) -> *mut c_char {
     // SAFETY: the shim points `value` at the caller's ten significant bytes.
     let bytes = unsafe { x87_bytes(value) };
-    let want = (ndigit.max(0) as usize).min(QCVT_MAX_DIGITS);
+    let want = ndigit.min(QCVT_MAX_DIGITS as c_int);
     let (digits, dp, negative) = frankenlibc_core::float128::x87_fcvt(&bytes, want);
     with_qfcvt_buf(|b| {
         let mut buf = b.borrow_mut();
@@ -8360,6 +8363,165 @@ pub unsafe extern "C" fn qgcvt_x87(
     buf
 }
 
+unsafe fn write_qcvt_r(
+    symbol: &'static str,
+    digits: &[u8],
+    dp: i32,
+    negative: bool,
+    required: usize,
+    decpt: *mut c_int,
+    sign: *mut c_int,
+    buf: *mut c_char,
+    buflen: usize,
+) -> c_int {
+    let mut effective_buflen = buflen;
+    if !runtime_policy::strict_passthrough_active()
+        && runtime_policy::mode().heals_enabled()
+        && let Some(rem) = crate::string_abi::known_remaining_for_write(buf as usize, buflen)
+        && rem < effective_buflen
+    {
+        frankenlibc_membrane::heal::global_healing_policy().record(
+            "stdlib",
+            symbol,
+            &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                requested: effective_buflen,
+                clamped: rem,
+            },
+            frankenlibc_membrane::heal::RepairLogContext::new(0, Some(buf as usize)),
+        );
+        effective_buflen = rem;
+    }
+    if effective_buflen == 0 {
+        return -1;
+    }
+    // SAFETY: caller verified `sign` is non-null before invoking `write_qcvt_r`.
+    unsafe { *sign = c_int::from(negative) };
+    let copy_len = digits.len().min(effective_buflen - 1);
+    // SAFETY: `buf` has at least `effective_buflen >= copy_len + 1` writable bytes.
+    unsafe {
+        if copy_len != 0 {
+            ptr::copy_nonoverlapping(digits.as_ptr(), buf.cast::<u8>(), copy_len);
+        }
+        *buf.add(copy_len) = 0;
+    }
+    if effective_buflen < required {
+        return -1;
+    }
+    // SAFETY: caller verified `decpt` is non-null before invoking `write_qcvt_r`.
+    unsafe { *decpt = dp };
+    0
+}
+
+#[inline]
+fn x87_digits_are_nonfinite(digits: &[u8]) -> bool {
+    matches!(digits.first(), Some(b'i' | b'n' | b'-'))
+}
+
+/// The body of [`qecvt_r`], reached with the x87 `long double` as a pointer.
+///
+/// # Safety
+///
+/// `value` must address the caller's 16-byte `long double` slot; the other
+/// pointers obey glibc's `qecvt_r` contract.
+pub unsafe extern "C" fn qecvt_r_x87(
+    ndigit: c_int,
+    decpt: *mut c_int,
+    sign: *mut c_int,
+    buf: *mut c_char,
+    buflen: usize,
+    value: *const u8,
+) -> c_int {
+    if buf.is_null() || decpt.is_null() || sign.is_null() {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
+    }
+    if buflen == 0 {
+        return -1;
+    }
+    // SAFETY: the shim points `value` at the caller's ten significant bytes.
+    let bytes = unsafe { x87_bytes(value) };
+    let want = (ndigit.max(0) as usize).min(QCVT_MAX_DIGITS);
+    let (digits, dp, negative) = frankenlibc_core::float128::x87_ecvt(&bytes, want);
+    let required = if x87_digits_are_nonfinite(&digits) {
+        digits.len().saturating_add(1)
+    } else {
+        match digits.len() {
+            0 => 1,
+            1 => 2,
+            n => n.saturating_add(2),
+        }
+    };
+    unsafe {
+        write_qcvt_r(
+            "qecvt_r", &digits, dp, negative, required, decpt, sign, buf, buflen,
+        )
+    }
+}
+
+/// The body of [`qfcvt_r`], reached with the x87 `long double` as a pointer.
+///
+/// # Safety
+///
+/// As [`qecvt_r_x87`].
+pub unsafe extern "C" fn qfcvt_r_x87(
+    ndigit: c_int,
+    decpt: *mut c_int,
+    sign: *mut c_int,
+    buf: *mut c_char,
+    buflen: usize,
+    value: *const u8,
+) -> c_int {
+    if buf.is_null() || decpt.is_null() || sign.is_null() {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
+    }
+    if buflen == 0 {
+        return -1;
+    }
+    // SAFETY: the shim points `value` at the caller's ten significant bytes.
+    let bytes = unsafe { x87_bytes(value) };
+    let clamped_ndigit = ndigit.min(QCVT_MAX_DIGITS as c_int);
+    let (digits, dp, negative) = frankenlibc_core::float128::x87_fcvt(&bytes, clamped_ndigit);
+    let required = if x87_digits_are_nonfinite(&digits) || clamped_ndigit <= 0 {
+        digits.len().saturating_add(1)
+    } else {
+        digits.len().saturating_add(2)
+    };
+    unsafe {
+        write_qcvt_r(
+            "qfcvt_r", &digits, dp, negative, required, decpt, sign, buf, buflen,
+        )
+    }
+}
+
+/// Reentrant `qecvt_r` — `long double` form of `ecvt_r`.
+///
+/// On x86-64 SysV ABI, `long double value` sits on the stack at `[rsp+8]`
+/// while `ndigit/decpt/sign/buf/len` occupy `rdi/rsi/rdx/rcx/r8`, leaving `r9`
+/// free for the stack-slot pointer.
+///
+/// # Safety
+///
+/// Same contract as glibc's `qecvt_r`.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn qecvt_r(
+    _value: c_double,
+    _ndigit: c_int,
+    _decpt: *mut c_int,
+    _sign: *mut c_int,
+    _buf: *mut c_char,
+    _buflen: usize,
+) -> c_int {
+    core::arch::naked_asm!(
+        "lea r9, [rsp+8]",
+        "jmp {into}",
+        into = sym qecvt_r_x87,
+    )
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn qecvt_r(
     value: c_double,
@@ -8369,9 +8531,37 @@ pub unsafe extern "C" fn qecvt_r(
     buf: *mut c_char,
     buflen: usize,
 ) -> c_int {
-    unsafe { ecvt_r(value, ndigit, decpt, sign, buf, buflen) }
+    let bytes = crate::stdio_abi::x86_extended80_bytes_from_f64(value);
+    // SAFETY: `bytes` is 16 bytes, of which the helper reads ten.
+    unsafe { qecvt_r_x87(ndigit, decpt, sign, buf, buflen, bytes.as_ptr()) }
 }
 
+/// Reentrant `qfcvt_r` — `long double` form of `fcvt_r`.
+///
+/// See [`qecvt_r`] for the x86-64 SysV stack-slot ABI shim.
+///
+/// # Safety
+///
+/// Same contract as glibc's `qfcvt_r`.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn qfcvt_r(
+    _value: c_double,
+    _ndigit: c_int,
+    _decpt: *mut c_int,
+    _sign: *mut c_int,
+    _buf: *mut c_char,
+    _buflen: usize,
+) -> c_int {
+    core::arch::naked_asm!(
+        "lea r9, [rsp+8]",
+        "jmp {into}",
+        into = sym qfcvt_r_x87,
+    )
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn qfcvt_r(
     value: c_double,
@@ -8381,7 +8571,9 @@ pub unsafe extern "C" fn qfcvt_r(
     buf: *mut c_char,
     buflen: usize,
 ) -> c_int {
-    unsafe { fcvt_r(value, ndigit, decpt, sign, buf, buflen) }
+    let bytes = crate::stdio_abi::x86_extended80_bytes_from_f64(value);
+    // SAFETY: `bytes` is 16 bytes, of which the helper reads ten.
+    unsafe { qfcvt_r_x87(ndigit, decpt, sign, buf, buflen, bytes.as_ptr()) }
 }
 
 // ===========================================================================
