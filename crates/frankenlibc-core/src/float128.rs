@@ -998,21 +998,23 @@ pub fn x87_fcvt(bytes: &[u8; 10], ndigit: i32) -> (Vec<u8>, i32, bool) {
             exp10,
         } => {
             let point = exp10 + digits.len() as i32;
-            if ndigit < 0 {
+            let ndigit = if ndigit < 0 {
                 // Negative `ndigit` rounds the integer part to the 10^|ndigit|
-                // place while keeping at least the leading significant digit
-                // (matching glibc `qfcvt(123456.0L, -3) = "123000"`,
-                // `qfcvt(1234.0L, -4) = "1000"`). Values with |x| < 1 collapse
-                // to "0" at decpt 1.
-                if point <= 0 {
-                    return (vec![b'0'], 1, negative);
+                // place while keeping at least the leading significant digit.
+                // Values with |x| < 10 (`point <= 1`) clamp to the units place
+                // (`ndigit = 0`), matching glibc (`0.6 -> "1"`, `0.5 -> "0"`,
+                // `9.5 -> "10"`, `123456.0, -3 -> "123000"`).
+                if point >= 2 {
+                    let sig = point.saturating_add(ndigit).max(1) as usize;
+                    let (mut rounded, rexp) = round_to_sig_digits(&digits, exp10, sig);
+                    let decpt = rexp + rounded.len() as i32;
+                    rounded.resize(decpt.max(0) as usize, b'0');
+                    return (rounded, decpt, negative);
                 }
-                let sig = point.saturating_add(ndigit).max(1) as usize;
-                let (mut rounded, rexp) = round_to_sig_digits(&digits, exp10, sig);
-                let decpt = rexp + rounded.len() as i32;
-                rounded.resize(decpt.max(0) as usize, b'0');
-                return (rounded, decpt, negative);
-            }
+                0
+            } else {
+                ndigit
+            };
             let significant = point.saturating_add(ndigit);
             if significant <= 0 {
                 // Below the requested place the whole value rounds to 0 or to a

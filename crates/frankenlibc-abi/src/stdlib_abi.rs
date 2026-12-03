@@ -7503,6 +7503,24 @@ unsafe fn drand48_step(data: *mut c_void) {
     unsafe { rand48_write_state(data, next) };
 }
 
+/// Advance a caller-supplied 48-bit `xsubi` state using `data`'s `(a, c)`
+/// parameters without mutating `data->__x` (matching glibc `erand48_r` /
+/// `nrand48_r` / `jrand48_r`).
+unsafe fn rand48_step_xsubi(xsubi: *mut u16, data: *const c_void) -> u64 {
+    let x0 = unsafe { rand48_read_word(xsubi.cast_const(), 0) } as u64;
+    let x1 = unsafe { rand48_read_word(xsubi.cast_const(), 1) } as u64;
+    let x2 = unsafe { rand48_read_word(xsubi.cast_const(), 2) } as u64;
+    let xi = x0 | (x1 << 16) | (x2 << 32);
+    let (a, c) = unsafe { rand48_params(data) };
+    let next = xi.wrapping_mul(a).wrapping_add(c as u64) & DRAND48_MASK;
+    unsafe {
+        rand48_write_word(xsubi, 0, (next & 0xFFFF) as u16);
+        rand48_write_word(xsubi, 1, ((next >> 16) & 0xFFFF) as u16);
+        rand48_write_word(xsubi, 2, ((next >> 32) & 0xFFFF) as u16);
+    }
+    next
+}
+
 unsafe fn drand48_result_double(data: *const c_void) -> f64 {
     let state = unsafe { rand48_state(data) };
     state as f64 / (1u64 << 48) as f64
@@ -7525,7 +7543,8 @@ pub unsafe extern "C" fn drand48_r(data: *mut c_void, result: *mut c_double) -> 
         || !rand48_data_fits(data.cast_const())
         || !rand48_result_fits(result.cast_const())
     {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
     unsafe { drand48_step(data) };
     unsafe { ptr::write_unaligned(result, drand48_result_double(data)) };
@@ -7545,20 +7564,11 @@ pub unsafe extern "C" fn erand48_r(
         || !rand48_data_fits(data.cast_const())
         || !rand48_result_fits(result.cast_const())
     {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
-    // Copy xsubi into data state, step, copy back
-    let dp = data as *mut u16;
-    unsafe {
-        rand48_write_word(dp, 0, rand48_read_word(xsubi.cast_const(), 0));
-        rand48_write_word(dp, 1, rand48_read_word(xsubi.cast_const(), 1));
-        rand48_write_word(dp, 2, rand48_read_word(xsubi.cast_const(), 2));
-        drand48_step(data);
-        rand48_write_word(xsubi, 0, rand48_read_word(dp.cast_const(), 0));
-        rand48_write_word(xsubi, 1, rand48_read_word(dp.cast_const(), 1));
-        rand48_write_word(xsubi, 2, rand48_read_word(dp.cast_const(), 2));
-        ptr::write_unaligned(result, drand48_result_double(data));
-    }
+    let next = unsafe { rand48_step_xsubi(xsubi, data.cast_const()) };
+    unsafe { ptr::write_unaligned(result, next as f64 / (1u64 << 48) as f64) };
     0
 }
 
@@ -7569,7 +7579,8 @@ pub unsafe extern "C" fn lrand48_r(data: *mut c_void, result: *mut c_long) -> c_
         || !rand48_data_fits(data.cast_const())
         || !rand48_result_fits(result.cast_const())
     {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
     unsafe { drand48_step(data) };
     unsafe { ptr::write_unaligned(result, drand48_result_lrand(data)) };
@@ -7589,19 +7600,11 @@ pub unsafe extern "C" fn nrand48_r(
         || !rand48_data_fits(data.cast_const())
         || !rand48_result_fits(result.cast_const())
     {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
-    let dp = data as *mut u16;
-    unsafe {
-        rand48_write_word(dp, 0, rand48_read_word(xsubi.cast_const(), 0));
-        rand48_write_word(dp, 1, rand48_read_word(xsubi.cast_const(), 1));
-        rand48_write_word(dp, 2, rand48_read_word(xsubi.cast_const(), 2));
-        drand48_step(data);
-        rand48_write_word(xsubi, 0, rand48_read_word(dp.cast_const(), 0));
-        rand48_write_word(xsubi, 1, rand48_read_word(dp.cast_const(), 1));
-        rand48_write_word(xsubi, 2, rand48_read_word(dp.cast_const(), 2));
-        ptr::write_unaligned(result, drand48_result_lrand(data));
-    }
+    let next = unsafe { rand48_step_xsubi(xsubi, data.cast_const()) };
+    unsafe { ptr::write_unaligned(result, (next >> 17) as c_long) };
     0
 }
 
@@ -7612,7 +7615,8 @@ pub unsafe extern "C" fn mrand48_r(data: *mut c_void, result: *mut c_long) -> c_
         || !rand48_data_fits(data.cast_const())
         || !rand48_result_fits(result.cast_const())
     {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
     unsafe { drand48_step(data) };
     unsafe { ptr::write_unaligned(result, drand48_result_long(data)) };
@@ -7632,26 +7636,19 @@ pub unsafe extern "C" fn jrand48_r(
         || !rand48_data_fits(data.cast_const())
         || !rand48_result_fits(result.cast_const())
     {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
-    let dp = data as *mut u16;
-    unsafe {
-        rand48_write_word(dp, 0, rand48_read_word(xsubi.cast_const(), 0));
-        rand48_write_word(dp, 1, rand48_read_word(xsubi.cast_const(), 1));
-        rand48_write_word(dp, 2, rand48_read_word(xsubi.cast_const(), 2));
-        drand48_step(data);
-        rand48_write_word(xsubi, 0, rand48_read_word(dp.cast_const(), 0));
-        rand48_write_word(xsubi, 1, rand48_read_word(dp.cast_const(), 1));
-        rand48_write_word(xsubi, 2, rand48_read_word(dp.cast_const(), 2));
-        ptr::write_unaligned(result, drand48_result_long(data));
-    }
+    let next = unsafe { rand48_step_xsubi(xsubi, data.cast_const()) };
+    unsafe { ptr::write_unaligned(result, ((next >> 16) as i32) as c_long) };
     0
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn srand48_r(seedval: c_long, data: *mut c_void) -> c_int {
     if data.is_null() || !rand48_data_fits(data.cast_const()) {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
     let dp = data as *mut u16;
     unsafe {
@@ -7670,10 +7667,18 @@ pub unsafe extern "C" fn seed48_r(seed16v: *mut u16, data: *mut c_void) -> c_int
         || !tracked_region_fits(seed16v.cast(), RAND48_STATE_BYTES)
         || !rand48_data_fits(data.cast_const())
     {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
     let dp = data as *mut u16;
     unsafe {
+        // Save previous `__x[0..3]` into `__old_x[0..3]` (u16 indices 3..6), matching glibc.
+        let old0 = rand48_read_word(dp.cast_const(), 0);
+        let old1 = rand48_read_word(dp.cast_const(), 1);
+        let old2 = rand48_read_word(dp.cast_const(), 2);
+        rand48_write_word(dp, 3, old0);
+        rand48_write_word(dp, 4, old1);
+        rand48_write_word(dp, 5, old2);
         rand48_write_word(dp, 0, rand48_read_word(seed16v.cast_const(), 0));
         rand48_write_word(dp, 1, rand48_read_word(seed16v.cast_const(), 1));
         rand48_write_word(dp, 2, rand48_read_word(seed16v.cast_const(), 2));
@@ -7689,7 +7694,8 @@ pub unsafe extern "C" fn lcong48_r(param: *mut u16, data: *mut c_void) -> c_int 
         || !tracked_region_fits(param.cast(), RAND48_PARAM_BYTES)
         || !rand48_data_fits(data.cast_const())
     {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
     let dp = data as *mut u16;
     unsafe {
@@ -7800,11 +7806,13 @@ pub unsafe extern "C" fn random_r(buf: *mut c_void, result: *mut i32) -> c_int {
         || !random_r_buf_fits(buf.cast_const())
         || !random_r_result_fits(result.cast_const())
     {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
     let mut rd = unsafe { ptr::read_unaligned(buf as *const FlRandomData) };
     if rd.magic != FL_RANDOM_MAGIC || rd.statebuf.is_null() {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
     let n = (rd.deg as usize + 1).min(RANDOM_R_MAX_WORDS);
     let mut words = [0i32; RANDOM_R_MAX_WORDS];
@@ -7824,11 +7832,13 @@ pub unsafe extern "C" fn random_r(buf: *mut c_void, result: *mut i32) -> c_int {
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn srandom_r(seed: c_uint, buf: *mut c_void) -> c_int {
     if buf.is_null() || !random_r_buf_fits(buf.cast_const()) {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
     let mut rd = unsafe { ptr::read_unaligned(buf as *const FlRandomData) };
     if rd.magic != FL_RANDOM_MAGIC || rd.statebuf.is_null() {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
     let n = (rd.deg as usize + 1).min(RANDOM_R_MAX_WORDS);
     let mut words = [0i32; RANDOM_R_MAX_WORDS];
@@ -7855,7 +7865,8 @@ pub unsafe extern "C" fn initstate_r(
         || !tracked_region_fits(statebuf.cast_const().cast(), statelen)
         || !random_r_buf_fits(buf.cast_const())
     {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
     // Save the previously-bound generator's live cursor, like glibc.
     let existing = unsafe { ptr::read_unaligned(buf as *const FlRandomData) };
@@ -7864,7 +7875,8 @@ pub unsafe extern "C" fn initstate_r(
     let nwords = (statelen / 4).min(RANDOM_R_MAX_WORDS);
     let mut words = [0i32; RANDOM_R_MAX_WORDS];
     let Some(st) = frankenlibc_core::stdlib::random_r_initstate(seed, &mut words[..nwords]) else {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     };
     let used = (st.deg as usize + 1).min(nwords);
     let sb = statebuf as *mut i32;
@@ -7892,7 +7904,8 @@ pub unsafe extern "C" fn setstate_r(statebuf: *mut c_char, buf: *mut c_void) -> 
         || random_statebuf_too_short_if_tracked(statebuf.cast_const())
         || !random_r_buf_fits(buf.cast_const())
     {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
     let mut rd = unsafe { ptr::read_unaligned(buf as *const FlRandomData) };
     // Save the old generator's live cursor FIRST (glibc order); when rebinding
@@ -7902,7 +7915,8 @@ pub unsafe extern "C" fn setstate_r(statebuf: *mut c_char, buf: *mut c_void) -> 
     let sb = statebuf as *mut i32;
     let encoding = unsafe { ptr::read_unaligned(sb) };
     let Some(st) = frankenlibc_core::stdlib::random_r_setstate(&[encoding]) else {
-        return libc::EINVAL;
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     };
     rd.statebuf = sb;
     rd.magic = FL_RANDOM_MAGIC;
@@ -7918,7 +7932,11 @@ pub unsafe extern "C" fn setstate_r(statebuf: *mut c_char, buf: *mut c_void) -> 
 #[inline]
 fn ecvt_r_required_capacity(value: c_double, requested: c_int) -> usize {
     if value.is_nan() || value.is_infinite() {
-        return 4 + usize::from(value.is_sign_negative());
+        return if requested <= 0 {
+            1
+        } else {
+            4 + usize::from(value.is_sign_negative())
+        };
     }
     match requested.max(0) as usize {
         0 => 1,
@@ -7986,14 +8004,32 @@ pub unsafe extern "C" fn ecvt_r(
     buf: *mut c_char,
     buflen: usize,
 ) -> c_int {
-    if buf.is_null() || decpt.is_null() || sign.is_null() || buflen == 0 {
-        return libc::EINVAL;
+    if buf.is_null() || decpt.is_null() || sign.is_null() {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
-    let effective_buflen = known_remaining(buf as usize)
-        .map(|remaining| remaining.min(buflen))
-        .unwrap_or(buflen);
+    if buflen == 0 {
+        return -1;
+    }
+    let mut effective_buflen = buflen;
+    if !runtime_policy::strict_passthrough_active()
+        && runtime_policy::mode().heals_enabled()
+        && let Some(rem) = crate::string_abi::known_remaining_for_write(buf as usize, buflen)
+        && rem < effective_buflen
+    {
+        frankenlibc_membrane::heal::global_healing_policy().record(
+            "stdlib",
+            "ecvt_r",
+            &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                requested: effective_buflen,
+                clamped: rem,
+            },
+            frankenlibc_membrane::heal::RepairLogContext::new(0, Some(buf as usize)),
+        );
+        effective_buflen = rem;
+    }
     if effective_buflen == 0 {
-        return libc::EINVAL;
+        return -1;
     }
     // Use signbit semantics: -0.0 returns sign=1 too, matching glibc.
     // Previous impl used `value < 0.0` which is false for -0.0.
@@ -8032,14 +8068,32 @@ pub unsafe extern "C" fn fcvt_r(
     buf: *mut c_char,
     buflen: usize,
 ) -> c_int {
-    if buf.is_null() || decpt.is_null() || sign.is_null() || buflen == 0 {
-        return libc::EINVAL;
+    if buf.is_null() || decpt.is_null() || sign.is_null() {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
-    let effective_buflen = known_remaining(buf as usize)
-        .map(|remaining| remaining.min(buflen))
-        .unwrap_or(buflen);
+    if buflen == 0 {
+        return -1;
+    }
+    let mut effective_buflen = buflen;
+    if !runtime_policy::strict_passthrough_active()
+        && runtime_policy::mode().heals_enabled()
+        && let Some(rem) = crate::string_abi::known_remaining_for_write(buf as usize, buflen)
+        && rem < effective_buflen
+    {
+        frankenlibc_membrane::heal::global_healing_policy().record(
+            "stdlib",
+            "fcvt_r",
+            &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                requested: effective_buflen,
+                clamped: rem,
+            },
+            frankenlibc_membrane::heal::RepairLogContext::new(0, Some(buf as usize)),
+        );
+        effective_buflen = rem;
+    }
     if effective_buflen == 0 {
-        return libc::EINVAL;
+        return -1;
     }
     // signbit semantics again — -0.0 must report sign=1. Non-finite values
     // (NaN/inf) carry their sign in the buffer ("-inf"/"-nan") and report
@@ -8485,7 +8539,9 @@ pub unsafe extern "C" fn qfcvt_r_x87(
     let required = if x87_digits_are_nonfinite(&digits) || clamped_ndigit <= 0 {
         digits.len().saturating_add(1)
     } else {
-        digits.len().saturating_add(2)
+        (dp.max(1) as usize)
+            .saturating_add(clamped_ndigit as usize)
+            .saturating_add(2)
     };
     unsafe {
         write_qcvt_r(

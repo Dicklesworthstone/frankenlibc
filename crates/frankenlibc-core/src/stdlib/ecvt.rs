@@ -105,7 +105,12 @@ pub fn ecvt_into(value: f64, ndigit: i32, out: &mut [u8]) -> (usize, i32, bool) 
     let abs_val = value.abs();
 
     if !value.is_finite() {
-        // Mirror `nonfinite_cvt`: sign + "inf"/"nan", decpt 0, negative == false.
+        // Match glibc `ecvt`/`ecvt_r`: `ndigit <= 0` emits an empty digit string
+        // with `decpt = 1` even for Infinity/NaN; positive `ndigit` emits
+        // sign + "inf"/"nan", decpt 0, negative == false.
+        if ndigit <= 0 {
+            return (0, 1, false);
+        }
         let mut len = 0usize;
         if value.is_sign_negative() && len < out.len() {
             out[len] = b'-';
@@ -230,7 +235,8 @@ pub fn fcvt_into(value: f64, ndigit: i32, out: &mut [u8]) -> (usize, i32, bool) 
     let abs_val = value.abs();
 
     if !value.is_finite() {
-        // Mirror `nonfinite_cvt`: sign + "inf"/"nan", decpt 0, negative == false.
+        // Mirror glibc `fcvt`/`fcvt_r`: sign + "inf"/"nan", decpt 0, negative == false
+        // regardless of `ndigit`.
         let mut len = 0usize;
         if value.is_sign_negative() && len < out.len() {
             out[len] = b'-';
@@ -248,38 +254,20 @@ pub fn fcvt_into(value: f64, ndigit: i32, out: &mut [u8]) -> (usize, i32, bool) 
 
     if ndigit < 0 {
         // Negative ndigit rounds the INTEGER part to the 10^|ndigit| place
-        // (glibc: fcvt(123456,-3)="123000"). |value| < 1 has no integer digit to
-        // round into, so it collapses to "0" with decpt 1. The rounding place is
-        // clamped to keep the leading digit — at most int_digits-1 places — so a
-        // large |ndigit| settles at one significant digit (fcvt(123456,-10)=
-        // "100000", not "0"). Rounding is a single half-to-even pass over the
-        // EXACT integer decimal string (so huge magnitudes like 1e308 round
-        // bit-for-bit like glibc, with no float-division precision loss); a
-        // carry widens the result (fcvt(999,-1)="1000"). bd-2g7oyh.101.
-        if abs_val < 1.0 {
-            if !out.is_empty() {
-                out[0] = b'0';
-            }
-            return (1.min(out.len()), 1, negative);
-        }
-        let floor_v = libm::floor(abs_val);
-        // `floor_v` is integral, so `{:.0}` yields its exact decimal digits with
-        // no rounding (for both small and >2^53 values).
-        let int_str = format!("{floor_v:.0}");
-        let int_digits = int_str.len();
-        // Round at the 10^|ndigit| place, but never past int_digits-1 places: the
-        // leading significant digit always survives, so fcvt(5,-1)="5" (not 0) and
-        // fcvt(55,-2)="60" (round to 10s, not 100s). A carry may still widen the
-        // result (fcvt(9.99,-1)="10", fcvt(999,-1)="1000").
-        let places = ((-ndigit) as usize).min(int_digits - 1);
-        let digits = if places == 0 {
-            // Rounding to the UNITS place must round the fractional part too
-            // (9.99 -> "10", 7 -> "7"). `{:.0}` rounds half-to-even like glibc.
+        // (glibc: fcvt(123456,-3)="123000"). Values with |value| < 10 clamp to
+        // rounding at the units place (0.5 -> "0", 0.6 -> "1", 9.5 -> "10"),
+        // keeping the leading significant digit so large |ndigit| settles at one
+        // significant digit (fcvt(123456,-10)="100000"). Use `unsigned_abs` so
+        // `ndigit == i32::MIN` cannot overflow.
+        let digits = if abs_val < 10.0 {
             format!("{abs_val:.0}").into_bytes()
         } else {
-            // Place >= 10: the fraction is below it (only an exact-half tie-break),
-            // so round the EXACT integer string — no float-division precision loss
-            // for huge magnitudes.
+            let floor_v = libm::floor(abs_val);
+            // `floor_v` is integral, so `{:.0}` yields its exact decimal digits
+            // with no rounding (for both small and >2^53 values).
+            let int_str = format!("{floor_v:.0}");
+            let int_digits = int_str.len();
+            let places = (ndigit.unsigned_abs() as usize).min(int_digits - 1);
             let has_fraction = abs_val != floor_v;
             round_int_decimal(int_str.as_bytes(), places, has_fraction)
         };
@@ -1458,6 +1446,13 @@ mod tests {
         let cases: &[(f64, i32, &[u8], i32, bool)] = &[
             (0.0, 0, b"0", 1, false),
             (0.0, 4, b"00000", 1, false),
+            (0.4, -1, b"0", 1, false),
+            (0.5, -1, b"0", 1, false),
+            (0.6, -1, b"1", 1, false),
+            (0.6, -3, b"1", 1, false),
+            (9.5, -1, b"10", 2, false),
+            (123456.0, -3, b"123000", 6, false),
+            (123456.0, i32::MIN, b"100000", 6, false),
             (1.0, 4, b"10000", 1, false),
             (-1.0, 4, b"10000", 1, true),
             (123.456, 4, b"1234560", 3, false),
@@ -1494,10 +1489,15 @@ mod tests {
             (f64::NEG_INFINITY, b"-inf"),
         ];
         for &(value, expected) in cases {
-            for ndigit in [0, 1, 6, 17] {
+            for ndigit in [-1, 0, 1, 6, 17] {
                 let (e_digits, e_decpt, e_neg) = ecvt(value, ndigit);
-                assert_eq!(e_digits, expected, "ecvt({value}, {ndigit}) digits");
-                assert_eq!(e_decpt, 0, "ecvt({value}, {ndigit}) decpt");
+                if ndigit <= 0 {
+                    assert_eq!(e_digits, b"", "ecvt({value}, {ndigit}) digits");
+                    assert_eq!(e_decpt, 1, "ecvt({value}, {ndigit}) decpt");
+                } else {
+                    assert_eq!(e_digits, expected, "ecvt({value}, {ndigit}) digits");
+                    assert_eq!(e_decpt, 0, "ecvt({value}, {ndigit}) decpt");
+                }
                 assert!(!e_neg, "ecvt({value}, {ndigit}) reports sign=0");
 
                 let (f_digits, f_decpt, f_neg) = fcvt(value, ndigit);

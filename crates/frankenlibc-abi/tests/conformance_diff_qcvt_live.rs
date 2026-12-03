@@ -735,6 +735,11 @@ fn qfcvt_r_matches_live_glibc() {
         ("123.456", x87(b"123456", -3)),
         ("123456", x87(b"123456", 0)),
         ("1234", x87(b"1234", 0)),
+        ("0.4", x87(b"4", -1)),
+        ("0.5", x87(b"5", -1)),
+        ("0.6", x87(b"6", -1)),
+        ("9.5", x87(b"95", -1)),
+        ("9.9", x87(b"99", -1)),
         ("0.0", x87(b"0", 0)),
         ("-0.0", x87_raw(0, 0x8000)),
         ("inf", x87_raw(1 << 63, 0x7fff)),
@@ -749,6 +754,22 @@ fn qfcvt_r_matches_live_glibc() {
             assert_eq!(f.sign, h.sign, "qfcvt_r sign({name}, {ndigit})");
             assert_eq!(f.decpt, h.decpt, "qfcvt_r decpt({name}, {ndigit})");
             assert_eq!(f.digits, h.digits, "qfcvt_r digits({name}, {ndigit})");
+        }
+    }
+    // Sub-unit rounded outputs require glibc's full pre-strip capacity (decpt.max(1) + ndigit + 2).
+    for (name, val) in [("0.001", x87(b"1", -3)), ("0.006", x87(b"6", -3))] {
+        for bl in [2usize, 3, 4, 5] {
+            let (hrc, h) = call_r(Some(host_qfcvt_r()), true, &val, 2, bl);
+            let (frc, f) = call_r(None, true, &val, 2, bl);
+            assert_eq!(frc, hrc, "qfcvt_r short-buf rc({name}, bl={bl})");
+            assert_eq!(f.sign, h.sign, "qfcvt_r short-buf sign({name}, bl={bl})");
+            assert_eq!(f.decpt, h.decpt, "qfcvt_r short-buf decpt({name}, bl={bl})");
+            if frc == 0 {
+                assert_eq!(
+                    f.digits, h.digits,
+                    "qfcvt_r short-buf digits({name}, bl={bl})"
+                );
+            }
         }
     }
     // 1e400 overflows a 64-byte buffer -> returns -1.

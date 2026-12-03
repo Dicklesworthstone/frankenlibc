@@ -785,8 +785,14 @@ fn environment_vectors_survive_growth(test_name: &str, use_putenv: bool) {
     };
     let published_address = || unsafe {
         let address = frankenlibc_abi::glibc_internal_abi::environ as usize;
-        assert_eq!(frankenlibc_abi::glibc_internal_abi::_environ as usize, address);
-        assert_eq!(frankenlibc_abi::glibc_internal_abi::__environ as usize, address);
+        assert_eq!(
+            frankenlibc_abi::glibc_internal_abi::_environ as usize,
+            address
+        );
+        assert_eq!(
+            frankenlibc_abi::glibc_internal_abi::__environ as usize,
+            address
+        );
         address
     };
     let set_marker = |value: &str| {
@@ -4137,7 +4143,11 @@ fn drand48_r_rejects_tracked_short_data() {
     let data = unsafe { malloc_tracked_bytes(2) };
     let mut result = 0.0;
     unsafe {
-        assert_eq!(drand48_r(data.cast(), &mut result), libc::EINVAL);
+        assert_eq!(drand48_r(data.cast(), &mut result), -1);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EINVAL
+        );
         frankenlibc_abi::malloc_abi::free(data.cast());
     }
 }
@@ -4149,7 +4159,11 @@ fn drand48_r_rejects_tracked_short_result() {
     let result = unsafe { malloc_tracked_bytes(4) }.cast::<libc::c_double>();
     unsafe {
         assert_eq!(srand48_r(1, data.cast()), 0);
-        assert_eq!(drand48_r(data.cast(), result), libc::EINVAL);
+        assert_eq!(drand48_r(data.cast(), result), -1);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EINVAL
+        );
         frankenlibc_abi::malloc_abi::free(result.cast());
         frankenlibc_abi::malloc_abi::free(data.cast());
     }
@@ -4162,7 +4176,11 @@ fn lrand48_r_rejects_tracked_short_result() {
     let result = unsafe { malloc_tracked_bytes(2) }.cast::<libc::c_long>();
     unsafe {
         assert_eq!(srand48_r(1, data.cast()), 0);
-        assert_eq!(lrand48_r(data.cast(), result), libc::EINVAL);
+        assert_eq!(lrand48_r(data.cast(), result), -1);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EINVAL
+        );
         frankenlibc_abi::malloc_abi::free(result.cast());
         frankenlibc_abi::malloc_abi::free(data.cast());
     }
@@ -4176,7 +4194,11 @@ fn erand48_r_rejects_tracked_short_state() {
     let mut result = 0.0;
     unsafe {
         *state = 0x1234;
-        assert_eq!(erand48_r(state, data.cast(), &mut result), libc::EINVAL);
+        assert_eq!(erand48_r(state, data.cast(), &mut result), -1);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EINVAL
+        );
         frankenlibc_abi::malloc_abi::free(data.cast());
         frankenlibc_abi::malloc_abi::free(state.cast());
     }
@@ -4187,7 +4209,11 @@ fn erand48_r_rejects_tracked_short_state() {
 fn srand48_r_rejects_tracked_short_data() {
     let data = unsafe { malloc_tracked_bytes(2) };
     unsafe {
-        assert_eq!(srand48_r(1, data.cast()), libc::EINVAL);
+        assert_eq!(srand48_r(1, data.cast()), -1);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EINVAL
+        );
         frankenlibc_abi::malloc_abi::free(data.cast());
     }
 }
@@ -4199,7 +4225,11 @@ fn seed48_r_rejects_tracked_short_seed() {
     let data = unsafe { malloc_tracked_bytes(24) };
     unsafe {
         *seed = 0x1234;
-        assert_eq!(seed48_r(seed, data.cast()), libc::EINVAL);
+        assert_eq!(seed48_r(seed, data.cast()), -1);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EINVAL
+        );
         frankenlibc_abi::malloc_abi::free(data.cast());
         frankenlibc_abi::malloc_abi::free(seed.cast());
     }
@@ -4212,9 +4242,64 @@ fn lcong48_r_rejects_tracked_short_params() {
     let data = unsafe { malloc_tracked_bytes(24) };
     unsafe {
         *params = 0x1234;
-        assert_eq!(lcong48_r(params, data.cast()), libc::EINVAL);
+        assert_eq!(lcong48_r(params, data.cast()), -1);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EINVAL
+        );
         frankenlibc_abi::malloc_abi::free(data.cast());
         frankenlibc_abi::malloc_abi::free(params.cast());
+    }
+}
+
+#[test]
+fn erand48_nrand48_jrand48_r_preserve_data_state_and_seed48_r_saves_old_x() {
+    let mut data = [0u16; 12];
+    let mut ref_data = [0u16; 12];
+    let mut r1 = 0.0;
+    let mut r2 = 0.0;
+    let mut ref_r1 = 0.0;
+    let mut ref_r2 = 0.0;
+    unsafe {
+        assert_eq!(srand48_r(42, data.as_mut_ptr().cast()), 0);
+        assert_eq!(srand48_r(42, ref_data.as_mut_ptr().cast()), 0);
+        assert_eq!(drand48_r(data.as_mut_ptr().cast(), &mut r1), 0);
+        assert_eq!(drand48_r(ref_data.as_mut_ptr().cast(), &mut ref_r1), 0);
+        assert_eq!(r1, ref_r1);
+
+        let mut x1 = [1u16, 2, 3];
+        let mut x2 = [4u16, 5, 6];
+        let mut x3 = [7u16, 8, 9];
+        let mut e_out = 0.0;
+        let mut n_out: libc::c_long = 0;
+        let mut j_out: libc::c_long = 0;
+        assert_eq!(
+            erand48_r(x1.as_mut_ptr(), data.as_mut_ptr().cast(), &mut e_out),
+            0
+        );
+        assert_eq!(
+            nrand48_r(x2.as_mut_ptr(), data.as_mut_ptr().cast(), &mut n_out),
+            0
+        );
+        assert_eq!(
+            jrand48_r(x3.as_mut_ptr(), data.as_mut_ptr().cast(), &mut j_out),
+            0
+        );
+
+        // `data.__x` must not have been clobbered by erand48_r/nrand48_r/jrand48_r.
+        assert_eq!(drand48_r(data.as_mut_ptr().cast(), &mut r2), 0);
+        assert_eq!(drand48_r(ref_data.as_mut_ptr().cast(), &mut ref_r2), 0);
+        assert_eq!(r2, ref_r2);
+
+        // `seed48_r` must preserve previous `__x[0..3]` in `__old_x[0..3]` (u16 indices 3..6).
+        let prev_x = [data[0], data[1], data[2]];
+        let mut next_seed = [10u16, 20, 30];
+        assert_eq!(
+            seed48_r(next_seed.as_mut_ptr(), data.as_mut_ptr().cast()),
+            0
+        );
+        assert_eq!([data[3], data[4], data[5]], prev_x);
+        assert_eq!([data[0], data[1], data[2]], [10, 20, 30]);
     }
 }
 
@@ -4407,7 +4492,11 @@ fn random_r_rejects_tracked_short_state() {
     let buf = unsafe { malloc_tracked_bytes(2) };
     let mut result = 0;
     unsafe {
-        assert_eq!(random_r(buf.cast(), &mut result), libc::EINVAL);
+        assert_eq!(random_r(buf.cast(), &mut result), -1);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EINVAL
+        );
         frankenlibc_abi::malloc_abi::free(buf.cast());
     }
 }
@@ -4418,8 +4507,12 @@ fn random_r_rejects_tracked_short_result() {
     let buf = unsafe { malloc_tracked_bytes(std::mem::size_of::<u32>()) };
     let result = unsafe { malloc_tracked_bytes(2) }.cast::<i32>();
     unsafe {
-        assert_eq!(srandom_r(123, buf.cast()), 0);
-        assert_eq!(random_r(buf.cast(), result), libc::EINVAL);
+        assert_eq!(srandom_r(123, buf.cast()), -1);
+        assert_eq!(random_r(buf.cast(), result), -1);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EINVAL
+        );
         frankenlibc_abi::malloc_abi::free(result.cast());
         frankenlibc_abi::malloc_abi::free(buf.cast());
     }
@@ -4430,7 +4523,11 @@ fn random_r_rejects_tracked_short_result() {
 fn srandom_r_rejects_tracked_short_state() {
     let buf = unsafe { malloc_tracked_bytes(2) };
     unsafe {
-        assert_eq!(srandom_r(123, buf.cast()), libc::EINVAL);
+        assert_eq!(srandom_r(123, buf.cast()), -1);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EINVAL
+        );
         frankenlibc_abi::malloc_abi::free(buf.cast());
     }
 }
@@ -4441,8 +4538,9 @@ fn initstate_r_rejects_tracked_statebuf_shorter_than_statelen() {
     let statebuf = unsafe { malloc_tracked_bytes(8) };
     let buf = unsafe { malloc_tracked_bytes(std::mem::size_of::<u32>()) };
     unsafe {
+        assert_eq!(initstate_r(123, statebuf.cast(), 32, buf.cast()), -1);
         assert_eq!(
-            initstate_r(123, statebuf.cast(), 32, buf.cast()),
+            *frankenlibc_abi::errno_abi::__errno_location(),
             libc::EINVAL
         );
         frankenlibc_abi::malloc_abi::free(buf.cast());
@@ -4463,6 +4561,10 @@ fn initstate_r_rejects_tracked_short_random_data() {
                 statebuf.len(),
                 buf.cast()
             ),
+            -1
+        );
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
             libc::EINVAL
         );
         frankenlibc_abi::malloc_abi::free(buf.cast());
@@ -4475,9 +4577,112 @@ fn setstate_r_rejects_tracked_too_short_statebuf() {
     let statebuf = unsafe { malloc_tracked_bytes(4) };
     let buf = unsafe { malloc_tracked_bytes(std::mem::size_of::<u32>()) };
     unsafe {
-        assert_eq!(setstate_r(statebuf.cast(), buf.cast()), libc::EINVAL);
+        assert_eq!(setstate_r(statebuf.cast(), buf.cast()), -1);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EINVAL
+        );
         frankenlibc_abi::malloc_abi::free(buf.cast());
         frankenlibc_abi::malloc_abi::free(statebuf.cast());
+    }
+}
+
+#[test]
+fn random_r_and_ecvt_r_fcvt_r_return_minus_one_with_glibc_errno() {
+    let mut result = 0i32;
+    let mut rd = [0u8; 64];
+    let mut state = [0i8; 64];
+    unsafe {
+        let ep = frankenlibc_abi::errno_abi::__errno_location();
+
+        *ep = 0;
+        assert_eq!(random_r(std::ptr::null_mut(), &mut result), -1);
+        assert_eq!(*ep, libc::EINVAL);
+
+        *ep = 0;
+        assert_eq!(random_r(rd.as_mut_ptr().cast(), std::ptr::null_mut()), -1);
+        assert_eq!(*ep, libc::EINVAL);
+
+        *ep = 0;
+        assert_eq!(srandom_r(1, std::ptr::null_mut()), -1);
+        assert_eq!(*ep, libc::EINVAL);
+
+        *ep = 0;
+        assert_eq!(
+            initstate_r(1, state.as_mut_ptr(), 4, rd.as_mut_ptr().cast()),
+            -1
+        );
+        assert_eq!(*ep, libc::EINVAL);
+
+        *ep = 0;
+        assert_eq!(setstate_r(std::ptr::null_mut(), rd.as_mut_ptr().cast()), -1);
+        assert_eq!(*ep, libc::EINVAL);
+
+        let mut dp = 777;
+        let mut sg = 777;
+        let mut buf = [0 as libc::c_char; 32];
+
+        *ep = 0;
+        assert_eq!(
+            ecvt_r(1.5, 4, &mut dp, &mut sg, std::ptr::null_mut(), 32),
+            -1
+        );
+        assert_eq!(*ep, libc::EINVAL);
+
+        *ep = libc::ENOENT;
+        assert_eq!(ecvt_r(1.5, 4, &mut dp, &mut sg, buf.as_mut_ptr(), 0), -1);
+        assert_eq!(*ep, libc::ENOENT);
+
+        *ep = 0;
+        assert_eq!(
+            fcvt_r(1.5, 4, &mut dp, &mut sg, std::ptr::null_mut(), 32),
+            -1
+        );
+        assert_eq!(*ep, libc::EINVAL);
+
+        *ep = libc::ENOENT;
+        assert_eq!(fcvt_r(1.5, 4, &mut dp, &mut sg, buf.as_mut_ptr(), 0), -1);
+        assert_eq!(*ep, libc::ENOENT);
+
+        // Non-finite ecvt_r with ndigit == 0 emits "" with dp = 1, sg = 0 (min buflen = 1).
+        assert_eq!(
+            ecvt_r(f64::INFINITY, 0, &mut dp, &mut sg, buf.as_mut_ptr(), 1),
+            0
+        );
+        assert_eq!((buf[0], dp, sg), (0, 1, 0));
+
+        // fcvt_r(0.6, -1) rounds to "1" at dp = 1 (matching glibc), and i32::MIN does not panic.
+        assert_eq!(
+            fcvt_r(0.6, -1, &mut dp, &mut sg, buf.as_mut_ptr(), buf.len()),
+            0
+        );
+        assert_eq!(
+            (
+                std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap(),
+                dp,
+                sg
+            ),
+            ("1", 1, 0)
+        );
+        assert_eq!(
+            fcvt_r(
+                123456.0,
+                i32::MIN,
+                &mut dp,
+                &mut sg,
+                buf.as_mut_ptr(),
+                buf.len()
+            ),
+            0
+        );
+        assert_eq!(
+            (
+                std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap(),
+                dp,
+                sg
+            ),
+            ("100000", 6, 0)
+        );
     }
 }
 
