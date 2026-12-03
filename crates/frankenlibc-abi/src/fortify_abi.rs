@@ -1095,8 +1095,10 @@ pub unsafe extern "C" fn __wcsncpy_chk(
     let mut write_n = n;
     if !crate::runtime_policy::strict_passthrough_active()
         && crate::runtime_policy::mode().heals_enabled()
-        && let Some(rem_bytes) =
-            crate::string_abi::known_remaining_for_write(dest as usize, n.saturating_mul(WCHAR_SIZE))
+        && let Some(rem_bytes) = crate::string_abi::known_remaining_for_write(
+            dest as usize,
+            n.saturating_mul(WCHAR_SIZE),
+        )
     {
         let rem_units = wide_units_from_bytes(rem_bytes);
         if rem_units < write_n {

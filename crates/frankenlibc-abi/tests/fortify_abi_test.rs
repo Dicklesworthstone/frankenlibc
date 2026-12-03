@@ -2015,6 +2015,105 @@ fn overflowing_stdin_stream() -> *mut std::ffi::c_void {
     unsafe { frankenlibc_abi::stdio_abi::stdin }
 }
 
+fn pipe_stream_with_bytes(input: &[u8]) -> *mut std::ffi::c_void {
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    if !input.is_empty() {
+        assert_eq!(
+            unsafe { libc::write(fds[1], input.as_ptr().cast(), input.len()) },
+            input.len() as isize
+        );
+    }
+    unsafe { libc::close(fds[1]) };
+    let fp = unsafe { frankenlibc_abi::stdio_abi::fdopen(fds[0], c"r".as_ptr()) };
+    assert!(!fp.is_null(), "fdopen pipe read end");
+    fp
+}
+
+#[test]
+fn fgets_chk_exact_fit_eof_and_small_buflen_match_glibc() {
+    // buflen == 0 returns NULL without aborting.
+    let fp = pipe_stream_with_bytes(b"abc");
+    let mut buf = [0u8; 8];
+    assert!(unsafe { __fgets_chk(buf.as_mut_ptr().cast(), 0, 4, fp) }.is_null());
+    unsafe { frankenlibc_abi::stdio_abi::fclose(fp) };
+
+    // buflen == 1 on an empty stream returns NULL without aborting.
+    let fp = pipe_stream_with_bytes(b"");
+    assert!(unsafe { __fgets_chk(buf.as_mut_ptr().cast(), 1, 10, fp) }.is_null());
+    unsafe { frankenlibc_abi::stdio_abi::fclose(fp) };
+
+    // 5 bytes at EOF (no newline) fit exactly in buflen = 6 even when n = 10.
+    let fp = pipe_stream_with_bytes(b"abcde");
+    let ret = unsafe { __fgets_chk(buf.as_mut_ptr().cast(), 6, 10, fp) };
+    assert!(!ret.is_null());
+    assert_eq!(
+        unsafe { std::ffi::CStr::from_ptr(buf.as_ptr().cast()) }
+            .to_str()
+            .unwrap(),
+        "abcde"
+    );
+    assert_ne!(unsafe { frankenlibc_abi::stdio_abi::feof(fp) }, 0);
+    unsafe { frankenlibc_abi::stdio_abi::fclose(fp) };
+
+    // 6 bytes at EOF with buflen = 6, n = 10 truly overflows and aborts.
+    // Open native FILE* before forking so child never acquires stdio registry locks.
+    let fp_over = pipe_stream_with_bytes(b"abcdef");
+    assert_child_sigabrt("fgets_chk 6B EOF overflows buflen=6 n=10", || {
+        let mut b = [0u8; 6];
+        unsafe { __fgets_chk(b.as_mut_ptr().cast(), 6, 10, fp_over) };
+    });
+    unsafe { frankenlibc_abi::stdio_abi::fclose(fp_over) };
+
+    // 1 byte available with buflen = 1, n = 10 overflows and aborts.
+    let fp_one = pipe_stream_with_bytes(b"a");
+    assert_child_sigabrt("fgets_chk 1B overflows buflen=1 n=10", || {
+        let mut b = [0u8; 1];
+        unsafe { __fgets_chk(b.as_mut_ptr().cast(), 1, 10, fp_one) };
+    });
+    unsafe { frankenlibc_abi::stdio_abi::fclose(fp_one) };
+}
+
+#[test]
+fn fgetws_chk_exact_fit_eof_and_small_buflen_match_glibc() {
+    // buflen == 0 returns NULL without aborting.
+    let fp = pipe_stream_with_bytes(b"abc");
+    let mut buf = [0 as WcharT; 8];
+    assert!(unsafe { __fgetws_chk(buf.as_mut_ptr(), 0, 4, fp) }.is_null());
+    unsafe { frankenlibc_abi::stdio_abi::fclose(fp) };
+
+    // buflen == 1 on an empty stream returns NULL without aborting.
+    let fp = pipe_stream_with_bytes(b"");
+    assert!(unsafe { __fgetws_chk(buf.as_mut_ptr(), 1, 10, fp) }.is_null());
+    unsafe { frankenlibc_abi::stdio_abi::fclose(fp) };
+
+    // 5 wide chars at EOF (no newline) fit exactly in buflen = 6 even when n = 10.
+    let fp = pipe_stream_with_bytes(b"abcde");
+    let ret = unsafe { __fgetws_chk(buf.as_mut_ptr(), 6, 10, fp) };
+    assert!(!ret.is_null());
+    assert_eq!(
+        &buf[..6],
+        &[
+            b'a' as WcharT,
+            b'b' as WcharT,
+            b'c' as WcharT,
+            b'd' as WcharT,
+            b'e' as WcharT,
+            0
+        ]
+    );
+    assert_ne!(unsafe { frankenlibc_abi::stdio_abi::feof(fp) }, 0);
+    unsafe { frankenlibc_abi::stdio_abi::fclose(fp) };
+
+    // 6 wide chars at EOF with buflen = 6, n = 10 truly overflows and aborts.
+    let fp_over = pipe_stream_with_bytes(b"abcdef");
+    assert_child_sigabrt("fgetws_chk 6W EOF overflows buflen=6 n=10", || {
+        let mut b = [0 as WcharT; 6];
+        unsafe { __fgetws_chk(b.as_mut_ptr(), 6, 10, fp_over) };
+    });
+    unsafe { frankenlibc_abi::stdio_abi::fclose(fp_over) };
+}
+
 #[test]
 fn gets_chk_line_over_real_buffer_aborts_child_process() {
     assert_child_sigabrt("gets_chk line over real buffer", || {
