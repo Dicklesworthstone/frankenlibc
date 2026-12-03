@@ -13910,10 +13910,11 @@ pub unsafe extern "C" fn glob(
         return glob_core::GLOB_NOMATCH;
     };
     let home_fallback_pattern = glob_home_fallback_pattern(&pat_bytes, flags);
-    let (effective_pattern, literal_prefix_len) = home_fallback_pattern.as_ref().map_or(
-        (pat_bytes.as_slice(), 0),
-        |(pattern, prefix_len)| (pattern.as_slice(), *prefix_len),
-    );
+    let (effective_pattern, literal_prefix_len) = home_fallback_pattern
+        .as_ref()
+        .map_or((pat_bytes.as_slice(), 0), |(pattern, prefix_len)| {
+            (pattern.as_slice(), *prefix_len)
+        });
 
     let append = flags & glob_core::GLOB_APPEND != 0;
 
@@ -15034,10 +15035,29 @@ pub unsafe extern "C" fn strfromd(
     let len = bytes.len();
 
     if !s.is_null() && n > 0 {
-        let copy_len = std::cmp::min(len, n - 1);
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), s as *mut u8, copy_len);
-            *s.add(copy_len) = 0;
+        let mut effective_n = n;
+        if !runtime_policy::strict_passthrough_active()
+            && runtime_policy::mode().heals_enabled()
+            && let Some(rem) = known_remaining_for_write(s as usize, n)
+            && rem < effective_n
+        {
+            frankenlibc_membrane::heal::global_healing_policy().record(
+                "stdlib",
+                "strfromd",
+                &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                    requested: effective_n,
+                    clamped: rem,
+                },
+                frankenlibc_membrane::heal::RepairLogContext::new(0, Some(s as usize)),
+            );
+            effective_n = rem;
+        }
+        if effective_n > 0 {
+            let copy_len = std::cmp::min(len, effective_n - 1);
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), s as *mut u8, copy_len);
+                *s.add(copy_len) = 0;
+            }
         }
     }
     len as c_int

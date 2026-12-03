@@ -17684,11 +17684,38 @@ unsafe fn format_ether_addr(addr: *const EtherAddrBytes, buf: *mut c_char) -> *m
         return std::ptr::null_mut();
     }
     let octet = unsafe { (*addr).octet };
-    // SAFETY: ether_ntoa[_r] requires an 18-byte buffer; the formatter writes at
-    // most 17 bytes (glibc "%x" form, no leading zeros) plus the NUL.
-    let out = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), 18) };
-    let n = frankenlibc_core::ether::format_ether_addr(&octet, out);
-    out[n] = 0;
+    // Stage into a stack buffer (at most 17 bytes + NUL) so hardened mode can
+    // clamp short tracked caller buffers before touching destination memory.
+    let mut staged = [0u8; 18];
+    let n = frankenlibc_core::ether::format_ether_addr(&octet, &mut staged);
+    let needed = n + 1;
+    let mut copy_len = n;
+    if !runtime_policy::strict_passthrough_active()
+        && runtime_policy::mode().heals_enabled()
+        && let Some(rem) = crate::string_abi::known_remaining_for_write(buf as usize, needed)
+        && rem < needed
+    {
+        frankenlibc_membrane::heal::global_healing_policy().record(
+            "inet",
+            "ether_ntoa_r",
+            &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                requested: needed,
+                clamped: rem,
+            },
+            frankenlibc_membrane::heal::RepairLogContext::new(0, Some(buf as usize)),
+        );
+        if rem == 0 {
+            return std::ptr::null_mut();
+        }
+        copy_len = rem - 1;
+    }
+    // SAFETY: `buf` has at least `copy_len + 1` writable bytes.
+    unsafe {
+        if copy_len != 0 {
+            std::ptr::copy_nonoverlapping(staged.as_ptr(), buf.cast::<u8>(), copy_len);
+        }
+        *buf.add(copy_len) = 0;
+    }
     buf
 }
 

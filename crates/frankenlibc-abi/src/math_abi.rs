@@ -3907,11 +3907,30 @@ mod x87_math_entry {
         let spec = unsafe { crate::glibc_internal_abi::parse_f128_fmt(fmt) };
         let body = frankenlibc_core::float128::format_x87(&bytes, &spec);
         if n > 0 && !s.is_null() {
-            let w = body.len().min(n - 1);
-            // SAFETY: the caller's buffer holds `n` bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(body.as_ptr(), s.cast::<u8>(), w);
-                *s.add(w) = 0;
+            let mut effective_n = n;
+            if !crate::runtime_policy::strict_passthrough_active()
+                && crate::runtime_policy::mode().heals_enabled()
+                && let Some(rem) = crate::string_abi::known_remaining_for_write(s as usize, n)
+                && rem < effective_n
+            {
+                frankenlibc_membrane::heal::global_healing_policy().record(
+                    "stdlib",
+                    "strfroml",
+                    &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                        requested: effective_n,
+                        clamped: rem,
+                    },
+                    frankenlibc_membrane::heal::RepairLogContext::new(0, Some(s as usize)),
+                );
+                effective_n = rem;
+            }
+            if effective_n > 0 {
+                let w = body.len().min(effective_n - 1);
+                // SAFETY: `effective_n` is bounded by both `n` and any tracked allocation.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(body.as_ptr(), s.cast::<u8>(), w);
+                    *s.add(w) = 0;
+                }
             }
         }
         body.len() as c_int

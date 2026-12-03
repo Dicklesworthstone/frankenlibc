@@ -943,7 +943,7 @@ pub(crate) unsafe fn parse_f128_fmt(fmt: *const c_char) -> frankenlibc_core::flo
     let mut have_w = false;
     while let Some(&c) = buf.get(i) {
         if c.is_ascii_digit() {
-            w = w * 10 + (c - b'0') as usize;
+            w = w.saturating_mul(10).saturating_add((c - b'0') as usize);
             i += 1;
             have_w = true;
         } else {
@@ -958,7 +958,7 @@ pub(crate) unsafe fn parse_f128_fmt(fmt: *const c_char) -> frankenlibc_core::flo
         let mut pr = 0usize;
         while let Some(&c) = buf.get(i) {
             if c.is_ascii_digit() {
-                pr = pr * 10 + (c - b'0') as usize;
+                pr = pr.saturating_mul(10).saturating_add((c - b'0') as usize);
                 i += 1;
             } else {
                 break;
@@ -989,11 +989,30 @@ pub unsafe extern "C" fn strfromf128(
     let body = frankenlibc_core::float128::format_binary128(bits, &spec);
     let total = body.len();
     if n > 0 && !str.is_null() {
-        let cap = n - 1;
-        let w = total.min(cap);
-        unsafe {
-            core::ptr::copy_nonoverlapping(body.as_ptr(), str.cast::<u8>(), w);
-            *str.add(w) = 0;
+        let mut effective_n = n;
+        if !crate::runtime_policy::strict_passthrough_active()
+            && crate::runtime_policy::mode().heals_enabled()
+            && let Some(rem) = crate::string_abi::known_remaining_for_write(str as usize, n)
+            && rem < effective_n
+        {
+            frankenlibc_membrane::heal::global_healing_policy().record(
+                "stdlib",
+                "strfromf128",
+                &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                    requested: effective_n,
+                    clamped: rem,
+                },
+                frankenlibc_membrane::heal::RepairLogContext::new(0, Some(str as usize)),
+            );
+            effective_n = rem;
+        }
+        if effective_n > 0 {
+            let cap = effective_n - 1;
+            let w = total.min(cap);
+            unsafe {
+                core::ptr::copy_nonoverlapping(body.as_ptr(), str.cast::<u8>(), w);
+                *str.add(w) = 0;
+            }
         }
     }
     total as c_int
@@ -2242,7 +2261,7 @@ pub unsafe extern "C" fn ns_name_compress(
         ns_name_pack(
             wire_buf.as_ptr() as *const c_void,
             dst,
-            dstlen as c_int,
+            dstlen.min(c_int::MAX as usize) as c_int,
             dnptrs,
             lastdnptr,
         )
@@ -5115,9 +5134,8 @@ pub(crate) unsafe extern "C" fn find_object_impl(
     }
     #[cfg(feature = "standalone")]
     {
-        if unsafe {
-            crate::dlfcn_abi::standalone_find_object(address.cast_const(), result.cast())
-        } {
+        if unsafe { crate::dlfcn_abi::standalone_find_object(address.cast_const(), result.cast()) }
+        {
             return 0;
         }
     }
@@ -6387,6 +6405,26 @@ pub unsafe extern "C" fn getdirentries(
     nbytes: SizeT,
     basep: *mut c_long,
 ) -> SSizeT {
+    let mut effective_nbytes = nbytes;
+    if !buf.is_null()
+        && effective_nbytes > 0
+        && !crate::runtime_policy::strict_passthrough_active()
+        && crate::runtime_policy::mode().heals_enabled()
+        && let Some(rem) =
+            crate::string_abi::known_remaining_for_write(buf as usize, effective_nbytes)
+        && rem < effective_nbytes
+    {
+        frankenlibc_membrane::heal::global_healing_policy().record(
+            "dirent",
+            "getdirentries",
+            &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                requested: effective_nbytes,
+                clamped: rem,
+            },
+            frankenlibc_membrane::heal::RepairLogContext::new(0, Some(buf as usize)),
+        );
+        effective_nbytes = rem;
+    }
     // glibc captures the pre-read offset but writes *basep ONLY on a successful
     // read; on error the caller's *basep must stay untouched.
     let base = if basep.is_null() {
@@ -6394,7 +6432,7 @@ pub unsafe extern "C" fn getdirentries(
     } else {
         raw_syscall::sys_lseek(fd, 0, libc::SEEK_CUR).unwrap_or(0)
     };
-    match unsafe { raw_syscall::sys_getdents64(fd, buf as *mut u8, nbytes) } {
+    match unsafe { raw_syscall::sys_getdents64(fd, buf as *mut u8, effective_nbytes) } {
         Ok(n) => {
             if !basep.is_null() {
                 unsafe { *basep = base as c_long };
@@ -6414,12 +6452,32 @@ pub unsafe extern "C" fn getdirentries64(
     nbytes: SizeT,
     basep: *mut i64,
 ) -> SSizeT {
+    let mut effective_nbytes = nbytes;
+    if !buf.is_null()
+        && effective_nbytes > 0
+        && !crate::runtime_policy::strict_passthrough_active()
+        && crate::runtime_policy::mode().heals_enabled()
+        && let Some(rem) =
+            crate::string_abi::known_remaining_for_write(buf as usize, effective_nbytes)
+        && rem < effective_nbytes
+    {
+        frankenlibc_membrane::heal::global_healing_policy().record(
+            "dirent",
+            "getdirentries64",
+            &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                requested: effective_nbytes,
+                clamped: rem,
+            },
+            frankenlibc_membrane::heal::RepairLogContext::new(0, Some(buf as usize)),
+        );
+        effective_nbytes = rem;
+    }
     let base = if basep.is_null() {
         0
     } else {
         raw_syscall::sys_lseek(fd, 0, libc::SEEK_CUR).unwrap_or(0)
     };
-    match unsafe { raw_syscall::sys_getdents64(fd, buf as *mut u8, nbytes) } {
+    match unsafe { raw_syscall::sys_getdents64(fd, buf as *mut u8, effective_nbytes) } {
         Ok(n) => {
             if !basep.is_null() {
                 unsafe { *basep = base };
@@ -11150,7 +11208,10 @@ fn host_tls_get_addr() -> Option<HostTlsGetAddr> {
     Some(unsafe { core::mem::transmute::<usize, HostTlsGetAddr>(addr) })
 }
 
-#[cfg(all(feature = "standalone", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[path = "startup_tls_resolver.rs"]
 mod startup_tls_resolver;
 
@@ -11169,7 +11230,10 @@ unsafe fn owned_tls_get_addr(ti: *const TlsIndex) -> *mut c_void {
         return std::ptr::null_mut();
     };
 
-    #[cfg(all(feature = "standalone", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        feature = "standalone",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     if module <= frankenlibc_core::pthread::thread::MAX_STATIC_TLS_MODULES {
         return unsafe { startup_tls_resolver::resolve(ti.cast()) };
     }
