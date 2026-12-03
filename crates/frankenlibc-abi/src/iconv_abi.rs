@@ -416,63 +416,40 @@ pub unsafe extern "C" fn iconv(
         return 0;
     }
 
-    // outbuf and outbytesleft can only be null if inbuf or *inbuf is null (reset path).
-    // If both are null, we pass an empty slice to the core, which will skip BOM emission.
+    if outbuf.is_null() || outbytesleft.is_null() || unsafe { (*outbuf).is_null() } {
+        // SAFETY: sets thread-local errno.
+        unsafe { set_abi_errno(errno::EFAULT) };
+        runtime_policy::observe(
+            ApiFamily::Locale,
+            decision.profile,
+            runtime_policy::scaled_cost(8, requested),
+            true,
+        );
+        return iconv_error_return();
+    }
+    // SAFETY: guarded by null checks above.
+    let out_ptr = unsafe { *outbuf };
+    let mut out_left = unsafe { *outbytesleft };
     let mut out_clamped_len: Option<usize> = None;
-    let mut out_dummy = [0u8; 0];
-    let output = if outbuf.is_null() || outbytesleft.is_null() {
-        if input_opt.is_some() {
-            // Mandatory for conversion path.
-            // SAFETY: sets thread-local errno.
-            unsafe { set_abi_errno(errno::EFAULT) };
-            runtime_policy::observe(
-                ApiFamily::Locale,
-                decision.profile,
-                runtime_policy::scaled_cost(8, requested),
-                true,
-            );
-            return iconv_error_return();
-        }
-        &mut out_dummy[..]
-    } else {
-        // SAFETY: guarded by null checks above.
-        let out_ptr = unsafe { *outbuf };
-        if out_ptr.is_null() {
-            if input_opt.is_some() {
-                // SAFETY: sets thread-local errno.
-                unsafe { set_abi_errno(errno::EFAULT) };
-                runtime_policy::observe(
-                    ApiFamily::Locale,
-                    decision.profile,
-                    runtime_policy::scaled_cost(8, requested),
-                    true,
-                );
-                return iconv_error_return();
-            }
-            &mut out_dummy[..]
-        } else {
-            let mut out_left = unsafe { *outbytesleft };
-            if !runtime_policy::strict_passthrough_active()
-                && runtime_policy::mode().heals_enabled()
-                && let Some(rem) =
-                    crate::string_abi::known_remaining_for_write(out_ptr as usize, out_left)
-                && rem < out_left
-            {
-                frankenlibc_membrane::heal::global_healing_policy().record(
-                    "locale",
-                    "iconv",
-                    &frankenlibc_membrane::heal::HealingAction::ClampSize {
-                        requested: out_left,
-                        clamped: rem,
-                    },
-                    frankenlibc_membrane::heal::RepairLogContext::new(0, Some(out_ptr as usize)),
-                );
-                out_left = rem;
-                out_clamped_len = Some(rem);
-            }
-            unsafe { slice::from_raw_parts_mut(out_ptr.cast::<u8>(), out_left) }
-        }
-    };
+    if !runtime_policy::strict_passthrough_active()
+        && runtime_policy::mode().heals_enabled()
+        && let Some(rem) = crate::string_abi::known_remaining_for_write(out_ptr as usize, out_left)
+        && rem < out_left
+    {
+        frankenlibc_membrane::heal::global_healing_policy().record(
+            "locale",
+            "iconv",
+            &frankenlibc_membrane::heal::HealingAction::ClampSize {
+                requested: out_left,
+                clamped: rem,
+            },
+            frankenlibc_membrane::heal::RepairLogContext::new(0, Some(out_ptr as usize)),
+        );
+        out_left = rem;
+        out_clamped_len = Some(rem);
+    }
+    // SAFETY: the caller supplies a writable buffer of at least `out_left` bytes.
+    let output = unsafe { slice::from_raw_parts_mut(out_ptr.cast::<u8>(), out_left) };
 
     let mut descriptor = lock_descriptor(&handle);
     // glibc takes //TRANSLIT replacements from the locale current at conversion.
