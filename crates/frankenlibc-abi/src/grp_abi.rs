@@ -6,6 +6,7 @@
 //! Returns pointers to thread-local static storage, matching glibc behavior
 //! where each call overwrites the previous result.
 
+#[cfg(not(feature = "owned-tls-cache"))]
 use std::cell::RefCell;
 use std::ffi::{CString, c_char, c_int};
 use std::mem::MaybeUninit;
@@ -592,13 +593,6 @@ fn group_switch(
         },
         Some(&mut merge),
     )
-}
-
-fn group_answer(
-    key: GrKey<'_>,
-    buffer: Option<(usize, usize)>,
-) -> Answer<frankenlibc_core::grp::Group> {
-    group_switch(&nss_module::services(Database::Group), key, buffer)
 }
 
 /// A non-reentrant lookup's result in thread-local storage, or NULL with the

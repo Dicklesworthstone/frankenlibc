@@ -12838,25 +12838,19 @@ pub(crate) fn host_cancellation_thread() -> bool {
 /// A credential setter may run in a signal handler before any pthread API was
 /// called. Inspect existing policy without allocating owned TLS or taking a
 /// mutable borrow; a native or retiring identity must never enter host NPTL.
+#[cfg(not(feature = "standalone"))]
 pub(crate) fn host_credential_thread() -> bool {
-    #[cfg(feature = "standalone")]
+    if core_current_thread_handle().is_some()
+        || frankenlibc_core::pthread::tls::current_thread_is_exiting_native()
+        || crate::malloc_abi::raw_shared_tls_clone_active()
     {
-        false
+        return false;
     }
-    #[cfg(not(feature = "standalone"))]
-    {
-        if core_current_thread_handle().is_some()
-            || frankenlibc_core::pthread::tls::current_thread_is_exiting_native()
-            || crate::malloc_abi::raw_shared_tls_clone_active()
-        {
-            return false;
-        }
-        // An absent/busy cache is ordinary on the first asynchronous call.
-        // The global policy remains available without initializing that cache.
-        !try_peek_pthread_tls(|tls| tls.force_native_threading_override)
-            .flatten()
-            .unwrap_or_else(global_force_native_threading_enabled)
-    }
+    // An absent/busy cache is ordinary on the first asynchronous call.
+    // The global policy remains available without initializing that cache.
+    !try_peek_pthread_tls(|tls| tls.force_native_threading_override)
+        .flatten()
+        .unwrap_or_else(global_force_native_threading_enabled)
 }
 
 #[cfg(not(feature = "standalone"))]

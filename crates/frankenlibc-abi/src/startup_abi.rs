@@ -479,10 +479,12 @@ pub(crate) fn startup_env_var_equals_one(key_eq: &[u8]) -> bool {
     false
 }
 
+#[cfg(not(feature = "standalone"))]
 fn startup_phase0_env_enabled() -> bool {
     startup_env_var_equals_one(b"FRANKENLIBC_STARTUP_PHASE0=")
 }
 
+#[cfg(not(feature = "standalone"))]
 fn startup_delegate_env_requested() -> bool {
     startup_env_var_equals_one(b"FRANKENLIBC_STARTUP_DELEGATE=")
 }
@@ -1076,10 +1078,10 @@ unsafe fn call_executable_init(
                 terminated = true;
                 break;
             }
-            12 => init = value as usize,        // DT_INIT
-            25 => array = value as usize,       // DT_INIT_ARRAY
-            27 => array_bytes = value as usize, // DT_INIT_ARRAYSZ
-            32 if owns_preinit => preinit = value as usize,       // DT_PREINIT_ARRAY
+            12 => init = value as usize,                    // DT_INIT
+            25 => array = value as usize,                   // DT_INIT_ARRAY
+            27 => array_bytes = value as usize,             // DT_INIT_ARRAYSZ
+            32 if owns_preinit => preinit = value as usize, // DT_PREINIT_ARRAY
             33 if owns_preinit => preinit_bytes = value as usize, // DT_PREINIT_ARRAYSZ
             _ => {}
         }
@@ -1200,7 +1202,10 @@ mod executable_init_tests {
             headers[4].p_type = segment_type;
             let auxv = [
                 (libc::AT_PHDR as usize, headers.as_ptr() as usize),
-                (libc::AT_PHENT as usize, std::mem::size_of::<libc::Elf64_Phdr>()),
+                (
+                    libc::AT_PHENT as usize,
+                    std::mem::size_of::<libc::Elf64_Phdr>(),
+                ),
                 (libc::AT_PHNUM as usize, headers.len()),
                 (libc::AT_BASE as usize, interpreter_base),
             ];

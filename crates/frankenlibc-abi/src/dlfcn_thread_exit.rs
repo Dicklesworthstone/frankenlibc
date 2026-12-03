@@ -39,6 +39,7 @@ struct ProcessImageSegment {
 
 #[derive(Clone, Copy)]
 struct ProcessImage {
+    #[cfg_attr(feature = "standalone", allow(dead_code))]
     base: usize,
     segments: [ProcessImageSegment; 16],
     len: usize,

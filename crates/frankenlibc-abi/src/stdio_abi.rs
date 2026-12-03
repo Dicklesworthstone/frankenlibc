@@ -3681,6 +3681,7 @@ fn is_fl_issued_stream_id(id: usize) -> bool {
 /// The complement of `is_fl_issued_stream_id` on the raw pointer value. A
 /// genuine host `FILE *` lives in libc's data segment or on the heap, far above
 /// fl's id window, so this is false only for handles fl minted itself.
+#[cfg(not(feature = "standalone"))]
 fn stream_is_host_owned(stream: *mut c_void) -> bool {
     !is_fl_issued_stream_id(stream as usize)
 }
