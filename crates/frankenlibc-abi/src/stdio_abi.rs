@@ -7302,9 +7302,10 @@ unsafe fn read_cached_ascii_line_wide_inner(
 ) -> Option<(usize, bool)> {
     // SAFETY: ST-gated + generation-valid cache hit gives unique stream access.
     let mut s = unsafe { &mut *p };
+    // Memory-backed and cookie streams have no underlying fd for `refill_stream`.
     // Line/unbuffered underflow can call user code through stdout. It needs
     // the real StreamGuard's callback handoff, never a live raw cache borrow.
-    if !matches!(s.buf_mode(), BufMode::Full) {
+    if s.is_mem_backed() || s.fd() < 0 || !matches!(s.buf_mode(), BufMode::Full) {
         return None;
     }
     // A pushed wchar_t precedes the byte buffer even when it is not encodable
