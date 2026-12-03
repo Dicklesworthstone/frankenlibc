@@ -88,7 +88,10 @@ pub(super) unsafe fn lookup(
         Ok(file) => file,
         Err(error) => {
             let code = error.raw_os_error().unwrap_or(libc::EIO);
-            unsafe { set_abi_errno(code) };
+            unsafe {
+                set_abi_errno(code);
+                nss_set_errnop(errnop, code);
+            }
             return if code == libc::EAGAIN {
                 NSS_STATUS_TRYAGAIN
             } else {
