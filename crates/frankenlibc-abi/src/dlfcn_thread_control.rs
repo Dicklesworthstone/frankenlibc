@@ -173,20 +173,30 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         // into the thread cleanup chain. Never replace a returns-twice entry
         // with an ordinary wrapper frame.
         "__sigsetjmp" => (cleanup_setjmp_address(), "GLIBC_2.2.5", None),
-        // In release builds all public setjmp/longjmp entries share the same
-        // matched naked assembly and pointer-guard mangling as __sigsetjmp.
+        // Match the same naked assembly and pointer-guard mangling as
+        // `__sigsetjmp` across both release builds and x86-64 debug builds.
+        // (`sigsetjmp` is a `<setjmp.h>` macro expanding to `__sigsetjmp` and
+        // is not exported by glibc.)
         #[cfg(not(debug_assertions))]
         "setjmp" => (setjmp_abi::setjmp as *const (), "GLIBC_2.2.5", None),
+        #[cfg(all(debug_assertions, target_arch = "x86_64"))]
+        "setjmp" => (setjmp_abi::native_setjmp as *const (), "GLIBC_2.2.5", None),
         #[cfg(not(debug_assertions))]
         "_setjmp" => (setjmp_abi::_setjmp as *const (), "GLIBC_2.2.5", None),
-        #[cfg(not(debug_assertions))]
-        "sigsetjmp" => (setjmp_abi::sigsetjmp as *const (), "GLIBC_2.2.5", None),
+        #[cfg(all(debug_assertions, target_arch = "x86_64"))]
+        "_setjmp" => (setjmp_abi::native_setjmp as *const (), "GLIBC_2.2.5", None),
         #[cfg(not(debug_assertions))]
         "longjmp" => (setjmp_abi::longjmp as *const (), "GLIBC_2.2.5", None),
+        #[cfg(all(debug_assertions, target_arch = "x86_64"))]
+        "longjmp" => (setjmp_abi::native_longjmp as *const (), "GLIBC_2.2.5", None),
         #[cfg(not(debug_assertions))]
         "_longjmp" => (setjmp_abi::_longjmp as *const (), "GLIBC_2.2.5", None),
+        #[cfg(all(debug_assertions, target_arch = "x86_64"))]
+        "_longjmp" => (setjmp_abi::native_longjmp as *const (), "GLIBC_2.2.5", None),
         #[cfg(not(debug_assertions))]
         "siglongjmp" => (setjmp_abi::siglongjmp as *const (), "GLIBC_2.2.5", None),
+        #[cfg(all(debug_assertions, target_arch = "x86_64"))]
+        "siglongjmp" => (setjmp_abi::native_longjmp as *const (), "GLIBC_2.2.5", None),
         _ => return None,
     };
     // Only older entries move to AArch64's baseline. Default attributes,

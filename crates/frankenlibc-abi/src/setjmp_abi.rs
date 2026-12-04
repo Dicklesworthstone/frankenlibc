@@ -281,6 +281,12 @@ pub unsafe extern "C" fn sigsetjmp(_env: *mut c_void, _savemask: c_int) -> c_int
     std::arch::naked_asm!("jmp __sigsetjmp",);
 }
 
+#[cfg(all(debug_assertions, target_arch = "x86_64"))]
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn native_setjmp(_env: *mut c_void) -> c_int {
+    std::arch::naked_asm!("xor esi, esi", "jmp {target}", target = sym __sigsetjmp);
+}
+
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 #[unsafe(naked)]
