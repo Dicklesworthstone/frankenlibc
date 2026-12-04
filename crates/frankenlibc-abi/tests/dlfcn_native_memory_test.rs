@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use frankenlibc_abi::{
-    dlfcn_abi as dl, errno_abi as errno, glibc_internal_abi as internal, locale_abi as locale,
-    malloc_abi as allocation, mmap_abi as mapping, stdlib_abi as stdlib, string_abi as strings,
-    unistd_abi as unistd, wchar_abi as wide,
+    ctype_abi as ctype, dlfcn_abi as dl, errno_abi as errno, glibc_internal_abi as internal,
+    locale_abi as locale, malloc_abi as allocation, mmap_abi as mapping, stdlib_abi as stdlib,
+    string_abi as strings, unistd_abi as unistd, wchar_abi as wide,
 };
 use frankenlibc_core::elf::ElfLoader;
 
@@ -1474,7 +1474,7 @@ fn memory_runtime_adjacent_property_rejects_inconsistent_frames() {
         |api| {
             let prepared = adjacent_unwind_fixture();
             let name = CString::new(prepared.fixture.path.as_os_str().as_bytes()).unwrap();
-            for case in 0..12 {
+            for case in 0..14 {
                 let mut bytes = prepared.bytes.clone();
                 match case {
                     0 => {
@@ -1533,6 +1533,35 @@ fn memory_runtime_adjacent_property_rejects_inconsistent_frames() {
                         let second = bytes[prepared.header + 20..prepared.header + 28].to_vec();
                         bytes[prepared.header + 12..prepared.header + 20].copy_from_slice(&second);
                         bytes[prepared.header + 20..prepared.header + 28].copy_from_slice(&first);
+                    }
+                    12 => {
+                        // Syntactically valid DW_CFA_def_cfa_expression carrying
+                        // DW_OP_xderef (0x18), a memory-dereference opcode, must
+                        // still be rejected by copy_safe_dwarf_expr.
+                        let cie_len = u32::from_le_bytes(
+                            bytes[prepared.frame..prepared.frame + 4]
+                                .try_into()
+                                .unwrap(),
+                        ) as usize;
+                        let cfi_end = prepared.frame + 4 + cie_len;
+                        assert!(cfi_end >= prepared.frame + 23);
+                        bytes[prepared.frame + 17..cfi_end].fill(0x00); // DW_CFA_nop
+                        bytes[prepared.frame + 17..prepared.frame + 23]
+                            .copy_from_slice(&[0x0f, 0x04, 0x77, 0x08, 0x30, 0x18]);
+                    }
+                    13 => {
+                        // Syntactically valid DW_CFA_def_cfa_expression carrying
+                        // DW_OP_deref (0x06) must also be rejected.
+                        let cie_len = u32::from_le_bytes(
+                            bytes[prepared.frame..prepared.frame + 4]
+                                .try_into()
+                                .unwrap(),
+                        ) as usize;
+                        let cfi_end = prepared.frame + 4 + cie_len;
+                        assert!(cfi_end >= prepared.frame + 22);
+                        bytes[prepared.frame + 17..cfi_end].fill(0x00); // DW_CFA_nop
+                        bytes[prepared.frame + 17..prepared.frame + 22]
+                            .copy_from_slice(&[0x0f, 0x03, 0x77, 0x08, 0x06]);
                     }
                     _ => unreachable!(),
                 }
@@ -2595,6 +2624,140 @@ fn memory_runtime_extended_allocator_symbols_bind_to_owned_providers() {
                 let grown = ra(ptr, 8, 64);
                 assert!(!grown.is_null());
                 allocation::free(grown);
+            }
+            api.close(handle);
+        },
+    );
+}
+
+#[test]
+fn memory_runtime_wave34_locale_wchar_stdlib_and_stdio_bindings() {
+    isolated(
+        "memory_runtime_wave34_locale_wchar_stdlib_and_stdio_bindings",
+        true,
+        |api| {
+            type VersionedDynamic =
+                unsafe extern "C" fn(*const c_char, *const c_char, *mut c_int) -> *mut c_void;
+            let fixture = primitive_version_fixture(false);
+            let handle = api.open(&fixture.path, 0);
+            let dynamic: VersionedDynamic =
+                unsafe { std::mem::transmute(api.symbol(handle, c"primitive_dynamic")) };
+            let bindings: &[(&CStr, &CStr, *const ())] = &[
+                (c"isalpha_l", c"GLIBC_2.3", ctype::isalpha_l as *const ()),
+                (
+                    c"__isalpha_l",
+                    c"GLIBC_2.2.5",
+                    ctype::__isalpha_l as *const (),
+                ),
+                (c"iswalpha_l", c"GLIBC_2.3", wide::iswalpha_l as *const ()),
+                (
+                    c"__iswalpha_l",
+                    c"GLIBC_2.2.5",
+                    wide::__iswalpha_l as *const (),
+                ),
+                (
+                    c"strcasecmp_l",
+                    c"GLIBC_2.3",
+                    strings::strcasecmp_l as *const (),
+                ),
+                (c"wcsdup", c"GLIBC_2.2.5", wide::wcsdup as *const ()),
+                (c"wcslen", c"GLIBC_2.2.5", wide::wcslen as *const ()),
+                (c"strlcpy", c"GLIBC_2.38", strings::strlcpy as *const ()),
+                (
+                    c"explicit_bzero",
+                    c"GLIBC_2.25",
+                    strings::explicit_bzero as *const (),
+                ),
+                (
+                    c"__memcmpeq",
+                    c"GLIBC_2.35",
+                    strings::__memcmpeq as *const (),
+                ),
+                (c"glob", c"GLIBC_2.27", strings::glob as *const ()),
+                (c"glob", c"GLIBC_2.2.5", strings::glob as *const ()),
+                (c"realpath", c"GLIBC_2.3", stdlib::realpath as *const ()),
+                (c"realpath", c"GLIBC_2.2.5", stdlib::realpath as *const ()),
+                (c"random_r", c"GLIBC_2.2.5", stdlib::random_r as *const ()),
+                (c"getauxval", c"GLIBC_2.16", stdlib::getauxval as *const ()),
+                (
+                    c"getopt_long",
+                    c"GLIBC_2.2.5",
+                    unistd::getopt_long as *const (),
+                ),
+                (
+                    c"dprintf",
+                    c"GLIBC_2.2.5",
+                    frankenlibc_abi::stdio_abi::dprintf as *const (),
+                ),
+                (
+                    c"puts",
+                    c"GLIBC_2.2.5",
+                    frankenlibc_abi::stdio_abi::puts as *const (),
+                ),
+                (
+                    c"__fortify_fail",
+                    c"GLIBC_PRIVATE",
+                    frankenlibc_abi::fortify_abi::__fortify_fail as *const (),
+                ),
+                (
+                    c"__fdelt_warn",
+                    c"GLIBC_2.15",
+                    internal::__fdelt_warn as *const (),
+                ),
+            ];
+            for &(name, version, native) in bindings {
+                let expected = native.cast_mut().cast::<c_void>();
+                let mut error = -1;
+                assert_eq!(
+                    unsafe { dynamic(name.as_ptr(), version.as_ptr(), &mut error) },
+                    expected,
+                    "wave34 lookup {name:?}/{version:?}"
+                );
+                assert_eq!(error, 0);
+            }
+            // Exercise live native `wcsdup` -> FrankenLibC `free` and `newlocale` -> `isalpha_l` -> `freelocale`.
+            unsafe {
+                let mut error = -1;
+                let wcsdup_fn: unsafe extern "C" fn(*const libc::wchar_t) -> *mut libc::wchar_t =
+                    std::mem::transmute(dynamic(
+                        c"wcsdup".as_ptr(),
+                        c"GLIBC_2.2.5".as_ptr(),
+                        &mut error,
+                    ));
+                assert_eq!(error, 0);
+                let src = [b'H' as libc::wchar_t, b'i' as libc::wchar_t, 0];
+                let dup = wcsdup_fn(src.as_ptr());
+                assert!(!dup.is_null());
+                assert_eq!(*dup, b'H' as libc::wchar_t);
+                assert_eq!(*dup.add(1), b'i' as libc::wchar_t);
+                assert_eq!(*dup.add(2), 0);
+                allocation::free(dup.cast());
+
+                let newloc: unsafe extern "C" fn(c_int, *const c_char, *mut c_void) -> *mut c_void =
+                    std::mem::transmute(dynamic(
+                        c"newlocale".as_ptr(),
+                        c"GLIBC_2.3".as_ptr(),
+                        &mut error,
+                    ));
+                assert_eq!(error, 0);
+                let isalpha_l_fn: unsafe extern "C" fn(c_int, *mut c_void) -> c_int =
+                    std::mem::transmute(dynamic(
+                        c"isalpha_l".as_ptr(),
+                        c"GLIBC_2.3".as_ptr(),
+                        &mut error,
+                    ));
+                assert_eq!(error, 0);
+                let freeloc: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(dynamic(
+                    c"freelocale".as_ptr(),
+                    c"GLIBC_2.3".as_ptr(),
+                    &mut error,
+                ));
+                assert_eq!(error, 0);
+                let loc = newloc(libc::LC_ALL_MASK, c"C".as_ptr(), std::ptr::null_mut());
+                assert!(!loc.is_null());
+                assert_ne!(isalpha_l_fn(b'Z' as c_int, loc), 0);
+                assert_eq!(isalpha_l_fn(b'9' as c_int, loc), 0);
+                freeloc(loc);
             }
             api.close(handle);
         },

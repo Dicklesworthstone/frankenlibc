@@ -136,12 +136,22 @@ unsafe extern "C" fn immediate_exit(status: c_int) -> ! {
 }
 
 pub(super) fn resolver_address(name: &str, version: Option<&str>) -> Option<u64> {
+    const BASELINE_VERSIONS: &[&str] = if cfg!(target_arch = "aarch64") {
+        &["GLIBC_2.17"]
+    } else {
+        &["GLIBC_2.2.5"]
+    };
+    const QUICK_EXIT_VERSIONS: &[&str] = if cfg!(target_arch = "aarch64") {
+        &["GLIBC_2.17", "GLIBC_2.24"]
+    } else {
+        &["GLIBC_2.10", "GLIBC_2.24"]
+    };
     let (address, versions): (*const (), &[&str]) = match name {
-        "exit" => (exit_impl as *const (), &["GLIBC_2.2.5"]),
-        "_Exit" | "_exit" => (immediate_exit as *const (), &["GLIBC_2.2.5"]),
+        "exit" => (exit_impl as *const (), BASELINE_VERSIONS),
+        "_Exit" | "_exit" => (immediate_exit as *const (), BASELINE_VERSIONS),
         "quick_exit" => (
             crate::stdlib_abi::quick_exit as *const (),
-            &["GLIBC_2.10", "GLIBC_2.24"],
+            QUICK_EXIT_VERSIONS,
         ),
         _ => return None,
     };

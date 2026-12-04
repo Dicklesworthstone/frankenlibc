@@ -890,6 +890,15 @@ fn prepare_group(
         let mut needed = Vec::new();
         let mut needed_by_name = Vec::new();
         for name in names {
+            // Standalone processes own standard libc runtime SONAMEs (libc, libm,
+            // libpthread, libdl, librt, libresolv, ld-linux) and already map
+            // startup DT_NEEDED DSOs; never re-mmap them from disk.
+            #[cfg(feature = "standalone")]
+            if super::standalone_is_owned_runtime_soname(&name)
+                || super::standalone_phdr_has_soname(&name)
+            {
+                continue;
+            }
             if !name.as_bytes().contains(&b'/') {
                 if let Some(pin) = pin_resident_dependency(&name, None)? {
                     let dependency = Dependency::Resident(pin.id);
@@ -1296,6 +1305,19 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
     for dso in &pending {
         let provider_requirements = &dso.versions.requirements;
         for requirement in provider_requirements {
+            #[cfg(feature = "standalone")]
+            if super::standalone_is_owned_runtime_soname(&requirement.library) {
+                if requirement.versions.iter().all(|req| {
+                    req.weak || super::standalone_runtime_version_supported(req.name.as_bytes())
+                }) {
+                    continue;
+                }
+                return None;
+            }
+            #[cfg(feature = "standalone")]
+            if super::standalone_phdr_has_soname(&requirement.library) {
+                continue;
+            }
             let provider_id = dso
                 .needed_by_name
                 .iter()

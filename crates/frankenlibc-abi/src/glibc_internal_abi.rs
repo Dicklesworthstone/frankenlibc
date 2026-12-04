@@ -3624,9 +3624,9 @@ pub unsafe extern "C" fn __inet_ntop_chk(
     src: *const c_void,
     dst: *mut c_char,
     size: c_uint,
-    dstsize: c_uint,
+    dstsize: usize,
 ) -> *const c_char {
-    if size > dstsize {
+    if dstsize != usize::MAX && (size as usize) > dstsize {
         unsafe { crate::fortify_abi::__chk_fail() }
     }
     unsafe { super::inet_abi::inet_ntop(af, src, dst, size) }
@@ -3637,15 +3637,15 @@ pub unsafe extern "C" fn __inet_pton_chk(
     af: c_int,
     src: *const c_char,
     dst: *mut c_void,
-    dstsize: c_uint,
+    dstsize: usize,
 ) -> c_int {
     // Validate dst buffer is large enough for the address family
     let needed = match af {
-        libc::AF_INET => 4u32,
+        libc::AF_INET => 4usize,
         libc::AF_INET6 => 16,
         _ => 0,
     };
-    if needed > 0 && dstsize < needed {
+    if needed > 0 && dstsize != usize::MAX && dstsize < needed {
         unsafe { crate::fortify_abi::__chk_fail() }
     }
     unsafe { super::inet_abi::inet_pton(af, src, dst) }
@@ -3858,14 +3858,11 @@ pub unsafe extern "C-unwind" fn __fcntl(fd: c_int, cmd: c_int, mut args: ...) ->
     let arg: c_long = unsafe { args.next_arg::<c_long>() };
     unsafe { crate::io_abi::fcntl_cp(fd, cmd, arg) }
 }
-// __fdelt_warn: FD_SET overflow check — return d if valid, abort otherwise
+// __fdelt_warn: FD_SET overflow check — return d if valid, abort via __chk_fail otherwise
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __fdelt_warn(d: c_long) -> c_long {
     if !(0..libc::FD_SETSIZE as c_long).contains(&d) {
-        // FD_SETSIZE overflow — abort like glibc
-        unsafe {
-            crate::stdlib_abi::abort();
-        }
+        unsafe { crate::fortify_abi::__chk_fail() }
     }
     d / (8 * std::mem::size_of::<c_long>() as c_long)
 }
@@ -4898,12 +4895,15 @@ pub unsafe extern "C" fn __wmempcpy_chk(
 // Note: This is variadic in glibc but the passthrough only captures fmt
 // Keep as dlsym since we can't forward variadic args to our variadic syslog
 // __syslog_chk: now exported from fortify_abi.rs (native, variadic)
-// __mq_open_2: fortified mq_open — aborts if O_CREAT set without mode/attr (raw syscall)
+// __mq_open_2: fortified mq_open — aborts if O_CREAT set without mode/attr
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __mq_open_2(name: *const c_char, oflag: c_int) -> c_int {
     if oflag & libc::O_CREAT != 0 {
-        // O_CREAT requires mode and attr args — missing is a bug
-        unsafe { crate::stdlib_abi::abort() };
+        unsafe {
+            crate::fortify_abi::__fortify_fail(
+                c"invalid mq_open call: O_CREAT without mode and attr".as_ptr(),
+            )
+        }
     }
     // The public frontend validates the POSIX name and removes its leading
     // slash for Linux's internal mqueue mount, just as an ordinary open does.
@@ -6088,11 +6088,37 @@ pub unsafe extern "C" fn dladdr1(
             return rc;
         }
     }
-    // Retain the existing self/builtin fallback for otherwise unmatched addresses.
-    if !extra_info.is_null() {
-        unsafe { *extra_info = std::ptr::null_mut() };
+    // Standalone builds resolve startup/mapped ELF objects directly, supplying
+    // real mapped `Elf64_Sym *` (`RTLD_DL_SYMENT`) and pinned `link_map *`
+    // (`RTLD_DL_LINKMAP`) pointers instead of returning NULL on success.
+    #[cfg(feature = "standalone")]
+    {
+        if !addr.is_null()
+            && !info.is_null()
+            && unsafe {
+                crate::dlfcn_abi::standalone_process_address_info_extra(
+                    addr,
+                    info.cast(),
+                    extra_info,
+                    flags,
+                )
+            }
+        {
+            return 1;
+        }
+        if !extra_info.is_null() {
+            unsafe { *extra_info = std::ptr::null_mut() };
+        }
+        return 0;
     }
-    unsafe { crate::dlfcn_abi::dladdr(addr, info) }
+    // Retain the existing self/builtin fallback for otherwise unmatched addresses.
+    #[cfg(not(feature = "standalone"))]
+    {
+        if !extra_info.is_null() {
+            unsafe { *extra_info = std::ptr::null_mut() };
+        }
+        unsafe { crate::dlfcn_abi::dladdr(addr, info) }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -7,7 +7,7 @@
 //! caller before this runtime fallback; backend/mode policy is unchanged.
 
 use crate::{
-    fortify_abi as checked, glibc_internal_abi as internal, isoc_abi as isoc, stdio_abi as stdio,
+    glibc_internal_abi as internal, isoc_abi as isoc, stdio_abi as stdio, stdlib_abi as stdlib,
     wchar_abi as wide,
 };
 
@@ -35,20 +35,9 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         | "__isoc23_swscanf" | "__isoc23_vwscanf" | "__isoc23_vfwscanf" | "__isoc23_vswscanf" => {
             "GLIBC_2.38"
         }
-        // GNU introduced wide memory streams and checked wide I/O together.
-        "open_wmemstream"
-        | "__fgetws_chk"
-        | "__fgetws_unlocked_chk"
-        | "__fwprintf_chk"
-        | "__vfwprintf_chk"
-        | "__wprintf_chk"
-        | "__vwprintf_chk"
-        | "__swprintf_chk"
-        | "__vswprintf_chk"
-            if cfg!(target_arch = "x86_64") =>
-        {
-            "GLIBC_2.4"
-        }
+        // GNU introduced wide memory streams in GLIBC_2.4 (fortified wide `_chk`
+        // entries live canonically in `dlfcn_fortify.rs`).
+        "open_wmemstream" if cfg!(target_arch = "x86_64") => "GLIBC_2.4",
         _ => baseline,
     };
     if version.is_some_and(|version| version != introduced) {
@@ -210,16 +199,28 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "__isoc23_vwscanf" => isoc::__isoc23_vwscanf as *const (),
         "__isoc23_swscanf" => isoc::__isoc23_swscanf as *const (),
         "__isoc23_vswscanf" => isoc::__isoc23_vswscanf as *const (),
-        // Compiler-generated checked calls retain the checked ABI body; a
-        // fortified plugin must not fall back to host FILE or locale state.
-        "__fgetws_chk" => checked::__fgetws_chk as *const (),
-        "__fgetws_unlocked_chk" => checked::__fgetws_unlocked_chk as *const (),
-        "__fwprintf_chk" => checked::__fwprintf_chk as *const (),
-        "__vfwprintf_chk" => checked::__vfwprintf_chk as *const (),
-        "__wprintf_chk" => checked::__wprintf_chk as *const (),
-        "__vwprintf_chk" => checked::__vwprintf_chk as *const (),
-        "__swprintf_chk" => checked::__swprintf_chk as *const (),
-        "__vswprintf_chk" => checked::__vswprintf_chk as *const (),
+        // Remaining stream, formatting, and BSD/GNU stdio helpers sharing the
+        // same native FILE registry and errno/malloc ownership domain.
+        "puts" => stdio::puts as *const (),
+        "dprintf" => stdio::dprintf as *const (),
+        "vdprintf" => stdio::vdprintf as *const (),
+        "perror" => stdio::perror as *const (),
+        "fcloseall" => stdio::fcloseall as *const (),
+        "setbuffer" => stdio::setbuffer as *const (),
+        "setlinebuf" => stdio::setlinebuf as *const (),
+        "remove" => stdio::remove as *const (),
+        "tmpnam" => stdio::tmpnam as *const (),
+        "tmpnam_r" => stdlib::tmpnam_r as *const (),
+        "mktemp" => stdio::mktemp as *const (),
+        "getw" => stdio::getw as *const (),
+        "putw" => stdio::putw as *const (),
+        "fgetln" => stdio::fgetln as *const (),
+        "fparseln" => stdio::fparseln as *const (),
+        "_IO_puts" => stdio::_IO_puts as *const (),
+        "_IO_flockfile" => stdio::_IO_flockfile as *const (),
+        "_IO_ftrylockfile" => stdio::_IO_ftrylockfile as *const (),
+        "_IO_funlockfile" => stdio::_IO_funlockfile as *const (),
+        "__asprintf" => internal::__asprintf as *const (),
         // These are addresses of FILE* variables, not FILE* values or
         // function pointers. GCC's inline vprintf reads stdout directly.
         "stdin" => (&raw mut stdio::stdin) as *const (),

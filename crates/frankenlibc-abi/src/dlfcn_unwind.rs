@@ -370,8 +370,9 @@ fn copy_safe_dwarf_expr(expr: &[u8]) -> Option<()> {
                 leb(expr, &mut cursor, false)?; // bregx reg
                 leb(expr, &mut cursor, true)?; // bregx offset
             }
-            // Stack manipulation, arithmetic, comparisons, and lit0..=lit31.
-            0x12..=0x14 | 0x16..=0x22 | 0x24..=0x27 | 0x29..=0x2e | 0x30..=0x4f => {}
+            // Stack manipulation, arithmetic, comparisons, and lit0..=lit31
+            // (excluding 0x18 DW_OP_xderef, which dereferences memory).
+            0x12..=0x14 | 0x16..=0x17 | 0x19..=0x22 | 0x24..=0x27 | 0x29..=0x2e | 0x30..=0x4f => {}
             _ => return None,
         }
         if cursor > expr.len() {

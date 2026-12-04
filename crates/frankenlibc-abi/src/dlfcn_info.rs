@@ -364,64 +364,143 @@ unsafe fn host_query(handle: *mut c_void, request: c_int, result: *mut c_void) -
 
 #[cfg(feature = "standalone")]
 struct StandaloneMainInfo {
-    map: Box<LinkMap>,
+    // Heap-pinned `UnsafeCell<LinkMap>` so C callers holding a `struct link_map *`
+    // never alias a Rust `&LinkMap` reference.
+    map: Box<UnsafeCell<LinkMap>>,
     origin: Option<CString>,
     phdr_addr: usize,
     phdr_count: usize,
+    tls_memsz: usize,
+    tls_align: usize,
+    tls_vmod: usize,
 }
 
+// SAFETY: `LinkMap` stores integer addresses and is only written once at
+// construction; C readers inspect it through the raw pointer returned by `dlinfo`.
 #[cfg(feature = "standalone")]
-static STANDALONE_MAIN_INFO: std::sync::OnceLock<Option<StandaloneMainInfo>> =
-    std::sync::OnceLock::new();
+unsafe impl Send for StandaloneMainInfo {}
+#[cfg(feature = "standalone")]
+unsafe impl Sync for StandaloneMainInfo {}
+
+#[cfg(feature = "standalone")]
+static STANDALONE_MAIN_INFO: std::sync::OnceLock<StandaloneMainInfo> = std::sync::OnceLock::new();
 
 #[cfg(feature = "standalone")]
 fn standalone_main_info() -> Option<&'static StandaloneMainInfo> {
     static MAIN_NAME: [u8; 1] = [0];
     if let Some(cached) = STANDALONE_MAIN_INFO.get() {
-        return cached.as_ref();
+        return Some(cached);
     }
     if crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
         return None;
     }
-    STANDALONE_MAIN_INFO
-        .get_or_init(|| {
-            let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
-            let objects = abi::standalone_phdr_objects();
-            let main = objects
-                .into_iter()
-                .find(|obj| obj.name == [0] && obj.source_table != 0 && !obj.phdrs.is_empty());
-            let origin = std::fs::read_link("/proc/self/exe").ok().and_then(|exe| {
-                let parent = exe.parent()?;
-                let bytes = if parent.as_os_str().is_empty() {
-                    b"/".as_slice()
-                } else {
-                    parent.as_os_str().as_bytes()
-                };
-                CString::new(bytes).ok()
-            });
-            unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
-            let main = main?;
-            let dynamic = main
-                .phdrs
-                .iter()
-                .find(|phdr| phdr.p_type == libc::PT_DYNAMIC)
-                .and_then(|phdr| main.base.checked_add(phdr.p_vaddr as usize))
-                .unwrap_or(0);
-            let map = Box::new(LinkMap {
-                l_addr: main.base,
-                l_name: MAIN_NAME.as_ptr() as usize,
-                l_ld: dynamic,
-                l_next: 0,
-                l_prev: 0,
-            });
-            Some(StandaloneMainInfo {
-                map,
-                origin,
-                phdr_addr: main.source_table,
-                phdr_count: main.phdrs.len(),
-            })
-        })
-        .as_ref()
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+    let objects = abi::standalone_phdr_objects();
+    let main = objects
+        .into_iter()
+        .find(|obj| obj.name == [0] && obj.source_table != 0 && !obj.phdrs.is_empty());
+    let origin = std::fs::read_link("/proc/self/exe").ok().and_then(|exe| {
+        let parent = exe.parent()?;
+        let bytes = if parent.as_os_str().is_empty() {
+            b"/".as_slice()
+        } else {
+            parent.as_os_str().as_bytes()
+        };
+        CString::new(bytes).ok()
+    });
+    unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+    // Never poison `STANDALONE_MAIN_INFO` with a transient `None` (e.g. EMFILE).
+    let main = main?;
+    let dynamic = main
+        .phdrs
+        .iter()
+        .find(|phdr| phdr.p_type == libc::PT_DYNAMIC)
+        .and_then(|phdr| main.base.checked_add(phdr.p_vaddr as usize))
+        .unwrap_or(0);
+    let (tls_memsz, tls_align, tls_vmod) = main
+        .phdrs
+        .iter()
+        .find(|phdr| phdr.p_type == libc::PT_TLS && phdr.p_memsz > 0)
+        .map_or((0, 1, 0), |phdr| {
+            let align = (phdr.p_align as usize).max(1);
+            (
+                phdr.p_memsz as usize,
+                align,
+                (phdr.p_vaddr as usize) % align,
+            )
+        });
+    let map = Box::new(UnsafeCell::new(LinkMap {
+        l_addr: main.base,
+        l_name: MAIN_NAME.as_ptr() as usize,
+        l_ld: dynamic,
+        l_next: 0,
+        l_prev: 0,
+    }));
+    let built = StandaloneMainInfo {
+        map,
+        origin,
+        phdr_addr: main.source_table,
+        phdr_count: main.phdrs.len(),
+        tls_memsz,
+        tls_align,
+        tls_vmod,
+    };
+    let _ = STANDALONE_MAIN_INFO.set(built);
+    STANDALONE_MAIN_INFO.get()
+}
+
+#[cfg(feature = "standalone")]
+fn standalone_main_tls_data(info: &StandaloneMainInfo) -> *mut c_void {
+    if info.tls_memsz == 0 {
+        return std::ptr::null_mut();
+    }
+    let align = info.tls_align.max(1);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let tp: usize;
+        // SAFETY: `%fs:0` holds the thread pointer on x86_64 Linux.
+        unsafe {
+            std::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, readonly, preserves_flags));
+        }
+        if tp == 0 {
+            return std::ptr::null_mut();
+        }
+        let aligned = info
+            .tls_memsz
+            .saturating_add(info.tls_vmod)
+            .saturating_add(align - 1)
+            / align
+            * align;
+        let offset = aligned.saturating_sub(info.tls_vmod);
+        tp.wrapping_sub(offset) as *mut c_void
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let tp: usize;
+        // SAFETY: `tpidr_el0` holds the thread pointer on aarch64 Linux.
+        unsafe {
+            std::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nostack, nomem, preserves_flags));
+        }
+        if tp == 0 {
+            return std::ptr::null_mut();
+        }
+        let tcb_size = 16usize;
+        // Smallest offset >= TCB_SIZE congruent to `tls_vmod` modulo `align`
+        // (ELF Variant I, matching `StaticTlsLayout::compute`).
+        let offset = if align.is_power_of_two() {
+            tcb_size.saturating_add(info.tls_vmod.wrapping_sub(tcb_size) & (align - 1))
+        } else if info.tls_vmod >= tcb_size {
+            info.tls_vmod
+        } else {
+            let rem = (tcb_size - info.tls_vmod) % align;
+            if rem == 0 {
+                tcb_size
+            } else {
+                tcb_size.saturating_add(align - rem)
+            }
+        };
+        tp.wrapping_add(offset) as *mut c_void
+    }
 }
 
 #[cfg(feature = "standalone")]
@@ -429,8 +508,7 @@ fn is_standalone_main_handle(handle: *mut c_void) -> bool {
     abi::is_main_program_handle(handle)
         || STANDALONE_MAIN_INFO
             .get()
-            .and_then(Option::as_ref)
-            .is_some_and(|info| (std::ptr::from_ref(info.map.as_ref()) as *mut c_void) == handle)
+            .is_some_and(|info| info.map.get().cast::<c_void>() == handle)
 }
 
 #[cfg(feature = "standalone")]
@@ -440,10 +518,7 @@ unsafe fn standalone_main_query(request: c_int, result: *mut c_void) -> Outcome 
         2 => {
             // RTLD_DI_LINKMAP
             let info = standalone_main_info().ok_or(ERR_QUERY)?;
-            let ptr = std::ptr::from_ref(info.map.as_ref())
-                .cast_mut()
-                .cast::<c_void>();
-            unsafe { store(result, ptr) }
+            unsafe { store(result, info.map.get().cast::<c_void>()) }
         }
         6 => {
             // RTLD_DI_ORIGIN
@@ -455,6 +530,17 @@ unsafe fn standalone_main_query(request: c_int, result: *mut c_void) -> Outcome 
             }
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), result.cast(), bytes.len()) };
             Ok(0)
+        }
+        9 => {
+            // RTLD_DI_TLS_MODID: main executable carries module ID 1 when it has PT_TLS, else 0.
+            let info = standalone_main_info().ok_or(ERR_QUERY)?;
+            let modid: usize = usize::from(info.tls_memsz > 0);
+            unsafe { store(result, modid) }
+        }
+        10 => {
+            // RTLD_DI_TLS_DATA: current thread's main-module static TLS block (or NULL if no PT_TLS).
+            let info = standalone_main_info().ok_or(ERR_QUERY)?;
+            unsafe { store(result, standalone_main_tls_data(info)) }
         }
         11 => {
             // RTLD_DI_PHDR returns the program header count on success.

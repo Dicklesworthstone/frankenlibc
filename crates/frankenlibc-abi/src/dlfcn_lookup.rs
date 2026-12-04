@@ -143,6 +143,12 @@ pub(super) fn runtime_export(name: &str, version: Option<&str>) -> Option<Option
         "__cxa_thread_atexit_impl" => {
             return Some(super::thread_exit::resolver_address(version));
         }
+        "__cxa_atexit" | "__cxa_finalize" | "__register_atfork" => {
+            return Some(super::cxa::resolver_address(name, version));
+        }
+        "exit" | "_Exit" | "_exit" | "quick_exit" => {
+            return Some(super::process_exit::resolver_address(name, version));
+        }
         _ => {}
     }
     memory::address(name, None)?;
@@ -545,8 +551,11 @@ unsafe fn host_symbol(name: &CStr, version: Option<&CStr>) -> Option<*mut c_void
 }
 
 #[cfg(feature = "standalone")]
-unsafe fn host_symbol(_name: &CStr, _version: Option<&CStr>) -> Option<*mut c_void> {
-    None
+unsafe fn host_symbol(name: &CStr, version: Option<&CStr>) -> Option<*mut c_void> {
+    if version.is_some() {
+        return None;
+    }
+    super::super::standalone_process_lookup_non_libc_symbol(name.to_bytes())
 }
 
 /// Outer None is a scope miss. Some(None) is a selected definition that could
