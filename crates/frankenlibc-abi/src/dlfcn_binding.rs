@@ -197,6 +197,27 @@ pub(super) fn select(
                 })
             });
     }
+    // Check runtime data globals BEFORE function `runtime_export` so shared
+    // symbols like `stdin`/`stdout`/`stderr`/`tzname`/`timezone`/`daylight`
+    // retain exact `size: Some(...)` metadata for `R_X86_64_SIZE*` and
+    // `R_X86_64_COPY` relocations, and enforce exact per-symbol versioning.
+    if let Some(data) = runtime_data_export_checked(name, version) {
+        return data
+            .map(|(address, size)| Definition {
+                address,
+                size: Some(size),
+                provider: None,
+                indirect: false,
+            })
+            .or_else(|| {
+                symbol.is_weak().then_some(Definition {
+                    address: 0,
+                    size: Some(0),
+                    provider: None,
+                    indirect: false,
+                })
+            });
+    }
     // A recognized runtime name owns its version decision. In particular,
     // the generic GLIBC allowlist must not resurrect malloc@GLIBC_2.34, and
     // an unsupported fmemopen version must not pick a host FILE producer.
@@ -238,22 +259,16 @@ pub(super) fn select(
             indirect: false,
         });
     }
-    if let Some((address, size)) = runtime_data_export(name, version) {
-        return Some(Definition {
-            address,
-            size: Some(size),
-            provider: None,
-            indirect: false,
-        });
-    }
     // Standalone fallback: resolve main-executable (`-rdynamic`) and already-mapped
-    // startup DSO symbols (excluding host `libc.so.6`) so ordinary `gcc -shared`
-    // plugins can call host-program callbacks and startup dependencies.
-    // Never bypass version rejection for `GLIBC_*`-versioned imports.
+    // startup DSO symbols (excluding host runtime libraries) with real ELF
+    // `DT_VERSYM`/`DT_VERDEF` checking so ordinary `gcc -shared` plugins can call
+    // host-program callbacks and startup dependencies without version bypasses.
     #[cfg(feature = "standalone")]
     if version.is_none_or(|v| !v.starts_with("GLIBC_"))
-        && let Some(address) =
-            super::super::standalone_process_lookup_non_libc_symbol(name.as_bytes())
+        && let Some(address) = super::super::standalone_process_lookup_non_libc_symbol_versioned(
+            name.as_bytes(),
+            version.map(str::as_bytes),
+        )
     {
         return Some(Definition {
             address: address as usize as u64,
@@ -270,173 +285,409 @@ pub(super) fn select(
     })
 }
 
-fn runtime_data_export(name: &str, version: Option<&str>) -> Option<(u64, u64)> {
+/// Authoritative runtime data global lookup distinguishing an unknown name
+/// (`None`) from a known global with an unsupported version (`Some(None)`).
+pub(super) fn runtime_data_export_checked(
+    name: &str,
+    version: Option<&str>,
+) -> Option<Option<(u64, u64)>> {
     let baseline = if cfg!(target_arch = "aarch64") {
         "GLIBC_2.17"
     } else {
         "GLIBC_2.2.5"
     };
-    let version_ok = match name {
-        "__libc_single_threaded" => version.is_none_or(|v| v == "GLIBC_2.32"),
-        "__signgam" => version.is_none_or(|v| v == "GLIBC_2.23"),
-        "__stack_chk_guard" => version
-            .is_none_or(|v| v == baseline || (cfg!(target_arch = "x86_64") && v == "GLIBC_2.10")),
-        "sys_siglist" | "_sys_siglist" => version
-            .is_none_or(|v| v == baseline || (cfg!(target_arch = "x86_64") && v == "GLIBC_2.3.3")),
-        _ => version.is_none_or(|v| v == baseline),
-    };
-    if !version_ok {
-        return None;
-    }
+    // Compat-only symbols (no default `@@` version in glibc 2.32+): require an
+    // explicit matching version tag and reject unversioned `dlsym` (`None`).
     match name {
-        "__libc_single_threaded" => Some((
+        "sys_siglist" | "_sys_siglist" => {
+            let addr = if name == "sys_siglist" {
+                core::ptr::addr_of!(crate::string_abi::sys_siglist) as usize as u64
+            } else {
+                core::ptr::addr_of!(crate::string_abi::_sys_siglist) as usize as u64
+            };
+            let max_size = core::mem::size_of_val(&crate::string_abi::sys_siglist) as u64;
+            let resolved = if cfg!(target_arch = "aarch64") {
+                (version == Some(baseline)).then_some((addr, max_size))
+            } else {
+                match version {
+                    Some("GLIBC_2.2.5") => Some((addr, 512u64.min(max_size))),
+                    Some("GLIBC_2.3.3") => Some((addr, 520u64.min(max_size))),
+                    _ => None,
+                }
+            };
+            return Some(resolved);
+        }
+        "sys_sigabbrev" => {
+            let addr =
+                core::ptr::addr_of!(crate::glibc_internal_abi::sys_sigabbrev) as usize as u64;
+            let size = core::mem::size_of::<[*const c_char; 32]>() as u64;
+            let ok = if cfg!(target_arch = "aarch64") {
+                version == Some(baseline)
+            } else {
+                matches!(version, Some("GLIBC_2.2.5") | Some("GLIBC_2.3.3"))
+            };
+            return Some(ok.then_some((addr, size)));
+        }
+        "sys_nerr" | "_sys_nerr" => {
+            let addr = if name == "sys_nerr" {
+                core::ptr::addr_of!(crate::glibc_internal_abi::sys_nerr) as usize as u64
+            } else {
+                core::ptr::addr_of!(crate::glibc_internal_abi::_sys_nerr) as usize as u64
+            };
+            let ok = if cfg!(target_arch = "aarch64") {
+                version == Some(baseline)
+            } else {
+                matches!(
+                    version,
+                    Some("GLIBC_2.2.5") | Some("GLIBC_2.3") | Some("GLIBC_2.4") | Some("GLIBC_2.12")
+                )
+            };
+            return Some(ok.then_some((addr, core::mem::size_of::<c_int>() as u64)));
+        }
+        "_res" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::_res) as usize as u64;
+            return Some((version == Some(baseline)).then_some((addr, 568)));
+        }
+        "loc1" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::loc1) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_char>() as u64)),
+            );
+        }
+        "loc2" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::loc2) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_char>() as u64)),
+            );
+        }
+        "locs" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::locs) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_char>() as u64)),
+            );
+        }
+        "_obstack" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::_obstack) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_void>() as u64)),
+            );
+        }
+        "_null_auth" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::_null_auth) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<[u64; 3]>() as u64)),
+            );
+        }
+        "rpc_createerr" => {
+            let addr =
+                core::ptr::addr_of!(crate::glibc_internal_abi::rpc_createerr) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<[u64; 4]>() as u64)),
+            );
+        }
+        "svc_fdset" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::svc_fdset) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<libc::fd_set>() as u64)),
+            );
+        }
+        "svc_pollfd" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::svc_pollfd) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_void>() as u64)),
+            );
+        }
+        "svc_max_pollfd" => {
+            let addr =
+                core::ptr::addr_of!(crate::glibc_internal_abi::svc_max_pollfd) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<c_int>() as u64)),
+            );
+        }
+        _ => {}
+    }
+
+    let (addr, size, expected_version) = match name {
+        "__libc_single_threaded" => (
             core::ptr::addr_of!(crate::glibc_internal_abi::__libc_single_threaded) as usize as u64,
             core::mem::size_of::<u8>() as u64,
-        )),
-        "__stack_chk_guard" => Some((
+            "GLIBC_2.32",
+        ),
+        #[cfg(target_arch = "aarch64")]
+        "__stack_chk_guard" => (
             core::ptr::addr_of!(crate::unistd_abi::__stack_chk_guard) as usize as u64,
             core::mem::size_of::<usize>() as u64,
-        )),
-        "in6addr_any" => Some((
-            core::ptr::addr_of!(crate::glibc_internal_abi::in6addr_any) as usize as u64,
-            16,
-        )),
-        "in6addr_loopback" => Some((
-            core::ptr::addr_of!(crate::glibc_internal_abi::in6addr_loopback) as usize as u64,
-            16,
-        )),
-        "__progname" => Some((
-            core::ptr::addr_of!(crate::startup_abi::__progname) as usize as u64,
-            core::mem::size_of::<*mut c_char>() as u64,
-        )),
-        "__progname_full" => Some((
-            core::ptr::addr_of!(crate::glibc_internal_abi::__progname_full) as usize as u64,
-            core::mem::size_of::<*const c_char>() as u64,
-        )),
-        "stdin" => Some((
-            core::ptr::addr_of!(crate::stdio_abi::stdin) as usize as u64,
-            core::mem::size_of::<*mut c_void>() as u64,
-        )),
-        "stdout" => Some((
-            core::ptr::addr_of!(crate::stdio_abi::stdout) as usize as u64,
-            core::mem::size_of::<*mut c_void>() as u64,
-        )),
-        "stderr" => Some((
-            core::ptr::addr_of!(crate::stdio_abi::stderr) as usize as u64,
-            core::mem::size_of::<*mut c_void>() as u64,
-        )),
-        "_IO_2_1_stdin_" => Some((
-            core::ptr::addr_of!(crate::io_internal_abi::_IO_2_1_stdin_) as usize as u64,
-            core::mem::size_of::<crate::io_internal_abi::GlibcIoFilePlus>() as u64,
-        )),
-        "_IO_2_1_stdout_" => Some((
-            core::ptr::addr_of!(crate::io_internal_abi::_IO_2_1_stdout_) as usize as u64,
-            core::mem::size_of::<crate::io_internal_abi::GlibcIoFilePlus>() as u64,
-        )),
-        "_IO_2_1_stderr_" => Some((
-            core::ptr::addr_of!(crate::io_internal_abi::_IO_2_1_stderr_) as usize as u64,
-            core::mem::size_of::<crate::io_internal_abi::GlibcIoFilePlus>() as u64,
-        )),
-        "environ" | "_environ" | "__environ" => Some((
-            core::ptr::addr_of!(crate::glibc_internal_abi::environ) as usize as u64,
-            core::mem::size_of::<*mut *mut c_char>() as u64,
-        )),
-        "optarg" => Some((
-            core::ptr::addr_of!(crate::glibc_internal_abi::optarg) as usize as u64,
-            core::mem::size_of::<*mut c_char>() as u64,
-        )),
-        "optind" => Some((
-            core::ptr::addr_of!(crate::glibc_internal_abi::optind) as usize as u64,
-            core::mem::size_of::<c_int>() as u64,
-        )),
-        "opterr" => Some((
-            core::ptr::addr_of!(crate::glibc_internal_abi::opterr) as usize as u64,
-            core::mem::size_of::<c_int>() as u64,
-        )),
-        "optopt" => Some((
-            core::ptr::addr_of!(crate::glibc_internal_abi::optopt) as usize as u64,
-            core::mem::size_of::<c_int>() as u64,
-        )),
-        "timezone" => Some((
-            core::ptr::addr_of!(crate::glibc_internal_abi::timezone) as usize as u64,
-            core::mem::size_of::<c_long>() as u64,
-        )),
-        "__timezone" => Some((
-            core::ptr::addr_of!(crate::glibc_internal_abi::__timezone) as usize as u64,
-            core::mem::size_of::<c_long>() as u64,
-        )),
-        "daylight" => Some((
-            core::ptr::addr_of!(crate::glibc_internal_abi::daylight) as usize as u64,
-            core::mem::size_of::<c_int>() as u64,
-        )),
-        "__daylight" => Some((
-            core::ptr::addr_of!(crate::glibc_internal_abi::__daylight) as usize as u64,
-            core::mem::size_of::<c_int>() as u64,
-        )),
-        "tzname" => Some((
-            core::ptr::addr_of!(crate::glibc_internal_abi::tzname) as usize as u64,
-            core::mem::size_of::<[*mut c_char; 2]>() as u64,
-        )),
-        "__tzname" => Some((
-            core::ptr::addr_of!(crate::glibc_internal_abi::__tzname) as usize as u64,
-            core::mem::size_of::<[*mut c_char; 2]>() as u64,
-        )),
-        "signgam" => Some((
-            core::ptr::addr_of!(crate::math_abi::signgam) as usize as u64,
-            core::mem::size_of::<c_int>() as u64,
-        )),
-        "__signgam" => Some((
+            "GLIBC_2.17",
+        ),
+        "__signgam" => (
             core::ptr::addr_of!(crate::math_abi::__signgam) as usize as u64,
             core::mem::size_of::<c_int>() as u64,
-        )),
-        "error_message_count" => Some((
+            "GLIBC_2.23",
+        ),
+        "__abort_msg" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__abort_msg) as usize as u64,
+            core::mem::size_of::<*mut c_char>() as u64,
+            "GLIBC_PRIVATE",
+        ),
+        "in6addr_any" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::in6addr_any) as usize as u64,
+            16,
+            baseline,
+        ),
+        "in6addr_loopback" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::in6addr_loopback) as usize as u64,
+            16,
+            baseline,
+        ),
+        "__progname" => (
+            core::ptr::addr_of!(crate::startup_abi::__progname) as usize as u64,
+            core::mem::size_of::<*mut c_char>() as u64,
+            baseline,
+        ),
+        "__progname_full" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__progname_full) as usize as u64,
+            core::mem::size_of::<*const c_char>() as u64,
+            baseline,
+        ),
+        "stdin" => (
+            core::ptr::addr_of!(crate::stdio_abi::stdin) as usize as u64,
+            core::mem::size_of::<*mut c_void>() as u64,
+            baseline,
+        ),
+        "stdout" => (
+            core::ptr::addr_of!(crate::stdio_abi::stdout) as usize as u64,
+            core::mem::size_of::<*mut c_void>() as u64,
+            baseline,
+        ),
+        "stderr" => (
+            core::ptr::addr_of!(crate::stdio_abi::stderr) as usize as u64,
+            core::mem::size_of::<*mut c_void>() as u64,
+            baseline,
+        ),
+        "_IO_2_1_stdin_" => (
+            core::ptr::addr_of!(crate::io_internal_abi::_IO_2_1_stdin_) as usize as u64,
+            core::mem::size_of::<crate::io_internal_abi::GlibcIoFilePlus>() as u64,
+            baseline,
+        ),
+        "_IO_2_1_stdout_" => (
+            core::ptr::addr_of!(crate::io_internal_abi::_IO_2_1_stdout_) as usize as u64,
+            core::mem::size_of::<crate::io_internal_abi::GlibcIoFilePlus>() as u64,
+            baseline,
+        ),
+        "_IO_2_1_stderr_" => (
+            core::ptr::addr_of!(crate::io_internal_abi::_IO_2_1_stderr_) as usize as u64,
+            core::mem::size_of::<crate::io_internal_abi::GlibcIoFilePlus>() as u64,
+            baseline,
+        ),
+        "_IO_list_all" => (
+            core::ptr::addr_of!(crate::io_internal_abi::_IO_list_all) as usize as u64,
+            core::mem::size_of::<*mut c_void>() as u64,
+            baseline,
+        ),
+        "_IO_file_jumps" => (
+            core::ptr::addr_of!(crate::io_internal_abi::_IO_file_jumps) as usize as u64,
+            core::mem::size_of::<crate::io_internal_abi::_IO_jump_t>() as u64,
+            baseline,
+        ),
+        "_IO_wfile_jumps" => (
+            core::ptr::addr_of!(crate::io_internal_abi::_IO_wfile_jumps) as usize as u64,
+            core::mem::size_of::<crate::io_internal_abi::_IO_jump_t>() as u64,
+            baseline,
+        ),
+        "environ" | "_environ" | "__environ" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::environ) as usize as u64,
+            core::mem::size_of::<*mut *mut c_char>() as u64,
+            baseline,
+        ),
+        "optarg" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::optarg) as usize as u64,
+            core::mem::size_of::<*mut c_char>() as u64,
+            baseline,
+        ),
+        "optind" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::optind) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            baseline,
+        ),
+        "opterr" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::opterr) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            baseline,
+        ),
+        "optopt" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::optopt) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            baseline,
+        ),
+        "timezone" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::timezone) as usize as u64,
+            core::mem::size_of::<c_long>() as u64,
+            baseline,
+        ),
+        "__timezone" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__timezone) as usize as u64,
+            core::mem::size_of::<c_long>() as u64,
+            baseline,
+        ),
+        "daylight" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::daylight) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            baseline,
+        ),
+        "__daylight" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__daylight) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            baseline,
+        ),
+        "tzname" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::tzname) as usize as u64,
+            core::mem::size_of::<[*mut c_char; 2]>() as u64,
+            baseline,
+        ),
+        "__tzname" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__tzname) as usize as u64,
+            core::mem::size_of::<[*mut c_char; 2]>() as u64,
+            baseline,
+        ),
+        "signgam" => (
+            core::ptr::addr_of!(crate::math_abi::signgam) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            baseline,
+        ),
+        "error_message_count" => (
             core::ptr::addr_of!(crate::stdlib_abi::error_message_count) as usize as u64,
             core::mem::size_of::<u32>() as u64,
-        )),
-        "error_one_per_line" => Some((
+            baseline,
+        ),
+        "error_one_per_line" => (
             core::ptr::addr_of!(crate::glibc_internal_abi::error_one_per_line) as usize as u64,
             core::mem::size_of::<c_int>() as u64,
-        )),
-        "error_print_progname" => Some((
+            baseline,
+        ),
+        "error_print_progname" => (
             core::ptr::addr_of!(crate::glibc_internal_abi::error_print_progname) as usize as u64,
             core::mem::size_of::<*mut c_void>() as u64,
-        )),
-        "argp_err_exit_status" => Some((
+            baseline,
+        ),
+        "argp_err_exit_status" => (
             core::ptr::addr_of!(crate::glibc_internal_abi::argp_err_exit_status) as usize as u64,
             core::mem::size_of::<c_int>() as u64,
-        )),
-        "argp_program_bug_address" => Some((
+            baseline,
+        ),
+        "argp_program_bug_address" => (
             core::ptr::addr_of!(crate::glibc_internal_abi::argp_program_bug_address) as usize
                 as u64,
             core::mem::size_of::<*const c_char>() as u64,
-        )),
-        "argp_program_version" => Some((
+            baseline,
+        ),
+        "argp_program_version" => (
             core::ptr::addr_of!(crate::glibc_internal_abi::argp_program_version) as usize as u64,
             core::mem::size_of::<*const c_char>() as u64,
-        )),
-        "argp_program_version_hook" => Some((
+            baseline,
+        ),
+        "argp_program_version_hook" => (
             core::ptr::addr_of!(crate::glibc_internal_abi::argp_program_version_hook) as usize
                 as u64,
             core::mem::size_of::<*mut c_void>() as u64,
-        )),
-        "sys_siglist" => Some((
-            core::ptr::addr_of!(crate::string_abi::sys_siglist) as usize as u64,
-            core::mem::size_of_val(&crate::string_abi::sys_siglist) as u64,
-        )),
-        "_sys_siglist" => Some((
-            core::ptr::addr_of!(crate::string_abi::_sys_siglist) as usize as u64,
-            core::mem::size_of_val(&crate::string_abi::_sys_siglist) as u64,
-        )),
-        "program_invocation_name" => Some((
+            baseline,
+        ),
+        "program_invocation_name" => (
             core::ptr::addr_of!(crate::startup_abi::program_invocation_name) as usize as u64,
             core::mem::size_of::<*mut c_char>() as u64,
-        )),
-        "program_invocation_short_name" => Some((
+            baseline,
+        ),
+        "program_invocation_short_name" => (
             core::ptr::addr_of!(crate::startup_abi::program_invocation_short_name) as usize as u64,
             core::mem::size_of::<*mut c_char>() as u64,
-        )),
-        _ => None,
-    }
+            baseline,
+        ),
+        "_res_hconf" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::_res_hconf) as usize as u64,
+            core::mem::size_of::<[u8; 48]>() as u64,
+            baseline,
+        ),
+        "getdate_err" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::getdate_err) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            baseline,
+        ),
+        "re_syntax_options" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::re_syntax_options) as usize as u64,
+            core::mem::size_of::<libc::c_ulong>() as u64,
+            baseline,
+        ),
+        "re_max_failures" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::re_max_failures) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            baseline,
+        ),
+        "obstack_alloc_failed_handler" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::obstack_alloc_failed_handler) as usize
+                as u64,
+            core::mem::size_of::<*mut c_void>() as u64,
+            baseline,
+        ),
+        "obstack_exit_failure" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::obstack_exit_failure) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            baseline,
+        ),
+        "h_errlist" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::h_errlist) as usize as u64,
+            core::mem::size_of::<[*mut c_char; 5]>() as u64,
+            baseline,
+        ),
+        "h_nerr" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::h_nerr) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            baseline,
+        ),
+        "_libc_intl_domainname" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::_libc_intl_domainname) as usize as u64,
+            core::mem::size_of_val(&crate::glibc_internal_abi::_libc_intl_domainname) as u64,
+            baseline,
+        ),
+        "_nl_default_dirname" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::_nl_default_dirname) as usize as u64,
+            core::mem::size_of::<[u8; 24]>() as u64,
+            baseline,
+        ),
+        "_nl_domain_bindings" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::_nl_domain_bindings) as usize as u64,
+            core::mem::size_of::<*mut c_void>() as u64,
+            baseline,
+        ),
+        "_nl_msg_cat_cntr" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::_nl_msg_cat_cntr) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            baseline,
+        ),
+        "__curbrk" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__curbrk) as usize as u64,
+            core::mem::size_of::<*mut c_void>() as u64,
+            baseline,
+        ),
+        "__fpu_control" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__fpu_control) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            baseline,
+        ),
+        _ => return None,
+    };
+    Some(
+        version
+            .is_none_or(|v| v == expected_version)
+            .then_some((addr, size)),
+    )
 }
 
 /// Resolve the source provider for an `R_X86_64_COPY` relocation.
@@ -482,7 +733,7 @@ fn select_copy_source(
             });
         }
     }
-    if let Some((address, size)) = runtime_data_export(name, version) {
+    if let Some(Some((address, size))) = runtime_data_export_checked(name, version) {
         return Some(Definition {
             address,
             size: Some(size),

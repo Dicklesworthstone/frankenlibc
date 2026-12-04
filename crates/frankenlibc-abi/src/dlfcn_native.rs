@@ -74,6 +74,15 @@ pub(super) fn runtime_export(name: &str, version: Option<&str>) -> Option<Option
     lookup::runtime_export(name, version)
 }
 
+#[cfg(feature = "standalone")]
+pub(super) unsafe fn resolve_native_caller_next(
+    caller: usize,
+    name: *const c_char,
+    version: Option<*const c_char>,
+) -> Option<Option<*mut c_void>> {
+    unsafe { lookup::native_caller_next(caller, name, version) }
+}
+
 #[path = "dlfcn_open.rs"]
 mod open;
 
@@ -93,6 +102,8 @@ mod process_exit;
 mod introspection;
 pub(crate) use introspection::query as query_object_info;
 pub(super) use introspection::resolver_address as info_resolver_address;
+#[cfg(feature = "standalone")]
+pub(super) use introspection::standalone_main_tls_info;
 
 #[path = "dlfcn_find_object.rs"]
 mod find_object;
@@ -1315,8 +1326,22 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
                 return None;
             }
             #[cfg(feature = "standalone")]
-            if super::standalone_phdr_has_soname(&requirement.library) {
-                continue;
+            {
+                let required_versions: Vec<&str> = requirement
+                    .versions
+                    .iter()
+                    .filter(|req| !req.weak)
+                    .map(|req| req.name.as_str())
+                    .collect();
+                if let Some(satisfied) = super::standalone_phdr_satisfies_verneed(
+                    &requirement.library,
+                    &required_versions,
+                ) {
+                    if satisfied {
+                        continue;
+                    }
+                    return None;
+                }
             }
             let provider_id = dso
                 .needed_by_name

@@ -12,9 +12,7 @@
 //! use the existing snapshot-pinned dl_iterate_phdr API for that purpose.
 
 use std::cell::UnsafeCell;
-#[cfg(not(feature = "standalone"))]
-use std::ffi::c_char;
-use std::ffi::{CStr, CString, c_int, c_long, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -364,10 +362,8 @@ unsafe fn host_query(handle: *mut c_void, request: c_int, result: *mut c_void) -
 
 #[cfg(feature = "standalone")]
 struct StandaloneMainInfo {
-    // Heap-pinned `UnsafeCell<LinkMap>` so C callers holding a `struct link_map *`
-    // never alias a Rust `&LinkMap` reference.
-    map: Box<UnsafeCell<LinkMap>>,
-    origin: Option<CString>,
+    /// Canonical pinned `link_map *` shared with `dladdr1` and `_dl_find_object`.
+    map_ptr: usize,
     phdr_addr: usize,
     phdr_count: usize,
     tls_memsz: usize,
@@ -375,15 +371,35 @@ struct StandaloneMainInfo {
     tls_vmod: usize,
 }
 
-// SAFETY: `LinkMap` stores integer addresses and is only written once at
-// construction; C readers inspect it through the raw pointer returned by `dlinfo`.
-#[cfg(feature = "standalone")]
-unsafe impl Send for StandaloneMainInfo {}
-#[cfg(feature = "standalone")]
-unsafe impl Sync for StandaloneMainInfo {}
-
 #[cfg(feature = "standalone")]
 static STANDALONE_MAIN_INFO: std::sync::OnceLock<StandaloneMainInfo> = std::sync::OnceLock::new();
+
+#[cfg(feature = "standalone")]
+static STANDALONE_MAIN_ORIGIN: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
+
+#[cfg(feature = "standalone")]
+fn standalone_main_origin() -> Option<&'static CString> {
+    if let Some(cached) = STANDALONE_MAIN_ORIGIN.get() {
+        return Some(cached);
+    }
+    if crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
+        return None;
+    }
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+    let origin = std::fs::read_link("/proc/self/exe").ok().and_then(|exe| {
+        let parent = exe.parent()?;
+        let bytes = if parent.as_os_str().is_empty() {
+            b"/".as_slice()
+        } else {
+            parent.as_os_str().as_bytes()
+        };
+        CString::new(bytes).ok()
+    });
+    unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+    let origin = origin?;
+    let _ = STANDALONE_MAIN_ORIGIN.set(origin);
+    STANDALONE_MAIN_ORIGIN.get()
+}
 
 #[cfg(feature = "standalone")]
 fn standalone_main_info() -> Option<&'static StandaloneMainInfo> {
@@ -396,18 +412,10 @@ fn standalone_main_info() -> Option<&'static StandaloneMainInfo> {
     }
     let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
     let objects = abi::standalone_phdr_objects();
+    abi::standalone_refresh_link_map_chain(&objects);
     let main = objects
         .into_iter()
         .find(|obj| obj.name == [0] && obj.source_table != 0 && !obj.phdrs.is_empty());
-    let origin = std::fs::read_link("/proc/self/exe").ok().and_then(|exe| {
-        let parent = exe.parent()?;
-        let bytes = if parent.as_os_str().is_empty() {
-            b"/".as_slice()
-        } else {
-            parent.as_os_str().as_bytes()
-        };
-        CString::new(bytes).ok()
-    });
     unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
     // Never poison `STANDALONE_MAIN_INFO` with a transient `None` (e.g. EMFILE).
     let main = main?;
@@ -429,16 +437,16 @@ fn standalone_main_info() -> Option<&'static StandaloneMainInfo> {
                 (phdr.p_vaddr as usize) % align,
             )
         });
-    let map = Box::new(UnsafeCell::new(LinkMap {
-        l_addr: main.base,
-        l_name: MAIN_NAME.as_ptr() as usize,
-        l_ld: dynamic,
-        l_next: 0,
-        l_prev: 0,
-    }));
+    let map_ptr = abi::intern_standalone_link_map(
+        main.base,
+        MAIN_NAME.as_ptr().cast::<c_char>(),
+        dynamic,
+    ) as usize;
+    if map_ptr == 0 {
+        return None;
+    }
     let built = StandaloneMainInfo {
-        map,
-        origin,
+        map_ptr,
         phdr_addr: main.source_table,
         phdr_count: main.phdrs.len(),
         tls_memsz,
@@ -447,6 +455,15 @@ fn standalone_main_info() -> Option<&'static StandaloneMainInfo> {
     };
     let _ = STANDALONE_MAIN_INFO.set(built);
     STANDALONE_MAIN_INFO.get()
+}
+
+#[cfg(feature = "standalone")]
+pub(super) fn standalone_main_tls_info() -> Option<(usize, *mut c_void)> {
+    let info = standalone_main_info()?;
+    if info.tls_memsz == 0 {
+        return Some((0, std::ptr::null_mut()));
+    }
+    Some((1, standalone_main_tls_data(info)))
 }
 
 #[cfg(feature = "standalone")]
@@ -506,9 +523,7 @@ fn standalone_main_tls_data(info: &StandaloneMainInfo) -> *mut c_void {
 #[cfg(feature = "standalone")]
 fn is_standalone_main_handle(handle: *mut c_void) -> bool {
     abi::is_main_program_handle(handle)
-        || STANDALONE_MAIN_INFO
-            .get()
-            .is_some_and(|info| info.map.get().cast::<c_void>() == handle)
+        || standalone_main_info().is_some_and(|info| info.map_ptr == handle as usize)
 }
 
 #[cfg(feature = "standalone")]
@@ -518,12 +533,11 @@ unsafe fn standalone_main_query(request: c_int, result: *mut c_void) -> Outcome 
         2 => {
             // RTLD_DI_LINKMAP
             let info = standalone_main_info().ok_or(ERR_QUERY)?;
-            unsafe { store(result, info.map.get().cast::<c_void>()) }
+            unsafe { store(result, info.map_ptr as *mut c_void) }
         }
         6 => {
             // RTLD_DI_ORIGIN
-            let info = standalone_main_info().ok_or(ERR_QUERY)?;
-            let origin = info.origin.as_ref().ok_or(ERR_QUERY)?;
+            let origin = standalone_main_origin().ok_or(ERR_QUERY)?;
             let bytes = origin.as_bytes_with_nul();
             if !output_fits(result, bytes.len()) {
                 return Err(ERR_OUTPUT);

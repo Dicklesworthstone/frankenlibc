@@ -149,7 +149,44 @@ pub(super) fn runtime_export(name: &str, version: Option<&str>) -> Option<Option
         "exit" | "_Exit" | "_exit" | "quick_exit" => {
             return Some(super::process_exit::resolver_address(name, version));
         }
+        "dlinfo" | "dladdr1" => {
+            return Some(super::introspection::resolver_address(name, version));
+        }
+        "dlclose" | "dlerror" | "dladdr" | "dl_iterate_phdr" | "dlmopen" => {
+            let baseline = if cfg!(target_arch = "aarch64") {
+                "GLIBC_2.17"
+            } else {
+                "GLIBC_2.2.5"
+            };
+            let dlmopen_compat = if cfg!(target_arch = "aarch64") {
+                "GLIBC_2.17"
+            } else {
+                "GLIBC_2.3.4"
+            };
+            let resolved = match name {
+                "dlclose" => version
+                    .is_none_or(|v| v == baseline || v == "GLIBC_2.34")
+                    .then_some(abi::dlclose as *const () as usize as u64),
+                "dlerror" => version
+                    .is_none_or(|v| v == baseline || v == "GLIBC_2.34")
+                    .then_some(abi::dlerror as *const () as usize as u64),
+                "dladdr" => version
+                    .is_none_or(|v| v == baseline || v == "GLIBC_2.34")
+                    .then_some(abi::dladdr as *const () as usize as u64),
+                "dl_iterate_phdr" => version
+                    .is_none_or(|v| v == baseline)
+                    .then_some(abi::dl_iterate_phdr as *const () as usize as u64),
+                "dlmopen" => version
+                    .is_none_or(|v| v == dlmopen_compat || v == "GLIBC_2.34")
+                    .then_some(crate::glibc_internal_abi::dlmopen as *const () as usize as u64),
+                _ => None,
+            };
+            return Some(resolved);
+        }
         _ => {}
+    }
+    if let Some(data) = super::binding::runtime_data_export_checked(name, version) {
+        return Some(data.map(|(address, _)| address));
     }
     memory::address(name, None)?;
     Some(memory::address(name, version))
@@ -241,6 +278,23 @@ pub(super) fn caller_id(dsos: &[NativeDso], return_pc: usize) -> Option<usize> {
         .map(|dso| dso.id)
 }
 
+/// If `caller` belongs to a natively `dlopen`'d DSO, resolve `RTLD_NEXT` in
+/// that DSO's native `next_order` scope (`Some(result)`). Returns `None` when
+/// `caller` is not in any native DSO.
+#[cfg(feature = "standalone")]
+pub(super) unsafe fn native_caller_next(
+    caller: usize,
+    name: *const c_char,
+    version: Option<*const c_char>,
+) -> Option<Option<*mut c_void>> {
+    if ifunc::active() {
+        return None;
+    }
+    let _operation = OPERATIONS.lock();
+    let id = registry().lock().ok().and_then(|dsos| caller_id(&dsos, caller))?;
+    Some(unsafe { validated_lookup(id, name, version, Request::Next) })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Request {
     Default,
@@ -258,7 +312,7 @@ unsafe fn dispatch(
     let request = match handle as usize {
         core::RTLD_DEFAULT => Request::Default,
         core::RTLD_NEXT => Request::Next,
-        _ => return unsafe { forward(handle, name, version) },
+        _ => return unsafe { forward(handle, name, version, caller) },
     };
     // A pending IFUNC's caller has not been published yet. Check reentry
     // BEFORE caller identification, or that absence would send a native PC to
@@ -279,7 +333,7 @@ unsafe fn dispatch(
             abi::set_dlerror(core::ERR_SYMBOL_NOT_FOUND);
             return std::ptr::null_mut();
         }
-        return unsafe { forward(handle, name, version) };
+        return unsafe { forward(handle, name, version, caller) };
     };
     let (_, decision) =
         runtime_policy::decide(ApiFamily::Loader, handle as usize, 0, false, true, 0);
@@ -305,10 +359,22 @@ unsafe fn forward(
     handle: *mut c_void,
     name: *const c_char,
     version: Option<*const c_char>,
+    caller: usize,
 ) -> *mut c_void {
-    match version {
-        Some(version) => unsafe { abi::dlvsym(handle, name, version) },
-        None => unsafe { abi::dlsym(handle, name) },
+    #[cfg(feature = "standalone")]
+    {
+        match version {
+            Some(version) => unsafe { abi::dlvsym_with_caller(handle, name, version, caller) },
+            None => unsafe { abi::dlsym_with_caller(handle, name, caller) },
+        }
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        let _ = caller;
+        match version {
+            Some(version) => unsafe { abi::dlvsym(handle, name, version) },
+            None => unsafe { abi::dlsym(handle, name) },
+        }
     }
 }
 
@@ -552,10 +618,10 @@ unsafe fn host_symbol(name: &CStr, version: Option<&CStr>) -> Option<*mut c_void
 
 #[cfg(feature = "standalone")]
 unsafe fn host_symbol(name: &CStr, version: Option<&CStr>) -> Option<*mut c_void> {
-    if version.is_some() {
-        return None;
-    }
-    super::super::standalone_process_lookup_non_libc_symbol(name.to_bytes())
+    super::super::standalone_process_lookup_non_libc_symbol_versioned(
+        name.to_bytes(),
+        version.map(CStr::to_bytes),
+    )
 }
 
 /// Outer None is a scope miss. Some(None) is a selected definition that could
