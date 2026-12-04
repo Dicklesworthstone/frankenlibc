@@ -6,8 +6,8 @@
 //! this table.
 
 use crate::{
-    glibc_internal_abi as internal, poll_abi as poll, signal_abi as signal, time_abi as time,
-    unistd_abi as unistd,
+    glibc_internal_abi as internal, poll_abi as poll, signal_abi as signal, stdlib_abi as stdlib,
+    time_abi as time, unistd_abi as unistd,
 };
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
@@ -28,9 +28,10 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "epoll_create1" => "GLIBC_2.9",
         "eventfd" => "GLIBC_2.7",
         "timerfd_create" | "timerfd_settime" | "timerfd_gettime" => "GLIBC_2.8",
+        "epoll_pwait2" => "GLIBC_2.35",
         _ => return None,
     };
-    let supported = if cfg!(target_arch = "aarch64") {
+    let supported = if cfg!(target_arch = "aarch64") && introduced != "GLIBC_2.35" {
         "GLIBC_2.17"
     } else {
         introduced
@@ -50,6 +51,7 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "epoll_ctl" => poll::epoll_ctl as *const (),
         "epoll_wait" => poll::epoll_wait as *const (),
         "epoll_pwait" => poll::epoll_pwait as *const (),
+        "epoll_pwait2" => unistd::epoll_pwait2 as *const (),
         "eventfd" => poll::eventfd as *const (),
         "timerfd_create" => poll::timerfd_create as *const (),
         "timerfd_settime" => poll::timerfd_settime as *const (),
@@ -164,25 +166,60 @@ fn signal_address(name: &str, version: Option<&str>) -> Option<u64> {
 }
 
 fn clock_address(name: &str, version: Option<&str>) -> Option<u64> {
-    let (function, moved_from_librt) = match name {
-        "clock_gettime" => (time::clock_gettime as *const (), true),
-        "clock_getres" => (time::clock_getres as *const (), true),
-        "gettimeofday" => (time::gettimeofday as *const (), false),
-        "time" => (time::time as *const (), false),
-        "clock" => (time::clock as *const (), false),
-        _ => return None,
-    };
     let baseline = if cfg!(target_arch = "aarch64") {
         "GLIBC_2.17"
     } else {
         "GLIBC_2.2.5"
     };
-    // On x86-64 the clock query functions have the old librt ABI as well as
-    // their libc GLIBC_2.17 entry. Ordinary wall/CPU-time APIs did not acquire
-    // this additional version, nor did these queries acquire GLIBC_2.34.
-    if version.is_some_and(|requested| {
-        requested != baseline && !(moved_from_librt && requested == "GLIBC_2.17")
-    }) {
+    let (function, primary, secondary) = match name {
+        "clock_gettime" => (
+            time::clock_gettime as *const (),
+            baseline,
+            Some("GLIBC_2.17"),
+        ),
+        "clock_getres" => (
+            time::clock_getres as *const (),
+            baseline,
+            Some("GLIBC_2.17"),
+        ),
+        "clock_settime" => (
+            time::clock_settime as *const (),
+            baseline,
+            Some("GLIBC_2.17"),
+        ),
+        "clock_nanosleep" => (
+            time::clock_nanosleep as *const (),
+            baseline,
+            Some("GLIBC_2.17"),
+        ),
+        "clock_getcpuclockid" => (
+            unistd::clock_getcpuclockid as *const (),
+            baseline,
+            Some("GLIBC_2.17"),
+        ),
+        "timespec_get" => (
+            time::timespec_get as *const (),
+            if cfg!(target_arch = "aarch64") {
+                baseline
+            } else {
+                "GLIBC_2.16"
+            },
+            None,
+        ),
+        "timespec_getres" => (time::timespec_getres as *const (), "GLIBC_2.34", None),
+        "gettimeofday" => (time::gettimeofday as *const (), baseline, None),
+        "time" => (time::time as *const (), baseline, None),
+        "clock" => (time::clock as *const (), baseline, None),
+        "sleep" => (unistd::sleep as *const (), baseline, None),
+        "usleep" => (unistd::usleep as *const (), baseline, None),
+        "alarm" => (unistd::alarm as *const (), baseline, None),
+        "ualarm" => (stdlib::ualarm as *const (), baseline, None),
+        "getitimer" => (unistd::getitimer as *const (), baseline, None),
+        "setitimer" => (unistd::setitimer as *const (), baseline, None),
+        "times" => (internal::times as *const (), baseline, None),
+        _ => return None,
+    };
+    if version.is_some_and(|requested| requested != primary && Some(requested) != secondary) {
         return None;
     }
     Some(function as usize as u64)

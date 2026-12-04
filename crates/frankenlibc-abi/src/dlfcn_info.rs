@@ -437,11 +437,9 @@ fn standalone_main_info() -> Option<&'static StandaloneMainInfo> {
                 (phdr.p_vaddr as usize) % align,
             )
         });
-    let map_ptr = abi::intern_standalone_link_map(
-        main.base,
-        MAIN_NAME.as_ptr().cast::<c_char>(),
-        dynamic,
-    ) as usize;
+    let map_ptr =
+        abi::intern_standalone_link_map(main.base, MAIN_NAME.as_ptr().cast::<c_char>(), dynamic)
+            as usize;
     if map_ptr == 0 {
         return None;
     }

@@ -6,8 +6,9 @@
 //! This table is consumed by both relocation and caller-relative lookup.
 
 use crate::{
-    dirent_abi as dirs, errno_abi as errno, glibc_internal_abi as internal, io_abi as io,
-    process_abi as process, stdlib_abi as stdlib, unistd_abi as unistd,
+    dirent_abi as dirs, err_abi as err, errno_abi as errno, glibc_internal_abi as internal,
+    io_abi as io, poll_abi as poll, process_abi as process, resource_abi as resource,
+    search_abi as search, stdlib_abi as stdlib, termios_abi as termios, unistd_abi as unistd,
 };
 
 #[path = "dlfcn_socket.rs"]
@@ -29,30 +30,45 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     if let Some(address) = resolv::address(name, version) {
         return Some(address);
     }
+    // Dual-versioned symbols that moved into libc (GLIBC_2.34), gained glibc 2.42
+    // termios baud-rate versions, or carry libxcrypt's XCRYPT_2.0 version.
+    if let Some(address) = extended_dual_version_address(name, version) {
+        return Some(address);
+    }
     // The newer *at and pipe2/dup3 interfaces predate AArch64's baseline,
     // but have their own compatibility versions on x86-64.
     let introduced = match name {
-        "openat" | "openat64" | "faccessat" | "readlinkat" | "fdopendir" => "GLIBC_2.4",
-        "pipe2" | "dup3" => "GLIBC_2.9",
+        "sendfile64" | "futimes" | "lutimes" | "getxattr" | "lgetxattr" | "fgetxattr"
+        | "setxattr" | "lsetxattr" | "fsetxattr" | "listxattr" | "llistxattr" | "flistxattr"
+        | "removexattr" | "lremovexattr" | "fremovexattr" => "GLIBC_2.3",
+        "nftw" | "nftw64" | "semtimedop" => "GLIBC_2.3.3",
+        "sched_getaffinity" | "sched_setaffinity" => "GLIBC_2.3.4",
+        "openat" | "openat64" | "faccessat" | "readlinkat" | "fdopendir" | "fchmodat"
+        | "fchownat" | "mkdirat" | "unlinkat" | "renameat" | "linkat" | "symlinkat"
+        | "mkfifoat" | "futimesat" | "inotify_init" | "inotify_add_watch" | "inotify_rm_watch" => {
+            "GLIBC_2.4"
+        }
+        "splice" | "tee" | "vmsplice" => "GLIBC_2.5",
+        "utimensat" | "futimens" | "sched_getcpu" => "GLIBC_2.6",
+        "pipe2" | "dup3" | "inotify_init1" => "GLIBC_2.9",
+        "preadv" | "preadv64" | "pwritev" | "pwritev64" | "fallocate" | "fallocate64" => {
+            "GLIBC_2.10"
+        }
         "execvpe" => "GLIBC_2.11",
+        "prlimit" | "prlimit64" => "GLIBC_2.13",
+        "syncfs" => "GLIBC_2.14",
         // Only the modern default spawn ABI is provided. Do not advertise
         // the separate x86-64 GLIBC_2.2.5 compatibility implementations.
         "scandirat" | "scandirat64" | "posix_spawn" | "posix_spawnp" => "GLIBC_2.15",
-        "nftw" | "nftw64" => "GLIBC_2.3.3",
         _ => "GLIBC_2.2.5",
     };
-    let supported = if name == "getentropy" {
+    let supported = if matches!(name, "getentropy" | "getrandom") {
         "GLIBC_2.25"
-    } else if name == "gettid" {
-        // The public thread-ID wrapper arrived after both architecture
-        // baselines. Native clones need the kernel TID, never a cached PID or
-        // a host TLS identity inherited from their creator.
-        "GLIBC_2.30"
-    } else if matches!(name, "arc4random" | "arc4random_buf" | "arc4random_uniform") {
-        // Entropy interfaces postdate both architecture baselines; do not
-        // lower these versions to AArch64's initial GLIBC_2.17 namespace.
-        "GLIBC_2.36"
-    } else if matches!(name, "fcntl64" | "statx") {
+    } else if matches!(name, "preadv2" | "preadv64v2" | "pwritev2" | "pwritev64v2") {
+        "GLIBC_2.26"
+    } else if matches!(name, "copy_file_range" | "memfd_create") {
+        "GLIBC_2.27"
+    } else if matches!(name, "fcntl64" | "statx" | "renameat2") {
         // These public interfaces postdate both architecture baselines.
         "GLIBC_2.28"
     } else if matches!(
@@ -60,14 +76,51 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "posix_spawn_file_actions_addchdir_np" | "posix_spawn_file_actions_addfchdir_np"
     ) {
         "GLIBC_2.29"
+    } else if matches!(name, "gettid" | "getdents64" | "twalk_r") {
+        // The public thread-ID wrapper arrived after both architecture
+        // baselines. Native clones need the kernel TID, never a cached PID or
+        // a host TLS identity inherited from their creator.
+        "GLIBC_2.30"
     } else if matches!(
         name,
-        "execveat" | "_Fork" | "posix_spawn_file_actions_addclosefrom_np"
+        "stat"
+            | "fstat"
+            | "lstat"
+            | "fstatat"
+            | "stat64"
+            | "fstat64"
+            | "lstat64"
+            | "fstatat64"
+            | "mknod"
+            | "mknodat"
+    ) {
+        // Modern public stat/mknod entrypoints replaced the older __*xstat/__*xmknod
+        // ABI on both x86-64 and AArch64 in glibc 2.33.
+        "GLIBC_2.33"
+    } else if matches!(
+        name,
+        "execveat"
+            | "_Fork"
+            | "posix_spawn_file_actions_addclosefrom_np"
+            | "close_range"
+            | "closefrom"
     ) {
         // Added after both architecture baselines.
         "GLIBC_2.34"
     } else if name == "posix_spawn_file_actions_addtcsetpgrp_np" {
         "GLIBC_2.35"
+    } else if matches!(
+        name,
+        "arc4random"
+            | "arc4random_buf"
+            | "arc4random_uniform"
+            | "pidfd_open"
+            | "pidfd_send_signal"
+            | "pidfd_getfd"
+    ) {
+        // Entropy and pidfd interfaces postdate both architecture baselines; do not
+        // lower these versions to AArch64's initial GLIBC_2.17 namespace.
+        "GLIBC_2.36"
     } else if matches!(
         name,
         "pidfd_spawn"
@@ -76,13 +129,6 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
             | "posix_spawnattr_setcgroup_np"
     ) {
         "GLIBC_2.39"
-    } else if matches!(
-        name,
-        "stat" | "fstat" | "lstat" | "fstatat" | "stat64" | "fstat64" | "lstat64" | "fstatat64"
-    ) {
-        // Modern public stat entrypoints replaced the older __*xstat ABI on
-        // both x86-64 and AArch64 in glibc 2.33.
-        "GLIBC_2.33"
     } else if cfg!(target_arch = "aarch64") {
         "GLIBC_2.17"
     } else {
@@ -252,7 +298,244 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "lstat64" => unistd::lstat64 as *const (),
         "fstatat64" => unistd::fstatat64 as *const (),
         "statx" => unistd::statx as *const (),
+        // Core POSIX/Linux filesystem, IO, xattr, inotify, resource, sched,
+        // terminal/PTY, SysV IPC, search/tree/hash, err/warn, syslog, fts,
+        // mntent, wordexp, argp, ucontext, and backtrace entrypoints.
+        "ioctl" => io::ioctl as *const (),
+        "sendfile" => io::sendfile as *const (),
+        "sendfile64" => unistd::sendfile64 as *const (),
+        "splice" => io::splice as *const (),
+        "tee" => io::tee as *const (),
+        "vmsplice" => io::vmsplice as *const (),
+        "copy_file_range" => io::copy_file_range as *const (),
+        "memfd_create" => io::memfd_create as *const (),
+        "preadv" => io::preadv as *const (),
+        "preadv64" => unistd::preadv64 as *const (),
+        "preadv2" => io::preadv2 as *const (),
+        "preadv64v2" => internal::preadv64v2 as *const (),
+        "pwritev" => io::pwritev as *const (),
+        "pwritev64" => unistd::pwritev64 as *const (),
+        "pwritev2" => io::pwritev2 as *const (),
+        "pwritev64v2" => internal::pwritev64v2 as *const (),
+        "chmod" => unistd::chmod as *const (),
+        "fchmod" => unistd::fchmod as *const (),
+        "fchmodat" => unistd::fchmodat as *const (),
+        "chown" => unistd::chown as *const (),
+        "fchown" => unistd::fchown as *const (),
+        "lchown" => unistd::lchown as *const (),
+        "fchownat" => unistd::fchownat as *const (),
+        "mkdir" => unistd::mkdir as *const (),
+        "mkdirat" => unistd::mkdirat as *const (),
+        "rmdir" => unistd::rmdir as *const (),
+        "unlink" => unistd::unlink as *const (),
+        "unlinkat" => unistd::unlinkat as *const (),
+        "rename" => unistd::rename as *const (),
+        "renameat" => unistd::renameat as *const (),
+        "renameat2" => unistd::renameat2 as *const (),
+        "link" => unistd::link as *const (),
+        "linkat" => unistd::linkat as *const (),
+        "symlink" => unistd::symlink as *const (),
+        "symlinkat" => unistd::symlinkat as *const (),
+        "truncate" => unistd::truncate as *const (),
+        "truncate64" => unistd::truncate64 as *const (),
+        "umask" => unistd::umask as *const (),
+        "mkfifo" => unistd::mkfifo as *const (),
+        "mkfifoat" => unistd::mkfifoat as *const (),
+        "mknod" => unistd::mknod as *const (),
+        "mknodat" => unistd::mknodat as *const (),
+        "utime" => internal::utime as *const (),
+        "utimes" => internal::utimes as *const (),
+        "futimes" => internal::futimes as *const (),
+        "lutimes" => internal::lutimes as *const (),
+        "futimesat" => internal::futimesat as *const (),
+        "utimensat" => unistd::utimensat as *const (),
+        "futimens" => unistd::futimens as *const (),
+        "statfs" => unistd::statfs as *const (),
+        "statfs64" => unistd::statfs64 as *const (),
+        "fstatfs" => unistd::fstatfs as *const (),
+        "fstatfs64" => unistd::fstatfs64 as *const (),
+        "statvfs" => unistd::statvfs as *const (),
+        "statvfs64" => unistd::statvfs64 as *const (),
+        "fstatvfs" => unistd::fstatvfs as *const (),
+        "fstatvfs64" => unistd::fstatvfs64 as *const (),
+        "pathconf" => unistd::pathconf as *const (),
+        "fpathconf" => unistd::fpathconf as *const (),
+        "getdents64" => unistd::getdents64 as *const (),
+        "fallocate" => unistd::fallocate as *const (),
+        "fallocate64" => unistd::fallocate64 as *const (),
+        "chroot" => unistd::chroot as *const (),
+        "sync" => unistd::sync as *const (),
+        "syncfs" => unistd::syncfs as *const (),
+        "getxattr" => unistd::getxattr as *const (),
+        "lgetxattr" => unistd::lgetxattr as *const (),
+        "fgetxattr" => unistd::fgetxattr as *const (),
+        "setxattr" => unistd::setxattr as *const (),
+        "lsetxattr" => unistd::lsetxattr as *const (),
+        "fsetxattr" => unistd::fsetxattr as *const (),
+        "listxattr" => unistd::listxattr as *const (),
+        "llistxattr" => unistd::llistxattr as *const (),
+        "flistxattr" => unistd::flistxattr as *const (),
+        "removexattr" => unistd::removexattr as *const (),
+        "lremovexattr" => unistd::lremovexattr as *const (),
+        "fremovexattr" => unistd::fremovexattr as *const (),
+        "inotify_init" => unistd::inotify_init as *const (),
+        "inotify_init1" => unistd::inotify_init1 as *const (),
+        "inotify_add_watch" => unistd::inotify_add_watch as *const (),
+        "inotify_rm_watch" => unistd::inotify_rm_watch as *const (),
+        "getrlimit" => resource::getrlimit as *const (),
+        "getrlimit64" => unistd::getrlimit64 as *const (),
+        "setrlimit" => resource::setrlimit as *const (),
+        "setrlimit64" => unistd::setrlimit64 as *const (),
+        "prlimit" => unistd::prlimit as *const (),
+        "prlimit64" => unistd::prlimit64 as *const (),
+        "getrusage" => unistd::getrusage as *const (),
+        "getpriority" => unistd::getpriority as *const (),
+        "setpriority" => unistd::setpriority as *const (),
+        "nice" => unistd::nice as *const (),
+        "uname" => unistd::uname as *const (),
+        "sysinfo" => unistd::sysinfo as *const (),
+        "prctl" => poll::prctl as *const (),
+        "syscall" => unistd::syscall as *const (),
+        "brk" => unistd::brk as *const (),
+        "sbrk" => unistd::sbrk as *const (),
+        "vfork" => process::vfork as *const (),
+        "sched_yield" => poll::sched_yield as *const (),
+        "sched_getcpu" => unistd::sched_getcpu as *const (),
+        "sched_getaffinity" => unistd::sched_getaffinity as *const (),
+        "sched_setaffinity" => unistd::sched_setaffinity as *const (),
+        "sched_getscheduler" => unistd::sched_getscheduler as *const (),
+        "sched_setscheduler" => unistd::sched_setscheduler as *const (),
+        "sched_getparam" => unistd::sched_getparam as *const (),
+        "sched_setparam" => unistd::sched_setparam as *const (),
+        "sched_get_priority_min" => unistd::sched_get_priority_min as *const (),
+        "sched_get_priority_max" => unistd::sched_get_priority_max as *const (),
+        "sched_rr_get_interval" => unistd::sched_rr_get_interval as *const (),
+        "getrandom" => unistd::getrandom as *const (),
+        "gethostname" => unistd::gethostname as *const (),
+        "sethostname" => unistd::sethostname as *const (),
+        "getdomainname" => unistd::getdomainname as *const (),
+        "setdomainname" => unistd::setdomainname as *const (),
+        "isatty" => unistd::isatty as *const (),
+        "ttyname" => unistd::ttyname as *const (),
+        "ttyname_r" => unistd::ttyname_r as *const (),
+        "close_range" => unistd::close_range as *const (),
+        "closefrom" => unistd::closefrom as *const (),
+        "pidfd_open" => unistd::pidfd_open as *const (),
+        "pidfd_send_signal" => unistd::pidfd_send_signal as *const (),
+        "pidfd_getfd" => unistd::pidfd_getfd as *const (),
+        "daemon" => unistd::daemon as *const (),
+        "tcgetattr" => termios::tcgetattr as *const (),
+        "tcsetattr" => termios::tcsetattr as *const (),
+        "cfmakeraw" => stdlib::cfmakeraw as *const (),
+        "tcsendbreak" => termios::tcsendbreak as *const (),
+        "tcdrain" => termios::tcdrain as *const (),
+        "tcflush" => termios::tcflush as *const (),
+        "tcflow" => termios::tcflow as *const (),
+        "tcgetsid" => unistd::tcgetsid as *const (),
+        "tcgetpgrp" => unistd::tcgetpgrp as *const (),
+        "tcsetpgrp" => unistd::tcsetpgrp as *const (),
+        "posix_openpt" => unistd::posix_openpt as *const (),
+        "grantpt" => unistd::grantpt as *const (),
+        "unlockpt" => unistd::unlockpt as *const (),
+        "ptsname" => unistd::ptsname as *const (),
+        "ptsname_r" => unistd::ptsname_r as *const (),
+        "tsearch" => search::tsearch as *const (),
+        "tfind" => search::tfind as *const (),
+        "tdelete" => search::tdelete as *const (),
+        "twalk" => search::twalk as *const (),
+        "twalk_r" => search::twalk_r as *const (),
+        "tdestroy" => search::tdestroy as *const (),
+        "hcreate" => search::hcreate as *const (),
+        "hdestroy" => search::hdestroy as *const (),
+        "hsearch" => search::hsearch as *const (),
+        "hcreate_r" => search::hcreate_r as *const (),
+        "hdestroy_r" => search::hdestroy_r as *const (),
+        "hsearch_r" => search::hsearch_r as *const (),
+        "insque" => search::insque as *const (),
+        "remque" => search::remque as *const (),
+        "lfind" => search::lfind as *const (),
+        "lsearch" => search::lsearch as *const (),
+        "err" => err::err as *const (),
+        "errx" => err::errx as *const (),
+        "verr" => err::verr as *const (),
+        "verrx" => err::verrx as *const (),
+        "warn" => err::warn as *const (),
+        "warnx" => err::warnx as *const (),
+        "vwarn" => err::vwarn as *const (),
+        "vwarnx" => err::vwarnx as *const (),
+        "openlog" => unistd::openlog as *const (),
+        "syslog" => unistd::syslog as *const (),
+        "vsyslog" => unistd::vsyslog as *const (),
+        "closelog" => unistd::closelog as *const (),
+        "setlogmask" => unistd::setlogmask as *const (),
+        "ftok" => unistd::ftok as *const (),
+        "shmget" => unistd::shmget as *const (),
+        "shmat" => unistd::shmat as *const (),
+        "shmdt" => unistd::shmdt as *const (),
+        "shmctl" => unistd::shmctl as *const (),
+        "semget" => unistd::semget as *const (),
+        "semop" => unistd::semop as *const (),
+        "semtimedop" => unistd::semtimedop as *const (),
+        "semctl" => unistd::semctl as *const (),
+        "msgget" => unistd::msgget as *const (),
+        "msgsnd" => unistd::msgsnd as *const (),
+        "msgrcv" => unistd::msgrcv as *const (),
+        "msgctl" => unistd::msgctl as *const (),
+        "backtrace" => unistd::backtrace as *const (),
+        "backtrace_symbols" => unistd::backtrace_symbols as *const (),
+        "backtrace_symbols_fd" => unistd::backtrace_symbols_fd as *const (),
+        "fts_open" => unistd::fts_open as *const (),
+        "fts_read" => unistd::fts_read as *const (),
+        "fts_children" => unistd::fts_children as *const (),
+        "fts_set" => unistd::fts_set as *const (),
+        "fts_close" => unistd::fts_close as *const (),
+        "setmntent" => unistd::setmntent as *const (),
+        "getmntent" => unistd::getmntent as *const (),
+        "getmntent_r" => unistd::getmntent_r as *const (),
+        "addmntent" => unistd::addmntent as *const (),
+        "endmntent" => unistd::endmntent as *const (),
+        "hasmntopt" => unistd::hasmntopt as *const (),
+        "wordexp" => unistd::wordexp as *const (),
+        "wordfree" => unistd::wordfree as *const (),
+        "argp_parse" => unistd::argp_parse as *const (),
+        "argp_error" => unistd::argp_error as *const (),
+        "argp_failure" => unistd::argp_failure as *const (),
+        "argp_help" => unistd::argp_help as *const (),
+        "argp_state_help" => unistd::argp_state_help as *const (),
+        "argp_usage" => unistd::argp_usage as *const (),
+        "getcontext" => unistd::getcontext as *const (),
+        "setcontext" => unistd::setcontext as *const (),
+        "makecontext" => unistd::makecontext as *const (),
+        "swapcontext" => unistd::swapcontext as *const (),
+        "gnu_get_libc_version" => stdlib::gnu_get_libc_version as *const (),
+        "gnu_get_libc_release" => stdlib::gnu_get_libc_release as *const (),
         _ => return None,
     };
     Some(address as usize as u64)
+}
+
+fn extended_dual_version_address(name: &str, version: Option<&str>) -> Option<u64> {
+    let baseline = if cfg!(target_arch = "aarch64") {
+        "GLIBC_2.17"
+    } else {
+        "GLIBC_2.2.5"
+    };
+    let (function, second_version) = match name {
+        "cfgetispeed" => (termios::cfgetispeed as *const (), "GLIBC_2.42"),
+        "cfgetospeed" => (termios::cfgetospeed as *const (), "GLIBC_2.42"),
+        "cfsetispeed" => (termios::cfsetispeed as *const (), "GLIBC_2.42"),
+        "cfsetospeed" => (termios::cfsetospeed as *const (), "GLIBC_2.42"),
+        "cfsetspeed" => (stdlib::cfsetspeed as *const (), "GLIBC_2.42"),
+        "openpty" => (unistd::openpty as *const (), "GLIBC_2.34"),
+        "forkpty" => (unistd::forkpty as *const (), "GLIBC_2.34"),
+        "login_tty" => (unistd::login_tty as *const (), "GLIBC_2.34"),
+        "shm_open" => (unistd::shm_open as *const (), "GLIBC_2.34"),
+        "shm_unlink" => (unistd::shm_unlink as *const (), "GLIBC_2.34"),
+        "crypt" => (unistd::crypt as *const (), "XCRYPT_2.0"),
+        "crypt_r" => (unistd::crypt_r as *const (), "XCRYPT_2.0"),
+        _ => return None,
+    };
+    version
+        .is_none_or(|v| v == baseline || v == second_version)
+        .then_some(function as usize as u64)
 }

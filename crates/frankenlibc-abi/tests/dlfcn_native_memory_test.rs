@@ -2676,7 +2676,6 @@ fn memory_runtime_wave34_locale_wchar_stdlib_and_stdio_bindings() {
                 (c"glob", c"GLIBC_2.27", strings::glob as *const ()),
                 (c"glob", c"GLIBC_2.2.5", strings::glob as *const ()),
                 (c"realpath", c"GLIBC_2.3", stdlib::realpath as *const ()),
-                (c"realpath", c"GLIBC_2.2.5", stdlib::realpath as *const ()),
                 (c"random_r", c"GLIBC_2.2.5", stdlib::random_r as *const ()),
                 (c"getauxval", c"GLIBC_2.16", stdlib::getauxval as *const ()),
                 (
@@ -2758,6 +2757,237 @@ fn memory_runtime_wave34_locale_wchar_stdlib_and_stdio_bindings() {
                 assert_ne!(isalpha_l_fn(b'Z' as c_int, loc), 0);
                 assert_eq!(isalpha_l_fn(b'9' as c_int, loc), 0);
                 freeloc(loc);
+
+                // Verify `realpath@GLIBC_2.2.5` binds the legacy `__old_realpath` wrapper
+                // that rejects `resolved_path == NULL` with `EINVAL` (unlike `GLIBC_2.3`).
+                let old_realpath_ptr =
+                    dynamic(c"realpath".as_ptr(), c"GLIBC_2.2.5".as_ptr(), &mut error);
+                assert_eq!(error, 0);
+                assert!(!old_realpath_ptr.is_null());
+                assert_ne!(
+                    old_realpath_ptr,
+                    (stdlib::realpath as *const ()).cast_mut().cast::<c_void>()
+                );
+                let old_realpath: unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_char =
+                    std::mem::transmute(old_realpath_ptr);
+                *frankenlibc_abi::errno_abi::__errno_location() = 0;
+                assert!(old_realpath(c"/tmp".as_ptr(), std::ptr::null_mut()).is_null());
+                assert_eq!(
+                    *frankenlibc_abi::errno_abi::__errno_location(),
+                    libc::EINVAL
+                );
+            }
+            api.close(handle);
+        },
+    );
+}
+
+#[test]
+fn memory_runtime_wave35_posix_sys_math_data_and_dlfcn_bindings() {
+    isolated(
+        "memory_runtime_wave35_posix_sys_math_data_and_dlfcn_bindings",
+        true,
+        |api| {
+            type VersionedDynamic =
+                unsafe extern "C" fn(*const c_char, *const c_char, *mut c_int) -> *mut c_void;
+            let fixture = primitive_version_fixture(false);
+            let handle = api.open(&fixture.path, 0);
+            let dynamic: VersionedDynamic =
+                unsafe { std::mem::transmute(api.symbol(handle, c"primitive_dynamic")) };
+
+            let bindings: &[(&CStr, &CStr, *const ())] = &[
+                // Loader lifecycle & introspection (must never leak host glibc `dlclose`!).
+                (
+                    c"dlclose",
+                    c"GLIBC_2.34",
+                    frankenlibc_abi::dlfcn_abi::dlclose as *const (),
+                ),
+                (
+                    c"dlclose",
+                    c"GLIBC_2.2.5",
+                    frankenlibc_abi::dlfcn_abi::dlclose as *const (),
+                ),
+                (
+                    c"dlerror",
+                    c"GLIBC_2.34",
+                    frankenlibc_abi::dlfcn_abi::dlerror as *const (),
+                ),
+                (
+                    c"dladdr",
+                    c"GLIBC_2.34",
+                    frankenlibc_abi::dlfcn_abi::dladdr as *const (),
+                ),
+                (
+                    c"dl_iterate_phdr",
+                    c"GLIBC_2.2.5",
+                    frankenlibc_abi::dlfcn_abi::dl_iterate_phdr as *const (),
+                ),
+                (c"dlmopen", c"GLIBC_2.34", internal::dlmopen as *const ()),
+                (c"dlmopen", c"GLIBC_2.3.4", internal::dlmopen as *const ()),
+                // Core POSIX IO / FS / resource / sched / termios / search / err / inet / pthread.
+                (
+                    c"ioctl",
+                    c"GLIBC_2.2.5",
+                    frankenlibc_abi::io_abi::ioctl as *const (),
+                ),
+                (
+                    c"copy_file_range",
+                    c"GLIBC_2.27",
+                    frankenlibc_abi::io_abi::copy_file_range as *const (),
+                ),
+                (
+                    c"getrlimit",
+                    c"GLIBC_2.2.5",
+                    frankenlibc_abi::resource_abi::getrlimit as *const (),
+                ),
+                (
+                    c"tcgetattr",
+                    c"GLIBC_2.2.5",
+                    frankenlibc_abi::termios_abi::tcgetattr as *const (),
+                ),
+                (
+                    c"cfgetispeed",
+                    c"GLIBC_2.42",
+                    frankenlibc_abi::termios_abi::cfgetispeed as *const (),
+                ),
+                (
+                    c"tsearch",
+                    c"GLIBC_2.2.5",
+                    frankenlibc_abi::search_abi::tsearch as *const (),
+                ),
+                (
+                    c"err",
+                    c"GLIBC_2.2.5",
+                    frankenlibc_abi::err_abi::err as *const (),
+                ),
+                (
+                    c"htonl",
+                    c"GLIBC_2.2.5",
+                    frankenlibc_abi::inet_abi::htonl as *const (),
+                ),
+                (c"getifaddrs", c"GLIBC_2.3", unistd::getifaddrs as *const ()),
+                (c"shm_open", c"GLIBC_2.34", unistd::shm_open as *const ()),
+                (c"crypt", c"XCRYPT_2.0", unistd::crypt as *const ()),
+                (
+                    c"pthread_kill",
+                    c"GLIBC_2.34",
+                    frankenlibc_abi::pthread_abi::pthread_kill as *const (),
+                ),
+                (
+                    c"pthread_gettid_np",
+                    c"GLIBC_2.42",
+                    frankenlibc_abi::pthread_abi::pthread_gettid_np as *const (),
+                ),
+                (
+                    c"pthread_atfork",
+                    c"GLIBC_2.2.5",
+                    frankenlibc_abi::pthread_abi::pthread_atfork as *const (),
+                ),
+                // Math & C99 complex additions.
+                (
+                    c"lgamma",
+                    c"GLIBC_2.23",
+                    frankenlibc_abi::math_abi::lgamma as *const (),
+                ),
+                (
+                    c"lgammaf",
+                    c"GLIBC_2.43",
+                    frankenlibc_abi::math_abi::lgammaf as *const (),
+                ),
+                (
+                    c"exp10",
+                    c"GLIBC_2.39",
+                    frankenlibc_abi::math_abi::exp10 as *const (),
+                ),
+                (
+                    c"cabs",
+                    c"GLIBC_2.2.5",
+                    frankenlibc_abi::math_abi::cabs as *const (),
+                ),
+                (
+                    c"cexp",
+                    c"GLIBC_2.2.5",
+                    frankenlibc_abi::math_abi::cexp as *const (),
+                ),
+                (c"isinf", c"GLIBC_2.2.5", unistd::isinf as *const ()),
+                (c"isinff", c"GLIBC_2.2.5", internal::isinff as *const ()),
+                (c"scalb", c"GLIBC_2.2.5", unistd::scalb as *const ()),
+                // Runtime data globals reachable via `dlsym`/`dlvsym` (not split with host!).
+                (
+                    c"__libc_single_threaded",
+                    c"GLIBC_2.32",
+                    core::ptr::addr_of!(internal::__libc_single_threaded).cast(),
+                ),
+                (
+                    c"in6addr_any",
+                    c"GLIBC_2.2.5",
+                    core::ptr::addr_of!(internal::in6addr_any).cast(),
+                ),
+                (
+                    c"re_syntax_options",
+                    c"GLIBC_2.2.5",
+                    core::ptr::addr_of!(internal::re_syntax_options).cast(),
+                ),
+                (
+                    c"sys_siglist",
+                    c"GLIBC_2.3.3",
+                    core::ptr::addr_of!(strings::sys_siglist).cast(),
+                ),
+            ];
+            for &(name, version, native) in bindings {
+                let expected = native.cast_mut().cast::<c_void>();
+                let mut error = -1;
+                assert_eq!(
+                    unsafe { dynamic(name.as_ptr(), version.as_ptr(), &mut error) },
+                    expected,
+                    "wave35 lookup {name:?}/{version:?}"
+                );
+                assert_eq!(error, 0);
+            }
+
+            // Compat-only symbols must reject unversioned `dlsym(RTLD_DEFAULT, ...)`.
+            for compat_only in [c"sys_siglist", c"pthread_atfork", c"pthread_yield"] {
+                let mut error = -1;
+                assert!(
+                    unsafe {
+                        dynamic(compat_only.as_ptr(), std::ptr::null(), &mut error).is_null()
+                    },
+                    "compat-only {compat_only:?} must reject unversioned dlsym"
+                );
+                assert_eq!(error, 1);
+            }
+            // Invalid versions for dlfcn/data symbols must never fall back to host.
+            for (name, bad_ver) in [
+                (c"dl_iterate_phdr", c"GLIBC_2.34"),
+                (c"dlmopen", c"GLIBC_2.2.5"),
+                (c"__libc_single_threaded", c"GLIBC_2.2.5"),
+            ] {
+                let mut error = -1;
+                assert!(
+                    unsafe { dynamic(name.as_ptr(), bad_ver.as_ptr(), &mut error).is_null() },
+                    "wrong version {name:?}/{bad_ver:?} must fail"
+                );
+                assert_eq!(error, 1);
+            }
+
+            // Live execution of newly wired `htonl` and C99 `cabs`.
+            unsafe {
+                let mut error = -1;
+                let htonl_fn: unsafe extern "C" fn(u32) -> u32 =
+                    std::mem::transmute(dynamic(c"htonl".as_ptr(), std::ptr::null(), &mut error));
+                assert_eq!(error, 0);
+                assert_eq!(htonl_fn(0x1234_5678), 0x1234_5678u32.to_be());
+
+                #[repr(C)]
+                struct CDoubleComplex {
+                    re: f64,
+                    im: f64,
+                }
+                let cabs_fn: unsafe extern "C" fn(CDoubleComplex) -> f64 =
+                    std::mem::transmute(dynamic(c"cabs".as_ptr(), std::ptr::null(), &mut error));
+                assert_eq!(error, 0);
+                let mag = cabs_fn(CDoubleComplex { re: 3.0, im: 4.0 });
+                assert!((mag - 5.0).abs() < 1e-12, "cabs(3+4i) = {mag}");
             }
             api.close(handle);
         },

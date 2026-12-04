@@ -7831,17 +7831,18 @@ fn state_into_rd_from_state(
     st: &frankenlibc_core::stdlib::RandomRState,
     prev: Option<&FlRandomData>,
 ) -> FlRandomData {
-    let end_ptr = state.wrapping_add(st.deg as usize);
-    let (fptr, rptr) = if st.rand_type == 0 {
-        // glibc leaves `fptr`/`rptr` untouched for `TYPE_0` when preserving an
-        // existing `struct random_data`, and uses NULL on fresh initialization.
-        prev.map_or((ptr::null_mut(), ptr::null_mut()), |old| {
-            (old.fptr, old.rptr)
+    let (fptr, rptr, end_ptr) = if st.rand_type == 0 {
+        // glibc leaves `fptr`/`rptr`/`end_ptr` untouched for `TYPE_0` when
+        // stepping an existing `struct random_data`, and uses NULL/`state` on
+        // fresh initialization.
+        prev.map_or((ptr::null_mut(), ptr::null_mut(), state), |old| {
+            (old.fptr, old.rptr, old.end_ptr)
         })
     } else {
         (
             state.wrapping_add(st.fptr as usize),
             state.wrapping_add(st.rptr as usize),
+            state.wrapping_add(st.deg as usize),
         )
     };
     FlRandomData {

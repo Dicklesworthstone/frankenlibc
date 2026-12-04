@@ -10,15 +10,19 @@ use crate::{c11threads_abi as c11, pthread_abi as pthread};
 #[derive(Clone, Copy)]
 enum Version {
     Baseline,
+    CompatBaselineOnly,
     Merged,
     Condition,
     SignalMask,
     C11,
     C11Merged,
+    Glibc242,
 }
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
-    use Version::{Baseline, C11, C11Merged, Condition, Merged, SignalMask};
+    use Version::{
+        Baseline, C11, C11Merged, CompatBaselineOnly, Condition, Glibc242, Merged, SignalMask,
+    };
     // Keep the version contract beside the actual implementation pointer.
     // In particular, GLIBC_2.34 is NOT an alias for every pthread function.
     let (function, contract) = match name {
@@ -28,6 +32,10 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "pthread_exit" => (pthread::pthread_exit as *const (), Baseline),
         "pthread_self" => (pthread::pthread_self as *const (), Baseline),
         "pthread_equal" => (pthread::pthread_equal as *const (), Baseline),
+        "pthread_kill" => (pthread::pthread_kill as *const (), Merged),
+        "pthread_atfork" => (pthread::pthread_atfork as *const (), CompatBaselineOnly),
+        "pthread_yield" => (pthread::pthread_yield as *const (), CompatBaselineOnly),
+        "pthread_gettid_np" => (pthread::pthread_gettid_np as *const (), Glibc242),
         "pthread_once" => (pthread::pthread_once as *const (), Merged),
         "pthread_key_create" => (pthread::pthread_key_create as *const (), Merged),
         "pthread_key_delete" => (pthread::pthread_key_delete as *const (), Merged),
@@ -90,9 +98,14 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         // representation. These frontends implement only the modern layout.
         Condition if cfg!(target_arch = "x86_64") => "GLIBC_2.3.2",
         C11 | C11Merged => "GLIBC_2.28",
+        Glibc242 => "GLIBC_2.42",
         _ => baseline,
     };
-    if version.is_some_and(|requested| {
+    if matches!(contract, CompatBaselineOnly) {
+        if version != Some(original) {
+            return None;
+        }
+    } else if version.is_some_and(|requested| {
         requested != original
             && !(matches!(contract, Merged | C11Merged) && requested == "GLIBC_2.34")
             && !(matches!(contract, SignalMask) && requested == "GLIBC_2.32")

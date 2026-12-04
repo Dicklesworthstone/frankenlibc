@@ -339,7 +339,10 @@ pub(super) fn runtime_data_export_checked(
             } else {
                 matches!(
                     version,
-                    Some("GLIBC_2.2.5") | Some("GLIBC_2.3") | Some("GLIBC_2.4") | Some("GLIBC_2.12")
+                    Some("GLIBC_2.2.5")
+                        | Some("GLIBC_2.3")
+                        | Some("GLIBC_2.4")
+                        | Some("GLIBC_2.12")
                 )
             };
             return Some(ok.then_some((addr, core::mem::size_of::<c_int>() as u64)));
@@ -409,8 +412,7 @@ pub(super) fn runtime_data_export_checked(
             let addr =
                 core::ptr::addr_of!(crate::glibc_internal_abi::svc_max_pollfd) as usize as u64;
             return Some(
-                (version == Some(baseline))
-                    .then_some((addr, core::mem::size_of::<c_int>() as u64)),
+                (version == Some(baseline)).then_some((addr, core::mem::size_of::<c_int>() as u64)),
             );
         }
         _ => {}
@@ -658,7 +660,7 @@ pub(super) fn runtime_data_export_checked(
         ),
         "_nl_default_dirname" => (
             core::ptr::addr_of!(crate::glibc_internal_abi::_nl_default_dirname) as usize as u64,
-            core::mem::size_of::<[u8; 24]>() as u64,
+            18,
             baseline,
         ),
         "_nl_domain_bindings" => (
@@ -678,7 +680,7 @@ pub(super) fn runtime_data_export_checked(
         ),
         "__fpu_control" => (
             core::ptr::addr_of!(crate::glibc_internal_abi::__fpu_control) as usize as u64,
-            core::mem::size_of::<c_int>() as u64,
+            core::mem::size_of::<u16>() as u64,
             baseline,
         ),
         _ => return None,

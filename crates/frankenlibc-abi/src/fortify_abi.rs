@@ -565,7 +565,12 @@ fn scan_fortify_format(read_unit: impl Fn(usize) -> u32, start_addr: usize, unit
             }
             i += 1;
         }
-        let pad_byte = if zero_pad { b'0' } else { b' ' };
+        // Matching `extension_plan`, left-justification (`-`) overrides `0` padding.
+        let pad_byte = if zero_pad && (spec_flags & (1 << 5) == 0) {
+            b'0'
+        } else {
+            b' '
+        };
 
         // Width: `*`, `*M$`, or decimal digits. `*`/`*M$` always consume an
         // argument regardless of the trailing specifier.
@@ -653,8 +658,13 @@ fn scan_fortify_format(read_unit: impl Fn(usize) -> u32, start_addr: usize, unit
                     i += 1;
                     length_flags = 1;
                 }
-                0x6a | 0x7a | 0x5a | 0x74 => {
-                    // 'j', 'z', 'Z', 't'
+                0x6a | 0x7a | 0x74 => {
+                    // 'j', 'z', 't'
+                    i += 1;
+                    length_flags = 1 << 2;
+                }
+                0x5a if !crate::stdio_abi::printf_extension_specifier_registered(b'Z') => {
+                    // GNU legacy 'Z' length modifier (unless overridden by a registered `%Z` specifier)
                     i += 1;
                     length_flags = 1 << 2;
                 }

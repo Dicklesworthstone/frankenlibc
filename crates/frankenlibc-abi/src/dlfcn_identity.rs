@@ -3,7 +3,10 @@
 //! Keep selected NSS sources, borrowed result storage, enumeration cursors, and
 //! caller-buffer retries in the same runtime as ordinary ABI callers.
 
-use crate::{grp_abi as group, pwd_abi as passwd, unistd_abi as unistd};
+use crate::{
+    glibc_internal_abi as internal, grp_abi as group, pwd_abi as passwd, stdlib_abi as stdlib,
+    unistd_abi as unistd,
+};
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     let baseline = if cfg!(target_arch = "aarch64") {
@@ -51,6 +54,21 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "setresgid" => unistd::setresgid as *const (),
         "setgroups" => unistd::setgroups as *const (),
         "initgroups" => unistd::initgroups as *const (),
+        "getlogin" => unistd::getlogin as *const (),
+        "getlogin_r" => unistd::getlogin_r as *const (),
+        "getspnam" => passwd::getspnam as *const (),
+        "getspnam_r" => passwd::getspnam_r as *const (),
+        "getspent" => passwd::getspent as *const (),
+        "getspent_r" => passwd::getspent_r as *const (),
+        "setspent" => passwd::setspent as *const (),
+        "endspent" => passwd::endspent as *const (),
+        "fgetspent" => unistd::fgetspent as *const (),
+        "fgetspent_r" => unistd::fgetspent_r as *const (),
+        "sgetspent" => internal::sgetspent as *const (),
+        "sgetspent_r" => internal::sgetspent_r as *const (),
+        "getusershell" => stdlib::getusershell as *const (),
+        "setusershell" => stdlib::setusershell as *const (),
+        "endusershell" => stdlib::endusershell as *const (),
         _ => return None,
     };
     Some(function as usize as u64)

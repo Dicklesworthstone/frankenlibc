@@ -1,11 +1,13 @@
-//! Scalar floating-point and environment entry points for native DSOs.
+//! Scalar floating-point, C99 complex, and environment entry points for native DSOs.
 //!
 //! Bind numerical work to the same ABI implementations, errno and hardware
 //! floating-point environment that the rest of the native runtime uses.
-//! Long double, complex and compiler-specific floating-point formats are not
+//! Long double and binary128 compiler-specific floating-point formats are not
 //! aliases of this float/double surface and are deliberately not advertised.
 
-use crate::{fenv_abi as environment, math_abi as math};
+use crate::{
+    fenv_abi as environment, glibc_internal_abi as internal, math_abi as math, unistd_abi as unistd,
+};
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     let baseline = if cfg!(target_arch = "aarch64") {
@@ -17,15 +19,26 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     // targets. A newer host default is not automatically a supported contract.
     // Earlier compatibility versions of the re-versioned functions may have
     // different error handling; do not silently alias them to this ABI.
-    let expected_version = match name {
-        "exp" | "exp2" | "log" | "log2" | "pow" => "GLIBC_2.29",
-        "expf" | "exp2f" | "logf" | "log2f" | "powf" => "GLIBC_2.27",
-        "hypot" | "hypotf" => "GLIBC_2.35",
-        "fmod" | "fmodf" => "GLIBC_2.38",
-        "fegetmode" | "fesetmode" | "fesetexcept" | "fetestexceptflag" => "GLIBC_2.25",
-        _ => baseline,
+    let version_ok = match name {
+        "exp" | "exp2" | "log" | "log2" | "pow" => version.is_none_or(|v| v == "GLIBC_2.29"),
+        "expf" | "exp2f" | "logf" | "log2f" | "powf" => version.is_none_or(|v| v == "GLIBC_2.27"),
+        "hypot" | "hypotf" => version.is_none_or(|v| v == "GLIBC_2.35"),
+        "fmod" | "fmodf" => version.is_none_or(|v| v == "GLIBC_2.38"),
+        "fegetmode" | "fesetmode" | "fesetexcept" | "fetestexceptflag" => {
+            version.is_none_or(|v| v == "GLIBC_2.25")
+        }
+        "lgamma" => version.is_none_or(|v| v == "GLIBC_2.23" || v == baseline),
+        "lgammaf" => {
+            version.is_none_or(|v| v == "GLIBC_2.43" || v == "GLIBC_2.23" || v == baseline)
+        }
+        "lgammaf_r" | "j0f" | "j1f" | "jnf" | "y0f" | "y1f" | "ynf" => {
+            version.is_none_or(|v| v == "GLIBC_2.43" || v == baseline)
+        }
+        "exp10" => version.is_none_or(|v| v == "GLIBC_2.39" || v == baseline),
+        "exp10f" => version.is_none_or(|v| v == "GLIBC_2.32" || v == baseline),
+        _ => version.is_none_or(|v| v == baseline),
     };
-    if version.is_some_and(|version| version != expected_version) {
+    if !version_ok {
         return None;
     }
     let function = match name {
@@ -141,6 +154,94 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "sincosf" => math::sincosf as *const (),
         "nan" => math::nan as *const (),
         "nanf" => math::nanf as *const (),
+        "lgamma" => math::lgamma as *const (),
+        "lgammaf" => math::lgammaf as *const (),
+        "lgamma_r" => math::lgamma_r as *const (),
+        "lgammaf_r" => math::lgammaf_r as *const (),
+        "gamma" => math::gamma as *const (),
+        "gammaf" => math::gammaf as *const (),
+        "j0" => math::j0 as *const (),
+        "j0f" => math::j0f as *const (),
+        "j1" => math::j1 as *const (),
+        "j1f" => math::j1f as *const (),
+        "jn" => math::jn as *const (),
+        "jnf" => math::jnf as *const (),
+        "y0" => math::y0 as *const (),
+        "y0f" => math::y0f as *const (),
+        "y1" => math::y1 as *const (),
+        "y1f" => math::y1f as *const (),
+        "yn" => math::yn as *const (),
+        "ynf" => math::ynf as *const (),
+        "exp10" => math::exp10 as *const (),
+        "exp10f" => math::exp10f as *const (),
+        "drem" => math::drem as *const (),
+        "dremf" => math::dremf as *const (),
+        "scalb" => unistd::scalb as *const (),
+        "scalbf" => unistd::scalbf as *const (),
+        "significand" => math::significand as *const (),
+        "significandf" => math::significandf as *const (),
+        "finite" => math::finite as *const (),
+        "finitef" => math::finitef as *const (),
+        "isinf" => unistd::isinf as *const (),
+        "isinff" => internal::isinff as *const (),
+        "isnan" => unistd::isnan as *const (),
+        "isnanf" => internal::isnanf as *const (),
+        "__fpclassify" => math::__fpclassify as *const (),
+        "__fpclassifyf" => math::__fpclassifyf as *const (),
+        "__signbit" => math::__signbit as *const (),
+        "__signbitf" => math::__signbitf as *const (),
+        "__isinf" => math::__isinf as *const (),
+        "__isinff" => math::__isinff as *const (),
+        "__isnan" => math::__isnan as *const (),
+        "__isnanf" => math::__isnanf as *const (),
+        "__finite" => math::__finite as *const (),
+        "__finitef" => math::__finitef as *const (),
+        // C99 double/float complex math (`CDoubleComplex` / `CFloatComplex`
+        // match SysV ABI register passing for `_Complex double`/`float`).
+        "cabs" => math::cabs as *const (),
+        "cabsf" => math::cabsf as *const (),
+        "carg" => math::carg as *const (),
+        "cargf" => math::cargf as *const (),
+        "cexp" => math::cexp as *const (),
+        "cexpf" => math::cexpf as *const (),
+        "clog" => math::clog as *const (),
+        "clogf" => math::clogf as *const (),
+        "csin" => math::csin as *const (),
+        "csinf" => math::csinf as *const (),
+        "ccos" => math::ccos as *const (),
+        "ccosf" => math::ccosf as *const (),
+        "ctan" => math::ctan as *const (),
+        "ctanf" => math::ctanf as *const (),
+        "csinh" => math::csinh as *const (),
+        "csinhf" => math::csinhf as *const (),
+        "ccosh" => math::ccosh as *const (),
+        "ccoshf" => math::ccoshf as *const (),
+        "ctanh" => math::ctanh as *const (),
+        "ctanhf" => math::ctanhf as *const (),
+        "casin" => math::casin as *const (),
+        "casinf" => math::casinf as *const (),
+        "cacos" => math::cacos as *const (),
+        "cacosf" => math::cacosf as *const (),
+        "catan" => math::catan as *const (),
+        "catanf" => math::catanf as *const (),
+        "casinh" => math::casinh as *const (),
+        "casinhf" => math::casinhf as *const (),
+        "cacosh" => math::cacosh as *const (),
+        "cacoshf" => math::cacoshf as *const (),
+        "catanh" => math::catanh as *const (),
+        "catanhf" => math::catanhf as *const (),
+        "csqrt" => math::csqrt as *const (),
+        "csqrtf" => math::csqrtf as *const (),
+        "cpow" => math::cpow as *const (),
+        "cpowf" => math::cpowf as *const (),
+        "conj" => math::conj as *const (),
+        "conjf" => math::conjf as *const (),
+        "cproj" => math::cproj as *const (),
+        "cprojf" => math::cprojf as *const (),
+        "creal" => math::creal as *const (),
+        "crealf" => math::crealf as *const (),
+        "cimag" => math::cimag as *const (),
+        "cimagf" => math::cimagf as *const (),
         "fegetround" => environment::fegetround as *const (),
         "fesetround" => environment::fesetround as *const (),
         "feclearexcept" => environment::feclearexcept as *const (),

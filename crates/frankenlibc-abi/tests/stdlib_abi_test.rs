@@ -10792,3 +10792,107 @@ fn sched_getcpu_rseq_matches_pinned_cpu_and_syscall() {
         );
     }
 }
+
+#[test]
+fn wave35_random_r_never_touches_state_minus_one_and_preserves_type0_fields() {
+    #[repr(C)]
+    struct GlibcRandomData {
+        fptr: *mut i32,
+        rptr: *mut i32,
+        state: *mut i32,
+        rand_type: c_int,
+        rand_deg: c_int,
+        rand_sep: c_int,
+        end_ptr: *mut i32,
+    }
+    unsafe {
+        // Place `rd.state` at offset 0 of an RW page immediately following a
+        // PROT_NONE guard page. `random_r` and `srandom_r` must NEVER access
+        // `state[-1]` (matching glibc `__random_r` / `__srandom_r`).
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let map = libc::mmap(
+            std::ptr::null_mut(),
+            page * 2,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(map, libc::MAP_FAILED);
+        assert_eq!(libc::mprotect(map, page, libc::PROT_NONE), 0);
+        let state_ptr = map.cast::<u8>().add(page).cast::<i32>();
+        state_ptr.write(12345);
+
+        let sentinel_f = 0x1111_0000usize as *mut i32;
+        let sentinel_r = 0x2222_0000usize as *mut i32;
+        let sentinel_e = 0x3333_0000usize as *mut i32;
+        let mut rd = GlibcRandomData {
+            fptr: sentinel_f,
+            rptr: sentinel_r,
+            state: state_ptr,
+            rand_type: 0,
+            rand_deg: 0,
+            rand_sep: 0,
+            end_ptr: sentinel_e,
+        };
+        let mut out = 0i32;
+        assert_eq!(
+            frankenlibc_abi::stdlib_abi::srandom_r(1, (&raw mut rd).cast()),
+            0
+        );
+        assert_eq!(rd.fptr, sentinel_f);
+        assert_eq!(rd.rptr, sentinel_r);
+        assert_eq!(rd.end_ptr, sentinel_e);
+        assert_eq!(
+            frankenlibc_abi::stdlib_abi::random_r((&raw mut rd).cast(), &mut out),
+            0
+        );
+        assert_eq!(out, 1_103_527_590);
+        assert_eq!(rd.fptr, sentinel_f);
+        assert_eq!(rd.rptr, sentinel_r);
+        assert_eq!(rd.end_ptr, sentinel_e);
+
+        // TYPE_3 (deg=31) at page start (no state[-1]): srandom_r + random_r must not SIGSEGV.
+        let mut rd3 = GlibcRandomData {
+            fptr: state_ptr.add(3),
+            rptr: state_ptr,
+            state: state_ptr,
+            rand_type: 3,
+            rand_deg: 31,
+            rand_sep: 3,
+            end_ptr: state_ptr.add(31),
+        };
+        assert_eq!(
+            frankenlibc_abi::stdlib_abi::srandom_r(42, (&raw mut rd3).cast()),
+            0
+        );
+        let mut out3 = -1i32;
+        assert_eq!(
+            frankenlibc_abi::stdlib_abi::random_r((&raw mut rd3).cast(), &mut out3),
+            0
+        );
+        assert!(out3 >= 0);
+
+        // TSM bounds check: undersized tracked heap allocation for TYPE_3 (needs 124B) -> EINVAL.
+        let small = frankenlibc_abi::malloc_abi::malloc(16).cast::<i32>();
+        assert!(!small.is_null());
+        let mut rd_bad = GlibcRandomData {
+            fptr: small.add(3),
+            rptr: small,
+            state: small,
+            rand_type: 3,
+            rand_deg: 31,
+            rand_sep: 3,
+            end_ptr: small.add(31),
+        };
+        *__errno_location() = 0;
+        assert_eq!(
+            frankenlibc_abi::stdlib_abi::random_r((&raw mut rd_bad).cast(), &mut out3),
+            -1
+        );
+        assert_eq!(*__errno_location(), libc::EINVAL);
+        frankenlibc_abi::malloc_abi::free(small.cast());
+
+        assert_eq!(libc::munmap(map, page * 2), 0);
+    }
+}

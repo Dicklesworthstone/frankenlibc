@@ -4,10 +4,13 @@
 //! cancellation points, membrane validation and errno must stay in the same
 //! runtime as the descriptor operations supplied by dlfcn_io.
 
-use crate::{socket_abi as socket, unistd_abi as unistd};
+use crate::{
+    glibc_internal_abi as internal, inet_abi as inet, socket_abi as socket, unistd_abi as unistd,
+};
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     let introduced = match name {
+        "getifaddrs" | "freeifaddrs" => "GLIBC_2.3",
         "accept4" => "GLIBC_2.10",
         "recvmmsg" => "GLIBC_2.12",
         "sendmmsg" => "GLIBC_2.14",
@@ -42,10 +45,30 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "recvfrom" => socket::recvfrom as *const (),
         "sendmsg" => socket::sendmsg as *const (),
         "recvmsg" => socket::recvmsg as *const (),
+        "sockatmark" => unistd::sockatmark as *const (),
         // Batched message operations live in unistd_abi, not socket_abi.
         // Keep their real frontends instead of substituting single-message IO.
         "sendmmsg" => unistd::sendmmsg as *const (),
         "recvmmsg" => unistd::recvmmsg as *const (),
+        // Byte-order, legacy IPv4 address helpers, and network interface tables
+        // share FrankenLibC's allocator and errno state with socket callers.
+        "htonl" => inet::htonl as *const (),
+        "htons" => inet::htons as *const (),
+        "ntohl" => inet::ntohl as *const (),
+        "ntohs" => inet::ntohs as *const (),
+        "inet_aton" => inet::inet_aton as *const (),
+        "inet_ntoa" => inet::inet_ntoa as *const (),
+        "inet_addr" => inet::inet_addr as *const (),
+        "inet_network" => internal::inet_network as *const (),
+        "inet_makeaddr" => internal::inet_makeaddr as *const (),
+        "inet_lnaof" => internal::inet_lnaof as *const (),
+        "inet_netof" => internal::inet_netof as *const (),
+        "if_nametoindex" => inet::if_nametoindex as *const (),
+        "if_indextoname" => inet::if_indextoname as *const (),
+        "if_nameindex" => inet::if_nameindex as *const (),
+        "if_freenameindex" => inet::if_freenameindex as *const (),
+        "getifaddrs" => unistd::getifaddrs as *const (),
+        "freeifaddrs" => unistd::freeifaddrs as *const (),
         _ => return None,
     };
     Some(function as usize as u64)

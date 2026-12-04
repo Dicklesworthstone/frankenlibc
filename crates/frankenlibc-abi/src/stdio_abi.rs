@@ -9938,6 +9938,17 @@ pub(crate) fn printf_extension_match_modifier(
 /// arguments, or `None` to fall back to built-in specifier handling (matching
 /// `extension_plan`).
 #[inline]
+pub(crate) fn printf_extension_specifier_registered(spec: u8) -> bool {
+    if !printf_extensions_active() {
+        return false;
+    }
+    let guard = lock_printf_extensions();
+    guard
+        .as_ref()
+        .is_some_and(|ext| ext.conversions[spec as usize].is_some())
+}
+
+#[inline]
 pub(crate) fn printf_extension_specifier_arity(
     spec: u8,
     flags: u16,
@@ -10384,12 +10395,17 @@ unsafe fn extension_plan<'a>(
                     length = LengthMod::BigL;
                     length_flags = 1;
                 }
-                Some(b'j' | b'z' | b'Z' | b't') => {
+                Some(b'j' | b'z' | b't') => {
                     length = match bytes[pos] {
                         b'j' => LengthMod::J,
-                        b'z' | b'Z' => LengthMod::Z,
+                        b'z' => LengthMod::Z,
                         _ => LengthMod::T,
                     };
+                    pos += 1;
+                    length_flags = 1 << 2;
+                }
+                Some(b'Z') if extensions.conversions[b'Z' as usize].is_none() => {
+                    length = LengthMod::Z;
                     pos += 1;
                     length_flags = 1 << 2;
                 }

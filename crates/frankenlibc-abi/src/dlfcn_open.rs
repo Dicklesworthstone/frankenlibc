@@ -15,8 +15,9 @@ use super::super as abi;
 use super::RootParseOutcome;
 use super::{
     NativeReopen, OPERATIONS, PreparedDso, ResidentPin, SearchContext, SearchPaths, absolute_path,
-    dlfcn_core, ifunc, initialize, lifecycle, lookup, native_dso_id_from_handle, open_file, prepare_file,
-    prepare_group, process_exit, publish_group, registry, reopen, reopen_native_soname,
+    dlfcn_core, ifunc, initialize, lifecycle, lookup, native_dso_id_from_handle, open_file,
+    prepare_file, prepare_group, process_exit, publish_group, registry, reopen,
+    reopen_native_soname,
 };
 use crate::runtime_policy;
 

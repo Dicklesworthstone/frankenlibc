@@ -3115,11 +3115,36 @@ fn fortify_printf_flag_positive_aborts_on_writable_n_and_positional_gaps() {
         }
     });
 
-    assert_child_sigabrt("stack length-modified %h%n bypass with flag=1", || {
+    // Length-modified `%%` (`%h%n`, `%w32%n`, `%1$d %1$h%n`) matches glibc 2.43:
+    // `%h%` consumes both `%` bytes and prints a literal `%`, so the trailing `n`
+    // is ordinary literal text rather than an executable `%n`.
+    for flag in [0, 1] {
         let mut out = [0 as c_char; 32];
         let mut fmt = std::hint::black_box(*b"%h%n\0");
-        let mut n: c_int = 0;
-        unsafe {
+        let mut n: c_int = 99;
+        let rc = unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                flag,
+                out.len(),
+                fmt.as_mut_ptr().cast(),
+                &mut n as *mut c_int,
+            )
+        };
+        assert_eq!(rc, 2, "flag={flag} %h%n should emit literal \"%n\"");
+        assert_eq!(
+            unsafe { CStr::from_ptr(out.as_ptr()).to_bytes() },
+            b"%n",
+            "flag={flag} %h%n output"
+        );
+        assert_eq!(n, 99, "flag={flag} %h%n must not execute %n");
+    }
+    {
+        let mut out = [0 as c_char; 32];
+        let mut fmt = std::hint::black_box(*b"%w32%n\0");
+        let mut n: c_int = 77;
+        let rc = unsafe {
             __snprintf_chk(
                 out.as_mut_ptr(),
                 out.len(),
@@ -3127,6 +3152,23 @@ fn fortify_printf_flag_positive_aborts_on_writable_n_and_positional_gaps() {
                 out.len(),
                 fmt.as_mut_ptr().cast(),
                 &mut n as *mut c_int,
+            )
+        };
+        assert_eq!(rc, 2);
+        assert_eq!(unsafe { CStr::from_ptr(out.as_ptr()).to_bytes() }, b"%n");
+        assert_eq!(n, 77);
+    }
+    assert_child_sigabrt("positional %1$d %2$h% leaves slot 2 unfilled", || {
+        let mut out = [0 as c_char; 32];
+        let fmt = CString::new("%1$d %2$h%").unwrap();
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                fmt.as_ptr(),
+                4i32,
             );
         }
     });
@@ -3634,6 +3676,124 @@ fn fortify_sprintf_zero_buflen_realpath_null_inet_64bit_and_bounded_str_chk() {
             let dst = map.cast::<u8>().add(page - 8);
             std::ptr::write_bytes(dst, b'B', 8); // unterminated within destlen=8
             __strcat_chk(dst.cast(), c"x".as_ptr(), 8);
+        },
+    );
+
+    assert_child_sigabrt(
+        "__wcpcpy_chk stops at destlen before guard page",
+        || unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let map = libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(map, libc::MAP_FAILED);
+            assert_eq!(
+                libc::mprotect(map.cast::<u8>().add(page).cast(), page, libc::PROT_NONE),
+                0
+            );
+            let src = map.cast::<u8>().add(page - 4 * 4).cast::<libc::wchar_t>();
+            for i in 0..4 {
+                src.add(i).write(b'W' as libc::wchar_t);
+            }
+            let mut dst = [0 as libc::wchar_t; 4];
+            frankenlibc_abi::glibc_internal_abi::__wcpcpy_chk(dst.as_mut_ptr(), src, 4);
+        },
+    );
+}
+
+#[test]
+fn wave35_printf_gnu_z_length_modifier_and_extension_flags_pad() {
+    // GNU legacy `'Z'` length modifier works consistently in both printf and fortify.
+    let mut out = [0 as c_char; 64];
+    let rc = unsafe {
+        __snprintf_chk(
+            out.as_mut_ptr(),
+            out.len(),
+            1,
+            out.len(),
+            c"%1$Zd %2$d".as_ptr(),
+            123usize,
+            45i32,
+        )
+    };
+    assert_eq!(rc, 6);
+    assert_eq!(
+        unsafe { CStr::from_ptr(out.as_ptr()).to_bytes() },
+        b"123 45"
+    );
+
+    // Custom specifier `arginfo` receives exact `printf_info` flags/width/precision/pad,
+    // including `-` overriding `0` pad (matching `extension_plan`).
+    unsafe extern "C" fn flag_sensitive_arginfo(
+        info: *const c_void,
+        n: usize,
+        argtypes: *mut c_int,
+        _size: *mut c_int,
+    ) -> c_int {
+        #[repr(C)]
+        struct GlibcPrintfInfo {
+            prec: c_int,
+            width: c_int,
+            spec: libc::wchar_t,
+            flags: u16,
+            user: u16,
+            pad: libc::wchar_t,
+        }
+        let pi = unsafe { &*info.cast::<GlibcPrintfInfo>() };
+        // Require alt('#', bit 3), left('-', bit 5), width==6, prec==2, pad==' ' (NOT '0').
+        let has_alt = (pi.flags & (1 << 3)) != 0;
+        let has_left = (pi.flags & (1 << 5)) != 0;
+        if has_alt && has_left && pi.width == 6 && pi.prec == 2 && pi.pad == b' ' as libc::wchar_t {
+            if n >= 1 {
+                unsafe { *argtypes = 0 }; // PA_INT
+            }
+            1
+        } else {
+            // Wrong flags/pad -> report 2 args, which would trigger a positional gap abort.
+            2
+        }
+    }
+    unsafe extern "C" fn flag_sensitive_handler(
+        stream: *mut c_void,
+        _info: *const c_void,
+        args: *const *const c_void,
+    ) -> c_int {
+        let v = unsafe { *((*args).cast::<c_int>()) };
+        let s = format!("[{v}]");
+        unsafe {
+            frankenlibc_abi::stdio_abi::fwrite(s.as_ptr().cast(), 1, s.len(), stream.cast())
+                as c_int
+        }
+    }
+
+    assert_child_exits_normally(
+        "extension arginfo sees full PrintfInfo flags/width/prec/pad",
+        || unsafe {
+            assert_eq!(
+                frankenlibc_abi::glibc_internal_abi::register_printf_specifier(
+                    b'K' as c_int,
+                    flag_sensitive_handler as *mut c_void,
+                    flag_sensitive_arginfo as *mut c_void,
+                ),
+                0
+            );
+            let mut buf = [0 as c_char; 64];
+            let rc = __snprintf_chk(
+                buf.as_mut_ptr(),
+                buf.len(),
+                1,
+                buf.len(),
+                c"%1$#-06.2K %2$d".as_ptr(),
+                7i32,
+                9i32,
+            );
+            assert_eq!(rc, 5);
+            assert_eq!(CStr::from_ptr(buf.as_ptr()).to_bytes(), b"[7] 9");
         },
     );
 }

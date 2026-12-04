@@ -4786,7 +4786,7 @@ pub unsafe extern "C" fn __wcpcpy_chk(
         unsafe { crate::fortify_abi::__chk_fail() }
     }
     if destlen != usize::MAX {
-        let len = unsafe { crate::wchar_abi::wcsnlen(src.cast::<u32>(), destlen) };
+        let len = unsafe { crate::wchar_abi::wcsnlen(src, destlen) };
         if len >= destlen {
             unsafe { crate::fortify_abi::__chk_fail() }
         }

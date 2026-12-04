@@ -290,7 +290,12 @@ unsafe fn bounded_cstr_bytes<'a>(ptr: *const c_char) -> Option<&'a [u8]> {
 }
 
 fn version_supported(version: &[u8]) -> bool {
-    matches!(version, b"GLIBC_2.2.5" | b"GLIBC_2.17" | b"GLIBC_2.34")
+    let baseline: &[u8] = if cfg!(target_arch = "aarch64") {
+        b"GLIBC_2.17"
+    } else {
+        b"GLIBC_2.2.5"
+    };
+    version == baseline || version == b"GLIBC_2.34"
 }
 
 fn resolve_exported_symbol(symbol: &[u8]) -> *mut c_void {
@@ -847,7 +852,8 @@ pub(crate) unsafe fn dlsym_with_caller(
     // successful provider for the program; explicit handles do not.
     // Native import bridges keep their caller-relative scope and lifetime.
     if is_rtld_next(handle) {
-        if let Some(native_res) = unsafe { native::resolve_native_caller_next(caller, symbol, None) }
+        if let Some(native_res) =
+            unsafe { native::resolve_native_caller_next(caller, symbol, None) }
         {
             return match native_res {
                 Some(address) => {
@@ -1153,8 +1159,7 @@ pub(crate) unsafe fn dlvsym_with_caller(
                 }
             };
         }
-        if let Some(address) =
-            standalone_resolve_rtld_next(caller, symbol_name, Some(version_name))
+        if let Some(address) = standalone_resolve_rtld_next(caller, symbol_name, Some(version_name))
         {
             clear_dlerror();
             return address;
@@ -1732,9 +1737,11 @@ unsafe extern "C-unwind" fn standalone_dl_iterate_phdr(
         return 0;
     };
 
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
     let objects = standalone_phdr_objects();
     let adds = objects.len() as libc::c_ulonglong;
     let main_tls = native::standalone_main_tls_info();
+    unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
     for object in objects {
         let (tls_modid, tls_data) = if object.name == [0] {
             main_tls.unwrap_or((0, std::ptr::null_mut()))
@@ -2246,19 +2253,14 @@ fn program_type_to_raw(program_type: ProgramType) -> u32 {
 #[repr(C)]
 struct StandaloneLinkMap {
     l_addr: usize,
-    l_name: usize,
+    l_name: std::sync::atomic::AtomicUsize,
     l_ld: usize,
-    l_next: usize,
-    l_prev: usize,
+    l_next: std::sync::atomic::AtomicUsize,
+    l_prev: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(feature = "standalone")]
-struct PinnedStandaloneLinkMap(Box<std::cell::UnsafeCell<StandaloneLinkMap>>);
-
-// SAFETY: `StandaloneLinkMap` holds plain integer addresses initialized once
-// before publication; C callers inspect it via the raw pointer returned by `dladdr1`.
-#[cfg(feature = "standalone")]
-unsafe impl Send for PinnedStandaloneLinkMap {}
+struct PinnedStandaloneLinkMap(Box<StandaloneLinkMap>);
 
 #[cfg(feature = "standalone")]
 static STANDALONE_DLADDR_LINK_MAPS: std::sync::Mutex<
@@ -2281,6 +2283,7 @@ pub(crate) fn intern_standalone_link_map(
     name_ptr: *const c_char,
     dynamic: usize,
 ) -> *mut c_void {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let key = (base, dynamic);
     let in_signal = crate::malloc_abi::signal_handler_context_now().unwrap_or(true);
     let mut cache = if in_signal {
@@ -2297,30 +2300,33 @@ pub(crate) fn intern_standalone_link_map(
     for (existing_key, map) in cache.iter() {
         if *existing_key == key {
             if !name_ptr.is_null() {
-                // Refresh `l_name` in case a reclaimed address range now hosts a different DSO.
-                // SAFETY: guarded by `STANDALONE_DLADDR_LINK_MAPS`; `l_name` is a plain address word.
-                unsafe { (*map.0.get()).l_name = name_ptr as usize };
+                map.0.l_name.store(name_ptr as usize, Ordering::Release);
             }
-            return map.0.get().cast::<c_void>();
+            return std::ptr::from_ref::<StandaloneLinkMap>(&*map.0)
+                .cast_mut()
+                .cast::<c_void>();
         }
     }
     if in_signal {
         return std::ptr::null_mut();
     }
-    let map = PinnedStandaloneLinkMap(Box::new(std::cell::UnsafeCell::new(StandaloneLinkMap {
+    let map = PinnedStandaloneLinkMap(Box::new(StandaloneLinkMap {
         l_addr: base,
-        l_name: name_ptr as usize,
+        l_name: AtomicUsize::new(name_ptr as usize),
         l_ld: dynamic,
-        l_next: 0,
-        l_prev: 0,
-    })));
-    let ptr = map.0.get().cast::<c_void>();
+        l_next: AtomicUsize::new(0),
+        l_prev: AtomicUsize::new(0),
+    }));
+    let ptr = std::ptr::from_ref::<StandaloneLinkMap>(&*map.0)
+        .cast_mut()
+        .cast::<c_void>();
     cache.push((key, map));
     ptr
 }
 
 #[cfg(feature = "standalone")]
 pub(crate) fn standalone_refresh_link_map_chain(objects: &[StandalonePhdrObject]) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     if objects.is_empty() || crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
         return;
     }
@@ -2338,41 +2344,49 @@ pub(crate) fn standalone_refresh_link_map_chain(objects: &[StandalonePhdrObject]
     let mut cache = STANDALONE_DLADDR_LINK_MAPS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut ptrs: Vec<*mut StandaloneLinkMap> = Vec::with_capacity(entries.len());
+    let mut active_indices: Vec<usize> = Vec::with_capacity(entries.len());
     for (base, dynamic, name_ptr) in entries {
         let key = (base, dynamic);
-        let ptr = if let Some((_, existing)) = cache.iter().find(|(k, _)| *k == key) {
+        let cache_idx = if let Some(idx) = cache.iter().position(|(k, _)| *k == key) {
             if !name_ptr.is_null() {
-                // SAFETY: guarded by `STANDALONE_DLADDR_LINK_MAPS`.
-                unsafe { (*existing.0.get()).l_name = name_ptr as usize };
+                cache[idx]
+                    .1
+                    .0
+                    .l_name
+                    .store(name_ptr as usize, Ordering::Release);
             }
-            existing.0.get()
+            idx
         } else {
-            let map = PinnedStandaloneLinkMap(Box::new(std::cell::UnsafeCell::new(
-                StandaloneLinkMap {
-                    l_addr: base,
-                    l_name: name_ptr as usize,
-                    l_ld: dynamic,
-                    l_next: 0,
-                    l_prev: 0,
-                },
-            )));
-            let p = map.0.get();
+            let map = PinnedStandaloneLinkMap(Box::new(StandaloneLinkMap {
+                l_addr: base,
+                l_name: AtomicUsize::new(name_ptr as usize),
+                l_ld: dynamic,
+                l_next: AtomicUsize::new(0),
+                l_prev: AtomicUsize::new(0),
+            }));
             cache.push((key, map));
-            p
+            cache.len() - 1
         };
-        if !ptrs.contains(&ptr) {
-            ptrs.push(ptr);
+        if !active_indices.contains(&cache_idx) {
+            active_indices.push(cache_idx);
         }
     }
-    for (idx, &ptr) in ptrs.iter().enumerate() {
-        let prev = if idx > 0 { ptrs[idx - 1] as usize } else { 0 };
-        let next = ptrs.get(idx + 1).map_or(0, |&p| p as usize);
-        // SAFETY: guarded by `STANDALONE_DLADDR_LINK_MAPS`; boxes are never freed.
-        unsafe {
-            (*ptr).l_prev = prev;
-            (*ptr).l_next = next;
+    // Clear stale chain pointers on any cached map no longer present in `objects`.
+    for (idx, (_, entry)) in cache.iter().enumerate() {
+        if !active_indices.contains(&idx) {
+            entry.0.l_prev.store(0, Ordering::Release);
+            entry.0.l_next.store(0, Ordering::Release);
         }
+    }
+    let ptrs: Vec<usize> = active_indices
+        .iter()
+        .map(|&idx| std::ptr::from_ref::<StandaloneLinkMap>(&*cache[idx].1.0) as usize)
+        .collect();
+    for (pos, &cache_idx) in active_indices.iter().enumerate() {
+        let prev = if pos > 0 { ptrs[pos - 1] } else { 0 };
+        let next = ptrs.get(pos + 1).copied().unwrap_or(0);
+        cache[cache_idx].1.0.l_prev.store(prev, Ordering::Release);
+        cache[cache_idx].1.0.l_next.store(next, Ordering::Release);
     }
 }
 
@@ -3044,7 +3058,10 @@ fn standalone_is_host_runtime_object(obj: &StandalonePhdrObject, self_addr: usiz
         let mut buf = [0u8; 64];
         let max_len = (info.strsz - off).min(buf.len());
         if standalone_read_object_bytes(obj, addr, &mut buf[..max_len]).is_some() {
-            let end = buf[..max_len].iter().position(|&b| b == 0).unwrap_or(max_len);
+            let end = buf[..max_len]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(max_len);
             if standalone_is_host_runtime_soname(&buf[..end]) {
                 return true;
             }
@@ -3054,10 +3071,7 @@ fn standalone_is_host_runtime_object(obj: &StandalonePhdrObject, self_addr: usiz
 }
 
 #[cfg(feature = "standalone")]
-fn standalone_object_matches_soname_or_basename(
-    obj: &StandalonePhdrObject,
-    needle: &[u8],
-) -> bool {
+fn standalone_object_matches_soname_or_basename(obj: &StandalonePhdrObject, needle: &[u8]) -> bool {
     let trimmed = obj.name.strip_suffix(b"\0").unwrap_or(&obj.name);
     let trimmed = trimmed.strip_suffix(b" (deleted)").unwrap_or(trimmed);
     if !trimmed.is_empty() {
@@ -3145,9 +3159,7 @@ pub(crate) fn standalone_process_lookup_non_libc_symbol_versioned(
         if standalone_is_host_runtime_object(obj, self_addr) {
             continue;
         }
-        if let Some(ptr) =
-            standalone_object_lookup_symbol_versioned(obj, symbol, version, false)
-        {
+        if let Some(ptr) = standalone_object_lookup_symbol_versioned(obj, symbol, version, false) {
             found = Some(ptr);
             break;
         }
@@ -3194,37 +3206,60 @@ fn standalone_resolve_rtld_next(
         .position(|obj| standalone_object_contains_range(obj, call_pc, 1));
 
     let mut found = None;
-    if let Some(start) = caller_idx {
-        // Walk strictly in object order AFTER the caller so `RTLD_NEXT` never
-        // resolves backwards into an earlier object (including FrankenLibC).
-        for (idx, obj) in objects.iter().enumerate().skip(start + 1) {
-            if Some(idx) == self_idx {
-                if let Some(builtin) = resolve_standalone_builtin_only(symbol, version) {
-                    if let Some(address) = builtin {
-                        found = Some(address);
+    if let Some(caller_raw_idx) = caller_idx {
+        // On Linux top-down `mmap`, `/proc/self/maps` lists shared libraries in
+        // ascending virtual-address order — the reverse of ELF load order (e.g.
+        // `LD_PRELOAD` and earlier `DT_NEEDED` libraries sit at higher VAs than
+        // later dependencies / `libc`). Build load order: main executable first,
+        // non-main/non-vDSO libraries in descending VA order, then vDSO.
+        let mut load_order: Vec<usize> = Vec::with_capacity(objects.len());
+        let mut vdso_idx = None;
+        for (idx, obj) in objects.iter().enumerate() {
+            if obj.name == [0] {
+                load_order.push(idx);
+            } else if obj.name == b"linux-vdso.so.1\0" {
+                vdso_idx = Some(idx);
+            }
+        }
+        for idx in (0..objects.len()).rev() {
+            if objects[idx].name != [0] && Some(idx) != vdso_idx {
+                load_order.push(idx);
+            }
+        }
+        if let Some(vidx) = vdso_idx {
+            load_order.push(vidx);
+        }
+        if let Some(pos) = load_order.iter().position(|&idx| idx == caller_raw_idx) {
+            for &idx in &load_order[pos + 1..] {
+                let obj = &objects[idx];
+                if Some(idx) == self_idx {
+                    if let Some(builtin) = resolve_standalone_builtin_only(symbol, version) {
+                        if let Some(address) = builtin {
+                            found = Some(address);
+                            break;
+                        }
+                        // Known FrankenLibC symbol with an unsupported version: do
+                        // not resurrect it from our raw `.dynsym`.
+                        continue;
+                    }
+                    if version.is_none_or(|v| !v.starts_with(b"GLIBC_"))
+                        && let Some(ptr) =
+                            standalone_object_lookup_symbol_versioned(obj, symbol, version, false)
+                    {
+                        found = Some(ptr);
                         break;
                     }
-                    // Known FrankenLibC symbol with an unsupported version: do
-                    // not resurrect it from our raw `.dynsym`.
                     continue;
                 }
-                if version.is_none_or(|v| !v.starts_with(b"GLIBC_"))
-                    && let Some(ptr) =
-                        standalone_object_lookup_symbol_versioned(obj, symbol, version, false)
+                if standalone_is_host_runtime_object(obj, self_addr) {
+                    continue;
+                }
+                if let Some(ptr) =
+                    standalone_object_lookup_symbol_versioned(obj, symbol, version, false)
                 {
                     found = Some(ptr);
                     break;
                 }
-                continue;
-            }
-            if standalone_is_host_runtime_object(obj, self_addr) {
-                continue;
-            }
-            if let Some(ptr) =
-                standalone_object_lookup_symbol_versioned(obj, symbol, version, false)
-            {
-                found = Some(ptr);
-                break;
             }
         }
     }

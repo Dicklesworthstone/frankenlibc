@@ -188,8 +188,18 @@ pub(super) fn runtime_export(name: &str, version: Option<&str>) -> Option<Option
     if let Some(data) = super::binding::runtime_data_export_checked(name, version) {
         return Some(data.map(|(address, _)| address));
     }
-    memory::address(name, None)?;
-    Some(memory::address(name, version))
+    if let Some(address) = memory::address(name, version) {
+        return Some(Some(address));
+    }
+    let baseline = if cfg!(target_arch = "aarch64") {
+        "GLIBC_2.17"
+    } else {
+        "GLIBC_2.2.5"
+    };
+    if memory::address(name, None).is_some() || memory::address(name, Some(baseline)).is_some() {
+        return Some(None);
+    }
+    None
 }
 
 /// Only native relocation fallback binds these bridges; a DSO-provided
@@ -199,12 +209,6 @@ pub(super) fn resolver_address(name: &str, version: Option<&str>) -> Option<u64>
     // dynamically obtained pointers; do not mix an owned allocator with host free.
     if let Some(address) = runtime_export(name, version) {
         return address;
-    }
-    // Dynamically obtained introspection functions must understand native
-    // handles. Host dlinfo cannot interpret our tagged IDs as link-map pointers.
-    // Its compatibility versions are independent of dlsym's version set.
-    if matches!(name, "dlinfo" | "dladdr1") {
-        return super::introspection::resolver_address(name, version);
     }
     let baseline = if cfg!(target_arch = "aarch64") {
         "GLIBC_2.17"
@@ -291,7 +295,10 @@ pub(super) unsafe fn native_caller_next(
         return None;
     }
     let _operation = OPERATIONS.lock();
-    let id = registry().lock().ok().and_then(|dsos| caller_id(&dsos, caller))?;
+    let id = registry()
+        .lock()
+        .ok()
+        .and_then(|dsos| caller_id(&dsos, caller))?;
     Some(unsafe { validated_lookup(id, name, version, Request::Next) })
 }
 
