@@ -389,6 +389,27 @@ fn resolve_standalone_export(symbol: &[u8], version: Option<&[u8]>) -> Option<*m
 }
 
 #[cfg(not(feature = "standalone"))]
+fn is_self_compat_only_symbol(symbol_name: &[u8], addr: *mut c_void) -> bool {
+    if addr.is_null() {
+        return false;
+    }
+    let Ok(name) = std::str::from_utf8(symbol_name) else {
+        return false;
+    };
+    if !matches!(native::runtime_export(name, None), Some(None)) {
+        return false;
+    }
+    let baseline = if cfg!(target_arch = "aarch64") {
+        "GLIBC_2.17"
+    } else {
+        "GLIBC_2.2.5"
+    };
+    native::runtime_export(name, Some(baseline))
+        .flatten()
+        .is_some_and(|ours| ours == addr as usize as u64)
+}
+
+#[cfg(not(feature = "standalone"))]
 unsafe fn host_dlsym(handle: *mut c_void, symbol: *const c_char) -> Option<*mut c_void> {
     type DlsymFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
     let addr = crate::host_resolve::resolve_host_symbol_raw("dlsym")?;
@@ -504,7 +525,9 @@ unsafe fn resolve_main_program_symbol(
         return Some(sym);
     }
     #[cfg(not(feature = "standalone"))]
-    if let Some(sym) = unsafe { host_main_program_symbol(symbol, None) } {
+    if let Some(sym) = unsafe { host_main_program_symbol(symbol, None) }
+        && !is_self_compat_only_symbol(symbol_name, sym)
+    {
         return Some(sym);
     }
     // Host-owned globals retain their prefix precedence. Native GLOBAL
@@ -956,8 +979,13 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
             } else {
                 handle
             };
-            let host_sym =
+            let raw_host_sym =
                 unsafe { host_dlsym(host_handle, symbol) }.unwrap_or(std::ptr::null_mut());
+            let host_sym = if is_self_compat_only_symbol(symbol_name, raw_host_sym) {
+                std::ptr::null_mut()
+            } else {
+                raw_host_sym
+            };
             let resolved = if !host_sym.is_null() {
                 Some(host_sym)
             } else if is_rtld_default(handle) {
@@ -1033,8 +1061,13 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
             } else {
                 libc::RTLD_NEXT
             };
-            let host_sym =
+            let raw_host_sym =
                 unsafe { host_dlsym(host_handle, symbol) }.unwrap_or(std::ptr::null_mut());
+            let host_sym = if is_self_compat_only_symbol(symbol_name, raw_host_sym) {
+                std::ptr::null_mut()
+            } else {
+                raw_host_sym
+            };
             if !host_sym.is_null() {
                 Some(host_sym)
             } else if is_rtld_default(handle) {

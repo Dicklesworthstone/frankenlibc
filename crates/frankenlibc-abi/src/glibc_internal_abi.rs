@@ -6114,12 +6114,14 @@ pub unsafe extern "C" fn dladdr1(
         return 0;
     }
     // Retain the existing self/builtin fallback for otherwise unmatched addresses.
+    // Matching glibc `dladdr1`, leave `*extra_info` untouched on failure.
     #[cfg(not(feature = "standalone"))]
     {
-        if !extra_info.is_null() {
+        let rc = unsafe { crate::dlfcn_abi::dladdr(addr, info) };
+        if rc != 0 && !extra_info.is_null() {
             unsafe { *extra_info = std::ptr::null_mut() };
         }
-        unsafe { crate::dlfcn_abi::dladdr(addr, info) }
+        rc
     }
 }
 

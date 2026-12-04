@@ -214,8 +214,6 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "mktemp" => stdio::mktemp as *const (),
         "getw" => stdio::getw as *const (),
         "putw" => stdio::putw as *const (),
-        "fgetln" => stdio::fgetln as *const (),
-        "fparseln" => stdio::fparseln as *const (),
         "_IO_puts" => stdio::_IO_puts as *const (),
         "_IO_flockfile" => stdio::_IO_flockfile as *const (),
         "_IO_ftrylockfile" => stdio::_IO_ftrylockfile as *const (),

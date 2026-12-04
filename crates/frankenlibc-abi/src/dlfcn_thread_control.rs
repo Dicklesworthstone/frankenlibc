@@ -4,9 +4,9 @@
 //! of host synchronization objects. Native clone-backend limitations remain
 //! the responsibility of those frontends; this does not claim to remove them.
 
-use crate::{glibc_internal_abi as internal, pthread_abi as pthread};
 #[cfg(any(target_arch = "x86_64", not(debug_assertions)))]
 use crate::setjmp_abi;
+use crate::{glibc_internal_abi as internal, pthread_abi as pthread};
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     macro_rules! entry {
@@ -121,10 +121,18 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
             entry!(internal::pthread_mutex_setprioceiling, "GLIBC_2.4", true)
         }
         "pthread_mutexattr_getprioceiling" => {
-            entry!(internal::pthread_mutexattr_getprioceiling, "GLIBC_2.4", true)
+            entry!(
+                internal::pthread_mutexattr_getprioceiling,
+                "GLIBC_2.4",
+                true
+            )
         }
         "pthread_mutexattr_setprioceiling" => {
-            entry!(internal::pthread_mutexattr_setprioceiling, "GLIBC_2.4", true)
+            entry!(
+                internal::pthread_mutexattr_setprioceiling,
+                "GLIBC_2.4",
+                true
+            )
         }
         "pthread_mutexattr_getrobust" => entry!(pthread_mutexattr_getrobust, "GLIBC_2.12", true),
         "pthread_mutexattr_setrobust" => entry!(pthread_mutexattr_setrobust, "GLIBC_2.12", true),
