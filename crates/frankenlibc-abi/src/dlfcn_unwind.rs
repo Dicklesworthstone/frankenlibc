@@ -948,7 +948,8 @@ mod tests {
         assert!(copy_safe_cfi(&[0x0f, 0x07, 0x08, 0x90, 0x01, 0x00, 0x00]).is_none());
         // Address-bearing DW_OP_addr (0x03).
         assert!(copy_safe_cfi(&[0x0f, 0x09, 0x03, 0, 0, 0, 0, 0, 0, 0, 0]).is_none());
-        // Memory-deref DW_OP_deref (0x06).
+        // Memory-deref DW_OP_deref (0x06) and DW_OP_xderef (0x18).
         assert!(copy_safe_cfi(&[0x0f, 0x03, 0x77, 0x08, 0x06]).is_none());
+        assert!(copy_safe_cfi(&[0x0f, 0x04, 0x77, 0x08, 0x30, 0x18]).is_none());
     }
 }
