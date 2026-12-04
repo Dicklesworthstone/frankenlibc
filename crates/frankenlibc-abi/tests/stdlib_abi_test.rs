@@ -4370,6 +4370,92 @@ fn random_r_type0_initstate_step_srandom_and_setstate() {
     }
 }
 
+#[test]
+fn random_r_matches_glibc_struct_layout_and_null_state_reset_prevents_uaf() {
+    #[repr(C)]
+    struct GlibcRandomData {
+        fptr: *mut i32,
+        rptr: *mut i32,
+        state: *mut i32,
+        rand_type: libc::c_int,
+        rand_deg: libc::c_int,
+        rand_sep: libc::c_int,
+        end_ptr: *mut i32,
+    }
+    assert_eq!(std::mem::size_of::<GlibcRandomData>(), 48);
+
+    unsafe {
+        // Verify TYPE_0 (8B) and TYPE_3 (128B) field layout matches glibc `<stdlib.h>`.
+        let mut rd: GlibcRandomData = std::mem::zeroed();
+        let mut st8 = [0 as c_char; 8];
+        assert_eq!(
+            initstate_r(
+                1,
+                st8.as_mut_ptr(),
+                st8.len(),
+                (&mut rd as *mut GlibcRandomData).cast()
+            ),
+            0
+        );
+        assert_eq!(rd.rand_type, 0);
+        assert_eq!(rd.rand_deg, 0);
+        assert_eq!(rd.rand_sep, 0);
+        assert!(rd.fptr.is_null());
+        assert!(rd.rptr.is_null());
+        assert_eq!(rd.state as usize, st8.as_ptr() as usize + 4);
+        assert_eq!(rd.end_ptr, rd.state);
+
+        // Allocate `old_state` on its own mmap page, initialize TYPE_3, then
+        // make the page PROT_NONE (simulating freed memory) and follow the
+        // documented `initstate_r(3)` pattern (`rd.state = NULL`) before rebinding.
+        // A broken layout would flush through a dangling pointer and SIGSEGV.
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let old_page = libc::mmap(
+            std::ptr::null_mut(),
+            page,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(old_page, libc::MAP_FAILED);
+        assert_eq!(
+            initstate_r(
+                7,
+                old_page.cast(),
+                128,
+                (&mut rd as *mut GlibcRandomData).cast()
+            ),
+            0
+        );
+        assert_eq!(rd.rand_type, 3);
+        assert_eq!(rd.rand_deg, 31);
+        assert_eq!(rd.rand_sep, 3);
+        assert_eq!(rd.state as usize, old_page as usize + 4);
+        assert_eq!(rd.end_ptr as usize, old_page as usize + 128);
+        assert_eq!(libc::mprotect(old_page, page, libc::PROT_NONE), 0);
+
+        rd.state = std::ptr::null_mut();
+        let mut st128 = [0 as c_char; 128];
+        assert_eq!(
+            initstate_r(
+                9,
+                st128.as_mut_ptr(),
+                st128.len(),
+                (&mut rd as *mut GlibcRandomData).cast(),
+            ),
+            0
+        );
+        let mut draw = 0i32;
+        assert_eq!(
+            random_r((&mut rd as *mut GlibcRandomData).cast(), &mut draw),
+            0
+        );
+        assert!(draw >= 0);
+        assert_eq!(libc::munmap(old_page, page), 0);
+    }
+}
+
 // ===========================================================================
 // random family tests
 //
