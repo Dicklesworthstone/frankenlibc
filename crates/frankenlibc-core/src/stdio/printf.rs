@@ -1387,7 +1387,7 @@ fn parse_format_spec_checked(fmt: &[u8], invalid: &mut bool) -> Option<(FormatSp
                     LengthMod::L
                 }
             }
-            b'z' => {
+            b'z' | b'Z' => {
                 pos += 1;
                 LengthMod::Z
             }
@@ -1455,6 +1455,10 @@ fn parse_format_spec_checked(fmt: &[u8], invalid: &mut bool) -> Option<(FormatSp
     let length = match (length, conversion) {
         (LengthMod::BigL, b'd' | b'i' | b'o' | b'u' | b'x' | b'X' | b'b' | b'B') => LengthMod::Ll,
         (LengthMod::BigL, b's' | b'c') => LengthMod::L,
+        // glibc treats `%` with any length modifier (e.g. `%h%`, `%ll%`, `%w32%`)
+        // as a literal `%` conversion rather than rejecting it and backtracking
+        // onto the second `%` (which would turn `%h%n` into an executable `%n`).
+        (_, b'%') => LengthMod::None,
         (length, _) => length,
     };
 

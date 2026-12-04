@@ -547,13 +547,29 @@ fn scan_fortify_format(read_unit: impl Fn(usize) -> u32, start_addr: usize, unit
             i = after;
         }
 
-        // Flags: '-', '+', ' ', '#', '0', '\'', 'I'.
-        while matches!(read_unit(i), 0x2d | 0x2b | 0x20 | 0x23 | 0x30 | 0x27 | 0x49) {
+        // Flags: '-', '+', ' ', '#', '0', '\'', 'I'. Track the exact
+        // `printf_info` bitfield and pad character so custom `arginfo`
+        // callbacks see the same flags as `extension_plan`.
+        let mut spec_flags = 0u16;
+        let mut zero_pad = false;
+        loop {
+            match read_unit(i) {
+                0x23 => spec_flags |= 1 << 3,  // '#' alt_form
+                0x20 => spec_flags |= 1 << 4,  // ' ' space_sign
+                0x2d => spec_flags |= 1 << 5,  // '-' left_justify
+                0x2b => spec_flags |= 1 << 6,  // '+' force_sign
+                0x27 => spec_flags |= 1 << 7,  // '\'' group
+                0x49 => spec_flags |= 1 << 11, // 'I' i18n
+                0x30 => zero_pad = true,       // '0' pad
+                _ => break,
+            }
             i += 1;
         }
+        let pad_byte = if zero_pad { b'0' } else { b' ' };
 
         // Width: `*`, `*M$`, or decimal digits. `*`/`*M$` always consume an
         // argument regardless of the trailing specifier.
+        let mut width: c_int = 0;
         if read_unit(i) == b'*' as u32 {
             i += 1;
             if let Some((n, after)) = parse_pos_dollar(&read_unit, i) {
@@ -567,12 +583,16 @@ fn scan_fortify_format(read_unit: impl Fn(usize) -> u32, start_addr: usize, unit
             }
         } else {
             while (b'0' as u32..=b'9' as u32).contains(&read_unit(i)) {
+                width = width
+                    .saturating_mul(10)
+                    .saturating_add((read_unit(i) - b'0' as u32) as c_int);
                 i += 1;
             }
         }
 
         // Precision: `.`, `.*`, `.*P$`, or `.digits`. `.*`/`.*P$` always
         // consume an argument regardless of the trailing specifier.
+        let mut precision: c_int = -1;
         if read_unit(i) == b'.' as u32 {
             i += 1;
             if read_unit(i) == b'*' as u32 {
@@ -587,7 +607,11 @@ fn scan_fortify_format(read_unit: impl Fn(usize) -> u32, start_addr: usize, unit
                     next_arg = next_arg.saturating_add(1);
                 }
             } else {
+                precision = 0;
                 while (b'0' as u32..=b'9' as u32).contains(&read_unit(i)) {
+                    precision = precision
+                        .saturating_mul(10)
+                        .saturating_add((read_unit(i) - b'0' as u32) as c_int);
                     i += 1;
                 }
             }
@@ -596,7 +620,6 @@ fn scan_fortify_format(read_unit: impl Fn(usize) -> u32, start_addr: usize, unit
         // Length modifiers: check registered GNU `register_printf_modifier`
         // spellings first (matching `extension_plan`), then POSIX + GNU + C23
         // `wN`/`wfN` (with optional leading zeros, matching glibc 2.42).
-        let len_start = i;
         let mut user_modifier = 0u16;
         let mut length_flags = 0u16;
         if let Some((mod_len, user_bit)) =
@@ -678,17 +701,10 @@ fn scan_fortify_format(read_unit: impl Fn(usize) -> u32, start_addr: usize, unit
                 _ => {}
             }
         }
-        let has_builtin_length_mod = user_modifier == 0 && i != len_start;
 
         let spec = read_unit(i);
         if spec == 0 {
             break;
-        }
-        // `printf`'s parser rejects length-modified `%%` (e.g. `%h%n`, `%ll%n`,
-        // `%w8%n`) and backtracks so the second `%` begins a real directive.
-        // Leave `i` at the second `%` so the next iteration inspects it.
-        if has_builtin_length_mod && spec == b'%' as u32 {
-            continue;
         }
         i += 1;
 
@@ -700,7 +716,10 @@ fn scan_fortify_format(read_unit: impl Fn(usize) -> u32, start_addr: usize, unit
         let arg_arity = if spec <= 255
             && let Some(ext_arity) = crate::stdio_abi::printf_extension_specifier_arity(
                 spec as u8,
-                length_flags,
+                spec_flags | length_flags,
+                width,
+                precision,
+                pad_byte,
                 user_modifier,
                 wide,
             ) {

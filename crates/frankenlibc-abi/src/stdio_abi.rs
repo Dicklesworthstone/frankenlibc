@@ -9940,7 +9940,10 @@ pub(crate) fn printf_extension_match_modifier(
 #[inline]
 pub(crate) fn printf_extension_specifier_arity(
     spec: u8,
-    length_flags: u16,
+    flags: u16,
+    width: c_int,
+    precision: c_int,
+    pad: u8,
     user: u16,
     wide: bool,
 ) -> Option<usize> {
@@ -9955,12 +9958,12 @@ pub(crate) fn printf_extension_specifier_arity(
             .filter(|c| c.arginfo != 0)
     }?;
     let info = PrintfInfo {
-        precision: -1,
-        width: 0,
+        precision,
+        width,
         spec: spec as libc::wchar_t,
-        flags: length_flags | (u16::from(wide) << 10),
+        flags: flags | (u16::from(wide) << 10),
         user,
-        pad: b' ' as libc::wchar_t,
+        pad: pad as libc::wchar_t,
     };
     let mut kind = 0;
     let mut size = 0;
@@ -10381,10 +10384,10 @@ unsafe fn extension_plan<'a>(
                     length = LengthMod::BigL;
                     length_flags = 1;
                 }
-                Some(b'j' | b'z' | b't') => {
+                Some(b'j' | b'z' | b'Z' | b't') => {
                     length = match bytes[pos] {
                         b'j' => LengthMod::J,
-                        b'z' => LengthMod::Z,
+                        b'z' | b'Z' => LengthMod::Z,
                         _ => LengthMod::T,
                     };
                     pos += 1;
