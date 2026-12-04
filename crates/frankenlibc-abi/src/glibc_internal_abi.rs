@@ -4782,15 +4782,19 @@ pub unsafe extern "C" fn __wcpcpy_chk(
     src: *const WcharT,
     destlen: SizeT,
 ) -> *mut WcharT {
-    let (len, terminated) = unsafe { bounded_wide_string_scan(src) };
-    if !terminated {
+    if dest.is_null() || src.is_null() {
         unsafe { crate::fortify_abi::__chk_fail() }
     }
-    let Some(copy_units) = len.checked_add(1) else {
-        unsafe { crate::fortify_abi::__chk_fail() }
-    };
-    if destlen != usize::MAX && copy_units > destlen {
-        unsafe { crate::fortify_abi::__chk_fail() }
+    if destlen != usize::MAX {
+        let len = unsafe { crate::wchar_abi::wcsnlen(src.cast::<u32>(), destlen) };
+        if len >= destlen {
+            unsafe { crate::fortify_abi::__chk_fail() }
+        }
+    } else {
+        let (_len, terminated) = unsafe { bounded_wide_string_scan(src) };
+        if !terminated {
+            unsafe { crate::fortify_abi::__chk_fail() }
+        }
     }
     unsafe { crate::wchar_abi::wcpcpy(dest.cast::<u32>(), src.cast::<u32>()).cast::<WcharT>() }
 }
@@ -6106,9 +6110,7 @@ pub unsafe extern "C" fn dladdr1(
         {
             return 1;
         }
-        if !extra_info.is_null() {
-            unsafe { *extra_info = std::ptr::null_mut() };
-        }
+        // Matching glibc `dladdr1`, leave `*extra_info` untouched on failure.
         return 0;
     }
     // Retain the existing self/builtin fallback for otherwise unmatched addresses.
