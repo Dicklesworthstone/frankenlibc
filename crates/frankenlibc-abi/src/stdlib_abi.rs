@@ -7773,33 +7773,22 @@ unsafe fn write_state_words(statebuf: *mut i32, words: &[i32]) {
     }
 }
 
-/// Validate a glibc-layout `struct random_data` and recover `(statebuf, RandomRState)`.
+/// Validate a glibc-layout `struct random_data` and recover `(state_ptr, RandomRState)`.
 /// Returns `None` if `rd.state` is NULL or any field violates the type invariants.
 fn rd_to_state(rd: &FlRandomData) -> Option<(*mut i32, frankenlibc_core::stdlib::RandomRState)> {
-    let state_addr = rd.state as usize;
-    if state_addr < core::mem::size_of::<i32>() {
+    if rd.state.is_null() {
         return None;
     }
+    let state_addr = rd.state as usize;
     let rand_type = usize::try_from(rd.rand_type).ok()?;
     let &(expected_deg, expected_sep) = RANDOM_R_TYPE_SPEC.get(rand_type)?;
     if rd.rand_deg != expected_deg as c_int || rd.rand_sep != expected_sep as c_int {
         return None;
     }
-    let expected_end =
-        state_addr.checked_add((expected_deg as usize) * core::mem::size_of::<i32>())?;
-    if rd.end_ptr as usize != expected_end {
-        return None;
-    }
-    let statebuf = rd.state.wrapping_sub(1);
     if rand_type == 0 {
-        // glibc sets fptr = rptr = NULL for TYPE_0; also accept state if untouched.
-        if !(rd.fptr.is_null() && rd.rptr.is_null())
-            && !(rd.fptr == rd.state && rd.rptr == rd.state)
-        {
-            return None;
-        }
+        // glibc `TYPE_0` ignores `fptr`/`rptr`/`end_ptr` and uses only `rd.state[0]`.
         return Some((
-            statebuf,
+            rd.state,
             frankenlibc_core::stdlib::RandomRState {
                 rand_type: 0,
                 deg: 0,
@@ -7808,6 +7797,11 @@ fn rd_to_state(rd: &FlRandomData) -> Option<(*mut i32, frankenlibc_core::stdlib:
                 rptr: 0,
             },
         ));
+    }
+    let expected_end =
+        state_addr.checked_add((expected_deg as usize) * core::mem::size_of::<i32>())?;
+    if rd.end_ptr as usize != expected_end {
+        return None;
     }
     let fptr_delta = (rd.fptr as usize).checked_sub(state_addr)?;
     let rptr_delta = (rd.rptr as usize).checked_sub(state_addr)?;
@@ -7821,7 +7815,7 @@ fn rd_to_state(rd: &FlRandomData) -> Option<(*mut i32, frankenlibc_core::stdlib:
         return None;
     }
     Some((
-        statebuf,
+        rd.state,
         frankenlibc_core::stdlib::RandomRState {
             rand_type: rand_type as u8,
             deg: expected_deg,
@@ -7832,12 +7826,18 @@ fn rd_to_state(rd: &FlRandomData) -> Option<(*mut i32, frankenlibc_core::stdlib:
     ))
 }
 
-fn state_into_rd(statebuf: *mut i32, st: &frankenlibc_core::stdlib::RandomRState) -> FlRandomData {
-    // SAFETY: `statebuf` holds at least `1 + max(deg, 1)` `i32` words.
-    let state = statebuf.wrapping_add(1);
+fn state_into_rd_from_state(
+    state: *mut i32,
+    st: &frankenlibc_core::stdlib::RandomRState,
+    prev: Option<&FlRandomData>,
+) -> FlRandomData {
     let end_ptr = state.wrapping_add(st.deg as usize);
     let (fptr, rptr) = if st.rand_type == 0 {
-        (ptr::null_mut(), ptr::null_mut())
+        // glibc leaves `fptr`/`rptr` untouched for `TYPE_0` when preserving an
+        // existing `struct random_data`, and uses NULL on fresh initialization.
+        prev.map_or((ptr::null_mut(), ptr::null_mut()), |old| {
+            (old.fptr, old.rptr)
+        })
     } else {
         (
             state.wrapping_add(st.fptr as usize),
@@ -7855,14 +7855,24 @@ fn state_into_rd(statebuf: *mut i32, st: &frankenlibc_core::stdlib::RandomRState
     }
 }
 
+fn state_into_rd(statebuf: *mut i32, st: &frankenlibc_core::stdlib::RandomRState) -> FlRandomData {
+    // SAFETY: `statebuf` holds at least `1 + max(deg, 1)` `i32` words.
+    state_into_rd_from_state(statebuf.wrapping_add(1), st, None)
+}
+
 /// Flush a previously-initialized generator's live cursor back into the encoding
 /// word of the statebuf it is bound to — glibc's "save old state" step performed
 /// before `initstate_r`/`setstate_r` rebind the `random_data` to a new buffer.
 unsafe fn flush_old_generator(rd: &FlRandomData) {
-    if let Some((statebuf, st)) = rd_to_state(rd) {
-        let mut w0 = [0i32; 1];
-        frankenlibc_core::stdlib::random_r_flush(&mut w0, &st);
-        unsafe { write_state_words(statebuf, &w0) };
+    if let Some((state_ptr, st)) = rd_to_state(rd)
+        && (state_ptr as usize) >= core::mem::size_of::<i32>()
+    {
+        let statebuf = state_ptr.wrapping_sub(1);
+        if tracked_region_fits(statebuf.cast_const().cast(), core::mem::size_of::<i32>()) {
+            let mut w0 = [0i32; 1];
+            frankenlibc_core::stdlib::random_r_flush(&mut w0, &st);
+            unsafe { write_state_words(statebuf, &w0) };
+        }
     }
 }
 
@@ -7878,16 +7888,22 @@ pub unsafe extern "C" fn random_r(buf: *mut c_void, result: *mut i32) -> c_int {
         return -1;
     }
     let rd = unsafe { ptr::read_unaligned(buf as *const FlRandomData) };
-    let Some((statebuf, mut st)) = rd_to_state(&rd) else {
+    let Some((state_ptr, mut st)) = rd_to_state(&rd) else {
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     };
-    let n = (st.deg.max(1) as usize + 1).min(RANDOM_R_MAX_WORDS);
+    let state_words = (st.deg.max(1) as usize).min(RANDOM_R_MAX_WORDS - 1);
+    let required_bytes = state_words * core::mem::size_of::<i32>();
+    if !tracked_region_fits(state_ptr.cast_const().cast(), required_bytes) {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
+    }
+    // Never touch `state[-1]` during `random_r`, matching glibc `__random_r`.
     let mut words = [0i32; RANDOM_R_MAX_WORDS];
-    unsafe { read_state_words(statebuf, n, &mut words) };
-    let val = frankenlibc_core::stdlib::random_r_step(&mut words[..n], &mut st);
-    unsafe { write_state_words(statebuf, &words[..n]) };
-    let updated = state_into_rd(statebuf, &st);
+    unsafe { read_state_words(state_ptr, state_words, &mut words[1..]) };
+    let val = frankenlibc_core::stdlib::random_r_step(&mut words[..1 + state_words], &mut st);
+    unsafe { write_state_words(state_ptr, &words[1..1 + state_words]) };
+    let updated = state_into_rd_from_state(state_ptr, &st, Some(&rd));
     unsafe {
         ptr::write_unaligned(buf as *mut FlRandomData, updated);
         ptr::write_unaligned(result, val);
@@ -7903,16 +7919,22 @@ pub unsafe extern "C" fn srandom_r(seed: c_uint, buf: *mut c_void) -> c_int {
         return -1;
     }
     let rd = unsafe { ptr::read_unaligned(buf as *const FlRandomData) };
-    let Some((statebuf, mut st)) = rd_to_state(&rd) else {
+    let Some((state_ptr, mut st)) = rd_to_state(&rd) else {
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     };
-    let n = (st.deg.max(1) as usize + 1).min(RANDOM_R_MAX_WORDS);
+    let state_words = (st.deg.max(1) as usize).min(RANDOM_R_MAX_WORDS - 1);
+    let required_bytes = state_words * core::mem::size_of::<i32>();
+    if !tracked_region_fits(state_ptr.cast_const().cast(), required_bytes) {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
+    }
+    // Never touch `state[-1]` during `srandom_r`, matching glibc `__srandom_r`.
     let mut words = [0i32; RANDOM_R_MAX_WORDS];
-    unsafe { read_state_words(statebuf, n, &mut words) };
-    frankenlibc_core::stdlib::random_r_srandom(seed, &mut words[..n], &mut st);
-    unsafe { write_state_words(statebuf, &words[..n]) };
-    let updated = state_into_rd(statebuf, &st);
+    unsafe { read_state_words(state_ptr, state_words, &mut words[1..]) };
+    frankenlibc_core::stdlib::random_r_srandom(seed, &mut words[..1 + state_words], &mut st);
+    unsafe { write_state_words(state_ptr, &words[1..1 + state_words]) };
+    let updated = state_into_rd_from_state(state_ptr, &st, Some(&rd));
     unsafe { ptr::write_unaligned(buf as *mut FlRandomData, updated) };
     0
 }
