@@ -1,11 +1,11 @@
 {
   "schema_version": "v1",
   "bead": "bd-3g4p",
-  "generated_at": "2026-12-03T18:52:58Z",
-  "source_commit": "30d71305498e38478af63cc45fc5c45635962d5a",
-  "source_generated_at_utc": "2026-12-03T18:48:00Z",
-  "newest_abi_commit": "30d71305498e38478af63cc45fc5c45635962d5a",
-  "newest_abi_commit_time": "2026-12-03T02:28:44-05:00",
+  "generated_at": "2026-12-04T23:35:21Z",
+  "source_commit": "1c7edfd383ee4f7bd57f3918faa2e006d1474058",
+  "source_generated_at_utc": "2026-12-04T23:32:00Z",
+  "newest_abi_commit": "1c7edfd383ee4f7bd57f3918faa2e006d1474058",
+  "newest_abi_commit_time": "2026-12-04T18:31:44-05:00",
   "summary": {
     "total_symbols": 4736,
     "status_validated": 4736,
@@ -64,8 +64,8 @@
       "/data/projects/frankenlibc/tests/conformance/glibc_internal_abi_promotion_tranche.v1.json"
     ],
     "promotion_proof_symbol_count": 256,
-    "promotion_triage_manifest_path": "/data/projects/frankenlibc/target/conformance/support_matrix_promotion_triage.v1.json",
-    "promotion_triage_manifest_loaded": true,
+    "promotion_triage_manifest_path": null,
+    "promotion_triage_manifest_loaded": false,
     "status_count_delta": {
       "GlibcCallThrough": 0,
       "Implemented": 0,
@@ -101,7 +101,7 @@
       "status": "pass",
       "implemented_promotion_delta": 0,
       "violation_count": 0,
-      "promotion_triage_manifest_loaded": true
+      "promotion_triage_manifest_loaded": false
     },
     "downgrade_only_evidence": {
       "status": "pass",
@@ -126,10 +126,10 @@
       "stub_generator_macros": [],
       "host_census": {
         "path": "/data/projects/frankenlibc/tests/conformance/host_delegation_census.v1.json",
-        "artifact_sha256": "5c7c54486e15e63287e28082cfe28c8c5817c5a8b50005beccff14f965b4e9f5",
+        "artifact_sha256": "625c04fc610307971224a4bd82804ed6f8097cbc1d7b3a43b9411f2b0e105823",
         "schema_version": "host_delegation_census.v1",
         "detector_version": 28,
-        "source_tree_sha256": "9f8f54b8969b585a77ebf8331102a37d22cb599d74878c2334dd2886cfd349e7"
+        "source_tree_sha256": "a4f64fc6b0f5f245b395aea6fd07ec5437469a788d22e79d527543029c250649"
       }
     },
     "summary": {
@@ -12797,7 +12797,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:5121",
+            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:5125",
             "host_symbols": [
               "_dl_find_object"
             ],
@@ -12806,7 +12806,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "glibc_internal_abi:_dl_find_object:5121:001"
+              "glibc_internal_abi:_dl_find_object:5125:001"
             ]
           }
         }
@@ -20845,7 +20845,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1612",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1715",
             "host_symbols": [
               "dl_iterate_phdr"
             ],
@@ -20854,8 +20854,8 @@
             ],
             "callsite_count": 2,
             "callsite_ids": [
-              "dlfcn_abi:dl_iterate_phdr:1612:001",
-              "dlfcn_abi:dl_iterate_phdr:1612:002"
+              "dlfcn_abi:dl_iterate_phdr:1715:001",
+              "dlfcn_abi:dl_iterate_phdr:1715:002"
             ]
           }
         }
@@ -20871,7 +20871,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2819",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:3599",
             "host_symbols": [
               "dladdr"
             ],
@@ -20880,7 +20880,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "dlfcn_abi:dladdr:2819:001"
+              "dlfcn_abi:dladdr:3599:001"
             ]
           }
         }
@@ -20896,7 +20896,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:6061",
+            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:6065",
             "host_symbols": [
               "dladdr1"
             ],
@@ -20905,7 +20905,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "glibc_internal_abi:dladdr1:6061:001"
+              "glibc_internal_abi:dladdr1:6065:001"
             ]
           }
         }
@@ -20921,7 +20921,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1398",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1501",
             "host_symbols": [
               "dlclose"
             ],
@@ -20930,8 +20930,8 @@
             ],
             "callsite_count": 2,
             "callsite_ids": [
-              "dlfcn_abi:dlclose:1398:001",
-              "dlfcn_abi:dlclose:1398:002"
+              "dlfcn_abi:dlclose:1501:001",
+              "dlfcn_abi:dlclose:1501:002"
             ]
           }
         }
@@ -20969,7 +20969,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:6236",
+            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:6266",
             "host_symbols": [
               "dlmopen"
             ],
@@ -20978,7 +20978,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "glibc_internal_abi:dlmopen:6236:001"
+              "glibc_internal_abi:dlmopen:6266:001"
             ]
           }
         }
@@ -20994,7 +20994,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:627",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:656",
             "host_symbols": [
               "dlopen"
             ],
@@ -21003,7 +21003,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "dlfcn_abi:dlopen:627:001"
+              "dlfcn_abi:dlopen:656:001"
             ]
           }
         }
@@ -21019,7 +21019,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:834",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:940",
             "host_symbols": [
               "dlsym"
             ],
@@ -21029,12 +21029,12 @@
             ],
             "callsite_count": 6,
             "callsite_ids": [
-              "dlfcn_abi:dlsym:834:001",
-              "dlfcn_abi:dlsym:834:002",
-              "dlfcn_abi:dlsym:834:003",
-              "dlfcn_abi:dlsym:834:004",
-              "dlfcn_abi:dlsym:834:005",
-              "dlfcn_abi:dlsym:834:006"
+              "dlfcn_abi:dlsym:940:001",
+              "dlfcn_abi:dlsym:940:002",
+              "dlfcn_abi:dlsym:940:003",
+              "dlfcn_abi:dlsym:940:004",
+              "dlfcn_abi:dlsym:940:005",
+              "dlfcn_abi:dlsym:940:006"
             ]
           }
         }
@@ -21050,7 +21050,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1087",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1254",
             "host_symbols": [
               "dlvsym"
             ],
@@ -21060,10 +21060,10 @@
             ],
             "callsite_count": 4,
             "callsite_ids": [
-              "dlfcn_abi:dlvsym:1087:001",
-              "dlfcn_abi:dlvsym:1087:002",
-              "dlfcn_abi:dlvsym:1087:003",
-              "dlfcn_abi:dlvsym:1087:004"
+              "dlfcn_abi:dlvsym:1254:001",
+              "dlfcn_abi:dlvsym:1254:002",
+              "dlfcn_abi:dlvsym:1254:003",
+              "dlfcn_abi:dlvsym:1254:004"
             ]
           }
         }
@@ -27322,7 +27322,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:6377",
+            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:6407",
             "host_symbols": [
               "fwide"
             ],
@@ -27331,7 +27331,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "glibc_internal_abi:fwide:6377:001"
+              "glibc_internal_abi:fwide:6407:001"
             ]
           }
         }
@@ -52808,7 +52808,7 @@
   "fixture_coverage_ratchet": {
     "schema_version": "fixture_coverage_ratchet.v1",
     "bead": "bd-8t1chf",
-    "promotion_triage_manifest_loaded": true,
+    "promotion_triage_manifest_loaded": false,
     "policy": {
       "high_impact_modules": [
         "math_abi",

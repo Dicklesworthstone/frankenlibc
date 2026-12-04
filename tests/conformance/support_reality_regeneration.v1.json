@@ -66,7 +66,7 @@
     "report_json": "target/conformance/support_reality_regeneration.report.json"
   },
   "schema_version": "support_reality_regeneration.v1",
-  "source_commit": "30d71305498e38478af63cc45fc5c45635962d5a",
+  "source_commit": "1c7edfd383ee4f7bd57f3918faa2e006d1474058",
   "source_commit_policy": {
     "checker_records_git_head": true,
     "committed_contract_token": "full_git_oid",
