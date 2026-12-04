@@ -170,8 +170,12 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "glob" => Some((strings::glob as *const (), "GLIBC_2.27")),
         "glob64" if version == Some(baseline) => Some((unistd::glob64 as *const (), baseline)),
         "glob64" => Some((unistd::glob64 as *const (), "GLIBC_2.27")),
-        // `realpath` carries GLIBC_2.3 (default on x86_64) plus GLIBC_2.2.5 compat.
-        "realpath" if version == Some(baseline) => Some((stdlib::realpath as *const (), baseline)),
+        // `realpath@GLIBC_2.2.5` (x86_64 `__old_realpath`) rejects NULL
+        // `resolved_path` with `EINVAL`; `GLIBC_2.3` (default) allocates on NULL.
+        #[cfg(not(target_arch = "aarch64"))]
+        "realpath" if version == Some(baseline) => {
+            Some((old_realpath_2_2_5 as *const (), baseline))
+        }
         "realpath" => Some((
             stdlib::realpath as *const (),
             if cfg!(target_arch = "aarch64") {
@@ -766,4 +770,16 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         _ => return None,
     };
     Some(function as usize as u64)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+unsafe extern "C" fn old_realpath_2_2_5(
+    path: *const std::ffi::c_char,
+    resolved_path: *mut std::ffi::c_char,
+) -> *mut std::ffi::c_char {
+    if resolved_path.is_null() {
+        unsafe { crate::errno_abi::set_abi_errno(libc::EINVAL) };
+        return std::ptr::null_mut();
+    }
+    unsafe { stdlib::realpath(path, resolved_path) }
 }
