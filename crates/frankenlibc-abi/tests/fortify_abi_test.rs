@@ -2888,6 +2888,8 @@ fn fgets_chk_and_fgetws_chk_null_buf_and_peek_errors_return_null() {
     unsafe { frankenlibc_abi::stdio_abi::fclose(cfp) };
 
     // Wide exact-fit peek hitting invalid UTF-8 (`EILSEQ`) must return NULL.
+    // Use an unoriented `pipe` + `fdopen` stream (`fmemopen` streams are
+    // byte-oriented from creation, matching glibc).
     let _fork_guard = FORK_LOCK.lock();
     let pid = unsafe { fl_fork() };
     assert!(pid >= 0);
@@ -2895,13 +2897,20 @@ fn fgets_chk_and_fgetws_chk_null_buf_and_peek_errors_return_null() {
         drop(_fork_guard);
         unsafe {
             frankenlibc_abi::locale_abi::setlocale(libc::LC_ALL, c"C.UTF-8".as_ptr());
-            let mut raw = *b"abc\xff";
-            let wfp = frankenlibc_abi::stdio_abi::fmemopen(
-                raw.as_mut_ptr().cast(),
-                raw.len(),
-                c"r".as_ptr(),
-            );
+            let mut pfds = [-1 as c_int; 2];
+            if libc::pipe(pfds.as_mut_ptr()) != 0 {
+                libc::_exit(10);
+            }
+            let raw = *b"abc\xff";
+            let wrote = libc::write(pfds[1], raw.as_ptr().cast(), raw.len());
+            libc::close(pfds[1]);
+            if wrote != raw.len() as isize {
+                libc::close(pfds[0]);
+                libc::_exit(10);
+            }
+            let wfp = frankenlibc_abi::stdio_abi::fdopen(pfds[0], c"r".as_ptr());
             if wfp.is_null() {
+                libc::close(pfds[0]);
                 libc::_exit(11);
             }
             let mut wbuf = [0 as libc::wchar_t; 4];
@@ -2911,7 +2920,14 @@ fn fgets_chk_and_fgetws_chk_null_buf_and_peek_errors_return_null() {
             let feof = frankenlibc_abi::stdio_abi::feof_unlocked(wfp);
             let err = *__errno_location();
             frankenlibc_abi::stdio_abi::fclose(wfp);
-            if !wr.is_null() || ferr == 0 || feof != 0 || err != libc::EILSEQ {
+            if !wr.is_null()
+                || ferr == 0
+                || feof != 0
+                || err != libc::EILSEQ
+                || wbuf[0] != b'a' as libc::wchar_t
+                || wbuf[1] != b'b' as libc::wchar_t
+                || wbuf[2] != b'c' as libc::wchar_t
+            {
                 libc::_exit(12);
             }
             libc::_exit(0);
