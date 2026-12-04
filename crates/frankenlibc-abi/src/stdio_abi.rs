@@ -9899,14 +9899,74 @@ pub(crate) fn printf_extensions_active() -> bool {
     PRINTF_EXTENSIONS_ACTIVE.load(Ordering::Acquire)
 }
 
+/// Match the longest registered `register_printf_modifier` spelling at `pos`
+/// (preferring the most recently registered modifier on ties, matching
+/// `extension_plan`). Returns `(consumed_units, user_bit)`.
 #[inline]
-pub(crate) fn printf_extension_specifier_registered(spec: u8) -> bool {
+pub(crate) fn printf_extension_match_modifier(
+    read_unit: &impl Fn(usize) -> u32,
+    pos: usize,
+) -> Option<(usize, u16)> {
     if !printf_extensions_active() {
-        return false;
+        return None;
     }
-    lock_printf_extensions()
-        .as_ref()
-        .is_some_and(|ext| ext.conversions[spec as usize].is_some())
+    let guard = lock_printf_extensions();
+    let ext = guard.as_ref()?;
+    if ext.modifiers.is_empty() {
+        return None;
+    }
+    let mut best_len = 0usize;
+    let mut best_bit = 0u16;
+    for (modifier, bit) in ext.modifiers.iter().rev() {
+        if modifier.len() > best_len
+            && modifier
+                .iter()
+                .enumerate()
+                .all(|(k, &b)| read_unit(pos + k) == u32::from(b))
+        {
+            best_len = modifier.len();
+            best_bit = *bit;
+        }
+    }
+    (best_len != 0).then_some((best_len, best_bit))
+}
+
+/// Query the argument count of a registered printf extension specifier without
+/// holding `PRINTF_EXTENSIONS` across user `arginfo` code.
+///
+/// Returns `Some(k)` when a registered `arginfo` callback claims `k >= 0`
+/// arguments, or `None` to fall back to built-in specifier handling (matching
+/// `extension_plan`).
+#[inline]
+pub(crate) fn printf_extension_specifier_arity(
+    spec: u8,
+    length_flags: u16,
+    user: u16,
+    wide: bool,
+) -> Option<usize> {
+    if !printf_extensions_active() {
+        return None;
+    }
+    let callback = {
+        let guard = lock_printf_extensions();
+        guard
+            .as_ref()
+            .and_then(|ext| ext.conversions[spec as usize])
+            .filter(|c| c.arginfo != 0)
+    }?;
+    let info = PrintfInfo {
+        precision: -1,
+        width: 0,
+        spec: spec as libc::wchar_t,
+        flags: length_flags | (u16::from(wide) << 10),
+        user,
+        pad: b' ' as libc::wchar_t,
+    };
+    let mut kind = 0;
+    let mut size = 0;
+    // SAFETY: local one-element outputs and an immutable `PrintfInfo`; no lock is held.
+    let n = unsafe { extension_arginfo(callback, &info, 1, &mut kind, &mut size) };
+    (n >= 0).then_some(n as usize)
 }
 
 #[inline]

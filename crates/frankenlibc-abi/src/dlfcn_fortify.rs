@@ -22,7 +22,9 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "__strlcat_chk" => internal::__strlcat_chk as *const (),
         "__chk_fail" => checked::__chk_fail as *const (),
         "__stack_chk_fail" => checked::__stack_chk_fail as *const (),
+        "__fortify_fail" => checked::__fortify_fail as *const (),
         "__fdelt_chk" => checked::__fdelt_chk as *const (),
+        "__fdelt_warn" => internal::__fdelt_warn as *const (),
         "__read_chk" => checked::__read_chk as *const (),
         "__pread_chk" => checked::__pread_chk as *const (),
         "__pread64_chk" => checked::__pread64_chk as *const (),
@@ -102,11 +104,12 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         _ => return None,
     };
     let introduced = match name {
+        "__fortify_fail" => "GLIBC_PRIVATE",
         "__inet_ntop_chk" | "__inet_pton_chk" => "GLIBC_2.42",
         "__strlcpy_chk" | "__strlcat_chk" | "__wcslcpy_chk" | "__wcslcat_chk" => "GLIBC_2.38",
         "__explicit_bzero_chk" => "GLIBC_2.25",
         "__poll_chk" | "__ppoll_chk" => "GLIBC_2.16",
-        "__fdelt_chk" => "GLIBC_2.15",
+        "__fdelt_chk" | "__fdelt_warn" => "GLIBC_2.15",
         "__longjmp_chk" => "GLIBC_2.11",
         "__dprintf_chk"
         | "__vdprintf_chk"
@@ -174,8 +177,10 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     // Earlier introductions collapse to AArch64's GLIBC_2.17 baseline, while
     // post-2.17 additions retain their actual introduction versions.
     let supported = if cfg!(target_arch = "aarch64")
-        && !matches!(introduced, "GLIBC_2.25" | "GLIBC_2.38" | "GLIBC_2.42")
-    {
+        && !matches!(
+            introduced,
+            "GLIBC_2.25" | "GLIBC_2.38" | "GLIBC_2.42" | "GLIBC_PRIVATE"
+        ) {
         "GLIBC_2.17"
     } else {
         introduced

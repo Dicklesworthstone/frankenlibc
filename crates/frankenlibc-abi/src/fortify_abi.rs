@@ -252,12 +252,18 @@ pub unsafe extern "C" fn __strcpy_chk(
     src: *const c_char,
     destlen: usize,
 ) -> *mut c_char {
-    let Some(len) = unsafe { crate::string_abi::strlen(src) }.checked_add(1) else {
-        unsafe { __chk_fail() }
+    let len = if destlen == usize::MAX {
+        let Some(len) = unsafe { crate::string_abi::strlen(src) }.checked_add(1) else {
+            unsafe { __chk_fail() }
+        };
+        len
+    } else {
+        let slen = unsafe { crate::string_abi::strnlen(src, destlen) };
+        if slen >= destlen {
+            unsafe { __chk_fail() }
+        }
+        slen + 1
     };
-    if destlen != usize::MAX && len > destlen {
-        unsafe { __chk_fail() }
-    }
     unsafe { crate::string_abi::memcpy(dest.cast(), src.cast(), len) };
     dest
 }
@@ -281,15 +287,16 @@ pub unsafe extern "C" fn __strcat_chk(
     src: *const c_char,
     destlen: usize,
 ) -> *mut c_char {
-    let dlen = unsafe { crate::string_abi::strlen(dest) };
-    let slen = unsafe { crate::string_abi::strlen(src) };
-    if destlen != usize::MAX
-        && dlen
-            .checked_add(slen)
-            .and_then(|n| n.checked_add(1))
-            .is_none_or(|total| total > destlen)
-    {
-        unsafe { __chk_fail() }
+    if destlen != usize::MAX {
+        let dlen = unsafe { crate::string_abi::strnlen(dest, destlen) };
+        if dlen >= destlen {
+            unsafe { __chk_fail() }
+        }
+        let avail = destlen - dlen;
+        let slen = unsafe { crate::string_abi::strnlen(src, avail) };
+        if slen >= avail {
+            unsafe { __chk_fail() }
+        }
     }
     unsafe { crate::string_abi::strcat(dest, src) }
 }
@@ -301,21 +308,19 @@ pub unsafe extern "C" fn __strncat_chk(
     n: usize,
     destlen: usize,
 ) -> *mut c_char {
-    let dlen = unsafe { crate::string_abi::strlen(dest) };
-    // `strncat` reads at most `n` bytes of `src`, so a caller may legitimately
-    // pass a `src` holding only `n` readable bytes with no NUL. Use the bounded
-    // `strnlen` here: an unbounded `strlen(src)` would over-read past `n` and
-    // could fault on an otherwise-correct caller. `strnlen` yields the same
-    // `min(strlen(src), n)` value glibc's `__strncat_chk` computes via
-    // `strnlen(s2, n)`.
-    let slen = unsafe { crate::string_abi::strnlen(src, n) };
-    if destlen != usize::MAX
-        && dlen
-            .checked_add(slen)
-            .and_then(|total| total.checked_add(1))
-            .is_none_or(|total| total > destlen)
-    {
-        unsafe { __chk_fail() }
+    if destlen != usize::MAX {
+        let dlen = unsafe { crate::string_abi::strnlen(dest, destlen) };
+        if dlen >= destlen {
+            unsafe { __chk_fail() }
+        }
+        let avail = destlen - dlen;
+        // `strncat` reads at most `n` bytes of `src`, and never needs more than
+        // `avail` bytes to prove an overflow; bounding by `n.min(avail)` avoids
+        // over-reading either `src` or `dest`.
+        let slen = unsafe { crate::string_abi::strnlen(src, n.min(avail)) };
+        if slen >= avail {
+            unsafe { __chk_fail() }
+        }
     }
     unsafe { crate::string_abi::strncat(dest, src, n) }
 }
@@ -326,12 +331,11 @@ pub unsafe extern "C" fn __stpcpy_chk(
     src: *const c_char,
     destlen: usize,
 ) -> *mut c_char {
-    let slen = unsafe { crate::string_abi::strlen(src) };
-    let Some(len) = slen.checked_add(1) else {
-        unsafe { __chk_fail() }
-    };
-    if destlen != usize::MAX && len > destlen {
-        unsafe { __chk_fail() }
+    if destlen != usize::MAX {
+        let slen = unsafe { crate::string_abi::strnlen(src, destlen) };
+        if slen >= destlen {
+            unsafe { __chk_fail() }
+        }
     }
     unsafe { crate::string_abi::stpcpy(dest, src) }
 }
@@ -358,20 +362,18 @@ pub unsafe extern "C" fn __stpncpy_chk(
 //    unused gaps (including `*M$` width and `.*P$` precision references).
 
 fn parse_pos_dollar(read_unit: &impl Fn(usize) -> u32, start: usize) -> Option<(usize, usize)> {
-    let first = read_unit(start);
-    if !(b'1' as u32..=b'9' as u32).contains(&first) {
-        return None;
-    }
-    let mut idx = (first - b'0' as u32) as usize;
-    let mut pos = start + 1;
+    let mut pos = start;
+    let mut any_digit = false;
+    let mut idx = 0usize;
     loop {
         let ch = read_unit(pos);
         if (b'0' as u32..=b'9' as u32).contains(&ch) {
+            any_digit = true;
             idx = idx
                 .saturating_mul(10)
                 .saturating_add((ch - b'0' as u32) as usize);
             pos += 1;
-        } else if ch == b'$' as u32 {
+        } else if ch == b'$' as u32 && any_digit && idx > 0 {
             return Some((idx, pos + 1));
         } else {
             return None;
@@ -413,15 +415,19 @@ fn range_is_readonly_mapped(start: usize, end: usize) -> bool {
     }
     let path = b"/proc/self/maps\0";
     // SAFETY: `path` is a NUL-terminated static byte slice.
-    let Ok(fd) = (unsafe {
-        raw_syscall::sys_openat(
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC,
-            0,
-        )
-    }) else {
-        return false;
+    let fd = loop {
+        match unsafe {
+            raw_syscall::sys_openat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+                0,
+            )
+        } {
+            Ok(fd) => break fd,
+            Err(err) if err == libc::EINTR => continue,
+            Err(_) => return false,
+        }
     };
 
     let mut cursor = start;
@@ -587,56 +593,92 @@ fn scan_fortify_format(read_unit: impl Fn(usize) -> u32, start_addr: usize, unit
             }
         }
 
-        // Length modifiers (POSIX + GNU + C23 wN/wfN + decimal float H/D/DD).
+        // Length modifiers: check registered GNU `register_printf_modifier`
+        // spellings first (matching `extension_plan`), then POSIX + GNU + C23
+        // `wN`/`wfN` (with optional leading zeros, matching glibc 2.42).
         let len_start = i;
-        match read_unit(i) {
-            0x68 => {
-                // 'h' or 'hh'
-                i += 1;
-                if read_unit(i) == b'h' as u32 {
+        let mut user_modifier = 0u16;
+        let mut length_flags = 0u16;
+        if let Some((mod_len, user_bit)) =
+            crate::stdio_abi::printf_extension_match_modifier(&read_unit, i)
+        {
+            i += mod_len;
+            user_modifier = user_bit;
+        } else {
+            match read_unit(i) {
+                0x68 => {
+                    // 'h' or 'hh'
                     i += 1;
-                }
-            }
-            0x6c => {
-                // 'l' or 'll'
-                i += 1;
-                if read_unit(i) == b'l' as u32 {
-                    i += 1;
-                }
-            }
-            0x44 => {
-                // 'D' or 'DD'
-                i += 1;
-                if read_unit(i) == b'D' as u32 {
-                    i += 1;
-                }
-            }
-            0x4c | 0x71 | 0x6a | 0x7a | 0x5a | 0x74 | 0x48 => {
-                // 'L', 'q', 'j', 'z', 'Z', 't', 'H'
-                i += 1;
-            }
-            0x77 => {
-                // C23 'w8'/'w16'/'w32'/'w64' or 'wf8'/'wf16'/'wf32'/'wf64'
-                let mut probe = i + 1;
-                if read_unit(probe) == b'f' as u32 {
-                    probe += 1;
-                }
-                let d0 = read_unit(probe);
-                if d0 == b'8' as u32 {
-                    i = probe + 1;
-                } else if matches!(d0, 0x31 | 0x33 | 0x36) {
-                    let d1 = read_unit(probe + 1);
-                    if (d0 == b'1' as u32 && d1 == b'6' as u32)
-                        || (d0 == b'3' as u32 && d1 == b'2' as u32)
-                        || (d0 == b'6' as u32 && d1 == b'4' as u32)
-                    {
-                        i = probe + 2;
+                    if read_unit(i) == b'h' as u32 {
+                        i += 1;
+                        length_flags = 1 << 9;
+                    } else {
+                        length_flags = 1 << 1;
                     }
                 }
+                0x6c => {
+                    // 'l' or 'll'
+                    i += 1;
+                    length_flags = 1 << 2;
+                    if read_unit(i) == b'l' as u32 {
+                        i += 1;
+                        length_flags |= 1;
+                    }
+                }
+                0x4c | 0x71 => {
+                    // 'L', 'q'
+                    i += 1;
+                    length_flags = 1;
+                }
+                0x6a | 0x7a | 0x5a | 0x74 => {
+                    // 'j', 'z', 'Z', 't'
+                    i += 1;
+                    length_flags = 1 << 2;
+                }
+                0x77 => {
+                    // C23 'w8'/'w16'/'w32'/'w64' or 'wf8'/'wf16'/'wf32'/'wf64'
+                    // (accepting leading zeros like `%w08n`, matching glibc 2.42
+                    // and `extension_plan`).
+                    let mut probe = i + 1;
+                    let fast = read_unit(probe) == b'f' as u32;
+                    if fast {
+                        probe += 1;
+                    }
+                    let mut any_digit = false;
+                    let mut width_bits = 0u32;
+                    while (b'0' as u32..=b'9' as u32).contains(&read_unit(probe)) {
+                        any_digit = true;
+                        width_bits = width_bits
+                            .saturating_mul(10)
+                            .saturating_add(read_unit(probe) - b'0' as u32);
+                        probe += 1;
+                    }
+                    if any_digit {
+                        match (fast, width_bits) {
+                            (_, 8) => {
+                                i = probe;
+                                length_flags = 1 << 9;
+                            }
+                            (false, 16) => {
+                                i = probe;
+                                length_flags = 1 << 1;
+                            }
+                            (false, 32) => {
+                                i = probe;
+                                length_flags = 0;
+                            }
+                            (_, 64) | (true, 16 | 32) => {
+                                i = probe;
+                                length_flags = 1 << 2;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
-        let has_length_mod = i != len_start;
+        let has_builtin_length_mod = user_modifier == 0 && i != len_start;
 
         let spec = read_unit(i);
         if spec == 0 {
@@ -645,7 +687,7 @@ fn scan_fortify_format(read_unit: impl Fn(usize) -> u32, start_addr: usize, unit
         // `printf`'s parser rejects length-modified `%%` (e.g. `%h%n`, `%ll%n`,
         // `%w8%n`) and backtracks so the second `%` begins a real directive.
         // Leave `i` at the second `%` so the next iteration inspects it.
-        if has_length_mod && spec == b'%' as u32 {
+        if has_builtin_length_mod && spec == b'%' as u32 {
             continue;
         }
         i += 1;
@@ -654,21 +696,40 @@ fn scan_fortify_format(read_unit: impl Fn(usize) -> u32, start_addr: usize, unit
             saw_percent_n = true;
         }
 
-        let takes_arg = matches!(
+        let wide = unit_bytes > 1;
+        let arg_arity = if spec <= 255
+            && let Some(ext_arity) = crate::stdio_abi::printf_extension_specifier_arity(
+                spec as u8,
+                length_flags,
+                user_modifier,
+                wide,
+            ) {
+            ext_arity
+        } else if matches!(
             spec,
             0x64 | 0x69 // d, i
                 | 0x6f | 0x75 | 0x78 | 0x58 | 0x62 | 0x42 // o, u, x, X, b, B
                 | 0x65 | 0x45 | 0x66 | 0x46 | 0x67 | 0x47 | 0x61 | 0x41 // e, E, f, F, g, G, a, A
                 | 0x63 | 0x43 | 0x73 | 0x53 | 0x70 | 0x6e // c, C, s, S, p, n
-        ) || (spec <= 255
-            && crate::stdio_abi::printf_extension_specifier_registered(spec as u8));
+        ) {
+            1
+        } else {
+            0
+        };
 
-        if takes_arg {
-            if let Some(c) = conv_pos {
-                record_seen(c);
+        if arg_arity > 0 {
+            let base = if let Some(c) = conv_pos {
+                c
             } else {
-                record_seen(next_arg);
-                next_arg = next_arg.saturating_add(1);
+                let start = next_arg;
+                next_arg = next_arg.saturating_add(arg_arity);
+                start
+            };
+            if conv_pos.is_some() {
+                max_pos = max_pos.max(base.saturating_add(arg_arity - 1));
+            }
+            for offset in 0..arg_arity.min(65536) {
+                record_seen(base.saturating_add(offset));
             }
         }
     }
@@ -751,6 +812,9 @@ pub unsafe extern "C-unwind" fn __sprintf_chk(
     fmt: *const c_char,
     mut args: ...
 ) -> c_int {
+    if buflen == 0 {
+        unsafe { __chk_fail() }
+    }
     unsafe { fortify_check_format_narrow(flag, fmt) };
     let ap = &mut args as *mut _ as *mut c_void;
     let ret = unsafe { vsnprintf(buf, buflen, fmt, ap) };
@@ -785,6 +849,9 @@ pub unsafe extern "C-unwind" fn __vsprintf_chk(
     fmt: *const c_char,
     ap: *mut c_void,
 ) -> c_int {
+    if buflen == 0 {
+        unsafe { __chk_fail() }
+    }
     unsafe { fortify_check_format_narrow(flag, fmt) };
     let ret = unsafe { vsnprintf(buf, buflen, fmt, ap) };
     if ret >= 0 && ret as usize >= buflen {
@@ -901,6 +968,25 @@ pub unsafe extern "C-unwind" fn __vasprintf_chk(
 
 // ── stdio read operations ──────────────────────────────────────────────────
 
+struct SentinelRestore<T: Copy> {
+    slot: *mut T,
+    saved: core::mem::MaybeUninit<T>,
+    armed: bool,
+}
+
+impl<T: Copy> Drop for SentinelRestore<T> {
+    fn drop(&mut self) {
+        if self.armed {
+            // SAFETY: `self.slot` was read from a valid caller buffer slot before installing the sentinel.
+            unsafe {
+                self.slot
+                    .cast::<core::mem::MaybeUninit<T>>()
+                    .write(self.saved);
+            }
+        }
+    }
+}
+
 /// The measured `__fgets*_chk` rule, shared by the locked and unlocked forms.
 ///
 /// THE SAME DIVERGENCE AS THE WIDE PAIR, found by running the wide probe against
@@ -986,17 +1072,16 @@ unsafe fn fgets_chk_common(
         };
     }
     let last_slot = unsafe { buf.add(clamped_usize - 1) };
-    let saved_last = unsafe { last_slot.cast::<core::mem::MaybeUninit<c_char>>().read() };
+    let mut sentinel = SentinelRestore {
+        slot: last_slot,
+        saved: unsafe { last_slot.cast::<core::mem::MaybeUninit<c_char>>().read() },
+        armed: true,
+    };
     unsafe { *last_slot = 1 };
     // SAFETY: `clamped` is at most the buffer's byte capacity.
     let result =
         unsafe { crate::stdio_abi::fgets_unlocked_for_caller(buf, clamped, stream, caller) };
     if result.is_null() {
-        unsafe {
-            last_slot
-                .cast::<core::mem::MaybeUninit<c_char>>()
-                .write(saved_last)
-        };
         return result;
     }
 
@@ -1005,13 +1090,9 @@ unsafe fn fgets_chk_common(
     // the clamp, or ending cleanly at EOF fitted without overflowing.
     let filled_to_capacity = unsafe { *last_slot } == 0;
     if !filled_to_capacity {
-        unsafe {
-            last_slot
-                .cast::<core::mem::MaybeUninit<c_char>>()
-                .write(saved_last)
-        };
         return result;
     }
+    sentinel.armed = false;
     // SAFETY: `clamped_usize >= 2` (since `buflen == 0` and `buflen == 1` returned above).
     let ended_with_newline = unsafe { *buf.add(clamped_usize - 2) } == b'\n' as c_char;
     if !ended_with_newline {
@@ -1283,7 +1364,9 @@ pub unsafe extern "C" fn __realpath_chk(
     resolved: *mut c_char,
     resolvedlen: usize,
 ) -> *mut c_char {
-    if !resolved.is_null() && resolvedlen != usize::MAX && resolvedlen < FORTIFY_PATH_MAX {
+    // Match glibc `stdlib/realpath_chk.c`: abort unconditionally whenever a
+    // known `resolvedlen` is smaller than `PATH_MAX` (even if `resolved` is NULL).
+    if resolvedlen != usize::MAX && resolvedlen < FORTIFY_PATH_MAX {
         unsafe { __chk_fail() }
     }
     unsafe { crate::stdlib_abi::realpath(path, resolved) }
@@ -1879,16 +1962,15 @@ unsafe fn fgetws_chk_common(
         return unsafe { fgetws_unlocked_for_caller(buf, clamped, stream, caller) };
     }
     let last_slot = unsafe { buf.add(clamped_usize - 1) };
-    let saved_last = unsafe { last_slot.cast::<core::mem::MaybeUninit<WcharT>>().read() };
+    let mut sentinel = SentinelRestore {
+        slot: last_slot,
+        saved: unsafe { last_slot.cast::<core::mem::MaybeUninit<WcharT>>().read() },
+        armed: true,
+    };
     unsafe { *last_slot = 1 };
     // SAFETY: `clamped` is at most the buffer's wide-character capacity.
     let result = unsafe { fgetws_unlocked_for_caller(buf, clamped, stream, caller) };
     if result.is_null() {
-        unsafe {
-            last_slot
-                .cast::<core::mem::MaybeUninit<WcharT>>()
-                .write(saved_last)
-        };
         return result;
     }
 
@@ -1897,13 +1979,9 @@ unsafe fn fgetws_chk_common(
     // earlier in the line.
     let filled_to_capacity = unsafe { *last_slot } == 0;
     if !filled_to_capacity {
-        unsafe {
-            last_slot
-                .cast::<core::mem::MaybeUninit<WcharT>>()
-                .write(saved_last)
-        };
         return result;
     }
+    sentinel.armed = false;
     // SAFETY: `clamped_usize >= 2` (since `buflen == 0` and `buflen == 1` returned above).
     let ended_with_newline = unsafe { *buf.add(clamped_usize - 2) } == b'\n' as WcharT;
     if !ended_with_newline {
@@ -2269,7 +2347,7 @@ pub unsafe extern "C" fn __fdelt_chk(d: c_long) -> c_long {
 // ── syslog ─────────────────────────────────────────────────────────────────
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __syslog_chk(
+pub unsafe extern "C-unwind" fn __syslog_chk(
     priority: c_int,
     flag: c_int,
     fmt: *const c_char,
@@ -2281,7 +2359,7 @@ pub unsafe extern "C" fn __syslog_chk(
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __vsyslog_chk(
+pub unsafe extern "C-unwind" fn __vsyslog_chk(
     priority: c_int,
     flag: c_int,
     fmt: *const c_char,

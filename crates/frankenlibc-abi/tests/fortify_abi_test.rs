@@ -3250,4 +3250,390 @@ fn fortify_printf_flag_positive_aborts_on_writable_n_and_positional_gaps() {
             );
         }
     });
+
+    // Leading-zero positional specs (`%01$n`, `%*01$n`, `%.*01$n`, `L"%01$n"`, `%02$d`)
+    // and C23 leading-zero `%w08n` must never bypass `_FORTIFY_SOURCE=2`.
+    assert_child_sigabrt("writable leading-zero %01$n with flag=1", || {
+        let mut out = [0 as c_char; 32];
+        let mut rw = std::hint::black_box(*b"ab%01$n\0");
+        let mut n: c_int = 0;
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                rw.as_mut_ptr().cast(),
+                &mut n as *mut c_int,
+            );
+        }
+    });
+
+    assert_child_sigabrt("writable leading-zero width %*01$n with flag=1", || {
+        let mut out = [0 as c_char; 32];
+        let mut rw = std::hint::black_box(*b"ab%*01$n\0");
+        let mut n: c_int = 0;
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                rw.as_mut_ptr().cast(),
+                &mut n as *mut c_int,
+                &mut n as *mut c_int,
+            );
+        }
+    });
+
+    assert_child_sigabrt("writable leading-zero prec %.*01$n with flag=1", || {
+        let mut out = [0 as c_char; 32];
+        let mut rw = std::hint::black_box(*b"ab%.*01$n\0");
+        let mut n: c_int = 0;
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                rw.as_mut_ptr().cast(),
+                &mut n as *mut c_int,
+                &mut n as *mut c_int,
+            );
+        }
+    });
+
+    assert_child_sigabrt("leading-zero positional gap %02$d with flag=1", || {
+        let mut out = [0 as c_char; 32];
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                c"%02$d".as_ptr(),
+                1 as c_int,
+                2 as c_int,
+            );
+        }
+    });
+
+    assert_child_sigabrt("writable C23 leading-zero %w08n with flag=1", || {
+        let mut out = [0 as c_char; 32];
+        let mut rw = std::hint::black_box(*b"ab%w08n\0");
+        let mut n: i8 = 0;
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                rw.as_mut_ptr().cast(),
+                &mut n as *mut i8,
+            );
+        }
+    });
+
+    assert_child_sigabrt("wide writable leading-zero L\"%01$n\" with flag=1", || {
+        let mut wout = [0 as libc::wchar_t; 32];
+        let mut wfmt = std::hint::black_box([
+            b'%' as libc::wchar_t,
+            b'0' as libc::wchar_t,
+            b'1' as libc::wchar_t,
+            b'$' as libc::wchar_t,
+            b'n' as libc::wchar_t,
+            0,
+        ]);
+        let mut n: c_int = 0;
+        unsafe {
+            __swprintf_chk(
+                wout.as_mut_ptr(),
+                wout.len(),
+                1,
+                wout.len(),
+                wfmt.as_mut_ptr(),
+                &mut n as *mut c_int,
+            );
+        }
+    });
+
+    // 'H', 'D', 'DD' are NOT built-in length modifiers in glibc or FrankenLibC:
+    // writable `%Dn`/`%Hn` must not falsely abort, while `%2$d %1$Dd` must abort
+    // because slot 1 is unused.
+    let mut out = [0 as c_char; 32];
+    let mut rw_dn = std::hint::black_box(*b"%Dn\0");
+    let mut rw_hn = std::hint::black_box(*b"%Hn\0");
+    let mut dummy: c_int = 0;
+    assert!(
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                rw_dn.as_mut_ptr().cast(),
+                &mut dummy as *mut c_int,
+            )
+        } >= 0
+    );
+    assert!(
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                rw_hn.as_mut_ptr().cast(),
+                &mut dummy as *mut c_int,
+            )
+        } >= 0
+    );
+    assert_child_sigabrt("unused slot %2$d %1$Dd with flag=1", || {
+        let mut out = [0 as c_char; 32];
+        unsafe {
+            __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                c"%2$d %1$Dd".as_ptr(),
+                1 as c_int,
+                2 as c_int,
+            );
+        }
+    });
+}
+
+#[test]
+fn fortify_printf_extensions_modifiers_and_multi_arg_specifiers() {
+    // Isolate global `register_printf_*` registrations in a forked child so
+    // sibling tests do not observe `PRINTF_EXTENSIONS_ACTIVE == true`.
+    unsafe extern "C" fn two_arg_arginfo(
+        _info: *const c_void,
+        n: usize,
+        argtypes: *mut c_int,
+        _sizes: *mut c_int,
+    ) -> c_int {
+        if n >= 1 {
+            unsafe { *argtypes = 0 }; // PA_INT
+        }
+        if n >= 2 {
+            unsafe { *argtypes.add(1) = 0 }; // PA_INT
+        }
+        2
+    }
+    unsafe extern "C" fn zero_arg_arginfo(
+        _info: *const c_void,
+        _n: usize,
+        _argtypes: *mut c_int,
+        _sizes: *mut c_int,
+    ) -> c_int {
+        0
+    }
+    unsafe extern "C" fn dummy_render(
+        _stream: *mut c_void,
+        _info: *const c_void,
+        _args: *const *const c_void,
+    ) -> c_int {
+        0
+    }
+
+    let _fork_guard = FORK_LOCK.lock();
+    let pid = unsafe { fl_fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        drop(_fork_guard);
+        unsafe {
+            let mod_q: [libc::wchar_t; 2] = [b'Q' as libc::wchar_t, 0];
+            if frankenlibc_abi::glibc_internal_abi::register_printf_modifier(mod_q.as_ptr()) < 0 {
+                libc::_exit(10);
+            }
+            if frankenlibc_abi::glibc_internal_abi::register_printf_specifier(
+                b'K' as c_int,
+                dummy_render as *mut c_void,
+                two_arg_arginfo as *mut c_void,
+            ) != 0
+            {
+                libc::_exit(11);
+            }
+            if frankenlibc_abi::glibc_internal_abi::register_printf_specifier(
+                b'Y' as c_int,
+                dummy_render as *mut c_void,
+                zero_arg_arginfo as *mut c_void,
+            ) != 0
+            {
+                libc::_exit(12);
+            }
+            // Valid custom modifier positional & 2-arg custom specifier formats must NOT abort.
+            let mut out = [0 as c_char; 64];
+            let rc1 = __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                c"%2$Qd %1$d".as_ptr(),
+                1 as c_int,
+                2 as c_int,
+            );
+            if rc1 < 0 {
+                libc::_exit(13);
+            }
+            let rc2 = __snprintf_chk(
+                out.as_mut_ptr(),
+                out.len(),
+                1,
+                out.len(),
+                c"%1$K %3$d".as_ptr(),
+                1 as c_int,
+                2 as c_int,
+                3 as c_int,
+            );
+            if rc2 < 0 {
+                libc::_exit(14);
+            }
+            // Writable `%Qn` MUST abort (cannot bypass via registered modifier).
+            let sub1 = fl_fork();
+            if sub1 == 0 {
+                let mut rw = std::hint::black_box(*b"hi%Qn\0");
+                let mut n: c_int = 0;
+                __snprintf_chk(
+                    out.as_mut_ptr(),
+                    out.len(),
+                    1,
+                    out.len(),
+                    rw.as_mut_ptr().cast(),
+                    &mut n as *mut c_int,
+                );
+                libc::_exit(99);
+            }
+            let mut st1: c_int = 0;
+            libc::waitpid(sub1, &mut st1, 0);
+            if !(libc::WIFSIGNALED(st1) && libc::WTERMSIG(st1) == libc::SIGABRT) {
+                libc::_exit(15);
+            }
+            // 0-arg custom specifier `%2$Y %1$d` MUST abort (slot 2 unused).
+            let sub2 = fl_fork();
+            if sub2 == 0 {
+                __snprintf_chk(
+                    out.as_mut_ptr(),
+                    out.len(),
+                    1,
+                    out.len(),
+                    c"%2$Y %1$d".as_ptr(),
+                    1 as c_int,
+                    2 as c_int,
+                );
+                libc::_exit(99);
+            }
+            let mut st2: c_int = 0;
+            libc::waitpid(sub2, &mut st2, 0);
+            if !(libc::WIFSIGNALED(st2) && libc::WTERMSIG(st2) == libc::SIGABRT) {
+                libc::_exit(16);
+            }
+            libc::_exit(0);
+        }
+    }
+    let mut status: c_int = 0;
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    drop(_fork_guard);
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "fortify printf extension child failed with status={status:#x}"
+    );
+}
+
+#[test]
+fn fortify_sprintf_zero_buflen_realpath_null_inet_64bit_and_bounded_str_chk() {
+    // `__sprintf_chk` with `buflen == 0` must abort upfront even when `flag == 0`.
+    assert_child_sigabrt("__sprintf_chk buflen == 0 with flag == 0", || {
+        let mut out = [0 as c_char; 8];
+        let mut n: c_int = 0;
+        unsafe {
+            __sprintf_chk(out.as_mut_ptr(), 0, 0, c"%n".as_ptr(), &mut n as *mut c_int);
+        }
+    });
+
+    // `__realpath_chk(path, NULL, 10)` must abort via `__chk_fail` (matches glibc 2.42).
+    assert_child_sigabrt(
+        "__realpath_chk NULL resolved with small resolvedlen",
+        || unsafe {
+            __realpath_chk(c"/tmp".as_ptr(), std::ptr::null_mut(), 10);
+        },
+    );
+
+    // `__inet_ntop_chk` and `__inet_pton_chk` take 64-bit `size_t dstsize`, so
+    // `1usize << 32` must NOT truncate to 0 and abort.
+    let mut addr4 = [0u8; 4];
+    let rc_pton = unsafe {
+        frankenlibc_abi::glibc_internal_abi::__inet_pton_chk(
+            libc::AF_INET,
+            c"127.0.0.1".as_ptr(),
+            addr4.as_mut_ptr().cast(),
+            1usize << 32,
+        )
+    };
+    assert_eq!(rc_pton, 1);
+    assert_eq!(addr4, [127, 0, 0, 1]);
+    let mut text = [0 as c_char; 32];
+    let ptr_ntop = unsafe {
+        frankenlibc_abi::glibc_internal_abi::__inet_ntop_chk(
+            libc::AF_INET,
+            addr4.as_ptr().cast(),
+            text.as_mut_ptr(),
+            text.len() as libc::c_uint,
+            1usize << 32,
+        )
+    };
+    assert_eq!(ptr_ntop, text.as_ptr());
+    assert_eq!(unsafe { CStr::from_ptr(ptr_ntop) }.to_bytes(), b"127.0.0.1");
+
+    // Guard-page bounded `strnlen` test: `__strcpy_chk` / `__strcat_chk` / `__strncat_chk`
+    // must abort via `__chk_fail` (SIGABRT) rather than faulting (SIGSEGV) past `destlen`.
+    assert_child_sigabrt(
+        "__strcpy_chk stops at destlen before guard page",
+        || unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let map = libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(map, libc::MAP_FAILED);
+            assert_eq!(
+                libc::mprotect(map.cast::<u8>().add(page).cast(), page, libc::PROT_NONE),
+                0
+            );
+            // 8 non-NUL bytes right up against the PROT_NONE guard page.
+            let src = map.cast::<u8>().add(page - 8);
+            std::ptr::write_bytes(src, b'A', 8);
+            let mut dst = [0 as c_char; 8];
+            __strcpy_chk(dst.as_mut_ptr(), src.cast(), 8);
+        },
+    );
+
+    assert_child_sigabrt(
+        "__strcat_chk stops at destlen before guard page",
+        || unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let map = libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(map, libc::MAP_FAILED);
+            assert_eq!(
+                libc::mprotect(map.cast::<u8>().add(page).cast(), page, libc::PROT_NONE),
+                0
+            );
+            let dst = map.cast::<u8>().add(page - 8);
+            std::ptr::write_bytes(dst, b'B', 8); // unterminated within destlen=8
+            __strcat_chk(dst.cast(), c"x".as_ptr(), 8);
+        },
+    );
 }
