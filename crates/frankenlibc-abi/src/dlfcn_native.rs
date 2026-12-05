@@ -77,8 +77,8 @@ pub(super) fn runtime_export(name: &str, version: Option<&str>) -> Option<Option
 #[cfg(feature = "standalone")]
 pub(super) unsafe fn resolve_native_caller_next(
     caller: usize,
-    name: *const c_char,
-    version: Option<*const c_char>,
+    name: *const std::ffi::c_char,
+    version: Option<*const std::ffi::c_char>,
 ) -> Option<Option<*mut c_void>> {
     unsafe { lookup::native_caller_next(caller, name, version) }
 }

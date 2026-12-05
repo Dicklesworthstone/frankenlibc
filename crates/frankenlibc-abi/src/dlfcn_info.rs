@@ -456,7 +456,7 @@ fn standalone_main_info() -> Option<&'static StandaloneMainInfo> {
 }
 
 #[cfg(feature = "standalone")]
-pub(super) fn standalone_main_tls_info() -> Option<(usize, *mut c_void)> {
+pub(in crate::dlfcn_abi) fn standalone_main_tls_info() -> Option<(usize, *mut c_void)> {
     let info = standalone_main_info()?;
     if info.tls_memsz == 0 {
         return Some((0, std::ptr::null_mut()));
