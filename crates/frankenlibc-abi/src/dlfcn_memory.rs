@@ -6,9 +6,9 @@
 //! This is a bounded addition to the runtime surface, not a new libc engine.
 
 use crate::{
-    ctype_abi as ctype, glibc_internal_abi as internal, isoc_abi as c23, locale_abi as locale,
-    malloc_abi as allocation, mmap_abi as mapping, stdlib_abi as stdlib, string_abi as strings,
-    unistd_abi as unistd, wchar_abi as wide,
+    ctype_abi as ctype, glibc_internal_abi as internal, io_abi as io_raw, isoc_abi as c23,
+    locale_abi as locale, malloc_abi as allocation, mmap_abi as mapping, stdbit_abi as stdbit,
+    stdlib_abi as stdlib, string_abi as strings, unistd_abi as unistd, wchar_abi as wide,
 };
 
 #[path = "dlfcn_io.rs"]
@@ -443,6 +443,198 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "__isoc23_wcstoul_l" => Some((c23::__isoc23_wcstoul_l as *const (), "GLIBC_2.38")),
         "__isoc23_wcstoll_l" => Some((c23::__isoc23_wcstoll_l as *const (), "GLIBC_2.38")),
         "__isoc23_wcstoull_l" => Some((c23::__isoc23_wcstoull_l as *const (), "GLIBC_2.38")),
+        // C23 / GNU post-baseline string, integer, printf-extension, and runtime helpers.
+        "__isctype" => Some((internal::__isctype as *const (), locale_version)),
+        "strfmon_l" => Some((unistd::strfmon_l as *const (), locale_version)),
+        "register_printf_specifier" => Some((
+            internal::register_printf_specifier as *const (),
+            if cfg!(target_arch = "aarch64") {
+                baseline
+            } else {
+                "GLIBC_2.10"
+            },
+        )),
+        "register_printf_modifier" => Some((
+            internal::register_printf_modifier as *const (),
+            if cfg!(target_arch = "aarch64") {
+                baseline
+            } else {
+                "GLIBC_2.10"
+            },
+        )),
+        "register_printf_type" => Some((
+            internal::register_printf_type as *const (),
+            if cfg!(target_arch = "aarch64") {
+                baseline
+            } else {
+                "GLIBC_2.10"
+            },
+        )),
+        "__getauxval" => Some((
+            internal::__getauxval as *const (),
+            if cfg!(target_arch = "aarch64") {
+                baseline
+            } else {
+                "GLIBC_2.16"
+            },
+        )),
+        "strfromd" => Some((strings::strfromd as *const (), "GLIBC_2.25")),
+        "strfromf" => Some((strings::strfromf as *const (), "GLIBC_2.25")),
+        "uabs" => Some((internal::uabs as *const (), "GLIBC_2.42")),
+        "ulabs" => Some((internal::ulabs as *const (), "GLIBC_2.42")),
+        "ullabs" => Some((internal::ullabs as *const (), "GLIBC_2.42")),
+        "memset_explicit" => Some((strings::memset_explicit as *const (), "GLIBC_2.43")),
+        // C23 `<stdbit.h>` bit-manipulation family (GLIBC_2.39 on both architectures).
+        "stdc_leading_zeros_uc" => Some((stdbit::stdc_leading_zeros_uc as *const (), "GLIBC_2.39")),
+        "stdc_leading_zeros_us" => Some((stdbit::stdc_leading_zeros_us as *const (), "GLIBC_2.39")),
+        "stdc_leading_zeros_ui" => Some((stdbit::stdc_leading_zeros_ui as *const (), "GLIBC_2.39")),
+        "stdc_leading_zeros_ul" => Some((stdbit::stdc_leading_zeros_ul as *const (), "GLIBC_2.39")),
+        "stdc_leading_zeros_ull" => {
+            Some((stdbit::stdc_leading_zeros_ull as *const (), "GLIBC_2.39"))
+        }
+        "stdc_leading_ones_uc" => Some((stdbit::stdc_leading_ones_uc as *const (), "GLIBC_2.39")),
+        "stdc_leading_ones_us" => Some((stdbit::stdc_leading_ones_us as *const (), "GLIBC_2.39")),
+        "stdc_leading_ones_ui" => Some((stdbit::stdc_leading_ones_ui as *const (), "GLIBC_2.39")),
+        "stdc_leading_ones_ul" => Some((stdbit::stdc_leading_ones_ul as *const (), "GLIBC_2.39")),
+        "stdc_leading_ones_ull" => Some((stdbit::stdc_leading_ones_ull as *const (), "GLIBC_2.39")),
+        "stdc_trailing_zeros_uc" => {
+            Some((stdbit::stdc_trailing_zeros_uc as *const (), "GLIBC_2.39"))
+        }
+        "stdc_trailing_zeros_us" => {
+            Some((stdbit::stdc_trailing_zeros_us as *const (), "GLIBC_2.39"))
+        }
+        "stdc_trailing_zeros_ui" => {
+            Some((stdbit::stdc_trailing_zeros_ui as *const (), "GLIBC_2.39"))
+        }
+        "stdc_trailing_zeros_ul" => {
+            Some((stdbit::stdc_trailing_zeros_ul as *const (), "GLIBC_2.39"))
+        }
+        "stdc_trailing_zeros_ull" => {
+            Some((stdbit::stdc_trailing_zeros_ull as *const (), "GLIBC_2.39"))
+        }
+        "stdc_trailing_ones_uc" => Some((stdbit::stdc_trailing_ones_uc as *const (), "GLIBC_2.39")),
+        "stdc_trailing_ones_us" => Some((stdbit::stdc_trailing_ones_us as *const (), "GLIBC_2.39")),
+        "stdc_trailing_ones_ui" => Some((stdbit::stdc_trailing_ones_ui as *const (), "GLIBC_2.39")),
+        "stdc_trailing_ones_ul" => Some((stdbit::stdc_trailing_ones_ul as *const (), "GLIBC_2.39")),
+        "stdc_trailing_ones_ull" => {
+            Some((stdbit::stdc_trailing_ones_ull as *const (), "GLIBC_2.39"))
+        }
+        "stdc_first_leading_zero_uc" => Some((
+            stdbit::stdc_first_leading_zero_uc as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_leading_zero_us" => Some((
+            stdbit::stdc_first_leading_zero_us as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_leading_zero_ui" => Some((
+            stdbit::stdc_first_leading_zero_ui as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_leading_zero_ul" => Some((
+            stdbit::stdc_first_leading_zero_ul as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_leading_zero_ull" => Some((
+            stdbit::stdc_first_leading_zero_ull as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_leading_one_uc" => {
+            Some((stdbit::stdc_first_leading_one_uc as *const (), "GLIBC_2.39"))
+        }
+        "stdc_first_leading_one_us" => {
+            Some((stdbit::stdc_first_leading_one_us as *const (), "GLIBC_2.39"))
+        }
+        "stdc_first_leading_one_ui" => {
+            Some((stdbit::stdc_first_leading_one_ui as *const (), "GLIBC_2.39"))
+        }
+        "stdc_first_leading_one_ul" => {
+            Some((stdbit::stdc_first_leading_one_ul as *const (), "GLIBC_2.39"))
+        }
+        "stdc_first_leading_one_ull" => Some((
+            stdbit::stdc_first_leading_one_ull as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_trailing_zero_uc" => Some((
+            stdbit::stdc_first_trailing_zero_uc as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_trailing_zero_us" => Some((
+            stdbit::stdc_first_trailing_zero_us as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_trailing_zero_ui" => Some((
+            stdbit::stdc_first_trailing_zero_ui as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_trailing_zero_ul" => Some((
+            stdbit::stdc_first_trailing_zero_ul as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_trailing_zero_ull" => Some((
+            stdbit::stdc_first_trailing_zero_ull as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_trailing_one_uc" => Some((
+            stdbit::stdc_first_trailing_one_uc as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_trailing_one_us" => Some((
+            stdbit::stdc_first_trailing_one_us as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_trailing_one_ui" => Some((
+            stdbit::stdc_first_trailing_one_ui as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_trailing_one_ul" => Some((
+            stdbit::stdc_first_trailing_one_ul as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_first_trailing_one_ull" => Some((
+            stdbit::stdc_first_trailing_one_ull as *const (),
+            "GLIBC_2.39",
+        )),
+        "stdc_count_zeros_uc" => Some((stdbit::stdc_count_zeros_uc as *const (), "GLIBC_2.39")),
+        "stdc_count_zeros_us" => Some((stdbit::stdc_count_zeros_us as *const (), "GLIBC_2.39")),
+        "stdc_count_zeros_ui" => Some((stdbit::stdc_count_zeros_ui as *const (), "GLIBC_2.39")),
+        "stdc_count_zeros_ul" => Some((stdbit::stdc_count_zeros_ul as *const (), "GLIBC_2.39")),
+        "stdc_count_zeros_ull" => Some((stdbit::stdc_count_zeros_ull as *const (), "GLIBC_2.39")),
+        "stdc_count_ones_uc" => Some((stdbit::stdc_count_ones_uc as *const (), "GLIBC_2.39")),
+        "stdc_count_ones_us" => Some((stdbit::stdc_count_ones_us as *const (), "GLIBC_2.39")),
+        "stdc_count_ones_ui" => Some((stdbit::stdc_count_ones_ui as *const (), "GLIBC_2.39")),
+        "stdc_count_ones_ul" => Some((stdbit::stdc_count_ones_ul as *const (), "GLIBC_2.39")),
+        "stdc_count_ones_ull" => Some((stdbit::stdc_count_ones_ull as *const (), "GLIBC_2.39")),
+        "stdc_has_single_bit_uc" => {
+            Some((stdbit::stdc_has_single_bit_uc as *const (), "GLIBC_2.39"))
+        }
+        "stdc_has_single_bit_us" => {
+            Some((stdbit::stdc_has_single_bit_us as *const (), "GLIBC_2.39"))
+        }
+        "stdc_has_single_bit_ui" => {
+            Some((stdbit::stdc_has_single_bit_ui as *const (), "GLIBC_2.39"))
+        }
+        "stdc_has_single_bit_ul" => {
+            Some((stdbit::stdc_has_single_bit_ul as *const (), "GLIBC_2.39"))
+        }
+        "stdc_has_single_bit_ull" => {
+            Some((stdbit::stdc_has_single_bit_ull as *const (), "GLIBC_2.39"))
+        }
+        "stdc_bit_width_uc" => Some((stdbit::stdc_bit_width_uc as *const (), "GLIBC_2.39")),
+        "stdc_bit_width_us" => Some((stdbit::stdc_bit_width_us as *const (), "GLIBC_2.39")),
+        "stdc_bit_width_ui" => Some((stdbit::stdc_bit_width_ui as *const (), "GLIBC_2.39")),
+        "stdc_bit_width_ul" => Some((stdbit::stdc_bit_width_ul as *const (), "GLIBC_2.39")),
+        "stdc_bit_width_ull" => Some((stdbit::stdc_bit_width_ull as *const (), "GLIBC_2.39")),
+        "stdc_bit_floor_uc" => Some((stdbit::stdc_bit_floor_uc as *const (), "GLIBC_2.39")),
+        "stdc_bit_floor_us" => Some((stdbit::stdc_bit_floor_us as *const (), "GLIBC_2.39")),
+        "stdc_bit_floor_ui" => Some((stdbit::stdc_bit_floor_ui as *const (), "GLIBC_2.39")),
+        "stdc_bit_floor_ul" => Some((stdbit::stdc_bit_floor_ul as *const (), "GLIBC_2.39")),
+        "stdc_bit_floor_ull" => Some((stdbit::stdc_bit_floor_ull as *const (), "GLIBC_2.39")),
+        "stdc_bit_ceil_uc" => Some((stdbit::stdc_bit_ceil_uc as *const (), "GLIBC_2.39")),
+        "stdc_bit_ceil_us" => Some((stdbit::stdc_bit_ceil_us as *const (), "GLIBC_2.39")),
+        "stdc_bit_ceil_ui" => Some((stdbit::stdc_bit_ceil_ui as *const (), "GLIBC_2.39")),
+        "stdc_bit_ceil_ul" => Some((stdbit::stdc_bit_ceil_ul as *const (), "GLIBC_2.39")),
+        "stdc_bit_ceil_ull" => Some((stdbit::stdc_bit_ceil_ull as *const (), "GLIBC_2.39")),
         _ => None,
     };
     if let Some((function, expected_version)) = integer {
@@ -471,7 +663,8 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     // Compat-only legacy symbols (glibc exports `@GLIBC_2.2.5` / `@GLIBC_2.17`
     // without a default `@@` entry, so unversioned `dlsym` returns NULL).
     if name == "cfree" {
-        return (version == Some(baseline)).then_some(allocation::cfree as *const () as usize as u64);
+        return (version == Some(baseline))
+            .then_some(allocation::cfree as *const () as usize as u64);
     }
     if version.is_some_and(|version| version != baseline) {
         return None;
@@ -768,6 +961,101 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "error" => stdlib::error as *const (),
         "error_at_line" => stdlib::error_at_line as *const (),
         "getsubopt" => stdlib::getsubopt as *const (),
+        // GNU printf-extension, obstack, regex, formatting, and baseline aliases.
+        "__sysconf" => internal::__sysconf as *const (),
+        "strfmon" => unistd::strfmon as *const (),
+        "__strfmon_l" => strings::__strfmon_l as *const (),
+        "parse_printf_format" => internal::parse_printf_format as *const (),
+        "register_printf_function" => internal::register_printf_function as *const (),
+        "printf_size" => internal::printf_size as *const (),
+        "printf_size_info" => internal::printf_size_info as *const (),
+        "_obstack_begin" => internal::_obstack_begin as *const (),
+        "_obstack_begin_1" => internal::_obstack_begin_1 as *const (),
+        "_obstack_newchunk" => internal::_obstack_newchunk as *const (),
+        "_obstack_free" => internal::_obstack_free as *const (),
+        "_obstack_allocated_p" => internal::_obstack_allocated_p as *const (),
+        "_obstack_memory_used" => internal::_obstack_memory_used as *const (),
+        "obstack_free" => unistd::obstack_free as *const (),
+        "obstack_printf" => unistd::obstack_printf as *const (),
+        "obstack_vprintf" => unistd::obstack_vprintf as *const (),
+        "re_compile_pattern" => strings::re_compile_pattern as *const (),
+        "re_compile_fastmap" => strings::re_compile_fastmap as *const (),
+        "re_search" => strings::re_search as *const (),
+        "re_search_2" => strings::re_search_2 as *const (),
+        "re_match" => strings::re_match as *const (),
+        "re_match_2" => strings::re_match_2 as *const (),
+        "re_set_syntax" => strings::re_set_syntax as *const (),
+        "re_set_registers" => strings::re_set_registers as *const (),
+        "re_comp" => internal::re_comp as *const (),
+        "re_exec" => internal::re_exec as *const (),
+        "glob_pattern_p" => stdlib::glob_pattern_p as *const (),
+        "strtoq" => stdlib::strtoq as *const (),
+        "strtouq" => stdlib::strtouq as *const (),
+        "wcstoq" => internal::wcstoq as *const (),
+        "wcstouq" => internal::wcstouq as *const (),
+        "a64l" => stdlib::a64l as *const (),
+        "l64a" => stdlib::l64a as *const (),
+        "ecvt" => stdlib::ecvt as *const (),
+        "ecvt_r" => stdlib::ecvt_r as *const (),
+        "fcvt" => stdlib::fcvt as *const (),
+        "fcvt_r" => stdlib::fcvt_r as *const (),
+        "gcvt" => stdlib::gcvt as *const (),
+        "getwd" => internal::getwd as *const (),
+        "__mempcpy" => strings::__mempcpy as *const (),
+        "__stpcpy" => strings::__stpcpy as *const (),
+        "__stpncpy" => strings::__stpncpy as *const (),
+        "__rawmemchr" => strings::__rawmemchr as *const (),
+        "__strdup" => strings::__strdup as *const (),
+        "__strndup" => strings::__strndup as *const (),
+        "__strcasecmp" => strings::__strcasecmp as *const (),
+        "__strcasestr" => strings::__strcasestr as *const (),
+        "__strtok_r" => strings::__strtok_r as *const (),
+        "__strerror_r" => strings::__strerror_r as *const (),
+        "__strverscmp" => strings::__strverscmp as *const (),
+        "__strsep_g" => strings::__strsep_g as *const (),
+        "__strtol_l" => strings::__strtol_l as *const (),
+        "__strtoul_l" => strings::__strtoul_l as *const (),
+        "__strtoll_l" => strings::__strtoll_l as *const (),
+        "__strtoull_l" => strings::__strtoull_l as *const (),
+        "__wcstol_l" => wide::__wcstol_l as *const (),
+        "__wcstoul_l" => wide::__wcstoul_l as *const (),
+        "__wcstoll_l" => wide::__wcstoll_l as *const (),
+        "__wcstoull_l" => wide::__wcstoull_l as *const (),
+        "__strtod_internal" => strings::__strtod_internal as *const (),
+        "__strtof_internal" => strings::__strtof_internal as *const (),
+        "__strtol_internal" => strings::__strtol_internal as *const (),
+        "__strtoul_internal" => strings::__strtoul_internal as *const (),
+        "__strtoll_internal" => strings::__strtoll_internal as *const (),
+        "__strtoull_internal" => strings::__strtoull_internal as *const (),
+        "__wcstod_internal" => wide::__wcstod_internal as *const (),
+        "__wcstof_internal" => wide::__wcstof_internal as *const (),
+        "__wcstol_internal" => wide::__wcstol_internal as *const (),
+        "__wcstoul_internal" => wide::__wcstoul_internal as *const (),
+        "__wcstoll_internal" => wide::__wcstoll_internal as *const (),
+        "__wcstoull_internal" => wide::__wcstoull_internal as *const (),
+        "__argz_count" => internal::__argz_count as *const (),
+        "__argz_next" => internal::__argz_next as *const (),
+        "__argz_stringify" => internal::__argz_stringify as *const (),
+        "__backtrace" => internal::__backtrace as *const (),
+        "__backtrace_symbols" => internal::__backtrace_symbols as *const (),
+        "__backtrace_symbols_fd" => internal::__backtrace_symbols_fd as *const (),
+        "__bzero" => internal::__bzero as *const (),
+        "__ffs" => internal::__ffs as *const (),
+        "__pipe" => io_raw::__pipe as *const (),
+        "__close" => internal::__close as *const (),
+        "__connect" => internal::__connect as *const (),
+        "__dup2" => internal::__dup2 as *const (),
+        "__fcntl" => internal::__fcntl as *const (),
+        "__fork" => internal::__fork as *const (),
+        "__clone" => internal::__clone as *const (),
+        "__getpagesize" => internal::__getpagesize as *const (),
+        "__getpgid" => internal::__getpgid as *const (),
+        "__getpid" => internal::__getpid as *const (),
+        "__gettimeofday" => internal::__gettimeofday as *const (),
+        "__gmtime_r" => unistd::__gmtime_r as *const (),
+        "__dcgettext" => internal::__dcgettext as *const (),
+        "__dgettext" => internal::__dgettext as *const (),
+        "__cmsg_nxthdr" => internal::__cmsg_nxthdr as *const (),
         _ => return None,
     };
     Some(function as usize as u64)

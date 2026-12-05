@@ -4,7 +4,9 @@
 //! share the ordinary ABI's owned implementations. Resolving any of these
 //! functions through the host loader would split that state across runtimes.
 
-use crate::{glibc_internal_abi as internal, iconv_abi as iconv, wchar_abi as wide};
+use crate::{
+    glibc_internal_abi as internal, iconv_abi as iconv, unistd_abi as unistd, wchar_abi as wide,
+};
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     let baseline = if cfg!(target_arch = "aarch64") {
@@ -48,6 +50,9 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "c32rtomb" => (wide::c32rtomb as *const (), c11),
         "mbrtoc16" => (wide::mbrtoc16 as *const (), c11),
         "mbrtoc32" => (wide::mbrtoc32 as *const (), c11),
+        // C23 UTF-8 char8_t conversion entrypoints (GLIBC_2.36 on both arches).
+        "c8rtomb" => (unistd::c8rtomb as *const (), "GLIBC_2.36"),
+        "mbrtoc8" => (unistd::mbrtoc8 as *const (), "GLIBC_2.36"),
         _ => return None,
     };
     version

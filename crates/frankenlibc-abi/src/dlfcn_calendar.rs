@@ -4,7 +4,10 @@
 //! borrowed result storage. The three public timezone objects are addresses of
 //! that same runtime state, not copies of values or host-libc data symbols.
 
-use crate::{glibc_internal_abi as internal, time_abi as time, unistd_abi as unistd};
+use crate::{
+    glibc_internal_abi as internal, string_abi as strings, time_abi as time, unistd_abi as unistd,
+    wchar_abi as wide,
+};
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     let baseline = if cfg!(target_arch = "aarch64") {
@@ -38,6 +41,8 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "tzset" => (time::tzset as *const (), baseline),
         "strftime" => (time::strftime as *const (), baseline),
         "strftime_l" => (unistd::strftime_l as *const (), locale_version),
+        "__strftime_l" => (strings::__strftime_l as *const (), locale_version),
+        "__wcsftime_l" => (wide::__wcsftime_l as *const (), locale_version),
         "strptime" => (time::strptime as *const (), baseline),
         "strptime_l" => (internal::strptime_l as *const (), parse_locale_version),
         "tzname" => ((&raw mut internal::tzname) as *const (), baseline),

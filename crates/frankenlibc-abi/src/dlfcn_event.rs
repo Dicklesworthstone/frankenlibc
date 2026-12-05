@@ -119,6 +119,14 @@ fn signal_address(name: &str, version: Option<&str>) -> Option<u64> {
     let (function, introduced) = match name {
         "signal" => (signal::signal as *const (), "GLIBC_2.2.5"),
         "bsd_signal" => (unistd::bsd_signal as *const (), "GLIBC_2.2.5"),
+        "sysv_signal" => (unistd::sysv_signal as *const (), "GLIBC_2.2.5"),
+        "__sysv_signal" => (internal::__sysv_signal as *const (), "GLIBC_2.2.5"),
+        "sighold" => (signal::sighold as *const (), "GLIBC_2.2.5"),
+        "sigignore" => (signal::sigignore as *const (), "GLIBC_2.2.5"),
+        "sigrelse" => (signal::sigrelse as *const (), "GLIBC_2.2.5"),
+        "ssignal" => (unistd::ssignal as *const (), "GLIBC_2.2.5"),
+        "gsignal" => (unistd::gsignal as *const (), "GLIBC_2.2.5"),
+        "psiginfo" => (signal::psiginfo as *const (), "GLIBC_2.10"),
         "raise" => (signal::raise as *const (), "GLIBC_2.2.5"),
         "kill" => (signal::kill as *const (), "GLIBC_2.2.5"),
         "killpg" => (signal::killpg as *const (), "GLIBC_2.2.5"),
@@ -151,12 +159,13 @@ fn signal_address(name: &str, version: Option<&str>) -> Option<u64> {
     };
     // AArch64 starts at GLIBC_2.17. Later additions retain their introduction
     // version on both architectures; these APIs did not gain GLIBC_2.34 aliases.
-    let supported =
-        if cfg!(target_arch = "aarch64") && matches!(introduced, "GLIBC_2.2.5" | "GLIBC_2.7") {
-            "GLIBC_2.17"
-        } else {
-            introduced
-        };
+    let supported = if cfg!(target_arch = "aarch64")
+        && matches!(introduced, "GLIBC_2.2.5" | "GLIBC_2.7" | "GLIBC_2.10")
+    {
+        "GLIBC_2.17"
+    } else {
+        introduced
+    };
     if version.is_some_and(|requested| requested != supported) {
         return None;
     }

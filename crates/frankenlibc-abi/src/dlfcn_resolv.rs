@@ -22,6 +22,65 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     } else {
         "GLIBC_2.9"
     };
+    let ipv6_rfc2292_version = if cfg!(target_arch = "aarch64") {
+        baseline
+    } else {
+        "GLIBC_2.3.3"
+    };
+    let ipv6_rfc3542_version = if cfg!(target_arch = "aarch64") {
+        baseline
+    } else {
+        "GLIBC_2.5"
+    };
+    // Dual-versioned DNS name helpers (`ns_name_*` moved from libresolv GLIBC_2.9
+    // into libc GLIBC_2.34) and async DNS (`libanl` -> libc GLIBC_2.34).
+    let dual = match name {
+        "ns_name_compress" => Some((
+            internal::ns_name_compress as *const (),
+            "GLIBC_2.34",
+            parser_version,
+        )),
+        "ns_name_uncompress" => Some((
+            internal::ns_name_uncompress as *const (),
+            "GLIBC_2.34",
+            parser_version,
+        )),
+        "ns_name_ntop" => Some((
+            internal::ns_name_ntop as *const (),
+            "GLIBC_2.34",
+            parser_version,
+        )),
+        "ns_name_pton" => Some((
+            internal::ns_name_pton as *const (),
+            "GLIBC_2.34",
+            parser_version,
+        )),
+        "ns_name_pack" => Some((
+            internal::ns_name_pack as *const (),
+            "GLIBC_2.34",
+            parser_version,
+        )),
+        "ns_name_unpack" => Some((
+            internal::ns_name_unpack as *const (),
+            "GLIBC_2.34",
+            parser_version,
+        )),
+        "ns_name_skip" => Some((
+            internal::ns_name_skip as *const (),
+            "GLIBC_2.34",
+            parser_version,
+        )),
+        "getaddrinfo_a" => Some((unistd::getaddrinfo_a as *const (), "GLIBC_2.34", baseline)),
+        "gai_suspend" => Some((unistd::gai_suspend as *const (), "GLIBC_2.34", baseline)),
+        "gai_error" => Some((unistd::gai_error as *const (), "GLIBC_2.34", baseline)),
+        "gai_cancel" => Some((unistd::gai_cancel as *const (), "GLIBC_2.34", baseline)),
+        _ => None,
+    };
+    if let Some((function, primary, secondary)) = dual {
+        return version
+            .is_none_or(|v| v == primary || v == secondary)
+            .then_some(function as usize as u64);
+    }
     // GNU moved the public query and presentation-name APIs into libc at
     // GLIBC_2.34. The header-facing state hooks retain the target baseline;
     // packet parsers retain their libresolv versions. Compatibility-only
@@ -49,6 +108,10 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "res_nquerydomain" => (internal::res_nquerydomain as *const (), "GLIBC_2.34"),
         "res_nsearch" => (internal::res_nsearch as *const (), "GLIBC_2.34"),
         "res_nsend" => (internal::res_nsend as *const (), "GLIBC_2.34"),
+        "res_dnok" => (internal::res_dnok as *const (), "GLIBC_2.34"),
+        "res_hnok" => (internal::res_hnok as *const (), "GLIBC_2.34"),
+        "res_mailok" => (internal::res_mailok as *const (), "GLIBC_2.34"),
+        "res_ownok" => (internal::res_ownok as *const (), "GLIBC_2.34"),
         "dn_comp" => (unistd::dn_comp as *const (), "GLIBC_2.34"),
         "dn_expand" => (unistd::dn_expand as *const (), "GLIBC_2.34"),
         "dn_skipname" => (unistd::dn_skipname as *const (), "GLIBC_2.34"),
@@ -60,6 +123,86 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "ns_get32" => (resolv::ns_get32 as *const (), parser_version),
         "ns_put16" => (resolv::ns_put16 as *const (), parser_version),
         "ns_put32" => (resolv::ns_put32 as *const (), parser_version),
+        "ns_datetosecs" => (resolv::ns_datetosecs as *const (), parser_version),
+        "ns_format_ttl" => (resolv::ns_format_ttl as *const (), parser_version),
+        "ns_makecanon" => (resolv::ns_makecanon as *const (), parser_version),
+        "ns_name_ntol" => (resolv::ns_name_ntol as *const (), parser_version),
+        "ns_name_rollback" => (resolv::ns_name_rollback as *const (), parser_version),
+        "ns_parse_ttl" => (resolv::ns_parse_ttl as *const (), parser_version),
+        "ns_samedomain" => (resolv::ns_samedomain as *const (), parser_version),
+        "ns_samename" => (resolv::ns_samename as *const (), parser_version),
+        "ns_subdomain" => (resolv::ns_subdomain as *const (), parser_version),
+        "ns_sprintrr" => (resolv::ns_sprintrr as *const (), parser_version),
+        "ns_sprintrrf" => (resolv::ns_sprintrrf as *const (), parser_version),
+        // RFC 3542 / RFC 2292 IPv6 extension-header helpers.
+        "inet6_opt_init" => (internal::inet6_opt_init as *const (), ipv6_rfc3542_version),
+        "inet6_opt_append" => (
+            internal::inet6_opt_append as *const (),
+            ipv6_rfc3542_version,
+        ),
+        "inet6_opt_finish" => (
+            internal::inet6_opt_finish as *const (),
+            ipv6_rfc3542_version,
+        ),
+        "inet6_opt_set_val" => (
+            internal::inet6_opt_set_val as *const (),
+            ipv6_rfc3542_version,
+        ),
+        "inet6_opt_next" => (internal::inet6_opt_next as *const (), ipv6_rfc3542_version),
+        "inet6_opt_find" => (internal::inet6_opt_find as *const (), ipv6_rfc3542_version),
+        "inet6_opt_get_val" => (
+            internal::inet6_opt_get_val as *const (),
+            ipv6_rfc3542_version,
+        ),
+        "inet6_rth_space" => (internal::inet6_rth_space as *const (), ipv6_rfc3542_version),
+        "inet6_rth_init" => (internal::inet6_rth_init as *const (), ipv6_rfc3542_version),
+        "inet6_rth_add" => (internal::inet6_rth_add as *const (), ipv6_rfc3542_version),
+        "inet6_rth_reverse" => (
+            internal::inet6_rth_reverse as *const (),
+            ipv6_rfc3542_version,
+        ),
+        "inet6_rth_segments" => (
+            internal::inet6_rth_segments as *const (),
+            ipv6_rfc3542_version,
+        ),
+        "inet6_rth_getaddr" => (
+            internal::inet6_rth_getaddr as *const (),
+            ipv6_rfc3542_version,
+        ),
+        "inet6_option_space" => (
+            internal::inet6_option_space as *const (),
+            ipv6_rfc2292_version,
+        ),
+        "inet6_option_init" => (
+            internal::inet6_option_init as *const (),
+            ipv6_rfc2292_version,
+        ),
+        "inet6_option_append" => (
+            internal::inet6_option_append as *const (),
+            ipv6_rfc2292_version,
+        ),
+        "inet6_option_next" => (
+            internal::inet6_option_next as *const (),
+            ipv6_rfc2292_version,
+        ),
+        "inet6_option_find" => (
+            internal::inet6_option_find as *const (),
+            ipv6_rfc2292_version,
+        ),
+        "inet6_option_alloc" => (
+            internal::inet6_option_alloc as *const (),
+            ipv6_rfc2292_version,
+        ),
+        "__b64_ntop" => (internal::__b64_ntop as *const (), baseline),
+        "__b64_pton" => (internal::__b64_pton as *const (), baseline),
+        "inet_net_ntop" => (internal::inet_net_ntop as *const (), baseline),
+        "inet_net_pton" => (internal::inet_net_pton as *const (), baseline),
+        "inet_neta" => (resolv::inet_neta as *const (), baseline),
+        "inet_nsap_addr" => (internal::inet_nsap_addr as *const (), baseline),
+        "inet_nsap_ntoa" => (internal::inet_nsap_ntoa as *const (), baseline),
+        "__dn_count_labels" => (resolv::__dn_count_labels as *const (), baseline),
+        "_getlong" => (resolv::_getlong as *const (), baseline),
+        "_getshort" => (resolv::_getshort as *const (), baseline),
         _ => return None,
     };
     version

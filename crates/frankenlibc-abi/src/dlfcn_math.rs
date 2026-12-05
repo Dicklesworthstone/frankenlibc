@@ -31,27 +31,38 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "lgammaf" => {
             version.is_none_or(|v| v == "GLIBC_2.43" || v == "GLIBC_2.23" || v == baseline)
         }
-        "lgammaf_r"
-        | "j0f"
-        | "j1f"
-        | "jnf"
-        | "y0f"
-        | "y1f"
-        | "ynf"
-        | "sqrtf"
-        | "atan2f"
-        | "asinf"
-        | "acosf"
-        | "sinhf"
-        | "coshf"
-        | "acoshf"
-        | "atanhf"
-        | "log10f"
-        | "remainder"
-        | "remainderf"
-        | "tgammaf" => version.is_none_or(|v| v == "GLIBC_2.43" || v == baseline),
+        "lgammaf_r" | "j0f" | "j1f" | "jnf" | "y0f" | "y1f" | "ynf" | "sqrtf" | "atan2f"
+        | "asinf" | "acosf" | "sinhf" | "coshf" | "acoshf" | "atanhf" | "log10f" | "remainder"
+        | "remainderf" | "tgammaf" => version.is_none_or(|v| v == "GLIBC_2.43" || v == baseline),
         "exp10" => version.is_none_or(|v| v == "GLIBC_2.39" || v == baseline),
         "exp10f" => version.is_none_or(|v| v == "GLIBC_2.32" || v == baseline),
+        "__issignaling" | "__issignalingf" => version.is_none_or(|v| v == "GLIBC_2.18"),
+        "nextup" | "nextupf" | "nextdown" | "nextdownf" => {
+            version.is_none_or(|v| v == "GLIBC_2.24")
+        }
+        "canonicalize" | "canonicalizef" | "fmaxmag" | "fmaxmagf" | "fminmag" | "fminmagf"
+        | "getpayload" | "getpayloadf" | "llogb" | "llogbf" | "roundeven" | "roundevenf"
+        | "setpayload" | "setpayloadf" | "setpayloadsig" | "setpayloadsigf" | "__iseqsigf" => {
+            version.is_none_or(|v| v == "GLIBC_2.25")
+        }
+        "fadd" => version.is_none_or(|v| v == "GLIBC_2.28"),
+        // GLIBC_2.31 switched totalorder* to take pointers (C23/TS 18661-1).
+        // Never alias GLIBC_2.25's incompatible by-value ABI to this signature.
+        "totalorder" | "totalorderf" | "totalordermag" | "totalordermagf" => {
+            version.is_none_or(|v| v == "GLIBC_2.31")
+        }
+        "fmaximum" | "fmaximumf" | "fmaximum_mag" | "fmaximum_magf" | "fmaximum_num"
+        | "fmaximum_numf" | "fmaximum_mag_num" | "fmaximum_mag_numf" | "fminimum" | "fminimumf"
+        | "fminimum_mag" | "fminimum_magf" | "fminimum_num" | "fminimum_numf"
+        | "fminimum_mag_num" | "fminimum_mag_numf" => version.is_none_or(|v| v == "GLIBC_2.35"),
+        "exp2m1" | "exp2m1f" | "exp10m1" | "exp10m1f" | "log2p1" | "log2p1f" | "log10p1"
+        | "log10p1f" | "logp1" | "logp1f" => version.is_none_or(|v| v == "GLIBC_2.40"),
+        "acospi" | "acospif" | "asinpi" | "asinpif" | "atanpi" | "atanpif" | "atan2pi"
+        | "atan2pif" | "cospi" | "cospif" | "sinpi" | "sinpif" | "tanpi" | "tanpif" => {
+            version.is_none_or(|v| v == "GLIBC_2.41")
+        }
+        "compoundn" | "compoundnf" | "pown" | "pownf" | "powr" | "powrf" | "rootn" | "rootnf"
+        | "rsqrt" | "rsqrtf" => version.is_none_or(|v| v == "GLIBC_2.42"),
         _ => version.is_none_or(|v| v == baseline),
     };
     if !version_ok {
@@ -258,6 +269,89 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "crealf" => math::crealf as *const (),
         "cimag" => math::cimag as *const (),
         "cimagf" => math::cimagf as *const (),
+        "clog10" => math::clog10 as *const (),
+        "clog10f" => math::clog10f as *const (),
+        "__clog10" => math::__clog10 as *const (),
+        "__clog10f" => math::__clog10f as *const (),
+        // IEEE-754 / C23 double and float math entrypoints (GLIBC_2.18..=2.42).
+        "__issignaling" => math::__issignaling as *const (),
+        "__issignalingf" => math::__issignalingf as *const (),
+        "nextup" => math::nextup as *const (),
+        "nextupf" => math::nextupf as *const (),
+        "nextdown" => math::nextdown as *const (),
+        "nextdownf" => math::nextdownf as *const (),
+        "canonicalize" => math::canonicalize as *const (),
+        "canonicalizef" => math::canonicalizef as *const (),
+        "fmaxmag" => math::fmaxmag as *const (),
+        "fmaxmagf" => math::fmaxmagf as *const (),
+        "fminmag" => math::fminmag as *const (),
+        "fminmagf" => math::fminmagf as *const (),
+        "getpayload" => math::getpayload as *const (),
+        "getpayloadf" => math::getpayloadf as *const (),
+        "llogb" => math::llogb as *const (),
+        "llogbf" => math::llogbf as *const (),
+        "roundeven" => math::roundeven as *const (),
+        "roundevenf" => math::roundevenf as *const (),
+        "setpayload" => math::setpayload as *const (),
+        "setpayloadf" => math::setpayloadf as *const (),
+        "setpayloadsig" => math::setpayloadsig as *const (),
+        "setpayloadsigf" => math::setpayloadsigf as *const (),
+        "__iseqsigf" => math::__iseqsigf as *const (),
+        "fadd" => math::fadd as *const (),
+        "totalorder" => math::totalorder as *const (),
+        "totalorderf" => math::totalorderf as *const (),
+        "totalordermag" => math::totalordermag as *const (),
+        "totalordermagf" => math::totalordermagf as *const (),
+        "fmaximum" => math::fmaximum as *const (),
+        "fmaximumf" => math::fmaximumf as *const (),
+        "fmaximum_mag" => math::fmaximum_mag as *const (),
+        "fmaximum_magf" => math::fmaximum_magf as *const (),
+        "fmaximum_num" => math::fmaximum_num as *const (),
+        "fmaximum_numf" => math::fmaximum_numf as *const (),
+        "fmaximum_mag_num" => math::fmaximum_mag_num as *const (),
+        "fmaximum_mag_numf" => math::fmaximum_mag_numf as *const (),
+        "fminimum" => math::fminimum as *const (),
+        "fminimumf" => math::fminimumf as *const (),
+        "fminimum_mag" => math::fminimum_mag as *const (),
+        "fminimum_magf" => math::fminimum_magf as *const (),
+        "fminimum_num" => math::fminimum_num as *const (),
+        "fminimum_numf" => math::fminimum_numf as *const (),
+        "fminimum_mag_num" => math::fminimum_mag_num as *const (),
+        "fminimum_mag_numf" => math::fminimum_mag_numf as *const (),
+        "exp2m1" => math::exp2m1 as *const (),
+        "exp2m1f" => math::exp2m1f as *const (),
+        "exp10m1" => math::exp10m1 as *const (),
+        "exp10m1f" => math::exp10m1f as *const (),
+        "log2p1" => math::log2p1 as *const (),
+        "log2p1f" => math::log2p1f as *const (),
+        "log10p1" => math::log10p1 as *const (),
+        "log10p1f" => math::log10p1f as *const (),
+        "logp1" => math::logp1 as *const (),
+        "logp1f" => math::logp1f as *const (),
+        "acospi" => math::acospi as *const (),
+        "acospif" => math::acospif as *const (),
+        "asinpi" => math::asinpi as *const (),
+        "asinpif" => math::asinpif as *const (),
+        "atanpi" => math::atanpi as *const (),
+        "atanpif" => math::atanpif as *const (),
+        "atan2pi" => math::atan2pi as *const (),
+        "atan2pif" => math::atan2pif as *const (),
+        "cospi" => math::cospi as *const (),
+        "cospif" => math::cospif as *const (),
+        "sinpi" => math::sinpi as *const (),
+        "sinpif" => math::sinpif as *const (),
+        "tanpi" => math::tanpi as *const (),
+        "tanpif" => math::tanpif as *const (),
+        "compoundn" => math::compoundn as *const (),
+        "compoundnf" => math::compoundnf as *const (),
+        "pown" => math::pown as *const (),
+        "pownf" => math::pownf as *const (),
+        "powr" => math::powr as *const (),
+        "powrf" => math::powrf as *const (),
+        "rootn" => math::rootn as *const (),
+        "rootnf" => math::rootnf as *const (),
+        "rsqrt" => math::rsqrt as *const (),
+        "rsqrtf" => math::rsqrtf as *const (),
         "fegetround" => environment::fegetround as *const (),
         "fesetround" => environment::fesetround as *const (),
         "feclearexcept" => environment::feclearexcept as *const (),

@@ -41,39 +41,59 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "sendfile64" | "futimes" | "lutimes" | "getxattr" | "lgetxattr" | "fgetxattr"
         | "setxattr" | "lsetxattr" | "fsetxattr" | "listxattr" | "llistxattr" | "flistxattr"
         | "removexattr" | "lremovexattr" | "fremovexattr" => "GLIBC_2.3",
-        "nftw" | "nftw64" | "semtimedop" => "GLIBC_2.3.3",
+        "lchmod" => "GLIBC_2.3.2",
+        "nftw" | "nftw64" | "semtimedop" | "gnu_dev_major" | "gnu_dev_minor"
+        | "gnu_dev_makedev" => "GLIBC_2.3.3",
         "sched_getaffinity" | "sched_setaffinity" => "GLIBC_2.3.4",
         "openat" | "openat64" | "faccessat" | "readlinkat" | "fdopendir" | "fchmodat"
         | "fchownat" | "mkdirat" | "unlinkat" | "renameat" | "linkat" | "symlinkat"
-        | "mkfifoat" | "futimesat" | "inotify_init" | "inotify_add_watch" | "inotify_rm_watch" => {
-            "GLIBC_2.4"
-        }
+        | "mkfifoat" | "futimesat" | "inotify_init" | "inotify_add_watch" | "inotify_rm_watch"
+        | "unshare" | "eaccess" | "__fxstatat" | "__fxstatat64" | "__xmknodat" => "GLIBC_2.4",
         "splice" | "tee" | "vmsplice" => "GLIBC_2.5",
-        "utimensat" | "futimens" | "sched_getcpu" => "GLIBC_2.6",
+        "utimensat" | "futimens" | "sched_getcpu" | "__sched_cpucount" => "GLIBC_2.6",
+        "__sched_cpualloc" | "__sched_cpufree" | "eventfd_read" | "eventfd_write" => "GLIBC_2.7",
         "pipe2" | "dup3" | "inotify_init1" => "GLIBC_2.9",
         "preadv" | "preadv64" | "pwritev" | "pwritev64" | "fallocate" | "fallocate64" => {
             "GLIBC_2.10"
         }
         "execvpe" => "GLIBC_2.11",
-        "prlimit" | "prlimit64" => "GLIBC_2.13",
-        "syncfs" => "GLIBC_2.14",
+        "ntp_gettimex" => "GLIBC_2.12",
+        "prlimit" | "prlimit64" | "fanotify_init" | "fanotify_mark" => "GLIBC_2.13",
+        "syncfs" | "setns" | "name_to_handle_at" | "open_by_handle_at" | "clock_adjtime" => {
+            "GLIBC_2.14"
+        }
         // Only the modern default spawn ABI is provided. Do not advertise
         // the separate x86-64 GLIBC_2.2.5 compatibility implementations.
-        "scandirat" | "scandirat64" | "posix_spawn" | "posix_spawnp" => "GLIBC_2.15",
+        "scandirat" | "scandirat64" | "posix_spawn" | "posix_spawnp" | "process_vm_readv"
+        | "process_vm_writev" => "GLIBC_2.15",
         _ => "GLIBC_2.2.5",
     };
-    let supported = if matches!(name, "getentropy" | "getrandom") {
+    let supported = if matches!(
+        name,
+        "fts64_open" | "fts64_read" | "fts64_children" | "fts64_set" | "fts64_close"
+    ) {
+        "GLIBC_2.23"
+    } else if matches!(name, "getentropy" | "getrandom") {
         "GLIBC_2.25"
     } else if matches!(name, "preadv2" | "preadv64v2" | "pwritev2" | "pwritev64v2") {
         "GLIBC_2.26"
-    } else if matches!(name, "copy_file_range" | "memfd_create") {
+    } else if matches!(
+        name,
+        "copy_file_range"
+            | "memfd_create"
+            | "pkey_alloc"
+            | "pkey_free"
+            | "pkey_get"
+            | "pkey_set"
+            | "pkey_mprotect"
+    ) {
         "GLIBC_2.27"
     } else if matches!(name, "fcntl64" | "statx" | "renameat2") {
         // These public interfaces postdate both architecture baselines.
         "GLIBC_2.28"
     } else if matches!(
         name,
-        "posix_spawn_file_actions_addchdir_np" | "posix_spawn_file_actions_addfchdir_np"
+        "posix_spawn_file_actions_addchdir_np" | "posix_spawn_file_actions_addfchdir_np" | "getcpu"
     ) {
         "GLIBC_2.29"
     } else if matches!(name, "gettid" | "getdents64" | "twalk_r") {
@@ -117,18 +137,30 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
             | "pidfd_open"
             | "pidfd_send_signal"
             | "pidfd_getfd"
+            | "open_tree"
+            | "mount_setattr"
+            | "move_mount"
+            | "fsopen"
+            | "fsmount"
+            | "fsconfig"
+            | "fspick"
+            | "process_madvise"
+            | "process_mrelease"
     ) {
-        // Entropy and pidfd interfaces postdate both architecture baselines; do not
-        // lower these versions to AArch64's initial GLIBC_2.17 namespace.
+        // Entropy, pidfd, mount, and process_madvise interfaces postdate both
+        // architecture baselines; do not lower them to AArch64's GLIBC_2.17.
         "GLIBC_2.36"
     } else if matches!(
         name,
         "pidfd_spawn"
             | "pidfd_spawnp"
+            | "pidfd_getpid"
             | "posix_spawnattr_getcgroup_np"
             | "posix_spawnattr_setcgroup_np"
     ) {
         "GLIBC_2.39"
+    } else if matches!(name, "openat2" | "mseal") {
+        "GLIBC_2.43"
     } else if cfg!(target_arch = "aarch64") {
         "GLIBC_2.17"
     } else {
@@ -509,6 +541,102 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "swapcontext" => unistd::swapcontext as *const (),
         "gnu_get_libc_version" => stdlib::gnu_get_libc_version as *const (),
         "gnu_get_libc_release" => stdlib::gnu_get_libc_release as *const (),
+        // Linux sched, mount, container, pidfd, pkey, process_vm, cap, and util.
+        "__sched_cpucount" => unistd::__sched_cpucount as *const (),
+        "__sched_cpualloc" => unistd::__sched_cpualloc as *const (),
+        "__sched_cpufree" => unistd::__sched_cpufree as *const (),
+        "mount" => unistd::mount as *const (),
+        "umount" => unistd::umount as *const (),
+        "umount2" => unistd::umount2 as *const (),
+        "open_tree" => unistd::open_tree as *const (),
+        "mount_setattr" => unistd::mount_setattr as *const (),
+        "move_mount" => unistd::move_mount as *const (),
+        "fsopen" => unistd::fsopen as *const (),
+        "fsmount" => unistd::fsmount as *const (),
+        "fsconfig" => unistd::fsconfig as *const (),
+        "fspick" => unistd::fspick as *const (),
+        "pivot_root" => unistd::pivot_root as *const (),
+        "setns" => unistd::setns as *const (),
+        "unshare" => unistd::unshare as *const (),
+        "clone" => unistd::clone as *const (),
+        "capget" => unistd::capget as *const (),
+        "capset" => unistd::capset as *const (),
+        "personality" => unistd::personality as *const (),
+        "ptrace" => unistd::ptrace as *const (),
+        "name_to_handle_at" => unistd::name_to_handle_at as *const (),
+        "open_by_handle_at" => unistd::open_by_handle_at as *const (),
+        "process_vm_readv" => unistd::process_vm_readv as *const (),
+        "process_vm_writev" => unistd::process_vm_writev as *const (),
+        "process_madvise" => unistd::process_madvise as *const (),
+        "process_mrelease" => unistd::process_mrelease as *const (),
+        "pidfd_getpid" => internal::pidfd_getpid as *const (),
+        "openat2" => unistd::openat2 as *const (),
+        "mseal" => unistd::mseal as *const (),
+        "pkey_alloc" => unistd::pkey_alloc as *const (),
+        "pkey_free" => unistd::pkey_free as *const (),
+        "pkey_get" => unistd::pkey_get as *const (),
+        "pkey_set" => unistd::pkey_set as *const (),
+        "pkey_mprotect" => unistd::pkey_mprotect as *const (),
+        "getcpu" => unistd::getcpu as *const (),
+        "clock_adjtime" => unistd::clock_adjtime as *const (),
+        "fanotify_init" => unistd::fanotify_init as *const (),
+        "fanotify_mark" => unistd::fanotify_mark as *const (),
+        "adjtimex" => unistd::adjtimex as *const (),
+        "ntp_adjtime" => unistd::ntp_adjtime as *const (),
+        "ntp_gettime" => unistd::ntp_gettime as *const (),
+        "ntp_gettimex" => unistd::ntp_gettimex as *const (),
+        "acct" => unistd::acct as *const (),
+        "quotactl" => unistd::quotactl as *const (),
+        "swapon" => unistd::swapon as *const (),
+        "swapoff" => unistd::swapoff as *const (),
+        #[cfg(target_arch = "x86_64")]
+        "ioperm" => internal::ioperm as *const (),
+        #[cfg(target_arch = "x86_64")]
+        "iopl" => internal::iopl as *const (),
+        #[cfg(target_arch = "x86_64")]
+        "modify_ldt" => internal::modify_ldt as *const (),
+        "__xpg_basename" => unistd::__xpg_basename as *const (),
+        "eaccess" => unistd::eaccess as *const (),
+        "euidaccess" => unistd::euidaccess as *const (),
+        "ctermid" => unistd::ctermid as *const (),
+        "get_current_dir_name" => unistd::get_current_dir_name as *const (),
+        "eventfd_read" => unistd::eventfd_read as *const (),
+        "eventfd_write" => unistd::eventfd_write as *const (),
+        "getdtablesize" => unistd::getdtablesize as *const (),
+        "getpass" => unistd::getpass as *const (),
+        "group_member" => internal::group_member as *const (),
+        "isfdtype" => internal::isfdtype as *const (),
+        "rpmatch" => internal::rpmatch as *const (),
+        "setfsuid" => internal::setfsuid as *const (),
+        "setfsgid" => internal::setfsgid as *const (),
+        "gethostid" => unistd::gethostid as *const (),
+        "sethostid" => internal::sethostid as *const (),
+        "settimeofday" => internal::settimeofday as *const (),
+        "adjtime" => internal::adjtime as *const (),
+        "dysize" => internal::dysize as *const (),
+        "getdirentries" => internal::getdirentries as *const (),
+        "getdirentries64" => internal::getdirentries64 as *const (),
+        "lchmod" => internal::lchmod as *const (),
+        "gnu_dev_major" => unistd::gnu_dev_major as *const (),
+        "gnu_dev_minor" => unistd::gnu_dev_minor as *const (),
+        "gnu_dev_makedev" => unistd::gnu_dev_makedev as *const (),
+        "fts64_open" => unistd::fts64_open as *const (),
+        "fts64_read" => unistd::fts64_read as *const (),
+        "fts64_children" => unistd::fts64_children as *const (),
+        "fts64_set" => unistd::fts64_set as *const (),
+        "fts64_close" => unistd::fts64_close as *const (),
+        // Pre-glibc-2.33 stat/mknod compatibility entrypoints still imported by
+        // binaries linked against older glibc headers.
+        "__xstat" => unistd::__xstat as *const (),
+        "__fxstat" => unistd::__fxstat as *const (),
+        "__lxstat" => unistd::__lxstat as *const (),
+        "__xstat64" => unistd::__xstat64 as *const (),
+        "__fxstat64" => unistd::__fxstat64 as *const (),
+        "__lxstat64" => unistd::__lxstat64 as *const (),
+        "__xmknod" => internal::__xmknod as *const (),
+        "__fxstatat" => unistd::__fxstatat as *const (),
+        "__fxstatat64" => unistd::__fxstatat64 as *const (),
+        "__xmknodat" => internal::__xmknodat as *const (),
         _ => return None,
     };
     Some(address as usize as u64)
@@ -527,7 +655,9 @@ fn extended_dual_version_address(name: &str, version: Option<&str>) -> Option<u6
     match name {
         "cfgetispeed" => {
             return match version {
-                None | Some("GLIBC_2.42") => Some(termios::cfgetispeed as *const () as usize as u64),
+                None | Some("GLIBC_2.42") => {
+                    Some(termios::cfgetispeed as *const () as usize as u64)
+                }
                 Some(v) if v == baseline => {
                     Some(termios::old_cfgetispeed_compat as *const () as usize as u64)
                 }
@@ -536,7 +666,9 @@ fn extended_dual_version_address(name: &str, version: Option<&str>) -> Option<u6
         }
         "cfgetospeed" => {
             return match version {
-                None | Some("GLIBC_2.42") => Some(termios::cfgetospeed as *const () as usize as u64),
+                None | Some("GLIBC_2.42") => {
+                    Some(termios::cfgetospeed as *const () as usize as u64)
+                }
                 Some(v) if v == baseline => {
                     Some(termios::old_cfgetospeed_compat as *const () as usize as u64)
                 }
@@ -545,7 +677,9 @@ fn extended_dual_version_address(name: &str, version: Option<&str>) -> Option<u6
         }
         "cfsetispeed" => {
             return match version {
-                None | Some("GLIBC_2.42") => Some(termios::cfsetispeed as *const () as usize as u64),
+                None | Some("GLIBC_2.42") => {
+                    Some(termios::cfsetispeed as *const () as usize as u64)
+                }
                 Some(v) if v == baseline => {
                     Some(termios::old_cfsetispeed_compat as *const () as usize as u64)
                 }
@@ -554,7 +688,9 @@ fn extended_dual_version_address(name: &str, version: Option<&str>) -> Option<u6
         }
         "cfsetospeed" => {
             return match version {
-                None | Some("GLIBC_2.42") => Some(termios::cfsetospeed as *const () as usize as u64),
+                None | Some("GLIBC_2.42") => {
+                    Some(termios::cfsetospeed as *const () as usize as u64)
+                }
                 Some(v) if v == baseline => {
                     Some(termios::old_cfsetospeed_compat as *const () as usize as u64)
                 }
@@ -571,6 +707,24 @@ fn extended_dual_version_address(name: &str, version: Option<&str>) -> Option<u6
             };
         }
         _ => {}
+    }
+    // libxcrypt extended symbols (no GLIBC_2.2.5 alias; XCRYPT_* only).
+    let xcrypt = match name {
+        "crypt_rn" => Some((unistd::crypt_rn as *const (), "XCRYPT_2.0")),
+        "crypt_ra" => Some((unistd::crypt_ra as *const (), "XCRYPT_2.0")),
+        "crypt_gensalt" => Some((unistd::crypt_gensalt as *const (), "XCRYPT_2.0")),
+        "crypt_gensalt_rn" => Some((unistd::crypt_gensalt_rn as *const (), "XCRYPT_2.0")),
+        "crypt_gensalt_ra" => Some((unistd::crypt_gensalt_ra as *const (), "XCRYPT_2.0")),
+        "crypt_checksalt" => Some((unistd::crypt_checksalt as *const (), "XCRYPT_4.3")),
+        "crypt_preferred_method" => {
+            Some((unistd::crypt_preferred_method as *const (), "XCRYPT_4.4"))
+        }
+        _ => None,
+    };
+    if let Some((function, ver)) = xcrypt {
+        return version
+            .is_none_or(|v| v == ver)
+            .then_some(function as usize as u64);
     }
     let (function, second_version) = match name {
         "openpty" => (unistd::openpty as *const (), "GLIBC_2.34"),

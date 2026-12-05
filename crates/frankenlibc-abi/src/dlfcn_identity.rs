@@ -14,6 +14,31 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     } else {
         "GLIBC_2.2.5"
     };
+    let gshadow_version = if cfg!(target_arch = "aarch64") {
+        baseline
+    } else {
+        "GLIBC_2.10"
+    };
+    // gshadow entrypoints arrived in glibc 2.10 on x86-64 (baseline on aarch64).
+    let gshadow = match name {
+        "setsgent" => Some(passwd::setsgent as *const ()),
+        "getsgent" => Some(passwd::getsgent as *const ()),
+        "endsgent" => Some(passwd::endsgent as *const ()),
+        "getsgnam" => Some(passwd::getsgnam as *const ()),
+        "fgetsgent" => Some(passwd::fgetsgent as *const ()),
+        "sgetsgent" => Some(passwd::sgetsgent as *const ()),
+        "putsgent" => Some(passwd::putsgent as *const ()),
+        "getsgent_r" => Some(passwd::getsgent_r as *const ()),
+        "getsgnam_r" => Some(passwd::getsgnam_r as *const ()),
+        "fgetsgent_r" => Some(passwd::fgetsgent_r as *const ()),
+        "sgetsgent_r" => Some(passwd::sgetsgent_r as *const ()),
+        _ => None,
+    };
+    if let Some(function) = gshadow {
+        return version
+            .is_none_or(|v| v == gshadow_version)
+            .then_some(function as usize as u64);
+    }
     if version.is_some_and(|version| version != baseline) {
         return None;
     }
@@ -69,6 +94,33 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "getusershell" => stdlib::getusershell as *const (),
         "setusershell" => stdlib::setusershell as *const (),
         "endusershell" => stdlib::endusershell as *const (),
+        // utmpx / utmp accounting and passwd/group/shadow locking & file helpers.
+        "setutxent" => unistd::setutxent as *const (),
+        "getutxent" => unistd::getutxent as *const (),
+        "endutxent" => unistd::endutxent as *const (),
+        "getutxid" => unistd::getutxid as *const (),
+        "getutxline" => unistd::getutxline as *const (),
+        "pututxline" => unistd::pututxline as *const (),
+        "utmpxname" => unistd::utmpxname as *const (),
+        "setutent" => unistd::setutent as *const (),
+        "getutent" => unistd::getutent as *const (),
+        "endutent" => unistd::endutent as *const (),
+        "getutid" => unistd::getutid as *const (),
+        "getutline" => unistd::getutline as *const (),
+        "pututline" => unistd::pututline as *const (),
+        "utmpname" => unistd::utmpname as *const (),
+        "getutent_r" => unistd::getutent_r as *const (),
+        "getutid_r" => unistd::getutid_r as *const (),
+        "getutline_r" => unistd::getutline_r as *const (),
+        "lckpwdf" => passwd::lckpwdf as *const (),
+        "ulckpwdf" => passwd::ulckpwdf as *const (),
+        "fgetpwent" => unistd::fgetpwent as *const (),
+        "fgetpwent_r" => unistd::fgetpwent_r as *const (),
+        "fgetgrent" => unistd::fgetgrent as *const (),
+        "fgetgrent_r" => unistd::fgetgrent_r as *const (),
+        "putpwent" => internal::putpwent as *const (),
+        "putgrent" => internal::putgrent as *const (),
+        "putspent" => unistd::putspent as *const (),
         _ => return None,
     };
     Some(function as usize as u64)
