@@ -1,7 +1,7 @@
 {
   "schema_version": "v1",
-  "generated_at_utc": "2026-12-05T00:27:00Z",
-  "source_commit": "6934a797271dda01b9e6fa00ed4dbc76b277cc5f",
+  "generated_at_utc": "2026-12-05T05:32:00Z",
+  "source_commit": "f46b890ab304fde4b970aee5494b6b72a13fd076",
   "total_exported": 4736,
   "counts": {
     "implemented": 4074,

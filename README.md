@@ -262,7 +262,7 @@ The committed curated preload snapshot has 360 pass / 0 fail / 4 optional skips 
                                             ▼
               ┌────────────────────────────────────────────────────────┐
               │ glibc-shaped extern "C" ABI                            │
-              │ crates/frankenlibc-abi  (138 Rust files, ~288 kLOC)    │
+              │ crates/frankenlibc-abi  (138 Rust files, ~289 kLOC)    │
               │ libc.map version script  (4,758 lines, GLIBC_2.2.5)    │
               └────────────────────────────────────────────────────────┘
                                             │
@@ -316,7 +316,7 @@ The committed curated preload snapshot has 360 pass / 0 fail / 4 optional skips 
 
 | Crate | Purpose | Approx size |
 |---|---|---:|
-| `frankenlibc-abi` | `extern "C"` boundary, interpose `cdylib`, version script | 138 Rust source files, ~288 kLOC |
+| `frankenlibc-abi` | `extern "C"` boundary, interpose `cdylib`, version script | 138 Rust source files, ~289 kLOC |
 | `frankenlibc-membrane` | TSM pipeline, healing, runtime math, concurrency primitives, evidence ledger | 114 Rust source files, ~91 kLOC |
 | `frankenlibc-core` | Safe-Rust semantic kernels (`#![deny(unsafe_code)]` except for explicitly-marked SIMD/arena modules) | 207 Rust source files, ~1.19 MLOC including generated codec tables |
 | `frankenlibc-harness` | Conformance CLI, fixture capture/verify, reports, evidence tooling | 44 files, ~34 kLOC |
@@ -3973,7 +3973,7 @@ Selected project health snapshot:
 | Classified ABI surface | 4,736 symbols; 4,482 native/direct-syscall rows (94.6%), 254 host-backed wrapper rows (5.4%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
 | Tracked Rust files in `crates/` | 2,944 |
-| `crates/frankenlibc-abi/src/` | 138 Rust files, 287,819 lines |
+| `crates/frankenlibc-abi/src/` | 138 Rust files, 289,318 lines |
 | `crates/frankenlibc-membrane/src/` | 114 Rust files, 92,919 lines |
 | `crates/frankenlibc-core/src/` | 207 Rust files, 1,190,425 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
