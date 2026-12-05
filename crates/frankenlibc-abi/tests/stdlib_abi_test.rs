@@ -10893,6 +10893,35 @@ fn wave35_random_r_never_touches_state_minus_one_and_preserves_type0_fields() {
         assert_eq!(*__errno_location(), libc::EINVAL);
         frankenlibc_abi::malloc_abi::free(small.cast());
 
+        // flush_old_generator safety: a malloc'd TYPE_3 state without a leading
+        // encoding word must NOT write to state[-1] (heap metadata) during initstate_r.
+        let exact = frankenlibc_abi::malloc_abi::malloc(31 * 4).cast::<i32>();
+        assert!(!exact.is_null());
+        let mut rd_exact = GlibcRandomData {
+            fptr: exact.add(3),
+            rptr: exact,
+            state: exact,
+            rand_type: 3,
+            rand_deg: 31,
+            rand_sep: 3,
+            end_ptr: exact.add(31),
+        };
+        assert_eq!(
+            frankenlibc_abi::stdlib_abi::srandom_r(7, (&raw mut rd_exact).cast()),
+            0
+        );
+        let mut fresh_buf = [0 as libc::c_char; 128];
+        assert_eq!(
+            frankenlibc_abi::stdlib_abi::initstate_r(
+                99,
+                fresh_buf.as_mut_ptr(),
+                fresh_buf.len(),
+                (&raw mut rd_exact).cast(),
+            ),
+            0
+        );
+        frankenlibc_abi::malloc_abi::free(exact.cast());
+
         assert_eq!(libc::munmap(map, page * 2), 0);
     }
 }

@@ -745,3 +745,78 @@ fn info_dladdr1_works_without_section_headers_and_retains_symbol_pointers() {
         },
     );
 }
+
+#[test]
+fn info_serinfosize_and_serinfo_populate_search_paths_for_native_dso() {
+    isolated(
+        "info_serinfosize_and_serinfo_populate_search_paths_for_native_dso",
+        false,
+        |api| {
+            #[repr(C)]
+            #[derive(Copy, Clone, Default)]
+            struct DlSerpath {
+                dls_name: *const libc::c_char,
+                dls_flags: u32,
+            }
+            #[repr(C)]
+            #[derive(Copy, Clone, Default)]
+            struct DlSerinfo {
+                dls_size: usize,
+                dls_cnt: u32,
+                _pad: u32,
+                dls_serpath: [DlSerpath; 1],
+            }
+
+            let f = Fixture::new(false, false);
+            let h = api.open_path(&f.library, 0);
+            let mut size_req = DlSerinfo::default();
+            let rc = unsafe { (api.info)(h, 5, (&raw mut size_req).cast()) };
+            assert_eq!(rc, 0, "RTLD_DI_SERINFOSIZE must succeed");
+            assert!(
+                size_req.dls_cnt > 0,
+                "expected at least one default search dir"
+            );
+            assert!(
+                size_req.dls_size >= 16 + (size_req.dls_cnt as usize) * 16,
+                "dls_size={} too small for cnt={}",
+                size_req.dls_size,
+                size_req.dls_cnt
+            );
+
+            // Undersized buffer header must fail cleanly without writing out of bounds.
+            let mut too_small = DlSerinfo {
+                dls_size: 32,
+                dls_cnt: 0,
+                _pad: 0,
+                dls_serpath: [DlSerpath::default(); 1],
+            };
+            assert_eq!(unsafe { (api.info)(h, 4, (&raw mut too_small).cast()) }, -1);
+
+            let mut buf = vec![0u8; size_req.dls_size];
+            unsafe {
+                buf.as_mut_ptr()
+                    .cast::<DlSerinfo>()
+                    .write_unaligned(size_req);
+                let rc2 = (api.info)(h, 4, buf.as_mut_ptr().cast());
+                assert_eq!(rc2, 0, "RTLD_DI_SERINFO must succeed");
+                let base = buf.as_ptr() as usize;
+                let end = base + buf.len();
+                for i in 0..(size_req.dls_cnt as usize) {
+                    let entry = buf
+                        .as_ptr()
+                        .add(16 + i * 16)
+                        .cast::<DlSerpath>()
+                        .read_unaligned();
+                    let name_addr = entry.dls_name as usize;
+                    assert!(
+                        name_addr >= base && name_addr < end,
+                        "entry {i} name ptr outside caller buffer"
+                    );
+                    let path = CStr::from_ptr(entry.dls_name).to_bytes();
+                    assert!(!path.is_empty() && path[0] == b'/');
+                }
+            }
+            api.close(h);
+        },
+    );
+}

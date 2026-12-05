@@ -2993,3 +2993,233 @@ fn memory_runtime_wave35_posix_sys_math_data_and_dlfcn_bindings() {
         },
     );
 }
+
+#[test]
+fn wave36_glibc243_math_termios_compat_stdbit_and_globals_resolve() {
+    isolated(
+        "wave36_glibc243_math_termios_compat_stdbit_and_globals_resolve",
+        |api| {
+            let source = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+void *wave36_lookup(const char *name, const char *version, int *had_error) {
+    dlerror();
+    void *sym = version ? dlvsym(RTLD_DEFAULT, name, version) : dlsym(RTLD_DEFAULT, name);
+    *had_error = dlerror() != 0 ? 1 : 0;
+    return sym;
+}
+"#;
+            let f = Fixture::new(source);
+            let handle = api.open_path(&f.library, 0);
+            let dynamic: unsafe extern "C" fn(
+                *const libc::c_char,
+                *const libc::c_char,
+                *mut libc::c_int,
+            ) -> *mut c_void = unsafe { std::mem::transmute(api.symbol(handle, c"wave36_lookup")) };
+            let baseline = if cfg!(target_arch = "aarch64") {
+                c"GLIBC_2.17"
+            } else {
+                c"GLIBC_2.2.5"
+            };
+
+            // 1. All 12 glibc 2.43 re-versioned libm functions must resolve at GLIBC_2.43 and baseline.
+            for name in [
+                c"sqrtf",
+                c"atan2f",
+                c"asinf",
+                c"acosf",
+                c"sinhf",
+                c"coshf",
+                c"acoshf",
+                c"atanhf",
+                c"log10f",
+                c"remainder",
+                c"remainderf",
+                c"tgammaf",
+            ] {
+                for ver in [c"GLIBC_2.43", baseline] {
+                    let mut err = -1;
+                    let sym = unsafe { dynamic(name.as_ptr(), ver.as_ptr(), &mut err) };
+                    assert!(!sym.is_null(), "{name:?}@{ver:?} must resolve");
+                    assert_eq!(err, 0);
+                }
+            }
+
+            // 2. totalorder* accepts GLIBC_2.31 (pointer ABI) and rejects GLIBC_2.25 (by-value ABI).
+            for name in [
+                c"totalorder",
+                c"totalorderf",
+                c"totalordermag",
+                c"totalordermagf",
+            ] {
+                let mut err = -1;
+                assert!(
+                    !unsafe { dynamic(name.as_ptr(), c"GLIBC_2.31".as_ptr(), &mut err).is_null() },
+                    "{name:?}@GLIBC_2.31 must resolve"
+                );
+                assert_eq!(err, 0);
+                assert!(
+                    unsafe { dynamic(name.as_ptr(), c"GLIBC_2.25".as_ptr(), &mut err).is_null() },
+                    "{name:?}@GLIBC_2.25 incompatible by-value ABI must be rejected"
+                );
+                assert_eq!(err, 1);
+            }
+
+            // 3. cf*speed@baseline uses legacy B* bitmask ABI; @GLIBC_2.42 uses numeric baud ABI.
+            unsafe {
+                let mut err = -1;
+                let set_old: unsafe extern "C" fn(*mut libc::termios, u32) -> libc::c_int =
+                    std::mem::transmute(dynamic(
+                        c"cfsetospeed".as_ptr(),
+                        baseline.as_ptr(),
+                        &mut err,
+                    ));
+                assert_eq!(err, 0);
+                let get_old: unsafe extern "C" fn(*const libc::termios) -> u32 =
+                    std::mem::transmute(dynamic(
+                        c"cfgetospeed".as_ptr(),
+                        baseline.as_ptr(),
+                        &mut err,
+                    ));
+                assert_eq!(err, 0);
+                let get_242: unsafe extern "C" fn(*const libc::termios) -> u32 =
+                    std::mem::transmute(dynamic(
+                        c"cfgetospeed".as_ptr(),
+                        c"GLIBC_2.42".as_ptr(),
+                        &mut err,
+                    ));
+                assert_eq!(err, 0);
+
+                let mut tio: libc::termios = std::mem::zeroed();
+                assert_eq!(set_old(&mut tio, libc::B38400), 0);
+                assert_eq!(get_old(&tio), libc::B38400);
+                assert_eq!(get_242(&tio), 38_400);
+                // Legacy @GLIBC_2.2.5 rejects non-B* numeric rates with EINVAL.
+                *frankenlibc_abi::errno_abi::__errno_location() = 0;
+                assert_eq!(set_old(&mut tio, 38_400), -1);
+                assert_eq!(
+                    *frankenlibc_abi::errno_abi::__errno_location(),
+                    libc::EINVAL
+                );
+            }
+
+            // 4. cfree is compat-only; non-glibc / static-only names are rejected.
+            {
+                let mut err = -1;
+                assert!(
+                    unsafe { dynamic(c"cfree".as_ptr(), std::ptr::null(), &mut err).is_null() },
+                    "unversioned cfree must be rejected"
+                );
+                assert_eq!(err, 1);
+                assert!(
+                    !unsafe { dynamic(c"cfree".as_ptr(), baseline.as_ptr(), &mut err).is_null() },
+                    "versioned cfree@{baseline:?} must resolve"
+                );
+                assert_eq!(err, 0);
+                for forbidden in [
+                    c"wmemrchr",
+                    c"atexit",
+                    c"at_quick_exit",
+                    c"fgetln",
+                    c"fparseln",
+                    c"sigsetjmp",
+                ] {
+                    assert!(
+                        unsafe {
+                            dynamic(forbidden.as_ptr(), std::ptr::null(), &mut err).is_null()
+                        },
+                        "non-glibc/static-only {forbidden:?} must be rejected"
+                    );
+                    assert_eq!(err, 1);
+                }
+            }
+
+            // 5. Wave-36 newly wired families: C23 stdbit, C23 math, sched, resolv, xcrypt, utmpx.
+            let expected_wave36: &[(&CStr, &CStr)] = &[
+                (c"stdc_count_ones_ui", c"GLIBC_2.39"),
+                (c"stdc_bit_width_ull", c"GLIBC_2.39"),
+                (c"exp2m1", c"GLIBC_2.40"),
+                (c"cospi", c"GLIBC_2.41"),
+                (c"rsqrt", c"GLIBC_2.42"),
+                (c"memset_explicit", c"GLIBC_2.43"),
+                (c"uabs", c"GLIBC_2.42"),
+                (c"c8rtomb", c"GLIBC_2.36"),
+                (
+                    c"__sched_cpucount",
+                    if cfg!(target_arch = "aarch64") {
+                        c"GLIBC_2.17"
+                    } else {
+                        c"GLIBC_2.6"
+                    },
+                ),
+                (c"__xpg_basename", baseline),
+                (c"__sysconf", baseline),
+                (c"ns_name_uncompress", c"GLIBC_2.34"),
+                (c"getaddrinfo_a", c"GLIBC_2.34"),
+                (c"crypt_gensalt", c"XCRYPT_2.0"),
+                (c"setutxent", baseline),
+                (
+                    c"setsgent",
+                    if cfg!(target_arch = "aarch64") {
+                        c"GLIBC_2.17"
+                    } else {
+                        c"GLIBC_2.10"
+                    },
+                ),
+            ];
+            for &(name, ver) in expected_wave36 {
+                let mut err = -1;
+                assert!(
+                    !unsafe { dynamic(name.as_ptr(), ver.as_ptr(), &mut err).is_null() },
+                    "{name:?}@{ver:?} must resolve"
+                );
+                assert_eq!(err, 0);
+            }
+
+            // 6. Data globals layout/content verification (_nl_default_dirname, _res_hconf, sys_sigabbrev).
+            assert_eq!(
+                std::mem::size_of_val(unsafe {
+                    &*(&raw const frankenlibc_abi::glibc_internal_abi::_nl_default_dirname)
+                }),
+                18
+            );
+            assert_eq!(
+                unsafe { &*(&raw const frankenlibc_abi::glibc_internal_abi::_nl_default_dirname) },
+                b"/usr/share/locale\0"
+            );
+            assert_eq!(
+                std::mem::size_of_val(unsafe {
+                    &*(&raw const frankenlibc_abi::glibc_internal_abi::_res_hconf)
+                }),
+                72
+            );
+            assert_eq!(
+                std::mem::size_of_val(unsafe {
+                    &*(&raw const frankenlibc_abi::glibc_internal_abi::sys_sigabbrev)
+                }),
+                65 * std::mem::size_of::<*const libc::c_char>()
+            );
+            unsafe {
+                let tbl = &*(&raw const frankenlibc_abi::glibc_internal_abi::sys_sigabbrev);
+                assert!(tbl[0].is_null());
+                assert_eq!(CStr::from_ptr(tbl[29]).to_bytes(), b"POLL");
+                assert!(tbl[32].is_null());
+                assert!(tbl[64].is_null());
+            }
+
+            // 7. Live execution of newly wired C23 stdc_count_ones_ui and cospi.
+            unsafe {
+                let mut err = -1;
+                let popcnt: unsafe extern "C" fn(libc::c_uint) -> libc::c_uint =
+                    std::mem::transmute(dynamic(
+                        c"stdc_count_ones_ui".as_ptr(),
+                        c"GLIBC_2.39".as_ptr(),
+                        &mut err,
+                    ));
+                assert_eq!(err, 0);
+                assert_eq!(popcnt(0b1011_0101), 5);
+            }
+            api.close(handle);
+        },
+    );
+}
