@@ -223,7 +223,11 @@ pub(super) fn refresh_links(dsos: &mut [NativeDso]) {
         let next = dsos
             .get(index + 1)
             .map_or(0, |next| next.info.address() as usize);
-        dsos[index].info.map.l_prev.store(previous, Ordering::Release);
+        dsos[index]
+            .info
+            .map
+            .l_prev
+            .store(previous, Ordering::Release);
         dsos[index].info.map.l_next.store(next, Ordering::Release);
     }
 }
@@ -263,18 +267,22 @@ unsafe fn store_serinfo(request: c_int, result: *mut c_void, dirs: &[(PathBuf, u
             .and_then(|n| n.checked_add(1))
             .ok_or(ERR_QUERY)?;
     }
-    let total_size = header_and_array.checked_add(string_bytes).ok_or(ERR_QUERY)?;
+    let total_size = header_and_array
+        .checked_add(string_bytes)
+        .ok_or(ERR_QUERY)?;
     if request == 5 {
         // RTLD_DI_SERINFOSIZE: caller passes a single `Dl_serinfo` struct.
         if !output_fits(result, min_struct_size) {
             return Err(ERR_OUTPUT);
         }
         unsafe {
-            result.cast::<DlSerinfoHeader>().write_unaligned(DlSerinfoHeader {
-                dls_size: total_size,
-                dls_cnt: cnt,
-                _pad: 0,
-            });
+            result
+                .cast::<DlSerinfoHeader>()
+                .write_unaligned(DlSerinfoHeader {
+                    dls_size: total_size,
+                    dls_cnt: cnt,
+                    _pad: 0,
+                });
         }
         return Ok(0);
     }
@@ -287,19 +295,23 @@ unsafe fn store_serinfo(request: c_int, result: *mut c_void, dirs: &[(PathBuf, u
         return Err(ERR_OUTPUT);
     }
     unsafe {
-        result.cast::<DlSerinfoHeader>().write_unaligned(DlSerinfoHeader {
-            dls_size: total_size,
-            dls_cnt: cnt,
-            _pad: 0,
-        });
+        result
+            .cast::<DlSerinfoHeader>()
+            .write_unaligned(DlSerinfoHeader {
+                dls_size: total_size,
+                dls_cnt: cnt,
+                _pad: 0,
+            });
     }
     let base = result.cast::<u8>();
     if dirs.is_empty() {
         unsafe {
-            base.add(header_len).cast::<DlSerpath>().write_unaligned(DlSerpath {
-                dls_name: std::ptr::null_mut(),
-                dls_flags: 0,
-            });
+            base.add(header_len)
+                .cast::<DlSerpath>()
+                .write_unaligned(DlSerpath {
+                    dls_name: std::ptr::null_mut(),
+                    dls_flags: 0,
+                });
         }
         return Ok(0);
     }

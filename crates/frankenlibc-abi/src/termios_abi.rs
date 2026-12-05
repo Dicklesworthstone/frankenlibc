@@ -1207,8 +1207,7 @@ pub(crate) unsafe extern "C" fn old_cfsetospeed_compat(
     };
     unsafe {
         (*termios_p).c_ospeed = baud;
-        (*termios_p).c_cflag =
-            ((*termios_p).c_cflag & !(libc::CBAUD as libc::tcflag_t)) | speed;
+        (*termios_p).c_cflag = ((*termios_p).c_cflag & !(libc::CBAUD as libc::tcflag_t)) | speed;
     }
     0
 }
