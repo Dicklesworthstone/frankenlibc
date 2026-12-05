@@ -293,6 +293,45 @@ impl SearchPaths {
         paths
     }
 
+    /// Return ordered `(directory, LA_SER_*)` search entries for GNU `dlinfo`
+    /// `RTLD_DI_SERINFOSIZE` / `RTLD_DI_SERINFO`.
+    pub(super) fn search_directories(
+        &self,
+        inherited: &[PathBuf],
+        context: &SearchContext,
+    ) -> Vec<(PathBuf, u32)> {
+        const LA_SER_LIBPATH: u32 = 0x02;
+        const LA_SER_RUNPATH: u32 = 0x04;
+        const LA_SER_DEFAULT: u32 = 0x40;
+        let mut dirs: Vec<(PathBuf, u32)> = Vec::new();
+        let mut push_unique = |path: PathBuf, flag: u32| {
+            if !path.as_os_str().is_empty() && !dirs.iter().any(|(existing, _)| existing == &path) {
+                dirs.push((path, flag));
+            }
+        };
+        if self.runpath.is_none() {
+            for dir in self.child_rpaths(inherited) {
+                push_unique(dir, LA_SER_RUNPATH);
+            }
+        }
+        if !context.secure {
+            for dir in &context.environment {
+                push_unique(dir.clone(), LA_SER_LIBPATH);
+            }
+        }
+        if let Some(runpath) = &self.runpath {
+            for dir in runpath {
+                push_unique(dir.clone(), LA_SER_RUNPATH);
+            }
+        }
+        if !self.no_default {
+            for directory in DEFAULT_DIRECTORIES {
+                push_unique(PathBuf::from(directory), LA_SER_DEFAULT);
+            }
+        }
+        dirs
+    }
+
     pub(super) fn candidates(
         &self,
         name: &[u8],

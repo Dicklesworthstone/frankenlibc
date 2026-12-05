@@ -11,17 +11,19 @@
 //! traversing l_next/l_prev concurrently with loading/unloading is not safe;
 //! use the existing snapshot-pinned dl_iterate_phdr API for that purpose.
 
-use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use frankenlibc_core::dlfcn as core;
 use frankenlibc_core::elf::{LoadedObject, ProgramType};
 
 use super::super as abi;
+#[cfg(feature = "standalone")]
+use super::search;
 use super::{
-    NATIVE_DSOS, NativeDso, OPERATIONS, find_object, ifunc, native_dso_id_from_handle, tls,
+    NATIVE_DSOS, NativeDso, OPERATIONS, find_object, ifunc, native_dso_id_from_handle, open, tls,
 };
 
 const ERR_REQUEST: &[u8] = b"unsupported dlinfo request\0";
@@ -39,16 +41,16 @@ struct LinkMap {
     l_addr: usize,
     l_name: usize,
     l_ld: usize,
-    l_next: usize,
-    l_prev: usize,
+    l_next: AtomicUsize,
+    l_prev: AtomicUsize,
 }
 
 #[derive(Debug)]
 pub(super) struct Metadata {
     // Retire the signal-readable record before freeing its public link map.
     find_object: find_object::Registration,
-    // C retains raw aliases while the loader updates the list links.
-    map: Box<UnsafeCell<LinkMap>>,
+    // C retains raw aliases while the loader updates the atomic list links.
+    map: Box<LinkMap>,
     origin: CString,
     symbols: Option<SymbolTable>,
 }
@@ -63,12 +65,12 @@ impl Metadata {
             .find(|header| header.p_type == ProgramType::Dynamic)
             .map(|header| object.base.checked_add(header.p_vaddr))
             .unwrap_or(Some(0))?;
-        let map = Box::new(UnsafeCell::new(LinkMap {
+        let map = Box::new(LinkMap {
             l_addr: usize::try_from(object.base).ok()?,
             l_name: name.as_ptr() as usize,
             l_ld: usize::try_from(dynamic).ok()?,
             ..LinkMap::default()
-        }));
+        });
         let mut first = u64::MAX;
         let mut end = 0;
         for header in object
@@ -90,7 +92,7 @@ impl Metadata {
             find_object::Record {
                 start: usize::try_from(object.base.checked_add(first)?).ok()?,
                 end: usize::try_from(object.base.checked_add(end)?).ok()?,
-                link_map: map.get() as usize,
+                link_map: std::ptr::from_ref::<LinkMap>(&*map) as usize,
                 eh_frame: usize::try_from(eh_frame).ok()?,
             },
         )?;
@@ -107,7 +109,7 @@ impl Metadata {
     }
 
     pub(super) fn address(&self) -> *mut c_void {
-        self.map.get().cast()
+        std::ptr::from_ref::<LinkMap>(&*self.map).cast_mut().cast()
     }
 
     pub(super) fn symbol(&self, index: usize) -> *mut c_void {
@@ -221,15 +223,103 @@ pub(super) fn refresh_links(dsos: &mut [NativeDso]) {
         let next = dsos
             .get(index + 1)
             .map_or(0, |next| next.info.address() as usize);
-        // SAFETY: both loader locks serialize these writes. UnsafeCell keeps
-        // the exposed raw aliases valid without creating exclusive references
-        // to their pointee. Callers must not traverse links concurrently.
-        let map = dsos[index].info.map.get();
-        unsafe {
-            (*map).l_prev = previous;
-            (*map).l_next = next;
-        }
+        dsos[index].info.map.l_prev.store(previous, Ordering::Release);
+        dsos[index].info.map.l_next.store(next, Ordering::Release);
     }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct DlSerpath {
+    dls_name: *mut c_char,
+    dls_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct DlSerinfoHeader {
+    dls_size: usize,
+    dls_cnt: u32,
+    _pad: u32,
+}
+
+/// Populate `Dl_serinfo` for GNU `dlinfo` `RTLD_DI_SERINFOSIZE` (5) and
+/// `RTLD_DI_SERINFO` (4).
+unsafe fn store_serinfo(request: c_int, result: *mut c_void, dirs: &[(PathBuf, u32)]) -> Outcome {
+    let header_len = std::mem::size_of::<DlSerinfoHeader>();
+    let entry_len = std::mem::size_of::<DlSerpath>();
+    let min_struct_size = header_len + entry_len;
+    let cnt = u32::try_from(dirs.len()).map_err(|_| ERR_QUERY)?;
+    let array_slots = dirs.len().max(1);
+    let header_and_array = array_slots
+        .checked_mul(entry_len)
+        .and_then(|n| header_len.checked_add(n))
+        .ok_or(ERR_QUERY)?;
+    let mut string_bytes = 0usize;
+    for (path, _) in dirs {
+        let bytes = path.as_os_str().as_bytes();
+        string_bytes = string_bytes
+            .checked_add(bytes.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(ERR_QUERY)?;
+    }
+    let total_size = header_and_array.checked_add(string_bytes).ok_or(ERR_QUERY)?;
+    if request == 5 {
+        // RTLD_DI_SERINFOSIZE: caller passes a single `Dl_serinfo` struct.
+        if !output_fits(result, min_struct_size) {
+            return Err(ERR_OUTPUT);
+        }
+        unsafe {
+            result.cast::<DlSerinfoHeader>().write_unaligned(DlSerinfoHeader {
+                dls_size: total_size,
+                dls_cnt: cnt,
+                _pad: 0,
+            });
+        }
+        return Ok(0);
+    }
+    // RTLD_DI_SERINFO (4): caller allocated at least `total_size` bytes.
+    if !output_fits(result, total_size) {
+        return Err(ERR_OUTPUT);
+    }
+    let prior = unsafe { result.cast::<DlSerinfoHeader>().read_unaligned() };
+    if prior.dls_size != 0 && prior.dls_size < total_size {
+        return Err(ERR_OUTPUT);
+    }
+    unsafe {
+        result.cast::<DlSerinfoHeader>().write_unaligned(DlSerinfoHeader {
+            dls_size: total_size,
+            dls_cnt: cnt,
+            _pad: 0,
+        });
+    }
+    let base = result.cast::<u8>();
+    if dirs.is_empty() {
+        unsafe {
+            base.add(header_len).cast::<DlSerpath>().write_unaligned(DlSerpath {
+                dls_name: std::ptr::null_mut(),
+                dls_flags: 0,
+            });
+        }
+        return Ok(0);
+    }
+    let mut str_offset = header_and_array;
+    for (idx, (path, flags)) in dirs.iter().enumerate() {
+        let bytes = path.as_os_str().as_bytes();
+        let dst = unsafe { base.add(str_offset) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            *dst.add(bytes.len()) = 0;
+            base.add(header_len + idx * entry_len)
+                .cast::<DlSerpath>()
+                .write_unaligned(DlSerpath {
+                    dls_name: dst.cast::<c_char>(),
+                    dls_flags: *flags,
+                });
+        }
+        str_offset += bytes.len() + 1;
+    }
+    Ok(0)
 }
 
 fn output_fits(result: *mut c_void, size: usize) -> bool {
@@ -249,12 +339,21 @@ unsafe fn store<T>(result: *mut c_void, value: T) -> Outcome {
     Ok(0)
 }
 
-unsafe fn inspect(dso: &NativeDso, request: c_int, result: *mut c_void) -> Outcome {
+unsafe fn inspect(
+    dsos: &[NativeDso],
+    dso: &NativeDso,
+    request: c_int,
+    result: *mut c_void,
+) -> Outcome {
     match request {
         // Only the base native namespace exists; dlmopen namespaces are not
         // invented by this query. Foreign namespaces are queried on the host.
         1 => unsafe { store(result, 0 as c_long) }, // RTLD_DI_LMID
         2 => unsafe { store(result, dso.info.address()) }, // RTLD_DI_LINKMAP
+        4 | 5 => {
+            let dirs = open::Metadata::search_directories_for(dsos, dso.id);
+            unsafe { store_serinfo(request, result, &dirs) }
+        }
         6 => {
             // RTLD_DI_ORIGIN: the GNU API unfortunately has no size argument.
             let bytes = dso.info.origin.as_bytes_with_nul();
@@ -282,8 +381,6 @@ unsafe fn inspect(dso: &NativeDso, request: c_int, result: *mut c_void) -> Outco
             unsafe { store(result, headers) }?;
             Ok(count)
         }
-        // In particular, do not fabricate SERINFO/SERINFOSIZE. Their variable
-        // size search-path ABI needs a separate implementation.
         _ => Err(ERR_REQUEST),
     }
 }
@@ -309,7 +406,7 @@ unsafe fn native_query(
         .find(|dso| id == Some(dso.id) || dso.info.address() == handle);
     match dso {
         // Finalizers may inspect their still-mapped retiring batch.
-        Some(dso) => Some(unsafe { inspect(dso, request, result) }),
+        Some(dso) => Some(unsafe { inspect(&dsos, dso, request, result) }),
         None => id.map(|_| Err(core::ERR_INVALID_HANDLE)),
     }
 }
@@ -533,6 +630,11 @@ unsafe fn standalone_main_query(request: c_int, result: *mut c_void) -> Outcome 
             let info = standalone_main_info().ok_or(ERR_QUERY)?;
             unsafe { store(result, info.map_ptr as *mut c_void) }
         }
+        4 | 5 => {
+            let context = search::SearchContext::process();
+            let dirs = search::SearchPaths::default().search_directories(&[], &context);
+            unsafe { store_serinfo(request, result, &dirs) }
+        }
         6 => {
             // RTLD_DI_ORIGIN
             let origin = standalone_main_origin().ok_or(ERR_QUERY)?;
@@ -557,6 +659,40 @@ unsafe fn standalone_main_query(request: c_int, result: *mut c_void) -> Outcome 
         11 => {
             // RTLD_DI_PHDR returns the program header count on success.
             let info = standalone_main_info().ok_or(ERR_QUERY)?;
+            let count = c_int::try_from(info.phdr_count).map_err(|_| ERR_QUERY)?;
+            unsafe { store(result, info.phdr_addr as *const libc::Elf64_Phdr) }?;
+            Ok(count)
+        }
+        _ => Err(ERR_REQUEST),
+    }
+}
+
+#[cfg(feature = "standalone")]
+unsafe fn standalone_startup_query(
+    info: &abi::StandaloneStartupObjectInfo,
+    request: c_int,
+    result: *mut c_void,
+) -> Outcome {
+    match request {
+        1 => unsafe { store(result, 0 as c_long) }, // RTLD_DI_LMID
+        2 => unsafe { store(result, info.map_ptr as *mut c_void) }, // RTLD_DI_LINKMAP
+        4 | 5 => {
+            let context = search::SearchContext::process();
+            let dirs = search::SearchPaths::default().search_directories(&[], &context);
+            unsafe { store_serinfo(request, result, &dirs) }
+        }
+        6 => {
+            let origin = CString::new(info.origin.as_bytes()).map_err(|_| ERR_QUERY)?;
+            let bytes = origin.as_bytes_with_nul();
+            if !output_fits(result, bytes.len()) {
+                return Err(ERR_OUTPUT);
+            }
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), result.cast(), bytes.len()) };
+            Ok(0)
+        }
+        9 => unsafe { store(result, 0usize) }, // RTLD_DI_TLS_MODID (no owned startup DSO TLS block)
+        10 => unsafe { store(result, std::ptr::null_mut::<c_void>()) }, // RTLD_DI_TLS_DATA
+        11 => {
             let count = c_int::try_from(info.phdr_count).map_err(|_| ERR_QUERY)?;
             unsafe { store(result, info.phdr_addr as *const libc::Elf64_Phdr) }?;
             Ok(count)
@@ -610,6 +746,12 @@ pub unsafe extern "C" fn query(handle: *mut c_void, request: c_int, result: *mut
         {
             if is_standalone_main_handle(handle) {
                 unsafe { standalone_main_query(request, result) }
+            } else if let Some(startup) = abi::standalone_startup_object_by_link_map(handle) {
+                if startup.is_main {
+                    unsafe { standalone_main_query(request, result) }
+                } else {
+                    unsafe { standalone_startup_query(&startup, request, result) }
+                }
             } else {
                 Err(core::ERR_INVALID_HANDLE)
             }

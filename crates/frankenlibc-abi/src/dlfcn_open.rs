@@ -48,6 +48,18 @@ impl Metadata {
         })
     }
 
+    pub(super) fn search_directories_for(
+        dsos: &[super::NativeDso],
+        id: usize,
+    ) -> Vec<(PathBuf, u32)> {
+        let context = SearchContext::process();
+        if let Some(meta) = Self::snapshot(dsos, id) {
+            meta.search.search_directories(&meta.inherited, &context)
+        } else {
+            SearchPaths::default().search_directories(&[], &context)
+        }
+    }
+
     fn snapshot(dsos: &[super::NativeDso], caller: usize) -> Option<Self> {
         let dso = dsos.iter().find(|dso| dso.id == caller)?;
         let mut metadata = dso.open_metadata.clone();
@@ -179,6 +191,11 @@ unsafe fn dispatch(
     #[cfg(feature = "standalone")]
     if abi::standalone_is_owned_runtime_soname_bytes(name_bytes) {
         return unsafe { abi::dlopen(name, flags) };
+    }
+    #[cfg(feature = "standalone")]
+    if let Some(startup_handle) = abi::standalone_startup_handle_by_soname(name_bytes) {
+        abi::clear_dlerror();
+        return startup_handle;
     }
     let (_, decision) = runtime_policy::decide(ApiFamily::Loader, name as usize, 0, false, true, 0);
     let mut declined = None;
