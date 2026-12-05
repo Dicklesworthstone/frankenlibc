@@ -265,14 +265,17 @@ pub(super) fn select(
     // host-program callbacks and startup dependencies without version bypasses.
     #[cfg(feature = "standalone")]
     if version.is_none_or(|v| !v.starts_with("GLIBC_"))
-        && let Some(address) = super::super::standalone_process_lookup_non_libc_symbol_versioned(
-            name.as_bytes(),
-            version.map(str::as_bytes),
-        )
+        && !matches!(super::lookup::runtime_export(name, version), Some(None))
+        && let Some((address, st_size)) =
+            super::super::standalone_process_lookup_non_libc_symbol_versioned_with_size(
+                name.as_bytes(),
+                version.map(str::as_bytes),
+                false,
+            )
     {
         return Some(Definition {
             address: address as usize as u64,
-            size: None,
+            size: Some(st_size),
             provider: None,
             indirect: false,
         });
@@ -320,13 +323,17 @@ pub(super) fn runtime_data_export_checked(
         "sys_sigabbrev" => {
             let addr =
                 core::ptr::addr_of!(crate::glibc_internal_abi::sys_sigabbrev) as usize as u64;
-            let size = core::mem::size_of::<[*const c_char; 32]>() as u64;
-            let ok = if cfg!(target_arch = "aarch64") {
-                version == Some(baseline)
+            let max_size = core::mem::size_of::<[*const c_char; 65]>() as u64;
+            let resolved = if cfg!(target_arch = "aarch64") {
+                (version == Some(baseline)).then_some((addr, max_size))
             } else {
-                matches!(version, Some("GLIBC_2.2.5") | Some("GLIBC_2.3.3"))
+                match version {
+                    Some("GLIBC_2.2.5") => Some((addr, 512u64.min(max_size))),
+                    Some("GLIBC_2.3.3") => Some((addr, 520u64.min(max_size))),
+                    _ => None,
+                }
             };
-            return Some(ok.then_some((addr, size)));
+            return Some(resolved);
         }
         "sys_nerr" | "_sys_nerr" => {
             let addr = if name == "sys_nerr" {
@@ -614,7 +621,7 @@ pub(super) fn runtime_data_export_checked(
         ),
         "_res_hconf" => (
             core::ptr::addr_of!(crate::glibc_internal_abi::_res_hconf) as usize as u64,
-            core::mem::size_of::<[u8; 48]>() as u64,
+            core::mem::size_of::<[u8; 72]>() as u64,
             baseline,
         ),
         "getdate_err" => (
@@ -660,7 +667,7 @@ pub(super) fn runtime_data_export_checked(
         ),
         "_nl_default_dirname" => (
             core::ptr::addr_of!(crate::glibc_internal_abi::_nl_default_dirname) as usize as u64,
-            18,
+            core::mem::size_of::<[u8; 18]>() as u64,
             baseline,
         ),
         "_nl_domain_bindings" => (
@@ -680,7 +687,11 @@ pub(super) fn runtime_data_export_checked(
         ),
         "__fpu_control" => (
             core::ptr::addr_of!(crate::glibc_internal_abi::__fpu_control) as usize as u64,
-            core::mem::size_of::<u16>() as u64,
+            if cfg!(target_arch = "aarch64") {
+                core::mem::size_of::<u32>() as u64
+            } else {
+                core::mem::size_of::<u16>() as u64
+            },
             baseline,
         ),
         _ => return None,
@@ -739,6 +750,23 @@ fn select_copy_source(
         return Some(Definition {
             address,
             size: Some(size),
+            provider: None,
+            indirect: false,
+        });
+    }
+    #[cfg(feature = "standalone")]
+    if version.is_none_or(|v| !v.starts_with("GLIBC_"))
+        && !matches!(super::lookup::runtime_export(name, version), Some(None))
+        && let Some((address, st_size)) =
+            super::super::standalone_process_lookup_non_libc_symbol_versioned_with_size(
+                name.as_bytes(),
+                version.map(str::as_bytes),
+                true,
+            )
+    {
+        return Some(Definition {
+            address: address as usize as u64,
+            size: Some(st_size),
             provider: None,
             indirect: false,
         });

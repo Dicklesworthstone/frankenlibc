@@ -399,14 +399,28 @@ fn is_self_compat_only_symbol(symbol_name: &[u8], addr: *mut c_void) -> bool {
     if !matches!(native::runtime_export(name, None), Some(None)) {
         return false;
     }
+    let addr_u64 = addr as usize as u64;
     let baseline = if cfg!(target_arch = "aarch64") {
         "GLIBC_2.17"
     } else {
         "GLIBC_2.2.5"
     };
-    native::runtime_export(name, Some(baseline))
+    if native::runtime_export(name, Some(baseline))
         .flatten()
-        .is_some_and(|ours| ours == addr as usize as u64)
+        .is_some_and(|ours| ours == addr_u64)
+    {
+        return true;
+    }
+    let self_non_glibc: Option<u64> = match name {
+        "wmemrchr" => Some(crate::wchar_abi::wmemrchr as *const () as usize as u64),
+        "atexit" => Some(crate::stdlib_abi::atexit as *const () as usize as u64),
+        "at_quick_exit" => Some(crate::stdlib_abi::at_quick_exit as *const () as usize as u64),
+        "fgetln" => Some(crate::stdio_abi::fgetln as *const () as usize as u64),
+        "fparseln" => Some(crate::stdio_abi::fparseln as *const () as usize as u64),
+        "sigsetjmp" => Some(crate::setjmp_abi::sigsetjmp as *const () as usize as u64),
+        _ => None,
+    };
+    self_non_glibc.is_some_and(|ours| ours == addr_u64)
 }
 
 #[cfg(not(feature = "standalone"))]
@@ -1123,7 +1137,12 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
             if let Some(addr) = crate::host_resolve::resolve_host_symbol_raw("dlsym") {
                 // SAFETY: resolved symbol address is the host dlsym with the expected ABI.
                 let host_dlsym: DlsymFn = unsafe { core::mem::transmute(addr) }; // ubs:ignore — host symbol ABI resolved, pointer cast is deliberate
-                let sym = unsafe { host_dlsym(handle, symbol) };
+                let raw_sym = unsafe { host_dlsym(handle, symbol) };
+                let sym = if is_self_compat_only_symbol(symbol_name, raw_sym) {
+                    std::ptr::null_mut()
+                } else {
+                    raw_sym
+                };
                 let adverse = sym.is_null();
                 if adverse {
                     set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
@@ -3241,10 +3260,11 @@ fn standalone_resolve_rtld_next(
     let mut found = None;
     if let Some(caller_raw_idx) = caller_idx {
         // On Linux top-down `mmap`, `/proc/self/maps` lists shared libraries in
-        // ascending virtual-address order — the reverse of ELF load order (e.g.
-        // `LD_PRELOAD` and earlier `DT_NEEDED` libraries sit at higher VAs than
-        // later dependencies / `libc`). Build load order: main executable first,
-        // non-main/non-vDSO libraries in descending VA order, then vDSO.
+        // ascending virtual-address order — the reverse of ELF load order.
+        // Place the main executable first, non-host/non-self startup DSOs in
+        // descending VA order, then `self_idx` in the canonical libc slot (so
+        // `LD_PRELOAD` or bottom-up `ulimit -s unlimited` mappings never place
+        // FrankenLibC before a calling startup library), and finally vDSO.
         let mut load_order: Vec<usize> = Vec::with_capacity(objects.len());
         let mut vdso_idx = None;
         for (idx, obj) in objects.iter().enumerate() {
@@ -3255,9 +3275,12 @@ fn standalone_resolve_rtld_next(
             }
         }
         for idx in (0..objects.len()).rev() {
-            if objects[idx].name != [0] && Some(idx) != vdso_idx {
+            if objects[idx].name != [0] && Some(idx) != vdso_idx && Some(idx) != self_idx {
                 load_order.push(idx);
             }
+        }
+        if let Some(sidx) = self_idx {
+            load_order.push(sidx);
         }
         if let Some(vidx) = vdso_idx {
             load_order.push(vidx);

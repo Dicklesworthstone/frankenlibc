@@ -468,6 +468,11 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
             .is_none_or(|version| version == table_version)
             .then_some(function as usize as u64);
     }
+    // Compat-only legacy symbols (glibc exports `@GLIBC_2.2.5` / `@GLIBC_2.17`
+    // without a default `@@` entry, so unversioned `dlsym` returns NULL).
+    if name == "cfree" {
+        return (version == Some(baseline)).then_some(allocation::cfree as *const () as usize as u64);
+    }
     if version.is_some_and(|version| version != baseline) {
         return None;
     }
@@ -482,7 +487,6 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "memalign" => allocation::memalign as *const (),
         "valloc" => allocation::valloc as *const (),
         "pvalloc" => allocation::pvalloc as *const (),
-        "cfree" => allocation::cfree as *const (),
         "mallopt" => allocation::mallopt as *const (),
         "malloc_usable_size" => allocation::malloc_usable_size as *const (),
         "malloc_trim" => allocation::malloc_trim as *const (),

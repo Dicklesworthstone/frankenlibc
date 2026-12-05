@@ -31,9 +31,25 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "lgammaf" => {
             version.is_none_or(|v| v == "GLIBC_2.43" || v == "GLIBC_2.23" || v == baseline)
         }
-        "lgammaf_r" | "j0f" | "j1f" | "jnf" | "y0f" | "y1f" | "ynf" => {
-            version.is_none_or(|v| v == "GLIBC_2.43" || v == baseline)
-        }
+        "lgammaf_r"
+        | "j0f"
+        | "j1f"
+        | "jnf"
+        | "y0f"
+        | "y1f"
+        | "ynf"
+        | "sqrtf"
+        | "atan2f"
+        | "asinf"
+        | "acosf"
+        | "sinhf"
+        | "coshf"
+        | "acoshf"
+        | "atanhf"
+        | "log10f"
+        | "remainder"
+        | "remainderf"
+        | "tgammaf" => version.is_none_or(|v| v == "GLIBC_2.43" || v == baseline),
         "exp10" => version.is_none_or(|v| v == "GLIBC_2.39" || v == baseline),
         "exp10f" => version.is_none_or(|v| v == "GLIBC_2.32" || v == baseline),
         _ => version.is_none_or(|v| v == baseline),

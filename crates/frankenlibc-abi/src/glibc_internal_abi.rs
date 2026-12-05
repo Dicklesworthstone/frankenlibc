@@ -4967,47 +4967,46 @@ pub static mut sys_nerr: c_int = 134;
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut h_nerr: c_int = 5;
 
-// sys_sigabbrev: native signal abbreviation table
+// sys_sigabbrev: native signal abbreviation table (65 slots matching glibc NSIG)
 // Use static mut since raw pointers are not Sync
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static mut sys_sigabbrev: [*const c_char; 32] = {
+pub static mut sys_sigabbrev: [*const c_char; 65] = {
     const fn s(b: &[u8]) -> *const c_char {
         b.as_ptr().cast()
     }
-    [
-        s(b"\0"),
-        s(b"HUP\0"),
-        s(b"INT\0"),
-        s(b"QUIT\0"),
-        s(b"ILL\0"),
-        s(b"TRAP\0"),
-        s(b"ABRT\0"),
-        s(b"BUS\0"),
-        s(b"FPE\0"),
-        s(b"KILL\0"),
-        s(b"USR1\0"),
-        s(b"SEGV\0"),
-        s(b"USR2\0"),
-        s(b"PIPE\0"),
-        s(b"ALRM\0"),
-        s(b"TERM\0"),
-        s(b"STKFLT\0"),
-        s(b"CHLD\0"),
-        s(b"CONT\0"),
-        s(b"STOP\0"),
-        s(b"TSTP\0"),
-        s(b"TTIN\0"),
-        s(b"TTOU\0"),
-        s(b"URG\0"),
-        s(b"XCPU\0"),
-        s(b"XFSZ\0"),
-        s(b"VTALRM\0"),
-        s(b"PROF\0"),
-        s(b"WINCH\0"),
-        s(b"IO\0"),
-        s(b"PWR\0"),
-        s(b"SYS\0"),
-    ]
+    let mut table = [std::ptr::null(); 65];
+    table[1] = s(b"HUP\0");
+    table[2] = s(b"INT\0");
+    table[3] = s(b"QUIT\0");
+    table[4] = s(b"ILL\0");
+    table[5] = s(b"TRAP\0");
+    table[6] = s(b"ABRT\0");
+    table[7] = s(b"BUS\0");
+    table[8] = s(b"FPE\0");
+    table[9] = s(b"KILL\0");
+    table[10] = s(b"USR1\0");
+    table[11] = s(b"SEGV\0");
+    table[12] = s(b"USR2\0");
+    table[13] = s(b"PIPE\0");
+    table[14] = s(b"ALRM\0");
+    table[15] = s(b"TERM\0");
+    table[16] = s(b"STKFLT\0");
+    table[17] = s(b"CHLD\0");
+    table[18] = s(b"CONT\0");
+    table[19] = s(b"STOP\0");
+    table[20] = s(b"TSTP\0");
+    table[21] = s(b"TTIN\0");
+    table[22] = s(b"TTOU\0");
+    table[23] = s(b"URG\0");
+    table[24] = s(b"XCPU\0");
+    table[25] = s(b"XFSZ\0");
+    table[26] = s(b"VTALRM\0");
+    table[27] = s(b"PROF\0");
+    table[28] = s(b"WINCH\0");
+    table[29] = s(b"POLL\0");
+    table[30] = s(b"PWR\0");
+    table[31] = s(b"SYS\0");
+    table
 };
 
 // These are actually arrays, but export as statics the linker can find
@@ -5203,7 +5202,7 @@ pub static mut getdate_err: c_int = 0;
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut _res: [u8; 600] = [0u8; 600]; // opaque __res_state
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static mut _res_hconf: [u8; 48] = [0u8; 48]; // opaque _res_hconf_t
+pub static mut _res_hconf: [u8; 72] = [0u8; 72]; // opaque _res_hconf_t (glibc st_size = 72)
 
 // ==========================================================================
 // Legacy/misc functions
@@ -8921,7 +8920,7 @@ pub unsafe extern "C" fn __argz_stringify(argz: *mut c_char, argz_len: SizeT, se
 
 // NL internals
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static mut _nl_default_dirname: [u8; 24] = *b"/usr/share/locale/\0\0\0\0\0\0";
+pub static mut _nl_default_dirname: [u8; 18] = *b"/usr/share/locale\0";
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut _nl_domain_bindings: *mut c_void = std::ptr::null_mut();
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]

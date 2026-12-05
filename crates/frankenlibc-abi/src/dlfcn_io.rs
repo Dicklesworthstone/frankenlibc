@@ -520,12 +520,59 @@ fn extended_dual_version_address(name: &str, version: Option<&str>) -> Option<u6
     } else {
         "GLIBC_2.2.5"
     };
+    // glibc 2.42 switched `cf*speed` from `B*` bitmasks in `c_cflag` to plain
+    // numeric baud rates in `c_ispeed`/`c_ospeed`; route baseline-versioned
+    // callers to the compat `B*` shims and default/`GLIBC_2.42` callers to the
+    // 2.42 numeric ABI.
+    match name {
+        "cfgetispeed" => {
+            return match version {
+                None | Some("GLIBC_2.42") => Some(termios::cfgetispeed as *const () as usize as u64),
+                Some(v) if v == baseline => {
+                    Some(termios::old_cfgetispeed_compat as *const () as usize as u64)
+                }
+                _ => None,
+            };
+        }
+        "cfgetospeed" => {
+            return match version {
+                None | Some("GLIBC_2.42") => Some(termios::cfgetospeed as *const () as usize as u64),
+                Some(v) if v == baseline => {
+                    Some(termios::old_cfgetospeed_compat as *const () as usize as u64)
+                }
+                _ => None,
+            };
+        }
+        "cfsetispeed" => {
+            return match version {
+                None | Some("GLIBC_2.42") => Some(termios::cfsetispeed as *const () as usize as u64),
+                Some(v) if v == baseline => {
+                    Some(termios::old_cfsetispeed_compat as *const () as usize as u64)
+                }
+                _ => None,
+            };
+        }
+        "cfsetospeed" => {
+            return match version {
+                None | Some("GLIBC_2.42") => Some(termios::cfsetospeed as *const () as usize as u64),
+                Some(v) if v == baseline => {
+                    Some(termios::old_cfsetospeed_compat as *const () as usize as u64)
+                }
+                _ => None,
+            };
+        }
+        "cfsetspeed" => {
+            return match version {
+                None | Some("GLIBC_2.42") => Some(stdlib::cfsetspeed as *const () as usize as u64),
+                Some(v) if v == baseline => {
+                    Some(termios::old_cfsetspeed_compat as *const () as usize as u64)
+                }
+                _ => None,
+            };
+        }
+        _ => {}
+    }
     let (function, second_version) = match name {
-        "cfgetispeed" => (termios::cfgetispeed as *const (), "GLIBC_2.42"),
-        "cfgetospeed" => (termios::cfgetospeed as *const (), "GLIBC_2.42"),
-        "cfsetispeed" => (termios::cfsetispeed as *const (), "GLIBC_2.42"),
-        "cfsetospeed" => (termios::cfsetospeed as *const (), "GLIBC_2.42"),
-        "cfsetspeed" => (stdlib::cfsetspeed as *const (), "GLIBC_2.42"),
         "openpty" => (unistd::openpty as *const (), "GLIBC_2.34"),
         "forkpty" => (unistd::forkpty as *const (), "GLIBC_2.34"),
         "login_tty" => (unistd::login_tty as *const (), "GLIBC_2.34"),

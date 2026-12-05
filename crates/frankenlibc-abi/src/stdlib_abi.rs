@@ -7869,7 +7869,18 @@ unsafe fn flush_old_generator(rd: &FlRandomData) {
         && (state_ptr as usize) >= core::mem::size_of::<i32>()
     {
         let statebuf = state_ptr.wrapping_sub(1);
-        if tracked_region_fits(statebuf.cast_const().cast(), core::mem::size_of::<i32>()) {
+        // When `state_ptr` lies inside a tracked heap allocation, require
+        // `statebuf` (`state_ptr - 1`) to belong to the exact same allocation
+        // (`remaining(statebuf) == remaining(state_ptr) + 4`) so a `malloc`'d
+        // state array without a leading encoding word never overwrites 4 bytes
+        // of allocator metadata or an adjacent slab slot.
+        let safe_to_flush = match known_remaining(state_ptr as usize) {
+            Some(rem) => {
+                known_remaining(statebuf as usize) == rem.checked_add(core::mem::size_of::<i32>())
+            }
+            None => tracked_region_fits(statebuf.cast_const().cast(), core::mem::size_of::<i32>()),
+        };
+        if safe_to_flush {
             let mut w0 = [0i32; 1];
             frankenlibc_core::stdlib::random_r_flush(&mut w0, &st);
             unsafe { write_state_words(statebuf, &w0) };

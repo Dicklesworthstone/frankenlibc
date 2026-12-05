@@ -1129,6 +1129,143 @@ pub unsafe extern "C" fn tcflush(fd: c_int, queue_selector: c_int) -> c_int {
     rc
 }
 
+/// Map a pre-glibc-2.42 legacy `B*` baud constant (`B0..B4000000`) to its
+/// numeric baud rate. Rejects non-`B*` values and unused holes in `CBAUD`
+/// (including `BOTHER`), matching glibc `cfset*speed@GLIBC_2.2.5`.
+fn legacy_b_const_to_baud(speed: libc::speed_t) -> Option<u32> {
+    if (speed & !(libc::CBAUD as libc::speed_t)) != 0 {
+        return None;
+    }
+    match speed {
+        libc::B0 => Some(0),
+        libc::B50 => Some(50),
+        libc::B75 => Some(75),
+        libc::B110 => Some(110),
+        libc::B134 => Some(134),
+        libc::B150 => Some(150),
+        libc::B200 => Some(200),
+        libc::B300 => Some(300),
+        libc::B600 => Some(600),
+        libc::B1200 => Some(1200),
+        libc::B1800 => Some(1800),
+        libc::B2400 => Some(2400),
+        libc::B4800 => Some(4800),
+        libc::B9600 => Some(9600),
+        libc::B19200 => Some(19200),
+        libc::B38400 => Some(38400),
+        libc::B57600 => Some(57600),
+        libc::B115200 => Some(115200),
+        libc::B230400 => Some(230400),
+        libc::B460800 => Some(460800),
+        libc::B500000 => Some(500000),
+        libc::B576000 => Some(576000),
+        libc::B921600 => Some(921600),
+        libc::B1000000 => Some(1000000),
+        libc::B1152000 => Some(1152000),
+        libc::B1500000 => Some(1500000),
+        libc::B2000000 => Some(2000000),
+        libc::B2500000 => Some(2500000),
+        libc::B3000000 => Some(3000000),
+        libc::B3500000 => Some(3500000),
+        libc::B4000000 => Some(4000000),
+        _ => None,
+    }
+}
+
+/// Pre-glibc-2.42 `cfgetospeed@GLIBC_2.2.5` (`B*` bitmask from `c_cflag & CBAUD`).
+pub(crate) unsafe extern "C" fn old_cfgetospeed_compat(termios_p: *const libc::termios) -> u32 {
+    if termios_p.is_null() || !tracked_object_fits(termios_p) {
+        return 0;
+    }
+    unsafe { (*termios_p).c_cflag & (libc::CBAUD as libc::tcflag_t) }
+}
+
+/// Pre-glibc-2.42 `cfgetispeed@GLIBC_2.2.5` (`B*` bitmask from `(c_cflag & CIBAUD) >> 16`).
+pub(crate) unsafe extern "C" fn old_cfgetispeed_compat(termios_p: *const libc::termios) -> u32 {
+    if termios_p.is_null() || !tracked_object_fits(termios_p) {
+        return 0;
+    }
+    unsafe { ((*termios_p).c_cflag >> 16) & (libc::CBAUD as libc::tcflag_t) }
+}
+
+/// Pre-glibc-2.42 `cfsetospeed@GLIBC_2.2.5` (validates `B*` constant, updates `c_cflag` + `c_ospeed`).
+pub(crate) unsafe extern "C" fn old_cfsetospeed_compat(
+    termios_p: *mut libc::termios,
+    speed: u32,
+) -> c_int {
+    if termios_p.is_null() {
+        unsafe { set_abi_errno(errno::EINVAL) };
+        return -1;
+    }
+    if !tracked_object_fits(termios_p.cast_const()) {
+        unsafe { set_abi_errno(errno::EFAULT) };
+        return -1;
+    }
+    let Some(baud) = legacy_b_const_to_baud(speed) else {
+        unsafe { set_abi_errno(errno::EINVAL) };
+        return -1;
+    };
+    unsafe {
+        (*termios_p).c_ospeed = baud;
+        (*termios_p).c_cflag =
+            ((*termios_p).c_cflag & !(libc::CBAUD as libc::tcflag_t)) | speed;
+    }
+    0
+}
+
+/// Pre-glibc-2.42 `cfsetispeed@GLIBC_2.2.5` (validates `B*` constant, updates `c_cflag` + `c_ispeed`).
+pub(crate) unsafe extern "C" fn old_cfsetispeed_compat(
+    termios_p: *mut libc::termios,
+    speed: u32,
+) -> c_int {
+    if termios_p.is_null() {
+        unsafe { set_abi_errno(errno::EINVAL) };
+        return -1;
+    }
+    if !tracked_object_fits(termios_p.cast_const()) {
+        unsafe { set_abi_errno(errno::EFAULT) };
+        return -1;
+    }
+    let Some(baud) = legacy_b_const_to_baud(speed) else {
+        unsafe { set_abi_errno(errno::EINVAL) };
+        return -1;
+    };
+    unsafe {
+        (*termios_p).c_ispeed = baud;
+        (*termios_p).c_cflag =
+            ((*termios_p).c_cflag & !(libc::CIBAUD as libc::tcflag_t)) | (speed << 16);
+    }
+    0
+}
+
+/// Pre-glibc-2.42 `cfsetspeed@GLIBC_2.2.5` (validates `B*` constant, updates both speeds + `c_cflag`).
+pub(crate) unsafe extern "C" fn old_cfsetspeed_compat(
+    termios_p: *mut libc::termios,
+    speed: u32,
+) -> c_int {
+    if termios_p.is_null() {
+        unsafe { set_abi_errno(errno::EINVAL) };
+        return -1;
+    }
+    if !tracked_object_fits(termios_p.cast_const()) {
+        unsafe { set_abi_errno(errno::EFAULT) };
+        return -1;
+    }
+    let Some(baud) = legacy_b_const_to_baud(speed) else {
+        unsafe { set_abi_errno(errno::EINVAL) };
+        return -1;
+    };
+    unsafe {
+        (*termios_p).c_ispeed = baud;
+        (*termios_p).c_ospeed = baud;
+        (*termios_p).c_cflag = ((*termios_p).c_cflag
+            & !((libc::CBAUD | libc::CIBAUD) as libc::tcflag_t))
+            | speed
+            | (speed << 16);
+    }
+    0
+}
+
 // ---------------------------------------------------------------------------
 // tcflow
 // ---------------------------------------------------------------------------
