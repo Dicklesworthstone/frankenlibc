@@ -5276,6 +5276,14 @@ pub unsafe extern "C" fn pthread_create(
         // Constructors may start workers before the startup prewarm runs.
         // Initialize the real host heap before its first concurrent users.
         crate::malloc_abi::ensure_host_allocator_initialized();
+        // Hardened mode: prewarm the ~158 KiB RuntimeMathKernel on the creator
+        // thread before spawning a host worker that may have a small stack
+        // (e.g. 32-256 KiB) in binaries where `.init_array` skipped prewarm.
+        if !crate::runtime_policy::bootstrap_passthrough_active()
+            && crate::runtime_policy::mode().heals_enabled()
+        {
+            crate::runtime_policy::prewarm_kernel();
+        }
         ensure_strict_host_thread_tls_gap();
         unsafe {
             dispatch_host_thread_create_with_managed_attr(host_create, thread_out, attr, start, arg)

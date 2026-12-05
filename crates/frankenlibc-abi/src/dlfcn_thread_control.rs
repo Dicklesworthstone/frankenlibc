@@ -192,11 +192,11 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         // is not exported by glibc.)
         #[cfg(not(debug_assertions))]
         "setjmp" => (setjmp_abi::setjmp as *const (), "GLIBC_2.2.5", None),
-        #[cfg(all(debug_assertions, target_arch = "x86_64"))]
+        #[cfg(all(debug_assertions, not(test), target_arch = "x86_64"))]
         "setjmp" => (setjmp_abi::native_setjmp as *const (), "GLIBC_2.2.5", None),
         #[cfg(not(debug_assertions))]
         "_setjmp" => (setjmp_abi::_setjmp as *const (), "GLIBC_2.2.5", None),
-        #[cfg(all(debug_assertions, target_arch = "x86_64"))]
+        #[cfg(all(debug_assertions, not(test), target_arch = "x86_64"))]
         "_setjmp" => (setjmp_abi::native_setjmp as *const (), "GLIBC_2.2.5", None),
         #[cfg(not(debug_assertions))]
         "longjmp" => (setjmp_abi::longjmp as *const (), "GLIBC_2.2.5", None),

@@ -150,16 +150,7 @@ pub(super) fn runtime_export(name: &str, version: Option<&str>) -> Option<Option
             return Some(super::process_exit::resolver_address(name, version));
         }
         "dlinfo" | "dladdr1" => {
-            // Public dynamic lookups return the exported wrappers so unversioned
-            // `dlsym` and versioned `dlvsym` agree on function identity and
-            // `dlsym("dlinfo")(NULL, ...)` retains the NULL/self extension.
-            let supported = super::introspection::resolver_address(name, version).is_some();
-            let addr = if name == "dlinfo" {
-                crate::glibc_internal_abi::dlinfo as *const () as usize as u64
-            } else {
-                crate::glibc_internal_abi::dladdr1 as *const () as usize as u64
-            };
-            return Some(supported.then_some(addr));
+            return Some(super::introspection::resolver_address(name, version));
         }
         // Static-only (`libc_nonshared.a`) or non-glibc extensions exported for
         // static compatibility: never expose via dynamic runtime lookup.
@@ -219,11 +210,6 @@ pub(super) fn runtime_export(name: &str, version: Option<&str>) -> Option<Option
 /// Only native relocation fallback binds these bridges; a DSO-provided
 /// ordinary definition still wins the existing preemption/scope search.
 pub(super) fn resolver_address(name: &str, version: Option<&str>) -> Option<u64> {
-    // Native plugin relocations bind the private introspection bridges so
-    // `RTLD_LOCAL`-loaded runtimes cannot be preempted by host `dlinfo`/`dladdr1`.
-    if matches!(name, "dlinfo" | "dladdr1") {
-        return super::introspection::resolver_address(name, version);
-    }
     // The same allocation/string frontends serve native relocations and
     // dynamically obtained pointers; do not mix an owned allocator with host free.
     if let Some(address) = runtime_export(name, version) {

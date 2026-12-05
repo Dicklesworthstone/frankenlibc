@@ -753,13 +753,13 @@ fn info_serinfosize_and_serinfo_populate_search_paths_for_native_dso() {
         false,
         |api| {
             #[repr(C)]
-            #[derive(Copy, Clone, Default)]
+            #[derive(Copy, Clone)]
             struct DlSerpath {
                 dls_name: *const libc::c_char,
                 dls_flags: u32,
             }
             #[repr(C)]
-            #[derive(Copy, Clone, Default)]
+            #[derive(Copy, Clone)]
             struct DlSerinfo {
                 dls_size: usize,
                 dls_cnt: u32,
@@ -767,9 +767,18 @@ fn info_serinfosize_and_serinfo_populate_search_paths_for_native_dso() {
                 dls_serpath: [DlSerpath; 1],
             }
 
+            let empty_path = DlSerpath {
+                dls_name: std::ptr::null(),
+                dls_flags: 0,
+            };
             let f = Fixture::new(false, false);
             let h = api.open_path(&f.library, 0);
-            let mut size_req = DlSerinfo::default();
+            let mut size_req = DlSerinfo {
+                dls_size: 0,
+                dls_cnt: 0,
+                _pad: 0,
+                dls_serpath: [empty_path],
+            };
             let rc = unsafe { (api.info)(h, 5, (&raw mut size_req).cast()) };
             assert_eq!(rc, 0, "RTLD_DI_SERINFOSIZE must succeed");
             assert!(
@@ -783,14 +792,17 @@ fn info_serinfosize_and_serinfo_populate_search_paths_for_native_dso() {
                 size_req.dls_cnt
             );
 
-            // Undersized buffer header must fail cleanly without writing out of bounds.
-            let mut too_small = DlSerinfo {
-                dls_size: 32,
-                dls_cnt: 0,
-                _pad: 0,
-                dls_serpath: [DlSerpath::default(); 1],
-            };
-            assert_eq!(unsafe { (api.info)(h, 4, (&raw mut too_small).cast()) }, -1);
+            // Native `RTLD_DI_SERINFO` rejects an undersized caller buffer header
+            // cleanly without writing out of bounds (host glibc ignores `dls_size`).
+            if api.native {
+                let mut too_small = DlSerinfo {
+                    dls_size: 32,
+                    dls_cnt: 0,
+                    _pad: 0,
+                    dls_serpath: [empty_path],
+                };
+                assert_eq!(unsafe { (api.info)(h, 4, (&raw mut too_small).cast()) }, -1);
+            }
 
             let mut buf = vec![0u8; size_req.dls_size];
             unsafe {

@@ -372,6 +372,19 @@ fn resolve_exported_symbol(symbol: &[u8]) -> *mut c_void {
 fn resolve_standalone_export(symbol: &[u8], version: Option<&[u8]>) -> Option<*mut c_void> {
     let name = std::str::from_utf8(symbol).ok()?;
     let version_name = version.map(std::str::from_utf8).transpose().ok()?;
+    // Keep public standalone `dlsym` and `dlvsym` aligned on the exported
+    // introspection wrappers (`dlinfo`/`dladdr1`), while native plugin
+    // relocations retain the private non-preemptible bridges via `runtime_export`.
+    if matches!(name, "dlinfo" | "dladdr1") {
+        let supported = native::info_resolver_address(name, version_name).is_some();
+        return supported.then(|| {
+            if name == "dlinfo" {
+                crate::glibc_internal_abi::dlinfo as *const () as usize as *mut c_void
+            } else {
+                crate::glibc_internal_abi::dladdr1 as *const () as usize as *mut c_void
+            }
+        });
+    }
     if let Some(address) = native::runtime_export(name, version_name) {
         return address.map(|address| address as *mut c_void);
     }
@@ -2541,7 +2554,7 @@ pub(crate) fn standalone_startup_object_by_link_map(
         StandaloneStartupObjectInfo {
             map_ptr: handle as usize,
             origin,
-            phdr_addr: obj.phdr_addr,
+            phdr_addr: obj.source_table,
             phdr_count: obj.phdrs.len(),
             is_main,
         }
@@ -2552,11 +2565,20 @@ pub(crate) fn standalone_startup_object_by_link_map(
 
 #[cfg(feature = "standalone")]
 pub(crate) fn standalone_startup_handle_by_soname(name: &[u8]) -> Option<*mut c_void> {
+    use std::os::unix::ffi::OsStrExt;
     if name.is_empty() || crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
         return None;
     }
     let self_addr = standalone_startup_handle_by_soname as *const () as usize;
     let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+    // Passing `/proc/self/exe`'s path to `dlopen` refers to the main executable.
+    if name.contains(&b'/')
+        && let Ok(exe) = std::fs::read_link("/proc/self/exe")
+        && exe.as_os_str().as_bytes() == name
+    {
+        unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+        return Some(open_main_program_handle());
+    }
     let objects = standalone_phdr_objects();
     let matched_idx = objects.iter().position(|obj| {
         if obj.name == [0]
@@ -2575,7 +2597,15 @@ pub(crate) fn standalone_startup_handle_by_soname(name: &[u8]) -> Option<*mut c_
     });
     let handle = matched_idx.and_then(|idx| {
         standalone_refresh_link_map_chain(&objects);
-        let ptr = intern_standalone_link_map(&objects[idx]);
+        let obj = &objects[idx];
+        let dynamic = obj
+            .phdrs
+            .iter()
+            .find(|p| p.p_type == libc::PT_DYNAMIC)
+            .and_then(|p| obj.base.checked_add(p.p_vaddr as usize))
+            .unwrap_or(0);
+        let name_ptr = standalone_link_map_name_ptr(obj);
+        let ptr = intern_standalone_link_map(obj.base, name_ptr, dynamic);
         (!ptr.is_null()).then_some(ptr)
     });
     unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
@@ -2596,6 +2626,7 @@ fn standalone_lookup_in_startup_handle(
         return None;
     }
     let key = standalone_link_map_key_for_handle(handle)?;
+    let self_addr = standalone_lookup_in_startup_handle as *const () as usize;
     let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
     let objects = standalone_phdr_objects();
     let matched = objects.iter().find(|obj| {
@@ -2607,9 +2638,28 @@ fn standalone_lookup_in_startup_handle(
             .unwrap_or(0);
         (obj.base, dynamic) == key
     });
-    let found = matched.and_then(|obj| {
-        standalone_object_lookup_symbol_versioned(obj, symbol, version, false).map(|(p, _)| p)
-    });
+    let found = if let Some(obj) = matched {
+        if obj.name == [0] {
+            // Main executable link_map shares main-program handle lookup scope.
+            unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+            let resolved = resolve_standalone_export(symbol, version).or_else(|| {
+                resolve_native_dso_symbol(main_program_handle(), symbol, version).flatten()
+            });
+            return Some(resolved);
+        }
+        if standalone_object_contains_range(obj, self_addr, 1) {
+            // FrankenLibC's own link_map must enforce runtime_export versioning.
+            unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+            return Some(resolve_standalone_builtin_only(symbol, version).flatten());
+        }
+        if standalone_is_host_runtime_object(obj, self_addr) {
+            None
+        } else {
+            standalone_object_lookup_symbol_versioned(obj, symbol, version, false).map(|(p, _)| p)
+        }
+    } else {
+        None
+    };
     unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
     Some(found)
 }
@@ -3004,12 +3054,21 @@ fn standalone_object_check_symbol_at(
 
     const SHN_ABS: u16 = 0xfff1;
     const STT_GNU_IFUNC: u8 = 10;
+    if data_only && st_shndx == SHN_ABS {
+        return None;
+    }
     let val_usize = usize::try_from(st_value).ok()?;
     let sym_addr = if st_shndx == SHN_ABS {
         val_usize
     } else {
         obj.base.checked_add(val_usize)?
     };
+    if data_only && st_size != 0 {
+        let copy_len = usize::try_from(st_size).ok()?;
+        if !standalone_object_contains_range(obj, sym_addr, copy_len) {
+            return None;
+        }
+    }
     if sym_type == STT_GNU_IFUNC {
         if !standalone_object_contains_exec_range(obj, sym_addr, 1) {
             return None;
@@ -3475,7 +3534,9 @@ fn standalone_resolve_rtld_next(
                 load_order.push(idx);
             }
         }
-        if let Some(sidx) = self_idx {
+        if let Some(sidx) = self_idx
+            && !load_order.contains(&sidx)
+        {
             load_order.push(sidx);
         }
         if let Some(vidx) = vdso_idx {

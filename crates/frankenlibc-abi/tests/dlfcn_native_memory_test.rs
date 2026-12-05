@@ -2549,7 +2549,6 @@ fn memory_runtime_extended_allocator_symbols_bind_to_owned_providers() {
                     c"GLIBC_2.26",
                     stdlib::reallocarray as *const (),
                 ),
-                (c"cfree", c"GLIBC_2.2.5", allocation::cfree as *const ()),
                 (c"mallopt", c"GLIBC_2.2.5", allocation::mallopt as *const ()),
                 (
                     c"malloc_trim",
@@ -2599,6 +2598,22 @@ fn memory_runtime_extended_allocator_symbols_bind_to_owned_providers() {
                     );
                     assert_eq!(error, 1);
                 }
+            }
+            // `cfree` is compat-only (`@GLIBC_2.2.5` without default `@@`) in glibc 2.26+.
+            {
+                let mut error = -1;
+                let expected = (allocation::cfree as *const ()).cast_mut().cast::<c_void>();
+                assert_eq!(
+                    unsafe { dynamic(c"cfree".as_ptr(), c"GLIBC_2.2.5".as_ptr(), &mut error) },
+                    expected,
+                    "compat allocator lookup cfree@GLIBC_2.2.5"
+                );
+                assert_eq!(error, 0);
+                assert!(
+                    unsafe { dynamic(c"cfree".as_ptr(), std::ptr::null(), &mut error).is_null() },
+                    "unversioned cfree must return NULL (compat-only)"
+                );
+                assert_eq!(error, 1);
             }
             // Exercise live allocation -> FrankenLibC `free` round-trip via bound pointers.
             unsafe {
@@ -2998,24 +3013,14 @@ fn memory_runtime_wave35_posix_sys_math_data_and_dlfcn_bindings() {
 fn wave36_glibc243_math_termios_compat_stdbit_and_globals_resolve() {
     isolated(
         "wave36_glibc243_math_termios_compat_stdbit_and_globals_resolve",
+        true,
         |api| {
-            let source = r#"
-#define _GNU_SOURCE
-#include <dlfcn.h>
-void *wave36_lookup(const char *name, const char *version, int *had_error) {
-    dlerror();
-    void *sym = version ? dlvsym(RTLD_DEFAULT, name, version) : dlsym(RTLD_DEFAULT, name);
-    *had_error = dlerror() != 0 ? 1 : 0;
-    return sym;
-}
-"#;
-            let f = Fixture::new(source);
-            let handle = api.open_path(&f.library, 0);
-            let dynamic: unsafe extern "C" fn(
-                *const libc::c_char,
-                *const libc::c_char,
-                *mut libc::c_int,
-            ) -> *mut c_void = unsafe { std::mem::transmute(api.symbol(handle, c"wave36_lookup")) };
+            type VersionedDynamic =
+                unsafe extern "C" fn(*const c_char, *const c_char, *mut c_int) -> *mut c_void;
+            let fixture = primitive_version_fixture(false);
+            let handle = api.open(&fixture.path, 0);
+            let dynamic: VersionedDynamic =
+                unsafe { std::mem::transmute(api.symbol(handle, c"primitive_dynamic")) };
             let baseline = if cfg!(target_arch = "aarch64") {
                 c"GLIBC_2.17"
             } else {
