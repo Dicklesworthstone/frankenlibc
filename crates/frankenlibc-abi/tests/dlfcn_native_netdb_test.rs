@@ -44,8 +44,15 @@ const SOURCE: &str = r#"#define _GNU_SOURCE
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdio_ext.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <dlfcn.h>
+
+extern int __nss_readline(FILE *, char *, size_t, off64_t *);
+extern int __nss_parse_line_result(FILE *, off64_t, int);
+extern FILE *__nss_files_fopen(const char *);
 
 #define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
 static const unsigned char v4[] = {192, 0, 2, 10};
@@ -507,6 +514,160 @@ void *netdb_function(unsigned index) {
         default: return NULL;
     }
 }
+static ssize_t netdb_failed_read(void *cookie, char *buffer, size_t capacity) {
+    (void)buffer;
+    (void)capacity;
+    errno = *(int *)cookie;
+    return -1;
+}
+
+/* An NSS module must be able to retry the same physical record after either
+ * the line reader or its database parser exhausts caller-owned storage. */
+int netdb_nss_lines(void) {
+    char input[] = "\t# x\n \t\nalpha:beta\nbad\nsecond:record\ntail";
+    FILE *stream = fmemopen(input, sizeof input - 1, "r");
+    CHECK(stream != NULL);
+    flockfile(stream);
+    char buffer[64];
+    off64_t offset = -9;
+    CHECK(__nss_readline(stream, buffer, 2, &offset) == ERANGE);
+    CHECK(offset == -1 && ftello64(stream) == 0);
+    CHECK(__nss_readline(stream, buffer, 8, &offset) == ERANGE);
+    CHECK(offset >= 0 && ftello64(stream) == offset);
+    off64_t first = offset;
+    errno = 711;
+    CHECK(__nss_readline(stream, buffer, sizeof buffer, &offset) == 0);
+    CHECK(!strcmp(buffer, "alpha:beta\n") && offset == first && errno == 711);
+    off64_t after = ftello64(stream);
+    CHECK(__nss_parse_line_result(stream, offset, 1) == 0);
+    CHECK(ftello64(stream) == after);
+    CHECK(__nss_parse_line_result(stream, offset, 0) == EINVAL);
+    CHECK(ftello64(stream) == after);
+    CHECK(__nss_parse_line_result(stream, offset, -1) == ERANGE);
+    CHECK(ftello64(stream) == first);
+    CHECK(__nss_readline(stream, buffer, sizeof buffer, &offset) == 0);
+    CHECK(!strcmp(buffer, "alpha:beta\n") && offset == first);
+    CHECK(__nss_readline(stream, buffer, sizeof buffer, &offset) == 0);
+    CHECK(!strcmp(buffer, "bad\n"));
+    CHECK(__nss_parse_line_result(stream, offset, 0) == EINVAL);
+    CHECK(__nss_readline(stream, buffer, sizeof buffer, &offset) == 0);
+    CHECK(!strcmp(buffer, "second:record\n"));
+    CHECK(__nss_readline(stream, buffer, sizeof buffer, &offset) == 0);
+    CHECK(!strcmp(buffer, "tail"));
+    CHECK(__nss_readline(stream, buffer, sizeof buffer, &offset) == ENOENT);
+    funlockfile(stream);
+    CHECK(fclose(stream) == 0);
+
+    char exact[] = "ab\n";
+    stream = fmemopen(exact, sizeof exact - 1, "r");
+    CHECK(stream != NULL);
+    flockfile(stream);
+    CHECK(__nss_readline(stream, buffer, 4, &offset) == ERANGE);
+    CHECK(offset == 0 && ftello64(stream) == 0);
+    CHECK(__nss_readline(stream, buffer, 5, &offset) == 0);
+    CHECK(!strcmp(buffer, "ab\n"));
+    CHECK(__nss_parse_line_result(stream, -1, -1) == ESPIPE);
+    CHECK(ferror(stream));
+    funlockfile(stream);
+    CHECK(fclose(stream) == 0);
+
+    /* A callback's ERANGE is an I/O failure, not a request for more record
+     * storage. Otherwise the caller could retry this failure indefinitely. */
+    const int failures[] = {ERANGE, EIO, EAGAIN};
+    for (unsigned i = 0; i < sizeof failures / sizeof failures[0]; ++i) {
+        int failure = failures[i];
+        cookie_io_functions_t callbacks = {.read = netdb_failed_read};
+        stream = fopencookie(&failure, "r", callbacks);
+        CHECK(stream != NULL);
+        flockfile(stream);
+        int expected = failure == ERANGE ? EINVAL : failure;
+        CHECK(__nss_readline(stream, buffer, sizeof buffer, &offset) == expected);
+        CHECK(errno == expected && offset == -1 && ferror(stream) && !feof(stream));
+        funlockfile(stream);
+        CHECK(fclose(stream) == 0);
+    }
+    return 0;
+}
+
+/* GNU BZ #34765: older helpers failed to move the NUL when stripping whitespace.
+ * Test
+ * canonical native output independently so reference scratch bytes cannot
+ * hide a missing terminator or require reproducing that historical defect. */
+int netdb_nss_whitespace(void) {
+    char input[] = "\t# x\n \t\n \v\falpha:beta\n\tsecond:record\ntail";
+    FILE *stream = fmemopen(input, sizeof input - 1, "r");
+    CHECK(stream != NULL);
+    flockfile(stream);
+    struct {
+        unsigned char before[8];
+        char buffer[64];
+        unsigned char after[8];
+    } storage;
+    memset(&storage, 0xA5, sizeof storage);
+    off64_t offset = -1;
+    CHECK(__nss_readline(stream, storage.buffer, sizeof storage.buffer, &offset) == 0);
+    CHECK(!strcmp(storage.buffer, "alpha:beta\n"));
+    CHECK(offset == 8);
+    off64_t first = offset;
+    CHECK(__nss_parse_line_result(stream, first, -1) == ERANGE);
+    CHECK(__nss_readline(stream, storage.buffer, sizeof storage.buffer, &offset) == 0);
+    CHECK(!strcmp(storage.buffer, "alpha:beta\n") && offset == first);
+    CHECK(__nss_readline(stream, storage.buffer, sizeof storage.buffer, &offset) == 0);
+    CHECK(!strcmp(storage.buffer, "second:record\n"));
+    CHECK(__nss_readline(stream, storage.buffer, sizeof storage.buffer, &offset) == 0);
+    CHECK(!strcmp(storage.buffer, "tail"));
+    CHECK(__nss_readline(stream, storage.buffer, sizeof storage.buffer, &offset) == ENOENT);
+    for (unsigned i = 0; i < 8; ++i)
+        CHECK(storage.before[i] == 0xA5 && storage.after[i] == 0xA5);
+    funlockfile(stream);
+    CHECK(fclose(stream) == 0);
+    return 0;
+}
+
+void *netdb_line_function(unsigned index) {
+    switch (index) {
+        case 0: return (void *)__nss_readline;
+        case 1: return (void *)__nss_parse_line_result;
+        case 2: return (void *)__nss_files_fopen;
+        default: return NULL;
+    }
+}
+
+void *netdb_nss_open_file(const char *path) {
+    return __nss_files_fopen(path);
+}
+
+int netdb_nss_consume_file(void *pointer) {
+    FILE *stream = pointer;
+    CHECK(stream != NULL && ftello64(stream) == 0);
+    CHECK(__fsetlocking(stream, FSETLOCKING_QUERY) == FSETLOCKING_BYCALLER);
+    int fd = fileno(stream);
+    CHECK(fd >= 0);
+    CHECK((fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);
+    CHECK((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY);
+    flockfile(stream);
+    char buffer[128];
+    off64_t offset = -1;
+    CHECK(__nss_readline(stream, buffer, sizeof buffer, &offset) == 0);
+    CHECK(offset == 0 && !strcmp(buffer, "192.0.2.10 fl-native-one fl-native-alias\n"));
+    CHECK(__nss_parse_line_result(stream, offset, -1) == ERANGE);
+    CHECK(__nss_readline(stream, buffer, sizeof buffer, &offset) == 0);
+    CHECK(offset == 0 && !strcmp(buffer, "192.0.2.10 fl-native-one fl-native-alias\n"));
+    funlockfile(stream);
+    CHECK(fclose(stream) == 0);
+    return 0;
+}
+
+int netdb_nss_open_failure(const char *path, int expected) {
+    FILE *stream = __nss_files_fopen(path);
+    if (stream != NULL) {
+        fclose(stream);
+        return __LINE__;
+    }
+    CHECK(errno == expected);
+    return 0;
+}
+
 void *netdb_dynamic(const char *name, const char *version) {
     return version ? dlvsym(RTLD_DEFAULT, name, version) : dlsym(RTLD_DEFAULT, name);
 }
@@ -549,7 +710,10 @@ fn symbols() -> [(&'static str, *const ()); 45] {
         ("getprotobyname", resolv::getprotobyname as *const ()),
         ("getprotobynumber", resolv::getprotobynumber as *const ()),
         ("getprotobyname_r", unistd::getprotobyname_r as *const ()),
-        ("getprotobynumber_r", unistd::getprotobynumber_r as *const ()),
+        (
+            "getprotobynumber_r",
+            unistd::getprotobynumber_r as *const (),
+        ),
         ("setprotoent", unistd::setprotoent as *const ()),
         ("getprotoent", unistd::getprotoent as *const ()),
         ("getprotoent_r", unistd::getprotoent_r as *const ()),
@@ -873,6 +1037,139 @@ fn native_netdb_provider_versions_and_error_messages_match_gnu() {
 }
 
 #[test]
+fn native_nss_line_protocol_preserves_owned_providers_and_retry_offsets() {
+    isolated(
+        "native_nss_line_protocol_preserves_owned_providers_and_retry_offsets",
+        false,
+        false,
+        |api, fixture| {
+            for path in [&fixture.plt, &fixture.got] {
+                let handle = api.open(path);
+                let imported: Function =
+                    unsafe { std::mem::transmute(api.symbol(handle, c"netdb_line_function")) };
+                let dynamic: Dynamic =
+                    unsafe { std::mem::transmute(api.symbol(handle, c"netdb_dynamic")) };
+                for (index, (name, owned)) in [
+                    (c"__nss_readline", unistd::__nss_readline as *const ()),
+                    (
+                        c"__nss_parse_line_result",
+                        unistd::__nss_parse_line_result as *const (),
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let actual = unsafe { imported(index as u32) };
+                    let expected = if api.native {
+                        owned as *mut c_void
+                    } else {
+                        unsafe { dlsym_oracle::host_addr(name, owned) }
+                    };
+                    assert_eq!(actual, expected, "wrong NSS helper provider: {name:?}");
+                    for version in [std::ptr::null(), c"GLIBC_PRIVATE".as_ptr()] {
+                        assert_eq!(unsafe { dynamic(name.as_ptr(), version) }, expected);
+                    }
+                    for version in [
+                        c"GLIBC_2.2.5",
+                        c"GLIBC_2.34",
+                        c"FRANKENLIBC_NO_SUCH_VERSION",
+                    ] {
+                        assert!(
+                            unsafe { dynamic(name.as_ptr(), version.as_ptr()) }.is_null(),
+                            "unsupported NSS helper version: {name:?}: {version:?}"
+                        );
+                    }
+                }
+                assert_eq!(api.run(handle, c"netdb_nss_lines"), 0);
+                if api.native {
+                    assert_eq!(api.run(handle, c"netdb_nss_whitespace"), 0);
+                }
+                api.close(handle);
+            }
+        },
+    );
+}
+
+#[test]
+fn native_nss_file_open_preserves_ownership_modes_and_seekability() {
+    isolated(
+        "native_nss_file_open_preserves_ownership_modes_and_seekability",
+        false,
+        false,
+        |api, fixture| {
+            type FileOpen = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+            type FileConsume = unsafe extern "C" fn(*mut c_void) -> c_int;
+            type FileFailure = unsafe extern "C" fn(*const c_char, c_int) -> c_int;
+            let hosts = CString::new(fixture.dir.join("hosts").as_os_str().as_bytes()).unwrap();
+            let missing =
+                CString::new(fixture.dir.join("missing-nss-file").as_os_str().as_bytes()).unwrap();
+            for path in [&fixture.plt, &fixture.got] {
+                let handle = api.open(path);
+                let imported: Function =
+                    unsafe { std::mem::transmute(api.symbol(handle, c"netdb_line_function")) };
+                let dynamic: Dynamic =
+                    unsafe { std::mem::transmute(api.symbol(handle, c"netdb_dynamic")) };
+                let provider = unsafe { imported(2) };
+                let host_provider = unsafe {
+                    dlsym_oracle::host_addr(
+                        c"__nss_files_fopen",
+                        unistd::__nss_files_fopen as *const (),
+                    )
+                };
+                if api.native {
+                    assert_ne!(provider, host_provider, "native NSS must open its own FILE");
+                } else {
+                    assert_eq!(provider, host_provider);
+                }
+                for version in [std::ptr::null(), c"GLIBC_PRIVATE".as_ptr()] {
+                    assert_eq!(
+                        unsafe { dynamic(c"__nss_files_fopen".as_ptr(), version) },
+                        provider
+                    );
+                }
+                for version in [c"GLIBC_2.2.5", c"FRANKENLIBC_NO_SUCH_VERSION"] {
+                    assert!(
+                        unsafe { dynamic(c"__nss_files_fopen".as_ptr(), version.as_ptr()) }
+                            .is_null()
+                    );
+                }
+                let open: FileOpen =
+                    unsafe { std::mem::transmute(api.symbol(handle, c"netdb_nss_open_file")) };
+                let consume: FileConsume =
+                    unsafe { std::mem::transmute(api.symbol(handle, c"netdb_nss_consume_file")) };
+                let fail: FileFailure =
+                    unsafe { std::mem::transmute(api.symbol(handle, c"netdb_nss_open_failure")) };
+                let stream = unsafe { open(hosts.as_ptr()) };
+                assert!(!stream.is_null());
+                assert_eq!(
+                    frankenlibc_abi::io_internal_abi::verify_native_file(stream).is_some(),
+                    api.native,
+                    "the stream must belong to its selected runtime"
+                );
+                assert_eq!(unsafe { consume(stream) }, 0);
+                assert!(frankenlibc_abi::io_internal_abi::verify_native_file(stream).is_none());
+                assert_eq!(unsafe { fail(missing.as_ptr(), libc::ENOENT) }, 0);
+
+                let mut fds = [-1; 2];
+                assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+                let mut reader: std::fs::File =
+                    unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fds[0]) };
+                let mut writer: std::fs::File =
+                    unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fds[1]) };
+                writer.write_all(b"pipe\n").unwrap();
+                drop(writer);
+                let pipe_path = CString::new(format!("/proc/self/fd/{}", fds[0])).unwrap();
+                assert_eq!(unsafe { fail(pipe_path.as_ptr(), libc::ESPIPE) }, 0);
+                let mut untouched = Vec::new();
+                reader.read_to_end(&mut untouched).unwrap();
+                assert_eq!(untouched, b"pipe\n", "failed opener must not consume input");
+                api.close(handle);
+            }
+        },
+    );
+}
+
+#[test]
 fn native_netdb_error_cells_and_cursors_cross_dso_boundaries() {
     isolated(
         "native_netdb_error_cells_and_cursors_cross_dso_boundaries",
@@ -1018,11 +1315,7 @@ fn native_netdb_services_protocols_rpc_share_selected_sources() {
                     ),
                 ] {
                     api.configure(sources);
-                    assert_eq!(
-                        unsafe { policy(found) },
-                        0,
-                        "source transition {sources:?}"
-                    );
+                    assert_eq!(unsafe { policy(found) }, 0, "source transition {sources:?}");
                 }
                 api.close(handle);
             }

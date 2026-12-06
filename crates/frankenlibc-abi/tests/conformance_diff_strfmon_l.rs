@@ -91,6 +91,22 @@ fn render(
     values: [f64; 2],
     maxsize: usize,
 ) -> (isize, c_int, Vec<u8>) {
+    render_using(api, fmt, maxsize, |pointer| unsafe {
+        match explicit {
+            Some((index, locale)) => {
+                (api.explicit[index])(pointer, maxsize, locale, fmt.as_ptr(), values[0], values[1])
+            }
+            None => (api.plain)(pointer, maxsize, fmt.as_ptr(), values[0], values[1]),
+        }
+    })
+}
+
+fn render_using(
+    api: Api,
+    fmt: &CStr,
+    maxsize: usize,
+    call: impl FnOnce(*mut c_char) -> isize,
+) -> (isize, c_int, Vec<u8>) {
     // GNU on the validation host writes spaces through offset 31 for C %18n
     // of 0.0 with maxsize 20, although it returns 18 with a correct terminator.
     // Give the independent oracle physical slack without changing its declared
@@ -100,13 +116,7 @@ fn render(
     let mut buffer = vec![0xa5; maxsize + slack];
     let (result, error) = unsafe {
         *(api.errno)() = 0;
-        let pointer = buffer.as_mut_ptr().cast();
-        let result = match explicit {
-            Some((index, locale)) => {
-                (api.explicit[index])(pointer, maxsize, locale, fmt.as_ptr(), values[0], values[1])
-            }
-            None => (api.plain)(pointer, maxsize, fmt.as_ptr(), values[0], values[1]),
-        };
+        let result = call(buffer.as_mut_ptr().cast());
         (result, *(api.errno)())
     };
     if api.check_bounds {
@@ -651,5 +661,479 @@ fn strfmon_c_general_precision_and_bounds_match_glibc() {
         (fl.uselocale)(fold);
         (gnu.freelocale)(gloc);
         (fl.freelocale)(floc);
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod extended {
+    use super::*;
+    use frankenlibc_abi::{dlfcn_abi as dl, fenv_abi};
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::Command;
+
+    const CHILD: &str = "FRANKENLIBC_MONETARY_EXTENDED_CHILD";
+    const BRIDGE_PATH: &str = "FRANKENLIBC_MONETARY_BRIDGE";
+    const TEST: &str = "extended::long_double_and_rounding_match_glibc";
+
+    const C_BRIDGE: &str = r#"#define _GNU_SOURCE 1
+#include <fenv.h>
+#include <float.h>
+#include <locale.h>
+#include <stddef.h>
+#include <sys/types.h>
+
+typedef ssize_t (*monetary_fn)(char *, size_t, const char *, ...);
+typedef ssize_t (*monetary_l_fn)(char *, size_t, locale_t, const char *, ...);
+
+int monetary_mantissa_bits(void) { return LDBL_MANT_DIG; }
+
+int monetary_round_mode(int index) {
+    static const int modes[] = {
+        FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO
+    };
+    return modes[index];
+}
+
+/* The C compiler supplies real long-double varargs for the platform ABI.
+   Rust never substitutes a struct or a narrowed double for these values. */
+ssize_t monetary_call(void *function, int explicit_locale, char *buffer,
+                      size_t capacity, locale_t locale, const char *format,
+                      int scenario, int overflow) {
+    long double first, second;
+    double middle;
+    switch (scenario) {
+    case 0:
+        first = 1.0L + 0x1p-63L;
+        middle = 2.5;
+        second = 3.0L + 0x1p-62L;
+        break;
+    case 1:
+        first = 0x1p1024L;
+        middle = -2.5;
+        second = -0x1p1024L;
+        break;
+    case 2:
+        first = -1234567.89L;
+        middle = 12.34;
+        second = 1234567.89L;
+        break;
+    case 3:
+        first = -0.0L;
+        middle = -0.0;
+        second = 0.0L;
+        break;
+    case 4:
+        first = __builtin_infl();
+        middle = -__builtin_inf();
+        second = -__builtin_infl();
+        break;
+    case 5:
+        first = -__builtin_nanl("");
+        middle = __builtin_nan("");
+        second = __builtin_nanl("");
+        break;
+    case 6:
+        first = 1.125L;
+        middle = -1.125;
+        second = -1.125L;
+        break;
+    case 7:
+        first = 1.375L;
+        middle = -1.375;
+        second = -1.375L;
+        break;
+    case 8:
+        first = 0x1p-1075L;
+        middle = -0.0;
+        second = -0x1p-1075L;
+        break;
+    default:
+        return -2;
+    }
+#define CALL(...)                                                          \
+    do {                                                                   \
+        if (explicit_locale)                                               \
+            return ((monetary_l_fn)function)(buffer, capacity, locale,      \
+                                             format, __VA_ARGS__);          \
+        return ((monetary_fn)function)(buffer, capacity, format,             \
+                                       __VA_ARGS__);                       \
+    } while (0)
+    if (overflow) {
+        /* Both supported ABIs have eight FP/vector argument registers.
+           The ninth double uses the stack, followed by an aligned long
+           double, another double and another aligned long double. */
+        CALL(1.25, 2.25, 3.25, 4.25, 5.25, 6.25, 7.25, 8.25, 9.25,
+             first, 10.25, second);
+    }
+    CALL(first, middle, second);
+#undef CALL
+}
+"#;
+
+    type Call = unsafe extern "C" fn(
+        *mut c_void,
+        c_int,
+        *mut c_char,
+        usize,
+        *mut c_void,
+        *const c_char,
+        c_int,
+        c_int,
+    ) -> isize;
+    type Open = unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void;
+    type Symbol = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+    type Close = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type RoundMode = unsafe extern "C" fn(c_int) -> c_int;
+    type MantissaBits = unsafe extern "C" fn() -> c_int;
+
+    struct Bridge {
+        handle: *mut c_void,
+        close: Close,
+        call: Call,
+        round_mode: RoundMode,
+        mantissa_bits: MantissaBits,
+    }
+
+    impl Bridge {
+        fn compile(root: &Path) -> PathBuf {
+            let source = root.join("monetary_bridge.c");
+            let library = root.join("monetary_bridge.so");
+            std::fs::write(&source, C_BRIDGE).unwrap();
+            let output = Command::new("cc")
+                .args([
+                    "-shared",
+                    "-fPIC",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-nostdlib",
+                ])
+                .arg(&source)
+                .arg("-o")
+                .arg(&library)
+                .output()
+                .expect("compile real long-double monetary bridge");
+            assert!(
+                output.status.success(),
+                "C bridge failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            library
+        }
+
+        fn open(path: &Path) -> Self {
+            // SAFETY: these function types match the host loader declarations.
+            let (open, symbol, close): (Open, Symbol, Close) = unsafe {
+                (
+                    dlsym_oracle::host_fn(c"dlopen", dl::dlopen as *const ()),
+                    dlsym_oracle::host_fn(c"dlsym", dl::dlsym as *const ()),
+                    dlsym_oracle::host_fn(c"dlclose", dl::dlclose as *const ()),
+                )
+            };
+            let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: path is terminated; the independently compiled fixture
+            // is loaded by the host and stays open throughout all bridge calls.
+            let handle = unsafe { open(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            assert!(!handle.is_null(), "host dlopen of monetary bridge failed");
+            let resolve = |name: &CStr| {
+                // SAFETY: the handle is live and name is a terminated constant.
+                let pointer = unsafe { symbol(handle, name.as_ptr()) };
+                assert!(!pointer.is_null(), "missing monetary bridge {name:?}");
+                pointer
+            };
+            Self {
+                handle,
+                close,
+                // SAFETY: each non-null symbol has the exact corresponding
+                // signature declared in C_BRIDGE, and handle remains open.
+                call: unsafe { std::mem::transmute(resolve(c"monetary_call")) },
+                round_mode: unsafe { std::mem::transmute(resolve(c"monetary_round_mode")) },
+                mantissa_bits: unsafe { std::mem::transmute(resolve(c"monetary_mantissa_bits")) },
+            }
+        }
+
+        fn render(
+            &self,
+            api: Api,
+            explicit: Option<(usize, *mut c_void)>,
+            format: &CStr,
+            scenario: c_int,
+            overflow: bool,
+            capacity: usize,
+        ) -> (isize, c_int, Vec<u8>) {
+            let (target, explicit, locale) = match explicit {
+                Some((index, locale)) => {
+                    (api.explicit[index] as *const () as *mut c_void, 1, locale)
+                }
+                None => (
+                    api.plain as *const () as *mut c_void,
+                    0,
+                    std::ptr::null_mut(),
+                ),
+            };
+            render_using(api, format, capacity, |buffer| {
+                // SAFETY: the bridge owns platform-typed long doubles, receives
+                // a matching monetary function pointer and a live output span.
+                unsafe {
+                    (self.call)(
+                        target,
+                        explicit,
+                        buffer,
+                        capacity,
+                        locale,
+                        format.as_ptr(),
+                        scenario,
+                        c_int::from(overflow),
+                    )
+                }
+            })
+        }
+    }
+
+    impl Drop for Bridge {
+        fn drop(&mut self) {
+            // SAFETY: no bridge function pointer is used after its owner drops.
+            unsafe { (self.close)(self.handle) };
+        }
+    }
+
+    struct RestoreRounding {
+        set: RoundMode,
+        saved: c_int,
+    }
+
+    impl Drop for RestoreRounding {
+        fn drop(&mut self) {
+            // SAFETY: saved was returned by fegetround on this thread.
+            unsafe { (self.set)(self.saved) };
+        }
+    }
+
+    fn compare_extended(
+        bridge: &Bridge,
+        apis: (Api, Api),
+        locales: (*mut c_void, *mut c_void),
+        format: &CStr,
+        scenario: c_int,
+        overflow: bool,
+        capacity: usize,
+    ) -> (isize, c_int, Vec<u8>) {
+        let (native, gnu) = apis;
+        let (native_locale, gnu_locale) = locales;
+        let expected = bridge.render(
+            gnu,
+            Some((0, gnu_locale)),
+            format,
+            scenario,
+            overflow,
+            capacity,
+        );
+        for index in 0..2 {
+            assert_eq!(
+                bridge.render(
+                    native,
+                    Some((index, native_locale)),
+                    format,
+                    scenario,
+                    overflow,
+                    capacity,
+                ),
+                expected,
+                "alias={index}, {format:?}, scenario={scenario}, overflow={overflow}, \
+                 capacity={capacity}"
+            );
+        }
+        for (api, locale) in [(gnu, gnu_locale), (native, native_locale)] {
+            // SAFETY: each implementation owns this locale. Scope the change
+            // to one plain call, restoring it before invoking the other arm.
+            let saved = unsafe { (api.uselocale)(locale) };
+            assert!(!saved.is_null());
+            let actual = bridge.render(api, None, format, scenario, overflow, capacity);
+            assert_eq!(unsafe { (api.uselocale)(saved) }, locale);
+            assert_eq!(
+                actual, expected,
+                "plain native={}, {format:?}, scenario={scenario}, overflow={overflow}, \
+                 capacity={capacity}",
+                api.check_bounds
+            );
+        }
+        expected
+    }
+
+    #[test]
+    fn long_double_and_rounding_match_glibc() {
+        if std::env::var_os(CHILD).is_none() {
+            let root = compile_fixtures();
+            let library = Bridge::compile(&root);
+            for mode in ["strict", "hardened"] {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                    .env(CHILD, "1")
+                    .env(BRIDGE_PATH, &library)
+                    .env("FRANKENLIBC_MODE", mode)
+                    .env("LOCPATH", &root)
+                    .env("LC_ALL", "C")
+                    .env("LANG", "C")
+                    .output()
+                    .expect("run isolated extended monetary matrix");
+                assert!(
+                    output.status.success(),
+                    "{mode}:\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(
+                    String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                    "{mode}: extended monetary child executed no test"
+                );
+            }
+            return;
+        }
+
+        let path = PathBuf::from(std::env::var_os(BRIDGE_PATH).expect("C bridge path"));
+        let bridge = Bridge::open(&path);
+        // SAFETY: the fixture function takes no arguments and returns an int.
+        assert!(unsafe { (bridge.mantissa_bits)() } >= 64);
+        let (gnu, native) = (host(), native());
+        // SAFETY: these host functions use the standard fenv signatures and
+        // their addresses are checked against the native definitions.
+        let get_round: unsafe extern "C" fn() -> c_int =
+            unsafe { dlsym_oracle::host_fn(c"fegetround", fenv_abi::fegetround as *const ()) };
+        let set_round: RoundMode =
+            unsafe { dlsym_oracle::host_fn(c"fesetround", fenv_abi::fesetround as *const ()) };
+        let _restore = RestoreRounding {
+            set: set_round,
+            saved: unsafe { get_round() },
+        };
+        let overflow_format = c"%n|%n|%n|%n|%n|%n|%n|%n|%n|%.20Ln|%n|%.20Li";
+        let mut cases = 0;
+        for rounding in 0..4 {
+            // SAFETY: the bridge maps exactly these four indices to the
+            // platform's documented fenv constants.
+            let mode = unsafe { (bridge.round_mode)(rounding) };
+            assert_eq!(unsafe { set_round(mode) }, 0);
+            assert_eq!(unsafe { get_round() }, mode);
+            for name in [c"C", c"fl_money_101", c"fl_money_euro", c"fl_money_indian"] {
+                let gnu_locale = new_locale(gnu, libc::LC_MONETARY_MASK, name);
+                let native_locale = new_locale(native, libc::LC_MONETARY_MASK, name);
+                let apis = (native, gnu);
+                let locales = (native_locale, gnu_locale);
+                for format in [
+                    c"%Ln|%n|%Li",
+                    c"%.20Ln|%n|%.20Li",
+                    c"%(Ln|%(n|%(Li",
+                    c"%!#8.3Ln|%n|%=*18#8.3Li",
+                    c"%^Ln|%n|%^Li",
+                    c"%.0Ln|%.0n|%.0Li",
+                ] {
+                    for scenario in 0..=8 {
+                        let result =
+                            compare_extended(&bridge, apis, locales, format, scenario, false, 2048);
+                        assert!(
+                            result.0 > 0,
+                            "{name:?}, mode={mode}, {format:?}, scenario={scenario}: {result:?}"
+                        );
+                        if name == c"C"
+                            && rounding == 0
+                            && format == c"%.20Ln|%n|%.20Li"
+                            && scenario == 0
+                        {
+                            // Captured independently with a C GNU-only probe.
+                            // Either long double narrowed to f64 loses digits.
+                            assert_eq!(
+                                result.2,
+                                b"1.00000000000000000011|2.50|3.00000000000000000022\0"
+                            );
+                        }
+                        cases += 1;
+                    }
+                }
+                for scenario in [0, 6] {
+                    let result = compare_extended(
+                        &bridge,
+                        apis,
+                        locales,
+                        overflow_format,
+                        scenario,
+                        true,
+                        2048,
+                    );
+                    assert!(result.0 > 0);
+                    if name == c"C" && rounding == 0 && scenario == 0 {
+                        assert_eq!(
+                            result.2,
+                            b"1.25|2.25|3.25|4.25|5.25|6.25|7.25|8.25|9.25|\
+                              1.00000000000000000011|10.25|3.00000000000000000022\0"
+                        );
+                    }
+                    cases += 1;
+                }
+                for format in [c"%L", c"%LLn", c"%Lq", c"%.20Ln|%q"] {
+                    let result = compare_extended(&bridge, apis, locales, format, 0, false, 128);
+                    assert_eq!((result.0, result.1), (-1, libc::EINVAL));
+                    cases += 1;
+                }
+
+                // These ordinary-double shapes exercise the existing single
+                // and sequence fast paths, plus a # directive that requires
+                // the general formatter. Negative values round in magnitude.
+                for format in [c"%n", c"%n|%n", c"%#6.2n|%(#6.2n"] {
+                    let values = [1.125, -1.125];
+                    let expected = render(gnu, Some((0, gnu_locale)), format, values, 128);
+                    for alias in 0..2 {
+                        assert_eq!(
+                            render(native, Some((alias, native_locale)), format, values, 128,),
+                            expected,
+                            "{name:?}, mode={mode}, alias={alias}, {format:?}"
+                        );
+                    }
+                    for (api, locale) in [(gnu, gnu_locale), (native, native_locale)] {
+                        // SAFETY: both handles are owned by the corresponding
+                        // implementation and are restored before the next arm.
+                        let saved = unsafe { (api.uselocale)(locale) };
+                        assert!(!saved.is_null());
+                        let actual = render(api, None, format, values, 128);
+                        assert_eq!(unsafe { (api.uselocale)(saved) }, locale);
+                        assert_eq!(actual, expected, "{name:?}, mode={mode}, {format:?}");
+                    }
+                    if name == c"C" && format == c"%n|%n" {
+                        let golden = if rounding == 1 {
+                            b"1.13|-1.13\0".as_slice()
+                        } else {
+                            b"1.12|-1.12\0".as_slice()
+                        };
+                        assert_eq!(expected.2, golden);
+                    }
+                    cases += 1;
+                }
+
+                if rounding == 0 {
+                    for (format, scenario) in [
+                        (c"%.20Ln|%n|%.20Li", 0),
+                        (c"%(Ln|%(n|%(Li", 2),
+                        (c"%=*18#8.3Ln|%n|%Li", 2),
+                    ] {
+                        let full =
+                            compare_extended(&bridge, apis, locales, format, scenario, false, 2048)
+                                .0;
+                        assert!(full > 0);
+                        for capacity in 0..=full as usize + 1 {
+                            compare_extended(
+                                &bridge, apis, locales, format, scenario, false, capacity,
+                            );
+                            cases += 1;
+                        }
+                    }
+                }
+                // SAFETY: neither locale is active after the scoped calls.
+                unsafe {
+                    (gnu.freelocale)(gnu_locale);
+                    (native.freelocale)(native_locale);
+                }
+            }
+        }
+        assert!(cases > 1000, "only {cases} extended monetary cases ran");
+        eprintln!("extended monetary: {cases} cases, four rounding modes, all three exports");
     }
 }

@@ -1,7 +1,7 @@
 //! `strfmon` monetary formatting using immutable LC_MONETARY data.
 //!
 //! Implements the directive grammar `%[flags][field width][#left precision]`
-//! `[.right precision]{i|n|%}` exactly as glibc renders it in the C locale,
+//! `[.right precision][L]{i|n|%}` exactly as glibc renders it in the C locale,
 //! where the monetary `lconv` fields are all empty/unspecified:
 //!   * no currency symbol (so `%i` international and `%n` national are identical);
 //!   * decimal point `.`, no thousands grouping;
@@ -27,6 +27,66 @@ extern crate alloc;
 use core::fmt::{self, Write as _};
 
 use alloc::vec::Vec;
+
+use crate::float128::{self, FmtSpec, RoundingMode};
+
+/// The ABI preserves extended arguments as binary128 bits. An x87 long double
+/// widens exactly to this representation, without passing through binary64.
+#[derive(Clone, Copy, Debug)]
+pub enum MonetaryValue {
+    Double(f64),
+    Binary128(u128),
+}
+
+impl From<f64> for MonetaryValue {
+    fn from(value: f64) -> Self {
+        Self::Double(value)
+    }
+}
+
+impl MonetaryValue {
+    fn is_finite(self) -> bool {
+        match self {
+            Self::Double(value) => value.is_finite(),
+            Self::Binary128(bits) => (bits >> 112) & 0x7fff != 0x7fff,
+        }
+    }
+
+    // GNU monetary sign placement uses a strict < 0 comparison. Negative zero
+    // and signed NaNs keep their sign in the numeric body instead of affixes.
+    fn is_negative(self) -> bool {
+        match self {
+            Self::Double(value) => value < 0.0,
+            Self::Binary128(bits) => {
+                let magnitude = bits & !(1_u128 << 127);
+                bits >> 127 != 0 && magnitude != 0 && magnitude <= (0x7fff_u128 << 112)
+            }
+        }
+    }
+
+    fn magnitude(self) -> Self {
+        if !self.is_negative() {
+            return self;
+        }
+        match self {
+            Self::Double(value) => Self::Double(value.abs()),
+            Self::Binary128(bits) => Self::Binary128(bits & !(1_u128 << 127)),
+        }
+    }
+}
+
+fn fixed_spec(precision: usize) -> FmtSpec {
+    FmtSpec {
+        conv: b'f',
+        precision: Some(precision),
+        width: 0,
+        left: false,
+        plus: false,
+        space: false,
+        alt: false,
+        zero: false,
+    }
+}
 
 /// Fixed-capacity formatting sink used by the exact C-locale monetary path.
 ///
@@ -70,6 +130,21 @@ impl FixedFormatBuffer<'_> {
 /// buffer was too small.
 pub fn strfmon_c_default_into(out: &mut [u8], value: f64) -> Option<usize> {
     let mut writer = FixedFormatBuffer { bytes: out, len: 0 };
+    if RoundingMode::current() != RoundingMode::Nearest {
+        // Monetary formatting rounds the magnitude before applying its locale
+        // sign, including in directed modes. Preserve the existing nearest
+        // integer specialization and use the exact formatter for other modes.
+        let magnitude = if value < 0.0 {
+            writer.write_char('-').ok()?;
+            value.abs()
+        } else {
+            value
+        };
+        writer
+            .write_bytes(&float128::format_binary64(magnitude, &fixed_spec(2)))
+            .ok()?;
+        return Some(writer.len);
+    }
     if value.is_nan() {
         if value.is_sign_negative() {
             writer.write_char('-').ok()?;
@@ -114,6 +189,7 @@ struct Spec {
     field_width: usize,
     left_prec: Option<usize>,
     right_prec: Option<usize>,
+    long_double: bool,
     conv: u8,
 }
 
@@ -144,6 +220,9 @@ pub fn strfmon_c(format: &[u8], mut pull: impl FnMut() -> f64) -> Option<Vec<u8>
             _ => {}
         }
         let spec = parse_spec(format, &mut i)?;
+        if spec.long_double {
+            return None;
+        }
         let prec = match spec.conv {
             b'i' | b'n' => spec.right_prec.unwrap_or(2),
             _ => return None, // invalid conversion specifier
@@ -224,6 +303,10 @@ fn parse_spec(format: &[u8], i: &mut usize) -> Option<Spec> {
     } else {
         None
     };
+    let long_double = format.get(*i) == Some(&b'L');
+    if long_double {
+        *i += 1;
+    }
     let conv = *format.get(*i)?;
     *i += 1;
     Some(Spec {
@@ -235,6 +318,7 @@ fn parse_spec(format: &[u8], i: &mut usize) -> Option<Spec> {
         field_width,
         left_prec,
         right_prec,
+        long_double,
         conv,
     })
 }
@@ -525,7 +609,7 @@ fn monetary_affixes<'a>(
 }
 
 fn monetary_number(
-    value: f64,
+    value: MonetaryValue,
     precision: usize,
     spec: &Spec,
     locale: MonetaryLocale<'_>,
@@ -547,23 +631,43 @@ fn monetary_number(
     let mut raw = MonetaryBuffer::new(limit);
     // The numeric string retains a negative zero or NaN sign, whereas
     // placement of the locale sign/parentheses uses the strict < 0 test.
-    let magnitude = if value < 0.0 { value.abs() } else { value };
-    if magnitude.is_nan() {
-        if magnitude.is_sign_negative() {
-            raw.append(b"-")?;
+    let magnitude = value.magnitude();
+    match magnitude {
+        MonetaryValue::Double(number) if number.is_nan() => {
+            if number.is_sign_negative() {
+                raw.append(b"-")?;
+            }
+            raw.append(b"nan")?;
         }
-        raw.append(b"nan")?;
-    } else if magnitude.is_infinite() {
-        raw.append(b"inf")?;
-    } else {
-        // A binary64 expansion is exact within 1074 fractional digits. Rust's
-        // formatter rejects a precision above u16::MAX; render a bounded exact
-        // body, then append every additional requested zero without truncation.
-        let exact_precision = precision.min(1100);
-        if core::write!(&mut raw, "{magnitude:.exact_precision$}").is_err() {
-            return Err(raw.format_error.unwrap_or(MonetaryError::BufferTooSmall));
+        MonetaryValue::Double(number) if number.is_infinite() => raw.append(b"inf")?,
+        MonetaryValue::Double(number) => {
+            // A binary64 expansion is exact within 1074 fractional digits.
+            // Render a bounded exact body, then append every additional zero.
+            let exact_precision = precision.min(1100);
+            if RoundingMode::current() == RoundingMode::Nearest {
+                if core::write!(&mut raw, "{number:.exact_precision$}").is_err() {
+                    return Err(raw.format_error.unwrap_or(MonetaryError::BufferTooSmall));
+                }
+            } else {
+                raw.append(&float128::format_binary64(
+                    number,
+                    &fixed_spec(exact_precision),
+                ))?;
+            }
+            raw.fill(b'0', precision - exact_precision)?;
         }
-        raw.fill(b'0', precision - exact_precision)?;
+        MonetaryValue::Binary128(bits) => {
+            // The smallest binary128 subnormal is 2^-16494. This also covers
+            // every exactly widened x87 value, including its subnormals.
+            let exact_precision = precision.min(16494);
+            raw.append(&float128::format_binary128(
+                bits,
+                &fixed_spec(exact_precision),
+            ))?;
+            if value.is_finite() {
+                raw.fill(b'0', precision - exact_precision)?;
+            }
+        }
     }
     let mut number = MonetaryBuffer::new(limit);
     if !value.is_finite() {
@@ -584,7 +688,7 @@ fn monetary_number(
     let digit_count = integer.len() - usize::from(integer.first() == Some(&b'-'));
     let groups = monetary_group_count(digit_count, grouping);
     number.fill(spec.fill, left_width.saturating_sub(integer.len() + groups))?;
-    // There are at most 309 integer digits in a double. Checking the number
+    // There are at most 4933 integer digits in binary128. Checking the number
     // of boundaries in each suffix avoids an allocation for group indices.
     let mut remaining_groups = groups;
     for (index, &byte) in integer.iter().enumerate() {
@@ -604,10 +708,12 @@ fn monetary_number(
 
 /// Format against one LC_MONETARY snapshot, with a bound excluding the NUL.
 /// The ABI owns the output pointer and locale selection; this engine performs
-/// only safe, fallible byte construction and does not consult global state.
+/// only safe, fallible byte construction using the calling thread's rounding mode.
+/// `pull` receives whether the conversion has an `L` modifier and must consume
+/// the corresponding argument type, or fail without reading an unsupported type.
 pub fn strfmon_locale(
     format: &[u8],
-    mut pull: impl FnMut() -> f64,
+    mut pull: impl FnMut(bool) -> Result<MonetaryValue, MonetaryError>,
     locale: MonetaryLocale<'_>,
     max_output: usize,
 ) -> Result<Vec<u8>, MonetaryError> {
@@ -640,8 +746,8 @@ pub fn strfmon_locale(
         if spec.field_width > remaining {
             return Err(MonetaryError::BufferTooSmall);
         }
-        let value = pull();
-        let negative = value < 0.0;
+        let value = pull(spec.long_double)?;
+        let negative = value.is_negative();
         let parts = monetary_affixes(locale, &spec, negative);
         let align = if spec.left_prec.is_some() {
             // GNU's # alignment reserves the locale's full sign/currency
@@ -752,12 +858,14 @@ fn render_value(value: f64, prec: usize, spec: &Spec) -> Vec<u8> {
     field
 }
 
-/// Format a non-negative finite `f64` with exactly `prec` fractional digits,
-/// rounding ties to even (matching glibc's `printf`-style conversion).
+/// Format a magnitude with exactly `prec` fractional digits using the active
+/// rounding mode (matching GNU's monetary conversion).
 fn format_fixed(x: f64, prec: usize) -> Vec<u8> {
-    // `alloc::format!` uses the same correctly-rounded, round-half-to-even
-    // conversion as glibc's `%f`, so this is bit-for-bit comparable.
-    alloc::format!("{x:.prec$}").into_bytes()
+    if RoundingMode::current() == RoundingMode::Nearest {
+        alloc::format!("{x:.prec$}").into_bytes()
+    } else {
+        float128::format_binary64(x, &fixed_spec(prec))
+    }
 }
 
 /// Append `field` to `out`, padded with spaces to `width` (right-justified
@@ -900,8 +1008,10 @@ mod tests {
     };
 
     fn monetary(format: &str, value: f64, locale: MonetaryLocale<'_>) -> String {
-        String::from_utf8(strfmon_locale(format.as_bytes(), || value, locale, 512).unwrap())
-            .unwrap()
+        String::from_utf8(
+            strfmon_locale(format.as_bytes(), |_| Ok(value.into()), locale, 512).unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1100,13 +1210,18 @@ mod tests {
         let mut values = [12.5, -23.75].into_iter();
         let expected = b"$12.50 / (USD 23.75) / 100%";
         assert_eq!(
-            strfmon_locale(format, || values.next().unwrap(), DOLLAR, expected.len()),
+            strfmon_locale(
+                format,
+                |_| Ok(values.next().unwrap().into()),
+                DOLLAR,
+                expected.len(),
+            ),
             Ok(expected.to_vec())
         );
         for limit in 0..expected.len() {
             let mut values = [12.5, -23.75].into_iter();
             assert_eq!(
-                strfmon_locale(format, || values.next().unwrap(), DOLLAR, limit),
+                strfmon_locale(format, |_| Ok(values.next().unwrap().into()), DOLLAR, limit),
                 Err(MonetaryError::BufferTooSmall)
             );
         }
@@ -1116,7 +1231,7 @@ mod tests {
             b"%.999999999999999999999n",
         ] {
             assert_eq!(
-                strfmon_locale(format, || 1.0, DOLLAR, 32),
+                strfmon_locale(format, |_| Ok(1.0.into()), DOLLAR, 32),
                 Err(MonetaryError::BufferTooSmall)
             );
         }
@@ -1124,7 +1239,7 @@ mod tests {
             assert_eq!(
                 strfmon_locale(
                     format,
-                    || panic!("invalid format pulled a value"),
+                    |_| panic!("invalid format pulled a value"),
                     DOLLAR,
                     64
                 ),
@@ -1135,21 +1250,116 @@ mod tests {
 
     #[test]
     fn named_monetary_large_precision_preserves_requested_digits() {
-        let output = strfmon_locale(b"%.100000n", || 1.25, DOLLAR, 100003).unwrap();
+        let output = strfmon_locale(b"%.100000n", |_| Ok(1.25.into()), DOLLAR, 100003).unwrap();
         assert_eq!(output.len(), 100003);
         assert_eq!(&output[..5], b"$1.25");
         assert!(output[5..].iter().all(|&byte| byte == b'0'));
         assert_eq!(
-            strfmon_locale(b"%.100000n", || 1.25, DOLLAR, 100002),
+            strfmon_locale(b"%.100000n", |_| Ok(1.25.into()), DOLLAR, 100002),
             Err(MonetaryError::BufferTooSmall)
         );
         for (value, label) in [(f64::INFINITY, b"inf".as_slice()), (-f64::NAN, b"-nan")] {
-            let output = strfmon_locale(b"%.100000n", || value, DOLLAR, 100002).unwrap();
+            let output =
+                strfmon_locale(b"%.100000n", |_| Ok(value.into()), DOLLAR, 100002).unwrap();
             assert_eq!(output.len(), 100002);
             assert_eq!(output[0], b'$');
             let number = output.len() - label.len();
             assert!(output[1..number].iter().all(|&byte| byte == b' '));
             assert_eq!(&output[number..], label);
+        }
+    }
+
+    #[test]
+    fn long_double_directives_preserve_precision_and_argument_order() {
+        let mut values = [
+            MonetaryValue::Binary128((0x3fff_u128 << 112) | (1_u128 << 49)),
+            MonetaryValue::Double(2.5),
+            MonetaryValue::Binary128((0x4000_u128 << 112) | (1_u128 << 111) | (1_u128 << 49)),
+        ]
+        .into_iter();
+        let mut kinds = Vec::new();
+        let output = strfmon_locale(
+            b"%.20Ln|%n|%.20Li",
+            |long_double| {
+                kinds.push(long_double);
+                Ok(values.next().unwrap())
+            },
+            MonetaryLocale::C,
+            128,
+        )
+        .unwrap();
+        assert_eq!(
+            output,
+            b"1.00000000000000000011|2.50|3.00000000000000000022"
+        );
+        assert_eq!(kinds, [true, false, true]);
+        assert!(values.next().is_none());
+    }
+
+    #[test]
+    fn long_double_range_bounds_and_invalid_formats() {
+        let value = MonetaryValue::Binary128(0x43ff_u128 << 112);
+        let output = strfmon_locale(b"%.0Ln", |_| Ok(value), MonetaryLocale::C, 309).unwrap();
+        assert_eq!(output.len(), 309);
+        assert!(output.starts_with(b"179769313486231590772930519078902473"));
+        assert!(output.ends_with(b"5356329624224137216"));
+        assert_eq!(
+            strfmon_locale(b"%.0Ln", |_| Ok(value), MonetaryLocale::C, 308),
+            Err(MonetaryError::BufferTooSmall)
+        );
+        assert_eq!(
+            strfmon_locale(
+                b"%.999999999999999999999Ln",
+                |_| Ok(value),
+                MonetaryLocale::C,
+                32,
+            ),
+            Err(MonetaryError::BufferTooSmall)
+        );
+        for format in [b"%L".as_slice(), b"%LLn", b"%Lq"] {
+            assert_eq!(
+                strfmon_locale(
+                    format,
+                    |_| panic!("invalid long-double directive pulled a value"),
+                    MonetaryLocale::C,
+                    64,
+                ),
+                Err(MonetaryError::InvalidFormat)
+            );
+        }
+        // An unsupported argument ABI can reject L without reading a double
+        // from a register or advancing a cursor with the wrong alignment.
+        assert_eq!(
+            strfmon_locale(
+                b"%Ln",
+                |long_double| {
+                    assert!(long_double);
+                    Err(MonetaryError::InvalidFormat)
+                },
+                MonetaryLocale::C,
+                64,
+            ),
+            Err(MonetaryError::InvalidFormat)
+        );
+        assert!(strfmon_c(b"%Ln", || panic!("double-only API consumed L")).is_none());
+    }
+
+    #[test]
+    fn long_double_uses_monetary_grouping_and_special_sign_rules() {
+        let bits = float128::decimal_to_binary128(true, b"123456789", -2);
+        assert_eq!(
+            strfmon_locale(b"%(Ln", |_| Ok(MonetaryValue::Binary128(bits)), DOLLAR, 64,),
+            Ok(b"($1,234,567.89)".to_vec())
+        );
+        for (bits, expected) in [
+            (1_u128 << 127, b"$-0.00".as_slice()),
+            ((0xffff_u128 << 112) | 1, b"$-nan"),
+            (0xffff_u128 << 112, b"($inf)"),
+        ] {
+            assert_eq!(
+                strfmon_locale(b"%(Ln", |_| Ok(MonetaryValue::Binary128(bits)), DOLLAR, 64,),
+                Ok(expected.to_vec())
+            );
         }
     }
 }
