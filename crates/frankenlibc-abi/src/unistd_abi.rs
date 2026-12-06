@@ -14902,11 +14902,21 @@ pub unsafe extern "C" fn __nss_files_data_endent(_kind: c_int) -> c_int {
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __nss_files_data_put(_kind: c_int) {}
 
-/// Open a host-owned NSS file with the GNU provider's stream semantics.
+/// Open an NSS data source with the active provider's stream ownership.
+/// Interposed GNU modules retain GNU FILEs; standalone uses native stdio.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __nss_files_fopen(path: *const c_char) -> *mut c_void {
-    // SAFETY: the returned FILE stays owned by the host NSS module.
-    unsafe { crate::nss_host_compat::files_fopen(path) }
+    #[cfg(feature = "standalone")]
+    {
+        // SAFETY: native NSS files use non-cancelling I/O, and the caller
+        // closes this owned stream through the standalone stdio provider.
+        unsafe { crate::nss_host_compat::files_fopen_native(path) }
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        // SAFETY: the returned FILE stays owned by the host NSS module.
+        unsafe { crate::nss_host_compat::files_fopen(path) }
+    }
 }
 
 /// `__nss_group_lookup2(*ni, name, *result, *errnop) -> int` —

@@ -15955,7 +15955,7 @@ fn nss_host_helpers_reject_absent_owner_without_interpreting_opaque_storage() {
     use frankenlibc_abi::glibc_internal_abi::__nss_lookup_function;
     use frankenlibc_abi::unistd_abi::{
         __internal_endnetgrent, __internal_getnetgrent_r, __internal_setnetgrent,
-        __nss_database_get, __nss_files_fopen,
+        __nss_database_get,
     };
     // No host owns a cursor here. The bridge must fail before reading any
     // opaque bytes, so the marker intentionally describes no GNU layout.
@@ -15965,7 +15965,6 @@ fn nss_host_helpers_reject_absent_owner_without_interpreting_opaque_storage() {
     assert!(!unsafe { __nss_database_get(0, &mut actions) });
     assert_eq!(actions, state);
     assert!(unsafe { __nss_lookup_function(state, c"getpwnam_r".as_ptr()) }.is_null());
-    assert!(unsafe { __nss_files_fopen(c"/etc/passwd".as_ptr()) }.is_null());
     assert_eq!(
         unsafe { __internal_setnetgrent(c"admins".as_ptr(), state) },
         0
@@ -16046,6 +16045,46 @@ fn nss_files_data_helpers_round_trip() {
     assert_eq!(unsafe { __nss_files_data_setent(0, 0) }, -1);
     assert_eq!(unsafe { __nss_files_data_endent(0) }, 1);
     unsafe { __nss_files_data_put(0) };
+}
+
+#[cfg(feature = "standalone")]
+#[test]
+fn nss_standalone_files_fopen_owns_a_seekable_read_only_stream() {
+    use frankenlibc_abi::unistd_abi::__nss_files_fopen;
+    use frankenlibc_abi::{glibc_internal_abi, io_internal_abi, stdio_abi};
+
+    let executable = std::env::current_exe().unwrap();
+    let path = CString::new(executable.as_os_str().as_bytes()).unwrap();
+    let stream = unsafe { __nss_files_fopen(path.as_ptr()) };
+    assert!(!stream.is_null(), "standalone NSS must open a native FILE");
+    let owned = io_internal_abi::verify_native_file(stream).is_some();
+    unsafe { stdio_abi::flockfile(stream) };
+    let descriptor = unsafe { stdio_abi::fileno(stream) };
+    let descriptor_flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+    let access_flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
+    let locking = unsafe { glibc_internal_abi::__fsetlocking(stream, 0) };
+    let initial_offset = unsafe { stdio_abi::ftello64(stream) };
+    let mut magic = [0u8; 4];
+    let count = unsafe { stdio_abi::fread(magic.as_mut_ptr().cast(), 1, magic.len(), stream) };
+    let rewound = unsafe { stdio_abi::fseeko64(stream, 0, libc::SEEK_SET) };
+    let mut again = [0u8; 4];
+    let retry_count =
+        unsafe { stdio_abi::fread(again.as_mut_ptr().cast(), 1, again.len(), stream) };
+    unsafe { stdio_abi::funlockfile(stream) };
+    let close_status = unsafe { stdio_abi::fclose(stream) };
+
+    assert!(owned, "standalone opener must register its FILE as native");
+    assert!(descriptor >= 0);
+    assert_ne!(descriptor_flags & libc::FD_CLOEXEC, 0);
+    assert_eq!(access_flags & libc::O_ACCMODE, libc::O_RDONLY);
+    assert_eq!(locking, 2, "NSS streams use FSETLOCKING_BYCALLER");
+    assert_eq!(initial_offset, 0);
+    assert_eq!(count, 4);
+    assert_eq!(magic, *b"\x7fELF");
+    assert_eq!(rewound, 0);
+    assert_eq!(retry_count, 4);
+    assert_eq!(again, magic);
+    assert_eq!(close_status, 0);
 }
 
 #[cfg(not(feature = "standalone"))]

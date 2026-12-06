@@ -10,6 +10,7 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     // these helpers. Keep their private ABI in the same stream ownership
     // domain as the stdio imports, including dynamically obtained pointers.
     let private = match name {
+        "__nss_files_fopen" => Some(crate::nss_host_compat::files_fopen_native as *const ()),
         "__nss_readline" => Some(unistd::__nss_readline as *const ()),
         "__nss_parse_line_result" => Some(unistd::__nss_parse_line_result as *const ()),
         _ => None,

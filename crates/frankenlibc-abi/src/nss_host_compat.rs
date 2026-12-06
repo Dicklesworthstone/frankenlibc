@@ -1,11 +1,12 @@
-//! GNU-owned private dependencies of interposed NSS service modules.
+//! Private NSS dependencies with explicit provider ownership.
 //!
-//! A loaded `libnss_compat` calls back into libc for its action lists, files,
-//! and private netgroup cursors. Those objects belong to the host provider;
-//! substituting a native Rust cursor or FILE would mix incompatible ownership
-//! and layouts. Interpose forwards this complete dependency chain to the same
-//! host libc. The standalone resolver never exposes host symbols, so these
-//! helpers report ENOSYS there instead of fabricating an empty database.
+//! A host-loaded `libnss_compat` calls back into libc for its action lists,
+//! files, and private netgroup cursors. Its bridge keeps those objects with
+//! GNU; host-only callbacks report ENOSYS in standalone mode.
+//!
+//! Native ELF modules use a separate file opener backed by the native stdio
+//! registry. Returning an owned FILE there must not change the GNU-owned
+//! objects supplied to interposed host modules.
 
 use std::ffi::{c_char, c_int, c_void};
 
@@ -40,8 +41,41 @@ unsafe fn fail(error: c_int, errnop: *mut c_int) {
     }
 }
 
+/// Open a seekable NSS data source in the native stdio ownership domain.
+/// Read access is non-cancelling and the descriptor is closed across exec.
+/// The returned stream uses caller-managed locking, as NSS modules expect.
+///
+/// # Safety
+/// A nonnull path points to a live NUL-terminated pathname. The caller owns
+/// the returned FILE and closes it through native stdio.
+pub(crate) unsafe extern "C-unwind" fn files_fopen_native(path: *const c_char) -> *mut c_void {
+    // SAFETY: native fopen validates the path and creates its own FILE;
+    // mode "rce" selects read-only, non-cancelling, close-on-exec access.
+    let stream = unsafe { crate::stdio_abi::fopen(path, c"rce".as_ptr()) };
+    if stream.is_null() {
+        return stream;
+    }
+    // NSS parsers must be able to reread a physical record after ERANGE.
+    // Check that requirement before publishing a stream to the module.
+    if unsafe { crate::stdio_abi::fseeko64(stream, 0, libc::SEEK_SET) } == 0 {
+        // SAFETY: the newly created stream has not escaped this function,
+        // so no other caller can race the locking-mode change.
+        const BY_CALLER: c_int = 2;
+        let _ = unsafe { crate::stdio_abi::stream_set_locking(stream, BY_CALLER) };
+        return stream;
+    }
+    // SAFETY: retire the native FILE and its descriptor before publishing
+    // the NSS seekability error; cleanup must not overwrite that errno.
+    unsafe {
+        crate::stdio_abi::fclose_for_caller(stream, core::intrinsics::return_address() as usize);
+        fail(libc::ESPIPE, std::ptr::null_mut());
+    }
+    std::ptr::null_mut()
+}
+
 /// Open a GNU-owned FILE for a host NSS module, including its close-on-exec
 /// and stream setup semantics. The caller closes it through the same owner.
+#[cfg(not(feature = "standalone"))]
 pub(crate) unsafe fn files_fopen(path: *const c_char) -> *mut c_void {
     if path.is_null() {
         // SAFETY: no external output cell is supplied.
