@@ -4,11 +4,11 @@
   "purpose": "Representative source-observed semantic limitations, joined to the exhaustive explicit-unknown declared-export inventory; neither is full semantic review or runtime parity.",
   "support_matrix_snapshot": {
     "artifact": "support_matrix.json",
-    "total_exported": 4736,
+    "total_exported": 4741,
     "status_counts": {
-      "Implemented": 4074,
+      "Implemented": 4077,
       "RawSyscall": 408,
-      "WrapsHostLibc": 254,
+      "WrapsHostLibc": 256,
       "GlibcCallThrough": 0,
       "Stub": 0
     }

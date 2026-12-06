@@ -184,20 +184,20 @@ The repair actions are deterministic for the validated input and state. Hardened
 
 Checked taxonomy source: `support_matrix.json`; replacement-level declarations live in `tests/conformance/replacement_levels.json`.
 `tests/conformance/reality_report.v1.json` is the base snapshot from 2026-11-27, bound to ABI source `a981c3c1a`. The matrix includes conditional host-backed cancellation/identity helpers as well as installed NSS modules that use the host dynamic loader. These are recorded classifications validated against live source and host-delegation census v27 (`status_invalid = 0`), not semantic-parity evidence: unproven native wrapper rows remain conservatively retained under `WrapsHostLibc` until fixture or promotion-proof evidence is attached.
-Reality snapshot: total_exported=4736, implemented=4074, raw_syscall=408, wraps_host_libc=254, glibc_call_through=0, stub=0.
+Reality snapshot: total_exported=4741, implemented=4077, raw_syscall=408, wraps_host_libc=256, glibc_call_through=0, stub=0.
 
 Declared replacement level: **L1 — Hardened Interpose**.
 Declared replacement level claim: **L1 — Hardened Interpose**.
-Total exports in the checked taxonomy snapshot: **4736**.
+Total exports in the checked taxonomy snapshot: **4741**.
 
 | Status | Count | % | Meaning |
 |---|---:|---:|---|
-| `Implemented` | 4074 | 86.0% | Native ABI-backed Rust-owned behavior |
+| `Implemented` | 4077 | 86.0% | Native ABI-backed Rust-owned behavior |
 | `RawSyscall` | 408 | 8.6% | ABI path delegates directly to Linux syscalls |
-| `WrapsHostLibc` | 254 | 5.4% | Native wrapper that still calls host libc symbols internally |
+| `WrapsHostLibc` | 256 | 5.4% | Native wrapper that still calls host libc symbols internally |
 | `GlibcCallThrough` | 0 | 0% | No opaque host-glibc symbol call-through rows remain |
 | `Stub` | 0 | 0% | Zero explicit unsupported/failure stub rows remain in the checked snapshot |
-| **Total classified** | 4736 | 100% | Native coverage = `Implemented + RawSyscall`; host-backed L1 interpose = `WrapsHostLibc + GlibcCallThrough` |
+| **Total classified** | 4741 | 100% | Native coverage = `Implemented + RawSyscall`; host-backed L1 interpose = `WrapsHostLibc + GlibcCallThrough` |
 
 Zero explicit `Stub` rows remain in the checked taxonomy snapshot: 11 of the former 14 SunRPC stubs (`clnt_perror`, `clnt_sperror`, `clntraw_create`, `clntunix_create`, `registerrpc`, `svcfd_create`, `svcraw_create`, `svctcp_create`, `svcudp_enablecache`, `svcunix_create`, `svcunixfd_create`) and all 4 GNU printf-registration APIs (`register_printf_function`, `register_printf_modifier`, `register_printf_specifier`, `register_printf_type`) now carry `Implemented` classifications, while `_authenticate`, `callrpc`, and `clnt_create` carry `WrapsHostLibc` classifications due to interpose host-NSS `dlsym` reachability.
 
@@ -3970,12 +3970,12 @@ Selected project health snapshot:
 | Dimension | Status |
 |---|---|
 | Snapshot basis | Counts below are derived from the current working tree; historical smoke/perf rows retain their artifact dates |
-| Classified ABI surface | 4,736 symbols; 4,482 native/direct-syscall rows (94.6%), 254 host-backed wrapper rows (5.4%), and 0 explicit stub classifications (0%) |
+| Classified ABI surface | 4,741 symbols; 4,485 native/direct-syscall rows (94.6%), 256 host-backed wrapper rows (5.4%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
 | Tracked Rust files in `crates/` | 2,944 |
-| `crates/frankenlibc-abi/src/` | 138 Rust files, 289,318 lines |
+| `crates/frankenlibc-abi/src/` | 138 Rust files, 290,582 lines |
 | `crates/frankenlibc-membrane/src/` | 114 Rust files, 92,919 lines |
-| `crates/frankenlibc-core/src/` | 207 Rust files, 1,190,425 lines including generated codec tables |
+| `crates/frankenlibc-core/src/` | 207 Rust files, 1,190,635 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
 | `cargo-fuzz` targets | 66 |
 | Conformance fixtures | 132 JSON files; 94 distinct non-empty `family` values |
@@ -3985,7 +3985,7 @@ Selected project health snapshot:
 | CLI meta-gates per contract | ~50 |
 | Proof notes / obligations | 9 (not yet machine-checked) |
 | Top-level shell/scripts files | 744 files under `scripts/` |
-| GNU ld version script | 4,758 lines, `GLIBC_2.2.5` |
+| GNU ld version script | 4,766 lines, `GLIBC_2.2.5` |
 | Membrane `build.rs` | 1,723 lines (exact rational SOS polynomial verification + atomic-site inventory) |
 | Curated `LD_PRELOAD` snapshot | 360 pass / 0 fail / 4 optional skip / 0 xfail (`run 20261126T060600Z-a981c3c1`, source `a981c3c1…`) |
 

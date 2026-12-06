@@ -1,9 +1,9 @@
 {
   "version": 2,
-  "generated_at_utc": "2026-12-05T05:32:00Z",
-  "source_commit": "f46b890ab304fde4b970aee5494b6b72a13fd076",
+  "generated_at_utc": "2026-12-06T06:05:00Z",
+  "source_commit": "945026537cf84a88f36f57fe4657556f0d35a6be",
   "library": "source-derived:crates/frankenlibc-abi/src",
-  "total_exported": 4736,
+  "total_exported": 4741,
   "taxonomy": {
     "Implemented": "Native Rust code owns the entire operation. No host libc dependency. Full test coverage required.",
     "RawSyscall": "ABI entrypoint marshals arguments directly to Linux syscall instruction. No glibc call-through.",
@@ -5155,6 +5155,11 @@
       "strict_semantics": "Checks destlen, aborts on overflow, delegates to underlying implementation",
       "hardened_semantics": "Same as strict \u2014 fortify checks are safety-critical",
       "support_policy_applicable": true
+    },
+    {
+      "symbol": "__memset_explicit_chk",
+      "status": "Implemented",
+      "module": "fortify_abi"
     },
     {
       "symbol": "__merge_grp",
@@ -19245,6 +19250,16 @@
       "default_stub": false
     },
     {
+      "symbol": "free_aligned_sized",
+      "status": "WrapsHostLibc",
+      "module": "malloc_abi"
+    },
+    {
+      "symbol": "free_sized",
+      "status": "WrapsHostLibc",
+      "module": "malloc_abi"
+    },
+    {
       "symbol": "freeaddrinfo",
       "status": "WrapsHostLibc",
       "module": "resolv_abi",
@@ -25128,6 +25143,11 @@
       "strict_semantics": "Native bump allocator in standalone mode; host delegation otherwise",
       "hardened_semantics": "Arena with healing: foreign-ptr realloc as malloc, double-free logged as HealingAction",
       "default_stub": false
+    },
+    {
+      "symbol": "memalignment",
+      "status": "Implemented",
+      "module": "glibc_internal_abi"
     },
     {
       "symbol": "membarrier",
@@ -36639,6 +36659,11 @@
       "semantics": "POSIX"
     },
     {
+      "symbol": "umaxabs",
+      "status": "Implemented",
+      "module": "glibc_internal_abi"
+    },
+    {
       "symbol": "umount",
       "header": "<unistd.h>",
       "status": "RawSyscall",
@@ -38859,23 +38884,23 @@
     }
   ],
   "summary": {
-    "total": 4736,
-    "implemented": 4074,
+    "total": 4741,
+    "implemented": 4077,
     "raw_syscall": 408,
-    "wraps_host_libc": 254,
+    "wraps_host_libc": 256,
     "glibc_call_through": 0,
     "stub": 0
   },
-  "implemented": 4074,
+  "implemented": 4077,
   "raw_syscall": 408,
   "glibc_call_through": 0,
   "stub": 0,
   "counts": {
-    "implemented": 4074,
+    "implemented": 4077,
     "raw_syscall": 408,
-    "wraps_host_libc": 254,
+    "wraps_host_libc": 256,
     "glibc_call_through": 0,
     "stub": 0
   },
-  "wraps_host_libc": 254
+  "wraps_host_libc": 256
 }
