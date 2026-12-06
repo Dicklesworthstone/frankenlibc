@@ -7,6 +7,7 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
 
 use frankenlibc_core::errno;
+use frankenlibc_core::locale::strfmon::{MonetaryError, MonetaryValue};
 use frankenlibc_core::resolv::NetworkEntry;
 use frankenlibc_core::socket as socket_core;
 use frankenlibc_core::stdio::{ValueArgKind, count_printf_args, positional_printf_arg_plan};
@@ -35287,8 +35288,64 @@ unsafe fn append_simple_c_locale_monetary(
     Some(end)
 }
 
+/// Consume an L-modified monetary argument without narrowing it to binary64.
+///
+/// # Safety
+///
+/// ap must address the live C variadic list, positioned at a long double. Rust's
+/// variadic list embeds the target ABI state, as in the printf argument walker.
+pub(crate) unsafe fn strfmon_pull_long_double(
+    ap: *mut c_void,
+) -> Result<MonetaryValue, MonetaryError> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SysV puts long doubles in 16-byte-aligned overflow slots.
+        // Only the first ten bytes are the initialized x87 payload; padding
+        // must not be read. Updating the live cursor preserves interleaved
+        // stack doubles while leaving the FP register cursor untouched.
+        unsafe {
+            let overflow = ap.cast::<u8>().add(8).cast::<*mut u8>();
+            let aligned = (((*overflow) as usize + 15) & !15) as *mut u8;
+            let mut bytes = [0_u8; 10];
+            core::ptr::copy_nonoverlapping(aligned, bytes.as_mut_ptr(), bytes.len());
+            *overflow = aligned.add(16);
+            Ok(MonetaryValue::Binary128(
+                frankenlibc_core::float128::x87_to_binary128(&bytes),
+            ))
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: AAPCS64 passes binary128 in one vector save slot, then in
+        // 16-byte-aligned stack slots. Ordinary doubles share both cursors.
+        unsafe {
+            let base = ap.cast::<u8>();
+            let stack = base.cast::<*mut u8>();
+            let vr_top = *base.add(16).cast::<*mut u8>();
+            let vr_offs = base.add(28).cast::<i32>();
+            let argument = if *vr_offs <= -16 {
+                let argument = vr_top.offset(*vr_offs as isize);
+                *vr_offs += 16;
+                argument
+            } else {
+                let argument = (((*stack) as usize + 15) & !15) as *mut u8;
+                *stack = argument.add(16);
+                argument
+            };
+            Ok(MonetaryValue::Binary128(
+                argument.cast::<u128>().read_unaligned(),
+            ))
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = ap;
+        Err(MonetaryError::InvalidFormat)
+    }
+}
+
 /// Shared backend for `strfmon`/`strfmon_l`/`__strfmon_l`: format `format`
-/// (pulling one `f64` per conversion from `pull`) into `s`/`maxsize` using the
+/// (pulling the argument type selected by each conversion) into `s`/`maxsize` using the
 /// active LC_MONETARY category. Returns the byte count written
 /// (excluding the NUL), or `-1` with `errno` set (`EINVAL` on a malformed
 /// format, `E2BIG` if the result does not fit).
@@ -35296,12 +35353,13 @@ unsafe fn append_simple_c_locale_monetary(
 /// # Safety
 ///
 /// `s` must be valid for `maxsize` bytes, `format` a valid C string, and `pull`
-/// must read exactly one `f64` variadic argument per call (one per conversion).
+/// must read one double for false or one long double for true, or return an
+/// error without consuming an unsupported argument type.
 pub(crate) unsafe fn strfmon_emit(
     s: *mut c_char,
     maxsize: usize,
     format: *const c_char,
-    mut pull: impl FnMut() -> f64,
+    mut pull: impl FnMut(bool) -> Result<MonetaryValue, MonetaryError>,
 ) -> isize {
     if s.is_null() || format.is_null() {
         unsafe { set_abi_errno(libc::EINVAL) };
@@ -35371,7 +35429,22 @@ pub(crate) unsafe fn strfmon_emit(
     // SAFETY: `format` is non-null and, per this function's contract, a valid
     // C string.
     if let Some(simple) = unsafe { simple_c_locale_monetary_format(format) } {
-        let value = pull();
+        let value = match pull(false) {
+            Ok(MonetaryValue::Double(value)) => value,
+            Ok(MonetaryValue::Binary128(_)) => {
+                unsafe { set_abi_errno(libc::EINVAL) };
+                return -1;
+            }
+            Err(error) => {
+                let error = match error {
+                    MonetaryError::InvalidFormat => libc::EINVAL,
+                    MonetaryError::BufferTooSmall => libc::E2BIG,
+                    MonetaryError::NoMemory => libc::ENOMEM,
+                };
+                unsafe { set_abi_errno(error) };
+                return -1;
+            }
+        };
         // SAFETY: `s` is non-null and writable for `maxsize` bytes per this
         // function's contract.
         let Some(len) =
@@ -35437,7 +35510,22 @@ pub(crate) unsafe fn strfmon_emit(
                         simple_c_locale_monetary_directive(bytes, i)
                             .expect("prevalidated simple strfmon directive")
                     };
-                    let value = pull();
+                    let value = match pull(false) {
+                        Ok(MonetaryValue::Double(value)) => value,
+                        Ok(MonetaryValue::Binary128(_)) => {
+                            unsafe { set_abi_errno(libc::EINVAL) };
+                            return -1;
+                        }
+                        Err(error) => {
+                            let error = match error {
+                                MonetaryError::InvalidFormat => libc::EINVAL,
+                                MonetaryError::BufferTooSmall => libc::E2BIG,
+                                MonetaryError::NoMemory => libc::ENOMEM,
+                            };
+                            unsafe { set_abi_errno(error) };
+                            return -1;
+                        }
+                    };
                     // SAFETY: `out` is writable for `maxsize` bytes per this
                     // function's contract; the helper bounds-checks `written`.
                     let Some(end) = (unsafe {
@@ -35510,7 +35598,17 @@ pub unsafe extern "C" fn strfmon(
     format: *const c_char,
     mut args: ...
 ) -> isize {
-    unsafe { strfmon_emit(s, maxsize, format, || args.next_arg::<f64>()) }
+    // SAFETY: each callback consumes this frame's live variadic list using the
+    // type selected by the parsed conversion.
+    unsafe {
+        strfmon_emit(s, maxsize, format, |long_double| {
+            if long_double {
+                strfmon_pull_long_double(core::ptr::from_mut(&mut args).cast())
+            } else {
+                Ok(args.next_arg::<f64>().into())
+            }
+        })
+    }
 }
 
 /// `strfmon_l` — monetary formatting scoped to the supplied locale object.
@@ -35523,7 +35621,14 @@ pub unsafe extern "C" fn strfmon_l(
     mut args: ...
 ) -> isize {
     crate::locale_abi::with_locale(locale, || unsafe {
-        strfmon_emit(s, maxsize, format, || args.next_arg::<f64>())
+        // SAFETY: the locale scope retains this frame and its variadic state.
+        strfmon_emit(s, maxsize, format, |long_double| {
+            if long_double {
+                strfmon_pull_long_double(core::ptr::from_mut(&mut args).cast())
+            } else {
+                Ok(args.next_arg::<f64>().into())
+            }
+        })
     })
 }
 

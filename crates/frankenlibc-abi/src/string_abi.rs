@@ -17131,7 +17131,15 @@ pub unsafe extern "C" fn __strfmon_l(
     mut args: ...
 ) -> isize {
     crate::locale_abi::with_locale(locale, || unsafe {
-        crate::unistd_abi::strfmon_emit(s, maxsize, format, || args.next_arg::<f64>())
+        crate::unistd_abi::strfmon_emit(s, maxsize, format, |long_double| {
+            if long_double {
+                // SAFETY: args is this frame's live, correctly positioned
+                // variadic list; the format determines the argument type.
+                crate::unistd_abi::strfmon_pull_long_double(core::ptr::from_mut(&mut args).cast())
+            } else {
+                Ok(args.next_arg::<f64>().into())
+            }
+        })
     })
 }
 
