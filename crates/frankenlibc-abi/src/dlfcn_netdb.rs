@@ -6,6 +6,19 @@
 use crate::{inet_abi as inet, resolv_abi as resolv, unistd_abi as unistd};
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
+    // Files-backed NSS plugins pass FILE objects and saved byte offsets to
+    // these helpers. Keep their private ABI in the same stream ownership
+    // domain as the stdio imports, including dynamically obtained pointers.
+    let private = match name {
+        "__nss_readline" => Some(unistd::__nss_readline as *const ()),
+        "__nss_parse_line_result" => Some(unistd::__nss_parse_line_result as *const ()),
+        _ => None,
+    };
+    if let Some(function) = private {
+        return version
+            .is_none_or(|version| version == "GLIBC_PRIVATE")
+            .then_some(function as usize as u64);
+    }
     let baseline = if cfg!(target_arch = "aarch64") {
         "GLIBC_2.17"
     } else {

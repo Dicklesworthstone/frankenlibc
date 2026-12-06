@@ -16119,14 +16119,16 @@ fn nss_typed_lookup2_helpers_return_minus_one_with_errnop_enoent() {
 }
 
 #[test]
-fn nss_parse_line_result_returns_zero_and_readline_returns_minus_one() {
+fn nss_line_helpers_validate_outputs_and_translate_parser_results() {
     use frankenlibc_abi::unistd_abi::{__nss_parse_line_result, __nss_readline};
     let mut buf = [0u8; 32];
     assert_eq!(
-        unsafe {
-            __nss_parse_line_result(std::ptr::null_mut(), buf.as_mut_ptr() as *mut c_char, 1)
-        },
+        unsafe { __nss_parse_line_result(std::ptr::null_mut(), 0, 1) },
         0
+    );
+    assert_eq!(
+        unsafe { __nss_parse_line_result(std::ptr::null_mut(), 0, 0) },
+        libc::EINVAL
     );
     let mut off: i64 = 0;
     assert_eq!(
@@ -16138,8 +16140,9 @@ fn nss_parse_line_result_returns_zero_and_readline_returns_minus_one() {
                 &mut off,
             )
         },
-        -1
+        libc::EINVAL
     );
+    assert_eq!(off, 0, "invalid FILE must not write the caller's offset");
 }
 
 // ---------------------------------------------------------------------------

@@ -14949,30 +14949,141 @@ pub unsafe extern "C" fn __nss_services_lookup2(
     -1
 }
 
-/// `__nss_parse_line_result(*fp, line, parser_result) -> int` —
-/// converts a parser_data result into an nss_status. Stub returns
-/// 0 (NSS_STATUS_NOTFOUND) so the caller treats the line as
-/// non-matching.
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __nss_parse_line_result(
-    _fp: *mut c_void,
-    _line: *mut c_char,
-    _parse_res: c_int,
-) -> c_int {
-    0
+/// Restore the physical record after a files parser or line buffer ran out
+/// of space. An unseekable stream cannot promise to retry the same record.
+unsafe fn nss_readline_rewind(stream: *mut c_void, offset: i64) -> c_int {
+    // SAFETY: callers supply the live FILE from which offset was obtained.
+    let error = if offset < 0
+        || unsafe { crate::stdio_abi::fseeko64(stream, offset, libc::SEEK_SET) } != 0
+    {
+        // SAFETY: the caller holds the live FILE's explicit stream lock.
+        // A failed rewind makes the consumed record unretryable, including
+        // on pipes, and must publish the sticky FILE error indicator.
+        unsafe { crate::stdio_abi::set_stream_error(stream) };
+        errno::ESPIPE
+    } else {
+        errno::ERANGE
+    };
+    // SAFETY: errno belongs to the calling thread.
+    unsafe { set_abi_errno(error) };
+    error
 }
 
-/// `__nss_readline(*fp, buf, len, *poffset) -> int` — read the
-/// next non-blank, non-comment line from `fp`. Stub returns -1
-/// (NSS_STATUS_TRYAGAIN) without setting *poffset.
+/// Translate the files parser's result into an errno-style return, not an
+/// `nss_status`: 1 accepts the record, 0 skips a malformed record, and -1
+/// requests a larger buffer after restoring the record's original offset.
+/// The second argument is an `off64_t`, as declared in GNU `nss_files.h`.
+///
+/// # Safety
+/// For a parser retry, the stream must be live and the caller must hold its
+/// explicit stream lock.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __nss_readline(
-    _fp: *mut c_void,
-    _buf: *mut c_char,
-    _len: usize,
-    _poffset: *mut i64,
+pub unsafe extern "C-unwind" fn __nss_parse_line_result(
+    stream: *mut c_void,
+    offset: i64,
+    parse_result: c_int,
 ) -> c_int {
-    -1
+    match parse_result {
+        1 => 0,
+        -1 if !stream.is_null() => unsafe { nss_readline_rewind(stream, offset) },
+        _ => {
+            // SAFETY: errno belongs to the calling thread. Invalid parser
+            // results do not dereference the stream or move its cursor.
+            unsafe { set_abi_errno(errno::EINVAL) };
+            errno::EINVAL
+        }
+    }
+}
+
+/// Read one complete files-provider record, skipping blank/comment lines and
+/// removing leading whitespace. Keep the newline and publish the physical
+/// line's starting offset so a subsequent parser can retry after `ERANGE`.
+///
+/// Like GNU's private helper, a buffer filled through its last NUL slot is
+/// insufficient even if the line ended there. It must be retried with space
+/// beyond the terminator; no partial record is accepted. Both native and
+/// foreign FILE objects use the existing stdio ownership dispatch.
+///
+/// # Safety
+/// The stream must be live and the caller must hold its explicit stream lock.
+/// The caller supplies writable storage for the buffer and original offset.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C-unwind" fn __nss_readline(
+    stream: *mut c_void,
+    buffer: *mut c_char,
+    length: usize,
+    offset: *mut i64,
+) -> c_int {
+    if stream.is_null() || buffer.is_null() || !tracked_object_fits(offset) {
+        // SAFETY: invalid outputs are rejected before any caller write.
+        unsafe { set_abi_errno(errno::EINVAL) };
+        return errno::EINVAL;
+    }
+    // SAFETY: the caller's aligned offset cell was admitted above.
+    unsafe { *offset = -1 };
+    let capacity = tracked_output_capacity(buffer, length).min(c_int::MAX as usize);
+    if capacity < 3 {
+        // No stream operation, including a tell, takes place for tiny buffers.
+        unsafe { set_abi_errno(errno::ERANGE) };
+        return errno::ERANGE;
+    }
+    let caller = core::intrinsics::return_address() as usize;
+    loop {
+        // SAFETY: this helper borrows a live FILE. A failed tell is retained
+        // as -1: pipes can supply records but cannot retry consumed input.
+        let original = unsafe { crate::stdio_abi::ftello64(stream) };
+        unsafe { *offset = original };
+        // fgets can read embedded NUL bytes, so strlen cannot detect a full
+        // read. A last-slot marker distinguishes all capacity-1-byte reads
+        // from shorter records without inspecting uninitialized buffer bytes.
+        unsafe { *buffer.add(capacity - 1) = 0xffu8 as c_char };
+        let line = unsafe {
+            crate::stdio_abi::fgets_unlocked_for_caller(buffer, capacity as c_int, stream, caller)
+        };
+        if line.is_null() {
+            // EOF is a missing record, not a successfully parsed empty line.
+            // Keep I/O failures distinct from the ERANGE buffer-retry
+            // protocol, while preserving other read errors such as EAGAIN.
+            let error = if unsafe { crate::stdio_abi::feof_unlocked(stream) } != 0 {
+                errno::ENOENT
+            } else {
+                let error = current_abi_errno();
+                if error == 0 {
+                    errno::EIO
+                } else if error == errno::ERANGE {
+                    errno::EINVAL
+                } else {
+                    error
+                }
+            };
+            unsafe { set_abi_errno(error) };
+            return error;
+        }
+        // SAFETY: the marker lies inside the admitted caller allocation.
+        if unsafe { *buffer.add(capacity - 1) } == 0 {
+            return unsafe { nss_readline_rewind(stream, original) };
+        }
+        let mut leading = 0;
+        // SAFETY: a successful fgets initialized a NUL-terminated prefix.
+        // Classify unsigned bytes in the caller's active character locale.
+        while unsafe { crate::ctype_abi::isspace(*buffer.add(leading) as u8 as c_int) } != 0 {
+            leading += 1;
+        }
+        let first = unsafe { *buffer.add(leading) as u8 };
+        if first == 0 || first == b'#' {
+            continue;
+        }
+        if leading != 0 {
+            let mut end = leading;
+            while unsafe { *buffer.add(end) } != 0 {
+                end += 1;
+            }
+            // SAFETY: both overlapping ranges lie in the initialized prefix;
+            // include the terminator and retain the rest of the scratch data.
+            unsafe { std::ptr::copy(buffer.add(leading), buffer, end - leading + 1) };
+        }
+        return 0;
+    }
 }
 
 // ---------------------------------------------------------------------------
