@@ -7,8 +7,8 @@
 //! caller before this runtime fallback; backend/mode policy is unchanged.
 
 use crate::{
-    glibc_internal_abi as internal, isoc_abi as isoc, stdio_abi as stdio, stdlib_abi as stdlib,
-    wchar_abi as wide,
+    glibc_internal_abi as internal, io_internal_abi as libio, isoc_abi as isoc, stdio_abi as stdio,
+    stdlib_abi as stdlib, wchar_abi as wide,
 };
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
@@ -17,6 +17,12 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     } else {
         "GLIBC_2.2.5"
     };
+    // `_IO_vfscanf` is a compat-only legacy export (`@GLIBC_2.2.5` / `@GLIBC_2.17`
+    // with no default `@@` entry): unversioned `dlsym` returns NULL.
+    if name == "_IO_vfscanf" {
+        return (version == Some(baseline))
+            .then_some(libio::_IO_vfscanf as *const () as usize as u64);
+    }
     let introduced = match name {
         // The existing frontend implements the post-2.22 contract, including
         // zero-sized streams. Do not alias the incompatible old fmemopen ABI.
@@ -218,6 +224,79 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "_IO_flockfile" => stdio::_IO_flockfile as *const (),
         "_IO_ftrylockfile" => stdio::_IO_ftrylockfile as *const (),
         "_IO_funlockfile" => stdio::_IO_funlockfile as *const (),
+        "_IO_padn" => stdio::_IO_padn as *const (),
+        "_IO_seekoff" => stdio::_IO_seekoff as *const (),
+        "_IO_seekpos" => stdio::_IO_seekpos as *const (),
+        "_IO_sgetn" => stdio::_IO_sgetn as *const (),
+        // Legacy/libio `_IO_*` entrypoints MUST stay in the same native FILE
+        // registry as `fopen`/`fclose`; never let a plugin mix host libio with
+        // FrankenLibC's `FILE *` handles.
+        "_IO_fopen" => libio::_IO_fopen as *const (),
+        "_IO_fclose" => libio::_IO_fclose as *const (),
+        "_IO_fread" => libio::_IO_fread as *const (),
+        "_IO_fwrite" => libio::_IO_fwrite as *const (),
+        "_IO_fflush" => libio::_IO_fflush as *const (),
+        "_IO_fgets" => libio::_IO_fgets as *const (),
+        "_IO_fputs" => libio::_IO_fputs as *const (),
+        "_IO_getc" => libio::_IO_getc as *const (),
+        "_IO_putc" => libio::_IO_putc as *const (),
+        "_IO_feof" => libio::_IO_feof as *const (),
+        "_IO_ferror" => libio::_IO_ferror as *const (),
+        "_IO_ftell" => libio::_IO_ftell as *const (),
+        "_IO_fgetpos" => libio::_IO_fgetpos as *const (),
+        "_IO_fgetpos64" => libio::_IO_fgetpos64 as *const (),
+        "_IO_fsetpos" => libio::_IO_fsetpos as *const (),
+        "_IO_fsetpos64" => libio::_IO_fsetpos64 as *const (),
+        "_IO_setbuffer" => libio::_IO_setbuffer as *const (),
+        "_IO_setvbuf" => libio::_IO_setvbuf as *const (),
+        "_IO_ungetc" => libio::_IO_ungetc as *const (),
+        "_IO_vfprintf" => libio::_IO_vfprintf as *const (),
+        "_IO_vsprintf" => libio::_IO_vsprintf as *const (),
+        "_IO_sprintf" => libio::_IO_sprintf as *const (),
+        "_IO_sscanf" => libio::_IO_sscanf as *const (),
+        "_IO_printf" => libio::_IO_printf as *const (),
+        "_IO_fprintf" => libio::_IO_fprintf as *const (),
+        "_IO_fdopen" => libio::_IO_fdopen as *const (),
+        "_IO_popen" => libio::_IO_popen as *const (),
+        "_IO_proc_open" => libio::_IO_proc_open as *const (),
+        "_IO_proc_close" => libio::_IO_proc_close as *const (),
+        "_IO_do_write" => libio::_IO_do_write as *const (),
+        "_IO_doallocbuf" => libio::_IO_doallocbuf as *const (),
+        "_IO_file_attach" => libio::_IO_file_attach as *const (),
+        "_IO_file_close" => libio::_IO_file_close as *const (),
+        "_IO_file_close_it" => libio::_IO_file_close_it as *const (),
+        "_IO_file_doallocate" => libio::_IO_file_doallocate as *const (),
+        "_IO_file_finish" => libio::_IO_file_finish as *const (),
+        "_IO_file_fopen" => libio::_IO_file_fopen as *const (),
+        "_IO_file_init" => libio::_IO_file_init as *const (),
+        "_IO_file_open" => libio::_IO_file_open as *const (),
+        "_IO_file_overflow" => libio::_IO_file_overflow as *const (),
+        "_IO_file_read" => libio::_IO_file_read as *const (),
+        "_IO_file_seek" => libio::_IO_file_seek as *const (),
+        "_IO_file_seekoff" => libio::_IO_file_seekoff as *const (),
+        "_IO_file_setbuf" => libio::_IO_file_setbuf as *const (),
+        "_IO_file_stat" => libio::_IO_file_stat as *const (),
+        "_IO_file_sync" => libio::_IO_file_sync as *const (),
+        "_IO_file_underflow" => libio::_IO_file_underflow as *const (),
+        "_IO_file_write" => libio::_IO_file_write as *const (),
+        "_IO_file_xsputn" => libio::_IO_file_xsputn as *const (),
+        "_IO_flush_all" => libio::_IO_flush_all as *const (),
+        "_IO_free_backup_area" => libio::_IO_free_backup_area as *const (),
+        "_IO_getline" => libio::_IO_getline as *const (),
+        "_IO_getline_info" => libio::_IO_getline_info as *const (),
+        "_IO_gets" => libio::_IO_gets as *const (),
+        "_IO_init" => libio::_IO_init as *const (),
+        "_IO_init_marker" => libio::_IO_init_marker as *const (),
+        "_IO_link_in" => libio::_IO_link_in as *const (),
+        "_IO_marker_delta" => libio::_IO_marker_delta as *const (),
+        "_IO_marker_difference" => libio::_IO_marker_difference as *const (),
+        "_IO_peekc_locked" => libio::_IO_peekc_locked as *const (),
+        "_IO_remove_marker" => libio::_IO_remove_marker as *const (),
+        "_IO_seekmark" => libio::_IO_seekmark as *const (),
+        "_IO_sputbackc" => libio::_IO_sputbackc as *const (),
+        "_IO_sungetc" => libio::_IO_sungetc as *const (),
+        "_IO_un_link" => libio::_IO_un_link as *const (),
+        "_IO_unsave_markers" => libio::_IO_unsave_markers as *const (),
         "__asprintf" => internal::__asprintf as *const (),
         // These are addresses of FILE* variables, not FILE* values or
         // function pointers. GCC's inline vprintf reads stdout directly.

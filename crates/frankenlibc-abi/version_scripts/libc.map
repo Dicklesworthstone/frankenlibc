@@ -267,6 +267,9 @@ GLIBC_2.2.5 {
         /* memory allocation */
         malloc;
         free;
+        free_sized;
+        free_aligned_sized;
+        memalignment;
         calloc;
         realloc;
         reallocf;
@@ -814,6 +817,7 @@ GLIBC_2.2.5 {
         __libc_valloc;
         __libc_pvalloc;
         __libc_reallocarray;
+        __libc_mallinfo;
         __libc_mallopt;
         __libc_fork;
         __libc_system;
@@ -1331,6 +1335,7 @@ GLIBC_2.2.5 {
 
         /* *at() family — directory-fd-relative operations */
         openat;
+        openat2;
         fstatat;
         unlinkat;
         renameat;
@@ -1465,6 +1470,7 @@ GLIBC_2.2.5 {
         mmap64;
         munmap;
         mprotect;
+        mseal;
         msync;
         madvise;
         mlock;
@@ -2392,6 +2398,7 @@ GLIBC_2.2.5 {
         __memcpy_chk;
         __memmove_chk;
         __memset_chk;
+        __memset_explicit_chk;
         __explicit_bzero_chk;
         __strcpy_chk;
         __strncpy_chk;
@@ -3563,6 +3570,7 @@ GLIBC_2.2.5 {
         tzname;
         uabs;
         uimaxabs;
+        umaxabs;
         ulabs;
         ulimit;
         ullabs;

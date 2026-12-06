@@ -644,7 +644,20 @@ unsafe fn standalone_main_query(request: c_int, result: *mut c_void) -> Outcome 
         }
         4 | 5 => {
             let context = search::SearchContext::process();
-            let dirs = search::SearchPaths::default().search_directories(&[], &context);
+            let origin_cstr = standalone_main_origin();
+            let origin_path = origin_cstr
+                .as_ref()
+                .map(|c| std::path::Path::new(std::ffi::OsStr::from_bytes(c.as_bytes())));
+            let (rpath, runpath, no_default) =
+                abi::standalone_main_search_metadata().unwrap_or((None, None, false));
+            let paths = search::SearchPaths::from_raw_dynamic(
+                rpath.as_deref(),
+                runpath.as_deref(),
+                no_default,
+                origin_path,
+                &context,
+            );
+            let dirs = paths.search_directories(&[], &context);
             unsafe { store_serinfo(request, result, &dirs) }
         }
         6 => {
@@ -690,11 +703,23 @@ unsafe fn standalone_startup_query(
         2 => unsafe { store(result, info.map_ptr as *mut c_void) }, // RTLD_DI_LINKMAP
         4 | 5 => {
             let context = search::SearchContext::process();
-            let dirs = search::SearchPaths::default().search_directories(&[], &context);
+            let origin_path = info
+                .origin
+                .as_deref()
+                .map(|bytes| std::path::Path::new(std::ffi::OsStr::from_bytes(bytes)));
+            let paths = search::SearchPaths::from_raw_dynamic(
+                info.rpath.as_deref(),
+                info.runpath.as_deref(),
+                info.no_default,
+                origin_path,
+                &context,
+            );
+            let dirs = paths.search_directories(&[], &context);
             unsafe { store_serinfo(request, result, &dirs) }
         }
         6 => {
-            let origin = CString::new(info.origin.as_bytes()).map_err(|_| ERR_QUERY)?;
+            let raw_origin = info.origin.as_deref().ok_or(ERR_QUERY)?;
+            let origin = CString::new(raw_origin).map_err(|_| ERR_QUERY)?;
             let bytes = origin.as_bytes_with_nul();
             if !output_fits(result, bytes.len()) {
                 return Err(ERR_OUTPUT);

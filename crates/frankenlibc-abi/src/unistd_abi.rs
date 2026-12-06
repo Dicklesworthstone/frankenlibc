@@ -31703,28 +31703,45 @@ pub unsafe extern "C-unwind" fn obstack_vprintf(
     // Use _obstack_newchunk if there isn't enough room.
     #[repr(C)]
     struct ObstackView {
-        chunk_size: usize,
+        chunk_size: i64,
         chunk: *mut c_void,
         object_base: *mut u8,
         next_free: *mut u8,
         chunk_limit: *mut u8,
         temp: isize,
-        alignment_mask: usize,
+        alignment_mask: i32,
         chunkfun: *mut c_void,
         freefun: *mut c_void,
         extra_arg: *mut c_void,
         flags: u32,
     }
     let h = obstack as *mut ObstackView;
-    let avail = unsafe { (*h).chunk_limit.offset_from((*h).next_free) as usize };
+    if unsafe { (*h).next_free.is_null() } {
+        unsafe { crate::malloc_abi::free(result_ptr as *mut c_void) };
+        return -1;
+    }
+    let avail = unsafe { ((*h).chunk_limit as usize).saturating_sub((*h).next_free as usize) };
     if data_len > avail {
+        let Ok(need) = c_int::try_from(data_len) else {
+            unsafe { crate::malloc_abi::free(result_ptr as *mut c_void) };
+            return -1;
+        };
         unsafe {
-            super::glibc_internal_abi::_obstack_newchunk(obstack, data_len);
+            (*h).flags &= !4; // clear stale alloc_failed before attempting growth
+            super::glibc_internal_abi::_obstack_newchunk(obstack, need);
+        }
+        let post_avail =
+            unsafe { ((*h).chunk_limit as usize).saturating_sub((*h).next_free as usize) };
+        if unsafe { (*h).flags & 4 != 0 || (*h).next_free.is_null() || post_avail < data_len } {
+            unsafe { crate::malloc_abi::free(result_ptr as *mut c_void) };
+            return -1;
         }
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(result_ptr as *const u8, (*h).next_free, data_len);
-        (*h).next_free = (*h).next_free.add(data_len);
+        if data_len > 0 {
+            std::ptr::copy_nonoverlapping(result_ptr as *const u8, (*h).next_free, data_len);
+            (*h).next_free = (*h).next_free.add(data_len);
+        }
         // RELEASE THROUGH THE ALLOCATOR THAT PRODUCED IT. `vasprintf` allocates
         // through the exported `malloc`, i.e. fl's segment heap, so the matching
         // release is the exported `free`. `raw_free` deliberately pairs with

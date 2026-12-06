@@ -3903,7 +3903,11 @@ fn getproto_cached_lookup_respects_protocols_backend_update() {
         let second = unsafe { &*(second_ptr as *const libc::protoent) };
         assert_eq!(second.p_proto, 223);
 
-        let alias = CString::new("REFRESHED-ALIAS").unwrap();
+        // GNU glibc matches protocol names and aliases byte-for-byte (case-sensitive).
+        let wrong_case = CString::new("REFRESHED-ALIAS").unwrap();
+        assert!(unsafe { resolv_abi::getprotobyname(wrong_case.as_ptr()) }.is_null());
+
+        let alias = CString::new("refreshed-alias").unwrap();
         let alias_ptr = unsafe { resolv_abi::getprotobyname(alias.as_ptr()) };
         assert!(!alias_ptr.is_null());
         let alias_entry = unsafe { &*(alias_ptr as *const libc::protoent) };
@@ -4340,10 +4344,11 @@ fn ns_makecanon_rejects_tracked_short_dst() {
 // libresolv ns_parse_ttl / ns_format_ttl / ns_datetosecs
 // ---------------------------------------------------------------------------
 
-fn parse_ttl(s: &str) -> Option<u32> {
+fn parse_ttl(s: &str) -> Option<libc::c_ulong> {
     use frankenlibc_abi::resolv_abi::ns_parse_ttl;
     let cstr = std::ffi::CString::new(s).unwrap();
-    let mut out: u32 = 0;
+    // Seed upper 32 bits with a non-zero sentinel to verify full 64-bit write.
+    let mut out: libc::c_ulong = 0xdead_beef_0000_0000u64 as libc::c_ulong;
     let rc = unsafe { ns_parse_ttl(cstr.as_ptr(), &mut out) };
     if rc == 0 { Some(out) } else { None }
 }
@@ -4359,6 +4364,7 @@ fn ns_parse_ttl_handles_units() {
     assert_eq!(parse_ttl("1W"), Some(604_800));
     assert_eq!(parse_ttl("1d2h3m4s"), Some(86_400 + 7_200 + 180 + 4));
     assert_eq!(parse_ttl("0"), Some(0));
+    assert_eq!(parse_ttl("00000000001"), Some(1));
 }
 
 #[test]
@@ -4369,10 +4375,15 @@ fn ns_parse_ttl_rejects_syntax_errors() {
     assert_eq!(parse_ttl("5Z"), None);
     // Non-digit non-unit character.
     assert_eq!(parse_ttl("12+34"), None);
-    // Empty string is permissive: returns 0 (matches BIND reference loop
-    // semantics — the parse loop terminates without consuming any input
-    // and the accumulator remains zero).
-    assert_eq!(parse_ttl(""), Some(0));
+    // Bare trailing digits after a unit (matches glibc libresolv).
+    assert_eq!(parse_ttl("1h30"), None);
+    // Empty string is rejected by glibc libresolv (`-1` with EINVAL, `*dst` untouched).
+    unsafe { *frankenlibc_abi::errno_abi::__errno_location() = 0 };
+    assert_eq!(parse_ttl(""), None);
+    assert_eq!(
+        unsafe { *frankenlibc_abi::errno_abi::__errno_location() },
+        libc::EINVAL
+    );
 }
 
 #[test]
@@ -4391,7 +4402,7 @@ fn ns_parse_ttl_rejects_overflow() {
 fn ns_parse_ttl_rejects_tracked_unterminated_input() {
     use frankenlibc_abi::resolv_abi::ns_parse_ttl;
     let src = malloc_unterminated(b"60S");
-    let mut out = 123u32;
+    let mut out: libc::c_ulong = 123;
 
     let rc = unsafe { ns_parse_ttl(src.as_ptr(), &mut out) };
     assert_eq!(rc, -1);
@@ -4431,10 +4442,14 @@ fn ns_format_ttl_round_trips_via_parse() {
     for &val in &[0u32, 1, 59, 60, 3_600, 86_400, 86_461, 604_800, 1_234_567] {
         let s = format_ttl(val, 64).expect("format should succeed");
         let cs = std::ffi::CString::new(s.clone()).unwrap();
-        let mut out: u32 = 0;
+        let mut out: libc::c_ulong = 0xdead_beef_0000_0000u64 as libc::c_ulong;
         let rc = unsafe { frankenlibc_abi::resolv_abi::ns_parse_ttl(cs.as_ptr(), &mut out) };
         assert_eq!(rc, 0, "parse failed for round-trip '{s}' from {val}");
-        assert_eq!(out, val, "round-trip mismatch via '{s}'");
+        assert_eq!(
+            out,
+            libc::c_ulong::from(val),
+            "round-trip mismatch via '{s}'"
+        );
     }
 }
 

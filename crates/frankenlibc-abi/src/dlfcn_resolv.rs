@@ -32,6 +32,24 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     } else {
         "GLIBC_2.5"
     };
+    let p_rcode_version = if cfg!(target_arch = "aarch64") {
+        baseline
+    } else {
+        "GLIBC_2.3.2"
+    };
+    // Compat-only legacy resolver symbols (`@GLIBC_2.2.5` / `@GLIBC_2.17`, no
+    // default `@@` entry): unversioned `dlsym` returns NULL.
+    match name {
+        "__p_secstodate" => {
+            return (version == Some(baseline))
+                .then_some(resolv::__p_secstodate as *const () as usize as u64);
+        }
+        "__dn_skipname" => {
+            return (version == Some(baseline))
+                .then_some(internal::__dn_skipname as *const () as usize as u64);
+        }
+        _ => {}
+    }
     // Dual-versioned DNS name helpers (`ns_name_*` moved from libresolv GLIBC_2.9
     // into libc GLIBC_2.34) and async DNS (`libanl` -> libc GLIBC_2.34).
     let dual = match name {
@@ -203,6 +221,28 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "__dn_count_labels" => (resolv::__dn_count_labels as *const (), baseline),
         "_getlong" => (resolv::_getlong as *const (), baseline),
         "_getshort" => (resolv::_getshort as *const (), baseline),
+        "__fp_query" => (resolv::__fp_query as *const (), baseline),
+        "__fp_nquery" => (resolv::__fp_nquery as *const (), baseline),
+        "__fp_resstat" => (resolv::__fp_resstat as *const (), baseline),
+        "__hostalias" => (resolv::__hostalias as *const (), baseline),
+        "__res_hostalias" => (resolv::__res_hostalias as *const (), baseline),
+        "__p_type" => (resolv::__p_type as *const (), baseline),
+        "__p_class" => (resolv::__p_class as *const (), baseline),
+        "__p_rcode" => (resolv::__p_rcode as *const (), p_rcode_version),
+        "__putlong" => (resolv::__putlong as *const (), baseline),
+        "__putshort" => (resolv::__putshort as *const (), baseline),
+        "__sym_ntop" => (resolv::__sym_ntop as *const (), baseline),
+        "__sym_ntos" => (resolv::__sym_ntos as *const (), baseline),
+        "__sym_ston" => (resolv::__sym_ston as *const (), baseline),
+        "__loc_aton" => (resolv::__loc_aton as *const (), baseline),
+        "__loc_ntoa" => (resolv::__loc_ntoa as *const (), baseline),
+        "__p_cdname" => (resolv::__p_cdname as *const (), baseline),
+        "__p_cdnname" => (resolv::__p_cdnname as *const (), baseline),
+        "__p_fqname" => (resolv::__p_fqname as *const (), baseline),
+        "__p_fqnname" => (resolv::__p_fqnname as *const (), baseline),
+        "__p_option" => (resolv::__p_option as *const (), baseline),
+        "__p_query" => (resolv::__p_query as *const (), baseline),
+        "__p_time" => (resolv::__p_time as *const (), baseline),
         _ => return None,
     };
     version

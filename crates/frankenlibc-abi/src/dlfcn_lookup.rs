@@ -201,7 +201,10 @@ pub(super) fn runtime_export(name: &str, version: Option<&str>) -> Option<Option
     } else {
         "GLIBC_2.2.5"
     };
-    if memory::address(name, None).is_some() || memory::address(name, Some(baseline)).is_some() {
+    if memory::address(name, None).is_some()
+        || memory::address(name, Some(baseline)).is_some()
+        || memory::address(name, Some("GLIBC_2.42")).is_some()
+    {
         return Some(None);
     }
     None

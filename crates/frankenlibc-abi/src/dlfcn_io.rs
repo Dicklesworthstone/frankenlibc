@@ -8,7 +8,8 @@
 use crate::{
     dirent_abi as dirs, err_abi as err, errno_abi as errno, glibc_internal_abi as internal,
     io_abi as io, poll_abi as poll, process_abi as process, resource_abi as resource,
-    search_abi as search, stdlib_abi as stdlib, termios_abi as termios, unistd_abi as unistd,
+    rpc_abi as rpc, search_abi as search, stdlib_abi as stdlib, termios_abi as termios,
+    unistd_abi as unistd,
 };
 
 #[path = "dlfcn_socket.rs"]
@@ -38,24 +39,26 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     // The newer *at and pipe2/dup3 interfaces predate AArch64's baseline,
     // but have their own compatibility versions on x86-64.
     let introduced = match name {
+        "__nanosleep" => "GLIBC_2.2.6",
         "sendfile64" | "futimes" | "lutimes" | "getxattr" | "lgetxattr" | "fgetxattr"
         | "setxattr" | "lsetxattr" | "fsetxattr" | "listxattr" | "llistxattr" | "flistxattr"
-        | "removexattr" | "lremovexattr" | "fremovexattr" => "GLIBC_2.3",
+        | "removexattr" | "lremovexattr" | "fremovexattr" | "readahead" => "GLIBC_2.3",
         "lchmod" => "GLIBC_2.3.2",
         "nftw" | "nftw64" | "semtimedop" | "gnu_dev_major" | "gnu_dev_minor"
-        | "gnu_dev_makedev" => "GLIBC_2.3.3",
+        | "gnu_dev_makedev" | "remap_file_pages" => "GLIBC_2.3.3",
         "sched_getaffinity" | "sched_setaffinity" => "GLIBC_2.3.4",
         "openat" | "openat64" | "faccessat" | "readlinkat" | "fdopendir" | "fchmodat"
         | "fchownat" | "mkdirat" | "unlinkat" | "renameat" | "linkat" | "symlinkat"
         | "mkfifoat" | "futimesat" | "inotify_init" | "inotify_add_watch" | "inotify_rm_watch"
         | "unshare" | "eaccess" | "__fxstatat" | "__fxstatat64" | "__xmknodat" => "GLIBC_2.4",
         "splice" | "tee" | "vmsplice" => "GLIBC_2.5",
-        "utimensat" | "futimens" | "sched_getcpu" | "__sched_cpucount" => "GLIBC_2.6",
+        "utimensat" | "futimens" | "sched_getcpu" | "__sched_cpucount" | "sync_file_range" => {
+            "GLIBC_2.6"
+        }
         "__sched_cpualloc" | "__sched_cpufree" | "eventfd_read" | "eventfd_write" => "GLIBC_2.7",
         "pipe2" | "dup3" | "inotify_init1" => "GLIBC_2.9",
-        "preadv" | "preadv64" | "pwritev" | "pwritev64" | "fallocate" | "fallocate64" => {
-            "GLIBC_2.10"
-        }
+        "preadv" | "preadv64" | "pwritev" | "pwritev64" | "fallocate" | "fallocate64"
+        | "__posix_getopt" => "GLIBC_2.10",
         "execvpe" => "GLIBC_2.11",
         "ntp_gettimex" => "GLIBC_2.12",
         "prlimit" | "prlimit64" | "fanotify_init" | "fanotify_mark" => "GLIBC_2.13",
@@ -159,6 +162,13 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
             | "posix_spawnattr_setcgroup_np"
     ) {
         "GLIBC_2.39"
+    } else if matches!(name, "sched_setattr" | "sched_getattr") {
+        "GLIBC_2.41"
+    } else if matches!(
+        name,
+        "cfgetibaud" | "cfgetobaud" | "cfsetbaud" | "cfsetibaud" | "cfsetobaud"
+    ) {
+        "GLIBC_2.42"
     } else if matches!(name, "openat2" | "mseal") {
         "GLIBC_2.43"
     } else if cfg!(target_arch = "aarch64") {
@@ -637,6 +647,50 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "__fxstatat" => unistd::__fxstatat as *const (),
         "__fxstatat64" => unistd::__fxstatat64 as *const (),
         "__xmknodat" => internal::__xmknodat as *const (),
+        // glibc 2.41/2.42 sched & numeric-baud termios, Linux I/O, and core `__`
+        // syscall/cancellation aliases sharing the same descriptor & errno state.
+        "sched_setattr" => unistd::sched_setattr as *const (),
+        "sched_getattr" => unistd::sched_getattr as *const (),
+        "cfgetibaud" => internal::cfgetibaud as *const (),
+        "cfgetobaud" => internal::cfgetobaud as *const (),
+        "cfsetbaud" => internal::cfsetbaud as *const (),
+        "cfsetibaud" => internal::cfsetibaud as *const (),
+        "cfsetobaud" => internal::cfsetobaud as *const (),
+        "readahead" => unistd::readahead as *const (),
+        "sync_file_range" => unistd::sync_file_range as *const (),
+        "remap_file_pages" => unistd::remap_file_pages as *const (),
+        "__open" => internal::__open as *const (),
+        "__open64" => internal::__open64 as *const (),
+        "__read" => internal::__read as *const (),
+        "__write" => internal::__write as *const (),
+        "__lseek" => internal::__lseek as *const (),
+        "__pread64" => internal::__pread64 as *const (),
+        "__pwrite64" => internal::__pwrite64 as *const (),
+        "__poll" => internal::__poll as *const (),
+        "__select" => internal::__select as *const (),
+        "__send" => internal::__send as *const (),
+        "__nanosleep" => internal::__nanosleep as *const (),
+        "__sigaction" => internal::__sigaction as *const (),
+        "__sigsuspend" => internal::__sigsuspend as *const (),
+        "__wait" => internal::__wait as *const (),
+        "__waitpid" => internal::__waitpid as *const (),
+        "__vfork" => internal::__vfork as *const (),
+        "__sbrk" => internal::__sbrk as *const (),
+        "__statfs" => internal::__statfs as *const (),
+        "__posix_getopt" => internal::__posix_getopt as *const (),
+        "tempnam" => unistd::tempnam as *const (),
+        "getpt" => unistd::getpt as *const (),
+        "getdate" => unistd::getdate as *const (),
+        "getdate_r" => unistd::getdate_r as *const (),
+        "fmtmsg" => unistd::fmtmsg as *const (),
+        "bindresvport" => rpc::bindresvport as *const (),
+        "ether_aton" => unistd::ether_aton as *const (),
+        "ether_aton_r" => unistd::ether_aton_r as *const (),
+        "ether_ntoa" => unistd::ether_ntoa as *const (),
+        "ether_ntoa_r" => unistd::ether_ntoa_r as *const (),
+        "ether_hostton" => unistd::ether_hostton as *const (),
+        "ether_ntohost" => unistd::ether_ntohost as *const (),
+        "ether_line" => unistd::ether_line as *const (),
         _ => return None,
     };
     Some(address as usize as u64)

@@ -3224,6 +3224,170 @@ fn wave36_glibc243_math_termios_compat_stdbit_and_globals_resolve() {
                 assert_eq!(err, 0);
                 assert_eq!(popcnt(0b1011_0101), 5);
             }
+
+            // 8. Wave-37: remaining 5 Ubuntu glibc 2.43 symbols, dual-ABI fromfp,
+            // compat-only uimaxabs/_LIB_VERSION/_IO_vfscanf/__p_secstodate/__dn_skipname,
+            // __rcmd_errstr 8B object, and newly wired allocator/libio/resolv/sched/termios.
+            {
+                let mut err = -1;
+                let expected_wave37: &[(&CStr, &CStr)] = &[
+                    (c"__memset_explicit_chk", c"GLIBC_2.43"),
+                    (c"free_sized", c"GLIBC_2.43"),
+                    (c"free_aligned_sized", c"GLIBC_2.43"),
+                    (c"memalignment", c"GLIBC_2.43"),
+                    (c"umaxabs", c"GLIBC_2.43"),
+                    (c"__libc_malloc", baseline),
+                    (c"__libc_free", baseline),
+                    (c"__libc_mallinfo", baseline),
+                    (c"__libc_freeres", baseline),
+                    (c"_IO_fopen", baseline),
+                    (c"_IO_fclose", baseline),
+                    (c"_IO_padn", baseline),
+                    (c"pthread_gettid_np", c"GLIBC_2.42"),
+                    (c"_pthread_cleanup_push", c"GLIBC_2.34"),
+                    (c"_pthread_cleanup_pop", baseline),
+                    (c"cfsetbaud", c"GLIBC_2.42"),
+                    (c"cfgetibaud", c"GLIBC_2.42"),
+                    (c"sched_getattr", c"GLIBC_2.41"),
+                    (c"sched_setattr", c"GLIBC_2.41"),
+                    (c"fsub", c"GLIBC_2.28"),
+                    (c"fdiv", c"GLIBC_2.28"),
+                    (c"ffma", c"GLIBC_2.35"),
+                    (c"fsqrt", c"GLIBC_2.35"),
+                    (c"__iseqsig", c"GLIBC_2.25"),
+                    (c"strtof64", c"GLIBC_2.27"),
+                    (c"strfromf64", c"GLIBC_2.27"),
+                    (c"login", c"GLIBC_2.34"),
+                    (c"sigblock", baseline),
+                    (c"__fp_query", baseline),
+                    (
+                        c"__p_rcode",
+                        if cfg!(target_arch = "aarch64") {
+                            c"GLIBC_2.17"
+                        } else {
+                            c"GLIBC_2.3.2"
+                        },
+                    ),
+                    (
+                        c"__nanosleep",
+                        if cfg!(target_arch = "aarch64") {
+                            c"GLIBC_2.17"
+                        } else {
+                            c"GLIBC_2.2.6"
+                        },
+                    ),
+                    (c"__rcmd_errstr", baseline),
+                    (c"__check_rhosts_file", baseline),
+                    (c"rexecoptions", baseline),
+                ];
+                for &(name, ver) in expected_wave37 {
+                    assert!(
+                        !unsafe { dynamic(name.as_ptr(), ver.as_ptr(), &mut err).is_null() },
+                        "{name:?}@{ver:?} must resolve"
+                    );
+                    assert_eq!(err, 0);
+                }
+                // Compat-only symbols must reject unversioned lookups and resolve at their compat version.
+                for &(name, compat_ver) in &[
+                    (c"uimaxabs", c"GLIBC_2.42"),
+                    (c"_LIB_VERSION", baseline),
+                    (c"_IO_vfscanf", baseline),
+                    (c"__p_secstodate", baseline),
+                    (c"__dn_skipname", baseline),
+                ] {
+                    assert!(
+                        unsafe { dynamic(name.as_ptr(), std::ptr::null(), &mut err).is_null() },
+                        "compat-only {name:?} must reject unversioned dlsym"
+                    );
+                    assert_eq!(err, 1);
+                    assert!(
+                        !unsafe { dynamic(name.as_ptr(), compat_ver.as_ptr(), &mut err).is_null() },
+                        "compat-only {name:?}@{compat_ver:?} must resolve"
+                    );
+                    assert_eq!(err, 0);
+                }
+                // Live execution of GLIBC 2.43 C23 entrypoints and dual-ABI fromfp.
+                unsafe {
+                    let umaxabs_fn: unsafe extern "C" fn(i64) -> u64 = std::mem::transmute(
+                        dynamic(c"umaxabs".as_ptr(), c"GLIBC_2.43".as_ptr(), &mut err),
+                    );
+                    assert_eq!(err, 0);
+                    assert_eq!(umaxabs_fn(i64::MIN), 1u64 << 63);
+                    assert_eq!(umaxabs_fn(-42), 42);
+
+                    let memalign_fn: unsafe extern "C" fn(*const c_void) -> usize =
+                        std::mem::transmute(dynamic(
+                            c"memalignment".as_ptr(),
+                            c"GLIBC_2.43".as_ptr(),
+                            &mut err,
+                        ));
+                    assert_eq!(err, 0);
+                    assert_eq!(memalign_fn(std::ptr::null()), 0);
+                    assert_eq!(memalign_fn(0x1000usize as *const c_void), 0x1000);
+                    assert_eq!(memalign_fn(0x1004usize as *const c_void), 4);
+
+                    let memset_chk: unsafe extern "C" fn(
+                        *mut c_void,
+                        c_int,
+                        usize,
+                        usize,
+                    ) -> *mut c_void = std::mem::transmute(dynamic(
+                        c"__memset_explicit_chk".as_ptr(),
+                        c"GLIBC_2.43".as_ptr(),
+                        &mut err,
+                    ));
+                    assert_eq!(err, 0);
+                    let mut buf = [0u8; 8];
+                    let ret = memset_chk(buf.as_mut_ptr().cast(), 0x5a, 6, buf.len());
+                    assert_eq!(ret, buf.as_mut_ptr().cast());
+                    assert_eq!(&buf, &[0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0, 0]);
+
+                    let free_sized_fn: unsafe extern "C" fn(*mut c_void, usize) =
+                        std::mem::transmute(dynamic(
+                            c"free_sized".as_ptr(),
+                            c"GLIBC_2.43".as_ptr(),
+                            &mut err,
+                        ));
+                    assert_eq!(err, 0);
+                    let free_aligned_fn: unsafe extern "C" fn(*mut c_void, usize, usize) =
+                        std::mem::transmute(dynamic(
+                            c"free_aligned_sized".as_ptr(),
+                            c"GLIBC_2.43".as_ptr(),
+                            &mut err,
+                        ));
+                    assert_eq!(err, 0);
+                    let p1 = frankenlibc_abi::malloc_abi::malloc(32);
+                    assert!(!p1.is_null());
+                    free_sized_fn(p1, 32);
+                    let p2 = frankenlibc_abi::malloc_abi::aligned_alloc(64, 128);
+                    assert!(!p2.is_null());
+                    free_aligned_fn(p2, 64, 128);
+
+                    // Dual-ABI fromfp: @GLIBC_2.25 returns i64, default/@@GLIBC_2.43 returns f64.
+                    let fromfp_def = dynamic(c"fromfp".as_ptr(), std::ptr::null(), &mut err);
+                    assert_eq!(err, 0);
+                    let fromfp_243 = dynamic(c"fromfp".as_ptr(), c"GLIBC_2.43".as_ptr(), &mut err);
+                    assert_eq!(err, 0);
+                    let fromfp_225 = dynamic(c"fromfp".as_ptr(), c"GLIBC_2.25".as_ptr(), &mut err);
+                    assert_eq!(err, 0);
+                    assert_eq!(fromfp_def, fromfp_243);
+                    assert_ne!(fromfp_243, fromfp_225);
+                    let f_243: unsafe extern "C" fn(f64, c_int, libc::c_uint) -> f64 =
+                        std::mem::transmute(fromfp_243);
+                    let f_225: unsafe extern "C" fn(f64, c_int, libc::c_uint) -> i64 =
+                        std::mem::transmute(fromfp_225);
+                    assert_eq!(f_243(3.0, 0, 8), 3.0);
+                    assert_eq!(f_225(3.0, 0, 8), 3);
+
+                    // `__rcmd_errstr` is an 8-byte STT_OBJECT pointer global.
+                    assert_eq!(
+                        std::mem::size_of_val(
+                            &*(&raw const frankenlibc_abi::glibc_internal_abi::__rcmd_errstr)
+                        ),
+                        std::mem::size_of::<*const libc::c_char>()
+                    );
+                }
+            }
             api.close(handle);
         },
     );

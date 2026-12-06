@@ -39,6 +39,19 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
             .is_none_or(|v| v == gshadow_version)
             .then_some(function as usize as u64);
     }
+    // libutil utmp/wtmp helpers merged into libc at GLIBC_2.34 while retaining
+    // baseline compat versions.
+    let libutil_merged = match name {
+        "login" => Some(unistd::login as *const ()),
+        "logout" => Some(unistd::logout as *const ()),
+        "logwtmp" => Some(unistd::logwtmp as *const ()),
+        _ => None,
+    };
+    if let Some(function) = libutil_merged {
+        return version
+            .is_none_or(|v| v == baseline || v == "GLIBC_2.34")
+            .then_some(function as usize as u64);
+    }
     if version.is_some_and(|version| version != baseline) {
         return None;
     }

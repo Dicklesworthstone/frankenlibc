@@ -284,6 +284,24 @@ impl SearchPaths {
         Some(paths)
     }
 
+    #[cfg(feature = "standalone")]
+    pub(super) fn from_raw_dynamic(
+        rpath: Option<&[u8]>,
+        runpath: Option<&[u8]>,
+        no_default: bool,
+        origin: Option<&Path>,
+        context: &SearchContext,
+    ) -> Self {
+        let origin = (!context.secure).then_some(origin).flatten();
+        Self {
+            rpath: rpath
+                .map(|raw| split_paths(raw, origin, false, &context.tokens))
+                .unwrap_or_default(),
+            runpath: runpath.map(|raw| split_paths(raw, origin, false, &context.tokens)),
+            no_default,
+        }
+    }
+
     pub(super) fn child_rpaths(&self, inherited: &[PathBuf]) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         if self.runpath.is_none() {

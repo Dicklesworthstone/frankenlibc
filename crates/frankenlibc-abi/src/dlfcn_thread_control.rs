@@ -172,6 +172,8 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "pthread_attr_getstackaddr" => entry!(pthread_attr_getstackaddr, "GLIBC_2.2.5", true),
         "pthread_attr_setstackaddr" => entry!(pthread_attr_setstackaddr, "GLIBC_2.2.5", true),
         "__pthread_key_create" => entry!(__pthread_key_create, "GLIBC_2.2.5", true),
+        "_pthread_cleanup_push" => entry!(internal::_pthread_cleanup_push, "GLIBC_2.2.5", true),
+        "_pthread_cleanup_pop" => entry!(internal::_pthread_cleanup_pop, "GLIBC_2.2.5", true),
         "__pthread_register_cancel" => entry!(__pthread_register_cancel, "GLIBC_2.3.3", true),
         "__pthread_unregister_cancel" => entry!(__pthread_unregister_cancel, "GLIBC_2.3.3", true),
         "__pthread_register_cancel_defer" => {

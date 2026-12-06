@@ -165,6 +165,23 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "strlcat" => Some((strings::strlcat as *const (), "GLIBC_2.38")),
         "wcslcpy" => Some((wide::wcslcpy as *const (), "GLIBC_2.38")),
         "wcslcat" => Some((wide::wcslcat as *const (), "GLIBC_2.38")),
+        // C23 / glibc 2.43 allocator, alignment, and unsigned-magnitude entrypoints.
+        "free_sized" => Some((allocation::free_sized as *const (), "GLIBC_2.43")),
+        "free_aligned_sized" => Some((allocation::free_aligned_sized as *const (), "GLIBC_2.43")),
+        "memalignment" => Some((internal::memalignment as *const (), "GLIBC_2.43")),
+        "umaxabs" => Some((internal::umaxabs as *const (), "GLIBC_2.43")),
+        // TS 18661-3 binary32/binary64/binary32x string conversions (GLIBC_2.27).
+        "strtof32" => Some((internal::strtof32 as *const (), "GLIBC_2.27")),
+        "strtof64" => Some((internal::strtof64 as *const (), "GLIBC_2.27")),
+        "strtof32x" => Some((internal::strtof32x as *const (), "GLIBC_2.27")),
+        "strfromf32" => Some((internal::strfromf32 as *const (), "GLIBC_2.27")),
+        "strfromf64" => Some((internal::strfromf64 as *const (), "GLIBC_2.27")),
+        "strfromf32x" => Some((internal::strfromf32x as *const (), "GLIBC_2.27")),
+        #[cfg(target_arch = "x86_64")]
+        "__x86_get_cpuid_feature_leaf" => Some((
+            internal::__x86_get_cpuid_feature_leaf as *const (),
+            "GLIBC_2.33",
+        )),
         // `glob`/`glob64` carry both GLIBC_2.27 (default) and baseline compat symbols.
         "glob" if version == Some(baseline) => Some((strings::glob as *const (), baseline)),
         "glob" => Some((strings::glob as *const (), "GLIBC_2.27")),
@@ -661,10 +678,15 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
             .then_some(function as usize as u64);
     }
     // Compat-only legacy symbols (glibc exports `@GLIBC_2.2.5` / `@GLIBC_2.17`
-    // without a default `@@` entry, so unversioned `dlsym` returns NULL).
+    // or `@GLIBC_2.42` without a default `@@` entry, so unversioned `dlsym`
+    // returns NULL).
     if name == "cfree" {
         return (version == Some(baseline))
             .then_some(allocation::cfree as *const () as usize as u64);
+    }
+    if name == "uimaxabs" {
+        return (version == Some("GLIBC_2.42"))
+            .then_some(internal::uimaxabs as *const () as usize as u64);
     }
     if version.is_some_and(|version| version != baseline) {
         return None;
@@ -685,6 +707,24 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "malloc_trim" => allocation::malloc_trim as *const (),
         "mallinfo" => allocation::mallinfo as *const (),
         "malloc_stats" => allocation::malloc_stats as *const (),
+        // Internal allocator aliases and heap-debugging hooks MUST share the
+        // same owned allocator domain as `malloc`/`free`.
+        "__libc_malloc" => internal::__libc_malloc as *const (),
+        "__libc_calloc" => internal::__libc_calloc as *const (),
+        "__libc_realloc" => internal::__libc_realloc as *const (),
+        "__libc_free" => internal::__libc_free as *const (),
+        "__libc_memalign" => internal::__libc_memalign as *const (),
+        "__libc_valloc" => internal::__libc_valloc as *const (),
+        "__libc_pvalloc" => internal::__libc_pvalloc as *const (),
+        "__libc_mallinfo" => internal::__libc_mallinfo as *const (),
+        "__libc_mallopt" => internal::__libc_mallopt as *const (),
+        "__libc_freeres" => allocation::__libc_freeres as *const (),
+        "mtrace" => unistd::mtrace as *const (),
+        "muntrace" => unistd::muntrace as *const (),
+        "mcheck" => unistd::mcheck as *const (),
+        "mcheck_pedantic" => unistd::mcheck_pedantic as *const (),
+        "mcheck_check_all" => unistd::mcheck_check_all as *const (),
+        "mprobe" => unistd::mprobe as *const (),
         // Native plugins share the ABI's VM policy, syscall and errno paths.
         // Taking the real function address also retains msync's unwind ABI.
         "getpagesize" => unistd::getpagesize as *const (),

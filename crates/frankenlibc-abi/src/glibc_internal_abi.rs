@@ -2382,16 +2382,20 @@ struct Obstack {
 
 const OBSTACK_FLAG_USE_EXTRA_ARG: u32 = 1;
 const OBSTACK_FLAG_MAYBE_EMPTY: u32 = 2;
+const OBSTACK_FLAG_ALLOC_FAILED: u32 = 4;
 const OBSTACK_CHUNK_OVERHEAD: usize = std::mem::size_of::<ObstackChunk>();
 const OBSTACK_DEFAULT_SIZE: usize = 4096 - OBSTACK_CHUNK_OVERHEAD;
-const OBSTACK_MAX_ALIGNMENT: usize = (i32::MAX as usize) + 1;
-const OBSTACK_MAX_CHUNK_SIZE: usize = i64::MAX as usize;
+const OBSTACK_MAX_ALIGNMENT: usize = 1usize << 30;
+const OBSTACK_MAX_CHUNK_SIZE: usize = i32::MAX as usize;
 
-fn obstack_normalized_alignment(alignment: SizeT) -> Option<usize> {
+fn obstack_normalized_alignment(alignment: c_int) -> Option<usize> {
+    if alignment < 0 {
+        return None;
+    }
     let align = if alignment == 0 {
         std::mem::size_of::<*mut c_void>()
     } else {
-        alignment.checked_next_power_of_two()?
+        (alignment as usize).checked_next_power_of_two()?
     };
     (align <= OBSTACK_MAX_ALIGNMENT).then_some(align)
 }
@@ -2406,11 +2410,14 @@ fn obstack_align_addr(addr: usize, align: usize) -> Option<usize> {
     Some(addr.checked_add(align.checked_sub(1)?)? & !(align - 1))
 }
 
-fn obstack_normalized_chunk_size(size: SizeT) -> Option<usize> {
+fn obstack_normalized_chunk_size(size: c_int) -> Option<usize> {
+    if size < 0 {
+        return None;
+    }
     let chunk_size = if size == 0 {
         OBSTACK_DEFAULT_SIZE
     } else {
-        size
+        size as usize
     };
     (chunk_size <= OBSTACK_MAX_CHUNK_SIZE).then_some(chunk_size)
 }
@@ -2443,14 +2450,13 @@ unsafe fn obstack_call_freefun(h: &Obstack, ptr: *mut u8) {
     }
 }
 
-// _obstack_begin: initialize obstack with malloc/free-style allocators
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _obstack_begin(
+unsafe fn obstack_begin_common(
     h: *mut c_void,
-    size: SizeT,
-    alignment: SizeT,
+    size: c_int,
+    alignment: c_int,
     chunkfun: *mut c_void,
     freefun: *mut c_void,
+    extra_arg: Option<*mut c_void>,
 ) -> c_int {
     if h.is_null() || chunkfun.is_null() || freefun.is_null() {
         return 0;
@@ -2471,13 +2477,18 @@ pub unsafe extern "C" fn _obstack_begin(
         (*h).alignment_mask = (align - 1) as i32;
         (*h).chunkfun = chunkfun;
         (*h).freefun = freefun;
-        (*h).extra_arg = std::ptr::null_mut();
-        (*h).flags = 0;
+        if let Some(arg) = extra_arg {
+            (*h).extra_arg = arg;
+            (*h).flags = OBSTACK_FLAG_USE_EXTRA_ARG;
+        } else {
+            (*h).extra_arg = std::ptr::null_mut();
+            (*h).flags = 0;
+        }
 
-        // Allocate first chunk
+        // Allocate first chunk (after `extra_arg` and `use_extra_arg` are set!).
         let raw = obstack_call_chunkfun(&*h, total);
         if raw.is_null() {
-            (*h).flags |= 4; // alloc_failed
+            (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
             return 0;
         }
         let chunk = raw as *mut ObstackChunk;
@@ -2488,13 +2499,13 @@ pub unsafe extern "C" fn _obstack_begin(
         // Align contents
         let Some(aligned_addr) = obstack_align_addr(contents as usize, align) else {
             obstack_call_freefun(&*h, raw);
-            (*h).flags |= 4; // alloc_failed
+            (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
             return 0;
         };
         let aligned = aligned_addr as *mut u8;
         if aligned >= (*chunk).limit {
             obstack_call_freefun(&*h, raw);
-            (*h).flags |= 4; // alloc_failed
+            (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
             return 0;
         }
         (*h).object_base = aligned;
@@ -2504,58 +2515,69 @@ pub unsafe extern "C" fn _obstack_begin(
     1 // success
 }
 
+// _obstack_begin: initialize obstack with malloc/free-style allocators
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn _obstack_begin(
+    h: *mut c_void,
+    size: c_int,
+    alignment: c_int,
+    chunkfun: *mut c_void,
+    freefun: *mut c_void,
+) -> c_int {
+    unsafe { obstack_begin_common(h, size, alignment, chunkfun, freefun, None) }
+}
+
 // _obstack_begin_1: like _obstack_begin but with extra_arg for chunkfun/freefun
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _obstack_begin_1(
     h: *mut c_void,
-    size: SizeT,
-    alignment: SizeT,
+    size: c_int,
+    alignment: c_int,
     chunkfun: *mut c_void,
     freefun: *mut c_void,
     arg: *mut c_void,
 ) -> c_int {
-    let result = unsafe { _obstack_begin(h, size, alignment, chunkfun, freefun) };
-    if result != 0 && !h.is_null() {
-        let h = h as *mut Obstack;
-        unsafe {
-            (*h).extra_arg = arg;
-            (*h).flags |= OBSTACK_FLAG_USE_EXTRA_ARG;
-        }
-    }
-    result
+    unsafe { obstack_begin_common(h, size, alignment, chunkfun, freefun, Some(arg)) }
 }
 
 // _obstack_newchunk: allocate a new chunk when current is full
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _obstack_newchunk(h: *mut c_void, length: SizeT) {
+pub unsafe extern "C" fn _obstack_newchunk(h: *mut c_void, length: c_int) {
     if h.is_null() {
         return;
     }
     let h = h as *mut Obstack;
+    let Ok(length) = usize::try_from(length) else {
+        unsafe { (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED };
+        return;
+    };
     unsafe {
         let Some(obj_size) = ((*h).next_free as usize).checked_sub((*h).object_base as usize)
         else {
-            (*h).flags |= 4; // alloc_failed
+            (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
             return;
         };
         let Some(needed_payload) = obj_size.checked_add(length) else {
-            (*h).flags |= 4; // alloc_failed
+            (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
             return;
         };
-        let new_size = if needed_payload > (*h).chunk_size as usize {
-            needed_payload
-        } else {
-            (*h).chunk_size as usize
+        let chunk_size = usize::try_from((*h).chunk_size).unwrap_or(0);
+        let new_size = needed_payload.max(chunk_size);
+        let Some(align) = usize::try_from((*h).alignment_mask)
+            .ok()
+            .and_then(|mask| mask.checked_add(1))
+        else {
+            (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
+            return;
         };
-        let align = ((*h).alignment_mask as usize) + 1;
         let Some(total) = obstack_chunk_total(new_size, align) else {
-            (*h).flags |= 4; // alloc_failed
+            (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
             return;
         };
 
         let raw = obstack_call_chunkfun(&*h, total);
         if raw.is_null() {
-            (*h).flags |= 4; // alloc_failed
+            (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
             return;
         }
         let new_chunk = raw as *mut ObstackChunk;
@@ -2565,18 +2587,18 @@ pub unsafe extern "C" fn _obstack_newchunk(h: *mut c_void, length: SizeT) {
         let contents = raw.add(OBSTACK_CHUNK_OVERHEAD);
         let Some(aligned_addr) = obstack_align_addr(contents as usize, align) else {
             obstack_call_freefun(&*h, raw);
-            (*h).flags |= 4; // alloc_failed
+            (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
             return;
         };
         let aligned = aligned_addr as *mut u8;
         let Some(aligned_end_addr) = aligned_addr.checked_add(obj_size) else {
             obstack_call_freefun(&*h, raw);
-            (*h).flags |= 4; // alloc_failed
+            (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
             return;
         };
         if aligned_end_addr > (*new_chunk).limit as usize {
             obstack_call_freefun(&*h, raw);
-            (*h).flags |= 4; // alloc_failed
+            (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
             return;
         }
 
@@ -2660,20 +2682,20 @@ pub unsafe extern "C" fn _obstack_allocated_p(h: *mut c_void, obj: *const c_void
 
 // _obstack_memory_used: total bytes in all chunks
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _obstack_memory_used(h: *mut c_void) -> SizeT {
+pub unsafe extern "C" fn _obstack_memory_used(h: *mut c_void) -> c_int {
     if h.is_null() {
         return 0;
     }
     let h = h as *const Obstack;
-    let mut total: SizeT = 0;
+    let mut total: usize = 0;
     unsafe {
         let mut chunk = (*h).chunk;
         while !chunk.is_null() {
-            total += (*chunk).limit as SizeT - chunk as SizeT;
+            total = total.saturating_add(((*chunk).limit as usize).saturating_sub(chunk as usize));
             chunk = (*chunk).prev;
         }
     }
-    total
+    total as c_int
 }
 
 // __obstack_printf_chk / __obstack_vprintf_chk: fortified printf to obstack.
@@ -4338,33 +4360,9 @@ pub unsafe extern "C-unwind" fn __pwrite64(
 ) -> SSizeT {
     unsafe { crate::io_abi::pwrite_cp(fd, buf, count, offset) }
 }
-// __rcmd_errstr: pointer to rcmd error string (thread-local for reentrancy)
-#[cfg(feature = "owned-tls-cache")]
-static RCMD_ERRSTR_OWNED_TLS: crate::owned_tls_cache::OwnedTlsCache<usize> =
-    crate::owned_tls_cache::OwnedTlsCache::new(zero_usize);
-
-#[cfg(not(feature = "owned-tls-cache"))]
-thread_local! {
-    static RCMD_ERRSTR: std::cell::Cell<*mut c_char> =
-        const { std::cell::Cell::new(std::ptr::null_mut()) };
-}
-
-#[inline]
-fn rcmd_errstr_ptr() -> *mut *mut c_char {
-    #[cfg(feature = "owned-tls-cache")]
-    {
-        RCMD_ERRSTR_OWNED_TLS.with(|slot| (slot as *mut usize).cast::<*mut c_char>())
-    }
-    #[cfg(not(feature = "owned-tls-cache"))]
-    {
-        RCMD_ERRSTR.with(|slot| slot.as_ptr())
-    }
-}
-
+// __rcmd_errstr: glibc exports this as an 8-byte data object (`extern const char *__rcmd_errstr;`).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __rcmd_errstr() -> *mut *mut c_char {
-    rcmd_errstr_ptr()
-}
+pub static mut __rcmd_errstr: *const c_char = std::ptr::null();
 // __read: glibc's exported `__read` is `read`, a cancellation point (the
 // non-cancelling variant is the GLIBC_PRIVATE `__read_nocancel`).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -4762,7 +4760,31 @@ pub unsafe extern "C" fn __strlcat_chk(
     if destlen != usize::MAX && size > destlen {
         unsafe { crate::fortify_abi::__chk_fail() }
     }
-    unsafe { crate::string_abi::strlcat(dest, src, size) }
+    if dest.is_null() || src.is_null() {
+        return unsafe { crate::string_abi::strlcat(dest, src, size) };
+    }
+    let (src_len, terminated) = unsafe {
+        crate::util::scan_c_string(src, crate::malloc_abi::known_remaining(src as usize))
+    };
+    if terminated {
+        return unsafe { crate::string_abi::strlcat(dest, src, size) };
+    }
+    let dst_bound = crate::malloc_abi::known_remaining(dest as usize).map_or(size, |r| r.min(size));
+    let dst_len = unsafe { crate::string_abi::strnlen(dest, dst_bound) };
+    if dst_len < dst_bound {
+        let copy_len = src_len.min(dst_bound - dst_len - 1);
+        unsafe {
+            if copy_len > 0 {
+                std::ptr::copy_nonoverlapping(
+                    src.cast::<u8>(),
+                    dest.cast::<u8>().add(dst_len),
+                    copy_len,
+                );
+            }
+            *dest.add(dst_len + copy_len) = 0;
+        }
+    }
+    dst_len.saturating_add(src_len)
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __strlcpy_chk(
@@ -4774,7 +4796,26 @@ pub unsafe extern "C" fn __strlcpy_chk(
     if destlen != usize::MAX && size > destlen {
         unsafe { crate::fortify_abi::__chk_fail() }
     }
-    unsafe { crate::string_abi::strlcpy(dest, src, size) }
+    if dest.is_null() || src.is_null() {
+        return unsafe { crate::string_abi::strlcpy(dest, src, size) };
+    }
+    let (src_len, terminated) = unsafe {
+        crate::util::scan_c_string(src, crate::malloc_abi::known_remaining(src as usize))
+    };
+    if terminated {
+        return unsafe { crate::string_abi::strlcpy(dest, src, size) };
+    }
+    let dst_bound = crate::malloc_abi::known_remaining(dest as usize).map_or(size, |r| r.min(size));
+    if dst_bound > 0 {
+        let copy_len = src_len.min(dst_bound - 1);
+        unsafe {
+            if copy_len > 0 {
+                std::ptr::copy_nonoverlapping(src.cast::<u8>(), dest.cast::<u8>(), copy_len);
+            }
+            *dest.add(copy_len) = 0;
+        }
+    }
+    src_len
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __wcpcpy_chk(
@@ -8440,6 +8481,21 @@ pub unsafe extern "C" fn uabs(j: c_int) -> c_uint {
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn uimaxabs(j: i64) -> u64 {
     j.unsigned_abs()
+}
+/// C23 `umaxabs(j)` — glibc 2.43 canonical name for unsigned `intmax_t` absolute value.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn umaxabs(j: i64) -> u64 {
+    j.unsigned_abs()
+}
+/// C23 `memalignment(p)` — return the largest power-of-two alignment of `p`, or `0` if null.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn memalignment(p: *const c_void) -> SizeT {
+    let addr = p as usize;
+    if addr == 0 {
+        0
+    } else {
+        1usize << addr.trailing_zeros()
+    }
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn ulabs(j: c_long) -> c_ulong {

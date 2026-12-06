@@ -295,7 +295,7 @@ pub(super) fn prepare(
 ) -> Option<Vec<Vec<Fixup>>> {
     let mut plans = Vec::new();
     for dso in pending.iter() {
-        let scope = binding::scope(resident, pending, root, dso, flags)?;
+        let scope = binding::split_scope(resident, pending, root, dso, flags)?;
         let mut fixups = Vec::new();
         for relocation in dso.object.rela_dyn.iter().chain(&dso.object.rela_plt) {
             let indirect = if relocation.reloc_type() == RelocationType::IRelative {

@@ -4284,17 +4284,21 @@ fn obstack_begin_rejects_unrepresentable_alignment_without_allocating() {
     let h = obstack_buf.as_mut_ptr() as *mut c_void;
     OBSTACK_CHUNK_ALLOC_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
 
-    let result = unsafe {
-        _obstack_begin(
-            h,
-            4096,
-            (i64::MAX as usize) + 1,
-            counting_obstack_chunkfun as *mut c_void,
-            counting_obstack_freefun as *mut c_void,
-        )
-    };
-
-    assert_eq!(result, 0, "unrepresentable alignment should fail closed");
+    for bad_align in [-1 as c_int, i32::MAX] {
+        let result = unsafe {
+            _obstack_begin(
+                h,
+                4096,
+                bad_align,
+                counting_obstack_chunkfun as *mut c_void,
+                counting_obstack_freefun as *mut c_void,
+            )
+        };
+        assert_eq!(
+            result, 0,
+            "unrepresentable alignment {bad_align} should fail closed"
+        );
+    }
     assert_eq!(
         OBSTACK_CHUNK_ALLOC_CALLS.load(std::sync::atomic::Ordering::SeqCst),
         0,
@@ -4311,18 +4315,62 @@ fn obstack_begin_rejects_oversized_chunk_without_allocating() {
     let result = unsafe {
         _obstack_begin(
             h,
-            usize::MAX,
+            -1,
             8,
             counting_obstack_chunkfun as *mut c_void,
             counting_obstack_freefun as *mut c_void,
         )
     };
 
-    assert_eq!(result, 0, "overflowing chunk size should fail closed");
+    assert_eq!(result, 0, "negative chunk size should fail closed");
     assert_eq!(
         OBSTACK_CHUNK_ALLOC_CALLS.load(std::sync::atomic::Ordering::SeqCst),
         0,
         "size validation should run before chunk allocation"
+    );
+}
+
+#[test]
+fn obstack_begin_1_passes_extra_arg_on_initial_chunk_and_free() {
+    static EXTRA_ALLOC_CTX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static EXTRA_FREE_CTX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    unsafe extern "C" fn chunk_with_arg(arg: *mut c_void, size: usize) -> *mut u8 {
+        EXTRA_ALLOC_CTX.store(arg as usize, std::sync::atomic::Ordering::SeqCst);
+        unsafe { malloc(size).cast::<u8>() }
+    }
+    unsafe extern "C" fn free_with_arg(arg: *mut c_void, ptr: *mut u8) {
+        EXTRA_FREE_CTX.store(arg as usize, std::sync::atomic::Ordering::SeqCst);
+        unsafe { free(ptr.cast()) };
+    }
+
+    let mut ctx_token: usize = 0x51a7_c0de;
+    let ctx_ptr = std::ptr::from_mut(&mut ctx_token).cast::<c_void>();
+    EXTRA_ALLOC_CTX.store(0, std::sync::atomic::Ordering::SeqCst);
+    EXTRA_FREE_CTX.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    let mut obstack_buf = [0u64; 16];
+    let h = obstack_buf.as_mut_ptr() as *mut c_void;
+    let ok = unsafe {
+        frankenlibc_abi::glibc_internal_abi::_obstack_begin_1(
+            h,
+            128,
+            8,
+            chunk_with_arg as *mut c_void,
+            free_with_arg as *mut c_void,
+            ctx_ptr,
+        )
+    };
+    assert_eq!(ok, 1, "_obstack_begin_1 should succeed");
+    assert_eq!(
+        EXTRA_ALLOC_CTX.load(std::sync::atomic::Ordering::SeqCst),
+        ctx_ptr as usize,
+        "_obstack_begin_1 must pass extra_arg to chunkfun during initial chunk allocation"
+    );
+    unsafe { _obstack_free(h, ptr::null_mut()) };
+    assert_eq!(
+        EXTRA_FREE_CTX.load(std::sync::atomic::Ordering::SeqCst),
+        ctx_ptr as usize,
+        "_obstack_free must pass extra_arg to freefun"
     );
 }
 

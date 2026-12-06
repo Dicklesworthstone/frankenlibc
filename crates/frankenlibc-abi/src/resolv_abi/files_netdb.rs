@@ -112,7 +112,9 @@ impl Index {
                 .max(len.saturating_add(1).saturating_add(table_bytes));
             let index = self.records.len();
             self.numbers.entry(number).or_default().push(index);
-            let aliases = text[parsed.aliases].split(space).filter(|alias| !alias.is_empty());
+            let aliases = text[parsed.aliases]
+                .split(space)
+                .filter(|alias| !alias.is_empty());
             for name in std::iter::once(&text[parsed.name]).chain(aliases) {
                 self.names.entry(name.to_vec()).or_default().push(index);
             }
@@ -156,7 +158,10 @@ impl Index {
                 (Key::Service(_, Some(wanted)), Some(range)) => wanted == &content[range.clone()],
                 _ => true,
             });
-        if !record.map_or(self.total, |r| r.prefix).fits(buf as usize, capacity) {
+        if !record
+            .map_or(self.total, |r| r.prefix)
+            .fits(buf as usize, capacity)
+        {
             return Answer::BufferTooSmall;
         }
         // GNU public files dispatch clears a prior provider's error on either
@@ -177,7 +182,13 @@ impl Index {
                 Key::Protocol(_) => crate::unistd_abi::_nss_files_parse_protoent,
             };
             let mut error = 0;
-            match parse(buf.add(record.leading), out, buf.cast(), capacity, &mut error) {
+            match parse(
+                buf.add(record.leading),
+                out,
+                buf.cast(),
+                capacity,
+                &mut error,
+            ) {
                 1 => {
                     crate::errno_abi::set_abi_errno(0);
                     Answer::Found(())

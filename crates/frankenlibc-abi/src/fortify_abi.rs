@@ -230,6 +230,20 @@ pub unsafe extern "C" fn __memset_chk(
     unsafe { crate::string_abi::memset(dest, c, len) }
 }
 
+/// C23 fortified `memset_explicit` (`_FORTIFY_SOURCE=3` on glibc 2.43+).
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn __memset_explicit_chk(
+    dest: *mut c_void,
+    c: c_int,
+    len: usize,
+    destlen: usize,
+) -> *mut c_void {
+    if destlen != usize::MAX && len > destlen {
+        unsafe { __chk_fail() }
+    }
+    unsafe { crate::string_abi::memset_explicit(dest, c, len) }
+}
+
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __explicit_bzero_chk(dest: *mut c_void, len: usize, destlen: usize) {
     if destlen != usize::MAX && len > destlen {

@@ -70,6 +70,7 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "__fread_chk" => checked::__fread_chk as *const (),
         "__fread_unlocked_chk" => checked::__fread_unlocked_chk as *const (),
         "__explicit_bzero_chk" => checked::__explicit_bzero_chk as *const (),
+        "__memset_explicit_chk" => checked::__memset_explicit_chk as *const (),
         "__wcscpy_chk" => checked::__wcscpy_chk as *const (),
         "__wcsncpy_chk" => checked::__wcsncpy_chk as *const (),
         "__wcscat_chk" => checked::__wcscat_chk as *const (),
@@ -105,6 +106,7 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     };
     let introduced = match name {
         "__fortify_fail" => "GLIBC_PRIVATE",
+        "__memset_explicit_chk" => "GLIBC_2.43",
         "__inet_ntop_chk" | "__inet_pton_chk" => "GLIBC_2.42",
         "__strlcpy_chk" | "__strlcat_chk" | "__wcslcpy_chk" | "__wcslcat_chk" => "GLIBC_2.38",
         "__explicit_bzero_chk" => "GLIBC_2.25",
@@ -179,7 +181,7 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     let supported = if cfg!(target_arch = "aarch64")
         && !matches!(
             introduced,
-            "GLIBC_2.25" | "GLIBC_2.38" | "GLIBC_2.42" | "GLIBC_PRIVATE"
+            "GLIBC_2.25" | "GLIBC_2.38" | "GLIBC_2.42" | "GLIBC_2.43" | "GLIBC_PRIVATE"
         ) {
         "GLIBC_2.17"
     } else {

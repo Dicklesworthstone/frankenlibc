@@ -3393,7 +3393,8 @@ fn native_dns_resolve(
         })
 }
 
-enum ReverseHostAnswer<'a> {    Name(&'a [u8]),
+enum ReverseHostAnswer<'a> {
+    Name(&'a [u8]),
     Files(frankenlibc_core::resolv::HostsMatch<'a>),
     Module(&'a crate::nss_module::HostEntry),
 }
@@ -5761,13 +5762,13 @@ fn populate_tls_reverse_hostent<'a>(
         storage.addr_list.clear();
         storage.addr_list.push(addr.cast());
         storage.addr_list.push(ptr::null_mut());
-            storage.hostent = libc::hostent {
-                h_name: storage.name.as_mut_ptr(),
-                h_aliases: storage.aliases.as_mut_ptr(),
-                h_addrtype: family,
-                h_length: width,
-                h_addr_list: storage.addr_list.as_mut_ptr(),
-            };
+        storage.hostent = libc::hostent {
+            h_name: storage.name.as_mut_ptr(),
+            h_aliases: storage.aliases.as_mut_ptr(),
+            h_addrtype: family,
+            h_length: width,
+            h_addr_list: storage.addr_list.as_mut_ptr(),
+        };
         (&mut storage.hostent as *mut libc::hostent).cast::<c_void>()
     })
 }
@@ -5961,7 +5962,15 @@ pub(crate) unsafe fn gethostbyaddr_r_impl(
     let written = match lookup_reverse_host(address, files_only, |answer| {
         // SAFETY: caller-provided output buffers; the writer checks their bounds.
         unsafe {
-            answer.write_reentrant(address, ReentrantHostOutput {record: result_buf, buffer: buf, capacity: buflen, result})
+            answer.write_reentrant(
+                address,
+                ReentrantHostOutput {
+                    record: result_buf,
+                    buffer: buf,
+                    capacity: buflen,
+                    result,
+                },
+            )
         }
     }) {
         Ok(written) => written,
@@ -6043,8 +6052,12 @@ pub unsafe extern "C" fn gethostbyaddr(
         // borrowed hosts backend. No returned pointer refers to stack storage.
         unsafe {
             match answer {
-                ReverseHostAnswer::Name(name) => populate_tls_reverse_hostent(name, std::iter::empty(), address),
-                ReverseHostAnswer::Files(entry) => populate_tls_reverse_hostent(entry.canonical_name(), entry.aliases(), address),
+                ReverseHostAnswer::Name(name) => {
+                    populate_tls_reverse_hostent(name, std::iter::empty(), address)
+                }
+                ReverseHostAnswer::Files(entry) => {
+                    populate_tls_reverse_hostent(entry.canonical_name(), entry.aliases(), address)
+                }
                 ReverseHostAnswer::Module(entry) => populate_tls_module_hostent(entry, address),
             }
         }
@@ -6835,17 +6848,25 @@ pub unsafe extern "C" fn ns_makecanon(
 /// # Safety
 ///
 /// `src` must be a NUL-terminated C string. `dst`, when non-NULL,
-/// must point to writable `u32` storage.
+/// must point to writable `libc::c_ulong` storage.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn ns_parse_ttl(src: *const c_char, dst: *mut u32) -> c_int {
-    let Some(bytes) = (unsafe { required_cstr_bytes(src) }) else {
-        return -1;
+pub unsafe extern "C" fn ns_parse_ttl(src: *const c_char, dst: *mut libc::c_ulong) -> c_int {
+    let fail = || -> c_int {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        -1
     };
+    let Some(bytes) = (unsafe { required_cstr_bytes(src) }) else {
+        return fail();
+    };
+    if bytes.is_empty() {
+        return fail();
+    }
     let mut total: u32 = 0;
     let mut i = 0;
+    let mut seen_unit = false;
     while i < bytes.len() {
         let mut tmp: u32 = 0;
-        let mut digits = 0;
+        let mut digits = 0usize;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             // overflow check on the per-component accumulator
             let next = tmp
@@ -6853,20 +6874,23 @@ pub unsafe extern "C" fn ns_parse_ttl(src: *const c_char, dst: *mut u32) -> c_in
                 .and_then(|n| n.checked_add((bytes[i] - b'0') as u32));
             tmp = match next {
                 Some(v) => v,
-                None => return -1,
+                None => return fail(),
             };
             digits += 1;
-            if digits > 10 {
-                return -1;
-            }
             i += 1;
         }
         if digits == 0 {
-            return -1;
+            return fail();
         }
         let mul: u32 = if i >= bytes.len() {
-            1 // missing trailing unit = seconds
+            // Once any unit suffix has been used (e.g. "1h30"), BIND/glibc
+            // libresolv requires every subsequent component to carry a unit.
+            if seen_unit {
+                return fail();
+            }
+            1 // plain integer string = seconds
         } else {
+            seen_unit = true;
             match bytes[i] {
                 b'w' | b'W' => {
                     i += 1;
@@ -6888,21 +6912,21 @@ pub unsafe extern "C" fn ns_parse_ttl(src: *const c_char, dst: *mut u32) -> c_in
                     i += 1;
                     1
                 }
-                _ => return -1,
+                _ => return fail(),
             }
         };
         let component = match tmp.checked_mul(mul) {
             Some(v) => v,
-            None => return -1,
+            None => return fail(),
         };
         total = match total.checked_add(component) {
             Some(v) => v,
-            None => return -1,
+            None => return fail(),
         };
     }
     if !dst.is_null() {
-        // SAFETY: caller-supplied writable slot.
-        unsafe { *dst = total };
+        // SAFETY: caller-supplied writable `unsigned long` slot (8 bytes on LP64).
+        unsafe { *dst = total as libc::c_ulong };
     }
     0
 }

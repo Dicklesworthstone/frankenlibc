@@ -6,10 +6,216 @@
 //! aliases of this float/double surface and are deliberately not advertised.
 
 use crate::{
-    fenv_abi as environment, glibc_internal_abi as internal, math_abi as math, unistd_abi as unistd,
+    fenv_abi as environment, glibc_internal_abi as internal, legacy_math_abi as legacy_math,
+    math_abi as math, unistd_abi as unistd,
 };
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(debug_assertions),
+    not(test),
+    not(feature = "standalone")
+))]
+use crate::fromfp_abi as c23_fromfp;
+
+#[cfg(not(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(debug_assertions),
+    not(test),
+    not(feature = "standalone")
+)))]
+mod c23_fromfp {
+    use frankenlibc_core::math::fromfp::{Format, Rounded, round_to_width};
+
+    const FE_INVALID: std::ffi::c_int = 0x01;
+    #[cfg(target_arch = "aarch64")]
+    const FE_INEXACT: std::ffi::c_int = 0x10;
+    #[cfg(not(target_arch = "aarch64"))]
+    const FE_INEXACT: std::ffi::c_int = 0x20;
+
+    fn finish(result: Rounded, signal_inexact: bool) -> u128 {
+        if result.invalid {
+            // SAFETY: scalar fenv/errno entry points.
+            unsafe {
+                crate::fenv_abi::feraiseexcept(FE_INVALID);
+                crate::errno_abi::set_abi_errno(libc::EDOM);
+            }
+        } else if signal_inexact && result.inexact {
+            // SAFETY: scalar fenv entry point.
+            unsafe { crate::fenv_abi::feraiseexcept(FE_INEXACT) };
+        }
+        result.bits
+    }
+
+    macro_rules! floating {
+        ($name:ident, $ty:ty, $bits:ty, $format:ident, $unsigned:expr, $inexact:expr) => {
+            pub extern "C" fn $name(x: $ty, direction: i32, width: u32) -> $ty {
+                let rounded = round_to_width(
+                    x.to_bits() as u128,
+                    Format::$format,
+                    direction,
+                    width,
+                    $unsigned,
+                );
+                <$ty>::from_bits(finish(rounded, $inexact) as $bits)
+            }
+        };
+    }
+    macro_rules! family {
+        ($ty:ty, $bits:ty, $format:ident, $s:ident, $sx:ident, $u:ident, $ux:ident) => {
+            floating!($s, $ty, $bits, $format, false, false);
+            floating!($sx, $ty, $bits, $format, false, true);
+            floating!($u, $ty, $bits, $format, true, false);
+            floating!($ux, $ty, $bits, $format, true, true);
+        };
+    }
+    family!(f64, u64, Binary64, fromfp, fromfpx, ufromfp, ufromfpx);
+    family!(f32, u32, Binary32, fromfpf, fromfpxf, ufromfpf, ufromfpxf);
+    family!(
+        f32,
+        u32,
+        Binary32,
+        fromfpf32,
+        fromfpxf32,
+        ufromfpf32,
+        ufromfpxf32
+    );
+    family!(
+        f64,
+        u64,
+        Binary64,
+        fromfpf64,
+        fromfpxf64,
+        ufromfpf64,
+        ufromfpxf64
+    );
+    family!(
+        f64,
+        u64,
+        Binary64,
+        fromfpf32x,
+        fromfpxf32x,
+        ufromfpf32x,
+        ufromfpxf32x
+    );
+}
+
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
+    // Dual-ABI C23 `fromfp*` family: legacy `@GLIBC_2.25`/`@GLIBC_2.27` returns
+    // `intmax_t`/`uintmax_t` in GPRs, whereas default `@@GLIBC_2.43` (and
+    // unversioned `dlsym`) returns the floating-point type in XMM/V0.
+    let fromfp_dual: Option<(*const (), *const (), &'static str)> = match name {
+        "fromfp" => Some((
+            c23_fromfp::fromfp as *const (),
+            legacy_math::fromfp as *const (),
+            "GLIBC_2.25",
+        )),
+        "fromfpf" => Some((
+            c23_fromfp::fromfpf as *const (),
+            legacy_math::fromfpf as *const (),
+            "GLIBC_2.25",
+        )),
+        "fromfpx" => Some((
+            c23_fromfp::fromfpx as *const (),
+            legacy_math::fromfpx as *const (),
+            "GLIBC_2.25",
+        )),
+        "fromfpxf" => Some((
+            c23_fromfp::fromfpxf as *const (),
+            legacy_math::fromfpxf as *const (),
+            "GLIBC_2.25",
+        )),
+        "ufromfp" => Some((
+            c23_fromfp::ufromfp as *const (),
+            legacy_math::ufromfp as *const (),
+            "GLIBC_2.25",
+        )),
+        "ufromfpf" => Some((
+            c23_fromfp::ufromfpf as *const (),
+            legacy_math::ufromfpf as *const (),
+            "GLIBC_2.25",
+        )),
+        "ufromfpx" => Some((
+            c23_fromfp::ufromfpx as *const (),
+            legacy_math::ufromfpx as *const (),
+            "GLIBC_2.25",
+        )),
+        "ufromfpxf" => Some((
+            c23_fromfp::ufromfpxf as *const (),
+            legacy_math::ufromfpxf as *const (),
+            "GLIBC_2.25",
+        )),
+        "fromfpf32" => Some((
+            c23_fromfp::fromfpf32 as *const (),
+            legacy_math::fromfpf32 as *const (),
+            "GLIBC_2.27",
+        )),
+        "fromfpxf32" => Some((
+            c23_fromfp::fromfpxf32 as *const (),
+            legacy_math::fromfpxf32 as *const (),
+            "GLIBC_2.27",
+        )),
+        "ufromfpf32" => Some((
+            c23_fromfp::ufromfpf32 as *const (),
+            legacy_math::ufromfpf32 as *const (),
+            "GLIBC_2.27",
+        )),
+        "ufromfpxf32" => Some((
+            c23_fromfp::ufromfpxf32 as *const (),
+            legacy_math::ufromfpxf32 as *const (),
+            "GLIBC_2.27",
+        )),
+        "fromfpf64" => Some((
+            c23_fromfp::fromfpf64 as *const (),
+            legacy_math::fromfpf64 as *const (),
+            "GLIBC_2.27",
+        )),
+        "fromfpxf64" => Some((
+            c23_fromfp::fromfpxf64 as *const (),
+            legacy_math::fromfpxf64 as *const (),
+            "GLIBC_2.27",
+        )),
+        "ufromfpf64" => Some((
+            c23_fromfp::ufromfpf64 as *const (),
+            legacy_math::ufromfpf64 as *const (),
+            "GLIBC_2.27",
+        )),
+        "ufromfpxf64" => Some((
+            c23_fromfp::ufromfpxf64 as *const (),
+            legacy_math::ufromfpxf64 as *const (),
+            "GLIBC_2.27",
+        )),
+        "fromfpf32x" => Some((
+            c23_fromfp::fromfpf32x as *const (),
+            legacy_math::fromfpf32x as *const (),
+            "GLIBC_2.27",
+        )),
+        "fromfpxf32x" => Some((
+            c23_fromfp::fromfpxf32x as *const (),
+            legacy_math::fromfpxf32x as *const (),
+            "GLIBC_2.27",
+        )),
+        "ufromfpf32x" => Some((
+            c23_fromfp::ufromfpf32x as *const (),
+            legacy_math::ufromfpf32x as *const (),
+            "GLIBC_2.27",
+        )),
+        "ufromfpxf32x" => Some((
+            c23_fromfp::ufromfpxf32x as *const (),
+            legacy_math::ufromfpxf32x as *const (),
+            "GLIBC_2.27",
+        )),
+        _ => None,
+    };
+    if let Some((c23_fn, legacy_fn, legacy_ver)) = fromfp_dual {
+        return match version {
+            None | Some("GLIBC_2.43") => Some(c23_fn as usize as u64),
+            Some(v) if v == legacy_ver => Some(legacy_fn as usize as u64),
+            _ => None,
+        };
+    }
     let baseline = if cfg!(target_arch = "aarch64") {
         "GLIBC_2.17"
     } else {
@@ -42,10 +248,9 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         }
         "canonicalize" | "canonicalizef" | "fmaxmag" | "fmaxmagf" | "fminmag" | "fminmagf"
         | "getpayload" | "getpayloadf" | "llogb" | "llogbf" | "roundeven" | "roundevenf"
-        | "setpayload" | "setpayloadf" | "setpayloadsig" | "setpayloadsigf" | "__iseqsigf" => {
-            version.is_none_or(|v| v == "GLIBC_2.25")
-        }
-        "fadd" => version.is_none_or(|v| v == "GLIBC_2.28"),
+        | "setpayload" | "setpayloadf" | "setpayloadsig" | "setpayloadsigf" | "__iseqsig"
+        | "__iseqsigf" => version.is_none_or(|v| v == "GLIBC_2.25"),
+        "fadd" | "fsub" | "fdiv" => version.is_none_or(|v| v == "GLIBC_2.28"),
         // GLIBC_2.31 switched totalorder* to take pointers (C23/TS 18661-1).
         // Never alias GLIBC_2.25's incompatible by-value ABI to this signature.
         "totalorder" | "totalorderf" | "totalordermag" | "totalordermagf" => {
@@ -54,7 +259,9 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "fmaximum" | "fmaximumf" | "fmaximum_mag" | "fmaximum_magf" | "fmaximum_num"
         | "fmaximum_numf" | "fmaximum_mag_num" | "fmaximum_mag_numf" | "fminimum" | "fminimumf"
         | "fminimum_mag" | "fminimum_magf" | "fminimum_num" | "fminimum_numf"
-        | "fminimum_mag_num" | "fminimum_mag_numf" => version.is_none_or(|v| v == "GLIBC_2.35"),
+        | "fminimum_mag_num" | "fminimum_mag_numf" | "ffma" | "fsqrt" => {
+            version.is_none_or(|v| v == "GLIBC_2.35")
+        }
         "exp2m1" | "exp2m1f" | "exp10m1" | "exp10m1f" | "log2p1" | "log2p1f" | "log10p1"
         | "log10p1f" | "logp1" | "logp1f" => version.is_none_or(|v| v == "GLIBC_2.40"),
         "acospi" | "acospif" | "asinpi" | "asinpif" | "atanpi" | "atanpif" | "atan2pi"
@@ -296,8 +503,13 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "setpayloadf" => math::setpayloadf as *const (),
         "setpayloadsig" => math::setpayloadsig as *const (),
         "setpayloadsigf" => math::setpayloadsigf as *const (),
+        "__iseqsig" => math::__iseqsig as *const (),
         "__iseqsigf" => math::__iseqsigf as *const (),
         "fadd" => math::fadd as *const (),
+        "fsub" => math::fsub as *const (),
+        "fdiv" => math::fdiv as *const (),
+        "ffma" => math::ffma as *const (),
+        "fsqrt" => math::fsqrt as *const (),
         "totalorder" => math::totalorder as *const (),
         "totalorderf" => math::totalorderf as *const (),
         "totalordermag" => math::totalordermag as *const (),

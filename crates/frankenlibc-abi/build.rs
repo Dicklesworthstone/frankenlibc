@@ -1139,6 +1139,8 @@ fn main() {
     for symbol in [
         "malloc",
         "free",
+        "free_sized",
+        "free_aligned_sized",
         "calloc",
         "realloc",
         "reallocarray",

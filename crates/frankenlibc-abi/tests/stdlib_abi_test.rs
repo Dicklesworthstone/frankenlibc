@@ -10922,6 +10922,41 @@ fn wave35_random_r_never_touches_state_minus_one_and_preserves_type0_fields() {
         );
         frankenlibc_abi::malloc_abi::free(exact.cast());
 
+        // flush_old_generator one-past-end guard: if `state` points one-past-end
+        // of a tracked heap buffer (`known_remaining(state) == Some(0)`),
+        // `state.sub(1)` lies INSIDE that heap buffer and MUST NOT be overwritten!
+        let guard_alloc = frankenlibc_abi::malloc_abi::malloc(16).cast::<i32>();
+        assert!(!guard_alloc.is_null());
+        for i in 0..4 {
+            guard_alloc.add(i).write(0x55aa_1234_u32 as i32);
+        }
+        let one_past = guard_alloc.add(4);
+        let mut rd_one_past = GlibcRandomData {
+            fptr: one_past,
+            rptr: one_past,
+            state: one_past,
+            rand_type: 0,
+            rand_deg: 0,
+            rand_sep: 0,
+            end_ptr: one_past,
+        };
+        let mut fresh_buf2 = [0 as libc::c_char; 128];
+        assert_eq!(
+            frankenlibc_abi::stdlib_abi::initstate_r(
+                123,
+                fresh_buf2.as_mut_ptr(),
+                fresh_buf2.len(),
+                (&raw mut rd_one_past).cast(),
+            ),
+            0
+        );
+        assert_eq!(
+            guard_alloc.add(3).read(),
+            0x55aa_1234_u32 as i32,
+            "flush_old_generator must not clobber state[-1] when state is one-past-end"
+        );
+        frankenlibc_abi::malloc_abi::free(guard_alloc.cast());
+
         assert_eq!(libc::munmap(map, page * 2), 0);
     }
 }

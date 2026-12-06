@@ -51,6 +51,65 @@ pub(super) fn symbolic(bytes: &[u8], object: &LoadedObject) -> Option<bool> {
     Some(symbolic)
 }
 
+pub(super) struct SplitScope<'a> {
+    pub(super) before_process: Vec<&'a NativeDso>,
+    pub(super) after_process: Vec<&'a NativeDso>,
+}
+
+pub(super) fn split_scope<'a>(
+    resident: &'a [NativeDso],
+    pending: &'a [NativeDso],
+    root: usize,
+    requester: &'a NativeDso,
+    flags: c_int,
+) -> Option<SplitScope<'a>> {
+    let local = lookup_order(resident, pending, root);
+    let global = super::global_scope_order(resident);
+    let mut before_ids = Vec::new();
+    let mut after_ids = Vec::new();
+    if requester.symbolic {
+        before_ids.push(requester.id);
+    }
+    if flags & RTLD_DEEPBIND != 0 {
+        for id in local {
+            if !before_ids.contains(&id) {
+                before_ids.push(id);
+            }
+        }
+        for id in global {
+            if !before_ids.contains(&id) && !after_ids.contains(&id) {
+                after_ids.push(id);
+            }
+        }
+    } else {
+        for id in global.into_iter().chain(local) {
+            if !before_ids.contains(&id) && !after_ids.contains(&id) {
+                after_ids.push(id);
+            }
+        }
+    }
+    let mut before_process = Vec::with_capacity(before_ids.len());
+    for id in before_ids {
+        let dso = super::find(resident, pending, id)?;
+        if dso.retiring {
+            return None;
+        }
+        before_process.push(dso);
+    }
+    let mut after_process = Vec::with_capacity(after_ids.len());
+    for id in after_ids {
+        let dso = super::find(resident, pending, id)?;
+        if dso.retiring {
+            return None;
+        }
+        after_process.push(dso);
+    }
+    Some(SplitScope {
+        before_process,
+        after_process,
+    })
+}
+
 pub(super) fn scope<'a>(
     resident: &'a [NativeDso],
     pending: &'a [NativeDso],
@@ -58,30 +117,9 @@ pub(super) fn scope<'a>(
     requester: &'a NativeDso,
     flags: c_int,
 ) -> Option<Vec<&'a NativeDso>> {
-    let local = lookup_order(resident, pending, root);
-    let global = super::global_scope_order(resident);
-    let mut ids = Vec::new();
-    if requester.symbolic {
-        ids.push(requester.id);
-    }
-    if flags & RTLD_DEEPBIND != 0 {
-        ids.extend(local);
-        ids.extend(global);
-    } else {
-        ids.extend(global);
-        ids.extend(local);
-    }
-    let mut result = Vec::new();
-    for id in ids {
-        if !result.iter().any(|dso: &&NativeDso| dso.id == id) {
-            let dso = super::find(resident, pending, id)?;
-            if dso.retiring {
-                return None;
-            }
-            result.push(dso);
-        }
-    }
-    Some(result)
+    let mut split = split_scope(resident, pending, root, requester, flags)?;
+    split.before_process.extend(split.after_process);
+    Some(split.before_process)
 }
 
 pub(super) struct Definition {
@@ -106,10 +144,53 @@ fn own_definition(dso: &NativeDso, index: usize) -> Option<Definition> {
     })
 }
 
+fn lookup_in_providers(
+    dso: &NativeDso,
+    index: usize,
+    name: &str,
+    version: Option<&str>,
+    providers: &[&NativeDso],
+    exclude_self: bool,
+    reject_ifunc: bool,
+    unique: &unique::Transaction,
+) -> Option<Result<Definition, ()>> {
+    for provider in providers {
+        if exclude_self && provider.id == dso.id {
+            continue;
+        }
+        if let Some(found) = provider.versions.lookup(
+            &provider.object,
+            name,
+            version,
+            dso.versions.relocation(index),
+        ) {
+            if !found.is_defined() || matches!(found.st_other & 3, 1 | 2) {
+                continue;
+            }
+            if found.is_tls() || (reject_ifunc && found.is_ifunc()) {
+                return Some(Err(()));
+            }
+            let Some(selected) = unique.select(provider, found) else {
+                return Some(Err(()));
+            };
+            let Some(address) = selected.address() else {
+                return Some(Err(()));
+            };
+            return Some(Ok(Definition {
+                address,
+                size: Some(selected.symbol.st_size),
+                provider: Some(selected.provider),
+                indirect: !reject_ifunc && selected.symbol.is_ifunc(),
+            }));
+        }
+    }
+    None
+}
+
 pub(super) fn select(
     dso: &NativeDso,
     index: usize,
-    scope: &[&NativeDso],
+    scope: &SplitScope<'_>,
     unique: &unique::Transaction,
 ) -> Option<Definition> {
     let symbol = dso.object.dynsym.get(index)?;
@@ -158,27 +239,49 @@ pub(super) fn select(
             indirect: false,
         });
     }
-    for provider in scope {
-        if let Some(found) = provider.versions.lookup(
-            &provider.object,
-            name,
-            version,
-            dso.versions.relocation(index),
-        ) {
-            if !found.is_defined() || matches!(found.st_other & 3, 1 | 2) {
-                continue;
-            }
-            if found.is_tls() {
-                return None;
-            }
-            let selected = unique.select(provider, found)?;
-            return Some(Definition {
-                address: selected.address()?,
-                size: Some(selected.symbol.st_size),
-                provider: Some(selected.provider),
-                indirect: selected.symbol.is_ifunc(),
-            });
-        }
+    if let Some(found) = lookup_in_providers(
+        dso,
+        index,
+        name,
+        version,
+        &scope.before_process,
+        false,
+        false,
+        unique,
+    ) {
+        return found.ok();
+    }
+    // In standalone mode, non-DEEPBIND/non-SYMBOLIC relocations search the
+    // main executable (`-rdynamic`) and startup DSOs (excluding libc/host
+    // runtime) BEFORE `after_process` (loaded native plugins), matching ELF
+    // global preemption order.
+    #[cfg(feature = "standalone")]
+    if version.is_none_or(|v| !v.starts_with("GLIBC_"))
+        && let Some((address, st_size)) =
+            super::super::standalone_process_lookup_non_libc_symbol_versioned_with_size(
+                name.as_bytes(),
+                version.map(str::as_bytes),
+                false,
+            )
+    {
+        return Some(Definition {
+            address: address as usize as u64,
+            size: Some(st_size),
+            provider: None,
+            indirect: false,
+        });
+    }
+    if let Some(found) = lookup_in_providers(
+        dso,
+        index,
+        name,
+        version,
+        &scope.after_process,
+        false,
+        false,
+        unique,
+    ) {
+        return found.ok();
     }
     if let Some(address) = super::lookup::bound_resolver_address(dso, name, version) {
         return address
@@ -259,27 +362,8 @@ pub(super) fn select(
             indirect: false,
         });
     }
-    // Standalone fallback: resolve main-executable (`-rdynamic`) and already-mapped
-    // startup DSO symbols (excluding host runtime libraries) with real ELF
-    // `DT_VERSYM`/`DT_VERDEF` checking so ordinary `gcc -shared` plugins can call
-    // host-program callbacks and startup dependencies without version bypasses.
-    #[cfg(feature = "standalone")]
-    if version.is_none_or(|v| !v.starts_with("GLIBC_"))
-        && !matches!(super::lookup::runtime_export(name, version), Some(None))
-        && let Some((address, st_size)) =
-            super::super::standalone_process_lookup_non_libc_symbol_versioned_with_size(
-                name.as_bytes(),
-                version.map(str::as_bytes),
-                false,
-            )
-    {
-        return Some(Definition {
-            address: address as usize as u64,
-            size: Some(st_size),
-            provider: None,
-            indirect: false,
-        });
-    }
+    // Standalone startup non-libc lookup already ran between `before_process`
+    // and `after_process` above in ELF preemption order.
     symbol.is_weak().then_some(Definition {
         address: 0,
         size: Some(0),
@@ -694,6 +778,30 @@ pub(super) fn runtime_data_export_checked(
             },
             baseline,
         ),
+        "__rcmd_errstr" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__rcmd_errstr) as usize as u64,
+            core::mem::size_of::<*const c_char>() as u64,
+            baseline,
+        ),
+        "__check_rhosts_file" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__check_rhosts_file) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            baseline,
+        ),
+        "rexecoptions" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::rexecoptions) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            baseline,
+        ),
+        // `_LIB_VERSION` is a compat-only libm data global (`@GLIBC_2.2.5` /
+        // `@GLIBC_2.17` with no default `@@` entry): unversioned lookups return
+        // `Some(None)` so they do not escape to host lookup or claim a default.
+        "_LIB_VERSION" => {
+            return Some((version == Some(baseline)).then_some((
+                core::ptr::addr_of!(crate::math_abi::_LIB_VERSION) as usize as u64,
+                core::mem::size_of::<c_int>() as u64,
+            )));
+        }
         _ => return None,
     };
     Some(
@@ -712,7 +820,7 @@ pub(super) fn runtime_data_export_checked(
 fn select_copy_source(
     dso: &NativeDso,
     index: usize,
-    scope: &[&NativeDso],
+    scope: &SplitScope<'_>,
     unique: &unique::Transaction,
 ) -> Option<Definition> {
     let symbol = dso.object.dynsym.get(index)?;
@@ -721,42 +829,20 @@ fn select_copy_source(
     }
     let name = dso.object.symbol_name(symbol)?;
     let version = dso.versions.name(index);
-    for provider in scope {
-        if provider.id == dso.id {
-            continue;
-        }
-        if let Some(found) = provider.versions.lookup(
-            &provider.object,
-            name,
-            version,
-            dso.versions.relocation(index),
-        ) {
-            if !found.is_defined() || matches!(found.st_other & 3, 1 | 2) {
-                continue;
-            }
-            if found.is_tls() || found.is_ifunc() {
-                return None;
-            }
-            let selected = unique.select(provider, found)?;
-            return Some(Definition {
-                address: selected.address()?,
-                size: Some(selected.symbol.st_size),
-                provider: Some(selected.provider),
-                indirect: false,
-            });
-        }
-    }
-    if let Some(Some((address, size))) = runtime_data_export_checked(name, version) {
-        return Some(Definition {
-            address,
-            size: Some(size),
-            provider: None,
-            indirect: false,
-        });
+    if let Some(found) = lookup_in_providers(
+        dso,
+        index,
+        name,
+        version,
+        &scope.before_process,
+        true,
+        true,
+        unique,
+    ) {
+        return found.ok();
     }
     #[cfg(feature = "standalone")]
     if version.is_none_or(|v| !v.starts_with("GLIBC_"))
-        && !matches!(super::lookup::runtime_export(name, version), Some(None))
         && let Some((address, st_size)) =
             super::super::standalone_process_lookup_non_libc_symbol_versioned_with_size(
                 name.as_bytes(),
@@ -767,6 +853,26 @@ fn select_copy_source(
         return Some(Definition {
             address: address as usize as u64,
             size: Some(st_size),
+            provider: None,
+            indirect: false,
+        });
+    }
+    if let Some(found) = lookup_in_providers(
+        dso,
+        index,
+        name,
+        version,
+        &scope.after_process,
+        true,
+        true,
+        unique,
+    ) {
+        return found.ok();
+    }
+    if let Some(Some((address, size))) = runtime_data_export_checked(name, version) {
+        return Some(Definition {
+            address,
+            size: Some(size),
             provider: None,
             indirect: false,
         });
@@ -827,7 +933,7 @@ pub(super) fn prepare(
 ) -> Option<Vec<Plan>> {
     let mut plans = Vec::new();
     for dso in pending.iter() {
-        let scope = scope(resident, pending, root, dso, flags)?;
+        let scope = split_scope(resident, pending, root, dso, flags)?;
         let mut plan = Plan {
             writes: Vec::new(),
             copies: Vec::new(),

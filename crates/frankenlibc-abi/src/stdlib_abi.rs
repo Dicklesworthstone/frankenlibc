@@ -7869,16 +7869,20 @@ unsafe fn flush_old_generator(rd: &FlRandomData) {
         && (state_ptr as usize) >= core::mem::size_of::<i32>()
     {
         let statebuf = state_ptr.wrapping_sub(1);
-        // When `state_ptr` lies inside a tracked heap allocation, require
-        // `statebuf` (`state_ptr - 1`) to belong to the exact same allocation
-        // (`remaining(statebuf) == remaining(state_ptr) + 4`) so a `malloc`'d
-        // state array without a leading encoding word never overwrites 4 bytes
-        // of allocator metadata or an adjacent slab slot.
+        let state_words = (st.deg.max(1) as usize).min(RANDOM_R_MAX_WORDS - 1);
+        let state_bytes = state_words * core::mem::size_of::<i32>();
+        let total_bytes = state_bytes + core::mem::size_of::<i32>();
+        // Require the entire `[statebuf, state_ptr + state_bytes)` range to belong
+        // to the same valid allocation so a one-past-end pointer (`Some(0)` in
+        // hardened mode) or adjacent freed slab slot (`None` in strict mode) can
+        // never overwrite the last 4 bytes of a preceding live heap allocation.
         let safe_to_flush = match known_remaining(state_ptr as usize) {
             Some(rem) => {
-                known_remaining(statebuf as usize) == rem.checked_add(core::mem::size_of::<i32>())
+                rem >= state_bytes
+                    && known_remaining(statebuf as usize)
+                        == rem.checked_add(core::mem::size_of::<i32>())
             }
-            None => tracked_region_fits(statebuf.cast_const().cast(), core::mem::size_of::<i32>()),
+            None => tracked_region_fits(statebuf.cast_const().cast(), total_bytes),
         };
         if safe_to_flush {
             let mut w0 = [0i32; 1];

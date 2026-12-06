@@ -11756,6 +11756,26 @@ pub unsafe extern "C" fn cfree(ptr: *mut c_void) {
     unsafe { free(ptr) }
 }
 
+/// C23 `free_sized(ptr, size)` — deallocate memory previously allocated with `size`.
+///
+/// # Safety
+///
+/// Same as `free`; `ptr` may be null.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn free_sized(ptr: *mut c_void, _size: usize) {
+    unsafe { free(ptr) }
+}
+
+/// C23 `free_aligned_sized(ptr, alignment, size)` — deallocate aligned memory.
+///
+/// # Safety
+///
+/// Same as `free`; `ptr` may be null.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn free_aligned_sized(ptr: *mut c_void, _alignment: usize, _size: usize) {
+    unsafe { free(ptr) }
+}
+
 // ---------------------------------------------------------------------------
 // mallopt
 // ---------------------------------------------------------------------------
