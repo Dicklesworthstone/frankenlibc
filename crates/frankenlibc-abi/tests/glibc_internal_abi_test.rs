@@ -8702,6 +8702,7 @@ fn wave38_obstack_default_16b_align_geometric_growth_and_oom_handler() {
     assert_eq!(ALLOCS.load(Ordering::SeqCst), FREES.load(Ordering::SeqCst));
 
     // 3. Default `obstack_alloc_failed_handler` is non-NULL, and OOM invokes it.
+    static OBSTACK_HANDLER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static OOM_CALLS: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "C" fn custom_oom() {
         OOM_CALLS.fetch_add(1, Ordering::SeqCst);
@@ -8709,11 +8710,23 @@ fn wave38_obstack_default_16b_align_geometric_growth_and_oom_handler() {
     unsafe extern "C" fn fail_alloc(_sz: usize) -> *mut u8 {
         ptr::null_mut()
     }
+    let _guard = OBSTACK_HANDLER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct HandlerRestore(*mut c_void);
+    impl Drop for HandlerRestore {
+        fn drop(&mut self) {
+            unsafe {
+                std::ptr::write(&raw mut obstack_alloc_failed_handler, self.0);
+            }
+        }
+    }
     let prev = unsafe { std::ptr::read(&raw const obstack_alloc_failed_handler) };
     assert!(
         !prev.is_null(),
         "default obstack_alloc_failed_handler must be initialized"
     );
+    let _restore = HandlerRestore(prev);
     OOM_CALLS.store(0, Ordering::SeqCst);
     unsafe {
         std::ptr::write(
@@ -8722,9 +8735,7 @@ fn wave38_obstack_default_16b_align_geometric_growth_and_oom_handler() {
         );
     }
     let rc = unsafe { _obstack_begin(h, 64, 0, fail_alloc as *mut c_void, free as *mut c_void) };
-    unsafe {
-        std::ptr::write(&raw mut obstack_alloc_failed_handler, prev);
-    }
+    drop(_restore);
     assert_eq!(rc, 0);
     assert_eq!(
         OOM_CALLS.load(Ordering::SeqCst),
@@ -8750,7 +8761,12 @@ fn wave38_elf_object_types_and_sizes_match_glibc() {
         assert!(!b.is_null() && !lo.is_null() && !hi.is_null() && !b32.is_null());
         assert_eq!(*lo.offset(b'A' as isize), b'a' as c_int);
         assert_eq!(*hi.offset(b'a' as isize), b'A' as c_int);
-        assert_eq!(*b.offset(b'0' as isize) as u32, *b32.offset(b'0' as isize));
+        let expected_b32 = if cfg!(target_endian = "little") {
+            (*b.offset(b'0' as isize) as u32) << 16
+        } else {
+            *b.offset(b'0' as isize) as u32
+        };
+        assert_eq!(*b32.offset(b'0' as isize), expected_b32);
         assert_eq!(
             std::ptr::read(&raw const __ctype32_tolower),
             std::ptr::read(&raw const __ctype_tolower)

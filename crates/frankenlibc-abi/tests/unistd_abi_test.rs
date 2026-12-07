@@ -2485,6 +2485,8 @@ fn sigvec_invalid_signal_sets_errno_like_sigaction() {
     assert_eq!(our_errno, host_errno);
 }
 
+static SIGUSR1_DISPOSITION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn sigpause_invalid_signal_is_rejected_without_blocking() {
     let our_rc = unsafe { frankenlibc_abi::glibc_internal_abi::__xpg_sigpause(0) };
@@ -2494,6 +2496,9 @@ fn sigpause_invalid_signal_is_rejected_without_blocking() {
     assert_eq!(our_errno, libc::EINVAL);
 
     // BSD `sigpause(0)` unblocks all signals and waits until a signal is delivered.
+    let _sig_guard = SIGUSR1_DISPOSITION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
     act.sa_sigaction = record_sigusr1 as *const () as libc::sighandler_t;
     let mut old_act: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -6427,6 +6432,9 @@ fn syslog_tracked_unterminated_format_child_process() {
 
 #[test]
 fn ssignal_and_gsignal_deliver_signal() {
+    let _sig_guard = SIGUSR1_DISPOSITION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     SIGNAL_HIT.store(0, Ordering::SeqCst);
     let previous = unsafe {
         ssignal(

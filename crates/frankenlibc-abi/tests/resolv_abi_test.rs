@@ -10090,9 +10090,18 @@ fn wave38_p_secstodate_option_syms_and_file_emission() {
             libc::EOVERFLOW
         );
 
-        // 64-bit __p_option preserves upper 32 bits in hex fallback.
+        // 64-bit __p_option preserves upper 32 bits in hex fallback and maps RES_* flags.
         let opt = CStr::from_ptr(__p_option(0x1_0000_0001u64 as libc::c_ulong));
         assert_eq!(opt.to_bytes(), b"?0x100000001?");
+        assert_eq!(CStr::from_ptr(__p_option(0x0010_0000)).to_bytes(), b"edns0");
+        assert_eq!(
+            CStr::from_ptr(__p_option(0x0080_0000)).to_bytes(),
+            b"dnssec"
+        );
+        assert_eq!(
+            CStr::from_ptr(__p_option(0x0800_0000)).to_bytes(),
+            b"no-aaaa"
+        );
     }
 
     // 2. __p_class_syms (7 entries = 168B), __p_type_syms (46 entries = 1104B), _res_opcodes (16 = 128B).
@@ -10113,34 +10122,52 @@ fn wave38_p_secstodate_option_syms_and_file_emission() {
         assert_eq!(CStr::from_ptr(_res_opcodes[15].0).to_bytes(), b"ZONEREF");
     }
 
-    // 3. __p_cdname / __p_cdnname / __p_fqname emit decoded names to FILE * streams.
-    let wire = b"\x07example\x03com\x00";
-    for (label, mode, expected) in [
-        ("cdname", 0u8, b"example.com".as_slice()),
-        ("cdnname", 1u8, b"example.com".as_slice()),
-        ("fqname", 2u8, b"example.com.".as_slice()),
+    // 3. __p_cdname / __p_cdnname / __p_fqname emit decoded names (and "." for root) to FILE *.
+    for (wire, cases) in [
+        (
+            b"\x07example\x03com\x00".as_slice(),
+            [
+                ("cdname", 0u8, b"example.com".as_slice()),
+                ("cdnname", 1u8, b"example.com".as_slice()),
+                ("fqname", 2u8, b"example.com.".as_slice()),
+            ],
+        ),
+        (
+            b"\x00".as_slice(),
+            [
+                ("root-cdname", 0u8, b".".as_slice()),
+                ("root-cdnname", 1u8, b".".as_slice()),
+                ("root-fqname", 2u8, b".".as_slice()),
+            ],
+        ),
     ] {
-        let mut out = [0u8; 64];
-        let fp = unsafe {
-            frankenlibc_abi::stdio_abi::fmemopen(out.as_mut_ptr().cast(), out.len(), c"w+".as_ptr())
-        };
-        assert!(!fp.is_null(), "{label}: fmemopen failed");
-        let next = unsafe {
-            match mode {
-                0 => __p_cdname(wire.as_ptr(), wire.as_ptr(), fp),
-                1 => __p_cdnname(wire.as_ptr(), wire.as_ptr(), wire.len() as c_int, fp),
-                _ => __p_fqname(wire.as_ptr(), wire.as_ptr(), fp),
+        for (label, mode, expected) in cases {
+            let mut out = [0u8; 64];
+            let fp = unsafe {
+                frankenlibc_abi::stdio_abi::fmemopen(
+                    out.as_mut_ptr().cast(),
+                    out.len(),
+                    c"w+".as_ptr(),
+                )
+            };
+            assert!(!fp.is_null(), "{label}: fmemopen failed");
+            let next = unsafe {
+                match mode {
+                    0 => __p_cdname(wire.as_ptr(), wire.as_ptr(), fp),
+                    1 => __p_cdnname(wire.as_ptr(), wire.as_ptr(), wire.len() as c_int, fp),
+                    _ => __p_fqname(wire.as_ptr(), wire.as_ptr(), fp),
+                }
+            };
+            assert_eq!(next, unsafe { wire.as_ptr().add(wire.len()) }, "{label}");
+            unsafe {
+                frankenlibc_abi::stdio_abi::fflush(fp);
+                frankenlibc_abi::stdio_abi::fclose(fp);
             }
-        };
-        assert_eq!(next, unsafe { wire.as_ptr().add(wire.len()) }, "{label}");
-        unsafe {
-            frankenlibc_abi::stdio_abi::fflush(fp);
-            frankenlibc_abi::stdio_abi::fclose(fp);
+            assert_eq!(
+                &out[..expected.len()],
+                expected,
+                "{label}: unexpected FILE output"
+            );
         }
-        assert_eq!(
-            &out[..expected.len()],
-            expected,
-            "{label}: unexpected FILE output"
-        );
     }
 }
