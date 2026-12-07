@@ -1894,6 +1894,18 @@ impl GethostbynameTarget {
     }
 }
 
+/// GNU legacy host lookups consume digits-and-dots names before NSS, even
+/// when the address is out of range. A final dot denotes an absolute DNS
+/// name, and names containing letters (including a 0x prefix) still use NSS.
+fn legacy_ipv4_literal(name: &CStr) -> bool {
+    let bytes = name.to_bytes();
+    bytes.first().is_some_and(u8::is_ascii_digit)
+        && !bytes.ends_with(b".")
+        && bytes
+            .iter()
+            .all(|&byte| byte == b'.' || byte.is_ascii_digit())
+}
+
 fn gethostbyname_ipv4_address(address: &[u8]) -> Option<Ipv4Addr> {
     let address = core::str::from_utf8(address).ok()?;
     if let Ok(v4) = address.parse::<Ipv4Addr>() {
@@ -1966,6 +1978,9 @@ fn resolve_gethostbyname6_target(
         .ok_or(libc::EAI_NONAME)?;
     // Numeric names are the front end's job; the files module only matches
     // /etc/hosts rows.
+    if !files_only && legacy_ipv4_literal(name_cstr) {
+        return Err(libc::EAI_NONAME);
+    }
     if !files_only
         && let Ok(node) = name_cstr.to_str()
         && let Ok(v6) = node.parse::<Ipv6Addr>()
@@ -2135,11 +2150,13 @@ fn resolve_gethostbyname_target(
         .ok_or(libc::EAI_NONAME)?;
     // Numeric names are the gethostbyname front end's job; the files module
     // only matches /etc/hosts rows.
-    if !files_only
-        && let Ok(node) = name_cstr.to_str()
-        && let Ok(v4) = node.parse::<Ipv4Addr>()
-    {
-        return Ok(GethostbynameTarget::numeric(name_cstr.to_bytes(), v4));
+    if !files_only && legacy_ipv4_literal(name_cstr) {
+        let octets = frankenlibc_core::inet::parse_ipv4_bsd(name_cstr.to_bytes())
+            .ok_or(libc::EAI_NONAME)?;
+        return Ok(GethostbynameTarget::numeric(
+            name_cstr.to_bytes(),
+            Ipv4Addr::from(octets),
+        ));
     }
     use frankenlibc_core::addrinfo::hosts_policy::Backend;
     // The same nsswitch `hosts:` policy as getaddrinfo, so both APIs agree
@@ -2258,18 +2275,14 @@ unsafe fn reentrant_host_modules(
     }
     let name = match key {
         HostLookup::Name(name) | HostLookup::NameFamily(name, libc::AF_INET) => {
-            if name.to_bytes().is_empty()
-                || name
-                    .to_str()
-                    .ok()
-                    .is_some_and(|value| value.parse::<Ipv4Addr>().is_ok())
-            {
+            if name.to_bytes().is_empty() || legacy_ipv4_literal(name) {
                 return None;
             }
             Some(name)
         }
         HostLookup::NameFamily(name, _) => {
             if name.to_bytes().is_empty()
+                || legacy_ipv4_literal(name)
                 || name
                     .to_str()
                     .ok()

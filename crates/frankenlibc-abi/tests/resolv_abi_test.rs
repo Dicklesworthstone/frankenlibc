@@ -962,6 +962,54 @@ fn gethostbyname_numeric_ipv4_returns_hostent() {
 }
 
 #[test]
+fn legacy_numeric_names_take_precedence_over_conflicting_hosts_entries() {
+    // If either public front end reaches NSS, it gets a valid but different
+    // address, including for malformed literals and mismatched families.
+    with_resolver_backends(
+        Some(
+            b"192.0.2.9 fake 127.1 0177.1 2130706433 09 1..2 4294967296 0x7f000001\n\
+              2001:db8::9 fake6 127.1 09\n",
+        ),
+        None,
+        |_| unsafe {
+            for (query, address) in [
+                (c"127.1", [127, 0, 0, 1]),
+                (c"0177.1", [127, 0, 0, 1]),
+                (c"2130706433", [127, 0, 0, 1]),
+                (c"0x7f000001", [192, 0, 2, 9]),
+            ] {
+                // gethostbyname2 uses the reentrant front end and its own TLS.
+                for entry in [
+                    resolv_abi::gethostbyname(query.as_ptr()),
+                    unistd_abi::gethostbyname2(query.as_ptr(), libc::AF_INET),
+                ] {
+                    assert!(!entry.is_null(), "{query:?}");
+                    let host = &*entry.cast::<libc::hostent>();
+                    assert_eq!(host.h_length, 4);
+                    assert_eq!(
+                        std::slice::from_raw_parts((*host.h_addr_list).cast::<u8>(), 4),
+                        address
+                    );
+                    if query != c"0x7f000001" {
+                        assert_eq!(CStr::from_ptr(host.h_name), query);
+                    }
+                }
+            }
+            for (query, family) in [
+                (c"09", libc::AF_INET),
+                (c"1..2", libc::AF_INET),
+                (c"4294967296", libc::AF_INET),
+                (c"127.1", libc::AF_INET6),
+                (c"09", libc::AF_INET6),
+            ] {
+                assert!(unistd_abi::gethostbyname2(query.as_ptr(), family).is_null());
+                assert_eq!(*resolv_abi::__h_errno_location(), 1); // HOST_NOT_FOUND
+            }
+        },
+    );
+}
+
+#[test]
 fn gethostbyname_hosts_result_preserves_aliases_and_duplicate_addresses() {
     with_resolver_backends(
         Some(
