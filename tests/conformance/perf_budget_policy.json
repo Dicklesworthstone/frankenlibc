@@ -329,7 +329,7 @@
     }
   ],
   "current_assessment": {
-    "total_symbols": 4741,
+    "total_symbols": 4744,
     "strict_hotpath_count": 152,
     "hardened_hotpath_count": 0,
     "coldpath_count": 2773,

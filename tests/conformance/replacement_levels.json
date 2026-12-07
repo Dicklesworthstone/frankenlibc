@@ -286,10 +286,10 @@
   ],
   "current_level": "L1",
   "current_assessment": {
-    "total_symbols": 4741,
-    "implemented": 4077,
+    "total_symbols": 4744,
+    "implemented": 4080,
     "raw_syscall": 408,
-    "native": 4485,
+    "native": 4488,
     "wraps_host_libc": 256,
     "glibc_call_through": 0,
     "callthrough": 256,
