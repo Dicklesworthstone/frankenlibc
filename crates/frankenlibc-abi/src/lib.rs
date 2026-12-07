@@ -406,6 +406,7 @@ unsafe extern "C" fn frankenlibc_abi_stdio_init_entry(
         glibc_internal_abi::init_host_single_threaded_ptr();
     }
     pthread_abi::record_initial_process_main_tcb();
+    dlfcn_abi::snapshot_startup_global_objects();
     #[cfg(all(
         feature = "standalone",
         any(target_arch = "x86_64", target_arch = "aarch64")

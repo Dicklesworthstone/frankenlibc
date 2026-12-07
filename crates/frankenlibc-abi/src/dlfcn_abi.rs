@@ -402,6 +402,193 @@ fn resolve_standalone_export(symbol: &[u8], version: Option<&[u8]>) -> Option<*m
 }
 
 #[cfg(not(feature = "standalone"))]
+fn main_executable_base() -> Option<usize> {
+    let phdr = unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHDR) } as usize;
+    let phnum = unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHNUM) } as usize;
+    let phent = unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHENT) } as usize;
+    if phdr == 0
+        || phnum == 0
+        || phnum > STANDALONE_DL_ITERATE_MAX_PHDRS
+        || phent != std::mem::size_of::<libc::Elf64_Phdr>()
+        || !phdr.is_multiple_of(std::mem::align_of::<libc::Elf64_Phdr>())
+    {
+        return None;
+    }
+    let headers = unsafe { std::slice::from_raw_parts(phdr as *const libc::Elf64_Phdr, phnum) };
+    let entry = unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_ENTRY) } as usize;
+    crate::startup_abi::executable_load_bias(phdr, headers, Some(entry)).ok()
+}
+
+const STARTUP_GLOBAL_MAP_MAX: usize = 256;
+const STARTUP_GLOBAL_UNINIT: u8 = 0;
+const STARTUP_GLOBAL_INITING: u8 = 1;
+const STARTUP_GLOBAL_READY: u8 = 2;
+
+struct StartupGlobalMapCache {
+    state: std::sync::atomic::AtomicU8,
+    count: std::cell::UnsafeCell<usize>,
+    keys: std::cell::UnsafeCell<[(usize, usize); STARTUP_GLOBAL_MAP_MAX]>,
+}
+
+// SAFETY: writes happen exclusively under the `STARTUP_GLOBAL_INITING`
+// transition before the `Release` store to `STARTUP_GLOBAL_READY`.
+unsafe impl Sync for StartupGlobalMapCache {}
+
+static STARTUP_GLOBAL_MAPS: StartupGlobalMapCache = StartupGlobalMapCache {
+    state: std::sync::atomic::AtomicU8::new(STARTUP_GLOBAL_UNINIT),
+    count: std::cell::UnsafeCell::new(0),
+    keys: std::cell::UnsafeCell::new([(0, 0); STARTUP_GLOBAL_MAP_MAX]),
+};
+
+/// Record the startup global-scope `(l_addr, l_ld)` link-map keys once during
+/// `.init_array` (before user code can call `dlopen(..., RTLD_LOCAL)`), using
+/// zero heap allocations and zero file I/O.
+#[cfg(all(not(test), target_os = "linux"))]
+pub(crate) fn snapshot_startup_global_objects() {
+    use std::sync::atomic::Ordering;
+    if STARTUP_GLOBAL_MAPS.state.load(Ordering::Acquire) == STARTUP_GLOBAL_READY {
+        return;
+    }
+    let phdr = unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHDR) } as usize;
+    let phnum = unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHNUM) } as usize;
+    let phent = unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHENT) } as usize;
+    if phdr == 0
+        || phnum == 0
+        || phnum > STANDALONE_DL_ITERATE_MAX_PHDRS
+        || phent != std::mem::size_of::<libc::Elf64_Phdr>()
+        || !phdr.is_multiple_of(std::mem::align_of::<libc::Elf64_Phdr>())
+    {
+        return;
+    }
+    let headers = unsafe { std::slice::from_raw_parts(phdr as *const libc::Elf64_Phdr, phnum) };
+    let entry = unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_ENTRY) } as usize;
+    let Ok(base) = crate::startup_abi::executable_load_bias(phdr, headers, Some(entry)) else {
+        return;
+    };
+    let Some(dyn_phdr) = headers.iter().find(|p| p.p_type == libc::PT_DYNAMIC) else {
+        return;
+    };
+    let Some(dyn_addr) = usize::try_from(dyn_phdr.p_vaddr)
+        .ok()
+        .and_then(|v| base.checked_add(v))
+    else {
+        return;
+    };
+    let dyn_count = (usize::try_from(dyn_phdr.p_memsz).unwrap_or(0) / 16).min(2048);
+    let mut r_debug_addr = 0usize;
+    let mut entry_buf = [0u8; 16];
+    for idx in 0..dyn_count {
+        let Some(off) = dyn_addr.checked_add(idx * 16) else {
+            break;
+        };
+        if unsafe {
+            crate::io_abi::iov_snapshot::copy_user_bytes_raw(
+                off as *const u8,
+                entry_buf.as_mut_ptr(),
+                entry_buf.len(),
+            )
+        }
+        .is_err()
+        {
+            break;
+        }
+        let tag = i64::from_le_bytes(entry_buf[0..8].try_into().unwrap_or([0; 8]));
+        let val = u64::from_le_bytes(entry_buf[8..16].try_into().unwrap_or([0; 8]));
+        if tag == 0 {
+            break;
+        }
+        if tag == 21 {
+            r_debug_addr = usize::try_from(val).unwrap_or(0);
+            break;
+        }
+    }
+    if r_debug_addr == 0 {
+        return;
+    }
+    let mut r_debug_buf = [0u8; 16];
+    if unsafe {
+        crate::io_abi::iov_snapshot::copy_user_bytes_raw(
+            r_debug_addr as *const u8,
+            r_debug_buf.as_mut_ptr(),
+            r_debug_buf.len(),
+        )
+    }
+    .is_err()
+    {
+        return;
+    }
+    let r_version = i32::from_le_bytes(r_debug_buf[0..4].try_into().unwrap_or([0; 4]));
+    let mut cur = usize::from_le_bytes(r_debug_buf[8..16].try_into().unwrap_or([0; 8]));
+    if r_version < 1 || cur == 0 {
+        return;
+    }
+    let mut keys = [(0usize, 0usize); STARTUP_GLOBAL_MAP_MAX];
+    let mut seen_nodes = [0usize; STARTUP_GLOBAL_MAP_MAX];
+    let mut count = 0usize;
+    let mut node_buf = [0u8; 32];
+    while cur != 0 && count < STARTUP_GLOBAL_MAP_MAX {
+        if seen_nodes[..count].contains(&cur) {
+            break;
+        }
+        if unsafe {
+            crate::io_abi::iov_snapshot::copy_user_bytes_raw(
+                cur as *const u8,
+                node_buf.as_mut_ptr(),
+                node_buf.len(),
+            )
+        }
+        .is_err()
+        {
+            break;
+        }
+        seen_nodes[count] = cur;
+        let l_addr = usize::from_le_bytes(node_buf[0..8].try_into().unwrap_or([0; 8]));
+        let l_ld = usize::from_le_bytes(node_buf[16..24].try_into().unwrap_or([0; 8]));
+        let l_next = usize::from_le_bytes(node_buf[24..32].try_into().unwrap_or([0; 8]));
+        keys[count] = (l_addr, l_ld);
+        count += 1;
+        cur = l_next;
+    }
+    if count > 0
+        && STARTUP_GLOBAL_MAPS
+            .state
+            .compare_exchange(
+                STARTUP_GLOBAL_UNINIT,
+                STARTUP_GLOBAL_INITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    {
+        unsafe {
+            let dst = &mut *STARTUP_GLOBAL_MAPS.keys.get();
+            dst[..count].copy_from_slice(&keys[..count]);
+            *STARTUP_GLOBAL_MAPS.count.get() = count;
+        }
+        STARTUP_GLOBAL_MAPS
+            .state
+            .store(STARTUP_GLOBAL_READY, Ordering::Release);
+    }
+}
+
+fn startup_global_map_contains(base: usize, dynamic: usize) -> Option<bool> {
+    use std::sync::atomic::Ordering;
+    if STARTUP_GLOBAL_MAPS.state.load(Ordering::Acquire) != STARTUP_GLOBAL_READY {
+        return None;
+    }
+    // SAFETY: `STARTUP_GLOBAL_READY` publishes immutable process-startup keys.
+    let count = unsafe { *STARTUP_GLOBAL_MAPS.count.get() };
+    let keys = unsafe { &(&*STARTUP_GLOBAL_MAPS.keys.get())[..count] };
+    Some(keys.iter().any(|&(l_addr, l_ld)| {
+        if l_ld != 0 {
+            l_addr == base && l_ld == dynamic
+        } else {
+            l_addr == base
+        }
+    }))
+}
+
+#[cfg(not(feature = "standalone"))]
 fn address_in_self_or_host_runtime(addr: *mut c_void) -> bool {
     if addr.is_null() {
         return false;
@@ -421,7 +608,15 @@ fn address_in_self_or_host_runtime(addr: *mut c_void) -> bool {
         let mut self_info: libc::Dl_info = unsafe { std::mem::zeroed() };
         let probe = address_in_self_or_host_runtime as *const () as *const c_void;
         if unsafe { host_dladdr(probe, &mut self_info) } != 0 && !self_info.dli_fbase.is_null() {
-            self_fbase = self_info.dli_fbase as usize;
+            let candidate = self_info.dli_fbase as usize;
+            // When statically linked into the main executable (e.g. `cargo test`
+            // or staticlib), do not classify the main executable's own `-rdynamic`
+            // symbols as FrankenLibC runtime exports.
+            self_fbase = if main_executable_base() == Some(candidate) {
+                usize::MAX
+            } else {
+                candidate
+            };
             SELF_FBASE.store(self_fbase, std::sync::atomic::Ordering::Release);
         }
     }
@@ -429,7 +624,7 @@ fn address_in_self_or_host_runtime(addr: *mut c_void) -> bool {
     if unsafe { host_dladdr(addr.cast_const(), &mut info) } == 0 {
         return false;
     }
-    if self_fbase != 0 && info.dli_fbase as usize == self_fbase {
+    if self_fbase != 0 && self_fbase != usize::MAX && info.dli_fbase as usize == self_fbase {
         return true;
     }
     if !info.dli_fname.is_null() {
@@ -473,17 +668,11 @@ fn reconcile_interpose_dlvsym(
     if let Some(intro) = introspection_export(symbol_name, version_name) {
         return Some(intro);
     }
-    if matches!(
-        symbol_name,
-        b"dlopen"
-            | b"dlsym"
-            | b"dlvsym"
-            | b"dlclose"
-            | b"dlerror"
-            | b"dl_iterate_phdr"
-            | b"dladdr"
-            | b"dlmopen"
-    ) {
+    // Public `dlopen`/`dlsym`/`dlvsym` must return the public wrappers rather
+    // than private plugin bridges; `dlclose`/`dlerror`/`dl_iterate_phdr`/
+    // `dladdr`/`dlmopen` flow through `native::runtime_export` below with exact
+    // per-symbol version checks (e.g. `dlmopen@GLIBC_2.3.4`, `dl_iterate_phdr@baseline`).
+    if matches!(symbol_name, b"dlopen" | b"dlsym" | b"dlvsym") {
         let sym = if version_supported(version_name) {
             let p = resolve_exported_symbol(symbol_name);
             (!p.is_null()).then_some(p)
@@ -700,7 +889,7 @@ unsafe fn resolve_main_program_versioned_symbol(
     if let Some(result) = introspection_export(symbol_name, version_name) {
         return result;
     }
-    if version_supported(version_name) {
+    if matches!(symbol_name, b"dlopen" | b"dlsym" | b"dlvsym") && version_supported(version_name) {
         let native = resolve_exported_symbol(symbol_name);
         if !native.is_null() {
             return Some(native);
@@ -719,7 +908,12 @@ unsafe fn resolve_main_program_versioned_symbol(
         std::str::from_utf8(version_name),
     ) && let Some(owned) = native::runtime_export(name, Some(ver))
     {
-        return owned.map(|addr| addr as *mut c_void);
+        if let Some(addr) = owned {
+            return Some(addr as *mut c_void);
+        }
+        if version_name.starts_with(b"GLIBC_") {
+            return None;
+        }
     }
     resolve_native_dso_symbol(main_program_handle(), symbol_name, Some(version_name)).flatten()
 }
@@ -1507,23 +1701,34 @@ pub unsafe extern "C" fn dlvsym(
             } else if is_rtld_default(handle) {
                 if let Some(intro) = introspection_export(symbol_name, version_name) {
                     intro
-                } else if let (Ok(name), Ok(ver)) = (
-                    std::str::from_utf8(symbol_name),
-                    std::str::from_utf8(version_name),
-                ) && let Some(owned) = native::runtime_export(name, Some(ver))
-                {
-                    owned.map(|addr| addr as *mut c_void)
                 } else {
-                    let builtin = if version_supported(version_name) {
-                        resolve_exported_symbol(symbol_name)
-                    } else {
-                        std::ptr::null_mut()
+                    let runtime_fallback = match (
+                        std::str::from_utf8(symbol_name),
+                        std::str::from_utf8(version_name),
+                    ) {
+                        (Ok(name), Ok(ver)) => native::runtime_export(name, Some(ver)),
+                        _ => None,
                     };
-                    if !builtin.is_null() {
-                        Some(builtin)
+                    if let Some(Some(addr)) = runtime_fallback {
+                        Some(addr as *mut c_void)
+                    } else if matches!(runtime_fallback, Some(None))
+                        && version_name.starts_with(b"GLIBC_")
+                    {
+                        None
                     } else {
-                        native::resolve_program_default_symbol(symbol_name, Some(version_name))
-                            .flatten()
+                        let builtin = if matches!(symbol_name, b"dlopen" | b"dlsym" | b"dlvsym")
+                            && version_supported(version_name)
+                        {
+                            resolve_exported_symbol(symbol_name)
+                        } else {
+                            std::ptr::null_mut()
+                        };
+                        if !builtin.is_null() {
+                            Some(builtin)
+                        } else {
+                            native::resolve_program_default_symbol(symbol_name, Some(version_name))
+                                .flatten()
+                        }
                     }
                 }
             } else {
@@ -1623,23 +1828,34 @@ pub unsafe extern "C" fn dlvsym(
             } else if is_rtld_default(handle) {
                 if let Some(intro) = introspection_export(symbol_name, version_name) {
                     intro
-                } else if let (Ok(name), Ok(ver)) = (
-                    std::str::from_utf8(symbol_name),
-                    std::str::from_utf8(version_name),
-                ) && let Some(owned) = native::runtime_export(name, Some(ver))
-                {
-                    owned.map(|addr| addr as *mut c_void)
                 } else {
-                    let builtin = if version_supported(version_name) {
-                        resolve_exported_symbol(symbol_name)
-                    } else {
-                        std::ptr::null_mut()
+                    let runtime_fallback = match (
+                        std::str::from_utf8(symbol_name),
+                        std::str::from_utf8(version_name),
+                    ) {
+                        (Ok(name), Ok(ver)) => native::runtime_export(name, Some(ver)),
+                        _ => None,
                     };
-                    if !builtin.is_null() {
-                        Some(builtin)
+                    if let Some(Some(addr)) = runtime_fallback {
+                        Some(addr as *mut c_void)
+                    } else if matches!(runtime_fallback, Some(None))
+                        && version_name.starts_with(b"GLIBC_")
+                    {
+                        None
                     } else {
-                        native::resolve_program_default_symbol(symbol_name, Some(version_name))
-                            .flatten()
+                        let builtin = if matches!(symbol_name, b"dlopen" | b"dlsym" | b"dlvsym")
+                            && version_supported(version_name)
+                        {
+                            resolve_exported_symbol(symbol_name)
+                        } else {
+                            std::ptr::null_mut()
+                        };
+                        if !builtin.is_null() {
+                            Some(builtin)
+                        } else {
+                            native::resolve_program_default_symbol(symbol_name, Some(version_name))
+                                .flatten()
+                        }
                     }
                 }
             } else {
@@ -3929,9 +4145,39 @@ fn standalone_load_order(objects: &[StandalonePhdrObject], self_idx: Option<usiz
     load_order
 }
 
-/// Search non-libc startup objects (`-rdynamic` main executable and startup
-/// DSOs, excluding FrankenLibC itself and host runtime libraries) in exact
-/// ELF load order. Returns `(address, st_size, is_deferred_ifunc)`.
+fn startup_needed_closure_mask(objects: &[StandalonePhdrObject]) -> Vec<bool> {
+    let mut allowed = vec![false; objects.len()];
+    let Some(main_idx) = objects.iter().position(|obj| obj.name == [0]) else {
+        return allowed;
+    };
+    let mut queue = std::collections::VecDeque::new();
+    allowed[main_idx] = true;
+    queue.push_back(main_idx);
+    while let Some(idx) = queue.pop_front() {
+        let Some(info) = standalone_object_dynsym_info(&objects[idx]) else {
+            continue;
+        };
+        for &needed_off in &info.dt_needed {
+            let Some(needed) = standalone_read_strtab_cstr(&objects[idx], &info, needed_off) else {
+                continue;
+            };
+            if let Some(dep_idx) = objects.iter().enumerate().position(|(i, cand)| {
+                !allowed[i]
+                    && cand.name != [0]
+                    && standalone_object_matches_soname_or_basename(cand, &needed)
+            }) {
+                allowed[dep_idx] = true;
+                queue.push_back(dep_idx);
+            }
+        }
+    }
+    allowed
+}
+
+/// Search non-libc startup global-scope objects (`-rdynamic` main executable
+/// and startup DSOs, excluding FrankenLibC itself, host runtime libraries, and
+/// post-startup `RTLD_LOCAL` host plugins) in exact ELF load order.
+/// Returns `(address, st_size, is_deferred_ifunc)`.
 pub(crate) fn process_lookup_non_libc_symbol_versioned_with_size(
     symbol: &[u8],
     version: Option<&[u8]>,
@@ -3948,14 +4194,51 @@ pub(crate) fn process_lookup_non_libc_symbol_versioned_with_size(
         .iter()
         .position(|obj| standalone_object_contains_range(obj, self_addr, 1));
     let load_order = standalone_load_order(&objects, self_idx);
+    let fallback_startup_mask = if STARTUP_GLOBAL_MAPS
+        .state
+        .load(std::sync::atomic::Ordering::Acquire)
+        != STARTUP_GLOBAL_READY
+    {
+        Some(startup_needed_closure_mask(&objects))
+    } else {
+        None
+    };
     let mut found = None;
     for idx in load_order {
-        if Some(idx) == self_idx {
-            continue;
-        }
         let obj = &objects[idx];
+        if Some(idx) == self_idx {
+            // When deployed as a separate `.so`, never search our own `.dynsym`
+            // here. When statically linked into the main executable (e.g.
+            // `cargo test`), only skip symbols owned by `native::runtime_export`
+            // so `-rdynamic` user/test definitions in the main executable remain visible.
+            if obj.name != [0] {
+                continue;
+            }
+            if let Ok(name) = std::str::from_utf8(symbol) {
+                let ver = version.and_then(|v| std::str::from_utf8(v).ok());
+                if native::runtime_export(name, ver).is_some() {
+                    continue;
+                }
+            }
+        }
         if standalone_is_host_runtime_object(obj, self_addr) {
             continue;
+        }
+        // Exclude post-startup host `dlopen(..., RTLD_LOCAL)` DSOs from global
+        // relocation scope: only objects present in the `.init_array` startup
+        // `r_debug.r_map` snapshot (or `main`'s `DT_NEEDED` closure in tests)
+        // belong to the startup global scope.
+        if obj.name != [0] {
+            let in_startup_global =
+                match startup_global_map_contains(obj.base, object_dynamic_addr(obj)) {
+                    Some(present) => present,
+                    None => fallback_startup_mask
+                        .as_ref()
+                        .is_some_and(|mask| mask.get(idx).copied().unwrap_or(false)),
+                };
+            if !in_startup_global {
+                continue;
+            }
         }
         if let Some(entry) = standalone_object_lookup_symbol_versioned(
             obj,

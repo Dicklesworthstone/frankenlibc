@@ -144,6 +144,7 @@ fn own_definition(dso: &NativeDso, index: usize) -> Option<Definition> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lookup_in_providers(
     dso: &NativeDso,
     index: usize,
@@ -152,6 +153,7 @@ fn lookup_in_providers(
     providers: &[&NativeDso],
     exclude_self: bool,
     reject_ifunc: bool,
+    check_startup_unique: bool,
     unique: &unique::Transaction,
 ) -> Option<Result<Definition, ()>> {
     for provider in providers {
@@ -173,7 +175,8 @@ fn lookup_in_providers(
             // GNU `STB_GNU_UNIQUE` (bind == 10) enforces a single process-wide
             // instance across `RTLD_DEEPBIND` / `DT_SYMBOLIC` boundaries: check
             // startup non-libc DSOs before publishing a separate native copy.
-            if (found.st_info >> 4) == 10
+            if check_startup_unique
+                && (found.st_info >> 4) == 10
                 && version.is_none_or(|v| !v.starts_with("GLIBC_"))
                 && let Some((address, st_size, is_ifunc)) =
                     super::super::process_lookup_non_libc_symbol_versioned_with_size(
@@ -267,6 +270,7 @@ pub(super) fn select(
         &scope.before_process,
         false,
         false,
+        true,
         unique,
     ) {
         return found.ok();
@@ -299,6 +303,7 @@ pub(super) fn select(
         name,
         version,
         &scope.after_process,
+        false,
         false,
         false,
         unique,
@@ -442,23 +447,31 @@ pub(super) fn runtime_data_export_checked(
             return Some(resolved);
         }
         "sys_nerr" | "_sys_nerr" => {
-            let addr = if name == "sys_nerr" {
+            // glibc pins `sys_nerr`/`_sys_nerr` per version to match the exact
+            // element count of that version's `sys_errlist` COPY relocation
+            // (125@2.2.5, 126@2.3, 132@2.4, 135@2.12).
+            static SYS_NERR_2_2_5: c_int = 125;
+            static SYS_NERR_2_3: c_int = 126;
+            static SYS_NERR_2_4: c_int = 132;
+            let addr_latest = if name == "sys_nerr" {
                 core::ptr::addr_of!(crate::glibc_internal_abi::sys_nerr) as usize as u64
             } else {
                 core::ptr::addr_of!(crate::glibc_internal_abi::_sys_nerr) as usize as u64
             };
-            let ok = if cfg!(target_arch = "aarch64") {
-                version == Some(baseline)
+            let resolved_addr = if cfg!(target_arch = "aarch64") {
+                (version == Some(baseline)).then_some(addr_latest)
             } else {
-                matches!(
-                    version,
-                    Some("GLIBC_2.2.5")
-                        | Some("GLIBC_2.3")
-                        | Some("GLIBC_2.4")
-                        | Some("GLIBC_2.12")
-                )
+                match version {
+                    Some("GLIBC_2.2.5") => {
+                        Some(core::ptr::addr_of!(SYS_NERR_2_2_5) as usize as u64)
+                    }
+                    Some("GLIBC_2.3") => Some(core::ptr::addr_of!(SYS_NERR_2_3) as usize as u64),
+                    Some("GLIBC_2.4") => Some(core::ptr::addr_of!(SYS_NERR_2_4) as usize as u64),
+                    Some("GLIBC_2.12") => Some(addr_latest),
+                    _ => None,
+                }
             };
-            return Some(ok.then_some((addr, core::mem::size_of::<c_int>() as u64)));
+            return Some(resolved_addr.map(|addr| (addr, core::mem::size_of::<c_int>() as u64)));
         }
         "sys_errlist" | "_sys_errlist" => {
             let addr = if name == "sys_errlist" {
@@ -949,6 +962,7 @@ fn select_copy_source(
         &scope.before_process,
         true,
         true,
+        true,
         unique,
     ) {
         return found.ok();
@@ -977,6 +991,7 @@ fn select_copy_source(
         &scope.after_process,
         true,
         true,
+        false,
         unique,
     ) {
         return found.ok();
