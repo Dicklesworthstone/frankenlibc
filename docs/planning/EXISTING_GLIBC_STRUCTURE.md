@@ -215,3 +215,27 @@ characters retain case-insensitive scalar matching. Independent GNU probes
 confirm this for accented and byte-width-changing pairs adjacent to `FF`.
 Decoded comparisons consume the executor's shared work allowance, including
 failed comparisons, and continue to propagate `REG_ESPACE` explicitly.
+
+## 11. Locale-Aware Filename Matching
+
+`fnmatch` uses the active `LC_CTYPE` byte tables for character classes and
+`FNM_CASEFOLD`, including single-byte encodings. `LC_COLLATE` independently
+supplies range ordering and equivalence classes. Thread-local `uselocale`
+selection must apply to both categories. `glob` uses these same rules when
+matching directory entries, including filenames containing non-UTF-8 bytes.
+
+Independent GNU probes under French ISO-8859-1 establish that `[[:upper:]]`
+matches byte `C9` (É), a literal `C9` matches `E9` (é) with `FNM_CASEFOLD`,
+and `[a-z]` includes `E9` under French collation. Under Turkish ISO-8859-9,
+case-insensitive `I` matches byte `FD` (dotless ı) and does not match `i`.
+Turkish UTF-8 likewise rejects case-insensitive ASCII `I` against `i`.
+An ASCII byte matcher therefore cannot supply an unconditional successful
+result before the selected locale's case tables have been consulted.
+
+The existing C-locale byte path remains available when no distinct byte
+classification/case or collation tables are selected. In multibyte locales,
+the established byte and decoded-character matching paths remain available;
+malformed or incomplete input keeps the byte-path result. Regression fixtures
+compare all non-NUL bytes across the twelve POSIX character classes, case
+pairs, selected ranges/equivalence classes, thread locale isolation, and actual
+pathname expansion against an independently resolved GNU provider.

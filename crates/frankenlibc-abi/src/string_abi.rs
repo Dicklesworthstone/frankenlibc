@@ -13511,33 +13511,33 @@ fn locale_fnmatch(
     str_bytes: &[u8],
     core_flags: frankenlibc_core::string::fnmatch::FnmatchFlags,
 ) -> bool {
-    // Under collation rules (en_US.UTF-8) equivalence classes and ranges are
-    // collation-defined, even in an ASCII pattern: `[[=a=]]` matches "A" and
-    // `[B-a]` is empty (B sorts after a). glibc then reads the strings both
-    // as bytes and as characters and matches when either reading does, each
-    // with its own tables: the byte reading orders ranges by COLLSEQMB, where
-    // every non-ASCII byte has value 0 (so `[a-ö]` is empty there and
-    // `[à-é]?` matches "ß"), the character reading by COLLSEQWC.
-    if pat_bytes.contains(&b'[')
+    // GNU matching first reads bytes using LC_CTYPE's byte classes and case
+    // mapping, and LC_COLLATE's byte weights for ranges/equivalence classes.
+    // Single-byte locales need those tables too: accented bytes are letters,
+    // and Turkish I folds to the dotless i rather than ASCII i.
+    let ctype = crate::locale_abi::thread_byte_ctype();
+    let collate = if pat_bytes.contains(&b'[')
         && (pat_bytes.windows(2).any(|w| w == b"[=") || pat_bytes.contains(&b'-'))
-        && crate::locale_abi::mb_cur_max() > 1
-        && let Some(tables) = crate::locale_abi::named_collate()
     {
+        crate::locale_abi::named_collate()
+    } else {
+        None
+    };
+    let byte_match = if ctype.is_some() || collate.is_some() {
         let bytes = |b: &[u8]| b.iter().map(|&x| u32::from(x)).collect::<Vec<u32>>();
-        return frankenlibc_core::string::fnmatch::fnmatch_wide(
+        frankenlibc_core::string::fnmatch::fnmatch_wide(
             &bytes(pat_bytes),
             &bytes(str_bytes),
             core_flags,
-            &ByteCollation(tables),
-        ) || fnmatch_by_characters(pat_bytes, str_bytes, core_flags, Some(tables))
-            == Some(true);
-    }
-    if frankenlibc_core::string::fnmatch::fnmatch_match(pat_bytes, str_bytes, core_flags) {
-        return true;
-    }
+            &LocaleByteCtype { ctype, collate },
+        )
+    } else {
+        // Preserve the allocation-free C-locale matcher.
+        frankenlibc_core::string::fnmatch::fnmatch_match(pat_bytes, str_bytes, core_flags)
+    };
     // A byte mismatch can still match when each wildcard consumes a whole
     // locale character. An invalid or incomplete encoding keeps the byte result.
-    fnmatch_by_characters(pat_bytes, str_bytes, core_flags, None) == Some(true)
+    byte_match || fnmatch_by_characters(pat_bytes, str_bytes, core_flags, collate) == Some(true)
 }
 
 /// Decode pattern and filename using LC_CTYPE. A named multibyte encoding
@@ -13588,51 +13588,84 @@ fn fnmatch_by_characters(
     ))
 }
 
-/// The byte reading of fnmatch under collation rules (see `fnmatch`): each
-/// byte is one "character"; classes and case folding are ASCII-only, ranges
-/// use the single-byte COLLSEQMB values, and `[=x=]` the single-byte
-/// equivalence keys.
-struct ByteCollation(frankenlibc_core::locale::collate::CollateTables<'static>);
+/// The byte reading of fnmatch: each byte is one matcher unit. LC_CTYPE
+/// supplies byte classes and case folding independently of LC_COLLATE's
+/// COLLSEQMB range values and byte equivalence keys.
+struct LocaleByteCtype {
+    ctype: Option<&'static crate::locale_abi::ByteCtype>,
+    collate: Option<frankenlibc_core::locale::collate::CollateTables<'static>>,
+}
 
-impl frankenlibc_core::string::fnmatch::WideCtype for ByteCollation {
+impl frankenlibc_core::string::fnmatch::WideCtype for LocaleByteCtype {
     fn in_class(&self, name: &[u8], c: u32) -> Option<bool> {
-        LocaleWideCtype { collate: None }
-            .in_class(name, c)
-            .map(|hit| hit && c < 0x80)
+        // GNU's byte-class words store these standard class bits in network
+        // order. The table itself is read as native u16, as in <ctype.h>.
+        let bit = match name {
+            b"upper" => 0,
+            b"lower" => 1,
+            b"alpha" => 2,
+            b"digit" => 3,
+            b"xdigit" => 4,
+            b"space" => 5,
+            b"print" => 6,
+            b"graph" => 7,
+            b"blank" => 8,
+            b"cntrl" => 9,
+            b"punct" => 10,
+            b"alnum" => 11,
+            _ => return None,
+        };
+        let Ok(byte) = u8::try_from(c) else {
+            return Some(false);
+        };
+        let classes = self
+            .ctype
+            .map_or(&crate::ctype_abi::CTYPE_B_TABLE, |tables| &tables.class);
+        Some(classes[usize::from(byte) + 128] & u16::from_be(1 << bit) != 0)
     }
 
     fn fold(&self, c: u32) -> u32 {
-        if c < 0x80 {
-            u32::from((c as u8).to_ascii_lowercase())
-        } else {
-            c
-        }
+        let Ok(byte) = u8::try_from(c) else {
+            return c;
+        };
+        self.ctype.map_or_else(
+            || u32::from(byte.to_ascii_lowercase()),
+            |tables| tables.tolower[usize::from(byte) + 128] as u32,
+        )
     }
 
     fn has_collation(&self) -> bool {
-        true
+        self.collate.is_some()
     }
 
     fn equivalent(&self, a: u32, b: u32) -> bool {
-        let key = |c: u32| self.0.equivalence_key(&[u8::try_from(c).ok()?]);
+        let Some(tables) = self.collate.as_ref() else {
+            return a == b;
+        };
+        let key = |c: u32| tables.equivalence_key(&[u8::try_from(c).ok()?]);
         a == b || key(a).is_some_and(|ka| key(b) == Some(ka))
     }
 
     fn collation_seq(&self, c: u32) -> Option<u32> {
-        self.0.collation_seq_byte(u8::try_from(c).ok()?)
+        self.collate
+            .as_ref()?
+            .collation_seq_byte(u8::try_from(c).ok()?)
     }
 
     /// glibc keys the text by the whole collating element starting at this
     /// byte (yet consumes one byte): `[[=e=]]?` matches "é".
     fn equivalent_at(&self, class: u32, text: &[u32], ti: usize) -> bool {
+        let Some(tables) = self.collate.as_ref() else {
+            return class == text[ti];
+        };
         let rest: Vec<u8> = text[ti..].iter().take(16).map(|&b| b as u8).collect();
         let Some(class_key) = u8::try_from(class)
             .ok()
-            .and_then(|b| self.0.equivalence_key(&[b]))
+            .and_then(|b| tables.equivalence_key(&[b]))
         else {
             return class == text[ti];
         };
-        self.0
+        tables
             .leading_equivalence_key(&rest)
             .is_some_and(|(key, _)| key == class_key)
     }

@@ -17,6 +17,9 @@ on:
       - 'crates/frankenlibc-core/Cargo.toml'
       - 'crates/frankenlibc-core/src/netgroup/**'
       - 'crates/frankenlibc-core/src/string/regex.rs'
+      - 'crates/frankenlibc-core/src/string/fnmatch.rs'
+      - 'crates/frankenlibc-core/src/string/fnmatch_legacy.rs'
+      - 'crates/frankenlibc-core/src/string/glob.rs'
       - 'crates/frankenlibc-core/src/rpc/**'
       - 'crates/frankenlibc-abi/src/resolv_abi.rs'
       - 'crates/frankenlibc-abi/src/resolv_state.rs'
@@ -31,6 +34,7 @@ on:
       - 'crates/frankenlibc-abi/src/grp_abi.rs'
       - 'crates/frankenlibc-abi/src/stdlib_abi.rs'
       - 'crates/frankenlibc-abi/src/locale_abi.rs'
+      - 'crates/frankenlibc-abi/src/string_abi.rs'
       - 'crates/frankenlibc-abi/src/stdio_abi.rs'
       - 'crates/frankenlibc-abi/tests/unistd_abi_test.rs'
       - 'crates/frankenlibc-abi/tests/resolv_abi_test.rs'
@@ -39,6 +43,7 @@ on:
       - 'crates/frankenlibc-abi/tests/conformance_diff_netdb_aliases.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_nss_files_parsers.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_regex.rs'
+      - 'crates/frankenlibc-abi/tests/conformance_diff_fnmatch_byte_locales.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_crypt_schemes.rs'
       - 'crates/frankenlibc-abi/Cargo.toml'
       - 'crates/frankenlibc-abi/tests/conformance_diff_protoent_r_aliases.rs'
@@ -247,6 +252,19 @@ jobs:
             grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
               "artifacts/native-files-parsers/rpmatch-errors-$mode.log"
           done
+      - name: Install data for isolated filename locale fixtures
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq locales
+      - name: Compare locale-aware fnmatch and glob in both modes
+        run: |
+          set -euo pipefail
+          cargo test --locked -p frankenlibc-abi \
+            --test conformance_diff_fnmatch_byte_locales \
+            -- --test-threads=1 --nocapture \
+            2>&1 | tee artifacts/native-files-parsers/fnmatch-byte-locales.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
+            artifacts/native-files-parsers/fnmatch-byte-locales.log
       - name: Compare native yescrypt with the independent host provider
         run: |
           set -euo pipefail
