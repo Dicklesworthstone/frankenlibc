@@ -1502,17 +1502,17 @@ fn setvbuf_hardened_clamps_tracked_caller_storage() {
             .env("FRANKENLIBC_MODE", "hardened")
             .output()
             .expect("run isolated hardened setvbuf contract");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let child_stdout = String::from_utf8_lossy(&output.stdout);
+        let child_stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
-            "setvbuf child failed:\n{stdout}\n{stderr}"
+            "setvbuf child failed:\n{child_stdout}\n{child_stderr}"
         );
         assert!(
-            stdout
+            child_stdout
                 .lines()
                 .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
-            "setvbuf child did not execute its test:\n{stdout}\n{stderr}"
+            "setvbuf child did not execute its test:\n{child_stdout}\n{child_stderr}"
         );
         return;
     }

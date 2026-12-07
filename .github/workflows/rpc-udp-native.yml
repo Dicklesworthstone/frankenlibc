@@ -42,7 +42,7 @@ jobs:
           import pathlib, subprocess
           root = pathlib.Path('artifacts/rpc'); root.mkdir(parents=True, exist_ok=True)
           failures = []
-          for selector, count in [('rpc::', 58), ('stdio::file::tests::', 43)]:
+          for selector, count in [('rpc::', 66), ('stdio::file::tests::', 71)]:
               run = subprocess.run(['cargo', 'test', '-p', 'frankenlibc-core', '--lib', selector,
                   '--', '--nocapture', '--test-threads=1'], stdout=subprocess.PIPE,
                   stderr=subprocess.STDOUT, timeout=900)
