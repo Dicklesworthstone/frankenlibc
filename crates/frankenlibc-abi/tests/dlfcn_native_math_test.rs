@@ -226,7 +226,7 @@ struct Library {
 }
 
 impl Library {
-    fn new(native: bool, got: bool) -> Self {
+    fn new(native: bool, got: bool, extended: bool) -> Self {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -235,7 +235,11 @@ impl Library {
         std::fs::create_dir(&dir).unwrap();
         let source = dir.join("math.c");
         let path = dir.join("math.so");
-        std::fs::write(&source, SOURCE).unwrap();
+        let mut c_source = String::from(SOURCE);
+        if extended {
+            c_source.push_str(include_str!("fixtures/dlfcn_x87_plugin.c"));
+        }
+        std::fs::write(&source, c_source).unwrap();
         let mut cc = Command::new("cc");
         cc.args([
             "-shared",
@@ -426,8 +430,8 @@ fn native_math_plugins_match_independent_gnu_numerical_results() {
         || {
             type Values = unsafe extern "C" fn(f64, *mut f64, *mut f32) -> usize;
             for got in [false, true] {
-                let host = Library::new(false, got);
-                let native = Library::new(true, got);
+                let host = Library::new(false, got, false);
+                let native = Library::new(true, got, false);
                 // SAFETY: exact generated prototype; 80 output elements exceed
                 // the fixture's bounded set of scalar and output-pointer results.
                 let oracle: Values = unsafe { std::mem::transmute(host.symbol(c"numerical_values")) };
@@ -472,7 +476,7 @@ fn native_math_plugins_share_errno_rounding_and_exception_state() {
         || {
             for got in [false, true] {
                 for native in [false, true] {
-                    let library = Library::new(native, got);
+                    let library = Library::new(native, got, false);
                     library.protocol(c"signed_zero_nan_and_domain_errors");
                     library.protocol(c"rounding_and_environment");
                 }
@@ -489,7 +493,7 @@ fn native_math_imports_and_dynamic_lookup_use_exact_supported_versions() {
             type Dynamic = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_int) -> *mut c_void;
             for got in [false, true] {
                 for native in [false, true] {
-                    let library = Library::new(native, got);
+                    let library = Library::new(native, got, false);
                     // SAFETY: exact C prototype, with a live error output for each call.
                     let lookup: Dynamic = unsafe { std::mem::transmute(library.symbol(c"dynamic")) };
                     for (name, version, address) in exports() {
@@ -533,6 +537,22 @@ fn native_math_imports_and_dynamic_lookup_use_exact_supported_versions() {
                             assert_eq!(error, 1);
                         }
                     }
+                }
+            }
+        },
+    );
+}
+
+// The C x87 entry points are provided by the release ABI.
+#[test]
+#[cfg(not(debug_assertions))]
+fn native_math_plugins_preserve_x87_precision_and_symbol_versions() {
+    isolated(
+        "native_math_plugins_preserve_x87_precision_and_symbol_versions",
+        || {
+            for got in [false, true] {
+                for native in [false, true] {
+                    Library::new(native, got, true).protocol(c"extended_precision");
                 }
             }
         },

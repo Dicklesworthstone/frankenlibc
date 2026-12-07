@@ -2870,7 +2870,7 @@ pub unsafe extern "C" fn __frankenlibc_nexttowardl_x86_64(
 /// one rounding of the 64-bit-mantissa result, where the f64 wrappers had 53.
 /// Release, non-test builds only, like `long_double_entry`.
 #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
-mod x87_math_entry {
+pub(crate) mod x87_math_entry {
     use frankenlibc_core::float128::{
         binary128_to_x87, binary128_to_x87_rounded, x87_to_binary128,
     };

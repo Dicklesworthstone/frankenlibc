@@ -2,8 +2,8 @@
 //!
 //! Bind numerical work to the same ABI implementations, errno and hardware
 //! floating-point environment that the rest of the native runtime uses.
-//! Long double and binary128 compiler-specific floating-point formats are not
-//! aliases of this float/double surface and are deliberately not advertised.
+//! On x86-64 the release runtime binds extended precision imports directly to
+//! the x87 entry points that implement the C stack and return-register ABI.
 
 use crate::{
     fenv_abi as environment, glibc_internal_abi as internal, legacy_math_abi as legacy_math,
@@ -100,7 +100,62 @@ mod c23_fromfp {
     );
 }
 
+// The scalar Rust wrappers use binary64 arguments. Only these release shims
+// read the x87 stack slots and return long double or complex long double in ST.
+#[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
+fn x87_address(name: &str, version: Option<&str>) -> Option<u64> {
+    use legacy_math::x87_math_entry as x87;
+
+    macro_rules! entries {
+        ($($node:literal => [$($symbol:ident),+ $(,)?]),+ $(,)?) => {
+            match name {
+                $($(stringify!($symbol) => ($node, x87::$symbol as *const ()),)+)+
+                _ => return None,
+            }
+        };
+    }
+    // Default version nodes from the x86-64 GNU libm symbol table.
+    let (node, address) = entries! {
+        "GLIBC_2.2.5" => [
+            acoshl, acosl, asinhl, asinl, atan2l, atanhl, atanl, cabsl, cacoshl, cacosl, cargl,
+            casinhl, casinl, catanhl, catanl, cbrtl, ccoshl, ccosl, ceill, cexpl, cimagl, clogl,
+            conjl, copysignl, coshl, cosl, cpowl, cprojl, creall, csinhl, csinl, csqrtl, ctanhl,
+            ctanl, erfcl, erfl, exp10l, exp2l, expl, expm1l, fabsl, fdiml, floorl, fmal, fmaxl,
+            fminl, fmodl, frexpl, hypotl, ilogbl, j0l, j1l, jnl, ldexpl, llrintl, llroundl,
+            log10l, log1pl, log2l, logbl, logl, lrintl, lroundl, modfl, nanl, nearbyintl,
+            nextafterl, powl, remainderl, remquol, rintl, roundl, scalblnl, scalbnl, sincosl,
+            sinhl, sinl, sqrtl, tanhl, tanl, tgammal, truncl, y0l, y1l, ynl,
+        ],
+        "GLIBC_2.24" => [
+            nextdownl, nextupl,
+        ],
+        "GLIBC_2.25" => [
+            roundevenl,
+        ],
+        "GLIBC_2.27" => [
+            acosf64x, acoshf64x, asinf64x, asinhf64x, atan2f64x, atanf64x, atanhf64x, cabsf64x,
+            cacosf64x, cacoshf64x, cargf64x, casinf64x, casinhf64x, catanf64x, catanhf64x,
+            cbrtf64x, ccosf64x, ccoshf64x, ceilf64x, cexpf64x, cimagf64x, clogf64x, conjf64x,
+            copysignf64x, cosf64x, coshf64x, cpowf64x, cprojf64x, crealf64x, csinf64x,
+            csinhf64x, csqrtf64x, ctanf64x, ctanhf64x, erfcf64x, erff64x, exp10f64x, exp2f64x,
+            expf64x, expm1f64x, fabsf64x, fdimf64x, floorf64x, fmaf64x, fmaxf64x, fminf64x,
+            fmodf64x, frexpf64x, hypotf64x, ilogbf64x, j0f64x, j1f64x, jnf64x, ldexpf64x,
+            llrintf64x, llroundf64x, log10f64x, log1pf64x, log2f64x, logbf64x, logf64x,
+            lrintf64x, lroundf64x, modff64x, nanf64x, nearbyintf64x, nextafterf64x,
+            nextdownf64x, nextupf64x, powf64x, remainderf64x, remquof64x, rintf64x,
+            roundevenf64x, roundf64x, scalblnf64x, scalbnf64x, sincosf64x, sinf64x, sinhf64x,
+            sqrtf64x, tanf64x, tanhf64x, tgammaf64x, truncf64x, y0f64x, y1f64x, ynf64x,
+        ],
+    };
+    version.is_none_or(|v| v == node).then_some(address as usize as u64)
+}
+
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
+    if let Some(address) = x87_address(name, version) {
+        return Some(address);
+    }
+
     // Dual-ABI C23 `fromfp*` family: legacy `@GLIBC_2.25`/`@GLIBC_2.27` returns
     // `intmax_t`/`uintmax_t` in GPRs, whereas default `@@GLIBC_2.43` (and
     // unversioned `dlsym`) returns the floating-point type in XMM/V0.
