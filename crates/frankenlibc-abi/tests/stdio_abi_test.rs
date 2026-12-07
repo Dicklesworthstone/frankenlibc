@@ -17,13 +17,12 @@ use frankenlibc_abi::io_internal_abi::{
     GLIBC_234_IO_FILE_PLUS_SIZE, GlibcIoFilePlus, visible_stdio_stream_ptr,
 };
 use frankenlibc_abi::io_internal_abi::{
-    _IO_fclose, _IO_fdopen, _IO_fflush, _IO_fgetpos, _IO_fgetpos64, _IO_fgets, _IO_file_close,
-    _IO_file_close_it, _IO_file_overflow, _IO_file_read, _IO_file_seek, _IO_file_seekoff,
-    _IO_file_setbuf, _IO_file_stat, _IO_file_sync, _IO_file_underflow, _IO_file_write,
-    _IO_file_xsputn, _IO_flush_all, _IO_fopen, _IO_fprintf, _IO_fputs, _IO_fread, _IO_fsetpos,
-    _IO_fsetpos64, _IO_ftell, _IO_fwrite, _IO_printf, _IO_setbuffer, _IO_setvbuf, _IO_sprintf,
-    _IO_sscanf, _IO_ungetc, _IO_vfprintf, _IO_vsprintf, native_stdio_stream_ptr,
-    verify_native_file,
+    _IO_fclose, _IO_fdopen, _IO_fflush, _IO_fgetpos, _IO_fgetpos64, _IO_fgets, _IO_file_close_it,
+    _IO_file_overflow, _IO_file_read, _IO_file_seek, _IO_file_seekoff, _IO_file_setbuf,
+    _IO_file_stat, _IO_file_sync, _IO_file_underflow, _IO_file_write, _IO_file_xsputn,
+    _IO_flush_all, _IO_fopen, _IO_fprintf, _IO_fputs, _IO_fread, _IO_fsetpos, _IO_fsetpos64,
+    _IO_ftell, _IO_fwrite, _IO_printf, _IO_setbuffer, _IO_setvbuf, _IO_sprintf, _IO_sscanf,
+    _IO_ungetc, _IO_vfprintf, _IO_vsprintf, native_stdio_stream_ptr, verify_native_file,
 };
 use frankenlibc_abi::stdio_abi::{
     __getline,
@@ -5091,7 +5090,7 @@ fn io_internal_file_ops_use_native_stdio_paths() {
     assert_eq!(read, payload.len() as isize);
     assert_eq!(&out[..payload.len()], payload);
 
-    assert_eq!(unsafe { _IO_file_close(stream) }, 0);
+    assert_eq!(unsafe { fclose(stream) }, 0);
     assert_eq!(fs::read(&path).expect("file should flush to disk"), payload);
     let _ = fs::remove_file(&path);
 }
@@ -5215,7 +5214,7 @@ fn io_internal_file_seek_stat_and_buffer_edges_use_native_stdio_paths() {
     let stat_buf = unsafe { stat_buf.assume_init() };
     assert_eq!(stat_buf.st_size, 2);
 
-    assert_eq!(unsafe { _IO_file_close(stream) }, 0);
+    assert_eq!(unsafe { fclose(stream) }, 0);
     assert_eq!(
         fs::read(&path).expect("overflow writes should flush to disk"),
         b"AB"

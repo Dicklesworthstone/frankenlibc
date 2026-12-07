@@ -3412,20 +3412,6 @@ unsafe extern "C" fn trampoline_doallocate(_fp: *mut c_void) -> c_int {
     0 // success
 }
 
-/// Trampoline for `__close`: close underlying fd.
-///
-/// CRITICAL: This is called BY fclose() to close the fd. We MUST NOT call
-/// fclose() here or we'd cause infinite recursion / double-close.
-/// Only close the raw fd.
-unsafe extern "C" fn trampoline_close(fp: *mut c_void) -> c_int {
-    let fd = unsafe { stdio_abi::fileno(fp) };
-    if fd < 0 {
-        return -1;
-    }
-    // Only close the raw fd; do not recurse through fclose.
-    unsafe { crate::unistd_abi::close(fd) }
-}
-
 /// Trampoline for `__stat`: fstat underlying fd.
 unsafe extern "C" fn trampoline_stat(fp: *mut c_void, st: *mut c_void) -> c_int {
     let fd = unsafe { stdio_abi::fileno(fp) };
@@ -3532,7 +3518,7 @@ pub static NATIVE_IO_JUMP_T: _IO_jump_t = _IO_jump_t {
     __read: _IO_file_read,
     __write: _IO_file_write,
     __seek: _IO_file_seek,
-    __close: trampoline_close,
+    __close: _IO_file_close,
     __stat: trampoline_stat,
     __showmanyc: trampoline_showmanyc,
     __imbue: trampoline_imbue,
@@ -3842,7 +3828,7 @@ pub static mut _IO_file_jumps: _IO_jump_t = _IO_jump_t {
     __read: _IO_file_read,
     __write: _IO_file_write,
     __seek: _IO_file_seek,
-    __close: trampoline_close,
+    __close: _IO_file_close,
     __stat: trampoline_stat,
     __showmanyc: trampoline_showmanyc,
     __imbue: trampoline_imbue,
@@ -3870,7 +3856,7 @@ pub static mut _IO_wfile_jumps: _IO_jump_t = _IO_jump_t {
     __read: _IO_file_read,
     __write: _IO_file_write,
     __seek: _IO_file_seek,
-    __close: trampoline_close,
+    __close: _IO_file_close,
     __stat: trampoline_stat,
     __showmanyc: trampoline_showmanyc,
     __imbue: trampoline_imbue,
@@ -4303,7 +4289,12 @@ pub unsafe extern "C" fn _IO_file_attach(_fp: *mut c_void, fd: c_int) -> *mut c_
 /// `_IO_file_close` — close underlying fd.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _IO_file_close(fp: *mut c_void) -> c_int {
-    unsafe { stdio_abi::fclose(fp) }
+    let fd = unsafe { stdio_abi::fileno(fp) };
+    if fd < 0 {
+        return -1;
+    }
+    // This vtable method closes only the descriptor, without a cancellation point.
+    unsafe { crate::glibc_internal_abi::__close_nocancel(fd) }
 }
 
 /// `_IO_file_close_it` — close file, release buffers.
