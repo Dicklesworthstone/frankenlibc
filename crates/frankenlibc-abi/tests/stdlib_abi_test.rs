@@ -10994,8 +10994,8 @@ fn wave38_setstate_r_invalid_statebuf_does_not_mutate_old_generator() {
         );
         let before_header = state_a[0];
 
-        // Pass an invalid statebuf (encoding type 99 -> EINVAL).
-        let mut bad_state = [99i32; 32];
+        // Pass an invalid statebuf (negative encoding -> rear < 0 -> EINVAL).
+        let mut bad_state = [-1i32; 32];
         *frankenlibc_abi::errno_abi::__errno_location() = 0;
         let rc = frankenlibc_abi::stdlib_abi::setstate_r(
             bad_state.as_mut_ptr().cast(),
