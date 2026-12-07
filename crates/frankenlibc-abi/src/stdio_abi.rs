@@ -6105,13 +6105,7 @@ unsafe fn fopen_with_mount_flags(
     };
 
     let fp = if let Some(file) = destination {
-        file.bind(
-            fd,
-            open_flags,
-            new_file_seek(&open_flags),
-            wide_codec,
-            false,
-        )
+        file.bind(fd, open_flags, new_file_seek(&open_flags), wide_codec, None)
     } else {
         fdopen_native_impl(fd, &open_flags, new_file_seek(&open_flags), wide_codec)
     };
@@ -6143,7 +6137,10 @@ impl DetachedFile {
         let lock = unsafe { StdioLockGuard::acquire(fp) };
         let id = canonical_stream_id(fp);
         let cell = stream_cell(id)?;
-        if !cell.lock().is_closed() || is_cookie_stream(id) {
+        if !cell.lock().is_closed()
+            || is_cookie_stream(id)
+            || native_file_unlocked_registry(slot)?.fd() != -1
+        {
             return None;
         }
         Some(Self {
@@ -6160,7 +6157,7 @@ impl DetachedFile {
         open_flags: OpenFlags,
         initial_seek: Option<c_int>,
         codec: Option<frankenlibc_core::iconv::MultibyteCodec>,
-        attach: bool,
+        attached_offset: Option<i64>,
     ) -> *mut c_void {
         use io_internal_abi::glibc_flag_bits as b;
         let mut stream = buffered_fd_stream(fd, open_flags, initial_seek);
@@ -6176,12 +6173,11 @@ impl DetachedFile {
         }
         let mode = stream.buf_mode();
         let mut header_flags = initial_glibc_flags(&open_flags, true, mode);
-        let mut offset = -1;
-        if attach {
+        let offset = attached_offset.unwrap_or(-1);
+        if attached_offset.is_some() {
             // _IO_file_attach sets _IO_DELETE_DONT_CLOSE, permits either I/O
             // direction and leaves the detached object off the global chain.
             header_flags = (header_flags & !b::LINKED) | b::DELETE_DONT_CLOSE;
-            offset = raw_syscall::sys_lseek(fd, 0, libc::SEEK_CUR).unwrap_or(-1);
             if offset >= 0 {
                 stream.set_offset(offset);
             }
@@ -6247,23 +6243,30 @@ pub(crate) unsafe fn file_open_into(
         append: read_write & b::IS_APPENDING != 0,
         ..OpenFlags::default()
     };
-    file.bind(fd, flags, new_file_seek(&flags), None, false)
+    file.bind(fd, flags, new_file_seek(&flags), None, None)
 }
 
 pub(crate) unsafe fn file_attach_into(fp: *mut c_void, fd: c_int) -> *mut c_void {
     let Some(file) = (unsafe { DetachedFile::acquire(fp) }) else {
         return std::ptr::null_mut();
     };
-    if let Err(error) = unsafe { raw_syscall::sys_fcntl(fd, libc::F_GETFL, 0) } {
-        unsafe { set_abi_errno(error) };
-        return std::ptr::null_mut();
-    }
+    // GNU installs the borrowed descriptor before attempting to position it.
+    // Pipes are valid streams. A different seek error (e.g. EBADF on O_PATH)
+    // is reported with the borrowed association still available to finish.
+    let position = raw_syscall::sys_lseek(fd, 0, libc::SEEK_CUR);
     let flags = OpenFlags {
         readable: true,
         writable: true,
         ..OpenFlags::default()
     };
-    file.bind(fd, flags, None, None, true)
+    let stream = file.bind(fd, flags, None, None, Some(position.unwrap_or(-1)));
+    match position {
+        Err(error) if error != errno::ESPIPE => {
+            unsafe { set_abi_errno(error) };
+            std::ptr::null_mut()
+        }
+        _ => stream,
+    }
 }
 
 /// Internal: create a `StdioStream` for an already-open fd.
@@ -6531,7 +6534,7 @@ pub(crate) unsafe fn fclose_for_caller(stream: *mut c_void, caller: usize) -> c_
         return rc;
     }
 
-    unsafe { close_native_stream(stream, id, caller, None) }
+    unsafe { close_native_stream(stream, id, caller, FileClose::Release) }
 }
 
 pub(crate) unsafe fn file_close_it(stream: *mut c_void, caller: usize) -> c_int {
@@ -6550,14 +6553,34 @@ pub(crate) unsafe fn file_close_it(stream: *mut c_void, caller: usize) -> c_int 
     let Some(slot) = io_internal_abi::verify_native_file(stream) else {
         return libc::EOF;
     };
-    unsafe { close_native_stream(stream, id, caller, Some(slot)) }
+    unsafe { close_native_stream(stream, id, caller, FileClose::Detach(slot)) }
+}
+
+#[derive(Clone, Copy)]
+enum FileClose {
+    Release,
+    Detach(usize),
+    Finish(usize),
+}
+
+pub(crate) unsafe fn finish_file(stream: *mut c_void, caller: usize) {
+    if let Some(slot) = io_internal_abi::verify_native_file(stream) {
+        unsafe {
+            close_native_stream(
+                stream,
+                canonical_stream_id(stream),
+                caller,
+                FileClose::Finish(slot),
+            )
+        };
+    }
 }
 
 unsafe fn close_native_stream(
     stream: *mut c_void,
     id: usize,
     caller: usize,
-    retained_slot: Option<usize>,
+    action: FileClose,
 ) -> c_int {
     // Keep the public FILE lock across flush/callback work, but release it
     // before retiring the handle: unlock must never inspect a reused slot.
@@ -6577,7 +6600,7 @@ unsafe fn close_native_stream(
 
     // _IO_file_close_it accepts a descriptor association only. In particular,
     // a second call on the same detached FILE returns EOF without setting errno.
-    if retained_slot.is_some() && s.fd() < 0 {
+    if !matches!(action, FileClose::Release) && s.fd() < 0 {
         return libc::EOF;
     }
 
@@ -6635,10 +6658,20 @@ unsafe fn close_native_stream(
     }
 
     let fd = s.fd();
+    let finish_header = if let FileClose::Finish(slot) = action {
+        native_file_unlocked_registry(slot).map(|file| file.finish_header())
+    } else {
+        None
+    };
     // Input: leave the fd at the stream's position (glibc 2.43 _IO_file_close_it).
     // Publish input-reposition errno; ESPIPE is tolerated (returns 0 with ESPIPE
     // left in errno if close succeeds), while other errors fail fclose.
-    let mut close_error = match close_input_position(s) {
+    let position_result = if matches!(action, FileClose::Finish(_)) {
+        Ok(())
+    } else {
+        close_input_position(s)
+    };
+    let mut close_error = match position_result {
         Ok(()) => None,
         Err(error) => {
             unsafe { set_abi_errno(error) };
@@ -6665,7 +6698,11 @@ unsafe fn close_native_stream(
     // already closed behind stdio's back must report EBADF (gnulib
     // test-closein, test-fclose). The raw close reports its errno only in
     // the result.
-    let (child, closed) = if fd >= 0 {
+    // An attached descriptor is borrowed by the FILE destructor. GNU
+    // fclose and _IO_file_close_it still consume it when explicitly called.
+    let borrowed = finish_header
+        .is_some_and(|(flags, _)| flags & io_internal_abi::glibc_flag_bits::DELETE_DONT_CLOSE != 0);
+    let (child, closed) = if fd >= 0 && !borrowed {
         close_stream_descriptor(id, fd)
     } else {
         (None, Ok(()))
@@ -6673,7 +6710,7 @@ unsafe fn close_native_stream(
     if let Err(e) = closed {
         close_error.get_or_insert(e);
     }
-    if let Some(slot) = retained_slot {
+    if let FileClose::Detach(slot) | FileClose::Finish(slot) = action {
         // Drop all buffers, including borrowed setvbuf storage, without
         // surrendering this FILE's address to the next fopen. A subsequent
         // _IO_file_fopen inherits the established orientation and codec.
@@ -6689,12 +6726,18 @@ unsafe fn close_native_stream(
         if let Some(file) = native_file_unlocked_registry(slot) {
             file.rebind_descriptor_state(-1, 0, NativeFileBufMode::Full);
         }
-        io_internal_abi::rebind_file_descriptor(
-            slot,
-            -1,
-            b::IS_FILEBUF | b::TIED_PUT_GET | b::NO_READS | b::NO_WRITES,
-            -1,
-        );
+        // GNU finish releases buffers and unlinks, but leaves the descriptor
+        // number visible in caller storage. Its Rust association is retired
+        // either way, so a recycled fd cannot be used accidentally.
+        let (header_fd, flags, offset) = match finish_header {
+            Some((flags, offset)) => (fd, flags & !b::LINKED, offset),
+            None => (
+                -1,
+                b::IS_FILEBUF | b::TIED_PUT_GET | b::NO_READS | b::NO_WRITES,
+                -1,
+            ),
+        };
+        io_internal_abi::rebind_file_descriptor(slot, header_fd, flags, offset);
         REGISTRY_GEN.fetch_add(1, Ordering::Release);
         drop(file_lock);
     } else {

@@ -36,6 +36,87 @@ static int make_temp_path(char path[64]) {
     return 0;
 }
 
+extern void _IO_init(FILE *, int);
+extern void _IO_file_init(FILE *);
+extern void _IO_file_finish(FILE *, int);
+extern FILE *_IO_file_attach(FILE *, int);
+extern FILE *_IO_file_fopen(FILE *, const char *, const char *, int);
+extern int _IO_file_close_it(FILE *);
+
+static int test_filebuf_finish(void) {
+    /* GNU filebuf users can supply storage for the full FILE plus its jump
+       table and lock. The destructor flushes but borrows an attached fd. */
+    struct {
+        FILE file;
+        void *jumps;
+        unsigned long canary;
+    } caller = {.canary = 0x13579bdf};
+    long lock_storage[4] = {0};
+    caller.file._lock = (void *)lock_storage;
+    caller.jumps = dlsym(RTLD_DEFAULT, "_IO_file_jumps");
+    char path[64];
+    if (!caller.jumps || make_temp_path(path)) return 1;
+    int fd = open(path, O_RDWR);
+    if (fd < 0) return 1;
+    _IO_init(&caller.file, 0);
+    _IO_file_init(&caller.file);
+    int failed = caller.file._fileno != -1
+        || _IO_file_attach(&caller.file, fd) != &caller.file
+        || fputc('A', &caller.file) != 'A';
+    _IO_file_finish(&caller.file, 0);
+    char ch = 0;
+    failed |= pread(fd, &ch, 1, 0) != 1 || ch != 'A';
+
+    /* Reconstructing in the same storage with a named open now owns the fd. */
+    caller.jumps = dlsym(RTLD_DEFAULT, "_IO_file_jumps");
+    _IO_init(&caller.file, 0);
+    _IO_file_init(&caller.file);
+    FILE *opened = _IO_file_fopen(&caller.file, path, "a", 1);
+    int owned_fd = opened == &caller.file ? fileno(opened) : -1;
+    failed |= owned_fd < 0 || fputc('B', opened) != 'B';
+    _IO_file_finish(&caller.file, 0);
+    failed |= fcntl(owned_fd, F_GETFD) != -1 || errno != EBADF;
+    failed |= pread(fd, &ch, 1, 1) != 1 || ch != 'B';
+    failed |= caller.canary != 0x13579bdf;
+
+    /* Verify the same borrowing rule on a FILE allocated by the provider. */
+    FILE *native = fopen(path, "r");
+    if (native) {
+        if (_IO_file_close_it(native) || lseek(fd, 0, SEEK_END) != 2
+            || _IO_file_attach(native, fd) != native || fputc('C', native) != 'C') {
+            failed = 1;
+        }
+        _IO_file_finish(native, 0);
+        failed |= pread(fd, &ch, 1, 2) != 1 || ch != 'C';
+        /* GNU finish leaves the borrowed descriptor number visible. Release
+           the separately allocated FILE without asking fclose to consume it. */
+        native->_fileno = -1;
+        fclose(native);
+    } else {
+        failed = 1;
+    }
+    /* O_PATH passes F_GETFL but cannot be positioned. GNU installs its
+       borrowed fd before returning EBADF. Destruction must leave it open. */
+    int path_fd = open(path, O_PATH);
+    FILE *probe = fopen(path, "r");
+    if (path_fd < 0 || !probe || _IO_file_close_it(probe)) {
+        failed = 1;
+    } else {
+        errno = 0;
+        failed |= _IO_file_attach(probe, path_fd) != NULL || errno != EBADF;
+        failed |= probe->_fileno != path_fd;
+        _IO_file_finish(probe, 0);
+        failed |= fcntl(path_fd, F_GETFD) < 0;
+        probe->_fileno = -1;
+        fclose(probe);
+    }
+    if (path_fd >= 0) close(path_fd);
+    close(fd);
+    unlink(path);
+    if (failed) fprintf(stderr, "FAIL: GNU FILE construction or descriptor ownership\n");
+    return failed;
+}
+
 static int test_fopen_fileno_setvbuf_setbuf(void) {
     char path[64];
     if (make_temp_path(path) != 0) {
@@ -3266,6 +3347,13 @@ static int test_stream_locking(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "filebuf-finish") == 0) {
+        const char *symbols[] = {"_IO_init", "_IO_file_init", "_IO_file_attach", "_IO_file_fopen",
+                                 "_IO_file_close_it", "_IO_file_finish", "fopen", "fputc", "fclose"};
+        if (argc == 3 && check_stdio_providers(argv[2], symbols,
+                                              sizeof(symbols) / sizeof(symbols[0]))) return 2;
+        return test_filebuf_finish();
+    }
     if (argc >= 2 && strcmp(argv[1], "flush-all") == 0) {
         const char *symbols[] = {"tmpfile", "flockfile", "funlockfile", "ftrylockfile",
             "__fsetlocking", "fputc", "fgetc", "fflush", "fileno", "ferror", "feof",
@@ -3356,7 +3444,7 @@ int main(int argc, char **argv) {
                                               sizeof(symbols) / sizeof(symbols[0]))) return 2;
         return test_fd_write_errors();
     }
-    int fails = 0;
+    int fails = test_filebuf_finish();
     fails += test_fopen_fileno_setvbuf_setbuf();
     fails += test_fputs_fputc_fflush_and_fread_roundtrip();
     char memory[16] = {0};
@@ -3376,6 +3464,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "fixture_stdio: %d FAILED\n", fails);
         return 1;
     }
-    printf("fixture_stdio: PASS (13 tests)\n");
+    printf("fixture_stdio: PASS (14 tests)\n");
     return 0;
 }

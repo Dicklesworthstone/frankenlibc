@@ -194,7 +194,7 @@ pub mod io_jump_fns {
     use std::ffi::{c_int, c_void};
 
     /// `__finish`: finalize stream (called by fclose after flush).
-    pub type finish_t = unsafe extern "C" fn(fp: *mut c_void, dummy: c_int);
+    pub type finish_t = unsafe extern "C-unwind" fn(fp: *mut c_void, dummy: c_int);
     /// `__overflow`: handle write buffer full / put single char.
     pub type overflow_t = unsafe extern "C" fn(fp: *mut c_void, ch: c_int) -> c_int;
     /// `__underflow`: refill read buffer, don't advance (peek).
@@ -1201,6 +1201,11 @@ impl NativeFile {
     }
 
     #[inline]
+    pub(crate) fn finish_header(&self) -> (i32, i64) {
+        let header = self.header();
+        (header._flags, header._offset)
+    }
+
     pub(crate) fn rebind_descriptor_state(&self, fd: c_int, flags: u32, mode: NativeFileBufMode) {
         self.with_locked_mut(|state| {
             state.reinit_in_place(NativeFileBacking::Fd(fd), flags, mode);
@@ -3318,10 +3323,8 @@ pub fn verify_native_file(ptr: *mut c_void) -> Option<usize> {
 // corresponding native stdio function.
 
 /// Trampoline for `__finish`: finalize stream.
-unsafe extern "C" fn trampoline_finish(fp: *mut c_void, _dummy: c_int) {
-    // Called after fclose has flushed; we don't need to do anything extra.
-    // The actual cleanup happens in fclose itself.
-    let _ = fp;
+unsafe extern "C-unwind" fn trampoline_finish(fp: *mut c_void, dummy: c_int) {
+    unsafe { _IO_file_finish(fp, dummy) }
 }
 
 /// Trampoline for `__overflow`: write buffer overflow or single char put.
@@ -3419,7 +3422,7 @@ unsafe extern "C" fn trampoline_imbue(_fp: *mut c_void, _locale: *mut c_void) {
     // No-op: we don't track per-stream locale state.
 }
 
-unsafe extern "C" fn trampoline_wfinish(fp: *mut c_void, dummy: c_int) {
+unsafe extern "C-unwind" fn trampoline_wfinish(fp: *mut c_void, dummy: c_int) {
     unsafe { _IO_wdefault_finish(fp, dummy) }
 }
 
@@ -4316,11 +4319,32 @@ fn host_file_method(fp: *mut c_void, name: &str) -> Option<usize> {
     crate::host_resolve::resolve_host_symbol_raw(name)
 }
 
+/// An external GNU FILE can be constructed with a reference to the public
+/// _IO_file_jumps data symbol. Under interposition it resolves to our table,
+/// whose methods operate on native registry streams. Bind the plain file
+/// table to the same provider as the caller's lock and buffers before first
+/// I/O. Application-specific jump tables retain their own dispatch.
+#[cfg(not(feature = "standalone"))]
+unsafe fn bind_host_file_jumps(fp: *mut c_void) {
+    let object = fp.cast::<GlibcIoFilePlus>();
+    if unsafe { (*object)._io_file._fileno } == -1 {
+        let jumps = unsafe { (*object).vtable };
+        if (ptr::eq(jumps, &raw const _IO_file_jumps)
+            || ptr::eq(jumps, &raw const NATIVE_IO_JUMP_T))
+            && let Some(host) = crate::host_resolve::resolve_host_symbol_raw("_IO_file_jumps")
+            && jumps as usize != host
+        {
+            unsafe { (*object).vtable = host as *const _IO_jump_t };
+        }
+    }
+}
+
 /// Attach an existing descriptor to a detached FILE without replacing its storage.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _IO_file_attach(fp: *mut c_void, fd: c_int) -> *mut c_void {
     #[cfg(not(feature = "standalone"))]
     if let Some(raw) = host_file_method(fp, "_IO_file_attach") {
+        unsafe { bind_host_file_jumps(fp) };
         let attach: unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void =
             unsafe { std::mem::transmute(raw) };
         return unsafe { attach(fp, fd) };
@@ -4353,12 +4377,17 @@ pub unsafe extern "C" fn _IO_file_doallocate(fp: *mut c_void) -> c_int {
     unsafe { _IO_default_doallocate(fp) }
 }
 
-/// `_IO_file_finish` — finalize file stream.
-///
-/// Native: delegates to `_IO_default_finish` (no-op — fclose handles cleanup).
+/// Flush and finalize an owned or attached GNU file buffer.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _IO_file_finish(fp: *mut c_void, dummy: c_int) {
-    unsafe { _IO_default_finish(fp, dummy) }
+pub unsafe extern "C-unwind" fn _IO_file_finish(fp: *mut c_void, dummy: c_int) {
+    #[cfg(not(feature = "standalone"))]
+    if let Some(raw) = host_file_method(fp, "_IO_file_finish") {
+        let finish: unsafe extern "C-unwind" fn(*mut c_void, c_int) =
+            unsafe { std::mem::transmute(raw) };
+        return unsafe { finish(fp, dummy) };
+    }
+    let _ = dummy;
+    unsafe { stdio_abi::finish_file(fp, core::intrinsics::return_address() as usize) };
 }
 
 /// Open a path into an existing FILE with GNU fopen mode semantics.
@@ -4371,6 +4400,7 @@ pub unsafe extern "C" fn _IO_file_fopen(
 ) -> *mut c_void {
     #[cfg(not(feature = "standalone"))]
     if let Some(raw) = host_file_method(fp, "_IO_file_fopen") {
+        unsafe { bind_host_file_jumps(fp) };
         let open: unsafe extern "C" fn(
             *mut c_void,
             *const c_char,
@@ -4383,13 +4413,15 @@ pub unsafe extern "C" fn _IO_file_fopen(
     unsafe { stdio_abi::file_fopen_into(fp, filename, mode) }
 }
 
-/// `_IO_file_init` — initialize FILE structure.
-///
-/// Native no-op: our stdio layer initializes FILE state in fopen/fdopen.
-/// This vtable hook is a glibc internal for its linked-list bookkeeping.
+/// Initialize the descriptor state of a caller-supplied GNU FILE.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _IO_file_init(_fp: *mut c_void) {
-    // No-op: fopen/fdopen handle initialization
+pub unsafe extern "C" fn _IO_file_init(fp: *mut c_void) {
+    #[cfg(not(feature = "standalone"))]
+    if let Some(raw) = host_file_method(fp, "_IO_file_init") {
+        let init: unsafe extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(raw) };
+        unsafe { init(fp) };
+    }
+    let _ = fp;
 }
 
 /// Open a descriptor using POSIX flags and bind its separate libio access flags.
@@ -4404,6 +4436,7 @@ pub unsafe extern "C" fn _IO_file_open(
 ) -> *mut c_void {
     #[cfg(not(feature = "standalone"))]
     if let Some(raw) = host_file_method(fp, "_IO_file_open") {
+        unsafe { bind_host_file_jumps(fp) };
         let open: unsafe extern "C" fn(
             *mut c_void,
             *const c_char,
@@ -4806,14 +4839,15 @@ pub unsafe extern "C" fn _IO_gets(buf: *mut c_char) -> *mut c_char {
 // Initialization
 // ---------------------------------------------------------------------------
 
-/// `_IO_init` — initialize an _IO_FILE structure.
-///
-/// Native no-op: our stdio layer manages its own FILE initialization.
-/// This glibc internal sets up the linked-list chain and default vtable,
-/// neither of which we maintain.
+/// Initialize caller-supplied FILE storage with its owning libio implementation.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _IO_init(_fp: *mut c_void, _flags: c_int) {
-    // No-op: our FILE management does not use glibc's internal init chain
+pub unsafe extern "C" fn _IO_init(fp: *mut c_void, flags: c_int) {
+    #[cfg(not(feature = "standalone"))]
+    if let Some(raw) = host_file_method(fp, "_IO_init") {
+        let init: unsafe extern "C" fn(*mut c_void, c_int) = unsafe { std::mem::transmute(raw) };
+        unsafe { init(fp, flags) };
+    }
+    let _ = (fp, flags);
 }
 
 // ---------------------------------------------------------------------------
