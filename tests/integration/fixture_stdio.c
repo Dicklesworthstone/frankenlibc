@@ -125,6 +125,33 @@ static int test_fputs_fputc_fflush_and_fread_roundtrip(void) {
     return 0;
 }
 
+/* C permits switching from input to output without repositioning when the
+ * input reached EOF. EOF stays set through writes and fflush until a seek. */
+static int test_update_stream_eof(FILE *fp, int wide) {
+    if (fp == NULL) return 1;
+    int failed;
+    if (wide) {
+        failed = fgetwc(fp) != WEOF || !feof(fp) ||
+                 fputwc(L'x', fp) != L'x' || !feof(fp);
+    } else {
+        failed = fgetc(fp) != EOF || !feof(fp) ||
+                 fputc('x', fp) != 'x' || !feof(fp) ||
+                 fwrite("yz", 1, 2, fp) != 2 || !feof(fp);
+    }
+    if (fflush(fp) || !feof(fp) || ferror(fp) ||
+        fseek(fp, 0, SEEK_SET) || feof(fp)) failed = 1;
+    if (wide) {
+        if (fgetwc(fp) != L'x') failed = 1;
+    } else {
+        char bytes[3];
+        if (fread(bytes, 1, 3, fp) != 3 || memcmp(bytes, "xyz", 3)) failed = 1;
+    }
+    if (fclose(fp)) failed = 1;
+    if (failed) fprintf(stderr, "FAIL: EOF across %s update stream output\n",
+                        wide ? "wide" : "narrow");
+    return failed;
+}
+
 static int test_fgets_fgetc_ungetc_sequence(void) {
     char path[64];
     if (make_temp_path(path) != 0) {
@@ -3332,6 +3359,10 @@ int main(int argc, char **argv) {
     int fails = 0;
     fails += test_fopen_fileno_setvbuf_setbuf();
     fails += test_fputs_fputc_fflush_and_fread_roundtrip();
+    char memory[16] = {0};
+    fails += test_update_stream_eof(tmpfile(), 0);
+    fails += test_update_stream_eof(tmpfile(), 1);
+    fails += test_update_stream_eof(fmemopen(memory, sizeof(memory), "w+"), 0);
     fails += test_fgets_fgetc_ungetc_sequence();
     fails += test_invalid_mode_and_ungetc_eof();
     fails += test_setvbuf_rejects_post_io_change();
@@ -3345,6 +3376,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "fixture_stdio: %d FAILED\n", fails);
         return 1;
     }
-    printf("fixture_stdio: PASS (10 tests)\n");
+    printf("fixture_stdio: PASS (13 tests)\n");
     return 0;
 }

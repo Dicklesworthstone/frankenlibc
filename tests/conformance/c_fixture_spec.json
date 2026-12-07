@@ -103,7 +103,7 @@
     {
       "id": "fixture_stdio",
       "source": "tests/integration/fixture_stdio.c",
-      "description": "Stdio stream lifecycle, GNU by-value fopencookie ABI, partial-read EINTR reporting, and cookie scanf unread-suffix preservation.",
+      "description": "Stdio stream lifecycle, EOF across update-stream writes, GNU by-value fopencookie ABI, partial-read EINTR reporting, and cookie scanf unread-suffix preservation.",
       "covered_symbols": [
         "fopen",
         "fclose",
@@ -119,12 +119,16 @@
         "setvbuf",
         "setbuf",
         "fopencookie",
+        "fmemopen",
+        "tmpfile",
+        "fgetwc",
+        "fputwc",
         "ferror",
         "feof",
         "fscanf"
       ],
-      "covered_modules": ["stdio_abi"],
-      "tests": 10,
+      "covered_modules": ["stdio_abi", "wchar_abi"],
+      "tests": 13,
       "compile_flags": ["-O2", "-Wall", "-Wextra"],
       "link_flags": ["-ldl"],
       "spec_traceability": {
