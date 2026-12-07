@@ -2812,11 +2812,419 @@ mod startup_tls;
     feature = "standalone",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub(crate) fn prewarm_standalone_tls_modules() {
+    native_settls::prewarm_startup_tls_modules();
+}
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod native_settls {
     use super::*;
+    use frankenlibc_core::elf::{Elf64Header, Elf64ProgramHeader, ElfType, ProgramType};
     use frankenlibc_core::pthread::thread::{
         MAX_STATIC_TLS_MODULES, StaticTlsModule, TlsVariant, allocate_standalone_thread_tls,
     };
+    use std::sync::atomic::AtomicU8;
+
+    const ZERO_TLS_MODULE: StaticTlsModule = StaticTlsModule {
+        modid: 0,
+        image: std::ptr::null(),
+        filesz: 0,
+        memsz: 0,
+        align: 1,
+        first_byte_offset: 0,
+    };
+
+    const TLS_CACHE_UNINIT: u8 = 0;
+    const TLS_CACHE_INITING: u8 = 1;
+    const TLS_CACHE_READY: u8 = 2;
+
+    struct StartupTlsCache {
+        state: AtomicU8,
+        count: UnsafeCell<usize>,
+        modules: UnsafeCell<[StaticTlsModule; MAX_STATIC_TLS_MODULES]>,
+    }
+
+    // SAFETY: writes occur exclusively while holding the `TLS_CACHE_INITING`
+    // transition before the `Release` store to `TLS_CACHE_READY`; readers
+    // perform an `Acquire` load and only read immutable process-lifetime data.
+    unsafe impl Sync for StartupTlsCache {}
+
+    static STARTUP_TLS_CACHE: StartupTlsCache = StartupTlsCache {
+        state: AtomicU8::new(TLS_CACHE_UNINIT),
+        count: UnsafeCell::new(0),
+        modules: UnsafeCell::new([ZERO_TLS_MODULE; MAX_STATIC_TLS_MODULES]),
+    };
+
+    fn store_startup_tls_cache(modules: &[StaticTlsModule], count: usize) {
+        if count == 0 || count > MAX_STATIC_TLS_MODULES {
+            return;
+        }
+        if STARTUP_TLS_CACHE
+            .state
+            .compare_exchange(
+                TLS_CACHE_UNINIT,
+                TLS_CACHE_INITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            // SAFETY: exclusive ownership while state == TLS_CACHE_INITING.
+            unsafe {
+                let dst = &mut *STARTUP_TLS_CACHE.modules.get();
+                dst[..count].copy_from_slice(&modules[..count]);
+                *STARTUP_TLS_CACHE.count.get() = count;
+            }
+            STARTUP_TLS_CACHE
+                .state
+                .store(TLS_CACHE_READY, Ordering::Release);
+        }
+    }
+
+    fn load_startup_tls_cache(dst: &mut [StaticTlsModule]) -> Option<usize> {
+        if STARTUP_TLS_CACHE.state.load(Ordering::Acquire) != TLS_CACHE_READY {
+            return None;
+        }
+        // SAFETY: `TLS_CACHE_READY` guarantees immutable initialized payload.
+        let count = unsafe { *STARTUP_TLS_CACHE.count.get() };
+        if count > dst.len() {
+            return None;
+        }
+        unsafe {
+            let src = &*STARTUP_TLS_CACHE.modules.get();
+            dst[..count].copy_from_slice(&src[..count]);
+        }
+        Some(count)
+    }
+
+    /// Snapshot startup `PT_TLS` module templates once during `.init_array`
+    /// using raw syscalls and fixed stack buffers (ZERO heap allocations, so
+    /// custom-malloc executables are untouched). This ensures `pthread_create`
+    /// keeps working even after `landlock_restrict_self`, `seccomp`, or
+    /// `chroot` denies access to `/proc/self/maps`, and avoids per-thread
+    /// `/proc/self/maps` rescans.
+    pub(super) fn prewarm_startup_tls_modules() {
+        if STARTUP_TLS_CACHE.state.load(Ordering::Acquire) == TLS_CACHE_READY {
+            return;
+        }
+        let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+        let mut raw_entries: [(bool, bool, usize, StaticTlsModule); MAX_STATIC_TLS_MODULES] =
+            [(false, false, 0, ZERO_TLS_MODULE); MAX_STATIC_TLS_MODULES];
+        let mut raw_count = 0usize;
+        let mut seen_starts = [0usize; 256];
+        let mut seen_count = 0usize;
+
+        let self_addr = allocate as *const () as usize;
+        let main_phdr =
+            unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHDR) } as usize;
+        let main_phnum =
+            unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHNUM) } as usize;
+        let main_phent =
+            unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_PHENT) } as usize;
+        let main_entry =
+            unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_ENTRY) } as usize;
+
+        let native_machine: u16 = if cfg!(target_arch = "x86_64") {
+            62
+        } else {
+            183
+        };
+
+        let mut inspect_line = |line: &[u8]| {
+            let Ok(line_str) = std::str::from_utf8(line) else {
+                return;
+            };
+            let Some(entry) = frankenlibc_core::proc_maps::parse_maps_line(line_str) else {
+                return;
+            };
+            if entry.offset != 0 || !entry.perms.contains('r') || entry.inode == 0 {
+                return;
+            }
+            if seen_starts[..seen_count].contains(&entry.start) {
+                return;
+            }
+            if seen_count < seen_starts.len() {
+                seen_starts[seen_count] = entry.start;
+                seen_count += 1;
+            }
+            if entry.end.saturating_sub(entry.start) < Elf64Header::SIZE {
+                return;
+            }
+            let mut hdr_bytes = [0u8; Elf64Header::SIZE];
+            if unsafe {
+                crate::io_abi::iov_snapshot::copy_user_bytes_raw(
+                    entry.start as *const u8,
+                    hdr_bytes.as_mut_ptr(),
+                    hdr_bytes.len(),
+                )
+            }
+            .is_err()
+            {
+                return;
+            }
+            let Ok(header) = Elf64Header::parse(&hdr_bytes) else {
+                return;
+            };
+            if !matches!(header.e_type, ElfType::Exec | ElfType::Dyn)
+                || header.e_machine.to_u16() != native_machine
+                || header.e_ident[6] != 1
+                || header.e_version != 1
+                || usize::from(header.e_ehsize) != Elf64Header::SIZE
+                || usize::from(header.e_phentsize) != Elf64ProgramHeader::SIZE
+                || header.e_phnum == 0
+                || usize::from(header.e_phnum) > 64
+                || header.e_phoff < Elf64Header::SIZE as u64
+            {
+                return;
+            }
+            let phnum = usize::from(header.e_phnum);
+            let Some(ph_bytes_len) = phnum.checked_mul(Elf64ProgramHeader::SIZE) else {
+                return;
+            };
+            let Some(table_addr) = usize::try_from(header.e_phoff)
+                .ok()
+                .and_then(|off| entry.start.checked_add(off))
+            else {
+                return;
+            };
+            if table_addr
+                .checked_add(ph_bytes_len)
+                .is_none_or(|end| end > entry.end)
+            {
+                return;
+            }
+            let mut ph_buf = [0u8; 64 * Elf64ProgramHeader::SIZE];
+            if unsafe {
+                crate::io_abi::iov_snapshot::copy_user_bytes_raw(
+                    table_addr as *const u8,
+                    ph_buf.as_mut_ptr(),
+                    ph_bytes_len,
+                )
+            }
+            .is_err()
+            {
+                return;
+            }
+            let mut base: Option<usize> = None;
+            let mut tls_phdr: Option<Elf64ProgramHeader> = None;
+            let mut parsed_phdrs = [None; 64];
+            for (idx, chunk) in ph_buf[..ph_bytes_len]
+                .chunks_exact(Elf64ProgramHeader::SIZE)
+                .enumerate()
+            {
+                let Ok(ph) = Elf64ProgramHeader::parse(chunk) else {
+                    return;
+                };
+                if ph.is_load() && ph.p_offset == 0 && ph.p_filesz >= Elf64Header::SIZE as u64 {
+                    if let Some(candidate) = usize::try_from(ph.p_vaddr)
+                        .ok()
+                        .and_then(|v| entry.start.checked_sub(v))
+                        && (!header.is_executable() || candidate == 0)
+                        && base.is_none()
+                    {
+                        base = Some(candidate);
+                    }
+                } else if ph.p_type == ProgramType::Tls && ph.p_memsz > 0 && tls_phdr.is_none() {
+                    tls_phdr = Some(ph);
+                }
+                parsed_phdrs[idx] = Some(ph);
+            }
+            let (Some(base), Some(tls)) = (base, tls_phdr) else {
+                return;
+            };
+            if raw_entries[..raw_count]
+                .iter()
+                .any(|(_, _, b, _)| *b == base)
+                || raw_count >= MAX_STATIC_TLS_MODULES
+            {
+                return;
+            }
+            let is_main = main_phdr != 0 && table_addr == main_phdr && phnum == main_phnum;
+            let is_self = parsed_phdrs[..phnum].iter().flatten().any(|p| {
+                p.is_load()
+                    && p.p_memsz > 0
+                    && usize::try_from(p.p_vaddr)
+                        .ok()
+                        .and_then(|v| base.checked_add(v))
+                        .is_some_and(|start| {
+                            usize::try_from(p.p_memsz)
+                                .ok()
+                                .and_then(|sz| start.checked_add(sz))
+                                .is_some_and(|end| start <= self_addr && self_addr < end)
+                        })
+            });
+            let align = (tls.p_align as usize).max(1);
+            let image = if tls.p_filesz > 0 {
+                let Some(ptr) = base.checked_add(tls.p_vaddr as usize) else {
+                    return;
+                };
+                ptr as *const u8
+            } else {
+                std::ptr::null()
+            };
+            raw_entries[raw_count] = (
+                is_main,
+                is_self,
+                base,
+                StaticTlsModule {
+                    modid: 0,
+                    image,
+                    filesz: tls.p_filesz as usize,
+                    memsz: tls.p_memsz as usize,
+                    align,
+                    first_byte_offset: tls.p_vaddr as usize % align,
+                },
+            );
+            raw_count += 1;
+        };
+
+        if let Ok(fd) = unsafe {
+            raw_syscall::sys_openat(
+                libc::AT_FDCWD,
+                b"/proc/self/maps\0".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+                0,
+            )
+        } {
+            let mut buf = [0u8; 4096];
+            let mut carry = 0usize;
+            let mut skipping_long_line = false;
+            loop {
+                match unsafe {
+                    raw_syscall::sys_read(fd, buf[carry..].as_mut_ptr(), buf.len() - carry)
+                } {
+                    Ok(0) => {
+                        if !skipping_long_line && carry > 0 {
+                            inspect_line(&buf[..carry]);
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        let total = carry + n;
+                        let mut pos = 0usize;
+                        while pos < total {
+                            if let Some(rel) = buf[pos..total].iter().position(|&b| b == b'\n') {
+                                let line_end = pos + rel;
+                                if !skipping_long_line {
+                                    inspect_line(&buf[pos..line_end]);
+                                }
+                                skipping_long_line = false;
+                                pos = line_end + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let rem = total - pos;
+                        if rem == buf.len() {
+                            carry = 0;
+                            skipping_long_line = true;
+                        } else {
+                            if rem > 0 && pos > 0 {
+                                buf.copy_within(pos..total, 0);
+                            }
+                            carry = rem;
+                        }
+                    }
+                    Err(libc::EINTR) => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = raw_syscall::sys_close(fd);
+        }
+
+        // Also inspect main executable via AT_PHDR in case its header wasn't in
+        // an offset-0 mapping.
+        if !raw_entries[..raw_count]
+            .iter()
+            .any(|(is_main, _, _, _)| *is_main)
+            && main_phdr != 0
+            && main_phnum != 0
+            && main_phnum <= 4096
+            && main_phent == std::mem::size_of::<libc::Elf64_Phdr>()
+            && main_phdr.is_multiple_of(std::mem::align_of::<libc::Elf64_Phdr>())
+        {
+            let headers = unsafe {
+                std::slice::from_raw_parts(main_phdr as *const libc::Elf64_Phdr, main_phnum)
+            };
+            if let Ok(base) =
+                crate::startup_abi::executable_load_bias(main_phdr, headers, Some(main_entry))
+            {
+                for h in headers {
+                    if h.p_type == libc::PT_TLS
+                        && h.p_memsz > 0
+                        && raw_count < MAX_STATIC_TLS_MODULES
+                    {
+                        if !raw_entries[..raw_count]
+                            .iter()
+                            .any(|(_, _, b, _)| *b == base)
+                        {
+                            let align = (h.p_align as usize).max(1);
+                            if let Some(image) = if h.p_filesz > 0 {
+                                base.checked_add(h.p_vaddr as usize).map(|p| p as *const u8)
+                            } else {
+                                Some(std::ptr::null())
+                            } {
+                                raw_entries[raw_count] = (
+                                    true,
+                                    false,
+                                    base,
+                                    StaticTlsModule {
+                                        modid: 0,
+                                        image,
+                                        filesz: h.p_filesz as usize,
+                                        memsz: h.p_memsz as usize,
+                                        align,
+                                        first_byte_offset: h.p_vaddr as usize % align,
+                                    },
+                                );
+                                raw_count += 1;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Order to match `ld.so` static TLS placement:
+        //   1. Main executable (if it has PT_TLS),
+        //   2. FrankenLibC's own shared object,
+        //   3. Remaining startup DSOs carrying PT_TLS.
+        if raw_count > 0 {
+            let mut ordered = [ZERO_TLS_MODULE; MAX_STATIC_TLS_MODULES];
+            let mut count = 0usize;
+            for (is_main, _, _, m) in &raw_entries[..raw_count] {
+                if *is_main && count < MAX_STATIC_TLS_MODULES {
+                    let mut entry = *m;
+                    entry.modid = count + 1;
+                    ordered[count] = entry;
+                    count += 1;
+                }
+            }
+            for (is_main, is_self, _, m) in &raw_entries[..raw_count] {
+                if !*is_main && *is_self && count < MAX_STATIC_TLS_MODULES {
+                    let mut entry = *m;
+                    entry.modid = count + 1;
+                    ordered[count] = entry;
+                    count += 1;
+                }
+            }
+            for (is_main, is_self, _, m) in &raw_entries[..raw_count] {
+                if !*is_main && !*is_self && count < MAX_STATIC_TLS_MODULES {
+                    let mut entry = *m;
+                    entry.modid = count + 1;
+                    ordered[count] = entry;
+                    count += 1;
+                }
+            }
+            store_startup_tls_cache(&ordered, count);
+        }
+
+        unsafe { set_abi_errno(saved_errno) };
+    }
 
     /// Allocate a standalone owned TCB + static `PT_TLS` + DTV block via raw
     /// `mmap` for `clone(CLONE_SETTLS)` on x86_64 (Variant II) and aarch64
@@ -2883,6 +3291,9 @@ mod native_settls {
         }
     }
     fn discover_legacy_modules(modules: &mut [StaticTlsModule]) -> Result<usize, c_int> {
+        if let Some(cached) = load_startup_tls_cache(modules) {
+            return Ok(cached);
+        }
         let mut count = 0usize;
 
         let mut push_object_tls = |base: usize, phdrs: &[libc::Elf64_Phdr]| -> Result<(), c_int> {
@@ -2973,6 +3384,9 @@ mod native_settls {
             }
         }
 
+        if count > 0 {
+            store_startup_tls_cache(modules, count);
+        }
         Ok(count)
     }
 }
