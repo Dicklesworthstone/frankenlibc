@@ -4965,6 +4965,34 @@ def parse_data_exports(path: Path, text: str) -> list[tuple[str, str]]:
         if "no_mangle" in attrs or "export_name" in attrs:
             alias = EXPORT_NAME_RE.search(attrs)
             result.append((alias.group(1) if alias else declaration.group(1), path.stem))
+    # Account for `.symver <orig>, <alias>@@<ver>` aliases targeting an exported
+    # static in the same file (e.g. `environ`/`_environ` aliasing `__environ`).
+    exported_statics = {sym for sym, _ in result}
+    if exported_statics:
+        comment_free = rust_strip_comments_only(text)
+        macro_spans = _macro_rules_spans(mask)
+        closing = {"(": ")", "[": "]", "{": "}"}
+        symver_re = re.compile(
+            r"^\.symver\s+([A-Za-z_.$][A-Za-z0-9_.$]*)\s*,\s*([A-Za-z_.$][A-Za-z0-9_.$]*)@{1,2}[A-Za-z0-9_.]+"
+        )
+        for match in GLOBAL_ASM_START_RE.finditer(mask):
+            if any(ms <= match.start() < me for ms, me in macro_spans):
+                continue
+            open_pos = match.start(1)
+            delim = match.group(1)
+            close_pos = matching_delimiter(mask, open_pos, delim, closing[delim])
+            if close_pos is None:
+                continue
+            asm_src = comment_free[open_pos:close_pos]
+            parts = _extract_rust_string_literals(asm_src)
+            for line in _strip_asm_comments("\n".join(parts)).splitlines():
+                for stmt in line.split(";"):
+                    m = symver_re.match(stmt.strip())
+                    if m is not None and m.group(1) in exported_statics:
+                        alias_sym = m.group(2)
+                        if alias_sym not in exported_statics:
+                            exported_statics.add(alias_sym)
+                            result.append((alias_sym, path.stem))
     return result
 
 

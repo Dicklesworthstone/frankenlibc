@@ -8832,10 +8832,7 @@
     {
       "symbol": "_environ",
       "status": "Implemented",
-      "module": "runtime_policy",
-      "requires_features": [
-        "standalone"
-      ]
+      "module": "runtime_policy"
     },
     {
       "symbol": "_exit",
@@ -15410,10 +15407,7 @@
     {
       "symbol": "environ",
       "status": "Implemented",
-      "module": "time_abi",
-      "requires_features": [
-        "standalone"
-      ]
+      "module": "time_abi"
     },
     {
       "symbol": "envz_add",
