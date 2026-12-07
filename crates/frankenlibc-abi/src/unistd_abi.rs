@@ -12741,10 +12741,10 @@ unsafe fn nss_identity_lookup<T>(
 /// The hosts-file `multi` switch defaults to off; its documented environment
 /// override takes precedence over host.conf. Read it alongside the file source
 /// so a native provider does not depend on a host libc's private resolver state.
-fn nss_files_hosts_multi() -> bool {
+pub(crate) fn nss_files_hosts_multi() -> bool {
     use std::os::unix::ffi::OsStrExt;
 
-    let boolean = |value: &[u8]| {
+    fn boolean(value: &[u8]) -> Option<bool> {
         if value.eq_ignore_ascii_case(b"on") {
             Some(true)
         } else if value.eq_ignore_ascii_case(b"off") {
@@ -12752,31 +12752,41 @@ fn nss_files_hosts_multi() -> bool {
         } else {
             None
         }
-    };
-    let mut multi = false;
-    let path = crate::stdlib_abi::secure_var_os("RESOLV_HOST_CONF")
-        .unwrap_or_else(|| std::ffi::OsString::from("/etc/host.conf"));
-    if let Ok(content) = std::fs::read(path) {
-        for line in content.split(|&byte| byte == b'\n') {
-            let line = line.split(|&byte| byte == b'#').next().unwrap_or_default();
-            let mut fields = line
-                .split(|byte| byte.is_ascii_whitespace())
-                .filter(|field| !field.is_empty());
-            if fields
-                .next()
-                .is_some_and(|field| field.eq_ignore_ascii_case(b"multi"))
-                && let Some(value) = fields.next().and_then(boolean)
-            {
-                multi = value;
+    }
+
+    fn from_file(path: &std::path::Path) -> bool {
+        let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+        let content = std::fs::read(path);
+        unsafe { set_abi_errno(saved_errno) };
+        let mut multi = false;
+        if let Ok(content) = content {
+            for line in content.split(|&byte| byte == b'\n') {
+                let line = line.split(|&byte| byte == b'#').next().unwrap_or_default();
+                let mut fields = line
+                    .split(|byte| byte.is_ascii_whitespace())
+                    .filter(|field| !field.is_empty());
+                if fields
+                    .next()
+                    .is_some_and(|field| field.eq_ignore_ascii_case(b"multi"))
+                    && let Some(value) = fields.next().and_then(boolean)
+                {
+                    multi = value;
+                }
             }
         }
+        multi
     }
+
     if let Some(value) = crate::stdlib_abi::secure_var_os("RESOLV_MULTI")
         && let Some(value) = boolean(value.as_os_str().as_bytes())
     {
-        multi = value;
+        return value;
     }
-    multi
+    if let Some(path) = crate::stdlib_abi::secure_var_os("RESOLV_HOST_CONF") {
+        return from_file(std::path::Path::new(&path));
+    }
+    static DEFAULT_MULTI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEFAULT_MULTI.get_or_init(|| from_file(std::path::Path::new("/etc/host.conf")))
 }
 
 /// Pack the complete files-source answer without projecting it through the

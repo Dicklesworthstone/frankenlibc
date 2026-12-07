@@ -451,6 +451,25 @@ struct ResolverFixturePaths {
     if_inet6: std::path::PathBuf,
 }
 
+struct HostConfEnv([Option<std::ffi::OsString>; 2]);
+impl Drop for HostConfEnv {
+    fn drop(&mut self) {
+        for (key, old) in ["RESOLV_MULTI", "RESOLV_HOST_CONF"]
+            .into_iter()
+            .zip(&self.0)
+        {
+            // SAFETY: the enclosing resolver fixture holds RESOLVER_ENV_LOCK.
+            unsafe {
+                if let Some(old) = old {
+                    std::env::set_var(key, old);
+                } else {
+                    std::env::remove_var(key);
+                }
+            }
+        }
+    }
+}
+
 struct ResolverEnvGuard;
 
 impl Drop for ResolverEnvGuard {
@@ -754,6 +773,16 @@ fn with_resolver_backends_full<T>(
         if_inet6: temp_resolver_path("if-inet6"),
     };
     let _env_guard = ResolverEnvGuard;
+    let _host_conf = hosts.map(|_| {
+        let guard = HostConfEnv([
+            std::env::var_os("RESOLV_MULTI"),
+            std::env::var_os("RESOLV_HOST_CONF"),
+        ]);
+        // Multi-row fixtures model a machine configured with `multi on`.
+        // The fixture holds RESOLVER_ENV_LOCK until both overrides are restored.
+        unsafe { std::env::set_var("RESOLV_MULTI", "on") };
+        guard
+    });
 
     if let Some(content) = hosts {
         std::fs::write(&paths.hosts, content).expect("write temp hosts fixture");
@@ -2002,6 +2031,93 @@ fn getaddrinfo_hosts_backend_ai_canonname_returns_canonical_hostname() {
             unsafe { resolv_abi::freeaddrinfo(res) };
         },
     );
+}
+
+#[test]
+fn hosts_multi_controls_public_addrinfo_and_hostent_views() {
+    let hosts = b"127.0.0.8 first4 shared a4\n\
+                  ::ffff:127.0.0.9 first6 shared a6\n\
+                  127.0.0.10 later4 shared b4\n\
+                  ::1 later6 shared b6\n";
+    with_resolver_backends(Some(hosts), None, |_| unsafe {
+        let query = c"shared";
+        let lookup = |family, flags| {
+            let mut hints: libc::addrinfo = mem::zeroed();
+            hints.ai_family = family;
+            hints.ai_socktype = libc::SOCK_STREAM;
+            hints.ai_flags = flags | libc::AI_CANONNAME;
+            let mut result = ptr::null_mut();
+            let rc = resolv_abi::getaddrinfo(query.as_ptr(), ptr::null(), &hints, &mut result);
+            if rc != 0 {
+                assert_eq!(rc, libc::EAI_NONAME);
+                assert!(result.is_null());
+                return (String::new(), Vec::new());
+            }
+            let name = CStr::from_ptr((*result).ai_canonname)
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let mut addresses = Vec::new();
+            let mut node = result;
+            while !node.is_null() {
+                let ai = &*node;
+                let address = if ai.ai_family == libc::AF_INET {
+                    let sin = &*ai.ai_addr.cast::<libc::sockaddr_in>();
+                    std::net::Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes()).to_string()
+                } else {
+                    let sin6 = &*ai.ai_addr.cast::<libc::sockaddr_in6>();
+                    std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr).to_string()
+                };
+                addresses.push(address);
+                node = ai.ai_next;
+            }
+            resolv_abi::freeaddrinfo(result);
+            (name, addresses)
+        };
+        // Force both family views to have their first match on different rows.
+        std::env::set_var("RESOLV_MULTI", "off");
+        for (family, flags, expected_name, expected) in [
+            (libc::AF_UNSPEC, 0, "first4", &["127.0.0.8"][..]),
+            (libc::AF_INET, 0, "first4", &["127.0.0.8"][..]),
+            (libc::AF_INET6, 0, "first6", &["::ffff:127.0.0.9"][..]),
+            (libc::AF_INET6, libc::AI_V4MAPPED, "", &[][..]),
+            (
+                libc::AF_INET6,
+                libc::AI_V4MAPPED | libc::AI_ALL,
+                "first6",
+                &["::ffff:127.0.0.9", "::ffff:127.0.0.8"][..],
+            ),
+        ] {
+            let (name, addresses) = lookup(family, flags);
+            assert_eq!(name, expected_name);
+            assert_eq!(addresses, expected);
+        }
+        for (family, name, alias) in [
+            (libc::AF_INET, c"first4", b"a4"),
+            (libc::AF_INET6, c"first6", b"a6"),
+        ] {
+            let h = unistd_abi::gethostbyname2(query.as_ptr(), family).cast::<libc::hostent>();
+            assert!(!h.is_null());
+            assert_eq!(CStr::from_ptr((*h).h_name), name);
+            assert_eq!(
+                hostent_alias_bytes(&*h),
+                [b"shared".to_vec(), alias.to_vec()]
+            );
+            assert!(!(*(*h).h_addr_list).is_null());
+            assert!((*(*h).h_addr_list.add(1)).is_null());
+        }
+        std::env::set_var("RESOLV_MULTI", "on");
+        let (name, addresses) = lookup(libc::AF_INET6, libc::AI_V4MAPPED);
+        assert_eq!(name, "first6");
+        assert_eq!(addresses, ["::1"]);
+        let (name, mut addresses) = lookup(libc::AF_UNSPEC, 0);
+        addresses.sort();
+        assert_eq!(name, "first4");
+        assert_eq!(
+            addresses,
+            ["127.0.0.10", "127.0.0.8", "::1", "::ffff:127.0.0.9"]
+        );
+    });
 }
 
 #[test]
@@ -7271,33 +7387,7 @@ struct TestGaihAddrtuple {
 }
 
 fn with_nss_hosts_backend<T>(hosts: &[u8], f: impl FnOnce(&ResolverFixturePaths) -> T) -> T {
-    with_resolver_backends(Some(hosts), None, |paths| {
-        struct HostConfEnv([Option<std::ffi::OsString>; 2]);
-        impl Drop for HostConfEnv {
-            fn drop(&mut self) {
-                for (key, old) in ["RESOLV_MULTI", "RESOLV_HOST_CONF"]
-                    .into_iter()
-                    .zip(&self.0)
-                {
-                    // SAFETY: the enclosing resolver fixture holds RESOLVER_ENV_LOCK.
-                    unsafe {
-                        if let Some(old) = old {
-                            std::env::set_var(key, old);
-                        } else {
-                            std::env::remove_var(key);
-                        }
-                    }
-                }
-            }
-        }
-        let _guard = HostConfEnv([
-            std::env::var_os("RESOLV_MULTI"),
-            std::env::var_os("RESOLV_HOST_CONF"),
-        ]);
-        // SAFETY: the enclosing resolver fixture holds RESOLVER_ENV_LOCK.
-        unsafe { std::env::set_var("RESOLV_MULTI", "on") };
-        f(paths)
-    })
+    with_resolver_backends(Some(hosts), None, f)
 }
 
 #[test]

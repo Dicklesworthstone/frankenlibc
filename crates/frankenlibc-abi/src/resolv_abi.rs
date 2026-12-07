@@ -1888,13 +1888,82 @@ fn legacy_ipv4_literal(name: &CStr) -> bool {
 }
 
 fn gethostbyname_ipv4_address(address: &[u8]) -> Option<Ipv4Addr> {
-    let address = core::str::from_utf8(address).ok()?;
-    if let Ok(v4) = address.parse::<Ipv4Addr>() {
-        return Some(v4);
+    files_ipv4_view(core::str::from_utf8(address).ok()?.parse().ok()?)
+}
+
+fn files_ipv4_view(address: std::net::IpAddr) -> Option<Ipv4Addr> {
+    match address {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .or_else(|| v6.is_loopback().then_some(Ipv4Addr::LOCALHOST)),
     }
-    let v6 = address.parse::<Ipv6Addr>().ok()?;
-    v6.to_ipv4_mapped()
-        .or_else(|| v6.is_loopback().then_some(Ipv4Addr::LOCALHOST))
+}
+
+/// The AF_UNSPEC files interface walks native tuples. AF_INET6 with
+/// AI_V4MAPPED can request two independent hostent views of the same file,
+/// each with its own first match, canonical name and ordering.
+fn files_addrinfo_addresses(
+    content: &[u8],
+    name: &[u8],
+    family: frankenlibc_core::addrinfo::Family,
+    flags: c_int,
+    multi: bool,
+) -> (Vec<std::net::IpAddr>, Option<std::ffi::CString>) {
+    use frankenlibc_core::addrinfo::Family;
+    use std::net::IpAddr;
+    let mapped = family == Family::Inet6 && flags & libc::AI_V4MAPPED != 0;
+    let all = mapped && flags & libc::AI_ALL != 0;
+    let want_name = flags & libc::AI_CANONNAME != 0;
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    let mut primary_name = None;
+    let mut secondary_name = None;
+
+    frankenlibc_core::resolv::for_each_hosts_match_entry(content, name, |entry| {
+        let Some(address) = core::str::from_utf8(entry.address())
+            .ok()
+            .and_then(|text| text.parse::<IpAddr>().ok())
+        else {
+            return false;
+        };
+        let primary_address = match family {
+            Family::Unspecified => Some(address),
+            Family::Inet => files_ipv4_view(address).map(IpAddr::V4),
+            Family::Inet6 => address.is_ipv6().then_some(address),
+        };
+        if let Some(address) = primary_address
+            && (multi || primary.is_empty())
+        {
+            if want_name && primary.is_empty() {
+                primary_name = std::ffi::CString::new(entry.canonical_name()).ok();
+            }
+            primary.push(address);
+        }
+        if mapped
+            && (all || primary.is_empty())
+            && (multi || secondary.is_empty())
+            && let Some(v4) = files_ipv4_view(address)
+        {
+            if want_name && secondary.is_empty() {
+                secondary_name = std::ffi::CString::new(entry.canonical_name()).ok();
+            }
+            secondary.push(IpAddr::V6(v4.to_ipv6_mapped()));
+        }
+        !multi && !primary.is_empty() && (!all || !secondary.is_empty())
+    });
+    if primary.is_empty() {
+        return (secondary, secondary_name);
+    }
+    if all {
+        primary.extend(secondary);
+    } else if mapped {
+        // The IPv6 lookup succeeded, so glibc omits both IPv4 fallback
+        // and any mapped addresses already present in the IPv6 answer.
+        primary
+            .retain(|address| matches!(address, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none()));
+    }
+    (primary, primary_name)
 }
 
 /// An AF_INET6 host answer: canonical name, aliases, addresses.
@@ -1910,6 +1979,7 @@ fn native_host6_backend(
         return dns_backend_result(native_dns_hostent(name.to_bytes(), Family::Inet6))
             .map(|answer| (answer.name, answer.metadata.aliases, answer.addresses.ipv6));
     }
+    let multi = crate::unistd_abi::nss_files_hosts_multi();
     let snapshot = with_hosts_backend_snapshot(|content, _generation| {
         let mut target: Option<Host6Target> = None;
         frankenlibc_core::resolv::for_each_hosts_match_entry(content, name.to_bytes(), |entry| {
@@ -1935,7 +2005,7 @@ fn native_host6_backend(
                     ));
                 }
             }
-            false
+            !multi
         });
         target
     });
@@ -2094,6 +2164,7 @@ fn native_host4_backend(
             },
         );
     }
+    let multi = crate::unistd_abi::nss_files_hosts_multi();
     let snapshot = with_hosts_backend_snapshot(|content, _generation| {
         let mut target: Option<GethostbynameTarget> = None;
         frankenlibc_core::resolv::for_each_hosts_match_entry(content, name.to_bytes(), |entry| {
@@ -2109,7 +2180,7 @@ fn native_host4_backend(
                     address,
                 ));
             }
-            false
+            !multi
         });
         target
     });
@@ -4018,63 +4089,15 @@ pub unsafe extern "C" fn getaddrinfo(
                 let hosts_policy = nsswitch_hosts_policy();
 
                 let files_lookup = || -> BackendResult<HostAnswer, c_int> {
-                    // Borrow the cached hosts snapshot. Select from the complete
-                    // result before IPv4 mapping: a native IPv6 row may occur AFTER
-                    // an IPv4 row. Only matching address/name data is copied; never
-                    // clone the whole file or hold its borrow across DNS I/O.
+                    let multi = crate::unistd_abi::nss_files_hosts_multi();
                     let snapshot = with_hosts_backend_snapshot(|content, _generation| {
-                        let mut addresses = Vec::new();
-                        let mut first_name = None;
-                        let mut ipv6_name = None;
-                        frankenlibc_core::resolv::for_each_hosts_match_entry(
+                        files_addrinfo_addresses(
                             content,
                             text.as_bytes(),
-                            |entry| {
-                                let address = if address_family == Family::Inet {
-                                    gethostbyname_ipv4_address(entry.address())
-                                        .map(std::net::IpAddr::V4)
-                                } else {
-                                    core::str::from_utf8(entry.address())
-                                        .ok()
-                                        .and_then(|text| text.parse::<std::net::IpAddr>().ok())
-                                };
-                                if let Some(address) = address {
-                                    if canonname.is_some() {
-                                        if first_name.is_none() {
-                                            first_name =
-                                                std::ffi::CString::new(entry.canonical_name()).ok();
-                                        }
-                                        if address.is_ipv6() && ipv6_name.is_none() {
-                                            ipv6_name =
-                                                std::ffi::CString::new(entry.canonical_name()).ok();
-                                        }
-                                    }
-                                    addresses.push(address);
-                                    // The AF_INET files view folds IPv6 loopback
-                                    // and mapped rows. AI_ALL also requests that
-                                    // view, in addition to the native IPv6 view.
-                                    if address_family == Family::Inet6
-                                        && flags & (libc::AI_V4MAPPED | libc::AI_ALL)
-                                            == (libc::AI_V4MAPPED | libc::AI_ALL)
-                                        && address.is_ipv6()
-                                        && let Some(v4) =
-                                            gethostbyname_ipv4_address(entry.address())
-                                    {
-                                        addresses.push(std::net::IpAddr::V4(v4));
-                                    }
-                                }
-                                false
-                            },
-                        );
-                        let selected = address_policy.select(&addresses);
-                        // IPv6 is searched first for mapped AF_INET6 requests,
-                        // including AI_ALL. The first node alone exposes its name.
-                        let name = if address_family == Family::Inet6 {
-                            ipv6_name.or(first_name)
-                        } else {
-                            first_name
-                        };
-                        (selected.into_iter().collect::<Vec<_>>(), name)
+                            address_family,
+                            flags,
+                            multi,
+                        )
                     });
                     match snapshot {
                         Ok((addresses, _)) if addresses.is_empty() => {
