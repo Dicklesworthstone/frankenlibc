@@ -1249,6 +1249,24 @@ fn summary_anchors_to_lane_and_cluster_counts() -> TestResult {
 }
 
 #[test]
+fn netgroup_enumeration_keeps_its_process_cursor_out_of_tls() -> TestResult {
+    let unistd = std::fs::read_to_string(abi_unistd_path(&workspace_root()?))
+        .map_err(|err| format!("read unistd_abi.rs: {err}"))?;
+    let (_, tail) = unistd
+        .split_once("struct NetgroupIteration {")
+        .ok_or_else(|| "netgroup enumeration storage missing".to_string())?;
+    let (enumeration, _) = tail
+        .split_once("// RPC database (/etc/rpc)")
+        .ok_or_else(|| "end of netgroup enumeration missing".to_string())?;
+    require(
+        enumeration.contains("static NETGROUP_ENUMERATION: std::sync::Mutex<NetgroupEnumerationState>")
+            && !enumeration.contains("thread_local!")
+            && !enumeration.contains("OwnedTlsCache"),
+        "netgroup enumeration must share one process cursor across callers in both TLS configurations",
+    )
+}
+
+#[test]
 fn owned_tls_cache_feature_gate_is_wired_but_not_promoted() -> TestResult {
     let root = workspace_root()?;
     let m = load_manifest()?;
@@ -1445,10 +1463,17 @@ fn owned_tls_cache_feature_gate_is_wired_but_not_promoted() -> TestResult {
             && unistd.contains("NET_ITER_OWNED_TLS")
             && unistd.contains("PROTO_ITER_OWNED_TLS")
             && unistd.contains("HOST_ITER_OWNED_TLS")
-            && unistd.contains("NETGROUP_ITER_OWNED_TLS")
-            && unistd.contains("ALIAS_ITER_OWNED_TLS")
             && unistd.contains("crate::owned_tls_cache::OwnedTlsCache"),
-        "unistd ABI must route the crypt/gensalt, NIS helper, resolver nsaddr, getmntent, getpass, cuserid, C++ EH globals, gethostbyname2 scratch state, fgetspent shadow entry state, RPC rpcent state, utmp-state, pututxline return-buffer, NSS systemd block-flag, fstab-state, ttyent-state, getdate-tm, services-iterator, networks-iterator, protocols-iterator, hosts-iterator, netgroup-iterator, and alias-iterator slices through owned TLS cache",
+        "unistd ABI must route the crypt/gensalt, NIS helper, resolver nsaddr, getmntent, getpass, cuserid, C++ EH globals, gethostbyname2 scratch state, fgetspent shadow entry state, RPC rpcent state, utmp-state, pututxline return-buffer, NSS systemd block-flag, fstab-state, ttyent-state, getdate-tm, services-iterator, networks-iterator, protocols-iterator, and hosts-iterator slices through owned TLS cache",
+    )?;
+
+    let aliases = std::fs::read_to_string(root.join("crates/frankenlibc-abi/src/aliases_abi.rs"))
+        .map_err(|err| format!("read aliases_abi.rs: {err}"))?;
+    require(
+        aliases.contains("static ENUMERATION: Mutex<EnumerationState>")
+            && aliases.contains("static OWNED_OUTPUT: crate::owned_tls_cache::OwnedTlsCache<ThreadOutput>")
+            && aliases.contains("OWNED_OUTPUT.with(callback)"),
+        "aliases must share one enumeration cursor and use owned TLS for caller-local results",
     )?;
 
     let resolv = std::fs::read_to_string(abi_resolv_path(&root))
