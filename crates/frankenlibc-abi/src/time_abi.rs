@@ -1896,7 +1896,7 @@ pub unsafe extern "C" fn strftime(
     // LC_TIME on a named locale: names, AM/PM and %c/%x/%X/%r come from the
     // locale's data, so none of the C-locale fast paths below apply.
     if let Some(loc) = crate::locale_abi::named_time_locale() {
-        return unsafe { strftime_named(s, maxsize, format, tm, &loc) };
+        return unsafe { strftime_named(s, maxsize, format, tm, loc) };
     }
     // Strict-mode fast path (DEFAULT deployed): `Time` `decide()` always-Allows in strict, so skip
     // decide()/observe() + `tracked_region_fits` ×2 + `known_remaining` (registry lookup) and scan
@@ -3487,7 +3487,7 @@ unsafe fn parse_time_fields(
                         Some(l) => state.language.name(
                             input,
                             si,
-                            &[&l.time.mon, &l.time.abmon, &l.altmon, &l.abaltmon],
+                            &[&l.time.mon, &l.time.abmon, &l.time.altmon, &l.time.abaltmon],
                             english,
                             l.ctype,
                         ),

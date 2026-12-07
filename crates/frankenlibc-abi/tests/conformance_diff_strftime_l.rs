@@ -438,3 +438,45 @@ fn strftime_l_matches_glibc_at_calendar_edges() {
         divergences.join("\n")
     );
 }
+
+#[test]
+fn named_months_and_alternative_numbers_match_glibc() {
+    use frankenlibc_abi::locale_abi;
+
+    let new = host_newlocale();
+    let format = host_strftime_l();
+    let free: unsafe extern "C" fn(*mut c_void) =
+        unsafe { host_fn(c"freelocale", locale_abi::freelocale as *const ()) };
+    let tm = fixture();
+    for name in [c"ja_JP.utf8", c"fa_IR", c"ru_RU.utf8", c"pl_PL.utf8", c"C"] {
+        let host = unsafe { new(libc::LC_TIME_MASK, name.as_ptr(), std::ptr::null_mut()) };
+        if host.is_null() {
+            continue;
+        }
+        let fl = unsafe { locale_abi::newlocale(libc::LC_TIME_MASK, name.as_ptr(), std::ptr::null_mut()) };
+        assert!(!fl.is_null(), "candidate {name:?}");
+        for fmt in [
+            c"%B|%OB|%b|%Ob|%Oh",
+            c"%Od %Om %Oy %OC %Oj %OG %Og",
+            c"%OH:%OM:%OS %OI %Ok %Ol",
+            c"%Ow %Ou %OU %OV %OW %Oz",
+            c"[%12Od][%012Om][%-Oe]",
+        ] {
+            let mut reference = [0u8; 256];
+            let end = unsafe { format(reference.as_mut_ptr().cast(), reference.len(), fmt.as_ptr(), &tm, host) };
+            assert!(end > 0, "{fmt:?}, {name:?}");
+            for size in [end, end + 1, reference.len()] {
+                let mut result = [0xa5u8; 256];
+                let n = unsafe { fl_strftime_l(result.as_mut_ptr().cast(), size, fmt.as_ptr(), &tm, fl) };
+                assert_eq!(n, if size > end { end } else { 0 }, "{fmt:?}, {name:?}, cap {size}");
+                if n > 0 {
+                    assert_eq!(&result[..=n], &reference[..=end], "{fmt:?}, {name:?}");
+                }
+            }
+        }
+        unsafe {
+            free(host);
+            locale_abi::freelocale(fl);
+        }
+    }
+}

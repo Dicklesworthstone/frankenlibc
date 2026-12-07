@@ -606,6 +606,11 @@ pub struct TimeLocale<'a> {
     pub day: [&'a [u8]; 7],
     pub abmon: [&'a [u8]; 12],
     pub mon: [&'a [u8]; 12],
+    /// Standalone month names used by the O modifier.
+    pub altmon: [&'a [u8]; 12],
+    pub abaltmon: [&'a [u8]; 12],
+    /// LC_TIME represents each whole number from 0 through 99 by one string.
+    pub alt_digits: [&'a [u8]; 100],
     pub am_pm: [&'a [u8]; 2],
     pub d_t_fmt: &'a [u8],
     pub d_fmt: &'a [u8],
@@ -831,6 +836,7 @@ fn format_strftime_general(
         // Optional `E`/`O` locale modifier. In the C locale it is a no-op on the
         // specifiers glibc accepts it on; for the rest glibc renders the entire
         // directive (flags/width/modifier/spec) literally, so mirror that.
+        let alternate = fmt.get(i) == Some(&b'O');
         if i < fmt.len() && (fmt[i] == b'E' || fmt[i] == b'O') {
             let modifier = fmt[i];
             i += 1;
@@ -876,7 +882,16 @@ fn format_strftime_general(
                     Some(Pad::Zero) => (width_override.map_or(nat, |wo| wo.max(nat)), Pad::Zero),
                     None => (width_override.map_or(nat, |wo| wo.max(nat)), $default),
                 };
-                push_dec_pad!($val, w, p);
+                let value = $val as i64;
+                if alternate && fmt[i] != b's'
+                    && let Some(digits) = usize::try_from(value).ok()
+                        .and_then(|n| loc?.alt_digits.get(n))
+                        .filter(|digits| !digits.is_empty())
+                {
+                    push_str_field!(*digits, false, false);
+                } else {
+                    push_dec_pad!(value, w, p);
+                }
             }};
         }
 
@@ -1009,7 +1024,7 @@ fn format_strftime_general(
             b'b' | b'h' => {
                 let name: &[u8] = if (0..=11).contains(&bd.tm_mon) {
                     loc.map_or(MON_NAMES[bd.tm_mon as usize], |l| {
-                        l.abmon[bd.tm_mon as usize]
+                        (if alternate { &l.abaltmon } else { &l.abmon })[bd.tm_mon as usize]
                     })
                 } else {
                     b"?"
@@ -1019,7 +1034,7 @@ fn format_strftime_general(
             b'B' => {
                 let name: &[u8] = if (0..=11).contains(&bd.tm_mon) {
                     loc.map_or(MON_FULL_NAMES[bd.tm_mon as usize].as_bytes(), |l| {
-                        l.mon[bd.tm_mon as usize]
+                        (if alternate { &l.altmon } else { &l.mon })[bd.tm_mon as usize]
                     })
                 } else {
                     b"?"
@@ -1185,13 +1200,16 @@ fn format_strftime_general(
                     continue;
                 }
                 let off = bd.tm_gmtoff;
-                let (sign, abs) = if off < 0 {
-                    (b'-', (-off) as u64)
-                } else {
-                    (b'+', off as u64)
-                };
+                let sign = if off < 0 { b'-' } else { b'+' };
+                let abs = off.unsigned_abs();
                 let hh = abs / 3600;
                 let mm = (abs % 3600) / 60;
+                if alternate {
+                    push_str_field!(&[sign], false, false);
+                    push_dec_mod!(hh * 100 + mm, 4, Pad::Zero);
+                    i += 1;
+                    continue;
+                }
                 push!(sign);
                 push!(b'0' + ((hh / 10) % 10) as u8);
                 push!(b'0' + (hh % 10) as u8);

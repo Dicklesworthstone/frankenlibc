@@ -339,6 +339,8 @@ struct NamedCategory {
     single_byte_codec: Option<frankenlibc_core::iconv::SingleByteCodec>,
     /// For a supported stateless multibyte LC_CTYPE: one scalar per character.
     multibyte_codec: Option<frankenlibc_core::iconv::StatelessMultibyteCodec>,
+    /// Decoded LC_TIME strings, shared by formatting and parsing.
+    time: OnceLock<Box<frankenlibc_core::time::TimeLocale<'static>>>,
     /// For LC_COLLATE: lazily parsed collation tables.
     collate: OnceLock<Option<frankenlibc_core::locale::collate::CollateTables<'static>>>,
 }
@@ -789,6 +791,7 @@ fn load_category(category: c_int, name: &[u8]) -> Option<&'static NamedCategory>
         bytes,
         single_byte_codec,
         multibyte_codec,
+        time: OnceLock::new(),
         collate: OnceLock::new(),
     }));
     if loaded.is_empty() {
@@ -1178,42 +1181,49 @@ pub(crate) fn named_response_patterns() -> Option<[Option<&'static [u8]>; 2]> {
     Some([messages.blob.string(0), messages.blob.string(1)])
 }
 
-/// LC_TIME strings for `strftime` when LC_TIME is on a named locale.
-/// Item indices are the LC_TIME `nl_item` offsets (ABDAY_1 = 0 ... T_FMT_AMPM = 43).
-#[allow(dead_code)]
-pub(crate) fn named_time_locale() -> Option<frankenlibc_core::time::TimeLocale<'static>> {
-    named(locale_core::LC_TIME).map(time_strings)
+/// LC_TIME names, whole-number alternative digits, and composite formats.
+pub(crate) fn named_time_locale() -> Option<&'static frankenlibc_core::time::TimeLocale<'static>> {
+    let n = named(locale_core::LC_TIME)?;
+    Some(n.time.get_or_init(|| {
+        let s = |i: usize| n.blob.string(i).unwrap_or(b"");
+        let alt_month = |base: usize, ordinary: usize, i: usize| {
+            n.blob.string(base + i).unwrap_or_else(|| s(ordinary + i))
+        };
+        // ALT_DIGITS contains up to 100 NUL-terminated strings. Pin the
+        // read to this item even if a truncated locale omits some entries.
+        let item = n.blob.offset(47).map_or(&[][..], |start| {
+            let end = (0..n.blob.len()).filter_map(|i| n.blob.offset(i))
+                .filter(|&off| off > start).min().unwrap_or(n.blob.bytes().len());
+            &n.blob.bytes()[start..end]
+        });
+        let mut entries = item.split_inclusive(|&b| b == 0);
+        Box::new(frankenlibc_core::time::TimeLocale {
+            abday: std::array::from_fn(s),
+            day: std::array::from_fn(|i| s(7 + i)),
+            abmon: std::array::from_fn(|i| s(14 + i)),
+            mon: std::array::from_fn(|i| s(26 + i)),
+            altmon: std::array::from_fn(|i| alt_month(111, 26, i)),
+            abaltmon: std::array::from_fn(|i| alt_month(135, 14, i)),
+            alt_digits: std::array::from_fn(|_| {
+                entries.next().and_then(|entry| entry.strip_suffix(&[0])).unwrap_or(b"")
+            }),
+            am_pm: [s(38), s(39)],
+            d_t_fmt: s(40),
+            d_fmt: s(41),
+            t_fmt: s(42),
+            t_fmt_ampm: s(43),
+        })
+    }))
 }
 
-fn time_strings(n: &'static NamedCategory) -> frankenlibc_core::time::TimeLocale<'static> {
-    let s = |i: usize| n.blob.string(i).unwrap_or(b"");
-    frankenlibc_core::time::TimeLocale {
-        abday: std::array::from_fn(s),
-        day: std::array::from_fn(|i| s(7 + i)),
-        abmon: std::array::from_fn(|i| s(14 + i)),
-        mon: std::array::from_fn(|i| s(26 + i)),
-        am_pm: [s(38), s(39)],
-        d_t_fmt: s(40),
-        d_fmt: s(41),
-        t_fmt: s(42),
-        t_fmt_ampm: s(43),
-    }
-}
-
-/// strptime accepts both the contextual and standalone forms of month names.
 pub(crate) struct TimeParseLocale {
-    pub(crate) time: frankenlibc_core::time::TimeLocale<'static>,
-    pub(crate) altmon: [&'static [u8]; 12],
-    pub(crate) abaltmon: [&'static [u8]; 12],
+    pub(crate) time: &'static frankenlibc_core::time::TimeLocale<'static>,
     pub(crate) ctype: Option<&'static ByteCtype>,
 }
 
 pub(crate) fn time_parse_locale() -> Option<TimeParseLocale> {
-    let n = named(locale_core::LC_TIME)?;
     Some(TimeParseLocale {
-        time: time_strings(n),
-        altmon: std::array::from_fn(|i| n.blob.string(111 + i).unwrap_or(b"")),
-        abaltmon: std::array::from_fn(|i| n.blob.string(135 + i).unwrap_or(b"")),
+        time: named_time_locale()?,
         ctype: thread_byte_ctype(),
     })
 }
