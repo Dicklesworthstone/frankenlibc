@@ -349,10 +349,10 @@ Independent GNU cross-thread observations compare shared cursors, concurrent
 readers, fresh-thread handoff, short-buffer retry, reset, and end operations.
 Quiescent fork preserves the cursor independently in parent and child. The
 new traversal and native files mutexes are stabilized around fork, and an
-outer lease belonging to a vanished thread is released in the child. This
-repair covers the new traversal/files state; it does not qualify separate
-compat-provider cursors, NSS configuration/module locks, or arbitrary NSS
-calls following a multithreaded `_Fork`.
+outer lease belonging to a vanished thread is released in the child. The
+configuration, module-cache, and owned compat state follow the additional
+fork contract below. Arbitrary NSS calls following a multithreaded `_Fork`
+remain outside this ordinary-fork contract.
 
 ## 16. Secure Startup and Runtime Configuration
 
@@ -390,3 +390,27 @@ must likewise remain independent of flat-chain length on the native stack.
 Regression cases separately exercise evaluation, destruction, and malformed
 suffix cleanup on a small-stack worker; ordinary rule semantics are compared
 with independent GNU catalog lookups where the reference executes safely.
+
+## 18. NSS State Across Ordinary Fork
+
+Ordinary `fork`, `daemon`, and `forkpty` must stabilize NSS configuration and
+module-cache publication together with account and owned compat traversal
+state. Acquire the complete lock set after loader preparation and before
+environment/allocator preparation, retrying partial acquisition without
+holding a subset while waiting. Module loading, symbol lookup, and provider
+callbacks must execute outside these NSS mutexes.
+
+The child retains complete published cursors and the active compat leases of
+the calling thread. Their owner markers are retagged to the child's actual
+thread ID. Active markers and lease ownership from vanished threads must not
+cause permanent waits or false recursion errors. A vanished thread's leased
+cursor was moved out before the fork; clearing its empty slot must not run
+that thread's interrupted provider destructor. Surviving active guards remove
+their marker using the current thread ID when dropped after the fork.
+
+Preparation and child repair do not wait for foreign callbacks to finish.
+Child repair performs no allocation or foreign callback. Regression controls
+must distinguish inherited mutex locking, vanished-lease recovery, and a
+provider that forks while keeping its own lease alive. This contract covers
+owned NSS state around ordinary fork; it does not make arbitrary third-party
+provider internals, signal-handler fork, or post-`_Fork` NSS calls safe.

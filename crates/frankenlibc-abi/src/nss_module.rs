@@ -2747,10 +2747,30 @@ pub(crate) fn try_lock_account_state<T>(
     }
 }
 
+#[cfg(feature = "conformance-testing")]
+static FORK_REGISTRY_CONTENTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn try_lock_registry_for_fork<T>(
+    mutex: &'static Mutex<T>,
+    _registry_mask: u8,
+) -> Option<std::sync::MutexGuard<'static, T>> {
+    let guard = try_lock_account_state(mutex);
+    #[cfg(feature = "conformance-testing")]
+    if guard.is_none() {
+        // Observation only: the actual failed acquisition still causes the
+        // enclosing all-or-none attempt to release its partial lock set.
+        FORK_REGISTRY_CONTENTION.fetch_or(_registry_mask, std::sync::atomic::Ordering::Release);
+    }
+    guard
+}
+
 pub(crate) struct AccountForkGuard {
     _states: [std::sync::MutexGuard<'static, AccountTraversalState>; 4],
     _passwd: crate::pwd_abi::AccountFilesForkGuard,
     _group: crate::grp_abi::GroupFilesForkGuard,
+    _config: std::sync::MutexGuard<'static, ConfigCache>,
+    _modules: std::sync::MutexGuard<'static, Vec<LoadedModule>>,
+    compat: crate::nss_compat::CompatForkGuard,
     parent_tid: c_int,
 }
 
@@ -2759,7 +2779,7 @@ impl AccountForkGuard {
         drop(self);
     }
 
-    pub(crate) fn release_in_child(self) {
+    pub(crate) fn release_in_child(mut self) {
         use std::sync::atomic::Ordering;
         let child_tid = frankenlibc_core::syscall::sys_gettid();
         // `self._states` keeps every state mutex held throughout these writes.
@@ -2776,6 +2796,7 @@ impl AccountForkGuard {
                 traversal.owner.store(0, Ordering::Release);
             }
         }
+        self.compat.adopt_in_child();
         // These std mutexes have no owner TID or waiter handoff to adopt.
         drop(self);
     }
@@ -2799,6 +2820,9 @@ pub(crate) fn account_fork_prepare() -> AccountForkGuard {
                 ],
                 _passwd: crate::pwd_abi::try_lock_account_files_for_fork()?,
                 _group: crate::grp_abi::try_lock_group_files_for_fork()?,
+                _config: try_lock_registry_for_fork(&CONFIG, 1)?,
+                _modules: try_lock_registry_for_fork(&MODULES, 2)?,
+                compat: crate::nss_compat::try_lock_for_fork(parent_tid)?,
                 parent_tid,
             })
         })();
@@ -2806,6 +2830,30 @@ pub(crate) fn account_fork_prepare() -> AccountForkGuard {
             return guard;
         }
         std::thread::yield_now();
+    }
+}
+
+/// Deterministic conformance gate around the actual configuration mutex.
+#[cfg(feature = "conformance-testing")]
+pub(crate) fn with_configuration_locked_for_conformance<R>(callback: impl FnOnce() -> R) -> R {
+    let _guard = CONFIG.lock().unwrap_or_else(|error| error.into_inner());
+    callback()
+}
+
+/// Deterministic conformance gate around the actual module-cache mutex.
+#[cfg(feature = "conformance-testing")]
+pub(crate) fn with_module_cache_locked_for_conformance<R>(callback: impl FnOnce() -> R) -> R {
+    let _guard = MODULES.lock().unwrap_or_else(|error| error.into_inner());
+    callback()
+}
+
+#[cfg(feature = "conformance-testing")]
+pub(crate) fn registry_fork_contention_for_conformance(reset: bool) -> u8 {
+    use std::sync::atomic::Ordering;
+    if reset {
+        FORK_REGISTRY_CONTENTION.swap(0, Ordering::AcqRel)
+    } else {
+        FORK_REGISTRY_CONTENTION.load(Ordering::Acquire)
     }
 }
 

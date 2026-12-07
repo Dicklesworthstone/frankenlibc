@@ -5191,6 +5191,27 @@ pub mod conformance_testing {
         crate::owned_unwind_abi::emit_diagnostics_for_conformance();
     }
 
+    /// Run a deterministic test gate while the actual NSS configuration
+    /// mutex is held. The callback must arrange its own bounded release.
+    #[cfg(not(test))]
+    pub fn with_nss_configuration_locked<R>(callback: impl FnOnce() -> R) -> R {
+        crate::nss_module::with_configuration_locked_for_conformance(callback)
+    }
+
+    /// Run a deterministic test gate while the actual NSS module-cache
+    /// mutex is held. The callback must arrange its own bounded release.
+    #[cfg(not(test))]
+    pub fn with_nss_module_cache_locked<R>(callback: impl FnOnce() -> R) -> R {
+        crate::nss_module::with_module_cache_locked_for_conformance(callback)
+    }
+
+    /// Observe actual unsuccessful fork-preparation acquisition: bit 0 is
+    /// CONFIG and bit 1 is MODULES. Reset only before an isolated test case.
+    #[cfg(not(test))]
+    pub fn nss_registry_fork_contention(reset: bool) -> u8 {
+        crate::nss_module::registry_fork_contention_for_conformance(reset)
+    }
+
     pub struct ModeGuard {
         previous_state: u8,
         previous_tls: u8,

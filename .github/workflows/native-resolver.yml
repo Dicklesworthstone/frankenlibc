@@ -743,6 +743,19 @@ jobs:
             done
           done
           exit "$status"
+      - name: Verify NSS cursor and cache ownership across fork
+        if: always()
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/secure-startup
+          log=artifacts/secure-startup/nss-fork-state.log
+          cargo test --locked -p frankenlibc-abi --features "$FEATURES" \
+            --test nss_compat_test fork_state::nss_state_survives_ordinary_fork \
+            -- --exact --test-threads=1 --nocapture 2>&1 | tee "$log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+          grep -Fq 'NSS fork: 10 isolated cases executed' "$log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
