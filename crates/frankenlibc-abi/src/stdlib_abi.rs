@@ -10148,11 +10148,13 @@ pub unsafe extern "C" fn pidfile_open(
 
     // Try to acquire an exclusive non-blocking lock atomically with
     // the open. flopen handles the O_EXLOCK | O_NONBLOCK strip + flock.
+    // Pass O_CLOEXEC so exec'd children (e.g. `system()`) never inherit the
+    // pidfile lock fd (matching FreeBSD/libbsd `pidfile_open`).
     const LIBBSD_O_EXLOCK: c_int = 0x20;
     let fd = unsafe {
         crate::unistd_abi::flopen(
             path_ptr,
-            libc::O_CREAT | libc::O_RDWR | LIBBSD_O_EXLOCK | libc::O_NONBLOCK,
+            libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC | LIBBSD_O_EXLOCK | libc::O_NONBLOCK,
             real_mode,
         )
     };
