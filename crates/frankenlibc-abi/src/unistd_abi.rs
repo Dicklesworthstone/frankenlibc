@@ -5642,6 +5642,7 @@ pub unsafe extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
     let atfork = crate::pthread_abi::run_atfork_prepare();
     // Loader callbacks can acquire the remaining runtime locks.
     let loader_guard = crate::dlfcn_abi::native_fork_prepare();
+    let account_guard = crate::nss_module::account_fork_prepare();
     // Stdio before the arena shards: normal code takes stdio locks and then
     // allocates, and in hardened mode the registry's first use allocates.
     let stdio_guard = crate::stdio_abi::stdio_fork_prepare();
@@ -5654,6 +5655,7 @@ pub unsafe extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
             None => {
                 drop(_environ_guard);
                 stdio_guard.release_in_parent();
+                account_guard.release_in_parent();
                 loader_guard.release_in_parent();
                 crate::pthread_abi::run_atfork_parent(&atfork);
                 unsafe { set_abi_errno(libc::EAGAIN) };
@@ -5677,6 +5679,7 @@ pub unsafe extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
             drop(_pipeline_guard);
             drop(_environ_guard);
             stdio_guard.release_in_parent();
+            account_guard.release_in_parent();
             loader_guard.release_in_parent();
             crate::pthread_abi::run_atfork_parent(&atfork);
             unsafe { set_abi_errno(error) };
@@ -5705,6 +5708,7 @@ pub unsafe extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
             drop(_pipeline_guard);
             drop(_environ_guard);
             stdio_guard.release_in_parent();
+            account_guard.release_in_parent();
             loader_guard.release_in_parent();
             drop(signal_guard);
             crate::pthread_abi::run_atfork_parent(&atfork);
@@ -5729,9 +5733,11 @@ pub unsafe extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
     // After the arena guard is gone: the child side allocates.
     if pid == 0 {
         stdio_guard.release_in_child();
+        account_guard.release_in_child();
         loader_guard.release_in_child();
     } else {
         stdio_guard.release_in_parent();
+        account_guard.release_in_parent();
         loader_guard.release_in_parent();
     }
 
@@ -9706,6 +9712,7 @@ pub unsafe extern "C" fn forkpty(
     let atfork = crate::pthread_abi::run_atfork_prepare();
     // Match fork/daemon: loader, stdio, environment, pipeline, allocator.
     let loader_guard = crate::dlfcn_abi::native_fork_prepare();
+    let account_guard = crate::nss_module::account_fork_prepare();
     // Stdio before the arena shards: normal code takes stdio locks and then
     // allocates, and in hardened mode the registry's first use allocates.
     let stdio_guard = crate::stdio_abi::stdio_fork_prepare();
@@ -9721,6 +9728,7 @@ pub unsafe extern "C" fn forkpty(
             None => {
                 drop(_environ_guard);
                 stdio_guard.release_in_parent();
+                account_guard.release_in_parent();
                 loader_guard.release_in_parent();
                 crate::pthread_abi::run_atfork_parent(&atfork);
                 let _ = syscall::sys_close(master);
@@ -9746,6 +9754,7 @@ pub unsafe extern "C" fn forkpty(
             drop(_pipeline_guard);
             drop(_environ_guard);
             stdio_guard.release_in_parent();
+            account_guard.release_in_parent();
             loader_guard.release_in_parent();
             crate::pthread_abi::run_atfork_parent(&atfork);
             let _ = syscall::sys_close(master);
@@ -9776,6 +9785,7 @@ pub unsafe extern "C" fn forkpty(
             drop(_pipeline_guard);
             drop(_environ_guard);
             stdio_guard.release_in_parent();
+            account_guard.release_in_parent();
             loader_guard.release_in_parent();
             let _ = syscall::sys_close(master);
             let _ = syscall::sys_close(slave);
@@ -9802,9 +9812,11 @@ pub unsafe extern "C" fn forkpty(
     // After the arena guard is gone: the child side allocates.
     if pid == 0 {
         stdio_guard.release_in_child();
+        account_guard.release_in_child();
         loader_guard.release_in_child();
     } else {
         stdio_guard.release_in_parent();
+        account_guard.release_in_parent();
         loader_guard.release_in_parent();
     }
 

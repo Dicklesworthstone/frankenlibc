@@ -28,6 +28,7 @@ on:
       - 'crates/frankenlibc-abi/src/unistd_abi.rs'
       - 'crates/frankenlibc-abi/src/glibc_internal_abi.rs'
       - 'crates/frankenlibc-abi/src/nss_module.rs'
+      - 'crates/frankenlibc-abi/src/process_abi.rs'
       - 'crates/frankenlibc-abi/src/nss_compat.rs'
       - 'crates/frankenlibc-abi/src/aliases_abi.rs'
       - 'crates/frankenlibc-abi/src/ethers_files.rs'
@@ -503,6 +504,23 @@ jobs:
             2>&1 | tee artifacts/services-enumeration/accounts-enumeration.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
             artifacts/services-enumeration/accounts-enumeration.log
+      - name: Compare cross-thread account cursors and reject nested wait cycles
+        env:
+          CACHE: ${{ matrix.cache }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/services-enumeration
+          features=()
+          if [[ "$CACHE" == owned ]]; then
+            features+=(--features owned-tls-cache)
+          fi
+          for test in accounts_enumeration_cross_thread_matches_glibc accounts_nested_enumeration_rejects_cross_database_wait_cycles; do
+            log="artifacts/services-enumeration/$test.log"
+            cargo test --locked -p frankenlibc-abi "${features[@]}" \
+              --test nss_module_test "$test" \
+              -- --exact --test-threads=1 --nocapture 2>&1 | tee "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+          done
       - name: Exercise shared account files cursors and short-buffer retries
         env:
           CACHE: ${{ matrix.cache }}

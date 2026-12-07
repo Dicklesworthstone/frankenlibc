@@ -128,10 +128,9 @@ struct PwdStorage {
     current_uid_result: Option<(u32, u64)>,
 }
 
-#[cfg(feature = "owned-tls-cache")]
-// SAFETY: OwnedTlsCache keeps each thread's PwdStorage at a stable address and
-// rejects overlapping mutable borrows. The pointers in `pw` refer to that
-// thread's buffer and are refreshed before returning to callers.
+// SAFETY: result storage belongs to one thread; the separate files iterator
+// is protected by its process mutex and never publishes `pw` or `buf`.
+// Internal pointers are rebuilt before publishing a thread-local answer.
 unsafe impl Send for PwdStorage {}
 
 impl PwdStorage {
@@ -499,6 +498,15 @@ fn with_pwd_storage<R>(callback: impl FnOnce(&mut PwdStorage) -> R) -> R {
     }
 }
 
+// Public enumeration and direct files callbacks share this cursor. Keeping a
+// separate storage object prevents keyed lookups from reloading or rewinding it.
+static PWD_ENUMERATION: std::sync::Mutex<Option<PwdStorage>> = std::sync::Mutex::new(None);
+
+fn with_pwd_enumeration<R>(callback: impl FnOnce(&mut PwdStorage) -> R) -> R {
+    let mut storage = PWD_ENUMERATION.lock().unwrap_or_else(|e| e.into_inner());
+    callback(storage.get_or_insert_with(PwdStorage::new))
+}
+
 /// Fill thread-local passwd struct from a parsed entry.
 /// Used by `fgetpwent` in `unistd_abi` to avoid duplicating TLS storage.
 pub(crate) fn fill_passwd_from_entry(entry: &frankenlibc_core::pwd::Passwd) -> *mut libc::passwd {
@@ -772,7 +780,7 @@ pub unsafe extern "C" fn setpwent() {
 
 /// Rewind only the native files source, without invoking NSS modules.
 pub(crate) fn files_setpwent() -> c_int {
-    with_pwd_storage(|storage| {
+    with_pwd_enumeration(|storage| {
         storage.refresh_cache();
         storage.rebuild_entries();
         storage.backend_io_error().unwrap_or(0)
@@ -787,7 +795,7 @@ pub unsafe extern "C" fn endpwent() {
 
 /// Release only the files source's snapshot and enumeration state.
 pub(crate) fn files_endpwent() {
-    with_pwd_storage(|storage| {
+    with_pwd_enumeration(|storage| {
         if storage.file_cache.is_some() || !storage.entries.is_empty() {
             storage.cache_metrics.invalidations += 1;
         }
@@ -1110,7 +1118,7 @@ unsafe fn getpwent_r_impl(
         };
     }
 
-    with_pwd_storage(|storage| {
+    with_pwd_enumeration(|storage| {
         storage.refresh_cache();
 
         if storage.entries_generation != storage.cache_generation {
@@ -1194,10 +1202,8 @@ struct ShadowTlsStorage {
     files_loaded: bool,
 }
 
-#[cfg(feature = "owned-tls-cache")]
-// SAFETY: OwnedTlsCache keeps each thread's ShadowTlsStorage at a stable
-// address and rejects overlapping mutable borrows. The pointers in `entry`
-// refer to that thread's buffer and are refreshed before returning to callers.
+// SAFETY: answer buffers remain thread-owned. The independent process files
+// iterator is accessed only under its mutex and never publishes its entry.
 unsafe impl Send for ShadowTlsStorage {}
 
 impl ShadowTlsStorage {
@@ -1239,6 +1245,14 @@ fn with_shadow_storage<R>(callback: impl FnOnce(&mut ShadowTlsStorage) -> R) -> 
             )
         })
     }
+}
+
+static SHADOW_ENUMERATION: std::sync::Mutex<Option<ShadowTlsStorage>> =
+    std::sync::Mutex::new(None);
+
+fn with_shadow_enumeration<R>(callback: impl FnOnce(&mut ShadowTlsStorage) -> R) -> R {
+    let mut storage = SHADOW_ENUMERATION.lock().unwrap_or_else(|e| e.into_inner());
+    callback(storage.get_or_insert_with(ShadowTlsStorage::new))
 }
 
 /// Pack the name+passwd from a parsed [`ShadowEntry`] into the
@@ -1476,12 +1490,12 @@ pub extern "C" fn endspent() {
 
 /// Rewind only the native files source and report an unreadable backend.
 pub(crate) fn files_setspent() -> c_int {
-    with_shadow_storage(|storage| storage.load_files().err().unwrap_or(0))
+    with_shadow_enumeration(|storage| storage.load_files().err().unwrap_or(0))
 }
 
 /// Release only the files cursor, without invoking installed NSS modules.
 pub(crate) fn files_endspent() {
-    with_shadow_storage(|storage| {
+    with_shadow_enumeration(|storage| {
         storage.iter_idx = 0;
         storage.cache.clear();
         storage.files_loaded = false;
@@ -1583,7 +1597,7 @@ unsafe fn getspent_r_impl(
 
     let capacity = effective_buffer_len(buf, buflen);
     if files_only {
-        return with_shadow_storage(|storage| {
+        return with_shadow_enumeration(|storage| {
             match storage.next_files_entry(false, Some(capacity)) {
                 Answer::Found(entry) => {
                     // The physical-line bound also covers both packed strings.
@@ -1744,9 +1758,9 @@ impl GshadowTlsStorage {
     }
 }
 
-// SAFETY: owned TLS keeps this state boxed per thread. Answer pointers refer
-// only to its own allocation and are rebuilt after any growth.
-#[cfg(feature = "owned-tls-cache")]
+// SAFETY: answer pointers refer to the owning thread's allocation and are
+// rebuilt after growth. The separate mutex-protected files state does not
+// publish its answer storage and can move between enumeration callers.
 unsafe impl Send for GshadowTlsStorage {}
 
 #[cfg(feature = "owned-tls-cache")]
@@ -1773,6 +1787,30 @@ fn with_gshadow_storage<R>(callback: impl FnOnce(&mut GshadowTlsStorage) -> R) -
             )
         })
     }
+}
+
+static GSHADOW_ENUMERATION: std::sync::Mutex<Option<GshadowTlsStorage>> =
+    std::sync::Mutex::new(None);
+
+fn with_gshadow_enumeration<R>(callback: impl FnOnce(&mut GshadowTlsStorage) -> R) -> R {
+    let mut storage = GSHADOW_ENUMERATION.lock().unwrap_or_else(|e| e.into_inner());
+    callback(storage.get_or_insert_with(GshadowTlsStorage::new))
+}
+
+/// Hold only already-existing enumeration state across fork; initialization
+/// and file I/O are never needed to prepare a process that has not used it.
+pub(crate) struct AccountFilesForkGuard {
+    _passwd: std::sync::MutexGuard<'static, Option<PwdStorage>>,
+    _shadow: std::sync::MutexGuard<'static, Option<ShadowTlsStorage>>,
+    _gshadow: std::sync::MutexGuard<'static, Option<GshadowTlsStorage>>,
+}
+
+pub(crate) fn try_lock_account_files_for_fork() -> Option<AccountFilesForkGuard> {
+    Some(AccountFilesForkGuard {
+        _passwd: nss_module::try_lock_account_state(&PWD_ENUMERATION)?,
+        _shadow: nss_module::try_lock_account_state(&SHADOW_ENUMERATION)?,
+        _gshadow: nss_module::try_lock_account_state(&GSHADOW_ENUMERATION)?,
+    })
 }
 
 const GSHADOW_PATH: &str = "/etc/gshadow";
@@ -2018,7 +2056,7 @@ fn gshadow_to_static_sgrp(entry: &GshadowRecord) -> *mut c_void {
 
 /// Open or rewind only the native files database, with an observable open error.
 pub(crate) fn files_setsgent() -> c_int {
-    with_gshadow_storage(|storage| {
+    with_gshadow_enumeration(|storage| {
         storage.close_files();
         storage.open_files().err().unwrap_or(0)
     })
@@ -2036,7 +2074,7 @@ pub unsafe extern "C" fn endsgent() {
 
 pub(crate) fn files_endsgent() {
     let saved_errno = gshadow_errno();
-    with_gshadow_storage(GshadowTlsStorage::close_files);
+    with_gshadow_enumeration(GshadowTlsStorage::close_files);
     // SAFETY: closing the iterator does not alter the caller's errno.
     unsafe { set_abi_errno(saved_errno) };
 }
@@ -2062,7 +2100,7 @@ pub(crate) unsafe fn files_getsgent_r(
         Ok(capacity) => capacity,
         Err(error) => return gshadow_error(error),
     };
-    let outcome = with_gshadow_storage(|storage| {
+    let outcome = with_gshadow_enumeration(|storage| {
         if let Err(error) = storage.open_files() {
             *open_failure = true;
             return Err(error);

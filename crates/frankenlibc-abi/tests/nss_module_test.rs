@@ -1034,6 +1034,407 @@ fn account_enumeration_transcript(host: bool, database: &str) -> String {
     output
 }
 
+static ACCOUNT_NESTED_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static ACCOUNT_NESTED_CALLS: [std::sync::atomic::AtomicUsize; 2] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+static ACCOUNT_NESTED_BARRIER: std::sync::Barrier = std::sync::Barrier::new(2);
+
+unsafe extern "C" fn account_nested_callback(database: c_int) -> c_int {
+    use std::sync::atomic::Ordering;
+    let index = database as usize;
+    if index >= ACCOUNT_NESTED_CALLS.len() {
+        return 1;
+    }
+    ACCOUNT_NESTED_CALLS[index].fetch_add(1, Ordering::Relaxed);
+    let mode = ACCOUNT_NESTED_MODE.load(Ordering::Acquire);
+    if mode == 0 || (mode == 1 && index == 1) {
+        return 0;
+    }
+    if mode == 3 {
+        // Both threads must hold their outer leases before either enters the
+        // other database. A second barrier keeps both leases alive until both
+        // nested attempts have returned, removing a race with lease release.
+        ACCOUNT_NESTED_BARRIER.wait();
+    }
+    let target = if mode == 2 { index } else { 1 - index };
+    let answer = account_enumeration_read(false, ["passwd", "group"][target], Some(4096), 0);
+    if mode == 3 {
+        ACCOUNT_NESTED_BARRIER.wait();
+    }
+    let expected = if mode == 1 {
+        answer.0 == 0 && answer.2.is_some()
+    } else {
+        answer == (libc::EDEADLK, libc::EDEADLK, None)
+    };
+    if expected { 0 } else { 2 }
+}
+
+#[test]
+fn accounts_nested_enumeration_rejects_cross_database_wait_cycles() {
+    use std::sync::atomic::Ordering;
+    const TEST: &str = "accounts_nested_enumeration_rejects_cross_database_wait_cycles";
+    const MARKER: &str = "account nested idle, same-database and cross-database cases executed";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        unsafe { libc::alarm(20) };
+        let handle = unsafe { libc::dlopen(c"libnss_flcycle.so.2".as_ptr(), libc::RTLD_NOW) };
+        assert!(!handle.is_null(), "load synchronized NSS callback fixture");
+        let symbol = unsafe { libc::dlsym(handle, c"flcycle_install_callback".as_ptr()) };
+        assert!(!symbol.is_null());
+        let install: unsafe extern "C" fn(Option<unsafe extern "C" fn(c_int) -> c_int>) =
+            unsafe { std::mem::transmute(symbol) };
+        unsafe { install(Some(account_nested_callback)) };
+        for mode in [1, 2, 3] {
+            for count in &ACCOUNT_NESTED_CALLS {
+                count.store(0, Ordering::Relaxed);
+            }
+            ACCOUNT_NESTED_MODE.store(mode, Ordering::Release);
+            let read = |database| {
+                let answer = account_enumeration_read(false, database, Some(4096), 0);
+                assert_eq!(answer.0, 0, "mode={mode}, database={database}: {answer:?}");
+                assert!(answer.2.is_some());
+            };
+            match mode {
+                1 => read("passwd"), // Its provider enters an idle group traversal.
+                2 => {
+                    read("passwd");
+                    read("group");
+                }
+                _ => std::thread::scope(|scope| {
+                    let passwd = scope.spawn(|| read("passwd"));
+                    let group = scope.spawn(|| read("group"));
+                    passwd.join().unwrap();
+                    group.join().unwrap();
+                }),
+            }
+            assert_eq!(
+                ACCOUNT_NESTED_CALLS
+                    .each_ref()
+                    .map(|count| count.load(Ordering::Relaxed)),
+                [1, 1],
+                "mode={mode}: both real module callbacks must execute exactly once"
+            );
+            println!("account nested mode {mode} passed");
+        }
+        ACCOUNT_NESTED_MODE.store(0, Ordering::Release);
+        for database in ["passwd", "group"] {
+            assert_eq!(
+                account_enumeration_read(false, database, Some(4096), 0).0,
+                0
+            );
+            account_enumeration_lifecycle(false, database, false);
+        }
+        unsafe {
+            install(None);
+            libc::dlclose(handle);
+            libc::alarm(0);
+        }
+        println!("{MARKER}");
+        return;
+    }
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "frankenlibc-account-nested-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let source = directory.join("account_nested.c");
+    std::fs::write(
+        &source,
+        r#"
+#include <errno.h>
+#include <grp.h>
+#include <nss.h>
+#include <pwd.h>
+static int (*callback)(int);
+void flcycle_install_callback(int (*value)(int)) { callback = value; }
+enum nss_status _nss_flcycle_getpwent_r(struct passwd *out, char *buf,
+                                      size_t len, int *error) {
+    if (callback && callback(0)) { *error = EIO; return NSS_STATUS_UNAVAIL; }
+    if (len < 2) { *error = ERANGE; return NSS_STATUS_TRYAGAIN; }
+    buf[0] = 'p'; buf[1] = 0;
+    *out = (struct passwd){.pw_name=buf, .pw_passwd=buf, .pw_uid=42,
+        .pw_gid=42, .pw_gecos=buf, .pw_dir=buf, .pw_shell=buf};
+    return NSS_STATUS_SUCCESS;
+}
+enum nss_status _nss_flcycle_getgrent_r(struct group *out, char *buf,
+                                      size_t len, int *error) {
+    if (callback && callback(1)) { *error = EIO; return NSS_STATUS_UNAVAIL; }
+    if (len < 2) { *error = ERANGE; return NSS_STATUS_TRYAGAIN; }
+    buf[0] = 'g'; buf[1] = 0;
+    *out = (struct group){.gr_name=buf, .gr_passwd=buf, .gr_gid=42, .gr_mem=0};
+    return NSS_STATUS_SUCCESS;
+}
+enum nss_status _nss_flcycle_endpwent(void) { return NSS_STATUS_SUCCESS; }
+enum nss_status _nss_flcycle_endgrent(void) { return NSS_STATUS_SUCCESS; }
+"#,
+    )
+    .unwrap();
+    let build = Command::new("cc")
+        .args(["-O2", "-fPIC", "-shared"])
+        .arg(source)
+        .arg("-o")
+        .arg(directory.join("libnss_flcycle.so.2"))
+        .output()
+        .expect("build synchronized NSS callback fixture");
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    for mode in ["strict", "hardened"] {
+        let mut child =
+            host_module_child(TEST, &directory, "passwd: flcycle\ngroup: flcycle\n", mode);
+        child.env("FRANKENLIBC_MODE", mode);
+        let output = run_child(child, &format!("nested account enumeration {mode}"));
+        assert!(String::from_utf8_lossy(&output.stdout).contains(MARKER));
+    }
+}
+
+fn account_enumeration_cross_thread_transcript(host: bool, database: &str) -> String {
+    fn on_worker<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| scope.spawn(work).join().unwrap())
+    }
+
+    let mut output = String::new();
+    account_enumeration_lifecycle(host, database, true);
+    writeln!(
+        output,
+        "first {:?}",
+        account_enumeration_read(host, database, Some(4096), 1)
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "worker-next {:?}",
+        on_worker(|| { account_enumeration_read(host, database, Some(4096), 0) })
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "caller-next {:?}",
+        account_enumeration_read(host, database, None, 0)
+    )
+    .unwrap();
+    on_worker(|| account_enumeration_lifecycle(host, database, true));
+    writeln!(
+        output,
+        "after-worker-rewind {:?}",
+        account_enumeration_read(host, database, Some(4096), 1)
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "worker-short {:?}",
+        on_worker(|| { account_enumeration_read(host, database, Some(1), 1) })
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "caller-retry {:?}",
+        account_enumeration_read(host, database, Some(4096), 0)
+    )
+    .unwrap();
+    on_worker(|| account_enumeration_lifecycle(host, database, false));
+    writeln!(
+        output,
+        "after-worker-end {:?}",
+        account_enumeration_read(host, database, Some(4096), 1)
+    )
+    .unwrap();
+
+    account_enumeration_lifecycle(host, database, true);
+    let barrier = std::sync::Barrier::new(4);
+    let mut answers = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    account_enumeration_read(host, database, Some(4096), 0)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    answers.sort();
+    writeln!(output, "concurrent {answers:?}").unwrap();
+
+    // Every step uses a fresh thread. Policy transitions as well as native
+    // files positions must survive the caller's TLS destruction.
+    account_enumeration_lifecycle(host, database, true);
+    let mut exhausted = false;
+    for index in 0..16 {
+        let answer = on_worker(|| account_enumeration_read(host, database, Some(4096), index % 2));
+        exhausted = answer.2.is_none();
+        writeln!(output, "handoff-{index} {answer:?}").unwrap();
+        if exhausted {
+            break;
+        }
+    }
+    assert!(exhausted, "enumeration restarted after a worker exited");
+
+    // A quiescent fork inherits the cursor, and each process then advances
+    // its own copy. This also catches an inherited, permanently locked store.
+    account_enumeration_lifecycle(host, database, true);
+    let _ = account_enumeration_read(host, database, Some(4096), 0);
+    let expected = account_enumeration_read(host, database, Some(4096), 0);
+    account_enumeration_lifecycle(host, database, true);
+    let _ = account_enumeration_read(host, database, Some(4096), 0);
+    let child = unsafe {
+        if host {
+            libc::fork()
+        } else {
+            frankenlibc_abi::process_abi::fork()
+        }
+    };
+    assert!(child >= 0, "fork failed");
+    if child == 0 {
+        let observed = account_enumeration_read(host, database, Some(4096), 0);
+        unsafe { libc::_exit(if observed == expected { 0 } else { 1 }) };
+    }
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFEXITED(status));
+    assert_eq!(
+        libc::WEXITSTATUS(status),
+        0,
+        "child cursor or lock state differed"
+    );
+    assert_eq!(
+        account_enumeration_read(host, database, Some(4096), 0),
+        expected
+    );
+    writeln!(output, "fork-cursor-preserved").unwrap();
+    account_enumeration_lifecycle(host, database, false);
+    output
+}
+
+/// GNU owns a process cursor even when alternating reentrant/nonreentrant
+/// callers run on different threads. Give both implementations the same files
+/// and providers so files, module transitions and fork use a live oracle.
+#[test]
+fn accounts_enumeration_cross_thread_matches_glibc() {
+    const TEST: &str = "accounts_enumeration_cross_thread_matches_glibc";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        assert_ne!(
+            libc::getpwent as usize,
+            frankenlibc_abi::pwd_abi::getpwent as usize,
+            "GNU must be an independent provider"
+        );
+        let host = std::env::var("FLTEST_ACCOUNT_PROVIDER").unwrap() == "host";
+        let database = std::env::var("FLTEST_ACCOUNT_DATABASE").unwrap();
+        unsafe { libc::alarm(20) };
+        let transcript = account_enumeration_cross_thread_transcript(host, &database);
+        unsafe { libc::alarm(0) };
+        println!("ACCOUNT_THREAD_BEGIN\n{transcript}ACCOUNT_THREAD_END");
+        return;
+    }
+
+    // Fresh evidence directories are retained; no previous test output is removed.
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "frankenlibc-account-threads-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    build_modules(&dir);
+    for (database, rows) in [
+        (
+            "passwd",
+            "local_a:x:8101:8201:First:/a:/bin/sh\nlocal_b:x:8102:8202:Second:/b:/bin/sh\nlocal_c:x:8103:8203:Third:/c:/bin/sh\n",
+        ),
+        (
+            "group",
+            "local_a:x:8201:one,two\nlocal_b:x:8202:three\nlocal_c:x:8203:\n",
+        ),
+        (
+            "shadow",
+            "local_a:!:1:2:3:4:5:6:7\nlocal_b:!:8:9:10:11:12:13:14\nlocal_c:!:15:16:17:18:19:20:21\n",
+        ),
+        (
+            "gshadow",
+            "local_a:!:one:two,three\nlocal_b:!:four:five\nlocal_c:!::six\n",
+        ),
+    ] {
+        std::fs::write(dir.join(database), rows).unwrap();
+    }
+    let mut compared = 0;
+    for database in ["passwd", "group", "shadow", "gshadow"] {
+        for (index, sources) in [
+            "files",
+            "fltest fltestnoig",
+            "files fltest",
+            "files [NOTFOUND=return] fltest",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let config = dir.join(format!("{database}-{index}.conf"));
+            std::fs::write(&config, format!("{database}: {sources}\n")).unwrap();
+            let files = [
+                ("nsswitch.conf", config),
+                ("passwd", dir.join("passwd")),
+                ("group", dir.join("group")),
+                ("shadow", dir.join("shadow")),
+                ("gshadow", dir.join("gshadow")),
+            ];
+            let mut oracle = None;
+            for (provider, mode) in [("host", "strict"), ("fl", "strict"), ("fl", "hardened")] {
+                let label = format!("account-threads-{database}-{index}-{provider}-{mode}");
+                let mut child = sandboxed(&files, TEST).expect("private /etc sandbox required");
+                child
+                    .env(CHILD_ENV, &label)
+                    .env("LD_LIBRARY_PATH", &dir)
+                    .env("FLTEST_ACCOUNT_PROVIDER", provider)
+                    .env("FLTEST_ACCOUNT_DATABASE", database)
+                    .env("FRANKENLIBC_MODE", mode);
+                for variable in [
+                    "FRANKENLIBC_NSSWITCH_CONF",
+                    "FRANKENLIBC_PASSWD_PATH",
+                    "FRANKENLIBC_GROUP_PATH",
+                    "FRANKENLIBC_SHADOW_PATH",
+                    "FRANKENLIBC_GSHADOW_PATH",
+                    "FLTEST_ACCOUNT_ENUM",
+                    "FLTEST_ACCOUNT_ENUM_SCRATCH",
+                    "FLTEST_ACCOUNT_ENUM_PRIVATE",
+                    "FLTEST_ACCOUNT_SCRATCH",
+                    "FLTEST_ACCOUNT_ERRNO",
+                    "FLTEST_STATUS",
+                    "FLTEST_TRACE",
+                ] {
+                    child.env_remove(variable);
+                }
+                let result = run_child(child, &label);
+                let stdout = std::str::from_utf8(&result.stdout).unwrap();
+                let transcript = stdout
+                    .split_once("ACCOUNT_THREAD_BEGIN\n")
+                    .and_then(|(_, rest)| rest.split_once("ACCOUNT_THREAD_END"))
+                    .map(|(text, _)| text.to_owned())
+                    .expect("executed thread transcript");
+                assert!(transcript.lines().count() >= 12, "empty thread comparison");
+                if let Some(expected) = &oracle {
+                    assert_eq!(&transcript, expected, "{label}: {sources}");
+                    compared += 1;
+                } else {
+                    oracle = Some(transcript);
+                }
+            }
+        }
+    }
+    assert_eq!(compared, 32);
+    eprintln!("account thread enumeration: {compared} independent GNU/candidate comparisons");
+}
+
 /// Public account enumeration must expose the provider's real ERANGE, retain
 /// its row for retry, and share traversal between _r and nonreentrant callers.
 #[test]
@@ -3830,20 +4231,13 @@ fn netgroup_modules_admit_tracked_buffer_and_retry() {
             // when the advertised length cannot be allocated as a Vec.
             let advertised = if hardened { usize::MAX } else { 64 };
             assert_eq!(
-                (api.get_r)(
-                    slots,
-                    slots.add(1),
-                    slots.add(2),
-                    output.cast(),
-                    advertised,
-                ),
+                (api.get_r)(slots, slots.add(1), slots.add(2), output.cast(), advertised,),
                 1
             );
             let expected: [&[u8]; 3] = [b"fltest-one", b"one", b"example.test"];
             for (field, expected) in fields.into_iter().zip(expected) {
                 assert!(
-                    (field as usize) >= output as usize
-                        && (field as usize) < output as usize + 64
+                    (field as usize) >= output as usize && (field as usize) < output as usize + 64
                 );
                 assert_eq!(CStr::from_ptr(field).to_bytes(), expected);
             }
@@ -3889,10 +4283,7 @@ fn netgroup_modules_admit_tracked_buffer_and_retry() {
             );
             let retry = netgroup_read(&api, Some(4096));
             assert_eq!(retry.0, 1);
-            assert_eq!(
-                retry.2.unwrap()[0].as_deref(),
-                Some(b"scratch".as_slice())
-            );
+            assert_eq!(retry.2.unwrap()[0].as_deref(), Some(b"scratch".as_slice()));
             assert_eq!(netgroup_read(&api, Some(4096)).0, 0);
             (api.end)();
             m::free(output.cast());

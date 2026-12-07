@@ -327,6 +327,33 @@ IFS snapshot even if it assigns a new IFS value. Failed environment
 publication returns `WRDE_NOSPACE`. No environment lock may be held while
 executing recursive expansion or command substitution.
 
+## 15. Process-Wide Account Enumeration
+
+Passwd, group, shadow, and gshadow enumeration each own a process-wide cursor
+and an NSS source-policy snapshot. `set*ent`, `get*ent`, and `end*ent` calls
+from different threads reset, advance, and end the same traversal. Reentrant
+caller buffers and per-thread nonreentrant result storage remain independent.
+Native files-provider cursors obey the same ownership rule; keyed lookups
+retain their caches and do not rewind enumeration.
+
+An `ERANGE` retry retains the pending record and source transitions preserve
+the existing GNU status-action rules. Provider callbacks execute without the
+enumeration-state mutex held. Same-database recursion fails with `EDEADLK`.
+Nested calls into an idle different database remain admissible; a caller
+already holding an account traversal must not wait for another occupied
+traversal, because mutually nested providers would deadlock. Independent
+callers wait for the active call. Ownership checks must not introduce a
+cross-database mutex acquisition cycle.
+
+Independent GNU cross-thread observations compare shared cursors, concurrent
+readers, fresh-thread handoff, short-buffer retry, reset, and end operations.
+Quiescent fork preserves the cursor independently in parent and child. The
+new traversal and native files mutexes are stabilized around fork, and an
+outer lease belonging to a vanished thread is released in the child. This
+repair covers the new traversal/files state; it does not qualify separate
+compat-provider cursors, NSS configuration/module locks, or arbitrary NSS
+calls following a multithreaded `_Fork`.
+
 ## 16. Secure Startup and Runtime Configuration
 
 Internal runtime configuration from the process environment is admissible
