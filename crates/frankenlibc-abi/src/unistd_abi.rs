@@ -28970,90 +28970,60 @@ impl NetgroupIteration {
     }
 }
 
-struct NetgroupIterState {
-    busy: bool,
+struct NetgroupEnumerationState {
+    owner: c_int,
     iteration: NetgroupIteration,
-    // Keep returned strings at a stable TLS address when the cursor is leased
-    // onto the stack. GNU's non-reentrant output budget is fixed at 1024 bytes.
-    str_buf: [u8; 1024],
 }
 
-impl NetgroupIterState {
-    const fn new() -> Self {
-        Self {
-            busy: false,
-            iteration: NetgroupIteration::new(),
-            str_buf: [0; 1024],
-        }
-    }
-}
+static NETGROUP_ENUMERATION: std::sync::Mutex<NetgroupEnumerationState> =
+    std::sync::Mutex::new(NetgroupEnumerationState {
+        owner: 0,
+        iteration: NetgroupIteration::new(),
+    });
+static NETGROUP_AVAILABLE: std::sync::Condvar = std::sync::Condvar::new();
 
-#[cfg(feature = "owned-tls-cache")]
-static NETGROUP_ITER_OWNED_TLS: crate::owned_tls_cache::OwnedTlsCache<NetgroupIterState> =
-    crate::owned_tls_cache::OwnedTlsCache::new(NetgroupIterState::new);
-
-#[cfg(not(feature = "owned-tls-cache"))]
-std::thread_local! {
-    // Heap-backed: cold buffer kept out of static TLS (bd-rc0923-epic-eeuy4f.9: oversized
-    // static TLS made host pthread_create reject small stacks with EINVAL) without Box TLS Drop.
-    static NETGROUP_ITER: crate::util::TlsHeapCell<std::cell::UnsafeCell<NetgroupIterState>> =
-        const { crate::util::TlsHeapCell::new() };
-}
-
-#[inline]
-fn with_netgroup_iter_state<R>(callback: impl FnOnce(&mut NetgroupIterState) -> R) -> R {
-    #[cfg(feature = "owned-tls-cache")]
-    {
-        NETGROUP_ITER_OWNED_TLS.with(callback)
-    }
-
-    #[cfg(not(feature = "owned-tls-cache"))]
-    {
-        NETGROUP_ITER.with(|slot| {
-            slot.with_init(
-                || std::cell::UnsafeCell::new(NetgroupIterState::new()),
-                |cell| {
-                    // SAFETY: NETGROUP_ITER is per-thread storage and this callback keeps
-                    // the mutable reference scoped to the thread-local access. This short
-                    // access never invokes a module callback or drops a live module
-                    // session. No reference escapes the closure.
-                    callback(unsafe { &mut *cell.get() })
-                },
-            )
-        })
-    }
-}
-
-/// Take the iterator out of TLS before invoking foreign NSS code. In
-/// particular, a module's constructor/get/end callback must never run with a
-/// live mutable reference into the TLS UnsafeCell. Recursive use of public
-/// enumeration fails explicitly; independent innetgr sessions remain usable.
+/// A process owns a single public enumeration. Lease the cursor to the caller
+/// without holding the mutex across a module callback. Recursive reads from
+/// that caller fail explicitly; innetgr always owns a separate traversal.
 struct NetgroupIterationLease {
     iteration: NetgroupIteration,
 }
 
 impl NetgroupIterationLease {
     fn acquire() -> Option<Self> {
-        with_netgroup_iter_state(|state| {
-            if state.busy {
-                return None;
-            }
-            state.busy = true;
-            Some(Self {
-                iteration: std::mem::replace(&mut state.iteration, NetgroupIteration::new()),
-            })
-        })
+        let saved_errno = current_abi_errno();
+        let owner = syscall::sys_gettid() as c_int;
+        let mut state = NETGROUP_ENUMERATION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.owner == owner {
+            unsafe { set_abi_errno(saved_errno) };
+            return None;
+        }
+        while state.owner != 0 {
+            state = NETGROUP_AVAILABLE
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        state.owner = owner;
+        let iteration = std::mem::replace(&mut state.iteration, NetgroupIteration::new());
+        drop(state);
+        unsafe { set_abi_errno(saved_errno) };
+        Some(Self { iteration })
     }
 }
 
 impl Drop for NetgroupIterationLease {
     fn drop(&mut self) {
-        let iteration = std::mem::replace(&mut self.iteration, NetgroupIteration::new());
-        with_netgroup_iter_state(|state| {
-            // The placeholder has no session and cannot run foreign cleanup.
-            state.iteration = iteration;
-            state.busy = false;
-        });
+        let saved_errno = current_abi_errno();
+        let mut state = NETGROUP_ENUMERATION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.iteration = std::mem::replace(&mut self.iteration, NetgroupIteration::new());
+        state.owner = 0;
+        drop(state);
+        NETGROUP_AVAILABLE.notify_one();
+        unsafe { set_abi_errno(saved_errno) };
     }
 }
 
@@ -29098,7 +29068,7 @@ pub unsafe extern "C" fn setnetgrent(netgroup: *const c_char) -> c_int {
 }
 
 /// Retain a record until it fits, then transfer its owned fields to the caller.
-/// Foreign callbacks run only while the public iterator is leased out of TLS.
+/// Foreign callbacks run only while the caller holds the process cursor lease.
 fn netgroup_next_record(
     iteration: &mut NetgroupIteration,
     capacity: usize,
@@ -29122,7 +29092,7 @@ fn netgroup_next_record(
 }
 
 /// Copy a validated record. This invokes no provider and takes no iterator
-/// borrow, so non-reentrant storage can be borrowed after restoring its lease.
+/// borrow, so callers can publish the fields without entering NSS again.
 unsafe fn netgroup_copy_record(
     triple: &NetgroupTriple,
     hostp: *mut *mut c_char,
@@ -29170,19 +29140,17 @@ pub unsafe extern "C" fn getnetgrent(
         unsafe { set_abi_errno(libc::EDEADLK) };
         return 0;
     };
-    let record = netgroup_next_record(&mut lease.iteration, 1024);
-    // Restore the cursor before borrowing the stable output array. No later
-    // iterator move or TLS borrow may invalidate the returned field pointers.
-    drop(lease);
-    match record {
-        Ok(Some(triple)) => with_netgroup_iter_state(|state| {
-            // SAFETY: the output slots and 1024-byte footprint were checked.
-            // Copying owned fields invokes no foreign NSS callback.
-            unsafe {
-                netgroup_copy_record(&triple, hostp, userp, domainp, state.str_buf.as_mut_ptr());
-            }
+    match netgroup_next_record(&mut lease.iteration, 1024) {
+        Ok(Some(triple)) => {
+            // GNU keeps this output valid after the calling thread exits.
+            // Only another non-reentrant read writes to it. Retain the lease
+            // through this copy so concurrent calls publish in cursor order.
+            static OUTPUT: std::sync::Mutex<[u8; 1024]> = std::sync::Mutex::new([0; 1024]);
+            let mut output = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: the output slots and complete footprint were checked.
+            unsafe { netgroup_copy_record(&triple, hostp, userp, domainp, output.as_mut_ptr()) };
             1
-        }),
+        }
         Ok(None) => 0,
         Err(error) => {
             unsafe { set_abi_errno(error) };

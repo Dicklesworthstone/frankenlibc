@@ -804,6 +804,37 @@ fn netgroup_iteration_and_buffer_retries_match_glibc() {
             (api.end)();
             assert_eq!(read_entry(api, None), exhausted, "{name}: end resets state");
 
+            // A synchronized handoff includes both the current position and
+            // a pending ERANGE retry, even after the selecting thread exits.
+            let opened = std::thread::spawn(move || {
+                assert_eq!((api.set)(c"team".as_ptr()), 1);
+                assert_eq!(
+                    read_entry(api, Some(1)),
+                    (0, libc::ERANGE, [None, None, None])
+                );
+            });
+            opened.join().unwrap();
+            assert_eq!(
+                read_entry(api, None),
+                (1, 0, fields(b"build", b"alice", b"example.com")),
+                "{name}: retry on another thread"
+            );
+            let worker = std::thread::spawn(move || read_entry(api, Some(64)));
+            assert_eq!(
+                worker.join().unwrap(),
+                (1, 0, fields(b"", b"ops", b"")),
+                "{name}: shared position"
+            );
+            let reset = std::thread::spawn(move || (api.set)(c"plain".as_ptr()));
+            assert_eq!(reset.join().unwrap(), 1);
+            assert_eq!(
+                read_entry(api, None),
+                (1, 0, fields(b"build", b"alice", b"example.com")),
+                "{name}: worker reset"
+            );
+            std::thread::spawn(move || (api.end)()).join().unwrap();
+            assert_eq!(read_entry(api, None), exhausted, "{name}: worker end");
+
             let first = || fields(b"first", b"alice", b"example.com");
             let build = || fields(b"build", b"alice", b"example.com");
             for (group, found, entries) in [
