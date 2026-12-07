@@ -2804,6 +2804,8 @@ pub use native_settls::{TlsAllocationFaultForTests, with_tls_allocation_fault_fo
 mod startup_tls;
 
 #[cfg(all(
+    not(test),
+    target_os = "linux",
     feature = "standalone",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
@@ -2817,7 +2819,6 @@ pub(crate) fn prewarm_standalone_tls_modules() {
 ))]
 mod native_settls {
     use super::*;
-    use frankenlibc_core::elf::{Elf64Header, Elf64ProgramHeader, ElfType, ProgramType};
     use frankenlibc_core::pthread::thread::{
         MAX_STATIC_TLS_MODULES, StaticTlsModule, TlsVariant, allocate_standalone_thread_tls,
     };
@@ -2901,7 +2902,9 @@ mod native_settls {
     /// keeps working even after `landlock_restrict_self`, `seccomp`, or
     /// `chroot` denies access to `/proc/self/maps`, and avoids per-thread
     /// `/proc/self/maps` rescans.
+    #[cfg(all(not(test), target_os = "linux"))]
     pub(super) fn prewarm_startup_tls_modules() {
+        use frankenlibc_core::elf::{Elf64Header, Elf64ProgramHeader, ElfType, ProgramType};
         if STARTUP_TLS_CACHE.state.load(Ordering::Acquire) == TLS_CACHE_READY {
             return;
         }
