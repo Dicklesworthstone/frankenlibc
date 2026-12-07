@@ -236,6 +236,12 @@ fn parse_mode_from_envp(mut envp: *mut *mut c_char) -> Result<Option<SafetyLevel
 fn parse_mode_from_environ() -> Result<Option<SafetyLevel>, ()> {
     #[cfg(not(test))]
     {
+        // Check before taking ENVIRON_LOCK. The native auxv reader uses only
+        // its atomic cache/raw syscalls and the leaf errno accessor, so this
+        // does not enter policy resolution or a host-symbol lookup.
+        if !crate::stdlib_abi::secure_environment_allowed() {
+            return Ok(None);
+        }
         if let Some(res) = crate::stdlib_abi::try_with_environ_locked(|envp| {
             let effective = if !envp.is_null() {
                 envp
@@ -271,6 +277,15 @@ fn mode_name(level: SafetyLevel) -> &'static str {
 pub(crate) fn seed_membrane_runtime_log_from_environ() {
     const HEAL_LOG_KEY: &[u8] = b"FRANKENLIBC_HEAL_LOG=";
     const LOG_PATH_KEY: &[u8] = b"FRANKENLIBC_LOG=";
+
+    #[cfg(not(test))]
+    if !crate::stdlib_abi::secure_environment_allowed() {
+        // Seed the same defaults as absent controls before the membrane's
+        // initializer can inspect FRANKENLIBC_LOG and open an untrusted path.
+        frankenlibc_membrane::config::seed_safety_level_if_unset(SafetyLevel::Strict);
+        frankenlibc_membrane::heal::seed_runtime_log_if_unset(true, true);
+        return;
+    }
 
     // SAFETY: reading process-owned environment pointer table.
     let mut envp = unsafe { environ };
@@ -319,6 +334,11 @@ pub(crate) fn seed_membrane_runtime_log_from_environ() {
 /// Invalid values log a warning and fall back to on.
 fn parse_runtime_math_from_environ() -> bool {
     const KEY_EQ: &[u8] = b"FRANKENLIBC_RUNTIME_MATH=";
+
+    #[cfg(not(test))]
+    if !crate::stdlib_abi::secure_environment_allowed() {
+        return true;
+    }
 
     // SAFETY: process-owned env pointer table.
     let mut envp = unsafe { environ };
@@ -5132,6 +5152,44 @@ pub mod conformance_testing {
 
     use super::{MODE_HARDENED, MODE_STATE, MODE_STRICT, MODE_UNRESOLVED, with_mode_cache};
     use std::sync::atomic::Ordering as AtomicOrdering;
+
+    /// Read the real configuration selectors without changing their immutable
+    /// process caches. The tuple is (hardened requested, math enabled,
+    /// delegated startup requested, native threads requested).
+    #[cfg(not(test))]
+    pub fn runtime_environment_configuration() -> (bool, bool, bool, bool) {
+        (
+            matches!(
+                super::parse_mode_from_environ(),
+                Ok(Some(frankenlibc_membrane::config::SafetyLevel::Hardened))
+            ),
+            super::parse_runtime_math_from_environ(),
+            crate::startup_abi::startup_env_var_equals_one(b"FRANKENLIBC_STARTUP_DELEGATE="),
+            crate::startup_abi::startup_env_var_equals_one(b"FRANKENLIBC_THREAD_NATIVE="),
+        )
+    }
+
+    /// Exercise startup sink initialization after modeling AT_SECURE.
+    ///
+    /// # Safety
+    /// Only an isolated conformance child with no concurrent log users may
+    /// reset this cache. An existing open descriptor is never discarded.
+    #[cfg(not(test))]
+    pub unsafe fn initialize_runtime_log_from_environment() {
+        use frankenlibc_membrane::heal::RUNTIME_LOG_FD;
+        assert!(RUNTIME_LOG_FD.load(AtomicOrdering::Acquire) < 0);
+        // -3 is the membrane's uninitialized state; production never resets
+        // this process-wide initialization state.
+        RUNTIME_LOG_FD.store(-3, AtomicOrdering::Release);
+        super::seed_membrane_runtime_log_from_environ();
+        frankenlibc_membrane::heal::initialize_runtime_log();
+    }
+
+    /// Reach the same cached diagnostics used by real owned unwind traversal.
+    #[cfg(not(test))]
+    pub fn emit_owned_unwind_diagnostics() {
+        crate::owned_unwind_abi::emit_diagnostics_for_conformance();
+    }
 
     pub struct ModeGuard {
         previous_state: u8,

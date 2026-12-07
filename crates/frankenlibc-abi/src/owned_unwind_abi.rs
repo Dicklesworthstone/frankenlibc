@@ -2266,7 +2266,9 @@ fn owned_forced_unwind_from_cursor_mode(
 }
 
 fn trace_owned_unwind(args: std::fmt::Arguments<'_>) {
-    if crate::malloc_abi::in_allocator_reentry_context() {
+    if crate::malloc_abi::in_allocator_reentry_context()
+        || !crate::stdlib_abi::secure_environment_allowed()
+    {
         return;
     }
     static ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -2296,9 +2298,13 @@ fn emit_owned_unwind_jsonl(
     cfa: usize,
     code: UnwindReasonCode,
 ) {
-    if crate::malloc_abi::in_allocator_reentry_context() {
+    if crate::malloc_abi::in_allocator_reentry_context()
+        || !crate::stdlib_abi::secure_environment_allowed()
+    {
         return;
     }
+    // Admission precedes all cached success states, not merely the first
+    // environment read. A previously initialized sink cannot grant access.
     static DISABLED_FAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     if DISABLED_FAST.load(std::sync::atomic::Ordering::Acquire) == 1 {
         return;
@@ -2330,6 +2336,12 @@ fn emit_owned_unwind_jsonl(
             "{{\"schema_version\":\"frankenlibc.owned_unwind.v1\",\"event\":\"{event}\",\"frame_index\":{frame_index},\"ip\":\"{ip:#x}\",\"cfa\":\"{cfa:#x}\",\"code\":{code}}}"
         );
     }
+}
+
+#[cfg(feature = "conformance-testing")]
+pub(crate) fn emit_diagnostics_for_conformance() {
+    trace_owned_unwind(format_args!("secure-runtime-diagnostic-probe"));
+    emit_owned_unwind_jsonl("secure_runtime_diagnostic_probe", 0, 1, 2, 0);
 }
 
 #[inline]

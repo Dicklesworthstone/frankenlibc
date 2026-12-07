@@ -326,3 +326,21 @@ target before evaluating its operand. The current call retains its original
 IFS snapshot even if it assigns a new IFS value. Failed environment
 publication returns `WRDE_NOSPACE`. No environment lock may be held while
 executing recursive expansion or command substitution.
+
+## 16. Secure Startup and Runtime Configuration
+
+Internal runtime configuration from the process environment is admissible
+only when startup evidence contains `AT_SECURE=0`. Nonzero or unavailable
+evidence keeps the compiled behavior for absent environment controls; current
+credentials do not override the kernel's startup decision. Public application
+environment access retains its normal contract.
+
+Admission precedes environment-string reads and cached unwind-diagnostic
+configuration. Denied unwind tracing and JSONL output must neither print nor
+create or append files, including when a diagnostic cache was previously
+populated. Startup delegation, thread backend, runtime mode, runtime math,
+and runtime log controls use their ordinary defaults when admission fails.
+The security check preserves errno, avoids allocation and host-symbol
+initialization, and must not wait on an auxiliary-vector initializer that
+could be reentered by the check itself. Component tests with synthetic
+startup evidence do not qualify execution of an actual privileged binary.

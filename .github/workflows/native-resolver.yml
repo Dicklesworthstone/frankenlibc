@@ -34,6 +34,9 @@ on:
       - 'crates/frankenlibc-abi/src/pwd_abi.rs'
       - 'crates/frankenlibc-abi/src/grp_abi.rs'
       - 'crates/frankenlibc-abi/src/stdlib_abi.rs'
+      - 'crates/frankenlibc-abi/src/startup_abi.rs'
+      - 'crates/frankenlibc-abi/src/runtime_policy.rs'
+      - 'crates/frankenlibc-abi/src/owned_unwind_abi.rs'
       - 'crates/frankenlibc-abi/src/locale_abi.rs'
       - 'crates/frankenlibc-abi/src/string_abi.rs'
       - 'crates/frankenlibc-abi/src/stdio_abi.rs'
@@ -676,7 +679,7 @@ jobs:
           cargo test -p frankenlibc-abi --features "$FEATURES" \
             --test conformance_diff_secure_getenv -- --test-threads=1 --nocapture \
             2>&1 | tee artifacts/secure-startup/secure-getenv.log
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \
+          grep -Eq '^test result: ok\. 10 passed; 0 failed; 0 ignored;' \
             artifacts/secure-startup/secure-getenv.log
       - name: Verify secure locale paths and catalog boundaries
         if: always()
