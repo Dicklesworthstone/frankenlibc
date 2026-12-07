@@ -2075,14 +2075,9 @@ fn wait_for_host_thread_handoff(start_ctx: &HostThreadStartContext) -> libc::pth
         HOST_THREAD_HANDOFF_FUTEX_WAITS.fetch_add(1, Ordering::Relaxed);
         while start_ctx.handoff_state.load(Ordering::Acquire) == HOST_THREAD_HANDOFF_PENDING {
             let rc = futex_wait_private(&start_ctx.handoff_state, HOST_THREAD_HANDOFF_PENDING);
-            if rc == 0 {
-                continue;
+            if rc != 0 {
+                break;
             }
-            let errno = unsafe { std::ptr::read_volatile(crate::errno_abi::__errno_location()) };
-            if errno == libc::EAGAIN || errno == libc::EINTR {
-                continue;
-            }
-            break;
         }
         let raw = start_ctx.host_thread.load(Ordering::Acquire);
         if raw != 0 {
@@ -4098,7 +4093,8 @@ fn futex_wait_private(word: &AtomicI32, expected: i32) -> c_int {
     futex_wait_word(word, expected, true)
 }
 
-/// Untimed FUTEX_WAIT, process-private or shared.
+/// Wait for a wake, signal or changed value, then let the caller recheck its
+/// predicate. pthread functions return errors directly and preserve errno.
 #[cfg(target_os = "linux")]
 fn futex_wait_word(word: &AtomicI32, expected: i32, private: bool) -> c_int {
     // SAFETY: Linux futex syscall with valid userspace address and null timeout.
@@ -4112,11 +4108,8 @@ fn futex_wait_word(word: &AtomicI32, expected: i32, private: bool) -> c_int {
             0,
         )
     } {
-        Ok(v) => v as c_int,
-        Err(errno) => {
-            unsafe { set_abi_errno(errno) };
-            -1
-        }
+        Ok(_) | Err(libc::EINTR | libc::EAGAIN) => 0,
+        Err(error) => error,
     }
 }
 
@@ -4149,15 +4142,15 @@ fn futex_wait_private_timeout(word: &AtomicI32, expected: i32, timeout_ns: i64) 
 }
 
 #[cfg(target_os = "linux")]
-fn futex_wake_private(word: &AtomicI32, count: i32) -> c_int {
+fn futex_wake_private(word: &AtomicI32, count: i32) -> Result<isize, c_int> {
     futex_wake_word(word, count, true)
 }
 
 /// FUTEX_WAKE, process-private or shared.
 #[cfg(target_os = "linux")]
-fn futex_wake_word(word: &AtomicI32, count: i32, private: bool) -> c_int {
+fn futex_wake_word(word: &AtomicI32, count: i32, private: bool) -> Result<isize, c_int> {
     // SAFETY: Linux futex syscall with valid userspace address.
-    match unsafe {
+    unsafe {
         raw_syscall::sys_futex(
             word as *const AtomicI32 as *const u32,
             libc::FUTEX_WAKE | if private { libc::FUTEX_PRIVATE_FLAG } else { 0 },
@@ -4166,12 +4159,6 @@ fn futex_wake_word(word: &AtomicI32, count: i32, private: bool) -> c_int {
             0,
             0,
         )
-    } {
-        Ok(v) => v as c_int,
-        Err(errno) => {
-            unsafe { set_abi_errno(errno) };
-            -1
-        }
     }
 }
 
@@ -4229,14 +4216,9 @@ fn futex_lock_normal(word: &AtomicI32) -> c_int {
         #[cfg(target_os = "linux")]
         {
             let rc = futex_wait_private(word, 2);
-            if rc == 0 {
-                continue;
+            if rc != 0 {
+                return rc;
             }
-            let errno = unsafe { std::ptr::read_volatile(crate::errno_abi::__errno_location()) };
-            if errno == libc::EINTR || errno == libc::EAGAIN {
-                continue;
-            }
-            return if errno == 0 { libc::EAGAIN } else { errno };
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -5111,14 +5093,9 @@ fn futex_rwlock_rdlock(
             let (wait_word, expected) = writer_wait.unwrap_or((word, state));
             before_wait(wait_word.as_ptr() as usize, expected);
             let rc = futex_wait_word(wait_word, expected, private);
-            if rc == 0 {
-                continue;
+            if rc != 0 {
+                return rc;
             }
-            let errno = unsafe { std::ptr::read_volatile(crate::errno_abi::__errno_location()) };
-            if errno == libc::EINTR || errno == libc::EAGAIN {
-                continue;
-            }
-            return if errno == 0 { libc::EAGAIN } else { errno };
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -5195,14 +5172,9 @@ fn futex_rwlock_wrlock(word: &AtomicI32, private: bool, wpref: Option<&AtomicI32
         #[cfg(target_os = "linux")]
         {
             let rc = futex_wait_word(word, state, private);
-            if rc == 0 {
-                continue;
+            if rc != 0 {
+                return rc;
             }
-            let errno = unsafe { std::ptr::read_volatile(crate::errno_abi::__errno_location()) };
-            if errno == libc::EINTR || errno == libc::EAGAIN {
-                continue;
-            }
-            return if errno == 0 { libc::EAGAIN } else { errno };
         }
 
         #[cfg(not(target_os = "linux"))]

@@ -352,6 +352,7 @@ fn rwclock_reader_registration_cannot_miss_writer_timeout() {
                     let reader = std::thread::spawn(move || {
                         let deadline = clock.map(|clock| (clock, future(clock, 10_000_000_000)));
                         let mut observed = false;
+                        let errno = unsafe { frankenlibc_abi::errno_abi::__errno_location() };
                         // SAFETY: only this caller's scheduling is paused. The
                         // real read-lock implementation chooses its wait word.
                         let rc = unsafe {
@@ -363,15 +364,20 @@ fn rwclock_reader_registration_cannot_miss_writer_timeout() {
                                         observed = true;
                                         observed_tx.send((word, expected)).unwrap();
                                         resume_rx.recv().unwrap();
+                                        // The writer has dequeued. The kernel will
+                                        // return EAGAIN to the reader's next wait.
+                                        *errno = libc::EDOM;
                                     }
                                 },
                             )
                         };
+                        let after_wait = unsafe { *errno };
                         if rc == 0 {
                             // SAFETY: this thread acquired its own read lock.
                             assert_eq!(unsafe { p::pthread_rwlock_unlock(address as *mut _) }, 0);
                         }
                         finished_tx.send(rc).unwrap();
+                        assert_eq!(after_wait, libc::EDOM, "internal futex retry changed errno");
                         rc
                     });
                     let (_, expected) = observed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
