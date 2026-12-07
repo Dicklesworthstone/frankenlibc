@@ -43,8 +43,8 @@ FrankenLibC puts a **Transparent Safety Membrane (TSM)** behind selected parts o
 | Why it matters | Current state |
 |---|---|
 | Large classified ABI surface | **4,744 exported symbols** all classified |
-| Recorded native classifications | **4,080 `Implemented` + 408 `RawSyscall` = 4,488 / 4,744 (94.6% native coverage)** |
-| Host-backed and unsupported subsets are explicit | **256 `WrapsHostLibc` (5.4%), 0 `GlibcCallThrough`, 0 `Stub` (0%)** |
+| Recorded native classifications | **4,072 `Implemented` + 408 `RawSyscall` = 4,480 / 4,744 (94.4% native coverage)** |
+| Host-backed and unsupported subsets are explicit | **264 `WrapsHostLibc` (5.6%), 0 `GlibcCallThrough`, 0 `Stub` (0%)** |
 | Interposition has a checked workload snapshot | The committed 2026-11-26 preload artifact reports **360 passes / 0 fails / 4 optional skips / 0 xfails** across strict + hardened modes (`tests/conformance/ld_preload_smoke_summary.v1.json`) |
 | Two runtime safety modes | `FRANKENLIBC_MODE=strict` (compatibility-first) and `FRANKENLIBC_MODE=hardened` (deterministic repair) |
 | Architecture scope | x86_64 is primary; aarch64 has bounded linked-release and provider-verified QEMU interposition coverage in strict and hardened modes |
@@ -184,7 +184,7 @@ The repair actions are deterministic for the validated input and state. Hardened
 
 Checked taxonomy source: `support_matrix.json`; replacement-level declarations live in `tests/conformance/replacement_levels.json`.
 `tests/conformance/reality_report.v1.json` is the base snapshot from 2026-11-27, bound to ABI source `a981c3c1a`. The matrix includes conditional host-backed cancellation/identity helpers as well as installed NSS modules that use the host dynamic loader. These are recorded classifications validated against live source and host-delegation census v27 (`status_invalid = 0`), not semantic-parity evidence: unproven native wrapper rows remain conservatively retained under `WrapsHostLibc` until fixture or promotion-proof evidence is attached.
-Reality snapshot: total_exported=4744, implemented=4080, raw_syscall=408, wraps_host_libc=256, glibc_call_through=0, stub=0.
+Reality snapshot: total_exported=4744, implemented=4072, raw_syscall=408, wraps_host_libc=264, glibc_call_through=0, stub=0.
 
 Declared replacement level: **L1 — Hardened Interpose**.
 Declared replacement level claim: **L1 — Hardened Interpose**.
@@ -192,9 +192,9 @@ Total exports in the checked taxonomy snapshot: **4744**.
 
 | Status | Count | % | Meaning |
 |---|---:|---:|---|
-| `Implemented` | 4080 | 86.0% | Native ABI-backed Rust-owned behavior |
+| `Implemented` | 4072 | 85.8% | Native ABI-backed Rust-owned behavior |
 | `RawSyscall` | 408 | 8.6% | ABI path delegates directly to Linux syscalls |
-| `WrapsHostLibc` | 256 | 5.4% | Native wrapper that still calls host libc symbols internally |
+| `WrapsHostLibc` | 264 | 5.6% | Native wrapper that still calls host libc symbols internally |
 | `GlibcCallThrough` | 0 | 0% | No opaque host-glibc symbol call-through rows remain |
 | `Stub` | 0 | 0% | Zero explicit unsupported/failure stub rows remain in the checked snapshot |
 | **Total classified** | 4744 | 100% | Native coverage = `Implemented + RawSyscall`; host-backed L1 interpose = `WrapsHostLibc + GlibcCallThrough` |
@@ -262,8 +262,8 @@ The committed curated preload snapshot has 360 pass / 0 fail / 4 optional skips 
                                             ▼
               ┌────────────────────────────────────────────────────────┐
               │ glibc-shaped extern "C" ABI                            │
-              │ crates/frankenlibc-abi  (139 Rust files, ~293 kLOC)    │
-              │ libc.map version script  (4,817 lines, GLIBC_2.2.5)    │
+              │ crates/frankenlibc-abi  (141 Rust files, ~295 kLOC)    │
+              │ libc.map version script  (4,831 lines, GLIBC_2.2.5)    │
               └────────────────────────────────────────────────────────┘
                                             │
                                             ▼
@@ -316,9 +316,9 @@ The committed curated preload snapshot has 360 pass / 0 fail / 4 optional skips 
 
 | Crate | Purpose | Approx size |
 |---|---|---:|
-| `frankenlibc-abi` | `extern "C"` boundary, interpose `cdylib`, version script | 139 Rust source files, ~293 kLOC |
+| `frankenlibc-abi` | `extern "C"` boundary, interpose `cdylib`, version script | 141 Rust source files, ~295 kLOC |
 | `frankenlibc-membrane` | TSM pipeline, healing, runtime math, concurrency primitives, evidence ledger | 114 Rust source files, ~91 kLOC |
-| `frankenlibc-core` | Safe-Rust semantic kernels (`#![deny(unsafe_code)]` except for explicitly-marked SIMD/arena modules) | 207 Rust source files, ~1.19 MLOC including generated codec tables |
+| `frankenlibc-core` | Safe-Rust semantic kernels (`#![deny(unsafe_code)]` except for explicitly-marked SIMD/arena modules) | 208 Rust source files, ~1.19 MLOC including generated codec tables |
 | `frankenlibc-harness` | Conformance CLI, fixture capture/verify, reports, evidence tooling | 44 files, ~34 kLOC |
 | `frankenlibc-bench` | Criterion benches | 1 module, ~25 kLOC |
 | `frankenlibc-fuzz` | 66 `cargo-fuzz` targets | — |
@@ -340,7 +340,7 @@ On membrane-wired paths, the TSM classifies pointers, regions, fds, and contexts
 
 ### 3. Native by default
 
-Every row in the checked-in support matrix is explicitly classified as `Implemented`, `RawSyscall`, `WrapsHostLibc`, `GlibcCallThrough`, or `Stub`. The checked matrix has 4,488 native classified symbols (`Implemented + RawSyscall`); 256 `WrapsHostLibc` rows remain as explicit host-backed interpose scope, with zero `GlibcCallThrough` and zero `Stub` rows. Host-delegation and proof boundaries are verified against source (`status_invalid = 0`); the taxonomy does not by itself prove semantic parity.
+Every row in the checked-in support matrix is explicitly classified as `Implemented`, `RawSyscall`, `WrapsHostLibc`, `GlibcCallThrough`, or `Stub`. The checked matrix has 4,480 native classified symbols (`Implemented + RawSyscall`); 264 `WrapsHostLibc` rows remain as explicit host-backed interpose scope, with zero `GlibcCallThrough` and zero `Stub` rows. Host-delegation and proof boundaries are verified against source (`status_invalid = 0`); the taxonomy does not by itself prove semantic parity.
 
 ### 4. Clean-room over translation
 
@@ -703,7 +703,7 @@ Failure produces a typed error (`UninitializedContext`, `ForeignContext`, `Corru
 
 ## Process Startup
 
-`__libc_start_main` runs before `main()` and is a high-value validation target. The implementation in `crates/frankenlibc-abi/src/startup_abi.rs` (2,406 lines at this snapshot) uses a multi-checkpoint envelope:
+`__libc_start_main` runs before `main()` and is a high-value validation target. The implementation in `crates/frankenlibc-abi/src/startup_abi.rs` (2,157 lines at this snapshot) uses a multi-checkpoint envelope:
 
 ```
 1. membrane gate           — runtime_policy::decide(ApiFamily::Process)
@@ -1301,7 +1301,7 @@ The `conformance_diff_swscanf` wide-I/O tests require GNU `C.UTF-8` and ISO-8859
 
 ### C Integration Fixtures
 
-`tests/integration/` contains 155 C source fixtures at this snapshot. The following older core set is representative, not exhaustive:
+`tests/integration/` contains 156 C source fixtures at this snapshot. The following older core set is representative, not exhaustive:
 
 | Fixture | What it exercises |
 |---|---|
@@ -1469,7 +1469,7 @@ The symbol taxonomy is what makes this staged model legible:
 - `Implemented` + `RawSyscall` symbols apply to both artifacts.
 - `WrapsHostLibc` + `GlibcCallThrough` + `Stub` symbols apply to `Interpose` only.
 
-In the checked-in `support_matrix.json`, the classified surface is 94.6% native: 4,080 `Implemented` plus 408 `RawSyscall` rows. The remaining surface is 256 explicit host-backed `WrapsHostLibc` rows, zero `GlibcCallThrough` rows, and zero `Stub` rows (`status_invalid = 0`). These are taxonomy counts, not semantic-parity proof; integrated L1 interpose graduation was verified under `bd-rc0923-epic-eeuy4f.47` (resolved).
+In the checked-in `support_matrix.json`, the classified surface is 94.4% native: 4,072 `Implemented` plus 408 `RawSyscall` rows. The remaining surface is 264 explicit host-backed `WrapsHostLibc` rows, zero `GlibcCallThrough` rows, and zero `Stub` rows (`status_invalid = 0`). These are taxonomy counts, not semantic-parity proof; integrated L1 interpose graduation was verified under `bd-rc0923-epic-eeuy4f.47` (resolved).
 
 ### Today
 
@@ -1633,11 +1633,11 @@ The membrane crate's `build.rs` fails if supplied-matrix Cholesky verification t
 
 ### Is FrankenLibC a drop-in replacement for glibc today?
 
-The practical artifact today is `libfrankenlibc_abi.so` used via `LD_PRELOAD`. The current support matrix classifies 94.6% of rows as native/direct-syscall, and the committed 2026-11-26 smoke artifact (`run 20261126T060600Z-a981c3c1`) reports 360 passes / 0 fails / 4 optional skips / 0 xfails at source `a981c3c1…`. The matrix includes the NSS module dependency reclassification described above; the smoke result establishes bounded preload behavior on its curated battery rather than universal production readiness. A fully standalone replacement artifact (`libfrankenlibc_replace.so`) is gated by eliminating the host-backed subset and by L2/L3 contracts; it is not yet declared ready.
+The practical artifact today is `libfrankenlibc_abi.so` used via `LD_PRELOAD`. The current support matrix classifies 94.4% of rows as native/direct-syscall, and the committed 2026-11-26 smoke artifact (`run 20261126T060600Z-a981c3c1`) reports 360 passes / 0 fails / 4 optional skips / 0 xfails at source `a981c3c1…`. The matrix includes the NSS module dependency reclassification described above; the smoke result establishes bounded preload behavior on its curated battery rather than universal production readiness. A fully standalone replacement artifact (`libfrankenlibc_replace.so`) is gated by eliminating the host-backed subset and by L2/L3 contracts; it is not yet declared ready.
 
 ### Does it implement a lot of symbols natively?
 
-Yes. The current classified surface has **4,744 symbols**: 4,080 `Implemented`, 408 `RawSyscall`, 256 `WrapsHostLibc`, 0 `GlibcCallThrough`, and 0 `Stub`. The native subset is 4,488 symbols (94.6%).
+Yes. The current classified surface has **4,744 symbols**: 4,072 `Implemented`, 408 `RawSyscall`, 264 `WrapsHostLibc`, 0 `GlibcCallThrough`, and 0 `Stub`. The native subset is 4,480 symbols (94.4%).
 
 ### Do the CVE validation scripts prove FrankenLibC would have prevented famous exploits?
 
@@ -1677,7 +1677,7 @@ Because the project is building machinery to reconcile implementation claims, ev
 
 ### What does "native coverage" actually mean?
 
-It means the share of symbols in `support_matrix.json` classified as `Implemented` (native Rust) or `RawSyscall` (direct Linux syscall). The current count is 4,488 / 4,744, or 94.6% native. The remaining surface includes 256 host-backed `WrapsHostLibc` rows, zero opaque `GlibcCallThrough` rows, and zero explicit `Stub` rows.
+It means the share of symbols in `support_matrix.json` classified as `Implemented` (native Rust) or `RawSyscall` (direct Linux syscall). The current count is 4,480 / 4,744, or 94.4% native. The remaining surface includes 264 host-backed `WrapsHostLibc` rows, zero opaque `GlibcCallThrough` rows, and zero explicit `Stub` rows.
 
 ### What's the difference between "interpose" and "replace"?
 
@@ -1691,7 +1691,7 @@ Via `thread_local! { static ERRNO: Cell<i32> = ... }`. `__errno_location()` retu
 
 | Crate | Policy |
 |---|---|
-| `frankenlibc-core` | `#![deny(unsafe_code)]` (`424` `#[allow(unsafe_code)]` / `#![allow(unsafe_code)]` attributes across `11` explicit syscall/pthread/RCU/SIMD/termios boundary files with `// SAFETY:` comments) |
+| `frankenlibc-core` | `#![deny(unsafe_code)]` (`425` `#[allow(unsafe_code)]` / `#![allow(unsafe_code)]` attributes across `11` explicit syscall/pthread/RCU/SIMD/termios boundary files with `// SAFETY:` comments) |
 | `frankenlibc-membrane` | `#![deny(unsafe_code)]` (arena/fingerprint modules `#[allow(unsafe_code)]` with `// SAFETY:` per block) |
 | `frankenlibc-abi` | `#![allow(unsafe_code)]` (the ABI boundary is inherently unsafe; entrypoints mix membrane-gated delegation, raw syscalls, local ABI logic, and host-backed wrappers) |
 | `frankenlibc-harness` | `#![forbid(unsafe_code)]` |
@@ -2245,7 +2245,7 @@ Tests in this repo come in four distinct *kinds*. They are not interchangeable.
 | **Metamorphic** | An algebraic relation holds between two related calls (round-trip, monotonicity, commutativity) even when the absolute output is hard to enumerate | `tests/conformance/*_metamorphic_*.v1.json` |
 | **Property-based** | A randomized invariant holds across thousands of generated inputs | `proptest` harnesses under each crate's tests |
 | **Fuzz (coverage-guided)** | The implementation does not crash, hang, or violate memory safety on adversarial input | `crates/frankenlibc-fuzz/fuzz_targets/` (66 targets) |
-| **Integration (C)** | A real C program linked against the produced `.so` works correctly | `tests/integration/**/*.c` (155 source fixtures at this snapshot) |
+| **Integration (C)** | A real C program linked against the produced `.so` works correctly | `tests/integration/**/*.c` (156 source fixtures at this snapshot) |
 | **Smoke (`LD_PRELOAD`)** | A real binary runs under interposition with output and latency parity | `scripts/ld_preload_smoke.sh` |
 | **Healing-oracle** | Hardened mode applies the prescribed healing action for each unsafe condition | `verify-membrane` harness CLI |
 | **Snapshot / golden** | A generated artifact (runtime-math kernel output, fixture pack, evidence ledger) hasn't drifted | `tests/runtime_math/golden/` + `scripts/snapshot_gate.sh` |
@@ -2298,7 +2298,7 @@ The two companion crates (`asupersync-conformance`, `ftui-harness`) are explicit
 
 | Crate | `unsafe` policy | Notes |
 |---|---|---|
-| `frankenlibc-core` | `#![deny(unsafe_code)]` | `424` `#[allow(unsafe_code)]` / `#![allow(unsafe_code)]` attributes across `11` explicit syscall/pthread/RCU/SIMD/termios boundary files with `// SAFETY:` comments |
+| `frankenlibc-core` | `#![deny(unsafe_code)]` | `425` `#[allow(unsafe_code)]` / `#![allow(unsafe_code)]` attributes across `11` explicit syscall/pthread/RCU/SIMD/termios boundary files with `// SAFETY:` comments |
 | `frankenlibc-membrane` | `#![deny(unsafe_code)]` | Arena / fingerprint / page-oracle modules `#[allow]` with `// SAFETY:` |
 | `frankenlibc-abi` | `#![allow(unsafe_code)]` | ABI boundary is inherently unsafe; entrypoints use path-specific membrane, raw-syscall, local, or host-backed logic |
 | `frankenlibc-harness` | `#![forbid(unsafe_code)]` | The test harness never needs unsafe |
@@ -2359,7 +2359,7 @@ Additional gates routinely run:
 | Gate | What it checks |
 |---|---|
 | `check_support_matrix_maintenance.sh` | Symbol classification drift between source and the maintenance report |
-| `check_c_fixture_suite.sh` | C integration-fixture compilation/execution gate (155 `.c` files exist at this snapshot) |
+| `check_c_fixture_suite.sh` | C integration-fixture compilation/execution gate (156 `.c` files exist at this snapshot) |
 | `check_conformance_fixture_pipeline.sh` | Fixture capture, replay, and verification round-trip |
 | `ld_preload_smoke.sh` | Real-program interposition in both modes |
 | `check_allocator_e2e.sh` | Concurrent alloc/free with glibc parity diff |
@@ -3970,22 +3970,22 @@ Selected project health snapshot:
 | Dimension | Status |
 |---|---|
 | Snapshot basis | Counts below are derived from the current working tree; historical smoke/perf rows retain their artifact dates |
-| Classified ABI surface | 4,744 symbols; 4,488 native/direct-syscall rows (94.6%), 256 host-backed wrapper rows (5.4%), and 0 explicit stub classifications (0%) |
+| Classified ABI surface | 4,744 symbols; 4,480 native/direct-syscall rows (94.4%), 264 host-backed wrapper rows (5.6%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
-| Tracked Rust files in `crates/` | 2,945 |
-| `crates/frankenlibc-abi/src/` | 139 Rust files, 293,041 lines |
+| Tracked Rust files in `crates/` | 2,950 |
+| `crates/frankenlibc-abi/src/` | 141 Rust files, 295,100 lines |
 | `crates/frankenlibc-membrane/src/` | 114 Rust files, 92,919 lines |
-| `crates/frankenlibc-core/src/` | 207 Rust files, 1,191,072 lines including generated codec tables |
+| `crates/frankenlibc-core/src/` | 208 Rust files, 1,192,306 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
 | `cargo-fuzz` targets | 66 |
 | Conformance fixtures | 132 JSON files; 94 distinct non-empty `family` values |
-| C integration fixtures | 155 |
+| C integration fixtures | 156 |
 | Completion contracts | 282 (267 checker scripts: 147 `executes`, 120 `receipt`) |
 | CLI contracts | 69 |
 | CLI meta-gates per contract | ~50 |
 | Proof notes / obligations | 9 (not yet machine-checked) |
 | Top-level shell/scripts files | 744 files under `scripts/` |
-| GNU ld version script | 4,817 lines, `GLIBC_2.2.5` |
+| GNU ld version script | 4,831 lines, `GLIBC_2.2.5` |
 | Membrane `build.rs` | 1,723 lines (exact rational SOS polynomial verification + atomic-site inventory) |
 | Curated `LD_PRELOAD` snapshot | 360 pass / 0 fail / 4 optional skip / 0 xfail (`run 20261126T060600Z-a981c3c1`, source `a981c3c1…`) |
 
