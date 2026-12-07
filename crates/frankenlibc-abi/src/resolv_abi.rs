@@ -2151,8 +2151,8 @@ fn resolve_gethostbyname_target(
     // Numeric names are the gethostbyname front end's job; the files module
     // only matches /etc/hosts rows.
     if !files_only && legacy_ipv4_literal(name_cstr) {
-        let octets = frankenlibc_core::inet::parse_ipv4_bsd(name_cstr.to_bytes())
-            .ok_or(libc::EAI_NONAME)?;
+        let octets =
+            frankenlibc_core::inet::parse_ipv4_bsd(name_cstr.to_bytes()).ok_or(libc::EAI_NONAME)?;
         return Ok(GethostbynameTarget::numeric(
             name_cstr.to_bytes(),
             Ipv4Addr::from(octets),
@@ -9653,6 +9653,14 @@ pub unsafe extern "C" fn __p_option(option: libc::c_ulong) -> *const c_char {
         0x0200 => c"dnsrch".as_ptr(),
         0x1000 => c"noaliases".as_ptr(),
         0x4000 => c"rotate".as_ptr(),
+        0x0010_0000 => c"edns0".as_ptr(),
+        0x0020_0000 => c"single-request".as_ptr(),
+        0x0040_0000 => c"single-request-reopen".as_ptr(),
+        0x0080_0000 => c"dnssec".as_ptr(),
+        0x0100_0000 => c"no-tld-query".as_ptr(),
+        0x0200_0000 => c"no-reload".as_ptr(),
+        0x0400_0000 => c"trust-ad".as_ptr(),
+        0x0800_0000 => c"no-aaaa".as_ptr(),
         val => with_p_option_buf(|buf| {
             let s = format!("?0x{val:x}?");
             let bytes = s.as_bytes();
@@ -9859,12 +9867,17 @@ unsafe fn printable_dns_name_cursor_emit(
     };
     if !next.is_null() && !file.is_null() {
         // SAFETY: `dn_expand` NUL-terminates `name` on success; `file` is a
-        // caller-provided `FILE *` stream.
+        // caller-provided `FILE *` stream. Per glibc `resolv/res_debug.c`, the
+        // root domain (empty expanded string) always prints `"."`.
         let len = name.iter().position(|&c| c == 0).unwrap_or(name.len() - 1);
         unsafe {
-            let _ = crate::stdio_abi::fputs(name.as_ptr(), file);
-            if append_dot && (len == 0 || name[len - 1] != b'.' as c_char) {
+            if len == 0 {
                 let _ = crate::stdio_abi::fputs(c".".as_ptr(), file);
+            } else {
+                let _ = crate::stdio_abi::fputs(name.as_ptr(), file);
+                if append_dot && name[len - 1] != b'.' as c_char {
+                    let _ = crate::stdio_abi::fputs(c".".as_ptr(), file);
+                }
             }
         }
     }
