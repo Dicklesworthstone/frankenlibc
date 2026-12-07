@@ -4573,10 +4573,15 @@ pub unsafe extern "C" fn __sysctl(_args: *mut c_void) -> c_int {
 pub unsafe extern "C" fn __sysv_signal(signum: c_int, handler: *mut c_void) -> *mut c_void {
     unsafe { crate::unistd_abi::sysv_signal(signum, handler as libc::sighandler_t) as *mut c_void }
 }
-// __vfork → vfork
+// Both names must return directly to the C caller: a Rust wrapper frame
+// would live on the stack shared with the child until it exits or execs.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[unsafe(naked)]
 pub unsafe extern "C" fn __vfork() -> c_int {
-    unsafe { super::process_abi::vfork() }
+    #[cfg(target_arch = "x86_64")]
+    core::arch::naked_asm!("jmp {entry}", entry = sym super::process_abi::vfork_entry);
+    #[cfg(target_arch = "aarch64")]
+    core::arch::naked_asm!("b {entry}", entry = sym super::process_abi::vfork_entry);
 }
 // __vfscanf: native — forward to our vfscanf
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]

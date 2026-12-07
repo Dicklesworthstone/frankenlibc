@@ -36941,11 +36941,11 @@
     },
     {
       "symbol": "vfork",
-      "status": "WrapsHostLibc",
+      "status": "RawSyscall",
       "module": "process_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "Delegates to the host-backed fork lifecycle helper",
-      "hardened_semantics": "Same host-backed fork lifecycle with membrane gating",
+      "strict_semantics": "Linux vfork suspends the caller and shares its address space until child exec or exit",
+      "hardened_semantics": "Same direct kernel vfork semantics with a frame-free child return",
       "default_stub": false
     },
     {

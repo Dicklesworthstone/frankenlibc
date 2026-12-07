@@ -11,6 +11,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <signal.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <unistd.h>
 #include <errno.h>
@@ -353,6 +354,73 @@ static int check_launch_provider(const char *expected, const char *symbol, void 
     }
     return 1;
 }
+
+extern pid_t __vfork(void) __attribute__((returns_twice));
+static volatile sig_atomic_t fork_hook_calls;
+static void count_fork_hook(void) { ++fork_hook_calls; }
+
+static int vfork_contract(const char *symbol, const char *provider) {
+    const int internal = !strcmp(symbol, "__vfork");
+    if ((!internal && strcmp(symbol, "vfork")) ||
+        !check_launch_provider(provider, symbol, dlsym(RTLD_DEFAULT, symbol))) return 2;
+    if (pthread_atfork(count_fork_hook, count_fork_hook, count_fork_hook))
+        fatal("pthread_atfork");
+    char *args[] = {self, "--child", "okay", NULL};
+    alarm(15);
+
+    /* A failed exec updates the calling thread's TLS errno. In Linux vfork,
+     * it is already visible when the suspended parent resumes, before wait.
+     * The child only calls execve and _exit and never returns from this frame. */
+    errno = EDOM;
+    pid_t child = internal ? __vfork() : vfork();
+    if (child == 0) {
+        execve("", args, environ);
+        _exit(41);
+    }
+    int exec_errno = errno;
+    int status = child > 0 ? wait_child(child) : -1;
+    record("failed exec updates shared errno before parent returns",
+           exec_errno == ENOENT && status == 41);
+
+    errno = EDOM;
+    child = internal ? __vfork() : vfork();
+    if (child == 0) {
+        execve(self, args, environ);
+        _exit(99);
+    }
+    int preserved = errno == EDOM;
+    record("successful exec resumes parent with original errno",
+           child > 0 && wait_child(child) == 0 && preserved);
+    record("vfork does not invoke atfork hooks", fork_hook_calls == 0);
+
+    /* Restrict this short-lived probe process to exercise the parent-only
+     * error path deterministically on machines with generous process limits. */
+#ifdef SYS_vfork
+    const int nr = SYS_vfork;
+#else
+    const int nr = SYS_clone;
+#endif
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)nr, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EAGAIN),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog filter = {.len = sizeof code / sizeof code[0], .filter = code};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter)) fatal("vfork error injection");
+    errno = 0;
+    child = internal ? __vfork() : vfork();
+    if (child == 0) _exit(99);
+    int error = errno;
+    if (child > 0) (void)wait_child(child);
+    record("kernel vfork failure returns minus one and sets errno",
+           child == -1 && error == EAGAIN && fork_hook_calls == 0);
+    alarm(0);
+    printf("SUMMARY tests=%d failed=%d skipped=%d\n", tests, failures, skips);
+    return failures ? 1 : 0;
+}
+
 static int open_fd_count(void) {
     DIR *dir = opendir("/proc/self/fd");
     if (!dir) fatal("opendir fd count");
@@ -558,14 +626,16 @@ static int clone_contract(const char *mode, const char *expected_provider) {
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--child")) return child_mode(argc, argv);
     int only_clone = argc == 4 && !strcmp(argv[1], "--clone-contract");
+    int only_vfork = argc == 4 && !strcmp(argv[1], "--vfork");
     int only_descriptors = argc == 2 && !strcmp(argv[1], "--descriptors");
-    if (argc > 1 && !only_descriptors && !only_clone) {
-        fprintf(stderr, "usage: %s [--descriptors | --clone-contract MODE PROVIDER]\n", argv[0]);
+    if (argc > 1 && !only_descriptors && !only_clone && !only_vfork) {
+        fprintf(stderr, "usage: %s [--descriptors | --clone-contract MODE PROVIDER | --vfork SYMBOL PROVIDER]\n", argv[0]);
         return 2;
     }
     ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
     if (n < 0 || (size_t)n >= sizeof self - 1) fatal("readlink self");
     self[n] = 0;
+    if (only_vfork) return vfork_contract(argv[2], argv[3]);
     if (only_clone) return clone_contract(argv[2], argv[3]);
     strcpy(scratch, "/tmp/frankenlibc-spawn-contract-XXXXXX");
     if (!mkdtemp(scratch)) fatal("mkdtemp");

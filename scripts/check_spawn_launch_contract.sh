@@ -6,7 +6,21 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 output=${SPAWN_CONTRACT_BUILD_DIR:-"$root/target/spawn-launch-contract"}
 mkdir -p -- "$output"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -O2 \
-    "$root/tests/c_abi/spawn_launch_contract.c" -ldl -o "$output/probe"
+    "$root/tests/c_abi/spawn_launch_contract.c" -ldl -pthread -o "$output/probe"
+if [[ ${SPAWN_CONTRACT_SUITE:-all} == vfork ]]; then
+    host_provider=$(env -u LD_PRELOAD ldd "$output/probe" | awk '$1 == "libc.so.6" { print $3 }')
+    if [[ $# -gt 1 ]]; then printf 'Usage: %s [ABI library]\n' "$0" >&2; exit 2; fi
+    if [[ $# -eq 1 ]]; then library=$(realpath -e -- "$1"); fi
+    for symbol in vfork __vfork; do
+        env -u LD_PRELOAD "$output/probe" --vfork "$symbol" "$host_provider"
+        if [[ $# -eq 1 ]]; then
+            for mode in strict hardened; do
+                FRANKENLIBC_MODE="$mode" LD_PRELOAD="$library" "$output/probe" --vfork "$symbol" "$library"
+            done
+        fi
+    done
+    exit 0
+fi
 if [[ ${SPAWN_CONTRACT_SUITE:-all} == clone-fallback ]]; then
     if [[ $# -ne 1 ]]; then
         printf 'clone-fallback requires one absolute ABI library path\n' >&2

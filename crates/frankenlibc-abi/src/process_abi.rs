@@ -821,12 +821,65 @@ pub unsafe extern "C-unwind" fn __waitid(
 // vfork
 // ---------------------------------------------------------------------------
 
-/// BSD/POSIX `vfork` — on modern Linux, identical to `fork`.
-///
-/// POSIX.1-2008 removed vfork; glibc maps it to fork. We do the same.
+/// Linux `vfork`: suspend the calling thread while the child shares its
+/// address space, until exec or exit. Both return directly to the caller.
+/// Neither process runs atfork callbacks or mutates libc's fork bookkeeping.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[unsafe(naked)]
 pub unsafe extern "C" fn vfork() -> libc::pid_t {
-    unsafe { fork() }
+    #[cfg(target_arch = "x86_64")]
+    core::arch::naked_asm!("jmp {entry}", entry = sym vfork_entry);
+    #[cfg(target_arch = "aarch64")]
+    core::arch::naked_asm!("b {entry}", entry = sym vfork_entry);
+}
+
+// Both public names jump to this local entry. Calling an exported vfork
+// through the PLT could bind __vfork to another DSO's implementation.
+#[unsafe(naked)]
+pub(super) unsafe extern "C" fn vfork_entry() -> libc::pid_t {
+    // The child's next call can overwrite our return address on the shared
+    // stack. Keep it in a syscall-preserved register, private to each task,
+    // then restore it for a normal return (also balances the CET shadow stack).
+    #[cfg(target_arch = "x86_64")]
+    core::arch::naked_asm!(
+        "pop rdi",
+        "mov eax, {nr}",
+        "syscall",
+        "push rdi",
+        "test eax, eax",
+        "js 2f",
+        "ret",
+        "2: neg eax",
+        "mov edi, eax",
+        "jmp {error}",
+        nr = const libc::SYS_vfork,
+        error = sym vfork_error,
+    );
+    // AArch64 keeps the return address in x30 across svc. Its Linux syscall
+    // table provides clone rather than a separate vfork entry.
+    #[cfg(target_arch = "aarch64")]
+    core::arch::naked_asm!(
+        "mov x0, {flags}",
+        "mov x1, xzr",
+        "mov x2, xzr",
+        "mov x3, xzr",
+        "mov x4, xzr",
+        "mov x8, {nr}",
+        "svc #0",
+        "tbnz x0, #63, 2f",
+        "ret",
+        "2: neg w0, w0",
+        "b {error}",
+        flags = const (libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD),
+        nr = const libc::SYS_clone,
+        error = sym vfork_error,
+    );
+}
+
+// Entered only on syscall failure, when there is no child sharing the stack.
+unsafe extern "C" fn vfork_error(error: c_int) -> libc::pid_t {
+    unsafe { crate::errno_abi::set_abi_errno_local(error) };
+    -1
 }
 
 // ---------------------------------------------------------------------------
