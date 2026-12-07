@@ -606,7 +606,7 @@ pub(crate) struct NetgroupModuleState {
     data: *mut c_char,
     data_size: usize,
     position: usize,
-    first: c_int,
+    pub(crate) first: c_int,
     known_groups: *mut c_void,
     needed_groups: *mut c_void,
     service: *mut c_void,

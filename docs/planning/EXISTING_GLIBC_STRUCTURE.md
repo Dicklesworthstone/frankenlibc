@@ -123,3 +123,31 @@ separately resolved host symbol: first publication, competing publication,
 allocation failure and retry, default deallocation, synchronized concurrent
 constructors, and callback unwinding. These checks qualify the helper itself,
 not the outstanding standalone-runtime integration milestone.
+
+
+## 8. GNU Incremental Netgroup Parser
+
+`_nss_netgroup_parseline@@GLIBC_PRIVATE` consumes one triple or nested group
+reference through a mutable line cursor and an existing GNU netgroup state.
+A nested group points into the source, replacing its first trailing separator
+with NUL. A triple copies the complete parenthesized body, plus its terminal
+NUL, into caller scratch. Empty fields are wildcard NULL pointers; nonempty
+fields skip leading C whitespace and end at their first C whitespace. The
+first two commas delimit fields; additional commas belong to the domain.
+
+Insufficient triple scratch returns TRYAGAIN (-2) with ERANGE through
+`errnop`, without changing source, cursor, scratch, or result. Success returns
+SUCCESS (1), advances the cursor, and clears the state's first-item flag.
+Malformed or exhausted input returns NOTFOUND (0) before the first item and
+RETURN (2) after one has been produced. These outcomes leave the error slot
+unchanged. Ordinary errno is preserved when it is separate from `errnop`;
+when the pointers alias, the explicit error output must remain visible.
+Module-private state and inactive union bytes survive every parse.
+
+These behavioral observations come from independent live GNU symbol probes.
+The differential fixtures
+`native_netgroup_parser_matches_gnu_items_and_scratch` and
+`native_netgroup_parser_retries_and_iterates_without_losing_state` compare
+status, errors, pointer offsets, source and scratch bytes, and cursor/state
+preservation across whitespace, wildcard, nested-group, malformed-input,
+capacity-boundary, repeated-retry, and aliased-errno cases.

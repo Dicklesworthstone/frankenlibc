@@ -195,10 +195,15 @@ jobs:
             2>&1 | tee artifacts/native-files-parsers/nss-policy.log
           grep -Eq '^test result: ok\. 43 passed; 0 failed; 0 ignored;' \
             artifacts/native-files-parsers/nss-policy.log
+          cargo test --locked -p frankenlibc-core --lib netgroup::tests::incremental_parser_ \
+            -- --test-threads=1 --nocapture \
+            2>&1 | tee artifacts/native-files-parsers/netgroup-core.log
+          grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored;' \
+            artifacts/native-files-parsers/netgroup-core.log
           cargo test --locked -p frankenlibc-abi --test conformance_diff_nss_files_parsers \
             -- --test-threads=1 --nocapture \
             2>&1 | tee artifacts/native-files-parsers/abi.log
-          grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored;' \
+          grep -Eq '^test result: ok\. 4 passed; 0 failed; 0 ignored;' \
             artifacts/native-files-parsers/abi.log
       - name: Verify one-time allocation publication and cleanup in both modes
         run: |

@@ -15533,18 +15533,132 @@ pub unsafe extern "C" fn __libc_alloc_buffer_create_failure(
 pub unsafe extern "C" fn __libc_early_init(_initial: c_int) {}
 
 /// `_nss_netgroup_parseline(*cursor, *result, *buf, buflen, *errnop)
-/// -> int` — parses the next netgroup triple from a backing line.
-/// Stub returns 0 (NSS_STATUS_NOTFOUND / no parsed triple).
+/// -> nss_status` — parse one triple or nested group reference.
+/// Triples occupy caller scratch; group names alias the mutable source line.
+/// Insufficient scratch never consumes input or changes the result, allowing
+/// the caller to grow its buffer and retry the same item.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_netgroup_parseline(
-    _cursor: *mut *mut c_char,
-    _result: *mut c_void,
-    _buf: *mut c_char,
-    _buflen: usize,
+    cursor: *mut *mut c_char,
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
     errnop: *mut c_int,
 ) -> c_int {
-    unsafe { nss_set_errnop_enoent(errnop) };
-    0
+    use frankenlibc_core::netgroup::{NetgroupLineItem, parse_netgroup_line_item};
+
+    let restore_errno = ErrnoRestore(current_abi_errno());
+
+    if cursor.is_null() || result.is_null() {
+        // Preserve the established null-input fallback without dereferencing
+        // a null cursor or result. The GNU parser requires both to be live.
+        let error_slot_fits = tracked_object_fits(errnop);
+        drop(restore_errno);
+        if error_slot_fits {
+            unsafe { nss_set_errnop_enoent(errnop) };
+        }
+        return NSS_STATUS_NOTFOUND;
+    }
+    if !tracked_object_fits(cursor)
+        || !tracked_object_fits::<NetgroupModuleState>(result.cast())
+        || (!errnop.is_null() && !tracked_object_fits(errnop))
+    {
+        let error_slot_fits = tracked_object_fits(errnop);
+        drop(restore_errno);
+        if error_slot_fits {
+            unsafe { nss_set_errnop(errnop, libc::EINVAL) };
+        }
+        return NSS_STATUS_UNAVAIL;
+    }
+
+    // SAFETY: cursor and result are complete, aligned caller-owned objects.
+    let source = unsafe { cursor.read() };
+    if source.is_null() {
+        drop(restore_errno);
+        unsafe { nss_set_errnop_enoent(errnop) };
+        return NSS_STATUS_NOTFOUND;
+    }
+    let (length, terminated) = unsafe { scan_c_string(source, known_remaining(source as usize)) };
+    if !terminated {
+        drop(restore_errno);
+        unsafe { nss_set_errnop(errnop, libc::EINVAL) };
+        return NSS_STATUS_UNAVAIL;
+    }
+    // SAFETY: scanning established this readable byte span and its terminal
+    // NUL. The safe parser returns offsets, so no borrow outlives source edits.
+    let item = parse_netgroup_line_item(unsafe {
+        core::slice::from_raw_parts(source.cast::<u8>(), length)
+    });
+    let state = result.cast::<NetgroupModuleState>();
+    let Some(item) = item else {
+        // An empty/malformed first record is NOTFOUND; exhausting an active
+        // stream is RETURN. Neither case changes cursor, result, or errnop.
+        return if unsafe { core::ptr::addr_of!((*state).first).read() } != 0 {
+            NSS_STATUS_NOTFOUND
+        } else {
+            NSS_STATUS_RETURN
+        };
+    };
+
+    match item {
+        NetgroupLineItem::Group { name, consumed } => {
+            drop(restore_errno);
+            // SAFETY: the source is mutable by contract. name.end is either
+            // its first trailing separator or the NUL verified by the scan.
+            // Only the active group union member is written; other state
+            // belongs to the NSS module and must survive this helper.
+            unsafe {
+                source.add(name.end).write(0);
+                core::ptr::addr_of_mut!((*state).kind).write(1);
+                core::ptr::addr_of_mut!((*state).value[0]).write(source.add(name.start));
+                cursor.write(source.add(consumed));
+            }
+        }
+        NetgroupLineItem::Triple {
+            body,
+            commas,
+            fields,
+            consumed,
+        } => {
+            let needed = body.len() + 1;
+            let capacity = if buffer.is_null() {
+                0
+            } else {
+                tracked_output_capacity(buffer, buflen)
+            };
+            // Restore internal validation's errno before publishing outputs:
+            // errnop is allowed to be the ordinary errno slot itself.
+            drop(restore_errno);
+            if needed > capacity {
+                // GNU reports the buffer error only through errnop, keeping
+                // independent ordinary errno and all parse state unchanged.
+                unsafe { nss_set_errnop(errnop, libc::ERANGE) };
+                return NSS_STATUS_TRYAGAIN;
+            }
+            let mut values = [core::ptr::null::<c_char>(); 3];
+            // SAFETY: needed bytes fit the output buffer, and body is within
+            // the scanned input. copy permits overlapping caller storage.
+            unsafe {
+                core::ptr::copy(source.add(body.start), buffer, body.len());
+                buffer.add(body.len()).write(0);
+                for comma in commas {
+                    buffer.add(comma - body.start).write(0);
+                }
+                for (index, field) in fields.into_iter().enumerate() {
+                    if !field.is_empty() {
+                        values[index] = buffer.add(field.start - body.start);
+                        buffer.add(field.end - body.start).write(0);
+                    }
+                }
+                core::ptr::addr_of_mut!((*state).kind).write(0);
+                core::ptr::addr_of_mut!((*state).value).write(values);
+                cursor.write(source.add(consumed));
+            }
+        }
+    }
+    // SAFETY: every success initialized the active value and advanced cursor.
+    unsafe { core::ptr::addr_of_mut!((*state).first).write(0) };
+    NSS_STATUS_SUCCESS
 }
 
 // ---------------------------------------------------------------------------

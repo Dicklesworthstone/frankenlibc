@@ -16,6 +16,81 @@
 //! [`expand_netgroup`], which follows them the way the incumbent does.
 
 use std::borrow::Cow;
+use std::ops::Range;
+
+/// One item recognized by GNU's incremental netgroup parser. All offsets
+/// refer to the caller's input; parsing itself never changes that input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetgroupLineItem {
+    /// A nested group aliases its source token. The ABI terminates the token
+    /// in place and consumes one separator, if present, without using scratch.
+    Group { name: Range<usize>, consumed: usize },
+    /// A triple copies its whole body, including otherwise ignored whitespace,
+    /// followed by NUL. `fields` name the non-whitespace values within it.
+    Triple {
+        body: Range<usize>,
+        commas: [usize; 2],
+        fields: [Range<usize>; 3],
+        consumed: usize,
+    },
+}
+
+/// Parse one `_nss_netgroup_parseline` item, stopping at the first NUL.
+///
+/// The GNU netgroup contract permits triples and nested group references.
+/// This private helper's cursor, scratch-size, and malformed-input behavior
+/// are measured against the live GNU entrypoint by the ABI differential test.
+/// A malformed triple and an exhausted line both return `None`; the caller's
+/// `first` flag distinguishes NOTFOUND from end-of-enumeration RETURN.
+/// Delimiters are found in order: first comma, second comma, then `)`. Thus
+/// commas after the second one remain part of the domain field.
+#[must_use]
+pub fn parse_netgroup_line_item(input: &[u8]) -> Option<NetgroupLineItem> {
+    fn space(byte: u8) -> bool {
+        byte.is_ascii_whitespace() || byte == b'\x0b'
+    }
+
+    let end = input
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(input.len());
+    let input = &input[..end];
+    let start = input.iter().position(|&byte| !space(byte))?;
+    if input[start] != b'(' {
+        let end = input[start..]
+            .iter()
+            .position(|&byte| space(byte))
+            .map_or(input.len(), |length| start + length);
+        return Some(NetgroupLineItem::Group {
+            name: start..end,
+            consumed: end + usize::from(end < input.len()),
+        });
+    }
+
+    let body_start = start + 1;
+    let comma1 = body_start + input[body_start..].iter().position(|&byte| byte == b',')?;
+    let comma2 = comma1 + 1 + input[comma1 + 1..].iter().position(|&byte| byte == b',')?;
+    let close = comma2 + 1 + input[comma2 + 1..].iter().position(|&byte| byte == b')')?;
+    let fields = [body_start..comma1, comma1 + 1..comma2, comma2 + 1..close].map(|range| {
+        let start = range.start
+            + input[range.clone()]
+                .iter()
+                .position(|&byte| !space(byte))
+                .unwrap_or(range.len());
+        let end = start
+            + input[start..range.end]
+                .iter()
+                .position(|&byte| space(byte))
+                .unwrap_or(range.end - start);
+        start..end
+    });
+    Some(NetgroupLineItem::Triple {
+        body: body_start..close,
+        commas: [comma1, comma2],
+        fields,
+        consumed: close + 1,
+    })
+}
 
 /// Parsed netgroup triple.
 ///
@@ -265,6 +340,69 @@ mod tests {
             user: user.to_vec(),
             domain: domain.to_vec(),
         }
+    }
+
+    #[test]
+    fn incremental_parser_retains_source_offsets_and_delimiter_order() {
+        let input = b" \x0b(host)part, user ignored,domain,extra) next";
+        let Some(NetgroupLineItem::Triple {
+            body,
+            commas,
+            fields,
+            consumed,
+        }) = parse_netgroup_line_item(input)
+        else {
+            panic!("complete triple must parse");
+        };
+        assert_eq!(&input[body], b"host)part, user ignored,domain,extra");
+        assert_eq!(
+            fields.map(|range| &input[range]),
+            [b"host)part".as_slice(), b"user", b"domain,extra"]
+        );
+        assert_eq!(commas.map(|offset| input[offset]), [b',', b',']);
+        assert_eq!(&input[consumed..], b" next");
+
+        assert_eq!(
+            parse_netgroup_line_item(b"\x0bchild\x0bnext"),
+            Some(NetgroupLineItem::Group {
+                name: 1..6,
+                consumed: 7
+            })
+        );
+        assert_eq!(
+            parse_netgroup_line_item(b"child\0ignored"),
+            Some(NetgroupLineItem::Group {
+                name: 0..5,
+                consumed: 5
+            })
+        );
+    }
+
+    #[test]
+    fn incremental_parser_requires_complete_triples_and_preserves_wildcards() {
+        for input in [
+            b"".as_slice(),
+            b" \t\n\x0b",
+            b"()",
+            b"(h)",
+            b"(h,u)",
+            b"(h,u,",
+            b"(h,u\0,d)",
+        ] {
+            assert_eq!(parse_netgroup_line_item(input), None, "{input:?}");
+        }
+        let Some(NetgroupLineItem::Triple {
+            body,
+            fields,
+            consumed,
+            ..
+        }) = parse_netgroup_line_item(b"( ,\t, )rest")
+        else {
+            panic!("wildcard triple must parse");
+        };
+        assert_eq!(body.len() + 1, 6);
+        assert!(fields.iter().all(Range::is_empty));
+        assert_eq!(consumed, 7);
     }
 
     #[test]
