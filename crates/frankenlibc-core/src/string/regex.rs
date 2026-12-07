@@ -4778,6 +4778,46 @@ impl<'a> BacktrackVm<'a> {
             return Ok(None);
         }
         let captured = &self.input[start as usize..end as usize];
+        if self.utf8 && self.icase {
+            // ICASE uses the same uppercase equivalence as multibyte literals
+            // and brackets. Equivalent characters need not occupy the same
+            // number of bytes (for example, S and the long s U+017F).
+            let mut capture_pos = 0;
+            let mut candidate_pos = pos;
+            while capture_pos < captured.len() {
+                let Some(&actual) = self.input.get(candidate_pos) else {
+                    return Ok(None);
+                };
+                let expected = captured[capture_pos];
+                let (capture_len, candidate_len, matched) =
+                    if expected.is_ascii() && actual.is_ascii() {
+                        (1, 1, expected.eq_ignore_ascii_case(&actual))
+                    } else {
+                        match (
+                            decode_utf8(&captured[capture_pos..]),
+                            decode_utf8(&self.input[candidate_pos..]),
+                        ) {
+                            (Some((left, left_len)), Some((right, right_len))) => (
+                                left_len,
+                                right_len,
+                                crate::string::wchar::towupper(left)
+                                    == crate::string::wchar::towupper(right),
+                            ),
+                            // Raw-byte literals may capture malformed UTF-8.
+                            // Compare opaque bytes exactly while still folding
+                            // valid characters on either side of them.
+                            _ => (1, 1, expected == actual),
+                        }
+                    };
+                Self::spend_work(remaining_work, capture_len.max(candidate_len))?;
+                if !matched {
+                    return Ok(None);
+                }
+                capture_pos += capture_len;
+                candidate_pos += candidate_len;
+            }
+            return Ok(Some(candidate_pos));
+        }
         let Some(candidate_end) = pos.checked_add(captured.len()) else {
             return Ok(None);
         };
@@ -5697,6 +5737,141 @@ mod tests {
     }
 
     #[test]
+    fn backref_utf8_icase_matches_characters_with_byte_offsets() {
+        // C.UTF-8 GNU observations: uppercase equality includes sigma's two
+        // lowercase forms, dotless i and long s, but not Kelvin/Ohm signs.
+        let cases = [
+            ("éÉ", Some(2)),
+            ("Éé", Some(2)),
+            ("Σσ", Some(2)),
+            ("Σς", Some(2)),
+            ("ςσ", Some(2)),
+            ("Sſ", Some(1)),
+            ("ſs", Some(2)),
+            ("Iı", Some(1)),
+            ("ıi", Some(2)),
+            ("éaÉA", Some(3)),
+            ("ſéSÉ", Some(4)),
+            ("SÉſé", Some(3)),
+            ("sΣſς", Some(3)),
+            ("𐐀𐐨", Some(4)),
+            ("kK", None),
+            ("Kk", None),
+            ("iİ", None),
+            ("ßẞ", None),
+            ("ωΩ", None),
+            ("ab", None),
+            ("éE", None),
+            ("é", None),
+            ("ſ", None),
+        ];
+        for (pattern, syntax) in [(r"^(.+)\1$", REG_EXTENDED), (r"^\(.\+\)\1$", 0)] {
+            for flags in [
+                syntax | REG_UTF8 | REG_ICASE,
+                syntax | REG_UTF8 | REG_ICASE | REG_NOSUB,
+            ] {
+                let compiled = regex_compile_bytes(pattern.as_bytes(), flags).unwrap();
+                for (input, capture_end) in cases {
+                    for nmatch in [0, 3] {
+                        let mut matches = vec![RegMatch::default(); nmatch];
+                        assert_eq!(
+                            regex_exec_bytes(&compiled, input.as_bytes(), &mut matches, 0),
+                            if capture_end.is_some() {
+                                0
+                            } else {
+                                REG_NOMATCH
+                            },
+                            "pattern={pattern:?}, input={input:?}, flags={flags}, nmatch={nmatch}"
+                        );
+                        if let Some(end) = capture_end
+                            && nmatch > 0
+                            && flags & REG_NOSUB == 0
+                        {
+                            assert_eq!(
+                                (matches[0].rm_so, matches[0].rm_eo),
+                                (0, input.len() as i32)
+                            );
+                            assert_eq!((matches[1].rm_so, matches[1].rm_eo), (0, end));
+                            assert_eq!((matches[2].rm_so, matches[2].rm_eo), (-1, -1));
+                        }
+                    }
+                }
+            }
+        }
+        let flags = REG_EXTENDED | REG_UTF8 | REG_ICASE;
+        for (pattern, input, expected) in [
+            (r"^(s)\1(.)$", "ſS!", [(0, 4), (0, 2), (3, 4)]),
+            (r"^(.+)\1(.)$", "ſéSÉ!", [(0, 8), (0, 4), (7, 8)]),
+            (r"(.)\1", "xSſy", [(1, 4), (1, 2), (-1, -1)]),
+            (r"^(.*)\1$", "", [(0, 0), (0, 0), (-1, -1)]),
+        ] {
+            let compiled = regex_compile_bytes(pattern.as_bytes(), flags).unwrap();
+            let mut matches = [RegMatch::default(); 3];
+            assert_eq!(
+                regex_exec_bytes(&compiled, input.as_bytes(), &mut matches, 0),
+                0
+            );
+            assert_eq!(matches.map(|m| (m.rm_so, m.rm_eo)), expected);
+        }
+        assert!(!compile_and_match(r"^(.)?\1$", "", flags));
+    }
+
+    #[test]
+    fn backref_utf8_icase_respects_bounds_and_opaque_bytes() {
+        let flags = REG_EXTENDED | REG_UTF8 | REG_ICASE;
+        let compiled = regex_compile_bytes(br"(s)\1", flags).unwrap();
+        let input = "é\0Sſ!".as_bytes();
+        let mut matches = [RegMatch::default(); 2];
+        assert_eq!(
+            regex_exec_bytes_from(&compiled, input, 3, &mut matches, 0),
+            0
+        );
+        assert_eq!((matches[0].rm_so, matches[0].rm_eo), (3, 6));
+        assert_eq!((matches[1].rm_so, matches[1].rm_eo), (3, 4));
+        // The bound cuts through the second character; no decoder may inspect
+        // the remaining backing bytes to complete it.
+        assert_eq!(
+            regex_exec_bytes_from(&compiled, &input[..5], 3, &mut matches, 0),
+            REG_NOMATCH
+        );
+
+        let opaque_cases: &[(&[u8], &[u8], bool)] = &[
+            (b"^(\xff)\\1$", b"\xff\xff", true),
+            (b"^(\xc3)\\1$", b"\xc3\xc3", true),
+            (b"^(\xc9)\\1$", b"\xc9\xc9", true),
+            (b"^(\xc9)\\1$", b"\xc9\xc3\x89", false),
+            (b"^(s\xff)\\1$", b"s\xffS\xff", true),
+            (b"^(\xc3\xa9\xff)\\1$", b"\xc3\xa9\xff\xc3\x89\xff", true),
+            (b"^(s\xff)\\1$", b"s\xff\xc5\xbf\xff", true),
+            (b"^(s\xff)\\1$", b"\xc5\xbf\xffS\xff", true),
+            (b"^(\xffs)\\1$", b"\xffs\xff\xc5\xbf", true),
+            (b"^(\xff\xc3\xa9)\\1$", b"\xff\xc3\xa9\xff\xc3\x89", true),
+            (br"^(s)\1$", b"S\xc5", false),
+            (br"^(.)\1$", b"\xc3\xa9\xa9", false),
+        ];
+        for &(pattern, input, expected) in opaque_cases {
+            let compiled = regex_compile_bytes(pattern, flags).unwrap();
+            assert_eq!(
+                regex_exec_bytes(&compiled, input, &mut matches, 0) == 0,
+                expected
+            );
+        }
+        for flags in [
+            REG_EXTENDED,
+            REG_EXTENDED | REG_UTF8,
+            REG_EXTENDED | REG_ICASE,
+        ] {
+            assert!(compile_and_match(r"^(é)\1$", "éé", flags));
+            assert!(!compile_and_match(r"^(é)\1$", "éÉ", flags));
+        }
+        assert!(compile_and_match(
+            r"^(a)\1$",
+            "aA",
+            REG_EXTENDED | REG_ICASE
+        ));
+    }
+
+    #[test]
     fn backref_resource_errors_preserve_match_outputs() {
         let mut input = vec![b'a'; 40];
         input.push(b'b');
@@ -5734,6 +5909,27 @@ mod tests {
                     Err(REG_ESPACE)
                 );
             }
+        }
+        // The multibyte comparison also consumes the shared execution budget.
+        let input = format!("{}b", "é".repeat(40));
+        for flags in [
+            REG_EXTENDED | REG_UTF8 | REG_ICASE,
+            REG_EXTENDED | REG_UTF8 | REG_ICASE | REG_NOSUB,
+        ] {
+            let compiled = regex_compile_bytes(r"^(é|éé)*\1$".as_bytes(), flags).unwrap();
+            let mut matches = [RegMatch {
+                rm_so: -7,
+                rm_eo: -9,
+            }; 2];
+            assert_eq!(
+                regex_exec_bytes(&compiled, input.as_bytes(), &mut matches, 0),
+                REG_ESPACE
+            );
+            assert!(matches.iter().all(|m| (m.rm_so, m.rm_eo) == (-7, -9)));
+            assert_eq!(
+                regex_is_match_bytes_checked(&compiled, input.as_bytes(), 0),
+                Err(REG_ESPACE)
+            );
         }
     }
 

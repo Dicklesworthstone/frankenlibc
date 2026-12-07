@@ -189,3 +189,29 @@ and `2^22` capture slots across active and deferred states. Allocation or budget
 failure returns `REG_ESPACE` before publishing match outputs. These are explicit
 resource limits, not a claim that arbitrary backreference matching or pattern
 compilation has bounded complexity.
+
+## 10. UTF-8 Case-Insensitive Backreferences
+
+Under the UTF-8 locale, `REG_ICASE` backreferences compare captured and
+candidate characters after the same single-character uppercase mapping used by
+the regular-expression engine. Equal characters need not occupy equal numbers
+of input bytes. The matcher advances by the candidate's decoded byte length and
+reports all capture and whole-match offsets in bytes.
+
+Independent live GNU probes in `C.UTF-8` establish the following fixtures:
+`^(é)\1$` accepts `éÉ`, and `^(.)\1$` accepts `Σσ`, `Σς`, `ςσ`,
+`Sſ`, `ſs`, and `Iı`. The multi-character capture
+`^(.+)\1$` accepts `éaÉA`. For `^(s)\1$` on `ſS`, the complete
+match is `[0, 3)` and capture 1 is `[0, 2)`; for `^(.)\1$` on `Sſ`,
+capture 1 is `[0, 1)`. These byte-width-changing matches must not be rejected by
+a preliminary byte-length check. GNU rejects the distinct pairs `kK`,
+`Kk`, and `iİ`; this is single-character uppercase equivalence, without
+multi-character expansions or general Unicode case-folding substitutions.
+
+C-locale byte matching, case-sensitive backreferences, unmatched captures,
+empty captures, and capture-priority rules retain their existing contracts.
+An undecodable byte compares as an opaque byte, while surrounding valid UTF-8
+characters retain case-insensitive scalar matching. Independent GNU probes
+confirm this for accented and byte-width-changing pairs adjacent to `FF`.
+Decoded comparisons consume the executor's shared work allowance, including
+failed comparisons, and continue to propagate `REG_ESPACE` explicitly.

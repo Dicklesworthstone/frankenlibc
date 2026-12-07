@@ -66,8 +66,19 @@ fn render_divs(divs: &[Divergence]) -> String {
 }
 
 fn run_match(pattern: &str, input: &str, cflags: c_int, nmatch: usize) -> RegexRun {
+    run_match_bytes(pattern.as_bytes(), input.as_bytes(), cflags, nmatch, None)
+}
+
+fn run_match_bytes(
+    pattern: &[u8],
+    input: &[u8],
+    cflags: c_int,
+    nmatch: usize,
+    range: Option<RegMatch>,
+) -> RegexRun {
     let cpat = CString::new(pattern).unwrap();
-    let cinp = CString::new(input).unwrap();
+    let mut cinp = input.to_vec();
+    cinp.push(0);
 
     let mut preg_fl: [u8; REGEX_T_BYTES] = [0; REGEX_T_BYTES];
     let mut preg_lc: [u8; REGEX_T_BYTES] = [0; REGEX_T_BYTES];
@@ -78,15 +89,22 @@ fn run_match(pattern: &str, input: &str, cflags: c_int, nmatch: usize) -> RegexR
 
     let mut pmatch_fl: Vec<RegMatch> = vec![RegMatch::default(); nmatch.max(1)];
     let mut pmatch_lc: Vec<RegMatch> = vec![RegMatch::default(); nmatch.max(1)];
+    let eflags = if let Some(range) = range {
+        pmatch_fl[0] = range;
+        pmatch_lc[0] = range;
+        4 // REG_STARTEND: preserve the original input's byte offsets.
+    } else {
+        0
+    };
 
     let rc_exec_fl = if rc_compile_fl == 0 {
         unsafe {
             fl::regexec(
                 preg_fl.as_ptr() as *const c_void,
-                cinp.as_ptr(),
+                cinp.as_ptr().cast(),
                 nmatch,
                 pmatch_fl.as_mut_ptr() as *mut c_void,
-                0,
+                eflags,
             )
         }
     } else {
@@ -96,10 +114,10 @@ fn run_match(pattern: &str, input: &str, cflags: c_int, nmatch: usize) -> RegexR
         unsafe {
             regexec(
                 preg_lc.as_ptr() as *const c_void,
-                cinp.as_ptr(),
+                cinp.as_ptr().cast(),
                 nmatch,
                 pmatch_lc.as_mut_ptr() as *mut c_void,
-                0,
+                eflags,
             )
         }
     } else {
@@ -338,6 +356,197 @@ fn diff_regex_long_backreferences() {
         }
         unsafe { fl::regfree(preg) };
     }
+}
+
+#[test]
+fn diff_regex_utf8_icase_backreferences() {
+    const CHILD: &str = "FRANKENLIBC_REGEX_UTF8_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // setlocale is process-wide. Run only this test in the child so the
+        // independent providers' CTYPE selections cannot race other tests.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "diff_regex_utf8_icase_backreferences",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("1 passed") && stdout.contains("utf8-backreference comparisons=316"),
+            "empty child execution: {stdout}"
+        );
+        eprintln!("{stdout}");
+        return;
+    }
+
+    assert_ne!(fl::regcomp as *const (), regcomp as *const ());
+    assert_ne!(fl::regexec as *const (), regexec as *const ());
+    assert_ne!(
+        frankenlibc_abi::locale_abi::setlocale as *const (),
+        libc::setlocale as *const ()
+    );
+    assert!(
+        !unsafe { frankenlibc_abi::locale_abi::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr()) }
+            .is_null()
+    );
+    assert!(!unsafe { libc::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr()) }.is_null());
+
+    fn check(
+        pattern: &[u8],
+        input: &[u8],
+        cflags: c_int,
+        should_match: bool,
+        range: Option<RegMatch>,
+    ) -> usize {
+        const REG_NOSUB: c_int = 8;
+        for flags in [cflags, cflags | REG_NOSUB] {
+            for nmatch in [0, 3] {
+                let (candidate, host, candidate_matches, host_matches) =
+                    run_match_bytes(pattern, input, flags, nmatch, range);
+                assert_eq!(
+                    host,
+                    (0, if should_match { 0 } else { 1 }),
+                    "GNU pattern={pattern:?}, input={input:?}, flags={flags}, range={range:?}"
+                );
+                assert_eq!(
+                    candidate, host,
+                    "pattern={pattern:?}, input={input:?}, flags={flags}, nmatch={nmatch}, range={range:?}"
+                );
+                if should_match {
+                    assert_eq!(
+                        candidate_matches, host_matches,
+                        "byte offsets pattern={pattern:?}, input={input:?}, flags={flags}, nmatch={nmatch}"
+                    );
+                }
+            }
+        }
+        4
+    }
+
+    let mut comparisons = 0;
+    for (pattern, syntax) in [(r"^(.+)\1$", REG_EXTENDED), (r"^\(.\+\)\1$", 0)] {
+        for (input, expected) in [
+            ("éÉ", true),
+            ("Éé", true),
+            ("Σσ", true),
+            ("Σς", true),
+            ("ςσ", true),
+            ("Sſ", true),
+            ("ſs", true),
+            ("Iı", true),
+            ("ıi", true),
+            ("éaÉA", true),
+            ("ſéSÉ", true),
+            ("SÉſé", true),
+            ("sΣſς", true),
+            ("𐐀𐐨", true),
+            ("kK", false),
+            ("Kk", false),
+            ("iİ", false),
+            ("ßẞ", false),
+            ("ωΩ", false),
+            ("ab", false),
+            ("éE", false),
+            ("é", false),
+            ("ſ", false),
+        ] {
+            comparisons += check(
+                pattern.as_bytes(),
+                input.as_bytes(),
+                syntax | REG_ICASE,
+                expected,
+                None,
+            );
+        }
+    }
+    for (pattern, input, flags, expected) in [
+        (r"^(é)\1$", "éÉ", REG_ICASE, true),
+        (r"^(É)\1$", "Éé", REG_ICASE, true),
+        (r"^(s)\1(.)$", "ſS!", REG_ICASE, true),
+        (r"^(.+)\1(.)$", "ſéSÉ!", REG_ICASE, true),
+        (r"(.)\1", "xSſy", REG_ICASE, true),
+        (r"^(.*)\1$", "", REG_ICASE, true),
+        (r"^(.)?\1$", "", REG_ICASE, false),
+        (r"^(é)\1$", "éÉ", 0, false),
+        (r"^(é)\1$", "éé", 0, true),
+        (r"^(s)\1$", "Sſ", 0, false),
+    ] {
+        comparisons += check(
+            pattern.as_bytes(),
+            input.as_bytes(),
+            REG_EXTENDED | flags,
+            expected,
+            None,
+        );
+    }
+    // Invalid bytes remain opaque literals. Valid characters on either side
+    // still fold, including a width-changing character before the invalid byte.
+    let opaque_cases: &[(&[u8], &[u8], bool)] = &[
+        (b"^(\xff)\\1$", b"\xff\xff", true),
+        (b"^(\xc3)\\1$", b"\xc3\xc3", true),
+        (b"^(\xc9)\\1$", b"\xc9\xc9", true),
+        (b"^(\xc9)\\1$", b"\xc9\xc3\x89", false),
+        (b"^(s\xff)\\1$", b"s\xffS\xff", true),
+        (b"^(\xc3\xa9\xff)\\1$", b"\xc3\xa9\xff\xc3\x89\xff", true),
+        (b"^(s\xff)\\1$", b"s\xff\xc5\xbf\xff", true),
+        (b"^(s\xff)\\1$", b"\xc5\xbf\xffS\xff", true),
+        (b"^(\xffs)\\1$", b"\xffs\xff\xc5\xbf", true),
+        (b"^(\xff\xc3\xa9)\\1$", b"\xff\xc3\xa9\xff\xc3\x89", true),
+        (br"^(s)\1$", b"S\xc5", false),
+        (br"^(.)\1$", b"\xc3\xa9\xa9", false),
+    ];
+    for &(pattern, input, expected) in opaque_cases {
+        comparisons += check(pattern, input, REG_EXTENDED | REG_ICASE, expected, None);
+    }
+    // Embedded NUL precedes the selected region. Offsets must stay relative
+    // to the original buffer, and a bound inside a character must reject it.
+    for input in [b"x\0S\xc5\xbf!".as_slice(), b"x\0\xc5\xbfS!"] {
+        for (end, expected) in [(5, true), (4, false), (6, true)] {
+            comparisons += check(
+                br"(s)\1",
+                input,
+                REG_EXTENDED | REG_ICASE,
+                expected,
+                Some(RegMatch {
+                    rm_so: 2,
+                    rm_eo: end,
+                }),
+            );
+        }
+    }
+
+    assert!(
+        !unsafe { frankenlibc_abi::locale_abi::setlocale(libc::LC_CTYPE, c"C".as_ptr()) }.is_null()
+    );
+    assert!(!unsafe { libc::setlocale(libc::LC_CTYPE, c"C".as_ptr()) }.is_null());
+    for (pattern, input, expected) in [
+        (r"^(é)\1$", "éÉ", false),
+        (r"^(é)\1$", "éé", true),
+        (r"^(s)\1$", "sſ", false),
+        (r"^(a)\1$", "aA", true),
+        (r"^(.)\1$", "Sſ", false),
+    ] {
+        comparisons += check(
+            pattern.as_bytes(),
+            input.as_bytes(),
+            REG_EXTENDED | REG_ICASE,
+            expected,
+            None,
+        );
+    }
+    assert_eq!(comparisons, 316);
+    println!("utf8-backreference comparisons={comparisons}");
 }
 
 #[test]

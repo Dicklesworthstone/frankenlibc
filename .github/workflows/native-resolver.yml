@@ -229,7 +229,7 @@ jobs:
           cargo test --locked -p frankenlibc-core --lib string::regex::tests \
             -- --test-threads=1 --nocapture \
             2>&1 | tee artifacts/native-files-parsers/regex-core.log
-          grep -Eq '^test result: ok\. 53 passed; 0 failed; 0 ignored;' \
+          grep -Eq '^test result: ok\. 55 passed; 0 failed; 0 ignored;' \
             artifacts/native-files-parsers/regex-core.log
       - name: Compare regex ABI and locale responses in both modes
         run: |
@@ -238,7 +238,7 @@ jobs:
             FRANKENLIBC_MODE="$mode" cargo test --locked -p frankenlibc-abi \
               --test conformance_diff_regex -- --test-threads=1 --nocapture \
               2>&1 | tee "artifacts/native-files-parsers/regex-abi-$mode.log"
-            grep -Eq '^test result: ok\. 11 passed; 0 failed; 0 ignored;' \
+            grep -Eq '^test result: ok\. 12 passed; 0 failed; 0 ignored;' \
               "artifacts/native-files-parsers/regex-abi-$mode.log"
             FRANKENLIBC_MODE="$mode" cargo test --locked -p frankenlibc-abi \
               --test locale_abi_test rpmatch_regex_errors_do_not_become_negative_answers \
