@@ -39,3 +39,7 @@ comment_chain (first,alice,example.com) \
 blank_ends (first,alice,example.com) \
 
  (build,alice,example.com)
+missing_commas (build)
+missing_domain (build,alice)
+extra_comma (build,alice,example.com,other)
+padded ( build , alice , example.com )

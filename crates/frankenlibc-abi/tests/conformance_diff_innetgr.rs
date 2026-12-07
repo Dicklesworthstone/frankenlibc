@@ -206,6 +206,10 @@ fn innetgr_matches_glibc_with_synthetic_netgroup() {
         ("hash_glued", "build", 0),
         ("comment_chain", "build", 1),
         ("blank_ends", "build", 0),
+        ("missing_commas", "build", 0),
+        ("missing_domain", "build", 0),
+        ("extra_comma", "build", 0),
+        ("padded", "build", 1),
     ] {
         let arguments = (Some(query_host), Some("alice"), Some("example.com"));
         let host_result = call_innetgr(host, group, arguments.0, arguments.1, arguments.2);
@@ -654,6 +658,16 @@ fn netgroup_iteration_and_buffer_retries_match_glibc() {
             );
             assert_eq!(read_entry(api, Some(24)), exhausted, "{name}");
 
+            assert_eq!((api.set)(c"padded".as_ptr()), 1, "{name}");
+            for size in [24, 29] {
+                assert_eq!(read_entry(api, Some(size)), too_small, "{name}: raw tuple body");
+            }
+            assert_eq!(
+                read_entry(api, Some(30)),
+                (1, 0, fields(b"build", b"alice", b"example.com")),
+                "{name}: exact capacity including whitespace"
+            );
+
             assert_eq!((api.set)(c"wild".as_ptr()), 1, "{name}");
             assert_eq!(
                 read_entry(api, Some(2)),
@@ -708,6 +722,9 @@ fn netgroup_iteration_and_buffer_retries_match_glibc() {
                 ("hash_glued", 1, vec![first()]),
                 ("comment_chain", 1, vec![first(), build()]),
                 ("blank_ends", 1, vec![first()]),
+                ("missing_commas", 1, vec![]),
+                ("missing_domain", 1, vec![]),
+                ("extra_comma", 1, vec![fields(b"build", b"alice", b"example.com,other")]),
             ] {
                 let group_name = CString::new(group).expect("logical record group");
                 assert_eq!((api.set)(group_name.as_ptr()), found, "{name}: set {group}");

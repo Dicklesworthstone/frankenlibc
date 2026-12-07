@@ -46,15 +46,20 @@ pub enum NetgroupLineItem {
 /// commas after the second one remain part of the domain field.
 #[must_use]
 pub fn parse_netgroup_line_item(input: &[u8]) -> Option<NetgroupLineItem> {
-    fn space(byte: u8) -> bool {
-        byte.is_ascii_whitespace() || byte == b'\x0b'
-    }
-
     let end = input
         .iter()
         .position(|&byte| byte == 0)
         .unwrap_or(input.len());
-    let input = &input[..end];
+    parse_item(&input[..end])
+}
+
+// A files cursor locates the terminating NUL once, so visiting every member
+// of a large logical record stays linear in the size of the record.
+fn parse_item(input: &[u8]) -> Option<NetgroupLineItem> {
+    fn space(byte: u8) -> bool {
+        byte.is_ascii_whitespace() || byte == b'\x0b'
+    }
+
     let start = input.iter().position(|&byte| !space(byte))?;
     if input[start] != b'(' {
         let end = input[start..]
@@ -111,14 +116,9 @@ pub struct NetgroupTriple {
 /// A `#` in the body is an ordinary reference token, not an inline comment.
 ///
 /// Each `(host,user,domain)` triple is extracted as it appears;
-/// per-field whitespace delimits the value and missing trailing fields
-/// default to empty.
+/// per-field whitespace delimits the value. Both commas must be present.
 pub fn parse_netgroup_triples(content: &[u8], group: &[u8]) -> Vec<NetgroupTriple> {
-    let mut result = Vec::new();
-    if let Some(body) = group_body(content, group) {
-        extract_triples_into(&body, &mut result);
-    }
-    result
+    netgroup_record(content, group).map_or_else(Vec::new, |record| record.triples)
 }
 
 /// Whether the files backend knows this group, including an empty group.
@@ -141,14 +141,81 @@ pub struct NetgroupRecord {
 /// Read one logical record without assigning a backend to its nested groups.
 /// The ABI dispatcher resolves those names using its captured NSS policy.
 pub fn netgroup_record(content: &[u8], group: &[u8]) -> Option<NetgroupRecord> {
-    let body = group_body(content, group)?;
+    let mut cursor = NetgroupFileCursor::open(content, group)?;
     let mut record = NetgroupRecord {
         triples: Vec::new(),
         groups: Vec::new(),
     };
-    extract_triples_into(&body, &mut record.triples);
-    collect_group_refs_into(&body, &mut record.groups);
+    while let Ok(Some(member)) = cursor.next_member(usize::MAX) {
+        match member {
+            NetgroupFileMember::Triple(triple) => record.triples.push(triple),
+            NetgroupFileMember::Group(name) => record.groups.push(name),
+        }
+    }
     Some(record)
+}
+
+/// A single files record, read incrementally in its original token order.
+pub struct NetgroupFileCursor {
+    line: Vec<u8>,
+    offset: usize,
+}
+
+/// A tuple or unresolved group name yielded by the files provider.
+#[derive(Debug)]
+pub enum NetgroupFileMember {
+    Triple(NetgroupTriple),
+    Group(Vec<u8>),
+}
+
+/// The caller must retry the same item with at least this many scratch bytes.
+#[derive(Debug)]
+pub struct NetgroupBufferTooSmall(pub usize);
+
+impl NetgroupFileCursor {
+    pub fn open(content: &[u8], group: &[u8]) -> Option<Self> {
+        let mut line = group_body(content, group)?.into_owned();
+        if let Some(end) = line.iter().position(|&byte| byte == 0) {
+            line.truncate(end);
+        }
+        Some(Self { line, offset: 0 })
+    }
+
+    /// Only a successful read advances the cursor. GNU charges the entire
+    /// tuple body (including discarded whitespace) plus its terminating NUL.
+    /// A nested group aliases the source line and needs no scratch bytes.
+    pub fn next_member(
+        &mut self,
+        capacity: usize,
+    ) -> Result<Option<NetgroupFileMember>, NetgroupBufferTooSmall> {
+        let input = &self.line[self.offset..];
+        let Some(item) = parse_item(input) else {
+            return Ok(None);
+        };
+        let (member, consumed) = match item {
+            NetgroupLineItem::Group { name, consumed } => {
+                (NetgroupFileMember::Group(input[name].to_vec()), consumed)
+            }
+            NetgroupLineItem::Triple {
+                body,
+                fields,
+                consumed,
+                ..
+            } => {
+                let needed = body.len() + 1;
+                if needed > capacity {
+                    return Err(NetgroupBufferTooSmall(needed));
+                }
+                let [host, user, domain] = fields.map(|field| input[field].to_vec());
+                (
+                    NetgroupFileMember::Triple(NetgroupTriple { host, user, domain }),
+                    consumed,
+                )
+            }
+        };
+        self.offset += consumed;
+        Ok(Some(member))
+    }
 }
 
 /// Select the first complete logical record for a name. Every record's
@@ -244,86 +311,16 @@ pub fn expand_netgroup(content: &[u8], group: &[u8]) -> Vec<NetgroupTriple> {
         }
         visited.push(name.clone());
 
-        if let Some(body) = group_body(content, &name) {
-            extract_triples_into(&body, &mut out);
-            collect_group_refs_into(&body, &mut pending);
+        if let Some(record) = netgroup_record(content, &name) {
+            out.extend(record.triples);
+            for nested in record.groups {
+                if !visited.contains(&nested) && !pending.contains(&nested) {
+                    pending.push(nested);
+                }
+            }
         }
     }
     out
-}
-
-/// Collect the bare tokens on a netgroup line — the nested group references.
-///
-/// Everything that is not part of a `(...)` triple is a group name. The scan
-/// skips parenthesised spans wholesale so a host or user containing spaces
-/// cannot be mistaken for a reference.
-fn collect_group_refs_into(bytes: &[u8], out: &mut Vec<Vec<u8>>) {
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            byte if byte.is_ascii_whitespace() => i += 1,
-            b'(' => {
-                // Skip the whole triple, closing paren included.
-                match bytes[i..].iter().position(|&b| b == b')') {
-                    Some(close) => i += close + 1,
-                    // Unclosed paren: the rest of the line is not parseable,
-                    // and extract_triples_into gives up here too.
-                    None => return,
-                }
-            }
-            _ => {
-                let start = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                out.push(bytes[start..i].to_vec());
-            }
-        }
-    }
-}
-
-fn extract_triples_into(bytes: &[u8], out: &mut Vec<NetgroupTriple>) {
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if bytes[i] != b'(' {
-            // Parentheses inside a bare reference token are not triples.
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            continue;
-        }
-        let Some(close_offset) = bytes[i..].iter().position(|&b| b == b')') else {
-            // Unclosed paren: stop scanning this line gracefully.
-            return;
-        };
-        let inner = &bytes[i + 1..i + close_offset];
-        let mut parts = inner.split(|&b| b == b',');
-        let host = parts.next().unwrap_or(&[]);
-        let user = parts.next().unwrap_or(&[]);
-        let domain = parts.next().unwrap_or(&[]);
-        out.push(NetgroupTriple {
-            host: field_value(host).to_vec(),
-            user: field_value(user).to_vec(),
-            domain: field_value(domain).to_vec(),
-        });
-        i += close_offset + 1;
-    }
-}
-
-fn field_value(s: &[u8]) -> &[u8] {
-    let start = s
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .unwrap_or(s.len());
-    let length = s[start..]
-        .iter()
-        .position(u8::is_ascii_whitespace)
-        .unwrap_or(s.len() - start);
-    &s[start..start + length]
 }
 
 fn netgroup_name_matches(a: &[u8], b: &[u8]) -> bool {
@@ -457,15 +454,22 @@ mod tests {
     }
 
     #[test]
-    fn parse_missing_trailing_fields_default_empty() {
-        // (host) -> (host, "", "")
-        let content = b"x (h)\n";
-        let r = parse_netgroup_triples(content, b"x");
-        assert_eq!(r, vec![t(b"h", b"", b"")]);
-        // (host,user) -> (host, user, "")
-        let content = b"x (h,u)\n";
-        let r = parse_netgroup_triples(content, b"x");
-        assert_eq!(r, vec![t(b"h", b"u", b"")]);
+    fn incomplete_tuples_do_not_create_wildcard_members() {
+        for content in [b"x (h)".as_slice(), b"x (h,u)"] {
+            assert!(parse_netgroup_triples(content, b"x").is_empty());
+            assert!(expand_netgroup(content, b"x").is_empty());
+        }
+    }
+
+    #[test]
+    fn files_cursor_preserves_token_order_and_raw_scratch_footprint() {
+        let mut cursor = NetgroupFileCursor::open(b"x child ( h , u , d ) other", b"x").unwrap();
+        assert!(matches!(cursor.next_member(0), Ok(Some(NetgroupFileMember::Group(g))) if g == b"child"));
+        assert!(matches!(cursor.next_member(6), Err(NetgroupBufferTooSmall(12))));
+        assert!(matches!(cursor.next_member(11), Err(NetgroupBufferTooSmall(12))));
+        assert!(matches!(cursor.next_member(12), Ok(Some(NetgroupFileMember::Triple(v))) if v == t(b"h", b"u", b"d")));
+        assert!(matches!(cursor.next_member(0), Ok(Some(NetgroupFileMember::Group(g))) if g == b"other"));
+        assert!(matches!(cursor.next_member(0), Ok(None)));
     }
 
     #[test]

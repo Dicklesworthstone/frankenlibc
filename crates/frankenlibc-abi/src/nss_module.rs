@@ -770,10 +770,7 @@ impl NetgroupModuleCursor {
 }
 
 enum NetgroupSource {
-    Files {
-        triples: std::vec::IntoIter<frankenlibc_core::netgroup::NetgroupTriple>,
-        groups: std::vec::IntoIter<Vec<u8>>,
-    },
+    Files(frankenlibc_core::netgroup::NetgroupFileCursor),
     Module(NetgroupModuleCursor),
 }
 
@@ -781,26 +778,22 @@ impl NetgroupSource {
     fn next(&mut self, capacity: usize) -> Result<Option<NetgroupMember>, c_int> {
         match self {
             Self::Module(cursor) => cursor.next(capacity),
-            Self::Files { triples, groups } => {
-                if let Some(triple) = triples.as_slice().first() {
-                    let needed = [&triple.host, &triple.user, &triple.domain]
-                        .into_iter()
-                        .try_fold(3usize, |size, field| size.checked_add(field.len()));
-                    if needed.is_none_or(|needed| needed > capacity) {
-                        return Err(libc::ERANGE);
+            Self::Files(cursor) => {
+                use frankenlibc_core::netgroup::NetgroupFileMember;
+
+                let item = cursor.next_member(capacity).map_err(|_| libc::ERANGE)?;
+                Ok(item.map(|member| match member {
+                    NetgroupFileMember::Group(name) => NetgroupMember::Group(name),
+                    NetgroupFileMember::Triple(triple) => {
+                        let field = |value: Vec<u8>| (!value.is_empty()).then_some(value);
+                        NetgroupMember::Triple(NetgroupTriple {
+                            host: field(triple.host),
+                            user: field(triple.user),
+                            domain: field(triple.domain),
+                            buffer_nuls: 3,
+                        })
                     }
-                }
-                if let Some(triple) = triples.next() {
-                    let field = |value: Vec<u8>| (!value.is_empty()).then_some(value);
-                    Ok(Some(NetgroupMember::Triple(NetgroupTriple {
-                        host: field(triple.host),
-                        user: field(triple.user),
-                        domain: field(triple.domain),
-                        buffer_nuls: 3,
-                    })))
-                } else {
-                    Ok(groups.next().map(NetgroupMember::Group))
-                }
+                }))
             }
         }
     }
@@ -847,15 +840,8 @@ impl NetgroupSession {
                         .map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))
                 });
                 match content {
-                    Ok(bytes) => match frankenlibc_core::netgroup::netgroup_record(bytes, group) {
-                        Some(record) => (
-                            1,
-                            Some(NetgroupSource::Files {
-                                triples: record.triples.into_iter(),
-                                groups: record.groups.into_iter(),
-                            }),
-                            0,
-                        ),
+                    Ok(bytes) => match frankenlibc_core::netgroup::NetgroupFileCursor::open(bytes, group) {
+                        Some(cursor) => (1, Some(NetgroupSource::Files(cursor)), 0),
                         None => (0, None, 0),
                     },
                     Err(error) if matches!(*error, libc::ENOMEM | libc::EAGAIN) => {
