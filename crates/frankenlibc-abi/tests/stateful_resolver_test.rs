@@ -344,6 +344,24 @@ fn independent_states_use_their_own_nameserver_ports_and_trust_flags() {
     let mut a = v4_state(first.local_addr().unwrap());
     let mut b = v4_state(second.local_addr().unwrap());
     b.options |= RES_TRUSTAD;
+    // Changes made through the accessor must reach the next DNS packet.
+    // Inline IPv4 also takes priority over a pre-existing extension.
+    use frankenlibc_abi::unistd_abi::__res_get_nsaddr;
+    let mut external = b.nsaddr_list[0];
+    external.sin_port = 0;
+    unsafe {
+        a.extension.ext.nsaddrs[0] = (&raw mut external).cast();
+        let inline = __res_get_nsaddr(pointer(&mut a), 0).cast::<libc::sockaddr_in>();
+        assert_eq!(inline, &raw mut a.nsaddr_list[0]);
+        assert!(__res_get_nsaddr(pointer(&mut a), 1).is_null());
+
+        b.nsaddr_list[0].sin_family = libc::AF_UNSPEC as _;
+        b.extension.ext.nsaddrs[0] = (&raw mut external).cast();
+        let server = __res_get_nsaddr(pointer(&mut b), 0).cast::<libc::sockaddr_in>();
+        assert_eq!(server, &raw mut external);
+        assert_eq!((*server).sin_port, 0);
+        (*server).sin_port = second.local_addr().unwrap().port().to_be();
+    }
     let threads = [responder(first, 0, 11), responder(second, 0, 22)];
     let query = wire();
     for (state, marker, ad) in [(&mut a, 11, false), (&mut b, 22, true)] {
@@ -383,6 +401,8 @@ fn caller_ipv6_endpoint_is_borrowed_not_freed_by_close() {
     state.nscount = 1;
     unsafe {
         state.extension.ext.nsaddrs[0] = &mut address;
+        let server = frankenlibc_abi::unistd_abi::__res_get_nsaddr(pointer(&mut state), 0);
+        assert_eq!(server.cast::<libc::sockaddr_in6>(), &raw mut address);
     }
     let worker = responder(socket, 0, 42);
     let query = wire();

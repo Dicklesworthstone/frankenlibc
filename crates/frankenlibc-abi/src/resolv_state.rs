@@ -379,6 +379,53 @@ unsafe fn checked_state<'a>(state: *mut c_void) -> Result<&'a mut State, c_int> 
     Ok(unsafe { &mut *state.cast::<State>() })
 }
 
+fn object_fits<T>(pointer: *const T) -> bool {
+    (pointer as usize).is_multiple_of(std::mem::align_of::<T>())
+        && fits(pointer as usize, std::mem::size_of::<T>())
+}
+
+/// Return the actual state-owned or caller-installed sockaddr. Derive the
+/// inline pointer from the original state to preserve write access for C.
+unsafe fn server_slot(state: *const State, index: usize) -> Option<*const libc::sockaddr> {
+    // SAFETY: callers validated the state; bound the index before accessing it.
+    let count = unsafe { (*state).nscount };
+    if !(0..=MAXNS as c_int).contains(&count) || index >= count as usize {
+        return None;
+    }
+    let inline = unsafe { std::ptr::addr_of!((*state).nsaddr_list[index]) };
+    let family = unsafe { (*inline).sin_family } as c_int;
+    if family == libc::AF_INET {
+        return Some(inline.cast());
+    }
+    if !matches!(family, libc::AF_UNSPEC | libc::AF_INET6) {
+        return None;
+    }
+    // An extension slot can point at just a sockaddr_in. Check its family
+    // before requiring enough storage for the larger IPv6 layout.
+    let external = unsafe { (*state).extension.ext.nsaddrs[index] }.cast_const();
+    if !object_fits(external.cast::<libc::sa_family_t>()) {
+        return None;
+    }
+    match unsafe { *external.cast::<libc::sa_family_t>() } as c_int {
+        libc::AF_INET
+            if family == libc::AF_UNSPEC && object_fits(external.cast::<libc::sockaddr_in>()) =>
+        {
+            Some(external.cast())
+        }
+        libc::AF_INET6 if object_fits(external) => Some(external.cast()),
+        _ => None,
+    }
+}
+
+pub(crate) unsafe fn nameserver_address(pointer: *mut c_void, index: usize) -> *mut c_void {
+    let state = pointer.cast::<State>();
+    if !object_fits(state) {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the caller retains its state and any installed extension addresses.
+    unsafe { server_slot(state, index) }.map_or(std::ptr::null_mut(), |p| p.cast_mut().cast())
+}
+
 /// Test an endpoint against a live public resolver state without initializing
 /// or refreshing it. Configured wildcard addresses match any peer of the same
 /// family and port; IPv6 flow/scope fields are not part of this legacy test.
@@ -387,11 +434,6 @@ unsafe fn checked_state<'a>(state: *mut c_void) -> Result<&'a mut State, c_int> 
 /// The state and family-sized address must remain readable during the call,
 /// as must each non-null server pointer installed in the state.
 pub(crate) unsafe fn is_our_server(pointer: *mut c_void, address: *const c_void) -> bool {
-    fn object_fits<T>(pointer: *const T) -> bool {
-        (pointer as usize).is_multiple_of(std::mem::align_of::<T>())
-            && fits(pointer as usize, std::mem::size_of::<T>())
-    }
-
     if !object_fits(pointer.cast::<State>()) || !object_fits(address.cast::<libc::sa_family_t>()) {
         return false;
     }
@@ -419,17 +461,12 @@ pub(crate) unsafe fn is_our_server(pointer: *mut c_void, address: *const c_void)
             // A populated inline slot is authoritative even if an older
             // extension pointer remains. Only an unspecified inline family
             // selects extension storage, which may hold either IP family.
-            let server = match inline.sin_family as c_int {
-                libc::AF_INET => (inline as *const libc::sockaddr_in).cast::<c_void>(),
-                libc::AF_UNSPEC => {
-                    // SAFETY: index is bounded by the validated public count.
-                    unsafe { state.extension.ext.nsaddrs[index] }.cast::<c_void>()
-                }
-                _ => return false,
-            };
-            if !object_fits(server.cast::<libc::sa_family_t>()) {
+            if inline.sin_family as c_int == libc::AF_INET6 {
                 return false;
             }
+            let Some(server) = (unsafe { server_slot(state, index) }) else {
+                return false;
+            };
             // SAFETY: read only the checked family field before deciding how
             // large the selected sockaddr must be.
             if unsafe { *server.cast::<libc::sa_family_t>() } as c_int != family {
@@ -437,9 +474,6 @@ pub(crate) unsafe fn is_our_server(pointer: *mut c_void, address: *const c_void)
             }
             match family {
                 libc::AF_INET => {
-                    if !object_fits(server.cast::<libc::sockaddr_in>()) {
-                        return false;
-                    }
                     // SAFETY: both complete IPv4 objects were checked.
                     let peer = unsafe { &*address.cast::<libc::sockaddr_in>() };
                     let server = unsafe { &*server.cast::<libc::sockaddr_in>() };
@@ -448,9 +482,6 @@ pub(crate) unsafe fn is_our_server(pointer: *mut c_void, address: *const c_void)
                             || server.sin_addr.s_addr == peer.sin_addr.s_addr)
                 }
                 libc::AF_INET6 => {
-                    if !object_fits(server.cast::<libc::sockaddr_in6>()) {
-                        return false;
-                    }
                     // SAFETY: both complete IPv6 objects were checked.
                     let peer = unsafe { &*address.cast::<libc::sockaddr_in6>() };
                     let server = unsafe { &*server.cast::<libc::sockaddr_in6>() };
@@ -830,36 +861,26 @@ unsafe fn transport_config(pointer: *mut c_void) -> Result<raw::Config, c_int> {
         return Err(libc::EINVAL);
     }
     let mut nameservers = Vec::with_capacity(state.nscount as usize);
-    // SAFETY: this is the extension view of the public C union.
-    let extension = unsafe { &state.extension.ext };
     for index in 0..state.nscount as usize {
-        let v4 = &state.nsaddr_list[index];
-        if v4.sin_family as c_int == libc::AF_INET {
-            nameservers.push(SocketAddr::new(
+        // SAFETY: the caller keeps the state and installed addresses live.
+        // server_slot checks the family, alignment and size before the copy.
+        let server = unsafe { server_slot(state, index) }.ok_or(libc::EINVAL)?;
+        let address = if unsafe { *server.cast::<libc::sa_family_t>() } as c_int == libc::AF_INET {
+            let v4 = unsafe { &*server.cast::<libc::sockaddr_in>() };
+            SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::from(v4.sin_addr.s_addr.to_ne_bytes())),
                 u16::from_be(v4.sin_port),
-            ));
+            )
         } else {
-            let v6 = extension.nsaddrs[index];
-            if !matches!(v4.sin_family as c_int, 0 | libc::AF_INET6)
-                || !fits(v6 as usize, std::mem::size_of::<libc::sockaddr_in6>())
-                || !(v6 as usize).is_multiple_of(std::mem::align_of::<libc::sockaddr_in6>())
-            {
-                return Err(libc::EINVAL);
-            }
-            // SAFETY: a caller-installed or init-owned sockaddr_in6 with
-            // checked null/alignment/known extent; copied before any I/O.
-            let address = unsafe { &*v6 };
-            if address.sin6_family as c_int != libc::AF_INET6 {
-                return Err(libc::EINVAL);
-            }
-            nameservers.push(SocketAddr::V6(SocketAddrV6::new(
-                Ipv6Addr::from(address.sin6_addr.s6_addr),
-                u16::from_be(address.sin6_port),
-                u32::from_be(address.sin6_flowinfo),
-                address.sin6_scope_id,
-            )));
-        }
+            let v6 = unsafe { &*server.cast::<libc::sockaddr_in6>() };
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(v6.sin6_addr.s6_addr),
+                u16::from_be(v6.sin6_port),
+                u32::from_be(v6.sin6_flowinfo),
+                v6.sin6_scope_id,
+            ))
+        };
+        nameservers.push(address);
     }
     Ok(raw::Config {
         nameservers,

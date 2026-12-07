@@ -15949,9 +15949,14 @@ fn with_res_nsaddr<R>(f: impl FnOnce(&mut libc::sockaddr_in) -> R) -> R {
 }
 
 /// `__res_get_nsaddr(*statp, n) -> *struct sockaddr_in` — return
-/// nameserver `n`'s IPv4 address from the active resolver config.
+/// the caller's live nameserver address. A null state retains the existing
+/// default IPv4 configuration lookup.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __res_get_nsaddr(_statp: *mut c_void, n: c_uint) -> *mut c_void {
+pub unsafe extern "C" fn __res_get_nsaddr(statp: *mut c_void, n: c_uint) -> *mut c_void {
+    if !statp.is_null() {
+        // SAFETY: the caller retains the state and its installed nameservers.
+        return unsafe { crate::resolv_state::nameserver_address(statp, n as usize) };
+    }
     let Some(addr) = RESOLV_CONFIG.nameservers.get(n as usize) else {
         return core::ptr::null_mut();
     };
