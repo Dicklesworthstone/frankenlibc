@@ -302,3 +302,27 @@ Boundary probes that GNU handles safely serve as differential fixtures.
 Extreme offset-addition overflow crashes the observed GNU provider, so it is
 covered as an explicit FrankenLibc safety assertion in isolation, rather than
 being accepted as reference behavior.
+
+## 14. Word Expansion Environment Assignments
+
+`${NAME=word}` assigns when `NAME` is absent; `${NAME:=word}` assigns when it
+is absent or empty. The selected operand expands recursively to raw bytes and
+is published to the live native environment before its value is returned for
+field splitting. An existing value that satisfies the operator skips operand
+evaluation, including nested assignments and commands. A leading unquoted
+tilde in an assignment operand uses the current home lookup; quoting and
+backslash treatment follow the operand context rather than ordinary top-level
+tokenization. GNU probes show dollar expansions inside either quote kind,
+literal backticks, and preserved backslash-plus-byte pairs in these operands.
+Quoted literal `*` and `?` retain their protective backslashes in the stored
+value; metacharacters supplied by nested expansion are not escaped this way.
+
+GNU probes confirm immediate visibility to later parameter, home, and command
+expansion and to subsequent `wordexp` calls. Completed assignments persist
+through a later parse, arithmetic, or prohibited-command failure. Completed
+inner assignments likewise survive failure of an outer operand, but the
+failing outer assignment is not published. `WRDE_UNDEF` rejects an absent
+target before evaluating its operand. The current call retains its original
+IFS snapshot even if it assigns a new IFS value. Failed environment
+publication returns `WRDE_NOSPACE`. No environment lock may be held while
+executing recursive expansion or command substitution.

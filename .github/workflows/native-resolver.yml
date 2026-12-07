@@ -267,20 +267,20 @@ jobs:
             2>&1 | tee artifacts/native-files-parsers/fnmatch-byte-locales.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
             artifacts/native-files-parsers/fnmatch-byte-locales.log
-      - name: Verify byte-preserving word expansion in both modes
+      - name: Verify byte-preserving word expansion and assignments in both modes
         run: |
           set -euo pipefail
           cargo test --locked -p frankenlibc-core --lib stdlib::wordexp::tests \
             -- --test-threads=1 --nocapture \
             2>&1 | tee artifacts/native-files-parsers/wordexp-core.log
-          grep -Eq '^test result: ok\. 33 passed; 0 failed; 0 ignored;' \
+          grep -Eq '^test result: ok\. 39 passed; 0 failed; 0 ignored;' \
             artifacts/native-files-parsers/wordexp-core.log
           for mode in strict hardened; do
             FRANKENLIBC_MODE="$mode" cargo test --locked -p frankenlibc-abi \
               --test conformance_diff_wordexp_raw_bytes \
               -- --test-threads=1 --nocapture \
               2>&1 | tee "artifacts/native-files-parsers/wordexp-raw-$mode.log"
-            grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored;' \
+            grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored;' \
               "artifacts/native-files-parsers/wordexp-raw-$mode.log"
             FRANKENLIBC_MODE="$mode" cargo test --locked -p frankenlibc-abi \
               --test unistd_abi_test wordexp_storage:: \

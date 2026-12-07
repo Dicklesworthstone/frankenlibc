@@ -9001,6 +9001,64 @@ fn wordexp_home_dir(user: &[u8]) -> Option<Vec<u8>> {
     entry.map(|entry| entry.pw_dir)
 }
 
+/// Copy from the same native environment that parameter assignments mutate.
+/// Keep its table stable only for this read, never across operand expansion or
+/// command execution. Values stay as bytes, including non-UTF-8 environment data.
+fn wordexp_lookup_environment(name: &str) -> Option<Vec<u8>> {
+    crate::stdlib_abi::with_environ_locked(|environment| {
+        if environment.is_null() {
+            return None;
+        }
+        let mut cursor = environment;
+        loop {
+            // SAFETY: the environment lock protects the NUL-terminated pointer
+            // array. Each non-NULL entry is a live NUL-terminated environment
+            // string; copy its value before releasing the lock.
+            let entry = unsafe { *cursor };
+            if entry.is_null() {
+                return None;
+            }
+            let bytes = unsafe { CStr::from_ptr(entry) }.to_bytes();
+            if let Some(value) = bytes
+                .strip_prefix(name.as_bytes())
+                .and_then(|tail| tail.strip_prefix(b"="))
+            {
+                return Some(value.to_vec());
+            }
+            cursor = unsafe { cursor.add(1) };
+        }
+    })
+}
+
+/// Publish a parameter assignment through the native setter, including its
+/// ownership, environment-alias publication, and lookup-cache invalidation.
+fn wordexp_assign_environment(name: &str, value: &[u8]) -> Result<(), WordexpFailure> {
+    let terminated = |bytes: &[u8]| {
+        if bytes.contains(&0) {
+            return Err(WordexpFailure::Syntax);
+        }
+        let capacity = bytes.len().checked_add(1).ok_or(WordexpFailure::NoSpace)?;
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(capacity)
+            .map_err(|_| WordexpFailure::NoSpace)?;
+        buffer.extend_from_slice(bytes);
+        buffer.push(0);
+        Ok(buffer)
+    };
+    let name = terminated(name.as_bytes())?;
+    let value = terminated(value)?;
+    // SAFETY: both buffers are owned, NUL-terminated and remain live during
+    // setenv, which copies the value before returning. The engine has already
+    // decided whether the assignment applies; nested operands may have changed
+    // the same variable, so this publication must overwrite that prior value.
+    if unsafe { crate::stdlib_abi::setenv(name.as_ptr().cast(), value.as_ptr().cast(), 1) } == 0 {
+        Ok(())
+    } else {
+        Err(WordexpFailure::NoSpace)
+    }
+}
+
 /// Pathname expansion of one field through fl's glob: the sorted matches, or
 /// `None` when nothing matches (the field is then kept as written).
 fn wordexp_glob(pattern: &[u8]) -> Option<Vec<CString>> {
@@ -9055,17 +9113,10 @@ pub unsafe extern "C" fn wordexp(
         return WRDE_SYNTAX;
     };
 
-    let ifs = std::env::var_os("IFS")
-        .map(|v| {
-            use std::os::unix::ffi::OsStrExt;
-            v.as_bytes().to_vec()
-        })
-        .unwrap_or_else(|| b" \t\n".to_vec());
+    // GNU snapshots IFS before expansion, even if an operand assigns IFS.
+    let ifs = wordexp_lookup_environment("IFS").unwrap_or_else(|| b" \t\n".to_vec());
     let positional = wordexp_positional_parameters();
-    let lookup = |name: &str| {
-        use std::os::unix::ffi::OsStrExt;
-        std::env::var_os(name).map(|value| value.as_bytes().to_vec())
-    };
+    let mut assign = wordexp_assign_environment;
     let mut run = |body: &[u8]| wordexp_run_command(body, flags);
     let mut diagnostic = |message: &[u8]| {
         use std::io::Write;
@@ -9074,7 +9125,8 @@ pub unsafe extern "C" fn wordexp(
         let _ = stderr.write_all(b"\n");
     };
     let mut ctx = WordexpByteContext {
-        lookup_env: &lookup,
+        lookup_env: &wordexp_lookup_environment,
+        assign_env: &mut assign,
         home_dir: &wordexp_home_dir,
         run_command: &mut run,
         positional: &positional,
