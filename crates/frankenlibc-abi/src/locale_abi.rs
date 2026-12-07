@@ -1192,8 +1192,11 @@ pub(crate) fn named_time_locale() -> Option<&'static frankenlibc_core::time::Tim
         // ALT_DIGITS contains up to 100 NUL-terminated strings. Pin the
         // read to this item even if a truncated locale omits some entries.
         let item = n.blob.offset(47).map_or(&[][..], |start| {
-            let end = (0..n.blob.len()).filter_map(|i| n.blob.offset(i))
-                .filter(|&off| off > start).min().unwrap_or(n.blob.bytes().len());
+            let end = (0..n.blob.len())
+                .filter_map(|i| n.blob.offset(i))
+                .filter(|&off| off > start)
+                .min()
+                .unwrap_or(n.blob.bytes().len());
             &n.blob.bytes()[start..end]
         });
         let mut entries = item.split_inclusive(|&b| b == 0);
@@ -1205,7 +1208,10 @@ pub(crate) fn named_time_locale() -> Option<&'static frankenlibc_core::time::Tim
             altmon: std::array::from_fn(|i| alt_month(111, 26, i)),
             abaltmon: std::array::from_fn(|i| alt_month(135, 14, i)),
             alt_digits: std::array::from_fn(|_| {
-                entries.next().and_then(|entry| entry.strip_suffix(&[0])).unwrap_or(b"")
+                entries
+                    .next()
+                    .and_then(|entry| entry.strip_suffix(&[0]))
+                    .unwrap_or(b"")
             }),
             am_pm: [s(38), s(39)],
             d_t_fmt: s(40),
