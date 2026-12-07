@@ -13,7 +13,13 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
         && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
     {
-        let standalone_with_libc_map = std::env::var_os("CARGO_FEATURE_STANDALONE").is_some()
+        let encoded_rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+        let fuzzing_build = encoded_rustflags
+            .split('\x1f')
+            .any(|flag| flag == "--cfg=fuzzing" || flag == "fuzzing")
+            || encoded_rustflags.contains("--cfg fuzzing");
+        let standalone_with_libc_map = !fuzzing_build
+            && std::env::var_os("CARGO_FEATURE_STANDALONE").is_some()
             && std::env::var_os("CARGO_FEATURE_OWNED_UNWIND_STUB").is_some()
             && std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none();
         if !standalone_with_libc_map {
