@@ -32559,7 +32559,7 @@ pub unsafe extern "C" fn semtimedop(
 ///
 /// Restored 2026-09-19 (bd-muijos): originally landed in `0ad88f4c8` (2026-07-11) and silently
 /// deleted by `e634aff2a` (see bd-stale-win-silent-revert-audit-xezk5d).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(feature = "standalone")))]
 #[inline]
 fn rseq_cpu_id() -> Option<c_int> {
     use std::sync::LazyLock;
@@ -32589,7 +32589,9 @@ fn rseq_cpu_id() -> Option<c_int> {
     (cpu >= 0).then_some(cpu)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+// Standalone workers own a different TCB layout. A host loader in the
+// process may publish an rseq offset that belongs only to its own TCBs.
+#[cfg(any(not(target_arch = "x86_64"), feature = "standalone"))]
 #[inline]
 fn rseq_cpu_id() -> Option<c_int> {
     None

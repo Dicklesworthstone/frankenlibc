@@ -13,7 +13,7 @@ import subprocess
 CASES = (
     "errno-siblings", "errno-signals", "errno-return", "errno-exit",
     "cancel-settings", "cancel-reuse", "cancel-invalid", "cooperative-cancel",
-    "cancel-pending-reuse",
+    "cancel-pending-reuse", "rseq-workers", "rseq-disabled",
     "cleanup-exit", "cleanup-cancel", "cleanup-reentry", "cleanup-siblings",
     "cleanup-defer", "cleanup-cancel-reentry", "cleanup-initial", "cleanup-return-reentry",
     "cleanup-return-testcancel", "cleanup-return-disabled",
@@ -401,6 +401,8 @@ def main():
               ("PASS" if symbol_ownership["passed"] else f"FAIL {exported}"), flush=True)
 
     def execute(label, case, expected, extra, executable=binary, oracle_for=None):
+        if case == "rseq-disabled":
+            extra = dict(extra, GLIBC_TUNABLES="glibc.pthread.rseq=0")
         try:
             command = [str(executable), case] + ([] if expected is None else [expected])
             run = subprocess.run(command,

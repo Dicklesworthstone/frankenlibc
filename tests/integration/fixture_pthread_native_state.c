@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/rseq.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -733,6 +734,62 @@ static int tp_matches_backend(uintptr_t worker_tp, uintptr_t worker_self, uintpt
     return is_native == expect_native;
 }
 
+struct rseq_worker {
+    uintptr_t creator_tp;
+    int enabled;
+    int nested;
+};
+
+static void *check_worker_rseq(void *argument) {
+    const struct rseq_worker *config = argument;
+    uintptr_t tp = (uintptr_t)__builtin_thread_pointer();
+    CHECK(tp_matches_backend(tp, (uintptr_t)pthread_self(), config->creator_tp));
+    volatile struct rseq *area = (volatile struct rseq *)(tp + __rseq_offset);
+    if (config->enabled) {
+        CHECK((int32_t)area->cpu_id >= 0);
+        cpu_set_t allowed;
+        CHECK(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+        int first = -1, last = -1;
+        for (int i = 0; i < CPU_SETSIZE; i++) {
+            if (CPU_ISSET(i, &allowed)) {
+                if (first < 0) first = i;
+                last = i;
+            }
+        }
+        CHECK(first >= 0);
+        const int cpus[] = { first, last };
+        for (size_t i = 0; i < 2; i++) {
+            cpu_set_t pin;
+            CPU_ZERO(&pin);
+            CPU_SET(cpus[i], &pin);
+            CHECK(sched_setaffinity(0, sizeof(pin), &pin) == 0);
+            unsigned actual;
+            CHECK(syscall(SYS_getcpu, &actual, NULL, NULL) == 0);
+            CHECK(actual == (unsigned)cpus[i]);
+            CHECK(area->cpu_id_start == actual && area->cpu_id == actual);
+        }
+    } else if (__rseq_offset != 0) {
+        CHECK((int32_t)area->cpu_id == RSEQ_CPU_ID_REGISTRATION_FAILED);
+    }
+    if (config->nested) {
+        struct rseq_worker grandchild = { tp, config->enabled, 0 };
+        pthread_t thread;
+        CHECK(pthread_create(&thread, NULL, check_worker_rseq, &grandchild) == 0);
+        CHECK(pthread_join(thread, NULL) == 0);
+    }
+    return NULL;
+}
+
+static void rseq_threads(int disabled) {
+    uintptr_t tp = (uintptr_t)__builtin_thread_pointer();
+    volatile struct rseq *area = (volatile struct rseq *)(tp + __rseq_offset);
+    if (disabled) CHECK(__rseq_size == 0);
+    struct rseq_worker config = { tp, __rseq_size != 0 && (int32_t)area->cpu_id >= 0, 1 };
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, check_worker_rseq, &config) == 0);
+    CHECK(pthread_join(thread, NULL) == 0);
+}
+
 static void *attribute_worker_entry(void *argument) {
     struct attribute_worker *w = argument;
     w->tp = (uintptr_t)__builtin_thread_pointer();
@@ -1294,6 +1351,8 @@ int main(int argc, char **argv) {
         verify_attribute_provider(argv[2]);
     if (!strcmp(name, "errno-siblings")) errno_siblings();
     else if (!strcmp(name, "errno-signals")) errno_signals();
+    else if (!strcmp(name, "rseq-workers")) rseq_threads(0);
+    else if (!strcmp(name, "rseq-disabled")) rseq_threads(1);
     else if (!strcmp(name, "errno-return")) errno_lifecycle(0);
     else if (!strcmp(name, "errno-exit")) errno_lifecycle(1);
     else if (!strcmp(name, "cancel-settings")) cancel_settings(0);

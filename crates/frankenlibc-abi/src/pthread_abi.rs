@@ -30,7 +30,7 @@ use frankenlibc_core::pthread::thread::{
     CLONE_SETTLS, CancellationWait, OwnedThreadTls, ThreadStartup,
     current_cancellation_wait as core_current_cancellation_wait,
     current_thread_handle as core_current_thread_handle, maybe_exit_process_as_last_native_thread,
-    prepare_thread_with_startup as core_prepare_thread_with_startup,
+    prepare_thread_with_rseq as core_prepare_thread_with_rseq,
     request_cancellation_with_info as core_request_cancellation_with_info,
     set_last_thread_exit_hook, take_current_cancellation as core_take_current_cancellation,
 };
@@ -2641,7 +2641,7 @@ mod native_settls {
             // are read-only process-lifetime ABI globals exported by ld.so / libc.so.6.
             let offset = unsafe { *(off_addr as *const isize) };
             let size = unsafe { *(size_addr as *const u32) };
-            if size >= 8 {
+            if offset != 0 && (size == 0 || size >= 8) {
                 HOST_RSEQ_OFFSET.store(offset as usize, Ordering::Relaxed);
                 HOST_RSEQ_SIZE.store(size, Ordering::Relaxed);
                 HOST_RSEQ_STATE.store(2, Ordering::Release);
@@ -2650,6 +2650,31 @@ mod native_settls {
         }
         HOST_RSEQ_STATE.store(1, Ordering::Release);
         None
+    }
+
+    pub(super) fn prepare_rseq(tls: &OwnedThreadTls) -> Option<(*mut u8, u32)> {
+        let _errno_guard = SavedErrnoGuard::capture();
+        let (offset, size) = resolve_host_rseq_info()?;
+        let parent_tp: usize;
+        // SAFETY: the host loader publishes the TP-relative rseq ABI area for
+        // each TCB it allocates, including the new TCB returned by allocate().
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) parent_tp, options(nostack, readonly, preserves_flags));
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("mrs {}, tpidr_el0", out(reg) parent_tp, options(nostack, nomem, preserves_flags));
+            let area = (tls.tp as *mut u8).wrapping_offset(offset);
+            let parent_area = (parent_tp as *const u8).wrapping_offset(offset);
+            // GNU enables rseq for the child only when the creator has it.
+            // The kernel updates cpu_id (the second u32) asynchronously.
+            let enabled = size != 0 && parent_area.add(4).cast::<i32>().read_volatile() >= 0;
+            area.add(4)
+                .cast::<i32>()
+                .write(if enabled { -1 } else { -2 });
+            // The original Linux ABI requires at least 32 bytes, even when
+            // the loader advertises fewer active feature bytes.
+            enabled.then_some((area, size.max(32)))
+        }
     }
 
     fn drain_host_owned_tls_dtors() {
@@ -2766,7 +2791,6 @@ mod native_settls {
                 drain_host_owned_tls_dtors,
             );
         }
-        let rseq_info = resolve_host_rseq_info();
         // SAFETY: `_dl_allocate_tls(NULL)` allocates and initializes the exact
         // aligned static TLS block, `struct pthread` prefix/suffix, and DTV for
         // every loaded ELF DSO in this process.
@@ -2776,16 +2800,6 @@ mod native_settls {
             return Err(libc::ENOMEM);
         }
         unsafe { initialize_tcb_header(tcb) };
-        if let Some((rseq_offset, rseq_size)) = rseq_info
-            && rseq_size >= 8
-        {
-            // `_dl_allocate_tls` zeroes `.tbss`, which would leave `rseq.cpu_id`
-            // as `0` (CPU 0). Initialize `cpu_id = RSEQ_CPU_ID_UNINITIALIZED (-1)`
-            // so `sched_getcpu()` and `unistd_abi::rseq_cpu_id()` cleanly take
-            // the vDSO/syscall path without stale CPU-0 reads.
-            let cpu_id_ptr = (tcb as isize).wrapping_add(rseq_offset).wrapping_add(4) as *mut i32;
-            unsafe { cpu_id_ptr.write(-1) };
-        }
         Ok(OwnedThreadTls {
             tp: tcb,
             reclaim: reclaim_interpose_tls,
@@ -3538,6 +3552,16 @@ unsafe fn native_pthread_create(
         Err(libc::ENOMEM) => return libc::EAGAIN,
         Err(error) => return error,
     };
+    #[cfg(all(
+        not(feature = "standalone"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let rseq = native_settls::prepare_rseq(&owned_tls);
+    #[cfg(any(
+        feature = "standalone",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    let rseq = None;
     crate::malloc_abi::note_native_settls_thread_backend();
     let stack = if !caller_stack {
         ThreadStack::Allocated {
@@ -3553,7 +3577,7 @@ unsafe fn native_pthread_create(
     };
     crate::util::note_native_thread_created();
     let prepared = match unsafe {
-        core_prepare_thread_with_startup(
+        core_prepare_thread_with_rseq(
             start_routine as usize,
             arg as usize,
             stack,
@@ -3563,6 +3587,7 @@ unsafe fn native_pthread_create(
                 scheduling,
                 tls: Some(owned_tls),
             },
+            rseq,
         )
     } {
         Ok(prepared) => prepared,
