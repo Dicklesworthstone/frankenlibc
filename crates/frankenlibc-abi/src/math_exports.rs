@@ -10,7 +10,7 @@ macro_rules! legacy {
     ($ty:ty, $ret:ty, $version:literal; $($name:ident),+ $(,)?) => {
         $(
             #[cfg(all(target_os = "linux", target_arch = "x86_64",
-                not(debug_assertions), not(test), not(feature = "standalone")))]
+                not(debug_assertions), not(test)))]
             #[inline]
             pub unsafe extern "C" fn $name(x: $ty, direction: i32, width: u32) -> $ret {
                 unsafe extern "C" {
