@@ -21,6 +21,7 @@ on:
       - 'crates/frankenlibc-core/src/string/fnmatch_legacy.rs'
       - 'crates/frankenlibc-core/src/string/glob.rs'
       - 'crates/frankenlibc-core/src/stdlib/wordexp.rs'
+      - 'crates/frankenlibc-core/src/locale/gettext.rs'
       - 'crates/frankenlibc-core/src/rpc/**'
       - 'crates/frankenlibc-abi/src/resolv_abi.rs'
       - 'crates/frankenlibc-abi/src/resolv_state.rs'
@@ -291,6 +292,22 @@ jobs:
               2>&1 | tee "artifacts/native-files-parsers/wordexp-storage-$mode.log"
             grep -Eq '^test result: ok\. 6 passed; 0 failed; 0 ignored;' \
               "artifacts/native-files-parsers/wordexp-storage-$mode.log"
+          done
+      - name: Verify bounded gettext evaluation and compare plural forms in both modes
+        run: |
+          set -euo pipefail
+          cargo test --locked -p frankenlibc-core --lib locale::gettext::tests \
+            -- --test-threads=1 --nocapture \
+            2>&1 | tee artifacts/native-files-parsers/gettext-plural-core.log
+          grep -Eq '^test result: ok\. 10 passed; 0 failed; 0 ignored;' \
+            artifacts/native-files-parsers/gettext-plural-core.log
+          for mode in strict hardened; do
+            FRANKENLIBC_MODE="$mode" cargo test --locked -p frankenlibc-abi \
+              --test conformance_diff_gettext_catalogs gettext_plural_expressions_match_host_glibc \
+              -- --exact --test-threads=1 --nocapture \
+              2>&1 | tee "artifacts/native-files-parsers/gettext-plural-$mode.log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
+              "artifacts/native-files-parsers/gettext-plural-$mode.log"
           done
       - name: Compare native yescrypt with the independent host provider
         run: |

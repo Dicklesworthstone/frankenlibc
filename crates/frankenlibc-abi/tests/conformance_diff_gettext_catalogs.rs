@@ -294,6 +294,143 @@ fn gettext_catalogs_match_host_glibc() {
     );
 }
 
+#[test]
+fn gettext_plural_expressions_match_host_glibc() {
+    if run_gettext_test_in_child("gettext_plural_expressions_match_host_glibc") {
+        return;
+    }
+    type SetLocale = unsafe extern "C" fn(c_int, *const c_char) -> *mut c_char;
+    type BindDomain = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
+    type Plural =
+        unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, c_ulong) -> *mut c_char;
+    // SAFETY: keep the explicit GNU provider live until all calls complete;
+    // these are the public signatures of the three resolved symbols.
+    let (provider, set_locale, bind_domain, plural) = unsafe {
+        let provider = libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        assert!(!provider.is_null());
+        let set_locale = libc::dlsym(provider, c"setlocale".as_ptr());
+        let bind_domain = libc::dlsym(provider, c"bindtextdomain".as_ptr());
+        let plural = libc::dlsym(provider, c"dngettext".as_ptr());
+        assert!(!set_locale.is_null() && !bind_domain.is_null() && !plural.is_null());
+        assert_ne!(plural as usize, fl_unistd::dngettext as *const () as usize);
+        (
+            provider,
+            std::mem::transmute::<*mut libc::c_void, SetLocale>(set_locale),
+            std::mem::transmute::<*mut libc::c_void, BindDomain>(bind_domain),
+            std::mem::transmute::<*mut libc::c_void, Plural>(plural),
+        )
+    };
+    let root = std::env::temp_dir().join(format!(
+        "fl_gettext_plural_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    // A private LC_MESSAGES image enables actual catalog lookup without
+    // depending on installed en_US packages or accepting an untranslated skip.
+    let locales = root.join("locales");
+    let locale = c"fl_plural_fixture";
+    let messages = locales.join(locale.to_str().unwrap()).join("LC_MESSAGES");
+    std::fs::create_dir_all(&messages).unwrap();
+    let mut locale_image = Vec::new();
+    for word in [0x2003_1110u32, 5, 28, 34, 40, 41, 42] {
+        locale_image.extend_from_slice(&word.to_ne_bytes());
+    }
+    locale_image.extend_from_slice(b"^[yY]\0^[nN]\0\0\0UTF-8\0");
+    std::fs::write(messages.join("SYS_LC_MESSAGES"), locale_image).unwrap();
+    // SAFETY: environment and locale changes are confined to the named child.
+    unsafe {
+        std::env::set_var("LOCPATH", &locales);
+        std::env::set_var("LANGUAGE", "zz");
+        assert!(!set_locale(libc::LC_MESSAGES, locale.as_ptr()).is_null());
+        assert!(!fl::setlocale(libc::LC_MESSAGES, locale.as_ptr()).is_null());
+    }
+    let directory = CString::new(root.as_os_str().as_encoded_bytes()).unwrap();
+    let catalog_dir = root.join("zz").join("LC_MESSAGES");
+    std::fs::create_dir_all(&catalog_dir).unwrap();
+    let forms = (0..32).map(|n| format!("form-{n}")).collect::<Vec<_>>();
+    let translations = forms.join("\0");
+    let mut expressions = [
+        "n != 1",
+        "n > 1",
+        "n == 1 ? 0 : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? 1 : 2",
+        "n == 0 ? 0 : n == 1 ? 1 : n == 2 ? 2 : n % 100 >= 3 && n % 100 <= 10 ? 3 : n % 100 >= 11 ? 4 : 5",
+        "3 + (n == 1 ? 5 : 7) * 2",
+        "n ? 3 + (n == 1 ? 4 : 5) : 6",
+        "(n ? 2 : 4) + (n == 1 ? 3 : 5)",
+        "2 + (n || 4) * 3",
+        "2 + (n && 4) * 3",
+        "n && (n == 1 || n == 2)",
+        "n || n == 1 && 7",
+        "n == 0 || n == 1 ? 3 : 4",
+        "n ? n == 1 ? 3 : 4 : 5",
+        "n && 0 || 2 && 3",
+        "20 / 2 / 2 - n",
+        "10 - 3 - n",
+        "!n + !!n * 3",
+        "n != 0 && 10 / n",
+        "n == 0 || 7 % n",
+        "n ? 10 / n : 9",
+        "(n + 18446744073709551615) % 32",
+        "n * 18446744073709551615 % 32",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    expressions.push(format!("{}n{}", "1 + (".repeat(24), ")".repeat(24)));
+    // Keep GNU differential lengths within its own safe evaluator depth.
+    // The 100,000-operator safety regression is exercised separately in core.
+    for count in [64, 256, 1024] {
+        expressions.push(format!("{}n != 1", "0 + ".repeat(count)));
+        expressions.push(format!("{}n != 1", "0 || ".repeat(count)));
+        expressions.push(format!("{}n != 1", "1 && ".repeat(count)));
+    }
+    let counts = (0..=125)
+        .chain([1_000_001, 4_294_967_297, c_ulong::MAX])
+        .collect::<Vec<_>>();
+    let mut compared = 0;
+    for (case, expression) in expressions.iter().enumerate() {
+        let domain = CString::new(format!("fl_plural_{case}")).unwrap();
+        let header = format!(
+            "Content-Type: text/plain; charset=UTF-8\nPlural-Forms: nplurals=32; plural={expression};\n"
+        );
+        std::fs::write(
+            catalog_dir.join(format!("{}.mo", domain.to_str().unwrap())),
+            mo_image(&[
+                (b"", header.as_bytes()),
+                (b"one\0many", translations.as_bytes()),
+            ]),
+        )
+        .unwrap();
+        unsafe {
+            assert!(!bind_domain(domain.as_ptr(), directory.as_ptr()).is_null());
+            assert!(!fl::bindtextdomain(domain.as_ptr(), directory.as_ptr()).is_null());
+        }
+        for &n in &counts {
+            let expected = unsafe { plural(domain.as_ptr(), c"one".as_ptr(), c"many".as_ptr(), n) };
+            let actual = unsafe {
+                fl_unistd::dngettext(domain.as_ptr(), c"one".as_ptr(), c"many".as_ptr(), n)
+            };
+            let expected = text(expected).expect("GNU plural result");
+            assert!(
+                expected.starts_with("form-"),
+                "GNU did not load case {case}"
+            );
+            assert_eq!(
+                text(actual).as_deref(),
+                Some(expected.as_str()),
+                "case {case}, n={n}"
+            );
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, expressions.len() * counts.len());
+    println!("GETTEXT_PLURAL_COMPARED={compared}");
+    // SAFETY: no GNU function pointer is used after releasing this handle.
+    unsafe { libc::dlclose(provider) };
+}
+
 #[cfg(feature = "conformance-testing")]
 #[test]
 fn secure_startup_gettext_language_cannot_escape_catalog_root() {

@@ -344,3 +344,22 @@ The security check preserves errno, avoids allocation and host-symbol
 initialization, and must not wait on an auxiliary-vector initializer that
 could be reentered by the check itself. Component tests with synthetic
 startup evidence do not qualify execution of an actual privileged binary.
+
+## 17. Stack-Safe Gettext Plural Expressions
+
+Plural expressions retain C-like operator precedence, left-associative binary
+operators, unsigned arithmetic, and lazy `&&`, `||`, and `?:` evaluation, as
+described by the GNU gettext plural-forms contract. Missing or malformed rules
+retain the established default and out-of-range results select form zero.
+
+The syntactic nesting bound must also protect evaluation and destruction.
+A flat chain of valid binary operators can be arbitrarily longer than its
+parenthesis depth, so it must not create a recursively owned expression tree
+or consume one native stack frame per operator. Compile the rule into flat
+instructions with explicit branch targets, and evaluate it iteratively with
+storage bounded by its computed operand-stack requirement. Normal short
+rules use inline operand storage. Parsing failure, cloning, and destruction
+must likewise remain independent of flat-chain length on the native stack.
+Regression cases separately exercise evaluation, destruction, and malformed
+suffix cleanup on a small-stack worker; ordinary rule semantics are compared
+with independent GNU catalog lookups where the reference executes safely.
