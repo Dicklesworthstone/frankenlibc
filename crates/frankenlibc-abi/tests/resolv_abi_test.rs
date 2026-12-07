@@ -2084,6 +2084,56 @@ fn getaddrinfo_unspecified_socktype_protocol_filters_profiles() {
 }
 
 #[test]
+fn getaddrinfo_extended_transports_match_gnu_service_selection() {
+    let services = b"bundle 1101/sctp\nbundle 1102/dccp\nbundle 1103/udplite\nbundle 1104/tcp\nbundle 1105/udp\n";
+    with_resolver_backends(None, Some(services), |_| {
+        let lookup = |service: &CStr, socktype, protocol| {
+            let mut hints: libc::addrinfo = unsafe { mem::zeroed() };
+            hints.ai_family = libc::AF_INET;
+            hints.ai_socktype = socktype;
+            hints.ai_protocol = protocol;
+            let mut res = ptr::null_mut();
+            let rc = unsafe {
+                resolv_abi::getaddrinfo(c"127.0.0.1".as_ptr(), service.as_ptr(), &hints, &mut res)
+            };
+            let profiles = unsafe { collect_addrinfo_profiles(res) };
+            unsafe { resolv_abi::freeaddrinfo(res) };
+            (rc, profiles)
+        };
+        let tcp = (libc::SOCK_STREAM, libc::IPPROTO_TCP, 1104);
+        let udp = (libc::SOCK_DGRAM, libc::IPPROTO_UDP, 1105);
+        let dccp = (libc::SOCK_DCCP, libc::IPPROTO_DCCP, 1102);
+        let udplite = (libc::SOCK_DGRAM, libc::IPPROTO_UDPLITE, 1103);
+        let sctp = (libc::SOCK_STREAM, libc::IPPROTO_SCTP, 1101);
+        let seq = (libc::SOCK_SEQPACKET, libc::IPPROTO_SCTP, 1101);
+        assert_eq!(
+            lookup(c"bundle", 0, 0),
+            (0, vec![tcp, udp, dccp, udplite, sctp, seq])
+        );
+        for (kind, protocol, port) in [dccp, udplite, sctp, seq] {
+            assert_eq!(
+                lookup(c"bundle", kind, protocol),
+                (0, vec![(kind, protocol, port)])
+            );
+            assert_eq!(
+                lookup(c"53", kind, protocol),
+                (0, vec![(kind, protocol, 53)])
+            );
+        }
+        assert_eq!(lookup(c"bundle", 0, libc::IPPROTO_SCTP), (0, vec![sctp]));
+        assert_eq!(lookup(c"bundle", libc::SOCK_SEQPACKET, 0), (0, vec![seq]));
+        assert_eq!(
+            lookup(c"", libc::SOCK_RAW, libc::IPPROTO_ICMP),
+            (0, vec![(libc::SOCK_RAW, libc::IPPROTO_ICMP, 0)])
+        );
+        assert_eq!(
+            lookup(c"53", libc::SOCK_DGRAM, libc::IPPROTO_SCTP),
+            (libc::EAI_SOCKTYPE, vec![])
+        );
+    });
+}
+
+#[test]
 fn getaddrinfo_raw_socktype_rejects_service_but_allows_null_service() {
     let node = CString::new("127.0.0.1").unwrap();
     let mut hints: libc::addrinfo = unsafe { mem::zeroed() };

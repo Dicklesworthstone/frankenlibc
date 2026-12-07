@@ -1589,14 +1589,52 @@ struct AddrinfoProfile {
     protocol: c_int,
 }
 
-/// At most 3 distinct `(socktype, protocol)` profiles ever result from a getaddrinfo service
-/// resolution: the socktype/protocol values come from the fixed set {SOCK_STREAM/IPPROTO_TCP,
-/// SOCK_DGRAM/IPPROTO_UDP, SOCK_RAW}, and the list is deduped. So the profile list fits inline on the
-/// stack — eliminating the per-call `Vec<AddrinfoProfile>` heap allocation (one interposed
-/// malloc/free pair) on every `getaddrinfo` call. Behaviour-identical to the Vec it replaces.
+/// GNU service lookup order. SCTP has both a stream and a sequenced-packet ABI.
+/// With explicit hints the first matching row is used; an unconstrained named
+/// service can return one result per row of this table.
+struct ServiceTransport {
+    socktype: c_int,
+    protocol: c_int,
+    name: &'static [u8],
+}
+
+impl ServiceTransport {
+    const fn new(socktype: c_int, protocol: c_int, name: &'static [u8]) -> Self {
+        Self {
+            socktype,
+            protocol,
+            name,
+        }
+    }
+
+    fn profile(&self, port: u16) -> AddrinfoProfile {
+        AddrinfoProfile {
+            port,
+            socktype: self.socktype,
+            protocol: self.protocol,
+        }
+    }
+}
+
+const SERVICE_TRANSPORTS: [ServiceTransport; 6] = [
+    ServiceTransport::new(libc::SOCK_STREAM, libc::IPPROTO_TCP, b"tcp"),
+    ServiceTransport::new(libc::SOCK_DGRAM, libc::IPPROTO_UDP, b"udp"),
+    ServiceTransport::new(libc::SOCK_DCCP, libc::IPPROTO_DCCP, b"dccp"),
+    ServiceTransport::new(libc::SOCK_DGRAM, libc::IPPROTO_UDPLITE, b"udplite"),
+    ServiceTransport::new(libc::SOCK_STREAM, libc::IPPROTO_SCTP, b"sctp"),
+    ServiceTransport::new(libc::SOCK_SEQPACKET, libc::IPPROTO_SCTP, b"sctp"),
+];
+
+fn select_transport(socktype: c_int, protocol: c_int) -> Option<&'static ServiceTransport> {
+    SERVICE_TRANSPORTS.iter().find(|t| {
+        (socktype == 0 || t.socktype == socktype) && (protocol == 0 || t.protocol == protocol)
+    })
+}
+
+/// Keep the bounded list of service profiles on the stack.
 #[derive(Clone, Copy)]
 struct Profiles {
-    buf: [AddrinfoProfile; 3],
+    buf: [AddrinfoProfile; SERVICE_TRANSPORTS.len()],
     len: usize,
 }
 
@@ -1607,20 +1645,14 @@ impl Profiles {
                 port: 0,
                 socktype: 0,
                 protocol: 0,
-            }; 3],
+            }; SERVICE_TRANSPORTS.len()],
             len: 0,
         }
     }
 
     fn push(&mut self, p: AddrinfoProfile) {
-        debug_assert!(
-            self.len < self.buf.len(),
-            "getaddrinfo profile list exceeded 3"
-        );
-        if self.len < self.buf.len() {
-            self.buf[self.len] = p;
-            self.len += 1;
-        }
+        self.buf[self.len] = p;
+        self.len += 1;
     }
 
     fn is_empty(&self) -> bool {
@@ -1672,69 +1704,28 @@ fn profiles_for_port(
         .unwrap_or((0, 0));
 
     let mut profiles = Profiles::new();
-    match socktype {
-        0 => match protocol {
-            0 => {
-                profiles.push(AddrinfoProfile {
-                    port,
-                    socktype: libc::SOCK_STREAM,
-                    protocol: libc::IPPROTO_TCP,
-                });
-                profiles.push(AddrinfoProfile {
-                    port,
-                    socktype: libc::SOCK_DGRAM,
-                    protocol: libc::IPPROTO_UDP,
-                });
-                profiles.push(AddrinfoProfile {
-                    port,
-                    socktype: libc::SOCK_RAW,
-                    protocol: 0,
-                });
-            }
-            libc::IPPROTO_TCP => profiles.push(AddrinfoProfile {
-                port,
-                socktype: libc::SOCK_STREAM,
-                protocol,
-            }),
-            libc::IPPROTO_UDP => profiles.push(AddrinfoProfile {
-                port,
-                socktype: libc::SOCK_DGRAM,
-                protocol,
-            }),
-            _ if !service_present => profiles.push(AddrinfoProfile {
-                port,
-                socktype: libc::SOCK_RAW,
-                protocol,
-            }),
-            _ => return Err(libc::EAI_SERVICE),
-        },
-        libc::SOCK_STREAM => match protocol {
-            0 | libc::IPPROTO_TCP => profiles.push(AddrinfoProfile {
-                port,
-                socktype,
-                protocol: libc::IPPROTO_TCP,
-            }),
-            _ => return Err(libc::EAI_SOCKTYPE),
-        },
-        libc::SOCK_DGRAM => match protocol {
-            0 | libc::IPPROTO_UDP => profiles.push(AddrinfoProfile {
-                port,
-                socktype,
-                protocol: libc::IPPROTO_UDP,
-            }),
-            _ => return Err(libc::EAI_SOCKTYPE),
-        },
-        libc::SOCK_RAW => {
-            if service_present {
-                return Err(libc::EAI_SERVICE);
-            }
-            profiles.push(AddrinfoProfile {
-                port,
-                socktype,
-                protocol,
-            });
+    if socktype == 0 && protocol == 0 {
+        // Numeric or absent service: only these three default socket types.
+        profiles.push(SERVICE_TRANSPORTS[0].profile(port));
+        profiles.push(SERVICE_TRANSPORTS[1].profile(port));
+        profiles.push(AddrinfoProfile {
+            port,
+            socktype: libc::SOCK_RAW,
+            protocol: 0,
+        });
+    } else if let Some(transport) = select_transport(socktype, protocol) {
+        profiles.push(transport.profile(port));
+    } else if socktype == 0 || socktype == libc::SOCK_RAW {
+        if service_present {
+            return Err(libc::EAI_SERVICE);
         }
-        _ => return Err(libc::EAI_SOCKTYPE),
+        profiles.push(AddrinfoProfile {
+            port,
+            socktype: libc::SOCK_RAW,
+            protocol,
+        });
+    } else {
+        return Err(libc::EAI_SOCKTYPE);
     }
 
     Ok(profiles)
@@ -1769,54 +1760,44 @@ fn lookup_service_profiles(
 ) -> Result<Option<Profiles>, c_int> {
     use frankenlibc_core::nss::{Answer, Database};
     // Invalid transport combinations fail even when no service record exists.
-    let candidates = profiles_for_port(0, hints, true)?;
+    let (socktype, protocol) = hints.map_or((0, 0), |h| (h.ai_socktype, h.ai_protocol));
+    let candidates = if socktype == 0 && protocol == 0 {
+        &SERVICE_TRANSPORTS[..]
+    } else if let Some(transport) = select_transport(socktype, protocol) {
+        std::slice::from_ref(transport)
+    } else {
+        return Err(if socktype == 0 || socktype == libc::SOCK_RAW {
+            libc::EAI_SERVICE
+        } else {
+            libc::EAI_SOCKTYPE
+        });
+    };
     let sources = crate::nss_module::services(Database::Services);
     let mut profiles = Profiles::new();
     if service_sources_are_files(&sources) {
-        // Resolve the first matching record independently for each requested
-        // transport, in GNU's TCP-before-UDP order. Scanning every matching
-        // record yielded duplicate ports and could overflow Profiles when a
-        // name appeared more than three times. Both lookups borrow one cached
-        // snapshot and retain the indexed, allocation-free steady-state path.
+        // Each transport takes its first matching record in a single snapshot.
         let _ = with_services_backend_snapshot(|content, generation| {
             with_service_lookup_cache(|cache| {
-                for candidate in &*candidates {
-                    let protocol: &[u8] = match candidate.protocol {
-                        libc::IPPROTO_TCP => b"tcp",
-                        libc::IPPROTO_UDP => b"udp",
-                        _ => continue,
-                    };
+                for candidate in candidates {
                     if let Some(entry) =
-                        cache.lookup_by_name(generation, content, service, Some(protocol))
+                        cache.lookup_by_name(generation, content, service, Some(candidate.name))
                     {
-                        profiles.push(AddrinfoProfile {
-                            port: entry.port,
-                            ..*candidate
-                        });
+                        profiles.push(candidate.profile(entry.port));
                     }
                 }
             })
         });
         // As before, a failed files read yields "no such service".
     } else {
-        // GNU resolves each transport separately: TCP can come from an early
-        // source while UDP falls through to a later one. Numeric services and
+        // Resolve each transport separately through the configured NSS sources. Numeric services and
         // AI_NUMERICSERV have already returned before entering this function.
-        for candidate in &*candidates {
-            let protocol: &[u8] = match candidate.protocol {
-                libc::IPPROTO_TCP => b"tcp",
-                libc::IPPROTO_UDP => b"udp",
-                _ => continue,
-            };
+        for candidate in candidates {
             if let Answer::Found(entry) = service_lookup(
                 &sources,
                 crate::nss_module::ServiceKey::Name(service),
-                Some(protocol),
+                Some(candidate.name),
             ) {
-                profiles.push(AddrinfoProfile {
-                    port: entry.port,
-                    ..*candidate
-                });
+                profiles.push(candidate.profile(entry.port));
             }
         }
     }
@@ -1827,7 +1808,7 @@ fn resolve_addrinfo_profiles(
     service: Option<&CStr>,
     hints: Option<&libc::addrinfo>,
 ) -> Result<Profiles, c_int> {
-    let Some(service) = service else {
+    let Some(service) = service.filter(|s| !s.is_empty()) else {
         return profiles_for_port(0, hints, false);
     };
 
