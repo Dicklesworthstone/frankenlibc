@@ -4001,21 +4001,10 @@ pub unsafe extern "C" fn getaddrinfo(
         None
     };
     let node_cstr = encoded_node.as_deref().or(node_cstr);
-    let host_text = match node_cstr.map(CStr::to_str).transpose() {
-        Ok(text) => text,
-        Err(_) => {
-            // A supplied but unrepresentable host is not a NULL node. Never
-            // turn it into wildcard/loopback success, in either runtime mode.
-            record_resolver_stage_outcome(
-                &ordering,
-                aligned,
-                recent_page,
-                Some(stage_index(&ordering, CheckStage::Bounds)),
-            );
-            runtime_policy::observe(ApiFamily::Resolver, decision.profile, 25, true);
-            return libc::EAI_NONAME;
-        }
-    };
+    // NSS keys and interface names are C byte strings. AI_IDN above is the
+    // explicit locale conversion; other names must reach their provider even
+    // when their bytes do not form UTF-8. Keep Some(empty) distinct from NULL.
+    let host_bytes = node_cstr.map(CStr::to_bytes);
     let canonname = if (flags & libc::AI_CANONNAME) != 0 {
         node_cstr
     } else {
@@ -4024,25 +4013,24 @@ pub unsafe extern "C" fn getaddrinfo(
 
     let mut nodes = Vec::new();
 
-    match host_text {
-        Some(text) => {
-            let numeric =
-                match address_policy.numeric(text, |zone| interface_index(zone.as_bytes())) {
-                    Ok(address) => address,
-                    Err(error) => {
-                        record_resolver_stage_outcome(
-                            &ordering,
-                            aligned,
-                            recent_page,
-                            Some(stage_index(&ordering, CheckStage::Bounds)),
-                        );
-                        runtime_policy::observe(ApiFamily::Resolver, decision.profile, 25, true);
-                        return match error {
-                            NumericError::AddressFamily => EAI_ADDRFAMILY,
-                            NumericError::InvalidScope => libc::EAI_NONAME,
-                        };
-                    }
-                };
+    match host_bytes {
+        Some(name) => {
+            let numeric = match address_policy.numeric_bytes(name, interface_index) {
+                Ok(address) => address,
+                Err(error) => {
+                    record_resolver_stage_outcome(
+                        &ordering,
+                        aligned,
+                        recent_page,
+                        Some(stage_index(&ordering, CheckStage::Bounds)),
+                    );
+                    runtime_policy::observe(ApiFamily::Resolver, decision.profile, 25, true);
+                    return match error {
+                        NumericError::AddressFamily => EAI_ADDRFAMILY,
+                        NumericError::InvalidScope => libc::EAI_NONAME,
+                    };
+                }
+            };
             if let Some(address) = numeric {
                 push_addrinfo_address_nodes(
                     &mut nodes,
@@ -4086,13 +4074,7 @@ pub unsafe extern "C" fn getaddrinfo(
                 let files_lookup = || -> BackendResult<HostAnswer, c_int> {
                     let multi = crate::unistd_abi::nss_files_hosts_multi();
                     let snapshot = with_hosts_backend_snapshot(|content, _generation| {
-                        files_addrinfo_addresses(
-                            content,
-                            text.as_bytes(),
-                            address_family,
-                            flags,
-                            multi,
-                        )
+                        files_addrinfo_addresses(content, name, address_family, flags, multi)
                     });
                     match snapshot {
                         Ok((addresses, _)) if addresses.is_empty() => {
@@ -4108,11 +4090,7 @@ pub unsafe extern "C" fn getaddrinfo(
                     // A missing name or an unavailable DNS server is a defined
                     // lookup failure, not memory corruption. Even hardened mode
                     // must not redirect it to localhost.
-                    match dns_backend_result(native_dns_resolve(
-                        text.as_bytes(),
-                        address_policy,
-                        None,
-                    )) {
+                    match dns_backend_result(native_dns_resolve(name, address_policy, None)) {
                         BackendResult::Success((resolution, _))
                             if resolution.ipv4.is_empty() && resolution.ipv6.is_empty() =>
                         {
@@ -4138,7 +4116,7 @@ pub unsafe extern "C" fn getaddrinfo(
                     Backend::Files => files_lookup(),
                     Backend::Dns => dns_lookup(),
                     Backend::Module(service) => observe_module_hosts_result(
-                        module_addrinfo_lookup(service, text.as_bytes(), family, flags)
+                        module_addrinfo_lookup(service, name, family, flags)
                             .map(HostAnswer::Module),
                     ),
                 });
@@ -4164,10 +4142,7 @@ pub unsafe extern "C" fn getaddrinfo(
                                 .map(|(address, _)| address)
                                 .collect();
                             address_policy.select_in_place(&mut plain);
-                            plain
-                                .into_iter()
-                                .map(|address| (address, 0))
-                                .collect()
+                            plain.into_iter().map(|address| (address, 0)).collect()
                         };
                         let name = addrinfo_canonical_name(name.as_deref().or(canonname), flags);
                         for (address, scope_id) in addresses {

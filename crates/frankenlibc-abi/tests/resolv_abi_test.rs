@@ -2034,6 +2034,136 @@ fn getaddrinfo_hosts_backend_ai_canonname_returns_canonical_hostname() {
 }
 
 #[test]
+fn getaddrinfo_preserves_non_utf8_hosts_keys_and_canonical_names() {
+    if run_native_resolver_test_in_child(
+        "getaddrinfo_preserves_non_utf8_hosts_keys_and_canonical_names",
+    ) {
+        return;
+    }
+    // This exact child owns its NSS policy. No missing-key case can reach DNS
+    // or a machine-specific provider. GNU was checked with the same byte rows
+    // bind-mounted over /etc/hosts in a private mount namespace.
+    assert_eq!(
+        unsafe {
+            frankenlibc_abi::glibc_internal_abi::__nss_configure_lookup(
+                c"hosts".as_ptr(),
+                c"files".as_ptr(),
+            )
+        },
+        0
+    );
+    // Locale conversion is opt-in: a raw matching row must not rescue an
+    // AI_IDN encoding error in the C locale.
+    assert!(
+        !unsafe { frankenlibc_abi::locale_abi::setlocale(libc::LC_CTYPE, c"C".as_ptr()) }.is_null()
+    );
+    let hosts = b"192.0.2.55 caf\xe9 alias\xff \x82\xa0host\n\
+                  2001:db8::55 caf\xe9 alias\xff \x82\xa0host\n";
+    with_resolver_backends(Some(hosts), None, |_| {
+        for family in [libc::AF_INET, libc::AF_INET6, libc::AF_UNSPEC] {
+            for key in [b"caf\xe9".as_slice(), b"ALIAS\xff", b"\x82\xa0host"] {
+                let key = CString::new(key).unwrap();
+                let mut hints: libc::addrinfo = unsafe { mem::zeroed() };
+                hints.ai_family = family;
+                hints.ai_socktype = libc::SOCK_STREAM;
+                hints.ai_flags = libc::AI_CANONNAME;
+                let mut result = ptr::null_mut();
+                // SAFETY: the name and hints are live; the returned list is
+                // inspected and freed before any fixture storage is released.
+                let status = unsafe {
+                    resolv_abi::getaddrinfo(key.as_ptr(), c"80".as_ptr(), &hints, &mut result)
+                };
+                assert_eq!(status, 0, "{family}: {key:?}");
+                assert!(!result.is_null());
+                let mut cursor = result;
+                let mut addresses = Vec::new();
+                while !cursor.is_null() {
+                    let ai = unsafe { &*cursor };
+                    assert_eq!(ai.ai_socktype, libc::SOCK_STREAM);
+                    assert_eq!(ai.ai_protocol, libc::IPPROTO_TCP);
+                    if ai.ai_family == libc::AF_INET {
+                        let address = unsafe { &*ai.ai_addr.cast::<libc::sockaddr_in>() };
+                        assert_eq!(address.sin_addr.s_addr.to_ne_bytes(), [192, 0, 2, 55]);
+                        assert_eq!(u16::from_be(address.sin_port), 80);
+                    } else {
+                        assert_eq!(ai.ai_family, libc::AF_INET6);
+                        let address = unsafe { &*ai.ai_addr.cast::<libc::sockaddr_in6>() };
+                        assert_eq!(
+                            address.sin6_addr.s6_addr,
+                            "2001:db8::55"
+                                .parse::<std::net::Ipv6Addr>()
+                                .unwrap()
+                                .octets()
+                        );
+                        assert_eq!(u16::from_be(address.sin6_port), 80);
+                    }
+                    addresses.push(ai.ai_family);
+                    cursor = ai.ai_next;
+                }
+                addresses.sort_unstable();
+                assert_eq!(
+                    addresses,
+                    if family == libc::AF_UNSPEC {
+                        vec![libc::AF_INET, libc::AF_INET6]
+                    } else {
+                        vec![family]
+                    }
+                );
+                let names = unsafe { collect_addrinfo_canonname(result) };
+                assert_eq!(names[0].as_deref(), Some(b"caf\xe9".as_slice()));
+                assert!(names[1..].iter().all(Option::is_none));
+                unsafe { resolv_abi::freeaddrinfo(result) };
+
+                hints.ai_flags = libc::AI_CANONNAME | 0x80; // AI_CANONIDN only
+                assert_eq!(
+                    unsafe {
+                        resolv_abi::getaddrinfo(key.as_ptr(), c"80".as_ptr(), &hints, &mut result)
+                    },
+                    0
+                );
+                assert_eq!(
+                    unsafe { CStr::from_ptr((*result).ai_canonname).to_bytes() },
+                    b"caf\xe9"
+                );
+                unsafe { resolv_abi::freeaddrinfo(result) };
+
+                hints.ai_flags = libc::AI_CANONNAME | 0x40; // AI_IDN
+                assert_eq!(
+                    unsafe {
+                        resolv_abi::getaddrinfo(key.as_ptr(), c"80".as_ptr(), &hints, &mut result)
+                    },
+                    -105 // EAI_IDN_ENCODE
+                );
+                assert!(result.is_null());
+
+                hints.ai_flags = libc::AI_CANONNAME | libc::AI_NUMERICHOST;
+                assert_eq!(
+                    unsafe {
+                        resolv_abi::getaddrinfo(key.as_ptr(), c"80".as_ptr(), &hints, &mut result)
+                    },
+                    libc::EAI_NONAME
+                );
+                assert!(result.is_null());
+            }
+            for missing in [b"absent\xff".as_slice(), b""] {
+                let key = CString::new(missing).unwrap();
+                let mut hints: libc::addrinfo = unsafe { mem::zeroed() };
+                hints.ai_family = family;
+                hints.ai_socktype = libc::SOCK_STREAM;
+                let mut result = ptr::null_mut();
+                assert_eq!(
+                    unsafe {
+                        resolv_abi::getaddrinfo(key.as_ptr(), c"80".as_ptr(), &hints, &mut result)
+                    },
+                    libc::EAI_NONAME
+                );
+                assert!(result.is_null(), "a supplied key must not become NULL");
+            }
+        }
+    });
+}
+
+#[test]
 fn hosts_multi_controls_public_addrinfo_and_hostent_views() {
     let hosts = b"127.0.0.8 first4 shared a4\n\
                   ::ffff:127.0.0.9 first6 shared a6\n\

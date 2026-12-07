@@ -65,10 +65,26 @@ impl AddressPolicy {
     where
         F: FnMut(&str) -> u32,
     {
+        self.numeric_bytes(text.as_bytes(), |zone| {
+            // A zone borrowed from a UTF-8 input remains UTF-8: '%' is ASCII.
+            core::str::from_utf8(zone).map_or(0, &mut interface_index)
+        })
+    }
+
+    /// Byte-oriented C host input. Only an address prefix is parsed as text;
+    /// a nonnumeric key and a named IPv6 zone retain their original bytes.
+    pub fn numeric_bytes<F>(
+        self,
+        text: &[u8],
+        mut interface_index: F,
+    ) -> Result<Option<NumericAddress>, NumericError>
+    where
+        F: FnMut(&[u8]) -> u32,
+    {
         // inet_aton accepts trailing whitespace; getaddrinfo must consume the
         // whole host. Reject embedded NULs as well for safe Rust callers.
-        if !text.bytes().any(|b| b == 0 || b.is_ascii_whitespace())
-            && let Some(octets) = crate::inet::parse_ipv4_bsd(text.as_bytes())
+        if !text.iter().any(|&b| b == 0 || b.is_ascii_whitespace())
+            && let Some(octets) = crate::inet::parse_ipv4_bsd(text)
         {
             let v4 = Ipv4Addr::from(octets);
             let address = match self.family {
@@ -81,11 +97,14 @@ impl AddressPolicy {
                 scope_id: 0,
             }));
         }
-        let (host, zone) = match text.split_once('%') {
-            Some((host, zone)) => (host, Some(zone)),
+        let (host, zone) = match text.iter().position(|&byte| byte == b'%') {
+            Some(split) => (&text[..split], Some(&text[split + 1..])),
             None => (text, None),
         };
-        let Ok(v6) = host.parse::<Ipv6Addr>() else {
+        let Some(v6) = core::str::from_utf8(host)
+            .ok()
+            .and_then(|host| host.parse::<Ipv6Addr>().ok())
+        else {
             return Ok(None);
         };
         // glibc diagnoses a genuine family mismatch before the zone suffix.
@@ -97,7 +116,7 @@ impl AddressPolicy {
         let scope_id = match zone {
             None => 0,
             Some(zone) => {
-                if zone.is_empty() || zone.as_bytes().contains(&0) {
+                if zone.is_empty() || zone.contains(&0) {
                     return Err(NumericError::InvalidScope);
                 }
                 let octets = v6.octets();
@@ -113,11 +132,14 @@ impl AddressPolicy {
                 } else {
                     // Strict decimal: no signs, whitespace, base prefixes, or
                     // overflowing conversion from an unsigned long to u32.
-                    if !zone.bytes().all(|b| b.is_ascii_digit()) {
+                    if !zone.iter().all(u8::is_ascii_digit) {
                         return Err(NumericError::InvalidScope);
                     }
-                    zone.parse::<u32>()
-                        .map_err(|_| NumericError::InvalidScope)?
+                    zone.iter()
+                        .try_fold(0u32, |value, &digit| {
+                            value.checked_mul(10)?.checked_add(u32::from(digit - b'0'))
+                        })
+                        .ok_or(NumericError::InvalidScope)?
                 }
             }
         };
@@ -1068,6 +1090,53 @@ mod tests {
                 Err(NumericError::InvalidScope),
                 "{zone:?}"
             );
+        }
+    }
+
+    #[test]
+    fn numeric_bytes_preserves_raw_interface_names_and_family_errors() {
+        let p = policy(Family::Inet6, false, false);
+        for prefix in [b"fe80::1%".as_slice(), b"ff01::1%", b"ff02::1%"] {
+            let mut name = prefix.to_vec();
+            name.extend_from_slice(b"eth\xff");
+            let address = p
+                .numeric_bytes(&name, |zone| {
+                    assert_eq!(zone, b"eth\xff");
+                    17
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(address.scope_id, 17);
+        }
+        assert_eq!(
+            policy(Family::Inet, false, false)
+                .numeric_bytes(b"fe80::1%eth\xff", |_| panic!("family first")),
+            Err(NumericError::AddressFamily)
+        );
+        for name in [b"2001:db8::1%eth\xff".as_slice(), b"fe80::1%eth\xff\0"] {
+            assert_eq!(
+                p.numeric_bytes(name, |_| panic!("invalid named zone")),
+                Err(NumericError::InvalidScope)
+            );
+        }
+        assert_eq!(
+            p.numeric_bytes(b"fe80::1%eth\xff", |_| 0),
+            Err(NumericError::InvalidScope)
+        );
+    }
+
+    #[test]
+    fn numeric_bytes_leaves_non_utf8_nss_keys_untouched() {
+        for family in [Family::Unspecified, Family::Inet, Family::Inet6] {
+            let p = policy(family, true, true);
+            for byte in 128..=255 {
+                let name = [b'h', byte, b'.', b'x'];
+                assert_eq!(
+                    p.numeric_bytes(&name, |_| panic!("not an address")),
+                    Ok(None),
+                    "{name:?}"
+                );
+            }
         }
     }
 
