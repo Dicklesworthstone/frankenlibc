@@ -41,8 +41,8 @@ const INLINE_FRAME_REGISTRATIONS: usize = 128;
 const MAX_BACKTRACE_FRAMES: usize = 64;
 const MAX_UNWIND_FRAMES: usize = 4096;
 const MAX_STACK_SCAN_BYTES: usize = 8 * 1024 * 1024;
-const MAX_REGISTERED_EH_FRAME_BYTES: usize = 2 * 1024 * 1024;
-const MAX_REGISTERED_EH_FRAME_RECORDS: usize = 16 * 1024;
+const MAX_REGISTERED_EH_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REGISTERED_EH_FRAME_RECORDS: usize = 256 * 1024;
 const MAX_LOADED_OBJECT_PHDRS: usize = 256;
 const PT_LOAD: u32 = 1;
 const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
@@ -1295,7 +1295,7 @@ pub unsafe extern "C" fn __deregister_frame_info(fde: *mut c_void) -> *mut c_voi
 
 #[cfg(all(
     target_os = "linux",
-    target_arch = "x86_64",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
     not(debug_assertions),
     not(test),
     feature = "owned-unwind-stub"

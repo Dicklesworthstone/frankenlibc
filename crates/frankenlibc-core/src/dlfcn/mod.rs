@@ -54,6 +54,16 @@ pub const ERR_NOT_FOUND: &[u8] = b"shared object not found\0";
 pub const ERR_SYMBOL_NOT_FOUND: &[u8] = b"undefined symbol\0";
 pub const ERR_INVALID_HANDLE: &[u8] = b"invalid handle\0";
 pub const ERR_OPERATION_UNAVAILABLE: &[u8] = b"operation unavailable in native dlfcn path\0";
+pub const ERR_INVALID_ELF: &[u8] = b"invalid ELF shared object\0";
+pub const ERR_NOOPEN_OR_PIE: &[u8] = b"shared object cannot be dlopen()ed (DF_1_NOOPEN or PIE)\0";
+pub const ERR_UNSUPPORTED_TLS: &[u8] = b"unsupported TLS segment or relocation in shared object\0";
+pub const ERR_MISSING_DEPENDENCY: &[u8] = b"cannot open needed shared object dependency\0";
+pub const ERR_VERSION_MISMATCH: &[u8] = b"required symbol version not found\0";
+pub const ERR_RELOCATION_FAILED: &[u8] = b"undefined symbol or relocation failure\0";
+pub const ERR_TLS_RELOCATION_FAILED: &[u8] = b"undefined TLS symbol or TLS relocation failure\0";
+pub const ERR_INIT_FAILED: &[u8] = b"shared object initialization failed\0";
+pub const ERR_LOADER_BUSY: &[u8] =
+    b"dynamic loader re-entry rejected during IFUNC or process exit\0";
 
 #[cfg(test)]
 mod tests {

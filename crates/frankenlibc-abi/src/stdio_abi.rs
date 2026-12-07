@@ -6594,7 +6594,18 @@ pub(crate) unsafe fn file_close_it(stream: *mut c_void, caller: usize) -> c_int 
     #[cfg(not(feature = "standalone"))]
     if may_delegate_to_host(stream, id) {
         type CloseIt = unsafe extern "C-unwind" fn(*mut c_void) -> c_int;
-        if let Some(raw) = crate::host_resolve::resolve_host_symbol_raw("_IO_file_close_it") {
+        static HOST_FILE_CLOSE_IT: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let mut raw = HOST_FILE_CLOSE_IT.load(std::sync::atomic::Ordering::Acquire);
+        if raw == 0
+            && let Some(resolved) =
+                crate::host_resolve::resolve_host_symbol_raw("_IO_file_close_it")
+            && resolved != 0
+        {
+            HOST_FILE_CLOSE_IT.store(resolved, std::sync::atomic::Ordering::Release);
+            raw = resolved;
+        }
+        if raw != 0 {
             let close_it = unsafe { std::mem::transmute::<usize, CloseIt>(raw) };
             return unsafe { close_it(stream) };
         }

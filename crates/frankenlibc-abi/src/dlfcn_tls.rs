@@ -12,7 +12,9 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::{Arc, Weak};
 
-use frankenlibc_core::elf::{Elf64Rela, Elf64Symbol, LoadedObject, ProgramType, RelocationType};
+#[cfg(not(target_arch = "aarch64"))]
+use frankenlibc_core::elf::RelocationType;
+use frankenlibc_core::elf::{Elf64Rela, Elf64Symbol, LoadedObject, ProgramType};
 
 use super::{NativeDso, OPERATIONS, Resolver, registry};
 
@@ -20,6 +22,30 @@ use super::{NativeDso, OPERATIONS, Resolver, registry};
 // recognition here until that engine has a TLS execution context of its own.
 #[cfg(target_arch = "x86_64")]
 const R_X86_64_TLSDESC: u32 = 36;
+#[cfg(target_arch = "aarch64")]
+const R_AARCH64_TLS_DTPMOD: u32 = 1028;
+#[cfg(target_arch = "aarch64")]
+const R_AARCH64_TLS_DTPREL: u32 = 1029;
+
+#[cfg(target_arch = "aarch64")]
+fn is_dtpmod(relocation: &Elf64Rela) -> bool {
+    relocation.reloc_type().to_u32() == R_AARCH64_TLS_DTPMOD
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn is_dtpmod(relocation: &Elf64Rela) -> bool {
+    matches!(relocation.reloc_type(), RelocationType::DtpMod64)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn is_dtpoff(relocation: &Elf64Rela) -> bool {
+    relocation.reloc_type().to_u32() == R_AARCH64_TLS_DTPREL
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn is_dtpoff(relocation: &Elf64Rela) -> bool {
+    matches!(relocation.reloc_type(), RelocationType::DtpOff64)
+}
 
 #[cfg(target_arch = "x86_64")]
 fn is_descriptor(relocation: &Elf64Rela) -> bool {
@@ -32,10 +58,7 @@ fn is_descriptor(_relocation: &Elf64Rela) -> bool {
 }
 
 pub(super) fn handles(relocation: &Elf64Rela) -> bool {
-    matches!(
-        relocation.reloc_type(),
-        RelocationType::DtpMod64 | RelocationType::DtpOff64
-    ) || is_descriptor(relocation)
+    is_dtpmod(relocation) || is_dtpoff(relocation) || is_descriptor(relocation)
 }
 
 fn load_contains(object: &LoadedObject, start: u64, size: u64) -> bool {
@@ -252,12 +275,21 @@ fn definition(dso: &NativeDso, resolver: &Resolver<'_>, index: usize) -> Option<
             super::versions::Lookup::Relocation { hidden } => Some(hidden),
             super::versions::Lookup::Public => None,
         };
-        if let Some((offset, limit)) = crate::dlfcn_abi::lookup_standalone_main_tls_symbol(
+        match crate::dlfcn_abi::lookup_standalone_main_tls_symbol(
             name.as_bytes(),
             version.map(str::as_bytes),
             relocation_hidden,
         ) {
-            return Some(Definition::StartupMainTls { offset, limit });
+            crate::dlfcn_abi::MainTlsLookup::Found { offset, limit } => {
+                return Some(Definition::StartupMainTls { offset, limit });
+            }
+            crate::dlfcn_abi::MainTlsLookup::NonTlsConflict => {
+                // Match `lookup_tls_in_providers`: a non-TLS or malformed
+                // definition in the main executable is a fatal type mismatch,
+                // never silently skipped to bind against a later DSO.
+                return None;
+            }
+            crate::dlfcn_abi::MainTlsLookup::NotFound => {}
         }
     }
     if let Some(found) = lookup_tls_in_providers(
@@ -340,10 +372,12 @@ pub(super) fn relocate(dso: &NativeDso, memory: &mut [u8], resolver: &Resolver<'
                 Definition::StartupMainTls { offset, limit } => (1, offset, limit, false),
                 Definition::UndefinedWeak => return None,
             };
-            let value = match relocation.reloc_type() {
-                RelocationType::DtpMod64 => provider as u64,
-                RelocationType::DtpOff64 => addend_offset(offset, limit, relocation.r_addend)?,
-                _ => return None,
+            let value = if is_dtpmod(relocation) {
+                provider as u64
+            } else if is_dtpoff(relocation) {
+                addend_offset(offset, limit, relocation.r_addend)?
+            } else {
+                return None;
             };
             memory
                 .get_mut(start..start.checked_add(8)?)?
@@ -581,11 +615,14 @@ unsafe extern "C" fn get_addr(index: *const TlsIndex) -> *mut c_void {
 /// Resolve only an owned loader module. Host module IDs share the same integer
 /// namespace and must never enter this path through an interposed public call.
 pub(super) fn module_address(module_id: usize, offset: usize) -> *mut c_void {
+    if module_id == 0 {
+        return std::ptr::null_mut();
+    }
     #[cfg(all(
         feature = "standalone",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    if module_id != 0 && module_id <= frankenlibc_core::pthread::thread::MAX_STATIC_TLS_MODULES {
+    if module_id <= frankenlibc_core::pthread::thread::MAX_STATIC_TLS_MODULES {
         let pair = [module_id, offset];
         // First consult an owned ELF interpreter's startup TLS resolver (covers
         // all startup modules 1..=64 under ld-frankenlibc).
@@ -622,9 +659,13 @@ pub(super) fn module_address(module_id: usize, offset: usize) -> *mut c_void {
 }
 
 pub(super) fn resolver_address(version: Option<&str>) -> Option<u64> {
-    // GLIBC_2.3 is the x86-64 __tls_get_addr symbol version. Keep this private;
-    // interposing it on the host would interpret unrelated host module IDs.
-    if version.is_some_and(|version| version != "GLIBC_2.3") {
+    // Keep this private; interposing it on the host would interpret unrelated
+    // host module IDs. Match glibc's arch-specific `__tls_get_addr` version.
+    #[cfg(target_arch = "aarch64")]
+    const TLS_GET_ADDR_VERSION: &str = "GLIBC_2.17";
+    #[cfg(not(target_arch = "aarch64"))]
+    const TLS_GET_ADDR_VERSION: &str = "GLIBC_2.3";
+    if version.is_some_and(|version| version != TLS_GET_ADDR_VERSION) {
         return None;
     }
     Some(get_addr as *const () as usize as u64)

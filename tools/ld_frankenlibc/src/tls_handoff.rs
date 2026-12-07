@@ -137,12 +137,7 @@ pub(super) unsafe fn install_resolver(base: usize, headers: &[super::Elf64Phdr])
             }
             let cell = unsafe { &*(slot as *const AtomicUsize) };
             // A valid v1 cell starts at zero and carries no dynamic relocations.
-            let _ = cell.compare_exchange(
-                0,
-                function,
-                Ordering::Release,
-                Ordering::Relaxed,
-            );
+            let _ = cell.compare_exchange(0, function, Ordering::Release, Ordering::Relaxed);
         }
     }
 }

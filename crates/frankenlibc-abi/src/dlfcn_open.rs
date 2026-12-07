@@ -14,10 +14,10 @@ use super::super as abi;
 #[cfg(not(feature = "standalone"))]
 use super::RootParseOutcome;
 use super::{
-    NativeReopen, OPERATIONS, PreparedDso, ResidentPin, SearchContext, SearchPaths, absolute_path,
-    dlfcn_core, ifunc, initialize, lifecycle, lookup, native_dso_id_from_handle, open_file,
-    prepare_file, prepare_group, process_exit, publish_group, registry, reopen,
-    reopen_native_soname,
+    NativeLoadError, NativeReopen, OPERATIONS, PreparedDso, ResidentPin, SearchContext,
+    SearchPaths, absolute_path, dlfcn_core, ifunc, initialize, lifecycle, lookup,
+    native_dso_id_from_handle, open_file, prepare_file, prepare_group, process_exit, publish_group,
+    registry, reopen, reopen_native_soname,
 };
 use crate::runtime_policy;
 
@@ -133,7 +133,7 @@ unsafe fn dispatch(
     // Pending IFUNC code is not yet in the registry. Reject before caller
     // classification rather than forwarding its unknown PC into host dlopen.
     if ifunc::active() || process_exit::unloading() {
-        abi::set_dlerror(dlfcn_core::ERR_NOT_FOUND);
+        abi::set_dlerror(dlfcn_core::ERR_LOADER_BUSY);
         return std::ptr::null_mut();
     }
     let snapshot = {
@@ -200,17 +200,17 @@ unsafe fn dispatch(
     let (_, decision) = runtime_policy::decide(ApiFamily::Loader, name as usize, 0, false, true, 0);
     let mut declined = None;
     let result = if matches!(decision.action, MembraneAction::Deny) {
-        None
+        Err(NativeLoadError::NotFound)
     } else {
         load(name_bytes, flags, Some(&metadata), &mut declined)
     };
     let result = match result {
-        Some(handle) => {
+        Ok(handle) => {
             abi::clear_dlerror();
             handle
         }
-        None => {
-            abi::set_dlerror(dlfcn_core::ERR_NOT_FOUND);
+        Err(err) => {
+            abi::set_dlerror(err.as_dlerror());
             // Preserve the interpose policy for a selected host-coupled file.
             // Never repeat native relocation/IFUNC execution or ask the host
             // to reinterpret a bare name relative to this Rust wrapper.
@@ -290,16 +290,19 @@ impl Declined {
 /// Shared native loading path for public and caller-relative entry points.
 /// `declined` is populated only for a previously unowned, selected pathname;
 /// resident reopen rejection never permits a second host-owned copy. Only the
-/// private caller path returns Some(NULL), for an error-free NOLOAD absence.
+/// private caller path returns Ok(NULL), for an error-free NOLOAD absence.
 pub(super) fn load(
     name: &[u8],
     flags: c_int,
     caller: Option<&Metadata>,
     declined: &mut Option<Declined>,
-) -> Option<*mut c_void> {
+) -> Result<*mut c_void, NativeLoadError> {
     *declined = None;
-    if ifunc::active() || process_exit::unloading() || name.is_empty() || name.contains(&0) {
-        return None;
+    if ifunc::active() || process_exit::unloading() {
+        return Err(NativeLoadError::LoaderBusy);
+    }
+    if name.is_empty() || name.contains(&0) {
+        return Err(NativeLoadError::NotFound);
     }
     // Capture at load entry, before relocation resolvers can run user code.
     // GNU passes this same envp through the whole constructor group even if
@@ -307,8 +310,8 @@ pub(super) fn load(
     let arguments = lifecycle::InitArguments::current();
     if !name.contains(&b'/') {
         match reopen_native_soname(name, flags) {
-            NativeReopen::Opened(handle) => return Some(handle),
-            NativeReopen::Rejected => return None,
+            NativeReopen::Opened(handle) => return Ok(handle),
+            NativeReopen::Rejected => return Err(NativeLoadError::LoaderBusy),
             NativeReopen::Missing => {}
         }
     }
@@ -316,40 +319,52 @@ pub(super) fn load(
     let candidates = if let Some(caller) = caller {
         caller
             .search
-            .candidates(name, &caller.origin, &caller.inherited, &context)?
+            .candidates(name, &caller.origin, &caller.inherited, &context)
+            .ok_or(NativeLoadError::NotFound)?
     } else {
         let origin = if SearchPaths::requires_origin(name) {
-            let executable = std::fs::read_link("/proc/self/exe").ok()?;
-            Some(executable.parent()?.to_owned())
+            let executable =
+                std::fs::read_link("/proc/self/exe").map_err(|_| NativeLoadError::NotFound)?;
+            Some(
+                executable
+                    .parent()
+                    .ok_or(NativeLoadError::NotFound)?
+                    .to_owned(),
+            )
         } else {
             None
         };
-        SearchPaths::default().candidates(
-            name,
-            origin.as_deref().unwrap_or(Path::new("/")),
-            &[],
-            &context,
-        )?
+        SearchPaths::default()
+            .candidates(
+                name,
+                origin.as_deref().unwrap_or(Path::new("/")),
+                &[],
+                &context,
+            )
+            .ok_or(NativeLoadError::NotFound)?
     };
-    let (path, file, device, inode) = candidates.into_iter().find_map(|candidate| {
-        let path = absolute_path(&candidate)?;
-        open_file(&path).map(|(file, device, inode)| (path, file, device, inode))
-    })?;
+    let (path, file, device, inode) = candidates
+        .into_iter()
+        .find_map(|candidate| {
+            let path = absolute_path(&candidate)?;
+            open_file(&path).map(|(file, device, inode)| (path, file, device, inode))
+        })
+        .ok_or(NativeLoadError::NotFound)?;
     {
         let _operation = OPERATIONS.lock();
         if process_exit::unloading() {
-            return None;
+            return Err(NativeLoadError::LoaderBusy);
         }
-        let mut dsos = registry().lock().ok()?;
+        let mut dsos = registry().lock().map_err(|_| NativeLoadError::LoaderBusy)?;
         if let Some(index) = dsos
             .iter()
             .position(|dso| dso.device == device && dso.inode == inode)
         {
-            let handle = reopen(&mut dsos, index, flags)?;
+            let handle = reopen(&mut dsos, index, flags).ok_or(NativeLoadError::LoaderBusy)?;
             let id = dsos[index].id;
             drop(dsos);
-            initialize(id, &arguments)?;
-            return Some(handle);
+            initialize(id, &arguments).ok_or(NativeLoadError::InitFailed)?;
+            return Ok(handle);
         }
     }
     #[cfg(not(feature = "standalone"))]
@@ -362,7 +377,7 @@ pub(super) fn load(
         });
     }
     if caller.is_none() && flags & dlfcn_core::RTLD_NOLOAD != 0 {
-        return None;
+        return Err(NativeLoadError::NotFound);
     }
     let root = prepare_file(
         file,
@@ -382,10 +397,10 @@ pub(super) fn load(
             if let Some(declined) = declined.as_mut() {
                 declined.parsed = RootParseOutcome::Parsed(root.object);
             }
-            return None;
+            return Err(NativeLoadError::NotFound);
         }
         *declined = None;
-        return Some(std::ptr::null_mut());
+        return Ok(std::ptr::null_mut());
     }
     // dlopen creates an independent load group. Caller RPATH locates its root
     // but must NOT leak into that new root's transitive dependency search.
@@ -403,14 +418,14 @@ pub(super) fn load(
         if let Some(declined) = declined.as_mut() {
             declined.parsed = RootParseOutcome::Parsed(group.swap_remove(0).object);
         }
-        return None;
+        return Err(NativeLoadError::LoaderBusy);
     }
     if process_exit::install().is_none() {
         #[cfg(not(feature = "standalone"))]
         if let Some(declined) = declined.as_mut() {
             declined.parsed = RootParseOutcome::Parsed(group.swap_remove(0).object);
         }
-        return None;
+        return Err(NativeLoadError::LoaderBusy);
     }
     {
         let Ok(dsos) = registry().lock() else {
@@ -418,7 +433,7 @@ pub(super) fn load(
             if let Some(declined) = declined.as_mut() {
                 declined.parsed = RootParseOutcome::Parsed(group.swap_remove(0).object);
             }
-            return None;
+            return Err(NativeLoadError::LoaderBusy);
         };
         if dsos
             .iter()
@@ -429,16 +444,20 @@ pub(super) fn load(
             *declined = None;
         }
     }
-    let Some(result) = publish_group(&group, flags) else {
-        #[cfg(not(feature = "standalone"))]
-        if let Some(declined) = declined.as_mut() {
-            declined.parsed = RootParseOutcome::Parsed(group.swap_remove(0).object);
+    let result = match publish_group(&group, flags) {
+        Ok(result) => result,
+        Err(err) => {
+            #[cfg(not(feature = "standalone"))]
+            if let Some(declined) = declined.as_mut() {
+                declined.parsed = RootParseOutcome::Parsed(group.swap_remove(0).object);
+            }
+            return Err(err);
         }
-        return None;
     };
     // Publication has selected the sole native owner. Any later failure must
     // not be rescued by publishing a second copy through the host loader.
     *declined = None;
-    initialize(native_dso_id_from_handle(result)?, &arguments)?;
-    Some(result)
+    let id = native_dso_id_from_handle(result).ok_or(NativeLoadError::InitFailed)?;
+    initialize(id, &arguments).ok_or(NativeLoadError::InitFailed)?;
+    Ok(result)
 }

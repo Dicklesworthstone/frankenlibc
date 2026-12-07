@@ -32045,6 +32045,19 @@ pub unsafe extern "C-unwind" fn obstack_vprintf(
     if len < 0 || result_ptr.is_null() {
         return -1;
     }
+    // RELEASE THROUGH THE ALLOCATOR THAT PRODUCED IT (`vasprintf` allocates via
+    // exported `malloc`). An RAII guard guarantees `result_ptr` is freed on all
+    // early returns AND if `_obstack_newchunk` unwinds via `C-unwind`.
+    struct FreeResultGuard(*mut c_char);
+    impl Drop for FreeResultGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `vasprintf` via exported `malloc`.
+                unsafe { crate::malloc_abi::free(self.0.cast::<c_void>()) };
+            }
+        }
+    }
+    let _result_guard = FreeResultGuard(result_ptr);
     let data_len = len as usize;
     // Grow the obstack with the formatted data.
     // The obstack's object_base..next_free is the current object.
@@ -32066,13 +32079,11 @@ pub unsafe extern "C-unwind" fn obstack_vprintf(
     }
     let h = obstack as *mut ObstackView;
     if unsafe { (*h).next_free.is_null() } {
-        unsafe { crate::malloc_abi::free(result_ptr as *mut c_void) };
         return -1;
     }
     let avail = unsafe { ((*h).chunk_limit as usize).saturating_sub((*h).next_free as usize) };
     if data_len > avail {
         let Ok(need) = c_int::try_from(data_len) else {
-            unsafe { crate::malloc_abi::free(result_ptr as *mut c_void) };
             return -1;
         };
         unsafe {
@@ -32082,7 +32093,6 @@ pub unsafe extern "C-unwind" fn obstack_vprintf(
         let post_avail =
             unsafe { ((*h).chunk_limit as usize).saturating_sub((*h).next_free as usize) };
         if unsafe { (*h).flags & 4 != 0 || (*h).next_free.is_null() || post_avail < data_len } {
-            unsafe { crate::malloc_abi::free(result_ptr as *mut c_void) };
             return -1;
         }
     }
@@ -32091,15 +32101,6 @@ pub unsafe extern "C-unwind" fn obstack_vprintf(
             std::ptr::copy_nonoverlapping(result_ptr as *const u8, (*h).next_free, data_len);
             (*h).next_free = (*h).next_free.add(data_len);
         }
-        // RELEASE THROUGH THE ALLOCATOR THAT PRODUCED IT. `vasprintf` allocates
-        // through the exported `malloc`, i.e. fl's segment heap, so the matching
-        // release is the exported `free`. `raw_free` deliberately pairs with
-        // `raw_alloc`'s HOST allocation path and calls the host free directly, so
-        // handing it a segment pointer gives glibc a chunk header it never wrote:
-        // "free(): invalid size", aborting whichever process called
-        // obstack_printf (measured on the obstack gates in
-        // glibc_internal_abi_test, bd-reality-202609-lx578q.7).
-        crate::malloc_abi::free(result_ptr as *mut c_void);
     }
     len
 }

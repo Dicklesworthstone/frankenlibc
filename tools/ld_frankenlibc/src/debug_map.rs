@@ -98,7 +98,10 @@ pub(super) unsafe fn begin(main: &LoadedObj, at_base: usize) {
     // A linker can intentionally make .dynamic read-only. Only patch a slot
     // in a writable PT_DYNAMIC that is actually backed by a writable PT_LOAD.
     let phdrs = core::slice::from_raw_parts(main.phdr, main.phnum);
-    if let Some(ph) = phdrs.iter().find(|ph| ph.p_type == PT_DYNAMIC && ph.p_flags & PF_W != 0) {
+    if let Some(ph) = phdrs
+        .iter()
+        .find(|ph| ph.p_type == PT_DYNAMIC && ph.p_flags & PF_W != 0)
+    {
         let count = ph.p_memsz as usize / core::mem::size_of::<Elf64Dyn>();
         for i in 0..count {
             let entry = main.dyn_ptr.add(i);
@@ -107,10 +110,14 @@ pub(super) unsafe fn begin(main: &LoadedObj, at_base: usize) {
             }
             if (*entry).d_tag == DT_DEBUG {
                 let slot_offset = entry as usize - main.base;
-                if phdrs.iter().any(|load| load.p_type == PT_LOAD && load.p_flags & PF_W != 0 &&
-                    slot_offset.checked_sub(load.p_vaddr as usize)
-                        .and_then(|off| off.checked_add(core::mem::size_of::<Elf64Dyn>()))
-                        .is_some_and(|end| end <= load.p_memsz as usize)) {
+                if phdrs.iter().any(|load| {
+                    load.p_type == PT_LOAD
+                        && load.p_flags & PF_W != 0
+                        && slot_offset
+                            .checked_sub(load.p_vaddr as usize)
+                            .and_then(|off| off.checked_add(core::mem::size_of::<Elf64Dyn>()))
+                            .is_some_and(|end| end <= load.p_memsz as usize)
+                }) {
                     (*entry.cast_mut()).d_val = debug as usize as u64;
                 }
                 break;
@@ -123,11 +130,22 @@ pub(super) unsafe fn begin(main: &LoadedObj, at_base: usize) {
 // Keep precisely the successful pathnames, including the terminators written
 // by SearchPath::open. The 128 KiB search arena can then be released.
 pub(super) unsafe fn retain_names(objects: &mut [LoadedObj], paths: &[SearchPath]) {
-    let size = paths[1..objects.len()].iter().filter(|p| p.len != 0).map(|p| p.len + 1).sum();
+    let size = paths[1..objects.len()]
+        .iter()
+        .filter(|p| p.len != 0)
+        .map(|p| p.len + 1)
+        .sum();
     if size == 0 {
         return;
     }
-    let storage = sys_mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let storage = sys_mmap(
+        0,
+        size,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0,
+    );
     if storage < 0 {
         fail(b"cannot retain loaded object names");
     }
@@ -145,14 +163,22 @@ pub(super) unsafe fn retain_names(objects: &mut [LoadedObj], paths: &[SearchPath
 // can exclude the headers from all loads, in which case keep a small read-only
 // file mapping instead of exposing a pointer into map_dso_from_fd's stack.
 pub(super) unsafe fn retained_phdrs(
-    fd: isize, base: usize, phoff: usize, phend: usize, headers: &[Elf64Phdr],
+    fd: isize,
+    base: usize,
+    phoff: usize,
+    phend: usize,
+    headers: &[Elf64Phdr],
 ) -> *const Elf64Phdr {
     for ph in headers {
         let offset = ph.p_offset as usize;
-        if ph.p_type == PT_LOAD && ph.p_flags & PF_R != 0 && phoff >= offset
+        if ph.p_type == PT_LOAD
+            && ph.p_flags & PF_R != 0
+            && phoff >= offset
             && phend - offset <= ph.p_filesz as usize
         {
-            return base.wrapping_add(ph.p_vaddr as usize).wrapping_add(phoff - offset) as *const _;
+            return base
+                .wrapping_add(ph.p_vaddr as usize)
+                .wrapping_add(phoff - offset) as *const _;
         }
     }
     let file = sys_mmap(0, phend, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -167,25 +193,61 @@ unsafe fn kernel_image(ehdr_addr: usize, name: *const u8) -> Option<StartupObjec
         return None;
     }
     let ehdr = &*(ehdr_addr as *const Elf64Ehdr);
-    if ehdr.e_ident[..4] != *b"\x7fELF" || ehdr.e_phentsize as usize != core::mem::size_of::<Elf64Phdr>() {
+    if ehdr.e_ident[..4] != *b"\x7fELF"
+        || ehdr.e_phentsize as usize != core::mem::size_of::<Elf64Phdr>()
+    {
         return None;
     }
     let phdr = (ehdr_addr + ehdr.e_phoff as usize) as *const Elf64Phdr;
     let phnum = ehdr.e_phnum as usize;
     let headers = core::slice::from_raw_parts(phdr, phnum);
-    let first = headers.iter().find(|ph| ph.p_type == PT_LOAD && ph.p_offset == 0)?;
+    let first = headers
+        .iter()
+        .find(|ph| ph.p_type == PT_LOAD && ph.p_offset == 0)?;
     let base = ehdr_addr.wrapping_sub(first.p_vaddr as usize);
     let dynamic = headers.iter().find(|ph| ph.p_type == PT_DYNAMIC)?;
     let ld = base.wrapping_add(dynamic.p_vaddr as usize) as *const Elf64Dyn;
     let name = if name.is_null() {
         // A Linux vDSO supplies its architecture-specific name in DT_SONAME.
-        let image = interpreter_scope(base, ld);
-        image.dynamic_string(image.soname_off).map_or(c"linux-vdso.so.1".as_ptr().cast(), |s| s.as_ptr())
-    } else { name };
-    Some(StartupObject { addr: base, name, ld, phdr, phnum, ..StartupObject::EMPTY })
+        // Read DT_STRTAB/DT_SONAME directly without parsing version tables or
+        // allocating a version index page for the kernel vDSO.
+        let mut strtab: *const u8 = core::ptr::null();
+        let mut soname_off: usize = usize::MAX;
+        let mut d = ld;
+        while (*d).d_tag != DT_NULL {
+            let entry = *d;
+            let val = entry.d_val as usize;
+            match entry.d_tag {
+                DT_STRTAB => strtab = base.wrapping_add(val) as *const u8,
+                DT_SONAME => soname_off = val,
+                _ => {}
+            }
+            d = d.add(1);
+        }
+        if !strtab.is_null() && soname_off != usize::MAX {
+            strtab.add(soname_off)
+        } else {
+            c"linux-vdso.so.1".as_ptr().cast()
+        }
+    } else {
+        name
+    };
+    Some(StartupObject {
+        addr: base,
+        name,
+        ld,
+        phdr,
+        phnum,
+        ..StartupObject::EMPTY
+    })
 }
 
-pub(super) unsafe fn finish(objects: &[LoadedObj], at_base: usize, at_vdso: usize, interp_path: &[u8]) {
+pub(super) unsafe fn finish(
+    objects: &[LoadedObj],
+    at_base: usize,
+    at_vdso: usize,
+    interp_path: &[u8],
+) {
     let head = (&raw mut OBJECTS).cast::<StartupObject>();
     let mut count = 0;
     let mut append = |mut obj: StartupObject| {
@@ -208,7 +270,11 @@ pub(super) unsafe fn finish(objects: &[LoadedObj], at_base: usize, at_vdso: usiz
             append(StartupObject::from_object(obj));
         }
     }
-    let name = if interp_path.is_empty() { c"ld-frankenlibc.so".as_ptr().cast() } else { interp_path.as_ptr() };
+    let name = if interp_path.is_empty() {
+        c"ld-frankenlibc.so".as_ptr().cast()
+    } else {
+        interp_path.as_ptr()
+    };
     if let Some(interp) = kernel_image(at_base, name) {
         append(interp);
     }

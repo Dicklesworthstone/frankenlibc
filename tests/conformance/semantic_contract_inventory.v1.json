@@ -171,7 +171,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 4161,
+      "source_line": 4192,
       "line_marker": "native file overflow bridge",
       "support_matrix_status": "WrapsHostLibc",
       "semantic_class": "limited_bootstrap",
@@ -198,7 +198,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 6380,
+      "source_line": 6392,
       "line_marker": "bdflush: deprecated Linux syscall",
       "support_matrix_status": "WrapsHostLibc",
       "semantic_class": "unsupported_platform_contract",
@@ -306,7 +306,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 5649,
+      "source_line": 5661,
       "line_marker": "pub unsafe extern \"C\" fn __fentry__()",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "proof_gap",
@@ -336,7 +336,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 10575,
+      "source_line": 10606,
       "line_marker": "__gconv_open",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "limited_bootstrap",
@@ -416,7 +416,7 @@
       ],
       "module": "frankenlibc-abi::unistd_abi",
       "source_path": "crates/frankenlibc-abi/src/unistd_abi.rs",
-      "source_line": 36032,
+      "source_line": 36033,
       "line_marker": "/// GNU asynchronous name/service resolution using the native resolver.",
       "support_matrix_status": "Implemented",
       "semantic_class": "proof_gap",
@@ -496,7 +496,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 7928,
+      "source_line": 7949,
       "line_marker": "// rcmd/rcmd_af: rsh remote command",
       "support_matrix_status": "WrapsHostLibc",
       "semantic_class": "deterministic_fallback",
@@ -518,7 +518,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 4220,
+      "source_line": 4251,
       "line_marker": "pub unsafe extern \"C-unwind\" fn __printf_fp(",
       "support_matrix_status": "Implemented",
       "semantic_class": "limited_bootstrap",
@@ -686,10 +686,10 @@
         }
       }
     },
-    "source_tree_sha256": "cca51a09e37e500da0c0881011c7c90777ee6b5c56656a81655191bf101c6718",
-    "version_script_sha256": "58f97df2e10f618fe4e2ffb95b97abfce4f7571ac16f2b57df7f5c72032f117d",
+    "source_tree_sha256": "cccae78e7bdec88c966f01e9c80ff611c009ee29aa7854d1bd4008d709d61251",
+    "version_script_sha256": "f80f6efae268989fc1642a59ba4fdd90232890686bf8c1404f761bff0a2e1cb2",
     "support_rows_sha256": "3056f1b72959c8b81798f341ab94363e15ab03d0fcd4dc671a6ad52e3ed88dbd",
-    "contract_rows_sha256": "2d1d3d1103295823aebdebd21388c1d7c6c94920f14df0bd631a53c970552cc6",
+    "contract_rows_sha256": "d37bef245cab2251abf6139d0169a667e8a4af9f19764e76b267818e01c83b84",
     "summary": {
       "declared_symbol_count": 4744,
       "raw_source_symbol_count": 4744,
@@ -707,7 +707,7 @@
       },
       "version_script_symbol_count": 4285,
       "support_symbol_count": 4744,
-      "group_count": 192,
+      "group_count": 193,
       "unknown_semantics_count": 2251,
       "full_semantics_count": 2493,
       "unqualified_configuration_count": 0
@@ -1309,39 +1309,6 @@
         "next_action": "Retain strict+hardened differential receipt coverage in tests/conformance/semantic_promotion_receipts.v1.json and re-verify on ABI source changes."
       },
       {
-        "id": "full-328b739d3ad2611d",
-        "profiles": [
-          "interpose-release-linux-x86_64",
-          "standalone-release-linux-x86_64",
-          "standalone-replace-release-linux-aarch64",
-          "standalone-replace-release-linux-x86_64"
-        ],
-        "function_profiles": [
-          "interpose-release-linux-x86_64",
-          "standalone-release-linux-x86_64",
-          "standalone-replace-release-linux-aarch64",
-          "standalone-replace-release-linux-x86_64"
-        ],
-        "declaration_kinds": [
-          "function"
-        ],
-        "source_modules": [
-          "math_abi",
-          "string_abi"
-        ],
-        "version_nodes": [
-          "GLIBC_2.2.5"
-        ],
-        "support_status": "Implemented",
-        "contract_ids": [],
-        "semantic_status": "full_semantics",
-        "backend_review": "differential_verified_strict_hardened",
-        "symbols": [
-          "strfroml"
-        ],
-        "next_action": "Retain strict+hardened differential receipt coverage in tests/conformance/semantic_promotion_receipts.v1.json and re-verify on ABI source changes."
-      },
-      {
         "id": "full-3a793533ac9715d7",
         "profiles": [
           "interpose-release-linux-x86_64",
@@ -1926,6 +1893,39 @@
         "next_action": "Retain strict+hardened differential receipt coverage in tests/conformance/semantic_promotion_receipts.v1.json and re-verify on ABI source changes."
       },
       {
+        "id": "full-6ed63f64d8f35e84",
+        "profiles": [
+          "interpose-release-linux-x86_64",
+          "standalone-release-linux-x86_64",
+          "standalone-replace-release-linux-aarch64",
+          "standalone-replace-release-linux-x86_64"
+        ],
+        "function_profiles": [
+          "interpose-release-linux-x86_64",
+          "standalone-release-linux-x86_64",
+          "standalone-replace-release-linux-aarch64",
+          "standalone-replace-release-linux-x86_64"
+        ],
+        "declaration_kinds": [
+          "function"
+        ],
+        "source_modules": [
+          "string_abi"
+        ],
+        "version_nodes": [
+          "GLIBC_2.25"
+        ],
+        "support_status": "Implemented",
+        "contract_ids": [],
+        "semantic_status": "full_semantics",
+        "backend_review": "differential_verified_strict_hardened",
+        "symbols": [
+          "strfromd",
+          "strfromf"
+        ],
+        "next_action": "Retain strict+hardened differential receipt coverage in tests/conformance/semantic_promotion_receipts.v1.json and re-verify on ABI source changes."
+      },
+      {
         "id": "full-70114fa50202fc3e",
         "profiles": [
           "interpose-release-linux-x86_64",
@@ -2051,18 +2051,55 @@
         "semantic_status": "full_semantics",
         "backend_review": "differential_verified_strict_hardened",
         "symbols": [
+          "fromfpf128",
           "fromfpf32",
           "fromfpf32x",
           "fromfpf64",
+          "fromfpxf128",
           "fromfpxf32",
           "fromfpxf32x",
           "fromfpxf64",
+          "ufromfpf128",
           "ufromfpf32",
           "ufromfpf32x",
           "ufromfpf64",
+          "ufromfpxf128",
           "ufromfpxf32",
           "ufromfpxf32x",
           "ufromfpxf64"
+        ],
+        "next_action": "Retain strict+hardened differential receipt coverage in tests/conformance/semantic_promotion_receipts.v1.json and re-verify on ABI source changes."
+      },
+      {
+        "id": "full-7f6fca1d6d7e2adf",
+        "profiles": [
+          "interpose-release-linux-x86_64",
+          "standalone-release-linux-x86_64",
+          "standalone-replace-release-linux-aarch64",
+          "standalone-replace-release-linux-x86_64"
+        ],
+        "function_profiles": [
+          "interpose-release-linux-x86_64",
+          "standalone-release-linux-x86_64",
+          "standalone-replace-release-linux-aarch64",
+          "standalone-replace-release-linux-x86_64"
+        ],
+        "declaration_kinds": [
+          "function"
+        ],
+        "source_modules": [
+          "math_abi",
+          "string_abi"
+        ],
+        "version_nodes": [
+          "GLIBC_2.25"
+        ],
+        "support_status": "Implemented",
+        "contract_ids": [],
+        "semantic_status": "full_semantics",
+        "backend_review": "differential_verified_strict_hardened",
+        "symbols": [
+          "strfroml"
         ],
         "next_action": "Retain strict+hardened differential receipt coverage in tests/conformance/semantic_promotion_receipts.v1.json and re-verify on ABI source changes."
       },
@@ -2243,11 +2280,7 @@
         "symbols": [
           "__finitef128",
           "__iseqsigf128",
-          "__issignalingf128",
-          "fromfpf128",
-          "fromfpxf128",
-          "ufromfpf128",
-          "ufromfpxf128"
+          "__issignalingf128"
         ],
         "next_action": "Retain strict+hardened differential receipt coverage in tests/conformance/semantic_promotion_receipts.v1.json and re-verify on ABI source changes."
       },
@@ -3298,8 +3331,6 @@
           "strerror_r",
           "strerrordesc_np",
           "strerrorname_np",
-          "strfromd",
-          "strfromf",
           "strlcat",
           "strlcpy",
           "strlen",

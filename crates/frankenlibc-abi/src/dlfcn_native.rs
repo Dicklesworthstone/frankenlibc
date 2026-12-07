@@ -740,6 +740,39 @@ fn file_needs_host_runtime(file: &File) -> bool {
     false
 }
 
+/// Categorized native loader failure, mapping to static zero-allocation
+/// `dlerror()` diagnostics without compromising reentrancy or owned-TLS safety.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::dlfcn_abi) enum NativeLoadError {
+    NotFound,
+    InvalidElf,
+    NoOpenOrPie,
+    UnsupportedTls,
+    MissingDependency,
+    VersionMismatch,
+    RelocationFailed,
+    TlsRelocationFailed,
+    InitFailed,
+    LoaderBusy,
+}
+
+impl NativeLoadError {
+    pub(in crate::dlfcn_abi) const fn as_dlerror(self) -> &'static [u8] {
+        match self {
+            Self::NotFound => dlfcn_core::ERR_NOT_FOUND,
+            Self::InvalidElf => dlfcn_core::ERR_INVALID_ELF,
+            Self::NoOpenOrPie => dlfcn_core::ERR_NOOPEN_OR_PIE,
+            Self::UnsupportedTls => dlfcn_core::ERR_UNSUPPORTED_TLS,
+            Self::MissingDependency => dlfcn_core::ERR_MISSING_DEPENDENCY,
+            Self::VersionMismatch => dlfcn_core::ERR_VERSION_MISMATCH,
+            Self::RelocationFailed => dlfcn_core::ERR_RELOCATION_FAILED,
+            Self::TlsRelocationFailed => dlfcn_core::ERR_TLS_RELOCATION_FAILED,
+            Self::InitFailed => dlfcn_core::ERR_INIT_FAILED,
+            Self::LoaderBusy => dlfcn_core::ERR_LOADER_BUSY,
+        }
+    }
+}
+
 fn prepare_file(
     mut file: File,
     device: u64,
@@ -747,7 +780,7 @@ fn prepare_file(
     requested_path: &Path,
     context: &SearchContext,
     #[cfg(not(feature = "standalone"))] parsed_out: Option<&mut RootParseOutcome>,
-) -> Option<PreparedDso> {
+) -> Result<PreparedDso, NativeLoadError> {
     #[cfg(not(feature = "standalone"))]
     let mut parsed_out = parsed_out;
     #[cfg(not(feature = "standalone"))]
@@ -759,12 +792,15 @@ fn prepare_file(
         if let Some(slot) = parsed_out {
             *slot = RootParseOutcome::HostCoupled;
         }
-        return None;
+        return Err(NativeLoadError::MissingDependency);
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
+    file.read_to_end(&mut bytes)
+        .map_err(|_| NativeLoadError::NotFound)?;
     let loader = ElfLoader::new(0);
-    let object = loader.parse(&bytes).ok()?;
+    let object = loader
+        .parse(&bytes)
+        .map_err(|_| NativeLoadError::InvalidElf)?;
     #[cfg(not(feature = "standalone"))]
     let mut parsed_guard = ParsedOnDrop {
         slot: parsed_out,
@@ -780,41 +816,50 @@ fn prepare_file(
         .iter()
         .any(|needed| HOST_RUNTIME_SONAMES.contains(&needed.as_str()))
     {
-        return None;
+        return Err(NativeLoadError::MissingDependency);
     }
     // The metadata reader alone does not reject unsupported ELF versions.
     if !candidate::versions_supported(&bytes) {
-        return None;
+        return Err(NativeLoadError::VersionMismatch);
     }
     // ET_EXEC cannot be safely relocated as an ordinary shared library.
-    if bytes.get(16..18)? != [3, 0].as_slice() || tls::validate(object_ref, &bytes).is_none() {
-        return None;
+    if bytes.get(16..18) != Some([3, 0].as_slice()) {
+        return Err(NativeLoadError::InvalidElf);
     }
-    let flags = dynamic_flags(&bytes, object_ref)?;
+    if tls::validate(object_ref, &bytes).is_none() {
+        return Err(NativeLoadError::UnsupportedTls);
+    }
+    let flags = dynamic_flags(&bytes, object_ref).ok_or(NativeLoadError::InvalidElf)?;
     // PIE also has ET_DYN, but is not a dlopen-able shared library. NOOPEN
     // applies to dependencies as well as the explicitly requested root.
     if flags & (DF_1_NOOPEN | DF_1_PIE) != 0 {
-        return None;
+        return Err(NativeLoadError::NoOpenOrPie);
     }
-    let lifecycle = lifecycle::Layout::parse(&bytes, object_ref)?;
-    let image = loader.materialize_load_image(&bytes, object_ref).ok()?;
+    let lifecycle =
+        lifecycle::Layout::parse(&bytes, object_ref).ok_or(NativeLoadError::InvalidElf)?;
+    let image = loader
+        .materialize_load_image(&bytes, object_ref)
+        .map_err(|_| NativeLoadError::InvalidElf)?;
     if image.memory.is_empty() {
-        return None;
+        return Err(NativeLoadError::InvalidElf);
     }
     // $ORIGIN follows the name used to load this object, not the symlink
     // target. Identity still comes from the retained descriptor. Callers make
     // the requested pathname absolute before opening, so a later chdir cannot
     // rebase its relative directory while parsing or staging dependencies.
     let path = requested_path.to_owned();
-    let search = Arc::new(SearchPaths::parse(
-        &bytes,
-        object_ref,
-        path.parent()?,
-        context,
-    )?);
+    let search = Arc::new(
+        SearchPaths::parse(
+            &bytes,
+            object_ref,
+            path.parent().ok_or(NativeLoadError::InvalidElf)?,
+            context,
+        )
+        .ok_or(NativeLoadError::InvalidElf)?,
+    );
     #[cfg(not(feature = "standalone"))]
     let object = parsed_guard.object.take().unwrap();
-    Some(PreparedDso {
+    Ok(PreparedDso {
         file,
         device,
         inode,
@@ -890,7 +935,7 @@ fn prepare_group(
     root: PreparedDso,
     context: &SearchContext,
     #[cfg(not(feature = "standalone"))] parsed_out: Option<&mut RootParseOutcome>,
-) -> Option<Vec<PreparedDso>> {
+) -> Result<Vec<PreparedDso>, NativeLoadError> {
     #[cfg(not(feature = "standalone"))]
     let mut group_guard = GroupRootOnDrop {
         slot: parsed_out,
@@ -916,7 +961,9 @@ fn prepare_group(
                 continue;
             }
             if !name.as_bytes().contains(&b'/') {
-                if let Some(pin) = pin_resident_dependency(&name, None)? {
+                if let Some(pin) =
+                    pin_resident_dependency(&name, None).ok_or(NativeLoadError::LoaderBusy)?
+                {
                     let dependency = Dependency::Resident(pin.id);
                     group[cursor].resident_pins.push(pin);
                     if !needed.contains(&dependency) {
@@ -938,18 +985,29 @@ fn prepare_group(
                 }
             }
             let parent = &group[cursor];
-            let candidates = parent.search.candidates(
-                name.as_bytes(),
-                parent.path.parent()?,
-                &parent.inherited_rpaths,
-                context,
-            )?;
+            let candidates = parent
+                .search
+                .candidates(
+                    name.as_bytes(),
+                    parent
+                        .path
+                        .parent()
+                        .ok_or(NativeLoadError::MissingDependency)?,
+                    &parent.inherited_rpaths,
+                    context,
+                )
+                .ok_or(NativeLoadError::MissingDependency)?;
             let inherited = parent.search.child_rpaths(&parent.inherited_rpaths);
-            let (path, file, device, inode) = candidates.into_iter().find_map(|path| {
-                let path = absolute_path(&path)?;
-                open_file(&path).map(|(file, device, inode)| (path, file, device, inode))
-            })?;
-            if let Some(pin) = pin_resident_dependency(&name, Some((device, inode)))? {
+            let (path, file, device, inode) = candidates
+                .into_iter()
+                .find_map(|path| {
+                    let path = absolute_path(&path)?;
+                    open_file(&path).map(|(file, device, inode)| (path, file, device, inode))
+                })
+                .ok_or(NativeLoadError::MissingDependency)?;
+            if let Some(pin) = pin_resident_dependency(&name, Some((device, inode)))
+                .ok_or(NativeLoadError::LoaderBusy)?
+            {
                 let dependency = Dependency::Resident(pin.id);
                 group[cursor].resident_pins.push(pin);
                 if !needed.contains(&dependency) {
@@ -965,7 +1023,7 @@ fn prepare_group(
                 index
             } else {
                 if group.len() == MAX_GROUP_OBJECTS {
-                    return None;
+                    return Err(NativeLoadError::MissingDependency);
                 }
                 let mut dso = prepare_file(
                     file,
@@ -993,10 +1051,10 @@ fn prepare_group(
     #[cfg(not(feature = "standalone"))]
     {
         group_guard.slot = None;
-        Some(std::mem::take(&mut group_guard.group))
+        Ok(std::mem::take(&mut group_guard.group))
     }
     #[cfg(feature = "standalone")]
-    Some(group)
+    Ok(group)
 }
 
 fn find<'a>(
@@ -1238,17 +1296,17 @@ impl SymbolLookup for Resolver<'_> {
     }
 }
 
-fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
+fn publish_group(group: &[PreparedDso], flags: c_int) -> Result<*mut c_void, NativeLoadError> {
     // Rollback must release the registry mutex before dropping registrations,
     // whose runtime may allocate/free its private unwind bookkeeping.
     let mut pending = Vec::new();
-    let mut dsos = registry().lock().ok()?;
+    let mut dsos = registry().lock().map_err(|_| NativeLoadError::LoaderBusy)?;
     // Another opener may have completed while this transaction read its files.
     if let Some(index) = dsos
         .iter()
         .position(|dso| dso.device == group[0].device && dso.inode == group[0].inode)
     {
-        return reopen(&mut dsos, index, flags);
+        return reopen(&mut dsos, index, flags).ok_or(NativeLoadError::LoaderBusy);
     }
 
     // Reuse resident identities, and do not restage the dependencies of an
@@ -1266,11 +1324,11 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
                 .find(|dso| dso.device == prepared.device && dso.inode == prepared.inode)
             {
                 if dso.retiring {
-                    return None;
+                    return Err(NativeLoadError::LoaderBusy);
                 }
                 ids[index] = Some(dso.id);
             } else {
-                ids[index] = Some(next_id()?);
+                ids[index] = Some(next_id().ok_or(NativeLoadError::LoaderBusy)?);
                 new_indexes.push(index);
                 visit.extend(
                     prepared
@@ -1297,24 +1355,29 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
                 .map(|dso| dso.id),
         }
     };
-    let root = ids[0]?;
+    let root = ids[0].ok_or(NativeLoadError::InvalidElf)?;
     for &index in &new_indexes {
         let needed = group[index]
             .needed
             .iter()
             .map(|&dependency| dependency_id(dependency))
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<Vec<_>>>()
+            .ok_or(NativeLoadError::MissingDependency)?;
         let needed_by_name = group[index]
             .needed_by_name
             .iter()
             .map(|(name, dependency)| Some((name.clone(), dependency_id(*dependency)?)))
-            .collect::<Option<Vec<_>>>()?;
-        pending.push(map_object(
-            &group[index],
-            ids[index]?,
-            needed,
-            needed_by_name,
-        )?);
+            .collect::<Option<Vec<_>>>()
+            .ok_or(NativeLoadError::MissingDependency)?;
+        pending.push(
+            map_object(
+                &group[index],
+                ids[index].ok_or(NativeLoadError::InvalidElf)?,
+                needed,
+                needed_by_name,
+            )
+            .ok_or(NativeLoadError::InvalidElf)?,
+        );
     }
     // Version requirements are a dependency contract, not merely a filter on
     // symbols that happen to be relocated. Validate against the named direct
@@ -1329,7 +1392,7 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
                 }) {
                     continue;
                 }
-                return None;
+                return Err(NativeLoadError::VersionMismatch);
             }
             #[cfg(feature = "standalone")]
             {
@@ -1346,7 +1409,7 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
                     if satisfied {
                         continue;
                     }
-                    return None;
+                    return Err(NativeLoadError::VersionMismatch);
                 }
             }
             let provider_id = dso
@@ -1360,25 +1423,30 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
                             provider.object.soname.as_deref() == Some(requirement.library.as_str())
                         })
                     })
-                })?;
-            if !find(&dsos, &pending, provider_id)?
+                })
+                .ok_or(NativeLoadError::VersionMismatch)?;
+            if !find(&dsos, &pending, provider_id)
+                .ok_or(NativeLoadError::VersionMismatch)?
                 .versions
                 .satisfies(requirement)
             {
-                return None;
+                return Err(NativeLoadError::VersionMismatch);
             }
         }
     }
     // A failed load must not reserve a process-lifetime unique name or pin a
     // resident provider. All binding passes share unpublished first selections.
     let unique = unique::Transaction::new();
-    let direct = binding::prepare(&dsos, &mut pending, root, flags, &unique)?;
-    let indirect = ifunc::prepare(&dsos, &mut pending, root, flags, &unique)?;
+    let direct = binding::prepare(&dsos, &mut pending, root, flags, &unique)
+        .ok_or(NativeLoadError::RelocationFailed)?;
+    let indirect = ifunc::prepare(&dsos, &mut pending, root, flags, &unique)
+        .ok_or(NativeLoadError::RelocationFailed)?;
     // Every member is mapped before the first relocation. Forward references,
     // siblings and cycles therefore resolve without publishing partial DSOs.
     let mut edges = Vec::new();
     for (dso, plan) in pending.iter().zip(&direct) {
-        let mut split = binding::split_scope(&dsos, &pending, root, dso, flags)?;
+        let mut split = binding::split_scope(&dsos, &pending, root, dso, flags)
+            .ok_or(NativeLoadError::RelocationFailed)?;
         let before_process_len = split.before_process.len();
         split.before_process.extend(split.after_process);
         let resolver = Resolver {
@@ -1392,7 +1460,9 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
         let memory = unsafe {
             core::slice::from_raw_parts_mut(dso.mapping.base as *mut u8, dso.mapping.len)
         };
-        let image_vaddr = (dso.mapping.base as u64).checked_sub(dso.object.base)?;
+        let image_vaddr = (dso.mapping.base as u64)
+            .checked_sub(dso.object.base)
+            .ok_or(NativeLoadError::RelocationFailed)?;
         let report = ElfLoader::new(dso.object.base)
             .with_image_vaddr(image_vaddr)
             .apply_relocations_with_policy(&dso.object, memory, &resolver, PltBindingPolicy::Eager);
@@ -1402,10 +1472,10 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
                 RelocationResult::Applied | RelocationResult::Skipped
             )
         }) {
-            return None;
+            return Err(NativeLoadError::RelocationFailed);
         }
-        binding::apply(plan, memory, &resolver)?;
-        tls::relocate(dso, memory, &resolver)?;
+        binding::apply(plan, memory, &resolver).ok_or(NativeLoadError::RelocationFailed)?;
+        tls::relocate(dso, memory, &resolver).ok_or(NativeLoadError::TlsRelocationFailed)?;
         edges.push(resolver.providers.into_inner());
     }
     // Apply `R_X86_64_COPY` relocations in a second pass after every pending
@@ -1418,7 +1488,7 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
         let memory = unsafe {
             core::slice::from_raw_parts_mut(dso.mapping.base as *mut u8, dso.mapping.len)
         };
-        binding::apply_copies(plan, memory)?;
+        binding::apply_copies(plan, memory).ok_or(NativeLoadError::RelocationFailed)?;
     }
     for (dso, providers) in pending.iter_mut().zip(edges) {
         for provider in providers {
@@ -1426,11 +1496,12 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
                 dso.dependencies.push(provider);
             }
         }
-        dso.tls = tls::Module::capture(dso)?;
+        dso.tls = tls::Module::capture(dso).ok_or(NativeLoadError::TlsRelocationFailed)?;
     }
     if indirect.iter().any(|plan| !plan.is_empty()) {
         for (dso, &index) in pending.iter().zip(&new_indexes) {
-            protect_object(dso, &group[index].image, false)?;
+            protect_object(dso, &group[index].image, false)
+                .ok_or(NativeLoadError::RelocationFailed)?;
         }
         let order = ifunc::execution_order(&dsos, &pending, root);
         let context = ifunc::Context::new(&dsos, &pending);
@@ -1438,8 +1509,9 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
         // resolving, so residents cannot disappear while their addresses are
         // in use. The pending transaction is never exposed as a live handle.
         drop(dsos);
-        let edges = ifunc::execute(context, &indirect, &order)?;
-        dsos = registry().lock().ok()?;
+        let edges =
+            ifunc::execute(context, &indirect, &order).ok_or(NativeLoadError::RelocationFailed)?;
+        dsos = registry().lock().map_err(|_| NativeLoadError::LoaderBusy)?;
         for (dso, providers) in pending.iter_mut().zip(edges) {
             for provider in providers {
                 if provider != dso.id && !dso.dependencies.contains(&provider) {
@@ -1453,12 +1525,19 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
     // relocation was required to materialize that address.
     let mut lifecycle_data = Vec::new();
     for (dso, &index) in pending.iter().zip(&new_indexes) {
-        let callbacks = group[index].lifecycle.resolve(dso)?;
+        let callbacks = group[index]
+            .lifecycle
+            .resolve(dso)
+            .ok_or(NativeLoadError::InitFailed)?;
         let mut providers = Vec::new();
         for &address in callbacks.init.iter().chain(&callbacks.fini) {
-            let provider = dsos.iter().chain(&pending).find(|provider| {
-                !provider.retiring && lifecycle::executable_address(provider, address)
-            })?;
+            let provider = dsos
+                .iter()
+                .chain(&pending)
+                .find(|provider| {
+                    !provider.retiring && lifecycle::executable_address(provider, address)
+                })
+                .ok_or(NativeLoadError::InitFailed)?;
             if provider.id != dso.id && !providers.contains(&provider.id) {
                 providers.push(provider.id);
             }
@@ -1474,26 +1553,32 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
         }
     }
     for (dso, &index) in pending.iter().zip(&new_indexes) {
-        protect_object(dso, &group[index].image, true)?;
+        protect_object(dso, &group[index].image, true).ok_or(NativeLoadError::InvalidElf)?;
     }
     // Registration follows the last protection change, so rollback never
     // asks the unwinder to read a temporarily inaccessible metadata page.
     // Keep OPERATIONS, but release the registry across runtime bookkeeping.
     drop(dsos);
     for dso in &mut pending {
-        dso.unwind = unwind::Frames::register(&dso.object, &dso.mapping)?;
+        dso.unwind = unwind::Frames::register(&dso.object, &dso.mapping)
+            .ok_or(NativeLoadError::InitFailed)?;
     }
-    dsos = registry().lock().ok()?;
+    dsos = registry().lock().map_err(|_| NativeLoadError::LoaderBusy)?;
     // Resident staging pins are temporary. No published reference, scope or
     // lifetime edge changes before this point. Dropping pending on failure
     // rolls back mappings; releasing the group's pins then permits collection.
     // Resolver side effects, like arbitrary constructor effects, are not undoable.
-    let root_dso = pending.iter_mut().find(|dso| dso.id == root)?;
+    let root_dso = pending
+        .iter_mut()
+        .find(|dso| dso.id == root)
+        .ok_or(NativeLoadError::InvalidElf)?;
     root_dso.references = 1;
     root_dso.nodelete |= flags & dlfcn_core::RTLD_NODELETE != 0;
     // The last fallible publication step; successful unique ownership pins
     // only the selected provider, without making its local symbols global.
-    unique.commit(&mut dsos, &mut pending)?;
+    unique
+        .commit(&mut dsos, &mut pending)
+        .ok_or(NativeLoadError::RelocationFailed)?;
     initialization::select(&mut pending);
     phdr::published(pending.len());
     let published_start = dsos.len();
@@ -1510,7 +1595,7 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
     if flags & dlfcn_core::RTLD_GLOBAL != 0 {
         promote_global(&mut dsos, root);
     }
-    Some(handle(root))
+    Ok(handle(root))
 }
 
 /// Absence permits the interpose caller to search the host namespace. A
@@ -1561,7 +1646,7 @@ pub(super) fn reopen_native_soname(name: &[u8], flags: c_int) -> NativeReopen {
 }
 
 #[allow(dead_code)]
-pub(super) fn load_native_dso(name: &[u8], flags: c_int) -> Option<*mut c_void> {
+pub(super) fn load_native_dso(name: &[u8], flags: c_int) -> Result<*mut c_void, NativeLoadError> {
     open::load(name, flags, None, &mut None)
 }
 
@@ -1570,7 +1655,7 @@ pub(super) fn load_native_dso_with_declined(
     name: &[u8],
     flags: c_int,
     declined: &mut Option<open::Declined>,
-) -> Option<*mut c_void> {
+) -> Result<*mut c_void, NativeLoadError> {
     open::load(name, flags, None, declined)
 }
 

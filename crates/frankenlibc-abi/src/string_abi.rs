@@ -15116,7 +15116,24 @@ pub unsafe extern "C" fn strfromf(
 /// C23 `strfroml` — convert long double to string with format.
 ///
 /// The x86_64 export is the x87 entry point in `math_abi::x87_math_entry`;
-/// this f64 form serves the other targets.
+/// on aarch64 `long double` is IEEE 754 binary128 (`f128` in `q0`); other
+/// targets fall back to `f64`.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn strfroml(
+    s: *mut c_char,
+    n: usize,
+    format: *const c_char,
+    value: f128,
+) -> c_int {
+    unsafe { crate::glibc_internal_abi::strfromf128(s, n, format, value) }
+}
+
+/// C23 `strfroml` — convert long double to string with format.
+///
+/// The x86_64 export is the x87 entry point in `math_abi::x87_math_entry`;
+/// this f64 form serves non-x86_64/non-aarch64 targets.
+#[cfg(not(target_arch = "aarch64"))]
 #[cfg_attr(
     all(not(debug_assertions), not(target_arch = "x86_64")),
     unsafe(no_mangle)
@@ -16986,7 +17003,9 @@ pub unsafe extern "C" fn __strtol_internal(
     base: c_int,
     group: c_int,
 ) -> c_long {
-    unsafe { crate::grouped_numeric_abi::narrow(nptr, endptr, base, group, crate::stdlib_abi::strtol) }
+    unsafe {
+        crate::grouped_numeric_abi::narrow(nptr, endptr, base, group, crate::stdlib_abi::strtol)
+    }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -16996,7 +17015,9 @@ pub unsafe extern "C" fn __strtoul_internal(
     base: c_int,
     group: c_int,
 ) -> c_ulong {
-    unsafe { crate::grouped_numeric_abi::narrow(nptr, endptr, base, group, crate::stdlib_abi::strtoul) }
+    unsafe {
+        crate::grouped_numeric_abi::narrow(nptr, endptr, base, group, crate::stdlib_abi::strtoul)
+    }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -17006,7 +17027,9 @@ pub unsafe extern "C" fn __strtoll_internal(
     base: c_int,
     group: c_int,
 ) -> c_longlong {
-    unsafe { crate::grouped_numeric_abi::narrow(nptr, endptr, base, group, crate::stdlib_abi::strtoll) }
+    unsafe {
+        crate::grouped_numeric_abi::narrow(nptr, endptr, base, group, crate::stdlib_abi::strtoll)
+    }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -17016,7 +17039,9 @@ pub unsafe extern "C" fn __strtoull_internal(
     base: c_int,
     group: c_int,
 ) -> c_ulonglong {
-    unsafe { crate::grouped_numeric_abi::narrow(nptr, endptr, base, group, crate::stdlib_abi::strtoull) }
+    unsafe {
+        crate::grouped_numeric_abi::narrow(nptr, endptr, base, group, crate::stdlib_abi::strtoull)
+    }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]

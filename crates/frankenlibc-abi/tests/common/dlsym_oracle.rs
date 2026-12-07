@@ -68,35 +68,40 @@ use std::ffi::{CStr, c_void};
 /// and `libm.so.6` at distinct addresses). Callers get whichever object
 /// matches their lookup order.
 fn handles() -> [*mut c_void; 3] {
-    let mut out = [std::ptr::null_mut(); 3];
-    // libresolv.so.2 is NOT optional. Proven on this host while converting
-    // conformance_diff_loc_codec: libc.so.6 exports neither __loc_aton nor
-    // __loc_ntoa, libresolv.so.2 exports both, and a libc-only resolver made all
-    // 13 of that gate's tests panic on a null symbol.
-    //
-    // It also explains why the ORIGINAL link-time declaration worked: the test
-    // binary pulls libresolv in transitively, so the linker found the symbol
-    // while telling the reader nothing about which object answered. Searching
-    // explicitly is what makes the oracle's provenance legible instead of
-    // incidental.
-    //
-    // Order matters: libc first for everything ordinary, then libm, then
-    // libresolv. A symbol present in more than one object resolves to the same
-    // implementation glibc itself would use.
-    for (slot, name) in out
-        .iter_mut()
-        .zip([c"libc.so.6", c"libm.so.6", c"libresolv.so.2"])
-    {
-        // SAFETY: name is a NUL-terminated constant; RTLD_LOCAL keeps the handle
-        // out of the global namespace so it cannot perturb later resolution.
-        *slot = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    }
-    assert!(
-        !out[0].is_null(),
-        "dlopen(libc.so.6) failed — the host oracle is unavailable, so this gate \
-         cannot run. Treat this as a broken probe, NOT as evidence about fl."
-    );
-    out
+    static HANDLES: std::sync::OnceLock<[usize; 3]> = std::sync::OnceLock::new();
+    let cached = *HANDLES.get_or_init(|| {
+        let mut out = [0usize; 3];
+        // libresolv.so.2 is NOT optional. Proven on this host while converting
+        // conformance_diff_loc_codec: libc.so.6 exports neither __loc_aton nor
+        // __loc_ntoa, libresolv.so.2 exports both, and a libc-only resolver made all
+        // 13 of that gate's tests panic on a null symbol.
+        //
+        // It also explains why the ORIGINAL link-time declaration worked: the test
+        // binary pulls libresolv in transitively, so the linker found the symbol
+        // while telling the reader nothing about which object answered. Searching
+        // explicitly is what makes the oracle's provenance legible instead of
+        // incidental.
+        //
+        // Order matters: libc first for everything ordinary, then libm, then
+        // libresolv. A symbol present in more than one object resolves to the same
+        // implementation glibc itself would use.
+        for (slot, name) in out
+            .iter_mut()
+            .zip([c"libc.so.6", c"libm.so.6", c"libresolv.so.2"])
+        {
+            // SAFETY: name is a NUL-terminated constant; RTLD_LOCAL keeps the handle
+            // out of the global namespace so it cannot perturb later resolution.
+            *slot =
+                unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) } as usize;
+        }
+        assert!(
+            out[0] != 0,
+            "dlopen(libc.so.6) failed — the host oracle is unavailable, so this gate \
+             cannot run. Treat this as a broken probe, NOT as evidence about fl."
+        );
+        out
+    });
+    cached.map(|addr| addr as *mut c_void)
 }
 
 /// Resolve `name` in host glibc and return it as a raw code address.

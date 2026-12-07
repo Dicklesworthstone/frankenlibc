@@ -115,11 +115,6 @@ GLIBC_2.2.5 {
         memfrob;
         strfry;
 
-        /* C23 float-to-string */
-        strfromd;
-        strfromf;
-        strfroml;
-
         /* BSD/GNU memory operations */
         bcmp;
         bcopy;
@@ -4722,6 +4717,9 @@ GLIBC_2.25 {
         fromfpx;
         fromfpxf;
         fromfpxl;
+        strfromd;
+        strfromf;
+        strfroml;
         ufromfp;
         ufromfpf;
         ufromfpl;
@@ -4738,25 +4736,28 @@ GLIBC_2.26 {
         __isnanf128;
         __issignalingf128;
         __signbitf128;
-        fromfpf128;
-        fromfpxf128;
-        ufromfpf128;
-        ufromfpxf128;
 } GLIBC_2.25;
+/* Keep fromfp*f128 in GLIBC_2.27 in this arch-shared map so aarch64 matches
+   glibc's aarch64 GLIBC_2.27 introduction (x86_64 fromfp_abi.rs overrides them
+   via explicit .symver @GLIBC_2.26 / @@GLIBC_2.43 directives). */
 GLIBC_2.27 {
     global:
+        fromfpf128;
         fromfpf32;
         fromfpf32x;
         fromfpf64;
         fromfpf64x;
+        fromfpxf128;
         fromfpxf32;
         fromfpxf32x;
         fromfpxf64;
         fromfpxf64x;
+        ufromfpf128;
         ufromfpf32;
         ufromfpf32x;
         ufromfpf64;
         ufromfpf64x;
+        ufromfpxf128;
         ufromfpxf32;
         ufromfpxf32x;
         ufromfpxf64;

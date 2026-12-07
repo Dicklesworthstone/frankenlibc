@@ -68,6 +68,9 @@ inherits = "release"
 debug = "line-tables-only"
 strip = false
 
+[profile.release-perf.package.frankenlibc-abi]
+codegen-units = 1
+
 # Benchmark profile: release with LTO for accurate perf measurement
 [profile.bench]
 inherits = "release"

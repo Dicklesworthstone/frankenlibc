@@ -8929,3 +8929,132 @@ fn wave40_pthread_keys_size_and_lll_lock_wait_contended_protocol() {
         "acquired waiter leaves contended marker `2` per glibc lll_lock contract"
     );
 }
+
+#[test]
+fn wave41_lll_lock_already_contended_errno_misaligned_and_obstack_unwind() {
+    use frankenlibc_abi::errno_abi::{__errno_location, set_abi_errno};
+    use frankenlibc_abi::glibc_internal_abi::{
+        __lll_lock_wait_private, __lll_lock_wake_private, _obstack_begin, _obstack_free,
+        _obstack_newchunk,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    // 1. Misaligned non-null futex pointer must return safely without UB or spin.
+    let mut aligned_buf = [0u32; 4];
+    let misaligned = unsafe {
+        aligned_buf
+            .as_mut_ptr()
+            .cast::<u8>()
+            .add(1)
+            .cast::<libc::c_int>()
+    };
+    assert_ne!((misaligned as usize) % 4, 0);
+    unsafe { __lll_lock_wait_private(misaligned) };
+
+    // 2. Already-contended (*futex == 2) entry branch wakes cleanly and preserves errno.
+    let lock = Arc::new(AtomicI32::new(2));
+    let entered = Arc::new(AtomicBool::new(false));
+    let preserved_errno = Arc::new(AtomicI32::new(0));
+    let lock_bg = Arc::clone(&lock);
+    let entered_bg = Arc::clone(&entered);
+    let preserved_bg = Arc::clone(&preserved_errno);
+    let waiter = std::thread::spawn(move || unsafe {
+        set_abi_errno(libc::EACCES);
+        entered_bg.store(true, Ordering::Release);
+        __lll_lock_wait_private(lock_bg.as_ptr());
+        preserved_bg.store(*__errno_location(), Ordering::Release);
+    });
+    while !entered.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(lock.swap(0, Ordering::Release), 2);
+    unsafe { __lll_lock_wake_private(lock.as_ptr()) };
+    waiter.join().expect("contended waiter must wake cleanly");
+    assert_eq!(preserved_errno.load(Ordering::Acquire), libc::EACCES);
+    assert_eq!(lock.load(Ordering::Acquire), 2);
+
+    // 3. _obstack_free must unlink (*h).chunk BEFORE calling C-unwind freefun so
+    // unwinding out of freefun and re-invoking _obstack_free(h, NULL) never
+    // double-frees or dereferences already-freed chunks.
+    static TRACKER_LOCK: Mutex<()> = Mutex::new(());
+    static FREED_PTRS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    static PANIC_ON_CALL: AtomicI32 = AtomicI32::new(0);
+    static FREE_CALLS: AtomicI32 = AtomicI32::new(0);
+
+    unsafe extern "C-unwind" fn unwind_test_chunkfun(size: usize) -> *mut u8 {
+        unsafe { malloc(size).cast::<u8>() }
+    }
+    unsafe extern "C-unwind" fn unwind_test_freefun(ptr: *mut u8) {
+        let n = FREE_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+        let addr = ptr as usize;
+        if n == PANIC_ON_CALL.load(Ordering::SeqCst) {
+            // Free this chunk and then unwind (simulating a throwing C++ destructor
+            // or hook after chunk release). Because _obstack_free already unlinked
+            // it from (*h).chunk, cleanup must NOT free it a second time.
+            FREED_PTRS.lock().unwrap().push(addr);
+            unsafe { free(ptr.cast()) };
+            panic!("simulated C-unwind from obstack freefun");
+        }
+        FREED_PTRS.lock().unwrap().push(addr);
+        unsafe { free(ptr.cast()) };
+    }
+
+    let _guard = TRACKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    FREED_PTRS.lock().unwrap().clear();
+    FREE_CALLS.store(0, Ordering::SeqCst);
+    PANIC_ON_CALL.store(2, Ordering::SeqCst);
+
+    let mut obstack_buf = [0u64; 16];
+    let h = obstack_buf.as_mut_ptr() as *mut std::ffi::c_void;
+    assert_eq!(
+        unsafe {
+            _obstack_begin(
+                h,
+                128,
+                8,
+                unwind_test_chunkfun as *const () as *mut std::ffi::c_void,
+                unwind_test_freefun as *const () as *mut std::ffi::c_void,
+            )
+        },
+        1
+    );
+    let view = h as *mut ObstackTestView;
+    // Retain 3 live chunks on the chain (C3 -> C2 -> C1) by advancing object_base
+    // inside each chunk before triggering _obstack_newchunk.
+    unsafe {
+        (*view).next_free = (*view).object_base.add(16);
+        (*view).object_base = (*view).next_free;
+        _obstack_newchunk(h, 256);
+        (*view).next_free = (*view).object_base.add(16);
+        (*view).object_base = (*view).next_free;
+        _obstack_newchunk(h, 256);
+    }
+
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        _obstack_free(h, ptr::null_mut());
+    }));
+    assert!(
+        unwound.is_err(),
+        "expected freefun panic to unwind through _obstack_free"
+    );
+
+    // Disable panic trigger and complete obstack teardown.
+    PANIC_ON_CALL.store(0, Ordering::SeqCst);
+    unsafe { _obstack_free(h, ptr::null_mut()) };
+
+    let freed = FREED_PTRS.lock().unwrap().clone();
+    let unique: std::collections::HashSet<usize> = freed.iter().copied().collect();
+    assert_eq!(
+        freed.len(),
+        3,
+        "all 3 chunks must be freed across the unwind + cleanup pass: {freed:?}"
+    );
+    assert_eq!(
+        unique.len(),
+        freed.len(),
+        "no chunk may be double-freed after C-unwind out of _obstack_free: {freed:?}"
+    );
+}

@@ -162,6 +162,7 @@ const DT_INIT: i64 = 12;
 const DT_FINI: i64 = 13;
 const DT_SONAME: i64 = 14;
 const DT_RPATH: i64 = 15;
+const DT_SYMBOLIC: i64 = 16;
 const DT_DEBUG: i64 = 21;
 const DT_JMPREL: i64 = 23;
 const DT_INIT_ARRAY: i64 = 25;
@@ -169,6 +170,7 @@ const DT_FINI_ARRAY: i64 = 26;
 const DT_INIT_ARRAYSZ: i64 = 27;
 const DT_FINI_ARRAYSZ: i64 = 28;
 const DT_RUNPATH: i64 = 29;
+const DT_FLAGS: i64 = 30;
 const DT_PREINIT_ARRAY: i64 = 32;
 const DT_PREINIT_ARRAYSZ: i64 = 33;
 const DT_RELRSZ: i64 = 35;
@@ -176,7 +178,9 @@ const DT_RELR: i64 = 36;
 const DT_RELRENT: i64 = 37;
 const DT_GNU_HASH: i64 = 0x6fff_fef5;
 const DT_FLAGS_1: i64 = 0x6fff_fffb;
+const DF_SYMBOLIC: usize = 0x2;
 const DF_1_INITFIRST: usize = 0x20;
+const DF_1_NODEFLIB: usize = 0x800;
 
 const AT_NULL: usize = 0;
 const AT_PHDR: usize = 3;
@@ -185,12 +189,17 @@ const AT_PHNUM: usize = 5;
 const AT_PAGESZ: usize = 6;
 const AT_BASE: usize = 7;
 const AT_ENTRY: usize = 9;
+const AT_PLATFORM: usize = 15;
 const AT_RANDOM: usize = 25;
 const AT_SECURE: usize = 23;
 const AT_SYSINFO_EHDR: usize = 33;
 
 const AT_FDCWD: isize = -100;
 const O_RDONLY: usize = 0;
+#[cfg(target_arch = "x86_64")]
+const O_DIRECTORY: usize = 0x10000;
+#[cfg(target_arch = "aarch64")]
+const O_DIRECTORY: usize = 0x4000;
 const O_CLOEXEC: usize = 0x80000;
 
 const PROT_NONE: usize = 0;
@@ -204,6 +213,7 @@ const MAP_ANONYMOUS: usize = 0x20;
 
 const STB_LOCAL: u8 = 0;
 const STB_WEAK: u8 = 2;
+const STB_GNU_UNIQUE: u8 = 10;
 const STV_INTERNAL: u8 = 1;
 const STV_HIDDEN: u8 = 2;
 const STV_PROTECTED: u8 = 3;
@@ -806,6 +816,8 @@ struct LoadedObj {
     init_array: *const usize,
     init_array_count: usize,
     initialize_first: bool,
+    symbolic: bool,
+    no_default_lib: bool,
     rpath_off: usize,
     runpath_off: usize,
     needed_count: usize,
@@ -852,6 +864,8 @@ impl LoadedObj {
             init_array: core::ptr::null(),
             init_array_count: 0,
             initialize_first: false,
+            symbolic: false,
+            no_default_lib: false,
             rpath_off: usize::MAX,
             runpath_off: usize::MAX,
             needed_count: 0,
@@ -926,7 +940,12 @@ impl LoadedObj {
                 DT_SONAME => self.soname_off = val,
                 DT_RPATH => self.rpath_off = val,
                 DT_RUNPATH => self.runpath_off = val,
-                DT_FLAGS_1 => self.initialize_first = val & DF_1_INITFIRST != 0,
+                DT_SYMBOLIC => self.symbolic = true,
+                DT_FLAGS => self.symbolic |= val & DF_SYMBOLIC != 0,
+                DT_FLAGS_1 => {
+                    self.initialize_first |= val & DF_1_INITFIRST != 0;
+                    self.no_default_lib |= val & DF_1_NODEFLIB != 0;
+                }
                 _ => {}
             }
             p = p.add(1);
@@ -1276,6 +1295,51 @@ struct SearchPath {
     len: usize,
 }
 
+unsafe fn dir_exists(path_nul: &[u8]) -> bool {
+    let fd = syscall4(
+        sysnr::OPENAT,
+        AT_FDCWD as usize,
+        path_nul.as_ptr() as usize,
+        O_RDONLY | O_CLOEXEC | O_DIRECTORY,
+        0,
+    );
+    if fd >= 0 {
+        sys_close(fd);
+        true
+    } else {
+        false
+    }
+}
+
+unsafe fn library_token() -> &'static [u8] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if dir_exists(b"/lib/x86_64-linux-gnu\0") || dir_exists(b"/usr/lib/x86_64-linux-gnu\0") {
+            b"lib/x86_64-linux-gnu"
+        } else {
+            b"lib64"
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if dir_exists(b"/lib/aarch64-linux-gnu\0") || dir_exists(b"/usr/lib/aarch64-linux-gnu\0") {
+            b"lib/aarch64-linux-gnu"
+        } else {
+            b"lib"
+        }
+    }
+}
+
+fn strip_token<'a>(input: &'a [u8], braced: &[u8], bare: &[u8]) -> Option<&'a [u8]> {
+    input.strip_prefix(braced).or_else(|| {
+        let rest = input.strip_prefix(bare)?;
+        (!rest
+            .first()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_'))
+        .then_some(rest)
+    })
+}
+
 impl SearchPath {
     fn origin(&self) -> Option<&[u8]> {
         let path = &self.bytes[..self.len];
@@ -1299,20 +1363,25 @@ impl SearchPath {
         Some(())
     }
 
-    fn expand(&mut self, mut input: &[u8], origin: Option<&[u8]>) -> Option<()> {
+    fn expand(
+        &mut self,
+        mut input: &[u8],
+        origin: Option<&[u8]>,
+        lib_token: &[u8],
+        platform: Option<&[u8]>,
+    ) -> Option<()> {
         self.len = 0;
         while let Some(pos) = input.iter().position(|&c| c == b'$') {
             self.append(&input[..pos])?;
             input = &input[pos + 1..];
-            let expanded = input.strip_prefix(b"{ORIGIN}").or_else(|| {
-                let rest = input.strip_prefix(b"ORIGIN")?;
-                (!rest
-                    .first()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_'))
-                .then_some(rest)
-            });
-            if let Some(rest) = expanded {
+            if let Some(rest) = strip_token(input, b"{ORIGIN}", b"ORIGIN") {
                 self.append(origin?)?;
+                input = rest;
+            } else if let Some(rest) = strip_token(input, b"{LIB}", b"LIB") {
+                self.append(lib_token)?;
+                input = rest;
+            } else if let Some(rest) = strip_token(input, b"{PLATFORM}", b"PLATFORM") {
+                self.append(platform?)?;
                 input = rest;
             } else {
                 self.append(b"$")?;
@@ -1342,7 +1411,9 @@ impl SearchPath {
             return None;
         }
         for dir in list.split(|&c| c == b':' || (environment && c == b';')) {
-            if self.expand(dir, origin).is_none()
+            if self
+                .expand(dir, origin, search.lib_token, search.platform)
+                .is_none()
                 || (search.secure && !self.bytes[..self.len].starts_with(b"/"))
             {
                 continue;
@@ -1403,7 +1474,7 @@ unsafe fn open_needed(
         bytes: [0; MAX_PATH_BUF],
         len: 0,
     };
-    name.expand(soname, origin(requester))?;
+    name.expand(soname, origin(requester), search.lib_token, search.platform)?;
     let name = &name.bytes[..name.len];
     if name.contains(&b'/') {
         if search.secure && !name.starts_with(b"/") {
@@ -1443,6 +1514,9 @@ unsafe fn open_needed(
     {
         return Some(fd);
     }
+    if objs[requester].no_default_lib {
+        return None;
+    }
     path.search(
         b"/usr/lib/frankenlibc:/lib/frankenlibc",
         name,
@@ -1456,6 +1530,8 @@ struct StartupSearch<'a> {
     interpreter: &'a LoadedObj,
     interpreter_path: &'a [u8],
     library_path: &'a [u8],
+    lib_token: &'static [u8],
+    platform: Option<&'a [u8]>,
     page_size: usize,
     secure: bool,
     capabilities: hwcaps::Capabilities,
@@ -1599,9 +1675,11 @@ unsafe fn interpreter_scope(base: usize, mut dynamic: *const Elf64Dyn) -> Loaded
     }
     obj.active = true;
     obj.base = base;
+    let mut version_tags = versions::Tags::default();
     while (*dynamic).d_tag != DT_NULL {
         let entry = *dynamic;
         let value = entry.d_val as usize;
+        version_tags.read(entry.d_tag, value);
         match entry.d_tag {
             DT_SYMTAB => obj.symtab = base.wrapping_add(value) as *const Elf64Sym,
             DT_STRTAB => obj.strtab = base.wrapping_add(value) as *const u8,
@@ -1611,6 +1689,26 @@ unsafe fn interpreter_scope(base: usize, mut dynamic: *const Elf64Dyn) -> Loaded
             _ => {}
         }
         dynamic = dynamic.add(1);
+    }
+    if base != 0 {
+        let ehdr = *(base as *const Elf64Ehdr);
+        let phoff = ehdr.e_phoff as usize;
+        if ehdr.e_ident[0] == EI_MAG0
+            && ehdr.e_ident[1] == b'E'
+            && ehdr.e_ident[2] == b'L'
+            && ehdr.e_ident[3] == b'F'
+            && ehdr.e_phentsize as usize == core::mem::size_of::<Elf64Phdr>()
+            && ehdr.e_phnum != 0
+            && phoff >= core::mem::size_of::<Elf64Ehdr>()
+            && phoff.is_multiple_of(core::mem::align_of::<Elf64Phdr>())
+        {
+            let phdr_ptr = base.wrapping_add(phoff) as *const Elf64Phdr;
+            let phnum = ehdr.e_phnum as usize;
+            obj.phdr = phdr_ptr;
+            obj.phnum = phnum;
+            let phdrs = core::slice::from_raw_parts(phdr_ptr, phnum);
+            obj.versions = versions::Versions::load(base, phdrs, obj.strtab, version_tags);
+        }
     }
     obj
 }
@@ -2015,8 +2113,16 @@ unsafe fn symbolic_definition(
     } else {
         let name_ptr = obj.strtab.add(reference.st_name as usize);
         let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
-        if let Some((index, definition)) =
-            lookup_global_with_obj(objs, count, name, false, obj.versions.request(sym_idx))
+        let request = obj.versions.request(sym_idx);
+        let symbolic_hit = if obj.symbolic {
+            lookup_in_obj_raw(obj, name, request).filter(|def| def.st_info >> 4 != STB_GNU_UNIQUE)
+        } else {
+            None
+        };
+        if let Some(definition) = symbolic_hit {
+            (obj.base, definition)
+        } else if let Some((index, definition)) =
+            lookup_global_with_obj(objs, count, name, false, request)
         {
             (objs[index].base, definition)
         } else if bind == STB_WEAK {
@@ -2056,9 +2162,15 @@ unsafe fn tls_definition(
     } else {
         let name_ptr = obj.strtab.add(reference.st_name as usize);
         let name = core::slice::from_raw_parts(name_ptr, cstr_len(name_ptr));
-        if let Some(found) =
-            lookup_global_with_obj(objs, count, name, false, obj.versions.request(sym_idx))
-        {
+        let request = obj.versions.request(sym_idx);
+        let symbolic_hit = if obj.symbolic {
+            lookup_in_obj_raw(obj, name, request).filter(|def| def.st_info >> 4 != STB_GNU_UNIQUE)
+        } else {
+            None
+        };
+        if let Some(definition) = symbolic_hit {
+            (obj_idx, definition)
+        } else if let Some(found) = lookup_global_with_obj(objs, count, name, false, request) {
             found
         } else if reference.st_shndx != SHN_UNDEF {
             (obj_idx, reference)
@@ -2408,6 +2520,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     let mut at_base = 0usize;
     let mut at_vdso = 0usize;
     let mut at_entry = 0usize;
+    let mut at_platform = 0usize;
     let mut at_random = 0usize;
     let mut secure = true;
     #[cfg_attr(target_arch = "x86_64", allow(unused_mut))]
@@ -2431,6 +2544,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
             AT_BASE => at_base = val,
             AT_SYSINFO_EHDR => at_vdso = val,
             AT_ENTRY => at_entry = val,
+            AT_PLATFORM => at_platform = val,
             AT_RANDOM => at_random = val,
             AT_SECURE => secure = val != 0,
             #[cfg(target_arch = "aarch64")]
@@ -2528,11 +2642,21 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     debug_map::begin(&objs[0], at_base);
     let mut obj_count = 1usize;
 
-    let interpreter = interpreter_scope(at_base, interp_dynamic);
+    let platform = if at_platform != 0 {
+        let p = at_platform as *const u8;
+        let len = cstr_len(p);
+        (len != 0).then(|| core::slice::from_raw_parts(p, len))
+    } else {
+        None
+    };
+    let lib_token = library_token();
+    let mut interpreter = interpreter_scope(at_base, interp_dynamic);
     let search = StartupSearch {
         interpreter: &interpreter,
         interpreter_path: interp_path,
         library_path: ld_library_path,
+        lib_token,
+        platform,
         page_size: at_pagesz,
         secure,
         capabilities: hwcaps::Capabilities::detect(),
@@ -2691,8 +2815,15 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     debug_map::finish(&objs[..obj_count], at_base, at_vdso, interp_path);
     tls_handoff::publish(&objs[..obj_count]);
 
+    let mut interpreter_in_objs = false;
     for obj in &mut objs[..obj_count] {
+        if interpreter.active && obj.base == interpreter.base {
+            interpreter_in_objs = true;
+        }
         obj.versions.release_index();
+    }
+    if interpreter.active && !interpreter_in_objs {
+        interpreter.versions.release_index();
     }
 
     // Phase 3: Enforce PT_GNU_RELRO

@@ -1074,3 +1074,65 @@ fn native_tls_unresolved_import_does_not_initialize_dependencies() {
         loader.close(sink);
     }
 }
+
+#[test]
+fn wave41_native_dlerror_diagnostics_distinguish_failure_causes() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+
+    let read_err = || -> String {
+        let ptr = unsafe { dlerror() };
+        assert!(
+            !ptr.is_null(),
+            "expected non-null dlerror after failed dlopen"
+        );
+        unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    // 1. Initial-exec TLS relocation (`R_X86_64_TPOFF64`) reports TLS rejection.
+    let ie_tls = f.compile(
+        "diag_ie_tls",
+        "__thread long x = 1; long get_x(void) { return x; }",
+        &[],
+        &["-ftls-model=initial-exec"],
+    );
+    assert!(Loader::Native.open(&ie_tls, libc::RTLD_NOW).is_null());
+    let ie_msg = read_err();
+    assert!(
+        ie_msg.contains("unsupported TLS"),
+        "expected unsupported-TLS dlerror, got: {ie_msg:?}"
+    );
+
+    // 2. DF_1_NOOPEN reports NOOPEN/PIE rejection rather than generic not-found.
+    let noopen = f.compile(
+        "diag_noopen",
+        "int forty_two(void) { return 42; }",
+        &[],
+        &["-Wl,-z,nodlopen"],
+    );
+    assert!(Loader::Native.open(&noopen, libc::RTLD_NOW).is_null());
+    let noopen_msg = read_err();
+    assert!(
+        noopen_msg.contains("NOOPEN"),
+        "expected NOOPEN-specific dlerror, got: {noopen_msg:?}"
+    );
+
+    // 3. Unresolved external TLS symbol reports TLS relocation failure.
+    let missing_tls = f.compile(
+        "diag_missing_tls",
+        "extern __thread long absent_tls_sym; long get_absent(void) { return absent_tls_sym; }",
+        &[],
+        &[],
+    );
+    assert!(Loader::Native.open(&missing_tls, libc::RTLD_NOW).is_null());
+    let reloc_msg = read_err();
+    assert!(
+        reloc_msg.contains("undefined TLS"),
+        "expected undefined-TLS dlerror, got: {reloc_msg:?}"
+    );
+    assert_ne!(ie_msg, reloc_msg);
+    assert_ne!(ie_msg, noopen_msg);
+    assert_ne!(reloc_msg, noopen_msg);
+}
