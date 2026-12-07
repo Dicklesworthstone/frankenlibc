@@ -2223,17 +2223,37 @@ pub unsafe extern "C" fn nl_langinfo(item: libc::nl_item) -> *const c_char {
 // domain list. A translation whose catalog charset differs from the target
 // codeset (domain binding, then OUTPUT_CHARSET, then LC_CTYPE) is converted
 // with iconv //TRANSLIT once and cached; invalid input leaves it untranslated.
-// Not implemented: locale.alias and system-dependent (<PRIu64>) strings.
+// Locale alias files are not yet consulted.
 
 use frankenlibc_core::locale::gettext as mo;
 
 struct LoadedCatalog {
     catalog: mo::MoCatalog<'static>,
+    expanded: Mutex<std::collections::HashMap<Vec<u8>, &'static [u8]>>,
     plural: mo::PluralRule,
     charset: Option<&'static [u8]>,
 }
 
 impl LoadedCatalog {
+    /// Ordinary entries borrow the mapped file. Keep expanded revision-1
+    /// translations at stable addresses, including across codeset rebindings.
+    fn entry(&self, msgid: &[u8]) -> Option<&'static [u8]> {
+        if let Some((offset, len)) = self.catalog.find(msgid) {
+            return Some(&self.catalog.bytes()[offset..=offset + len]);
+        }
+        if !self.catalog.has_system_messages() {
+            return None;
+        }
+        let mut expanded = crate::runtime_policy::lock_std_mutex_preserving_errno(&self.expanded);
+        if let Some(entry) = expanded.get(msgid) {
+            return Some(*entry);
+        }
+        let entry = self.catalog.system_translation(msgid)?;
+        let entry: &'static [u8] = Box::leak(entry.into_boxed_slice());
+        expanded.insert(msgid.to_vec(), entry);
+        Some(entry)
+    }
+
     /// Whether this catalog's text can be returned as-is to a caller
     /// expecting `target`-encoded strings.
     fn needs_no_conversion(&self, target: &[u8]) -> bool {
@@ -2259,7 +2279,7 @@ struct CatalogCache {
     files: std::collections::HashMap<Vec<u8>, Option<&'static LoadedCatalog>>,
     /// (dir, languages, category, domain) -> every catalog to consult, in order.
     searches: std::collections::HashMap<Vec<u8>, &'static [&'static LoadedCatalog]>,
-    /// (catalog, entry offset, target codeset) -> the converted entry with its
+    /// (catalog, stable entry address, target codeset) -> the converted entry with its
     /// NUL, or None when the entry is not valid in the catalog's charset.
     converted: std::collections::HashMap<ConvertedEntryKey, Option<&'static [u8]>>,
     /// glibc's known-translation cache: (msgid, domain, category, category
@@ -2296,17 +2316,16 @@ fn bump_catalog_counter() {
     catalog_counter().fetch_add(1, Ordering::Relaxed);
 }
 
-/// Translation entry `offset..offset + len` of `loaded`, re-encoded from the
+/// Translation entry of `loaded`, re-encoded from the
 /// catalog's charset into `target` (all plural forms; NULs pass through).
 fn converted_entry(
     loaded: &'static LoadedCatalog,
-    offset: usize,
-    len: usize,
+    entry: &'static [u8],
     target: &[u8],
 ) -> Option<&'static [u8]> {
     let key = (
         loaded as *const LoadedCatalog as usize,
-        offset,
+        entry.as_ptr() as usize,
         target.to_vec(),
     );
     let mut cache = lock_catalog_cache();
@@ -2320,8 +2339,8 @@ fn converted_entry(
         let mut cd = conv::iconv_open(&tocode, loaded.charset?)?;
         // //TRANSLIT replacements come from the current locale, as in iconv().
         cd.set_translit_utf8_locale(matches!(active_charset(), Charset::Utf8));
-        let mut input = &loaded.catalog.bytes()[offset..offset + len];
-        let mut out = vec![0u8; len * 4 + 16];
+        let mut input = entry.strip_suffix(&[0])?;
+        let mut out = vec![0u8; input.len().checked_mul(4)?.checked_add(16)?];
         let mut written = 0;
         loop {
             match conv::iconv(&mut cd, Some(input), &mut out[written..]) {
@@ -2370,6 +2389,7 @@ fn load_catalog(cache: &mut CatalogCache, path: Vec<u8>) -> Option<&'static Load
             let header = catalog.header();
             &*Box::leak(Box::new(LoadedCatalog {
                 catalog,
+                expanded: Mutex::default(),
                 plural: mo::PluralRule::from_header(header),
                 charset: mo::header_charset(header),
             }))
@@ -2544,7 +2564,7 @@ fn search_catalogs(
     let languages = language_env.as_ref().map_or(locale, |v| v.as_bytes());
 
     for loaded in catalogs_for(&dir, languages, category_dir, domain) {
-        let Some((offset, len)) = loaded.catalog.find(msgid) else {
+        let Some(entry) = loaded.entry(msgid) else {
             continue;
         };
         // GNU samples OUTPUT_CHARSET on the first translated message that
@@ -2563,9 +2583,9 @@ fn search_catalogs(
         });
         // The entry and its terminating NUL, in the caller's codeset.
         let entry: &'static [u8] = if loaded.needs_no_conversion(target) {
-            &loaded.catalog.bytes()[offset..=offset + len]
+            entry
         } else {
-            converted_entry(loaded, offset, len, target)?
+            converted_entry(loaded, entry, target)?
         };
         return Some((entry, &loaded.plural));
     }

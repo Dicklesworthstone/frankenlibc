@@ -79,6 +79,163 @@ fn write_catalog(root: &std::path::Path, language: &str, image: &[u8]) {
     std::fs::write(dir.join("fltest.mo"), image).unwrap();
 }
 
+/// One static header, an unsupported segment pair, and a plural message
+/// containing two occurrences of <PRIu64>. The GNU hash table contains
+/// the static header at bucket zero and space for the loader's expansion.
+fn format_catalog(big: bool) -> Vec<u8> {
+    let word = if big {
+        u32::to_be_bytes
+    } else {
+        u32::to_le_bytes
+    };
+    let mut image = vec![0; 124];
+    let mut store = |offset: usize, words: &[u32]| {
+        for (dst, value) in image[offset..].chunks_exact_mut(4).zip(words) {
+            dst.copy_from_slice(&word(*value));
+        }
+    };
+    store(0, &[0x9504_12de, 1, 1, 48, 56, 7, 64, 2, 92, 2, 108, 116]);
+    store(64, &[1]);
+    let header =
+        b"Content-Type: text/plain; charset=ISO-8859-1\nPlural-Forms: nplurals=2; plural=n!=1;\n\0";
+    for (descriptor, data, includes_nul) in [
+        (48, &b"\0"[..], false),
+        (56, &header[..], false),
+        (92, &b"PRIu64\0"[..], true),
+        (100, &b"FUTURE\0"[..], true),
+    ] {
+        let at = image.len() as u32;
+        let len = data.len() as u32 - u32::from(!includes_nul);
+        image[descriptor..descriptor + 4].copy_from_slice(&word(len));
+        image[descriptor + 4..descriptor + 8].copy_from_slice(&word(at));
+        image.extend_from_slice(data);
+    }
+    let mut string = |slot: usize, runs: &[(&[u8], u32)]| {
+        let literals = image.len() as u32;
+        for (run, _) in runs {
+            image.extend_from_slice(run);
+        }
+        image.resize(image.len().next_multiple_of(4), 0);
+        let record = image.len() as u32;
+        image[slot..slot + 4].copy_from_slice(&word(record));
+        image.extend_from_slice(&word(literals));
+        for (run, reference) in runs {
+            image.extend_from_slice(&word(run.len() as u32));
+            image.extend_from_slice(&word(*reference));
+        }
+    };
+    string(108, &[(b"future ", 1), (b"!\0", u32::MAX)]);
+    string(116, &[(b"unknown\0", u32::MAX)]);
+    string(112, &[(b"%", 0), (b" byte\0%", 0), (b" bytes\0", u32::MAX)]);
+    string(
+        120,
+        &[
+            (b"entr\xe9e %", 0),
+            (b" octet\0entr\xe9es %", 0),
+            (b" octets\0", u32::MAX),
+        ],
+    );
+    image
+}
+
+#[test]
+fn system_dependent_messages_reject_invalid_offsets_and_terminators() {
+    use frankenlibc_core::locale::gettext::MoCatalog;
+    let source = format_catalog(false);
+    let read = |offset| u32::from_le_bytes(source[offset..offset + 4].try_into().unwrap()) as usize;
+    let key: &[u8] = if cfg!(target_pointer_width = "64") {
+        b"%lu byte"
+    } else {
+        b"%llu byte"
+    };
+    let catalog = MoCatalog::parse(&source).unwrap();
+    assert!(catalog.system_translation(key).is_some());
+    assert!(catalog.system_translation(b"future !").is_none());
+    for offset in [20, 32, 36, 40, 44] {
+        let mut malformed = source.clone();
+        malformed[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(MoCatalog::parse(&malformed).is_none());
+    }
+    let translation = read(120);
+    for offset in [96, 112, 120, translation, translation + 4, translation + 8] {
+        let mut malformed = source.clone();
+        malformed[offset..offset + 4].copy_from_slice(&0xffff_fffeu32.to_le_bytes());
+        let catalog = MoCatalog::parse(&malformed).unwrap();
+        assert!(catalog.system_translation(key).is_none());
+    }
+    let mut no_nul = source.clone();
+    let last_literal =
+        read(translation) + read(translation + 4) + read(translation + 12) + read(translation + 20)
+            - 1;
+    no_nul[last_literal] = b'!';
+    assert!(
+        MoCatalog::parse(&no_nul)
+            .unwrap()
+            .system_translation(key)
+            .is_none()
+    );
+}
+
+#[test]
+fn system_dependent_catalog_formats_match_host() {
+    if run_gettext_test_in_child("system_dependent_catalog_formats_match_host") {
+        return;
+    }
+    if unsafe { host_setlocale(libc::LC_ALL, c"en_US.UTF-8".as_ptr()) }.is_null() {
+        return;
+    }
+    assert!(!unsafe { fl::setlocale(libc::LC_ALL, c"en_US.UTF-8".as_ptr()) }.is_null());
+    let root = std::env::temp_dir().join(format!("fl_gettext_formats_{}", std::process::id()));
+    let dir = CString::new(root.as_os_str().as_encoded_bytes()).unwrap();
+    let domain = c"fltest";
+    let format = if cfg!(target_pointer_width = "64") {
+        "%lu"
+    } else {
+        "%llu"
+    };
+    let one = CString::new(format!("{format} byte")).unwrap();
+    let many = CString::new(format!("{format} bytes")).unwrap();
+    unsafe {
+        host_bindtextdomain(domain.as_ptr(), dir.as_ptr());
+        fl::bindtextdomain(domain.as_ptr(), dir.as_ptr());
+    }
+    for (language, big) in [("little", false), ("big", true)] {
+        write_catalog(&root, language, &format_catalog(big));
+        unsafe { std::env::set_var("LANGUAGE", language) };
+        for (codeset, accent) in [(c"UTF-8", &b"\xc3\xa9"[..]), (c"ISO-8859-1", &b"\xe9"[..])] {
+            unsafe {
+                host_bind_textdomain_codeset(domain.as_ptr(), codeset.as_ptr());
+                fl_unistd::bind_textdomain_codeset(domain.as_ptr(), codeset.as_ptr());
+            }
+            for n in [1, 2, 0] {
+                let (suffix, unit) = if n == 1 {
+                    ("e", "octet")
+                } else {
+                    ("es", "octets")
+                };
+                let expected = [
+                    &b"entr"[..],
+                    accent,
+                    format!("{suffix} {format} {unit}").as_bytes(),
+                ]
+                .concat();
+                let host =
+                    unsafe { host_dngettext(domain.as_ptr(), one.as_ptr(), many.as_ptr(), n) };
+                let ours = unsafe {
+                    fl_unistd::dngettext(domain.as_ptr(), one.as_ptr(), many.as_ptr(), n)
+                };
+                assert_eq!(unsafe { CStr::from_ptr(host) }.to_bytes(), expected);
+                assert_eq!(unsafe { CStr::from_ptr(ours) }.to_bytes(), expected);
+                let again = unsafe {
+                    fl_unistd::dngettext(domain.as_ptr(), one.as_ptr(), many.as_ptr(), n)
+                };
+                assert_eq!(ours, again);
+            }
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn text(ptr: *const c_char) -> Option<String> {
     (!ptr.is_null()).then(|| {
         unsafe { CStr::from_ptr(ptr) }

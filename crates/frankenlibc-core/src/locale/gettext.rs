@@ -18,6 +18,46 @@ pub struct MoCatalog<'a> {
     count: usize,
     originals: usize,
     translations: usize,
+    system: Option<SystemTables>,
+}
+
+#[derive(Clone, Copy)]
+struct SystemTables {
+    segments: usize,
+    segment_count: usize,
+    originals: usize,
+    translations: usize,
+    count: usize,
+}
+
+/// GNU libc's `<inttypes.h>` expansions, including the promoted 8- and
+/// 16-bit printf arguments. Catalogs use the macro name without brackets.
+fn system_segment(name: &[u8]) -> Option<(&'static [u8], &[u8])> {
+    if name == b"I" {
+        return Some((b"", name));
+    }
+    let rest = name.strip_prefix(b"PRI")?;
+    let (conversion, width) = rest.split_first()?;
+    if !matches!(conversion, b'd' | b'i' | b'o' | b'u' | b'x' | b'X') {
+        return None;
+    }
+    let long: &[u8] = if cfg!(target_pointer_width = "64") {
+        b"l"
+    } else {
+        b""
+    };
+    let long64: &[u8] = if cfg!(target_pointer_width = "64") {
+        b"l"
+    } else {
+        b"ll"
+    };
+    let prefix: &[u8] = match width {
+        b"8" | b"16" | b"32" | b"LEAST8" | b"LEAST16" | b"LEAST32" | b"FAST8" => b"",
+        b"64" | b"LEAST64" | b"FAST64" | b"MAX" => long64,
+        b"FAST16" | b"FAST32" | b"PTR" => long,
+        _ => return None,
+    };
+    Some((prefix, &rest[..1]))
 }
 
 impl<'a> MoCatalog<'a> {
@@ -38,8 +78,10 @@ impl<'a> MoCatalog<'a> {
             count: 0,
             originals: 0,
             translations: 0,
+            system: None,
         };
-        if catalog.word(4)? >> 16 > 1 {
+        let revision = catalog.word(4)?;
+        if revision >> 16 > 1 {
             return None;
         }
         let count = catalog.word(8)? as usize;
@@ -52,6 +94,29 @@ impl<'a> MoCatalog<'a> {
         catalog.count = count;
         catalog.originals = catalog.word(12)? as usize;
         catalog.translations = catalog.word(16)? as usize;
+        if revision & 0xffff != 0 {
+            // The revision-1 extension has a mandatory hash table, followed
+            // by segment-name descriptors and two parallel arrays of offsets.
+            let hash_count = catalog.word(20)? as usize;
+            if hash_count <= 2 {
+                return None;
+            }
+            let table = |at, count: usize, stride| {
+                let start = catalog.word(at)? as usize;
+                data.get(start..start.checked_add(count.checked_mul(stride)?)?)?;
+                Some(start)
+            };
+            table(24, hash_count, 4)?;
+            let segment_count = catalog.word(28)? as usize;
+            let count = catalog.word(36)? as usize;
+            catalog.system = Some(SystemTables {
+                segment_count,
+                segments: table(32, segment_count, 8)?,
+                count,
+                originals: table(40, count, 4)?,
+                translations: table(44, count, 4)?,
+            });
+        }
         Some(catalog)
     }
 
@@ -94,6 +159,92 @@ impl<'a> MoCatalog<'a> {
             }
         }
         None
+    }
+
+    /// Visit literal runs and ABI-specific segments in one original or
+    /// translated string. The last literal run includes its terminating NUL.
+    fn visit_system_string(
+        &self,
+        tables: SystemTables,
+        descriptor: usize,
+        mut visit: impl FnMut(&[u8]) -> Option<()>,
+    ) -> Option<()> {
+        let mut literal = self.word(descriptor)? as usize;
+        let mut pair = descriptor.checked_add(4)?;
+        loop {
+            let length = self.word(pair)? as usize;
+            let segment = self.word(pair.checked_add(4)?)?;
+            let end = literal.checked_add(length)?;
+            let bytes = self.data.get(literal..end)?;
+            if segment == u32::MAX {
+                if bytes.last() != Some(&0) {
+                    return None;
+                }
+                return visit(bytes);
+            }
+            visit(bytes)?;
+            let index = segment as usize;
+            if index >= tables.segment_count {
+                return None;
+            }
+            let name = tables.segments + index * 8;
+            let size = self.word(name)? as usize;
+            let at = self.word(name + 4)? as usize;
+            let name = self
+                .data
+                .get(at..at.checked_add(size)?)?
+                .strip_suffix(&[0])?;
+            let (prefix, spec) = system_segment(name)?;
+            visit(prefix)?;
+            visit(spec)?;
+            literal = end;
+            pair = pair.checked_add(8)?;
+        }
+    }
+
+    /// Expand the translation for a revision-1 message, preserving all
+    /// plural forms and the final NUL. Compare original runs directly so a
+    /// miss never allocates or copies a catalog's candidate format strings.
+    pub fn system_translation(&self, msgid: &[u8]) -> Option<Vec<u8>> {
+        let tables = self.system?;
+        for i in 0..tables.count {
+            let original = self.word(tables.originals + 4 * i)? as usize;
+            let mut remaining = Some(msgid);
+            let matched = self.visit_system_string(tables, original, |part| {
+                if let Some(rest) = remaining {
+                    if let Some(nul) = part.iter().position(|&b| b == 0) {
+                        if rest != &part[..nul] {
+                            return None;
+                        }
+                        remaining = None;
+                    } else {
+                        remaining = Some(rest.strip_prefix(part)?);
+                    }
+                }
+                Some(())
+            });
+            if matched.is_none() || remaining.is_some() {
+                continue;
+            }
+            let translation = self.word(tables.translations + 4 * i)? as usize;
+            let mut out = Vec::new();
+            if self
+                .visit_system_string(tables, translation, |part| {
+                    out.try_reserve(part.len()).ok()?;
+                    out.extend_from_slice(part);
+                    Some(())
+                })
+                .is_some()
+            {
+                return Some(out);
+            }
+        }
+        None
+    }
+
+    /// Does a failed ordinary lookup need to consult the extension table?
+    pub fn has_system_messages(&self) -> bool {
+        self.system.is_some_and(|tables| tables.count != 0)
     }
 
     /// The whole catalog image that `find` offsets index.
@@ -612,6 +763,35 @@ pub fn locale_variants(name: &[u8]) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_segments_follow_target_inttypes_and_gnu_digit_flag() {
+        let long64: &[u8] = if cfg!(target_pointer_width = "64") {
+            b"l"
+        } else {
+            b"ll"
+        };
+        let pointer: &[u8] = if cfg!(target_pointer_width = "64") {
+            b"l"
+        } else {
+            b""
+        };
+        for (name, prefix, conversion) in [
+            (&b"I"[..], &b""[..], &b"I"[..]),
+            (b"PRId8", b"", b"d"),
+            (b"PRIiLEAST16", b"", b"i"),
+            (b"PRIoFAST8", b"", b"o"),
+            (b"PRIuFAST32", pointer, b"u"),
+            (b"PRIx64", long64, b"x"),
+            (b"PRIXMAX", long64, b"X"),
+            (b"PRIXPTR", pointer, b"X"),
+        ] {
+            assert_eq!(system_segment(name), Some((prefix, conversion)));
+        }
+        for name in [&b"PRI"[..], b"SCNd16", b"PRIu128", b"unrecognized"] {
+            assert_eq!(system_segment(name), None);
+        }
+    }
 
     /// A little-endian `.mo` image with `entries` (sorted here, as msgfmt does).
     fn build_mo(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
