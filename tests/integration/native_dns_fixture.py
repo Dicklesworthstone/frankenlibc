@@ -46,7 +46,24 @@ def respond(query: bytes, transport: str, seen: Counter,
     question = query[12:position + 5]
     flags, records = 0x8180, []
     if kind == 12:
-        if name in (V4_REVERSE, V6_REVERSE):
+        if name == "campus.netzone.test":
+            records = [rr(b"\xc0\x0c", 12, wire_name(target))
+                       for target in ("campus-name.test", "02.0.0xC0.in-addr.arpa")]
+        elif name in ("0.0.0.0.in-addr.arpa", "0.0.0.10.in-addr.arpa",
+                      "0.0.16.172.in-addr.arpa", "0.2.0.192.in-addr.arpa",
+                      "18.239.205.171.in-addr.arpa"):
+            records = [rr(b"\xc0\x0c", 12, wire_name(target))
+                       for target in ("campus-name.test", "campus-alias.test")]
+        elif name == "bulk.netzone.test":
+            if transport == "udp":
+                flags |= 0x0200
+            else:
+                targets = ["4.3.2.1.in-addr.arpa"] + [
+                    f"network-alias-{i:02d}.netzone.test" for i in range(50)]
+                records = [rr(b"\xc0\x0c", 12, wire_name(target)) for target in targets]
+        elif name == "absent.netzone.test":
+            flags |= 3
+        elif name in (V4_REVERSE, V6_REVERSE):
             if transport == "udp":
                 flags |= 0x0200
             else:
@@ -151,6 +168,7 @@ def main() -> None:
     parser.add_argument("library")
     parser.add_argument("--tcp-only", action="store_true")
     parser.add_argument("--preload", action="store_true")
+    parser.add_argument("--networks-only", action="store_true")
     args = parser.parse_args()
     stop = threading.Event()
     seen: Counter = Counter()
@@ -158,9 +176,9 @@ def main() -> None:
     failures: list[BaseException] = []
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    udp.bind(("127.0.0.1", 53))
+    udp.bind(("127.0.0.1", 0 if args.networks_only else 53))
     tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    tcp.bind(("127.0.0.1", 53))
+    tcp.bind(udp.getsockname())
     tcp.listen(8)
     udp.settimeout(0.2)
     tcp.settimeout(0.2)
@@ -204,6 +222,8 @@ def main() -> None:
         if args.tcp_only:
             environment["FRANKENLIBC_TEST_TCP_ONLY"] = "1"
         command = [args.client, args.library]
+        if args.networks_only:
+            command.extend(["--networks-only", str(udp.getsockname()[1])])
         if args.preload:
             environment["LD_PRELOAD"] = args.library
             command.append("--preloaded")
@@ -216,6 +236,16 @@ def main() -> None:
         tcp.close()
     if failures:
         raise failures[0]
+    if args.networks_only:
+        expected = Counter({"campus.netzone.test": 3, "0.0.0.0.in-addr.arpa": 1,
+                            "0.0.0.10.in-addr.arpa": 1, "0.0.16.172.in-addr.arpa": 1,
+                            "0.2.0.192.in-addr.arpa": 3, "18.239.205.171.in-addr.arpa": 1,
+                            "absent.netzone.test": 1, "bulk.netzone.test": 4})
+        assert Counter(name for name, _, _ in events) == expected, events
+        assert all(kind == 12 and (name == "bulk.netzone.test" or transport == "udp")
+                   for name, kind, transport in events), events
+        assert [t for name, _, t in events if name == "bulk.netzone.test"] == ["udp", "tcp"] * 2
+        return
     for alias, count in [("alias.test", 1), ("v6alias.test", 1), (V4_REVERSE, 3), (V6_REVERSE, 1)]:
         assert seen[(alias, "tcp")] == count, (alias, seen)
         assert seen[(alias, "udp")] == (0 if args.tcp_only else count), (alias, seen)

@@ -18,6 +18,7 @@ use crate::resolv::dns::{
 use crate::resolv::dns_name::{NS_MAXCDNAME, name_unpack};
 
 mod entropy;
+pub mod network;
 
 /// DNS-over-TCP's unsigned 16-bit message length, excluding the length prefix.
 const MAX_MESSAGE: usize = u16::MAX as usize;
@@ -497,6 +498,27 @@ fn address_answer(
     if !response_matches(sent, packet) {
         return Err(QueryError::InvalidResponse);
     }
+    let (owner, _) = question(sent).ok_or(QueryError::InvalidQuery)?;
+    records_for_question(
+        packet,
+        record_type,
+        owner,
+        visited,
+        ttl_limit,
+        canonical_name,
+    )
+}
+
+/// Interpret records only after the transport has matched the reply to its
+/// question. Both host lookups and the networks database use this owner chain.
+fn records_for_question(
+    packet: &[u8],
+    record_type: u16,
+    mut owner: WireName,
+    visited: &mut Vec<WireName>,
+    ttl_limit: &mut u32,
+    canonical_name: &mut Vec<u8>,
+) -> Result<AddressAnswer, QueryError> {
     let message = DnsMessage::decode(packet).ok_or(QueryError::InvalidResponse)?;
     if message.header.is_truncated() {
         return Err(QueryError::InvalidResponse);
@@ -517,7 +539,6 @@ fn address_answer(
         }
         code => return Err(QueryError::ResponseCode(code)),
     }
-    let (mut owner, _) = question(sent).ok_or(QueryError::InvalidQuery)?;
     let mut scratch = [0; NS_MAXCDNAME];
     let question_len = name_unpack(packet, DNS_HEADER_SIZE, &mut scratch)
         .map_err(|_| QueryError::InvalidResponse)?;

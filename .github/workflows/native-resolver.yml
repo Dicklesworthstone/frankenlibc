@@ -24,6 +24,7 @@ on:
       - 'crates/frankenlibc-core/src/locale/gettext.rs'
       - 'crates/frankenlibc-core/src/rpc/**'
       - 'crates/frankenlibc-abi/src/resolv_abi.rs'
+      - 'crates/frankenlibc-abi/src/dns_network_abi.rs'
       - 'crates/frankenlibc-abi/src/resolv_state.rs'
       - 'crates/frankenlibc-abi/src/unistd_abi.rs'
       - 'crates/frankenlibc-abi/src/glibc_internal_abi.rs'
@@ -938,6 +939,13 @@ jobs:
           grep -E '[[:space:]]getaddrinfo(@@[^[:space:]]+)?$' artifacts/resolver/exports.txt
           grep -E '[[:space:]]freeaddrinfo(@@[^[:space:]]+)?$' artifacts/resolver/exports.txt
           grep -E '[[:space:]]getnameinfo(@@[^[:space:]]+)?$' artifacts/resolver/exports.txt
+      - name: Verify DNS-backed network database lookups against GNU
+        run: |
+          python3 tests/integration/native_dns_fixture.py target/native-dns-abi libc.so.6 --networks-only
+          for mode in strict hardened; do
+            FRANKENLIBC_MODE="$mode" python3 tests/integration/native_dns_fixture.py \
+              target/native-dns-abi "$PWD/target/release/libfrankenlibc_abi.so" --networks-only
+          done
       - name: Verify native IDN input and output against GNU
         if: always()
         shell: bash

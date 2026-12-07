@@ -1,6 +1,9 @@
 /* Actual release C exports: forward/reverse DNS, files, services and bounds. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <assert.h>
+#include <errno.h>
+#include <resolv.h>
 #include <dlfcn.h>
 #include <locale.h>
 #include <netdb.h>
@@ -666,7 +669,78 @@ static int check_idn_resolution(const char *path) {
     return 0;
 }
 
+/* Run under both providers with an ephemeral loopback nameserver. Inspect
+ * the GNU netent caller-buffer contract as well as the public NSS dispatch. */
+static int check_networks(const char *path, int port) {
+    void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    assert(handle);
+    struct __res_state *(*state)(void) = dlsym(handle, "__res_state");
+    int (*init)(void) = dlsym(handle, "__res_init");
+    int (*configure)(const char *, const char *) = dlsym(handle, "__nss_configure_lookup");
+    int (*byname)(const char *, struct netent *, char *, size_t, int *, int *) =
+        dlsym(handle, "_nss_dns_getnetbyname_r");
+    int (*byaddr)(uint32_t, int, struct netent *, char *, size_t, int *, int *) =
+        dlsym(handle, "_nss_dns_getnetbyaddr_r");
+    struct netent *(*lookup_name)(const char *) = dlsym(handle, "getnetbyname");
+    struct netent *(*lookup_addr)(uint32_t, int) = dlsym(handle, "getnetbyaddr");
+    assert(state && init && configure && byname && byaddr && lookup_name && lookup_addr);
+    if (strcmp(path, "libc.so.6")) {
+        check_provider((void *)byname, "_nss_dns_getnetbyname_r");
+        check_provider((void *)lookup_name, "getnetbyname");
+    }
+    assert(configure("networks", "dns") == 0 && init() == 0);
+    struct __res_state *res = state();
+    res->retrans = res->retry = res->nscount = 1;
+    res->options = RES_INIT | RES_RECURSE | RES_DEFNAMES | RES_DNSRCH | RES_NOALIASES;
+    res->ndots = 1;
+    res->dnsrch[0] = (char *)"netzone.test";
+    res->dnsrch[1] = NULL;
+    res->nsaddr_list[0] = (struct sockaddr_in){
+        .sin_family = AF_INET, .sin_port = htons(port),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK)
+    };
+
+    _Alignas(char *) char scratch[1536];
+    struct netent output = {.n_name = (char *)"preserved"};
+    int err = 71, herr = 73;
+    memset(scratch, 0x55, sizeof scratch);
+    int rc = byname("campus", &output, scratch + 1, 64, &err, &herr);
+    assert(rc == -2 && err == ERANGE && herr == NETDB_INTERNAL);
+    assert(scratch[0] == 0x55 && scratch[65] == 0x55);
+    err = 71; herr = 73;
+    rc = byname("campus", &output, scratch + 1, sizeof scratch - 2, &err, &herr);
+    assert(rc == 1 && err == 71 && herr == 73 && output.n_net == 0xc00002);
+    assert(output.n_addrtype == AF_INET && !strcmp(output.n_name, "preserved"));
+    assert(!strcmp(output.n_aliases[0], "campus-name.test"));
+    assert(!strcmp(output.n_aliases[1], "02.0.0xC0.in-addr.arpa") && !output.n_aliases[2]);
+    assert(scratch[0] == 0x55 && scratch[sizeof scratch - 1] == 0x55);
+
+    const uint32_t numbers[] = {0, 10, 0xac10, 0xc00002, 0xc0000200, 0xabcdef12};
+    const uint32_t expected[] = {0, 10, 0xac10, 0xc00002, 0xc00002, 0xabcdef12};
+    for (unsigned i = 0; i < sizeof numbers / sizeof numbers[0]; ++i) {
+        rc = byaddr(numbers[i], AF_INET, &output, scratch, sizeof scratch, &err, &herr);
+        assert(rc == 1 && output.n_net == expected[i] && output.n_addrtype == AF_INET);
+        assert(!strcmp(output.n_name, "campus-name.test"));
+        assert(!strcmp(output.n_aliases[0], "campus-alias.test") && !output.n_aliases[1]);
+    }
+    assert(byaddr(10, AF_INET6, &output, scratch, sizeof scratch, &err, &herr) == -1);
+    assert(err == 71 && herr == 73);
+    struct netent *named = lookup_name("campus");
+    assert(named && named->n_net == 0xc00002 && !strcmp(named->n_aliases[0], "campus-name.test"));
+    struct netent *numbered = lookup_addr(0xc0000200, AF_INET);
+    assert(numbered && numbered->n_net == 0xc00002 && !strcmp(numbered->n_name, "campus-name.test"));
+    assert(named != numbered && !strcmp(named->n_aliases[1], "02.0.0xC0.in-addr.arpa"));
+    struct netent *bulk = lookup_name("bulk.netzone.test.");
+    assert(bulk && bulk->n_net == 0x01020304 && bulk->n_addrtype == AF_INET);
+    assert(!strcmp(bulk->n_aliases[0], "4.3.2.1.in-addr.arpa"));
+    assert(!strcmp(bulk->n_aliases[45], "network-alias-44.netzone.test") && !bulk->n_aliases[46]);
+    assert(!lookup_name("absent.netzone.test."));
+    puts("DNS networks provider and public keyed lookups passed");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[2], "--networks-only")) return check_networks(argv[1], atoi(argv[3]));
     if (argc == 3 && !strcmp(argv[2], "--idn-only")) return check_idn_resolution(argv[1]);
     if (argc != 2 && argc != 3) return 2;
     if (argc == 3) {

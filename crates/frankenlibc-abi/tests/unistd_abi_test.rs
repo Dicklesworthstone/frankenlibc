@@ -16059,7 +16059,7 @@ fn nss_dns_gethostbyaddr_family_rejects_missing_output_objects() {
 }
 
 #[test]
-fn nss_dns_getnet_family_returns_notfound_and_sets_h_errnop() {
+fn nss_dns_getnet_family_rejects_missing_output_before_query() {
     use frankenlibc_abi::unistd_abi::{_nss_dns_getnetbyaddr_r, _nss_dns_getnetbyname_r};
     let name = CString::new("loopback").unwrap();
     let mut errnop: c_int = 0;
@@ -16076,9 +16076,7 @@ fn nss_dns_getnet_family_returns_notfound_and_sets_h_errnop() {
             &mut h_errnop,
         )
     };
-    assert_eq!(rc, 0);
-    assert_eq!(errnop, libc::ENOENT);
-    assert_eq!(h_errnop, 1);
+    assert_eq!((rc, errnop, h_errnop), (-1, libc::EINVAL, -1));
 
     h_errnop = 0;
     let rc = unsafe {
@@ -16092,8 +16090,7 @@ fn nss_dns_getnet_family_returns_notfound_and_sets_h_errnop() {
             &mut h_errnop,
         )
     };
-    assert_eq!(rc, 0);
-    assert_eq!(h_errnop, 1);
+    assert_eq!((rc, errnop, h_errnop), (-1, libc::EINVAL, -1));
 }
 
 // ---------------------------------------------------------------------------

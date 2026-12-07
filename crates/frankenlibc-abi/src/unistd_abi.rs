@@ -14871,33 +14871,52 @@ pub unsafe extern "C" fn _nss_dns_gethostbyaddr2_r(
     NSS_STATUS_SUCCESS
 }
 
+#[path = "dns_network_abi.rs"]
+mod dns_network;
+
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_dns_getnetbyname_r(
-    _name: *const c_char,
-    _result: *mut c_void,
-    _buffer: *mut c_char,
-    _buflen: usize,
+    name: *const c_char,
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
     errnop: *mut c_int,
     h_errnop: *mut c_int,
 ) -> c_int {
-    unsafe { nss_set_errnop_enoent(errnop) };
-    unsafe { nss_set_h_errnop_host_not_found(h_errnop) };
-    NSS_STATUS_NOTFOUND
+    // SAFETY: the provider validates the complete output before publication.
+    unsafe {
+        dns_network::lookup(
+            NetworkKey::Name(name),
+            result,
+            buffer,
+            buflen,
+            errnop,
+            h_errnop,
+        )
+    }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _nss_dns_getnetbyaddr_r(
-    _net: u32,
-    _af: c_int,
-    _result: *mut c_void,
-    _buffer: *mut c_char,
-    _buflen: usize,
+    net: u32,
+    af: c_int,
+    result: *mut c_void,
+    buffer: *mut c_char,
+    buflen: usize,
     errnop: *mut c_int,
     h_errnop: *mut c_int,
 ) -> c_int {
-    unsafe { nss_set_errnop_enoent(errnop) };
-    unsafe { nss_set_h_errnop_host_not_found(h_errnop) };
-    NSS_STATUS_NOTFOUND
+    // SAFETY: the provider validates the complete output before publication.
+    unsafe {
+        dns_network::lookup(
+            NetworkKey::Address(net, af),
+            result,
+            buffer,
+            buflen,
+            errnop,
+            h_errnop,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -24762,7 +24781,9 @@ unsafe fn network_entry(key: NetworkKey) -> Result<Option<NetworkEntry>, c_int> 
 
 unsafe fn network_lookup(key: NetworkKey) -> *mut c_void {
     let mut storage = NetworkLookupBuffer::take(key);
-    let mut entry = std::mem::MaybeUninit::<NetEnt>::uninit();
+    // GNU's DNS by-name provider sets aliases and number, leaving n_name
+    // untouched. Start it at NULL as GNU's static non-reentrant netent does.
+    let mut entry = std::mem::MaybeUninit::<NetEnt>::zeroed();
     let mut capacity = storage.bytes.len().max(1024);
     // SAFETY: this is the calling thread's canonical resolver error cell.
     let h_errnop = unsafe { crate::resolv_abi::__h_errno_location() };
@@ -24934,6 +24955,15 @@ unsafe fn network_configured_lookup_r(
                     crate::errno_abi::__errno_location(),
                     h_errnop,
                     error,
+                ))
+            } else if source.name() == b"dns" {
+                Some(dns_network::lookup(
+                    key,
+                    result_buf,
+                    buffer,
+                    capacity,
+                    crate::errno_abi::__errno_location(),
+                    h_errnop,
                 ))
             } else {
                 crate::nss_module::network_entry_r(
