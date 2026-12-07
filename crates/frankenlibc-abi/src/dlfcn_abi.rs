@@ -4019,14 +4019,15 @@ fn object_dynamic_addr(obj: &StandalonePhdrObject) -> usize {
 }
 
 fn standalone_load_order(objects: &[StandalonePhdrObject], self_idx: Option<usize>) -> Vec<usize> {
-    let mut load_order: Vec<usize> = Vec::with_capacity(objects.len());
-    let mut placed = vec![false; objects.len()];
-    let mut push_idx = |idx: usize| {
+    fn push_idx(idx: usize, placed: &mut [bool], load_order: &mut Vec<usize>) {
         if idx < placed.len() && !placed[idx] {
             placed[idx] = true;
             load_order.push(idx);
         }
-    };
+    }
+
+    let mut load_order: Vec<usize> = Vec::with_capacity(objects.len());
+    let mut placed = vec![false; objects.len()];
 
     // 1. Primary source of truth: the dynamic linker's `DT_DEBUG -> r_debug.r_map`
     //    `l_next` chain, which records exact ELF load order regardless of 2 MiB
@@ -4086,7 +4087,7 @@ fn standalone_load_order(objects: &[StandalonePhdrObject], self_idx: Option<usiz
                             .position(|(_, obj)| obj.base == l_addr)
                     };
                     if let Some(idx) = matched {
-                        push_idx(idx);
+                        push_idx(idx, &mut placed, &mut load_order);
                     }
                     cur = l_next;
                 }
@@ -4100,7 +4101,7 @@ fn standalone_load_order(objects: &[StandalonePhdrObject], self_idx: Option<usiz
         && let Some(midx) = main_idx
     {
         let mut queue = std::collections::VecDeque::new();
-        push_idx(midx);
+        push_idx(midx, &mut placed, &mut load_order);
         queue.push_back(midx);
         while let Some(idx) = queue.pop_front() {
             let Some(info) = standalone_object_dynsym_info(&objects[idx]) else {
@@ -4116,7 +4117,7 @@ fn standalone_load_order(objects: &[StandalonePhdrObject], self_idx: Option<usiz
                         && cand.name != [0]
                         && standalone_object_matches_soname_or_basename(cand, &needed)
                 }) {
-                    push_idx(dep_idx);
+                    push_idx(dep_idx, &mut placed, &mut load_order);
                     queue.push_back(dep_idx);
                 }
             }
@@ -4129,18 +4130,18 @@ fn standalone_load_order(objects: &[StandalonePhdrObject], self_idx: Option<usiz
         .iter()
         .position(|obj| obj.name == b"linux-vdso.so.1\0");
     if let Some(midx) = main_idx {
-        push_idx(midx);
+        push_idx(midx, &mut placed, &mut load_order);
     }
     for idx in (0..objects.len()).rev() {
         if !placed[idx] && Some(idx) != vdso_idx && Some(idx) != self_idx {
-            push_idx(idx);
+            push_idx(idx, &mut placed, &mut load_order);
         }
     }
     if let Some(sidx) = self_idx {
-        push_idx(sidx);
+        push_idx(sidx, &mut placed, &mut load_order);
     }
     if let Some(vidx) = vdso_idx {
-        push_idx(vidx);
+        push_idx(vidx, &mut placed, &mut load_order);
     }
     load_order
 }
