@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -42,6 +43,121 @@ extern void _IO_file_finish(FILE *, int);
 extern FILE *_IO_file_attach(FILE *, int);
 extern FILE *_IO_file_fopen(FILE *, const char *, const char *, int);
 extern int _IO_file_close_it(FILE *);
+
+struct filebuf_lock_probe {
+    FILE *fp;
+    int (*try_lock)(FILE *);
+    void (*unlock)(FILE *);
+    int acquired;
+};
+
+static void *probe_filebuf_lock(void *arg) {
+    struct filebuf_lock_probe *probe = arg;
+    probe->acquired = probe->try_lock(probe->fp) == 0;
+    if (probe->acquired) probe->unlock(probe->fp);
+    return NULL;
+}
+
+/* Resolve through the supplied DSO itself. Otherwise a host fallback can make
+   a standalone provider with empty _IO_init/_IO_file_init appear to pass. */
+static void *filebuf_symbol(void *provider, struct link_map *map, const char *name) {
+    void *symbol = dlsym(provider, name);
+    Dl_info info;
+    if (!symbol || !dladdr(symbol, &info) || info.dli_fbase != (void *)map->l_addr) {
+        fprintf(stderr, "FAIL: %s does not supply %s\n", map->l_name, name);
+        exit(2);
+    }
+    return symbol;
+}
+
+static int test_filebuf_storage(const char *provider_path) {
+    void *provider = dlopen(provider_path, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+    struct link_map *map;
+    if (!provider || dlinfo(provider, RTLD_DI_LINKMAP, &map) != 0) {
+        fprintf(stderr, "FAIL: loading FILE provider: %s\n", dlerror());
+        return 2;
+    }
+#define FILEBUF_METHOD(name) __typeof__(&name) call##name = filebuf_symbol(provider, map, #name)
+    FILEBUF_METHOD(_IO_init);
+    FILEBUF_METHOD(_IO_file_init);
+    FILEBUF_METHOD(_IO_file_attach);
+    FILEBUF_METHOD(_IO_file_fopen);
+    FILEBUF_METHOD(_IO_file_close_it);
+    FILEBUF_METHOD(_IO_file_finish);
+    FILEBUF_METHOD(flockfile);
+    FILEBUF_METHOD(ftrylockfile);
+    FILEBUF_METHOD(funlockfile);
+    FILEBUF_METHOD(fputc);
+    FILEBUF_METHOD(fflush);
+#undef FILEBUF_METHOD
+    FILE **list = filebuf_symbol(provider, map, "_IO_list_all");
+    const void *jumps = filebuf_symbol(provider, map, "_IO_file_jumps");
+    struct {
+        unsigned long before;
+        FILE file;
+        const void *jumps;
+        unsigned long after;
+    } storage = {.before = 9871, .after = 2718, .jumps = jumps};
+    struct {
+        int word, depth;
+        void *owner;
+        unsigned long after;
+    } lock = {.after = 3141};
+    FILE *fp = &storage.file;
+    fp->_lock = (void *)&lock;
+    FILE *original_head = *list;
+    char path[64], bytes[2];
+    if (make_temp_path(path)) return 1;
+    int fd = open(path, O_RDWR);
+    if (fd < 0) return 1;
+
+    call_IO_init(fp, 0);
+    call_IO_file_init(fp);
+    if (fp->_fileno != -1 || fp->_mode != -1 || *list != fp || fp->_chain != original_head
+        || fp->_lock != (void *)&lock || storage.jumps != jumps) {
+        fprintf(stderr, "FAIL: FILE prefix construction and list insertion\n");
+        return 1;
+    }
+    callflockfile(fp);
+    int failed = lock.word == 0 || lock.depth != 0 || !lock.owner;
+    failed |= callftrylockfile(fp) != 0 || lock.depth != 1;
+    struct filebuf_lock_probe probe = {fp, callftrylockfile, callfunlockfile, 0};
+    pthread_t other;
+    if (pthread_create(&other, NULL, probe_filebuf_lock, &probe)) return 1;
+    pthread_join(other, NULL);
+    failed |= probe.acquired;
+    callfunlockfile(fp);
+    callfunlockfile(fp);
+    failed |= lock.word != 0 || lock.depth != 0 || lock.owner != NULL;
+    if (call_IO_file_attach(fp, fd) != fp) return 1;
+    failed |= callfputc('A', fp) != 'A' || callfflush(NULL) != 0;
+    failed |= pread(fd, bytes, 1, 0) != 1 || bytes[0] != 'A';
+    call_IO_file_finish(fp, 0);
+    failed |= *list != original_head || fcntl(fd, F_GETFD) < 0;
+
+    call_IO_init(fp, 0);
+    call_IO_file_init(fp);
+    failed |= call_IO_file_fopen(fp, "", "r", 1) != NULL || fp->_fileno != -1;
+    if (call_IO_file_fopen(fp, path, "r", 1) != fp) return 1;
+    int old_fd = fp->_fileno;
+    failed |= call_IO_file_close_it(fp) != 0 || fp->_fileno != -1 || *list != original_head;
+    failed |= fcntl(old_fd, F_GETFD) != -1 || errno != EBADF;
+    if (call_IO_file_fopen(fp, path, "a", 1) != fp || *list != fp) return 1;
+    int owned_fd = fp->_fileno;
+    failed |= callfputc('B', fp) != 'B';
+    call_IO_file_finish(fp, 0);
+    failed |= fcntl(owned_fd, F_GETFD) != -1 || errno != EBADF;
+    failed |= pread(fd, bytes, 2, 0) != 2 || memcmp(bytes, "AB", 2) != 0;
+    call_IO_init(fp, 0);
+    call_IO_file_init(fp);
+    call_IO_file_finish(fp, 0);
+    failed |= *list != original_head || storage.before != 9871 || storage.after != 2718
+        || lock.after != 3141 || storage.jumps != jumps || fp->_lock != (void *)&lock;
+    close(fd);
+    unlink(path);
+    if (failed) fprintf(stderr, "FAIL: FILE storage, locking or descriptor ownership\n");
+    return failed;
+}
 
 static int test_filebuf_finish(void) {
     /* GNU filebuf users can supply storage for the full FILE plus its jump
@@ -3347,6 +3463,8 @@ static int test_stream_locking(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "filebuf-storage") == 0)
+        return test_filebuf_storage(argv[2]);
     if (argc >= 2 && strcmp(argv[1], "filebuf-finish") == 0) {
         const char *symbols[] = {"_IO_init", "_IO_file_init", "_IO_file_attach", "_IO_file_fopen",
                                  "_IO_file_close_it", "_IO_file_finish", "fopen", "fputc", "fclose"};

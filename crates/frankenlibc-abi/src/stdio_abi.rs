@@ -3350,7 +3350,7 @@ fn lock_snapshot_stream(id: usize, cell: &StreamCell) -> Option<SnapshotStreamGu
                 // the private cell lock still protects Rust stream state.
                 // SAFETY: the native registry keeps this exact FILE live while
                 // reading its atomically mirrored locking-mode flag.
-                if unsafe { stream_uses_caller_locking(handle as *mut c_void) } {
+                if unsafe { published_file_uses_caller_locking(handle) } {
                     Some(StdioLockGuard(std::ptr::null_mut()))
                 } else {
                     file.try_explicit_lock()
@@ -6161,6 +6161,16 @@ impl DetachedFile {
     ) -> *mut c_void {
         use io_internal_abi::glibc_flag_bits as b;
         let mut stream = buffered_fd_stream(fd, open_flags, initial_seek);
+        let original_flags =
+            native_file_unlocked_registry(self.slot).map_or(0, |file| file.finish_header().0);
+        if original_flags & b::USER_LOCK != 0 {
+            stream.set_locking(2);
+        }
+        if original_flags & b::UNBUFFERED != 0 {
+            stream.set_buffering(BufMode::None, 0);
+        } else if original_flags & b::LINE_BUF != 0 {
+            stream.set_buffering(BufMode::Line, stream.buffer_capacity());
+        }
         if let Some(codec) = codec {
             stream.bind_wide_codec(codec);
             stream.set_orientation(1);
@@ -6172,12 +6182,14 @@ impl DetachedFile {
             }
         }
         let mode = stream.buf_mode();
-        let mut header_flags = initial_glibc_flags(&open_flags, true, mode);
+        let mut header_flags =
+            initial_glibc_flags(&open_flags, true, mode) | (original_flags & b::USER_LOCK);
         let offset = attached_offset.unwrap_or(-1);
         if attached_offset.is_some() {
             // _IO_file_attach sets _IO_DELETE_DONT_CLOSE, permits either I/O
             // direction and leaves the detached object off the global chain.
-            header_flags = (header_flags & !b::LINKED) | b::DELETE_DONT_CLOSE;
+            let linked = original_flags & b::LINKED;
+            header_flags = (header_flags & !b::LINKED) | linked | b::DELETE_DONT_CLOSE;
             if offset >= 0 {
                 stream.set_offset(offset);
             }
@@ -6195,6 +6207,45 @@ impl DetachedFile {
         REGISTRY_GEN.fetch_add(1, Ordering::Release);
         self.fp
     }
+}
+
+#[cfg(feature = "standalone")]
+pub(crate) unsafe fn construct_caller_file(fp: *mut c_void) {
+    use io_internal_abi::glibc_flag_bits as b;
+    let id = fp as usize;
+    // The two registries must describe the same public address. The caller
+    // owns storage until finish and cannot share it before construction ends.
+    if registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_stream(id)
+    {
+        return;
+    }
+    if !unsafe { io_internal_abi::register_caller_file(fp) } {
+        unsafe { set_abi_errno(errno::ENOMEM) };
+        return;
+    }
+    // Insert without mirroring: the GNU constructor deliberately preserves
+    // application flags (including line buffering) until an fd is attached.
+    let flags = unsafe { fp.cast::<c_int>().read() };
+    let mode = if flags & b::UNBUFFERED != 0 {
+        BufMode::None
+    } else if flags & b::LINE_BUF != 0 {
+        BufMode::Line
+    } else {
+        BufMode::Full
+    };
+    let mut stream = StdioStream::with_mode(-1, OpenFlags::default(), mode);
+    stream.set_orientation(-1);
+    if flags & b::USER_LOCK != 0 {
+        stream.set_locking(2); // FSETLOCKING_BYCALLER
+    }
+    let cell = new_stream_cell_with_handle(stream, id);
+    let _ = registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert_cell(id, cell);
 }
 
 pub(crate) unsafe fn file_fopen_into(
@@ -6565,15 +6616,20 @@ enum FileClose {
 
 pub(crate) unsafe fn finish_file(stream: *mut c_void, caller: usize) {
     if let Some(slot) = io_internal_abi::verify_native_file(stream) {
-        unsafe {
-            close_native_stream(
-                stream,
-                canonical_stream_id(stream),
-                caller,
-                FileClose::Finish(slot),
-            )
-        };
+        let id = canonical_stream_id(stream);
+        unsafe { close_native_stream(stream, id, caller, FileClose::Finish(slot)) };
     }
+}
+
+fn retire_closed_file(stream: *mut c_void, id: usize, file_lock: StdioLockGuard) {
+    // Prevent a global flush snapshot from acquiring the public FILE lock
+    // between unlock and unregister. It may outlive the caller's storage.
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove_stream(id);
+    drop(file_lock);
+    maybe_unregister_dynamic_native_stream(stream);
 }
 
 unsafe fn close_native_stream(
@@ -6598,9 +6654,15 @@ unsafe fn close_native_stream(
     let mut s_guard = cell.lock();
     let s = &mut *s_guard;
 
+    let retire_caller = matches!(action, FileClose::Finish(slot)
+        if native_file_unlocked_registry(slot).is_some_and(|file| file.is_caller_owned()));
     // _IO_file_close_it accepts a descriptor association only. In particular,
     // a second call on the same detached FILE returns EOF without setting errno.
     if !matches!(action, FileClose::Release) && s.fd() < 0 {
+        if retire_caller {
+            drop(s_guard);
+            retire_closed_file(stream, id, file_lock);
+        }
         return libc::EOF;
     }
 
@@ -6616,12 +6678,7 @@ unsafe fn close_native_stream(
         // public FILE lock and local Arc retain the association until it ends.
         let rc = unsafe { cookie_stream_close(id) };
         cell.lock().release_borrowed_buffer();
-        registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove_stream(id);
-        drop(file_lock);
-        maybe_unregister_dynamic_native_stream(stream);
+        retire_closed_file(stream, id, file_lock);
         return if flushed && rc == 0 { 0 } else { libc::EOF };
     }
 
@@ -6644,12 +6701,7 @@ unsafe fn close_native_stream(
         crate::wchar_abi::unregister_open_wmemstream(id);
         drop(sync_guard);
         drop(s_guard);
-        registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove_stream(id);
-        drop(file_lock);
-        maybe_unregister_dynamic_native_stream(stream);
+        retire_closed_file(stream, id, file_lock);
         drop(cell);
         if let Some(error) = saved_errno {
             unsafe { set_abi_errno(error) };
@@ -6738,16 +6790,15 @@ unsafe fn close_native_stream(
             ),
         };
         io_internal_abi::rebind_file_descriptor(slot, header_fd, flags, offset);
-        REGISTRY_GEN.fetch_add(1, Ordering::Release);
-        drop(file_lock);
+        if retire_caller {
+            retire_closed_file(stream, id, file_lock);
+        } else {
+            REGISTRY_GEN.fetch_add(1, Ordering::Release);
+            drop(file_lock);
+        }
     } else {
         drop(s_guard);
-        registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove_stream(id);
-        drop(file_lock);
-        maybe_unregister_dynamic_native_stream(stream);
+        retire_closed_file(stream, id, file_lock);
     }
     let status = if let Some(pid) = child {
         match wait_popen_child(pid) {
@@ -11639,6 +11690,12 @@ unsafe fn stream_uses_caller_locking(stream: *mut c_void) -> bool {
         // its initial base is a deliberately noncanonical sentinel.
         return false;
     }
+    unsafe { published_file_uses_caller_locking(handle) }
+}
+
+/// `handle` addresses a live GNU FILE. Global flush already established this
+/// under the native registry lock, so it must not repeat the overflow lookup.
+unsafe fn published_file_uses_caller_locking(handle: usize) -> bool {
     // SAFETY: native and GNU FILEs both begin with an aligned _flags int.
     // Mode changes must be synchronized by the caller; native flags are
     // mirrored atomically by StreamGuard.
