@@ -1948,7 +1948,7 @@ fn files_addrinfo_addresses(
             if want_name && secondary.is_empty() {
                 secondary_name = std::ffi::CString::new(entry.canonical_name()).ok();
             }
-            secondary.push(IpAddr::V6(v4.to_ipv6_mapped()));
+            secondary.push(IpAddr::V4(v4));
         }
         !multi && !primary.is_empty() && (!all || !secondary.is_empty())
     });
@@ -1957,11 +1957,6 @@ fn files_addrinfo_addresses(
     }
     if all {
         primary.extend(secondary);
-    } else if mapped {
-        // The IPv6 lookup succeeded, so glibc omits both IPv4 fallback
-        // and any mapped addresses already present in the IPv6 answer.
-        primary
-            .retain(|address| matches!(address, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none()));
     }
     (primary, primary_name)
 }
@@ -4163,13 +4158,13 @@ pub unsafe extern "C" fn getaddrinfo(
                         } else {
                             // Family-specific hostent results have no scope.
                             // Retain the existing IPv4-mapped selection policy.
-                            let plain: Vec<_> = entry
+                            let mut plain: Vec<_> = entry
                                 .addresses
                                 .into_iter()
                                 .map(|(address, _)| address)
                                 .collect();
-                            address_policy
-                                .select(&plain)
+                            address_policy.select_in_place(&mut plain);
+                            plain
                                 .into_iter()
                                 .map(|address| (address, 0))
                                 .collect()
@@ -4186,7 +4181,13 @@ pub unsafe extern "C" fn getaddrinfo(
                             );
                         }
                     }
-                    Ok(HostAnswer::Files { addresses, name }) => {
+                    Ok(HostAnswer::Files {
+                        mut addresses,
+                        name,
+                    }) => {
+                        // The provider returned SUCCESS even if projection
+                        // drops all of its already-mapped IPv6 addresses.
+                        address_policy.select_in_place(&mut addresses);
                         let name = addrinfo_canonical_name(name.as_deref().or(canonname), flags);
                         for address in addresses {
                             push_addrinfo_address_nodes(

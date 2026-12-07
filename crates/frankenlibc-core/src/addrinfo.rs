@@ -131,18 +131,27 @@ impl AddressPolicy {
     /// and multiplicity. Do not decide IPv4 fallback one hosts-file row at a
     /// time: a native IPv6 row may occur later in the same file.
     pub fn select(self, addresses: &[IpAddr]) -> Vec<IpAddr> {
+        let mut selected = addresses.to_vec();
+        self.select_in_place(&mut selected);
+        selected
+    }
+
+    /// Project a successful NSS answer into the requested family after its
+    /// status has selected the provider. A positive IPv6 lookup can produce
+    /// no output when all its entries were already IPv4-mapped.
+    pub fn select_in_place(self, addresses: &mut Vec<IpAddr>) {
         let has_v6 = addresses.iter().any(IpAddr::is_ipv6);
-        addresses
-            .iter()
-            .filter_map(|address| match (self.family, *address) {
-                (Family::Unspecified, address) => Some(address),
-                (Family::Inet, IpAddr::V4(_)) | (Family::Inet6, IpAddr::V6(_)) => Some(*address),
-                (Family::Inet6, IpAddr::V4(v4)) if self.mapped && (self.all || !has_v6) => {
-                    Some(IpAddr::V6(v4.to_ipv6_mapped()))
-                }
-                _ => None,
-            })
-            .collect()
+        addresses.retain_mut(|address| match (self.family, *address) {
+            (Family::Unspecified, _) | (Family::Inet, IpAddr::V4(_)) => true,
+            (Family::Inet6, IpAddr::V6(v6)) => {
+                !self.mapped || self.all || v6.to_ipv4_mapped().is_none()
+            }
+            (Family::Inet6, IpAddr::V4(v4)) if self.mapped && (self.all || !has_v6) => {
+                *address = IpAddr::V6(v4.to_ipv6_mapped());
+                true
+            }
+            _ => false,
+        });
     }
 
     /// Resolve with an existing family-aware DNS engine. The callback's whole
@@ -1070,6 +1079,18 @@ mod tests {
         assert_eq!(
             p.select(&addresses[..1]),
             vec![IpAddr::V6(v4().to_ipv6_mapped())]
+        );
+    }
+
+    #[test]
+    fn mapped_ipv6_hostent_suppresses_ipv4_fallback_before_projection() {
+        let mapped = IpAddr::V6(v4().to_ipv6_mapped());
+        let both = [mapped, IpAddr::V4(v4())];
+        assert!(policy(Family::Inet6, true, false).select(&both).is_empty());
+        assert_eq!(policy(Family::Inet6, false, false).select(&both), [mapped]);
+        assert_eq!(
+            policy(Family::Inet6, true, true).select(&both),
+            [mapped, mapped]
         );
     }
 

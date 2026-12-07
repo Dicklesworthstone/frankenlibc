@@ -8500,7 +8500,7 @@ fn nsswitch_hosts_policy_governs_forward_and_reverse_lookups() {
             unsafe { std::env::remove_var("FRANKENLIBC_NSSWITCH_CONF") };
         }
     }
-    let hosts = b"10.9.8.7 nss-policy.example\n";
+    let hosts = b"10.9.8.7 nss-policy.example\n::ffff:192.0.2.4 mapped-policy.example\n";
     with_resolver_backends_full(Some(hosts), None, None, None, None, |_| {
         let nsswitch = temp_resolver_path("nsswitch");
         let _env = NsswitchEnv;
@@ -8577,6 +8577,32 @@ fn nsswitch_hosts_policy_governs_forward_and_reverse_lookups() {
                 after - before,
                 unavailable_per_lookup * lookups,
                 "nss_unavailable_sources delta under {policy:?}"
+            );
+        }
+        // A mapped-only IPv6 hostent is an NSS success even when the
+        // requested addrinfo projection discards its sole address.
+        for (action, fallback_calls) in [("return", 0), ("continue", 1)] {
+            let policy = format!("hosts: files [SUCCESS={action}] frankenlibc_test_missing_nss\n");
+            std::fs::write(&nsswitch, policy).unwrap();
+            let before = resolv_abi::dns_metrics_snapshot().nss_unavailable_sources;
+            let mut hints: libc::addrinfo = unsafe { mem::zeroed() };
+            hints.ai_family = libc::AF_INET6;
+            hints.ai_socktype = libc::SOCK_STREAM;
+            hints.ai_flags = libc::AI_V4MAPPED;
+            let mut result = ptr::null_mut();
+            let code = unsafe {
+                resolv_abi::getaddrinfo(
+                    c"mapped-policy.example".as_ptr(),
+                    ptr::null(),
+                    &hints,
+                    &mut result,
+                )
+            };
+            assert_eq!(code, libc::EAI_NONAME);
+            assert!(result.is_null());
+            assert_eq!(
+                resolv_abi::dns_metrics_snapshot().nss_unavailable_sources - before,
+                fallback_calls
             );
         }
         let _ = std::fs::remove_file(&nsswitch);
