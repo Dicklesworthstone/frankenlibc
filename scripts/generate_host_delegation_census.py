@@ -3092,9 +3092,13 @@ def _extract_asm_defined_symbols_from_text(asm_text: str) -> set[str]:
     cleaned = _strip_asm_comments(asm_text)
     defined_names: set[str] = set()
     declared_vis: set[str] = set()
-    symver_aliases: set[str] = set()
+    # Only record `.symver orig, alias@@VER` / `@@@VER` (default/defined symbol
+    # versions) or `.symver orig, alias@VER` where `orig != alias` or `orig` is
+    # locally defined; plain `.symver foo, foo@VER` on an undefined external
+    # reference must NOT suppress host-delegation detection for `foo`.
+    symver_pairs: list[tuple[str, str, str]] = []
     symver_re = re.compile(
-        r"^\.symver\s+([A-Za-z_.$][A-Za-z0-9_.$]*)\s*,\s*([A-Za-z_.$][A-Za-z0-9_.$]*)@{1,2}[A-Za-z0-9_.]+"
+        r"^\.symver\s+([A-Za-z_.$][A-Za-z0-9_.$]*)\s*,\s*([A-Za-z_.$][A-Za-z0-9_.$]*)(@{1,3})[A-Za-z0-9_.]+"
     )
     for line in cleaned.splitlines():
         for stmt in line.split(";"):
@@ -3103,9 +3107,13 @@ def _extract_asm_defined_symbols_from_text(asm_text: str) -> set[str]:
                 continue
             symver_match = symver_re.match(s)
             if symver_match is not None:
-                alias = symver_match.group(2)
+                orig, alias, ats = (
+                    symver_match.group(1),
+                    symver_match.group(2),
+                    symver_match.group(3),
+                )
                 if alias and not alias.startswith(".L"):
-                    symver_aliases.add(alias)
+                    symver_pairs.append((orig, alias, ats))
                 continue
             vis_match = ASM_VIS_DECL_RE.match(s)
             if vis_match is not None:
@@ -3130,6 +3138,11 @@ def _extract_asm_defined_symbols_from_text(asm_text: str) -> set[str]:
                 if not sym.startswith(".L") and not sym.isdigit():
                     defined_names.add(sym)
                 rem = rem[lbl_match.end() :].lstrip()
+    symver_aliases = {
+        alias
+        for orig, alias, ats in symver_pairs
+        if len(ats) >= 2 or orig in defined_names
+    }
     return (defined_names & declared_vis) | symver_aliases
 
 
@@ -4973,7 +4986,7 @@ def parse_data_exports(path: Path, text: str) -> list[tuple[str, str]]:
         macro_spans = _macro_rules_spans(mask)
         closing = {"(": ")", "[": "]", "{": "}"}
         symver_re = re.compile(
-            r"^\.symver\s+([A-Za-z_.$][A-Za-z0-9_.$]*)\s*,\s*([A-Za-z_.$][A-Za-z0-9_.$]*)@{1,2}[A-Za-z0-9_.]+"
+            r"^\.symver\s+([A-Za-z_.$][A-Za-z0-9_.$]*)\s*,\s*([A-Za-z_.$][A-Za-z0-9_.$]*)@{1,3}[A-Za-z0-9_.]+(?:\s*,\s*(remove))?"
         )
         for match in GLOBAL_ASM_START_RE.finditer(mask):
             if any(ms <= match.start() < me for ms, me in macro_spans):
@@ -4985,14 +4998,24 @@ def parse_data_exports(path: Path, text: str) -> list[tuple[str, str]]:
                 continue
             asm_src = comment_free[open_pos:close_pos]
             parts = _extract_rust_string_literals(asm_src)
+            for inc in re.finditer(r'include_str!\s*\(\s*"([^"]+)"\s*\)', asm_src):
+                inc_path = (path.parent / inc.group(1)).resolve()
+                if inc_path.is_file():
+                    parts.append(inc_path.read_text(encoding="utf-8"))
+            removed_origs: set[str] = set()
             for line in _strip_asm_comments("\n".join(parts)).splitlines():
                 for stmt in line.split(";"):
                     m = symver_re.match(stmt.strip())
                     if m is not None and m.group(1) in exported_statics:
-                        alias_sym = m.group(2)
+                        orig_sym, alias_sym, remove_kw = m.group(1), m.group(2), m.group(3)
                         if alias_sym not in exported_statics:
                             exported_statics.add(alias_sym)
                             result.append((alias_sym, path.stem))
+                        if remove_kw == "remove" and orig_sym != alias_sym:
+                            removed_origs.add(orig_sym)
+            if removed_origs:
+                exported_statics -= removed_origs
+                result = [(s, mod) for s, mod in result if s not in removed_origs]
     return result
 
 

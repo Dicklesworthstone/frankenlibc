@@ -3459,18 +3459,114 @@ fn wave36_glibc243_math_termios_compat_stdbit_and_globals_resolve() {
                             },
                         ),
                         (c"_res_opcodes", baseline),
+                        (c"__malloc_hook", baseline),
+                        (c"__free_hook", baseline),
+                        (c"__realloc_hook", baseline),
+                        (c"__memalign_hook", baseline),
+                        (c"__malloc_initialize_hook", baseline),
+                        (c"__after_morecore_hook", baseline),
+                        (c"mallwatch", baseline),
+                        (c"svcauthdes_stats", baseline),
+                        (c"__key_decryptsession_pk_LOCAL", baseline),
+                        (c"__key_encryptsession_pk_LOCAL", baseline),
+                        (c"__key_gendes_LOCAL", baseline),
                     ] {
                         assert!(
                             dynamic(name.as_ptr(), std::ptr::null(), &mut err).is_null(),
-                            "Wave-38 compat-only {name:?} must reject unversioned dlsym"
+                            "compat-only {name:?} must reject unversioned dlsym"
                         );
                         assert_eq!(err, 1);
                         assert!(
                             !dynamic(name.as_ptr(), compat_ver.as_ptr(), &mut err).is_null(),
-                            "Wave-38 compat-only {name:?}@{compat_ver:?} must resolve"
+                            "compat-only {name:?}@{compat_ver:?} must resolve"
                         );
                         assert_eq!(err, 0);
                     }
+
+                    // Wave-39: GLIBC_PRIVATE data/function exports, `_Float128`
+                    // math/complex/str/fromfp, and remaining libc/gconv/stdio/netdb helpers.
+                    let f128_base = if cfg!(target_arch = "aarch64") {
+                        c"GLIBC_2.27"
+                    } else {
+                        c"GLIBC_2.26"
+                    };
+                    let expected_wave39: &[(&CStr, &CStr)] = &[
+                        (c"_itoa_lower_digits", c"GLIBC_PRIVATE"),
+                        (c"__nptl_version", c"GLIBC_PRIVATE"),
+                        (c"__nptl_nthreads", c"GLIBC_PRIVATE"),
+                        (c"__nptl_last_event", c"GLIBC_PRIVATE"),
+                        (c"__nptl_threads_events", c"GLIBC_PRIVATE"),
+                        (c"__nptl_rtld_global", c"GLIBC_PRIVATE"),
+                        (c"__pthread_keys", c"GLIBC_PRIVATE"),
+                        (c"__gconv_transliterate", c"GLIBC_PRIVATE"),
+                        (c"__close_nocancel", c"GLIBC_PRIVATE"),
+                        (c"__open_nocancel", c"GLIBC_PRIVATE"),
+                        (c"__read_nocancel", c"GLIBC_PRIVATE"),
+                        (c"__write_nocancel", c"GLIBC_PRIVATE"),
+                        (c"__mmap", c"GLIBC_PRIVATE"),
+                        (c"__munmap", c"GLIBC_PRIVATE"),
+                        (c"__madvise", c"GLIBC_PRIVATE"),
+                        (c"__libc_fatal", c"GLIBC_PRIVATE"),
+                        (c"__lll_lock_wait_private", c"GLIBC_PRIVATE"),
+                        (c"__lll_lock_wake_private", c"GLIBC_PRIVATE"),
+                        (c"cuserid", baseline),
+                        (c"_dl_mcount_wrapper_check", baseline),
+                        (c"__woverflow", baseline),
+                        (c"__wuflow", baseline),
+                        (c"__wunderflow", baseline),
+                        (c"rcmd", baseline),
+                        (c"rresvport", baseline),
+                        (c"ruserok", baseline),
+                        (c"logf128", f128_base),
+                        (c"sinf128", f128_base),
+                        (c"csqrtf128", f128_base),
+                        (c"f64addf128", c"GLIBC_2.28"),
+                        (c"totalorderf128", c"GLIBC_2.31"),
+                        (c"fmaximumf128", c"GLIBC_2.35"),
+                        (c"exp10m1f128", c"GLIBC_2.40"),
+                        (c"cospif128", c"GLIBC_2.41"),
+                        (c"pownf128", c"GLIBC_2.42"),
+                        (c"strtof128", f128_base),
+                        (c"strfromf128", f128_base),
+                        (c"wcstof128", f128_base),
+                    ];
+                    for &(name, ver) in expected_wave39 {
+                        assert!(
+                            !dynamic(name.as_ptr(), ver.as_ptr(), &mut err).is_null(),
+                            "Wave-39 {name:?}@{ver:?} must resolve"
+                        );
+                        assert_eq!(err, 0);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    for &(name, ver) in &[
+                        (c"__fpclassifyf128", c"GLIBC_2.26"),
+                        (c"__isinff128", c"GLIBC_2.26"),
+                        (c"__signbitf128", c"GLIBC_2.26"),
+                        (c"__isnanf128", c"GLIBC_2.34"),
+                        (c"__isnanf128", c"GLIBC_2.26"),
+                    ] {
+                        assert!(
+                            !dynamic(name.as_ptr(), ver.as_ptr(), &mut err).is_null(),
+                            "Wave-39 x86_64 classifier {name:?}@{ver:?} must resolve"
+                        );
+                        assert_eq!(err, 0);
+                    }
+                    // Legacy `totalorderf128` used the incompatible by-value ABI and must stay rejected.
+                    assert!(
+                        dynamic(c"totalorderf128".as_ptr(), f128_base.as_ptr(), &mut err).is_null(),
+                        "totalorderf128@{f128_base:?} must not alias GLIBC_2.31 pointer ABI"
+                    );
+                    assert_eq!(err, 1);
+                    // Dual-ABI `fromfpf128`: legacy @GLIBC_2.26/@GLIBC_2.27 returns i64, default/@@GLIBC_2.43 returns f128.
+                    let f128_def = dynamic(c"fromfpf128".as_ptr(), std::ptr::null(), &mut err);
+                    assert_eq!(err, 0);
+                    let f128_243 =
+                        dynamic(c"fromfpf128".as_ptr(), c"GLIBC_2.43".as_ptr(), &mut err);
+                    assert_eq!(err, 0);
+                    let f128_legacy = dynamic(c"fromfpf128".as_ptr(), f128_base.as_ptr(), &mut err);
+                    assert_eq!(err, 0);
+                    assert_eq!(f128_def, f128_243);
+                    assert_ne!(f128_243, f128_legacy);
                 }
             }
             api.close(handle);

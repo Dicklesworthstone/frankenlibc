@@ -419,7 +419,7 @@ fn main_executable_base() -> Option<usize> {
     crate::startup_abi::executable_load_bias(phdr, headers, Some(entry)).ok()
 }
 
-const STARTUP_GLOBAL_MAP_MAX: usize = 256;
+const STARTUP_GLOBAL_MAP_MAX: usize = 1024;
 const STARTUP_GLOBAL_UNINIT: u8 = 0;
 const STARTUP_GLOBAL_INITING: u8 = 1;
 const STARTUP_GLOBAL_READY: u8 = 2;
@@ -525,8 +525,13 @@ pub(crate) fn snapshot_startup_global_objects() {
     let mut keys = [(0usize, 0usize); STARTUP_GLOBAL_MAP_MAX];
     let mut seen_nodes = [0usize; STARTUP_GLOBAL_MAP_MAX];
     let mut count = 0usize;
+    let mut incomplete = false;
     let mut node_buf = [0u8; 32];
-    while cur != 0 && count < STARTUP_GLOBAL_MAP_MAX {
+    while cur != 0 {
+        if count >= STARTUP_GLOBAL_MAP_MAX {
+            incomplete = true;
+            break;
+        }
         if seen_nodes[..count].contains(&cur) {
             break;
         }
@@ -539,6 +544,7 @@ pub(crate) fn snapshot_startup_global_objects() {
         }
         .is_err()
         {
+            incomplete = true;
             break;
         }
         seen_nodes[count] = cur;
@@ -549,7 +555,12 @@ pub(crate) fn snapshot_startup_global_objects() {
         count += 1;
         cur = l_next;
     }
-    if count > 0
+    // Only publish `STARTUP_GLOBAL_READY` for a complete link-map walk. A
+    // truncated or partially read snapshot leaves `STARTUP_GLOBAL_UNINIT` so
+    // lookups fall back to `startup_needed_closure_mask` instead of hiding
+    // legitimate startup DSOs past the fixed buffer.
+    if !incomplete
+        && count > 0
         && STARTUP_GLOBAL_MAPS
             .state
             .compare_exchange(
@@ -878,14 +889,13 @@ fn introspection_export(symbol: &[u8], version: &[u8]) -> Option<Option<*mut c_v
     Some(supported.map(|_| resolve_exported_symbol(symbol)))
 }
 
+#[cfg(not(feature = "standalone"))]
 unsafe fn resolve_main_program_versioned_symbol(
     symbol: *const c_char,
     version: *const c_char,
     symbol_name: &[u8],
     version_name: &[u8],
 ) -> Option<*mut c_void> {
-    #[cfg(feature = "standalone")]
-    let _ = (symbol, version);
     if let Some(result) = introspection_export(symbol_name, version_name) {
         return result;
     }
@@ -895,7 +905,6 @@ unsafe fn resolve_main_program_versioned_symbol(
             return Some(native);
         }
     }
-    #[cfg(not(feature = "standalone"))]
     if let Some(sym) = unsafe { host_main_program_symbol(symbol, Some(version)) } {
         if let Some(reconciled) = reconcile_interpose_dlvsym(symbol_name, version_name, sym) {
             return reconciled;
@@ -1626,7 +1635,6 @@ pub(crate) unsafe fn dlvsym_with_caller(
 }
 
 /// Find a symbol with a specific version in a shared object.
-#[allow(unreachable_code)]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn dlvsym(
     handle: *mut c_void,
@@ -1637,14 +1645,144 @@ pub unsafe extern "C" fn dlvsym(
     #[cfg(feature = "standalone")]
     {
         let caller = core::intrinsics::return_address() as usize;
-        return unsafe { dlvsym_with_caller(handle, symbol, version, caller) };
+        unsafe { dlvsym_with_caller(handle, symbol, version, caller) }
     }
     #[cfg(not(feature = "standalone"))]
-    if runtime_policy::bootstrap_passthrough_active() {
-        if symbol.is_null() || version.is_null() {
+    {
+        if runtime_policy::bootstrap_passthrough_active() {
+            if symbol.is_null() || version.is_null() {
+                set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+                return std::ptr::null_mut();
+            }
+            let (symbol_len, symbol_terminated) = unsafe {
+                crate::util::scan_c_string(
+                    symbol,
+                    crate::malloc_abi::known_remaining(symbol as usize),
+                )
+            };
+            let (version_len, version_terminated) = unsafe {
+                crate::util::scan_c_string(
+                    version,
+                    crate::malloc_abi::known_remaining(version as usize),
+                )
+            };
+            if !symbol_terminated || !version_terminated {
+                set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+                return std::ptr::null_mut();
+            }
+            let symbol_name =
+                unsafe { std::slice::from_raw_parts(symbol as *const u8, symbol_len) };
+            let version_name =
+                unsafe { std::slice::from_raw_parts(version as *const u8, version_len) };
+            if !is_main_program_handle(handle) {
+                if let Some(native_sym) =
+                    resolve_native_dso_symbol(handle, symbol_name, Some(version_name))
+                {
+                    return if let Some(sym) = native_sym {
+                        clear_dlerror();
+                        sym
+                    } else {
+                        set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+                        std::ptr::null_mut()
+                    };
+                }
+                if native_dso_id_from_handle(handle).is_some() {
+                    set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
+                    return std::ptr::null_mut();
+                }
+                let host_handle = if is_rtld_default(handle) {
+                    libc::RTLD_DEFAULT
+                } else if is_rtld_next(handle) {
+                    libc::RTLD_NEXT
+                } else {
+                    handle
+                };
+                let raw_host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }
+                    .unwrap_or(std::ptr::null_mut());
+                let resolved = if is_rtld_next(handle) {
+                    let sym = if is_self_non_glibc_symbol(symbol_name, raw_host_sym) {
+                        std::ptr::null_mut()
+                    } else {
+                        raw_host_sym
+                    };
+                    (!sym.is_null()).then_some(sym)
+                } else if let Some(reconciled) =
+                    reconcile_interpose_dlvsym(symbol_name, version_name, raw_host_sym)
+                {
+                    reconciled
+                } else if !raw_host_sym.is_null() {
+                    Some(raw_host_sym)
+                } else if is_rtld_default(handle) {
+                    if let Some(intro) = introspection_export(symbol_name, version_name) {
+                        intro
+                    } else {
+                        let runtime_fallback = match (
+                            std::str::from_utf8(symbol_name),
+                            std::str::from_utf8(version_name),
+                        ) {
+                            (Ok(name), Ok(ver)) => native::runtime_export(name, Some(ver)),
+                            _ => None,
+                        };
+                        if let Some(Some(addr)) = runtime_fallback {
+                            Some(addr as *mut c_void)
+                        } else if matches!(runtime_fallback, Some(None))
+                            && version_name.starts_with(b"GLIBC_")
+                        {
+                            None
+                        } else {
+                            let builtin = if matches!(symbol_name, b"dlopen" | b"dlsym" | b"dlvsym")
+                                && version_supported(version_name)
+                            {
+                                resolve_exported_symbol(symbol_name)
+                            } else {
+                                std::ptr::null_mut()
+                            };
+                            if !builtin.is_null() {
+                                Some(builtin)
+                            } else {
+                                native::resolve_program_default_symbol(
+                                    symbol_name,
+                                    Some(version_name),
+                                )
+                                .flatten()
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+                let Some(sym) = resolved else {
+                    set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+                    return std::ptr::null_mut();
+                };
+                clear_dlerror();
+                return sym;
+            }
+            let resolved = unsafe {
+                resolve_main_program_versioned_symbol(symbol, version, symbol_name, version_name)
+            };
+            if resolved.is_none() {
+                set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+            } else {
+                clear_dlerror();
+            }
+            return resolved.unwrap_or(std::ptr::null_mut());
+        }
+
+        let (_, decision) =
+            runtime_policy::decide(ApiFamily::Loader, handle as usize, 0, false, true, 0);
+        if matches!(decision.action, MembraneAction::Deny) {
             set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+            runtime_policy::observe(ApiFamily::Loader, decision.profile, 5, true);
             return std::ptr::null_mut();
         }
+
+        if symbol.is_null() || version.is_null() {
+            set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+            runtime_policy::observe(ApiFamily::Loader, decision.profile, 5, true);
+            return std::ptr::null_mut();
+        }
+
         let (symbol_len, symbol_terminated) = unsafe {
             crate::util::scan_c_string(symbol, crate::malloc_abi::known_remaining(symbol as usize))
         };
@@ -1654,249 +1792,114 @@ pub unsafe extern "C" fn dlvsym(
                 crate::malloc_abi::known_remaining(version as usize),
             )
         };
+        // Reject unterminated caller strings in every mode. Passing these through
+        // to host dlvsym would let the dynamic linker walk beyond known allocation
+        // bounds before it finds an accidental NUL.
         if !symbol_terminated || !version_terminated {
             set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+            runtime_policy::observe(ApiFamily::Loader, decision.profile, 5, true);
             return std::ptr::null_mut();
         }
+
         let symbol_name = unsafe { std::slice::from_raw_parts(symbol as *const u8, symbol_len) };
         let version_name = unsafe { std::slice::from_raw_parts(version as *const u8, version_len) };
-        if !is_main_program_handle(handle) {
-            if let Some(native_sym) =
-                resolve_native_dso_symbol(handle, symbol_name, Some(version_name))
-            {
-                return if let Some(sym) = native_sym {
-                    clear_dlerror();
-                    sym
+
+        if is_rtld_next(handle) || is_rtld_default(handle) {
+            let resolved = {
+                let host_handle = if is_rtld_default(handle) {
+                    libc::RTLD_DEFAULT
                 } else {
-                    set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
-                    std::ptr::null_mut()
+                    libc::RTLD_NEXT
                 };
-            }
-            if native_dso_id_from_handle(handle).is_some() {
-                set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
-                return std::ptr::null_mut();
-            }
-            let host_handle = if is_rtld_default(handle) {
-                libc::RTLD_DEFAULT
-            } else if is_rtld_next(handle) {
-                libc::RTLD_NEXT
-            } else {
-                handle
-            };
-            let raw_host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }
-                .unwrap_or(std::ptr::null_mut());
-            let resolved = if is_rtld_next(handle) {
-                let sym = if is_self_non_glibc_symbol(symbol_name, raw_host_sym) {
-                    std::ptr::null_mut()
-                } else {
-                    raw_host_sym
-                };
-                (!sym.is_null()).then_some(sym)
-            } else if let Some(reconciled) =
-                reconcile_interpose_dlvsym(symbol_name, version_name, raw_host_sym)
-            {
-                reconciled
-            } else if !raw_host_sym.is_null() {
-                Some(raw_host_sym)
-            } else if is_rtld_default(handle) {
-                if let Some(intro) = introspection_export(symbol_name, version_name) {
-                    intro
-                } else {
-                    let runtime_fallback = match (
-                        std::str::from_utf8(symbol_name),
-                        std::str::from_utf8(version_name),
-                    ) {
-                        (Ok(name), Ok(ver)) => native::runtime_export(name, Some(ver)),
-                        _ => None,
-                    };
-                    if let Some(Some(addr)) = runtime_fallback {
-                        Some(addr as *mut c_void)
-                    } else if matches!(runtime_fallback, Some(None))
-                        && version_name.starts_with(b"GLIBC_")
-                    {
-                        None
+                let raw_host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }
+                    .unwrap_or(std::ptr::null_mut());
+                if is_rtld_next(handle) {
+                    let sym = if is_self_non_glibc_symbol(symbol_name, raw_host_sym) {
+                        std::ptr::null_mut()
                     } else {
-                        let builtin = if matches!(symbol_name, b"dlopen" | b"dlsym" | b"dlvsym")
-                            && version_supported(version_name)
-                        {
-                            resolve_exported_symbol(symbol_name)
-                        } else {
-                            std::ptr::null_mut()
+                        raw_host_sym
+                    };
+                    (!sym.is_null()).then_some(sym)
+                } else if let Some(reconciled) =
+                    reconcile_interpose_dlvsym(symbol_name, version_name, raw_host_sym)
+                {
+                    reconciled
+                } else if !raw_host_sym.is_null() {
+                    Some(raw_host_sym)
+                } else if is_rtld_default(handle) {
+                    if let Some(intro) = introspection_export(symbol_name, version_name) {
+                        intro
+                    } else {
+                        let runtime_fallback = match (
+                            std::str::from_utf8(symbol_name),
+                            std::str::from_utf8(version_name),
+                        ) {
+                            (Ok(name), Ok(ver)) => native::runtime_export(name, Some(ver)),
+                            _ => None,
                         };
-                        if !builtin.is_null() {
-                            Some(builtin)
+                        if let Some(Some(addr)) = runtime_fallback {
+                            Some(addr as *mut c_void)
+                        } else if matches!(runtime_fallback, Some(None))
+                            && version_name.starts_with(b"GLIBC_")
+                        {
+                            None
                         } else {
-                            native::resolve_program_default_symbol(symbol_name, Some(version_name))
+                            let builtin = if matches!(symbol_name, b"dlopen" | b"dlsym" | b"dlvsym")
+                                && version_supported(version_name)
+                            {
+                                resolve_exported_symbol(symbol_name)
+                            } else {
+                                std::ptr::null_mut()
+                            };
+                            if !builtin.is_null() {
+                                Some(builtin)
+                            } else {
+                                native::resolve_program_default_symbol(
+                                    symbol_name,
+                                    Some(version_name),
+                                )
                                 .flatten()
+                            }
                         }
                     }
+                } else {
+                    None
                 }
-            } else {
-                None
             };
-            let Some(sym) = resolved else {
+            let adverse = resolved.is_none();
+            let sym = resolved.unwrap_or(std::ptr::null_mut());
+            if adverse {
                 set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
-                return std::ptr::null_mut();
-            };
-            clear_dlerror();
+            } else {
+                clear_dlerror();
+            }
+            runtime_policy::observe(ApiFamily::Loader, decision.profile, 8, adverse);
             return sym;
         }
-        let resolved = unsafe {
-            resolve_main_program_versioned_symbol(symbol, version, symbol_name, version_name)
-        };
-        if resolved.is_none() {
-            set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
-        } else {
-            clear_dlerror();
-        }
-        return resolved.unwrap_or(std::ptr::null_mut());
-    }
 
-    let (_, decision) =
-        runtime_policy::decide(ApiFamily::Loader, handle as usize, 0, false, true, 0);
-    if matches!(decision.action, MembraneAction::Deny) {
-        set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
-        runtime_policy::observe(ApiFamily::Loader, decision.profile, 5, true);
-        return std::ptr::null_mut();
-    }
-
-    if symbol.is_null() || version.is_null() {
-        set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
-        runtime_policy::observe(ApiFamily::Loader, decision.profile, 5, true);
-        return std::ptr::null_mut();
-    }
-
-    let (symbol_len, symbol_terminated) = unsafe {
-        crate::util::scan_c_string(symbol, crate::malloc_abi::known_remaining(symbol as usize))
-    };
-    let (version_len, version_terminated) = unsafe {
-        crate::util::scan_c_string(
-            version,
-            crate::malloc_abi::known_remaining(version as usize),
-        )
-    };
-    // Reject unterminated caller strings in every mode. Passing these through
-    // to host dlvsym would let the dynamic linker walk beyond known allocation
-    // bounds before it finds an accidental NUL.
-    if !symbol_terminated || !version_terminated {
-        set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
-        runtime_policy::observe(ApiFamily::Loader, decision.profile, 5, true);
-        return std::ptr::null_mut();
-    }
-
-    let symbol_name = unsafe { std::slice::from_raw_parts(symbol as *const u8, symbol_len) };
-    let version_name = unsafe { std::slice::from_raw_parts(version as *const u8, version_len) };
-
-    if is_rtld_next(handle) || is_rtld_default(handle) {
-        #[cfg(feature = "standalone")]
-        let resolved = if is_rtld_default(handle) {
-            let builtin = if version_supported(version_name) {
-                resolve_exported_symbol(symbol_name)
-            } else {
-                std::ptr::null_mut()
-            };
-            if !builtin.is_null() {
-                Some(builtin)
-            } else {
-                native::resolve_program_default_symbol(symbol_name, Some(version_name)).flatten()
-            }
-        } else {
-            None
-        };
-        #[cfg(not(feature = "standalone"))]
-        let resolved = {
-            let host_handle = if is_rtld_default(handle) {
-                libc::RTLD_DEFAULT
-            } else {
-                libc::RTLD_NEXT
-            };
-            let raw_host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }
-                .unwrap_or(std::ptr::null_mut());
-            if is_rtld_next(handle) {
-                let sym = if is_self_non_glibc_symbol(symbol_name, raw_host_sym) {
-                    std::ptr::null_mut()
-                } else {
-                    raw_host_sym
-                };
-                (!sym.is_null()).then_some(sym)
-            } else if let Some(reconciled) =
-                reconcile_interpose_dlvsym(symbol_name, version_name, raw_host_sym)
-            {
-                reconciled
-            } else if !raw_host_sym.is_null() {
-                Some(raw_host_sym)
-            } else if is_rtld_default(handle) {
-                if let Some(intro) = introspection_export(symbol_name, version_name) {
-                    intro
-                } else {
-                    let runtime_fallback = match (
-                        std::str::from_utf8(symbol_name),
-                        std::str::from_utf8(version_name),
-                    ) {
-                        (Ok(name), Ok(ver)) => native::runtime_export(name, Some(ver)),
-                        _ => None,
-                    };
-                    if let Some(Some(addr)) = runtime_fallback {
-                        Some(addr as *mut c_void)
-                    } else if matches!(runtime_fallback, Some(None))
-                        && version_name.starts_with(b"GLIBC_")
-                    {
-                        None
-                    } else {
-                        let builtin = if matches!(symbol_name, b"dlopen" | b"dlsym" | b"dlvsym")
-                            && version_supported(version_name)
-                        {
-                            resolve_exported_symbol(symbol_name)
-                        } else {
-                            std::ptr::null_mut()
-                        };
-                        if !builtin.is_null() {
-                            Some(builtin)
-                        } else {
-                            native::resolve_program_default_symbol(symbol_name, Some(version_name))
-                                .flatten()
-                        }
-                    }
-                }
-            } else {
-                None
-            }
-        };
-        let adverse = resolved.is_none();
-        let sym = resolved.unwrap_or(std::ptr::null_mut());
-        if adverse {
-            set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
-        } else {
-            clear_dlerror();
-        }
-        runtime_policy::observe(ApiFamily::Loader, decision.profile, 8, adverse);
-        return sym;
-    }
-
-    if !is_main_program_handle(handle)
-        && let Some(native_sym) = resolve_native_dso_symbol(handle, symbol_name, Some(version_name))
-    {
-        // NULL can be a successful IFUNC result; absence is represented by None.
-        let adverse = native_sym.is_none();
-        let sym = native_sym.unwrap_or(std::ptr::null_mut());
-        if adverse {
-            set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
-        } else {
-            clear_dlerror();
-        }
-        runtime_policy::observe(ApiFamily::Loader, decision.profile, 8, adverse);
-        return sym;
-    }
-
-    if native_dso_id_from_handle(handle).is_some() {
-        set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
-        runtime_policy::observe(ApiFamily::Loader, decision.profile, 5, true);
-        return std::ptr::null_mut();
-    }
-
-    if !is_native_handle(handle) {
-        #[cfg(not(feature = "standalone"))]
+        if !is_main_program_handle(handle)
+            && let Some(native_sym) =
+                resolve_native_dso_symbol(handle, symbol_name, Some(version_name))
         {
+            // NULL can be a successful IFUNC result; absence is represented by None.
+            let adverse = native_sym.is_none();
+            let sym = native_sym.unwrap_or(std::ptr::null_mut());
+            if adverse {
+                set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+            } else {
+                clear_dlerror();
+            }
+            runtime_policy::observe(ApiFamily::Loader, decision.profile, 8, adverse);
+            return sym;
+        }
+
+        if native_dso_id_from_handle(handle).is_some() {
+            set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
+            runtime_policy::observe(ApiFamily::Loader, decision.profile, 5, true);
+            return std::ptr::null_mut();
+        }
+
+        if !is_native_handle(handle) {
             // Handle is from host dlopen — delegate to host dlvsym, but keep
             // host runtime symbols (allocator/libio/etc.) owned by FrankenLibC.
             let raw_sym =
@@ -1919,25 +1922,19 @@ pub unsafe extern "C" fn dlvsym(
             runtime_policy::observe(ApiFamily::Loader, decision.profile, 8, adverse);
             return sym;
         }
-        #[cfg(feature = "standalone")]
-        {
-            set_dlerror(dlfcn_core::ERR_INVALID_HANDLE);
-            runtime_policy::observe(ApiFamily::Loader, decision.profile, 5, true);
-            return std::ptr::null_mut();
-        }
-    }
 
-    let resolved = unsafe {
-        resolve_main_program_versioned_symbol(symbol, version, symbol_name, version_name)
-    };
-    let adverse = resolved.is_none();
-    if adverse {
-        set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
-    } else {
-        clear_dlerror();
+        let resolved = unsafe {
+            resolve_main_program_versioned_symbol(symbol, version, symbol_name, version_name)
+        };
+        let adverse = resolved.is_none();
+        if adverse {
+            set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+        } else {
+            clear_dlerror();
+        }
+        runtime_policy::observe(ApiFamily::Loader, decision.profile, 8, adverse);
+        resolved.unwrap_or(std::ptr::null_mut())
     }
-    runtime_policy::observe(ApiFamily::Loader, decision.profile, 8, adverse);
-    resolved.unwrap_or(std::ptr::null_mut())
 }
 
 // ---------------------------------------------------------------------------
@@ -4175,16 +4172,18 @@ fn startup_needed_closure_mask(objects: &[StandalonePhdrObject]) -> Vec<bool> {
     allowed
 }
 
-/// Search non-libc startup global-scope objects (`-rdynamic` main executable
-/// and startup DSOs, excluding FrankenLibC itself, host runtime libraries, and
-/// post-startup `RTLD_LOCAL` host plugins) in exact ELF load order.
-/// Returns `(address, st_size, is_deferred_ifunc)`.
-pub(crate) fn process_lookup_non_libc_symbol_versioned_with_size(
-    symbol: &[u8],
-    version: Option<&[u8]>,
-    data_only: bool,
-    resolve_ifunc: bool,
-) -> Option<(*mut c_void, u64, bool)> {
+/// Reusable per-load snapshot of non-libc startup global-scope objects so
+/// multi-relocation `dlopen` preparation scans `/proc/self/maps` and `r_debug`
+/// once instead of once per symbol.
+pub(crate) struct StartupProcessSnapshot {
+    objects: Vec<StandalonePhdrObject>,
+    self_idx: Option<usize>,
+    self_addr: usize,
+    load_order: Vec<usize>,
+    fallback_startup_mask: Option<Vec<bool>>,
+}
+
+pub(crate) fn snapshot_startup_process_objects() -> Option<StartupProcessSnapshot> {
     if crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
         return None;
     }
@@ -4204,56 +4203,99 @@ pub(crate) fn process_lookup_non_libc_symbol_versioned_with_size(
     } else {
         None
     };
-    let mut found = None;
-    for idx in load_order {
-        let obj = &objects[idx];
-        if Some(idx) == self_idx {
-            // When deployed as a separate `.so`, never search our own `.dynsym`
-            // here. When statically linked into the main executable (e.g.
-            // `cargo test`), only skip symbols owned by `native::runtime_export`
-            // so `-rdynamic` user/test definitions in the main executable remain visible.
-            if obj.name != [0] {
+    unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+    Some(StartupProcessSnapshot {
+        objects,
+        self_idx,
+        self_addr,
+        load_order,
+        fallback_startup_mask,
+    })
+}
+
+impl StartupProcessSnapshot {
+    pub(crate) fn lookup_non_libc_symbol_versioned_with_size(
+        &self,
+        symbol: &[u8],
+        version: Option<&[u8]>,
+        data_only: bool,
+        resolve_ifunc: bool,
+    ) -> Option<(*mut c_void, u64, bool)> {
+        let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+        let mut found = None;
+        for &idx in &self.load_order {
+            let obj = &self.objects[idx];
+            if Some(idx) == self.self_idx {
+                // When deployed as a separate `.so`, never search our own `.dynsym`
+                // here. When statically linked into the main executable (e.g.
+                // `cargo test`), skip symbols owned by `native::runtime_export` AND
+                // the caller-capturing `dlopen`/`dlsym`/`dlvsym` bridges so
+                // `-rdynamic` user/test definitions stay visible without bypassing
+                // caller-relative scope capture.
+                if obj.name != [0] {
+                    continue;
+                }
+                if let Ok(name) = std::str::from_utf8(symbol) {
+                    let ver = version.and_then(|v| std::str::from_utf8(v).ok());
+                    if matches!(name, "dlopen" | "dlsym" | "dlvsym")
+                        || native::runtime_export(name, ver).is_some()
+                    {
+                        continue;
+                    }
+                }
+            }
+            if standalone_is_host_runtime_object(obj, self.self_addr) {
                 continue;
             }
-            if let Ok(name) = std::str::from_utf8(symbol) {
-                let ver = version.and_then(|v| std::str::from_utf8(v).ok());
-                if native::runtime_export(name, ver).is_some() {
+            // Exclude post-startup host `dlopen(..., RTLD_LOCAL)` DSOs from global
+            // relocation scope: only objects present in the `.init_array` startup
+            // `r_debug.r_map` snapshot (or `main`'s `DT_NEEDED` closure in tests)
+            // belong to the startup global scope.
+            if obj.name != [0] {
+                let in_startup_global =
+                    match startup_global_map_contains(obj.base, object_dynamic_addr(obj)) {
+                        Some(present) => present,
+                        None => self
+                            .fallback_startup_mask
+                            .as_ref()
+                            .is_some_and(|mask| mask.get(idx).copied().unwrap_or(false)),
+                    };
+                if !in_startup_global {
                     continue;
                 }
             }
-        }
-        if standalone_is_host_runtime_object(obj, self_addr) {
-            continue;
-        }
-        // Exclude post-startup host `dlopen(..., RTLD_LOCAL)` DSOs from global
-        // relocation scope: only objects present in the `.init_array` startup
-        // `r_debug.r_map` snapshot (or `main`'s `DT_NEEDED` closure in tests)
-        // belong to the startup global scope.
-        if obj.name != [0] {
-            let in_startup_global =
-                match startup_global_map_contains(obj.base, object_dynamic_addr(obj)) {
-                    Some(present) => present,
-                    None => fallback_startup_mask
-                        .as_ref()
-                        .is_some_and(|mask| mask.get(idx).copied().unwrap_or(false)),
-                };
-            if !in_startup_global {
-                continue;
+            if let Some(entry) = standalone_object_lookup_symbol_versioned(
+                obj,
+                symbol,
+                version,
+                data_only,
+                resolve_ifunc,
+            ) {
+                found = Some(entry);
+                break;
             }
         }
-        if let Some(entry) = standalone_object_lookup_symbol_versioned(
-            obj,
-            symbol,
-            version,
-            data_only,
-            resolve_ifunc,
-        ) {
-            found = Some(entry);
-            break;
-        }
+        unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+        found
     }
-    unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
-    found
+}
+
+/// Search non-libc startup global-scope objects (`-rdynamic` main executable
+/// and startup DSOs, excluding FrankenLibC itself, host runtime libraries, and
+/// post-startup `RTLD_LOCAL` host plugins) in exact ELF load order.
+/// Returns `(address, st_size, is_deferred_ifunc)`.
+pub(crate) fn process_lookup_non_libc_symbol_versioned_with_size(
+    symbol: &[u8],
+    version: Option<&[u8]>,
+    data_only: bool,
+    resolve_ifunc: bool,
+) -> Option<(*mut c_void, u64, bool)> {
+    snapshot_startup_process_objects()?.lookup_non_libc_symbol_versioned_with_size(
+        symbol,
+        version,
+        data_only,
+        resolve_ifunc,
+    )
 }
 
 #[cfg(feature = "standalone")]

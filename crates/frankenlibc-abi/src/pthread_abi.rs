@@ -2918,6 +2918,7 @@ mod native_settls {
         let mut raw_entries: [(bool, bool, usize, StaticTlsModule); MAX_STATIC_TLS_MODULES] =
             [(false, false, 0, ZERO_TLS_MODULE); MAX_STATIC_TLS_MODULES];
         let mut raw_count = 0usize;
+        let mut truncated = false;
         let mut seen_starts = [0usize; 256];
         let mut seen_count = 0usize;
 
@@ -2979,9 +2980,14 @@ mod native_settls {
                 || usize::from(header.e_ehsize) != Elf64Header::SIZE
                 || usize::from(header.e_phentsize) != Elf64ProgramHeader::SIZE
                 || header.e_phnum == 0
-                || usize::from(header.e_phnum) > 64
                 || header.e_phoff < Elf64Header::SIZE as u64
             {
+                return;
+            }
+            if usize::from(header.e_phnum) > 64 {
+                // Fail closed rather than publishing a cache missing a DSO
+                // whose PT_TLS lies past the 64-phdr stack buffer.
+                truncated = true;
                 return;
             }
             let phnum = usize::from(header.e_phnum);
@@ -3042,8 +3048,11 @@ mod native_settls {
             if raw_entries[..raw_count]
                 .iter()
                 .any(|(_, _, b, _)| *b == base)
-                || raw_count >= MAX_STATIC_TLS_MODULES
             {
+                return;
+            }
+            if raw_count >= MAX_STATIC_TLS_MODULES {
+                truncated = true;
                 return;
             }
             let is_main = main_phdr != 0 && table_addr == main_phdr && phnum == main_phnum;
@@ -3157,35 +3166,37 @@ mod native_settls {
                 crate::startup_abi::executable_load_bias(main_phdr, headers, Some(main_entry))
             {
                 for h in headers {
-                    if h.p_type == libc::PT_TLS
-                        && h.p_memsz > 0
-                        && raw_count < MAX_STATIC_TLS_MODULES
-                    {
-                        if !raw_entries[..raw_count]
+                    if h.p_type == libc::PT_TLS && h.p_memsz > 0 {
+                        if raw_entries[..raw_count]
                             .iter()
                             .any(|(_, _, b, _)| *b == base)
                         {
-                            let align = (h.p_align as usize).max(1);
-                            if let Some(image) = if h.p_filesz > 0 {
-                                base.checked_add(h.p_vaddr as usize).map(|p| p as *const u8)
-                            } else {
-                                Some(std::ptr::null())
-                            } {
-                                raw_entries[raw_count] = (
-                                    true,
-                                    false,
-                                    base,
-                                    StaticTlsModule {
-                                        modid: 0,
-                                        image,
-                                        filesz: h.p_filesz as usize,
-                                        memsz: h.p_memsz as usize,
-                                        align,
-                                        first_byte_offset: h.p_vaddr as usize % align,
-                                    },
-                                );
-                                raw_count += 1;
-                            }
+                            break;
+                        }
+                        if raw_count >= MAX_STATIC_TLS_MODULES {
+                            truncated = true;
+                            break;
+                        }
+                        let align = (h.p_align as usize).max(1);
+                        if let Some(image) = if h.p_filesz > 0 {
+                            base.checked_add(h.p_vaddr as usize).map(|p| p as *const u8)
+                        } else {
+                            Some(std::ptr::null())
+                        } {
+                            raw_entries[raw_count] = (
+                                true,
+                                false,
+                                base,
+                                StaticTlsModule {
+                                    modid: 0,
+                                    image,
+                                    filesz: h.p_filesz as usize,
+                                    memsz: h.p_memsz as usize,
+                                    align,
+                                    first_byte_offset: h.p_vaddr as usize % align,
+                                },
+                            );
+                            raw_count += 1;
                         }
                         break;
                     }
@@ -3197,7 +3208,8 @@ mod native_settls {
         //   1. Main executable (if it has PT_TLS),
         //   2. FrankenLibC's own shared object,
         //   3. Remaining startup DSOs carrying PT_TLS.
-        if raw_count > 0 {
+        // Only publish the cache if no DSO was skipped or truncated.
+        if !truncated && raw_count > 0 {
             let mut ordered = [ZERO_TLS_MODULE; MAX_STATIC_TLS_MODULES];
             let mut count = 0usize;
             for (is_main, _, _, m) in &raw_entries[..raw_count] {
@@ -10313,8 +10325,19 @@ pub unsafe extern "C" fn pthread_getattr_np(
         None
     } else if host_thread_is_registered(thread_key) {
         Some(thread)
+    } else if let Some(main_host) = main_host_thread_handle(thread) {
+        Some(main_host)
+    } else if thread == native_pthread_self() {
+        #[cfg(not(feature = "standalone"))]
+        {
+            resolved_thread_self_raw().map(|host_self| unsafe { host_self() })
+        }
+        #[cfg(feature = "standalone")]
+        {
+            None
+        }
     } else {
-        main_host_thread_handle(thread)
+        None
     };
     if let Some(host) = host
         && let Some((stack_addr, stack_size, guard_size, detach_state, inherit_sched)) =

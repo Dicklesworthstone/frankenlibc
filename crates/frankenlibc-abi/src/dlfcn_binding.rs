@@ -144,6 +144,22 @@ fn own_definition(dso: &NativeDso, index: usize) -> Option<Definition> {
     })
 }
 
+pub(super) type StartupSnapshotCell =
+    std::cell::OnceCell<Option<super::super::StartupProcessSnapshot>>;
+
+fn lookup_startup_non_libc(
+    startup_snapshot: &StartupSnapshotCell,
+    symbol: &[u8],
+    version: Option<&[u8]>,
+    data_only: bool,
+    resolve_ifunc: bool,
+) -> Option<(*mut c_void, u64, bool)> {
+    startup_snapshot
+        .get_or_init(super::super::snapshot_startup_process_objects)
+        .as_ref()?
+        .lookup_non_libc_symbol_versioned_with_size(symbol, version, data_only, resolve_ifunc)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lookup_in_providers(
     dso: &NativeDso,
@@ -154,6 +170,7 @@ fn lookup_in_providers(
     exclude_self: bool,
     reject_ifunc: bool,
     check_startup_unique: bool,
+    startup_snapshot: &StartupSnapshotCell,
     unique: &unique::Transaction,
 ) -> Option<Result<Definition, ()>> {
     for provider in providers {
@@ -173,24 +190,25 @@ fn lookup_in_providers(
                 return Some(Err(()));
             }
             // GNU `STB_GNU_UNIQUE` (bind == 10) enforces a single process-wide
-            // instance across `RTLD_DEEPBIND` / `DT_SYMBOLIC` boundaries: check
-            // startup non-libc DSOs before publishing a separate native copy.
+            // data instance across `RTLD_DEEPBIND` / `DT_SYMBOLIC` boundaries:
+            // check startup non-libc DSOs (data objects only) before publishing
+            // a separate native copy.
             if check_startup_unique
                 && (found.st_info >> 4) == 10
                 && version.is_none_or(|v| !v.starts_with("GLIBC_"))
-                && let Some((address, st_size, is_ifunc)) =
-                    super::super::process_lookup_non_libc_symbol_versioned_with_size(
-                        name.as_bytes(),
-                        version.map(str::as_bytes),
-                        reject_ifunc,
-                        false,
-                    )
+                && let Some((address, st_size, _is_ifunc)) = lookup_startup_non_libc(
+                    startup_snapshot,
+                    name.as_bytes(),
+                    version.map(str::as_bytes),
+                    true,
+                    false,
+                )
             {
                 return Some(Ok(Definition {
                     address: address as usize as u64,
                     size: Some(st_size),
                     provider: None,
-                    indirect: !reject_ifunc && is_ifunc,
+                    indirect: false,
                 }));
             }
             let Some(selected) = unique.select(provider, found) else {
@@ -214,6 +232,7 @@ pub(super) fn select(
     dso: &NativeDso,
     index: usize,
     scope: &SplitScope<'_>,
+    startup_snapshot: &StartupSnapshotCell,
     unique: &unique::Transaction,
 ) -> Option<Definition> {
     let symbol = dso.object.dynsym.get(index)?;
@@ -271,6 +290,7 @@ pub(super) fn select(
         false,
         false,
         true,
+        startup_snapshot,
         unique,
     ) {
         return found.ok();
@@ -282,13 +302,13 @@ pub(super) fn select(
     // Startup `STT_GNU_IFUNC` resolvers are deferred to `dlfcn_ifunc::execute`
     // (`resolve_ifunc = false`) so user machine code never runs under `registry().lock()`.
     if version.is_none_or(|v| !v.starts_with("GLIBC_"))
-        && let Some((address, st_size, is_ifunc)) =
-            super::super::process_lookup_non_libc_symbol_versioned_with_size(
-                name.as_bytes(),
-                version.map(str::as_bytes),
-                false,
-                false,
-            )
+        && let Some((address, st_size, is_ifunc)) = lookup_startup_non_libc(
+            startup_snapshot,
+            name.as_bytes(),
+            version.map(str::as_bytes),
+            false,
+            false,
+        )
     {
         return Some(Definition {
             address: address as usize as u64,
@@ -306,6 +326,7 @@ pub(super) fn select(
         false,
         false,
         false,
+        startup_snapshot,
         unique,
     ) {
         return found.ok();
@@ -621,6 +642,91 @@ pub(super) fn runtime_data_export_checked(
                 (version == Some(baseline)).then_some((addr, core::mem::size_of::<c_int>() as u64)),
             );
         }
+        "__malloc_hook" => {
+            let addr =
+                core::ptr::addr_of!(crate::glibc_internal_abi::__malloc_hook) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_void>() as u64)),
+            );
+        }
+        "__free_hook" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::__free_hook) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_void>() as u64)),
+            );
+        }
+        "__realloc_hook" => {
+            let addr =
+                core::ptr::addr_of!(crate::glibc_internal_abi::__realloc_hook) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_void>() as u64)),
+            );
+        }
+        "__memalign_hook" => {
+            let addr =
+                core::ptr::addr_of!(crate::glibc_internal_abi::__memalign_hook) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_void>() as u64)),
+            );
+        }
+        "__malloc_initialize_hook" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::__malloc_initialize_hook)
+                as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_void>() as u64)),
+            );
+        }
+        "__after_morecore_hook" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::__after_morecore_hook)
+                as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_void>() as u64)),
+            );
+        }
+        "mallwatch" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::mallwatch) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_void>() as u64)),
+            );
+        }
+        "svcauthdes_stats" => {
+            let addr =
+                core::ptr::addr_of!(crate::glibc_internal_abi::svcauthdes_stats) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<[libc::c_ulong; 3]>() as u64)),
+            );
+        }
+        "__key_decryptsession_pk_LOCAL" => {
+            let addr =
+                core::ptr::addr_of!(crate::rpc_abi::__key_decryptsession_pk_LOCAL) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_void>() as u64)),
+            );
+        }
+        "__key_encryptsession_pk_LOCAL" => {
+            let addr =
+                core::ptr::addr_of!(crate::rpc_abi::__key_encryptsession_pk_LOCAL) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_void>() as u64)),
+            );
+        }
+        "__key_gendes_LOCAL" => {
+            let addr = core::ptr::addr_of!(crate::rpc_abi::__key_gendes_LOCAL) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_void>() as u64)),
+            );
+        }
         _ => {}
     }
 
@@ -644,6 +750,41 @@ pub(super) fn runtime_data_export_checked(
         "__abort_msg" => (
             core::ptr::addr_of!(crate::glibc_internal_abi::__abort_msg) as usize as u64,
             core::mem::size_of::<*mut c_char>() as u64,
+            "GLIBC_PRIVATE",
+        ),
+        "_itoa_lower_digits" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::_itoa_lower_digits) as usize as u64,
+            core::mem::size_of_val(&crate::glibc_internal_abi::_itoa_lower_digits) as u64,
+            "GLIBC_PRIVATE",
+        ),
+        "__nptl_version" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__nptl_version) as usize as u64,
+            core::mem::size_of_val(&crate::glibc_internal_abi::__nptl_version) as u64,
+            "GLIBC_PRIVATE",
+        ),
+        "__nptl_nthreads" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__nptl_nthreads) as usize as u64,
+            core::mem::size_of::<c_int>() as u64,
+            "GLIBC_PRIVATE",
+        ),
+        "__nptl_last_event" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__nptl_last_event) as usize as u64,
+            core::mem::size_of::<*mut c_void>() as u64,
+            "GLIBC_PRIVATE",
+        ),
+        "__nptl_threads_events" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__nptl_threads_events) as usize as u64,
+            core::mem::size_of::<libc::c_ulong>() as u64,
+            "GLIBC_PRIVATE",
+        ),
+        "__nptl_rtld_global" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__nptl_rtld_global) as usize as u64,
+            core::mem::size_of::<*mut c_void>() as u64,
+            "GLIBC_PRIVATE",
+        ),
+        "__pthread_keys" => (
+            core::ptr::addr_of!(crate::glibc_internal_abi::__pthread_keys) as usize as u64,
+            core::mem::size_of::<[u8; 1024]>() as u64,
             "GLIBC_PRIVATE",
         ),
         "in6addr_any" => (
@@ -946,6 +1087,7 @@ fn select_copy_source(
     dso: &NativeDso,
     index: usize,
     scope: &SplitScope<'_>,
+    startup_snapshot: &StartupSnapshotCell,
     unique: &unique::Transaction,
 ) -> Option<Definition> {
     let symbol = dso.object.dynsym.get(index)?;
@@ -963,18 +1105,19 @@ fn select_copy_source(
         true,
         true,
         true,
+        startup_snapshot,
         unique,
     ) {
         return found.ok();
     }
     if version.is_none_or(|v| !v.starts_with("GLIBC_"))
-        && let Some((address, st_size, _is_ifunc)) =
-            super::super::process_lookup_non_libc_symbol_versioned_with_size(
-                name.as_bytes(),
-                version.map(str::as_bytes),
-                true,
-                false,
-            )
+        && let Some((address, st_size, _is_ifunc)) = lookup_startup_non_libc(
+            startup_snapshot,
+            name.as_bytes(),
+            version.map(str::as_bytes),
+            true,
+            false,
+        )
     {
         return Some(Definition {
             address: address as usize as u64,
@@ -992,6 +1135,7 @@ fn select_copy_source(
         true,
         true,
         false,
+        startup_snapshot,
         unique,
     ) {
         return found.ok();
@@ -1058,6 +1202,7 @@ pub(super) fn prepare(
     flags: c_int,
     unique: &unique::Transaction,
 ) -> Option<Vec<Plan>> {
+    let startup_snapshot = StartupSnapshotCell::new();
     let mut plans = Vec::new();
     for dso in pending.iter() {
         let scope = split_scope(resident, pending, root, dso, flags)?;
@@ -1073,7 +1218,8 @@ pub(super) fn prepare(
                 }
                 let sym_idx = relocation.symbol_index() as usize;
                 let req_sym = dso.object.dynsym.get(sym_idx)?;
-                let definition = select_copy_source(dso, sym_idx, &scope, unique)?;
+                let definition =
+                    select_copy_source(dso, sym_idx, &scope, &startup_snapshot, unique)?;
                 if definition.indirect {
                     return None;
                 }
@@ -1148,7 +1294,13 @@ pub(super) fn prepare(
                     indirect: false,
                 }
             } else {
-                select(dso, relocation.symbol_index() as usize, &scope, unique)?
+                select(
+                    dso,
+                    relocation.symbol_index() as usize,
+                    &scope,
+                    &startup_snapshot,
+                    unique,
+                )?
             };
             let (value, width) = if size_relocation {
                 // Z belongs to the selected provider, including preempting

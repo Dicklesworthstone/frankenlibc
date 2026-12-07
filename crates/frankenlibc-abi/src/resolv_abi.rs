@@ -9900,7 +9900,11 @@ fn dns_message_bound(cp: *const u8, msg: *const u8) -> Option<c_int> {
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __p_cdname(cp: *const u8, msg: *const u8, file: *mut c_void) -> *const u8 {
+pub unsafe extern "C-unwind" fn __p_cdname(
+    cp: *const u8,
+    msg: *const u8,
+    file: *mut c_void,
+) -> *const u8 {
     let Some(msglen) = dns_message_bound(cp, msg) else {
         return core::ptr::null();
     };
@@ -9908,7 +9912,7 @@ pub unsafe extern "C" fn __p_cdname(cp: *const u8, msg: *const u8, file: *mut c_
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __p_cdnname(
+pub unsafe extern "C-unwind" fn __p_cdnname(
     cp: *const u8,
     msg: *const u8,
     len: c_int,
@@ -9918,7 +9922,11 @@ pub unsafe extern "C" fn __p_cdnname(
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __p_fqname(cp: *const u8, msg: *const u8, file: *mut c_void) -> *const u8 {
+pub unsafe extern "C-unwind" fn __p_fqname(
+    cp: *const u8,
+    msg: *const u8,
+    file: *mut c_void,
+) -> *const u8 {
     let Some(msglen) = dns_message_bound(cp, msg) else {
         return core::ptr::null();
     };

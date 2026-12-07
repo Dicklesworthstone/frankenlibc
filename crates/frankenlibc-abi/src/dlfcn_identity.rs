@@ -94,6 +94,7 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "initgroups" => unistd::initgroups as *const (),
         "getlogin" => unistd::getlogin as *const (),
         "getlogin_r" => unistd::getlogin_r as *const (),
+        "cuserid" => unistd::cuserid as *const (),
         "getspnam" => passwd::getspnam as *const (),
         "getspnam_r" => passwd::getspnam_r as *const (),
         "getspent" => passwd::getspent as *const (),

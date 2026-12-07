@@ -108,6 +108,11 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     } else {
         "GLIBC_2.2.5"
     };
+    let f128_base = if cfg!(target_arch = "aarch64") {
+        "GLIBC_2.27"
+    } else {
+        "GLIBC_2.26"
+    };
     // These APIs postdate the x86-64 baseline. A known name with an unsupported
     // version must stay rejected by runtime_export, rather than escaping into
     // host lookup and a different errno, environment or callback domain.
@@ -170,22 +175,73 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "free_aligned_sized" => Some((allocation::free_aligned_sized as *const (), "GLIBC_2.43")),
         "memalignment" => Some((internal::memalignment as *const (), "GLIBC_2.43")),
         "umaxabs" => Some((internal::umaxabs as *const (), "GLIBC_2.43")),
-        // TS 18661-3 binary32/binary64/binary32x string/wide conversions (GLIBC_2.27).
+        // TS 18661-3 binary128 (_Float128) string/wide conversions (GLIBC_2.26 on x86_64, GLIBC_2.27 on aarch64).
+        "strtof128" => Some((internal::strtof128 as *const (), f128_base)),
+        "strtof128_l" => Some((internal::strtof128_l as *const (), f128_base)),
+        "strfromf128" => Some((internal::strfromf128 as *const (), f128_base)),
+        "wcstof128" => Some((internal::wcstof128 as *const (), f128_base)),
+        "wcstof128_l" => Some((internal::wcstof128_l as *const (), f128_base)),
+        // TS 18661-3 binary32/binary64/binary32x/binary64x string/wide conversions (GLIBC_2.27).
         "strtof32" => Some((internal::strtof32 as *const (), "GLIBC_2.27")),
         "strtof32_l" => Some((internal::strtof32_l as *const (), "GLIBC_2.27")),
         "strtof64" => Some((internal::strtof64 as *const (), "GLIBC_2.27")),
         "strtof64_l" => Some((internal::strtof64_l as *const (), "GLIBC_2.27")),
         "strtof32x" => Some((internal::strtof32x as *const (), "GLIBC_2.27")),
         "strtof32x_l" => Some((internal::strtof32x_l as *const (), "GLIBC_2.27")),
+        #[cfg(target_arch = "x86_64")]
+        "strtof64x" => Some((internal::strtof64x as *const (), "GLIBC_2.27")),
+        #[cfg(target_arch = "x86_64")]
+        "strtof64x_l" => Some((internal::strtof64x_l as *const (), "GLIBC_2.27")),
         "strfromf32" => Some((internal::strfromf32 as *const (), "GLIBC_2.27")),
         "strfromf64" => Some((internal::strfromf64 as *const (), "GLIBC_2.27")),
         "strfromf32x" => Some((internal::strfromf32x as *const (), "GLIBC_2.27")),
+        #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
+        "strfromf64x" => Some((
+            crate::legacy_math_abi::x87_math_entry::strfromf64x as *const (),
+            "GLIBC_2.27",
+        )),
+        #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
+        "strfroml" => Some((
+            crate::legacy_math_abi::x87_math_entry::strfroml as *const (),
+            "GLIBC_2.25",
+        )),
         "wcstof32" => Some((internal::wcstof32 as *const (), "GLIBC_2.27")),
         "wcstof32_l" => Some((internal::wcstof32_l as *const (), "GLIBC_2.27")),
         "wcstof64" => Some((internal::wcstof64 as *const (), "GLIBC_2.27")),
         "wcstof64_l" => Some((internal::wcstof64_l as *const (), "GLIBC_2.27")),
         "wcstof32x" => Some((internal::wcstof32x as *const (), "GLIBC_2.27")),
         "wcstof32x_l" => Some((internal::wcstof32x_l as *const (), "GLIBC_2.27")),
+        #[cfg(target_arch = "x86_64")]
+        "wcstof64x" => Some((internal::wcstof64x as *const (), "GLIBC_2.27")),
+        #[cfg(target_arch = "x86_64")]
+        "wcstof64x_l" => Some((internal::wcstof64x_l as *const (), "GLIBC_2.27")),
+        // Private runtime helpers imported by glibc-ecosystem DSOs (GLIBC_PRIVATE).
+        "__close_nocancel" => Some((internal::__close_nocancel as *const (), "GLIBC_PRIVATE")),
+        "__close_nocancel_nostatus" => Some((
+            internal::__close_nocancel_nostatus as *const (),
+            "GLIBC_PRIVATE",
+        )),
+        "__open_nocancel" => Some((internal::__open_nocancel as *const (), "GLIBC_PRIVATE")),
+        "__open64_nocancel" => Some((internal::__open64_nocancel as *const (), "GLIBC_PRIVATE")),
+        "__read_nocancel" => Some((internal::__read_nocancel as *const (), "GLIBC_PRIVATE")),
+        "__write_nocancel" => Some((internal::__write_nocancel as *const (), "GLIBC_PRIVATE")),
+        "__pread64_nocancel" => Some((internal::__pread64_nocancel as *const (), "GLIBC_PRIVATE")),
+        "__mmap" => Some((internal::__mmap as *const (), "GLIBC_PRIVATE")),
+        "__munmap" => Some((internal::__munmap as *const (), "GLIBC_PRIVATE")),
+        "__madvise" => Some((internal::__madvise as *const (), "GLIBC_PRIVATE")),
+        "__libc_fatal" => Some((internal::__libc_fatal as *const (), "GLIBC_PRIVATE")),
+        "__lll_lock_wait_private" => Some((
+            internal::__lll_lock_wait_private as *const (),
+            "GLIBC_PRIVATE",
+        )),
+        "__lll_lock_wake_private" => Some((
+            internal::__lll_lock_wake_private as *const (),
+            "GLIBC_PRIVATE",
+        )),
+        "__nptl_create_event" => {
+            Some((internal::__nptl_create_event as *const (), "GLIBC_PRIVATE"))
+        }
+        "__nptl_death_event" => Some((internal::__nptl_death_event as *const (), "GLIBC_PRIVATE")),
         "isctype" => Some((
             internal::isctype as *const (),
             if cfg!(target_arch = "aarch64") {
@@ -1188,6 +1244,7 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "getttyent" => unistd::getttyent as *const (),
         "getttynam" => unistd::getttynam as *const (),
         "endttyent" => unistd::endttyent as *const (),
+        "_dl_mcount_wrapper_check" => internal::_dl_mcount_wrapper_check as *const (),
         _ => return None,
     };
     Some(function as usize as u64)

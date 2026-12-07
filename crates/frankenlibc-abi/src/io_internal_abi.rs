@@ -3664,7 +3664,7 @@ core::arch::global_asm!(
     target_os = "linux",
     target_arch = "x86_64",
     not(debug_assertions),
-    not(feature = "standalone")
+    not(test)
 ))]
 core::arch::global_asm!(
     ".symver _IO_2_1_stdin_, _IO_2_1_stdin_@@GLIBC_2.2.5, remove",

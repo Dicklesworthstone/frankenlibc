@@ -2402,9 +2402,9 @@ unsafe extern "C" fn obstack_print_and_abort() {
 }
 
 unsafe fn obstack_call_alloc_failed_handler() {
-    let raw = unsafe { std::ptr::read(std::ptr::addr_of!(obstack_alloc_failed_handler)) };
+    let raw = unsafe { std::ptr::read_volatile(std::ptr::addr_of!(obstack_alloc_failed_handler)) };
     if !raw.is_null() {
-        let handler: unsafe extern "C" fn() = unsafe { std::mem::transmute(raw) };
+        let handler: unsafe extern "C-unwind" fn() = unsafe { std::mem::transmute(raw) };
         unsafe { handler() };
     } else {
         unsafe { obstack_print_and_abort() };
@@ -2529,7 +2529,7 @@ unsafe fn obstack_begin_common(
 
 // _obstack_begin: initialize obstack with malloc/free-style allocators
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _obstack_begin(
+pub unsafe extern "C-unwind" fn _obstack_begin(
     h: *mut c_void,
     size: c_int,
     alignment: c_int,
@@ -2541,7 +2541,7 @@ pub unsafe extern "C" fn _obstack_begin(
 
 // _obstack_begin_1: like _obstack_begin but with extra_arg for chunkfun/freefun
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _obstack_begin_1(
+pub unsafe extern "C-unwind" fn _obstack_begin_1(
     h: *mut c_void,
     size: c_int,
     alignment: c_int,
@@ -2554,7 +2554,7 @@ pub unsafe extern "C" fn _obstack_begin_1(
 
 // _obstack_newchunk: allocate a new chunk when current is full
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _obstack_newchunk(h: *mut c_void, length: c_int) {
+pub unsafe extern "C-unwind" fn _obstack_newchunk(h: *mut c_void, length: c_int) {
     if h.is_null() {
         return;
     }
@@ -2703,7 +2703,7 @@ pub unsafe extern "C" fn _obstack_allocated_p(h: *mut c_void, obj: *const c_void
         while !chunk.is_null() {
             let chunk_start = (chunk as *const u8).add(OBSTACK_CHUNK_OVERHEAD);
             let chunk_end = (*chunk).limit as *const u8;
-            if obj >= chunk_start && obj < chunk_end {
+            if obj >= chunk_start && obj <= chunk_end {
                 return 1;
             }
             chunk = (*chunk).prev;
@@ -5243,15 +5243,35 @@ pub static mut sys_errlist: [*const c_char; 135] = build_sys_errlist();
 // three Rust statics, whose names are not exported and cannot shadow the host's.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut __environ: *mut *mut c_char = std::ptr::null_mut();
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64", not(debug_assertions))))]
+#[cfg(not(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(debug_assertions),
+    not(test)
+)))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut _environ: *mut *mut c_char = std::ptr::null_mut();
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64", not(debug_assertions))))]
+#[cfg(not(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(debug_assertions),
+    not(test)
+)))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut environ: *mut *mut c_char = std::ptr::null_mut();
-#[cfg(all(target_os = "linux", target_arch = "x86_64", not(debug_assertions)))]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(debug_assertions),
+    not(test)
+))]
 pub use self::{__environ as _environ, __environ as environ};
-#[cfg(all(target_os = "linux", target_arch = "x86_64", not(debug_assertions)))]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(debug_assertions),
+    not(test)
+))]
 core::arch::global_asm!(
     ".symver __environ, environ@@GLIBC_2.2.5",
     ".symver __environ, _environ@@GLIBC_2.2.5",
@@ -5553,7 +5573,9 @@ fn init_x86_cpuid_feature_leaves() -> [CpuidFeature; 10] {
         | if avx_usable { (1 << 4) | (1 << 23) } else { 0 }
         | if avx512_usable { 1 << 5 } else { 0 };
     leaves[6].active_array[0] = leaves[6].cpuid_array[0] & eax7_1_mask;
-    let edx7_1_mask = (1 << 14) | if avx_usable { (1 << 4) | (1 << 5) } else { 0 };
+    let edx7_1_mask = (1 << 14)
+        | if avx_usable { (1 << 4) | (1 << 5) } else { 0 }
+        | if avx512_usable { 1 << 19 } else { 0 };
     leaves[6].active_array[3] = leaves[6].cpuid_array[3] & edx7_1_mask;
 
     // CPUID_INDEX_19 (Key Locker)
@@ -5563,6 +5585,11 @@ fn init_x86_cpuid_feature_leaves() -> [CpuidFeature; 10] {
 
     // CPUID_INDEX_14_ECX_0 (PTWRITE)
     leaves[8].active_array[1] = leaves[8].cpuid_array[1] & (1 << 4);
+
+    // CPUID_INDEX_24_ECX_0 (AVX10_XMM / AVX10_YMM / AVX10_ZMM)
+    if (leaves[6].active_array[3] & (1 << 19)) != 0 {
+        leaves[9].active_array[1] = leaves[9].cpuid_array[1] & ((1 << 16) | (1 << 17) | (1 << 18));
+    }
 
     leaves
 }

@@ -8812,3 +8812,56 @@ fn wave38_elf_object_types_and_sizes_match_glibc() {
         assert_eq!(&__nptl_version, b"2.43\0");
     }
 }
+
+#[test]
+fn wave39_obstack_allocated_p_includes_chunk_limit_and_cpuid_active_subset() {
+    use frankenlibc_abi::glibc_internal_abi::{
+        _obstack_allocated_p, _obstack_begin, _obstack_free,
+    };
+    use frankenlibc_abi::malloc_abi::{free, malloc};
+
+    // `_obstack_allocated_p` uses `obj <= chunk_limit` (one-past-end for empty objects
+    // at chunk end) and returns 0 strictly past `chunk_limit`.
+    let mut raw = [0usize; 16];
+    let h = raw.as_mut_ptr().cast::<c_void>();
+    unsafe {
+        assert_eq!(
+            _obstack_begin(h, 64, 0, malloc as *mut c_void, free as *mut c_void),
+            1
+        );
+        let chunk_ptr = raw[1] as *const usize;
+        assert!(!chunk_ptr.is_null());
+        let chunk_limit = *chunk_ptr as *const u8;
+        let obj_base = raw[2] as *const u8;
+        assert_eq!(_obstack_allocated_p(h, obj_base.cast()), 1);
+        assert_eq!(
+            _obstack_allocated_p(h, chunk_limit.cast()),
+            1,
+            "one-past-end chunk_limit must be treated as allocated (empty object at end)"
+        );
+        assert_eq!(
+            _obstack_allocated_p(h, chunk_limit.wrapping_add(1).cast()),
+            0,
+            "address strictly past chunk_limit must not be reported allocated"
+        );
+        _obstack_free(h, std::ptr::null_mut());
+    }
+
+    // Active CPUID bits must always be a subset of hardware cpuid_array bits,
+    // including leaf 9 (`CPUID_INDEX_24_ECX_0` / AVX10).
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use frankenlibc_abi::glibc_internal_abi::__x86_get_cpuid_feature_leaf;
+
+        for idx in 0..10u32 {
+            let leaf = *__x86_get_cpuid_feature_leaf(idx);
+            for w in 0..4 {
+                assert_eq!(
+                    leaf.active_array[w] & !leaf.cpuid_array[w],
+                    0,
+                    "leaf {idx} word {w}: active bits must be subset of hardware CPUID bits"
+                );
+            }
+        }
+    }
+}

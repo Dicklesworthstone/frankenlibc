@@ -2979,7 +2979,6 @@ GLIBC_2.2.5 {
         __inet_pton_chk;
         __isctype;
         __isinfl;
-        __isnanf128;
         __isnanl;
         __isoc99_fwscanf;
         __isoc99_swscanf;
@@ -3202,7 +3201,6 @@ GLIBC_2.2.5 {
         __write;
         __wuflow;
         __wunderflow;
-        __x86_get_cpuid_feature_leaf;
         __xmknod;
         __xmknodat;
         __xpg_sigpause;
@@ -3416,7 +3414,6 @@ GLIBC_2.2.5 {
         ns_msg_getflag;
         ns_name_ntol;
         ns_name_rollback;
-        ns_parse_ttl;
         ns_parserr;
         ns_put16;
         ns_put32;
@@ -3731,20 +3728,8 @@ GLIBC_2.2.5 {
         xprt_register;
         xprt_unregister;
 
-        /* Session 17: nocancel syscall wrappers */
-        __close_nocancel;
-        __close_nocancel_nostatus;
-        __open_nocancel;
-        __open64_nocancel;
-        __read_nocancel;
-        __write_nocancel;
-        __pread64_nocancel;
-
         /* Session 17: internal VM/memory aliases */
-        __mmap;
         __mprotect;
-        __munmap;
-        __madvise;
 
         /* Session 17: internal socket/network aliases */
         __socket;
@@ -3778,20 +3763,6 @@ GLIBC_2.2.5 {
         __strtold_nan;
         __strtof128_nan;
 
-        /* Session 17: NPTL internals */
-        __nptl_version;
-        __nptl_nthreads;
-        __nptl_last_event;
-        __nptl_threads_events;
-        __nptl_rtld_global;
-        __nptl_create_event;
-        __nptl_death_event;
-        __pthread_keys;
-
-        /* Session 17: low-level locking */
-        __lll_lock_wait_private;
-        __lll_lock_wake_private;
-
         /* Session 17: gconv (iconv internals) */
         __gconv;
         __gconv_close;
@@ -3801,7 +3772,6 @@ GLIBC_2.2.5 {
         __gconv_get_alias_db;
         __gconv_get_cache;
         __gconv_get_modules_db;
-        __gconv_transliterate;
 
         /* Session 17: resolver context internals */
         __resolv_context_freeres;
@@ -4299,22 +4269,6 @@ GLIBC_2.2.5 {
     frexpf32x;
     frexpf64;
     frexpf64x;
-    fromfp;
-    fromfpf;
-    fromfpf128;
-    fromfpf32;
-    fromfpf32x;
-    fromfpf64;
-    fromfpf64x;
-    fromfpl;
-    fromfpx;
-    fromfpxf;
-    fromfpxf128;
-    fromfpxf32;
-    fromfpxf32x;
-    fromfpxf64;
-    fromfpxf64x;
-    fromfpxl;
     fsqrt;
     fsqrtl;
     fsub;
@@ -4683,22 +4637,6 @@ GLIBC_2.2.5 {
     truncf64;
     truncf64x;
     truncl;
-    ufromfp;
-    ufromfpf;
-    ufromfpf128;
-    ufromfpf32;
-    ufromfpf32x;
-    ufromfpf64;
-    ufromfpf64x;
-    ufromfpl;
-    ufromfpx;
-    ufromfpxf;
-    ufromfpxf128;
-    ufromfpxf32;
-    ufromfpxf32x;
-    ufromfpxf64;
-    ufromfpxf64x;
-    ufromfpxl;
     y0f128;
     y0f32;
     y0f32x;
@@ -4733,6 +4671,7 @@ GLIBC_2.2.5 {
     __p_fqnname;
     __p_option;
     __p_query;
+    __p_secstodate;
     __p_time;
     __p_type;
     __p_type_syms;
@@ -4767,21 +4706,97 @@ GLIBC_2.3.2 {
         __p_rcode;
 } GLIBC_2.3;
 
+GLIBC_2.9 {
+    global:
+        ns_parse_ttl;
+} GLIBC_2.3.2;
+
 GLIBC_2.11 {
     global:
         __longjmp_chk;
-} GLIBC_2.3.2;
+} GLIBC_2.9;
 
-/* Explicit .symver directives in fromfp_abi.rs own the remaining C23 nodes. */
-GLIBC_2.25 {} GLIBC_2.11;
+/* Explicit .symver directives in fromfp_abi.rs own the x86_64 C23 dual nodes
+   (legacy @GLIBC_2.25/@GLIBC_2.26/@GLIBC_2.27 integer-return + default
+   @@GLIBC_2.43 floating-return). Keeping GLIBC_2.43 empty ensures aarch64
+   never mis-versions legacy integer-return fromfp* exports as GLIBC_2.43. */
+GLIBC_2.25 {
+    global:
+        fromfp;
+        fromfpf;
+        fromfpl;
+        fromfpx;
+        fromfpxf;
+        fromfpxl;
+        ufromfp;
+        ufromfpf;
+        ufromfpl;
+        ufromfpx;
+        ufromfpxf;
+        ufromfpxl;
+} GLIBC_2.11;
 GLIBC_2.26 {
     global:
         __fpclassifyf128;
         __isinff128;
+        __isnanf128;
         __signbitf128;
 } GLIBC_2.25;
-GLIBC_2.27 {} GLIBC_2.26;
-GLIBC_2.43 {} GLIBC_2.27;
+GLIBC_2.27 {
+    global:
+        fromfpf128;
+        fromfpf32;
+        fromfpf32x;
+        fromfpf64;
+        fromfpf64x;
+        fromfpxf128;
+        fromfpxf32;
+        fromfpxf32x;
+        fromfpxf64;
+        fromfpxf64x;
+        ufromfpf128;
+        ufromfpf32;
+        ufromfpf32x;
+        ufromfpf64;
+        ufromfpf64x;
+        ufromfpxf128;
+        ufromfpxf32;
+        ufromfpxf32x;
+        ufromfpxf64;
+        ufromfpxf64x;
+} GLIBC_2.26;
+GLIBC_2.33 {
+    global:
+        __x86_get_cpuid_feature_leaf;
+} GLIBC_2.27;
+GLIBC_2.43 {} GLIBC_2.33;
+
+GLIBC_PRIVATE {
+    global:
+        _itoa_lower_digits;
+        __close_nocancel;
+        __close_nocancel_nostatus;
+        __gconv_transliterate;
+        __libc_fatal;
+        __lll_lock_wait_private;
+        __lll_lock_wake_private;
+        __madvise;
+        __mmap;
+        __munmap;
+        __nptl_create_event;
+        __nptl_death_event;
+        __nptl_last_event;
+        __nptl_nthreads;
+        __nptl_rtld_global;
+        __nptl_threads_events;
+        __nptl_version;
+        __open64_nocancel;
+        __open_nocancel;
+        __pread64_nocancel;
+        __pthread_keys;
+        __read_nocancel;
+        __write_nocancel;
+};
 
 GCC_3.0 {
     global:
@@ -4808,7 +4823,6 @@ GCC_3.3 {
     global:
         _Unwind_GetCFA;
         _Unwind_Resume_or_Rethrow;
-        _Unwind_GetCFA;
 } GCC_3.0;
 
 GCC_4.2.0 {

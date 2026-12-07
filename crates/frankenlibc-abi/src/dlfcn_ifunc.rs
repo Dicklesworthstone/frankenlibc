@@ -293,6 +293,7 @@ pub(super) fn prepare(
     flags: c_int,
     unique: &unique::Transaction,
 ) -> Option<Vec<Vec<Fixup>>> {
+    let startup_snapshot = binding::StartupSnapshotCell::new();
     let mut plans = Vec::new();
     for dso in pending.iter() {
         let scope = binding::split_scope(resident, pending, root, dso, flags)?;
@@ -311,8 +312,13 @@ pub(super) fn prepare(
             ) {
                 None
             } else if relocation.symbol_index() != 0 {
-                let definition =
-                    binding::select(dso, relocation.symbol_index() as usize, &scope, unique)?;
+                let definition = binding::select(
+                    dso,
+                    relocation.symbol_index() as usize,
+                    &scope,
+                    &startup_snapshot,
+                    unique,
+                )?;
                 if definition.indirect {
                     Some((
                         definition.provider,

@@ -53,6 +53,11 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         // C23 UTF-8 char8_t conversion entrypoints (GLIBC_2.36 on both arches).
         "c8rtomb" => (unistd::c8rtomb as *const (), "GLIBC_2.36"),
         "mbrtoc8" => (unistd::mbrtoc8 as *const (), "GLIBC_2.36"),
+        // Private gconv module callback (GLIBC_PRIVATE).
+        "__gconv_transliterate" => (
+            internal::__gconv_transliterate as *const (),
+            "GLIBC_PRIVATE",
+        ),
         _ => return None,
     };
     version

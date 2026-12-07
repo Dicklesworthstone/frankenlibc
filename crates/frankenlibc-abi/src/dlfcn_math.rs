@@ -98,13 +98,37 @@ mod c23_fromfp {
         ufromfpf32x,
         ufromfpxf32x
     );
+    family!(
+        f128,
+        u128,
+        Binary128,
+        fromfpf128,
+        fromfpxf128,
+        ufromfpf128,
+        ufromfpxf128
+    );
 }
 
 // The scalar Rust wrappers use binary64 arguments. Only these release shims
 // read the x87 stack slots and return long double or complex long double in ST.
 #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
-fn x87_address(name: &str, version: Option<&str>) -> Option<u64> {
+fn x87_address(name: &str, version: Option<&str>) -> Option<Option<u64>> {
     use legacy_math::x87_math_entry as x87;
+
+    // Special version contracts on x86-64: `pow10l` is compat-only (`@GLIBC_2.2.5`,
+    // no default `@@`); `lgammal` carries both `@@GLIBC_2.23` and `@GLIBC_2.2.5`.
+    if name == "pow10l" {
+        return Some(
+            (version == Some("GLIBC_2.2.5")).then_some(x87::pow10l as *const () as usize as u64),
+        );
+    }
+    if name == "lgammal" {
+        return Some(
+            version
+                .is_none_or(|v| v == "GLIBC_2.23" || v == "GLIBC_2.2.5")
+                .then_some(x87::lgammal as *const () as usize as u64),
+        );
+    }
 
     macro_rules! entries {
         ($($node:literal => [$($symbol:ident),+ $(,)?]),+ $(,)?) => {
@@ -114,51 +138,186 @@ fn x87_address(name: &str, version: Option<&str>) -> Option<u64> {
             }
         };
     }
-    // Default version nodes from the x86-64 GNU libm symbol table.
+    // Default version nodes from the x86-64 GNU libm/libc symbol tables.
+    // `totalorder*` are strictly pinned to GLIBC_2.31 (pointer ABI; never alias
+    // the incompatible by-value GLIBC_2.25/GLIBC_2.27 ABI).
     let (node, address) = entries! {
         "GLIBC_2.2.5" => [
-            acoshl, acosl, asinhl, asinl, atan2l, atanhl, atanl, cabsl, cacoshl, cacosl, cargl,
-            casinhl, casinl, catanhl, catanl, cbrtl, ccoshl, ccosl, ceill, cexpl, cimagl, clogl,
-            conjl, copysignl, coshl, cosl, cpowl, cprojl, creall, csinhl, csinl, csqrtl, ctanhl,
-            ctanl, erfcl, erfl, exp10l, exp2l, expl, expm1l, fabsl, fdiml, floorl, fmal, fmaxl,
-            fminl, fmodl, frexpl, hypotl, ilogbl, j0l, j1l, jnl, ldexpl, llrintl, llroundl,
-            log10l, log1pl, log2l, logbl, logl, lrintl, lroundl, modfl, nanl, nearbyintl,
-            nextafterl, powl, remainderl, remquol, rintl, roundl, scalblnl, scalbnl, sincosl,
-            sinhl, sinl, sqrtl, tanhl, tanl, tgammal, truncl, y0l, y1l, ynl,
+            __finitel, __fpclassifyl, __isinfl, __isnanl, __signbitl, acoshl, acosl, asinhl,
+            asinl, atan2l, atanhl, atanl, cabsl, cacoshl, cacosl, cargl, casinhl, casinl, catanhl,
+            catanl, cbrtl, ccoshl, ccosl, ceill, cexpl, cimagl, clog10l, clogl, conjl, copysignl,
+            coshl, cosl, cpowl, cprojl, creall, csinhl, csinl, csqrtl, ctanhl, ctanl, dreml, erfcl,
+            erfl, exp10l, exp2l, expl, expm1l, fabsl, fdiml, finitel, floorl, fmal, fmaxl, fminl,
+            fmodl, frexpl, gammal, hypotl, ilogbl, isinfl, isnanl, j0l, j1l, jnl, ldexpl,
+            lgammal_r, llrintl, llroundl, log10l, log1pl, log2l, logbl, logl, lrintl, lroundl,
+            modfl, nanl, nearbyintl, nextafterl, powl, remainderl, remquol, rintl, roundl, scalbl,
+            scalblnl, scalbnl, significandl, sincosl, sinhl, sinl, sqrtl, tanhl, tanl, tgammal,
+            truncl, y0l, y1l, ynl,
+        ],
+        "GLIBC_2.18" => [
+            __issignalingl,
         ],
         "GLIBC_2.24" => [
             nextdownl, nextupl,
         ],
         "GLIBC_2.25" => [
-            roundevenl,
+            __iscanonicall, __iseqsigl, canonicalizel, fmaxmagl, fminmagl, getpayloadl, llogbl,
+            roundevenl, setpayloadl, setpayloadsigl,
         ],
         "GLIBC_2.27" => [
             acosf64x, acoshf64x, asinf64x, asinhf64x, atan2f64x, atanf64x, atanhf64x, cabsf64x,
-            cacosf64x, cacoshf64x, cargf64x, casinf64x, casinhf64x, catanf64x, catanhf64x,
-            cbrtf64x, ccosf64x, ccoshf64x, ceilf64x, cexpf64x, cimagf64x, clogf64x, conjf64x,
-            copysignf64x, cosf64x, coshf64x, cpowf64x, cprojf64x, crealf64x, csinf64x,
-            csinhf64x, csqrtf64x, ctanf64x, ctanhf64x, erfcf64x, erff64x, exp10f64x, exp2f64x,
-            expf64x, expm1f64x, fabsf64x, fdimf64x, floorf64x, fmaf64x, fmaxf64x, fminf64x,
-            fmodf64x, frexpf64x, hypotf64x, ilogbf64x, j0f64x, j1f64x, jnf64x, ldexpf64x,
-            llrintf64x, llroundf64x, log10f64x, log1pf64x, log2f64x, logbf64x, logf64x,
-            lrintf64x, lroundf64x, modff64x, nanf64x, nearbyintf64x, nextafterf64x,
-            nextdownf64x, nextupf64x, powf64x, remainderf64x, remquof64x, rintf64x,
-            roundevenf64x, roundf64x, scalblnf64x, scalbnf64x, sincosf64x, sinf64x, sinhf64x,
+            cacosf64x, cacoshf64x, canonicalizef64x, cargf64x, casinf64x, casinhf64x, catanf64x,
+            catanhf64x, cbrtf64x, ccosf64x, ccoshf64x, ceilf64x, cexpf64x, cimagf64x, clog10f64x,
+            clogf64x, conjf64x, copysignf64x, cosf64x, coshf64x, cpowf64x, cprojf64x, crealf64x,
+            csinf64x, csinhf64x, csqrtf64x, ctanf64x, ctanhf64x, erfcf64x, erff64x, exp10f64x,
+            exp2f64x, expf64x, expm1f64x, fabsf64x, fdimf64x, floorf64x, fmaf64x, fmaxf64x,
+            fmaxmagf64x, fminf64x, fminmagf64x, fmodf64x, frexpf64x, getpayloadf64x, hypotf64x,
+            ilogbf64x, j0f64x, j1f64x, jnf64x, ldexpf64x, lgammaf64x, lgammaf64x_r, llogbf64x,
+            llrintf64x, llroundf64x, log10f64x, log1pf64x, log2f64x, logbf64x, logf64x, lrintf64x,
+            lroundf64x, modff64x, nanf64x, nearbyintf64x, nextafterf64x, nextdownf64x, nextupf64x,
+            powf64x, remainderf64x, remquof64x, rintf64x, roundevenf64x, roundf64x, scalblnf64x,
+            scalbnf64x, setpayloadf64x, setpayloadsigf64x, sincosf64x, sinf64x, sinhf64x,
             sqrtf64x, tanf64x, tanhf64x, tgammaf64x, truncf64x, y0f64x, y1f64x, ynf64x,
         ],
+        "GLIBC_2.28" => [
+            daddl, ddivl, dmull, dsubl, f32addf64x, f32divf64x, f32mulf64x, f32subf64x,
+            f32xaddf64x, f32xdivf64x, f32xmulf64x, f32xsubf64x, f64addf64x, f64divf64x,
+            f64mulf64x, f64subf64x, f64xaddf128, f64xdivf128, f64xmulf128, f64xsubf128, faddl,
+            fdivl, fmull, fsubl,
+        ],
+        "GLIBC_2.31" => [
+            totalorderf64x, totalorderl, totalordermagf64x, totalordermagl,
+        ],
+        "GLIBC_2.35" => [
+            dfmal, dsqrtl, f32fmaf64x, f32sqrtf64x, f32xfmaf64x, f32xsqrtf64x, f64fmaf64x,
+            f64sqrtf64x, f64xfmaf128, f64xsqrtf128, ffmal, fmaximum_mag_numf64x, fmaximum_mag_numl,
+            fmaximum_magf64x, fmaximum_magl, fmaximum_numf64x, fmaximum_numl, fmaximumf64x,
+            fmaximuml, fminimum_mag_numf64x, fminimum_mag_numl, fminimum_magf64x, fminimum_magl,
+            fminimum_numf64x, fminimum_numl, fminimumf64x, fminimuml, fsqrtl,
+        ],
+        "GLIBC_2.40" => [
+            exp10m1f64x, exp10m1l, exp2m1f64x, exp2m1l, log10p1f64x, log10p1l, log2p1f64x,
+            log2p1l, logp1f64x, logp1l,
+        ],
+        "GLIBC_2.41" => [
+            acospif64x, acospil, asinpif64x, asinpil, atan2pif64x, atan2pil, atanpif64x, atanpil,
+            cospif64x, cospil, sinpif64x, sinpil, tanpif64x, tanpil,
+        ],
+        "GLIBC_2.42" => [
+            compoundnf64x, compoundnl, pownf64x, pownl, powrf64x, powrl, rootnf64x, rootnl,
+            rsqrtf64x, rsqrtl,
+        ],
     };
-    version.is_none_or(|v| v == node).then_some(address as usize as u64)
+    Some(
+        version
+            .is_none_or(|v| v == node)
+            .then_some(address as usize as u64),
+    )
+}
+
+/// IEEE binary128 (`_Float128`) scalar, complex, and classification entrypoints.
+///
+/// Rust's `f128` and `CFloat128Complex` match the SysV x86-64 and AArch64 ABI
+/// directly in XMM/V registers across both debug and release builds.
+fn f128_address(name: &str, version: Option<&str>) -> Option<Option<u64>> {
+    let f128_base = if cfg!(target_arch = "aarch64") {
+        "GLIBC_2.27"
+    } else {
+        "GLIBC_2.26"
+    };
+    // These internal `*f128` classifiers exist only on x86-64 (AArch64 uses `*l`).
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // `__isnanf128` carries both `@@GLIBC_2.34` and `@GLIBC_2.26` in libc.
+        if name == "__isnanf128" {
+            return Some(
+                version
+                    .is_none_or(|v| v == "GLIBC_2.34" || v == "GLIBC_2.26")
+                    .then_some(internal::__isnanf128 as *const () as usize as u64),
+            );
+        }
+        if let Some(addr) = match name {
+            "__fpclassifyf128" => Some(internal::__fpclassifyf128 as *const ()),
+            "__isinff128" => Some(internal::__isinff128 as *const ()),
+            "__signbitf128" => Some(internal::__signbitf128 as *const ()),
+            "__finitef128" => Some(legacy_math::__finitef128 as *const ()),
+            "__iseqsigf128" => Some(legacy_math::__iseqsigf128 as *const ()),
+            "__issignalingf128" => Some(legacy_math::__issignalingf128 as *const ()),
+            _ => None,
+        } {
+            return Some(
+                version
+                    .is_none_or(|v| v == "GLIBC_2.26")
+                    .then_some(addr as usize as u64),
+            );
+        }
+    }
+
+    macro_rules! entries {
+        ($($node:expr => [$($symbol:ident),+ $(,)?]),+ $(,)?) => {
+            match name {
+                $($(stringify!($symbol) => ($node, legacy_math::$symbol as *const ()),)+)+
+                _ => return None,
+            }
+        };
+    }
+    let (node, address) = entries! {
+        f128_base => [
+            acosf128, acoshf128, asinf128, asinhf128, atan2f128, atanf128, atanhf128, cabsf128,
+            cacosf128, cacoshf128, canonicalizef128, cargf128, casinf128, casinhf128, catanf128,
+            catanhf128, cbrtf128, ccosf128, ccoshf128, ceilf128, cexpf128, cimagf128, clog10f128,
+            clogf128, conjf128, copysignf128, cosf128, coshf128, cpowf128, cprojf128, crealf128,
+            csinf128, csinhf128, csqrtf128, ctanf128, ctanhf128, erfcf128, erff128, exp10f128,
+            exp2f128, expf128, expm1f128, fabsf128, fdimf128, floorf128, fmaf128, fmaxf128,
+            fmaxmagf128, fminf128, fminmagf128, fmodf128, frexpf128, getpayloadf128, hypotf128,
+            ilogbf128, j0f128, j1f128, jnf128, ldexpf128, lgammaf128, lgammaf128_r, llogbf128,
+            llrintf128, llroundf128, log10f128, log1pf128, log2f128, logbf128, logf128, lrintf128,
+            lroundf128, modff128, nanf128, nearbyintf128, nextafterf128, nextdownf128, nextupf128,
+            powf128, remainderf128, remquof128, rintf128, roundevenf128, roundf128, scalblnf128,
+            scalbnf128, setpayloadf128, setpayloadsigf128, sincosf128, sinf128, sinhf128, sqrtf128,
+            tanf128, tanhf128, tgammaf128, truncf128, y0f128, y1f128, ynf128,
+        ],
+        "GLIBC_2.28" => [
+            f32addf128, f32divf128, f32mulf128, f32subf128, f32xaddf128, f32xdivf128, f32xmulf128,
+            f32xsubf128, f64addf128, f64divf128, f64mulf128, f64subf128,
+        ],
+        "GLIBC_2.31" => [
+            totalorderf128, totalordermagf128,
+        ],
+        "GLIBC_2.35" => [
+            f32fmaf128, f32sqrtf128, f32xfmaf128, f32xsqrtf128, f64fmaf128, f64sqrtf128,
+            fmaximum_mag_numf128, fmaximum_magf128, fmaximum_numf128, fmaximumf128,
+            fminimum_mag_numf128, fminimum_magf128, fminimum_numf128, fminimumf128,
+        ],
+        "GLIBC_2.40" => [
+            exp10m1f128, exp2m1f128, log10p1f128, log2p1f128, logp1f128,
+        ],
+        "GLIBC_2.41" => [
+            acospif128, asinpif128, atan2pif128, atanpif128, cospif128, sinpif128, tanpif128,
+        ],
+        "GLIBC_2.42" => [
+            compoundnf128, pownf128, powrf128, rootnf128, rsqrtf128,
+        ],
+    };
+    Some(
+        version
+            .is_none_or(|v| v == node)
+            .then_some(address as usize as u64),
+    )
 }
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
-    if let Some(address) = x87_address(name, version) {
-        return Some(address);
+    if let Some(resolved) = x87_address(name, version) {
+        return resolved;
+    }
+    if let Some(resolved) = f128_address(name, version) {
+        return resolved;
     }
 
-    // Dual-ABI C23 `fromfp*` family: legacy `@GLIBC_2.25`/`@GLIBC_2.27` returns
-    // `intmax_t`/`uintmax_t` in GPRs, whereas default `@@GLIBC_2.43` (and
-    // unversioned `dlsym`) returns the floating-point type in XMM/V0.
+    // Dual-ABI C23 `fromfp*` family: legacy `@GLIBC_2.25`/`@GLIBC_2.26`/`@GLIBC_2.27`
+    // returns `intmax_t`/`uintmax_t` in GPRs, whereas default `@@GLIBC_2.43` (and
+    // unversioned `dlsym`) returns the floating-point type in XMM/ST(0)/V0.
     let fromfp_dual: Option<(*const (), *const (), &'static str)> = match name {
         "fromfp" => Some((
             c23_fromfp::fromfp as *const (),
@@ -199,6 +358,86 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
             c23_fromfp::ufromfpxf as *const (),
             legacy_math::ufromfpxf as *const (),
             "GLIBC_2.25",
+        )),
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            not(debug_assertions),
+            not(test)
+        ))]
+        "fromfpl" => Some((
+            c23_fromfp::fromfpl as *const (),
+            legacy_math::x87_math_entry::fromfpl as *const (),
+            "GLIBC_2.25",
+        )),
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            not(debug_assertions),
+            not(test)
+        ))]
+        "fromfpxl" => Some((
+            c23_fromfp::fromfpxl as *const (),
+            legacy_math::x87_math_entry::fromfpxl as *const (),
+            "GLIBC_2.25",
+        )),
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            not(debug_assertions),
+            not(test)
+        ))]
+        "ufromfpl" => Some((
+            c23_fromfp::ufromfpl as *const (),
+            legacy_math::x87_math_entry::ufromfpl as *const (),
+            "GLIBC_2.25",
+        )),
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            not(debug_assertions),
+            not(test)
+        ))]
+        "ufromfpxl" => Some((
+            c23_fromfp::ufromfpxl as *const (),
+            legacy_math::x87_math_entry::ufromfpxl as *const (),
+            "GLIBC_2.25",
+        )),
+        "fromfpf128" => Some((
+            c23_fromfp::fromfpf128 as *const (),
+            legacy_math::fromfpf128 as *const (),
+            if cfg!(target_arch = "aarch64") {
+                "GLIBC_2.27"
+            } else {
+                "GLIBC_2.26"
+            },
+        )),
+        "fromfpxf128" => Some((
+            c23_fromfp::fromfpxf128 as *const (),
+            legacy_math::fromfpxf128 as *const (),
+            if cfg!(target_arch = "aarch64") {
+                "GLIBC_2.27"
+            } else {
+                "GLIBC_2.26"
+            },
+        )),
+        "ufromfpf128" => Some((
+            c23_fromfp::ufromfpf128 as *const (),
+            legacy_math::ufromfpf128 as *const (),
+            if cfg!(target_arch = "aarch64") {
+                "GLIBC_2.27"
+            } else {
+                "GLIBC_2.26"
+            },
+        )),
+        "ufromfpxf128" => Some((
+            c23_fromfp::ufromfpxf128 as *const (),
+            legacy_math::ufromfpxf128 as *const (),
+            if cfg!(target_arch = "aarch64") {
+                "GLIBC_2.27"
+            } else {
+                "GLIBC_2.26"
+            },
         )),
         "fromfpf32" => Some((
             c23_fromfp::fromfpf32 as *const (),
@@ -258,6 +497,50 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "ufromfpxf32x" => Some((
             c23_fromfp::ufromfpxf32x as *const (),
             legacy_math::ufromfpxf32x as *const (),
+            "GLIBC_2.27",
+        )),
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            not(debug_assertions),
+            not(test)
+        ))]
+        "fromfpf64x" => Some((
+            c23_fromfp::fromfpf64x as *const (),
+            legacy_math::x87_math_entry::fromfpf64x as *const (),
+            "GLIBC_2.27",
+        )),
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            not(debug_assertions),
+            not(test)
+        ))]
+        "fromfpxf64x" => Some((
+            c23_fromfp::fromfpxf64x as *const (),
+            legacy_math::x87_math_entry::fromfpxf64x as *const (),
+            "GLIBC_2.27",
+        )),
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            not(debug_assertions),
+            not(test)
+        ))]
+        "ufromfpf64x" => Some((
+            c23_fromfp::ufromfpf64x as *const (),
+            legacy_math::x87_math_entry::ufromfpf64x as *const (),
+            "GLIBC_2.27",
+        )),
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            not(debug_assertions),
+            not(test)
+        ))]
+        "ufromfpxf64x" => Some((
+            c23_fromfp::ufromfpxf64x as *const (),
+            legacy_math::x87_math_entry::ufromfpxf64x as *const (),
             "GLIBC_2.27",
         )),
         _ => None,

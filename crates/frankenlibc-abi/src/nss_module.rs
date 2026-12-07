@@ -655,14 +655,18 @@ impl Drop for NetgroupModuleCursor {
 
 impl NetgroupModuleCursor {
     fn open(service: &[u8], group: &[u8]) -> (c_int, Option<Self>, c_int) {
-        let Some(set) = module_function(service, "setnetgrent") else {
-            return (-1, None, libc::ENOENT);
-        };
-        let Some(get) = module_function(service, "getnetgrent_r") else {
-            return (-1, None, libc::ENOSYS);
-        };
-        let Some(end) = module_function(service, "endnetgrent") else {
-            return (-1, None, libc::ENOSYS);
+        // An absent NSS module or missing netgroup entrypoints yield
+        // NSS_STATUS_UNAVAIL without setting errno (matching glibc's
+        // setnetgrent/innetgr behavior on e.g. `netgroup: nis`). Preserve
+        // thread-local errno across `module_function` so a failing dlopen
+        // search under standalone/LD_PRELOAD cannot clobber caller errno.
+        let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+        let set = module_function(service, "setnetgrent");
+        let get = set.and_then(|_| module_function(service, "getnetgrent_r"));
+        let end = get.and_then(|_| module_function(service, "endnetgrent"));
+        unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+        let (Some(set), Some(get), Some(end)) = (set, get, end) else {
+            return (-1, None, 0);
         };
         let Ok(group) = std::ffi::CString::new(group) else {
             return (-1, None, libc::EINVAL);

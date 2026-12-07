@@ -351,6 +351,9 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "__vfscanf" => internal::__vfscanf as *const (),
         "__vsscanf" => internal::__vsscanf as *const (),
         "__printf_fp" => internal::__printf_fp as *const (),
+        "__woverflow" => internal::__woverflow as *const (),
+        "__wuflow" => internal::__wuflow as *const (),
+        "__wunderflow" => internal::__wunderflow as *const (),
         "gets" => stdlib::gets as *const (),
         // These are addresses of FILE* variables, not FILE* values or
         // function pointers. GCC's inline vprintf reads stdout directly.

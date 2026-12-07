@@ -6512,6 +6512,23 @@ fn strfmon_invalid_inputs_set_einval() {
         },
         -1
     );
+    assert_eq!(errno_value(), libc::E2BIG);
+
+    unsafe {
+        *__errno_location() = 0;
+    }
+    assert_eq!(
+        unsafe {
+            strfmon_l(
+                buf.as_mut_ptr(),
+                buf.len(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                1.0_f64,
+            )
+        },
+        -1
+    );
     assert_eq!(errno_value(), libc::EINVAL);
 }
 
@@ -8015,7 +8032,8 @@ fn gethostbyname2_supports_ipv6_localhost() {
         unsafe { (*first_addr).s6_addr },
         [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
     );
-    assert_eq!(unsafe { *__h_errno_location() }, 0);
+    // POSIX and glibc preserve caller h_errno on successful gethostbyname2.
+    assert_eq!(unsafe { *__h_errno_location() }, -1);
 }
 
 type Gethostbyname2R = unsafe extern "C" fn(
@@ -15108,9 +15126,7 @@ fn nss_files_setnetgrent_handles_null_and_missing_netgroup_file() {
 
 #[test]
 fn nss_files_get_ent_stubs_return_notfound_and_set_errno() {
-    use frankenlibc_abi::unistd_abi::{
-        _nss_files_getaliasent_r, _nss_files_getetherent_r, _nss_files_getnetgrent_r,
-    };
+    use frankenlibc_abi::unistd_abi::{_nss_files_getetherent_r, _nss_files_getnetgrent_r};
 
     macro_rules! check {
         ($f:ident) => {{
@@ -15136,7 +15152,6 @@ fn nss_files_get_ent_stubs_return_notfound_and_set_errno() {
         }};
     }
 
-    check!(_nss_files_getaliasent_r);
     check!(_nss_files_getetherent_r);
     check!(_nss_files_getnetgrent_r);
 }
@@ -15188,10 +15203,10 @@ fn nss_files_get_by_string_stubs_return_notfound_and_set_errno() {
                 &mut err,
             )
         },
-        0,
-        "_nss_files_gethostton_r should return NSS_STATUS_NOTFOUND on null output"
+        -1,
+        "_nss_files_gethostton_r native provider should reject null output with NSS_STATUS_UNAVAIL"
     );
-    assert_eq!(err, libc::ENOENT);
+    assert_eq!(err, libc::EINVAL);
     assert_eq!(
         unsafe {
             _nss_files_gethostton_r(
@@ -15202,7 +15217,7 @@ fn nss_files_get_by_string_stubs_return_notfound_and_set_errno() {
                 std::ptr::null_mut(),
             )
         },
-        0,
+        -1,
         "_nss_files_gethostton_r should tolerate null key and errnop"
     );
 
@@ -15217,10 +15232,10 @@ fn nss_files_get_by_string_stubs_return_notfound_and_set_errno() {
                 &mut err,
             )
         },
-        0,
-        "_nss_files_getntohost_r should return NSS_STATUS_NOTFOUND on null output"
+        -1,
+        "_nss_files_getntohost_r native provider should reject null output with NSS_STATUS_UNAVAIL"
     );
-    assert_eq!(err, libc::ENOENT);
+    assert_eq!(err, libc::EINVAL);
     assert_eq!(
         unsafe {
             _nss_files_getntohost_r(
@@ -15231,17 +15246,27 @@ fn nss_files_get_by_string_stubs_return_notfound_and_set_errno() {
                 std::ptr::null_mut(),
             )
         },
-        0,
+        -1,
         "_nss_files_getntohost_r should tolerate null addr and errnop"
     );
 }
 
 #[test]
 fn nss_files_alias_rejects_invalid_output_without_claiming_a_miss() {
-    use frankenlibc_abi::unistd_abi::_nss_files_getaliasbyname_r;
+    use frankenlibc_abi::unistd_abi::{_nss_files_getaliasbyname_r, _nss_files_getaliasent_r};
     use std::ptr;
     let mut error = 717;
     unsafe {
+        assert_eq!(
+            _nss_files_getaliasent_r(ptr::null_mut(), ptr::null_mut(), 0, &mut error),
+            -1
+        );
+        assert_eq!(error, libc::EINVAL);
+        assert_eq!(
+            _nss_files_getaliasent_r(ptr::null_mut(), ptr::null_mut(), 0, ptr::null_mut()),
+            -1
+        );
+        error = 717;
         assert_eq!(
             _nss_files_getaliasbyname_r(
                 c"missing".as_ptr(),
@@ -15387,7 +15412,7 @@ fn nss_files_get_protocols_use_native_backend() {
         )
     };
     assert_eq!(status, 1);
-    assert_eq!(err, 0);
+    assert_eq!(err, -1);
     assert!(!by_name.p_name.is_null());
     assert_eq!(unsafe { CStr::from_ptr(by_name.p_name) }.to_bytes(), b"tcp");
     assert_eq!(by_name.p_proto, libc::IPPROTO_TCP);
@@ -15405,7 +15430,7 @@ fn nss_files_get_protocols_use_native_backend() {
         )
     };
     assert_eq!(status, 1);
-    assert_eq!(err, 0);
+    assert_eq!(err, -1);
     assert!(!by_number.p_name.is_null());
     assert_eq!(
         unsafe { CStr::from_ptr(by_number.p_name) }.to_bytes(),
@@ -15426,7 +15451,7 @@ fn nss_files_get_protocols_use_native_backend() {
         )
     };
     assert_eq!(status, 1);
-    assert_eq!(err, 0);
+    assert_eq!(err, -1);
     assert!(!iter.p_name.is_null());
 }
 
@@ -15451,7 +15476,7 @@ fn nss_files_get_services_use_native_backend() {
         )
     };
     assert_eq!(status, 1);
-    assert_eq!(err, 0);
+    assert_eq!(err, -1);
     assert!(!by_name.s_name.is_null());
     assert_eq!(unsafe { CStr::from_ptr(by_name.s_name) }.to_bytes(), b"ssh");
     assert_eq!(
@@ -15474,7 +15499,7 @@ fn nss_files_get_services_use_native_backend() {
         )
     };
     assert_eq!(status, 1);
-    assert_eq!(err, 0);
+    assert_eq!(err, -1);
     assert!(!by_port.s_name.is_null());
     assert_eq!(unsafe { CStr::from_ptr(by_port.s_name) }.to_bytes(), b"ssh");
     assert_eq!(
@@ -15495,7 +15520,7 @@ fn nss_files_get_services_use_native_backend() {
         )
     };
     assert_eq!(status, 1);
-    assert_eq!(err, 0);
+    assert_eq!(err, -1);
     assert!(!iter.s_name.is_null());
 }
 
@@ -19089,4 +19114,33 @@ fn nss_files_shadow_rejects_missing_output_storage() {
             -1
         );
     }
+}
+
+#[test]
+fn setnetgrent_missing_group_matches_host_errno_contract() {
+    use frankenlibc_abi::unistd_abi::{endnetgrent, setnetgrent};
+    let name = CString::new("frankenlibc-no-such-netgroup-w39").unwrap();
+    let (host_rc, host_err) = unsafe {
+        let host_set: unsafe extern "C" fn(*const c_char) -> c_int =
+            dlsym_oracle::host_fn(c"setnetgrent", setnetgrent as *const ());
+        let host_end: unsafe extern "C" fn() =
+            dlsym_oracle::host_fn(c"endnetgrent", endnetgrent as *const ());
+        *libc::__errno_location() = libc::EACCES;
+        let rc = host_set(name.as_ptr());
+        let err = *libc::__errno_location();
+        host_end();
+        (rc, err)
+    };
+    let (fl_rc, fl_err) = unsafe {
+        *__errno_location() = libc::EACCES;
+        let rc = setnetgrent(name.as_ptr());
+        let err = *__errno_location();
+        endnetgrent();
+        (rc, err)
+    };
+    assert_eq!(fl_rc, host_rc);
+    assert_eq!(
+        fl_err, host_err,
+        "setnetgrent errno behavior must match host glibc"
+    );
 }

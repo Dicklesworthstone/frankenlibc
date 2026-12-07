@@ -34,7 +34,9 @@ pub(super) fn enable_owned_main() {
 }
 
 pub(super) fn owns_caller(tid: i32) -> bool {
-    OWNS_MAIN.load(Ordering::Acquire) && tid == raw_syscall::sys_getpid()
+    OWNS_MAIN.load(Ordering::Acquire)
+        && tid == raw_syscall::sys_getpid()
+        && STATE.load(Ordering::Acquire) != CLONE_SURVIVOR
 }
 
 pub(super) fn reset_after_fork(native_worker: bool) {
@@ -127,7 +129,17 @@ pub(super) fn arm_exit_wake() {
     }
     // The kernel slot is occupied or unavailable. All user code and TSD
     // teardown have finished, and the initial stack is process-owned.
+    // Wake every waiter so concurrent joiners cannot be stranded.
     ALIVE.store(0, Ordering::Release);
     // SAFETY: this process-lifetime, aligned word is still live after exit.
-    let _ = unsafe { raw_syscall::sys_futex(ALIVE.as_ptr().cast(), libc::FUTEX_WAKE, 1, 0, 0, 0) };
+    let _ = unsafe {
+        raw_syscall::sys_futex(
+            ALIVE.as_ptr().cast(),
+            libc::FUTEX_WAKE,
+            i32::MAX as u32,
+            0,
+            0,
+            0,
+        )
+    };
 }

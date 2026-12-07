@@ -91,6 +91,12 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "getaliasbyname" => unistd::getaliasbyname as *const (),
         "getaliasbyname_r" => unistd::getaliasbyname_r as *const (),
         "endaliasent" => unistd::endaliasent as *const (),
+        "rcmd" => internal::rcmd as *const (),
+        "rcmd_af" => internal::rcmd_af as *const (),
+        "rresvport" => internal::rresvport as *const (),
+        "rresvport_af" => internal::rresvport_af as *const (),
+        "ruserok" => internal::ruserok as *const (),
+        "ruserok_af" => internal::ruserok_af as *const (),
         _ => return None,
     };
     Some(function as usize as u64)
