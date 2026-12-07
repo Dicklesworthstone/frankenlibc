@@ -386,10 +386,19 @@ pub(super) fn execution_order(
 
 unsafe fn invoke(address: usize) -> usize {
     // SAFETY: callers validate executable native code and keep all owning
-    // mappings alive. x86-64 GNU IFUNC resolvers take no arguments and return
-    // the implementation address, not the result of calling that function.
-    let resolver: unsafe extern "C" fn() -> usize = unsafe { std::mem::transmute(address) };
-    unsafe { resolver() }
+    // mappings alive. x86-64 GNU IFUNC resolvers take no arguments; AArch64
+    // GNU IFUNC resolvers receive `AT_HWCAP` in x0.
+    #[cfg(target_arch = "aarch64")]
+    {
+        let hwcap = unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_HWCAP) } as u64;
+        let resolver: unsafe extern "C" fn(u64) -> usize = unsafe { std::mem::transmute(address) };
+        unsafe { resolver(hwcap) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let resolver: unsafe extern "C" fn() -> usize = unsafe { std::mem::transmute(address) };
+        unsafe { resolver() }
+    }
 }
 
 pub(super) fn execute(
