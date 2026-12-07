@@ -3296,36 +3296,25 @@ unsafe fn parse_time_fields(
                 first
             };
 
-            // glibc's strptime skips leading whitespace before numeric field
-            // conversions (its `get_number` helper) and before `%z`'s sign, but
-            // NOT before name conversions (%a/%A/%b/%B/%h/%p), %n/%t, or %%.
-            // Composite conversions (%D/%T/%R/%F) recurse through this loop, so
-            // their first numeric field is covered automatically.
-            if matches!(
-                spec,
-                b'Y' | b'C'
-                    | b'y'
-                    | b'm'
-                    | b'd'
-                    | b'e'
-                    | b'H'
-                    | b'I'
-                    | b'M'
-                    | b'S'
-                    | b'j'
-                    | b'U'
-                    | b'W'
-                    | b'V'
-                    | b'G'
-                    | b'g'
-                    | b'w'
-                    | b'u'
-                    | b'z'
-                    | b'k'
-                    | b'l'
-            ) {
-                si = skip_ws(input, si);
-            }
+            // ALT_DIGITS contains whole-number spellings. Match before skipping
+            // whitespace; the decimal fallback has its own whitespace rule. GNU
+            // leaves the language undecided after a matching alternate number.
+            // Resorting to the decimal fallback selects the local vocabulary
+            // unless a previous directive already selected the C vocabulary.
+            let mut number = |width, maximum| {
+                if first == b'O' && state.language != ParseLanguage::C {
+                    if let Some((value, end)) = locale.and_then(|l| {
+                        match_name_table(input, si, &[&l.time.alt_digits], None)
+                    }) {
+                        return (value <= maximum as usize).then_some((value as i32, end));
+                    }
+                    if state.language == ParseLanguage::Local {
+                        return None;
+                    }
+                    state.language = ParseLanguage::Local;
+                }
+                parse_digits_bounded(input, si, width, maximum)
+            };
 
             match spec {
                 b'Y' => {
@@ -3350,7 +3339,7 @@ unsafe fn parse_time_fields(
                 }
                 b'y' => {
                     // 2-digit year within century
-                    if let Some((val, new_si)) = parse_digits(input, si, 2) {
+                    if let Some((val, new_si)) = number(2, 99) {
                         unsafe { (*tm).tm_year = val + if val < 69 { 100 } else { 0 } };
                         state.have_year = true;
                         si = new_si;
@@ -3360,7 +3349,7 @@ unsafe fn parse_time_fields(
                 }
                 b'm' => {
                     // Month [01,12] — glibc rejects out-of-range numeric values.
-                    if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 12) {
+                    if let Some((val, new_si)) = number(2, 12) {
                         if !(1..=12).contains(&val) {
                             return None;
                         }
@@ -3376,7 +3365,7 @@ unsafe fn parse_time_fields(
                     // special case here any more: `parse_digits_bounded` skips
                     // leading whitespace for every numeric field, which is what
                     // glibc's get_number does. glibc rejects out-of-range values.
-                    if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 31) {
+                    if let Some((val, new_si)) = number(2, 31) {
                         if !(1..=31).contains(&val) {
                             return None;
                         }
@@ -3390,7 +3379,7 @@ unsafe fn parse_time_fields(
                 b'H' | b'k' => {
                     // Hour (24-hour) [00,23] — glibc rejects 24..=99. `%k` is
                     // the GNU blank-padded synonym (glibc: `case 'k': case 'H'`).
-                    if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 23) {
+                    if let Some((val, new_si)) = number(2, 23) {
                         if !(0..=23).contains(&val) {
                             return None;
                         }
@@ -3407,7 +3396,7 @@ unsafe fn parse_time_fields(
                     // simply add 12 for PM and leave AM unchanged: that
                     // gives 12 AM → 0 (midnight) and 12 PM → 12 (noon)
                     // without a special case at finalization.
-                    if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 12) {
+                    if let Some((val, new_si)) = number(2, 12) {
                         if !(1..=12).contains(&val) {
                             return None;
                         }
@@ -3446,7 +3435,7 @@ unsafe fn parse_time_fields(
                 }
                 b'M' => {
                     // Minute [00,59] — glibc rejects 60..=99.
-                    if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 59) {
+                    if let Some((val, new_si)) = number(2, 59) {
                         if val > 59 {
                             return None;
                         }
@@ -3458,7 +3447,7 @@ unsafe fn parse_time_fields(
                 }
                 b'S' => {
                     // Second [00,61] — glibc accepts 0-61 (60-61 for leap seconds).
-                    if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 61) {
+                    if let Some((val, new_si)) = number(2, 61) {
                         if val > 61 {
                             return None;
                         }
@@ -3470,7 +3459,7 @@ unsafe fn parse_time_fields(
                 }
                 b'j' => {
                     // Day of year [001,366] — glibc rejects 000 and 367..=999.
-                    if let Some((val, new_si)) = parse_digits_bounded(input, si, 3, 366) {
+                    if let Some((val, new_si)) = number(3, 366) {
                         if !(1..=366).contains(&val) {
                             return None;
                         }
@@ -3579,7 +3568,7 @@ unsafe fn parse_time_fields(
                 b'U' => {
                     // Week number (Sunday-starting weeks, 00-53). Combined with a
                     // weekday and year, glibc derives the calendar date.
-                    if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 53) {
+                    if let Some((val, new_si)) = number(2, 53) {
                         if val > 53 {
                             return None;
                         }
@@ -3591,7 +3580,7 @@ unsafe fn parse_time_fields(
                 }
                 b'W' => {
                     // Week number (Monday-starting weeks, 00-53).
-                    if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 53) {
+                    if let Some((val, new_si)) = number(2, 53) {
                         if val > 53 {
                             return None;
                         }
@@ -3604,8 +3593,8 @@ unsafe fn parse_time_fields(
                 b'V' => {
                     // ISO 8601 week number (01-53). Parsed and validated but, like
                     // glibc, not used to derive the calendar date (bd-2g7oyh.260).
-                    if let Some((val, new_si)) = parse_digits_bounded(input, si, 2, 53) {
-                        if !(1..=53).contains(&val) {
+                    if let Some((val, new_si)) = number(2, 53) {
+                        if val > 53 || (val == 0 && first != b'O') {
                             return None;
                         }
                         si = new_si;
@@ -3631,7 +3620,7 @@ unsafe fn parse_time_fields(
                 }
                 b'w' => {
                     // Weekday as a decimal number, 0-6 (Sunday = 0).
-                    if let Some((val, new_si)) = parse_digits(input, si, 1) {
+                    if let Some((val, new_si)) = number(1, 6) {
                         if !(0..=6).contains(&val) {
                             return None;
                         }
@@ -3656,6 +3645,7 @@ unsafe fn parse_time_fields(
                     }
                 }
                 b'z' => {
+                    si = skip_ws(input, si);
                     // Timezone offset, matching glibc strptime exactly:
                     //   'Z'                 -> UTC (offset 0), consumes 1 byte
                     //   [+-]HH[[:]MM]       -> HH is EXACTLY two digits; MM is
@@ -3664,7 +3654,7 @@ unsafe fn parse_time_fields(
                     //                          only consumed when two minute digits
                     //                          actually follow. Hours are not
                     //                          range-validated. Leading whitespace
-                    //                          was already skipped by the dispatch.
+                    //                          is accepted.
                     // Lowercase 'z' and named zones (GMT/UTC) are NOT accepted.
                     if input.get(si).copied() == Some(b'Z') {
                         si += 1;
