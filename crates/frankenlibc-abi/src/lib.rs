@@ -116,6 +116,7 @@ pub mod locale_abi;
 mod locale_catalog;
 #[path = "math_exports.rs"]
 pub mod math_abi;
+mod startup_executable;
 pub mod startup_helpers;
 pub mod stdbit_abi;
 mod trig_tables;
