@@ -2653,9 +2653,54 @@ struct VmAnchors {
     noteol: bool,
 }
 
+/// Deferred branches in a depth-first epsilon traversal. Small closures use
+/// inline storage; larger ones retain spill capacity across input positions.
+/// A visited instruction can schedule at most one deferred branch, so storage
+/// is bounded by the NFA size rather than by an arbitrary recursion cutoff.
+struct EpsilonStack<T> {
+    inline: [Option<T>; 8],
+    inline_len: usize,
+    spill: Vec<T>,
+}
+
+impl<T> EpsilonStack<T> {
+    fn new() -> Self {
+        Self {
+            inline: std::array::from_fn(|_| None),
+            inline_len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0 && self.spill.is_empty()
+    }
+
+    fn push(&mut self, value: T) {
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = Some(value);
+            self.inline_len += 1;
+        } else {
+            self.spill.push(value);
+        }
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        if let Some(value) = self.spill.pop() {
+            return Some(value);
+        }
+        if self.inline_len == 0 {
+            return None;
+        }
+        self.inline_len -= 1;
+        self.inline[self.inline_len].take()
+    }
+}
+
 struct ClosureState<'a> {
     visited: &'a mut [u64],
     generation: u64,
+    pending: EpsilonStack<Thread>,
 }
 
 impl<'a> PikeVm<'a> {
@@ -2737,6 +2782,7 @@ impl<'a> PikeVm<'a> {
         let mut pcs: Vec<u32> = Vec::new();
         let mut visited = vec![0u64; n];
         let mut list: Vec<(usize, usize)> = Vec::new();
+        let mut pending = EpsilonStack::new();
         offsets.push(0u32);
         for pc in 0..n {
             list.clear();
@@ -2749,7 +2795,7 @@ impl<'a> PikeVm<'a> {
                 &mut list,
                 &mut visited,
                 pc as u64 + 1,
-                0,
+                &mut pending,
             );
             if pcs.len() + list.len() > ClosureTable::MAX_ENTRIES {
                 return None;
@@ -3105,6 +3151,7 @@ impl<'a> PikeVm<'a> {
         let mut closure = ClosureState {
             visited,
             generation: *generation,
+            pending: EpsilonStack::new(),
         };
         let anchors = VmAnchors {
             notbol: false,
@@ -3347,6 +3394,7 @@ impl<'a> PikeVm<'a> {
         let mut closure = ClosureState {
             visited,
             generation: 0,
+            pending: EpsilonStack::new(),
         };
 
         // Seed the start-thread at position 0 (its own closure generation).
@@ -3450,19 +3498,17 @@ impl<'a> PikeVm<'a> {
         }
     }
 
-    /// Epsilon-closure for the leftmost-start finder: walk Split/Jump/Save and
-    /// the zero-width assertions from `pc` (carrying `start`), pushing each
-    /// reachable consuming-`Match` / `Accept` PC paired with `start` onto `list`.
-    /// Mirrors `add_thread_inner` exactly — same anchor helpers, same `Save`
-    /// skip, same depth guard — but tracks only the thread's START position
-    /// (captures are irrelevant; they come from `run_from` at the chosen start).
-    /// `visited[pc] == cur_gen` dedups within one position; because entries are
-    /// closed in start-ascending priority order, the first (smallest) start to
-    /// reach a PC wins, so the recorded start is the minimum.
+    /// Epsilon-closure for the leftmost-start finder. Deferred Split branches
+    /// are visited in depth-first priority order, as in `add_thread`, while
+    /// carrying only the match's start position. Captures are recovered by
+    /// `run_from` at the chosen start.
+    ///
+    /// Mark PCs when visited, not when scheduled: a higher-priority branch may
+    /// reach a deferred PC first. The first (smallest) start reaching a PC wins.
     #[allow(clippy::too_many_arguments)]
     fn lm_closure(
         &self,
-        pc: usize,
+        mut pc: usize,
         start: usize,
         sp: usize,
         notbol: bool,
@@ -3470,122 +3516,44 @@ impl<'a> PikeVm<'a> {
         list: &mut Vec<(usize, usize)>,
         visited: &mut [u64],
         cur_gen: u64,
-        depth: usize,
+        pending: &mut EpsilonStack<usize>,
     ) {
-        if depth > Self::ADD_THREAD_MAX_DEPTH || pc >= self.nfa.len() {
-            return;
-        }
-        if visited[pc] == cur_gen {
-            return;
-        }
-        visited[pc] = cur_gen;
-        match &self.nfa[pc] {
-            NfaInstr::Split(a, b) => {
-                self.lm_closure(
-                    *a,
-                    start,
-                    sp,
-                    notbol,
-                    noteol,
-                    list,
-                    visited,
-                    cur_gen,
-                    depth + 1,
-                );
-                self.lm_closure(
-                    *b,
-                    start,
-                    sp,
-                    notbol,
-                    noteol,
-                    list,
-                    visited,
-                    cur_gen,
-                    depth + 1,
-                );
-            }
-            NfaInstr::Jump(t) => {
-                self.lm_closure(
-                    *t,
-                    start,
-                    sp,
-                    notbol,
-                    noteol,
-                    list,
-                    visited,
-                    cur_gen,
-                    depth + 1,
-                );
-            }
-            NfaInstr::Save(_) | NfaInstr::RepeatExitGuard { .. } => {
-                // Membership/leftmost-start: no captures, so the empty-iteration
-                // guard never prunes (it only affects submatch recording); follow
-                // the exit edge unconditionally to keep whole-match semantics.
-                self.lm_closure(
-                    pc + 1,
-                    start,
-                    sp,
-                    notbol,
-                    noteol,
-                    list,
-                    visited,
-                    cur_gen,
-                    depth + 1,
-                );
-            }
-            NfaInstr::Match(mk) => match mk {
-                MatchKind::AnchorStart { newline } => {
-                    if self.check_anchor_start(sp, notbol, *newline) {
-                        self.lm_closure(
-                            pc + 1,
-                            start,
-                            sp,
-                            notbol,
-                            noteol,
-                            list,
-                            visited,
-                            cur_gen,
-                            depth + 1,
-                        );
+        debug_assert!(pending.is_empty());
+        let anchors = VmAnchors { notbol, noteol };
+        loop {
+            if pc < self.nfa.len() && visited[pc] != cur_gen {
+                visited[pc] = cur_gen;
+                match &self.nfa[pc] {
+                    NfaInstr::Split(a, b) => {
+                        pending.push(*b);
+                        pc = *a;
+                        continue;
                     }
-                }
-                MatchKind::AnchorEnd { newline } => {
-                    if self.check_anchor_end(sp, noteol, *newline) {
-                        self.lm_closure(
-                            pc + 1,
-                            start,
-                            sp,
-                            notbol,
-                            noteol,
-                            list,
-                            visited,
-                            cur_gen,
-                            depth + 1,
-                        );
+                    NfaInstr::Jump(target) => {
+                        pc = *target;
+                        continue;
                     }
-                }
-                MatchKind::WordBoundary { .. }
-                | MatchKind::WordStart
-                | MatchKind::WordEnd
-                | MatchKind::BufferStart
-                | MatchKind::BufferEnd => {
-                    if self.check_word_assertion(mk, sp) {
-                        self.lm_closure(
-                            pc + 1,
-                            start,
-                            sp,
-                            notbol,
-                            noteol,
-                            list,
-                            visited,
-                            cur_gen,
-                            depth + 1,
-                        );
+                    NfaInstr::Save(_) | NfaInstr::RepeatExitGuard { .. } => {
+                        // Membership/leftmost-start has no captures. The
+                        // empty-iteration guard only affects submatch recording.
+                        pc += 1;
+                        continue;
                     }
+                    NfaInstr::Match(kind) => match self.zero_width_result(kind, sp, anchors) {
+                        Some(true) => {
+                            pc += 1;
+                            continue;
+                        }
+                        Some(false) => {}
+                        None => list.push((pc, start)),
+                    },
+                    NfaInstr::Accept => list.push((pc, start)),
                 }
-                _ => list.push((pc, start)),
-            },
-            NfaInstr::Accept => list.push((pc, start)),
+            }
+            let Some(next) = pending.pop() else {
+                return;
+            };
+            pc = next;
         }
     }
 
@@ -3605,6 +3573,7 @@ impl<'a> PikeVm<'a> {
         cache_visited: &mut [u64],
         cache_gen: &mut u64,
         cache_scratch: &mut Vec<(usize, usize)>,
+        pending: &mut EpsilonStack<usize>,
     ) {
         if let Some(table) = self.closure_table {
             if pc >= self.nfa.len() {
@@ -3620,7 +3589,9 @@ impl<'a> PikeVm<'a> {
             return;
         }
         if !use_cache {
-            self.lm_closure(pc, start, sp, notbol, noteol, list, visited, cur_gen, 0);
+            self.lm_closure(
+                pc, start, sp, notbol, noteol, list, visited, cur_gen, pending,
+            );
             return;
         }
         if pc >= cache.len() {
@@ -3644,7 +3615,7 @@ impl<'a> PikeVm<'a> {
                 cache_scratch,
                 cache_visited,
                 *cache_gen,
-                0,
+                pending,
             );
             cache[pc] = Some(
                 cache_scratch
@@ -3709,6 +3680,7 @@ impl<'a> PikeVm<'a> {
         };
         let mut cache_gen = 0u64;
         let mut cache_scratch: Vec<(usize, usize)> = Vec::new();
+        let mut pending = EpsilonStack::new();
 
         cur_gen += 1;
         // A start whose first byte is not in the prefilter's first-byte set can
@@ -3733,6 +3705,7 @@ impl<'a> PikeVm<'a> {
                 &mut cache_visited,
                 &mut cache_gen,
                 &mut cache_scratch,
+                &mut pending,
             );
         }
 
@@ -3768,6 +3741,7 @@ impl<'a> PikeVm<'a> {
                                 &mut cache_visited,
                                 &mut cache_gen,
                                 &mut cache_scratch,
+                                &mut pending,
                             );
                         }
                     }
@@ -3798,6 +3772,7 @@ impl<'a> PikeVm<'a> {
                     &mut cache_visited,
                     &mut cache_gen,
                     &mut cache_scratch,
+                    &mut pending,
                 );
             }
             core::mem::swap(&mut current, &mut next);
@@ -4059,6 +4034,7 @@ impl<'a> PikeVm<'a> {
         let mut closure = ClosureState {
             visited,
             generation: 0,
+            pending: EpsilonStack::new(),
         };
 
         // Add initial thread (its own closure generation).
@@ -4157,149 +4133,95 @@ impl<'a> PikeVm<'a> {
         best.map(|slots| slots.to_vec())
     }
 
-    /// Recursively add a thread, following epsilon transitions (Split, Jump, Save).
+    /// Add a thread and its epsilon closure without recursive stack growth.
+    /// Each instruction is visited at most once per generation. Defer the
+    /// lower-priority Split branch so capture selection keeps the same
+    /// depth-first, first-PC-wins order as the consuming thread sets.
     fn add_thread(
         &self,
         threads: &mut Vec<Thread>,
-        t: Thread,
+        mut t: Thread,
         sp: usize,
         anchors: VmAnchors,
         closure: &mut ClosureState<'_>,
     ) {
-        // Depth-limited wrapper to prevent stack overflow on deeply nested
-        // alternations or pathological Jump chains.
-        self.add_thread_inner(threads, t, sp, anchors, 0, closure);
+        debug_assert!(closure.pending.is_empty());
+        loop {
+            if t.pc < self.nfa.len() && closure.visited[t.pc] != closure.generation {
+                closure.visited[t.pc] = closure.generation;
+                match &self.nfa[t.pc] {
+                    NfaInstr::Split(a, b) => {
+                        closure.pending.push(Thread {
+                            pc: *b,
+                            slots: t.slots.clone(),
+                        });
+                        t.pc = *a;
+                        continue;
+                    }
+                    NfaInstr::Jump(target) => {
+                        t.pc = *target;
+                        continue;
+                    }
+                    NfaInstr::Save(slot) => {
+                        // Membership-only threads carry no capture slots.
+                        if *slot < t.slots.len() {
+                            t.slots[*slot] = sp as i32;
+                        }
+                        t.pc += 1;
+                        continue;
+                    }
+                    NfaInstr::RepeatExitGuard {
+                        group_start,
+                        iter_start,
+                    } => {
+                        // A trailing empty iteration must not overwrite an
+                        // earlier non-empty capture. Membership ignores this
+                        // guard because it does not record captures.
+                        let proceed = if *iter_start < t.slots.len() && *group_start < t.slots.len()
+                        {
+                            sp as i32 > t.slots[*iter_start] || sp as i32 == t.slots[*group_start]
+                        } else {
+                            true
+                        };
+                        if proceed {
+                            t.pc += 1;
+                            continue;
+                        }
+                    }
+                    NfaInstr::Match(kind) => match self.zero_width_result(kind, sp, anchors) {
+                        Some(true) => {
+                            t.pc += 1;
+                            continue;
+                        }
+                        Some(false) => {}
+                        None => threads.push(t),
+                    },
+                    NfaInstr::Accept => threads.push(t),
+                }
+            }
+            let Some(next) = closure.pending.pop() else {
+                return;
+            };
+            t = next;
+        }
     }
 
-    /// Maximum epsilon-closure recursion depth. This bounds the stack usage
-    /// for patterns with deeply nested alternations or long epsilon chains.
-    /// The NFA size already limits the total work (duplicate-PC check at each
-    /// level), but this prevents stack overflow for very large NFAs.
-    const ADD_THREAD_MAX_DEPTH: usize = 256;
-
-    fn add_thread_inner(
-        &self,
-        threads: &mut Vec<Thread>,
-        t: Thread,
-        sp: usize,
-        anchors: VmAnchors,
-        depth: usize,
-        closure: &mut ClosureState<'_>,
-    ) {
-        if depth > Self::ADD_THREAD_MAX_DEPTH || t.pc >= self.nfa.len() {
-            return;
-        }
-
-        // Avoid revisiting the same PC during this closure (thread priority:
-        // first wins for POSIX). `visited[pc] == cur_generation` marks "already added in
-        // the set currently being built"; `generation` is monotonic across the whole
-        // execute(), so a stale stamp from an earlier set never collides. This
-        // is an O(1) replacement for the prior O(set-size) linear scan and also
-        // dedups epsilon PCs, preventing redundant closure re-walks.
-        if closure.visited[t.pc] == closure.generation {
-            return;
-        }
-        closure.visited[t.pc] = closure.generation;
-
-        match &self.nfa[t.pc] {
-            NfaInstr::Split(a, b) => {
-                let t1 = Thread {
-                    pc: *a,
-                    slots: t.slots.clone(),
-                };
-                let t2 = Thread {
-                    pc: *b,
-                    slots: t.slots,
-                };
-                self.add_thread_inner(threads, t1, sp, anchors, depth + 1, closure);
-                self.add_thread_inner(threads, t2, sp, anchors, depth + 1, closure);
+    /// `None` denotes a consuming instruction; assertions are evaluated in
+    /// both closure paths with identical position and anchor semantics.
+    fn zero_width_result(&self, kind: &MatchKind, sp: usize, anchors: VmAnchors) -> Option<bool> {
+        match kind {
+            MatchKind::AnchorStart { newline } => {
+                Some(self.check_anchor_start(sp, anchors.notbol, *newline))
             }
-            NfaInstr::Jump(target) => {
-                let new_t = Thread {
-                    pc: *target,
-                    slots: t.slots,
-                };
-                self.add_thread_inner(threads, new_t, sp, anchors, depth + 1, closure);
+            MatchKind::AnchorEnd { newline } => {
+                Some(self.check_anchor_end(sp, anchors.noteol, *newline))
             }
-            NfaInstr::Save(slot) => {
-                let mut new_slots = t.slots;
-                // `run_from` always carries full slots (*slot < num_slots); the
-                // membership-only `any_match` carries an EMPTY slots vec (captures
-                // are irrelevant there), so the bounds guard makes Save a no-op and
-                // keeps every clone above allocation-free. Without this, any_match
-                // paid an O(n*m) heap-clone storm on closure-heavy patterns.
-                if *slot < new_slots.len() {
-                    new_slots[*slot] = sp as i32;
-                }
-                let new_t = Thread {
-                    pc: t.pc + 1,
-                    slots: new_slots,
-                };
-                self.add_thread_inner(threads, new_t, sp, anchors, depth + 1, closure);
-            }
-            NfaInstr::RepeatExitGuard {
-                group_start,
-                iter_start,
-            } => {
-                // Allow this iteration to reach the loop exit only if it consumed
-                // input, or the whole repeat is still empty. Membership-mode
-                // threads carry empty `slots` (captures irrelevant): proceed
-                // unconditionally there so whole-match semantics are untouched.
-                let proceed = if *iter_start < t.slots.len() && *group_start < t.slots.len() {
-                    sp as i32 > t.slots[*iter_start] || sp as i32 == t.slots[*group_start]
-                } else {
-                    true
-                };
-                if proceed {
-                    let new_t = Thread {
-                        pc: t.pc + 1,
-                        slots: t.slots,
-                    };
-                    self.add_thread_inner(threads, new_t, sp, anchors, depth + 1, closure);
-                }
-            }
-            NfaInstr::Match(mk) => {
-                // For anchors, check inline so we don't waste a simulation step
-                match mk {
-                    MatchKind::AnchorStart { newline } => {
-                        if self.check_anchor_start(sp, anchors.notbol, *newline) {
-                            let new_t = Thread {
-                                pc: t.pc + 1,
-                                slots: t.slots,
-                            };
-                            self.add_thread_inner(threads, new_t, sp, anchors, depth + 1, closure);
-                        }
-                    }
-                    MatchKind::AnchorEnd { newline } => {
-                        if self.check_anchor_end(sp, anchors.noteol, *newline) {
-                            let new_t = Thread {
-                                pc: t.pc + 1,
-                                slots: t.slots,
-                            };
-                            self.add_thread_inner(threads, new_t, sp, anchors, depth + 1, closure);
-                        }
-                    }
-                    MatchKind::WordBoundary { .. }
-                    | MatchKind::WordStart
-                    | MatchKind::WordEnd
-                    | MatchKind::BufferStart
-                    | MatchKind::BufferEnd => {
-                        if self.check_word_assertion(mk, sp) {
-                            let new_t = Thread {
-                                pc: t.pc + 1,
-                                slots: t.slots,
-                            };
-                            self.add_thread_inner(threads, new_t, sp, anchors, depth + 1, closure);
-                        }
-                    }
-                    _ => {
-                        threads.push(t);
-                    }
-                }
-            }
-            NfaInstr::Accept => {
-                threads.push(t);
-            }
+            MatchKind::WordBoundary { .. }
+            | MatchKind::WordStart
+            | MatchKind::WordEnd
+            | MatchKind::BufferStart
+            | MatchKind::BufferEnd => Some(self.check_word_assertion(kind, sp)),
+            _ => None,
         }
     }
 
@@ -5545,6 +5467,73 @@ mod tests {
         let result = regex_exec(&compiled, input.as_bytes(), &mut matches, 0);
         let subs: Vec<(i32, i32)> = matches.iter().map(|m| (m.rm_so, m.rm_eo)).collect();
         (result == 0, subs)
+    }
+
+    #[test]
+    fn long_epsilon_chains_preserve_matches_and_rejections() {
+        for count in [255, 256, 257, 512] {
+            let optional = "a?".repeat(count);
+            for pattern in [format!("^{optional}b$"), format!("{optional}b")] {
+                for flags in [REG_EXTENDED, REG_EXTENDED | REG_NOSUB] {
+                    let compiled = regex_compile_bytes(pattern.as_bytes(), flags).unwrap();
+                    for input in [b"b".as_slice(), b"aaab"] {
+                        let mut matches = [RegMatch::default(); 1];
+                        assert_eq!(
+                            regex_exec_bytes(&compiled, input, &mut matches, 0),
+                            0,
+                            "count={count}, pattern={pattern:?}, flags={flags}, input={input:?}"
+                        );
+                        assert!(regex_is_match_bytes(&compiled, input, 0));
+                        if flags & REG_NOSUB == 0 {
+                            assert_eq!(
+                                (matches[0].rm_so, matches[0].rm_eo),
+                                (0, input.len() as i32)
+                            );
+                        }
+                    }
+                    assert!(!regex_is_match_bytes(&compiled, b"aaac", 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_epsilon_save_chains_preserve_capture_priority() {
+        let groups = 300;
+        let pattern = format!("^{}(a?)(a?)b$", "()".repeat(groups));
+        let compiled = regex_compile_bytes(pattern.as_bytes(), REG_EXTENDED).unwrap();
+        let mut matches = vec![RegMatch::default(); groups + 3];
+        assert_eq!(regex_exec_bytes(&compiled, b"ab", &mut matches, 0), 0);
+        assert_eq!((matches[0].rm_so, matches[0].rm_eo), (0, 2));
+        for (index, matched) in matches[1..=groups].iter().enumerate() {
+            assert_eq!(
+                (matched.rm_so, matched.rm_eo),
+                (0, 0),
+                "empty group {index}"
+            );
+        }
+        assert_eq!(
+            (matches[groups + 1].rm_so, matches[groups + 1].rm_eo),
+            (0, 1)
+        );
+        assert_eq!(
+            (matches[groups + 2].rm_so, matches[groups + 2].rm_eo),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn long_epsilon_alternations_preserve_all_branches() {
+        let pattern = format!("^({}b)$", "a|".repeat(300));
+        let compiled = regex_compile_bytes(pattern.as_bytes(), REG_EXTENDED).unwrap();
+        for input in [b"a".as_slice(), b"b"] {
+            let mut matches = [RegMatch::default(); 2];
+            assert_eq!(regex_exec_bytes(&compiled, input, &mut matches, 0), 0);
+            assert_eq!((matches[0].rm_so, matches[0].rm_eo), (0, 1));
+            assert_eq!((matches[1].rm_so, matches[1].rm_eo), (0, 1));
+            assert!(regex_is_match_bytes(&compiled, input, 0));
+        }
+        assert!(!regex_is_match_bytes(&compiled, b"c", 0));
     }
 
     /// Empty/nullable quantified-group submatch offsets must record the

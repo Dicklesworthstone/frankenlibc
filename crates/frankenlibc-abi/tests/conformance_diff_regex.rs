@@ -197,6 +197,46 @@ fn diff_regex_basic_match_match() {
 // ===========================================================================
 
 #[test]
+fn diff_regex_long_epsilon_closures() {
+    // This must remain a live host comparison even if the test build changes.
+    assert_ne!(fl::regcomp as *const (), regcomp as *const ());
+    assert_ne!(fl::regexec as *const (), regexec as *const ());
+
+    const REG_NOSUB: c_int = 8;
+    let optional = "a?".repeat(512);
+    let empty_groups = "()".repeat(300);
+    let cases = [
+        (format!("^{optional}b$"), "b", 1, true),
+        (format!("^{optional}b$"), "aaab", 1, true),
+        (format!("^{optional}b$"), "aaac", 1, false),
+        (format!("{optional}b"), "xxb", 1, true),
+        (format!("^({}b)$", "a|".repeat(300)), "a", 2, true),
+        (format!("^({}b)$", "a|".repeat(300)), "b", 2, true),
+        (format!("^{empty_groups}(a?)(a?)b$"), "ab", 303, true),
+    ];
+    for (pattern, input, slots, should_match) in cases {
+        for cflags in [REG_EXTENDED, REG_EXTENDED | REG_NOSUB] {
+            for nmatch in [0, slots] {
+                let (candidate, host, candidate_matches, host_matches) =
+                    run_match(&pattern, input, cflags, nmatch);
+                assert_eq!(host.0, 0, "host must compile {pattern:?}");
+                assert_eq!(host.1 == 0, should_match, "host input={input:?}");
+                assert_eq!(
+                    candidate, host,
+                    "pattern={pattern:?}, input={input:?}, cflags={cflags}, nmatch={nmatch}"
+                );
+                if should_match && cflags & REG_NOSUB == 0 && nmatch > 0 {
+                    assert_eq!(
+                        candidate_matches, host_matches,
+                        "capture priority for pattern={pattern:?}, input={input:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn diff_regex_capture_offsets() {
     let mut divs = Vec::new();
     // Pattern with capture; both impls should report the same rm_so/rm_eo

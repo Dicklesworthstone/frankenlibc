@@ -16,6 +16,7 @@ on:
       - 'Cargo.toml'
       - 'crates/frankenlibc-core/Cargo.toml'
       - 'crates/frankenlibc-core/src/netgroup/**'
+      - 'crates/frankenlibc-core/src/string/regex.rs'
       - 'crates/frankenlibc-core/src/rpc/**'
       - 'crates/frankenlibc-abi/src/resolv_abi.rs'
       - 'crates/frankenlibc-abi/src/resolv_state.rs'
@@ -37,6 +38,7 @@ on:
       - 'crates/frankenlibc-abi/tests/conformance_diff_netdb_r_aliases.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_netdb_aliases.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_nss_files_parsers.rs'
+      - 'crates/frankenlibc-abi/tests/conformance_diff_regex.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_crypt_schemes.rs'
       - 'crates/frankenlibc-abi/Cargo.toml'
       - 'crates/frankenlibc-abi/tests/conformance_diff_protoent_r_aliases.rs'
@@ -215,6 +217,29 @@ jobs:
               2>&1 | tee "artifacts/native-files-parsers/allocate-once-$mode.log"
             grep -Eq '^test result: ok\. 4 passed; 0 failed; 0 ignored;' \
               "artifacts/native-files-parsers/allocate-once-$mode.log"
+          done
+      - name: Verify complete regex epsilon traversal and existing core behavior
+        run: |
+          set -euo pipefail
+          cargo test --locked -p frankenlibc-core --lib long_epsilon \
+            -- --test-threads=1 --nocapture \
+            2>&1 | tee artifacts/native-files-parsers/regex-long-epsilon.log
+          grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored;' \
+            artifacts/native-files-parsers/regex-long-epsilon.log
+          cargo test --locked -p frankenlibc-core --lib string::regex::tests \
+            -- --test-threads=1 --nocapture \
+            2>&1 | tee artifacts/native-files-parsers/regex-core.log
+          grep -Eq '^test result: ok\. 50 passed; 0 failed; 0 ignored;' \
+            artifacts/native-files-parsers/regex-core.log
+      - name: Compare the regex ABI with GNU in both modes
+        run: |
+          set -euo pipefail
+          for mode in strict hardened; do
+            FRANKENLIBC_MODE="$mode" cargo test --locked -p frankenlibc-abi \
+              --test conformance_diff_regex -- --test-threads=1 --nocapture \
+              2>&1 | tee "artifacts/native-files-parsers/regex-abi-$mode.log"
+            grep -Eq '^test result: ok\. 9 passed; 0 failed; 0 ignored;' \
+              "artifacts/native-files-parsers/regex-abi-$mode.log"
           done
       - name: Compare native yescrypt with the independent host provider
         run: |
