@@ -127,6 +127,8 @@ fn signal_address(name: &str, version: Option<&str>) -> Option<u64> {
         "sigblock" => (unistd::sigblock as *const (), "GLIBC_2.2.5"),
         "sigsetmask" => (unistd::sigsetmask as *const (), "GLIBC_2.2.5"),
         "sigpause" => (unistd::sigpause as *const (), "GLIBC_2.2.5"),
+        "__sigpause" => (internal::__sigpause as *const (), "GLIBC_2.2.5"),
+        "__xpg_sigpause" => (internal::__xpg_sigpause as *const (), "GLIBC_2.2.5"),
         "sigset" => (unistd::sigset as *const (), "GLIBC_2.2.5"),
         "ssignal" => (unistd::ssignal as *const (), "GLIBC_2.2.5"),
         "gsignal" => (unistd::gsignal as *const (), "GLIBC_2.2.5"),

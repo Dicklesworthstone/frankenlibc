@@ -8001,22 +8001,29 @@ pub unsafe extern "C" fn setstate_r(statebuf: *mut c_char, buf: *mut c_void) -> 
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     }
+    let sb = statebuf as *mut i32;
+    let pre_encoding = unsafe { ptr::read_unaligned(sb) };
+    let Some(pre_st) = frankenlibc_core::stdlib::random_r_setstate(&[pre_encoding]) else {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
+    };
+    let required_bytes = (pre_st.deg.max(1) as usize + 1) * core::mem::size_of::<i32>();
+    if !tracked_region_fits(statebuf.cast_const().cast(), required_bytes) {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
+    }
+
     let existing = unsafe { ptr::read_unaligned(buf as *const FlRandomData) };
-    // Save the old generator's live cursor FIRST (glibc order); when rebinding
-    // to the same statebuf this preserves the live position before we read it.
+    // Save the old generator's live cursor only after validating the new
+    // statebuf; re-read `encoding` afterwards so same-buffer rebinding
+    // (`statebuf == old_statebuf`) preserves the freshly flushed cursor.
     unsafe { flush_old_generator(&existing) };
 
-    let sb = statebuf as *mut i32;
     let encoding = unsafe { ptr::read_unaligned(sb) };
     let Some(st) = frankenlibc_core::stdlib::random_r_setstate(&[encoding]) else {
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     };
-    let required_bytes = (st.deg.max(1) as usize + 1) * core::mem::size_of::<i32>();
-    if !tracked_region_fits(statebuf.cast_const().cast(), required_bytes) {
-        unsafe { set_abi_errno(libc::EINVAL) };
-        return -1;
-    }
     let rd = state_into_rd(sb, &st);
     unsafe { ptr::write_unaligned(buf as *mut FlRandomData, rd) };
     0

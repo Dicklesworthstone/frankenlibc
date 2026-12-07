@@ -32852,19 +32852,33 @@ pub unsafe extern "C" fn sigsetmask(mask: c_int) -> c_int {
     }
 }
 
-/// `sigpause` — atomically release blocked signal and pause.
+/// `sigpause` — BSD signal-mask pause (`sigpause@@GLIBC_2.2.5`).
 ///
-/// Native implementation via raw syscalls: gets current signal mask,
-/// clears the specified signal bit, then calls sigsuspend (a cancellation
-/// point).
+/// Atomically replaces the current signal mask with the BSD 32-bit `mask`
+/// and suspends the thread until a signal is delivered (a cancellation point).
+/// The X/Open signal-number interface lives at `__xpg_sigpause`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C-unwind" fn sigpause(sig: c_int) -> c_int {
-    unsafe { sigpause_cp(sig) }
+pub unsafe extern "C-unwind" fn sigpause(mask: c_int) -> c_int {
+    unsafe { sigpause_cp(mask) }
 }
 
-/// Body of [`sigpause`] and its alias (see [`read_cp`]).
+/// Body of BSD [`sigpause`] (mask semantics, matching glibc `sigpause@@GLIBC_2.2.5`).
 #[inline(always)]
-pub(crate) unsafe fn sigpause_cp(sig: c_int) -> c_int {
+pub(crate) unsafe fn sigpause_cp(mask: c_int) -> c_int {
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let bsd_bits = bsd_mask_to_sigset(mask);
+    // SAFETY: `libc::sigset_t` on Linux is at least 8 bytes and its first
+    // 64-bit word holds signals 1..=64 in little-endian bit order.
+    unsafe {
+        std::ptr::write_unaligned((&mut set as *mut libc::sigset_t).cast::<u64>(), bsd_bits);
+    }
+    unsafe { crate::signal_abi::sigsuspend_cp(&set) }
+}
+
+/// Body of X/Open `__xpg_sigpause(sig)` — validates `sig`, removes it from the
+/// current signal mask, and suspends via `sigsuspend_cp`.
+#[inline(always)]
+pub(crate) unsafe fn xpg_sigpause_cp(sig: c_int) -> c_int {
     if sig <= 0 {
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
@@ -32880,30 +32894,16 @@ pub(crate) unsafe fn sigpause_cp(sig: c_int) -> c_int {
         return -1;
     }
 
-    // BSD sigpause: get current mask, unblock sig, then suspend.
-    let mut mask: u64 = 0;
-    match unsafe {
-        syscall::sys_rt_sigprocmask(
-            libc::SIG_BLOCK,
-            std::ptr::null(),
-            (&mut mask as *mut u64).cast(),
-            std::mem::size_of::<u64>(),
-        )
-    } {
-        Ok(()) => {}
-        Err(e) => {
-            unsafe { set_abi_errno(e) };
-            return -1;
-        }
+    let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    if unsafe { crate::signal_abi::sigprocmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask) } != 0
+    {
+        return -1;
     }
-    // Clear the bit for sig
-    mask &= !(1u64 << (sig as u64 - 1));
-    let rc =
-        unsafe { crate::signal_abi::sigsuspend_cp(&mask as *const u64 as *const libc::sigset_t) };
-    if rc != 0 {
-        unsafe { set_abi_errno(libc::EINTR) };
+    if unsafe { crate::signal_abi::sigdelset(&mut mask, sig) } != 0 {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return -1;
     }
-    rc
+    unsafe { crate::signal_abi::sigsuspend_cp(&mask) }
 }
 
 /// `sigvec` — BSD signal handler (maps to sigaction).

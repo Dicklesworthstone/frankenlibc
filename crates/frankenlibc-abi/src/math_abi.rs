@@ -8536,16 +8536,20 @@ fn fromfp_round(x: f64, rnd: c_int) -> f64 {
         FP_INT_DOWNWARD => frankenlibc_membrane::util::floor_f64(x),
         FP_INT_TOWARDZERO => frankenlibc_membrane::util::trunc_f64(x),
         FP_INT_TONEARESTFROMZERO => frankenlibc_membrane::util::round_f64(x),
-        _ => roundeven_impl(x),
+        FP_INT_TONEAREST => roundeven_impl(x),
+        _ => frankenlibc_membrane::util::trunc_f64(x),
     }
 }
 
 /// Shared core for fromfp/fromfpx. Matches glibc: round x in the requested
 /// direction to a signed integer of `width` bits; NaN/±inf and out-of-range
-/// results raise FE_INVALID and return glibc's clamp (max for NaN/+inf/overflow,
-/// min for -inf/underflow). With `inexact`, also raise FE_INEXACT when the kept
-/// result differs from x (the fromfpx variant).
+/// results raise FE_INVALID, set EDOM, and return glibc's clamp (max for
+/// NaN/+inf/overflow, min for -inf/underflow). With `inexact`, also raise
+/// FE_INEXACT when the kept result differs from x (the fromfpx variant).
 const FE_INVALID_BIT: c_int = 0x01;
+#[cfg(target_arch = "aarch64")]
+const FE_INEXACT_BIT: c_int = 0x10;
+#[cfg(not(target_arch = "aarch64"))]
 const FE_INEXACT_BIT: c_int = 0x20;
 
 #[cfg(test)]
@@ -8765,6 +8769,7 @@ fn fromfp_core(x: f64, rnd: c_int, width: u32, inexact: bool) -> i64 {
     let w = width.min(64);
     if w == 0 {
         fromfp_set_flags(entry, FE_INVALID_BIT);
+        set_domain_errno();
         return 0;
     }
     // Signed `width`-bit target range [min, max] = [-2^(w-1), 2^(w-1)-1], held
@@ -8787,19 +8792,23 @@ fn fromfp_core(x: f64, rnd: c_int, width: u32, inexact: bool) -> i64 {
 
     if x.is_nan() {
         fromfp_set_flags(entry, FE_INVALID_BIT);
+        set_domain_errno();
         return max;
     }
     if x.is_infinite() {
         fromfp_set_flags(entry, FE_INVALID_BIT);
+        set_domain_errno();
         return if x > 0.0 { max } else { min };
     }
     let r = fromfp_round(x, rnd); // exact integer-valued f64, raises no flags
     if r >= thresh_hi {
         fromfp_set_flags(entry, FE_INVALID_BIT);
+        set_domain_errno();
         return max;
     }
     if r < -thresh_hi {
         fromfp_set_flags(entry, FE_INVALID_BIT);
+        set_domain_errno();
         return min;
     }
     // In range: r is an integer-valued f64 in [min, max] (|r| < 2^63), so the
@@ -8821,6 +8830,7 @@ fn ufromfp_core(x: f64, rnd: c_int, width: u32, inexact: bool) -> u64 {
     let w = width.min(64);
     if w == 0 {
         fromfp_set_flags(entry, FE_INVALID_BIT);
+        set_domain_errno();
         return 0;
     }
     let max: u64 = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
@@ -8828,19 +8838,23 @@ fn ufromfp_core(x: f64, rnd: c_int, width: u32, inexact: bool) -> u64 {
 
     if x.is_nan() {
         fromfp_set_flags(entry, FE_INVALID_BIT);
+        set_domain_errno();
         return max;
     }
     if x.is_infinite() {
         fromfp_set_flags(entry, FE_INVALID_BIT);
+        set_domain_errno();
         return if x > 0.0 { max } else { 0 };
     }
     let r = fromfp_round(x, rnd);
     if r >= thresh_hi {
         fromfp_set_flags(entry, FE_INVALID_BIT);
+        set_domain_errno();
         return max;
     }
     if r < 0.0 {
         fromfp_set_flags(entry, FE_INVALID_BIT);
+        set_domain_errno();
         return 0;
     }
     // In range: r is an integer-valued f64 in [0, 2^64), cast is exact. The

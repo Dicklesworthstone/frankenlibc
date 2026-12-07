@@ -12536,7 +12536,7 @@ pub unsafe extern "C" fn strlcat(dst: *mut c_char, src: *const c_char, dstsize: 
     }
 
     let (aligned, recent_page, ordering) = stage_context_two(dst as usize, src as usize);
-    if dst.is_null() || src.is_null() {
+    if src.is_null() {
         record_string_stage_outcome(
             &ordering,
             aligned,
@@ -12546,6 +12546,7 @@ pub unsafe extern "C" fn strlcat(dst: *mut c_char, src: *const c_char, dstsize: 
         return 0;
     }
     if dstsize == 0 {
+        // glibc `strlcat(NULL, src, 0)` returns `strlen(src)` without touching `dst`.
         let src_bound = known_remaining(src as usize);
         let (src_len, _) = unsafe { scan_c_string(src, src_bound) };
         record_string_stage_outcome(
@@ -12554,7 +12555,16 @@ pub unsafe extern "C" fn strlcat(dst: *mut c_char, src: *const c_char, dstsize: 
             recent_page,
             Some(stage_index(&ordering, CheckStage::Null)),
         );
-        return dstsize + src_len;
+        return src_len;
+    }
+    if dst.is_null() {
+        record_string_stage_outcome(
+            &ordering,
+            aligned,
+            recent_page,
+            Some(stage_index(&ordering, CheckStage::Null)),
+        );
+        return 0;
     }
 
     let (mode, decision) = runtime_policy::decide(
