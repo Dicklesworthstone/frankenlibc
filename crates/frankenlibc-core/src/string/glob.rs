@@ -93,9 +93,11 @@ fn has_magic(pat: &[u8], noescape: bool) -> bool {
 /// directory-component pattern with `\` literal and `*` wild.
 fn split_pattern(pat: &[u8], noescape: bool) -> (&[u8], &[u8]) {
     // Find the last '/' before the first metacharacter.
-    let mut first_meta = pat.len();
+    // A terminal slash qualifies the last component. Leave it in the tail even
+    // when the component contains only quoted metacharacters.
+    let mut first_meta = strip_trailing_slashes(pat).len();
     let mut i = 0;
-    while i < pat.len() {
+    while i < first_meta {
         if pat[i] == b'\\' && !noescape {
             i += 2;
             continue;
@@ -1185,6 +1187,18 @@ mod tests {
         assert_eq!(names(glob_expand(&pat("/d/"), 0).unwrap()), vec!["d/"]);
         // Wildcard + slash -> ONLY the directory, marked (the file is excluded).
         assert_eq!(names(glob_expand(&pat("/*/"), 0).unwrap()), vec!["d/"]);
+        std::fs::create_dir(dir.join("star*dir")).unwrap();
+        std::fs::write(dir.join("star*file"), b"").unwrap();
+        for pattern in [r"/star\*dir/", r"/star\*dir///"] {
+            assert_eq!(
+                names(glob_expand(&pat(pattern), 0).unwrap()),
+                vec!["star*dir/"]
+            );
+        }
+        assert_eq!(
+            glob_expand(&pat(r"/star\*file/"), 0).unwrap_err(),
+            GLOB_NOMATCH
+        );
         // No-match wildcard + slash + NOCHECK -> pattern with the slash stripped.
         assert_eq!(
             names(glob_expand(&pat("/BA?/"), GLOB_NOCHECK).unwrap()),
