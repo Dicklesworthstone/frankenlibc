@@ -243,6 +243,9 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "__p_option" => (resolv::__p_option as *const (), baseline),
         "__p_query" => (resolv::__p_query as *const (), baseline),
         "__p_time" => (resolv::__p_time as *const (), baseline),
+        "__res_isourserver" => (resolv::__res_isourserver as *const (), baseline),
+        "__res_nameinquery" => (resolv::__res_nameinquery as *const (), baseline),
+        "__res_queriesmatch" => (resolv::__res_queriesmatch as *const (), baseline),
         _ => return None,
     };
     version

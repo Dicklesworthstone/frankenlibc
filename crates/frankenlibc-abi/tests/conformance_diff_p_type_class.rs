@@ -20,7 +20,7 @@ unsafe extern "C" {
     fn __p_type(ty: c_int) -> *const c_char;
     fn __p_rcode(rcode: c_int) -> *const c_char;
     fn __p_time(value: u32) -> *const c_char;
-    fn __p_option(option: c_int) -> *const c_char;
+    fn __p_option(option: libc::c_ulong) -> *const c_char;
 }
 
 #[derive(Debug)]
@@ -213,10 +213,26 @@ fn diff_p_time_known_and_unknown() {
 #[test]
 fn diff_p_option_known_and_unknown() {
     let mut divs = Vec::new();
-    let opts: &[c_int] = &[
-        0x0001, 0x0002, 0x0008, 0x0020, 0x0040, 0x0080, 0x0100, 0x0200, 0x1000, 0x4000,
-        // Unknown — should fall back to "?0xN?"
-        0x0, 0x4, 0x10, 0x400, 0x800, 0x2000, 0x8000,
+    let opts: &[libc::c_ulong] = &[
+        0x0001,
+        0x0002,
+        0x0008,
+        0x0020,
+        0x0040,
+        0x0080,
+        0x0100,
+        0x0200,
+        0x1000,
+        0x4000,
+        // Unknown — should fall back to "?0xN?" (including > 32-bit values on LP64)
+        0x0,
+        0x4,
+        0x10,
+        0x400,
+        0x800,
+        0x2000,
+        0x8000,
+        0x1_0000_0001u64 as libc::c_ulong,
     ];
     for &opt in opts {
         let p_fl = unsafe { fl::__p_option(opt) };

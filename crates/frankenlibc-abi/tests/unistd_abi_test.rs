@@ -2487,11 +2487,36 @@ fn sigvec_invalid_signal_sets_errno_like_sigaction() {
 
 #[test]
 fn sigpause_invalid_signal_is_rejected_without_blocking() {
-    let our_rc = unsafe { sigpause(0) };
+    let our_rc = unsafe { frankenlibc_abi::glibc_internal_abi::__xpg_sigpause(0) };
     let our_errno = unsafe { *__errno_location() };
 
     assert_eq!(our_rc, -1);
     assert_eq!(our_errno, libc::EINVAL);
+
+    // BSD `sigpause(0)` unblocks all signals and waits until a signal is delivered.
+    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+    act.sa_sigaction = record_sigusr1 as *const () as libc::sighandler_t;
+    let mut old_act: libc::sigaction = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::sigaction(libc::SIGUSR1, &act, &mut old_act) },
+        0
+    );
+    let mut block: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut old_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::sigemptyset(&mut block);
+        libc::sigaddset(&mut block, libc::SIGUSR1);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut old_mask);
+        libc::raise(libc::SIGUSR1);
+    }
+    let bsd_rc = unsafe { sigpause(0) };
+    let bsd_errno = unsafe { *__errno_location() };
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+        libc::sigaction(libc::SIGUSR1, &old_act, std::ptr::null_mut());
+    }
+    assert_eq!(bsd_rc, -1);
+    assert_eq!(bsd_errno, libc::EINTR);
 }
 
 #[test]

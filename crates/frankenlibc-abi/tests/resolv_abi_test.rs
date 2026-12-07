@@ -4388,13 +4388,19 @@ fn ns_parse_ttl_rejects_syntax_errors() {
 
 #[test]
 fn ns_parse_ttl_rejects_overflow() {
-    // 2^32 = 4_294_967_296; this should overflow u32.
-    assert_eq!(parse_ttl("4294967296"), None);
-    // 7200W * 604800 sec/week = 4_354_560_000 > u32::MAX → overflow.
-    assert_eq!(parse_ttl("7200W"), None);
-    // 11-digit number (>10 digits) overruns u32 and is rejected by the
-    // digit-count guard.
-    assert_eq!(parse_ttl("99999999999"), None);
+    // On LP64 Linux, glibc `ns_parse_ttl` accumulates into `unsigned long`,
+    // accepting values above u32::MAX and rejecting only `c_ulong` overflow.
+    assert_eq!(parse_ttl("4294967296"), Some(4_294_967_296));
+    assert_eq!(parse_ttl("7200W"), Some(4_354_560_000));
+    assert_eq!(parse_ttl("99999999999"), Some(99_999_999_999));
+    // > u64::MAX (18_446_744_073_709_551_615) must fail with EINVAL.
+    unsafe { *frankenlibc_abi::errno_abi::__errno_location() = 0 };
+    assert_eq!(parse_ttl("18446744073709551616"), None);
+    assert_eq!(
+        unsafe { *frankenlibc_abi::errno_abi::__errno_location() },
+        libc::EINVAL
+    );
+    assert_eq!(parse_ttl("40000000000000W"), None);
 }
 
 #[test]

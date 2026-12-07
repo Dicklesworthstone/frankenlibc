@@ -6843,7 +6843,7 @@ pub unsafe extern "C" fn ns_makecanon(
 /// H=3600, M=60, S=1.
 ///
 /// Returns 0 on success and writes the total seconds to `*dst`;
-/// returns -1 on syntax error or u32 overflow.
+/// returns -1 on syntax error or `c_ulong` overflow.
 ///
 /// # Safety
 ///
@@ -6861,17 +6861,17 @@ pub unsafe extern "C" fn ns_parse_ttl(src: *const c_char, dst: *mut libc::c_ulon
     if bytes.is_empty() {
         return fail();
     }
-    let mut total: u32 = 0;
+    let mut total: libc::c_ulong = 0;
     let mut i = 0;
     let mut seen_unit = false;
     while i < bytes.len() {
-        let mut tmp: u32 = 0;
+        let mut tmp: libc::c_ulong = 0;
         let mut digits = 0usize;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             // overflow check on the per-component accumulator
             let next = tmp
                 .checked_mul(10)
-                .and_then(|n| n.checked_add((bytes[i] - b'0') as u32));
+                .and_then(|n| n.checked_add((bytes[i] - b'0') as libc::c_ulong));
             tmp = match next {
                 Some(v) => v,
                 None => return fail(),
@@ -6882,7 +6882,7 @@ pub unsafe extern "C" fn ns_parse_ttl(src: *const c_char, dst: *mut libc::c_ulon
         if digits == 0 {
             return fail();
         }
-        let mul: u32 = if i >= bytes.len() {
+        let mul: libc::c_ulong = if i >= bytes.len() {
             // Once any unit suffix has been used (e.g. "1h30"), BIND/glibc
             // libresolv requires every subsequent component to carry a unit.
             if seen_unit {
@@ -6925,8 +6925,11 @@ pub unsafe extern "C" fn ns_parse_ttl(src: *const c_char, dst: *mut libc::c_ulon
         };
     }
     if !dst.is_null() {
+        if !tracked_region_fits(dst.cast(), core::mem::size_of::<libc::c_ulong>()) {
+            return fail();
+        }
         // SAFETY: caller-supplied writable `unsigned long` slot (8 bytes on LP64).
-        unsafe { *dst = total as libc::c_ulong };
+        unsafe { *dst = total };
     }
     0
 }
@@ -9305,11 +9308,144 @@ pub unsafe extern "C" fn __p_type(ty: c_int) -> *const c_char {
     }
 }
 
+/// `struct res_sym` matching `<resolv.h>` / glibc `libresolv.so.2`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ResSym {
+    pub number: c_int,
+    pub name: *const c_char,
+    pub humanname: *const c_char,
+}
+
+// SAFETY: Every pointer in `__p_class_syms` and `__p_type_syms` is either NULL
+// or a static immutable NUL-terminated string literal.
+unsafe impl Sync for ResSym {}
+
+/// Wrapper around `*const c_char` for immutable static C string tables.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct ConstCStrPtr(pub *const c_char);
+
+// SAFETY: Points only to static immutable NUL-terminated string literals.
+unsafe impl Sync for ConstCStrPtr {}
+
+/// `libresolv` `__p_class_syms@@GLIBC_2.2.5` (7 entries = 168 bytes on LP64).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __p_option(option: c_int) -> *const c_char {
+pub static __p_class_syms: [ResSym; 7] = [
+    ResSym {
+        number: 1,
+        name: c"IN".as_ptr(),
+        humanname: core::ptr::null(),
+    },
+    ResSym {
+        number: 3,
+        name: c"CHAOS".as_ptr(),
+        humanname: core::ptr::null(),
+    },
+    ResSym {
+        number: 4,
+        name: c"HS".as_ptr(),
+        humanname: core::ptr::null(),
+    },
+    ResSym {
+        number: 4,
+        name: c"HESIOD".as_ptr(),
+        humanname: core::ptr::null(),
+    },
+    ResSym {
+        number: 255,
+        name: c"ANY".as_ptr(),
+        humanname: core::ptr::null(),
+    },
+    ResSym {
+        number: 254,
+        name: c"NONE".as_ptr(),
+        humanname: core::ptr::null(),
+    },
+    ResSym {
+        number: 1,
+        name: core::ptr::null(),
+        humanname: core::ptr::null(),
+    },
+];
+
+/// `libresolv` `__p_type_syms@@GLIBC_2.2.5` (46 entries = 1104 bytes on LP64).
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub static __p_type_syms: [ResSym; 46] = [
+    ResSym { number: 1, name: c"A".as_ptr(), humanname: c"address".as_ptr() },
+    ResSym { number: 2, name: c"NS".as_ptr(), humanname: c"name server".as_ptr() },
+    ResSym { number: 3, name: c"MD".as_ptr(), humanname: c"mail destination (deprecated)".as_ptr() },
+    ResSym { number: 4, name: c"MF".as_ptr(), humanname: c"mail forwarder (deprecated)".as_ptr() },
+    ResSym { number: 5, name: c"CNAME".as_ptr(), humanname: c"canonical name".as_ptr() },
+    ResSym { number: 6, name: c"SOA".as_ptr(), humanname: c"start of authority".as_ptr() },
+    ResSym { number: 7, name: c"MB".as_ptr(), humanname: c"mailbox".as_ptr() },
+    ResSym { number: 8, name: c"MG".as_ptr(), humanname: c"mail group member".as_ptr() },
+    ResSym { number: 9, name: c"MR".as_ptr(), humanname: c"mail rename".as_ptr() },
+    ResSym { number: 10, name: c"NULL".as_ptr(), humanname: c"null".as_ptr() },
+    ResSym { number: 11, name: c"WKS".as_ptr(), humanname: c"well-known service (deprecated)".as_ptr() },
+    ResSym { number: 12, name: c"PTR".as_ptr(), humanname: c"domain name pointer".as_ptr() },
+    ResSym { number: 13, name: c"HINFO".as_ptr(), humanname: c"host information".as_ptr() },
+    ResSym { number: 14, name: c"MINFO".as_ptr(), humanname: c"mailbox information".as_ptr() },
+    ResSym { number: 15, name: c"MX".as_ptr(), humanname: c"mail exchanger".as_ptr() },
+    ResSym { number: 16, name: c"TXT".as_ptr(), humanname: c"text".as_ptr() },
+    ResSym { number: 17, name: c"RP".as_ptr(), humanname: c"responsible person".as_ptr() },
+    ResSym { number: 18, name: c"AFSDB".as_ptr(), humanname: c"DCE or AFS server".as_ptr() },
+    ResSym { number: 19, name: c"X25".as_ptr(), humanname: c"X25 address".as_ptr() },
+    ResSym { number: 20, name: c"ISDN".as_ptr(), humanname: c"ISDN address".as_ptr() },
+    ResSym { number: 21, name: c"RT".as_ptr(), humanname: c"router".as_ptr() },
+    ResSym { number: 22, name: c"NSAP".as_ptr(), humanname: c"nsap address".as_ptr() },
+    ResSym { number: 23, name: c"NSAP_PTR".as_ptr(), humanname: c"domain name pointer".as_ptr() },
+    ResSym { number: 24, name: c"SIG".as_ptr(), humanname: c"signature".as_ptr() },
+    ResSym { number: 25, name: c"KEY".as_ptr(), humanname: c"key".as_ptr() },
+    ResSym { number: 26, name: c"PX".as_ptr(), humanname: c"mapping information".as_ptr() },
+    ResSym { number: 27, name: c"GPOS".as_ptr(), humanname: c"geographical position (withdrawn)".as_ptr() },
+    ResSym { number: 28, name: c"AAAA".as_ptr(), humanname: c"IPv6 address".as_ptr() },
+    ResSym { number: 29, name: c"LOC".as_ptr(), humanname: c"location".as_ptr() },
+    ResSym { number: 30, name: c"NXT".as_ptr(), humanname: c"next valid name (unimplemented)".as_ptr() },
+    ResSym { number: 31, name: c"EID".as_ptr(), humanname: c"endpoint identifier (unimplemented)".as_ptr() },
+    ResSym { number: 32, name: c"NIMLOC".as_ptr(), humanname: c"NIMROD locator (unimplemented)".as_ptr() },
+    ResSym { number: 33, name: c"SRV".as_ptr(), humanname: c"server selection".as_ptr() },
+    ResSym { number: 34, name: c"ATMA".as_ptr(), humanname: c"ATM address (unimplemented)".as_ptr() },
+    ResSym { number: 39, name: c"DNAME".as_ptr(), humanname: c"Non-terminal DNAME (for IPv6)".as_ptr() },
+    ResSym { number: 250, name: c"TSIG".as_ptr(), humanname: c"transaction signature".as_ptr() },
+    ResSym { number: 251, name: c"IXFR".as_ptr(), humanname: c"incremental zone transfer".as_ptr() },
+    ResSym { number: 252, name: c"AXFR".as_ptr(), humanname: c"zone transfer".as_ptr() },
+    ResSym { number: 253, name: c"MAILB".as_ptr(), humanname: c"mailbox-related data (deprecated)".as_ptr() },
+    ResSym { number: 254, name: c"MAILA".as_ptr(), humanname: c"mail agent (deprecated)".as_ptr() },
+    ResSym { number: 35, name: c"NAPTR".as_ptr(), humanname: c"URN Naming Authority".as_ptr() },
+    ResSym { number: 36, name: c"KX".as_ptr(), humanname: c"Key Exchange".as_ptr() },
+    ResSym { number: 37, name: c"CERT".as_ptr(), humanname: c"Certificate".as_ptr() },
+    ResSym { number: 255, name: c"ANY".as_ptr(), humanname: c"\"any\"".as_ptr() },
+    ResSym { number: 0, name: core::ptr::null(), humanname: core::ptr::null() },
+    ResSym { number: 0, name: core::ptr::null(), humanname: core::ptr::null() },
+];
+
+/// `libresolv` `_res_opcodes@GLIBC_2.2.5` (16 entries = 128 bytes on LP64).
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub static _res_opcodes: [ConstCStrPtr; 16] = [
+    ConstCStrPtr(c"QUERY".as_ptr()),
+    ConstCStrPtr(c"IQUERY".as_ptr()),
+    ConstCStrPtr(c"CQUERYM".as_ptr()),
+    ConstCStrPtr(c"CQUERYU".as_ptr()),
+    ConstCStrPtr(c"NOTIFY".as_ptr()),
+    ConstCStrPtr(c"UPDATE".as_ptr()),
+    ConstCStrPtr(c"6".as_ptr()),
+    ConstCStrPtr(c"7".as_ptr()),
+    ConstCStrPtr(c"8".as_ptr()),
+    ConstCStrPtr(c"9".as_ptr()),
+    ConstCStrPtr(c"10".as_ptr()),
+    ConstCStrPtr(c"11".as_ptr()),
+    ConstCStrPtr(c"12".as_ptr()),
+    ConstCStrPtr(c"13".as_ptr()),
+    ConstCStrPtr(c"ZONEINIT".as_ptr()),
+    ConstCStrPtr(c"ZONEREF".as_ptr()),
+];
+
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn __p_option(option: libc::c_ulong) -> *const c_char {
     // RES_* option flags (from <resolv.h>). glibc returns the symbol
     // name for known single-bit flags or "?0xVAL?" for unknown.
-    match option {
+    match option as u64 {
         0x0001 => c"init".as_ptr(),
         0x0002 => c"debug".as_ptr(),
         0x0008 => c"use-vc".as_ptr(),
@@ -9320,8 +9456,8 @@ pub unsafe extern "C" fn __p_option(option: c_int) -> *const c_char {
         0x0200 => c"dnsrch".as_ptr(),
         0x1000 => c"noaliases".as_ptr(),
         0x4000 => c"rotate".as_ptr(),
-        _ => with_p_option_buf(|buf| {
-            let s = format!("?0x{:x}?", option as u32);
+        val => with_p_option_buf(|buf| {
+            let s = format!("?0x{val:x}?");
             let bytes = s.as_bytes();
             let n = bytes.len().min(buf.len() - 1);
             buf[..n].copy_from_slice(&bytes[..n]);
@@ -9416,10 +9552,14 @@ fn with_p_time_buf<R>(f: impl FnOnce(&mut [u8; 32]) -> R) -> R {
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __p_secstodate(secs: u32) -> *const c_char {
+pub unsafe extern "C" fn __p_secstodate(secs: libc::c_ulong) -> *const c_char {
     // glibc renders the SOA SERIAL / RRSIG signature time as
-    // YYYYMMDDHHMMSS in UTC. fl uses the same closed-form date
-    // conversion that powers gmtime_r (no syscalls).
+    // YYYYMMDDHHMMSS in UTC and rejects values > 0x7fff_ffff with
+    // EOVERFLOW and "<overflow>".
+    if (secs as u64) > 0x7fff_ffff {
+        unsafe { set_abi_errno(libc::EOVERFLOW) };
+        return c"<overflow>".as_ptr();
+    }
     use frankenlibc_core::time as time_core;
     with_secstodate_buf(|buf| {
         let bd = time_core::epoch_to_broken_down(secs as i64);
@@ -9509,30 +9649,53 @@ unsafe fn printable_dns_name_cursor(
     unsafe { cp.add(consumed) }
 }
 
-unsafe fn printable_dns_name_cursor_scratch(
+unsafe fn printable_dns_name_cursor_emit(
     cp: *const u8,
     msg: *const u8,
     msglen: c_int,
+    file: *mut c_void,
+    append_dot: bool,
 ) -> *const u8 {
     let mut name = [0 as c_char; NS_MAXDNAME];
-    unsafe { printable_dns_name_cursor(cp, msg, msglen, name.as_mut_ptr(), name.len() as c_int) }
+    let next = unsafe {
+        printable_dns_name_cursor(cp, msg, msglen, name.as_mut_ptr(), name.len() as c_int)
+    };
+    if !next.is_null() && !file.is_null() {
+        // SAFETY: `dn_expand` NUL-terminates `name` on success; `file` is a
+        // caller-provided `FILE *` stream.
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len() - 1);
+        unsafe {
+            let _ = crate::stdio_abi::fputs(name.as_ptr(), file);
+            if append_dot && (len == 0 || name[len - 1] != b'.' as c_char) {
+                let _ = crate::stdio_abi::fputs(c".".as_ptr(), file);
+            }
+        }
+    }
+    next
 }
 
-fn tracked_dns_message_len(msg: *const u8) -> Option<c_int> {
-    let len = known_remaining(msg as usize)?;
-    c_int::try_from(len).ok()
+fn dns_message_bound(cp: *const u8, msg: *const u8) -> Option<c_int> {
+    if cp.is_null() || msg.is_null() {
+        return None;
+    }
+    if let Some(len) = known_remaining(msg as usize) {
+        return c_int::try_from(len.min(c_int::MAX as usize)).ok();
+    }
+    let offset = (cp as usize).checked_sub(msg as usize)?;
+    let bound = offset.saturating_add(NS_MAXDNAME).min(c_int::MAX as usize);
+    c_int::try_from(bound).ok()
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __p_cdname(
     cp: *const u8,
     msg: *const u8,
-    _file: *mut c_void,
+    file: *mut c_void,
 ) -> *const u8 {
-    let Some(msglen) = tracked_dns_message_len(msg) else {
+    let Some(msglen) = dns_message_bound(cp, msg) else {
         return core::ptr::null();
     };
-    unsafe { printable_dns_name_cursor_scratch(cp, msg, msglen) }
+    unsafe { printable_dns_name_cursor_emit(cp, msg, msglen, file, false) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -9540,21 +9703,21 @@ pub unsafe extern "C" fn __p_cdnname(
     cp: *const u8,
     msg: *const u8,
     len: c_int,
-    _file: *mut c_void,
+    file: *mut c_void,
 ) -> *const u8 {
-    unsafe { printable_dns_name_cursor_scratch(cp, msg, len) }
+    unsafe { printable_dns_name_cursor_emit(cp, msg, len, file, false) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __p_fqname(
     cp: *const u8,
     msg: *const u8,
-    _file: *mut c_void,
+    file: *mut c_void,
 ) -> *const u8 {
-    let Some(msglen) = tracked_dns_message_len(msg) else {
+    let Some(msglen) = dns_message_bound(cp, msg) else {
         return core::ptr::null();
     };
-    unsafe { printable_dns_name_cursor_scratch(cp, msg, msglen) }
+    unsafe { printable_dns_name_cursor_emit(cp, msg, msglen, file, true) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
