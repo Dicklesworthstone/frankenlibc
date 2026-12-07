@@ -5194,6 +5194,59 @@ fn io_internal_file_close_it_closes_stream_natively() {
 }
 
 #[test]
+fn io_internal_file_rebinds_the_same_file_and_preserves_orientation() {
+    use frankenlibc_abi::io_internal_abi::{_IO_file_attach, _IO_file_fopen, _IO_file_open};
+    use frankenlibc_abi::glibc_internal_abi::fwide;
+
+    let path = temp_path("io_internal_file_rebind");
+    let path_c = path_cstring(&path);
+    fs::write(&path, b"first").unwrap();
+    unsafe {
+        let fp = fopen(path_c.as_ptr(), c"r".as_ptr());
+        assert!(!fp.is_null());
+        assert_eq!(fgetc(fp), i32::from(b'f'));
+        // Trying to open an already associated FILE must not truncate the file.
+        assert!(_IO_file_fopen(fp, path_c.as_ptr(), c"w".as_ptr(), 1).is_null());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!(_IO_file_close_it(fp), 0);
+
+        assert!(_IO_file_fopen(fp, path_c.as_ptr(), c"x".as_ptr(), 1).is_null());
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EINVAL
+        );
+        assert_eq!(_IO_file_fopen(fp, path_c.as_ptr(), c"a".as_ptr(), 1), fp);
+        assert!(fwide(fp, 0) < 0);
+        assert_eq!(ftell(fp), 5);
+        assert_eq!(fputc(i32::from(b'!'), fp), i32::from(b'!'));
+        assert_eq!(_IO_file_close_it(fp), 0);
+        assert_eq!(fs::read(&path).unwrap(), b"first!");
+
+        // The kernel fd is read/write. _IO_NO_WRITES makes the FILE read-only.
+        assert_eq!(
+            _IO_file_open(fp, path_c.as_ptr(), libc::O_RDWR, 0, 8, 1),
+            fp
+        );
+        assert_eq!(fputc(i32::from(b'?'), fp), libc::EOF);
+        assert_eq!(fgetc(fp), i32::from(b'f'));
+        assert_eq!(_IO_file_close_it(fp), 0);
+
+        let mut pipe_fds = [-1; 2];
+        assert_eq!(libc::pipe(pipe_fds.as_mut_ptr()), 0);
+        assert_eq!(_IO_file_attach(fp, pipe_fds[1]), fp);
+        assert_eq!(fileno(fp), pipe_fds[1]);
+        assert_eq!(fputc(i32::from(b'A'), fp), i32::from(b'A'));
+        assert_eq!(fclose(fp), 0);
+        let mut bytes = [0u8; 2];
+        assert_eq!(libc::read(pipe_fds[0], bytes.as_mut_ptr().cast(), 2), 1);
+        assert_eq!(bytes[0], b'A');
+        assert_eq!(libc::read(pipe_fds[0], bytes.as_mut_ptr().cast(), 2), 0);
+        assert_eq!(libc::close(pipe_fds[0]), 0);
+    }
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn io_internal_file_seek_stat_and_buffer_edges_use_native_stdio_paths() {
     let path = temp_path("io_internal_file_seek_stat");
     let _ = fs::remove_file(&path);

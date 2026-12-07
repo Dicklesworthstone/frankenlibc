@@ -5979,14 +5979,14 @@ pub fn init_host_stdio_streams_for_tests() {
 /// Uses raw syscalls exclusively - no host delegation.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn fopen(pathname: *const c_char, mode: *const c_char) -> *mut c_void {
-    unsafe { fopen_with_mount_flags(pathname, mode, false) }
+    unsafe { fopen_with_mount_flags(pathname, mode, false, None) }
 }
 
 /// setmntent is a real FILE opener, with GNU's implicit close-on-exec and
 /// non-cancelling I/O flags. Apply these after parsing so arbitrary mode suffixes
 /// cannot push the implicit modifiers past fopen's six-character scan limit.
 pub(crate) unsafe fn fopen_mount(pathname: *const c_char, mode: *const c_char) -> *mut c_void {
-    unsafe { fopen_with_mount_flags(pathname, mode, true) }
+    unsafe { fopen_with_mount_flags(pathname, mode, true, None) }
 }
 
 /// GNU's exact `,ccs=` marker selects a codec up to the next comma. A normal
@@ -6013,6 +6013,7 @@ unsafe fn fopen_with_mount_flags(
     pathname: *const c_char,
     mode: *const c_char,
     mount_flags: bool,
+    destination: Option<DetachedFile>,
 ) -> *mut c_void {
     if pathname.is_null() || mode.is_null() {
         unsafe { set_abi_errno(errno::EINVAL) };
@@ -6103,7 +6104,17 @@ unsafe fn fopen_with_mount_flags(
         }
     };
 
-    let fp = fdopen_native_impl(fd, &open_flags, new_file_seek(&open_flags), wide_codec);
+    let fp = if let Some(file) = destination {
+        file.bind(
+            fd,
+            open_flags,
+            new_file_seek(&open_flags),
+            wide_codec,
+            false,
+        )
+    } else {
+        fdopen_native_impl(fd, &open_flags, new_file_seek(&open_flags), wide_codec)
+    };
     if fp.is_null() {
         let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
         // Keep the allocation failure across descriptor cleanup and accounting.
@@ -6114,6 +6125,145 @@ unsafe fn fopen_with_mount_flags(
         runtime_policy::observe(ApiFamily::Stdio, decision.profile, 15, false);
     }
     fp
+}
+
+/// Descriptor association and object lifetime are separate in GNU libio.
+/// Hold the recursive FILE lock across validation, opening and binding so a
+/// competing attach cannot consume an fd or truncate a path after we check.
+struct DetachedFile {
+    fp: *mut c_void,
+    slot: usize,
+    cell: StreamCell,
+    _lock: StdioLockGuard,
+}
+
+impl DetachedFile {
+    unsafe fn acquire(fp: *mut c_void) -> Option<Self> {
+        let slot = io_internal_abi::verify_native_file(fp)?;
+        let lock = unsafe { StdioLockGuard::acquire(fp) };
+        let id = canonical_stream_id(fp);
+        let cell = stream_cell(id)?;
+        if !cell.lock().is_closed() || is_cookie_stream(id) {
+            return None;
+        }
+        Some(Self {
+            fp,
+            slot,
+            cell,
+            _lock: lock,
+        })
+    }
+
+    fn bind(
+        self,
+        fd: c_int,
+        open_flags: OpenFlags,
+        initial_seek: Option<c_int>,
+        codec: Option<frankenlibc_core::iconv::MultibyteCodec>,
+        attach: bool,
+    ) -> *mut c_void {
+        use io_internal_abi::glibc_flag_bits as b;
+        let mut stream = buffered_fd_stream(fd, open_flags, initial_seek);
+        if let Some(codec) = codec {
+            stream.bind_wide_codec(codec);
+            stream.set_orientation(1);
+        } else {
+            let state = self.cell.lock();
+            stream.set_orientation(state.effective_orientation());
+            if let Some(codec) = state.wide_codec() {
+                stream.bind_wide_codec(codec);
+            }
+        }
+        let mode = stream.buf_mode();
+        let mut header_flags = initial_glibc_flags(&open_flags, true, mode);
+        let mut offset = -1;
+        if attach {
+            // _IO_file_attach sets _IO_DELETE_DONT_CLOSE, permits either I/O
+            // direction and leaves the detached object off the global chain.
+            header_flags = (header_flags & !b::LINKED) | b::DELETE_DONT_CLOSE;
+            offset = raw_syscall::sys_lseek(fd, 0, libc::SEEK_CUR).unwrap_or(-1);
+            if offset >= 0 {
+                stream.set_offset(offset);
+            }
+        }
+        if let Some(file) = native_file_unlocked_registry(self.slot) {
+            file.rebind_descriptor_state(
+                fd,
+                native_stream_open_flags(open_flags),
+                native_file_buf_mode(mode),
+            );
+        }
+        io_internal_abi::rebind_file_descriptor(self.slot, fd, header_flags, offset);
+        stream.set_c_handle(self.cell.flags_word.load(Ordering::Relaxed));
+        *self.cell.lock() = stream;
+        REGISTRY_GEN.fetch_add(1, Ordering::Release);
+        self.fp
+    }
+}
+
+pub(crate) unsafe fn file_fopen_into(
+    fp: *mut c_void,
+    path: *const c_char,
+    mode: *const c_char,
+) -> *mut c_void {
+    let Some(file) = (unsafe { DetachedFile::acquire(fp) }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { fopen_with_mount_flags(path, mode, false, Some(file)) }
+}
+
+pub(crate) unsafe fn file_open_into(
+    fp: *mut c_void,
+    path: *const c_char,
+    oflags: c_int,
+    permissions: c_int,
+    read_write: c_int,
+) -> *mut c_void {
+    use io_internal_abi::glibc_flag_bits as b;
+    let Some(file) = (unsafe { DetachedFile::acquire(fp) }) else {
+        return std::ptr::null_mut();
+    };
+    let (_, decision) = runtime_policy::decide(ApiFamily::IoFd, path as usize, 0, false, false, 0);
+    if matches!(decision.action, MembraneAction::Deny) {
+        runtime_policy::observe(ApiFamily::IoFd, decision.profile, 10, true);
+        unsafe { set_abi_errno(errno::EPERM) };
+        return std::ptr::null_mut();
+    }
+    let opened =
+        unsafe { raw_syscall::sys_openat(libc::AT_FDCWD, path.cast(), oflags, permissions as u32) };
+    runtime_policy::observe(ApiFamily::IoFd, decision.profile, 15, opened.is_err());
+    let fd = match opened {
+        Ok(fd) => fd,
+        Err(error) => {
+            unsafe { set_abi_errno(error) };
+            return std::ptr::null_mut();
+        }
+    };
+    // The POSIX flags open the fd. The distinct libio flags specify which
+    // operations this FILE permits, even when the fd itself is read/write.
+    let flags = OpenFlags {
+        readable: read_write & b::NO_READS == 0,
+        writable: read_write & b::NO_WRITES == 0,
+        append: read_write & b::IS_APPENDING != 0,
+        ..OpenFlags::default()
+    };
+    file.bind(fd, flags, new_file_seek(&flags), None, false)
+}
+
+pub(crate) unsafe fn file_attach_into(fp: *mut c_void, fd: c_int) -> *mut c_void {
+    let Some(file) = (unsafe { DetachedFile::acquire(fp) }) else {
+        return std::ptr::null_mut();
+    };
+    if let Err(error) = unsafe { raw_syscall::sys_fcntl(fd, libc::F_GETFL, 0) } {
+        unsafe { set_abi_errno(error) };
+        return std::ptr::null_mut();
+    }
+    let flags = OpenFlags {
+        readable: true,
+        writable: true,
+        ..OpenFlags::default()
+    };
+    file.bind(fd, flags, None, None, true)
 }
 
 /// Internal: create a `StdioStream` for an already-open fd.

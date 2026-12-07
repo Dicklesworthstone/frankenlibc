@@ -2896,6 +2896,7 @@ pub(crate) mod glibc_flag_bits {
     pub const NO_WRITES: i32 = 0x0008;
     pub const EOF_SEEN: i32 = super::GLIBC_IO_EOF_SEEN;
     pub const ERR_SEEN: i32 = super::GLIBC_IO_ERR_SEEN;
+    pub const DELETE_DONT_CLOSE: i32 = 0x0040;
     pub const LINKED: i32 = 0x0080;
     pub const LINE_BUF: i32 = 0x0200;
     pub const TIED_PUT_GET: i32 = 0x0400;
@@ -3560,12 +3561,7 @@ unsafe fn unlink_native_file(ptr: *mut c_void) {
 /// Change a descriptor association in place, preserving the allocated FILE,
 /// its vtable, orientation and recursive lock. Bridging through NativeFile
 /// also updates the visible header of a COPY-relocated standard stream.
-pub(crate) fn rebind_file_descriptor(
-    slot: usize,
-    fd: c_int,
-    flags: c_int,
-    offset: i64,
-) {
+pub(crate) fn rebind_file_descriptor(slot: usize, fd: c_int, flags: c_int, offset: i64) {
     let mut registry = native_stream_registry();
     let Some(file) = registry.get_mut(slot) else {
         return;
@@ -4312,15 +4308,24 @@ pub unsafe extern "C-unwind" fn _IO_fwrite(
 // file_* vtable operations
 // ---------------------------------------------------------------------------
 
-/// `_IO_file_attach` — attach fd to FILE.
-///
-/// Native: delegates to `fdopen` which creates a proper FILE for the
-/// given fd.  Returns the FILE pointer on success, NULL on failure.
-/// Note: this ignores the existing `fp` and creates a new FILE; the
-/// glibc version reuses the provided `fp` structure.
+#[cfg(not(feature = "standalone"))]
+fn host_file_method(fp: *mut c_void, name: &str) -> Option<usize> {
+    if fp.is_null() || !stdio_abi::may_delegate_to_host(fp, stdio_abi::stream_id_from_handle(fp)) {
+        return None;
+    }
+    crate::host_resolve::resolve_host_symbol_raw(name)
+}
+
+/// Attach an existing descriptor to a detached FILE without replacing its storage.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _IO_file_attach(_fp: *mut c_void, fd: c_int) -> *mut c_void {
-    unsafe { stdio_abi::fdopen(fd, c"r+".as_ptr()) }
+pub unsafe extern "C" fn _IO_file_attach(fp: *mut c_void, fd: c_int) -> *mut c_void {
+    #[cfg(not(feature = "standalone"))]
+    if let Some(raw) = host_file_method(fp, "_IO_file_attach") {
+        let attach: unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void =
+            unsafe { std::mem::transmute(raw) };
+        return unsafe { attach(fp, fd) };
+    }
+    unsafe { stdio_abi::file_attach_into(fp, fd) }
 }
 
 /// `_IO_file_close` — close underlying fd.
@@ -4356,31 +4361,26 @@ pub unsafe extern "C" fn _IO_file_finish(fp: *mut c_void, dummy: c_int) {
     unsafe { _IO_default_finish(fp, dummy) }
 }
 
-/// `_IO_file_fopen` — open file by name into existing FILE.
-///
-/// Native: delegates to our `fopen` implementation.  The `is32not64`
-/// flag is ignored since we handle large-file support transparently.
+/// Open a path into an existing FILE with GNU fopen mode semantics.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _IO_file_fopen(
-    _fp: *mut c_void,
+    fp: *mut c_void,
     filename: *const c_char,
     mode: *const c_char,
-    _is32not64: c_int,
+    is32not64: c_int,
 ) -> *mut c_void {
-    if filename.is_null() || mode.is_null() {
-        return std::ptr::null_mut();
+    #[cfg(not(feature = "standalone"))]
+    if let Some(raw) = host_file_method(fp, "_IO_file_fopen") {
+        let open: unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            c_int,
+        ) -> *mut c_void = unsafe { std::mem::transmute(raw) };
+        return unsafe { open(fp, filename, mode, is32not64) };
     }
-
-    let (_, decision) =
-        runtime_policy::decide(ApiFamily::IoFd, filename as usize, 0, false, false, 0);
-    if matches!(decision.action, MembraneAction::Deny) {
-        runtime_policy::observe(ApiFamily::IoFd, decision.profile, 10, true);
-        return std::ptr::null_mut();
-    }
-
-    let fp = unsafe { stdio_abi::fopen(filename, mode) };
-    runtime_policy::observe(ApiFamily::IoFd, decision.profile, 15, fp.is_null());
-    fp
+    let _ = is32not64;
+    unsafe { stdio_abi::file_fopen_into(fp, filename, mode) }
 }
 
 /// `_IO_file_init` — initialize FILE structure.
@@ -4392,61 +4392,30 @@ pub unsafe extern "C" fn _IO_file_init(_fp: *mut c_void) {
     // No-op: fopen/fdopen handle initialization
 }
 
-/// `_IO_file_open` — open file by name (low-level).
-///
-/// Native: opens via raw syscall `open(2)` and then attaches to a FILE
-/// via `fdopen`.  The `read_write` flags determine the mode string.
+/// Open a descriptor using POSIX flags and bind its separate libio access flags.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _IO_file_open(
-    _fp: *mut c_void,
+    fp: *mut c_void,
     filename: *const c_char,
     posix_mode: c_int,
     prot: c_int,
-    _read_write: c_int,
-    _is32not64: c_int,
+    read_write: c_int,
+    is32not64: c_int,
 ) -> *mut c_void {
-    if filename.is_null() {
-        return std::ptr::null_mut();
+    #[cfg(not(feature = "standalone"))]
+    if let Some(raw) = host_file_method(fp, "_IO_file_open") {
+        let open: unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+        ) -> *mut c_void = unsafe { std::mem::transmute(raw) };
+        return unsafe { open(fp, filename, posix_mode, prot, read_write, is32not64) };
     }
-
-    let (_, decision) =
-        runtime_policy::decide(ApiFamily::IoFd, filename as usize, 0, false, false, 0);
-    if matches!(decision.action, MembraneAction::Deny) {
-        runtime_policy::observe(ApiFamily::IoFd, decision.profile, 10, true);
-        return std::ptr::null_mut();
-    }
-
-    let fd = unsafe {
-        raw_syscall::sys_openat(
-            libc::AT_FDCWD,
-            filename as *const u8,
-            posix_mode,
-            prot as u32,
-        )
-    };
-    let fd = match fd {
-        Ok(f) => f,
-        Err(_) => {
-            runtime_policy::observe(ApiFamily::IoFd, decision.profile, 10, true);
-            return std::ptr::null_mut();
-        }
-    };
-    // Determine mode string from posix_mode flags
-    let mode = if posix_mode & libc::O_WRONLY != 0 {
-        c"w"
-    } else if posix_mode & libc::O_RDWR != 0 {
-        c"r+"
-    } else {
-        c"r"
-    };
-    let fp = unsafe { stdio_abi::fdopen(fd, mode.as_ptr()) };
-    if fp.is_null() {
-        let _ = raw_syscall::sys_close(fd);
-        runtime_policy::observe(ApiFamily::IoFd, decision.profile, 15, true);
-    } else {
-        runtime_policy::observe(ApiFamily::IoFd, decision.profile, 15, false);
-    }
-    fp
+    let _ = is32not64;
+    unsafe { stdio_abi::file_open_into(fp, filename, posix_mode, prot, read_write) }
 }
 
 /// `_IO_file_overflow` — handle write buffer overflow.
