@@ -2560,7 +2560,7 @@
     "abi_source_dir": "crates/frankenlibc-abi/src",
     "function_identity": "<module>::<function>@<one-based-start-line>",
     "source_file_count": 142,
-    "source_tree_sha256": "cfa80f731d3c7b546d0b3eeb2decc9ebafec85a505fb4b1c8cf045001dba1edf",
+    "source_tree_sha256": "d1ba4065f5fdc91dca1d4df73b91be70ea18d4c66b0a21ec3d5a94dda8288c04",
     "version": 28
   },
   "module_census": [
@@ -19898,7 +19898,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/dlfcn_hwcaps.rs",
-      "sha256": "f0f6fac2406f350e620c65558c68d772615b0bfe08630a2fa5675ed751521822"
+      "sha256": "a066e54301dc7da0f728b1b3aad97f5b506a4bccb314d5830718b50609193ece"
     },
     {
       "path": "crates/frankenlibc-abi/src/dlfcn_identity.rs",

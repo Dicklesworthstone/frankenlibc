@@ -87,6 +87,9 @@ impl Capabilities {
 }
 
 #[cfg(target_arch = "x86_64")]
+// Keep `xgetbv` out-of-line inside `hwcaps::detect` (which `check_baseline_isa.sh`
+// allow-lists) so single-CGU release builds cannot inline it into callers.
+#[inline(never)]
 fn detect() -> Capabilities {
     use core::arch::x86_64::__cpuid_count;
 
