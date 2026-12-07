@@ -58,7 +58,7 @@
       ],
       "module": "frankenlibc-abi::pthread_abi",
       "source_path": "crates/frankenlibc-abi/src/pthread_abi.rs",
-      "source_line": 13598,
+      "source_line": 14050,
       "line_marker": "pub unsafe extern \"C-unwind\" fn __pthread_register_cancel(",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "proof_gap",
@@ -140,7 +140,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 1856,
+      "source_line": 1845,
       "line_marker": "__nss_configure_lookup: process-local source selection",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "limited_bootstrap",
@@ -171,7 +171,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 4128,
+      "source_line": 4161,
       "line_marker": "native file overflow bridge",
       "support_matrix_status": "WrapsHostLibc",
       "semantic_class": "limited_bootstrap",
@@ -198,7 +198,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 6030,
+      "source_line": 6321,
       "line_marker": "bdflush: deprecated Linux syscall",
       "support_matrix_status": "WrapsHostLibc",
       "semantic_class": "unsupported_platform_contract",
@@ -225,7 +225,7 @@
       ],
       "module": "frankenlibc-abi::unistd_abi",
       "source_path": "crates/frankenlibc-abi/src/unistd_abi.rs",
-      "source_line": 27313,
+      "source_line": 27479,
       "line_marker": "Malloc debug stubs",
       "support_matrix_status": "Implemented",
       "semantic_class": "compat_noop",
@@ -252,7 +252,7 @@
       ],
       "module": "frankenlibc-abi::unistd_abi",
       "source_path": "crates/frankenlibc-abi/src/unistd_abi.rs",
-      "source_line": 31646,
+      "source_line": 31812,
       "line_marker": "pub unsafe extern \"C\" fn argp_help(",
       "support_matrix_status": "Implemented",
       "semantic_class": "proof_gap",
@@ -306,7 +306,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 5299,
+      "source_line": 5590,
       "line_marker": "pub unsafe extern \"C\" fn __fentry__()",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "proof_gap",
@@ -336,7 +336,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 10207,
+      "source_line": 10507,
       "line_marker": "__gconv_open",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "limited_bootstrap",
@@ -416,7 +416,7 @@
       ],
       "module": "frankenlibc-abi::unistd_abi",
       "source_path": "crates/frankenlibc-abi/src/unistd_abi.rs",
-      "source_line": 35833,
+      "source_line": 35999,
       "line_marker": "/// GNU asynchronous name/service resolution using the native resolver.",
       "support_matrix_status": "Implemented",
       "semantic_class": "proof_gap",
@@ -472,7 +472,7 @@
       ],
       "module": "frankenlibc-abi::unistd_abi",
       "source_path": "crates/frankenlibc-abi/src/unistd_abi.rs",
-      "source_line": 22394,
+      "source_line": 22572,
       "line_marker": "__cxa_pure_virtual",
       "support_matrix_status": "Implemented",
       "semantic_class": "abort_only",
@@ -496,7 +496,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 7578,
+      "source_line": 7869,
       "line_marker": "// rcmd/rcmd_af: rsh remote command",
       "support_matrix_status": "WrapsHostLibc",
       "semantic_class": "deterministic_fallback",
@@ -518,7 +518,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 4187,
+      "source_line": 4220,
       "line_marker": "pub unsafe extern \"C-unwind\" fn __printf_fp(",
       "support_matrix_status": "Implemented",
       "semantic_class": "limited_bootstrap",
@@ -686,30 +686,30 @@
         }
       }
     },
-    "source_tree_sha256": "c5a09db1b6dd9b2f6ad5868a7496ea60f37275affeb64c08a35068e74889fd3c",
-    "version_script_sha256": "5f85611737dde76db68ea63dad2499636588a76d75dbbf2637521e4c2f18eaca",
-    "support_rows_sha256": "db4ddb6d21180c8c582fddf6471a553564d8cc8e8032ef4a8c39b45c60ac3b97",
-    "contract_rows_sha256": "71503c96e2d41498589e94afe27bdd0de267ae8dba19a8bd37f19043d78b0760",
+    "source_tree_sha256": "18635f71d302fc04c811ad31e122cdddc02fa8c555a3725555ec53eb10c1e45c",
+    "version_script_sha256": "6c9dfa29a61465049af5375237d35b4d588b449e60206d1cead85f2d11d112b8",
+    "support_rows_sha256": "6eb0da06bec6e70f1715a21c405d41192eaa48a255f11e9442a30cf1ae3afa6d",
+    "contract_rows_sha256": "7ce1a353596e54225f663c01fdd5fa6f9e0b33fdcd0c0e0c1796fd434e4adf16",
     "summary": {
-      "declared_symbol_count": 4741,
-      "raw_source_symbol_count": 4741,
+      "declared_symbol_count": 4744,
+      "raw_source_symbol_count": 4744,
       "profile_source_symbol_counts": {
-        "interpose-release-linux-x86_64": 4716,
-        "standalone-release-linux-x86_64": 4720,
-        "standalone-replace-release-linux-x86_64": 4740,
-        "standalone-replace-release-linux-aarch64": 4738
+        "interpose-release-linux-x86_64": 4721,
+        "standalone-release-linux-x86_64": 4723,
+        "standalone-replace-release-linux-x86_64": 4743,
+        "standalone-replace-release-linux-aarch64": 4741
       },
       "profile_function_symbol_counts": {
-        "interpose-release-linux-x86_64": 4619,
-        "standalone-release-linux-x86_64": 4620,
-        "standalone-replace-release-linux-x86_64": 4640,
-        "standalone-replace-release-linux-aarch64": 4637
+        "interpose-release-linux-x86_64": 4614,
+        "standalone-release-linux-x86_64": 4615,
+        "standalone-replace-release-linux-x86_64": 4635,
+        "standalone-replace-release-linux-aarch64": 4632
       },
-      "version_script_symbol_count": 4245,
-      "support_symbol_count": 4741,
-      "group_count": 176,
-      "unknown_semantics_count": 2239,
-      "full_semantics_count": 2502,
+      "version_script_symbol_count": 4282,
+      "support_symbol_count": 4744,
+      "group_count": 179,
+      "unknown_semantics_count": 2244,
+      "full_semantics_count": 2500,
       "unqualified_configuration_count": 0
     },
     "groups": [
@@ -2629,8 +2629,6 @@
           "__cmsg_nxthdr",
           "__connect",
           "__copy_grp",
-          "__ctype32_b",
-          "__ctype32_tolower",
           "__cyg_profile_func_enter",
           "__cyg_profile_func_exit",
           "__dup2",
@@ -5647,6 +5645,35 @@
         "next_action": "Review each named symbol against its ISO C/POSIX/GNU contract and existing family differential cases in both modes; record measured behavior gaps in bd-reality-202609-lx578q.7."
       },
       {
+        "id": "unknown-1d61db0dd1610449",
+        "profiles": [
+          "interpose-release-linux-x86_64",
+          "standalone-release-linux-x86_64",
+          "standalone-replace-release-linux-aarch64",
+          "standalone-replace-release-linux-x86_64"
+        ],
+        "function_profiles": [],
+        "declaration_kinds": [
+          "data"
+        ],
+        "source_modules": [
+          "resolv_abi"
+        ],
+        "version_nodes": [
+          "GLIBC_2.2.5"
+        ],
+        "support_status": "Implemented",
+        "contract_ids": [],
+        "semantic_status": "unknown",
+        "backend_review": "unreviewed",
+        "symbols": [
+          "__p_class_syms",
+          "__p_type_syms",
+          "_res_opcodes"
+        ],
+        "next_action": "Review each named symbol against its ISO C/POSIX/GNU contract and existing family differential cases in both modes; record measured behavior gaps in bd-reality-202609-lx578q.7."
+      },
+      {
         "id": "unknown-1edb5d2d0287e88d",
         "profiles": [
           "interpose-release-linux-x86_64",
@@ -6091,6 +6118,34 @@
         "backend_review": "unreviewed",
         "symbols": [
           "__dn_count_labels",
+          "__fp_nquery",
+          "__fp_query",
+          "__fp_resstat",
+          "__hostalias",
+          "__loc_aton",
+          "__loc_ntoa",
+          "__p_cdname",
+          "__p_cdnname",
+          "__p_class",
+          "__p_fqname",
+          "__p_fqnname",
+          "__p_option",
+          "__p_query",
+          "__p_time",
+          "__p_type",
+          "__putlong",
+          "__putshort",
+          "__res_close",
+          "__res_hostalias",
+          "__res_isourserver",
+          "__res_nameinquery",
+          "__res_queriesmatch",
+          "__sym_ntop",
+          "__sym_ntos",
+          "__sym_ston",
+          "_getlong",
+          "_getshort",
+          "inet_neta",
           "ns_datetosecs",
           "ns_format_ttl",
           "ns_get16",
@@ -6137,9 +6192,7 @@
         "semantic_status": "unknown",
         "backend_review": "unreviewed",
         "symbols": [
-          "__fpclassifyf128",
           "__gettid",
-          "__isinff128",
           "__libc_alloca_cutoff",
           "__libc_csu_fini",
           "__libc_csu_init",
@@ -6148,10 +6201,7 @@
           "__libc_use_alloca",
           "__ns_name_uncompressed_p",
           "__nss_hosts_lookup2",
-          "__signbitf128",
-          "__times",
-          "inet_net_ntop",
-          "inet_net_pton"
+          "__times"
         ],
         "next_action": "Review each named symbol against its ISO C/POSIX/GNU contract and existing family differential cases in both modes; record measured behavior gaps in bd-reality-202609-lx578q.7."
       },
@@ -9078,9 +9128,14 @@
           "__abort_msg",
           "__after_morecore_hook",
           "__check_rhosts_file",
+          "__ctype32_b",
+          "__ctype32_tolower",
+          "__ctype32_toupper",
+          "__ctype_b",
+          "__ctype_tolower",
+          "__ctype_toupper",
           "__curbrk",
           "__daylight",
-          "__default_morecore",
           "__environ",
           "__fpu_control",
           "__free_hook",
@@ -9102,6 +9157,7 @@
           "__resp",
           "__timezone",
           "__tzname",
+          "_environ",
           "_libc_intl_domainname",
           "_nl_default_dirname",
           "_nl_domain_bindings",
@@ -9117,6 +9173,7 @@
           "argp_program_version",
           "argp_program_version_hook",
           "daylight",
+          "environ",
           "error_one_per_line",
           "error_print_progname",
           "getdate_err",
@@ -9601,13 +9658,10 @@
         "semantic_status": "unknown",
         "backend_review": "unreviewed",
         "symbols": [
-          "__ctype32_toupper",
-          "__ctype_b",
           "__ctype_get_mb_cur_max",
           "__ctype_init",
-          "__ctype_tolower",
-          "__ctype_toupper",
           "__dcgettext",
+          "__default_morecore",
           "__dgettext",
           "__dn_comp",
           "__dn_expand",
@@ -9735,6 +9789,8 @@
           "inet6_rth_space",
           "inet_lnaof",
           "inet_makeaddr",
+          "inet_net_ntop",
+          "inet_net_pton",
           "inet_netof",
           "inet_network",
           "inet_nsap_addr",
@@ -10660,6 +10716,40 @@
         "next_action": "Review each named symbol against its ISO C/POSIX/GNU contract and existing family differential cases in both modes; record measured behavior gaps in bd-reality-202609-lx578q.7."
       },
       {
+        "id": "unknown-f933f2685085760f",
+        "profiles": [
+          "interpose-release-linux-x86_64",
+          "standalone-release-linux-x86_64",
+          "standalone-replace-release-linux-aarch64",
+          "standalone-replace-release-linux-x86_64"
+        ],
+        "function_profiles": [
+          "interpose-release-linux-x86_64",
+          "standalone-release-linux-x86_64",
+          "standalone-replace-release-linux-aarch64",
+          "standalone-replace-release-linux-x86_64"
+        ],
+        "declaration_kinds": [
+          "function"
+        ],
+        "source_modules": [
+          "glibc_internal_abi"
+        ],
+        "version_nodes": [
+          "GLIBC_2.26"
+        ],
+        "support_status": "Implemented",
+        "contract_ids": [],
+        "semantic_status": "unknown",
+        "backend_review": "unreviewed",
+        "symbols": [
+          "__fpclassifyf128",
+          "__isinff128",
+          "__signbitf128"
+        ],
+        "next_action": "Review each named symbol against its ISO C/POSIX/GNU contract and existing family differential cases in both modes; record measured behavior gaps in bd-reality-202609-lx578q.7."
+      },
+      {
         "id": "unknown-f9382661aa2f967c",
         "profiles": [
           "interpose-release-linux-x86_64",
@@ -10730,43 +10820,14 @@
         "semantic_status": "unknown",
         "backend_review": "unreviewed",
         "symbols": [
-          "__fp_nquery",
-          "__fp_query",
-          "__fp_resstat",
-          "__hostalias",
-          "__loc_aton",
-          "__loc_ntoa",
           "__ns_get16",
           "__ns_get32",
-          "__p_cdname",
-          "__p_cdnname",
-          "__p_class",
-          "__p_fqname",
-          "__p_fqnname",
-          "__p_option",
-          "__p_query",
-          "__p_rcode",
           "__p_secstodate",
-          "__p_time",
-          "__p_type",
-          "__putlong",
-          "__putshort",
-          "__res_close",
-          "__res_hostalias",
-          "__res_isourserver",
-          "__res_nameinquery",
-          "__res_queriesmatch",
-          "__sym_ntop",
-          "__sym_ntos",
-          "__sym_ston",
           "_gethtbyaddr",
           "_gethtbyname",
           "_gethtbyname2",
           "_gethtent",
-          "_getlong",
-          "_getshort",
           "_sethtent",
-          "inet_neta",
           "res_gethostbyaddr",
           "res_gethostbyname",
           "res_gethostbyname2",
@@ -10797,9 +10858,39 @@
         "semantic_status": "unknown",
         "backend_review": "unreviewed",
         "symbols": [
-          "_environ",
-          "environ",
           "errno"
+        ],
+        "next_action": "Review each named symbol against its ISO C/POSIX/GNU contract and existing family differential cases in both modes; record measured behavior gaps in bd-reality-202609-lx578q.7."
+      },
+      {
+        "id": "unknown-fcbd9d498383b93e",
+        "profiles": [
+          "interpose-release-linux-x86_64",
+          "standalone-release-linux-x86_64",
+          "standalone-replace-release-linux-aarch64",
+          "standalone-replace-release-linux-x86_64"
+        ],
+        "function_profiles": [
+          "interpose-release-linux-x86_64",
+          "standalone-release-linux-x86_64",
+          "standalone-replace-release-linux-aarch64",
+          "standalone-replace-release-linux-x86_64"
+        ],
+        "declaration_kinds": [
+          "function"
+        ],
+        "source_modules": [
+          "resolv_abi"
+        ],
+        "version_nodes": [
+          "GLIBC_2.3.2"
+        ],
+        "support_status": "Implemented",
+        "contract_ids": [],
+        "semantic_status": "unknown",
+        "backend_review": "unreviewed",
+        "symbols": [
+          "__p_rcode"
         ],
         "next_action": "Review each named symbol against its ISO C/POSIX/GNU contract and existing family differential cases in both modes; record measured behavior gaps in bd-reality-202609-lx578q.7."
       }

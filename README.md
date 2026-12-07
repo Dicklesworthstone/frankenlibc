@@ -42,9 +42,9 @@ FrankenLibC puts a **Transparent Safety Membrane (TSM)** behind selected parts o
 
 | Why it matters | Current state |
 |---|---|
-| Large classified ABI surface | **4,736 exported symbols** all classified |
-| Recorded native classifications | **4,074 `Implemented` + 408 `RawSyscall` = 4,482 / 4,736 (94.6% native coverage)** |
-| Host-backed and unsupported subsets are explicit | **254 `WrapsHostLibc` (5.4%), 0 `GlibcCallThrough`, 0 `Stub` (0%)** |
+| Large classified ABI surface | **4,744 exported symbols** all classified |
+| Recorded native classifications | **4,080 `Implemented` + 408 `RawSyscall` = 4,488 / 4,744 (94.6% native coverage)** |
+| Host-backed and unsupported subsets are explicit | **256 `WrapsHostLibc` (5.4%), 0 `GlibcCallThrough`, 0 `Stub` (0%)** |
 | Interposition has a checked workload snapshot | The committed 2026-11-26 preload artifact reports **360 passes / 0 fails / 4 optional skips / 0 xfails** across strict + hardened modes (`tests/conformance/ld_preload_smoke_summary.v1.json`) |
 | Two runtime safety modes | `FRANKENLIBC_MODE=strict` (compatibility-first) and `FRANKENLIBC_MODE=hardened` (deterministic repair) |
 | Architecture scope | x86_64 is primary; aarch64 has bounded linked-release and provider-verified QEMU interposition coverage in strict and hardened modes |
@@ -250,7 +250,7 @@ The committed curated preload snapshot has 360 pass / 0 fail / 4 optional skips 
 - `fork`/exit and fork/exec page-fault overhead was reduced via zero-initialized `.bss` allocator slots (`bd-rc0923-epic-eeuy4f.25`, resolved), though strict `fork`/exit remains ~1.4x–1.5x glibc.
 - Pathname `dlopen` host-fallback and `dladdr`/`dlinfo`/`dl_iterate_phdr` metadata routing are wired (`bd-rc0923-epic-eeuy4f.3`, resolved), though standalone host-free dynamic linking (`CRT`/loader ownership) remains outside interpose scope (`bd-reality-202609-lx578q.6.1`).
 - Blocked-syscall cancellation (`__fl_syscall_cancel_arch` + `NATIVE_SIGCANCEL`), owned-startup `main` unwind/last-thread `exit(0)`, `CLONE_SETTLS` owned TCB / static `PT_TLS` / DTV / `rseq` isolation (`bd-reality-202609-lx578q.6.6`, resolved), and C/C++/C11/`stdio` cleanup parity are wired across hosted and `FRANKENLIBC_THREAD_NATIVE=1` backends (`bd-rc0923-epic-eeuy4f.24`, resolved); full standalone startup/allocator/replacement qualification remains tracked under `bd-reality-202609-lx578q.6.1`.
-- Support-matrix source/proof promotion reconciliation (`bd-rc0923-epic-eeuy4f.37`, resolved: `4,736/4,736` valid, `0` Stubs) and integrated `L1` interpose graduation (`bd-rc0923-epic-eeuy4f.47`, resolved) are wired; standalone `L2`/`L3` replacement remains open (`bd-reality-202609-lx578q.6.1`).
+- Support-matrix source/proof promotion reconciliation (`bd-rc0923-epic-eeuy4f.37`, resolved: `4,744/4,744` valid, `0` Stubs) and integrated `L1` interpose graduation (`bd-rc0923-epic-eeuy4f.47`, resolved) are wired; standalone `L2`/`L3` replacement remains open (`bd-reality-202609-lx578q.6.1`).
 
 ---
 
@@ -262,8 +262,8 @@ The committed curated preload snapshot has 360 pass / 0 fail / 4 optional skips 
                                             ▼
               ┌────────────────────────────────────────────────────────┐
               │ glibc-shaped extern "C" ABI                            │
-              │ crates/frankenlibc-abi  (138 Rust files, ~289 kLOC)    │
-              │ libc.map version script  (4,758 lines, GLIBC_2.2.5)    │
+              │ crates/frankenlibc-abi  (139 Rust files, ~293 kLOC)    │
+              │ libc.map version script  (4,817 lines, GLIBC_2.2.5)    │
               └────────────────────────────────────────────────────────┘
                                             │
                                             ▼
@@ -316,7 +316,7 @@ The committed curated preload snapshot has 360 pass / 0 fail / 4 optional skips 
 
 | Crate | Purpose | Approx size |
 |---|---|---:|
-| `frankenlibc-abi` | `extern "C"` boundary, interpose `cdylib`, version script | 138 Rust source files, ~289 kLOC |
+| `frankenlibc-abi` | `extern "C"` boundary, interpose `cdylib`, version script | 139 Rust source files, ~293 kLOC |
 | `frankenlibc-membrane` | TSM pipeline, healing, runtime math, concurrency primitives, evidence ledger | 114 Rust source files, ~91 kLOC |
 | `frankenlibc-core` | Safe-Rust semantic kernels (`#![deny(unsafe_code)]` except for explicitly-marked SIMD/arena modules) | 207 Rust source files, ~1.19 MLOC including generated codec tables |
 | `frankenlibc-harness` | Conformance CLI, fixture capture/verify, reports, evidence tooling | 44 files, ~34 kLOC |
@@ -340,7 +340,7 @@ On membrane-wired paths, the TSM classifies pointers, regions, fds, and contexts
 
 ### 3. Native by default
 
-Every row in the checked-in support matrix is explicitly classified as `Implemented`, `RawSyscall`, `WrapsHostLibc`, `GlibcCallThrough`, or `Stub`. The checked matrix has 4,482 native classified symbols (`Implemented + RawSyscall`); 254 `WrapsHostLibc` rows remain as explicit host-backed interpose scope, with zero `GlibcCallThrough` and zero `Stub` rows. Host-delegation and proof boundaries are verified against source (`status_invalid = 0`); the taxonomy does not by itself prove semantic parity.
+Every row in the checked-in support matrix is explicitly classified as `Implemented`, `RawSyscall`, `WrapsHostLibc`, `GlibcCallThrough`, or `Stub`. The checked matrix has 4,488 native classified symbols (`Implemented + RawSyscall`); 256 `WrapsHostLibc` rows remain as explicit host-backed interpose scope, with zero `GlibcCallThrough` and zero `Stub` rows. Host-delegation and proof boundaries are verified against source (`status_invalid = 0`); the taxonomy does not by itself prove semantic parity.
 
 ### 4. Clean-room over translation
 
@@ -1469,7 +1469,7 @@ The symbol taxonomy is what makes this staged model legible:
 - `Implemented` + `RawSyscall` symbols apply to both artifacts.
 - `WrapsHostLibc` + `GlibcCallThrough` + `Stub` symbols apply to `Interpose` only.
 
-In the checked-in `support_matrix.json`, the classified surface is 94.6% native: 4,074 `Implemented` plus 408 `RawSyscall` rows. The remaining surface is 254 explicit host-backed `WrapsHostLibc` rows, zero `GlibcCallThrough` rows, and zero `Stub` rows (`status_invalid = 0`). These are taxonomy counts, not semantic-parity proof; integrated L1 interpose graduation was verified under `bd-rc0923-epic-eeuy4f.47` (resolved).
+In the checked-in `support_matrix.json`, the classified surface is 94.6% native: 4,080 `Implemented` plus 408 `RawSyscall` rows. The remaining surface is 256 explicit host-backed `WrapsHostLibc` rows, zero `GlibcCallThrough` rows, and zero `Stub` rows (`status_invalid = 0`). These are taxonomy counts, not semantic-parity proof; integrated L1 interpose graduation was verified under `bd-rc0923-epic-eeuy4f.47` (resolved).
 
 ### Today
 
@@ -1637,7 +1637,7 @@ The practical artifact today is `libfrankenlibc_abi.so` used via `LD_PRELOAD`. T
 
 ### Does it implement a lot of symbols natively?
 
-Yes. The current classified surface has **4,736 symbols**: 4,074 `Implemented`, 408 `RawSyscall`, 254 `WrapsHostLibc`, 0 `GlibcCallThrough`, and 0 `Stub`. The native subset is 4,482 symbols (94.6%).
+Yes. The current classified surface has **4,744 symbols**: 4,080 `Implemented`, 408 `RawSyscall`, 256 `WrapsHostLibc`, 0 `GlibcCallThrough`, and 0 `Stub`. The native subset is 4,488 symbols (94.6%).
 
 ### Do the CVE validation scripts prove FrankenLibC would have prevented famous exploits?
 
@@ -1677,7 +1677,7 @@ Because the project is building machinery to reconcile implementation claims, ev
 
 ### What does "native coverage" actually mean?
 
-It means the share of symbols in `support_matrix.json` classified as `Implemented` (native Rust) or `RawSyscall` (direct Linux syscall). The current count is 4,482 / 4,736, or 94.6% native. The remaining surface includes 254 host-backed `WrapsHostLibc` rows, zero opaque `GlibcCallThrough` rows, and zero explicit `Stub` rows.
+It means the share of symbols in `support_matrix.json` classified as `Implemented` (native Rust) or `RawSyscall` (direct Linux syscall). The current count is 4,488 / 4,744, or 94.6% native. The remaining surface includes 256 host-backed `WrapsHostLibc` rows, zero opaque `GlibcCallThrough` rows, and zero explicit `Stub` rows.
 
 ### What's the difference between "interpose" and "replace"?
 
@@ -2484,7 +2484,7 @@ Because L2 and L3 (standalone replace) aren't done. v1.0 is reserved for that mi
 
 ### How big does this project want to get?
 
-The classified surface is already 4,736 symbols, which is the practical glibc surface most programs care about. The remaining work is in *semantic depth* per family (full iconv breadth, full locale data, full NSS backends, dynamic loader) and in the L2/L3 standalone-replace artifact, not in adding more symbols.
+The classified surface is already 4,744 symbols, which is the practical glibc surface most programs care about. The remaining work is in *semantic depth* per family (full iconv breadth, full locale data, full NSS backends, dynamic loader) and in the L2/L3 standalone-replace artifact, not in adding more symbols.
 
 ---
 
@@ -3972,10 +3972,10 @@ Selected project health snapshot:
 | Snapshot basis | Counts below are derived from the current working tree; historical smoke/perf rows retain their artifact dates |
 | Classified ABI surface | 4,744 symbols; 4,488 native/direct-syscall rows (94.6%), 256 host-backed wrapper rows (5.4%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
-| Tracked Rust files in `crates/` | 2,944 |
-| `crates/frankenlibc-abi/src/` | 138 Rust files, 292,627 lines |
+| Tracked Rust files in `crates/` | 2,945 |
+| `crates/frankenlibc-abi/src/` | 139 Rust files, 293,041 lines |
 | `crates/frankenlibc-membrane/src/` | 114 Rust files, 92,919 lines |
-| `crates/frankenlibc-core/src/` | 207 Rust files, 1,190,677 lines including generated codec tables |
+| `crates/frankenlibc-core/src/` | 207 Rust files, 1,191,072 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
 | `cargo-fuzz` targets | 66 |
 | Conformance fixtures | 132 JSON files; 94 distinct non-empty `family` values |
