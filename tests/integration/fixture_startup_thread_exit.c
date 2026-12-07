@@ -20,16 +20,22 @@
 #ifdef __cplusplus
 #include <atomic>
 static std::atomic<int> ready(0);
+static std::atomic<int> join_probed(0);
 static std::atomic<int> initial_alive(1);
 #define STORE_READY() ready.store(1, std::memory_order_release)
 #define LOAD_READY() ready.load(std::memory_order_acquire)
+#define STORE_JOIN_PROBED() join_probed.store(1, std::memory_order_release)
+#define LOAD_JOIN_PROBED() join_probed.load(std::memory_order_acquire)
 #define LOAD_INITIAL_ALIVE() initial_alive.load(std::memory_order_acquire)
 #else
 #include <stdatomic.h>
 static _Atomic int ready;
+static _Atomic int join_probed;
 static _Atomic int initial_alive = 1;
 #define STORE_READY() atomic_store_explicit(&ready, 1, memory_order_release)
 #define LOAD_READY() atomic_load_explicit(&ready, memory_order_acquire)
+#define STORE_JOIN_PROBED() atomic_store_explicit(&join_probed, 1, memory_order_release)
+#define LOAD_JOIN_PROBED() atomic_load_explicit(&join_probed, memory_order_acquire)
 #define LOAD_INITIAL_ALIVE() atomic_load_explicit(&initial_alive, memory_order_acquire)
 #endif
 
@@ -44,6 +50,7 @@ static void *expected_result;
 static int cancel_from_worker;
 static int wait_initial_kernel_exit;
 static int detach_survivor;
+static int probe_initial_join;
 
 static void event(char ch) {
     if (syscall(SYS_write, STDOUT_FILENO, &ch, 1) != 1) _exit(119);
@@ -113,6 +120,17 @@ static thread_local TlsCleanup tls_cleanup;
 static void *survivor(void *unused) {
     (void)unused;
     while (!LOAD_READY()) sched_yield();
+    if (probe_initial_join) {
+        /* Keep the initial thread live while checking both clock domains.
+         * Neither a busy tryjoin nor a timeout may consume its result. */
+        struct timespec past = {0, 0};
+        void *result = (void *)(uintptr_t)47;
+        if (pthread_tryjoin_np(initial_thread, &result) != EBUSY ||
+            pthread_clockjoin_np(initial_thread, &result, CLOCK_MONOTONIC, &past) != ETIMEDOUT ||
+            pthread_timedjoin_np(initial_thread, &result, &past) != ETIMEDOUT ||
+            result != (void *)(uintptr_t)47) _exit(118);
+        STORE_JOIN_PROBED();
+    }
     if (detach_survivor && pthread_detach(pthread_self())) _exit(118);
     if (cancel_from_worker && pthread_cancel(initial_thread)) _exit(118);
     if (wait_initial_kernel_exit) {
@@ -158,6 +176,7 @@ int main(int argc, char **argv, char **envp) {
     (void)&tls_cleanup;
 #endif
     const char *scenario = argv[1];
+    probe_initial_join = !strcmp(scenario, "worker-exit");
     initial_thread = pthread_self();
     detach_survivor = !strcmp(scenario, "worker-last-detached");
     wait_initial_kernel_exit = !strcmp(scenario, "worker-last-exit") || detach_survivor;
@@ -181,6 +200,7 @@ int main(int argc, char **argv, char **envp) {
     pthread_cleanup_push(cleanup, (void *)(uintptr_t)'1');
     pthread_cleanup_push(cleanup, (void *)(uintptr_t)'2');
     STORE_READY();
+    if (probe_initial_join) while (!LOAD_JOIN_PROBED()) sched_yield();
     if (!strcmp(scenario, "exit")) exit(23);
     if (!strcmp(scenario, "negative-return")) status = -105;
     if (!strcmp(scenario, "fork-exit")) {
