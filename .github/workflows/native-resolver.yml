@@ -20,6 +20,7 @@ on:
       - 'crates/frankenlibc-core/src/string/fnmatch.rs'
       - 'crates/frankenlibc-core/src/string/fnmatch_legacy.rs'
       - 'crates/frankenlibc-core/src/string/glob.rs'
+      - 'crates/frankenlibc-core/src/stdlib/wordexp.rs'
       - 'crates/frankenlibc-core/src/rpc/**'
       - 'crates/frankenlibc-abi/src/resolv_abi.rs'
       - 'crates/frankenlibc-abi/src/resolv_state.rs'
@@ -44,6 +45,7 @@ on:
       - 'crates/frankenlibc-abi/tests/conformance_diff_nss_files_parsers.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_regex.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_fnmatch_byte_locales.rs'
+      - 'crates/frankenlibc-abi/tests/conformance_diff_wordexp_raw_bytes.rs'
       - 'crates/frankenlibc-abi/tests/conformance_diff_crypt_schemes.rs'
       - 'crates/frankenlibc-abi/Cargo.toml'
       - 'crates/frankenlibc-abi/tests/conformance_diff_protoent_r_aliases.rs'
@@ -265,6 +267,28 @@ jobs:
             2>&1 | tee artifacts/native-files-parsers/fnmatch-byte-locales.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
             artifacts/native-files-parsers/fnmatch-byte-locales.log
+      - name: Verify byte-preserving word expansion in both modes
+        run: |
+          set -euo pipefail
+          cargo test --locked -p frankenlibc-core --lib stdlib::wordexp::tests \
+            -- --test-threads=1 --nocapture \
+            2>&1 | tee artifacts/native-files-parsers/wordexp-core.log
+          grep -Eq '^test result: ok\. 33 passed; 0 failed; 0 ignored;' \
+            artifacts/native-files-parsers/wordexp-core.log
+          for mode in strict hardened; do
+            FRANKENLIBC_MODE="$mode" cargo test --locked -p frankenlibc-abi \
+              --test conformance_diff_wordexp_raw_bytes \
+              -- --test-threads=1 --nocapture \
+              2>&1 | tee "artifacts/native-files-parsers/wordexp-raw-$mode.log"
+            grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored;' \
+              "artifacts/native-files-parsers/wordexp-raw-$mode.log"
+            FRANKENLIBC_MODE="$mode" cargo test --locked -p frankenlibc-abi \
+              --test unistd_abi_test wordexp_storage:: \
+              -- --test-threads=1 --nocapture \
+              2>&1 | tee "artifacts/native-files-parsers/wordexp-storage-$mode.log"
+            grep -Eq '^test result: ok\. 6 passed; 0 failed; 0 ignored;' \
+              "artifacts/native-files-parsers/wordexp-storage-$mode.log"
+          done
       - name: Compare native yescrypt with the independent host provider
         run: |
           set -euo pipefail

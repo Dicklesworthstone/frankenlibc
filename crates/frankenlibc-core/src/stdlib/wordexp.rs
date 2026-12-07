@@ -395,9 +395,21 @@ fn expand_vars_dyn(
 /// match glibc; a removed boundary inside a multi-byte UTF-8 sequence (which the
 /// shell would not produce) is rendered lossily.
 fn remove_affix(value: &str, pat: &str, suffix: bool, largest: bool) -> String {
+    String::from_utf8_lossy(remove_affix_bytes(
+        value.as_bytes(),
+        pat.as_bytes(),
+        suffix,
+        largest,
+    ))
+    .into_owned()
+}
+
+/// Runtime affix removal preserves every byte, including a retained part of a
+/// multibyte sequence. GNU wordexp tests candidate boundaries byte by byte.
+fn remove_affix_bytes<'a>(value: &'a [u8], pat: &[u8], suffix: bool, largest: bool) -> &'a [u8] {
     use crate::string::fnmatch::{FnmatchFlags, fnmatch_match};
-    let vb = value.as_bytes();
-    let hit = |slice: &[u8]| fnmatch_match(pat.as_bytes(), slice, FnmatchFlags::NONE);
+    let vb = value;
+    let hit = |slice: &[u8]| fnmatch_match(pat, slice, FnmatchFlags::NONE);
 
     if suffix {
         // Suffix is `value[start..]`; the shortest suffix is the largest `start`.
@@ -409,7 +421,7 @@ fn remove_affix(value: &str, pat: &str, suffix: bool, largest: bool) -> String {
         };
         for start in order {
             if hit(&vb[start..]) {
-                return String::from_utf8_lossy(&vb[..start]).into_owned();
+                return &vb[..start];
             }
         }
     } else {
@@ -421,11 +433,11 @@ fn remove_affix(value: &str, pat: &str, suffix: bool, largest: bool) -> String {
         };
         for end in order {
             if hit(&vb[..end]) {
-                return String::from_utf8_lossy(&vb[end..]).into_owned();
+                return &vb[end..];
             }
         }
     }
-    value.to_string()
+    value
 }
 
 /// Evaluate the body of a `${...}` parameter expansion (the text between `${`
@@ -611,7 +623,9 @@ pub enum WordexpFailure {
 /// Runs one command-substitution body (`/bin/sh -c BODY`), returning stdout.
 pub type CommandRunner<'a> = &'a mut dyn FnMut(&[u8]) -> Result<Vec<u8>, WordexpFailure>;
 
-/// Everything the expander needs from its environment.
+/// String-valued convenience context for [`expand_input_fields`].
+/// OS environment values need not be UTF-8; use [`WordexpByteContext`] at the
+/// runtime boundary so a present value cannot be mistaken for an unset one.
 pub struct WordexpContext<'a> {
     pub lookup_env: &'a dyn Fn(&str) -> Option<String>,
     /// Home directory for `~` (empty name: the current user) or `~name`.
@@ -624,6 +638,21 @@ pub struct WordexpContext<'a> {
     pub undef_is_error: bool,
     /// Sink for `${NAME:?message}` diagnostics (glibc writes them to stderr).
     pub diagnostic: &'a mut dyn FnMut(&str),
+}
+
+/// Everything the runtime expander needs, with lossless environment values.
+pub struct WordexpByteContext<'a> {
+    pub lookup_env: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+    /// Home directory for `~` (empty name: the current user) or `~name`.
+    pub home_dir: &'a dyn Fn(&[u8]) -> Option<Vec<u8>>,
+    /// Run a command substitution body with `/bin/sh -c`, returning stdout.
+    pub run_command: CommandRunner<'a>,
+    /// The program's argv: `$0`, `$1`, ...
+    pub positional: &'a [Vec<u8>],
+    pub pid: u32,
+    pub undef_is_error: bool,
+    /// Raw `${NAME:?message}` diagnostic bytes, without the trailing newline.
+    pub diagnostic: &'a mut dyn FnMut(&[u8]),
 }
 
 /// One element of a raw word: a character, a forced field break (between
@@ -668,6 +697,30 @@ pub fn expand_input_fields(
     input: &[u8],
     ifs: &[u8],
     ctx: &mut WordexpContext<'_>,
+) -> Result<Vec<Vec<WordChar>>, WordexpFailure> {
+    let lookup_env = ctx.lookup_env;
+    let lookup = |name: &str| lookup_env(name).map(String::into_bytes);
+    let diagnostic = &mut *ctx.diagnostic;
+    let mut emit_diagnostic = |message: &[u8]| diagnostic(&String::from_utf8_lossy(message));
+    let mut bytes = WordexpByteContext {
+        lookup_env: &lookup,
+        home_dir: ctx.home_dir,
+        run_command: &mut *ctx.run_command,
+        positional: ctx.positional,
+        pid: ctx.pid,
+        undef_is_error: ctx.undef_is_error,
+        diagnostic: &mut emit_diagnostic,
+    };
+    expand_input_fields_bytes(input, ifs, &mut bytes)
+}
+
+/// Expand a whole runtime input without requiring UTF-8 environment values.
+/// Parameter lengths and affix boundaries follow GNU wordexp's byte semantics,
+/// including in a UTF-8 locale; field splitting retains each byte's provenance.
+pub fn expand_input_fields_bytes(
+    input: &[u8],
+    ifs: &[u8],
+    ctx: &mut WordexpByteContext<'_>,
 ) -> Result<Vec<Vec<WordChar>>, WordexpFailure> {
     let mut words: Vec<RawWord> = Vec::new();
     let mut word = RawWord::default();
@@ -722,7 +775,7 @@ fn expand_one(
     word: &mut RawWord,
     quoted: bool,
     ifs: &[u8],
-    ctx: &mut WordexpContext<'_>,
+    ctx: &mut WordexpByteContext<'_>,
 ) -> Result<usize, WordexpFailure> {
     let b = input[i];
     match b {
@@ -925,7 +978,7 @@ fn expand_dollar(
     word: &mut RawWord,
     quoted: bool,
     ifs: &[u8],
-    ctx: &mut WordexpContext<'_>,
+    ctx: &mut WordexpByteContext<'_>,
 ) -> Result<usize, WordexpFailure> {
     let split = !quoted;
     match input.get(i + 1).copied() {
@@ -1012,7 +1065,7 @@ fn expand_dollar(
                 .count();
             let name = core::str::from_utf8(&input[i + 1..i + 1 + len]).unwrap_or("");
             match (ctx.lookup_env)(name) {
-                Some(value) => word.push_expansion(value.as_bytes(), split),
+                Some(value) => word.push_expansion(&value, split),
                 None if ctx.undef_is_error => return Err(WordexpFailure::BadVal),
                 None => {}
             }
@@ -1030,7 +1083,7 @@ fn push_positional(
     word: &mut RawWord,
     index: usize,
     split: bool,
-    ctx: &WordexpContext<'_>,
+    ctx: &WordexpByteContext<'_>,
 ) -> Result<(), WordexpFailure> {
     match ctx.positional.get(index) {
         Some(value) => word.push_expansion(value, split),
@@ -1056,7 +1109,7 @@ fn join_params(positional: &[Vec<u8>], ifs: &[u8], quoted: bool) -> Vec<u8> {
 fn expand_to_string(
     text: &[u8],
     ifs: &[u8],
-    ctx: &mut WordexpContext<'_>,
+    ctx: &mut WordexpByteContext<'_>,
 ) -> Result<Vec<u8>, WordexpFailure> {
     let mut word = RawWord::default();
     let mut i = 0;
@@ -1078,28 +1131,14 @@ fn expand_to_string(
 fn expand_braced(
     body: &[u8],
     ifs: &[u8],
-    ctx: &mut WordexpContext<'_>,
+    ctx: &mut WordexpByteContext<'_>,
 ) -> Result<Option<Vec<u8>>, WordexpFailure> {
-    // `${#NAME}` / `${#N}`: length. `${#}` alone is a syntax error in glibc.
-    if let Some(rest) = body.strip_prefix(b"#") {
-        if rest.is_empty() {
-            return Err(WordexpFailure::Syntax);
-        }
-        if rest.iter().all(|&c| c.is_ascii_digit()) {
-            let index: usize = core::str::from_utf8(rest)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(usize::MAX);
-            let len = ctx.positional.get(index).map_or(0, |v| char_count(v));
-            return Ok(Some(len.to_string().into_bytes()));
-        }
-        if rest.iter().all(|&c| is_name_char(c)) && is_name_start(rest[0]) {
-            let name = core::str::from_utf8(rest).unwrap_or("");
-            let len = (ctx.lookup_env)(name).map_or(0, |v| v.chars().count());
-            return Ok(Some(len.to_string().into_bytes()));
-        }
-        return Err(WordexpFailure::Syntax);
-    }
+    // Length forms use the same lookup and undefined-variable rule as the
+    // other operators. `${#}` and a length followed by an operator are invalid.
+    let (body, length) = match body.strip_prefix(b"#") {
+        Some(body) => (body, true),
+        None => (body, false),
+    };
     let (value, name_len) = if body.first().is_some_and(|c| c.is_ascii_digit()) {
         let len = body.iter().take_while(|c| c.is_ascii_digit()).count();
         let index: usize = core::str::from_utf8(&body[..len])
@@ -1110,28 +1149,37 @@ fn expand_braced(
     } else if body.first().is_some_and(|&c| is_name_start(c)) {
         let len = body.iter().take_while(|&&c| is_name_char(c)).count();
         let name = core::str::from_utf8(&body[..len]).unwrap_or("");
-        ((ctx.lookup_env)(name).map(String::into_bytes), len)
+        ((ctx.lookup_env)(name), len)
     } else {
         return Err(WordexpFailure::Syntax);
     };
-    let name = String::from_utf8_lossy(&body[..name_len]).into_owned();
+    if length && name_len != body.len() {
+        return Err(WordexpFailure::Syntax);
+    }
+    // GNU rejects an unset parameter before evaluating ANY operator or its
+    // operand under WRDE_UNDEF, including defaults, assignments and lengths.
+    // A present empty value remains defined and follows the colon rules below.
+    if ctx.undef_is_error && value.is_none() {
+        return Err(WordexpFailure::BadVal);
+    }
+    if length {
+        return Ok(Some(
+            value.as_ref().map_or(0, Vec::len).to_string().into_bytes(),
+        ));
+    }
+    let name = &body[..name_len];
     let op = &body[name_len..];
     if op.is_empty() {
-        return match value {
-            Some(v) => Ok(Some(v)),
-            None if ctx.undef_is_error => Err(WordexpFailure::BadVal),
-            None => Ok(None),
-        };
+        return Ok(value);
     }
     // `${NAME%pat}` `${NAME%%pat}` `${NAME#pat}` `${NAME##pat}`.
     if matches!(op[0], b'%' | b'#') {
         let kind = op[0];
         let largest = op.get(1) == Some(&kind);
         let pattern = expand_to_string(&op[if largest { 2 } else { 1 }..], ifs, ctx)?;
-        let value = String::from_utf8_lossy(&value.unwrap_or_default()).into_owned();
-        let pattern = String::from_utf8_lossy(&pattern).into_owned();
+        let value = value.unwrap_or_default();
         return Ok(Some(
-            remove_affix(&value, &pattern, kind == b'%', largest).into_bytes(),
+            remove_affix_bytes(&value, &pattern, kind == b'%', largest).to_vec(),
         ));
     }
     let (colon, rest) = match op.strip_prefix(b":") {
@@ -1143,7 +1191,8 @@ fn expand_braced(
     };
     let missing = value.is_none() || (colon && value.as_deref() == Some(b""));
     match operator {
-        // `=` would also assign, which a wordexp subshell cannot make visible.
+        // Assignment forms currently expand the operand without persisting
+        // it to the environment; GNU also performs that assignment.
         b'-' | b'=' => {
             if missing {
                 Ok(Some(expand_to_string(word, ifs, ctx)?))
@@ -1160,12 +1209,14 @@ fn expand_braced(
         }
         b'?' => {
             if missing {
-                let message = if word.is_empty() {
-                    "parameter null or not set".to_owned()
+                let mut message = name.to_vec();
+                message.extend_from_slice(b": ");
+                if word.is_empty() {
+                    message.extend_from_slice(b"parameter null or not set");
                 } else {
-                    String::from_utf8_lossy(&expand_to_string(word, ifs, ctx)?).into_owned()
-                };
-                (ctx.diagnostic)(&format!("{name}: {message}"));
+                    message.extend_from_slice(&expand_to_string(word, ifs, ctx)?);
+                }
+                (ctx.diagnostic)(&message);
                 Ok(None)
             } else {
                 Ok(value)
@@ -1175,10 +1226,6 @@ fn expand_braced(
     }
 }
 
-fn char_count(bytes: &[u8]) -> usize {
-    String::from_utf8_lossy(bytes).chars().count()
-}
-
 /// Tilde expansion at `input[i]` (start of word, or after an unquoted `=`):
 /// the prefix runs to an unquoted `/` or `:`; a quoted prefix or unknown user
 /// is left literal.
@@ -1186,7 +1233,7 @@ fn expand_tilde_at(
     input: &[u8],
     i: usize,
     word: &mut RawWord,
-    ctx: &mut WordexpContext<'_>,
+    ctx: &mut WordexpByteContext<'_>,
 ) -> Result<usize, WordexpFailure> {
     let len = input[i + 1..]
         .iter()
@@ -1225,9 +1272,7 @@ fn expand_tilde_at(
         return Ok(end);
     }
     let home = if prefix.is_empty() {
-        (ctx.lookup_env)("HOME")
-            .map(String::into_bytes)
-            .or_else(|| (ctx.home_dir)(b""))
+        (ctx.lookup_env)("HOME").or_else(|| (ctx.home_dir)(b""))
     } else {
         (ctx.home_dir)(prefix)
     };
@@ -1336,6 +1381,179 @@ pub fn field_text(field: &[WordChar]) -> Vec<u8> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    fn raw_fields(input: &[u8], undef_is_error: bool) -> Result<Vec<Vec<u8>>, WordexpFailure> {
+        let lookup = |name: &str| {
+            let value: &[u8] = match name {
+                "RAW" => b"\xffalpha\xfe",
+                "SPLIT" => b"\xffalpha beta\xfe",
+                "PREFIX" => b"\xff",
+                "SUFFIX" => b"\xfe",
+                "UTF8" => b"\xc3\xa9",
+                "HOME" => b"/tmp/\xffhome",
+                "EMPTY" => b"",
+                _ => return None,
+            };
+            Some(value.to_vec())
+        };
+        let mut run = |_: &[u8]| Err(WordexpFailure::CmdSub);
+        let mut diagnostic = |_: &[u8]| {};
+        let positional = [b"prog".to_vec(), b"\xc3\xa9".to_vec()];
+        let mut ctx = WordexpByteContext {
+            lookup_env: &lookup,
+            home_dir: &|_| None,
+            run_command: &mut run,
+            positional: &positional,
+            pid: 1,
+            undef_is_error,
+            diagnostic: &mut diagnostic,
+        };
+        expand_input_fields_bytes(input, b" \t\n", &mut ctx)
+            .map(|fields| fields.iter().map(|field| field_text(field)).collect())
+    }
+
+    #[test]
+    fn runtime_environment_values_and_affixes_preserve_raw_bytes() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"$RAW", b"\xffalpha\xfe"),
+            (b"\"$RAW\"", b"\xffalpha\xfe"),
+            (b"${RAW}", b"\xffalpha\xfe"),
+            (b"${RAW:-fallback}", b"\xffalpha\xfe"),
+            (b"${RAW:?missing}", b"\xffalpha\xfe"),
+            (b"${RAW:+present}", b"present"),
+            (b"${RAW#?}", b"alpha\xfe"),
+            (b"${RAW%?}", b"\xffalpha"),
+            (b"${RAW#*a}", b"lpha\xfe"),
+            (b"${RAW##*a}", b"\xfe"),
+            (b"${RAW%a*}", b"\xffalph"),
+            (b"${RAW%%a*}", b"\xff"),
+            (b"${RAW#\xff}", b"alpha\xfe"),
+            (b"${RAW%\xfe}", b"\xffalpha"),
+            (b"${RAW#${PREFIX}}", b"alpha\xfe"),
+            (b"${RAW%${SUFFIX}}", b"\xffalpha"),
+            (b"~", b"/tmp/\xffhome"),
+        ];
+        for undef_is_error in [false, true] {
+            for &(input, expected) in cases {
+                assert_eq!(
+                    raw_fields(input, undef_is_error),
+                    Ok(vec![expected.to_vec()]),
+                    "input={input:?}, undef={undef_is_error}"
+                );
+            }
+        }
+        assert_eq!(
+            raw_fields(b"$SPLIT", true),
+            Ok(vec![b"\xffalpha".to_vec(), b"beta\xfe".to_vec()])
+        );
+        assert_eq!(
+            raw_fields(b"\"$SPLIT\"", true),
+            Ok(vec![b"\xffalpha beta\xfe".to_vec()])
+        );
+        assert_eq!(raw_fields(b"$MISSING", true), Err(WordexpFailure::BadVal));
+    }
+
+    #[test]
+    fn runtime_lengths_count_bytes_and_string_convenience_keeps_characters() {
+        assert_eq!(
+            raw_fields(b"${#RAW} ${#UTF8} ${#1}", true),
+            Ok(vec![b"7".to_vec(), b"2".to_vec(), b"2".to_vec()])
+        );
+        assert_eq!(
+            raw_fields(b"\"${UTF8#?}\" \"${UTF8%?}\"", true),
+            Ok(vec![vec![0xa9], vec![0xc3]])
+        );
+        assert_eq!(
+            expand_vars("${#UTF8}", true, |_| Some("é".to_owned())),
+            Ok("1".to_owned())
+        );
+    }
+
+    #[test]
+    fn runtime_diagnostics_preserve_raw_expansion_and_literal_bytes() {
+        let lookup = |name: &str| (name == "RAW").then(|| b"\xffalpha\xfe".to_vec());
+        let mut run = |_: &[u8]| Err(WordexpFailure::CmdSub);
+        let mut messages = Vec::new();
+        let mut diagnostic = |message: &[u8]| messages.push(message.to_vec());
+        let mut ctx = WordexpByteContext {
+            lookup_env: &lookup,
+            home_dir: &|_| None,
+            run_command: &mut run,
+            positional: &[],
+            pid: 1,
+            undef_is_error: false,
+            diagnostic: &mut diagnostic,
+        };
+        for input in [
+            b"${MISSING:?$RAW}".as_slice(),
+            b"${MISSING:?\xffmissing}",
+            b"${MISSING:?}",
+        ] {
+            assert!(
+                expand_input_fields_bytes(input, b" \t\n", &mut ctx)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            messages,
+            [
+                b"MISSING: \xffalpha\xfe".to_vec(),
+                b"MISSING: \xffmissing".to_vec(),
+                b"MISSING: parameter null or not set".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn runtime_undefined_parameters_fail_before_operator_expansion() {
+        for input in [
+            b"$MISSING".as_slice(),
+            b"${MISSING}",
+            b"${MISSING-fallback}",
+            b"${MISSING:-fallback}",
+            b"${MISSING+alternate}",
+            b"${MISSING:+alternate}",
+            b"${MISSING=fallback}",
+            b"${MISSING:=fallback}",
+            b"${MISSING?message}",
+            b"${MISSING:?message}",
+            b"${MISSING#?}",
+            b"${MISSING##*}",
+            b"${MISSING%?}",
+            b"${MISSING%%*}",
+            b"${#MISSING}",
+            b"${999:-fallback}",
+            b"${#999}",
+            b"${999#?}",
+            // Operand evaluation would return CmdSub with this test runner.
+            b"${MISSING:-$(must_not_run)}",
+        ] {
+            assert_eq!(
+                raw_fields(input, true),
+                Err(WordexpFailure::BadVal),
+                "{input:?}"
+            );
+        }
+        let cases: &[(&[u8], &[&[u8]])] = &[
+            (b"$EMPTY", &[]),
+            (b"${EMPTY-fallback}", &[]),
+            (b"${EMPTY:-fallback}", &[b"fallback"]),
+            (b"${EMPTY+alternate}", &[b"alternate"]),
+            (b"${EMPTY:+alternate}", &[]),
+            (b"${EMPTY?message}", &[]),
+            (b"${EMPTY#?}", &[]),
+            (b"${EMPTY%?}", &[]),
+            (b"${#EMPTY}", &[b"0"]),
+        ];
+        for &(input, expected) in cases {
+            assert_eq!(
+                raw_fields(input, true),
+                Ok(expected.iter().map(|word| word.to_vec()).collect()),
+                "{input:?}"
+            );
+        }
+    }
 
     fn map_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         // Build an owned HashMap that the returned closure captures by

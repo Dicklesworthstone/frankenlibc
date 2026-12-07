@@ -1373,6 +1373,233 @@ unsafe fn run_wordexp_case(
     (rc, words)
 }
 
+#[cfg(target_os = "linux")]
+mod wordexp_storage {
+    use super::*;
+    use std::mem::MaybeUninit;
+
+    const DOOFFS: c_int = 1;
+    const APPEND: c_int = 2;
+    const REUSE: c_int = 8;
+    const NOSPACE: c_int = 1;
+
+    fn providers() -> [(WordexpFn, WordfreeFn); 2] {
+        let host = unsafe { load_host_wordexp_symbols() }.expect("GNU wordexp oracle");
+        assert_ne!(
+            host.0 as usize, abi_wordexp as *const () as usize,
+            "wordexp oracle must be independent"
+        );
+        assert_ne!(
+            host.1 as usize, abi_wordfree as *const () as usize,
+            "wordfree oracle must be independent"
+        );
+        [(abi_wordexp, abi_wordfree), host]
+    }
+
+    fn poisoned(offs: usize) -> WordexpBuf {
+        WordexpBuf {
+            we_wordc: 17,
+            we_wordv: 1usize as *mut *mut c_char,
+            we_offs: offs,
+        }
+    }
+
+    unsafe fn check_words(buf: &WordexpBuf, offs: usize, words: &[&[u8]]) {
+        assert_eq!(buf.we_offs, offs);
+        assert_eq!(buf.we_wordc, words.len());
+        assert!(!buf.we_wordv.is_null());
+        for (index, expected) in words.iter().enumerate() {
+            let pointer = unsafe { *buf.we_wordv.add(offs + index) };
+            assert!(!pointer.is_null());
+            assert_eq!(unsafe { CStr::from_ptr(pointer) }.to_bytes(), *expected);
+        }
+        assert!(unsafe { *buf.we_wordv.add(offs + words.len()) }.is_null());
+    }
+
+    #[test]
+    fn fresh_calls_ignore_poisoned_output_fields() {
+        for (expand, release) in providers() {
+            for (flags, supplied_offs) in [(0, 23), (DOOFFS, 3)] {
+                for (input, expected) in [
+                    (c"alpha beta", &[&b"alpha"[..], &b"beta"[..]][..]),
+                    (c"", &[][..]),
+                ] {
+                    let mut buf = poisoned(supplied_offs);
+                    let pointer = (&mut buf as *mut WordexpBuf).cast();
+                    assert_eq!(unsafe { expand(input.as_ptr(), pointer, flags) }, 0);
+                    let offs = if flags & DOOFFS != 0 {
+                        supplied_offs
+                    } else {
+                        0
+                    };
+                    unsafe { check_words(&buf, offs, expected) };
+                    for index in 0..offs {
+                        assert!(unsafe { *buf.we_wordv.add(index) }.is_null());
+                    }
+                    unsafe { release(pointer) };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_calls_accept_uninitialized_output_storage() {
+        for (expand, release) in providers() {
+            for flags in [0, DOOFFS] {
+                let mut output = MaybeUninit::<WordexpBuf>::uninit();
+                let pointer = output.as_mut_ptr();
+                if flags & DOOFFS != 0 {
+                    // DOOFFS requires only we_offs to be initialized on entry.
+                    unsafe { std::ptr::addr_of_mut!((*pointer).we_offs).write(3) };
+                }
+                assert_eq!(
+                    unsafe { expand(c"alpha beta".as_ptr(), pointer.cast(), flags) },
+                    0
+                );
+                // A successful call initializes all three fields.
+                let buf = unsafe { output.assume_init_ref() };
+                let offs = if flags & DOOFFS != 0 { 3 } else { 0 };
+                unsafe { check_words(buf, offs, &[b"alpha", b"beta"]) };
+                for index in 0..offs {
+                    assert!(unsafe { *buf.we_wordv.add(index) }.is_null());
+                }
+                unsafe { release(pointer.cast()) };
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_parse_errors_leave_input_fields_untouched() {
+        for (expand, release) in providers() {
+            for (input, extra_flags, expected) in [
+                (c"'", 0, 5),
+                (c"alpha | beta", 0, 2),
+                (c"$(printf forbidden)", TEST_WRDE_NOCMD, 4),
+            ] {
+                for flags in [0, DOOFFS] {
+                    let mut buf = poisoned(3);
+                    let pointer = (&mut buf as *mut WordexpBuf).cast();
+                    assert_eq!(
+                        unsafe { expand(input.as_ptr(), pointer, flags | extra_flags) },
+                        expected
+                    );
+                    assert_eq!(
+                        (buf.we_wordc, buf.we_wordv as usize, buf.we_offs),
+                        (17, 1, 3)
+                    );
+                    assert_eq!(unsafe { expand(c"recovered".as_ptr(), pointer, flags) }, 0);
+                    unsafe { release(pointer) };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn append_preserves_words_prefix_slots_and_parse_error_state() {
+        for (expand, release) in providers() {
+            for flags in [0, DOOFFS] {
+                let mut buf = poisoned(3);
+                let pointer = (&mut buf as *mut WordexpBuf).cast();
+                let offs = if flags & DOOFFS != 0 { 3 } else { 0 };
+                assert_eq!(unsafe { expand(c"alpha beta".as_ptr(), pointer, flags) }, 0);
+                let old_words = unsafe { [*buf.we_wordv.add(offs), *buf.we_wordv.add(offs + 1)] };
+                let prefix = c"utility".as_ptr().cast_mut();
+                if offs != 0 {
+                    unsafe { *buf.we_wordv = prefix };
+                }
+                assert_eq!(
+                    unsafe { expand(c"gamma".as_ptr(), pointer, flags | APPEND) },
+                    0
+                );
+                unsafe { check_words(&buf, offs, &[b"alpha", b"beta", b"gamma"]) };
+                assert_eq!(
+                    unsafe { [*buf.we_wordv.add(offs), *buf.we_wordv.add(offs + 1)] },
+                    old_words
+                );
+                if offs != 0 {
+                    assert_eq!(unsafe { *buf.we_wordv }, prefix);
+                }
+                let old_vector = buf.we_wordv;
+                for (input, extra_flags, expected) in [
+                    (c"'", 0, 5),
+                    (c"alpha | beta", 0, 2),
+                    (c"$(printf forbidden)", TEST_WRDE_NOCMD, 4),
+                ] {
+                    assert_eq!(
+                        unsafe { expand(input.as_ptr(), pointer, flags | APPEND | extra_flags) },
+                        expected
+                    );
+                    assert_eq!(buf.we_wordv, old_vector);
+                    unsafe { check_words(&buf, offs, &[b"alpha", b"beta", b"gamma"]) };
+                }
+                unsafe { release(pointer) };
+            }
+        }
+    }
+
+    #[test]
+    fn reuse_replaces_the_result_and_releases_it_before_parse_errors() {
+        for (expand, release) in providers() {
+            for flags in [0, DOOFFS] {
+                let offs = if flags & DOOFFS != 0 { 3 } else { 0 };
+                let mut buf = poisoned(3);
+                let pointer = (&mut buf as *mut WordexpBuf).cast();
+                assert_eq!(unsafe { expand(c"alpha beta".as_ptr(), pointer, flags) }, 0);
+                assert_eq!(
+                    unsafe { expand(c"replacement".as_ptr(), pointer, flags | REUSE) },
+                    0
+                );
+                unsafe { check_words(&buf, offs, &[b"replacement"]) };
+                unsafe { release(pointer) };
+                for (input, extra_flags, expected) in [
+                    (c"'", 0, 5),
+                    (c"alpha | beta", 0, 2),
+                    (c"$(printf forbidden)", TEST_WRDE_NOCMD, 4),
+                ] {
+                    assert_eq!(unsafe { expand(c"alpha beta".as_ptr(), pointer, flags) }, 0);
+                    assert_eq!(
+                        unsafe { expand(input.as_ptr(), pointer, flags | REUSE | extra_flags) },
+                        expected
+                    );
+                    assert_eq!(buf.we_wordc, 0);
+                    assert!(buf.we_wordv.is_null());
+                    assert_eq!(buf.we_offs, offs);
+                    unsafe { release(pointer) };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overflowing_offset_vectors_return_freeable_nospace_results() {
+        let width = std::mem::size_of::<*mut c_char>();
+        // GNU itself crashes for SIZE_MAX on the probed host. These extreme
+        // addition cases check our safety contract without invoking that bug.
+        for offs in [
+            usize::MAX,
+            usize::MAX - 1,
+            usize::MAX / width,
+            isize::MAX as usize / width,
+        ] {
+            for input in [c"", c"alpha beta"] {
+                let mut buf = poisoned(offs);
+                let pointer = (&mut buf as *mut WordexpBuf).cast();
+                assert_eq!(
+                    unsafe { abi_wordexp(input.as_ptr(), pointer, DOOFFS) },
+                    NOSPACE
+                );
+                assert_eq!(buf.we_wordc, 0);
+                assert!(buf.we_wordv.is_null());
+                assert_eq!(buf.we_offs, offs);
+                unsafe { abi_wordfree(pointer) };
+                assert_eq!(unsafe { abi_wordexp(c"recovered".as_ptr(), pointer, 0) }, 0);
+                unsafe { check_words(&buf, 0, &[b"recovered"]) };
+                unsafe { abi_wordfree(pointer) };
+            }
+        }
+    }
+}
+
 #[test]
 fn fgetpwent_reads_etc_passwd() {
     let path = b"/etc/passwd\0";

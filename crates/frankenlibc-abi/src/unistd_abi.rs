@@ -8884,7 +8884,7 @@ pub unsafe extern "C" fn sched_get_priority_max(policy: c_int) -> c_int {
 // ---------------------------------------------------------------------------
 //
 // The expansion itself is `frankenlibc_core::stdlib::wordexp::
-// expand_input_fields`: one left-to-right pass doing tilde, parameter
+// expand_input_fields_bytes`: one left-to-right pass doing tilde, parameter
 // (including the program's positional parameters and `$$`), arithmetic and
 // command substitution with quote removal, recording for every character
 // whether an unquoted expansion produced it (IFS splits only those) and
@@ -9030,7 +9030,7 @@ fn wordexp_glob(pattern: &[u8]) -> Option<Vec<CString>> {
 }
 
 use frankenlibc_core::stdlib::wordexp::{
-    WordexpContext, WordexpFailure, expand_input_fields, field_glob_pattern, field_text,
+    WordexpByteContext, WordexpFailure, expand_input_fields_bytes, field_glob_pattern, field_text,
 };
 
 /// POSIX `wordexp` — perform shell-like word expansion.
@@ -9044,6 +9044,13 @@ pub unsafe extern "C" fn wordexp(
         return WRDE_NOSPACE;
     }
 
+    // REUSE is equivalent to wordfree followed by a fresh expansion, including
+    // when parsing subsequently fails. Only REUSE/APPEND authorize reading a
+    // previous result; a fresh caller may leave its output fields uninitialized.
+    if flags & WRDE_REUSE != 0 {
+        unsafe { wordexp_free_wordv(&mut *pwordexp.cast::<WordexpT>()) };
+    }
+
     let Some(input) = (unsafe { read_c_string_bytes(words) }) else {
         return WRDE_SYNTAX;
     };
@@ -9055,10 +9062,18 @@ pub unsafe extern "C" fn wordexp(
         })
         .unwrap_or_else(|| b" \t\n".to_vec());
     let positional = wordexp_positional_parameters();
-    let lookup = |name: &str| std::env::var(name).ok();
+    let lookup = |name: &str| {
+        use std::os::unix::ffi::OsStrExt;
+        std::env::var_os(name).map(|value| value.as_bytes().to_vec())
+    };
     let mut run = |body: &[u8]| wordexp_run_command(body, flags);
-    let mut diagnostic = |message: &str| eprintln!("{message}");
-    let mut ctx = WordexpContext {
+    let mut diagnostic = |message: &[u8]| {
+        use std::io::Write;
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(message);
+        let _ = stderr.write_all(b"\n");
+    };
+    let mut ctx = WordexpByteContext {
         lookup_env: &lookup,
         home_dir: &wordexp_home_dir,
         run_command: &mut run,
@@ -9067,7 +9082,7 @@ pub unsafe extern "C" fn wordexp(
         undef_is_error: flags & WRDE_UNDEF != 0,
         diagnostic: &mut diagnostic,
     };
-    let fields = match expand_input_fields(&input, &ifs, &mut ctx) {
+    let fields = match expand_input_fields_bytes(&input, &ifs, &mut ctx) {
         Ok(fields) => fields,
         Err(failure) => {
             return match failure {
@@ -9075,7 +9090,9 @@ pub unsafe extern "C" fn wordexp(
                 WordexpFailure::BadVal => WRDE_BADVAL,
                 WordexpFailure::CmdSub => WRDE_CMDSUB,
                 WordexpFailure::Syntax => WRDE_SYNTAX,
-                WordexpFailure::NoSpace => WRDE_NOSPACE,
+                WordexpFailure::NoSpace => unsafe {
+                    wordexp_no_space(pwordexp.cast::<WordexpT>(), flags)
+                },
             };
         }
     };
@@ -9094,83 +9111,110 @@ pub unsafe extern "C" fn wordexp(
         }
     }
 
-    // Build the wordexp_t result
-    let we = unsafe { &mut *(pwordexp as *mut WordexpT) };
+    unsafe { wordexp_store_words(pwordexp.cast::<WordexpT>(), flags, &final_words) }
+}
 
-    // Handle WRDE_REUSE: free previous data
-    if (flags & WRDE_REUSE) != 0 && !we.we_wordv.is_null() {
-        unsafe { wordexp_free_wordv(we) };
-    }
-
-    let offs = if (flags & WRDE_DOOFFS) != 0 {
-        we.we_offs
-    } else {
-        0
-    };
-
-    let old_count = if (flags & WRDE_APPEND) != 0 {
-        we.we_wordc
-    } else {
-        0
-    };
-
-    let new_count = final_words.len();
-    let total_slots = offs + old_count + new_count + 1; // +1 for NULL terminator
-
-    // Allocate the wordv array
-    let wordv_size = total_slots * std::mem::size_of::<*mut c_char>();
-    let new_wordv = unsafe { crate::malloc_abi::raw_alloc(wordv_size) as *mut *mut c_char };
-    if new_wordv.is_null() {
-        return WRDE_NOSPACE;
-    }
-
-    // Zero the offset slots
-    for i in 0..offs {
-        unsafe { *new_wordv.add(i) = std::ptr::null_mut() };
-    }
-
-    // Copy old words if appending
-    if (flags & WRDE_APPEND) != 0 && !we.we_wordv.is_null() && old_count > 0 {
-        for i in 0..old_count {
-            unsafe { *new_wordv.add(offs + i) = *we.we_wordv.add(offs + i) };
+/// Leave a fresh failed result safe for wordfree, without inspecting fields
+/// that wordexp owns. APPEND keeps the existing result until a new vector can
+/// be published. Non-NOSPACE parse errors never call this helper.
+unsafe fn wordexp_no_space(result: *mut WordexpT, flags: c_int) -> c_int {
+    if flags & WRDE_APPEND == 0 {
+        let offs = if flags & WRDE_DOOFFS != 0 {
+            // SAFETY: DOOFFS requires the caller to initialize this one field.
+            unsafe { std::ptr::addr_of!((*result).we_offs).read() }
+        } else {
+            0
+        };
+        // SAFETY: result is caller-provided writable storage, possibly
+        // uninitialized. Writing the whole value does not read its old fields.
+        unsafe {
+            result.write(WordexpT {
+                we_wordc: 0,
+                we_wordv: std::ptr::null_mut(),
+                we_offs: offs,
+            });
         }
     }
+    WRDE_NOSPACE
+}
 
-    // Add new words
-    for (i, cstr) in final_words.iter().enumerate() {
+/// Allocate and publish the completed words. On a later string-allocation
+/// failure, POSIX requires a usable partial result, including prior APPEND
+/// words. Ownership of those strings moves only when the new vector is ready.
+unsafe fn wordexp_store_words(result: *mut WordexpT, flags: c_int, words: &[CString]) -> c_int {
+    let offs = if flags & WRDE_DOOFFS != 0 {
+        // SAFETY: DOOFFS makes we_offs an initialized input field.
+        unsafe { std::ptr::addr_of!((*result).we_offs).read() }
+    } else {
+        0
+    };
+    let (old_count, old_wordv) = if flags & WRDE_APPEND != 0 {
+        // SAFETY: APPEND requires a previous valid result (or the empty result
+        // established above by REUSE). Fresh calls never inspect these fields.
+        unsafe {
+            (
+                std::ptr::addr_of!((*result).we_wordc).read(),
+                std::ptr::addr_of!((*result).we_wordv).read(),
+            )
+        }
+    } else {
+        (0, std::ptr::null_mut())
+    };
+
+    let Some(wordv_size) = old_count
+        .checked_add(words.len())
+        .and_then(|count| offs.checked_add(count))
+        .and_then(|count| count.checked_add(1))
+        .and_then(|slots| slots.checked_mul(std::mem::size_of::<*mut c_char>()))
+        .filter(|&size| size <= isize::MAX as usize)
+    else {
+        return unsafe { wordexp_no_space(result, flags) };
+    };
+    let new_wordv = unsafe { crate::malloc_abi::raw_alloc(wordv_size) as *mut *mut c_char };
+    if new_wordv.is_null() {
+        return unsafe { wordexp_no_space(result, flags) };
+    }
+
+    // The checked byte size also bounds every subsequent pointer offset.
+    let prefix_slots = offs + old_count;
+    if !old_wordv.is_null() {
+        // Preserve both prior strings and any caller-filled reserved slots.
+        unsafe { std::ptr::copy_nonoverlapping(old_wordv, new_wordv, prefix_slots) };
+    } else {
+        unsafe { std::ptr::write_bytes(new_wordv, 0, offs) };
+    }
+
+    let mut added = 0;
+    let mut status = 0;
+    for cstr in words {
         let len = cstr.as_bytes_with_nul().len();
         let buf = unsafe { crate::malloc_abi::raw_alloc(len) as *mut c_char };
         if buf.is_null() {
-            // Clean up on allocation failure
-            for j in 0..i {
-                unsafe {
-                    crate::malloc_abi::raw_free(*new_wordv.add(offs + old_count + j) as *mut c_void)
-                };
-            }
-            unsafe { crate::malloc_abi::raw_free(new_wordv as *mut c_void) };
-            return WRDE_NOSPACE;
+            status = WRDE_NOSPACE;
+            break;
         }
         unsafe {
             std::ptr::copy_nonoverlapping(cstr.as_ptr(), buf, len);
-            *new_wordv.add(offs + old_count + i) = buf;
-        };
+            new_wordv.add(prefix_slots + added).write(buf);
+        }
+        added += 1;
     }
 
-    // NULL terminator
-    unsafe { *new_wordv.add(offs + old_count + new_count) = std::ptr::null_mut() };
-
-    // Free old wordv array (but not the strings if appending)
-    if !we.we_wordv.is_null() && ((flags & WRDE_APPEND) != 0 || old_count == 0) {
-        unsafe { crate::malloc_abi::raw_free(we.we_wordv as *mut c_void) };
+    unsafe {
+        new_wordv
+            .add(prefix_slots + added)
+            .write(std::ptr::null_mut());
+        result.write(WordexpT {
+            we_wordc: old_count + added,
+            we_wordv: new_wordv,
+            we_offs: offs,
+        });
     }
-
-    we.we_wordc = old_count + new_count;
-    we.we_wordv = new_wordv;
-    if (flags & WRDE_DOOFFS) == 0 {
-        we.we_offs = 0;
+    if !old_wordv.is_null() {
+        // The new result now owns the old strings; only the old vector is freed.
+        unsafe { crate::malloc_abi::raw_free(old_wordv.cast()) };
     }
-
-    0
+    status
 }
 
 /// Free the internal wordv of a WordexpT (helper).

@@ -239,3 +239,66 @@ malformed or incomplete input keeps the byte-path result. Regression fixtures
 compare all non-NUL bytes across the twelve POSIX character classes, case
 pairs, selected ranges/equivalence classes, thread locale isolation, and actual
 pathname expansion against an independently resolved GNU provider.
+
+## 12. Byte-Preserving Word Expansion
+
+Environment values and expanded words are byte strings. An existing environment
+variable containing non-UTF-8 bytes must not become undefined or lose bytes
+during ordinary, quoted, default-value, or affix expansion. `WRDE_UNDEF` tests
+whether the parameter exists, independently of whether its value is valid UTF-8.
+
+Independent GNU probes with `RAW` set to `FF 61 6C 70 68 61 FE` under the C
+locale establish that both `$RAW` and `"$RAW"` preserve all seven bytes,
+`${RAW#?}` removes only the leading `FF`, and `${#RAW}` produces `7`.
+Affix removal compares the original byte slices and must not replace invalid
+bytes with a Unicode replacement character. Field splitting and quoting still
+apply to the preserved bytes according to their existing rules.
+
+GNU wordexp also counts and removes bytes under UTF-8: with `RAW` equal to
+`é猫` (`C3 A9 E7 8C AB`), `"${#RAW}" "${RAW#?}"` yields `5` and
+`A9 E7 8C AB`. These results were independently observed with both process
+`setlocale` and thread `newlocale`/`uselocale` selecting `C.UTF-8`, with
+`CODESET` verified as `UTF-8` and `MB_CUR_MAX` as 6. The runtime therefore
+uses byte counts and byte boundaries for these operations. The older
+String-based convenience interfaces remain source-compatible; the runtime byte
+interface accepts raw environment values without lossy conversion.
+
+Parameter-error diagnostics preserve raw bytes too: without `WRDE_UNDEF`,
+`${MISSING:?$RAW}` emits `MISSING: `, the original `RAW` bytes, and a newline,
+with success and no output words. With `WRDE_UNDEF`, a genuinely unset named
+or positional parameter returns `WRDE_BADVAL` before evaluating any operator
+operand or emitting a diagnostic. GNU probes confirm this for plain/braced
+references, length, default/alternative/assignment/error operators, and prefix
+and suffix removal. A defined but empty parameter remains defined and follows
+the operator's ordinary empty-value rules.
+
+## 13. Word Expansion Output Ownership and Allocation Failures
+
+A fresh `wordexp` call owns the output fields it produces. Unless
+`WRDE_APPEND` or `WRDE_REUSE` selects an existing result, it must not read or
+free an incoming `we_wordv`, or read an incoming `we_wordc`. `we_offs` is input
+only when `WRDE_DOOFFS` requests reserved leading vector slots. Independent GNU
+probes with a poisoned incoming vector confirm successful replacement without
+dereferencing it, with zero offsets normally and the requested NULL prefix
+under `WRDE_DOOFFS`.
+
+Fresh syntax, invalid-character, and prohibited-command failures leave the
+incoming fields untouched. Append parse failures preserve the previous result, and
+successful appends retain the prior words and reserved prefix slots. Reuse
+releases the previous words before parsing: a later parse failure leaves a
+zero count and NULL vector while preserving the previous offset field.
+
+Vector sizing must check word-count addition, reserved offsets, the NULL
+terminator, pointer-size multiplication, and the maximum representable object
+size before allocation or pointer arithmetic. A fresh storage-exhaustion result
+must be safe to pass to `wordfree`; failure to allocate a replacement append
+vector leaves the previous result intact. If later word allocation fails,
+already allocated words remain reachable in a correctly terminated partial
+result, including retained append words. The caller releases that result with
+`wordfree`, as described by the GNU
+[word expansion contract](https://www.gnu.org/software/libc/manual/html_node/Calling-Wordexp.html).
+
+Boundary probes that GNU handles safely serve as differential fixtures.
+Extreme offset-addition overflow crashes the observed GNU provider, so it is
+covered as an explicit FrankenLibc safety assertion in isolation, rather than
+being accepted as reference behavior.
