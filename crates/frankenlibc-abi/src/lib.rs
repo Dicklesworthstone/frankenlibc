@@ -3,6 +3,7 @@
 #![cfg_attr(target_arch = "x86_64", feature(rtm_target_feature))]
 #![cfg_attr(target_arch = "x86_64", feature(stdarch_x86_rtm))]
 #![feature(thread_local)]
+#![feature(linkage)]
 // `core::intrinsics::return_address`: a cancellation point opens its
 // asynchronous-cancel window only when it was called from outside this
 // object (pthread_abi::at_cancellation_point).

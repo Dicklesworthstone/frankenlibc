@@ -70,11 +70,11 @@ pub(crate) fn executable_load_bias(
     }
 }
 
-/// A static PIE has no loader to run its executable's finalizers. Its
+/// A static executable has no loader to run its executable's finalizers. Its
 /// relocated callback table stays mapped for the process lifetime, including
 /// after the initial thread exits. No pointer into its startup stack is kept.
 pub(crate) struct ExecutableFini {
-    entries: std::iter::StepBy<std::ops::Range<usize>>,
+    entries: CallbackSlots,
     fini: usize,
 }
 
@@ -93,6 +93,95 @@ impl ExecutableFini {
             unsafe { callback() };
         }
     }
+}
+
+type CallbackSlots = std::iter::StepBy<std::ops::Range<usize>>;
+
+/// Each slot is a relocated SysV function pointer. In a static PIE a stale
+/// link-time value is not callable, so the dynamic walker checks each target
+/// against the executable's loaded segments before invoking it.
+unsafe fn run_initializers(
+    entries: CallbackSlots,
+    argc: c_int,
+    argv: *mut *mut c_char,
+    envp: *mut *mut c_char,
+    callable: impl Fn(usize) -> bool,
+) -> Result<(), ()> {
+    for slot in entries {
+        // SAFETY: the caller supplied a complete readable callback table.
+        let address = unsafe { std::ptr::read_unaligned(slot as *const usize) };
+        if address == 0 || address == usize::MAX {
+            continue;
+        }
+        if !callable(address) {
+            return Err(());
+        }
+        let callback: InitFn = unsafe { std::mem::transmute(address) };
+        unsafe { callback(argc, argv, envp) };
+    }
+    Ok(())
+}
+
+/// Traditional static executables have no dynamic segment. The static linker
+/// supplies these hidden array boundaries and crti supplies the optional
+/// _init/_fini hooks. Weak references also allow a custom CRT or linker
+/// script to omit an empty table or either hook.
+unsafe fn call_static_linker_init(
+    argc: c_int,
+    argv: *mut *mut c_char,
+    envp: *mut *mut c_char,
+    register_fini: Option<impl FnOnce(ExecutableFini) -> Result<(), ()>>,
+) -> Result<(), ()> {
+    unsafe extern "C" {
+        #[linkage = "extern_weak"]
+        static __preinit_array_start: *const usize;
+        #[linkage = "extern_weak"]
+        static __preinit_array_end: *const usize;
+        #[linkage = "extern_weak"]
+        static __init_array_start: *const usize;
+        #[linkage = "extern_weak"]
+        static __init_array_end: *const usize;
+        #[linkage = "extern_weak"]
+        static __fini_array_start: *const usize;
+        #[linkage = "extern_weak"]
+        static __fini_array_end: *const usize;
+        #[linkage = "extern_weak"]
+        static _init: *const ();
+        #[linkage = "extern_weak"]
+        static _fini: *const ();
+    }
+
+    fn slots(start: *const usize, end: *const usize) -> Result<CallbackSlots, ()> {
+        let (first, limit) = (start as usize, end as usize);
+        let width = std::mem::size_of::<usize>();
+        if start.is_null() != end.is_null()
+            || limit < first
+            || !first.is_multiple_of(width)
+            || !limit.is_multiple_of(width)
+        {
+            return Err(());
+        }
+        Ok((first..limit).step_by(width))
+    }
+    // SAFETY: extern_weak gives the linker's address (null when absent).
+    // No process-memory scan or filesystem lookup is needed for this image.
+    let preinit = unsafe { slots(__preinit_array_start, __preinit_array_end)? };
+    let init = unsafe { slots(__init_array_start, __init_array_end)? };
+    if let Some(register) = register_fini {
+        let entries = unsafe { slots(__fini_array_start, __fini_array_end)? };
+        let fini = unsafe { _fini as usize };
+        if fini != 0 || entries.len() != 0 {
+            register(ExecutableFini { entries, fini })?;
+        }
+    }
+    // These entries are resolved by the final static link, as is _init.
+    unsafe { run_initializers(preinit, argc, argv, envp, |_| true)? };
+    let hook = unsafe { _init };
+    if !hook.is_null() {
+        let callback: InitFn = unsafe { std::mem::transmute(hook) };
+        unsafe { callback(argc, argv, envp) };
+    }
+    unsafe { run_initializers(init, argc, argv, envp, |_| true) }
 }
 
 /// Invoke the main ELF64 executable's constructors after relocation and runtime
@@ -126,7 +215,14 @@ pub(crate) unsafe fn call_executable_init(
     // SAFETY: AT_PHDR/PHNUM come from the real kernel auxv; the entry layout and
     // bounded length were checked above. The loader keeps these headers mapped.
     let phdrs = unsafe { std::slice::from_raw_parts(phdr_addr as *const libc::Elf64_Phdr, phnum) };
+    let owns_preinit = !phdrs.iter().any(|p| p.p_type == libc::PT_INTERP)
+        && aux(libc::AT_BASE as usize).unwrap_or(0) == 0;
     let Some(dynamic) = phdrs.iter().find(|p| p.p_type == libc::PT_DYNAMIC) else {
+        if owns_preinit {
+            // SAFETY: without an interpreter or dynamic segment, the ABI was
+            // statically linked into the process executable whose tables it uses.
+            return unsafe { call_static_linker_init(argc, argv, envp, register_fini) };
+        }
         return Ok(());
     };
     let bias = executable_load_bias(phdr_addr, phdrs, aux(libc::AT_ENTRY as usize))?;
@@ -152,8 +248,6 @@ pub(crate) unsafe fn call_executable_init(
     if !mapped(dynamic_addr, dynamic_len, libc::PF_R) {
         return Err(());
     }
-    let owns_preinit = !phdrs.iter().any(|p| p.p_type == libc::PT_INTERP)
-        && aux(libc::AT_BASE as usize).unwrap_or(0) == 0;
     let mut preinit = 0usize;
     let mut preinit_bytes = 0usize;
     let mut init = 0usize;
@@ -231,23 +325,10 @@ pub(crate) unsafe fn call_executable_init(
             })?;
         }
     }
-    let run_entries = |entries: std::iter::StepBy<std::ops::Range<usize>>| -> Result<(), ()> {
-        for slot in entries {
-            // SAFETY: array_range validated the entire readable table.
-            let address = unsafe { std::ptr::read_unaligned(slot as *const usize) };
-            if address == 0 || address == usize::MAX {
-                continue;
-            }
-            // In a static executable there is no interpreter to supply targets
-            // in another DSO. An unrelocated link-time address is not callable.
-            if owns_preinit && !mapped(address, 1, libc::PF_X) {
-                return Err(());
-            }
-            // SAFETY: the relocated array contains SysV startup callbacks.
-            let callback: InitFn = unsafe { std::mem::transmute(address) };
-            unsafe { callback(argc, argv, envp) };
-        }
-        Ok(())
+    let run_entries = |entries| unsafe {
+        run_initializers(entries, argc, argv, envp, |address| {
+            !owns_preinit || mapped(address, 1, libc::PF_X)
+        })
     };
     run_entries(preinit_entries)?;
     if init_addr != 0 {
