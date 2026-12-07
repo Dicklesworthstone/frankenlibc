@@ -10617,14 +10617,6 @@ fn loc_ntoa_format(bytes: &[u8]) -> String {
 
 // --- DNS symbol tables ---
 
-/// glibc's `struct res_sym` from `<arpa/nameser.h>`.
-#[repr(C)]
-struct ResSym {
-    number: c_int,
-    name: *const c_char,
-    humanname: *const c_char,
-}
-
 const SYM_UNKNOWN_BUF_LEN: usize = 24;
 
 fn empty_sym_unknown_buf() -> [u8; SYM_UNKNOWN_BUF_LEN] {

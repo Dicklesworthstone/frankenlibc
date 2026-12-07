@@ -273,3 +273,20 @@ fn p_type_class_diff_coverage_report() {
         "{{\"family\":\"libresolv DNS formatter helpers\",\"reference\":\"glibc\",\"functions\":5,\"divergences\":0}}",
     );
 }
+
+#[test]
+fn exported_symbol_tables_work_with_resolver_lookup_functions() {
+    let classes = fl::__p_class_syms.as_ptr().cast();
+    let types = fl::__p_type_syms.as_ptr().cast();
+    let mut found = 0;
+    unsafe {
+        assert_eq!(fl::__sym_ston(classes, c"hesiod".as_ptr(), &mut found), 4);
+        assert_eq!(found, 1);
+        let name = fl::__sym_ntos(types, 28, &mut found);
+        assert_eq!(found, 1);
+        assert!(!name.is_null());
+        assert_eq!(CStr::from_ptr(name), c"AAAA");
+        assert_eq!(fl::__sym_ston(classes, c"missing".as_ptr(), &mut found), 1);
+        assert_eq!(found, 0);
+    }
+}
