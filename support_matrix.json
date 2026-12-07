@@ -3,7 +3,7 @@
   "generated_at_utc": "2026-12-06T06:05:00Z",
   "source_commit": "945026537cf84a88f36f57fe4657556f0d35a6be",
   "library": "source-derived:crates/frankenlibc-abi/src",
-  "total_exported": 4741,
+  "total_exported": 4744,
   "taxonomy": {
     "Implemented": "Native Rust code owns the entire operation. No host libc dependency. Full test coverage required.",
     "RawSyscall": "ABI entrypoint marshals arguments directly to Linux syscall instruction. No glibc call-through.",
@@ -5850,6 +5850,11 @@
       "default_stub": false
     },
     {
+      "symbol": "__p_class_syms",
+      "status": "Implemented",
+      "module": "resolv_abi"
+    },
+    {
       "symbol": "__p_fqname",
       "status": "Implemented",
       "module": "resolv_abi",
@@ -5920,6 +5925,11 @@
       "strict_semantics": "Exported ABI function symbol in resolv_abi classified against live source and host-delegation census",
       "hardened_semantics": "Hardened-mode membrane/runtime mediation for __p_type in resolv_abi",
       "default_stub": false
+    },
+    {
+      "symbol": "__p_type_syms",
+      "status": "Implemented",
+      "module": "resolv_abi"
     },
     {
       "symbol": "__pathconf",
@@ -10236,6 +10246,11 @@
       "symbol": "_res_hconf",
       "status": "Implemented",
       "module": "glibc_internal_abi"
+    },
+    {
+      "symbol": "_res_opcodes",
+      "status": "Implemented",
+      "module": "resolv_abi"
     },
     {
       "symbol": "_rpc_dtablesize",
@@ -38884,19 +38899,19 @@
     }
   ],
   "summary": {
-    "total": 4741,
-    "implemented": 4077,
+    "total": 4744,
+    "implemented": 4080,
     "raw_syscall": 408,
     "wraps_host_libc": 256,
     "glibc_call_through": 0,
     "stub": 0
   },
-  "implemented": 4077,
+  "implemented": 4080,
   "raw_syscall": 408,
   "glibc_call_through": 0,
   "stub": 0,
   "counts": {
-    "implemented": 4077,
+    "implemented": 4080,
     "raw_syscall": 408,
     "wraps_host_libc": 256,
     "glibc_call_through": 0,
