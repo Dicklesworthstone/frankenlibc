@@ -6381,6 +6381,34 @@ pub(crate) unsafe fn fclose_for_caller(stream: *mut c_void, caller: usize) -> c_
         return rc;
     }
 
+    unsafe { close_native_stream(stream, id, caller, None) }
+}
+
+pub(crate) unsafe fn file_close_it(stream: *mut c_void, caller: usize) -> c_int {
+    if stream.is_null() {
+        return libc::EOF;
+    }
+    let id = canonical_stream_id(stream);
+    #[cfg(not(feature = "standalone"))]
+    if may_delegate_to_host(stream, id) {
+        type CloseIt = unsafe extern "C-unwind" fn(*mut c_void) -> c_int;
+        if let Some(raw) = crate::host_resolve::resolve_host_symbol_raw("_IO_file_close_it") {
+            let close_it = unsafe { std::mem::transmute::<usize, CloseIt>(raw) };
+            return unsafe { close_it(stream) };
+        }
+    }
+    let Some(slot) = io_internal_abi::verify_native_file(stream) else {
+        return libc::EOF;
+    };
+    unsafe { close_native_stream(stream, id, caller, Some(slot)) }
+}
+
+unsafe fn close_native_stream(
+    stream: *mut c_void,
+    id: usize,
+    caller: usize,
+    retained_slot: Option<usize>,
+) -> c_int {
     // Keep the public FILE lock across flush/callback work, but release it
     // before retiring the handle: unlock must never inspect a reused slot.
     let file_lock = unsafe { StdioLockGuard::acquire(stream) };
@@ -6396,6 +6424,12 @@ pub(crate) unsafe fn fclose_for_caller(stream: *mut c_void, caller: usize) -> c_
     // handler must still be able to use and close it if that flush unwinds.
     let mut s_guard = cell.lock();
     let s = &mut *s_guard;
+
+    // _IO_file_close_it accepts a descriptor association only. In particular,
+    // a second call on the same detached FILE returns EOF without setting errno.
+    if retained_slot.is_some() && s.fd() < 0 {
+        return libc::EOF;
+    }
 
     // Cookie-backed streams flush their ordinary stdio buffer before invoking
     // the close callback.  `fclose` still performs the close on a flush error,
@@ -6489,17 +6523,39 @@ pub(crate) unsafe fn fclose_for_caller(stream: *mut c_void, caller: usize) -> c_
     if let Err(e) = closed {
         close_error.get_or_insert(e);
     }
-    // Neither the stream lock nor the process registry may remain held while
-    // waiting: another thread must be able to close another process stream.
-    drop(s_guard);
-    // Other lifecycle operations acquire registry then cell. Remove the entry
-    // only after releasing this cell, preserving that global lock order.
-    registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove_stream(id);
-    drop(file_lock);
-    maybe_unregister_dynamic_native_stream(stream);
+    if let Some(slot) = retained_slot {
+        // Drop all buffers, including borrowed setvbuf storage, without
+        // surrendering this FILE's address to the next fopen. A subsequent
+        // _IO_file_fopen inherits the established orientation and codec.
+        let orientation = s.effective_orientation();
+        let codec = s.wide_codec();
+        *s = StdioStream::with_mode(-1, OpenFlags::default(), BufMode::Full);
+        s.set_orientation(orientation);
+        if let Some(codec) = codec {
+            s.bind_wide_codec(codec);
+        }
+        drop(s_guard);
+        use io_internal_abi::glibc_flag_bits as b;
+        if let Some(file) = native_file_unlocked_registry(slot) {
+            file.rebind_descriptor_state(-1, 0, NativeFileBufMode::Full);
+        }
+        io_internal_abi::rebind_file_descriptor(
+            slot,
+            -1,
+            b::IS_FILEBUF | b::TIED_PUT_GET | b::NO_READS | b::NO_WRITES,
+            -1,
+        );
+        REGISTRY_GEN.fetch_add(1, Ordering::Release);
+        drop(file_lock);
+    } else {
+        drop(s_guard);
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_stream(id);
+        drop(file_lock);
+        maybe_unregister_dynamic_native_stream(stream);
+    }
     let status = if let Some(pid) = child {
         match wait_popen_child(pid) {
             Ok(status) => status,
@@ -6513,6 +6569,8 @@ pub(crate) unsafe fn fclose_for_caller(stream: *mut c_void, caller: usize) -> c_
     };
     if let Some(e) = close_error {
         unsafe { set_abi_errno(e) };
+        libc::EOF
+    } else if fd < 0 {
         libc::EOF
     } else {
         status

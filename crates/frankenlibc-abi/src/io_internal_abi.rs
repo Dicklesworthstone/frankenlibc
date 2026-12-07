@@ -1201,6 +1201,13 @@ impl NativeFile {
     }
 
     #[inline]
+    pub(crate) fn rebind_descriptor_state(&self, fd: c_int, flags: u32, mode: NativeFileBufMode) {
+        self.with_locked_mut(|state| {
+            state.reinit_in_place(NativeFileBacking::Fd(fd), flags, mode);
+        });
+    }
+
+    #[inline]
     pub fn fd(&self) -> i32 {
         self.header()._fileno
     }
@@ -2110,28 +2117,7 @@ impl NativeStreamRegistry {
         if index < NATIVE_STDIO_SLOT_ADDR.len() {
             NATIVE_STDIO_SLOT_ADDR[index].store(0, Ordering::Release);
         }
-        // Unlink from _chain list.
-        let file_ptr = slot.file.handle_ptr().cast::<_IO_FILE_Layout>();
-        // SAFETY: _IO_list_all is protected by the registry mutex.
-        unsafe {
-            let mut prev: *mut _IO_FILE_Layout = ptr::null_mut();
-            let mut curr = native_file_list().cast::<_IO_FILE_Layout>();
-            while !curr.is_null() {
-                if curr == file_ptr {
-                    // Found it. Unlink.
-                    let next = (*curr)._chain;
-                    if prev.is_null() {
-                        // Unlinking the head.
-                        publish_native_file_list(next.cast::<c_void>());
-                    } else {
-                        (*prev)._chain = next;
-                    }
-                    break;
-                }
-                prev = curr;
-                curr = (*curr)._chain;
-            }
-        }
+        unsafe { unlink_native_file(slot.file.handle_ptr()) };
         if !local_test_instance
             && (3..STREAM_REGISTRY_CAPACITY).contains(&index)
             && slot.file._frankenlibc_state.static_lock_slot == (index + 1) as u16
@@ -3549,6 +3535,57 @@ unsafe extern "C" {
     static mut OWNED_IO_LIST_ALL: *mut c_void;
 }
 
+/// Caller holds the native registry mutex. A detached FILE keeps its storage
+/// and recursive lock but no longer participates in global FILE traversal.
+unsafe fn unlink_native_file(ptr: *mut c_void) {
+    let file_ptr = ptr.cast::<_IO_FILE_Layout>();
+    unsafe {
+        let mut prev: *mut _IO_FILE_Layout = ptr::null_mut();
+        let mut curr = native_file_list().cast::<_IO_FILE_Layout>();
+        while !curr.is_null() {
+            if curr == file_ptr {
+                if prev.is_null() {
+                    publish_native_file_list((*curr)._chain.cast());
+                } else {
+                    (*prev)._chain = (*curr)._chain;
+                }
+                break;
+            }
+            prev = curr;
+            curr = (*curr)._chain;
+        }
+    }
+}
+
+/// Change a descriptor association in place, preserving the allocated FILE,
+/// its vtable, orientation and recursive lock. Bridging through NativeFile
+/// also updates the visible header of a COPY-relocated standard stream.
+pub(crate) fn rebind_file_descriptor(
+    slot: usize,
+    fd: c_int,
+    flags: c_int,
+    offset: i64,
+) {
+    let mut registry = native_stream_registry();
+    let Some(file) = registry.get_mut(slot) else {
+        return;
+    };
+    let ptr = file.handle_ptr();
+    let linked = file.header()._flags & glibc_flag_bits::LINKED != 0;
+    if flags & glibc_flag_bits::LINKED != 0 && !linked {
+        unsafe {
+            file.set_chain(native_file_list());
+            publish_native_file_list(ptr);
+        }
+    } else if flags & glibc_flag_bits::LINKED == 0 && linked {
+        unsafe { unlink_native_file(ptr) };
+    }
+    let header = file.header_mut();
+    header._flags = GLIBC_IO_MAGIC | flags;
+    header._fileno = fd;
+    header._offset = offset;
+}
+
 #[inline]
 unsafe fn native_file_list() -> *mut c_void {
     #[cfg(debug_assertions)]
@@ -4299,8 +4336,8 @@ pub unsafe extern "C" fn _IO_file_close(fp: *mut c_void) -> c_int {
 
 /// `_IO_file_close_it` — close file, release buffers.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _IO_file_close_it(fp: *mut c_void) -> c_int {
-    unsafe { stdio_abi::fclose(fp) }
+pub unsafe extern "C-unwind" fn _IO_file_close_it(fp: *mut c_void) -> c_int {
+    unsafe { stdio_abi::file_close_it(fp, core::intrinsics::return_address() as usize) }
 }
 
 /// `_IO_file_doallocate` — allocate buffer for file stream.

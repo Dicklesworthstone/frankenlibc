@@ -5178,6 +5178,18 @@ fn io_internal_file_close_it_closes_stream_natively() {
         fs::read(&path).expect("close_it should flush data"),
         b"close-it"
     );
+    // Closing the association must not make the slot available to fopen.
+    let other = unsafe { fopen(path_c.as_ptr(), c"r".as_ptr()) };
+    assert!(!other.is_null());
+    assert_ne!(stream, other);
+    unsafe {
+        *frankenlibc_abi::errno_abi::__errno_location() = libc::EDOM;
+        assert_eq!(_IO_file_close_it(stream), libc::EOF);
+        assert_eq!(*frankenlibc_abi::errno_abi::__errno_location(), libc::EDOM);
+        assert_eq!(fgetc(other), i32::from(b'c'));
+        assert_eq!(fclose(other), 0);
+        assert_eq!(fclose(stream), libc::EOF);
+    }
     let _ = fs::remove_file(path);
 }
 
