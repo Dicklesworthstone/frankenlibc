@@ -8470,12 +8470,14 @@ fn host_cancel_target(thread: libc::pthread_t) -> (libc::pthread_t, bool) {
         let handle = thread;
         return (handle, true);
     }
+    (main_host_thread_handle(thread).unwrap_or(thread), false)
+}
+
+fn main_host_thread_handle(thread: libc::pthread_t) -> Option<libc::pthread_t> {
     let main_name = MAIN_THREAD_FL_NAME.load(Ordering::Acquire);
     let main_handle = MAIN_THREAD_HOST_HANDLE.load(Ordering::Acquire);
-    if main_name != 0 && main_handle != 0 && thread as usize == main_name {
-        return (main_handle as libc::pthread_t, false);
-    }
-    (thread, false)
+    (main_name != 0 && thread as usize == main_name && main_handle != 0)
+        .then_some(main_handle as libc::pthread_t)
 }
 
 /// The handle glibc knows `thread` by, for every call forwarded to glibc with
@@ -10305,10 +10307,18 @@ pub unsafe extern "C" fn pthread_getattr_np(
     // A thread the host glibc created: ask the host, which knows its stack
     // block and guard exactly (glibc >= 2.42 guards stacks with
     // MADV_GUARD_INSTALL, invisible in /proc/self/maps).
-    if !force_native_threading_enabled()
-        && host_thread_is_registered(thread_key)
+    // The host's initial thread has a numeric public name and a separately
+    // recorded glibc descriptor. It never enters the created-worker registry.
+    let host = if force_native_threading_enabled() || initial_thread::matches(thread) {
+        None
+    } else if host_thread_is_registered(thread_key) {
+        Some(thread)
+    } else {
+        main_host_thread_handle(thread)
+    };
+    if let Some(host) = host
         && let Some((stack_addr, stack_size, guard_size, detach_state, inherit_sched)) =
-            crate::host_resolve::host_thread_stack(thread)
+            crate::host_resolve::host_thread_stack(host)
     {
         unsafe {
             (*data).detach_state = detach_state;

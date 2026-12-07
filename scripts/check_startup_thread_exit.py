@@ -14,7 +14,8 @@ CASES = {
     "return": 23, "negative-return": 151, "exit": 23, "thread-exit": 0,
     "self-cancel": 0, "disabled-cancel": 0, "worker-exit": 0,
     "worker-cancel": 0, "worker-self-cancel": 0, "worker-last-exit": 0,
-    "worker-last-detached": 0, "fork-exit": 23,
+    "worker-last-detached": 0, "worker-cancel-joiner": 0, "worker-initial-detached": 0,
+    "fork-exit": 23,
     "constructor-exit": 29,
 }
 
@@ -95,10 +96,12 @@ def main() -> int:
             passed &= stdout.count(b"D") == (2 if case == "fork-exit" else 1)
             passed &= stdout.count(b"A") == (2 if case == "fork-exit" else 1)
             passed &= stdout.count(b"J") == int(case.startswith("worker-"))
+            passed &= stdout.count(b"C") == int(case == "worker-cancel-joiner")
             expected_keys = 3 if case in (
                 "thread-exit", "self-cancel", "disabled-cancel", "worker-exit",
                 "worker-cancel", "worker-self-cancel", "worker-last-exit",
-                "worker-last-detached", "fork-exit") else 0
+                "worker-last-detached", "worker-cancel-joiner", "worker-initial-detached",
+                "fork-exit") else 0
             passed &= stdout.count(b"K") == expected_keys
         prefix = f"{label}-{build}-{case}"
         (out / f"{prefix}.out").write_bytes(stdout)
@@ -138,10 +141,14 @@ def main() -> int:
                         references[build, "return"])
             # The last native clone used to discard its handle/TLS before
             # process callbacks. Hosted workers cannot exercise that path.
-            # C++ compiler TLS remains a separate native integration boundary.
             native_env = dict(env, FRANKENLIBC_THREAD_NATIVE="1")
-            for build in ("c", "c-exceptions"):
-                for case in ("worker-last-exit", "worker-last-detached"):
+            for build in builds:
+                cases = ["worker-exit"]
+                if build != "cpp":
+                    cases.extend(("worker-last-exit", "worker-last-detached"))
+                if build == "c":
+                    cases.extend(("worker-cancel-joiner", "worker-initial-detached"))
+                for case in cases:
                     run(f"{mode}-native", build, case, native_env,
                         references[build, case])
     report = {"diagnostic": adapter is not None, "results": results, "failures": failures,
