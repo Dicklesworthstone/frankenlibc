@@ -1280,6 +1280,14 @@ impl StdioStream {
     // Write operations
     // -----------------------------------------------------------------------
 
+    /// Input reaching EOF permits output on an update stream without a seek.
+    /// The output changes direction but preserves both sticky status flags.
+    #[inline]
+    fn mark_writing(&mut self) {
+        self.flags.io_started = true;
+        self.flags.last_write = true;
+    }
+
     /// Capacity of the independent wide buffer, in wchar_t elements.
     /// GNU uses one wide slot per byte of owned storage, but caller-provided
     /// storage contributes one slot per rounded-up wchar_t. Unbuffered output
@@ -1340,9 +1348,7 @@ impl StdioStream {
             .characters
             .extend(data[..count].iter().copied());
         self.wide_output.initialized = true;
-        self.flags.io_started = true;
-        self.flags.last_write = true;
-        self.flags.eof = false;
+        self.mark_writing();
         // setvbuf must observe wide I/O even before external bytes exist.
         // An empty narrow write marks use without staging or allocating bytes.
         let _ = self.buffer.write(&[]);
@@ -1446,9 +1452,7 @@ impl StdioStream {
             self.flags.error = true;
             return None;
         }
-        self.flags.io_started = true;
-        self.flags.last_write = true;
-        self.flags.eof = false;
+        self.mark_writing();
         Some(self.buffer.write(data))
     }
 
@@ -1465,9 +1469,7 @@ impl StdioStream {
             return false;
         }
         if self.buffer.fast_putc(byte) {
-            self.flags.io_started = true;
-            self.flags.last_write = true;
-            self.flags.eof = false;
+            self.mark_writing();
             self.offset = self.offset.saturating_add(1);
             true
         } else {
@@ -1485,9 +1487,7 @@ impl StdioStream {
             return false;
         }
         if self.buffer.fast_write(data) {
-            self.flags.io_started = true;
-            self.flags.last_write = true;
-            self.flags.eof = false;
+            self.mark_writing();
             self.offset = self.offset.saturating_add(data.len() as i64);
             true
         } else {
@@ -1502,9 +1502,7 @@ impl StdioStream {
             return false;
         }
         if self.buffer.fast_write_line_or_full(data) {
-            self.flags.io_started = true;
-            self.flags.last_write = true;
-            self.flags.eof = false;
+            self.mark_writing();
             self.offset = self.offset.saturating_add(data.len() as i64);
             true
         } else {
@@ -1553,9 +1551,7 @@ impl StdioStream {
             return false;
         }
         if self.buffer.fast_write_line(body) {
-            self.flags.io_started = true;
-            self.flags.last_write = true;
-            self.flags.eof = false;
+            self.mark_writing();
             self.offset = self.offset.saturating_add(body.len() as i64 + 1);
             true
         } else {
@@ -1623,9 +1619,7 @@ impl StdioStream {
         if added == 0 {
             return;
         }
-        self.flags.io_started = true;
-        self.flags.last_write = true;
-        self.flags.eof = false;
+        self.mark_writing();
         let _ = self.set_orientation(-1);
         self.offset = self.offset.saturating_add(added as i64);
     }
@@ -2335,9 +2329,7 @@ impl StdioStream {
             self.flags.error = true;
             return Err(crate::errno::EBADF);
         }
-        self.flags.io_started = true;
-        self.flags.last_write = true;
-        self.flags.eof = false;
+        self.mark_writing();
         if let Some(ref mut backing) = self.mem_backing {
             let n = match backing.write(data) {
                 Ok(written) => written,
@@ -2413,9 +2405,7 @@ impl StdioStream {
         data[*pos..end].copy_from_slice(source);
         *pos = end;
         self.offset = end as i64;
-        self.flags.io_started = true;
-        self.flags.last_write = true;
-        self.flags.eof = false;
+        self.mark_writing();
         Some(source.len())
     }
 
@@ -2729,7 +2719,7 @@ mod tests {
         stream.set_offset(12);
         stream.set_eof();
         assert_eq!(stream.buffer_wide_write(&[0x0301, 0x0301]), Some(2));
-        assert!(!stream.is_eof());
+        assert!(stream.is_eof());
         assert!(stream.last_was_write());
         assert_eq!(stream.prepare_wide_flush(true), Ok(()));
         assert_eq!(stream.pending_wide_output(), 0);
@@ -3513,6 +3503,26 @@ mod tests {
         assert!(s.is_eof());
         s.clear_err();
         assert!(!s.is_eof());
+    }
+
+    #[test]
+    fn output_preserves_sticky_eof_on_update_streams() {
+        let flags = parse_mode(b"r+").unwrap();
+        let mut stream = StdioStream::new(3, flags);
+        stream.set_eof();
+        assert!(stream.buffer_write(b"x").is_some());
+        assert!(stream.fast_putc(b'y'));
+        assert!(stream.fast_write(b"z"));
+        assert!(stream.is_eof());
+        assert_eq!(stream.pending_flush(), b"xyz");
+
+        let mut memory = StdioStream::new_mem_fixed(vec![0; 8], 0, flags);
+        assert!(memory.mem_read(1).is_empty());
+        assert_eq!(memory.mem_write(b"x"), Ok(1));
+        assert!(memory.is_eof());
+        assert_eq!(memory.mem_seek(0, 0), 0);
+        assert!(!memory.is_eof());
+        assert_eq!(memory.mem_read(1), b"x");
     }
 
     #[test]
