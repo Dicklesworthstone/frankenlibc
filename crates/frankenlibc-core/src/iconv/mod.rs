@@ -3144,9 +3144,16 @@ impl StatelessMultibyteCodec {
             | Encoding::Gbk
             | Encoding::Gb2312
             | Encoding::EucKr
-            | Encoding::Cp949 => 2,
-            Encoding::EucJp => 3,
-            Encoding::Gb18030 => 4,
+            | Encoding::Cp949
+            | Encoding::Johab
+            | Encoding::Ibm932
+            | Encoding::Ibm943
+            | Encoding::Iso6937
+            | Encoding::Iso6937_2
+            | Encoding::T61
+            | Encoding::AnsiX3110 => 2,
+            Encoding::EucJp | Encoding::EucJpMs => 3,
+            Encoding::Gb18030 | Encoding::EucTw => 4,
             _ => return None,
         };
         Some(Self {
@@ -51582,6 +51589,15 @@ mod tests {
             (b"WINDOWS-31J", 2, 0x8a9e, &[0x8c, 0xea]),
             (b"EUC-JP", 3, 0x2d8, &[0x8f, 0xa2, 0xaf]),
             (b"GB18030", 4, 0x1f600, &[0x94, 0x39, 0xfc, 0x36]),
+            (b"EUC-TW", 4, 0x4e0f, &[0x8e, 0xa2, 0xa1, 0xad]),
+            (b"EUC-JP-MS", 3, 0xe9, &[0x8f, 0xab, 0xb1]),
+            (b"IBM932", 2, 0x3042, &[0x82, 0xa0]),
+            (b"IBM943", 2, 0x3042, &[0x82, 0xa0]),
+            (b"JOHAB", 2, 0xac00, &[0x88, 0x61]),
+            (b"ISO_6937", 2, 0xe9, &[0xc2, 0x65]),
+            (b"ISO_6937-2", 2, 0xe9, &[0xc2, 0x65]),
+            (b"T.61", 2, 0x2d8, &[0xc6, 0x20]),
+            (b"ANSI_X3.110", 2, 0x2d8, &[0xc6, 0x20]),
         ];
         for &(name, maximum, wc, external) in cases {
             let codec = StatelessMultibyteCodec::from_name(name).unwrap();
@@ -51600,8 +51616,11 @@ mod tests {
                     len: external.len()
                 }
             );
-            // EUC-KR defers 0xff until it sees a second byte.
-            let invalid = if name == b"EUC-KR" { 0xa0 } else { 0xff };
+            let invalid = match name {
+                b"EUC-KR" => 0xa0,   // 0xff starts a two-byte probe
+                b"ISO_6937" => 0xa4, // 0xff encodes a soft hyphen
+                _ => 0xff,
+            };
             assert_eq!(codec.decode(&[invalid]), Utf8Step::Invalid);
             assert_eq!(codec.decode(&[external[0], 0]), Utf8Step::Invalid);
             let mut bytes = [0xa5; 6];
