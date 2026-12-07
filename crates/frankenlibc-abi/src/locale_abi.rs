@@ -3063,6 +3063,9 @@ fn categories_for_handle(handle: LocaleT) -> Option<LocaleCategories> {
 pub(crate) struct NumericLocale {
     pub(crate) radix: &'static [u8],
     pub(crate) wide_radix: u32,
+    pub(crate) separator: &'static [u8],
+    pub(crate) wide_separator: u32,
+    pub(crate) grouping: &'static [u8],
     ctype: Resolved,
 }
 
@@ -3086,9 +3089,20 @@ impl NumericLocale {
                     .unwrap_or(u32::from(b'.')),
             ),
         };
+        let (separator, wide_separator, grouping) = match numeric {
+            Resolved::Builtin(_) => (&b""[..], 0, &b""[..]),
+            Resolved::Named(category) => (
+                category.blob.string(1).unwrap_or_default(),
+                category.blob.word(4).unwrap_or(0),
+                category.blob.string(2).unwrap_or_default(),
+            ),
+        };
         Self {
             radix,
             wide_radix,
+            separator,
+            wide_separator,
+            grouping,
             ctype,
         }
     }

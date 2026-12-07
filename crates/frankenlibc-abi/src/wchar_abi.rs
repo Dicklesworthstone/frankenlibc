@@ -11921,9 +11921,9 @@ pub unsafe extern "C" fn __wcstol_internal(
     nptr: *const libc::wchar_t,
     endptr: *mut *mut libc::wchar_t,
     base: c_int,
-    _group: c_int,
+    group: c_int,
 ) -> c_long {
-    unsafe { wcstol(nptr, endptr, base) }
+    unsafe { crate::grouped_numeric_abi::wide(nptr, endptr, base, group, wcstol) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -11931,9 +11931,9 @@ pub unsafe extern "C" fn __wcstoul_internal(
     nptr: *const libc::wchar_t,
     endptr: *mut *mut libc::wchar_t,
     base: c_int,
-    _group: c_int,
+    group: c_int,
 ) -> c_ulong {
-    unsafe { wcstoul(nptr, endptr, base) }
+    unsafe { crate::grouped_numeric_abi::wide(nptr, endptr, base, group, wcstoul) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -11941,9 +11941,9 @@ pub unsafe extern "C" fn __wcstoll_internal(
     nptr: *const libc::wchar_t,
     endptr: *mut *mut libc::wchar_t,
     base: c_int,
-    _group: c_int,
+    group: c_int,
 ) -> c_longlong {
-    unsafe { wcstoll(nptr, endptr, base) }
+    unsafe { crate::grouped_numeric_abi::wide(nptr, endptr, base, group, wcstoll) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -11951,9 +11951,9 @@ pub unsafe extern "C" fn __wcstoull_internal(
     nptr: *const libc::wchar_t,
     endptr: *mut *mut libc::wchar_t,
     base: c_int,
-    _group: c_int,
+    group: c_int,
 ) -> c_ulonglong {
-    unsafe { wcstoull(nptr, endptr, base) }
+    unsafe { crate::grouped_numeric_abi::wide(nptr, endptr, base, group, wcstoull) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]

@@ -16984,9 +16984,9 @@ pub unsafe extern "C" fn __strtol_internal(
     nptr: *const c_char,
     endptr: *mut *mut c_char,
     base: c_int,
-    _group: c_int,
+    group: c_int,
 ) -> c_long {
-    unsafe { crate::stdlib_abi::strtol(nptr, endptr, base) }
+    unsafe { crate::grouped_numeric_abi::narrow(nptr, endptr, base, group, crate::stdlib_abi::strtol) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -16994,9 +16994,9 @@ pub unsafe extern "C" fn __strtoul_internal(
     nptr: *const c_char,
     endptr: *mut *mut c_char,
     base: c_int,
-    _group: c_int,
+    group: c_int,
 ) -> c_ulong {
-    unsafe { crate::stdlib_abi::strtoul(nptr, endptr, base) }
+    unsafe { crate::grouped_numeric_abi::narrow(nptr, endptr, base, group, crate::stdlib_abi::strtoul) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -17004,9 +17004,9 @@ pub unsafe extern "C" fn __strtoll_internal(
     nptr: *const c_char,
     endptr: *mut *mut c_char,
     base: c_int,
-    _group: c_int,
+    group: c_int,
 ) -> c_longlong {
-    unsafe { crate::stdlib_abi::strtoll(nptr, endptr, base) }
+    unsafe { crate::grouped_numeric_abi::narrow(nptr, endptr, base, group, crate::stdlib_abi::strtoll) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -17014,9 +17014,9 @@ pub unsafe extern "C" fn __strtoull_internal(
     nptr: *const c_char,
     endptr: *mut *mut c_char,
     base: c_int,
-    _group: c_int,
+    group: c_int,
 ) -> c_ulonglong {
-    unsafe { crate::stdlib_abi::strtoull(nptr, endptr, base) }
+    unsafe { crate::grouped_numeric_abi::narrow(nptr, endptr, base, group, crate::stdlib_abi::strtoull) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]

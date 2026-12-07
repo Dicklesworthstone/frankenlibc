@@ -113,6 +113,8 @@ mod expl_table;
 mod fromfp_abi;
 #[path = "math_abi.rs"]
 mod legacy_math_abi;
+#[cfg(not(test))]
+mod grouped_numeric_abi;
 pub mod locale_abi;
 mod locale_catalog;
 #[path = "math_exports.rs"]

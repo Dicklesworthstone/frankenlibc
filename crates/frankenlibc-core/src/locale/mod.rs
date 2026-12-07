@@ -4,6 +4,7 @@ pub mod catgets;
 pub mod collate;
 pub mod data;
 pub mod gettext;
+pub mod grouping;
 pub mod strfmon;
 
 /// POSIX locale category: character classification and conversion.

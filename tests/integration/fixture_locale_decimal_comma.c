@@ -9,6 +9,10 @@
 #include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <wchar.h>
+
+extern long __strtol_internal(const char *, char **, int, int);
+extern unsigned long long __wcstoull_internal(const wchar_t *, wchar_t **, int, int);
 
 static void show(const char *tag) {
     char buf[200];
@@ -20,6 +24,13 @@ static void show(const char *tag) {
              12345.25, 1.5);
     printf("%s: [%s] radix=[%s] thou=[%s] strtod(3,25)=%g strtod(3.25)=%g end=[%s]\n", tag, buf,
            lc->decimal_point, lc->thousands_sep, d, e, end);
+    const char *input = "-1.234.567!";
+    const wchar_t *malformed = L"12.34.567!";
+    wchar_t *wend;
+    long grouped = __strtol_internal(input, &end, 10, 1);
+    unsigned long long prefix = __wcstoull_internal(malformed, &wend, 10, 1);
+    printf("%s: grouped=%ld@%td malformed=%llu@%td\n",
+           tag, grouped, end - input, prefix, wend - malformed);
 }
 
 int main(void) {
