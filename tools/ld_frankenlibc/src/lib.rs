@@ -13,6 +13,10 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 mod debug_map;
+// Use exactly the same CPU and OS-state checks at startup and in dlopen.
+#[path = "../../../crates/frankenlibc-abi/src/dlfcn_hwcaps.rs"]
+#[allow(dead_code, reason = "ldconfig cache ranking is used by dlopen only")]
+mod hwcaps;
 mod main_image;
 mod tls_handoff;
 mod versions;
@@ -1332,19 +1336,33 @@ impl SearchPath {
         soname: &[u8],
         origin: Option<&[u8]>,
         environment: bool,
-        secure: bool,
+        search: &StartupSearch<'_>,
     ) -> Option<isize> {
         if list.is_empty() {
             return None;
         }
         for dir in list.split(|&c| c == b':' || (environment && c == b';')) {
             if self.expand(dir, origin).is_none()
-                || (secure && !self.bytes[..self.len].starts_with(b"/"))
+                || (search.secure && !self.bytes[..self.len].starts_with(b"/"))
             {
                 continue;
             }
             if self.len != 0 && self.bytes[self.len - 1] != b'/' && self.append(b"/").is_none() {
                 continue;
+            }
+            // Try the best usable variant and then this directory's baseline
+            // before advancing to the next RPATH, environment or RUNPATH entry.
+            let prefix = self.len;
+            for level in search.capabilities.names() {
+                if self.append(b"glibc-hwcaps/").is_some()
+                    && self.append(level.as_bytes()).is_some()
+                    && self.append(b"/").is_some()
+                    && self.append(soname).is_some()
+                    && let Some(fd) = self.open()
+                {
+                    return Some(fd);
+                }
+                self.len = prefix;
             }
             if self.append(soname).is_some()
                 && let Some(fd) = self.open()
@@ -1369,11 +1387,16 @@ unsafe fn open_needed(
     objs: &[LoadedObj],
     paths: &[SearchPath],
     requester: usize,
-    environment: &[u8],
-    secure: bool,
+    search: &StartupSearch<'_>,
     path: &mut SearchPath,
 ) -> Option<isize> {
-    let origin = |index: usize| if secure { None } else { paths[index].origin() };
+    let origin = |index: usize| {
+        if search.secure {
+            None
+        } else {
+            paths[index].origin()
+        }
+    };
     // Expand the dependency itself before deciding whether it needs a search.
     // With a slash the expanded path is authoritative, even when open fails.
     let mut name = SearchPath {
@@ -1383,7 +1406,7 @@ unsafe fn open_needed(
     name.expand(soname, origin(requester))?;
     let name = &name.bytes[..name.len];
     if name.contains(&b'/') {
-        if secure && !name.starts_with(b"/") {
+        if search.secure && !name.starts_with(b"/") {
             return None;
         }
         path.len = 0;
@@ -1400,7 +1423,7 @@ unsafe fn open_needed(
             let obj = &objs[owner];
             if obj.runpath_off == usize::MAX
                 && let Some(list) = obj.dynamic_string(obj.rpath_off)
-                && let Some(fd) = path.search(list, name, origin(owner), false, secure)
+                && let Some(fd) = path.search(list, name, origin(owner), false, search)
             {
                 return Some(fd);
             }
@@ -1410,11 +1433,13 @@ unsafe fn open_needed(
             owner = objs[owner].parent;
         }
     }
-    if !secure && let Some(fd) = path.search(environment, name, origin(0), true, false) {
+    if !search.secure
+        && let Some(fd) = path.search(search.library_path, name, origin(0), true, search)
+    {
         return Some(fd);
     }
     if let Some(list) = runpath
-        && let Some(fd) = path.search(list, name, origin(requester), false, secure)
+        && let Some(fd) = path.search(list, name, origin(requester), false, search)
     {
         return Some(fd);
     }
@@ -1423,7 +1448,7 @@ unsafe fn open_needed(
         name,
         None,
         false,
-        secure,
+        search,
     )
 }
 
@@ -1433,6 +1458,7 @@ struct StartupSearch<'a> {
     library_path: &'a [u8],
     page_size: usize,
     secure: bool,
+    capabilities: hwcaps::Capabilities,
 }
 
 /// Reject ordinary invalid preload inputs before the fatal DSO mapper, then
@@ -1534,15 +1560,7 @@ unsafe fn load_startup_object(
         bytes: [0; MAX_PATH_BUF],
         len: 0,
     };
-    let Some(fd) = open_needed(
-        name,
-        objs,
-        paths,
-        requester,
-        search.library_path,
-        search.secure,
-        &mut path,
-    ) else {
+    let Some(fd) = open_needed(name, objs, paths, requester, search, &mut path) else {
         return Err(b"cannot open shared object");
     };
     let identity = file_identity(fd);
@@ -2517,6 +2535,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         library_path: ld_library_path,
         page_size: at_pagesz,
         secure,
+        capabilities: hwcaps::Capabilities::detect(),
     };
     if objs[0].needed_count != 0 || !ld_preload.is_empty() {
         // The pathname arena is needed only for discovery. A full Linux path

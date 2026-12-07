@@ -83,3 +83,34 @@ app -Wl,--no-as-needed "$work/bundle/a/libonce.so" "$work/bundle/b/libalias.so"
 rm bundle/b/libalias.so
 ln bundle/a/libonce.so bundle/b/libalias.so
 expect 1
+
+if [[ $(uname -m) == x86_64 ]]; then
+    case_name="startup CPU-specific library directories"
+    host=$(readelf -lW /bin/sh | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
+    mkdir -p bundle/first bundle/second
+    dso -Wl,-soname,libcpu.so -DVALUE=41 leaf.c -o bundle/first/libcpu.so
+    dso -Wl,-soname,libcpu.so -DVALUE=51 leaf.c -o bundle/second/libcpu.so
+    for level in 2 3 4; do
+        dir=bundle/second/glibc-hwcaps/x86-64-v$level
+        mkdir -p "$dir"
+        dso -Wl,-soname,libcpu.so -DVALUE=$((50 + level)) leaf.c -o "$dir/libcpu.so"
+    done
+    echo 'extern int leaf(void); int probe(void){return leaf();}' > main.c
+    saved=$interp
+    interp=$host
+    app -Lbundle/second -lcpu -Wl,-rpath,'$ORIGIN/second'
+    best=0
+    (cd elsewhere; env -u LD_LIBRARY_PATH ../bundle/program) || best=$?
+    [[ $best -ge 51 && $best -le 54 ]]
+    interp=$saved
+    app -Lbundle/second -lcpu -Wl,-rpath,'$ORIGIN/second'
+    expect "$best"
+    expect 41 'LD_LIBRARY_PATH=$ORIGIN/first:$ORIGIN/second'
+    # A bare SONAME can exist only in its CPU subdirectory at runtime.
+    mv bundle/second/libcpu.so bundle/libcpu-link-only.so
+    if (( best > 51 )); then expect "$best"; else expect 127; fi
+    # An explicit pathname names that exact file, bypassing all variants.
+    dso -Wl,-soname,'$ORIGIN/second/libcpu.so' -DVALUE=61 leaf.c -o bundle/second/libcpu.so
+    app bundle/second/libcpu.so
+    expect 61
+fi

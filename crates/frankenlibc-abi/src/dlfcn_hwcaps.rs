@@ -6,8 +6,6 @@
 //! No host-loader resolution, environment lookup, or optional-ISA instruction
 //! is needed to classify a capability. This is not a GLIBC_TUNABLES parser.
 
-use std::sync::OnceLock;
-
 #[cfg(any(target_arch = "x86_64", test))]
 const V2_ECX: u32 = (1 << 0) | (1 << 9) | (1 << 13) | (1 << 19) | (1 << 20) | (1 << 23);
 #[cfg(any(target_arch = "x86_64", test))]
@@ -55,8 +53,9 @@ impl Capabilities {
     }
 
     pub(crate) fn detect() -> Self {
-        static CAPABILITIES: OnceLock<Capabilities> = OnceLock::new();
-        *CAPABILITIES.get_or_init(detect)
+        // Each loader stores this snapshot in its process search state. Keep
+        // the classifier usable before libc, allocator, and TLS initialization.
+        detect()
     }
 
     /// Highest priority first; the baseline directory is appended by callers.
