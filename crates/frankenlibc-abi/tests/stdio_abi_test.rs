@@ -4770,6 +4770,10 @@ fn io_seekoff_resets_position() {
         assert_eq!(_IO_seekoff(f, -31, libc::SEEK_END, 0), 1);
         assert_eq!(_IO_file_seekoff(f, 0, libc::SEEK_SET, 0), 1);
         assert_eq!(_IO_seekpos(f, 57, 0), 1);
+        let jumps = &frankenlibc_abi::io_internal_abi::NATIVE_IO_JUMP_T;
+        assert_eq!((jumps.__seekoff)(f, -31, libc::SEEK_END, 0), 1);
+        assert_eq!((jumps.__seekpos)(f, 57, 0), 1);
+        assert_eq!(_IO_file_seek(f, 0, libc::SEEK_CUR), 0);
         assert_eq!(libc::lseek(fileno(f), 0, libc::SEEK_CUR), 0);
         assert_eq!(_IO_seekoff(f, 0, -1, 0), -1);
 
@@ -4777,7 +4781,11 @@ fn io_seekoff_resets_position() {
         assert_eq!(fgetc(f), b's' as c_int);
         assert_eq!(fgetc(f), libc::EOF);
         assert_eq!(_IO_seekoff(f, 0, libc::SEEK_SET, 0), 1);
+        assert_eq!(_IO_file_seek(f, 0, libc::SEEK_SET), 0);
         assert_ne!(feof(f), 0);
+        assert_eq!(ungetc(b'X' as c_int, f), b'X' as c_int);
+        assert_eq!((jumps.__seek)(f, 1, libc::SEEK_SET), 1);
+        assert_eq!(fgetc(f), b'X' as c_int);
     }
 
     unsafe { fclose(f) };

@@ -3381,25 +3381,9 @@ unsafe extern "C" fn trampoline_xsgetn(fp: *mut c_void, buf: *mut c_void, n: usi
     unsafe { stdio_abi::fread(buf, 1, n, fp) }
 }
 
-/// Trampoline for `__seekoff`: seek relative to whence.
-unsafe extern "C" fn trampoline_seekoff(
-    fp: *mut c_void,
-    offset: i64,
-    dir: c_int,
-    _mode: c_int,
-) -> i64 {
-    if unsafe { stdio_abi::fseeko(fp, offset, dir) } != 0 {
-        return -1;
-    }
-    unsafe { stdio_abi::ftello(fp) }
-}
-
-/// Trampoline for `__seekpos`: seek to absolute position.
-unsafe extern "C" fn trampoline_seekpos(fp: *mut c_void, pos: i64, _mode: c_int) -> i64 {
-    if unsafe { stdio_abi::fseeko(fp, pos, libc::SEEK_SET) } != 0 {
-        return -1;
-    }
-    unsafe { stdio_abi::ftello(fp) }
+/// The narrow file vtable shares the same positioning and query rules as seekoff.
+unsafe extern "C" fn trampoline_seekpos(fp: *mut c_void, pos: i64, mode: c_int) -> i64 {
+    unsafe { _IO_file_seekoff(fp, pos, libc::SEEK_SET, mode) }
 }
 
 /// Trampoline for `__setbuf`: set stream buffer.
@@ -3468,18 +3452,6 @@ unsafe extern "C" fn trampoline_write(fp: *mut c_void, buf: *const c_void, n: is
     }
     // Use the raw-syscall-backed unistd helper, not buffered stdio.
     unsafe { crate::unistd_abi::sys_write_fd(fd, buf, len) }
-}
-
-/// Trampoline for `__seek`: low-level lseek on fd.
-///
-/// This is a low-level vtable method. Use raw lseek syscall directly.
-unsafe extern "C" fn trampoline_seek(fp: *mut c_void, offset: i64, dir: c_int) -> i64 {
-    let fd = unsafe { stdio_abi::fileno(fp) };
-    if fd < 0 {
-        return -1;
-    }
-    // Route through the raw-syscall-backed lseek implementation.
-    unsafe { crate::unistd_abi::lseek(fd, offset, dir) }
 }
 
 /// Trampoline for `__close`: close underlying fd.
@@ -3594,14 +3566,14 @@ pub static NATIVE_IO_JUMP_T: _IO_jump_t = _IO_jump_t {
     __pbackfail: trampoline_pbackfail,
     __xsputn: trampoline_xsputn,
     __xsgetn: trampoline_xsgetn,
-    __seekoff: trampoline_seekoff,
+    __seekoff: _IO_file_seekoff,
     __seekpos: trampoline_seekpos,
     __setbuf: trampoline_setbuf,
     __sync: trampoline_sync,
     __doallocate: trampoline_doallocate,
     __read: trampoline_read,
     __write: trampoline_write,
-    __seek: trampoline_seek,
+    __seek: _IO_file_seek,
     __close: trampoline_close,
     __stat: trampoline_stat,
     __showmanyc: trampoline_showmanyc,
@@ -3904,14 +3876,14 @@ pub static mut _IO_file_jumps: _IO_jump_t = _IO_jump_t {
     __pbackfail: trampoline_pbackfail,
     __xsputn: trampoline_xsputn,
     __xsgetn: trampoline_xsgetn,
-    __seekoff: trampoline_seekoff,
+    __seekoff: _IO_file_seekoff,
     __seekpos: trampoline_seekpos,
     __setbuf: trampoline_setbuf,
     __sync: trampoline_sync,
     __doallocate: trampoline_doallocate,
     __read: trampoline_read,
     __write: trampoline_write,
-    __seek: trampoline_seek,
+    __seek: _IO_file_seek,
     __close: trampoline_close,
     __stat: trampoline_stat,
     __showmanyc: trampoline_showmanyc,
@@ -3939,7 +3911,7 @@ pub static mut _IO_wfile_jumps: _IO_jump_t = _IO_jump_t {
     __doallocate: trampoline_wdoallocate,
     __read: trampoline_read,
     __write: trampoline_write,
-    __seek: trampoline_seek,
+    __seek: _IO_file_seek,
     __close: trampoline_close,
     __stat: trampoline_stat,
     __showmanyc: trampoline_showmanyc,
@@ -4523,10 +4495,11 @@ pub unsafe extern "C" fn _IO_file_read(fp: *mut c_void, buf: *mut c_void, n: isi
 /// `_IO_file_seek` — seek on underlying fd.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _IO_file_seek(fp: *mut c_void, offset: i64, dir: c_int) -> i64 {
-    if unsafe { stdio_abi::fseeko(fp, offset, dir) } != 0 {
+    let fd = unsafe { stdio_abi::fileno(fp) };
+    if fd < 0 {
         return -1;
     }
-    unsafe { stdio_abi::ftello(fp) }
+    unsafe { crate::unistd_abi::lseek(fd, offset, dir) }
 }
 
 /// `_IO_file_seekoff` — seek with mode flags.
