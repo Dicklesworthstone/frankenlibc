@@ -2668,7 +2668,7 @@ pub unsafe extern "C" fn _obstack_free(h: *mut c_void, obj: *mut c_void) {
         while !chunk.is_null() {
             let chunk_start = (chunk as *mut u8).add(OBSTACK_CHUNK_OVERHEAD);
             let chunk_end = (*chunk).limit;
-            if !obj.is_null() && obj >= chunk_start && obj < chunk_end {
+            if !obj.is_null() && obj >= chunk_start && obj <= chunk_end {
                 // obj is in this chunk — stop here
                 (*h).object_base = obj;
                 (*h).next_free = obj;
