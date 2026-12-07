@@ -451,6 +451,12 @@ pub unsafe fn __frankenlibc_startup_phase0_value_enabled_for_tests(ptr: *const c
 }
 
 pub(crate) fn startup_env_var_equals_one(key_eq: &[u8]) -> bool {
+    // These variables select runtime backends, not application data. The
+    // kernel's startup-security decision must precede even the raw scan:
+    // current credentials may already have changed since a privileged exec.
+    if !crate::stdlib_abi::secure_environment_allowed() {
+        return false;
+    }
     // Read process environment directly from `environ` to avoid calling any
     // interposed ABI symbol or allocating on the heap during startup.
     let mut envp = unsafe { environ };

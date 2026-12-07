@@ -302,3 +302,115 @@ Boundary probes that GNU handles safely serve as differential fixtures.
 Extreme offset-addition overflow crashes the observed GNU provider, so it is
 covered as an explicit FrankenLibc safety assertion in isolation, rather than
 being accepted as reference behavior.
+
+## 14. Word Expansion Environment Assignments
+
+`${NAME=word}` assigns when `NAME` is absent; `${NAME:=word}` assigns when it
+is absent or empty. The selected operand expands recursively to raw bytes and
+is published to the live native environment before its value is returned for
+field splitting. An existing value that satisfies the operator skips operand
+evaluation, including nested assignments and commands. A leading unquoted
+tilde in an assignment operand uses the current home lookup; quoting and
+backslash treatment follow the operand context rather than ordinary top-level
+tokenization. GNU probes show dollar expansions inside either quote kind,
+literal backticks, and preserved backslash-plus-byte pairs in these operands.
+Quoted literal `*` and `?` retain their protective backslashes in the stored
+value; metacharacters supplied by nested expansion are not escaped this way.
+
+GNU probes confirm immediate visibility to later parameter, home, and command
+expansion and to subsequent `wordexp` calls. Completed assignments persist
+through a later parse, arithmetic, or prohibited-command failure. Completed
+inner assignments likewise survive failure of an outer operand, but the
+failing outer assignment is not published. `WRDE_UNDEF` rejects an absent
+target before evaluating its operand. The current call retains its original
+IFS snapshot even if it assigns a new IFS value. Failed environment
+publication returns `WRDE_NOSPACE`. No environment lock may be held while
+executing recursive expansion or command substitution.
+
+## 15. Process-Wide Account Enumeration
+
+Passwd, group, shadow, and gshadow enumeration each own a process-wide cursor
+and an NSS source-policy snapshot. `set*ent`, `get*ent`, and `end*ent` calls
+from different threads reset, advance, and end the same traversal. Reentrant
+caller buffers and per-thread nonreentrant result storage remain independent.
+Native files-provider cursors obey the same ownership rule; keyed lookups
+retain their caches and do not rewind enumeration.
+
+An `ERANGE` retry retains the pending record and source transitions preserve
+the existing GNU status-action rules. Provider callbacks execute without the
+enumeration-state mutex held. Same-database recursion fails with `EDEADLK`.
+Nested calls into an idle different database remain admissible; a caller
+already holding an account traversal must not wait for another occupied
+traversal, because mutually nested providers would deadlock. Independent
+callers wait for the active call. Ownership checks must not introduce a
+cross-database mutex acquisition cycle.
+
+Independent GNU cross-thread observations compare shared cursors, concurrent
+readers, fresh-thread handoff, short-buffer retry, reset, and end operations.
+Quiescent fork preserves the cursor independently in parent and child. The
+new traversal and native files mutexes are stabilized around fork, and an
+outer lease belonging to a vanished thread is released in the child. The
+configuration, module-cache, and owned compat state follow the additional
+fork contract below. Arbitrary NSS calls following a multithreaded `_Fork`
+remain outside this ordinary-fork contract.
+
+## 16. Secure Startup and Runtime Configuration
+
+Internal runtime configuration from the process environment is admissible
+only when startup evidence contains `AT_SECURE=0`. Nonzero or unavailable
+evidence keeps the compiled behavior for absent environment controls; current
+credentials do not override the kernel's startup decision. Public application
+environment access retains its normal contract.
+
+Admission precedes environment-string reads and cached unwind-diagnostic
+configuration. Denied unwind tracing and JSONL output must neither print nor
+create or append files, including when a diagnostic cache was previously
+populated. Startup delegation, thread backend, runtime mode, runtime math,
+and runtime log controls use their ordinary defaults when admission fails.
+The security check preserves errno, avoids allocation and host-symbol
+initialization, and must not wait on an auxiliary-vector initializer that
+could be reentered by the check itself. Component tests with synthetic
+startup evidence do not qualify execution of an actual privileged binary.
+
+## 17. Stack-Safe Gettext Plural Expressions
+
+Plural expressions retain C-like operator precedence, left-associative binary
+operators, unsigned arithmetic, and lazy `&&`, `||`, and `?:` evaluation, as
+described by the GNU gettext plural-forms contract. Missing or malformed rules
+retain the established default and out-of-range results select form zero.
+
+The syntactic nesting bound must also protect evaluation and destruction.
+A flat chain of valid binary operators can be arbitrarily longer than its
+parenthesis depth, so it must not create a recursively owned expression tree
+or consume one native stack frame per operator. Compile the rule into flat
+instructions with explicit branch targets, and evaluate it iteratively with
+storage bounded by its computed operand-stack requirement. Normal short
+rules use inline operand storage. Parsing failure, cloning, and destruction
+must likewise remain independent of flat-chain length on the native stack.
+Regression cases separately exercise evaluation, destruction, and malformed
+suffix cleanup on a small-stack worker; ordinary rule semantics are compared
+with independent GNU catalog lookups where the reference executes safely.
+
+## 18. NSS State Across Ordinary Fork
+
+Ordinary `fork`, `daemon`, and `forkpty` must stabilize NSS configuration and
+module-cache publication together with account and owned compat traversal
+state. Acquire the complete lock set after loader preparation and before
+environment/allocator preparation, retrying partial acquisition without
+holding a subset while waiting. Module loading, symbol lookup, and provider
+callbacks must execute outside these NSS mutexes.
+
+The child retains complete published cursors and the active compat leases of
+the calling thread. Their owner markers are retagged to the child's actual
+thread ID. Active markers and lease ownership from vanished threads must not
+cause permanent waits or false recursion errors. A vanished thread's leased
+cursor was moved out before the fork; clearing its empty slot must not run
+that thread's interrupted provider destructor. Surviving active guards remove
+their marker using the current thread ID when dropped after the fork.
+
+Preparation and child repair do not wait for foreign callbacks to finish.
+Child repair performs no allocation or foreign callback. Regression controls
+must distinguish inherited mutex locking, vanished-lease recovery, and a
+provider that forks while keeping its own lease alive. This contract covers
+owned NSS state around ordinary fork; it does not make arbitrary third-party
+provider internals, signal-handler fork, or post-`_Fork` NSS calls safe.

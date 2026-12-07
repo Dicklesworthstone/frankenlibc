@@ -355,6 +355,8 @@ pub enum ScanDirective {
 #[derive(Debug, Clone)]
 pub struct ScanSpec {
     pub suppress: bool,
+    /// Accept LC_NUMERIC thousands separators in decimal input.
+    pub group: bool,
     pub width: Option<usize>,
     /// One-based POSIX destination index (`%2$s`) for narrow or wide input.
     /// Fits the existing padding; POSIX destination limits are below u32::MAX.
@@ -679,6 +681,7 @@ where
             // Parse conversion specifier.
             let mut spec = ScanSpec {
                 suppress: false,
+                group: false,
                 width: None,
                 argument_index: None,
                 length: LengthMod::None,
@@ -712,9 +715,10 @@ where
                 }
             }
 
-            // Assignment suppression.
-            if i < fmt.len() && fmt[i] == b'*' {
-                spec.suppress = true;
+            // GNU accepts suppression and thousands grouping in either order.
+            while let Some(&flag @ (b'*' | b'\'')) = fmt.get(i) {
+                spec.suppress |= flag == b'*';
+                spec.group |= flag == b'\'';
                 i += 1;
             }
 
@@ -1232,6 +1236,7 @@ fn default_float_spec() -> &'static ScanSpec {
     SPEC.get_or_init(|| {
         let mut spec = ScanSpec {
             suppress: false,
+            group: false,
             width: None,
             argument_index: None,
             length: LengthMod::L,
@@ -1258,6 +1263,7 @@ fn default_float32_spec() -> &'static ScanSpec {
     SPEC.get_or_init(|| {
         let mut spec = ScanSpec {
             suppress: false,
+            group: false,
             width: None,
             argument_index: None,
             length: LengthMod::None,
@@ -1459,6 +1465,9 @@ pub struct WideScanSession<'a> {
     consumed: usize,
     radix: u32,
     narrow_radix: Option<&'a [u8]>,
+    separator: &'a [u8],
+    wide_separator: u32,
+    grouping: &'a [u8],
     phase: WideScanPhase,
     lookahead: Option<u32>,
     replay: std::collections::VecDeque<u32>,
@@ -1481,6 +1490,9 @@ impl<'a> WideScanSession<'a> {
             consumed: 0,
             radix,
             narrow_radix: None,
+            separator: &[],
+            wide_separator: 0,
+            grouping: &[],
             phase: WideScanPhase::Directive,
             lookahead: None,
             replay: std::collections::VecDeque::new(),
@@ -1508,6 +1520,17 @@ impl<'a> WideScanSession<'a> {
             narrow_radix: Some(radix),
             ..Self::new(directives, u32::from(radix[0]))
         }
+    }
+
+    /// Set thousands grouping from the same LC_NUMERIC snapshot as the radix.
+    #[must_use]
+    pub fn with_grouping(mut self, separator: &'a [u8], wide: u32, rule: &'a [u8]) -> Self {
+        if matches!(rule.first(), Some(1..=126)) {
+            self.separator = separator;
+            self.wide_separator = wide;
+            self.grouping = rule;
+        }
+        self
     }
 
     /// An incomplete or invalid external character stopped a narrow `%l`
@@ -1666,7 +1689,37 @@ impl<'a> WideScanSession<'a> {
     where
         F: FnMut(&ScanSpec, WideScanEvent, WideScanContext) -> Result<(), WideScanWriteError>,
     {
-        let token = number.bytes.as_slice();
+        let spelling = number.bytes.as_slice();
+        let grouped;
+        let token = if number.has_separator {
+            // A malformed group can end the numerical value before the
+            // lexical input item ends. Keep the two lengths independent.
+            let sign = usize::from(matches!(spelling.first(), Some(b'+' | b'-')));
+            let size = spelling[sign..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit() || **b == b',')
+                .count();
+            let integer = &spelling[sign..sign + size];
+            let units = self.narrow_radix.map_or(1, |_| self.separator.len());
+            let valid = if matches!(number.kind, ScanOperationKind::Int(_)) {
+                crate::locale::grouping::grouped_integer_prefix(integer, self.grouping, units)
+            } else {
+                crate::locale::grouping::grouped_float_prefix(integer, self.grouping, units)
+            };
+            let end = if valid == size {
+                spelling.len()
+            } else {
+                sign + valid
+            };
+            grouped = spelling[..end]
+                .iter()
+                .copied()
+                .filter(|&b| b != b',')
+                .collect::<Vec<_>>();
+            grouped.as_slice()
+        } else {
+            spelling
+        };
         let result = match number.kind {
             ScanOperationKind::Int(kind) => kind.scan(token, 0, spec),
             ScanOperationKind::Float => scan_float_c_radix(token, 0, spec),
@@ -1676,11 +1729,26 @@ impl<'a> WideScanSession<'a> {
         // A consumed sign or radix without digits is a matching failure, but
         // still belongs to the input item. Only a parser which supplies an
         // explicit shorter end position may return those bytes to the stream.
-        let (value, end) = result.unwrap_or((None, token.len()));
+        let (value, parsed) = result.unwrap_or((None, token.len()));
+        let end = if number.has_separator {
+            spelling.len()
+        } else {
+            parsed
+        };
+        // Integer fields restore an incomplete separator. Floating fields
+        // consume it like an incomplete multibyte radix.
+        let rewind = if matches!(number.kind, ScanOperationKind::Int(_)) {
+            number.separator_prefix
+        } else {
+            0
+        };
+        for &byte in self.separator[..rewind].iter().rev() {
+            self.replay.push_front(u32::from(byte));
+        }
         // Only the numerical parser can rewind a speculative spelling, such
         // as the optional suffix of infinity. Restore scalar radix characters,
         // not their normalized one-byte representation, before existing lookahead.
-        for (index, &byte) in token[end..].iter().enumerate().rev() {
+        for (index, &byte) in spelling[end..].iter().enumerate().rev() {
             if number.radix_at == Some(end + index)
                 && let Some(radix) = self.narrow_radix
             {
@@ -1696,7 +1764,11 @@ impl<'a> WideScanSession<'a> {
                 self.replay.push_front(character);
             }
         }
-        let source_end = number.source_units(end);
+        let source_end = if number.has_separator || number.separator_prefix != 0 {
+            number.input_len - rewind
+        } else {
+            number.source_units(end)
+        };
         self.consumed -= number.input_len - source_end;
         let Some(value) = value else {
             let exhausted = number.input_len == 0
@@ -1954,7 +2026,8 @@ impl<'a> WideScanSession<'a> {
                     if number.complete()
                         || (at_width
                             && number.kind == ScanOperationKind::Float
-                            && number.radix_prefix == 0)
+                            && number.radix_prefix == 0
+                            && number.separator_prefix == 0)
                     {
                         if let Some(result) = self.end_number(spec, number, writer) {
                             return result;
@@ -1967,10 +2040,19 @@ impl<'a> WideScanSession<'a> {
                             return self.need_input(WideScanReadPurpose::Conversion);
                         }
                         Some(WideScanInput::Character(character))
-                            if (!at_width || number.radix_prefix != 0)
+                            if (!at_width
+                                || number.radix_prefix != 0
+                                || number.separator_prefix != 0)
                                 && match self.narrow_radix {
-                                    Some(radix) => number.accept_narrow(character, spec, radix),
-                                    None => number.accept(character, spec, self.radix),
+                                    Some(radix) => {
+                                        number.accept_narrow(character, spec, radix, self.separator)
+                                    }
+                                    None => number.accept(
+                                        character,
+                                        spec,
+                                        self.radix,
+                                        self.wide_separator,
+                                    ),
                                 } =>
                         {
                             self.consume();
@@ -2027,6 +2109,8 @@ struct WideScanNumber {
     radix_at: Option<usize>,
     radix_len: usize,
     radix_prefix: usize,
+    separator_prefix: usize,
+    has_separator: bool,
 }
 
 impl WideScanNumber {
@@ -2039,6 +2123,8 @@ impl WideScanNumber {
             radix_at: None,
             radix_len: 1,
             radix_prefix: 0,
+            separator_prefix: 0,
+            has_separator: false,
         }
     }
 
@@ -2066,7 +2152,59 @@ impl WideScanNumber {
             + self.radix_prefix
     }
 
-    fn accept_narrow(&mut self, character: u32, spec: &ScanSpec, radix: &[u8]) -> bool {
+    fn separator_position(&self, spec: &ScanSpec) -> bool {
+        if !spec.group {
+            return false;
+        }
+        match self.state {
+            WideNumberState::Start => {
+                matches!(spec.conversion, b'd' | b'u' | b'i')
+                    || self.kind == ScanOperationKind::Float
+            }
+            WideNumberState::IntegerDigits(10)
+            | WideNumberState::FloatZero
+            | WideNumberState::Mantissa {
+                hex: false,
+                dot: false,
+                ..
+            } => true,
+            _ => false,
+        }
+    }
+
+    fn push_separator(&mut self) {
+        self.state = if self.kind == ScanOperationKind::Float {
+            WideNumberState::Mantissa {
+                hex: false,
+                dot: false,
+                digits: true,
+            }
+        } else {
+            WideNumberState::IntegerDigits(10)
+        };
+        self.bytes.push(b',');
+        self.has_separator = true;
+    }
+
+    fn accept_narrow(
+        &mut self,
+        character: u32,
+        spec: &ScanSpec,
+        radix: &[u8],
+        separator: &[u8],
+    ) -> bool {
+        if self.separator_prefix != 0 {
+            if character != u32::from(separator[self.separator_prefix]) {
+                return false;
+            }
+            self.input_len += 1;
+            self.separator_prefix += 1;
+            if self.separator_prefix == separator.len() {
+                self.separator_prefix = 0;
+                self.push_separator();
+            }
+            return true;
+        }
         if self.radix_prefix != 0 {
             if character != u32::from(radix[self.radix_prefix]) {
                 return false;
@@ -2089,10 +2227,28 @@ impl WideScanNumber {
             self.radix_prefix = 1;
             return true;
         }
-        self.accept(character, spec, u32::from(radix[0]))
+        if separator.len() > 1
+            && character == u32::from(separator[0])
+            && self.separator_position(spec)
+        {
+            self.input_len += 1;
+            self.separator_prefix = 1;
+            return true;
+        }
+        self.accept(
+            character,
+            spec,
+            u32::from(radix[0]),
+            separator.first().copied().map_or(0, u32::from),
+        )
     }
 
-    fn accept(&mut self, character: u32, spec: &ScanSpec, radix: u32) -> bool {
+    fn accept(&mut self, character: u32, spec: &ScanSpec, radix: u32, separator: u32) -> bool {
+        if separator != 0 && character == separator && self.separator_position(spec) {
+            self.push_separator();
+            self.input_len += 1;
+            return true;
+        }
         let radix_position = self.radix_position();
         let byte = if radix_position && character == radix {
             b'.'

@@ -5642,6 +5642,7 @@ pub unsafe extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
     let atfork = crate::pthread_abi::run_atfork_prepare();
     // Loader callbacks can acquire the remaining runtime locks.
     let loader_guard = crate::dlfcn_abi::native_fork_prepare();
+    let account_guard = crate::nss_module::account_fork_prepare();
     // Stdio before the arena shards: normal code takes stdio locks and then
     // allocates, and in hardened mode the registry's first use allocates.
     let stdio_guard = crate::stdio_abi::stdio_fork_prepare();
@@ -5654,6 +5655,7 @@ pub unsafe extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
             None => {
                 drop(_environ_guard);
                 stdio_guard.release_in_parent();
+                account_guard.release_in_parent();
                 loader_guard.release_in_parent();
                 crate::pthread_abi::run_atfork_parent(&atfork);
                 unsafe { set_abi_errno(libc::EAGAIN) };
@@ -5677,6 +5679,7 @@ pub unsafe extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
             drop(_pipeline_guard);
             drop(_environ_guard);
             stdio_guard.release_in_parent();
+            account_guard.release_in_parent();
             loader_guard.release_in_parent();
             crate::pthread_abi::run_atfork_parent(&atfork);
             unsafe { set_abi_errno(error) };
@@ -5705,6 +5708,7 @@ pub unsafe extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
             drop(_pipeline_guard);
             drop(_environ_guard);
             stdio_guard.release_in_parent();
+            account_guard.release_in_parent();
             loader_guard.release_in_parent();
             drop(signal_guard);
             crate::pthread_abi::run_atfork_parent(&atfork);
@@ -5729,9 +5733,11 @@ pub unsafe extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
     // After the arena guard is gone: the child side allocates.
     if pid == 0 {
         stdio_guard.release_in_child();
+        account_guard.release_in_child();
         loader_guard.release_in_child();
     } else {
         stdio_guard.release_in_parent();
+        account_guard.release_in_parent();
         loader_guard.release_in_parent();
     }
 
@@ -9001,6 +9007,64 @@ fn wordexp_home_dir(user: &[u8]) -> Option<Vec<u8>> {
     entry.map(|entry| entry.pw_dir)
 }
 
+/// Copy from the same native environment that parameter assignments mutate.
+/// Keep its table stable only for this read, never across operand expansion or
+/// command execution. Values stay as bytes, including non-UTF-8 environment data.
+fn wordexp_lookup_environment(name: &str) -> Option<Vec<u8>> {
+    crate::stdlib_abi::with_environ_locked(|environment| {
+        if environment.is_null() {
+            return None;
+        }
+        let mut cursor = environment;
+        loop {
+            // SAFETY: the environment lock protects the NUL-terminated pointer
+            // array. Each non-NULL entry is a live NUL-terminated environment
+            // string; copy its value before releasing the lock.
+            let entry = unsafe { *cursor };
+            if entry.is_null() {
+                return None;
+            }
+            let bytes = unsafe { CStr::from_ptr(entry) }.to_bytes();
+            if let Some(value) = bytes
+                .strip_prefix(name.as_bytes())
+                .and_then(|tail| tail.strip_prefix(b"="))
+            {
+                return Some(value.to_vec());
+            }
+            cursor = unsafe { cursor.add(1) };
+        }
+    })
+}
+
+/// Publish a parameter assignment through the native setter, including its
+/// ownership, environment-alias publication, and lookup-cache invalidation.
+fn wordexp_assign_environment(name: &str, value: &[u8]) -> Result<(), WordexpFailure> {
+    let terminated = |bytes: &[u8]| {
+        if bytes.contains(&0) {
+            return Err(WordexpFailure::Syntax);
+        }
+        let capacity = bytes.len().checked_add(1).ok_or(WordexpFailure::NoSpace)?;
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(capacity)
+            .map_err(|_| WordexpFailure::NoSpace)?;
+        buffer.extend_from_slice(bytes);
+        buffer.push(0);
+        Ok(buffer)
+    };
+    let name = terminated(name.as_bytes())?;
+    let value = terminated(value)?;
+    // SAFETY: both buffers are owned, NUL-terminated and remain live during
+    // setenv, which copies the value before returning. The engine has already
+    // decided whether the assignment applies; nested operands may have changed
+    // the same variable, so this publication must overwrite that prior value.
+    if unsafe { crate::stdlib_abi::setenv(name.as_ptr().cast(), value.as_ptr().cast(), 1) } == 0 {
+        Ok(())
+    } else {
+        Err(WordexpFailure::NoSpace)
+    }
+}
+
 /// Pathname expansion of one field through fl's glob: the sorted matches, or
 /// `None` when nothing matches (the field is then kept as written).
 fn wordexp_glob(pattern: &[u8]) -> Option<Vec<CString>> {
@@ -9055,17 +9119,10 @@ pub unsafe extern "C" fn wordexp(
         return WRDE_SYNTAX;
     };
 
-    let ifs = std::env::var_os("IFS")
-        .map(|v| {
-            use std::os::unix::ffi::OsStrExt;
-            v.as_bytes().to_vec()
-        })
-        .unwrap_or_else(|| b" \t\n".to_vec());
+    // GNU snapshots IFS before expansion, even if an operand assigns IFS.
+    let ifs = wordexp_lookup_environment("IFS").unwrap_or_else(|| b" \t\n".to_vec());
     let positional = wordexp_positional_parameters();
-    let lookup = |name: &str| {
-        use std::os::unix::ffi::OsStrExt;
-        std::env::var_os(name).map(|value| value.as_bytes().to_vec())
-    };
+    let mut assign = wordexp_assign_environment;
     let mut run = |body: &[u8]| wordexp_run_command(body, flags);
     let mut diagnostic = |message: &[u8]| {
         use std::io::Write;
@@ -9074,7 +9131,8 @@ pub unsafe extern "C" fn wordexp(
         let _ = stderr.write_all(b"\n");
     };
     let mut ctx = WordexpByteContext {
-        lookup_env: &lookup,
+        lookup_env: &wordexp_lookup_environment,
+        assign_env: &mut assign,
         home_dir: &wordexp_home_dir,
         run_command: &mut run,
         positional: &positional,
@@ -9654,6 +9712,7 @@ pub unsafe extern "C" fn forkpty(
     let atfork = crate::pthread_abi::run_atfork_prepare();
     // Match fork/daemon: loader, stdio, environment, pipeline, allocator.
     let loader_guard = crate::dlfcn_abi::native_fork_prepare();
+    let account_guard = crate::nss_module::account_fork_prepare();
     // Stdio before the arena shards: normal code takes stdio locks and then
     // allocates, and in hardened mode the registry's first use allocates.
     let stdio_guard = crate::stdio_abi::stdio_fork_prepare();
@@ -9669,6 +9728,7 @@ pub unsafe extern "C" fn forkpty(
             None => {
                 drop(_environ_guard);
                 stdio_guard.release_in_parent();
+                account_guard.release_in_parent();
                 loader_guard.release_in_parent();
                 crate::pthread_abi::run_atfork_parent(&atfork);
                 let _ = syscall::sys_close(master);
@@ -9694,6 +9754,7 @@ pub unsafe extern "C" fn forkpty(
             drop(_pipeline_guard);
             drop(_environ_guard);
             stdio_guard.release_in_parent();
+            account_guard.release_in_parent();
             loader_guard.release_in_parent();
             crate::pthread_abi::run_atfork_parent(&atfork);
             let _ = syscall::sys_close(master);
@@ -9724,6 +9785,7 @@ pub unsafe extern "C" fn forkpty(
             drop(_pipeline_guard);
             drop(_environ_guard);
             stdio_guard.release_in_parent();
+            account_guard.release_in_parent();
             loader_guard.release_in_parent();
             let _ = syscall::sys_close(master);
             let _ = syscall::sys_close(slave);
@@ -9750,9 +9812,11 @@ pub unsafe extern "C" fn forkpty(
     // After the arena guard is gone: the child side allocates.
     if pid == 0 {
         stdio_guard.release_in_child();
+        account_guard.release_in_child();
         loader_guard.release_in_child();
     } else {
         stdio_guard.release_in_parent();
+        account_guard.release_in_parent();
         loader_guard.release_in_parent();
     }
 
@@ -12741,10 +12805,10 @@ unsafe fn nss_identity_lookup<T>(
 /// The hosts-file `multi` switch defaults to off; its documented environment
 /// override takes precedence over host.conf. Read it alongside the file source
 /// so a native provider does not depend on a host libc's private resolver state.
-fn nss_files_hosts_multi() -> bool {
+pub(crate) fn nss_files_hosts_multi() -> bool {
     use std::os::unix::ffi::OsStrExt;
 
-    let boolean = |value: &[u8]| {
+    fn boolean(value: &[u8]) -> Option<bool> {
         if value.eq_ignore_ascii_case(b"on") {
             Some(true)
         } else if value.eq_ignore_ascii_case(b"off") {
@@ -12752,31 +12816,41 @@ fn nss_files_hosts_multi() -> bool {
         } else {
             None
         }
-    };
-    let mut multi = false;
-    let path = crate::stdlib_abi::secure_var_os("RESOLV_HOST_CONF")
-        .unwrap_or_else(|| std::ffi::OsString::from("/etc/host.conf"));
-    if let Ok(content) = std::fs::read(path) {
-        for line in content.split(|&byte| byte == b'\n') {
-            let line = line.split(|&byte| byte == b'#').next().unwrap_or_default();
-            let mut fields = line
-                .split(|byte| byte.is_ascii_whitespace())
-                .filter(|field| !field.is_empty());
-            if fields
-                .next()
-                .is_some_and(|field| field.eq_ignore_ascii_case(b"multi"))
-                && let Some(value) = fields.next().and_then(boolean)
-            {
-                multi = value;
+    }
+
+    fn from_file(path: &std::path::Path) -> bool {
+        let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+        let content = std::fs::read(path);
+        unsafe { set_abi_errno(saved_errno) };
+        let mut multi = false;
+        if let Ok(content) = content {
+            for line in content.split(|&byte| byte == b'\n') {
+                let line = line.split(|&byte| byte == b'#').next().unwrap_or_default();
+                let mut fields = line
+                    .split(|byte| byte.is_ascii_whitespace())
+                    .filter(|field| !field.is_empty());
+                if fields
+                    .next()
+                    .is_some_and(|field| field.eq_ignore_ascii_case(b"multi"))
+                    && let Some(value) = fields.next().and_then(boolean)
+                {
+                    multi = value;
+                }
             }
         }
+        multi
     }
+
     if let Some(value) = crate::stdlib_abi::secure_var_os("RESOLV_MULTI")
         && let Some(value) = boolean(value.as_os_str().as_bytes())
     {
-        multi = value;
+        return value;
     }
-    multi
+    if let Some(path) = crate::stdlib_abi::secure_var_os("RESOLV_HOST_CONF") {
+        return from_file(std::path::Path::new(&path));
+    }
+    static DEFAULT_MULTI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEFAULT_MULTI.get_or_init(|| from_file(std::path::Path::new("/etc/host.conf")))
 }
 
 /// Pack the complete files-source answer without projecting it through the
@@ -32549,7 +32623,7 @@ pub unsafe extern "C" fn semtimedop(
 ///
 /// Restored 2026-09-19 (bd-muijos): originally landed in `0ad88f4c8` (2026-07-11) and silently
 /// deleted by `e634aff2a` (see bd-stale-win-silent-revert-audit-xezk5d).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(feature = "standalone")))]
 #[inline]
 fn rseq_cpu_id() -> Option<c_int> {
     use std::sync::LazyLock;
@@ -32579,7 +32653,9 @@ fn rseq_cpu_id() -> Option<c_int> {
     (cpu >= 0).then_some(cpu)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+// Standalone workers own a different TCB layout. A host loader in the
+// process may publish an rseq offset that belongs only to its own TCBs.
+#[cfg(any(not(target_arch = "x86_64"), feature = "standalone"))]
 #[inline]
 fn rseq_cpu_id() -> Option<c_int> {
     None

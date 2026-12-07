@@ -1130,6 +1130,7 @@ struct ThreadStartArgs {
     affinity_len: usize,
     scheduling: Option<(i32, i32)>,
     signal_mask: u64,
+    rseq: Option<(*mut u8, u32)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1274,6 +1275,15 @@ unsafe extern "C-unwind" fn thread_trampoline(args_raw: usize) -> usize {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[allow(unsafe_code)]
 unsafe fn apply_thread_startup(args: &ThreadStartArgs) -> Result<(), i32> {
+    if let Some((area, len)) = args.rseq {
+        #[cfg(target_arch = "x86_64")]
+        const RSEQ_SIG: u32 = 0x5305_3053;
+        #[cfg(target_arch = "aarch64")]
+        const RSEQ_SIG: u32 = u32::from_le(0xd428_bc00);
+        // SAFETY: the creator supplies a dedicated aligned ABI area in this
+        // child's TLS block, which is reclaimed only after kernel thread exit.
+        unsafe { syscall::sys_rseq(area, len, 0, RSEQ_SIG) }?;
+    }
     if !args.affinity.is_null() {
         // SAFETY: create_thread_with_startup borrows this exact slice until
         // after startup publication, which has not happened yet.
@@ -1887,6 +1897,25 @@ pub unsafe fn prepare_thread_with_startup(
     stack: ThreadStack,
     startup: ThreadStartup<'_>,
 ) -> Result<PreparedThread, i32> {
+    unsafe { prepare_thread_with_rseq(start_routine, arg, stack, startup, None) }
+}
+
+/// Prepare a thread and optionally register its restartable-sequences area
+/// with Linux before publishing the handle or entering user code.
+///
+/// # Safety
+/// The requirements of [`prepare_thread_with_startup`] apply. A supplied rseq
+/// area must be correctly sized, aligned and exclusively owned by the child
+/// until the kernel has cleared its TID on exit.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[allow(unsafe_code)]
+pub unsafe fn prepare_thread_with_rseq(
+    start_routine: usize,
+    arg: usize,
+    stack: ThreadStack,
+    startup: ThreadStartup<'_>,
+    rseq: Option<(*mut u8, u32)>,
+) -> Result<PreparedThread, i32> {
     let _ = reap_retired_detached_handles();
     let owned_tls = startup.tls;
     let stack = match prepare_thread_stack(stack) {
@@ -2001,6 +2030,7 @@ pub unsafe fn prepare_thread_with_startup(
         affinity_len: startup.affinity.map_or(0, <[u8]>::len),
         scheduling: startup.scheduling,
         signal_mask: startup.signal_mask.unwrap_or(inherited_mask),
+        rseq,
     };
 
     // Place args in a stable location. We'll put it in the upper portion of

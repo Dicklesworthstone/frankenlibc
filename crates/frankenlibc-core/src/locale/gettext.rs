@@ -141,16 +141,29 @@ pub fn same_codeset(a: &[u8], b: &[u8]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluralRule {
     nplurals: u64,
-    expr: Expr,
+    program: Vec<Instruction>,
+    stack_depth: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Expr {
+/// Flat ownership keeps long, left-associative expressions safe to evaluate,
+/// clone, and drop. Branch targets always point forward and are fixed before
+/// the parser publishes a rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Instruction {
     N,
     Num(u64),
-    Not(Box<Expr>),
-    Binary(BinOp, Box<Expr>, Box<Expr>),
-    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
+    Not,
+    Truth,
+    Binary(BinOp),
+    /// Keep a normalized result on the taken branch; otherwise consume the
+    /// left operand so the right operand can supply the result.
+    ShortCircuit {
+        when: bool,
+        target: usize,
+    },
+    /// Consume a ternary condition on both paths.
+    BranchIfFalse(usize),
+    Jump(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,14 +197,16 @@ impl BinOp {
     }
 }
 
-/// Nesting deeper than this is rejected, so a hostile catalog cannot exhaust
-/// the stack. Real rules (Arabic's six forms) nest about a dozen levels.
+/// Bound recursive syntax parsing. Flat binary chains compile in a loop and
+/// never become recursive ownership or evaluation chains. Real rules
+/// (Arabic's six forms) nest about a dozen levels.
 const MAX_DEPTH: usize = 100;
 
 struct Parser<'s> {
     src: &'s [u8],
     pos: usize,
     depth: usize,
+    program: Vec<Instruction>,
 }
 
 impl Parser<'_> {
@@ -242,27 +257,35 @@ impl Parser<'_> {
     }
 
     /// `cond ? a : b`, right-associative, below every binary operator.
-    fn conditional(&mut self) -> Option<Expr> {
+    /// Return the maximum number of simultaneously live operand values.
+    fn conditional(&mut self) -> Option<usize> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return None;
         }
         let cond = self.binary(1)?;
-        let expr = if self.eat(b"?") {
+        let stack_depth = if self.eat(b"?") {
+            let branch = self.program.len();
+            self.program.push(Instruction::BranchIfFalse(0));
             let then = self.conditional()?;
             if !self.eat(b":") {
                 return None;
             }
+            let jump = self.program.len();
+            self.program.push(Instruction::Jump(0));
+            self.program[branch] = Instruction::BranchIfFalse(self.program.len());
             let other = self.conditional()?;
-            Expr::Cond(Box::new(cond), Box::new(then), Box::new(other))
+            self.program[jump] = Instruction::Jump(self.program.len());
+            // The condition is consumed before either selected branch runs.
+            cond.max(then).max(other)
         } else {
             cond
         };
         self.depth -= 1;
-        Some(expr)
+        Some(stack_depth)
     }
 
-    fn binary(&mut self, min_precedence: u8) -> Option<Expr> {
+    fn binary(&mut self, min_precedence: u8) -> Option<usize> {
         let mut lhs = self.unary()?;
         while let Some((op, len)) = self.binop() {
             let precedence = op.precedence();
@@ -270,21 +293,45 @@ impl Parser<'_> {
                 break;
             }
             self.pos += len;
+            let short_circuit = match op {
+                BinOp::Or => Some(true),
+                BinOp::And => Some(false),
+                _ => None,
+            };
+            let branch = self.program.len();
+            if let Some(when) = short_circuit {
+                self.program
+                    .push(Instruction::ShortCircuit { when, target: 0 });
+            }
             let rhs = self.binary(precedence + 1)?;
-            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
+            if let Some(when) = short_circuit {
+                self.program.push(Instruction::Truth);
+                self.program[branch] = Instruction::ShortCircuit {
+                    when,
+                    target: self.program.len(),
+                };
+                // The non-short-circuit path consumes lhs before rhs.
+                lhs = lhs.max(rhs);
+            } else {
+                self.program.push(Instruction::Binary(op));
+                // lhs remains live while rhs is evaluated.
+                lhs = lhs.max(rhs.checked_add(1)?);
+            }
         }
         Some(lhs)
     }
 
-    fn unary(&mut self) -> Option<Expr> {
+    fn unary(&mut self) -> Option<usize> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return None;
         }
-        let expr = match self.peek()? {
+        let stack_depth = match self.peek()? {
             b'!' if self.src.get(self.pos + 1) != Some(&b'=') => {
                 self.pos += 1;
-                Expr::Not(Box::new(self.unary()?))
+                let inner = self.unary()?;
+                self.program.push(Instruction::Not);
+                inner
             }
             b'(' => {
                 self.pos += 1;
@@ -296,7 +343,8 @@ impl Parser<'_> {
             }
             b'n' => {
                 self.pos += 1;
-                Expr::N
+                self.program.push(Instruction::N);
+                1
             }
             b'0'..=b'9' => {
                 let mut value: u64 = 0;
@@ -304,54 +352,13 @@ impl Parser<'_> {
                     value = value.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
                     self.pos += 1;
                 }
-                Expr::Num(value)
+                self.program.push(Instruction::Num(value));
+                1
             }
             _ => return None,
         };
         self.depth -= 1;
-        Some(expr)
-    }
-}
-
-impl Expr {
-    fn eval(&self, n: u64) -> u64 {
-        match self {
-            Self::N => n,
-            Self::Num(v) => *v,
-            Self::Not(e) => u64::from(e.eval(n) == 0),
-            Self::Cond(c, a, b) => {
-                if c.eval(n) != 0 {
-                    a.eval(n)
-                } else {
-                    b.eval(n)
-                }
-            }
-            Self::Binary(op, a, b) => {
-                let x = a.eval(n);
-                // Short-circuit like C, so `n != 0 && 10 / n` cannot divide by zero.
-                match op {
-                    BinOp::Or => return u64::from(x != 0 || b.eval(n) != 0),
-                    BinOp::And => return u64::from(x != 0 && b.eval(n) != 0),
-                    _ => {}
-                }
-                let y = b.eval(n);
-                match op {
-                    BinOp::Eq => u64::from(x == y),
-                    BinOp::Ne => u64::from(x != y),
-                    BinOp::Lt => u64::from(x < y),
-                    BinOp::Gt => u64::from(x > y),
-                    BinOp::Le => u64::from(x <= y),
-                    BinOp::Ge => u64::from(x >= y),
-                    BinOp::Add => x.wrapping_add(y),
-                    BinOp::Sub => x.wrapping_sub(y),
-                    BinOp::Mul => x.wrapping_mul(y),
-                    // A rule that divides by zero selects form 0.
-                    BinOp::Div => x.checked_div(y).unwrap_or(0),
-                    BinOp::Rem => x.checked_rem(y).unwrap_or(0),
-                    BinOp::Or | BinOp::And => unreachable!(),
-                }
-            }
-        }
+        Some(stack_depth)
     }
 }
 
@@ -361,7 +368,12 @@ impl Default for PluralRule {
     fn default() -> Self {
         Self {
             nplurals: 2,
-            expr: Expr::Binary(BinOp::Ne, Box::new(Expr::N), Box::new(Expr::Num(1))),
+            program: vec![
+                Instruction::N,
+                Instruction::Num(1),
+                Instruction::Binary(BinOp::Ne),
+            ],
+            stack_depth: 2,
         }
     }
 }
@@ -406,15 +418,90 @@ impl PluralRule {
             src: &header[start..end],
             pos: 0,
             depth: 0,
+            program: Vec::new(),
         };
-        let expr = parser.conditional()?;
+        let stack_depth = parser.conditional()?;
         parser.skip_space();
-        (parser.pos == parser.src.len()).then_some(Self { nplurals, expr })
+        (parser.pos == parser.src.len()).then_some(Self {
+            nplurals,
+            program: parser.program,
+            stack_depth,
+        })
+    }
+
+    /// Execute a parser-produced program. Every instruction's stack effect
+    /// and every control-flow join are accounted for by `stack_depth`: both
+    /// arms of a conditional leave one value, as do short-circuit branches.
+    fn eval(&self, n: u64, stack: &mut [u64]) -> u64 {
+        let mut used = 0;
+        let mut pc = 0;
+        while let Some(&instruction) = self.program.get(pc) {
+            match instruction {
+                Instruction::N | Instruction::Num(_) => {
+                    stack[used] = match instruction {
+                        Instruction::Num(value) => value,
+                        _ => n,
+                    };
+                    used += 1;
+                }
+                Instruction::Not => stack[used - 1] = u64::from(stack[used - 1] == 0),
+                Instruction::Truth => stack[used - 1] = u64::from(stack[used - 1] != 0),
+                Instruction::ShortCircuit { when, target } => {
+                    let truth = stack[used - 1] != 0;
+                    if truth == when {
+                        stack[used - 1] = u64::from(truth);
+                        pc = target;
+                        continue;
+                    }
+                    used -= 1;
+                }
+                Instruction::BranchIfFalse(target) => {
+                    used -= 1;
+                    if stack[used] == 0 {
+                        pc = target;
+                        continue;
+                    }
+                }
+                Instruction::Jump(target) => {
+                    pc = target;
+                    continue;
+                }
+                Instruction::Binary(op) => {
+                    let y = stack[used - 1];
+                    used -= 1;
+                    let x = stack[used - 1];
+                    stack[used - 1] = match op {
+                        BinOp::Eq => u64::from(x == y),
+                        BinOp::Ne => u64::from(x != y),
+                        BinOp::Lt => u64::from(x < y),
+                        BinOp::Gt => u64::from(x > y),
+                        BinOp::Le => u64::from(x <= y),
+                        BinOp::Ge => u64::from(x >= y),
+                        BinOp::Add => x.wrapping_add(y),
+                        BinOp::Sub => x.wrapping_sub(y),
+                        BinOp::Mul => x.wrapping_mul(y),
+                        BinOp::Div => x.checked_div(y).unwrap_or(0),
+                        BinOp::Rem => x.checked_rem(y).unwrap_or(0),
+                        BinOp::Or | BinOp::And => unreachable!(),
+                    };
+                }
+            }
+            pc += 1;
+        }
+        debug_assert_eq!(used, 1);
+        stack[0]
     }
 
     /// The plural form `n` selects; an out-of-range result selects form 0.
     pub fn index(&self, n: u64) -> usize {
-        let index = self.expr.eval(n);
+        // Common language rules need only a handful of live operands. Keep
+        // their lookup path allocation-free, with exact-size spill storage
+        // for the less common deeply nested arithmetic rules.
+        let index = if self.stack_depth <= 16 {
+            self.eval(n, &mut [0; 16])
+        } else {
+            self.eval(n, &mut vec![0; self.stack_depth])
+        };
         if index >= self.nplurals {
             0
         } else {
@@ -679,6 +766,84 @@ mod tests {
             ")".repeat(5000)
         );
         assert_eq!(PluralRule::from_header(deep.as_bytes()), default);
+    }
+
+    #[test]
+    fn flat_plural_rules_evaluate_clone_and_drop_on_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let header = format!("nplurals=2; plural={}n != 1;", "0 + ".repeat(100_000));
+                let parsed = rule(&header);
+                for n in [0, 1, 2, 100, u64::MAX] {
+                    assert_eq!(parsed.index(n), usize::from(n != 1));
+                }
+                let cloned = parsed.clone();
+                assert_eq!(cloned, parsed);
+                drop(parsed);
+                assert_eq!(cloned.index(1), 0);
+                drop(cloned);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn malformed_flat_plural_rules_clean_up_on_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                for suffix in ["", "n trailing"] {
+                    let header =
+                        format!("nplurals=2; plural={}{};", "0 + ".repeat(100_000), suffix);
+                    assert_eq!(
+                        PluralRule::from_header(header.as_bytes()),
+                        PluralRule::default()
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn plural_branches_preserve_precedence_and_live_operands() {
+        for (expression, zero, one, two) in [
+            ("3 + (n == 1 ? 5 : 7) * 2", 17, 13, 17),
+            ("n ? 3 + (n == 1 ? 4 : 5) : 6", 6, 7, 8),
+            ("(n ? 2 : 4) + (n == 1 ? 3 : 5)", 9, 5, 7),
+            ("2 + (n || 4) * 3", 5, 5, 5),
+            ("2 + (n && 4) * 3", 2, 5, 5),
+            ("n && (n == 1 || n == 2)", 0, 1, 1),
+            ("n || n == 1 && 7", 0, 1, 1),
+            ("n == 0 || n == 1 ? 3 : 4", 3, 3, 4),
+            ("n ? n == 1 ? 3 : 4 : 5", 5, 3, 4),
+            ("n && 0 || 2 && 3", 1, 1, 1),
+            ("20 / 2 / 2 - n", 5, 4, 3),
+            ("10 - 3 - n", 7, 6, 5),
+            ("!n + !!n * 3", 1, 3, 3),
+        ] {
+            let parsed = rule(&format!("nplurals=32; plural={expression};"));
+            assert_eq!(
+                [parsed.index(0), parsed.index(1), parsed.index(2)],
+                [zero, one, two],
+                "{expression}"
+            );
+        }
+
+        // More than the inline operand capacity, but valid syntactic nesting.
+        // Each left operand remains live while the nested right side runs.
+        let header = format!(
+            "nplurals=100; plural={}n{};",
+            "1 + (".repeat(24),
+            ")".repeat(24)
+        );
+        let parsed = rule(&header);
+        for n in [0, 1, 2, 25, u64::MAX] {
+            assert_eq!(parsed.index(n), n.wrapping_add(24) as usize);
+        }
     }
 
     #[test]

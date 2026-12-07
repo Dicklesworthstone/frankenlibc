@@ -8675,7 +8675,8 @@ unsafe fn scan_wide_buffer(
 ) -> Option<WideScanOutcome> {
     let locale = NumericLocale::current();
     let directives = super::stdio_abi::scanf_wide_directives(format, dialect, locale)?;
-    let mut session = WideScanSession::new(directives.as_slice(), locale.wide_radix);
+    let mut session = WideScanSession::new(directives.as_slice(), locale.wide_radix)
+        .with_grouping(locale.separator, locale.wide_separator, locale.grouping);
     let mut writer = WideScanWriter::new(ap);
     let mut cursor = input;
     let mut supplied = None;
@@ -8734,7 +8735,8 @@ unsafe fn scan_wide_stream(
 ) -> Option<WideScanOutcome> {
     let locale = NumericLocale::current();
     let directives = super::stdio_abi::scanf_wide_directives(format, dialect, locale)?;
-    let mut session = WideScanSession::new(directives.as_slice(), locale.wide_radix);
+    let mut session = WideScanSession::new(directives.as_slice(), locale.wide_radix)
+        .with_grouping(locale.separator, locale.wide_separator, locale.grouping);
     let mut writer = WideScanWriter::new(ap);
     let mut input = None;
     // Keep errno outside temporary allocation and pushback cleanup. Explicit
@@ -11921,9 +11923,9 @@ pub unsafe extern "C" fn __wcstol_internal(
     nptr: *const libc::wchar_t,
     endptr: *mut *mut libc::wchar_t,
     base: c_int,
-    _group: c_int,
+    group: c_int,
 ) -> c_long {
-    unsafe { wcstol(nptr, endptr, base) }
+    unsafe { crate::grouped_numeric_abi::wide(nptr, endptr, base, group, wcstol) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -11931,9 +11933,9 @@ pub unsafe extern "C" fn __wcstoul_internal(
     nptr: *const libc::wchar_t,
     endptr: *mut *mut libc::wchar_t,
     base: c_int,
-    _group: c_int,
+    group: c_int,
 ) -> c_ulong {
-    unsafe { wcstoul(nptr, endptr, base) }
+    unsafe { crate::grouped_numeric_abi::wide(nptr, endptr, base, group, wcstoul) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -11941,9 +11943,9 @@ pub unsafe extern "C" fn __wcstoll_internal(
     nptr: *const libc::wchar_t,
     endptr: *mut *mut libc::wchar_t,
     base: c_int,
-    _group: c_int,
+    group: c_int,
 ) -> c_longlong {
-    unsafe { wcstoll(nptr, endptr, base) }
+    unsafe { crate::grouped_numeric_abi::wide(nptr, endptr, base, group, wcstoll) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -11951,9 +11953,9 @@ pub unsafe extern "C" fn __wcstoull_internal(
     nptr: *const libc::wchar_t,
     endptr: *mut *mut libc::wchar_t,
     base: c_int,
-    _group: c_int,
+    group: c_int,
 ) -> c_ulonglong {
-    unsafe { wcstoull(nptr, endptr, base) }
+    unsafe { crate::grouped_numeric_abi::wide(nptr, endptr, base, group, wcstoull) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]

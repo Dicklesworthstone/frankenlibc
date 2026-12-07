@@ -7,7 +7,7 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 
-use frankenlibc_abi::{locale_abi as fl_locale, unistd_abi as fl};
+use frankenlibc_abi::{locale_abi as fl_locale, stdlib_abi as fl_env, unistd_abi as fl};
 
 const WRDE_NOCMD: c_int = 4;
 const WRDE_UNDEF: c_int = 32;
@@ -26,6 +26,9 @@ type FreeWords = unsafe extern "C" fn(*mut c_void);
 type NewLocale = unsafe extern "C" fn(c_int, *const c_char, *mut c_void) -> *mut c_void;
 type UseLocale = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type FreeLocale = unsafe extern "C" fn(*mut c_void);
+type GetEnv = unsafe extern "C" fn(*const c_char) -> *mut c_char;
+type SetEnv = unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> c_int;
+type UnsetEnv = unsafe extern "C" fn(*const c_char) -> c_int;
 
 struct Oracle {
     handle: *mut c_void,
@@ -34,6 +37,9 @@ struct Oracle {
     newlocale: NewLocale,
     uselocale: UseLocale,
     freelocale: FreeLocale,
+    getenv: GetEnv,
+    setenv: SetEnv,
+    unsetenv: UnsetEnv,
 }
 
 impl Oracle {
@@ -57,6 +63,9 @@ impl Oracle {
                 newlocale: std::mem::transmute::<*mut c_void, NewLocale>(symbol(c"newlocale")),
                 uselocale: std::mem::transmute::<*mut c_void, UseLocale>(symbol(c"uselocale")),
                 freelocale: std::mem::transmute::<*mut c_void, FreeLocale>(symbol(c"freelocale")),
+                getenv: std::mem::transmute::<*mut c_void, GetEnv>(symbol(c"getenv")),
+                setenv: std::mem::transmute::<*mut c_void, SetEnv>(symbol(c"setenv")),
+                unsetenv: std::mem::transmute::<*mut c_void, UnsetEnv>(symbol(c"unsetenv")),
             }
         }
     }
@@ -332,4 +341,215 @@ fn raw_diagnostics_match_glibc() {
         outputs.push(output.stderr);
     }
     assert_eq!(outputs[0], outputs[1]);
+}
+
+#[test]
+fn parameter_assignments_match_glibc() {
+    const PROVIDER: &str = "FRANKENLIBC_WORDEXP_ASSIGNMENT_PROVIDER";
+    const A: &CStr = c"FL_WE_A";
+    const B: &CStr = c"FL_WE_B";
+    const C: &CStr = c"FL_WE_C";
+    const RAW: &CStr = c"FL_WE_RAW";
+    const SOURCE: &CStr = c"FL_WE_SOURCE";
+    const CASES: usize = 587;
+
+    if let Ok(provider) = std::env::var(PROVIDER) {
+        let oracle = Oracle::open();
+        let (run, free, get, set, unset): (Expand, FreeWords, GetEnv, SetEnv, UnsetEnv) =
+            match provider.as_str() {
+                "gnu" => (
+                    oracle.expand,
+                    oracle.free_words,
+                    oracle.getenv,
+                    oracle.setenv,
+                    oracle.unsetenv,
+                ),
+                "native" => (
+                    fl::wordexp,
+                    fl::wordfree,
+                    fl_env::getenv,
+                    fl_env::setenv,
+                    fl_env::unsetenv,
+                ),
+                _ => panic!("unknown assignment provider"),
+            };
+        let names = [A, B, C, c"999", c"IFS", c"HOME"];
+        let hex = |value: &[u8]| {
+            value
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let put = |name: &CStr, value: &[u8]| {
+            let value = CString::new(value).unwrap();
+            // SAFETY: this subprocess runs only this test and owns all its
+            // environment mutation; each provider receives live C strings.
+            assert_eq!(unsafe { set(name.as_ptr(), value.as_ptr(), 1) }, 0);
+        };
+        let reset = |initial: Option<&[u8]>, ifs: Option<&[u8]>| {
+            for name in names {
+                // SAFETY: isolated child; names are valid constant C strings.
+                assert_eq!(unsafe { unset(name.as_ptr()) }, 0);
+            }
+            if let Some(value) = initial {
+                put(A, value);
+            }
+            if let Some(value) = ifs {
+                put(c"IFS", value);
+            }
+            put(c"HOME", b"/tmp/\xffhome");
+            put(RAW, b"\xffraw\xfe");
+            put(SOURCE, b"a:b c");
+        };
+        let mut cases = 0;
+        let mut record = |input: &[u8], flags: c_int| {
+            let (code, words) = expand(run, free, input, flags);
+            let words: Vec<_> = words.iter().map(|word| hex(word)).collect();
+            let values: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    // SAFETY: no concurrent environment mutation; copy before
+                    // another expansion or setter may change the live vector.
+                    let value = unsafe { get(name.as_ptr()) };
+                    if value.is_null() {
+                        None
+                    } else {
+                        Some(hex(unsafe { CStr::from_ptr(value) }.to_bytes()))
+                    }
+                })
+                .collect();
+            // A second ABI call also observes retained assignments after both
+            // success and parse failures. Prefixes keep empty results visible.
+            let later = expand(
+                run,
+                free,
+                b"\"A=$FL_WE_A\" \"B=$FL_WE_B\" \"C=$FL_WE_C\"",
+                WRDE_NOCMD,
+            );
+            assert_eq!(later.0, 0);
+            let later: Vec<_> = later.1.iter().map(|word| hex(word)).collect();
+            println!(
+                "assignment-case={cases} input={} flags={flags} code={code} words={words:?} env={values:?} later={later:?}",
+                hex(input)
+            );
+            cases += 1;
+        };
+        let operands: &[&[u8]] = &[
+            b"simple",
+            b"",
+            b"one two",
+            b"'one two'",
+            b"\"one two\"",
+            b"one\\ two",
+            b"\\$FL_WE_RAW",
+            b"`printf literal`",
+            b"$FL_WE_RAW",
+            b"\"$FL_WE_RAW\"",
+            b"'$FL_WE_RAW'",
+            b"${FL_WE_B:=nested}",
+            b"${FL_WE_A:=nested}",
+            b"${FL_WE_B:=one} ${FL_WE_B}",
+            b"${FL_WE_B:=inner}$(printf cmd)",
+            b"$(printf command)",
+            b"~",
+            b"~/child",
+            b"''~",
+            b"'~'",
+            b"a=b=c",
+            b"$((1+2))",
+            b"$((1/0))",
+            b"'*?[]'",
+        ];
+        for initial in [None, Some(b"".as_slice()), Some(b"already set".as_slice())] {
+            for flags in [WRDE_NOCMD, WRDE_NOCMD | WRDE_UNDEF] {
+                for operator in [b"=".as_slice(), b":="] {
+                    for quoted in [false, true] {
+                        for operand in operands {
+                            reset(initial, Some(b" \t\n"));
+                            let mut input = Vec::new();
+                            if quoted {
+                                input.push(b'"');
+                            }
+                            input.extend_from_slice(b"${FL_WE_A");
+                            input.extend_from_slice(operator);
+                            input.extend_from_slice(operand);
+                            input.push(b'}');
+                            if quoted {
+                                input.push(b'"');
+                            }
+                            input.extend_from_slice(b" \"|$FL_WE_A|\"");
+                            record(&input, flags);
+                        }
+                    }
+                }
+            }
+        }
+        for (input, flags) in [
+            (
+                b"${FL_WE_A:=first}${FL_WE_B:=second} $FL_WE_A $FL_WE_B".as_slice(),
+                WRDE_NOCMD,
+            ),
+            (b"${FL_WE_A:=pre${FL_WE_A:=inner}post} $FL_WE_A", WRDE_NOCMD),
+            (b"${FL_WE_A:=first} |", WRDE_NOCMD),
+            (b"${FL_WE_A:=first} \"", WRDE_NOCMD),
+            (b"${FL_WE_A:=first} $((1/0))", WRDE_NOCMD),
+            (b"${FL_WE_A:=${FL_WE_B:=inner}$(printf cmd)}", 0),
+            (b"${FL_WE_A:=first} $(printf '%s' \"$FL_WE_A\")", 0),
+            (b"${999:=value} ${999}", WRDE_NOCMD),
+        ] {
+            reset(None, Some(b" \t\n"));
+            record(input, flags);
+        }
+        reset(None, Some(b":"));
+        record(b"${FL_WE_A:=$FL_WE_SOURCE} $FL_WE_A", WRDE_NOCMD);
+        reset(None, None);
+        record(b"${IFS:=:} $FL_WE_SOURCE", WRDE_NOCMD);
+        reset(None, Some(b" \t\n"));
+        put(c"HOME", b"");
+        record(b"${HOME:=/tmp/assigned} ~ ~/child", WRDE_NOCMD);
+        assert_eq!(cases, CASES);
+        println!("wordexp-assignment cases={cases}");
+        return;
+    }
+
+    // Providers run in separate children, so a GNU assignment cannot populate
+    // the native environment before the candidate operation is exercised.
+    let mut observations = Vec::new();
+    for provider in ["gnu", "native"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "parameter_assignments_match_glibc",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROVIDER, provider)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{provider}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("1 passed") && stdout.contains("wordexp-assignment cases=587"));
+        let rows: Vec<_> = stdout
+            .lines()
+            .filter_map(|line| {
+                line.find("assignment-case=")
+                    .map(|start| line[start..].to_owned())
+            })
+            .collect();
+        assert_eq!(rows.len(), CASES, "{provider} must execute every case");
+        assert!(
+            output.stderr.is_empty(),
+            "unexpected {provider} diagnostics"
+        );
+        observations.push(rows);
+    }
+    for (gnu, native) in observations[0].iter().zip(&observations[1]) {
+        assert_eq!(native, gnu, "wordexp assignment ABI differs from GNU");
+    }
+    println!("wordexp-assignment comparisons={CASES}");
 }

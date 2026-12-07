@@ -320,6 +320,9 @@ pub unsafe extern "C" fn fork() -> libc::pid_t {
     // Hold the outer loader operation across clone so a vanished thread
     // cannot leave a partially published DSO or an orphaned loader lock.
     let loader_guard = crate::dlfcn_abi::native_fork_prepare();
+    // Account cursors are process state; stabilize their short publication
+    // locks and files stores before taking environment and allocator locks.
+    let account_guard = crate::nss_module::account_fork_prepare();
     // Stdio before the arena shards: normal code takes stdio locks and then
     // allocates, and in hardened mode the registry's first use allocates.
     let stdio_guard = crate::stdio_abi::stdio_fork_prepare();
@@ -355,6 +358,7 @@ pub unsafe extern "C" fn fork() -> libc::pid_t {
                 drop(_unwind_guard);
                 drop(_environ_guard);
                 stdio_guard.release_in_parent();
+                account_guard.release_in_parent();
                 loader_guard.release_in_parent();
                 crate::pthread_abi::run_atfork_parent(&atfork);
                 runtime_policy::observe(ApiFamily::Process, decision.profile, 50, true);
@@ -385,6 +389,7 @@ pub unsafe extern "C" fn fork() -> libc::pid_t {
             drop(_unwind_guard);
             drop(_environ_guard);
             stdio_guard.release_in_parent();
+            account_guard.release_in_parent();
             loader_guard.release_in_parent();
             crate::pthread_abi::run_atfork_parent(&atfork);
             unsafe { set_abi_errno(error) };
@@ -419,6 +424,7 @@ pub unsafe extern "C" fn fork() -> libc::pid_t {
             drop(_unwind_guard);
             drop(_environ_guard);
             stdio_guard.release_in_parent();
+            account_guard.release_in_parent();
             loader_guard.release_in_parent();
             drop(signal_guard);
             crate::pthread_abi::run_atfork_parent(&atfork);
@@ -451,9 +457,11 @@ pub unsafe extern "C" fn fork() -> libc::pid_t {
     // After the arena guard is gone: the child side allocates.
     if pid == 0 {
         stdio_guard.release_in_child();
+        account_guard.release_in_child();
         loader_guard.release_in_child();
     } else {
         stdio_guard.release_in_parent();
+        account_guard.release_in_parent();
         loader_guard.release_in_parent();
     }
 

@@ -124,10 +124,9 @@ struct GrpStorage {
     current_gid_result: Option<(u32, u64)>,
 }
 
-#[cfg(feature = "owned-tls-cache")]
-// SAFETY: OwnedTlsCache keeps each thread's GrpStorage at a stable address and
-// rejects overlapping mutable borrows. The pointers in `gr` and `mem_ptrs`
-// refer to that thread's buffers and are refreshed before returning to callers.
+// SAFETY: answer buffers belong to one thread. The separate files iterator
+// is protected by its process mutex and never publishes `gr` or `mem_ptrs`.
+// Internal pointers are rebuilt before publishing a thread-local answer.
 unsafe impl Send for GrpStorage {}
 
 impl GrpStorage {
@@ -513,6 +512,23 @@ fn with_grp_storage<R>(callback: impl FnOnce(&mut GrpStorage) -> R) -> R {
             )
         })
     }
+}
+
+static GROUP_ENUMERATION: std::sync::Mutex<Option<GrpStorage>> = std::sync::Mutex::new(None);
+
+fn with_grp_enumeration<R>(callback: impl FnOnce(&mut GrpStorage) -> R) -> R {
+    let mut storage = GROUP_ENUMERATION.lock().unwrap_or_else(|e| e.into_inner());
+    callback(storage.get_or_insert_with(GrpStorage::new))
+}
+
+pub(crate) struct GroupFilesForkGuard {
+    _group: std::sync::MutexGuard<'static, Option<GrpStorage>>,
+}
+
+pub(crate) fn try_lock_group_files_for_fork() -> Option<GroupFilesForkGuard> {
+    Some(GroupFilesForkGuard {
+        _group: nss_module::try_lock_account_state(&GROUP_ENUMERATION)?,
+    })
 }
 
 /// Fill thread-local group struct from a parsed entry.
@@ -1112,7 +1128,7 @@ pub unsafe extern "C" fn setgrent() {
 
 /// Rewind only the native files source, without invoking NSS modules.
 pub(crate) fn files_setgrent() -> c_int {
-    with_grp_storage(|storage| {
+    with_grp_enumeration(|storage| {
         storage.refresh_cache();
         storage.rebuild_entries();
         storage.backend_io_error().unwrap_or(0)
@@ -1127,7 +1143,7 @@ pub unsafe extern "C" fn endgrent() {
 
 /// Release only the files source's snapshot and enumeration state.
 pub(crate) fn files_endgrent() {
-    with_grp_storage(|storage| {
+    with_grp_enumeration(|storage| {
         if storage.file_cache.is_some() || !storage.entries.is_empty() {
             storage.cache_metrics.invalidations += 1;
         }
@@ -1436,7 +1452,7 @@ unsafe fn getgrent_r_impl(
         };
     }
 
-    with_grp_storage(|storage| {
+    with_grp_enumeration(|storage| {
         storage.refresh_cache();
 
         if storage.entries_generation != storage.cache_generation {

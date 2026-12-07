@@ -839,9 +839,9 @@ fn lookup(database: Db, key: Key<'_>, call: Call) -> Reply {
 // callbacks and without relying on compiler TLS shared by native clones.
 static ACTIVE: Mutex<Vec<(i32, Db)>> = Mutex::new(Vec::new());
 struct Active {
-    owner: i32,
     database: Db,
     nested: bool,
+    _owner_thread: std::marker::PhantomData<*mut ()>,
 }
 impl Active {
     fn enter(database: Db) -> Option<Self> {
@@ -853,18 +853,22 @@ impl Active {
         let nested = active.iter().any(|&(tid, _)| tid == owner);
         active.push((owner, database));
         Some(Self {
-            owner,
             database,
             nested,
+            _owner_thread: std::marker::PhantomData,
         })
     }
 }
 impl Drop for Active {
     fn drop(&mut self) {
+        // A provider may return here after an ordinary fork. The child hook
+        // retags this thread's active entries, so the guard must use its
+        // current kernel identity rather than the parent's cached TID.
+        let owner = frankenlibc_core::syscall::sys_gettid();
         let mut active = ACTIVE.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(index) = active
             .iter()
-            .position(|&entry| entry == (self.owner, self.database))
+            .position(|&entry| entry == (owner, self.database))
         {
             active.swap_remove(index);
         }
@@ -873,13 +877,13 @@ impl Drop for Active {
 
 struct Slot {
     cursor: Option<Cursor>,
-    busy: bool,
+    owner: i32,
 }
 static CURSORS: Mutex<[Slot; 3]> = Mutex::new(
     [const {
         Slot {
             cursor: None,
-            busy: false,
+            owner: 0,
         }
     }; 3],
 );
@@ -887,15 +891,17 @@ static CURSOR_READY: Condvar = Condvar::new();
 struct Lease {
     database: Db,
     cursor: Option<Cursor>,
+    _owner_thread: std::marker::PhantomData<*mut ()>,
 }
 impl Lease {
     fn acquire(database: Db, may_wait: bool) -> Option<Self> {
+        let owner = frankenlibc_core::syscall::sys_gettid();
         let mut cursors = CURSORS.lock().unwrap_or_else(|error| error.into_inner());
-        while cursors[database.index()].busy {
+        while cursors[database.index()].owner != 0 {
             // Recursive callbacks may use an idle other database, but must
             // never wait while another thread could be waiting for this
             // callback's outer lease. ACTIVE was released before this lock.
-            if !may_wait {
+            if !may_wait || cursors[database.index()].owner == owner {
                 return None;
             }
             cursors = CURSOR_READY
@@ -903,10 +909,11 @@ impl Lease {
                 .unwrap_or_else(|error| error.into_inner());
         }
         let slot = &mut cursors[database.index()];
-        slot.busy = true;
+        slot.owner = owner;
         Some(Self {
             database,
             cursor: slot.cursor.take(),
+            _owner_thread: std::marker::PhantomData,
         })
     }
 }
@@ -915,8 +922,50 @@ impl Drop for Lease {
         let mut cursors = CURSORS.lock().unwrap_or_else(|error| error.into_inner());
         let slot = &mut cursors[self.database.index()];
         slot.cursor = self.cursor.take();
-        slot.busy = false;
+        slot.owner = 0;
         CURSOR_READY.notify_all();
+    }
+}
+
+/// Held together with the NSS configuration/module and account-state locks.
+/// Provider callbacks never retain either mutex, so preparing a fork does not
+/// wait for a provider that may be blocked on the forking thread.
+pub(crate) struct CompatForkGuard {
+    active: std::sync::MutexGuard<'static, Vec<(i32, Db)>>,
+    cursors: std::sync::MutexGuard<'static, [Slot; 3]>,
+    parent_tid: i32,
+}
+
+pub(crate) fn try_lock_for_fork(parent_tid: i32) -> Option<CompatForkGuard> {
+    Some(CompatForkGuard {
+        active: nss_module::try_lock_account_state(&ACTIVE)?,
+        cursors: nss_module::try_lock_account_state(&CURSORS)?,
+        parent_tid,
+    })
+}
+
+impl CompatForkGuard {
+    pub(crate) fn adopt_in_child(&mut self) {
+        let child_tid = frankenlibc_core::syscall::sys_gettid();
+        self.active.retain_mut(|(owner, _)| {
+            if *owner == self.parent_tid {
+                *owner = child_tid;
+                true
+            } else {
+                false
+            }
+        });
+        for slot in self.cursors.iter_mut() {
+            if slot.owner == self.parent_tid {
+                slot.owner = child_tid;
+            } else if slot.owner != 0 {
+                // Its Cursor was moved to a vanished thread's lease before
+                // clone. Leave that interrupted provider state untouched:
+                // dropping a Cursor can invoke a foreign end callback.
+                slot.owner = 0;
+            }
+            // Idle slots retain their complete published cursor verbatim.
+        }
     }
 }
 

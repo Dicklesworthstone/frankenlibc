@@ -14,7 +14,7 @@
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicI8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI8, AtomicU32, AtomicUsize, Ordering};
 
 use crate::errno_abi::set_abi_errno;
 use crate::malloc_abi::known_remaining;
@@ -803,6 +803,76 @@ const _: () = assert!(
     "GlibcIoFilePlus.vtable must sit at offset 216"
 );
 
+/// Linux GNU _IO_lock_t supplied with an externally constructed FILE_plus.
+#[repr(C)]
+struct CallerFileLock {
+    word: AtomicU32,
+    recursion: AtomicU32,
+    owner: AtomicUsize,
+}
+
+impl CallerFileLock {
+    fn current_owner() -> usize {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let tcb: usize;
+            // GNU FILE clients use THREAD_SELF (the thread-control-block pointer).
+            unsafe {
+                core::arch::asm!("mov {}, fs:[0]", out(reg) tcb, options(nostack, readonly, preserves_flags))
+            };
+            tcb
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            crate::pthread_abi::native_pthread_self() as usize
+        }
+    }
+
+    fn acquire(&self, wait: bool) -> bool {
+        let owner = Self::current_owner();
+        if self.owner.load(Ordering::Relaxed) == owner {
+            self.recursion.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        if self
+            .word
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            if !wait {
+                return false;
+            }
+            while self.word.swap(2, Ordering::Acquire) != 0 {
+                // The owning FILE and its lock remain live across the wait.
+                let _ = unsafe {
+                    raw_syscall::sys_futex(
+                        self.word.as_ptr(),
+                        libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                        2,
+                        0,
+                        0,
+                        0,
+                    )
+                };
+            }
+        }
+        self.owner.store(owner, Ordering::Relaxed);
+        true
+    }
+
+    fn release(&self) {
+        if self.recursion.load(Ordering::Relaxed) != 0 {
+            self.recursion.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        self.owner.store(0, Ordering::Relaxed);
+        let address = self.word.as_ptr() as usize;
+        if self.word.swap(0, Ordering::Release) > 1 {
+            let _ = raw_syscall::sys_futex_wake_private(address, 1);
+        }
+    }
+}
+
 /// FrankenLibC-owned FILE structure.
 ///
 /// The first 216 bytes exactly match glibc 2.34's `_IO_FILE` layout on
@@ -814,9 +884,11 @@ pub struct NativeFile {
     pub vtable: *mut _IO_jump_t,
     _frankenlibc_state: NativeFileState,
     /// Standard streams publish their GNU prefix in an exact-size ELF object
-    /// (possibly COPY-relocated into the executable). Dynamic files retain
+    /// (possibly COPY-relocated into the executable). Caller-constructed streams
+    /// likewise use an externally sized prefix. Ordinary dynamic files retain
     /// their in-place prefix, represented by a null pointer here.
-    standard_object: *mut StandardFile,
+    visible_object: *mut StandardFile,
+    caller_owned: bool,
 }
 
 /// Magic value identifying a [`NativeFile`] struct: "FKLC".
@@ -984,7 +1056,8 @@ impl NativeFile {
             // Set vtable to our native trampolines for indirect vtable dispatch.
             vtable: ptr::addr_of!(NATIVE_IO_JUMP_T) as *mut _IO_jump_t,
             _frankenlibc_state: NativeFileState::new(fd, flags, buf_mode),
-            standard_object: ptr::null_mut(),
+            visible_object: ptr::null_mut(),
+            caller_owned: false,
         };
         file.sync_lock_ptr();
         file
@@ -995,7 +1068,8 @@ impl NativeFile {
             _io_file: _IO_FILE_Layout::new(fd),
             vtable: ptr::addr_of_mut!(_IO_file_jumps),
             _frankenlibc_state: NativeFileState::new_static_slot(slot_index),
-            standard_object: ptr::null_mut(),
+            visible_object: ptr::null_mut(),
+            caller_owned: false,
         };
         file.sync_lock_ptr();
         file
@@ -1006,7 +1080,8 @@ impl NativeFile {
             _io_file: _IO_FILE_Layout::new(fd),
             vtable: ptr::addr_of!(NATIVE_IO_JUMP_T) as *mut _IO_jump_t,
             _frankenlibc_state: NativeFileState::new_static_slot(slot_index),
-            standard_object: ptr::null_mut(),
+            visible_object: ptr::null_mut(),
+            caller_owned: false,
         };
         file.sync_lock_ptr();
         file
@@ -1023,7 +1098,8 @@ impl NativeFile {
                 orientation: AtomicI8::new(0),
                 static_lock_slot: 0,
             },
-            standard_object: ptr::null_mut(),
+            visible_object: ptr::null_mut(),
+            caller_owned: false,
         };
         file.sync_lock_ptr();
         file
@@ -1039,7 +1115,8 @@ impl NativeFile {
             _io_file: io_file,
             vtable: ptr::null_mut(),
             _frankenlibc_state: NativeFileState::empty_slot(),
-            standard_object: ptr::null_mut(),
+            visible_object: ptr::null_mut(),
+            caller_owned: false,
         }
     };
 
@@ -1056,7 +1133,8 @@ impl NativeFile {
             _io_file: _IO_FILE_Layout::new(-1), // Memory streams have no fd
             vtable: ptr::addr_of!(NATIVE_IO_JUMP_T) as *mut _IO_jump_t,
             _frankenlibc_state: NativeFileState::new_with_backing(backing, flags, buf_mode),
-            standard_object: ptr::null_mut(),
+            visible_object: ptr::null_mut(),
+            caller_owned: false,
         };
         file.sync_lock_ptr();
         file
@@ -1064,33 +1142,37 @@ impl NativeFile {
 
     #[inline]
     fn header(&self) -> &_IO_FILE_Layout {
-        if self.standard_object.is_null() {
+        if self.visible_object.is_null() {
             &self._io_file
         } else {
-            // SAFETY: only standard registry slots install this pointer. It
-            // names a process-lifetime GNU object, selected before publication.
-            unsafe { &(*self.standard_object).header }
+            // SAFETY: the registry publishes this separate GNU prefix only while
+            // the standard object or the caller-constructed file is alive.
+            unsafe { &(*self.visible_object).header }
         }
     }
 
     #[inline]
     fn header_mut(&mut self) -> &mut _IO_FILE_Layout {
-        if self.standard_object.is_null() {
+        if self.visible_object.is_null() {
             &mut self._io_file
         } else {
             // SAFETY: the caller holds the same FILE/registry synchronization
             // as for an in-place header. The selected object never moves.
-            unsafe { &mut (*self.standard_object).header }
+            unsafe { &mut (*self.visible_object).header }
         }
+    }
+
+    pub(crate) fn is_caller_owned(&self) -> bool {
+        self.caller_owned
     }
 
     /// Address callers may dereference as a GNU FILE, excluding private state.
     #[inline]
     pub fn handle_ptr(&self) -> *mut c_void {
-        if self.standard_object.is_null() {
+        if self.visible_object.is_null() {
             ptr::from_ref(self).cast_mut().cast()
         } else {
-            self.standard_object.cast()
+            self.visible_object.cast()
         }
     }
 
@@ -1102,7 +1184,7 @@ impl NativeFile {
             (*object).header = self._io_file;
             (*object).vtable = self.vtable;
         }
-        self.standard_object = object;
+        self.visible_object = object;
     }
 
     fn with_locked<R>(&self, f: impl FnOnce(&NativeFileLocked) -> R) -> R {
@@ -1186,9 +1268,9 @@ impl NativeFile {
         self.header_mut()._flags = 0;
         self.sync_lock_ptr();
         self.vtable = ptr::null_mut();
-        if !self.standard_object.is_null() {
+        if !self.visible_object.is_null() {
             // SAFETY: this standard slot retains its process-lifetime object.
-            unsafe { (*self.standard_object).vtable = ptr::null_mut() };
+            unsafe { (*self.visible_object).vtable = ptr::null_mut() };
         }
         self._frankenlibc_state
             .orientation
@@ -1361,6 +1443,15 @@ impl NativeFile {
         self.with_locked_mut(|state| state.eof = false);
     }
 
+    fn caller_file_lock(&self) -> Option<&CallerFileLock> {
+        // The caller owns this GNU lock for the entire lifetime of its FILE.
+        if self.caller_owned {
+            unsafe { self.header()._lock.cast::<CallerFileLock>().as_ref() }
+        } else {
+            None
+        }
+    }
+
     /// Explicitly acquire the stream lock for flockfile().
     ///
     /// This increments the lock count. The caller must call `explicit_unlock()`
@@ -1371,6 +1462,10 @@ impl NativeFile {
     /// the same number of times to release the lock.
     #[inline]
     pub fn explicit_lock(&self) {
+        if let Some(lock) = self.caller_file_lock() {
+            lock.acquire(true);
+            return;
+        }
         let guard = self._frankenlibc_state.lock().lock();
         // Forget the guard to keep the lock held.
         std::mem::forget(guard);
@@ -1382,6 +1477,9 @@ impl NativeFile {
     /// If successful, the caller must call `explicit_unlock()` to release.
     #[inline]
     pub fn try_explicit_lock(&self) -> bool {
+        if let Some(lock) = self.caller_file_lock() {
+            return lock.acquire(false);
+        }
         if let Some(guard) = self._frankenlibc_state.lock().try_lock() {
             std::mem::forget(guard);
             true
@@ -1397,6 +1495,10 @@ impl NativeFile {
     /// a successful `try_explicit_lock()` call.
     #[inline]
     pub unsafe fn explicit_unlock(&self) {
+        if let Some(lock) = self.caller_file_lock() {
+            lock.release();
+            return;
+        }
         // SAFETY: the caller promises a matching explicit lock acquisition.
         unsafe { self._frankenlibc_state.lock().unlock_forgotten_guard() };
     }
@@ -1800,7 +1902,7 @@ impl NativeStreamRegistry {
         // addresses before this FILE becomes visible in the linked list.
         unsafe {
             slot.file.set_chain(native_file_list());
-            publish_native_file_list((&mut slot.file as *mut NativeFile).cast());
+            publish_native_file_list(slot.file.handle_ptr());
         }
     }
 
@@ -2123,6 +2225,10 @@ impl NativeStreamRegistry {
             NATIVE_STDIO_SLOT_ADDR[index].store(0, Ordering::Release);
         }
         unsafe { unlink_native_file(slot.file.handle_ptr()) };
+        if slot.file.caller_owned {
+            slot.file.header_mut()._flags &= !glibc_flag_bits::LINKED;
+            slot.file.visible_object = ptr::null_mut();
+        }
         if !local_test_instance
             && (3..STREAM_REGISTRY_CAPACITY).contains(&index)
             && slot.file._frankenlibc_state.static_lock_slot == (index + 1) as u16
@@ -2232,6 +2338,14 @@ impl NativeStreamRegistry {
     /// sole thread, with signal delivery blocked and the parent's owner key.
     pub(crate) unsafe fn recover_file_locks_in_child(&self, parent_tid: usize) {
         for slot in self.slots().filter(|slot| slot.state == SLOT_OCCUPIED) {
+            if let Some(lock) = slot.file.caller_file_lock()
+                && slot.file.header()._flags & glibc_flag_bits::USER_LOCK == 0
+                && lock.owner.load(Ordering::Relaxed) != CallerFileLock::current_owner()
+            {
+                lock.owner.store(0, Ordering::Relaxed);
+                lock.recursion.store(0, Ordering::Relaxed);
+                lock.word.store(0, Ordering::Relaxed);
+            }
             let state = &slot.file._frankenlibc_state;
             let lock = if state.static_lock_slot != 0 {
                 let index = (state.static_lock_slot - 1) as usize;
@@ -2937,6 +3051,35 @@ pub(crate) fn register_stdio_handle(
     drop(reg);
     register_native_file_ptr(ptr);
     Some(ptr)
+}
+
+/// Store the private state of a caller-constructed FILE in a stable slab.
+/// Only the public prefix is accessed through `fp`; it may live on the stack.
+#[cfg(feature = "standalone")]
+pub(crate) unsafe fn register_caller_file(fp: *mut c_void) -> bool {
+    let object = fp.cast::<StandardFile>();
+    let mut file = NativeFile::new(-1, 0, NativeFileBufMode::Full);
+    // _IO_init leaves the lock and the caller's separately supplied vtable
+    // at their original addresses. The filebuf constructor sets fd and offset.
+    file.caller_owned = true;
+    file.visible_object = object;
+    let mut reg = native_stream_registry();
+    let Some(index) = reg
+        .find_free_overflow_slot_index()
+        .or_else(|| reg.grow_overflow_and_first_slot())
+    else {
+        return false;
+    };
+    let header = file.header_mut();
+    header._fileno = -1;
+    header._offset = -1;
+    use glibc_flag_bits as b;
+    header._flags |= b::IS_FILEBUF | b::TIED_PUT_GET | b::NO_READS | b::NO_WRITES | b::LINKED;
+    // The overflow slab carries the Rust lock, not an implicit static-slot
+    // handle. All lookups and global flush snapshots use the public address.
+    NativeStreamRegistry::occupy_slot(reg.slot_mut(index).unwrap(), file);
+    register_native_file_ptr(fp);
+    true
 }
 
 /// Register a memory-backed (`fmemopen`/`open_memstream`/`open_wmemstream`)
@@ -4421,7 +4564,10 @@ pub unsafe extern "C" fn _IO_file_init(fp: *mut c_void) {
         let init: unsafe extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(raw) };
         unsafe { init(fp) };
     }
-    let _ = fp;
+    #[cfg(feature = "standalone")]
+    if !fp.is_null() {
+        unsafe { stdio_abi::construct_caller_file(fp) };
+    }
 }
 
 /// Open a descriptor using POSIX flags and bind its separate libio access flags.
@@ -4847,7 +4993,42 @@ pub unsafe extern "C" fn _IO_init(fp: *mut c_void, flags: c_int) {
         let init: unsafe extern "C" fn(*mut c_void, c_int) = unsafe { std::mem::transmute(raw) };
         unsafe { init(fp, flags) };
     }
-    let _ = (fp, flags);
+    #[cfg(feature = "standalone")]
+    if !fp.is_null() && verify_native_file(fp).is_none() {
+        // _IO_init constructs the byte-oriented GNU prefix without replacing
+        // the lock pointer or touching the vtable just after sizeof(FILE).
+        let header = fp.cast::<_IO_FILE_Layout>();
+        unsafe {
+            (*header)._flags = GLIBC_IO_MAGIC | flags;
+            (*header)._IO_read_base = ptr::null_mut();
+            (*header)._IO_read_ptr = ptr::null_mut();
+            (*header)._IO_read_end = ptr::null_mut();
+            (*header)._IO_write_base = ptr::null_mut();
+            (*header)._IO_write_ptr = ptr::null_mut();
+            (*header)._IO_write_end = ptr::null_mut();
+            (*header)._IO_buf_base = ptr::null_mut();
+            (*header)._IO_buf_end = ptr::null_mut();
+            (*header)._IO_save_base = ptr::null_mut();
+            (*header)._IO_backup_base = ptr::null_mut();
+            (*header)._IO_save_end = ptr::null_mut();
+            (*header)._markers = ptr::null_mut();
+            (*header)._chain = ptr::null_mut();
+            (*header)._cur_column = 0;
+            // The fourth byte is the GNU one-byte backup buffer.
+            ptr::write_bytes(ptr::addr_of_mut!((*header)._flags2).cast::<u8>(), 0, 3);
+            (*header)._mode = -1;
+            (*header)._wide_data = usize::MAX as *mut c_void;
+            (*header)._freeres_list = ptr::null_mut();
+            if !(*header)._lock.is_null() {
+                // GNU's lock, recursion count and pointer-sized owner.
+                ptr::write_bytes(
+                    (*header)._lock.cast::<u8>(),
+                    0,
+                    std::mem::size_of::<CallerFileLock>(),
+                );
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

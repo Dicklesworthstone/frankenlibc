@@ -2597,8 +2597,8 @@ pub(crate) fn merge_group(
 // Enumeration across sources
 // ---------------------------------------------------------------------------
 
-/// Account databases share one public reentrant/nonreentrant traversal per
-/// owner, while direct files-provider calls retain their native files cursor.
+/// Each account database has one process-wide public traversal. Reentrant
+/// callers own their output, and nonreentrant answer buffers stay per-thread.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntDb {
     Passwd,
@@ -2636,10 +2636,8 @@ union AccountEnumerationOutput {
 }
 
 struct AccountEnumerationState {
-    iteration: crate::unistd_abi::NetdbIteration,
     buffer: Vec<u8>,
     output: AccountEnumerationOutput,
-    busy: bool,
 }
 
 // SAFETY: an owned cache slot belongs to one native thread. Output pointers
@@ -2647,14 +2645,12 @@ struct AccountEnumerationState {
 unsafe impl Send for AccountEnumerationState {}
 
 impl AccountEnumerationState {
-    const fn new(database: EntDb) -> Self {
+    const fn new() -> Self {
         Self {
-            iteration: crate::unistd_abi::NetdbIteration::new(database.enumeration()),
             buffer: Vec::new(),
             output: AccountEnumerationOutput {
                 passwd: MaybeUninit::uninit(),
             },
-            busy: false,
         }
     }
 
@@ -2672,12 +2668,7 @@ impl AccountEnumerationState {
     }
 
     fn all() -> [Self; 4] {
-        [
-            Self::new(EntDb::Passwd),
-            Self::new(EntDb::Group),
-            Self::new(EntDb::Shadow),
-            Self::new(EntDb::Gshadow),
-        ]
+        [Self::new(), Self::new(), Self::new(), Self::new()]
     }
 }
 
@@ -2719,9 +2710,160 @@ fn with_account_enumeration<R>(
     }
 }
 
-/// Move traversal and owned scratch out of TLS while a provider is running.
-/// A provider may call direct files APIs or a different account database
-/// without aliasing this lease. Same-database public reentry fails explicitly.
+struct AccountTraversalState {
+    iteration: crate::unistd_abi::NetdbIteration,
+}
+
+struct AccountTraversal {
+    state: Mutex<AccountTraversalState>,
+    // Writes require `state`; atomic reads can detect an outer lease without
+    // locking another database and creating a cross-database lock cycle.
+    owner: std::sync::atomic::AtomicI32,
+    available: std::sync::Condvar,
+}
+
+impl AccountTraversal {
+    const fn new(database: EntDb) -> Self {
+        Self {
+            state: Mutex::new(AccountTraversalState {
+                iteration: crate::unistd_abi::NetdbIteration::new(database.enumeration()),
+            }),
+            owner: std::sync::atomic::AtomicI32::new(0),
+            available: std::sync::Condvar::new(),
+        }
+    }
+}
+
+static ACCOUNT_TRAVERSALS: [AccountTraversal; 4] = [
+    AccountTraversal::new(EntDb::Passwd),
+    AccountTraversal::new(EntDb::Group),
+    AccountTraversal::new(EntDb::Shadow),
+    AccountTraversal::new(EntDb::Gshadow),
+];
+
+pub(crate) fn try_lock_account_state<T>(
+    mutex: &'static Mutex<T>,
+) -> Option<std::sync::MutexGuard<'static, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+#[cfg(feature = "conformance-testing")]
+static FORK_REGISTRY_CONTENTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn try_lock_registry_for_fork<T>(
+    mutex: &'static Mutex<T>,
+    _registry_mask: u8,
+) -> Option<std::sync::MutexGuard<'static, T>> {
+    let guard = try_lock_account_state(mutex);
+    #[cfg(feature = "conformance-testing")]
+    if guard.is_none() {
+        // Observation only: the actual failed acquisition still causes the
+        // enclosing all-or-none attempt to release its partial lock set.
+        FORK_REGISTRY_CONTENTION.fetch_or(_registry_mask, std::sync::atomic::Ordering::Release);
+    }
+    guard
+}
+
+pub(crate) struct AccountForkGuard {
+    _states: [std::sync::MutexGuard<'static, AccountTraversalState>; 4],
+    _passwd: crate::pwd_abi::AccountFilesForkGuard,
+    _group: crate::grp_abi::GroupFilesForkGuard,
+    _config: std::sync::MutexGuard<'static, ConfigCache>,
+    _modules: std::sync::MutexGuard<'static, Vec<LoadedModule>>,
+    compat: crate::nss_compat::CompatForkGuard,
+    parent_tid: c_int,
+}
+
+impl AccountForkGuard {
+    pub(crate) fn release_in_parent(self) {
+        drop(self);
+    }
+
+    pub(crate) fn release_in_child(mut self) {
+        use std::sync::atomic::Ordering;
+        let child_tid = frankenlibc_core::syscall::sys_gettid();
+        // `self._states` keeps every state mutex held throughout these writes.
+        for traversal in &ACCOUNT_TRAVERSALS {
+            let owner = traversal.owner.load(Ordering::Relaxed);
+            if owner == self.parent_tid {
+                // A provider that forked keeps its lease on this thread's
+                // stack. Nested same-database calls must still reject reentry.
+                traversal.owner.store(child_tid, Ordering::Release);
+            } else if owner != 0 {
+                // The cursor was moved to a vanished thread before clone.
+                // Its replacement is already empty; do not wait for that
+                // thread or inspect its interrupted provider-local storage.
+                traversal.owner.store(0, Ordering::Release);
+            }
+        }
+        self.compat.adopt_in_child();
+        // These std mutexes have no owner TID or waiter handoff to adopt.
+        drop(self);
+    }
+}
+
+/// Acquire after loader preparation and before stdio/environment/allocator
+/// locks. No provider runs under these mutexes, so an active provider need not
+/// finish before fork. Native files mutation is held at a complete record.
+pub(crate) fn account_fork_prepare() -> AccountForkGuard {
+    let parent_tid = frankenlibc_core::syscall::sys_gettid();
+    loop {
+        // Files callbacks and public cursor publication have different lock
+        // orders. Take all locks or none, without initializing unused stores.
+        let guard = (|| {
+            Some(AccountForkGuard {
+                _states: [
+                    try_lock_account_state(&ACCOUNT_TRAVERSALS[0].state)?,
+                    try_lock_account_state(&ACCOUNT_TRAVERSALS[1].state)?,
+                    try_lock_account_state(&ACCOUNT_TRAVERSALS[2].state)?,
+                    try_lock_account_state(&ACCOUNT_TRAVERSALS[3].state)?,
+                ],
+                _passwd: crate::pwd_abi::try_lock_account_files_for_fork()?,
+                _group: crate::grp_abi::try_lock_group_files_for_fork()?,
+                _config: try_lock_registry_for_fork(&CONFIG, 1)?,
+                _modules: try_lock_registry_for_fork(&MODULES, 2)?,
+                compat: crate::nss_compat::try_lock_for_fork(parent_tid)?,
+                parent_tid,
+            })
+        })();
+        if let Some(guard) = guard {
+            return guard;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Deterministic conformance gate around the actual configuration mutex.
+#[cfg(feature = "conformance-testing")]
+pub(crate) fn with_configuration_locked_for_conformance<R>(callback: impl FnOnce() -> R) -> R {
+    let _guard = CONFIG.lock().unwrap_or_else(|error| error.into_inner());
+    callback()
+}
+
+/// Deterministic conformance gate around the actual module-cache mutex.
+#[cfg(feature = "conformance-testing")]
+pub(crate) fn with_module_cache_locked_for_conformance<R>(callback: impl FnOnce() -> R) -> R {
+    let _guard = MODULES.lock().unwrap_or_else(|error| error.into_inner());
+    callback()
+}
+
+#[cfg(feature = "conformance-testing")]
+pub(crate) fn registry_fork_contention_for_conformance(reset: bool) -> u8 {
+    use std::sync::atomic::Ordering;
+    if reset {
+        FORK_REGISTRY_CONTENTION.swap(0, Ordering::AcqRel)
+    } else {
+        FORK_REGISTRY_CONTENTION.load(Ordering::Acquire)
+    }
+}
+
+/// Lease the process cursor without holding its mutex across a provider.
+/// Other threads wait for that cursor; same-database reentry fails explicitly.
+/// Scratch is taken from the calling thread and returned to that thread.
 struct AccountIterationLease {
     database: EntDb,
     iteration: crate::unistd_abi::NetdbIteration,
@@ -2730,25 +2872,47 @@ struct AccountIterationLease {
 
 impl AccountIterationLease {
     fn acquire(database: EntDb) -> Option<Self> {
+        use std::sync::atomic::Ordering;
         // SAFETY: the canonical errno cell belongs to this caller.
         let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
-        let lease = with_account_enumeration(database, |state| {
-            if state.busy {
+        let traversal = &ACCOUNT_TRAVERSALS[database.index()];
+        let owner = frankenlibc_core::syscall::sys_gettid();
+        let mut state = traversal.state.lock().unwrap_or_else(|e| e.into_inner());
+        if traversal.owner.load(Ordering::Relaxed) == owner {
+            unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+            return None;
+        }
+        while traversal.owner.load(Ordering::Relaxed) != 0 {
+            // A provider may enter an idle different database, but cannot
+            // wait for a thread whose provider may need this outer lease.
+            // Inspect owner markers without acquiring other state mutexes.
+            if ACCOUNT_TRAVERSALS
+                .iter()
+                .any(|other| other.owner.load(Ordering::Acquire) == owner)
+            {
+                unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
                 return None;
             }
-            state.busy = true;
-            Some(Self {
-                database,
-                iteration: std::mem::replace(
-                    &mut state.iteration,
-                    crate::unistd_abi::NetdbIteration::new(database.enumeration()),
-                ),
-                buffer: std::mem::take(&mut state.buffer),
-            })
-        });
+            state = traversal
+                .available
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        traversal.owner.store(owner, Ordering::Release);
+        let mut lease = Self {
+            database,
+            iteration: std::mem::replace(
+                &mut state.iteration,
+                crate::unistd_abi::NetdbIteration::new(database.enumeration()),
+            ),
+            buffer: Vec::new(),
+        };
+        drop(state);
+        lease.buffer =
+            with_account_enumeration(database, |state| std::mem::take(&mut state.buffer));
         // TLS initialization must not replace the errno supplied to a module.
         unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
-        lease
+        Some(lease)
     }
 }
 
@@ -2761,11 +2925,15 @@ impl Drop for AccountIterationLease {
             crate::unistd_abi::NetdbIteration::new(self.database.enumeration()),
         );
         let buffer = std::mem::take(&mut self.buffer);
-        with_account_enumeration(self.database, |state| {
-            state.iteration = iteration;
-            state.buffer = buffer;
-            state.busy = false;
-        });
+        with_account_enumeration(self.database, |state| state.buffer = buffer);
+        let traversal = &ACCOUNT_TRAVERSALS[self.database.index()];
+        let mut state = traversal.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.iteration = iteration;
+        traversal
+            .owner
+            .store(0, std::sync::atomic::Ordering::Release);
+        drop(state);
+        traversal.available.notify_one();
         unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
     }
 }

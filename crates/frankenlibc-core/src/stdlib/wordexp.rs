@@ -514,9 +514,9 @@ pub fn expand_braced_param(
     };
 
     match opc {
-        // Default when unset (or empty, with `:`). `=` also assigns the default,
-        // but wordexp runs in a subshell so that assignment is not visible to the
-        // caller — the observable result is identical to `-`.
+        // This lookup-only String helper returns the selected operand. The
+        // runtime expander below also publishes assignment forms through its
+        // environment setter, so subsequent expansions observe the new value.
         Some(b'-') | Some(b'=') => {
             if test {
                 expand_vars_dyn(word, undef_is_error, lookup_env)
@@ -623,11 +623,16 @@ pub enum WordexpFailure {
 /// Runs one command-substitution body (`/bin/sh -c BODY`), returning stdout.
 pub type CommandRunner<'a> = &'a mut dyn FnMut(&[u8]) -> Result<Vec<u8>, WordexpFailure>;
 
+/// Publish one fully expanded parameter value to the caller's environment.
+/// The next lookup must observe a successful write; failures stop expansion.
+pub type EnvironmentSetter<'a> = &'a mut dyn FnMut(&str, &[u8]) -> Result<(), WordexpFailure>;
+
 /// String-valued convenience context for [`expand_input_fields`].
 /// OS environment values need not be UTF-8; use [`WordexpByteContext`] at the
 /// runtime boundary so a present value cannot be mistaken for an unset one.
 pub struct WordexpContext<'a> {
     pub lookup_env: &'a dyn Fn(&str) -> Option<String>,
+    pub assign_env: EnvironmentSetter<'a>,
     /// Home directory for `~` (empty name: the current user) or `~name`.
     pub home_dir: &'a dyn Fn(&[u8]) -> Option<Vec<u8>>,
     /// Run a command substitution body with `/bin/sh -c`, returning stdout.
@@ -643,6 +648,7 @@ pub struct WordexpContext<'a> {
 /// Everything the runtime expander needs, with lossless environment values.
 pub struct WordexpByteContext<'a> {
     pub lookup_env: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+    pub assign_env: EnvironmentSetter<'a>,
     /// Home directory for `~` (empty name: the current user) or `~name`.
     pub home_dir: &'a dyn Fn(&[u8]) -> Option<Vec<u8>>,
     /// Run a command substitution body with `/bin/sh -c`, returning stdout.
@@ -704,6 +710,7 @@ pub fn expand_input_fields(
     let mut emit_diagnostic = |message: &[u8]| diagnostic(&String::from_utf8_lossy(message));
     let mut bytes = WordexpByteContext {
         lookup_env: &lookup,
+        assign_env: &mut *ctx.assign_env,
         home_dir: ctx.home_dir,
         run_command: &mut *ctx.run_command,
         positional: ctx.positional,
@@ -1127,6 +1134,65 @@ fn expand_to_string(
         .collect())
 }
 
+/// GNU assignment operands remove quote delimiters but preserve backslashes
+/// and backticks. Dollar expansions are still performed inside either quote
+/// kind. This differs from ordinary shell words and from command bodies.
+fn expand_assignment_value(
+    text: &[u8],
+    ifs: &[u8],
+    ctx: &mut WordexpByteContext<'_>,
+) -> Result<Vec<u8>, WordexpFailure> {
+    let mut word = RawWord::default();
+    let mut quote = None;
+    let mut i = 0;
+    while let Some(&byte) = text.get(i) {
+        match byte {
+            b'\\' => {
+                let Some(&next) = text.get(i + 1) else {
+                    return Err(WordexpFailure::Syntax);
+                };
+                word.push(byte, false, false);
+                word.push(next, false, false);
+                i += 2;
+            }
+            b'\'' | b'"' if quote.is_none() || quote == Some(byte) => {
+                quote = if quote.is_none() { Some(byte) } else { None };
+                i += 1;
+            }
+            b'*' | b'?' if quote.is_some() => {
+                // GNU retains these quote-protection bytes in the assigned
+                // value itself. Metacharacters produced by a nested expansion
+                // are appended by expand_dollar without this literal escaping.
+                word.push(b'\\', false, false);
+                word.push(byte, false, false);
+                i += 1;
+            }
+            b'$' => i = expand_dollar(text, i, &mut word, false, ifs, ctx)?,
+            b'~' if quote.is_none()
+                && !word.items.iter().any(|item| matches!(item, Item::Char(_))) =>
+            {
+                i = expand_tilde_at(text, i, &mut word, ctx)?;
+            }
+            _ => {
+                word.push(byte, false, false);
+                i += 1;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err(WordexpFailure::Syntax);
+    }
+    Ok(word
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Char(c) => Some(c.byte),
+            Item::Break => Some(b' '),
+            Item::QuoteMark => None,
+        })
+        .collect())
+}
+
 /// Evaluate a `${...}` body. `None` means "expands to nothing".
 fn expand_braced(
     body: &[u8],
@@ -1191,11 +1257,22 @@ fn expand_braced(
     };
     let missing = value.is_none() || (colon && value.as_deref() == Some(b""));
     match operator {
-        // Assignment forms currently expand the operand without persisting
-        // it to the environment; GNU also performs that assignment.
-        b'-' | b'=' => {
+        b'-' => {
             if missing {
                 Ok(Some(expand_to_string(word, ifs, ctx)?))
+            } else {
+                Ok(value)
+            }
+        }
+        b'=' => {
+            if missing {
+                let assigned = expand_assignment_value(word, ifs, ctx)?;
+                // The name parser above admits only ASCII names or decimal
+                // positional indices. GNU also stores missing numeric targets
+                // in the environment; later numeric reads still use argv.
+                let name = core::str::from_utf8(name).unwrap_or("");
+                (ctx.assign_env)(name, &assigned)?;
+                Ok(Some(assigned))
             } else {
                 Ok(value)
             }
@@ -1380,7 +1457,229 @@ pub fn field_text(field: &[WordChar]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct AssignmentFixture {
+        env: RefCell<HashMap<String, Vec<u8>>>,
+        reject_assignment: Option<&'static str>,
+        undef_is_error: bool,
+    }
+
+    impl AssignmentFixture {
+        fn set(&self, name: &str, value: &[u8]) {
+            self.env
+                .borrow_mut()
+                .insert(name.to_owned(), value.to_vec());
+        }
+
+        fn get(&self, name: &str) -> Option<Vec<u8>> {
+            self.env.borrow().get(name).cloned()
+        }
+
+        fn run(&self, input: &[u8]) -> Result<Vec<Vec<u8>>, WordexpFailure> {
+            let ifs = self.get("IFS").unwrap_or_else(|| b" \t\n".to_vec());
+            let lookup = |name: &str| self.get(name);
+            let mut assign = |name: &str, value: &[u8]| {
+                if self.reject_assignment == Some(name) {
+                    return Err(WordexpFailure::NoSpace);
+                }
+                self.set(name, value);
+                Ok(())
+            };
+            let mut run = |_: &[u8]| Err(WordexpFailure::CmdSub);
+            let mut diagnostic = |_: &[u8]| {};
+            let mut ctx = WordexpByteContext {
+                lookup_env: &lookup,
+                assign_env: &mut assign,
+                home_dir: &|name| (name == b"root").then(|| b"/root".to_vec()),
+                run_command: &mut run,
+                positional: &[b"prog".to_vec()],
+                pid: 1,
+                undef_is_error: self.undef_is_error,
+                diagnostic: &mut diagnostic,
+            };
+            expand_input_fields_bytes(input, &ifs, &mut ctx)
+                .map(|fields| fields.iter().map(|field| field_text(field)).collect())
+        }
+    }
+
+    #[test]
+    fn parameter_assignments_publish_bytes_before_following_expansions() {
+        let f = AssignmentFixture::default();
+        f.set("RAW", b"\xffone two\xfe");
+        assert_eq!(
+            f.run(b"${A:=$RAW} \"$A\" ${#A}"),
+            Ok(vec![
+                b"\xffone".to_vec(),
+                b"two\xfe".to_vec(),
+                b"\xffone two\xfe".to_vec(),
+                b"9".to_vec(),
+            ])
+        );
+        assert_eq!(f.get("A"), Some(b"\xffone two\xfe".to_vec()));
+        assert_eq!(f.run(b"\"$A\""), Ok(vec![b"\xffone two\xfe".to_vec()]));
+        assert_eq!(
+            f.run(b"${B:=${C:=inner}${C}} $B $C"),
+            Ok(vec![
+                b"innerinner".to_vec(),
+                b"innerinner".to_vec(),
+                b"inner".to_vec()
+            ])
+        );
+        assert_eq!(f.get("B"), Some(b"innerinner".to_vec()));
+        assert_eq!(f.get("C"), Some(b"inner".to_vec()));
+
+        // The outer assignment must overwrite the completed inner assignment
+        // to the same variable, not re-test whether the variable is still unset.
+        assert_eq!(
+            f.run(b"${D:=pre${D:=inner}post} $D"),
+            Ok(vec![b"preinnerpost".to_vec(), b"preinnerpost".to_vec()])
+        );
+    }
+
+    #[test]
+    fn parameter_assignments_obey_unset_empty_and_lazy_operand_rules() {
+        for initial in [None, Some(b"".as_slice()), Some(b"existing".as_slice())] {
+            for colon in [false, true] {
+                let f = AssignmentFixture::default();
+                if let Some(value) = initial {
+                    f.set("A", value);
+                }
+                let input = if colon {
+                    b"${A:=value}".as_slice()
+                } else {
+                    b"${A=value}"
+                };
+                let assigned = initial.is_none() || (colon && initial == Some(b""));
+                let expected = if assigned {
+                    b"value".as_slice()
+                } else {
+                    initial.unwrap()
+                };
+                let words = if expected.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![expected.to_vec()]
+                };
+                assert_eq!(f.run(input), Ok(words));
+                assert_eq!(f.get("A"), Some(expected.to_vec()));
+            }
+        }
+        let f = AssignmentFixture::default();
+        f.set("A", b"kept");
+        assert_eq!(
+            f.run(b"${A:=${B:=wrong}$(must_not_run)}"),
+            Ok(vec![b"kept".to_vec()])
+        );
+        assert_eq!(f.get("B"), None);
+        f.set("A", b"");
+        assert_eq!(f.run(b"${A=${B:=wrong}$(must_not_run)}"), Ok(Vec::new()));
+        assert_eq!(f.get("B"), None);
+
+        let f = AssignmentFixture {
+            undef_is_error: true,
+            ..Default::default()
+        };
+        assert_eq!(f.run(b"${A:=${B:=wrong}}"), Err(WordexpFailure::BadVal));
+        assert_eq!(f.get("A"), None);
+        assert_eq!(f.get("B"), None);
+        f.set("A", b"");
+        assert_eq!(f.run(b"${A:=value}"), Ok(vec![b"value".to_vec()]));
+    }
+
+    #[test]
+    fn assignment_operands_preserve_gnu_quotes_escapes_and_tildes() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"one two", b"one two"),
+            (b"'one two'", b"one two"),
+            (b"\"one two\"", b"one two"),
+            (b"one\\ two", b"one\\ two"),
+            (b"\\$RAW", b"\\$RAW"),
+            (b"'a\"b'", b"a\"b"),
+            (b"\"a'b\"", b"a'b"),
+            (b"'$RAW'", b"\xffraw\xfe"),
+            (b"'${B:=nested}'", b"nested"),
+            (b"'*?[]'", b"\\*\\?[]"),
+            (b"'${B:=*?}'", b"*?"),
+            (b"`must_not_run`", b"`must_not_run`"),
+            (b"~", b"/tmp/\xffhome"),
+            (b"~/child", b"/tmp/\xffhome/child"),
+            (b"~:~", b"/tmp/\xffhome:~"),
+            (b"''~", b"/tmp/\xffhome"),
+            (b"$UNSET~", b"/tmp/\xffhome"),
+            (b"'~'", b"~"),
+            (b"a=~", b"a=~"),
+            (b"~root", b"/root"),
+            (b"", b""),
+        ];
+        for &(operand, expected) in cases {
+            let f = AssignmentFixture::default();
+            f.set("HOME", b"/tmp/\xffhome");
+            f.set("RAW", b"\xffraw\xfe");
+            let mut input = b"\"${A:=".to_vec();
+            input.extend_from_slice(operand);
+            input.extend_from_slice(b"}\"");
+            assert_eq!(f.run(&input), Ok(vec![expected.to_vec()]), "{input:?}");
+            assert_eq!(f.get("A"), Some(expected.to_vec()), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn completed_parameter_assignments_survive_later_expansion_failures() {
+        for (tail, error) in [
+            (b" |".as_slice(), WordexpFailure::BadChar),
+            (b" \"", WordexpFailure::Syntax),
+            (b" $((1/0))", WordexpFailure::Syntax),
+            (b" $(must_not_run)", WordexpFailure::CmdSub),
+        ] {
+            let f = AssignmentFixture::default();
+            let mut input = b"${A:=kept}".to_vec();
+            input.extend_from_slice(tail);
+            assert_eq!(f.run(&input), Err(error));
+            assert_eq!(f.get("A"), Some(b"kept".to_vec()));
+        }
+        let f = AssignmentFixture::default();
+        assert_eq!(
+            f.run(b"${A:=${B:=inner}$(must_not_run)}"),
+            Err(WordexpFailure::CmdSub)
+        );
+        assert_eq!(f.get("A"), None);
+        assert_eq!(f.get("B"), Some(b"inner".to_vec()));
+    }
+
+    #[test]
+    fn assignment_publication_failure_stops_expansion_without_rollback() {
+        let f = AssignmentFixture {
+            reject_assignment: Some("A"),
+            ..Default::default()
+        };
+        f.set("A", b"");
+        assert_eq!(
+            f.run(b"${A:=${B:=inner}} ${C:=must_not_assign}"),
+            Err(WordexpFailure::NoSpace)
+        );
+        assert_eq!(f.get("A"), Some(Vec::new()));
+        assert_eq!(f.get("B"), Some(b"inner".to_vec()));
+        assert_eq!(f.get("C"), None);
+    }
+
+    #[test]
+    fn parameter_assignments_keep_initial_ifs_and_positional_lookup() {
+        let f = AssignmentFixture::default();
+        f.set("SOURCE", b"a:b c");
+        assert_eq!(
+            f.run(b"${IFS:=:} $SOURCE"),
+            Ok(vec![b":".to_vec(), b"a:b".to_vec(), b"c".to_vec()])
+        );
+        assert_eq!(f.get("IFS"), Some(b":".to_vec()));
+        assert_eq!(f.run(b"$SOURCE"), Ok(vec![b"a".to_vec(), b"b c".to_vec()]));
+        assert_eq!(f.run(b"${999:=value} ${999}"), Ok(vec![b"value".to_vec()]));
+        assert_eq!(f.get("999"), Some(b"value".to_vec()));
+        assert_eq!(f.run(b"${0:=unused}"), Ok(vec![b"prog".to_vec()]));
+        assert_eq!(f.get("0"), None);
+    }
 
     fn raw_fields(input: &[u8], undef_is_error: bool) -> Result<Vec<Vec<u8>>, WordexpFailure> {
         let lookup = |name: &str| {
@@ -1401,6 +1700,7 @@ mod tests {
         let positional = [b"prog".to_vec(), b"\xc3\xa9".to_vec()];
         let mut ctx = WordexpByteContext {
             lookup_env: &lookup,
+            assign_env: &mut |_, _| Err(WordexpFailure::NoSpace),
             home_dir: &|_| None,
             run_command: &mut run,
             positional: &positional,
@@ -1477,6 +1777,7 @@ mod tests {
         let mut diagnostic = |message: &[u8]| messages.push(message.to_vec());
         let mut ctx = WordexpByteContext {
             lookup_env: &lookup,
+            assign_env: &mut |_, _| Err(WordexpFailure::NoSpace),
             home_dir: &|_| None,
             run_command: &mut run,
             positional: &[],
@@ -1774,11 +2075,18 @@ mod tests {
         }
 
         fn run(&self, input: &str, ifs: &str) -> Result<Vec<String>, WordexpFailure> {
-            let env = self.env.clone();
-            let lookup = move |name: &str| {
-                env.iter()
-                    .find(|(k, _)| *k == name)
-                    .map(|(_, v)| (*v).to_string())
+            let env = std::cell::RefCell::new(
+                self.env
+                    .iter()
+                    .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+                    .collect::<HashMap<_, _>>(),
+            );
+            let lookup = |name: &str| env.borrow().get(name).cloned();
+            let mut assign = |name: &str, value: &[u8]| {
+                let value =
+                    String::from_utf8(value.to_vec()).map_err(|_| WordexpFailure::Syntax)?;
+                env.borrow_mut().insert(name.to_owned(), value);
+                Ok(())
             };
             let home = |user: &[u8]| match user {
                 b"" | b"root" => Some(b"/root".to_vec()),
@@ -1800,6 +2108,7 @@ mod tests {
             let mut diag = |_: &str| {};
             let mut ctx = WordexpContext {
                 lookup_env: &lookup,
+                assign_env: &mut assign,
                 home_dir: &home,
                 run_command: &mut run,
                 positional: &self.argv,
@@ -1974,6 +2283,7 @@ mod tests {
             let mut diag = |_: &str| {};
             let mut ctx = WordexpContext {
                 lookup_env: &lookup,
+                assign_env: &mut |_, _| Err(WordexpFailure::NoSpace),
                 home_dir: &home,
                 run_command: &mut run,
                 positional: &[],
