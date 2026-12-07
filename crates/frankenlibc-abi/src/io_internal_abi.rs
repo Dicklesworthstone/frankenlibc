@@ -4535,8 +4535,12 @@ pub unsafe extern "C" fn _IO_file_seekoff(
     fp: *mut c_void,
     offset: i64,
     dir: c_int,
-    _mode: c_int,
+    mode: c_int,
 ) -> i64 {
+    if mode == 0 {
+        // The file vtable's tell operation ignores both offset and origin.
+        return unsafe { stdio_abi::ftello(fp) };
+    }
     if unsafe { stdio_abi::fseeko(fp, offset, dir) } != 0 {
         return -1;
     }

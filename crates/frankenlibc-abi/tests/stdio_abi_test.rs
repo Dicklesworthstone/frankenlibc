@@ -4763,15 +4763,21 @@ fn io_seekoff_resets_position() {
 
     let f = unsafe { fopen(pc.as_ptr(), c"w+".as_ptr()) };
     assert!(!f.is_null());
-    unsafe { fputs(c"seektest".as_ptr(), f) };
+    unsafe {
+        assert_eq!(fputc(b's' as c_int, f), b's' as c_int);
+        // Mode zero is a tell. Neither the offset nor a valid origin moves
+        // the stream or makes the staged character visible to the descriptor.
+        assert_eq!(_IO_seekoff(f, -31, libc::SEEK_END, 0), 1);
+        assert_eq!(_IO_file_seekoff(f, 0, libc::SEEK_SET, 0), 1);
+        assert_eq!(_IO_seekpos(f, 57, 0), 1);
+        assert_eq!(libc::lseek(fileno(f), 0, libc::SEEK_CUR), 0);
+        assert_eq!(_IO_seekoff(f, 0, -1, 0), -1);
 
-    // Seek to beginning using _IO_seekoff (offset=0, whence=SEEK_SET=0)
-    let pos = unsafe { _IO_seekoff(f, 0, 0, 0) };
-    // pos should be 0 (beginning of file)
-    if pos >= 0 {
-        assert_eq!(pos, 0);
-        let ch = unsafe { fgetc(f) };
-        assert_eq!(ch, b's' as c_int);
+        assert_eq!(_IO_seekoff(f, 0, libc::SEEK_SET, 3), 0);
+        assert_eq!(fgetc(f), b's' as c_int);
+        assert_eq!(fgetc(f), libc::EOF);
+        assert_eq!(_IO_seekoff(f, 0, libc::SEEK_SET, 0), 1);
+        assert_ne!(feof(f), 0);
     }
 
     unsafe { fclose(f) };
@@ -4787,12 +4793,8 @@ fn io_seekpos_to_beginning() {
     assert!(!f.is_null());
     unsafe { fputs(c"postest".as_ptr(), f) };
 
-    let pos = unsafe { _IO_seekpos(f, 0, 0) };
-    if pos >= 0 {
-        assert_eq!(pos, 0);
-        let ch = unsafe { fgetc(f) };
-        assert_eq!(ch, b'p' as c_int);
-    }
+    assert_eq!(unsafe { _IO_seekpos(f, 0, 3) }, 0);
+    assert_eq!(unsafe { fgetc(f) }, b'p' as c_int);
 
     unsafe { fclose(f) };
     let _ = fs::remove_file(&p);

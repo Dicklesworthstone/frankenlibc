@@ -23626,8 +23626,17 @@ mod _io_internal {
         stream: *mut c_void,
         offset: i64,
         dir: c_int,
-        _mode: c_int,
+        mode: c_int,
     ) -> i64 {
+        if mode == 0 {
+            // GNU validates the origin even when the offset is ignored.
+            // A tell must preserve pending output, pushback and EOF.
+            if !matches!(dir, libc::SEEK_SET | libc::SEEK_CUR | libc::SEEK_END) {
+                unsafe { set_abi_errno(errno::EINVAL) };
+                return -1;
+            }
+            return unsafe { ftello(stream) };
+        }
         if unsafe { fseeko(stream, offset, dir) } != 0 {
             return -1;
         }
@@ -23636,7 +23645,10 @@ mod _io_internal {
 
     /// `_IO_seekpos` — seek to absolute position (internal interface).
     #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-    pub unsafe extern "C" fn _IO_seekpos(stream: *mut c_void, pos: i64, _mode: c_int) -> i64 {
+    pub unsafe extern "C" fn _IO_seekpos(stream: *mut c_void, pos: i64, mode: c_int) -> i64 {
+        if mode == 0 {
+            return unsafe { ftello(stream) };
+        }
         if unsafe { fseeko(stream, pos, libc::SEEK_SET) } != 0 {
             return -1;
         }
