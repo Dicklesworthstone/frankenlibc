@@ -3303,9 +3303,9 @@ unsafe fn parse_time_fields(
             // unless a previous directive already selected the C vocabulary.
             let mut number = |width, maximum| {
                 if first == b'O' && state.language != ParseLanguage::C {
-                    if let Some((value, end)) = locale.and_then(|l| {
-                        match_name_table(input, si, &[&l.time.alt_digits], None)
-                    }) {
+                    if let Some((value, end)) = locale
+                        .and_then(|l| match_name_table(input, si, &[&l.time.alt_digits], None))
+                    {
                         return (value <= maximum as usize).then_some((value as i32, end));
                     }
                     if state.language == ParseLanguage::Local {
