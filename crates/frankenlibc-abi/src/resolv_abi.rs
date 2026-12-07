@@ -9343,6 +9343,7 @@ pub struct ConstCStrPtr(pub *const c_char);
 unsafe impl Sync for ConstCStrPtr {}
 
 /// `libresolv` `__p_class_syms@@GLIBC_2.2.5` (7 entries = 168 bytes on LP64).
+#[allow(non_upper_case_globals)]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static __p_class_syms: [ResSym; 7] = [
     ResSym {
@@ -9383,6 +9384,7 @@ pub static __p_class_syms: [ResSym; 7] = [
 ];
 
 /// `libresolv` `__p_type_syms@@GLIBC_2.2.5` (46 entries = 1104 bytes on LP64).
+#[allow(non_upper_case_globals)]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static __p_type_syms: [ResSym; 46] = [
     ResSym {
@@ -9618,6 +9620,7 @@ pub static __p_type_syms: [ResSym; 46] = [
 ];
 
 /// `libresolv` `_res_opcodes@GLIBC_2.2.5` (16 entries = 128 bytes on LP64).
+#[allow(non_upper_case_globals)]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static _res_opcodes: [ConstCStrPtr; 16] = [
     ConstCStrPtr(c"QUERY".as_ptr()),
