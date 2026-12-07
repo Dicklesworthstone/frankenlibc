@@ -7066,6 +7066,11 @@ pub(crate) fn ensure_host_thread_key_teardown() {
         {
             return;
         }
+        // An initial native exit owns both key phases. In particular, a fork
+        // child must not rearm its parent's hosted bridge from a TLS callback.
+        if try_peek_pthread_tls(|tls| tls.native_exit_started).unwrap_or(false) {
+            return;
+        }
         // Once per drain: the backend and main-thread checks cannot change for
         // its lifetime, and they cost a gettid and a getpid syscall on every
         // non-null pthread_setspecific when they ran first.
@@ -7200,6 +7205,12 @@ fn host_key_teardown_bridge() -> (libc::pthread_key_t, HostKeySetFn) {
 
 #[cfg(not(feature = "standalone"))]
 unsafe extern "C-unwind" fn run_host_thread_key_destructors(_: *mut c_void) {
+    // A host worker's queued bridge survives fork into an owned initial
+    // thread. Its host C++ pass may still invoke us, but the outer native tail
+    // must retain private keys until every late TLS callback has completed.
+    if try_peek_pthread_tls(|tls| tls.native_exit_started).unwrap_or(false) {
+        return;
+    }
     #[cfg(feature = "owned-tls-cache")]
     let (key, set) = {
         let (key, set) = host_key_teardown_bridge();
@@ -13667,6 +13678,35 @@ unsafe fn transfer_native_cleanup() -> ! {
     }
 }
 
+/// The initial thread has no clone handle to drive C++ TLS teardown. Its
+/// fallback queue must run before the host can destroy that queue's Rust TLS
+/// storage. Native-loader callbacks also precede public POSIX key callbacks.
+fn drain_initial_thread_tls_destructors() {
+    fn drain_owned() -> bool {
+        let fallback = crate::startup_abi::invoke_tls_dtors();
+        let native = crate::dlfcn_abi::drain_current_thread_tls_destructors();
+        // A native-loader callback can register into the public fallback queue.
+        crate::startup_abi::invoke_tls_dtors() || fallback || native
+    }
+
+    drain_owned();
+    loop {
+        #[cfg(not(feature = "standalone"))]
+        if let Some(address) = crate::host_resolve::resolve_host_symbol_raw("__call_tls_dtors") {
+            // SAFETY: this branch runs only on an initial/unregistered owner,
+            // whose hardware TLS is its own. Lookup excludes our public alias.
+            // The host removes each entry before calling application code.
+            let drain: unsafe extern "C" fn() = unsafe { core::mem::transmute(address) };
+            unsafe { drain() };
+        }
+        // Callbacks can cross queue domains in either direction. Drain to
+        // quiescence instead of leaving a newly queued callback for cache Drop.
+        if !drain_owned() {
+            break;
+        }
+    }
+}
+
 unsafe fn finish_native_thread_exit() -> ! {
     if let Some(handle) = core_current_thread_handle() {
         // SAFETY: the current owner stored its return value before entering
@@ -13678,16 +13718,44 @@ unsafe fn finish_native_thread_exit() -> ! {
     // handle. Its ordinary TLS fallback is private because managed children
     // keep all cleanup state in their own handles.
     let tid = core_self_tid();
+    with_pthread_tls(|tls| tls.native_exit_started = true);
     let _ =
         raw_syscall::disarm_native_cancel_syscall(tid, raw_syscall::NativeCancelWindowToken::Fresh);
     retire_unregistered_cancellation(tid);
-    frankenlibc_core::pthread::tls::run_exiting_thread_key_destructors(tid);
+    #[cfg(not(feature = "standalone"))]
+    crate::util::mark_thread_has_pending_key_destructors();
+    crate::startup_abi::prepare_initial_thread_tls_destructors();
+    drain_initial_thread_tls_destructors();
+    frankenlibc_core::pthread::tls::run_exiting_thread_key_destructors_with_tls(
+        tid,
+        drain_initial_thread_tls_destructors,
+    );
+    #[cfg(not(feature = "standalone"))]
+    crate::util::finish_thread_key_destructors_and_reclaim_tls_heap();
+    #[cfg(feature = "standalone")]
     crate::util::reclaim_current_thread_tls_heap_cells();
     unsafe { maybe_exit_process_as_last_native_thread() };
     if initial_thread::owns_caller(tid) {
         initial_thread::arm_exit_wake();
     }
     raw_syscall::sys_exit_thread(0);
+}
+
+/// Execute the initial thread's termination tail without manufacturing an
+/// unwind cursor. The integration regression separately checks callback
+/// ownership, surviving-thread observation, and kernel exit publication.
+///
+/// # Safety
+/// The caller must be a forked test process's initial thread, with no managed
+/// clone handle and with a live worker to observe its completion.
+#[cfg(any(debug_assertions, feature = "conformance-testing"))]
+#[doc(hidden)]
+pub unsafe fn __test_finish_initial_thread_exit(retval: *mut c_void) -> ! {
+    initial_thread::enable_owned_main();
+    initial_thread::record_result(retval);
+    set_native_cancel_disabled(core_self_tid(), true);
+    with_pthread_tls(|tls| tls.native_exit_started = true);
+    unsafe { finish_native_thread_exit() };
 }
 
 // Native lifecycle owns the exception object and cleanup destination. In

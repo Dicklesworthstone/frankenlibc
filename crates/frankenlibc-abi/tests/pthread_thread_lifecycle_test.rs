@@ -10,6 +10,177 @@ use frankenlibc_abi::pthread_abi::{
     pthread_threading_restore_for_tests, pthread_threading_swap_force_native_for_tests,
 };
 
+#[cfg(not(feature = "standalone"))]
+#[path = "common/dlsym_oracle.rs"]
+mod dlsym_oracle;
+
+#[cfg(all(
+    any(debug_assertions, feature = "conformance-testing"),
+    not(feature = "standalone"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn initial_thread_exit_drains_cpp_tls_before_keys_and_join_publication() {
+    use frankenlibc_abi::{process_abi, startup_abi};
+    use frankenlibc_core::{pthread::tls, syscall};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static EVENTS: AtomicUsize = AtomicUsize::new(0);
+    static ERRORS: AtomicUsize = AtomicUsize::new(0);
+    static HOST_REGISTER: AtomicUsize = AtomicUsize::new(0);
+    type Register = unsafe extern "C" fn(
+        unsafe extern "C" fn(*mut c_void),
+        *mut c_void,
+        *mut c_void,
+    ) -> libc::c_int;
+
+    unsafe extern "C" fn record(argument: *mut c_void) {
+        let previous = EVENTS.load(Ordering::Relaxed);
+        EVENTS.store(previous * 10 + argument as usize, Ordering::Release);
+    }
+
+    unsafe extern "C" fn append_destructor(_: *mut c_void) {
+        unsafe { record(2usize as *mut c_void) };
+        // The queue must release its borrow before entering this callback.
+        if unsafe { startup_abi::register_tls_dtor_for_tests(record, 3usize as *mut c_void) } != 0 {
+            ERRORS.store(1, Ordering::Release);
+        }
+    }
+
+    unsafe extern "C" fn late_host_destructor(_: *mut c_void) {
+        unsafe { record(8usize as *mut c_void) };
+        if unsafe { startup_abi::register_tls_dtor_for_tests(record, 9usize as *mut c_void) } != 0 {
+            ERRORS.store(2, Ordering::Release);
+        }
+    }
+
+    unsafe extern "C" fn late_fallback_destructor(_: *mut c_void) {
+        unsafe { record(7usize as *mut c_void) };
+        let register: Register =
+            unsafe { std::mem::transmute(HOST_REGISTER.load(Ordering::Acquire)) };
+        if unsafe {
+            register(
+                late_host_destructor,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } != 0
+        {
+            ERRORS.store(3, Ordering::Release);
+        }
+    }
+
+    unsafe extern "C" fn key_destructor(_: *mut c_void) {
+        unsafe { record(4usize as *mut c_void) };
+        // Host TLS has already been destroyed. This registration must use the
+        // migrated private queue and remain available through the final pass.
+        if unsafe {
+            startup_abi::register_tls_dtor_for_tests(late_fallback_destructor, std::ptr::null_mut())
+        } != 0
+        {
+            ERRORS.store(4, Ordering::Release);
+        }
+    }
+
+    unsafe extern "C" fn observe_initial_exit(argument: *mut c_void) -> *mut c_void {
+        let mut result = std::ptr::null_mut();
+        let joined = unsafe { pthread_join(argument as libc::pthread_t, &mut result) };
+        let valid = joined == 0
+            && result as usize == 0x1234
+            && EVENTS.load(Ordering::Acquire) == 231647895
+            && ERRORS.load(Ordering::Acquire) == 0;
+        // Observe before any process-exit handler can hide a missing thread
+        // callback. This owned worker uses no host allocation or Rust TLS.
+        syscall::sys_exit_group(if valid { 0 } else { 91 });
+    }
+
+    let _guard = lock_only();
+    pthread_threading_restore_for_tests(false);
+    let mut inherited_key = 0;
+    assert_eq!(
+        unsafe { frankenlibc_abi::pthread_abi::pthread_key_create(&mut inherited_key, None) },
+        0
+    );
+    // Seed the real hosted teardown bridge on this libtest worker. The fork
+    // child inherits that queued callback; it must defer to the owned tail
+    // instead of destroying the migrated queue during the host TLS pass.
+    assert_eq!(
+        unsafe {
+            frankenlibc_abi::pthread_abi::pthread_setspecific(inherited_key, std::ptr::dangling())
+        },
+        0
+    );
+    // A forked libtest worker is a real process leader with no clone handle.
+    // The owned fork boundary repairs inherited libc state before first use.
+    let child = unsafe { process_abi::fork() };
+    assert!(
+        child >= 0,
+        "could not create isolated initial-thread fixture"
+    );
+    if child == 0 {
+        syscall::sys_alarm(10);
+        let _previous = pthread_threading_swap_force_native_for_tests();
+        let main_thread = unsafe { pthread_self() };
+
+        let host_register: Register = unsafe {
+            dlsym_oracle::host_fn(
+                c"__cxa_thread_atexit_impl",
+                startup_abi::__cxa_thread_atexit_impl as *const (),
+            )
+        };
+        HOST_REGISTER.store(host_register as usize, Ordering::Release);
+        let mut public = 0;
+        let mut private = tls::InternalTlsKey::default();
+        let initialized = unsafe {
+            startup_abi::register_tls_dtor_for_tests(record, 1usize as *mut c_void) == 0
+                && startup_abi::register_tls_dtor_for_tests(append_destructor, std::ptr::null_mut())
+                    == 0
+                && host_register(record, 6usize as *mut c_void, std::ptr::null_mut()) == 0
+                && frankenlibc_abi::pthread_abi::pthread_key_create(
+                    &mut public,
+                    Some(key_destructor),
+                ) == 0
+                && frankenlibc_abi::pthread_abi::pthread_setspecific(
+                    public,
+                    4usize as *const c_void,
+                ) == 0
+                && tls::internal_tls_key_create(&mut private, Some(record)) == 0
+                && tls::internal_tls_setspecific(private, 5) == 0
+        };
+        if !initialized {
+            syscall::sys_exit_group(92);
+        }
+        let mut worker = 0;
+        if unsafe {
+            pthread_create(
+                &mut worker,
+                std::ptr::null(),
+                Some(observe_initial_exit),
+                main_thread as usize as *mut c_void,
+            )
+        } != 0
+        {
+            syscall::sys_exit_group(93);
+        }
+        // This exercises the production termination tail, independently of
+        // forced-unwind frame discovery, which has its own integration gates.
+        unsafe {
+            frankenlibc_abi::pthread_abi::__test_finish_initial_thread_exit(
+                0x1234usize as *mut c_void,
+            )
+        };
+    }
+    let mut status = -1;
+    // SAFETY: status is writable; the child is owned by this test.
+    let waited = unsafe { syscall::sys_wait4(child, &mut status, 0, std::ptr::null_mut()) };
+    assert_eq!(
+        unsafe { frankenlibc_abi::pthread_abi::pthread_key_delete(inherited_key) },
+        0
+    );
+    assert_eq!(waited, Ok(child));
+    assert_eq!(status, 0, "initial-thread destructor/join regression");
+}
+
 /// Acquire poison-tolerantly, so a failing assertion reports as one failure instead of
 /// poisoning this guard and taking every later test with it (bd-9ri7g1).
 static TEST_GUARD: Mutex<()> = Mutex::new(());

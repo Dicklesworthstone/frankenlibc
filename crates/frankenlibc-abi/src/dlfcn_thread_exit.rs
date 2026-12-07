@@ -784,32 +784,33 @@ pub(super) fn with_existing_state<T>(
     }
 }
 
-fn drain_state(state: *mut ThreadState) {
+fn drain_state(state: *mut ThreadState) -> bool {
     if state.is_null() {
-        return;
+        return false;
     }
     // SAFETY: this thread owns `state` through the entire drain.
-    drain(unsafe { &*state }, false);
+    drain(unsafe { &*state }, false)
 }
 
-pub(crate) fn drain_current() {
+pub(crate) fn drain_current() -> bool {
     if let Some(handle) = current_thread_handle() {
-        if let Some(state) = native_state(handle, false) {
-            drain_state(state);
-        }
-        return;
+        return native_state(handle, false).is_some_and(drain_state);
     }
     if use_tid_keyed_thread_exit() {
-        drain_state(lookup_native_state(current_exit_tid()));
+        return drain_state(lookup_native_state(current_exit_tid()));
     } else {
         #[cfg(not(feature = "owned-tls-cache"))]
         {
-            let _ = STATE.try_with(|slot| drain_state(slot.get()));
+            return STATE
+                .try_with(|slot| drain_state(slot.get()))
+                .unwrap_or(false);
         }
     }
+    #[cfg(feature = "owned-tls-cache")]
+    false
 }
 
-fn drain(state: &ThreadState, final_drain: bool) {
+fn drain(state: &ThreadState, final_drain: bool) -> bool {
     // A callback may initiate thread cancellation after an ordinary return.
     // Release its code/data pins when unwinding abandons this drain too. Keep
     // this guard local: dropping a queued Entry elsewhere must not acquire
@@ -821,6 +822,7 @@ fn drain(state: &ThreadState, final_drain: bool) {
         }
     }
 
+    let mut invoked = false;
     loop {
         if final_drain {
             let blocked = u64::MAX;
@@ -845,6 +847,7 @@ fn drain(state: &ThreadState, final_drain: bool) {
         let Some(entry) = next else {
             break;
         };
+        invoked = true;
         let _pins = CallbackPins(&entry.owners[..entry.owner_count]);
         // SAFETY: registration validated and pinned the callback and owner.
         // C and C-unwind have the same machine ABI; a cancellation point in
@@ -853,6 +856,7 @@ fn drain(state: &ThreadState, final_drain: bool) {
             unsafe { core::mem::transmute(entry.destructor) };
         unsafe { destructor(entry.argument) };
     }
+    invoked
 }
 
 unsafe fn drain_native(pointer: *mut RuntimeTlsState, final_drain: bool) {

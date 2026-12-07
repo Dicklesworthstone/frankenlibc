@@ -1720,6 +1720,14 @@ pub fn run_exiting_thread_key_destructors(tid: i32) {
     teardown_thread_tls(tid);
 }
 
+/// Finish an initial thread's public key destruction before its final C++ TLS
+/// pass. The callback runs while private runtime keys and fallback storage are
+/// still live, so callbacks registered by a key destructor can use libc safely.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn run_exiting_thread_key_destructors_with_tls(tid: i32, drain_tls: fn()) {
+    teardown_thread_tls_impl(tid, false, Some(drain_tls));
+}
+
 /// Run TLS destructors for an exiting thread and remove its table entry.
 ///
 /// The registered-thread path is allocation-free and uses constant stack
@@ -1733,7 +1741,7 @@ pub fn run_exiting_thread_key_destructors(tid: i32) {
 /// After all iterations, the thread's table entry is removed.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn teardown_thread_tls(tid: i32) {
-    teardown_thread_tls_impl(tid, false);
+    teardown_thread_tls_impl(tid, false, None);
 }
 
 /// Native exit must stop application signal handlers before withdrawing the
@@ -1741,7 +1749,7 @@ pub(crate) fn teardown_thread_tls(tid: i32) {
 /// with the application's signal mask and the live native handle.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn teardown_native_thread_tls(tid: i32) {
-    teardown_thread_tls_impl(tid, true);
+    teardown_thread_tls_impl(tid, true, None);
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -1836,7 +1844,7 @@ fn run_thread_key_destructor_rounds(
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn teardown_thread_tls_impl(tid: i32, native_exit: bool) {
+fn teardown_thread_tls_impl(tid: i32, native_exit: bool, drain_tls: Option<fn()>) {
     let values_ptr = table_lookup(tid);
     let registered = !values_ptr.is_null();
     run_thread_key_destructor_rounds(tid, values_ptr, 0, PTHREAD_KEYS_MAX);
@@ -1872,6 +1880,10 @@ fn teardown_thread_tls_impl(tid: i32, native_exit: bool) {
         // SAFETY: native teardown reaches this point once, after application
         // destructors finish and before the current stack or handle is freed.
         unsafe { super::thread::maybe_exit_process_as_last_native_thread() };
+    }
+
+    if let Some(drain_tls) = drain_tls {
+        drain_tls();
     }
 
     // Locale, parser cursors, scratch buffers, and policy state must remain
@@ -2479,6 +2491,76 @@ mod tests {
 
         teardown_thread_tls(tid);
         assert_eq!(DTOR_COUNT.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[test]
+    fn final_initial_tls_drain_precedes_private_key_destruction() {
+        let _g = lock_and_reset();
+        static EVENTS: AtomicU32 = AtomicU32::new(0);
+        static PRIVATE_KEY: AtomicU32 = AtomicU32::new(0);
+        static PENDING: AtomicBool = AtomicBool::new(false);
+        static ERRORS: AtomicU32 = AtomicU32::new(0);
+
+        fn event(value: u32) {
+            let previous = EVENTS.load(AtomicOrdering::Relaxed);
+            EVENTS.store(previous * 10 + value, AtomicOrdering::Relaxed);
+        }
+
+        unsafe extern "C" fn public_destructor(_: *mut c_void) {
+            event(1);
+            PENDING.store(true, AtomicOrdering::Relaxed);
+        }
+
+        fn final_tls_drain() {
+            let key = InternalTlsKey {
+                id: PRIVATE_KEY.load(AtomicOrdering::Relaxed),
+            };
+            if !PENDING.swap(false, AtomicOrdering::Relaxed)
+                || internal_tls_getspecific(key) != 0xcafe
+            {
+                ERRORS.fetch_or(1, AtomicOrdering::Relaxed);
+            }
+            event(2);
+            // SAFETY: this test owns the private key and its integer payload.
+            if unsafe { internal_tls_setspecific(key, 0xbeef) } != 0 {
+                ERRORS.fetch_or(2, AtomicOrdering::Relaxed);
+            }
+        }
+
+        unsafe extern "C" fn private_destructor(value: *mut c_void) {
+            if value as usize != 0xbeef {
+                ERRORS.fetch_or(4, AtomicOrdering::Relaxed);
+            }
+            event(3);
+        }
+
+        for registered in [false, true] {
+            EVENTS.store(0, AtomicOrdering::Relaxed);
+            ERRORS.store(0, AtomicOrdering::Relaxed);
+            PENDING.store(false, AtomicOrdering::Relaxed);
+            let public = create_key(Some(public_destructor));
+            let mut private = InternalTlsKey::default();
+            assert_eq!(
+                internal_tls_key_create(&mut private, Some(private_destructor)),
+                0
+            );
+            PRIVATE_KEY.store(private.id, AtomicOrdering::Relaxed);
+            let tid = current_tid();
+            let mut block = TestTlsBlock::new();
+            if registered {
+                assert!(table_register(tid, block.as_mut_ptr()));
+            }
+            assert_eq!(pthread_setspecific(public, 1), 0);
+            // SAFETY: this test owns the private key and its integer payload.
+            assert_eq!(unsafe { internal_tls_setspecific(private, 0xcafe) }, 0);
+
+            run_exiting_thread_key_destructors_with_tls(tid, final_tls_drain);
+
+            assert_eq!(EVENTS.load(AtomicOrdering::Relaxed), 123);
+            assert_eq!(ERRORS.load(AtomicOrdering::Relaxed), 0);
+            assert_eq!(internal_tls_getspecific(private), 0);
+            assert_eq!(pthread_key_delete(public), 0);
+        }
     }
 
     #[test]

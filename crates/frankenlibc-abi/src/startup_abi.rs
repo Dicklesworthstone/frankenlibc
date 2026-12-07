@@ -1553,6 +1553,11 @@ static STARTUP_OWNED_TLS: crate::owned_tls_cache::OwnedTlsCache<StartupTls> =
     crate::owned_tls_cache::OwnedTlsCache::new(new_startup_tls);
 
 #[cfg(not(feature = "owned-tls-cache"))]
+static INITIAL_EXIT_TLS_ATEXIT: crate::owned_tls_cache::OwnedTlsCache<
+    std::cell::RefCell<Vec<TlsAtExitEntry>>,
+> = crate::owned_tls_cache::OwnedTlsCache::new(|| std::cell::RefCell::new(Vec::new()));
+
+#[cfg(not(feature = "owned-tls-cache"))]
 std::thread_local! {
     static TLS_ATEXIT_LIST: std::cell::RefCell<Vec<TlsAtExitEntry>> = const {
         std::cell::RefCell::new(Vec::new())
@@ -1561,6 +1566,10 @@ std::thread_local! {
         std::cell::Cell::new(false)
     };
     static TLS_ATEXIT_REENTRY: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+    // This zero-drop routing flag survives the host's compiler-TLS teardown.
+    static TLS_ATEXIT_OWNED_EXIT: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
     };
 }
@@ -1659,6 +1668,26 @@ fn set_tls_atexit_reentry(value: bool) {
 static TLS_ATEXIT_FALLBACK_USED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Preserve the initial thread's fallback queue through host TLS destruction.
+/// A public key destructor can register another callback after that pass, so
+/// the queue must belong to the private-key phase instead of a Rust TLS Drop.
+pub(crate) fn prepare_initial_thread_tls_destructors() {
+    #[cfg(not(feature = "owned-tls-cache"))]
+    {
+        if TLS_ATEXIT_OWNED_EXIT.with(|owned| owned.replace(true))
+            || !TLS_ATEXIT_FALLBACK_USED.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let entries = TLS_ATEXIT_LIST
+            .try_with(|list| std::mem::take(&mut *list.borrow_mut()))
+            .unwrap_or_default();
+        if !entries.is_empty() {
+            INITIAL_EXIT_TLS_ATEXIT.with(|list| *list.borrow_mut() = entries);
+        }
+    }
+}
+
 fn push_tls_atexit_entry(entry: TlsAtExitEntry) {
     TLS_ATEXIT_FALLBACK_USED.store(true, std::sync::atomic::Ordering::Release);
     #[cfg(feature = "owned-tls-cache")]
@@ -1667,7 +1696,11 @@ fn push_tls_atexit_entry(entry: TlsAtExitEntry) {
     }
     #[cfg(not(feature = "owned-tls-cache"))]
     {
-        TLS_ATEXIT_LIST.with(|list| list.borrow_mut().push(entry));
+        if TLS_ATEXIT_OWNED_EXIT.with(std::cell::Cell::get) {
+            INITIAL_EXIT_TLS_ATEXIT.with(|list| list.borrow_mut().push(entry));
+        } else {
+            TLS_ATEXIT_LIST.with(|list| list.borrow_mut().push(entry));
+        }
     }
 }
 
@@ -1686,6 +1719,11 @@ fn pop_tls_atexit_entry() -> Option<TlsAtExitEntry> {
     }
     #[cfg(not(feature = "owned-tls-cache"))]
     {
+        if TLS_ATEXIT_OWNED_EXIT.with(std::cell::Cell::get) {
+            return INITIAL_EXIT_TLS_ATEXIT
+                .try_peek(|list| list.borrow_mut().pop())
+                .flatten();
+        }
         // `__call_tls_dtors` itself runs during thread teardown. Rust may have
         // already destroyed this fallback TLS slot by then; `with` would panic
         // in the non-unwinding ABI callback, whereas an unavailable fallback
@@ -1707,7 +1745,11 @@ fn clear_tls_atexit_entries() {
     }
     #[cfg(not(feature = "owned-tls-cache"))]
     {
-        TLS_ATEXIT_LIST.with(|list| list.borrow_mut().clear());
+        if TLS_ATEXIT_OWNED_EXIT.with(std::cell::Cell::get) {
+            let _ = INITIAL_EXIT_TLS_ATEXIT.try_peek(|list| list.borrow_mut().clear());
+        } else {
+            TLS_ATEXIT_LIST.with(|list| list.borrow_mut().clear());
+        }
     }
 }
 
@@ -1846,14 +1888,17 @@ pub unsafe extern "C" fn __cxa_thread_atexit_impl(
 ///
 /// Called by `__call_tls_dtors` in `glibc_internal_abi`. Each destructor is
 /// invoked exactly once with its registered object pointer, then removed.
-pub(crate) fn invoke_tls_dtors() {
+pub(crate) fn invoke_tls_dtors() -> bool {
     // Pop only the next entry and release the TLS borrow/cache lock before
     // invoking it. A callback may register another destructor, which must run
     // before older entries and within this same drain.
+    let mut invoked = false;
     while let Some(entry) = pop_tls_atexit_entry() {
+        invoked = true;
         // SAFETY: caller registered a valid function pointer and object.
         unsafe { (entry.dtor)(entry.obj) };
     }
+    invoked
 }
 
 #[doc(hidden)]

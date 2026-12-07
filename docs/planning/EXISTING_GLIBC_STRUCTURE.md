@@ -414,3 +414,67 @@ must distinguish inherited mutex locking, vanished-lease recovery, and a
 provider that forks while keeping its own lease alive. This contract covers
 owned NSS state around ordinary fork; it does not make arbitrary third-party
 provider internals, signal-handler fork, or post-`_Fork` NSS calls safe.
+
+## 19. Initial-Thread C++ TLS Destruction
+
+An initial thread that terminates through owned `pthread_exit` or cancellation
+must run its C++ thread-local destructors before its POSIX key destructors,
+including when another thread keeps the process alive. This applies to the
+startup fallback queue, native-loader queues, and the initial thread's host
+TLS queue when a host runtime owns that queue. A clone's teardown must continue
+to use its existing handle-owned queues, never its creator's compiler TLS.
+
+Remove each callback before invoking it, release queue borrows and locks across
+application code, and consume registrations made by a callback in the same
+drain. Drain fallback registrations before a host TLS pass can destroy their
+Rust storage. After public POSIX key destruction, consume newly registered
+owned callbacks while private runtime keys and caches remain usable. Only
+then reclaim private state and publish initial-thread completion to joiners.
+
+Regression evidence must distinguish callback execution during thread exit
+from eventual process termination: a surviving worker observes the destructor
+order and the initial thread's join result. Source-component evidence does not
+qualify the full startup, unwind, clone, or standalone-provider composition.
+
+This owned lifecycle deliberately differs from the observed GNU 2.41 initial
+thread `pthread_exit`: the C++ oracle joins successfully with the expected
+result but observes only the POSIX-key callback, without the initial thread's
+C++ TLS callbacks. The owned path drains those queues consistently with its
+managed native threads. Ordinary host-delegated `pthread_exit` retains the
+host's behavior; this change is not a GNU-parity claim for initial-thread TLS.
+
+## 20. Recoverable Native Output Buffer Allocation
+
+Materializing a lazy stream buffer or combining pending output with a new
+write must not abort the process when allocation fails. Admit the complete
+allocation before changing pending bytes or accepting new input. Failure
+sets the stream error indicator and reports `ENOMEM` through the public byte
+output API, with no success count for unaccepted bytes. Fast output paths
+must leave failed buffer admission to this error-reporting path.
+
+Previously accepted output remains available for flushing, and `clearerr`
+permits a later retry after memory pressure is relieved. Unbuffered output,
+caller-provided storage, and writes that can borrow their input retain their
+allocation-free paths. Regression controls deny allocation in both cold and
+already-buffered full/line streams and check pending bytes and retry results.
+POSIX permits `ENOMEM` for output; GNU can instead use its short-buffer or
+direct-write fallback, so this contract does not claim identical allocation
+strategy or identical failure points to GNU.
+
+## 21. Byte-Preserving Resolver Names and Interface Zones
+
+Without `AI_IDN`, `getaddrinfo` passes the caller's host key to NSS as bytes.
+It must not require UTF-8 before consulting a files or module provider.
+Canonical names likewise retain the provider's bytes unless the caller has
+requested IDN decoding. A private hosts-file GNU oracle resolves both a
+Latin-1 canonical name and a non-UTF-8 alias through IPv4 and IPv6; a missing
+key remains a failure and must never become a null-node wildcard result.
+
+Only numeric address syntax requires ASCII parsing. A scoped IPv6 address
+can carry a byte-oriented interface name; preserve those zone bytes when
+calling the interface resolver. Keep existing family-mismatch precedence,
+link/interface scope restrictions, decimal bounds, and `AI_NUMERICHOST`
+behavior. `AI_IDN` remains the explicit locale-aware input conversion path,
+with its existing encoding errors. Regression controls must distinguish
+raw keys, aliases, canonical output, missing names, numeric-only rejection,
+and byte-preserving interface lookup.
