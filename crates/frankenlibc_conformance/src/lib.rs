@@ -2091,15 +2091,24 @@ fn glibc_internal_compat_wave03_actual(function: &str) -> Result<String, String>
             Ok(format!("COPY_GRP_NULL_ARGS_RC_{rc}_ERRNO_{errno}"))
         }
         "__ctype32_b" => {
-            let ptr = unsafe { frankenlibc_abi::glibc_internal_abi::__ctype32_b() };
+            let ptr = unsafe {
+                std::ptr::read(&raw const frankenlibc_abi::glibc_internal_abi::__ctype32_b)
+            };
             if ptr.is_null() {
                 return Ok(String::from("CTYPE32_B_NULL"));
             }
-            let mask = unsafe { *ptr.cast::<u16>().add(usize::from(b'A')) };
+            let raw = unsafe { *ptr.add(usize::from(b'A')) };
+            let mask = if cfg!(target_endian = "little") {
+                (raw >> 16) as u16
+            } else {
+                raw as u16
+            };
             Ok(format!("CTYPE32_B_A_MASK_{mask:04X}"))
         }
         "__ctype32_tolower" => {
-            let ptr = unsafe { frankenlibc_abi::glibc_internal_abi::__ctype32_tolower() };
+            let ptr = unsafe {
+                std::ptr::read(&raw const frankenlibc_abi::glibc_internal_abi::__ctype32_tolower)
+            };
             if ptr.is_null() {
                 return Ok(String::from("CTYPE32_TOLOWER_NULL"));
             }

@@ -142,7 +142,14 @@ const fn build_ctype32_b_table() -> [u32; 384] {
     let mut table = [0u32; 384];
     let mut i = 0;
     while i < 384 {
-        table[i] = CTYPE_B_TABLE[i] as u32;
+        // glibc `<bits/wctype-wchar.h>` stores `_ISwbit` masks in network byte
+        // order inside `uint32_t`, shifting the 16-bit `_ISbit` values left by
+        // 16 bits on little-endian targets (`__ctype32_b[c] == (__ctype_b[c] << 16)`).
+        table[i] = if cfg!(target_endian = "little") {
+            (CTYPE_B_TABLE[i] as u32) << 16
+        } else {
+            CTYPE_B_TABLE[i] as u32
+        };
         i += 1;
     }
     table
