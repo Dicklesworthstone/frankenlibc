@@ -127,7 +127,7 @@ pub(crate) unsafe fn wide<R>(
                 |_| locale.wide_separator,
                 locale.grouping,
             ) {
-                let wide: Vec<_> = digits.into_iter().map(libc::wchar_t::from).collect();
+                let wide: Vec<_> = digits.into_iter().map(|b| b as libc::wchar_t).collect();
                 let value = unsafe { parse(wide.as_ptr(), core::ptr::null_mut(), 10) };
                 if !end.is_null() {
                     unsafe { *end = input.add(consumed).cast_mut() };

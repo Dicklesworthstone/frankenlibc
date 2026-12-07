@@ -18482,6 +18482,7 @@ unsafe fn scan_narrow_buffer_with_session(
             return matches!(directive, ScanDirective::InvalidBitWidth);
         };
         spec.alloc
+            || spec.group
             || spec.argument_index.is_some()
             || (spec.length == LengthMod::L
                 && (spec.writes_char_buffer() || spec.writes_string_buffer()))
@@ -18496,7 +18497,8 @@ unsafe fn scan_narrow_buffer_with_session(
         directives,
         locale.radix,
         crate::locale_abi::active_multibyte_codec(),
-    );
+    )
+    .with_grouping(locale.separator, locale.wide_separator, locale.grouping);
     let mut writer = crate::wchar_abi::WideScanWriter::new_narrow(ap);
     let mut source = input.iter().copied();
     let mut supplied = None;
@@ -18627,7 +18629,8 @@ unsafe fn scan_narrow_stream(
         directives.as_slice(),
         locale.radix,
         crate::locale_abi::active_multibyte_codec(),
-    );
+    )
+    .with_grouping(locale.separator, locale.wide_separator, locale.grouping);
     let mut writer = crate::wchar_abi::WideScanWriter::new_narrow(ap);
     let mut input = None;
     let summary = loop {

@@ -31,6 +31,24 @@ static void show(const char *tag) {
     unsigned long long prefix = __wcstoull_internal(malformed, &wend, 10, 1);
     printf("%s: grouped=%ld@%td malformed=%llu@%td\n",
            tag, grouped, end - input, prefix, wend - malformed);
+    int decimal = -1, used = -1;
+    int nr = sscanf("1.234.567!", "%'d%n", &decimal, &used);
+    double amount = -1;
+    int wide_used = -1;
+    int wr = swscanf(L"1.234,5!", L"%'lf%n", &amount, &wide_used);
+    FILE *stream = tmpfile();
+    if (!stream) {
+        perror("tmpfile");
+        exit(1);
+    }
+    fputs("12.34.567!", stream);
+    rewind(stream);
+    int partial = -1;
+    int fr = fscanf(stream, "%'d", &partial);
+    int next = getc(stream);
+    fclose(stream);
+    printf("%s: scanf=%d/%d@%d wide=%d/%g@%d stream=%d/%d next=%c\n",
+           tag, nr, decimal, used, wr, amount, wide_used, fr, partial, next);
 }
 
 int main(void) {

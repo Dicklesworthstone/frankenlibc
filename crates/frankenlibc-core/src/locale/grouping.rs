@@ -18,6 +18,15 @@ pub fn grouped_integer_prefix(field: &[u8], rule: &[u8], separator_units: usize)
 /// already recognized the locale separator and represented it as a comma.
 /// A missing final rule byte (the locale string's NUL) repeats the last width.
 pub fn grouped_prefix(field: &[u8], rule: &[u8]) -> usize {
+    grouped_float_prefix(field, rule, 1)
+}
+
+/// GNU's narrow floating conversion permits up to one separator's byte
+/// width minus one extra digit in the leading group. All groups to its
+/// right still use the locale widths. Wide input has one unit per separator.
+pub fn grouped_float_prefix(field: &[u8], rule: &[u8], separator_units: usize) -> usize {
+    let leading_width =
+        |width: u8| usize::from(width).saturating_add(separator_units.saturating_sub(1));
     let mut parts = field.split(|&b| b == b',');
     let first = parts.next().map_or(0, <[u8]>::len);
     let count = rule
@@ -44,8 +53,8 @@ pub fn grouped_prefix(field: &[u8], rule: &[u8]) -> usize {
             }
         }
         let leading_fits = match widths.get(separators) {
-            Some(&w) => first <= usize::from(w),
-            None => !repeat || first <= last_width,
+            Some(&w) => first <= leading_width(w),
+            None => !repeat || first <= leading_width(widths[count - 1]),
         };
         if leading_fits
             && part.len() >= usize::from(widths[0])
@@ -78,6 +87,20 @@ mod tests {
         ] {
             assert_eq!(grouped_integer_prefix(field, &[3], 1), single);
             assert_eq!(grouped_integer_prefix(field, &[3], 3), multibyte);
+        }
+    }
+
+    #[test]
+    fn multibyte_float_separator_extends_only_the_leading_group() {
+        for (field, narrow, wide) in [
+            (&b"12345,678"[..], 9, 5),
+            (b"123456,789", 6, 6),
+            (b"1234,567,890", 12, 4),
+            (b"1234,5678,901", 8, 4),
+            (b"12,34", 2, 2),
+        ] {
+            assert_eq!(grouped_float_prefix(field, &[3], 3), narrow);
+            assert_eq!(grouped_float_prefix(field, &[3], 1), wide);
         }
     }
 
