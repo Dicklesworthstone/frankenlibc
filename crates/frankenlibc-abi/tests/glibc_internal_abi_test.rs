@@ -8865,3 +8865,67 @@ fn wave39_obstack_allocated_p_includes_chunk_limit_and_cpuid_active_subset() {
         }
     }
 }
+
+#[test]
+fn wave40_pthread_keys_size_and_lll_lock_wait_contended_protocol() {
+    use frankenlibc_abi::glibc_internal_abi::{
+        __lll_lock_wait_private, __lll_lock_wake_private, __pthread_keys,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::time::{Duration, Instant};
+
+    // Match glibc's `PTHREAD_KEYS_MAX (1024) * sizeof(struct pthread_key_struct)` = 16,384 bytes on LP64.
+    assert_eq!(
+        std::mem::size_of_val(unsafe { &*(&raw const __pthread_keys) }),
+        1024 * 2 * std::mem::size_of::<usize>()
+    );
+
+    // Null futex pointers must be safe no-ops.
+    unsafe {
+        __lll_lock_wait_private(std::ptr::null_mut());
+        __lll_lock_wake_private(std::ptr::null_mut());
+    }
+
+    // Exercise glibc's 3-state futex protocol: owner holds uncontended state `1`,
+    // waiter must transition `1 -> 2` and sleep until owner stores `0` and wakes it.
+    let lock = Arc::new(AtomicI32::new(1));
+    let acquired = Arc::new(AtomicI32::new(0));
+    let lock_bg = Arc::clone(&lock);
+    let acquired_bg = Arc::clone(&acquired);
+    let waiter = std::thread::spawn(move || {
+        unsafe {
+            __lll_lock_wait_private(lock_bg.as_ptr());
+        }
+        acquired_bg.store(1, Ordering::Release);
+    });
+
+    // Wait up to 2s for the waiter to mark the futex contended (`2`).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lock.load(Ordering::Acquire) != 2 {
+        assert!(
+            Instant::now() < deadline,
+            "__lll_lock_wait_private failed to transition futex from 1 -> 2"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        acquired.load(Ordering::Acquire),
+        0,
+        "waiter must remain blocked while lock is held"
+    );
+
+    // Release and wake the contended waiter.
+    let prev = lock.swap(0, Ordering::Release);
+    assert_eq!(prev, 2);
+    unsafe {
+        __lll_lock_wake_private(lock.as_ptr());
+    }
+    waiter.join().expect("waiter thread must complete cleanly");
+    assert_eq!(acquired.load(Ordering::Acquire), 1);
+    assert_eq!(
+        lock.load(Ordering::Acquire),
+        2,
+        "acquired waiter leaves contended marker `2` per glibc lll_lock contract"
+    );
+}

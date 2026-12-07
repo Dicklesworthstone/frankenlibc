@@ -31981,7 +31981,7 @@ pub unsafe extern "C" fn argp_failure(
 /// `obstack_free` — free objects on an obstack.
 /// Forwards to native `_obstack_free` implementation in glibc_internal_abi.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn obstack_free(obstack: *mut c_void, block: *mut c_void) {
+pub unsafe extern "C-unwind" fn obstack_free(obstack: *mut c_void, block: *mut c_void) {
     unsafe { super::glibc_internal_abi::_obstack_free(obstack, block) }
 }
 

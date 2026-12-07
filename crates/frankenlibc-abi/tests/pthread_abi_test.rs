@@ -4706,8 +4706,13 @@ fn gettid_np_returns_tid_for_live_detached_managed_thread_after_restoring_host_m
         );
         assert_eq!(pthread_kill(thr, 0), 0);
 
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        assert_eq!(pthread_kill(thr, 0), libc::ESRCH);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut rc = pthread_kill(thr, 0);
+        while rc == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            rc = pthread_kill(thr, 0);
+        }
+        assert_eq!(rc, libc::ESRCH);
     }
 }
 

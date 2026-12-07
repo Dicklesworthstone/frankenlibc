@@ -3505,6 +3505,7 @@ fn wave36_glibc243_math_termios_compat_stdbit_and_globals_resolve() {
                         (c"__write_nocancel", c"GLIBC_PRIVATE"),
                         (c"__mmap", c"GLIBC_PRIVATE"),
                         (c"__munmap", c"GLIBC_PRIVATE"),
+                        (c"__mprotect", c"GLIBC_PRIVATE"),
                         (c"__madvise", c"GLIBC_PRIVATE"),
                         (c"__libc_fatal", c"GLIBC_PRIVATE"),
                         (c"__lll_lock_wait_private", c"GLIBC_PRIVATE"),

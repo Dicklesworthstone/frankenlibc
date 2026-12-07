@@ -940,7 +940,6 @@ GLIBC_2.2.5 {
         __gammaf_r_finite;
         __gammal_r_finite;
         __gammaf128_r_finite;
-        __finitef128;
 
         /* fenv — floating-point environment */
         feclearexcept;
@@ -3728,9 +3727,6 @@ GLIBC_2.2.5 {
         xprt_register;
         xprt_unregister;
 
-        /* Session 17: internal VM/memory aliases */
-        __mprotect;
-
         /* Session 17: internal socket/network aliases */
         __socket;
         __recv;
@@ -3820,11 +3816,9 @@ GLIBC_2.2.5 {
     __iscanonicall;
     __iseqsig;
     __iseqsigf;
-    __iseqsigf128;
     __iseqsigl;
     __issignaling;
     __issignalingf;
-    __issignalingf128;
     __issignalingl;
     __signgam;
     acosf128;
@@ -4737,29 +4731,32 @@ GLIBC_2.25 {
 } GLIBC_2.11;
 GLIBC_2.26 {
     global:
+        __finitef128;
         __fpclassifyf128;
+        __iseqsigf128;
         __isinff128;
         __isnanf128;
+        __issignalingf128;
         __signbitf128;
+        fromfpf128;
+        fromfpxf128;
+        ufromfpf128;
+        ufromfpxf128;
 } GLIBC_2.25;
 GLIBC_2.27 {
     global:
-        fromfpf128;
         fromfpf32;
         fromfpf32x;
         fromfpf64;
         fromfpf64x;
-        fromfpxf128;
         fromfpxf32;
         fromfpxf32x;
         fromfpxf64;
         fromfpxf64x;
-        ufromfpf128;
         ufromfpf32;
         ufromfpf32x;
         ufromfpf64;
         ufromfpf64x;
-        ufromfpxf128;
         ufromfpxf32;
         ufromfpxf32x;
         ufromfpxf64;
@@ -4769,7 +4766,10 @@ GLIBC_2.33 {
     global:
         __x86_get_cpuid_feature_leaf;
 } GLIBC_2.27;
-GLIBC_2.43 {} GLIBC_2.33;
+GLIBC_2.34 {
+} GLIBC_2.33;
+GLIBC_2.43 {
+} GLIBC_2.34;
 
 GLIBC_PRIVATE {
     global:
@@ -4782,6 +4782,7 @@ GLIBC_PRIVATE {
         __lll_lock_wake_private;
         __madvise;
         __mmap;
+        __mprotect;
         __munmap;
         __nptl_create_event;
         __nptl_death_event;
@@ -4800,7 +4801,6 @@ GLIBC_PRIVATE {
 
 GCC_3.0 {
     global:
-        _Unwind_Backtrace;
         _Unwind_DeleteException;
         _Unwind_ForcedUnwind;
         _Unwind_GetDataRelBase;
@@ -4821,6 +4821,7 @@ GCC_3.0 {
 
 GCC_3.3 {
     global:
+        _Unwind_Backtrace;
         _Unwind_GetCFA;
         _Unwind_Resume_or_Rethrow;
 } GCC_3.0;

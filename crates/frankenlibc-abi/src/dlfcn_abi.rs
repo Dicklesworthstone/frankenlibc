@@ -4298,13 +4298,271 @@ pub(crate) fn process_lookup_non_libc_symbol_versioned_with_size(
     )
 }
 
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn standalone_object_check_tls_symbol_at(
+    obj: &StandalonePhdrObject,
+    info: &StandaloneDynSymInfo,
+    sym_idx: usize,
+    target_name: &[u8],
+    target_version: Option<&[u8]>,
+    relocation_hidden: Option<bool>,
+    tls_memsz: u64,
+) -> Option<(u64, u64)> {
+    const STT_TLS: u8 = 6;
+    let s_addr = info.symtab.checked_add(sym_idx.checked_mul(24)?)?;
+    let mut sym_buf = [0u8; 24];
+    standalone_read_object_bytes(obj, s_addr, &mut sym_buf)?;
+    let st_name = u32::from_le_bytes(sym_buf[0..4].try_into().ok()?) as usize;
+    let st_info = sym_buf[4];
+    let st_other = sym_buf[5];
+    let st_shndx = u16::from_le_bytes(sym_buf[6..8].try_into().ok()?);
+    let st_value = u64::from_le_bytes(sym_buf[8..16].try_into().ok()?);
+    let st_size = u64::from_le_bytes(sym_buf[16..24].try_into().ok()?);
+
+    let bind = st_info >> 4;
+    let sym_type = st_info & 0x0f;
+    // Note: `st_value == 0` is valid for STT_TLS (offset 0 into PT_TLS).
+    if sym_type != STT_TLS
+        || st_shndx == 0
+        || st_shndx >= 0xff00
+        || bind == 0
+        || matches!(st_other & 3, 1 | 2)
+        || st_name == 0
+        || st_name.checked_add(target_name.len())? >= info.strsz
+        || st_value.checked_add(st_size)? > tls_memsz
+    {
+        return None;
+    }
+
+    if !standalone_strtab_matches(obj, info, st_name, target_name) {
+        return None;
+    }
+
+    if let Some(versym_addr) = info.dt_versym {
+        let vs_addr = versym_addr.checked_add(sym_idx.checked_mul(2)?)?;
+        let mut vs_buf = [0u8; 2];
+        standalone_read_object_bytes(obj, vs_addr, &mut vs_buf)?;
+        let raw = u16::from_le_bytes(vs_buf);
+        let hidden = (raw & 0x8000) != 0;
+        let ver_idx = raw & 0x7fff;
+        if ver_idx == 0 {
+            return None;
+        }
+        match target_version {
+            None => {
+                // Match `dlfcn_versions::Table::lookup`: unversioned relocations
+                // permit `ver_idx == 2` compatibility bindings even when hidden,
+                // whereas public `dlsym` lookups reject hidden definitions.
+                let compat_reloc = relocation_hidden.is_some() && ver_idx == 2;
+                if hidden && !compat_reloc {
+                    return None;
+                }
+            }
+            Some(req_ver) => {
+                let exact = ver_idx > 1
+                    && standalone_object_verdef_matches(obj, info, Some(ver_idx), req_ver);
+                // Non-hidden versioned relocations may bind to an unversioned
+                // `VER_NDX_GLOBAL` (1) export in a main executable whose
+                // `DT_VERSYM` exists solely for its own `DT_VERNEED` imports.
+                let unversioned_global_reloc =
+                    relocation_hidden == Some(false) && ver_idx == 1 && !hidden;
+                if !exact && !unversioned_global_reloc {
+                    return None;
+                }
+            }
+        }
+    } else if target_version.is_some() && relocation_hidden != Some(false) {
+        return None;
+    }
+
+    Some((st_value, tls_memsz))
+}
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn standalone_object_lookup_tls_symbol_versioned(
+    obj: &StandalonePhdrObject,
+    target_name: &[u8],
+    target_version: Option<&[u8]>,
+    relocation_hidden: Option<bool>,
+    tls_memsz: u64,
+) -> Option<(u64, u64)> {
+    if target_name.is_empty() || target_name.len() > 4096 || tls_memsz == 0 {
+        return None;
+    }
+    let info = standalone_object_dynsym_info(obj)?;
+
+    if let Some(gnu_hash_addr) = info.dt_gnu_hash {
+        let mut hdr = [0u8; 16];
+        if standalone_read_object_bytes(obj, gnu_hash_addr, &mut hdr).is_some() {
+            let nbuckets = u32::from_le_bytes(hdr[0..4].try_into().ok()?) as usize;
+            let symoffset = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
+            let bloom_size = u32::from_le_bytes(hdr[8..12].try_into().ok()?) as usize;
+            if nbuckets > 0 && nbuckets <= STANDALONE_MAX_DYNSYMS {
+                let buckets_addr = gnu_hash_addr
+                    .checked_add(16)?
+                    .checked_add(bloom_size.checked_mul(8)?)?;
+                let chains_addr = buckets_addr.checked_add(nbuckets.checked_mul(4)?)?;
+                let h = standalone_gnu_hash(target_name);
+                let bucket_idx = (h as usize) % nbuckets;
+                let mut word = [0u8; 4];
+                standalone_read_object_bytes(
+                    obj,
+                    buckets_addr.checked_add(bucket_idx * 4)?,
+                    &mut word,
+                )?;
+                let mut idx = u32::from_le_bytes(word) as usize;
+                if idx == 0 || idx < symoffset {
+                    return None;
+                }
+                let mut steps = 0usize;
+                while idx < STANDALONE_MAX_DYNSYMS && steps < 4096 {
+                    let c_addr = chains_addr.checked_add((idx - symoffset).checked_mul(4)?)?;
+                    if standalone_read_object_bytes(obj, c_addr, &mut word).is_none() {
+                        break;
+                    }
+                    let chain_val = u32::from_le_bytes(word);
+                    if (chain_val | 1) == (h | 1)
+                        && let Some(entry) = standalone_object_check_tls_symbol_at(
+                            obj,
+                            &info,
+                            idx,
+                            target_name,
+                            target_version,
+                            relocation_hidden,
+                            tls_memsz,
+                        )
+                    {
+                        return Some(entry);
+                    }
+                    if chain_val & 1 != 0 {
+                        break;
+                    }
+                    idx += 1;
+                    steps += 1;
+                }
+                return None;
+            }
+        }
+    }
+
+    if let Some(hash_addr) = info.dt_hash {
+        let mut hdr = [0u8; 8];
+        if standalone_read_object_bytes(obj, hash_addr, &mut hdr).is_some() {
+            let nbucket = u32::from_le_bytes(hdr[0..4].try_into().ok()?) as usize;
+            let nchain = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
+            if nbucket > 0
+                && nchain > 0
+                && nbucket <= STANDALONE_MAX_DYNSYMS
+                && nchain <= STANDALONE_MAX_DYNSYMS
+            {
+                let buckets_addr = hash_addr.checked_add(8)?;
+                let chains_addr = buckets_addr.checked_add(nbucket.checked_mul(4)?)?;
+                let h = standalone_sysv_hash(target_name);
+                let bucket_idx = (h as usize) % nbucket;
+                let mut word = [0u8; 4];
+                standalone_read_object_bytes(
+                    obj,
+                    buckets_addr.checked_add(bucket_idx * 4)?,
+                    &mut word,
+                )?;
+                let mut idx = u32::from_le_bytes(word) as usize;
+                let mut steps = 0usize;
+                while idx != 0 && idx < nchain && steps < 4096 {
+                    if let Some(entry) = standalone_object_check_tls_symbol_at(
+                        obj,
+                        &info,
+                        idx,
+                        target_name,
+                        target_version,
+                        relocation_hidden,
+                        tls_memsz,
+                    ) {
+                        return Some(entry);
+                    }
+                    let c_addr = chains_addr.checked_add(idx.checked_mul(4)?)?;
+                    if standalone_read_object_bytes(obj, c_addr, &mut word).is_none() {
+                        break;
+                    }
+                    idx = u32::from_le_bytes(word) as usize;
+                    steps += 1;
+                }
+                return None;
+            }
+        }
+    }
+
+    None
+}
+
+/// Look up a `STT_TLS` symbol exported by the main executable (`module == 1`)
+/// in standalone mode, returning `(tls_offset, pt_tls_memsz)` and pre-warming
+/// `STANDALONE_MAIN_INFO` so runtime `__tls_get_addr`/TLSDESC lookups are lock-free.
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) fn lookup_standalone_main_tls_symbol(
+    symbol: &[u8],
+    version: Option<&[u8]>,
+    relocation_hidden: Option<bool>,
+) -> Option<(u64, u64)> {
+    if symbol.is_empty()
+        || symbol.len() > 4096
+        || crate::malloc_abi::signal_handler_context_now().unwrap_or(true)
+    {
+        return None;
+    }
+    let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+    let objects = standalone_phdr_objects();
+    let main = objects
+        .into_iter()
+        .find(|obj| obj.name == [0] && obj.source_table != 0 && !obj.phdrs.is_empty());
+    let result = main.and_then(|main_obj| {
+        let tls_memsz = main_obj
+            .phdrs
+            .iter()
+            .find(|phdr| phdr.p_type == libc::PT_TLS && phdr.p_memsz > 0)?
+            .p_memsz;
+        let found = standalone_object_lookup_tls_symbol_versioned(
+            &main_obj,
+            symbol,
+            version,
+            relocation_hidden,
+            tls_memsz,
+        )?;
+        // Fail closed unless module 1's static TLS block can be resolved cleanly
+        // at runtime (and pre-warm the lock-free `OnceLock` before constructors run).
+        let (_, cached_limit) = native::standalone_main_tls_block()?;
+        (cached_limit as u64 == tls_memsz).then_some(found)
+    });
+    unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
+    result
+}
+
 #[cfg(feature = "standalone")]
 pub(crate) fn standalone_process_lookup_non_libc_symbol_versioned(
     symbol: &[u8],
     version: Option<&[u8]>,
 ) -> Option<*mut c_void> {
-    process_lookup_non_libc_symbol_versioned_with_size(symbol, version, false, true)
-        .map(|(ptr, _, _)| ptr)
+    if let Some((ptr, _, _)) =
+        process_lookup_non_libc_symbol_versioned_with_size(symbol, version, false, true)
+    {
+        return Some(ptr);
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if let Some((offset, _limit)) = lookup_standalone_main_tls_symbol(symbol, version, None) {
+        let addr = native::tls_address(1, offset as usize);
+        if !addr.is_null() {
+            return Some(addr);
+        }
+    }
+    None
 }
 
 #[cfg(feature = "standalone")]

@@ -263,7 +263,7 @@ The committed curated preload snapshot has 360 pass / 0 fail / 4 optional skips 
               ┌────────────────────────────────────────────────────────┐
               │ glibc-shaped extern "C" ABI                            │
               │ crates/frankenlibc-abi  (141 Rust files, ~295 kLOC)    │
-              │ libc.map version script  (4,831 lines, GLIBC_2.2.5)    │
+              │ libc.map version script  (4,832 lines, GLIBC_2.2.5)    │
               └────────────────────────────────────────────────────────┘
                                             │
                                             ▼
@@ -3973,7 +3973,7 @@ Selected project health snapshot:
 | Classified ABI surface | 4,744 symbols; 4,480 native/direct-syscall rows (94.4%), 264 host-backed wrapper rows (5.6%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
 | Tracked Rust files in `crates/` | 2,950 |
-| `crates/frankenlibc-abi/src/` | 141 Rust files, 295,100 lines |
+| `crates/frankenlibc-abi/src/` | 141 Rust files, 295,520 lines |
 | `crates/frankenlibc-membrane/src/` | 114 Rust files, 92,919 lines |
 | `crates/frankenlibc-core/src/` | 208 Rust files, 1,192,306 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
@@ -3985,7 +3985,7 @@ Selected project health snapshot:
 | CLI meta-gates per contract | ~50 |
 | Proof notes / obligations | 9 (not yet machine-checked) |
 | Top-level shell/scripts files | 744 files under `scripts/` |
-| GNU ld version script | 4,831 lines, `GLIBC_2.2.5` |
+| GNU ld version script | 4,832 lines, `GLIBC_2.2.5` |
 | Membrane `build.rs` | 1,723 lines (exact rational SOS polynomial verification + atomic-site inventory) |
 | Curated `LD_PRELOAD` snapshot | 360 pass / 0 fail / 4 optional skip / 0 xfail (`run 20261126T060600Z-a981c3c1`, source `a981c3c1…`) |
 

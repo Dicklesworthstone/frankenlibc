@@ -110,18 +110,6 @@ pub(super) fn split_scope<'a>(
     })
 }
 
-pub(super) fn scope<'a>(
-    resident: &'a [NativeDso],
-    pending: &'a [NativeDso],
-    root: usize,
-    requester: &'a NativeDso,
-    flags: c_int,
-) -> Option<Vec<&'a NativeDso>> {
-    let mut split = split_scope(resident, pending, root, requester, flags)?;
-    split.before_process.extend(split.after_process);
-    Some(split.before_process)
-}
-
 pub(super) struct Definition {
     pub(super) address: u64,
     // None for runtime builtins whose symbol-table metadata is not available.
@@ -269,6 +257,7 @@ pub(super) fn select(
     {
         let runtime = Resolver {
             scope: Vec::new(),
+            before_process_len: 0,
             providers: std::cell::RefCell::new(Vec::new()),
             unique: None,
         };
@@ -394,6 +383,7 @@ pub(super) fn select(
     // empty scope cannot accidentally select a different native provider.
     let runtime = Resolver {
         scope: Vec::new(),
+        before_process_len: 0,
         providers: std::cell::RefCell::new(Vec::new()),
         unique: None,
     };
@@ -784,7 +774,8 @@ pub(super) fn runtime_data_export_checked(
         ),
         "__pthread_keys" => (
             core::ptr::addr_of!(crate::glibc_internal_abi::__pthread_keys) as usize as u64,
-            core::mem::size_of::<[u8; 1024]>() as u64,
+            core::mem::size_of::<[usize; crate::glibc_internal_abi::GLIBC_PTHREAD_KEYS_USIZES]>()
+                as u64,
             "GLIBC_PRIVATE",
         ),
         "in6addr_any" => (

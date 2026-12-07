@@ -58,7 +58,7 @@
       ],
       "module": "frankenlibc-abi::pthread_abi",
       "source_path": "crates/frankenlibc-abi/src/pthread_abi.rs",
-      "source_line": 14098,
+      "source_line": 14081,
       "line_marker": "pub unsafe extern \"C-unwind\" fn __pthread_register_cancel(",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "proof_gap",
@@ -198,7 +198,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 6348,
+      "source_line": 6380,
       "line_marker": "bdflush: deprecated Linux syscall",
       "support_matrix_status": "WrapsHostLibc",
       "semantic_class": "unsupported_platform_contract",
@@ -306,7 +306,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 5617,
+      "source_line": 5649,
       "line_marker": "pub unsafe extern \"C\" fn __fentry__()",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "proof_gap",
@@ -336,7 +336,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 10534,
+      "source_line": 10575,
       "line_marker": "__gconv_open",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "limited_bootstrap",
@@ -496,7 +496,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 7896,
+      "source_line": 7928,
       "line_marker": "// rcmd/rcmd_af: rsh remote command",
       "support_matrix_status": "WrapsHostLibc",
       "semantic_class": "deterministic_fallback",
@@ -686,10 +686,10 @@
         }
       }
     },
-    "source_tree_sha256": "259f49e6c2de4b8274c2bb16ad937e5a89f99bca291295ccde4af31462390da7",
-    "version_script_sha256": "b19f97f31a0921fd49230d5150e9ace2b64cf0b3f862e17b852123505f76f051",
+    "source_tree_sha256": "cca51a09e37e500da0c0881011c7c90777ee6b5c56656a81655191bf101c6718",
+    "version_script_sha256": "58f97df2e10f618fe4e2ffb95b97abfce4f7571ac16f2b57df7f5c72032f117d",
     "support_rows_sha256": "3056f1b72959c8b81798f341ab94363e15ab03d0fcd4dc671a6ad52e3ed88dbd",
-    "contract_rows_sha256": "9ed98d1399d20b8b660b6dcd811a971fdf1f3ce672d3ab991848fd9012d8cabe",
+    "contract_rows_sha256": "2d1d3d1103295823aebdebd21388c1d7c6c94920f14df0bd631a53c970552cc6",
     "summary": {
       "declared_symbol_count": 4744,
       "raw_source_symbol_count": 4744,
@@ -707,7 +707,7 @@
       },
       "version_script_symbol_count": 4285,
       "support_symbol_count": 4744,
-      "group_count": 191,
+      "group_count": 192,
       "unknown_semantics_count": 2251,
       "full_semantics_count": 2493,
       "unqualified_configuration_count": 0
@@ -2051,19 +2051,15 @@
         "semantic_status": "full_semantics",
         "backend_review": "differential_verified_strict_hardened",
         "symbols": [
-          "fromfpf128",
           "fromfpf32",
           "fromfpf32x",
           "fromfpf64",
-          "fromfpxf128",
           "fromfpxf32",
           "fromfpxf32x",
           "fromfpxf64",
-          "ufromfpf128",
           "ufromfpf32",
           "ufromfpf32x",
           "ufromfpf64",
-          "ufromfpxf128",
           "ufromfpxf32",
           "ufromfpxf32x",
           "ufromfpxf64"
@@ -2214,6 +2210,44 @@
           "stdc_trailing_zeros_ul",
           "stdc_trailing_zeros_ull",
           "stdc_trailing_zeros_us"
+        ],
+        "next_action": "Retain strict+hardened differential receipt coverage in tests/conformance/semantic_promotion_receipts.v1.json and re-verify on ABI source changes."
+      },
+      {
+        "id": "full-82eee2677af15769",
+        "profiles": [
+          "interpose-release-linux-x86_64",
+          "standalone-release-linux-x86_64",
+          "standalone-replace-release-linux-aarch64",
+          "standalone-replace-release-linux-x86_64"
+        ],
+        "function_profiles": [
+          "interpose-release-linux-x86_64",
+          "standalone-release-linux-x86_64",
+          "standalone-replace-release-linux-aarch64",
+          "standalone-replace-release-linux-x86_64"
+        ],
+        "declaration_kinds": [
+          "function"
+        ],
+        "source_modules": [
+          "math_abi"
+        ],
+        "version_nodes": [
+          "GLIBC_2.26"
+        ],
+        "support_status": "Implemented",
+        "contract_ids": [],
+        "semantic_status": "full_semantics",
+        "backend_review": "differential_verified_strict_hardened",
+        "symbols": [
+          "__finitef128",
+          "__iseqsigf128",
+          "__issignalingf128",
+          "fromfpf128",
+          "fromfpxf128",
+          "ufromfpf128",
+          "ufromfpxf128"
         ],
         "next_action": "Retain strict+hardened differential receipt coverage in tests/conformance/semantic_promotion_receipts.v1.json and re-verify on ABI source changes."
       },
@@ -3592,7 +3626,6 @@
           "__expl_finite",
           "__finite",
           "__finitef",
-          "__finitef128",
           "__fmod_finite",
           "__fmodf128_finite",
           "__fmodf_finite",
@@ -3609,14 +3642,12 @@
           "__hypotl_finite",
           "__iseqsig",
           "__iseqsigf",
-          "__iseqsigf128",
           "__isinf",
           "__isinff",
           "__isnan",
           "__isnanf",
           "__issignaling",
           "__issignalingf",
-          "__issignalingf128",
           "__j0_finite",
           "__j0f128_finite",
           "__j0f_finite",
@@ -6537,7 +6568,6 @@
         "semantic_status": "unknown",
         "backend_review": "unreviewed",
         "symbols": [
-          "_Unwind_Backtrace",
           "_Unwind_DeleteException",
           "_Unwind_ForcedUnwind",
           "_Unwind_GetDataRelBase",
@@ -6748,6 +6778,7 @@
           "__lll_lock_wake_private",
           "__madvise",
           "__mmap",
+          "__mprotect",
           "__munmap",
           "__open64_nocancel",
           "__open_nocancel",
@@ -7348,7 +7379,6 @@
           "__getrlimit",
           "__libc_msgrcv",
           "__libc_msgsnd",
-          "__mprotect",
           "__recv",
           "__sendmmsg",
           "__sigtimedwait",
@@ -9676,6 +9706,7 @@
         "semantic_status": "unknown",
         "backend_review": "unreviewed",
         "symbols": [
+          "_Unwind_Backtrace",
           "_Unwind_GetCFA",
           "_Unwind_Resume_or_Rethrow"
         ],

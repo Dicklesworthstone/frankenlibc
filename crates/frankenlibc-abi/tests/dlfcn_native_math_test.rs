@@ -337,7 +337,10 @@ impl Library {
             let provider = if self.native {
                 native.cast_mut().cast::<c_void>()
             } else {
-                unsafe { dlsym_oracle::host_addr(name, native) }
+                // `math.so` links `-lm` (`DT_NEEDED: [libm.so.6, libc.so.6]`)
+                // and opens with `RTLD_DEEPBIND`, so dual-exported symbols like
+                // `copysign` bind to `libm.so.6` before `libc.so.6`.
+                unsafe { dlsym_oracle::host_math_addr(name, native) }
             };
             assert_eq!(
                 unsafe { direct(name.as_ptr()) },
@@ -504,10 +507,10 @@ fn native_math_imports_and_dynamic_lookup_use_exact_supported_versions() {
                                 address.cast_mut().cast::<c_void>()
                             } else if let Some(version) = requested {
                                 unsafe {
-                                    dlsym_oracle::host_addr_versioned(name, version, address)
+                                    dlsym_oracle::host_math_addr_versioned(name, version, address)
                                 }
                             } else {
-                                unsafe { dlsym_oracle::host_addr(name, address) }
+                                unsafe { dlsym_oracle::host_math_addr(name, address) }
                             };
                             let requested = requested.map_or(std::ptr::null(), CStr::as_ptr);
                             let mut error = -1;

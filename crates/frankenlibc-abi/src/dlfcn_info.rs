@@ -573,6 +573,22 @@ pub(in crate::dlfcn_abi) fn standalone_main_tls_info() -> Option<(usize, *mut c_
     Some((1, standalone_main_tls_data(info)))
 }
 
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(in crate::dlfcn_abi) fn standalone_main_tls_block() -> Option<(*mut c_void, usize)> {
+    let info = standalone_main_info()?;
+    if info.tls_memsz == 0 {
+        return None;
+    }
+    let base = standalone_main_tls_data(info);
+    if base.is_null() {
+        return None;
+    }
+    Some((base, info.tls_memsz))
+}
+
 #[cfg(feature = "standalone")]
 fn standalone_main_tls_data(info: &StandaloneMainInfo) -> *mut c_void {
     if info.tls_memsz == 0 {

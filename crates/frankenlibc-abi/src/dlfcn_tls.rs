@@ -155,7 +155,58 @@ enum Definition {
         offset: u64,
         limit: u64,
     },
+    /// Main-executable (`module == 1`) `STT_TLS` symbol in standalone mode,
+    /// whose static TLS block has an ABI-fixed displacement from the thread
+    /// pointer (no foreign DTV access, and never registered as a `NativeDso`
+    /// provider edge for `dlclose`).
+    #[cfg(all(
+        feature = "standalone",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    StartupMainTls {
+        offset: u64,
+        limit: u64,
+    },
     UndefinedWeak,
+}
+
+fn lookup_tls_in_providers(
+    dso: &NativeDso,
+    resolver: &Resolver<'_>,
+    providers: &[&NativeDso],
+    index: usize,
+    name: &str,
+    version: Option<&str>,
+) -> Option<Result<Definition, ()>> {
+    for provider in providers {
+        if let Some(symbol) = provider.versions.lookup(
+            &provider.object,
+            name,
+            version,
+            dso.versions.relocation(index),
+        ) {
+            // A malformed or non-TLS definition is an error, not an unresolved
+            // weak reference. Validate before selecting unique ownership.
+            let Some(_) = symbol_offset(&provider.object, symbol) else {
+                return Some(Err(()));
+            };
+            let Some(unique) = resolver.unique else {
+                return Some(Err(()));
+            };
+            let Some(selected) = unique.select(provider, symbol) else {
+                return Some(Err(()));
+            };
+            let (Some(offset), Some(limit)) = (selected.tls_offset(0), selected.tls_limit()) else {
+                return Some(Err(()));
+            };
+            return Some(Ok(Definition::Tls {
+                provider: selected.provider,
+                offset,
+                limit,
+            }));
+        }
+    }
+    None
 }
 
 fn definition(dso: &NativeDso, resolver: &Resolver<'_>, index: usize) -> Option<Definition> {
@@ -181,23 +232,43 @@ fn definition(dso: &NativeDso, resolver: &Resolver<'_>, index: usize) -> Option<
     }
     let name = dso.object.symbol_name(requested)?;
     let version = dso.versions.name(index);
-    for provider in &resolver.scope {
-        if let Some(symbol) = provider.versions.lookup(
-            &provider.object,
-            name,
-            version,
-            dso.versions.relocation(index),
+    let split = resolver.before_process_len.min(resolver.scope.len());
+    if let Some(found) = lookup_tls_in_providers(
+        dso,
+        resolver,
+        &resolver.scope[..split],
+        index,
+        name,
+        version,
+    ) {
+        return found.ok();
+    }
+    #[cfg(all(
+        feature = "standalone",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let relocation_hidden = match dso.versions.relocation(index) {
+            super::versions::Lookup::Relocation { hidden } => Some(hidden),
+            super::versions::Lookup::Public => None,
+        };
+        if let Some((offset, limit)) = crate::dlfcn_abi::lookup_standalone_main_tls_symbol(
+            name.as_bytes(),
+            version.map(str::as_bytes),
+            relocation_hidden,
         ) {
-            // A malformed or non-TLS definition is an error, not an unresolved
-            // weak reference. Validate before selecting unique ownership.
-            symbol_offset(&provider.object, symbol)?;
-            let selected = resolver.unique?.select(provider, symbol)?;
-            return Some(Definition::Tls {
-                provider: selected.provider,
-                offset: selected.tls_offset(0)?,
-                limit: selected.tls_limit()?,
-            });
+            return Some(Definition::StartupMainTls { offset, limit });
         }
+    }
+    if let Some(found) = lookup_tls_in_providers(
+        dso,
+        resolver,
+        &resolver.scope[split..],
+        index,
+        name,
+        version,
+    ) {
+        return found.ok();
     }
     // No host fallback: a host TLS offset/module ID is not usable in our DTV.
     (requested.is_undefined() && requested.is_weak()).then_some(Definition::UndefinedWeak)
@@ -232,6 +303,11 @@ pub(super) fn relocate(dso: &NativeDso, memory: &mut [u8], resolver: &Resolver<'
                         }
                         (provider, usize::try_from(offset).ok()?)
                     }
+                    #[cfg(feature = "standalone")]
+                    Definition::StartupMainTls { offset, limit } => {
+                        let offset = addend_offset(offset, limit, relocation.r_addend)?;
+                        (1, usize::try_from(offset).ok()?)
+                    }
                     // The compiler adds the thread pointer to the resolver result.
                     // An unresolved weak TLS symbol must yield NULL + A, NOT TP+A.
                     // Module zero is private to descriptors; native IDs start at 1.
@@ -251,13 +327,18 @@ pub(super) fn relocate(dso: &NativeDso, memory: &mut [u8], resolver: &Resolver<'
         } else {
             // Preserve the existing GD/LD contract; missing weak module-index
             // pairs are not implicitly treated as host DTV module zero.
-            let Definition::Tls {
-                provider,
-                offset,
-                limit,
-            } = definition
-            else {
-                return None;
+            let (provider, offset, limit, record_provider) = match definition {
+                Definition::Tls {
+                    provider,
+                    offset,
+                    limit,
+                } => (provider, offset, limit, true),
+                #[cfg(all(
+                    feature = "standalone",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                Definition::StartupMainTls { offset, limit } => (1, offset, limit, false),
+                Definition::UndefinedWeak => return None,
             };
             let value = match relocation.reloc_type() {
                 RelocationType::DtpMod64 => provider as u64,
@@ -267,9 +348,11 @@ pub(super) fn relocate(dso: &NativeDso, memory: &mut [u8], resolver: &Resolver<'
             memory
                 .get_mut(start..start.checked_add(8)?)?
                 .copy_from_slice(&value.to_le_bytes());
-            let mut providers = resolver.providers.borrow_mut();
-            if !providers.contains(&provider) {
-                providers.push(provider);
+            if record_provider {
+                let mut providers = resolver.providers.borrow_mut();
+                if !providers.contains(&provider) {
+                    providers.push(provider);
+                }
             }
         }
     }
@@ -498,6 +581,31 @@ unsafe extern "C" fn get_addr(index: *const TlsIndex) -> *mut c_void {
 /// Resolve only an owned loader module. Host module IDs share the same integer
 /// namespace and must never enter this path through an interposed public call.
 pub(super) fn module_address(module_id: usize, offset: usize) -> *mut c_void {
+    #[cfg(all(
+        feature = "standalone",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if module_id != 0 && module_id <= frankenlibc_core::pthread::thread::MAX_STATIC_TLS_MODULES {
+        let pair = [module_id, offset];
+        // First consult an owned ELF interpreter's startup TLS resolver (covers
+        // all startup modules 1..=64 under ld-frankenlibc).
+        let resolved = unsafe { crate::glibc_internal_abi::resolve_startup_tls(&pair) };
+        if !resolved.is_null() {
+            return resolved;
+        }
+        // Under LD_PRELOAD=standalone (foreign interpreter, no startup resolver),
+        // never inspect a foreign DTV for module >= 2. Module 1 (main executable)
+        // has an ABI-fixed static TLS offset determined solely by its own PT_TLS.
+        if module_id == 1
+            && let Some((base, limit)) = super::introspection::standalone_main_tls_block()
+            && offset <= limit
+        {
+            // SAFETY: `offset <= limit` within main executable's static TLS block
+            // (including one-past-the-end, matching `address`).
+            return unsafe { base.cast::<u8>().add(offset) }.cast();
+        }
+        return std::ptr::null_mut();
+    }
     let _operation = OPERATIONS.lock();
     // The loading thread may use its own TLS from an IFUNC resolver before
     // registry publication. This private scope never exposes a partial handle.

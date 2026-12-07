@@ -102,6 +102,11 @@ mod process_exit;
 mod introspection;
 pub(crate) use introspection::query as query_object_info;
 pub(super) use introspection::resolver_address as info_resolver_address;
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) use introspection::standalone_main_tls_block;
 #[cfg(feature = "standalone")]
 pub(super) use introspection::standalone_main_tls_info;
 
@@ -1171,6 +1176,7 @@ fn protect_object(dso: &NativeDso, image: &LoadImage, apply_relro: bool) -> Opti
 
 struct Resolver<'a> {
     scope: Vec<&'a NativeDso>,
+    before_process_len: usize,
     providers: RefCell<Vec<usize>>,
     // None only for empty-scope runtime builtin lookup. Native definition
     // selection shares one transaction across ordinary, TLS and IFUNC passes.
@@ -1372,9 +1378,12 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Option<*mut c_void> {
     // siblings and cycles therefore resolve without publishing partial DSOs.
     let mut edges = Vec::new();
     for (dso, plan) in pending.iter().zip(&direct) {
-        let scope = binding::scope(&dsos, &pending, root, dso, flags)?;
+        let mut split = binding::split_scope(&dsos, &pending, root, dso, flags)?;
+        let before_process_len = split.before_process.len();
+        split.before_process.extend(split.after_process);
         let resolver = Resolver {
-            scope,
+            scope: split.before_process,
+            before_process_len,
             providers: RefCell::new(Vec::new()),
             unique: Some(&unique),
         };

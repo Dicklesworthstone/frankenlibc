@@ -1297,7 +1297,7 @@ pub unsafe extern "C" fn __deregister_frame_info(fde: *mut c_void) -> *mut c_voi
     target_os = "linux",
     target_arch = "x86_64",
     not(debug_assertions),
-    not(feature = "standalone"),
+    not(test),
     feature = "owned-unwind-stub"
 ))]
 core::arch::global_asm!(

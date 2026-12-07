@@ -62,9 +62,11 @@ use std::ffi::{CStr, c_void};
 
 /// Open the objects that between them own glibc's entry points.
 ///
-/// Modern glibc folds libm into `libc.so.6`, older layouts keep `libm.so.6`
-/// separate, and the resolver entry points live in `libresolv.so.2`. Callers get
-/// whichever object actually exports the symbol they asked for.
+/// glibc 2.34+ folds libpthread/libdl/librt/libanl into `libc.so.6`, while
+/// `libm.so.6` and `libresolv.so.2` remain separate shared objects (and a
+/// handful of math entry points such as `copysign` exist in both `libc.so.6`
+/// and `libm.so.6` at distinct addresses). Callers get whichever object
+/// matches their lookup order.
 fn handles() -> [*mut c_void; 3] {
     let mut out = [std::ptr::null_mut(); 3];
     // libresolv.so.2 is NOT optional. Proven on this host while converting
@@ -134,6 +136,42 @@ pub unsafe fn host_addr(name: &CStr, fl_definition: *const ()) -> *mut c_void {
     assert_ne!(
         resolved as usize, fl_definition as usize,
         "the resolved oracle for {name:?} IS fl's own definition — this gate would \
+         compare fl against itself and pass unconditionally (bd-v0388t)"
+    );
+    resolved
+}
+
+/// Resolve `name` in host glibc with `libm.so.6` searched before `libc.so.6`.
+///
+/// Use this for `RTLD_DEEPBIND` fixtures linked with `-lm` (`DT_NEEDED: [libm.so.6, libc.so.6]`),
+/// where symbols exported by both libraries at distinct addresses (`copysign`, `frexp`,
+/// `ldexp`, `modf`, `scalbn` and their `f` variants) bind to `libm.so.6`.
+///
+/// # Safety
+///
+/// Same contract as [`host_addr`].
+pub unsafe fn host_math_addr(name: &CStr, fl_definition: *const ()) -> *mut c_void {
+    let [libc_h, libm_h, libresolv_h] = handles();
+    let mut resolved = std::ptr::null_mut();
+    for h in [libm_h, libc_h, libresolv_h] {
+        if h.is_null() {
+            continue;
+        }
+        // SAFETY: `h` came from dlopen and `name` is NUL-terminated.
+        let sym = unsafe { libc::dlsym(h, name.as_ptr()) };
+        if !sym.is_null() {
+            resolved = sym;
+            break;
+        }
+    }
+    assert!(
+        !resolved.is_null(),
+        "dlsym({name:?}) found nothing in libm.so.6, libc.so.6 or libresolv.so.2 — \
+         the math oracle is unavailable, so this gate cannot run."
+    );
+    assert_ne!(
+        resolved as usize, fl_definition as usize,
+        "the resolved math oracle for {name:?} IS fl's own definition — this gate would \
          compare fl against itself and pass unconditionally (bd-v0388t)"
     );
     resolved
@@ -236,6 +274,47 @@ pub unsafe fn host_addr_versioned(
     assert_ne!(
         resolved as usize, fl_definition as usize,
         "the resolved oracle for {name:?}@{version:?} IS fl's own definition — \
+         this gate would compare fl against itself and pass unconditionally \
+         (bd-v0388t)"
+    );
+    resolved
+}
+
+/// Resolve `name` at a specific symbol version with `libm.so.6` searched before `libc.so.6`.
+///
+/// The versioned counterpart of [`host_math_addr`], matching `RTLD_DEFAULT` /
+/// `RTLD_DEEPBIND` lookup order in binaries whose `DT_NEEDED` lists `libm.so.6`
+/// before `libc.so.6`.
+///
+/// # Safety
+///
+/// Same contract as [`host_addr_versioned`].
+pub unsafe fn host_math_addr_versioned(
+    name: &CStr,
+    version: &CStr,
+    fl_definition: *const (),
+) -> *mut c_void {
+    let [libc_h, libm_h, libresolv_h] = handles();
+    let mut resolved = std::ptr::null_mut();
+    for h in [libm_h, libc_h, libresolv_h] {
+        if h.is_null() {
+            continue;
+        }
+        // SAFETY: `h` came from dlopen; name and version are NUL-terminated.
+        let sym = unsafe { libc::dlvsym(h, name.as_ptr(), version.as_ptr()) };
+        if !sym.is_null() {
+            resolved = sym;
+            break;
+        }
+    }
+    assert!(
+        !resolved.is_null(),
+        "dlvsym({name:?}, {version:?}) found nothing in libm.so.6, libc.so.6 or \
+         libresolv.so.2 — the pinned math oracle is unavailable, so this gate cannot run."
+    );
+    assert_ne!(
+        resolved as usize, fl_definition as usize,
+        "the resolved math oracle for {name:?}@{version:?} IS fl's own definition — \
          this gate would compare fl against itself and pass unconditionally \
          (bd-v0388t)"
     );

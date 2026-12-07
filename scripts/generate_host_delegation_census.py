@@ -3093,12 +3093,12 @@ def _extract_asm_defined_symbols_from_text(asm_text: str) -> set[str]:
     defined_names: set[str] = set()
     declared_vis: set[str] = set()
     # Only record `.symver orig, alias@@VER` / `@@@VER` (default/defined symbol
-    # versions) or `.symver orig, alias@VER` where `orig != alias` or `orig` is
-    # locally defined; plain `.symver foo, foo@VER` on an undefined external
-    # reference must NOT suppress host-delegation detection for `foo`.
-    symver_pairs: list[tuple[str, str, str]] = []
+    # versions) or `.symver orig, alias@VER` where `orig` is locally defined;
+    # plain `.symver sym, alias@VER` on an undefined external reference must
+    # NOT suppress host-delegation detection for `alias`.
+    symver_pairs: list[tuple[str, str, str, str | None]] = []
     symver_re = re.compile(
-        r"^\.symver\s+([A-Za-z_.$][A-Za-z0-9_.$]*)\s*,\s*([A-Za-z_.$][A-Za-z0-9_.$]*)(@{1,3})[A-Za-z0-9_.]+"
+        r"^\.symver\s+([A-Za-z_.$][A-Za-z0-9_.$]*)\s*,\s*([A-Za-z_.$][A-Za-z0-9_.$]*)(@{1,3})[A-Za-z0-9_.]+(?:\s*,\s*(remove))?"
     )
     for line in cleaned.splitlines():
         for stmt in line.split(";"):
@@ -3107,13 +3107,14 @@ def _extract_asm_defined_symbols_from_text(asm_text: str) -> set[str]:
                 continue
             symver_match = symver_re.match(s)
             if symver_match is not None:
-                orig, alias, ats = (
+                orig, alias, ats, remove_kw = (
                     symver_match.group(1),
                     symver_match.group(2),
                     symver_match.group(3),
+                    symver_match.group(4),
                 )
                 if alias and not alias.startswith(".L"):
-                    symver_pairs.append((orig, alias, ats))
+                    symver_pairs.append((orig, alias, ats, remove_kw))
                 continue
             vis_match = ASM_VIS_DECL_RE.match(s)
             if vis_match is not None:
@@ -3140,10 +3141,15 @@ def _extract_asm_defined_symbols_from_text(asm_text: str) -> set[str]:
                 rem = rem[lbl_match.end() :].lstrip()
     symver_aliases = {
         alias
-        for orig, alias, ats in symver_pairs
+        for orig, alias, ats, _remove_kw in symver_pairs
         if len(ats) >= 2 or orig in defined_names
     }
-    return (defined_names & declared_vis) | symver_aliases
+    removed_origs = {
+        orig
+        for orig, alias, _ats, remove_kw in symver_pairs
+        if remove_kw == "remove" and orig != alias
+    }
+    return ((defined_names & declared_vis) - removed_origs) | symver_aliases
 
 
 def parse_global_asm_defined_symbols(path: Path, text: str) -> set[str]:

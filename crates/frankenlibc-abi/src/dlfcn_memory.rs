@@ -205,6 +205,8 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
             crate::legacy_math_abi::x87_math_entry::strfroml as *const (),
             "GLIBC_2.25",
         )),
+        #[cfg(target_arch = "aarch64")]
+        "strfroml" => Some((internal::strfromf128 as *const (), "GLIBC_2.25")),
         "wcstof32" => Some((internal::wcstof32 as *const (), "GLIBC_2.27")),
         "wcstof32_l" => Some((internal::wcstof32_l as *const (), "GLIBC_2.27")),
         "wcstof64" => Some((internal::wcstof64 as *const (), "GLIBC_2.27")),
@@ -228,6 +230,7 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "__pread64_nocancel" => Some((internal::__pread64_nocancel as *const (), "GLIBC_PRIVATE")),
         "__mmap" => Some((internal::__mmap as *const (), "GLIBC_PRIVATE")),
         "__munmap" => Some((internal::__munmap as *const (), "GLIBC_PRIVATE")),
+        "__mprotect" => Some((internal::__mprotect as *const (), "GLIBC_PRIVATE")),
         "__madvise" => Some((internal::__madvise as *const (), "GLIBC_PRIVATE")),
         "__libc_fatal" => Some((internal::__libc_fatal as *const (), "GLIBC_PRIVATE")),
         "__lll_lock_wait_private" => Some((

@@ -2434,8 +2434,8 @@ fn obstack_normalized_chunk_size(size: c_int) -> Option<usize> {
 }
 
 unsafe fn obstack_call_chunkfun(h: &Obstack, size: usize) -> *mut u8 {
-    type ChunkFn = unsafe extern "C" fn(usize) -> *mut u8;
-    type ChunkFnExtra = unsafe extern "C" fn(*mut c_void, usize) -> *mut u8;
+    type ChunkFn = unsafe extern "C-unwind" fn(usize) -> *mut u8;
+    type ChunkFnExtra = unsafe extern "C-unwind" fn(*mut c_void, usize) -> *mut u8;
     unsafe {
         if h.flags & OBSTACK_FLAG_USE_EXTRA_ARG != 0 {
             let f: ChunkFnExtra = std::mem::transmute(h.chunkfun);
@@ -2448,8 +2448,8 @@ unsafe fn obstack_call_chunkfun(h: &Obstack, size: usize) -> *mut u8 {
 }
 
 unsafe fn obstack_call_freefun(h: &Obstack, ptr: *mut u8) {
-    type FreeFn = unsafe extern "C" fn(*mut u8);
-    type FreeFnExtra = unsafe extern "C" fn(*mut c_void, *mut u8);
+    type FreeFn = unsafe extern "C-unwind" fn(*mut u8);
+    type FreeFnExtra = unsafe extern "C-unwind" fn(*mut c_void, *mut u8);
     unsafe {
         if h.flags & OBSTACK_FLAG_USE_EXTRA_ARG != 0 {
             let f: FreeFnExtra = std::mem::transmute(h.freefun);
@@ -2655,7 +2655,7 @@ pub unsafe extern "C-unwind" fn _obstack_newchunk(h: *mut c_void, length: c_int)
 
 // _obstack_free: free objects allocated after `obj` (LIFO). If obj is NULL, free everything.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _obstack_free(h: *mut c_void, obj: *mut c_void) {
+pub unsafe extern "C-unwind" fn _obstack_free(h: *mut c_void, obj: *mut c_void) {
     if h.is_null() {
         return;
     }
@@ -4713,6 +4713,38 @@ pub unsafe extern "C" fn __isnanf128(x: f128) -> c_int {
     let b = x.to_bits();
     (((b >> 112) & 0x7fff) == 0x7fff && (b & ((1u128 << 112) - 1)) != 0) as c_int
 }
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(debug_assertions),
+    not(test)
+))]
+extern "C" fn isnanf128_v226_target(x: f128) -> c_int {
+    // SAFETY: pure bit-level IEEE binary128 NaN check.
+    unsafe { __isnanf128(x) }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(debug_assertions),
+    not(test)
+))]
+core::arch::global_asm!(
+    ".pushsection .text.__frankenlibc_isnanf128_v226,\"ax\",@progbits",
+    ".p2align 4",
+    ".globl __frankenlibc_isnanf128_v226",
+    ".type __frankenlibc_isnanf128_v226, @function",
+    "__frankenlibc_isnanf128_v226:",
+    "    endbr64",
+    "    jmp {target}",
+    ".size __frankenlibc_isnanf128_v226, . - __frankenlibc_isnanf128_v226",
+    ".popsection",
+    ".symver __frankenlibc_isnanf128_v226, __isnanf128@GLIBC_2.26, remove",
+    ".symver __isnanf128, __isnanf128@@GLIBC_2.34, remove",
+    target = sym isnanf128_v226_target,
+);
 
 /// glibc `__fpclassifyf128(x)` — classify _Float128 (bit-exact).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -10381,20 +10413,29 @@ pub unsafe extern "C" fn __nptl_create_event() {}
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __nptl_death_event() {}
 
+/// Size in bytes of glibc's `__pthread_keys[PTHREAD_KEYS_MAX]` table:
+/// 1024 entries of `struct pthread_key_struct { uintptr_t seq; void (*destr)(void *); }`
+/// (16,384 bytes on LP64, matching `/lib/x86_64-linux-gnu/libc.so.6` `OBJECT` size).
+pub(crate) const GLIBC_PTHREAD_KEYS_USIZES: usize = 1024 * 2;
+
 /// `__pthread_keys` — internal pthread key table (data symbol, not function).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static mut __pthread_keys: [u8; 1024] = [0u8; 1024];
+pub static mut __pthread_keys: [usize; GLIBC_PTHREAD_KEYS_USIZES] =
+    [0usize; GLIBC_PTHREAD_KEYS_USIZES];
 
 // ---------------------------------------------------------------------------
 // Low-level locking primitives (futex-based)
 // ---------------------------------------------------------------------------
 
-/// `__lll_lock_wait_private` — futex wait for private lock.
+/// `__lll_lock_wait_private` — glibc 3-state futex slow path (`0` = unlocked,
+/// `1` = locked uncontended, `2` = locked with waiters).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __lll_lock_wait_private(futex: *mut c_int, private: c_int) {
-    let _ = private;
-    // FUTEX_WAIT_PRIVATE: wait while *futex == 2 (contended)
-    loop {
+pub unsafe extern "C" fn __lll_lock_wait_private(futex: *mut c_int) {
+    if futex.is_null() {
+        return;
+    }
+    let atom = unsafe { &*(futex as *const std::sync::atomic::AtomicI32) };
+    if atom.load(std::sync::atomic::Ordering::Relaxed) == 2 {
         let _ = unsafe {
             raw_syscall::sys_futex(
                 futex as *const u32,
@@ -10405,27 +10446,27 @@ pub unsafe extern "C" fn __lll_lock_wait_private(futex: *mut c_int, private: c_i
                 0,
             )
         };
-        // Try to acquire: if we can swap 0->2, we got the lock
-        let ptr = futex as *mut std::sync::atomic::AtomicI32;
-        if unsafe {
-            (*ptr)
-                .compare_exchange(
-                    0,
-                    2,
-                    std::sync::atomic::Ordering::Acquire,
-                    std::sync::atomic::Ordering::Relaxed,
-                )
-                .is_ok()
-        } {
-            return;
-        }
+    }
+    while atom.swap(2, std::sync::atomic::Ordering::Acquire) != 0 {
+        let _ = unsafe {
+            raw_syscall::sys_futex(
+                futex as *const u32,
+                libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                2,
+                0,
+                0,
+                0,
+            )
+        };
     }
 }
 
 /// `__lll_lock_wake_private` — futex wake for private lock.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __lll_lock_wake_private(futex: *mut c_int, private: c_int) {
-    let _ = private;
+pub unsafe extern "C" fn __lll_lock_wake_private(futex: *mut c_int) {
+    if futex.is_null() {
+        return;
+    }
     let _ = unsafe {
         raw_syscall::sys_futex(
             futex as *const u32,
@@ -11615,6 +11656,14 @@ fn host_tls_get_addr() -> Option<HostTlsGetAddr> {
 ))]
 #[path = "startup_tls_resolver.rs"]
 mod startup_tls_resolver;
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) unsafe fn resolve_startup_tls(index: *const [usize; 2]) -> *mut c_void {
+    unsafe { startup_tls_resolver::resolve(index) }
+}
 
 #[cfg(any(feature = "standalone", feature = "conformance-testing"))]
 unsafe fn owned_tls_get_addr(ti: *const TlsIndex) -> *mut c_void {

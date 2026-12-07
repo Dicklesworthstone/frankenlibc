@@ -3108,6 +3108,7 @@ mod native_settls {
             raw_count += 1;
         };
 
+        let mut maps_truncated = false;
         if let Ok(fd) = unsafe {
             raw_syscall::sys_openat(
                 libc::AT_FDCWD,
@@ -3118,13 +3119,12 @@ mod native_settls {
         } {
             let mut buf = [0u8; 4096];
             let mut carry = 0usize;
-            let mut skipping_long_line = false;
             loop {
                 match unsafe {
                     raw_syscall::sys_read(fd, buf[carry..].as_mut_ptr(), buf.len() - carry)
                 } {
                     Ok(0) => {
-                        if !skipping_long_line && carry > 0 {
+                        if carry > 0 {
                             inspect_line(&buf[..carry]);
                         }
                         break;
@@ -3135,10 +3135,7 @@ mod native_settls {
                         while pos < total {
                             if let Some(rel) = buf[pos..total].iter().position(|&b| b == b'\n') {
                                 let line_end = pos + rel;
-                                if !skipping_long_line {
-                                    inspect_line(&buf[pos..line_end]);
-                                }
-                                skipping_long_line = false;
+                                inspect_line(&buf[pos..line_end]);
                                 pos = line_end + 1;
                             } else {
                                 break;
@@ -3146,21 +3143,26 @@ mod native_settls {
                         }
                         let rem = total - pos;
                         if rem == buf.len() {
-                            carry = 0;
-                            skipping_long_line = true;
-                        } else {
-                            if rem > 0 && pos > 0 {
-                                buf.copy_within(pos..total, 0);
-                            }
-                            carry = rem;
+                            maps_truncated = true;
+                            break;
                         }
+                        if rem > 0 && pos > 0 {
+                            buf.copy_within(pos..total, 0);
+                        }
+                        carry = rem;
                     }
                     Err(libc::EINTR) => continue,
-                    Err(_) => break,
+                    Err(_) => {
+                        maps_truncated = true;
+                        break;
+                    }
                 }
             }
             let _ = raw_syscall::sys_close(fd);
+        } else {
+            maps_truncated = true;
         }
+        truncated |= maps_truncated;
 
         // Also inspect main executable via AT_PHDR in case its header wasn't in
         // an offset-0 mapping.
@@ -10355,7 +10357,11 @@ pub unsafe extern "C" fn pthread_getattr_np(
     } else if thread == native_pthread_self() {
         #[cfg(not(feature = "standalone"))]
         {
-            resolved_thread_self_raw().map(|host_self| unsafe { host_self() })
+            if crate::malloc_abi::raw_shared_tls_clone_active() {
+                None
+            } else {
+                resolved_thread_self_raw().map(|host_self| unsafe { host_self() })
+            }
         }
         #[cfg(feature = "standalone")]
         {
@@ -14029,29 +14035,6 @@ unsafe extern "C-unwind" fn native_unwind_stop(
         unsafe { finish_native_thread_exit() };
     }
     0 // _URC_NO_REASON: allow this frame's language cleanup to run.
-}
-
-#[cfg(all(not(test), feature = "standalone", feature = "owned-unwind-stub"))]
-unsafe extern "C-unwind" fn native_owned_unwind_stop(
-    version: c_int,
-    actions: c_int,
-    exception_class: u64,
-    exception: *mut crate::owned_unwind_abi::UnwindException,
-    context: *mut crate::owned_unwind_abi::UnwindContext,
-    argument: *mut c_void,
-) -> c_int {
-    // SAFETY: the common stop protocol treats both exception and cursor as
-    // opaque; the backend-specific GetCFA above uses the matching layout.
-    unsafe {
-        native_unwind_stop(
-            version,
-            actions,
-            exception_class,
-            exception.cast(),
-            context.cast(),
-            argument,
-        )
-    }
 }
 
 /// Start (or restart after a plain C cleanup callback) a native forced unwind.
