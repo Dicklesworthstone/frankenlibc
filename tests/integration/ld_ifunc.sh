@@ -98,3 +98,79 @@ grep -q 'IRELATIVE' provider.relocs
 readelf -rW copied-program > copied.relocs
 grep -E 'COPY.*copied' copied.relocs > /dev/null
 ./copied-program
+
+# An executable keeps the size of its COPY slot across a library update.
+# Only the common prefix is initialized from the run-time definition.
+cat > table.S <<'ASM'
+.data
+.globl entries
+.type entries,%object
+entries:
+.rept LENGTH
+.byte 37
+.endr
+.size entries,.-entries
+.globl table_version
+.type table_version,%object
+table_version: .byte 2
+.size table_version,.-table_version
+.section .note.GNU-stack,"",%progbits
+ASM
+cat > table-reader.c <<'C'
+extern const unsigned char entries[4];
+int probe(void) {
+    for (unsigned i = 0; i < sizeof entries; ++i)
+        if (entries[i] != (i < EXPECTED ? 37 : 0)) return 20 + i;
+    return 0;
+}
+C
+table() {
+    "$cc" -shared -nostdlib -fPIC -DLENGTH="$1" -Wl,-soname,libtable.so table.S -o libtable.so
+}
+for runtime_length in 2 4 7; do
+    table 4
+    "$cc" -ffreestanding -O2 -fno-pic -no-pie -nostdlib -DEXPECTED="$runtime_length" \
+        -Wl,--dynamic-linker,"$loader" -Wl,-rpath,'$ORIGIN' start.S table-reader.c -L. -ltable -o table-reader
+    readelf -rW table-reader | grep -E 'COPY.*entries' >/dev/null
+    table "$runtime_length"
+    ./table-reader
+done
+
+if [[ $(uname -m) == x86_64 ]]; then
+    # Runtime SIZE relocations consult the selected definition, including an
+    # executable interposer. The two slots exercise different widths/addends.
+    cat > sizes.S <<'ASM'
+.data
+.globl narrow, wide
+.type narrow,@object
+narrow: .long entries@SIZE - 2
+.size narrow,.-narrow
+.type wide,@object
+wide: .quad entries@SIZE + 8
+.size wide,.-wide
+.section .note.GNU-stack,"",@progbits
+ASM
+    table 17
+    "$cc" "${flags[@]}" -shared -nostdlib -Wl,-soname,libsizes.so sizes.S \
+        -Wl,-rpath,'$ORIGIN' -L. -ltable -o libsizes.so
+    readelf -rW libsizes.so > size.relocs
+    grep -E 'SIZE32.*entries' size.relocs >/dev/null
+    grep -E 'SIZE64.*entries' size.relocs >/dev/null
+    cat > size-reader.c <<'C'
+#ifdef INTERPOSE
+unsigned char entries[EXPECTED];
+#endif
+extern unsigned narrow;
+extern unsigned long wide;
+int probe(void) {
+    return narrow != EXPECTED - 2 || wide != EXPECTED + 8;
+}
+C
+    for args in "-DEXPECTED=17" "-DEXPECTED=43 -DINTERPOSE"; do
+        read -ra definitions <<<"$args"
+        "$cc" "${flags[@]}" -pie -nostdlib "${definitions[@]}" \
+            -Wl,--export-dynamic,--dynamic-linker,"$loader" -Wl,-rpath,'$ORIGIN' \
+            start.S size-reader.c -L. -lsizes -o size-reader
+        ./size-reader
+    done
+fi

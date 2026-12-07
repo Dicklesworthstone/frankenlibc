@@ -219,6 +219,8 @@ mod arch_reloc {
     pub const R_DTPMOD64: u32 = 16;
     pub const R_DTPOFF64: u32 = 17;
     pub const R_TPOFF64: u32 = 18;
+    pub const R_SIZE32: u32 = 32;
+    pub const R_SIZE64: u32 = 33;
     pub const R_TLSDESC: u32 = 36;
     pub const R_IRELATIVE: u32 = 37;
     pub const ARCH_SET_FS: usize = 0x1002;
@@ -1979,14 +1981,14 @@ enum RelocationPhase<'a> {
 
 // The reference in the requesting object may simply be STT_FUNC. It is the
 // selected definition (including interposition) that determines whether to call a resolver.
-unsafe fn symbolic_address(
+unsafe fn symbolic_definition(
     objs: &[LoadedObj],
     count: usize,
     obj: &LoadedObj,
     sym_idx: usize,
-) -> (usize, bool) {
+) -> Option<(usize, Elf64Sym)> {
     if sym_idx == 0 {
-        return (0, false);
+        return None;
     }
     let reference = *obj.symtab.add(sym_idx);
     let bind = reference.st_info >> 4;
@@ -2000,7 +2002,7 @@ unsafe fn symbolic_address(
         {
             (objs[index].base, definition)
         } else if bind == STB_WEAK {
-            return (0, false);
+            return None;
         } else {
             sys_write_stderr(b"ld-frankenlibc: unresolved symbol: ");
             sys_write_stderr(name);
@@ -2008,10 +2010,7 @@ unsafe fn symbolic_address(
             sys_exit_group(127)
         }
     };
-    (
-        definition.address(base),
-        definition.st_info & 0xf == STT_GNU_IFUNC,
-    )
+    Some((base, definition))
 }
 
 /// Resolve a TLS relocation using the same visibility, version and scope
@@ -2082,6 +2081,24 @@ unsafe fn apply_rela_table(
         let sym_idx = (rel.r_info >> 32) as usize;
         let target = obj.base.wrapping_add(rel.r_offset as usize);
 
+        // SIZE relocations use metadata from the selected definition, even
+        // for IFUNCs. No address calculation or resolver invocation is needed.
+        #[cfg(target_arch = "x86_64")]
+        if matches!(rtype, arch_reloc::R_SIZE32 | arch_reloc::R_SIZE64) {
+            if matches!(phase, RelocationPhase::Symbols) {
+                let size = symbolic_definition(objs, count, obj, sym_idx)
+                    .map_or(0, |(_, definition)| definition.st_size);
+                let value = size.wrapping_add_signed(rel.r_addend);
+                if rtype == arch_reloc::R_SIZE32 {
+                    (target as *mut u32).write_unaligned(value as u32);
+                } else {
+                    (target as *mut u64).write_unaligned(value);
+                }
+            }
+            i += 1;
+            continue;
+        }
+
         if matches!(phase, RelocationPhase::RelativeAndTls) {
             // Phase 0: RELATIVE and the static/dynamic TLS relocation forms.
             if rtype == arch_reloc::R_RELATIVE {
@@ -2133,7 +2150,13 @@ unsafe fn apply_rela_table(
             || rtype == arch_reloc::R_JUMP_SLOT
             || rtype == arch_reloc::R_ABS64)
         {
-            let (address, ifunc) = symbolic_address(objs, count, obj, sym_idx);
+            let (address, ifunc) = match symbolic_definition(objs, count, obj, sym_idx) {
+                Some((base, definition)) => (
+                    definition.address(base),
+                    definition.st_info & 0xf == STT_GNU_IFUNC,
+                ),
+                None => (0, false),
+            };
             let value = match (phase, ifunc) {
                 (RelocationPhase::Symbols, true) => {
                     deferred = true;
@@ -2174,7 +2197,7 @@ unsafe fn apply_rela_table(
                 mem_copy(
                     target as *mut u8,
                     src_addr as *const u8,
-                    sym.st_size as usize,
+                    sym.st_size.min(definition.st_size) as usize,
                 );
             } else {
                 sys_write_stderr(b"ld-frankenlibc: unresolved COPY symbol: ");
