@@ -46,18 +46,20 @@ fn render_divs(divs: &[Divergence]) -> String {
     out
 }
 
+type ConvertFn = unsafe extern "C" fn(
+    *mut c_void,
+    *mut *mut c_char,
+    *mut usize,
+    *mut *mut c_char,
+    *mut usize,
+) -> usize;
+
 /// Run a single conversion through `convert_fn` (one of fl::iconv or host
 /// iconv). Returns (return_value, output_bytes, in_left_after, out_left_after).
 unsafe fn run_iconv(
     open_fn: unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_void,
     close_fn: unsafe extern "C" fn(*mut c_void) -> std::ffi::c_int,
-    convert_fn: unsafe extern "C" fn(
-        *mut c_void,
-        *mut *mut c_char,
-        *mut usize,
-        *mut *mut c_char,
-        *mut usize,
-    ) -> usize,
+    convert_fn: ConvertFn,
     tocode: &str,
     fromcode: &str,
     src: &[u8],
@@ -148,4 +150,100 @@ fn iconv_diff_coverage_report() {
     eprintln!(
         "{{\"family\":\"libc iconv\",\"reference\":\"glibc\",\"functions\":3,\"divergences\":0}}",
     );
+}
+
+#[test]
+fn named_transliteration_follows_the_converting_thread_locale() {
+    use frankenlibc_abi::locale_abi;
+
+    for target in [
+        c"ASCII//TRANSLIT",
+        c"ISO-8859-1//TRANSLIT",
+        c"IBM037//TRANSLIT",
+        c"EUC-JP//TRANSLIT",
+        c"EUC-JP",
+    ] {
+        // Both descriptors stay open while the calling thread changes locale.
+        let host = unsafe { iconv_open(target.as_ptr(), c"UTF-8".as_ptr()) };
+        let native = unsafe { fl::iconv_open(target.as_ptr(), c"UTF-8".as_ptr()) };
+        assert_ne!(host as isize, -1);
+        assert_ne!(native as isize, -1);
+        for name in [
+            c"de_DE.UTF-8",
+            c"da_DK.UTF-8",
+            c"uk_UA.UTF-8",
+            c"tr_TR.UTF-8",
+        ] {
+            let mask = libc::LC_CTYPE_MASK;
+            let host_locale = unsafe { libc::newlocale(mask, name.as_ptr(), std::ptr::null_mut()) };
+            if host_locale.is_null() {
+                continue;
+            }
+            let native_locale =
+                unsafe { locale_abi::newlocale(mask, name.as_ptr(), std::ptr::null_mut()) };
+            assert!(!native_locale.is_null(), "{name:?}");
+            let previous_host = unsafe { libc::uselocale(host_locale) };
+            let previous_native = unsafe { locale_abi::uselocale(native_locale) };
+            for input in [
+                "Köln",
+                "åøæ",
+                "Щ",
+                "€",
+                "½",
+                "\u{0301}",
+                "🐈",
+                "Éøłḃ",
+                "Ǣ",
+                "ǻ",
+            ] {
+                for capacity in [0, 1, 2, 5, 16] {
+                    let observe = |is_host| unsafe {
+                        let mut input_ptr = input.as_ptr().cast::<c_char>().cast_mut();
+                        let mut input_left = input.len();
+                        let mut buffer = [0u8; 16];
+                        let mut out_ptr = buffer.as_mut_ptr().cast::<c_char>();
+                        let mut output_left = capacity;
+                        let (convert, cd, errno) = if is_host {
+                            (iconv as ConvertFn, host, libc::__errno_location())
+                        } else {
+                            (
+                                fl::iconv as ConvertFn,
+                                native,
+                                frankenlibc_abi::errno_abi::__errno_location(),
+                            )
+                        };
+                        *errno = 0;
+                        let rc = convert(
+                            cd,
+                            &mut input_ptr,
+                            &mut input_left,
+                            &mut out_ptr,
+                            &mut output_left,
+                        );
+                        (
+                            rc,
+                            if rc == usize::MAX { *errno } else { 0 },
+                            input_left,
+                            buffer[..capacity - output_left].to_vec(),
+                        )
+                    };
+                    assert_eq!(
+                        observe(false),
+                        observe(true),
+                        "{target:?} {name:?} {input:?} cap={capacity}"
+                    );
+                }
+            }
+            unsafe {
+                libc::uselocale(previous_host);
+                locale_abi::uselocale(previous_native);
+                libc::freelocale(host_locale);
+                locale_abi::freelocale(native_locale);
+            }
+        }
+        unsafe {
+            iconv_close(host);
+            fl::iconv_close(native);
+        }
+    }
 }

@@ -452,12 +452,7 @@ pub unsafe extern "C" fn iconv(
     let output = unsafe { slice::from_raw_parts_mut(out_ptr.cast::<u8>(), out_left) };
 
     let mut descriptor = lock_descriptor(&handle);
-    // glibc takes //TRANSLIT replacements from the locale current at conversion.
-    descriptor.set_translit_utf8_locale(matches!(
-        crate::locale_abi::active_charset(),
-        crate::locale_abi::Charset::Utf8
-    ));
-    match iconv::iconv(&mut descriptor, input_opt, output) {
+    match crate::locale_abi::iconv_in_current_locale(&mut descriptor, input_opt, output) {
         Ok(result) => {
             // When hardened clamping narrowed the readable/writable extent,
             // align the caller's remaining-byte counters to the clamped bound

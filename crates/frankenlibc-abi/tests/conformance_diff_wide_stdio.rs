@@ -324,7 +324,7 @@ fn ccs_codec_roundtrips(api: &CcsApi) {
         ("IBM932", vec![0x3042, 0x1c], vec![0x82, 0xa0, 0x1a]),
         ("IBM943", vec![0x3042, 0x1c], vec![0x82, 0xa0, 0x1a]),
         ("ISO_6937", vec![0xe9, 0x41], vec![0xc2, 0x65, 0x41]),
-        ("ISO_6937-2", vec![0xe9, 0xa4], vec![0xc2, 0x65, 0x24]),
+        ("ISO_6937-2", vec![0xe9, 0xa4], vec![0xc2, 0x65, 0xa8]),
         ("T.61", vec![0x2d8, 0x41], vec![0xc6, 0x20, 0x41]),
         ("ANSI_X3.110", vec![0x2d8, 0x41], vec![0xc6, 0x20, 0x41]),
         (
@@ -373,7 +373,14 @@ fn ccs_codec_roundtrips(api: &CcsApi) {
         ),
     ];
     for (encoding, values, bytes) in cases {
-        let read_path = mkfile(&format!("ccs_{}_{encoding}_read", api.name), &bytes);
+        // ISO_6937-2 also decodes 0x24 as U+00A4. GNU emits 0xA8 for that
+        // character, so exercise the alternate input and the canonical output.
+        let input = if encoding == "ISO_6937-2" {
+            &[0xc2, 0x65, 0x24][..]
+        } else {
+            &bytes
+        };
+        let read_path = mkfile(&format!("ccs_{}_{encoding}_read", api.name), input);
         let read_mode = CString::new(format!("r,ccs={encoding}")).unwrap();
         ccs_locale(api, c"C");
         let stream = ccs_open(api, &read_path, &read_mode);

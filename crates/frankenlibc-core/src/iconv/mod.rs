@@ -40662,7 +40662,14 @@ fn encode_eucjp(ch: char, out: &mut [u8]) -> Result<usize, EncodeError> {
     });
     let cp = ch as u32;
     if cp >= 0x10000 || direct[cp as usize] == 0 {
-        return Err(EncodeError::Unrepresentable);
+        // Outside the single-byte repertoire GNU requires room for a
+        // two-byte sequence before it reports a missing mapping. This also
+        // leaves the source in place for a subsequent //TRANSLIT retry.
+        return Err(if out.len() < 2 {
+            EncodeError::NoSpace
+        } else {
+            EncodeError::Unrepresentable
+        });
     }
     let packed = direct[cp as usize] - 1;
     if packed < 0x100 {
@@ -49099,6 +49106,16 @@ pub fn iconv(
     inbuf: Option<&[u8]>,
     outbuf: &mut [u8],
 ) -> Result<IconvResult, IconvError> {
+    iconv_with_ctype(cd, inbuf, outbuf, None)
+}
+
+/// Convert using the calling thread's named LC_CTYPE rules when present.
+pub fn iconv_with_ctype(
+    cd: &mut IconvDescriptor,
+    inbuf: Option<&[u8]>,
+    outbuf: &mut [u8],
+    ctype: Option<crate::locale::data::CategoryBlob<'_>>,
+) -> Result<IconvResult, IconvError> {
     let Some(input) = inbuf else {
         return iconv_core(cd, None, outbuf);
     };
@@ -49134,7 +49151,7 @@ pub fn iconv(
                             continue;
                         }
                         if cd.translit {
-                            match translit_into(cd, ch, &mut outbuf[out_pos..]) {
+                            match translit_into(cd, ch, &mut outbuf[out_pos..], ctype) {
                                 TranslitOutcome::Written(n) => {
                                     in_pos += len;
                                     out_pos += n;
@@ -49220,21 +49237,46 @@ pub fn transliteration(wc: u32, utf8_locale: bool) -> &'static [u8] {
         .unwrap_or(b"?")
 }
 
-/// Write `ch`'s transliteration (or the default `?`) in `cd`'s
-/// target encoding. The replacement is ASCII, so it is converted through a
-/// copy of `cd` whose source is ASCII; the target-side state (pending BOM,
-/// shift state) carries over, the source side is restored.
-fn translit_into(cd: &mut IconvDescriptor, ch: char, out: &mut [u8]) -> TranslitOutcome {
+fn translit_into(
+    cd: &mut IconvDescriptor,
+    ch: char,
+    out: &mut [u8],
+    ctype: Option<crate::locale::data::CategoryBlob<'_>>,
+) -> TranslitOutcome {
+    // GNU reports a full destination before trying a replacement, including
+    // an empty replacement or a locale without a default for this scalar.
+    if out.is_empty() {
+        return TranslitOutcome::NoRoom;
+    }
+    if let Some(ctype) = ctype {
+        let source = if cfg!(target_endian = "little") {
+            Encoding::Utf32Le
+        } else {
+            Encoding::Utf32Be
+        };
+        return encode_transliterations(cd, source, ctype.transliterations(ch as u32), out);
+    }
     let candidates: [&[u8]; 2] = [transliteration(ch as u32, cd.translit_utf8_locale), b"?"];
+    encode_transliterations(cd, Encoding::Ascii, candidates, out)
+}
+
+/// Try each whole replacement with the destination's current shift/BOM
+/// state. Only a successful alternative commits the descriptor and cursor.
+fn encode_transliterations<'a>(
+    cd: &mut IconvDescriptor,
+    source: Encoding,
+    candidates: impl IntoIterator<Item = &'a [u8]>,
+    out: &mut [u8],
+) -> TranslitOutcome {
     for replacement in candidates {
         if replacement.is_empty() {
             return TranslitOutcome::Written(0);
         }
         let mut tmp = *cd;
-        tmp.from = Encoding::Ascii;
-        tmp.fast_ascii = pair_is_ascii_identity(Encoding::Ascii, cd.to);
-        tmp.sb_translation = build_sb_translation(Encoding::Ascii, cd.to);
-        tmp.from_decode = build_from_decode(Encoding::Ascii);
+        tmp.from = source;
+        tmp.fast_ascii = pair_is_ascii_identity(source, cd.to);
+        tmp.sb_translation = build_sb_translation(source, cd.to);
+        tmp.from_decode = build_from_decode(source);
         tmp.from_bom_pending = false;
         match iconv_core(&mut tmp, Some(replacement), out) {
             Ok(r) => {

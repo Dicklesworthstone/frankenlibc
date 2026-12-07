@@ -526,6 +526,18 @@ fn named(category: c_int) -> Option<&'static NamedCategory> {
     }
 }
 
+/// GNU iconv takes transliteration rules from the converting thread's
+/// LC_CTYPE at call time, even for descriptors opened in a different locale.
+pub(crate) fn iconv_in_current_locale(
+    descriptor: &mut frankenlibc_core::iconv::IconvDescriptor,
+    input: Option<&[u8]>,
+    output: &mut [u8],
+) -> Result<frankenlibc_core::iconv::IconvResult, frankenlibc_core::iconv::IconvError> {
+    let ctype = named(locale_core::LC_CTYPE).map(|category| category.blob);
+    descriptor.set_translit_utf8_locale(matches!(active_charset(), Charset::Utf8));
+    frankenlibc_core::iconv::iconv_with_ctype(descriptor, input, output, ctype)
+}
+
 /// Map a whole file read-only for the process lifetime.
 fn map_file(path: &[u8]) -> Option<&'static [u8]> {
     let mut stack_buf = [0u8; 512];
@@ -2337,13 +2349,11 @@ fn converted_entry(
         let mut tocode = target.to_vec();
         tocode.extend_from_slice(b"//TRANSLIT");
         let mut cd = conv::iconv_open(&tocode, loaded.charset?)?;
-        // //TRANSLIT replacements come from the current locale, as in iconv().
-        cd.set_translit_utf8_locale(matches!(active_charset(), Charset::Utf8));
         let mut input = entry.strip_suffix(&[0])?;
         let mut out = vec![0u8; input.len().checked_mul(4)?.checked_add(16)?];
         let mut written = 0;
         loop {
-            match conv::iconv(&mut cd, Some(input), &mut out[written..]) {
+            match iconv_in_current_locale(&mut cd, Some(input), &mut out[written..]) {
                 Ok(done) => {
                     written += done.out_written;
                     break;

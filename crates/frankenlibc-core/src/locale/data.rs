@@ -119,6 +119,63 @@ impl<'a> CategoryBlob<'a> {
     pub fn byte(&self, index: usize) -> Option<u8> {
         self.bytes.get(self.offset(index)?).copied()
     }
+
+    /// Each LC_CTYPE transliteration item occupies a contiguous sequence of
+    /// native-endian words. Offsets inside the index tables count words.
+    fn translit_item(&self, index: usize) -> Option<&'a [u8]> {
+        self.bytes.get(self.offset(index)?..self.offset(index + 1)?)
+    }
+
+    fn translit_rule(&self, scalar: u32) -> Option<&'a [u8]> {
+        let from_index = self.translit_item(62)?;
+        let from = self.translit_item(63)?;
+        let to_index = self.translit_item(64)?;
+        let to = self.translit_item(65)?;
+        let mut lo = 0;
+        let mut hi = self.word(61)? as usize;
+        if hi > from_index.len() / 4 || hi > to_index.len() / 4 {
+            return None;
+        }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = (read_u32(from_index, mid * 4)? as usize).checked_mul(4)?;
+            let first = read_u32(from, at)?;
+            if first < scalar {
+                lo = mid + 1;
+            } else if first > scalar || read_u32(from, at.checked_add(4)?)? != 0 {
+                // Longer input sequences sort after the single scalar.
+                hi = mid;
+            } else {
+                let output = (read_u32(to_index, mid * 4)? as usize).checked_mul(4)?;
+                return to.get(output..);
+            }
+        }
+        None
+    }
+
+    /// Ordered alternatives for a single unrepresentable scalar, ending
+    /// with the locale's default if it defines one. Empty alternatives mean
+    /// that this character is discarded. Each slice is native-endian UTF-32.
+    pub fn transliterations(&self, scalar: u32) -> impl Iterator<Item = &'a [u8]> {
+        let mut list = self.translit_rule(scalar).unwrap_or_default();
+        let alternatives = std::iter::from_fn(move || {
+            let end = list.chunks_exact(4).position(|w| w == [0; 4])? * 4;
+            let candidate = &list[..end];
+            list = &list[end + 4..];
+            if list.starts_with(&[0; 4]) {
+                list = &[];
+            }
+            Some(candidate)
+        });
+        let default = self.word(66).and_then(|length| {
+            if length == 0 {
+                return None;
+            }
+            self.translit_item(67)?
+                .get(..(length as usize).checked_mul(4)?)
+        });
+        alternatives.chain(default)
+    }
 }
 
 /// A parsed `locale-archive`.
@@ -364,6 +421,45 @@ pub fn name_candidates(name: &[u8]) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transliteration_preserves_alternatives_empty_output_and_default() {
+        let mut bytes = vec![0; 8 + 70 * 4];
+        bytes[..4].copy_from_slice(&CTYPE_MAGIC.to_ne_bytes());
+        bytes[4..8].copy_from_slice(&70u32.to_ne_bytes());
+        for (index, words) in [
+            (61, &([2u32])[..]),
+            (62, &[0, 2]),
+            (63, &[0xe4, 0, 0x301, 0]),
+            (64, &[0, 7]),
+            (65, &[97, 0x308, 0, 97, 101, 0, 0, 0, 0]),
+            (66, &[1]),
+            (67, &[63]),
+            (68, &[0]),
+            (69, &[0]),
+        ] {
+            let start = bytes.len() as u32;
+            bytes[8 + index * 4..12 + index * 4].copy_from_slice(&start.to_ne_bytes());
+            bytes.extend(words.iter().flat_map(|word| word.to_ne_bytes()));
+        }
+        let candidates = |blob: &[u8], scalar| {
+            CategoryBlob::parse(0, blob)
+                .unwrap()
+                .transliterations(scalar)
+                .map(|alt| {
+                    alt.chunks_exact(4)
+                        .map(|w| char::from_u32(u32::from_ne_bytes(w.try_into().unwrap())).unwrap())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(candidates(&bytes, 0xe4), ["a\u{308}", "ae", "?"]);
+        assert_eq!(candidates(&bytes, 0x301), ["", "?"]);
+        assert_eq!(candidates(&bytes, 0x1f408), ["?"]);
+        let to_idx = CategoryBlob::parse(0, &bytes).unwrap().offset(64).unwrap();
+        bytes[to_idx..to_idx + 4].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert_eq!(candidates(&bytes, 0xe4), ["?"]);
+    }
 
     #[test]
     fn codeset_normalization_matches_glibc() {
