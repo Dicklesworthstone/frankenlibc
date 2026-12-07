@@ -97,3 +97,29 @@ Rules:
 4. `pthread`/sync and dynamic linker-adjacent surfaces
 5. Remaining long-tail APIs and architecture-specific optimization passes
 
+## 7. GNU One-Time Allocation Helper
+
+`__libc_allocate_once_slow@@GLIBC_PRIVATE` has four arguments: a pointer to
+the shared pointer slot, an allocation callback, an optional deallocation
+callback, and a caller closure. It returns a pointer, not `void`. The callback
+signatures are `void *allocate(void *closure)` and
+`void deallocate(void *closure, void *allocation)`.
+
+The slow entry invokes the allocator even when another caller has already
+published a value. A NULL allocation returns NULL without modifying the slot
+or invoking the deallocator; a subsequent call may retry. A successful
+allocation is published only if the slot is still NULL. Exactly one allocation
+is retained, with release publication and acquire visibility for callers that
+observe the winning value. Losing allocations are destroyed with the supplied
+closure and deallocator, or with `free` when no deallocator was supplied. Every
+successful caller returns the same retained pointer. No global initialization
+lock may be held across user callbacks, and callback unwinding must not publish
+a partly initialized object.
+
+The contract is extracted from the GNU
+[allocate_once header documentation](https://sourceware.org/legacy-ml/glibc-cvs/2018-q2/msg00211.html).
+Differential regression cases in `unistd_abi_test::allocate_once_contract` use a
+separately resolved host symbol: first publication, competing publication,
+allocation failure and retry, default deallocation, synchronized concurrent
+constructors, and callback unwinding. These checks qualify the helper itself,
+not the outstanding standalone-runtime integration milestone.

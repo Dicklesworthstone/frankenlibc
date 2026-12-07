@@ -158,6 +158,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_INCREMENTAL: 0
+      RUSTFLAGS: '-Zthreads=1 -Zunstable-options --jobs-backend=1 -Cllvm-args=-enable-tlsdesc'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -194,11 +195,22 @@ jobs:
             2>&1 | tee artifacts/native-files-parsers/nss-policy.log
           grep -Eq '^test result: ok\. 43 passed; 0 failed; 0 ignored;' \
             artifacts/native-files-parsers/nss-policy.log
-          cargo test -p frankenlibc-abi --test conformance_diff_nss_files_parsers \
+          cargo test --locked -p frankenlibc-abi --test conformance_diff_nss_files_parsers \
             -- --test-threads=1 --nocapture \
             2>&1 | tee artifacts/native-files-parsers/abi.log
           grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored;' \
             artifacts/native-files-parsers/abi.log
+      - name: Verify one-time allocation publication and cleanup in both modes
+        run: |
+          set -euo pipefail
+          for mode in strict hardened; do
+            FRANKENLIBC_MODE="$mode" cargo test --locked -p frankenlibc-abi \
+              --test unistd_abi_test allocate_once_contract:: \
+              -- --test-threads=1 --nocapture \
+              2>&1 | tee "artifacts/native-files-parsers/allocate-once-$mode.log"
+            grep -Eq '^test result: ok\. 4 passed; 0 failed; 0 ignored;' \
+              "artifacts/native-files-parsers/allocate-once-$mode.log"
+          done
       - name: Compare native yescrypt with the independent host provider
         run: |
           set -euo pipefail

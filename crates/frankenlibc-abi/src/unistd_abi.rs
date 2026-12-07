@@ -15551,15 +15551,62 @@ pub unsafe extern "C" fn _nss_netgroup_parseline(
 // __libc_*/__res_*/__open_catalog GLIBC_PRIVATE stubs (18 entries)
 // ---------------------------------------------------------------------------
 
-/// `__libc_allocate_once_slow(*ptr, *constructor, *closure)` —
-/// pthread_once-style helper. Stub no-op; the caller's "is
-/// initialized" check will see whatever they had.
+/// `__libc_allocate_once_slow(place, allocate, deallocate, closure)` —
+/// construct and atomically publish a shared object. A losing constructor's
+/// object is destroyed, and its caller acquires the winning object instead.
+/// Allocation failure leaves the slot available for a later retry.
+///
+/// This is the slow entry: callers perform their own initial acquire load.
+/// Callbacks run without an initialization lock and may unwind. See the
+/// extracted contract in `docs/planning/EXISTING_GLIBC_STRUCTURE.md`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __libc_allocate_once_slow(
-    _ptr: *mut *mut c_void,
-    _constructor: *mut c_void,
-    _closure: *mut c_void,
-) {
+pub unsafe extern "C-unwind" fn __libc_allocate_once_slow(
+    place: *mut *mut c_void,
+    allocate: Option<unsafe extern "C-unwind" fn(*mut c_void) -> *mut c_void>,
+    deallocate: Option<unsafe extern "C-unwind" fn(*mut c_void, *mut c_void)>,
+    closure: *mut c_void,
+) -> *mut c_void {
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    let Some(allocate) = allocate else {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return std::ptr::null_mut();
+    };
+    if place.is_null() || !(place as usize).is_multiple_of(align_of::<AtomicPtr<c_void>>()) {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return std::ptr::null_mut();
+    }
+
+    // SAFETY: the caller supplies the callback and its closure. Until it
+    // returns, no shared state has changed, including when it unwinds.
+    let candidate = unsafe { allocate(closure) };
+    if candidate.is_null() {
+        return candidate;
+    }
+
+    // SAFETY: the caller owns this live, suitably aligned pointer slot and
+    // accesses it atomically while initialization is in progress.
+    let slot = unsafe { AtomicPtr::from_ptr(place) };
+    match slot.compare_exchange(
+        std::ptr::null_mut(),
+        candidate,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => candidate,
+        Err(winner) => {
+            // SAFETY: the unpublished candidate belongs to this call. The
+            // winning allocation remains owned by the shared slot.
+            unsafe {
+                if let Some(deallocate) = deallocate {
+                    deallocate(closure, candidate);
+                } else {
+                    crate::malloc_abi::free(candidate);
+                }
+            }
+            winner
+        }
+    }
 }
 
 /// `__libc_clntudp_bufcreate(addr, prog, vers, wait, sockp, sendsz,
