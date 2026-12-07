@@ -134,6 +134,26 @@ jobs:
           cargo build --release -p frankenlibc-abi --lib "${args[@]}" \
             2>&1 | tee artifacts/nss-services/build.log
           cp target/release/libfrankenlibc_abi.so artifacts/nss-services/libfrankenlibc_abi.so
+      - name: Compare NSS canonical-name callbacks with GNU
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/nss-canonical"
+          mkdir -p "$dir"
+          for name in canonold canonabsent canoninline canonlate; do
+            flags=()
+            case "$name" in
+              canonold) flags+=(-DNO_HOST3) ;;
+              canonabsent) flags+=(-DNO_HOST3 -DNO_CANON) ;;
+              canonlate) flags+=(-DCANON_V4_ONLY) ;;
+            esac
+            cc -shared -fPIC -DSERVICE="$name" "${flags[@]}" tests/integration/fixture_nss_module_lib.c -o "$dir/libnss_$name.so.2"
+          done
+          cc -Wall -Wextra -Werror tests/integration/fixture_nss_modules.c -ldl -o "$dir/probe"
+          LD_LIBRARY_PATH="$dir" "$dir/probe" canon host
+          for mode in strict hardened; do
+            LD_LIBRARY_PATH="$dir" FRANKENLIBC_MODE="$mode" "$dir/probe" canon "$PWD/artifacts/nss-services/libfrankenlibc_abi.so"
+          done
       - name: Exercise standalone NSS source with real owned loader callbacks
         shell: bash
         run: |

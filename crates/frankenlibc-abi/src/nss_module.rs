@@ -1919,6 +1919,41 @@ pub(crate) fn gethostbyname4(
     Some(host_answer(result, host_error.get()))
 }
 
+/// When a family-specific lookup supplies no canonical name, GNU asks the
+/// same provider to canonicalize the first successful hostent's h_name.
+pub(crate) fn getcanonname(service: &[u8], host_name: &[u8]) -> Option<Vec<u8>> {
+    type Canon = unsafe extern "C" fn(
+        *const c_char, *mut c_char, usize, *mut *mut c_char, *mut c_int, *mut c_int,
+    ) -> c_int;
+    let address = module_function(service, "getcanonname_r")?;
+    let mut name = host_name.to_vec();
+    name.push(0);
+    let mut scratch = [0 as c_char; 256];
+    let mut result = std::ptr::null_mut();
+    // SAFETY: this is the configured provider's getcanonname_r entrypoint.
+    // The name, scratch, and real thread-local error cells live through the
+    // call. Copy the answer before releasing provider-owned or scratch data.
+    unsafe {
+        let call: Canon = core::mem::transmute(address);
+        let status = call(
+            name.as_ptr().cast(), scratch.as_mut_ptr(), scratch.len(), &mut result,
+            crate::errno_abi::__errno_location(), crate::resolv_abi::__h_errno_location(),
+        );
+        if Status::from_raw(status) != Status::Success || result.is_null() {
+            return None;
+        }
+        // A provider may return a suffix within either input or scratch, or
+        // a pointer to its own static string. Intersect the first two spans
+        // with allocator bounds before looking for the terminating NUL.
+        let bound = [scratch.as_ptr_range(), name.as_ptr_range().start.cast()..name.as_ptr_range().end.cast()]
+            .into_iter()
+            .find(|range| range.start <= result.cast_const() && result.cast_const() <= range.end)
+            .map(|range| range.end as usize - result as usize);
+        let (length, terminated) = crate::util::scan_c_string(result, bound);
+        terminated.then(|| std::slice::from_raw_parts(result.cast::<u8>(), length).to_vec())
+    }
+}
+
 /// Query the newest available hosts entry point. Falling back is only for an
 /// absent symbol, never for a negative answer from an implemented operation.
 pub(crate) fn gethostbyname(service: &[u8], name: &[u8], family: c_int) -> HostAnswer {

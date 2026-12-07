@@ -761,7 +761,87 @@ static int configure_probe(int argc, char **argv) {
   return 0;
 }
 
+/* Exercise canonicalization through a real installed NSS hosts module. The
+ * family-specific lookup, the canonical hook and the application input each
+ * use a distinct name, so substituting any of them is observable. */
+static int canon_probe(const char *provider_name) {
+  int host = !strcmp(provider_name, "host");
+  void *gnu = dlopen("libc.so.6", RTLD_NOW | RTLD_LOCAL);
+  Dl_info info;
+  if (!gnu || !dladdr(dlsym(gnu, "getaddrinfo"), &info)) return 91;
+  const char *path = host ? info.dli_fname : provider_name;
+  if (!host && same_provider(path, dlsym(gnu, "getaddrinfo"))) return 91;
+  void *provider = host ? gnu : dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  if (!provider) return 91;
+  int (*configure)(const char *, const char *) =
+      service_symbol(provider, path, "__nss_configure_lookup", host);
+  int (*lookup)(const char *, const char *, const struct addrinfo *, struct addrinfo **) =
+      service_symbol(provider, path, "getaddrinfo", host);
+  void (*release)(struct addrinfo *) = service_symbol(provider, path, "freeaddrinfo", host);
+  const struct { const char *source, *mode, *expected; } cases[] = {
+    {"canonold", "success", "canonical.callback.test"},
+    {"canonold", "miss", "fltest-canonical"},
+    {"canonold", "interior", "short"},
+    {"canonold", "input", "host.example"},
+    {"canonold", "static", "static.canon.test"},
+    {"canonold [SUCCESS=continue] canoninline", "success", "fltest-official.example"},
+    {"canoninline [SUCCESS=continue] canonold", "success", "canonical.callback.test"},
+    {"canonold", "retry", "fltest-canonical"},
+    {"canonabsent", "success", "fltest-canonical"},
+    {"canoninline", "miss", "fltest-official.example"},
+    {"canonlate", "miss", "fltest-official.example"},
+  };
+  const int families[] = {AF_INET, AF_INET6, AF_UNSPEC};
+  unsigned checked = 0;
+  for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+    if (configure("hosts", cases[i].source) != 0 || setenv("FLTEST_CANON", cases[i].mode, 1))
+      return 92;
+    for (size_t j = 0; j < sizeof families / sizeof families[0]; ++j) {
+      struct addrinfo hints = {.ai_family = families[j], .ai_socktype = SOCK_STREAM};
+      const char *expected = cases[i].expected;
+      if (!strcmp(cases[i].source, "canonlate") && families[j] == AF_INET6)
+        expected = "fltest-canonical";
+      for (int canon = 0; canon <= 1; ++canon) {
+        struct addrinfo *head = NULL;
+        hints.ai_flags = canon ? AI_CANONNAME : 0;
+        int rc = lookup("fltest-canonical", NULL, &hints, &head);
+        if (rc || !head || (canon ? !head->ai_canonname || strcmp(head->ai_canonname, expected)
+                                : head->ai_canonname != NULL)) {
+          fprintf(stderr, "canonical %s %s family=%d flags=%d rc=%d got=%s expected=%s\n",
+                  cases[i].source, cases[i].mode, families[j], hints.ai_flags, rc,
+                  head ? s(head->ai_canonname) : "(no result)", canon ? expected : "(none)");
+          return 93;
+        }
+        for (struct addrinfo *other = head->ai_next; other; other = other->ai_next)
+          if (other->ai_canonname) return 94;
+        release(head);
+        ++checked;
+      }
+    }
+  }
+  /* The 256-byte budget applies to callback scratch only. The original
+   * NSS key remains byte-exact on fallback, even for long application keys. */
+  char long_key[321];
+  memset(long_key, 'x', sizeof long_key - 1);
+  memcpy(long_key, "fltest-long-request-", sizeof("fltest-long-request-") - 1);
+  long_key[sizeof long_key - 1] = 0;
+  if (configure("hosts", "canonold") != 0) return 92;
+  for (int miss = 0; miss <= 1; ++miss) {
+    if (setenv("FLTEST_CANON", miss ? "miss" : "success", 1)) return 92;
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM, .ai_flags = AI_CANONNAME};
+    struct addrinfo *head = NULL;
+    int rc = lookup(long_key, NULL, &hints, &head);
+    if (rc || !head || !head->ai_canonname ||
+        strcmp(head->ai_canonname, miss ? long_key : "canonical.callback.test")) return 95;
+    release(head);
+    ++checked;
+  }
+  printf("NSS canonical names: %u passed\n", checked);
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "canon")) return canon_probe(argv[2]);
   if (argc > 1 && !strcmp(argv[1], "scratch")) return scratch_probe(argc, argv);
   if (argc > 1 && !strcmp(argv[1], "services")) return service_probe(argc, argv);
   if (argc > 1 && !strcmp(argv[1], "configure")) return configure_probe(argc, argv);

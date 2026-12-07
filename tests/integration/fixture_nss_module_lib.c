@@ -853,7 +853,8 @@ static enum nss_status host_by_name(const char *name, int family, struct hostent
   if (!large && strcmp(name, "fltest-host") != 0 &&
       strcmp(name, "fltest-host.example") != 0 &&
       strcmp(name, "fltest-alias") != 0 && strcmp(name, "shared-host") != 0 &&
-      strcmp(name, "fltest-canonical") != 0)
+      strcmp(name, "fltest-canonical") != 0 &&
+      strncmp(name, "fltest-long-request-", sizeof("fltest-long-request-") - 1) != 0)
     return host_failure(NSS_STATUS_NOTFOUND, ENOENT, errnop, h_errnop);
   return fill_host(family, large, host, buf, len, errnop, h_errnop);
 }
@@ -948,8 +949,46 @@ enum nss_status FN(gethostbyname3_r)(const char *name, int family, struct hosten
     if (canonp != NULL)
       *canonp = strcmp(name, "fltest-canonical") == 0
                     ? (char *)"fltest-official.example" : host->h_name;
+#ifdef CANON_V4_ONLY
+    if (family == AF_INET6 && canonp != NULL) *canonp = NULL;
+#endif
   }
   return status;
+}
+#endif
+
+#ifndef NO_CANON
+enum nss_status FN(getcanonname_r)(const char *name, char *buf, size_t len,
+                                   char **answer, int *errnop, int *h_errnop) {
+  trace("getcanonname_r", name);
+  const char *mode = getenv("FLTEST_CANON");
+  if (mode && !strcmp(mode, "miss")) {
+    *errnop = ENOENT;
+    *h_errnop = HOST_NOT_FOUND;
+    return NSS_STATUS_NOTFOUND;
+  }
+  if (mode && !strcmp(mode, "retry")) {
+    *errnop = ERANGE;
+    *h_errnop = NETDB_INTERNAL;
+    return NSS_STATUS_TRYAGAIN;
+  }
+  if (len != 256 || strcmp(name, "fltest-host.example")) return NSS_STATUS_UNAVAIL;
+  if (mode && !strcmp(mode, "interior")) {
+    strcpy(buf + 250, "short");
+    *answer = buf + 250;
+    return NSS_STATUS_SUCCESS;
+  }
+  if (mode && !strcmp(mode, "input")) {
+    *answer = (char *)name + 7;
+    return NSS_STATUS_SUCCESS;
+  }
+  if (mode && !strcmp(mode, "static")) {
+    *answer = (char *)"static.canon.test";
+    return NSS_STATUS_SUCCESS;
+  }
+  strcpy(buf, mode && !strcmp(mode, "success") ? "canonical.callback.test" : name);
+  *answer = buf;
+  return NSS_STATUS_SUCCESS;
 }
 #endif
 

@@ -3609,7 +3609,13 @@ fn module_addrinfo_lookup(
         return answer;
     }
     let convert = |entry: crate::nss_module::HostEntry| crate::nss_module::AddrInfoEntry {
-        canonical_name: Some(entry.canonical_name.unwrap_or(entry.name)),
+        // The hostent name is the callback input. If canonicalization is
+        // absent or unsuccessful, the public wrapper uses the original query.
+        canonical_name: if flags & libc::AI_CANONNAME != 0 {
+            entry.canonical_name.or_else(|| crate::nss_module::getcanonname(service, &entry.name))
+        } else {
+            None
+        },
         addresses: entry
             .addresses
             .into_iter()
@@ -3629,6 +3635,9 @@ fn module_addrinfo_lookup(
     let ipv4 = crate::nss_module::gethostbyname(service, name, libc::AF_INET);
     match (ipv6, ipv4) {
         (BackendResult::Success(mut ipv6), BackendResult::Success(ipv4)) => {
+            // The first hostent supplies h_name, but a later family can
+            // provide the first explicit canonical name.
+            ipv6.canonical_name = ipv6.canonical_name.or(ipv4.canonical_name);
             ipv6.addresses.extend(ipv4.addresses);
             BackendResult::Success(ipv6)
         }
