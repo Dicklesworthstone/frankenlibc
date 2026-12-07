@@ -4528,7 +4528,7 @@ pub(crate) fn unbuffered_wide_transliteration_locale(stream: *mut c_void) -> Opt
 /// Use the stream guard so a rejected write also publishes the FILE error bit.
 pub(crate) fn admit_empty_wide_output(stream: *mut c_void) -> bool {
     let allowed = stream_cell(canonical_stream_id(stream))
-        .is_some_and(|cell| cell.lock().buffer_write(&[]).is_some());
+        .is_some_and(|cell| cell.lock().buffer_write(&[]).is_ok());
     if !allowed {
         // SAFETY: only the calling thread's errno is changed.
         unsafe { set_abi_errno(errno::EBADF) };
@@ -5137,12 +5137,10 @@ unsafe fn write_bytes_with_cookie_writer(
     }
 
     let write_result = match stream_obj.buffer_write(bytes) {
-        Some(result) => result,
-        None => {
-            // Not open for writing: glibc sets EBADF alongside the error flag.
-            unsafe { set_abi_errno(errno::EBADF) };
-            // Not open for writing: glibc sets EBADF alongside the error flag.
-            unsafe { set_abi_errno(errno::EBADF) };
+        Ok(result) => result,
+        Err(error) => {
+            // The core preserves staged output and sets ferror on failure.
+            unsafe { set_abi_errno(error) };
             return 0;
         }
     };
@@ -7359,11 +7357,10 @@ pub(crate) unsafe fn fputc_unlocked_for_caller(
 
     let single_byte = [byte];
     let write_result = match s.buffer_write(&single_byte) {
-        Some(result) => result,
-        None => {
-            // Not open for writing: glibc sets EBADF alongside the error flag.
-            unsafe { set_abi_errno(errno::EBADF) };
+        Ok(result) => result,
+        Err(error) => {
             runtime_policy::observe(ApiFamily::Stdio, decision.profile, 8, true);
+            unsafe { set_abi_errno(error) };
             return libc::EOF;
         }
     };
@@ -8132,18 +8129,17 @@ pub(crate) unsafe fn fputs_unlocked_for_caller(
     }
 
     let write_result = match stream_obj.buffer_write(bytes) {
-        Some(result) => result,
-        None => {
+        Ok(result) => result,
+        Err(error) => {
             runtime_policy::observe(
                 ApiFamily::Stdio,
                 decision.profile,
                 runtime_policy::scaled_cost(10, len),
                 true,
             );
-            // A write to a read-only FILE is EBADF in both modes. The core
-            // already sets the stream error flag; publish errno after policy
+            // Publish the core's access or allocation error after policy
             // bookkeeping, just as the strict fast path does.
-            unsafe { set_abi_errno(errno::EBADF) };
+            unsafe { set_abi_errno(error) };
             return libc::EOF;
         }
     };
@@ -8775,16 +8771,15 @@ pub(crate) unsafe fn fwrite_unlocked_for_caller(
     }
 
     let write_result = match s.buffer_write(src) {
-        Some(result) => result,
-        None => {
-            // Not open for writing: glibc sets EBADF alongside the error flag.
-            unsafe { set_abi_errno(errno::EBADF) };
+        Ok(result) => result,
+        Err(error) => {
             runtime_policy::observe(
                 ApiFamily::Stdio,
                 decision.profile,
                 runtime_policy::scaled_cost(15, total),
                 true,
             );
+            unsafe { set_abi_errno(error) };
             return 0;
         }
     };
@@ -15598,14 +15593,22 @@ unsafe fn try_write_direct_s_newline_stream(id: usize, payload: &[u8]) -> Option
     }
 
     let first = match s.buffer_write(payload) {
-        Some(result) if !result.flush_needed => result.buffered,
+        Ok(result) if !result.flush_needed => result.buffered,
+        Err(error) => {
+            unsafe { set_abi_errno(error) };
+            return Some(false);
+        }
         _ => {
             s.set_error();
             return Some(false);
         }
     };
     let second = match s.buffer_write(b"\n") {
-        Some(result) if !result.flush_needed => result.buffered,
+        Ok(result) if !result.flush_needed => result.buffered,
+        Err(error) => {
+            unsafe { set_abi_errno(error) };
+            return Some(false);
+        }
         _ => {
             s.set_error();
             return Some(false);
@@ -16273,14 +16276,15 @@ pub unsafe extern "C-unwind" fn fprintf(
         // hit the inline fast path (try_fwrite_fast).
         write_cache_store(stream, id, s as *mut StdioStream);
         let write_result = match s.buffer_write(bytes) {
-            Some(result) => result,
-            None => {
+            Ok(result) => result,
+            Err(error) => {
                 runtime_policy::observe(
                     ApiFamily::Stdio,
                     decision.profile,
                     runtime_policy::scaled_cost(15, total_len),
                     true,
                 );
+                unsafe { set_abi_errno(error) };
                 return -1;
             }
         };
@@ -16568,14 +16572,15 @@ pub unsafe extern "C-unwind" fn printf(format: *const c_char, mut args: ...) -> 
         // hit the inline fast path (try_fwrite_fast).
         write_cache_store(stdout_ptr, id, s as *mut StdioStream);
         let write_result = match s.buffer_write(bytes) {
-            Some(result) => result,
-            None => {
+            Ok(result) => result,
+            Err(error) => {
                 runtime_policy::observe(
                     ApiFamily::Stdio,
                     decision.profile,
                     runtime_policy::scaled_cost(15, total_len),
                     true,
                 );
+                unsafe { set_abi_errno(error) };
                 return -1;
             }
         };
@@ -17851,14 +17856,15 @@ pub(crate) unsafe fn vfprintf_for_caller(
         // hit the inline fast path (try_fwrite_fast).
         write_cache_store(stream, id, s as *mut StdioStream);
         let write_result = match s.buffer_write(bytes) {
-            Some(result) => result,
-            None => {
+            Ok(result) => result,
+            Err(error) => {
                 runtime_policy::observe(
                     ApiFamily::Stdio,
                     decision.profile,
                     runtime_policy::scaled_cost(15, total_len),
                     true,
                 );
+                unsafe { set_abi_errno(error) };
                 return -1;
             }
         };
@@ -18102,14 +18108,15 @@ pub(crate) unsafe fn vprintf_for_caller(
         // hit the inline fast path (try_fwrite_fast).
         write_cache_store(stdout_ptr, id, s as *mut StdioStream);
         let write_result = match s.buffer_write(bytes) {
-            Some(result) => result,
-            None => {
+            Ok(result) => result,
+            Err(error) => {
                 runtime_policy::observe(
                     ApiFamily::Stdio,
                     decision.profile,
                     runtime_policy::scaled_cost(15, total_len),
                     true,
                 );
+                unsafe { set_abi_errno(error) };
                 return -1;
             }
         };
@@ -21976,22 +21983,27 @@ unsafe fn cookie_write_once(id: usize, bytes: &[u8]) -> usize {
 unsafe fn cookie_buffer_write(id: usize, stream: &mut StreamGuard<'_>, bytes: &[u8]) -> usize {
     let fixed_memory = fixed_mem_cookie(id);
     let bounded_printf = extension_bounded_writer(id as *mut c_void).is_some();
-    if stream.is_appending()
+    let append_offset = if stream.is_appending()
         && let Some(memory) = &fixed_memory
         && let Some(inner) = memory.try_lock_inner()
     {
-        let end = inner.cursor.content_end();
-        drop(inner);
-        let offset = end.saturating_add(stream.pending_flush().len()) as i64;
+        Some(inner.cursor.content_end().saturating_add(stream.pending_flush().len()) as i64)
+    } else {
+        None
+    };
+    let result = match stream.buffer_write(bytes) {
+        Ok(result) => result,
+        Err(error) => {
+            // Preserve both pending output and its logical position when the
+            // core rejects access or cannot allocate write staging storage.
+            // SAFETY: only the calling thread's errno is modified.
+            unsafe { set_abi_errno(error) };
+            return 0;
+        }
+    };
+    if let Some(offset) = append_offset {
         stream.set_offset(offset);
     }
-    let Some(result) = stream.buffer_write(bytes) else {
-        // The core marks a read-only stream's error flag. Cookie-backed
-        // fmemopen/fopencookie writers must publish the matching ABI errno.
-        // SAFETY: only the calling thread's errno is modified.
-        unsafe { set_abi_errno(errno::EBADF) };
-        return 0;
-    };
     if let Some(memory) = &fixed_memory {
         memory.write_window_open.store(true, Ordering::Relaxed);
     }
@@ -22072,7 +22084,10 @@ unsafe fn cookie_fwrite(id: usize, stream: &mut StreamGuard<'_>, bytes: &[u8]) -
     };
     if prefix != 0 {
         // Exactly enough room remains. Filling it does not invoke the sink.
-        unsafe { cookie_buffer_write(id, stream, &bytes[..prefix]) };
+        let accepted = unsafe { cookie_buffer_write(id, stream, &bytes[..prefix]) };
+        if accepted != prefix {
+            return accepted;
+        }
     }
     if prefix == bytes.len() || !unsafe { flush_cookie_stream(id, stream) } {
         // Even when that flush fails, fwrite accepted this call's prefix

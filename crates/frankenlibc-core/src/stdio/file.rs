@@ -1446,14 +1446,18 @@ impl StdioStream {
     /// Buffer a write and return the buffering outcome.
     ///
     /// Caller is responsible for flushing `flush_data` and advancing the
-    /// logical offset by the number of bytes accepted for this call.
-    pub fn buffer_write<'a>(&mut self, data: &'a [u8]) -> Option<WriteResult<'a>> {
+    /// logical offset by the number of bytes accepted for this call. Failures
+    /// set the stream error indicator without consuming pending output.
+    pub fn buffer_write<'a>(&mut self, data: &'a [u8]) -> Result<WriteResult<'a>, i32> {
         if !self.open_flags.writable {
             self.flags.error = true;
-            return None;
+            return Err(crate::errno::EBADF);
         }
         self.mark_writing();
-        Some(self.buffer.write(data))
+        self.buffer.write(data).map_err(|_| {
+            self.flags.error = true;
+            crate::errno::ENOMEM
+        })
     }
 
     /// Fast single-byte buffered write for the common case (Full-buffered fd stream
@@ -3171,7 +3175,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(stream.buffer_write(b"a").is_some());
+        assert!(stream.buffer_write(b"a").is_ok());
         stream.set_offset(1);
         let (_, used, capacity) = stream.write_window().unwrap();
         assert_eq!(used, 1);
@@ -3510,7 +3514,7 @@ mod tests {
         let flags = parse_mode(b"r+").unwrap();
         let mut stream = StdioStream::new(3, flags);
         stream.set_eof();
-        assert!(stream.buffer_write(b"x").is_some());
+        assert!(stream.buffer_write(b"x").is_ok());
         assert!(stream.fast_putc(b'y'));
         assert!(stream.fast_write(b"z"));
         assert!(stream.is_eof());

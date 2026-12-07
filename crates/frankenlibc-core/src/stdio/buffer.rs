@@ -273,18 +273,30 @@ impl StreamBuffer {
     /// (may be empty if buffering absorbs them) and the bytes actually buffered.
     ///
     /// Caller must flush the returned flush slice to the underlying fd.
-    pub fn write<'a>(&mut self, data: &'a [u8]) -> WriteResult<'a> {
+    /// Allocation failure accepts no new bytes and preserves pending output.
+    pub fn write<'a>(
+        &mut self,
+        data: &'a [u8],
+    ) -> Result<WriteResult<'a>, std::collections::TryReserveError> {
         self.io_started = true;
+        if data.is_empty() {
+            return Ok(WriteResult {
+                buffered: 0,
+                flush_needed: matches!(self.mode, BufMode::None),
+                flush_data: Cow::Borrowed(&[]),
+                flushed_from_buffer: 0,
+            });
+        }
 
         match self.mode {
             BufMode::None => {
                 // Unbuffered: all bytes must be written immediately.
-                WriteResult {
+                Ok(WriteResult {
                     buffered: 0,
                     flush_needed: true,
                     flush_data: Cow::Borrowed(data),
                     flushed_from_buffer: 0,
-                }
+                })
             }
             BufMode::Full => self.write_full(data),
             BufMode::Line => self.write_line(data),
@@ -305,8 +317,10 @@ impl StreamBuffer {
         if !matches!(self.mode, BufMode::Full) || self.write_len >= self.capacity {
             return false;
         }
+        if self.try_ensure_storage().is_err() {
+            return false;
+        }
         self.io_started = true;
-        self.ensure_storage();
         self.data[self.write_len] = byte;
         self.write_len += 1;
         true
@@ -338,8 +352,10 @@ impl StreamBuffer {
         {
             return false;
         }
+        if self.try_ensure_storage().is_err() {
+            return false;
+        }
         self.io_started = true;
-        self.ensure_storage();
         if !body.is_empty() {
             self.data[self.write_len..self.write_len + body.len()].copy_from_slice(body);
         }
@@ -373,11 +389,13 @@ impl StreamBuffer {
         {
             return false;
         }
-        self.io_started = true;
         if !data.is_empty() {
-            self.ensure_storage();
+            if self.try_ensure_storage().is_err() {
+                return false;
+            }
             self.data[self.write_len..self.write_len + data.len()].copy_from_slice(data);
         }
+        self.io_started = true;
         self.write_len += data.len();
         true
     }
@@ -394,11 +412,13 @@ impl StreamBuffer {
         if !mode_ok || data.len() > self.capacity.saturating_sub(self.write_len) {
             return false;
         }
-        self.io_started = true;
         if !data.is_empty() {
-            self.ensure_storage();
+            if self.try_ensure_storage().is_err() {
+                return false;
+            }
             self.data[self.write_len..self.write_len + data.len()].copy_from_slice(data);
         }
+        self.io_started = true;
         self.write_len += data.len();
         true
     }
@@ -620,21 +640,35 @@ impl StreamBuffer {
         }
     }
 
-    fn write_full<'a>(&mut self, data: &'a [u8]) -> WriteResult<'a> {
+    /// Write admission must not invoke Rust's allocation-abort path. A fast
+    /// writer that cannot materialize storage falls back to the ordinary
+    /// writer, which reports the allocation error through the FILE boundary.
+    fn try_ensure_storage(&mut self) -> Result<(), std::collections::TryReserveError> {
+        if self.data.len() < self.capacity {
+            self.try_reserve_storage()?;
+            self.ensure_storage();
+        }
+        Ok(())
+    }
+
+    fn write_full<'a>(
+        &mut self,
+        data: &'a [u8],
+    ) -> Result<WriteResult<'a>, std::collections::TryReserveError> {
         let remaining = self.capacity.saturating_sub(self.write_len);
         if data.len() <= remaining {
             // Fits entirely in the buffer.
             if !data.is_empty() {
-                self.ensure_storage();
+                self.try_ensure_storage()?;
                 self.data[self.write_len..self.write_len + data.len()].copy_from_slice(data);
             }
             self.write_len += data.len();
-            WriteResult {
+            Ok(WriteResult {
                 buffered: data.len(),
                 flush_needed: false,
                 flush_data: Cow::Borrowed(&[]),
                 flushed_from_buffer: 0,
-            }
+            })
         } else {
             // glibc's split (`_IO_new_file_xsputn`): top the buffer up to
             // capacity, flush that full buffer, write whole blocks of what is
@@ -655,7 +689,8 @@ impl StreamBuffer {
             let flush_data = if flushed_from_buffer == 0 {
                 Cow::Borrowed(&data[..flush_end])
             } else {
-                let mut flush = Vec::with_capacity(self.write_len + flush_end);
+                let mut flush = Vec::new();
+                flush.try_reserve_exact(self.write_len.saturating_add(flush_end))?;
                 flush.extend_from_slice(&self.data[..self.write_len]);
                 flush.extend_from_slice(&data[..flush_end]);
                 Cow::Owned(flush)
@@ -664,32 +699,35 @@ impl StreamBuffer {
             // the caller discards it with `mark_flushed`, as for line mode.
             let tail = &data[flush_end..];
             if !tail.is_empty() {
-                self.ensure_storage();
+                self.try_ensure_storage()?;
                 self.data[..tail.len()].copy_from_slice(tail);
             }
             self.write_len = tail.len();
-            WriteResult {
+            Ok(WriteResult {
                 buffered: tail.len(),
                 flush_needed: true,
                 flush_data,
                 flushed_from_buffer,
-            }
+            })
         }
     }
 
-    fn write_line<'a>(&mut self, data: &'a [u8]) -> WriteResult<'a> {
+    fn write_line<'a>(
+        &mut self,
+        data: &'a [u8],
+    ) -> Result<WriteResult<'a>, std::collections::TryReserveError> {
         // Materialise the storage on the first line-buffered write even when
         // nothing stays staged, so the stream can publish its (glibc-style,
         // `_IO_write_end == _IO_write_ptr`) write window right after the
         // `__overflow` that {fmt} uses to force the buffer into existence.
-        self.ensure_storage();
+        self.try_ensure_storage()?;
         if self.write_len == 0 && data.last().copied() == Some(b'\n') {
-            return WriteResult {
+            return Ok(WriteResult {
                 buffered: 0,
                 flush_needed: true,
                 flush_data: Cow::Borrowed(data),
                 flushed_from_buffer: 0,
-            };
+            });
         }
 
         // Find the last newline in the data.
@@ -711,7 +749,8 @@ impl StreamBuffer {
                 let flush_data = if flushed_from_buffer == 0 {
                     Cow::Borrowed(&data[..flush_end])
                 } else {
-                    let mut flush = Vec::with_capacity(self.write_len + flush_end);
+                    let mut flush = Vec::new();
+                    flush.try_reserve_exact(self.write_len.saturating_add(flush_end))?;
                     flush.extend_from_slice(&self.data[..self.write_len]);
                     flush.extend_from_slice(&data[..flush_end]);
                     Cow::Owned(flush)
@@ -725,12 +764,12 @@ impl StreamBuffer {
                 }
                 self.write_len = remainder.len();
 
-                WriteResult {
+                Ok(WriteResult {
                     buffered: remainder.len(),
                     flush_needed: true,
                     flush_data,
                     flushed_from_buffer,
-                }
+                })
             }
             None => {
                 // No newline: just buffer (full-buffer style).
@@ -892,9 +931,9 @@ mod tests {
     fn full_overflow_splits_like_glibc() {
         let mut b = StreamBuffer::new(BufMode::Full, 4096);
         let head = vec![b'a'; 4000];
-        assert!(!b.write(&head).flush_needed);
+        assert!(!b.write(&head).unwrap().flush_needed);
         let next = vec![b'b'; 297];
-        let r = b.write(&next);
+        let r = b.write(&next).unwrap();
         assert!(r.flush_needed);
         assert_eq!(r.flushed_from_buffer, 4000);
         assert_eq!(r.flush_data.len(), 4096, "flush exactly the full buffer");
@@ -904,16 +943,16 @@ mod tests {
 
         // 96 pending + 10000: 4000 tops up, 4096 more go direct, 1904 wait.
         let mut b = StreamBuffer::new(BufMode::Full, 4096);
-        b.write(&[b'x'; 96]);
+        b.write(&[b'x'; 96]).unwrap();
         let big = vec![b'y'; 10000];
-        let r = b.write(&big);
+        let r = b.write(&big).unwrap();
         assert_eq!(r.flush_data.len(), 96 + 4000 + 4096);
         assert_eq!(r.buffered, 1904);
 
         // Under 128 bytes of block, glibc writes the whole rest directly.
         let mut b = StreamBuffer::new(BufMode::Full, 16);
-        b.write(&[b'x'; 10]);
-        let r = b.write(&[b'y'; 50]);
+        b.write(&[b'x'; 10]).unwrap();
+        let r = b.write(&[b'y'; 50]).unwrap();
         assert_eq!(r.flush_data.len(), 60);
         assert_eq!(r.buffered, 0);
     }
@@ -935,7 +974,7 @@ mod tests {
     #[test]
     fn test_full_buffer_absorbs_small_writes() {
         let mut buf = StreamBuffer::new(BufMode::Full, 64);
-        let result = buf.write(b"hello");
+        let result = buf.write(b"hello").unwrap();
         assert!(!result.flush_needed);
         assert_eq!(result.buffered, 5);
         assert_eq!(buf.pending_write_data(), b"hello");
@@ -944,8 +983,8 @@ mod tests {
     #[test]
     fn test_full_buffer_flushes_on_overflow() {
         let mut buf = StreamBuffer::new(BufMode::Full, 8);
-        let _ = buf.write(b"abcd");
-        let result = buf.write(b"efghijklmn");
+        buf.write(b"abcd").unwrap();
+        let result = buf.write(b"efghijklmn").unwrap();
         assert!(result.flush_needed);
         assert_eq!(result.flush_data.as_ref(), b"abcdefghijklmn");
     }
@@ -953,7 +992,7 @@ mod tests {
     #[test]
     fn test_line_buffer_flushes_on_newline() {
         let mut buf = StreamBuffer::new(BufMode::Line, 64);
-        let result = buf.write(b"hello\nworld");
+        let result = buf.write(b"hello\nworld").unwrap();
         assert!(result.flush_needed);
         assert_eq!(result.flush_data.as_ref(), b"hello\n");
         assert_eq!(buf.pending_write_data(), b"world");
@@ -962,7 +1001,7 @@ mod tests {
     #[test]
     fn test_line_buffer_trailing_newline_empty_pending_flushes_directly() {
         let mut buf = StreamBuffer::new(BufMode::Line, 64);
-        let result = buf.write(b"metric=value status=ok\n");
+        let result = buf.write(b"metric=value status=ok\n").unwrap();
         assert!(result.flush_needed);
         assert_eq!(result.buffered, 0);
         assert_eq!(result.flushed_from_buffer, 0);
@@ -973,7 +1012,7 @@ mod tests {
     #[test]
     fn test_line_buffer_no_newline_buffers() {
         let mut buf = StreamBuffer::new(BufMode::Line, 64);
-        let result = buf.write(b"hello");
+        let result = buf.write(b"hello").unwrap();
         assert!(!result.flush_needed);
         assert_eq!(buf.pending_write_data(), b"hello");
     }
@@ -981,7 +1020,7 @@ mod tests {
     #[test]
     fn test_unbuffered_always_flushes() {
         let mut buf = StreamBuffer::unbuffered();
-        let result = buf.write(b"hello");
+        let result = buf.write(b"hello").unwrap();
         assert!(result.flush_needed);
         assert_eq!(result.flush_data.as_ref(), b"hello");
         assert_eq!(result.buffered, 0);
@@ -1035,14 +1074,14 @@ mod tests {
     #[test]
     fn test_set_mode_after_io_fails() {
         let mut buf = StreamBuffer::new(BufMode::Full, 64);
-        let _ = buf.write(b"x");
+        buf.write(b"x").unwrap();
         assert!(!buf.set_mode(BufMode::Line, 128));
     }
 
     #[test]
     fn test_switch_mode_in_place_keeps_staged_bytes() {
         let mut buf = StreamBuffer::new(BufMode::Full, 64);
-        let _ = buf.write(b"abc");
+        buf.write(b"abc").unwrap();
         buf.switch_mode_in_place(BufMode::Line, 4096);
         assert_eq!(buf.mode(), BufMode::Line);
         assert_eq!(buf.capacity(), 64);
@@ -1055,18 +1094,18 @@ mod tests {
     #[test]
     fn test_switch_mode_in_place_gives_unbuffered_stream_storage() {
         let mut buf = StreamBuffer::new(BufMode::None, 0);
-        let _ = buf.write(b"x");
+        buf.write(b"x").unwrap();
         buf.switch_mode_in_place(BufMode::Full, 512);
         assert_eq!(buf.mode(), BufMode::Full);
         assert_eq!(buf.capacity(), 512);
-        assert!(!buf.write(b"yz").flush_needed);
+        assert!(!buf.write(b"yz").unwrap().flush_needed);
         assert_eq!(buf.pending_write_data(), b"yz");
     }
 
     #[test]
     fn test_rebuild_after_sync_requires_drained_output() {
         let mut buf = StreamBuffer::new(BufMode::Full, 64);
-        let _ = buf.write(b"abc");
+        buf.write(b"abc").unwrap();
         assert!(!buf.rebuild_after_sync(BufMode::None, 0));
         assert_eq!(buf.pending_write_data(), b"abc");
         buf.mark_flushed();
@@ -1132,7 +1171,7 @@ mod tests {
             prop_assume!(data.len() <= cap);
 
             let mut buf = StreamBuffer::new(BufMode::Full, cap);
-            let result = buf.write(&data);
+            let result = buf.write(&data).unwrap();
 
             prop_assert!(!result.flush_needed);
             prop_assert_eq!(result.buffered, data.len());
@@ -1144,7 +1183,7 @@ mod tests {
             data in proptest::collection::vec(any::<u8>(), 0..128)
         ) {
             let mut buf = StreamBuffer::new(BufMode::Line, data.len().max(1) + 1);
-            let result = buf.write(&data);
+            let result = buf.write(&data).unwrap();
             let last_nl = data.iter().rposition(|b| *b == b'\n');
 
             match last_nl {
@@ -1166,7 +1205,7 @@ mod tests {
             data in proptest::collection::vec(any::<u8>(), 0..128)
         ) {
             let mut buf = StreamBuffer::unbuffered();
-            let result = buf.write(&data);
+            let result = buf.write(&data).unwrap();
 
             prop_assert!(result.flush_needed);
             prop_assert_eq!(result.buffered, 0);
