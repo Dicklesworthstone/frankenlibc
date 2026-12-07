@@ -5599,11 +5599,21 @@ fn stream_io_caller(stream: &StdioStream, caller: usize) -> usize {
     }
 }
 
+/// Cancellation mode for a registered FILE when libio touches its descriptor directly.
+pub(crate) fn native_file_io_caller(stream: *mut c_void, caller: usize) -> Option<usize> {
+    stream_cell(canonical_stream_id(stream)).map(|cell| stream_io_caller(&cell.lock(), caller))
+}
+
 /// Read for a public stdio entry, retaining that entry's cancellation admission
 /// through shared stream helpers. Internal and benchmark callers pass zero.
 /// Buffer-only reads never reach this function and do not acquire a new
 /// cancellation point. The stream lock is always owned by an outer Drop guard.
-unsafe fn stream_read_fd(caller: usize, fd: c_int, buf: *mut c_void, count: usize) -> isize {
+pub(crate) unsafe fn stream_read_fd(
+    caller: usize,
+    fd: c_int,
+    buf: *mut c_void,
+    count: usize,
+) -> isize {
     // SAFETY: callers keep `buf` writable for `count` bytes and pass their
     // captured public-entry caller (or zero). The shared adapter cancels a
     // parked native socket read after releasing its descriptor and signal-mask
@@ -5622,7 +5632,12 @@ unsafe fn stream_read_fd(caller: usize, fd: c_int, buf: *mut c_void, count: usiz
 /// Preserve the public entry's cancellation admission through output helpers.
 /// Only the raw write is exposed to asynchronous cancellation: stream locks,
 /// formatted output and flush buffers remain owned by outer unwind guards.
-unsafe fn stream_write_fd(caller: usize, fd: c_int, buf: *const c_void, count: usize) -> isize {
+pub(crate) unsafe fn stream_write_fd(
+    caller: usize,
+    fd: c_int,
+    buf: *const c_void,
+    count: usize,
+) -> isize {
     // SAFETY: the caller keeps the byte span alive across the syscall and
     // supplies the captured external caller, or zero for internal I/O.
     match unsafe {
@@ -9090,7 +9105,7 @@ unsafe fn ferror_without_lock(stream: *mut c_void) -> c_int {
 /// test-fseterr). Callers adopt it into the stream state so it persists
 /// until clearerr, as in glibc.
 #[inline]
-fn resolve_header_flags_addr(stream: *mut c_void) -> usize {
+pub(crate) fn resolve_header_flags_addr(stream: *mut c_void) -> usize {
     let handle = stream as usize;
     if (STDIN_SENTINEL..=STDERR_SENTINEL).contains(&handle) {
         return io_internal_abi::visible_stdio_handle_addr_lockfree(handle - STDIN_SENTINEL);
@@ -9118,7 +9133,7 @@ fn header_err_seen(stream: *mut c_void) -> bool {
 /// an unretryable record. Keep native stream state and the ABI flag in sync.
 ///
 /// # Safety
-/// The caller must keep a valid FILE alive and hold its explicit stream lock.
+/// The caller must keep the FILE live and serialize access to its stream state.
 pub(crate) unsafe fn set_stream_error(stream: *mut c_void) {
     use io_internal_abi::glibc_flag_bits::ERR_SEEN;
 

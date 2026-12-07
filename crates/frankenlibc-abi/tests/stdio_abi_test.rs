@@ -5097,6 +5097,74 @@ fn io_internal_file_ops_use_native_stdio_paths() {
 }
 
 #[test]
+fn io_file_descriptor_operations_bypass_file_buffers() {
+    let path = temp_path("io_descriptor_buffers");
+    let path_c = path_cstring(&path);
+    let stream = unsafe { fopen(path_c.as_ptr(), c"w+".as_ptr()) };
+    assert!(!stream.is_null());
+    let jumps = &frankenlibc_abi::io_internal_abi::NATIVE_IO_JUMP_T;
+    unsafe {
+        assert_eq!(fputc(b'A' as c_int, stream), b'A' as c_int);
+        assert_eq!(_IO_file_write(stream, b"B".as_ptr().cast(), 1), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"B");
+        assert_eq!(fflush(stream), 0);
+        assert_eq!(fs::read(&path).unwrap(), b"BA");
+
+        assert_eq!(fseek(stream, 0, libc::SEEK_SET), 0);
+        assert_eq!(fgetc(stream), b'B' as c_int);
+        assert_eq!(ungetc(b'X' as c_int, stream), b'X' as c_int);
+        assert_eq!(_IO_file_seek(stream, 1, libc::SEEK_SET), 1);
+        let mut byte = 0_u8;
+        assert_eq!((jumps.__read)(stream, (&raw mut byte).cast(), 1), 1);
+        assert_eq!(byte, b'A');
+        assert_eq!(_IO_file_read(stream, (&raw mut byte).cast(), 1), 0);
+        assert_eq!(feof(stream), 0);
+        assert_eq!(fgetc(stream), b'X' as c_int);
+        assert_eq!(fclose(stream), 0);
+
+        let output = fopen(path_c.as_ptr(), c"w".as_ptr());
+        assert!(!output.is_null());
+        assert_eq!(_IO_file_read(output, (&raw mut byte).cast(), 1), -1);
+        assert_eq!(*frankenlibc_abi::errno_abi::__errno_location(), libc::EBADF);
+        assert_eq!(ferror(output), 0);
+        assert_eq!(fclose(output), 0);
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn io_file_descriptor_write_reports_partial_progress_and_sets_error() {
+    let mut pipe_fds = [-1; 2];
+    unsafe {
+        assert_eq!(libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_NONBLOCK), 0);
+        let capacity = libc::fcntl(pipe_fds[1], libc::F_GETPIPE_SZ);
+        assert!(capacity > 0);
+        let stream = fdopen(pipe_fds[1], c"w".as_ptr());
+        assert!(!stream.is_null());
+        let bytes = vec![b'Z'; 2 * capacity as usize];
+        let jumps = &frankenlibc_abi::io_internal_abi::NATIVE_IO_JUMP_T;
+        assert_eq!(
+            (jumps.__write)(stream, bytes.as_ptr().cast(), bytes.len() as isize),
+            capacity as isize
+        );
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EAGAIN
+        );
+        assert_ne!(ferror(stream), 0);
+        clearerr(stream);
+        assert_eq!(_IO_file_write(stream, bytes.as_ptr().cast(), 1), 0);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EAGAIN
+        );
+        assert_ne!(ferror(stream), 0);
+        assert_eq!(fclose(stream), 0);
+        assert_eq!(libc::close(pipe_fds[0]), 0);
+    }
+}
+
+#[test]
 fn io_internal_file_close_it_closes_stream_natively() {
     let path = temp_path("io_internal_file_close_it");
     let _ = fs::remove_file(&path);
