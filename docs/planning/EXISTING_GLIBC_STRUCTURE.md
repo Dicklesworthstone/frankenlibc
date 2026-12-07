@@ -151,3 +151,41 @@ The differential fixtures
 status, errors, pointer offsets, source and scratch bytes, and cursor/state
 preservation across whitespace, wildcard, nested-group, malformed-input,
 capacity-boundary, repeated-retry, and aliased-errno cases.
+
+## 9. Backreference Execution and Resource Errors
+
+The BRE `^\(a*\)\1$` matches an even-length sequence of `a` bytes, with the
+first capture covering its first half. Independent live GNU probes confirm
+this at lengths 500, 1000, 1018, 1020, 1024, 1200, and 2000. Consuming another
+input byte must not count as deeper pattern syntax or silently discard a
+valid match. Ordered alternatives, greedy repeats, capture-close positions,
+and the established empty-repeat capture rules must survive iterative
+execution. When several candidates have the same start, matching retains the
+longest overall match and the existing priority among equal-length results.
+
+The GNU [POSIX matching documentation](https://www.gnu.org/software/libc/manual/html_node/Matching-POSIX-Regexps.html)
+distinguishes a genuine mismatch (`REG_NOMATCH`) from exhausted matching
+storage (`REG_ESPACE`). A bounded executor must report resource exhaustion
+explicitly, including when the caller supplies no capture slots or compiles
+with `REG_NOSUB`. It must not return a shortened search result produced by
+silently dropping states. The GNU
+[matching and searching documentation](https://www.gnu.org/software/gnulib/manual/gnulib.pdf#page=998)
+specifies `-1` for no match and `-2` for internal errors in `re_match` and
+`re_search`; the split-input variants preserve that distinction.
+
+The [rpmatch error contract](https://man7.org/linux/man-pages/man3/rpmatch.3.html)
+maps regular-expression compilation or execution failure to `-1`, without a
+separate errno diagnostic. Failure while evaluating the affirmative expression
+must not be interpreted as a mismatch and then accepted as a negative response.
+
+FrankenLibc bounds the backreference executor independently of pattern nesting.
+For input length `n` and estimated NFA size `s`, its shared search work allowance
+is `64 * (n + 1) * max(s, 1) + (n + 1)^2`, clamped to `[2^18, 2^28]` units.
+Visited instructions, copied capture slots, and compared backreference bytes
+consume that allowance. The quadratic term permits straightforward greedy
+backreference comparisons on long rejecting inputs. Each attempted start also
+limits retained storage to `2^20` continuation nodes, `2^16` deferred threads,
+and `2^22` capture slots across active and deferred states. Allocation or budget
+failure returns `REG_ESPACE` before publishing match outputs. These are explicit
+resource limits, not a claim that arbitrary backreference matching or pattern
+compilation has bounded complexity.

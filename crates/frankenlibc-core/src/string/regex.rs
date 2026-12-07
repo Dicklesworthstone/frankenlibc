@@ -4328,9 +4328,40 @@ struct RepeatBounds {
     max: Option<u32>,
 }
 
+#[derive(Clone, Copy)]
+enum BacktrackInstruction<'a> {
+    Ast(&'a Ast),
+    CloseGroup(usize),
+    Repeat {
+        inner: &'a Ast,
+        bounds: RepeatBounds,
+        count: u32,
+    },
+    RepeatEnd {
+        inner: &'a Ast,
+        bounds: RepeatBounds,
+        count: u32,
+        previous_pos: usize,
+    },
+}
+
+/// Continuations live in a flat arena: sharing a suffix only copies an index,
+/// and releasing even a deeply nested execution cannot recursively drop frames.
+#[derive(Clone, Copy)]
+struct BacktrackContinuation<'a> {
+    instruction: BacktrackInstruction<'a>,
+    next: Option<usize>,
+}
+
+struct BacktrackThread {
+    state: BacktrackState,
+    next: Option<usize>,
+}
+
 struct BacktrackVm<'a> {
     ast: &'a Ast,
     input: &'a [u8],
+    estimated_states: usize,
     num_slots: usize,
     icase: bool,
     newline: bool,
@@ -4349,6 +4380,7 @@ struct BacktrackVm<'a> {
 struct BacktrackConfig<'a> {
     ast: &'a Ast,
     input: &'a [u8],
+    estimated_states: usize,
     num_slots: usize,
     icase: bool,
     newline: bool,
@@ -4362,13 +4394,18 @@ struct BacktrackConfig<'a> {
 }
 
 impl<'a> BacktrackVm<'a> {
-    const MAX_DEPTH: usize = 512;
-    const MAX_STATES: usize = 4096;
+    // Bound retained execution storage separately from the input-scaled work
+    // allowance. Hitting a limit is an error, never a discarded matching path.
+    const MAX_CONTINUATIONS: usize = 1 << 20;
+    const MAX_PENDING_THREADS: usize = 1 << 16;
+    const MAX_CAPTURE_SLOTS: usize = 1 << 22;
+    const MAX_WORK: usize = 1 << 28;
 
     fn new(config: BacktrackConfig<'a>) -> Self {
         Self {
             ast: config.ast,
             input: config.input,
+            estimated_states: config.estimated_states,
             num_slots: config.num_slots,
             icase: config.icase,
             newline: config.newline,
@@ -4389,262 +4426,369 @@ impl<'a> BacktrackVm<'a> {
         self
     }
 
-    /// Longest match anchored at exactly `start`, or `None`.
-    fn try_start(&self, start: usize) -> Option<Vec<i32>> {
-        let mut slots = vec![-1i32; self.num_slots];
+    /// Longest match anchored at exactly start, or an explicit resource error.
+    fn try_start(&self, start: usize, remaining_work: &mut usize) -> Result<Option<Vec<i32>>, i32> {
+        if self.num_slots > Self::MAX_CAPTURE_SLOTS {
+            return Err(REG_ESPACE);
+        }
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(self.num_slots)
+            .map_err(|_| REG_ESPACE)?;
+        slots.resize(self.num_slots, -1);
         slots[0] = start as i32;
+
+        let mut continuations = Vec::new();
+        let next = Self::continuation(
+            &mut continuations,
+            BacktrackInstruction::Ast(self.ast),
+            None,
+        )?;
+        let mut pending = Vec::new();
+        pending.try_reserve(1).map_err(|_| REG_ESPACE)?;
+        pending.push(BacktrackThread {
+            state: BacktrackState { pos: start, slots },
+            next,
+        });
         let mut best: Option<BacktrackState> = None;
-        for state in self.match_ast(self.ast, start, slots, 0) {
-            if best.as_ref().is_none_or(|current| state.pos > current.pos) {
-                best = Some(state);
+
+        while let Some(mut thread) = pending.pop() {
+            loop {
+                let Some(index) = thread.next else {
+                    // Equal-end paths retain the first captures, exactly as in
+                    // the former greedy, left-before-right result enumeration.
+                    let reaches_end = thread.state.pos == self.input.len();
+                    if best
+                        .as_ref()
+                        .is_none_or(|current| thread.state.pos > current.pos)
+                    {
+                        thread.state.slots[1] = thread.state.pos as i32;
+                        best = Some(thread.state);
+                    }
+                    // No later path can improve a full-input match; ties have
+                    // already lost priority. Other partial matches remain
+                    // provisional until every higher-end possibility is checked.
+                    if reaches_end {
+                        return Ok(best.map(|state| state.slots));
+                    }
+                    break;
+                };
+                Self::spend_work(remaining_work, 1)?;
+                let continuation = continuations[index];
+                thread.next = continuation.next;
+                match continuation.instruction {
+                    BacktrackInstruction::Ast(ast) => match ast {
+                        Ast::Literal(byte) => {
+                            if !self.byte_matches(*byte, thread.state.pos) {
+                                break;
+                            }
+                            thread.state.pos += 1;
+                        }
+                        Ast::AnyChar => {
+                            let pos = thread.state.pos;
+                            if pos >= self.input.len()
+                                || (!self.dot_nul && self.input[pos] == 0)
+                                || (self.newline && self.input[pos] == b'\n')
+                            {
+                                break;
+                            }
+                            thread.state.pos += 1;
+                        }
+                        Ast::CharClass { ranges, negated } => {
+                            if !self.char_class_matches(ranges, *negated, thread.state.pos) {
+                                break;
+                            }
+                            thread.state.pos += 1;
+                        }
+                        Ast::MbChar(class) => {
+                            let Some(len) = class
+                                .match_at(&self.input[thread.state.pos.min(self.input.len())..])
+                            else {
+                                break;
+                            };
+                            thread.state.pos += len;
+                        }
+                        Ast::Anchor(AnchorKind::Start { line }) => {
+                            if !self.check_anchor_start(thread.state.pos, *line) {
+                                break;
+                            }
+                        }
+                        Ast::Anchor(AnchorKind::End { line }) => {
+                            if !self.check_anchor_end(thread.state.pos, *line) {
+                                break;
+                            }
+                        }
+                        Ast::Anchor(kind) => {
+                            if !self.check_word_assertion(*kind, thread.state.pos) {
+                                break;
+                            }
+                        }
+                        Ast::Group { index, inner } => {
+                            let open_slot = index * 2;
+                            let close_slot = open_slot + 1;
+                            if close_slot >= thread.state.slots.len() {
+                                break;
+                            }
+                            thread.state.slots[open_slot] = thread.state.pos as i32;
+                            thread.next = Self::continuation(
+                                &mut continuations,
+                                BacktrackInstruction::CloseGroup(close_slot),
+                                thread.next,
+                            )?;
+                            thread.next = Self::continuation(
+                                &mut continuations,
+                                BacktrackInstruction::Ast(inner),
+                                thread.next,
+                            )?;
+                        }
+                        Ast::BackRef(index) => {
+                            let Some(end) = self.match_backref(
+                                *index,
+                                thread.state.pos,
+                                &thread.state.slots,
+                                remaining_work,
+                            )?
+                            else {
+                                break;
+                            };
+                            thread.state.pos = end;
+                        }
+                        Ast::Concat(items) => {
+                            for item in items.iter().rev() {
+                                thread.next = Self::continuation(
+                                    &mut continuations,
+                                    BacktrackInstruction::Ast(item),
+                                    thread.next,
+                                )?;
+                            }
+                        }
+                        Ast::Alternate(left, right) => {
+                            let deferred = Self::continuation(
+                                &mut continuations,
+                                BacktrackInstruction::Ast(right),
+                                thread.next,
+                            )?;
+                            self.defer(&mut pending, &thread.state, deferred, remaining_work)?;
+                            thread.next = Self::continuation(
+                                &mut continuations,
+                                BacktrackInstruction::Ast(left),
+                                thread.next,
+                            )?;
+                        }
+                        Ast::Repeat { inner, min, max } => {
+                            thread.next = Self::continuation(
+                                &mut continuations,
+                                BacktrackInstruction::Repeat {
+                                    inner,
+                                    bounds: RepeatBounds {
+                                        min: *min,
+                                        max: *max,
+                                    },
+                                    count: 0,
+                                },
+                                thread.next,
+                            )?;
+                        }
+                    },
+                    BacktrackInstruction::CloseGroup(slot) => {
+                        thread.state.slots[slot] = thread.state.pos as i32;
+                    }
+                    BacktrackInstruction::Repeat {
+                        inner,
+                        bounds,
+                        count,
+                    } => {
+                        if bounds.max.is_none_or(|limit| count < limit) {
+                            // LIFO: the stop path is deferred before entering
+                            // another iteration, so more iterations win ties.
+                            if count >= bounds.min {
+                                self.defer(
+                                    &mut pending,
+                                    &thread.state,
+                                    thread.next,
+                                    remaining_work,
+                                )?;
+                            }
+                            thread.next = Self::continuation(
+                                &mut continuations,
+                                BacktrackInstruction::RepeatEnd {
+                                    inner,
+                                    bounds,
+                                    count,
+                                    previous_pos: thread.state.pos,
+                                },
+                                thread.next,
+                            )?;
+                            thread.next = Self::continuation(
+                                &mut continuations,
+                                BacktrackInstruction::Ast(inner),
+                                thread.next,
+                            )?;
+                        } else if count < bounds.min {
+                            break;
+                        }
+                    }
+                    BacktrackInstruction::RepeatEnd {
+                        inner,
+                        bounds,
+                        count,
+                        previous_pos,
+                    } => {
+                        if thread.state.pos == previous_pos {
+                            // An initial empty iteration participates, and an
+                            // empty iteration can satisfy an unmet minimum. A
+                            // trailing empty iteration must not overwrite a
+                            // consuming capture once the minimum is met (GNU
+                            // bug 11053). Do not re-enter an empty repeat.
+                            if count != 0 && count >= bounds.min {
+                                break;
+                            }
+                        } else {
+                            thread.next = Self::continuation(
+                                &mut continuations,
+                                BacktrackInstruction::Repeat {
+                                    inner,
+                                    bounds,
+                                    count: count.checked_add(1).ok_or(REG_ESPACE)?,
+                                },
+                                thread.next,
+                            )?;
+                        }
+                    }
+                }
             }
         }
-        best.map(|mut state| {
-            state.slots[1] = state.pos as i32;
-            state.slots
-        })
+        Ok(best.map(|state| state.slots))
     }
 
-    fn execute(&self) -> Option<Vec<i32>> {
-        // Literal-prefix fast path: jump to each occurrence via SIMD memmem.
+    fn execute(&self) -> Result<Option<Vec<i32>>, i32> {
+        // One allowance covers the entire search, including failed earlier
+        // starts. Scale with input and compiled pattern size so ordinary long
+        // inputs do not hit a fixed repetition-depth or small step ceiling.
+        // Backreference languages can require exponential work; exceeding this
+        // allowance is REG_ESPACE, never a proof that no match exists.
+        let input_positions = self.input.len().saturating_add(1);
+        // Even a simple duplicated-prefix pattern can compare successively
+        // shorter captures on rejection. Allow that quadratic byte work as
+        // well as structural traversal, while retaining an absolute ceiling.
+        let mut remaining_work = input_positions
+            .saturating_mul(self.estimated_states.max(1))
+            .saturating_mul(64)
+            .saturating_add(input_positions.saturating_mul(input_positions))
+            .clamp(1 << 18, Self::MAX_WORK);
+
         if let Some(lit) = self.literal_prefix {
             let input_len = self.input.len();
             let mut from = self.min_start;
             while from + lit.len() <= input_len {
-                let off = find_literal(&self.input[from..], lit, self.icase)?;
+                let Some(off) = find_literal(&self.input[from..], lit, self.icase) else {
+                    return Ok(None);
+                };
                 let start = from + off;
-                if let Some(slots) = self.try_start(start) {
-                    return Some(slots);
+                if let Some(slots) = self.try_start(start, &mut remaining_work)? {
+                    return Ok(Some(slots));
                 }
                 from = start + 1;
             }
-            return None;
+            return Ok(None);
         }
 
         for start in self.min_start..=self.input.len() {
-            // Prefilter: skip starts whose byte cannot begin a match, avoiding
-            // the full backtracking attempt below (the O(n*m)-per-start cost).
             if let Some(fb) = self.prefilter
                 && (start >= self.input.len() || !fb.contains(self.input[start]))
             {
                 continue;
             }
-            if let Some(slots) = self.try_start(start) {
-                return Some(slots);
+            if let Some(slots) = self.try_start(start, &mut remaining_work)? {
+                return Ok(Some(slots));
             }
         }
-        None
+        Ok(None)
     }
 
-    fn match_ast(
-        &self,
-        ast: &Ast,
-        pos: usize,
-        slots: Vec<i32>,
-        depth: usize,
-    ) -> Vec<BacktrackState> {
-        if depth > Self::MAX_DEPTH {
-            return Vec::new();
-        }
+    fn spend_work(remaining: &mut usize, amount: usize) -> Result<(), i32> {
+        *remaining = remaining.checked_sub(amount).ok_or(REG_ESPACE)?;
+        Ok(())
+    }
 
-        match ast {
-            Ast::Literal(byte) => {
-                if self.byte_matches(*byte, pos) {
-                    vec![BacktrackState {
-                        pos: pos + 1,
-                        slots,
-                    }]
-                } else {
-                    Vec::new()
-                }
-            }
-            Ast::AnyChar => {
-                // glibc: `.` matches any byte EXCEPT '\n' (under REG_NEWLINE) and
-                // EXCEPT the NUL byte. NUL only reaches the matcher via the
-                // binary-safe byte path (REG_STARTEND / GNU APIs); the C-string
-                // path truncates at the first NUL, so this is a no-op there.
-                if pos < self.input.len()
-                    && (self.dot_nul || self.input[pos] != 0)
-                    && !(self.newline && self.input[pos] == b'\n')
-                {
-                    vec![BacktrackState {
-                        pos: pos + 1,
-                        slots,
-                    }]
-                } else {
-                    Vec::new()
-                }
-            }
-            Ast::CharClass { ranges, negated } => {
-                if self.char_class_matches(ranges, *negated, pos) {
-                    vec![BacktrackState {
-                        pos: pos + 1,
-                        slots,
-                    }]
-                } else {
-                    Vec::new()
-                }
-            }
-            Ast::MbChar(class) => match class.match_at(&self.input[pos.min(self.input.len())..]) {
-                Some(len) => vec![BacktrackState {
-                    pos: pos + len,
-                    slots,
-                }],
-                None => Vec::new(),
+    fn continuation(
+        arena: &mut Vec<BacktrackContinuation<'a>>,
+        instruction: BacktrackInstruction<'a>,
+        next: Option<usize>,
+    ) -> Result<Option<usize>, i32> {
+        if arena.len() >= Self::MAX_CONTINUATIONS {
+            return Err(REG_ESPACE);
+        }
+        arena.try_reserve(1).map_err(|_| REG_ESPACE)?;
+        let index = arena.len();
+        arena.push(BacktrackContinuation { instruction, next });
+        Ok(Some(index))
+    }
+
+    fn defer(
+        &self,
+        pending: &mut Vec<BacktrackThread>,
+        state: &BacktrackState,
+        next: Option<usize>,
+        remaining_work: &mut usize,
+    ) -> Result<(), i32> {
+        // Include the active thread and its new deferred snapshot. Limit
+        // captures as well as branch count: many groups make each state larger.
+        if pending.len() >= Self::MAX_PENDING_THREADS
+            || pending
+                .len()
+                .checked_add(2)
+                .and_then(|count| count.checked_mul(self.num_slots))
+                .is_none_or(|slots| slots > Self::MAX_CAPTURE_SLOTS)
+        {
+            return Err(REG_ESPACE);
+        }
+        Self::spend_work(remaining_work, self.num_slots)?;
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(state.slots.len())
+            .map_err(|_| REG_ESPACE)?;
+        slots.extend_from_slice(&state.slots);
+        pending.try_reserve(1).map_err(|_| REG_ESPACE)?;
+        pending.push(BacktrackThread {
+            state: BacktrackState {
+                pos: state.pos,
+                slots,
             },
-            Ast::Anchor(AnchorKind::Start { line }) => {
-                if self.check_anchor_start(pos, *line) {
-                    vec![BacktrackState { pos, slots }]
-                } else {
-                    Vec::new()
-                }
-            }
-            Ast::Anchor(AnchorKind::End { line }) => {
-                if self.check_anchor_end(pos, *line) {
-                    vec![BacktrackState { pos, slots }]
-                } else {
-                    Vec::new()
-                }
-            }
-            Ast::Anchor(
-                kind @ (AnchorKind::WordBoundary { .. }
-                | AnchorKind::WordStart
-                | AnchorKind::WordEnd
-                | AnchorKind::BufferStart
-                | AnchorKind::BufferEnd),
-            ) => {
-                if self.check_word_assertion(*kind, pos) {
-                    vec![BacktrackState { pos, slots }]
-                } else {
-                    Vec::new()
-                }
-            }
-            Ast::Group { index, inner } => {
-                let mut group_slots = slots;
-                let open_slot = index * 2;
-                let close_slot = open_slot + 1;
-                if close_slot >= group_slots.len() {
-                    return Vec::new();
-                }
-                group_slots[open_slot] = pos as i32;
-                let mut out = Vec::new();
-                for mut state in self.match_ast(inner, pos, group_slots, depth + 1) {
-                    state.slots[close_slot] = state.pos as i32;
-                    Self::push_state(&mut out, state);
-                }
-                out
-            }
-            Ast::BackRef(index) => self.match_backref(*index, pos, slots),
-            Ast::Concat(items) => {
-                let mut states = vec![BacktrackState { pos, slots }];
-                for item in items {
-                    let mut next = Vec::new();
-                    for state in states {
-                        for matched in self.match_ast(item, state.pos, state.slots, depth + 1) {
-                            Self::push_state(&mut next, matched);
-                        }
-                    }
-                    if next.is_empty() {
-                        return Vec::new();
-                    }
-                    states = next;
-                }
-                states
-            }
-            Ast::Alternate(left, right) => {
-                let mut out = self.match_ast(left, pos, slots.clone(), depth + 1);
-                for state in self.match_ast(right, pos, slots, depth + 1) {
-                    Self::push_state(&mut out, state);
-                }
-                out
-            }
-            Ast::Repeat { inner, min, max } => {
-                let mut out = Vec::new();
-                self.collect_repeat(
-                    inner,
-                    BacktrackState { pos, slots },
-                    0,
-                    RepeatBounds {
-                        min: *min,
-                        max: *max,
-                    },
-                    depth + 1,
-                    &mut out,
-                );
-                out
-            }
-        }
+            next,
+        });
+        Ok(())
     }
 
-    fn collect_repeat(
+    fn match_backref(
         &self,
-        inner: &Ast,
-        state: BacktrackState,
-        count: u32,
-        bounds: RepeatBounds,
-        depth: usize,
-        out: &mut Vec<BacktrackState>,
-    ) {
-        if depth > Self::MAX_DEPTH || out.len() >= Self::MAX_STATES {
-            return;
-        }
-        // Greedy order: states with MORE iterations come first. `try_start` keeps
-        // the first state reaching the longest end, so among equally long overall
-        // matches an earlier repeat takes as much as it can — glibc's choice
-        // (`\(x*\)\1a*\(a*\)` on "aaa" gives `a*` all three bytes, not `\2`).
-        if bounds.max.is_none_or(|limit| count < limit) {
-            for next in self.match_ast(inner, state.pos, state.slots.clone(), depth + 1) {
-                if next.pos == state.pos {
-                    // A zero-width iteration is taken as the first one, or to
-                    // satisfy a remaining minimum by repetition (`\(a*\)\1\{9\}`
-                    // with an empty `\1`) — never after a byte-consuming one
-                    // once the minimum is met, as glibc (bug 11053:
-                    // `\(a*\)*a*\1` on "a" gives \1 = [0,0), not [1,1)).
-                    if count == 0 || count < bounds.min {
-                        Self::push_state(out, next);
-                    }
-                    continue;
-                }
-                self.collect_repeat(inner, next, count + 1, bounds, depth + 1, out);
-                if out.len() >= Self::MAX_STATES {
-                    return;
-                }
-            }
-        }
-        if count >= bounds.min {
-            Self::push_state(out, state);
-        }
-    }
-
-    fn match_backref(&self, index: usize, pos: usize, slots: Vec<i32>) -> Vec<BacktrackState> {
+        index: usize,
+        pos: usize,
+        slots: &[i32],
+        remaining_work: &mut usize,
+    ) -> Result<Option<usize>, i32> {
         let open_slot = index * 2;
         let close_slot = open_slot + 1;
         if close_slot >= slots.len() {
-            return Vec::new();
+            return Ok(None);
         }
-
         let start = slots[open_slot];
         let end = slots[close_slot];
         if start < 0 || end < start {
-            return Vec::new();
+            return Ok(None);
         }
-
-        let start = start as usize;
-        let end = end as usize;
-        let captured = &self.input[start..end];
-        if pos + captured.len() > self.input.len() {
-            return Vec::new();
+        let captured = &self.input[start as usize..end as usize];
+        let Some(candidate_end) = pos.checked_add(captured.len()) else {
+            return Ok(None);
+        };
+        if candidate_end > self.input.len() {
+            return Ok(None);
         }
-
-        let candidate = &self.input[pos..pos + captured.len()];
-        if self.slices_equal(captured, candidate) {
-            vec![BacktrackState {
-                pos: pos + captured.len(),
-                slots,
-            }]
-        } else {
-            Vec::new()
-        }
+        Self::spend_work(remaining_work, captured.len())?;
+        let candidate = &self.input[pos..candidate_end];
+        Ok(self
+            .slices_equal(captured, candidate)
+            .then_some(candidate_end))
     }
 
     fn byte_matches(&self, expected: u8, pos: usize) -> bool {
@@ -4734,12 +4878,6 @@ impl<'a> BacktrackVm<'a> {
             AnchorKind::BufferStart => pos == 0,
             AnchorKind::BufferEnd => pos == self.input.len(),
             _ => false,
-        }
-    }
-
-    fn push_state(out: &mut Vec<BacktrackState>, state: BacktrackState) {
-        if out.len() < Self::MAX_STATES {
-            out.push(state);
         }
     }
 }
@@ -5027,47 +5165,20 @@ pub fn regex_compile_bytes_collated(
     Ok(compiled)
 }
 
-/// Execute a compiled regex against input.
-/// Returns matched subgroups or REG_NOMATCH.
+/// Execute a compiled regex against a C string.
+/// Returns 0, REG_NOMATCH, or REG_ESPACE if execution cannot be completed.
 pub fn regex_exec(
     compiled: &CompiledRegex,
     input: &[u8],
     matches: &mut [RegMatch],
     eflags: i32,
 ) -> i32 {
-    if compiled.nosub || matches.is_empty() {
-        return if regex_is_match(compiled, input, eflags) {
-            0
-        } else {
-            REG_NOMATCH
-        };
-    }
-
-    match regex_exec_cstring_slots(compiled, input, eflags) {
-        None => REG_NOMATCH,
-        Some(slots) => {
-            // Only the capture slots are caller-visible; hidden repeat-progress
-            // slots live above them and must never leak into `pmatch`.
-            let cap = (compiled.num_groups + 1) * 2;
-            for (i, m) in matches.iter_mut().enumerate() {
-                let so_idx = i * 2;
-                let eo_idx = i * 2 + 1;
-                if eo_idx < cap {
-                    m.rm_so = slots[so_idx];
-                    m.rm_eo = slots[eo_idx];
-                } else {
-                    m.rm_so = -1;
-                    m.rm_eo = -1;
-                }
-            }
-            0
-        }
-    }
+    let input_len = input.iter().position(|&b| b == 0).unwrap_or(input.len());
+    regex_exec_bytes(compiled, &input[..input_len], matches, eflags)
 }
 
-/// Execute a compiled regex against an exact byte slice without truncating at
-/// the first embedded NUL. The old GNU regex APIs use explicit lengths and
-/// therefore must remain binary-safe.
+/// Execute against an exact byte slice, preserving embedded NULs.
+/// Resource failure is reported before any caller match slots are changed.
 pub fn regex_exec_bytes(
     compiled: &CompiledRegex,
     input: &[u8],
@@ -5075,24 +5186,23 @@ pub fn regex_exec_bytes(
     eflags: i32,
 ) -> i32 {
     if compiled.nosub || matches.is_empty() {
-        return if regex_is_match_bytes(compiled, input, eflags) {
-            0
-        } else {
-            REG_NOMATCH
+        return match regex_is_match_bytes_checked(compiled, input, eflags) {
+            Ok(true) => 0,
+            Ok(false) => REG_NOMATCH,
+            Err(error) => error,
         };
     }
 
     match regex_exec_byte_slots(compiled, input, eflags) {
-        None => REG_NOMATCH,
-        Some(slots) => {
-            // Only the capture slots are caller-visible; hidden repeat-progress
-            // slots live above them and must never leak into `pmatch`.
+        Err(error) => error,
+        Ok(None) => REG_NOMATCH,
+        Ok(Some(slots)) => {
+            // Hidden repeat-progress slots must never leak into pmatch.
             let cap = (compiled.num_groups + 1) * 2;
             for (i, m) in matches.iter_mut().enumerate() {
-                let so_idx = i * 2;
                 let eo_idx = i * 2 + 1;
                 if eo_idx < cap {
-                    m.rm_so = slots[so_idx];
+                    m.rm_so = slots[i * 2];
                     m.rm_eo = slots[eo_idx];
                 } else {
                     m.rm_so = -1;
@@ -5104,32 +5214,49 @@ pub fn regex_exec_bytes(
     }
 }
 
-/// Execute a compiled regex when only the boolean match/no-match result is
-/// observable. This preserves all offset-producing paths for callers that ask
-/// for `regmatch_t`, while no-slot `regexec` can use the exact membership DFA.
+/// Compatibility boolean helper: false includes execution resource failure.
+/// Use regex_is_match_checked or regex_exec when errors must be distinguished.
 pub fn regex_is_match(compiled: &CompiledRegex, input: &[u8], eflags: i32) -> bool {
-    let input_len = input.iter().position(|&b| b == 0).unwrap_or(input.len());
-    regex_is_match_bytes(compiled, &input[..input_len], eflags)
+    regex_is_match_checked(compiled, input, eflags).unwrap_or(false)
 }
 
-/// Boolean match/no-match execution over an exact byte slice.
+/// Membership over a C string, preserving execution errors.
+pub fn regex_is_match_checked(
+    compiled: &CompiledRegex,
+    input: &[u8],
+    eflags: i32,
+) -> Result<bool, i32> {
+    let input_len = input.iter().position(|&b| b == 0).unwrap_or(input.len());
+    regex_is_match_bytes_checked(compiled, &input[..input_len], eflags)
+}
+
+/// Compatibility boolean helper over exact bytes; false includes resource
+/// failure. Error-sensitive callers use regex_is_match_bytes_checked.
 pub fn regex_is_match_bytes(compiled: &CompiledRegex, input: &[u8], eflags: i32) -> bool {
+    regex_is_match_bytes_checked(compiled, input, eflags).unwrap_or(false)
+}
+
+/// Exact-byte membership with an explicit resource-error channel. Regular
+/// patterns retain their precompiled/lazy-DFA and literal-prefilter paths.
+pub fn regex_is_match_bytes_checked(
+    compiled: &CompiledRegex,
+    input: &[u8],
+    eflags: i32,
+) -> Result<bool, i32> {
     if regex_required_fast_rejects(compiled, input) {
-        return false;
+        return Ok(false);
     }
 
     if let Some(dfa) = &compiled.nosub_prefilter_dfa {
-        return dfa.is_match(input);
+        return Ok(dfa.is_match(input));
     }
 
-    // Patterns outside the bounded precompiled-DFA lane keep the established
-    // routing: backreferences and literal/prefilter searches may need captures,
-    // offsets, or specialized SIMD jumps that a membership table cannot provide.
     if compiled.backtrack_ast.is_some()
         || compiled.literal_prefix.is_some()
         || compiled.prefilter.is_some()
     {
-        return regex_exec_byte_slots_from(compiled, input, 0, eflags, false).is_some();
+        return regex_exec_byte_slots_from(compiled, input, 0, eflags, false)
+            .map(|slots| slots.is_some());
     }
 
     let vm = PikeVm::new(
@@ -5145,34 +5272,36 @@ pub fn regex_is_match_bytes(compiled: &CompiledRegex, input: &[u8], eflags: i32)
     let noteol = eflags & REG_NOTEOL != 0;
     let mut visited = vec![0u64; compiled.nfa.len()];
     let mut generation = 0u64;
-    vm.any_match(notbol, noteol, &mut visited, &mut generation)
+    Ok(vm.any_match(notbol, noteol, &mut visited, &mut generation))
 }
 
-/// Execute a compiled regex and return the whole-match offsets even when
-/// REG_NOSUB suppresses submatch materialization.
+/// Whole-match offsets, including REG_NOSUB patterns. This compatibility helper
+/// returns None for resource failure; regex_exec preserves the error code.
 pub fn regex_match_bounds(
     compiled: &CompiledRegex,
     input: &[u8],
     eflags: i32,
 ) -> Option<(i32, i32)> {
-    let slots = regex_exec_cstring_slots(compiled, input, eflags)?;
+    let slots = regex_exec_cstring_slots(compiled, input, eflags)
+        .ok()
+        .flatten()?;
     Some((*slots.first().unwrap_or(&-1), *slots.get(1).unwrap_or(&-1)))
 }
 
-/// Execute a compiled regex and return whole-match offsets for an exact byte
-/// slice, preserving embedded NULs.
+/// Exact-byte whole-match offsets. None includes resource failure; use
+/// regex_match_bounds_bytes_from_checked to distinguish it from no match.
 pub fn regex_match_bounds_bytes(
     compiled: &CompiledRegex,
     input: &[u8],
     eflags: i32,
 ) -> Option<(i32, i32)> {
-    let slots = regex_exec_byte_slots(compiled, input, eflags)?;
-    Some((*slots.first().unwrap_or(&-1), *slots.get(1).unwrap_or(&-1)))
+    regex_match_bounds_bytes_from_checked(compiled, input, 0, eflags)
+        .ok()
+        .flatten()
 }
 
-/// Leftmost match starting at or after `start`, with offsets relative to the
-/// whole `input` (see `regex_exec_byte_slots_from` for the context rules).
-/// Fills `matches` like `regex_exec_bytes`; returns 0 or `REG_NOMATCH`.
+/// Leftmost match at or after start, with offsets relative to the whole input.
+/// Returns 0, REG_NOMATCH, or REG_ESPACE; failure leaves matches unchanged.
 pub fn regex_exec_bytes_from(
     compiled: &CompiledRegex,
     input: &[u8],
@@ -5180,10 +5309,11 @@ pub fn regex_exec_bytes_from(
     matches: &mut [RegMatch],
     eflags: i32,
 ) -> i32 {
-    let Some(slots) = regex_exec_byte_slots_from(compiled, input, start, eflags, true) else {
-        return REG_NOMATCH;
+    let slots = match regex_exec_byte_slots_from(compiled, input, start, eflags, true) {
+        Err(error) => return error,
+        Ok(None) => return REG_NOMATCH,
+        Ok(Some(slots)) => slots,
     };
-    // Like `regex_exec_bytes`: REG_NOSUB leaves `matches` untouched.
     if compiled.nosub {
         return 0;
     }
@@ -5201,16 +5331,29 @@ pub fn regex_exec_bytes_from(
     0
 }
 
-/// Whole-match offsets of the leftmost match starting at or after `start`,
-/// relative to the whole `input`.
+/// Whole-match offsets starting at or after start. None includes resource
+/// failure; use the checked variant when that distinction is observable.
 pub fn regex_match_bounds_bytes_from(
     compiled: &CompiledRegex,
     input: &[u8],
     start: usize,
     eflags: i32,
 ) -> Option<(i32, i32)> {
-    let slots = regex_exec_byte_slots_from(compiled, input, start, eflags, true)?;
-    Some((*slots.first().unwrap_or(&-1), *slots.get(1).unwrap_or(&-1)))
+    regex_match_bounds_bytes_from_checked(compiled, input, start, eflags)
+        .ok()
+        .flatten()
+}
+
+/// Error-preserving whole-match offsets for the GNU search/match adapters.
+pub fn regex_match_bounds_bytes_from_checked(
+    compiled: &CompiledRegex,
+    input: &[u8],
+    start: usize,
+    eflags: i32,
+) -> Result<Option<(i32, i32)>, i32> {
+    regex_exec_byte_slots_from(compiled, input, start, eflags, true).map(|slots| {
+        slots.map(|slots| (*slots.first().unwrap_or(&-1), *slots.get(1).unwrap_or(&-1)))
+    })
 }
 
 /// Bytes that MUST appear in every string the regex matches — a sound, conservative
@@ -5292,13 +5435,17 @@ fn regex_exec_cstring_slots(
     compiled: &CompiledRegex,
     input: &[u8],
     eflags: i32,
-) -> Option<Vec<i32>> {
+) -> Result<Option<Vec<i32>>, i32> {
     // Find null-terminated length
     let input_len = input.iter().position(|&b| b == 0).unwrap_or(input.len());
     regex_exec_byte_slots(compiled, &input[..input_len], eflags)
 }
 
-fn regex_exec_byte_slots(compiled: &CompiledRegex, input: &[u8], eflags: i32) -> Option<Vec<i32>> {
+fn regex_exec_byte_slots(
+    compiled: &CompiledRegex,
+    input: &[u8],
+    eflags: i32,
+) -> Result<Option<Vec<i32>>, i32> {
     regex_exec_byte_slots_from(compiled, input, 0, eflags, true)
 }
 
@@ -5307,29 +5454,30 @@ fn regex_exec_byte_slots(compiled: &CompiledRegex, input: &[u8], eflags: i32) ->
 /// remain context, exactly as in glibc's `re_search` from an offset and
 /// `regexec(REG_STARTEND)`: `^` (with REG_NEWLINE), `\<`, `\>`, `\b` and `\B`
 /// at `start` see the byte before it, and REG_NOTBOL only concerns offset 0.
-/// With `offsets == false` only `is_some()` is meaningful: a REG_NOSUB pattern
-/// may then answer `Some(vec![])` from a membership pass.
+/// With `offsets == false` only the presence of an Ok(Some(_)) result is
+/// meaningful: a REG_NOSUB pattern may return an empty vector after membership.
 fn regex_exec_byte_slots_from(
     compiled: &CompiledRegex,
     input: &[u8],
     start: usize,
     eflags: i32,
     offsets: bool,
-) -> Option<Vec<i32>> {
+) -> Result<Option<Vec<i32>>, i32> {
     let num_slots = compiled.num_slots();
 
     if start > input.len() {
-        return None;
+        return Ok(None);
     }
     // Every match lies inside input[start..], so its required bytes must too.
     if regex_required_fast_rejects(compiled, &input[start..]) {
-        return None;
+        return Ok(None);
     }
 
     if let Some(ast) = compiled.backtrack_ast.as_ref() {
         let vm = BacktrackVm::new(BacktrackConfig {
             ast,
             input,
+            estimated_states: compiled.complexity_certificate.estimated_nfa_states,
             num_slots,
             icase: compiled.icase,
             newline: compiled.newline,
@@ -5382,14 +5530,16 @@ fn regex_exec_byte_slots_from(
         let noteol = eflags & REG_NOTEOL != 0;
         let mut visited = vec![0u64; compiled.nfa.len()];
         let mut generation = 0u64;
-        return if vm.any_match(notbol, noteol, &mut visited, &mut generation) {
-            Some(Vec::new())
-        } else {
-            None
-        };
+        return Ok(
+            if vm.any_match(notbol, noteol, &mut visited, &mut generation) {
+                Some(Vec::new())
+            } else {
+                None
+            },
+        );
     }
 
-    vm.execute()
+    Ok(vm.execute())
 }
 
 fn regex_required_fast_rejects(compiled: &CompiledRegex, input: &[u8]) -> bool {
@@ -5467,6 +5617,124 @@ mod tests {
         let result = regex_exec(&compiled, input.as_bytes(), &mut matches, 0);
         let subs: Vec<(i32, i32)> = matches.iter().map(|m| (m.rm_so, m.rm_eo)).collect();
         (result == 0, subs)
+    }
+
+    #[test]
+    fn backref_long_repeats_preserve_matches_and_rejections() {
+        for length in [1018usize, 1020, 1200, 8192, 16384] {
+            let even = vec![b'a'; length];
+            let odd = vec![b'a'; length + 1];
+            for flags in [0, REG_NOSUB] {
+                let compiled = regex_compile_bytes(br"^\(a*\)\1$", flags).unwrap();
+                for nmatch in [0, 2] {
+                    let mut matches = vec![
+                        RegMatch {
+                            rm_so: -7,
+                            rm_eo: -9
+                        };
+                        nmatch
+                    ];
+                    assert_eq!(
+                        regex_exec_bytes(&compiled, &even, &mut matches, 0),
+                        0,
+                        "even length={length}, flags={flags}, nmatch={nmatch}"
+                    );
+                    if flags & REG_NOSUB == 0 && nmatch > 0 {
+                        assert_eq!((matches[0].rm_so, matches[0].rm_eo), (0, length as i32));
+                        assert_eq!(
+                            (matches[1].rm_so, matches[1].rm_eo),
+                            (0, (length / 2) as i32)
+                        );
+                    }
+                    assert_eq!(
+                        regex_exec_bytes(&compiled, &odd, &mut matches, 0),
+                        REG_NOMATCH,
+                        "odd length={}, flags={flags}, nmatch={nmatch}",
+                        length + 1
+                    );
+                }
+            }
+        }
+
+        // A non-anchored search still chooses the first start and longest
+        // duplicate, including an odd input whose last byte is left unmatched.
+        let compiled = regex_compile_bytes(br"\(a*\)\1", 0).unwrap();
+        let mut input = b"xx".to_vec();
+        input.extend_from_slice(&vec![b'a'; 8193]);
+        let mut matches = [RegMatch::default(); 2];
+        assert_eq!(
+            regex_exec_bytes_from(&compiled, &input, 2, &mut matches, 0),
+            0
+        );
+        assert_eq!((matches[0].rm_so, matches[0].rm_eo), (2, 8194));
+        assert_eq!((matches[1].rm_so, matches[1].rm_eo), (2, 4098));
+    }
+
+    #[test]
+    fn backref_iterative_capture_priority_matches_gnu() {
+        let cases: &[(&[u8], &[u8], &[(i32, i32)])] = &[
+            (br"^\(a*\)\1\(a*\)$", b"aaa", &[(0, 3), (0, 1), (2, 3)]),
+            (br"^\(a\|aa\)*\1$", b"aaaa", &[(0, 4), (2, 3)]),
+            (br"\(a*\)*a*\1", b"a", &[(0, 1), (0, 0)]),
+            (br"^\(\(a\)\|b\)*\2$", b"aba", &[(0, 3), (1, 2), (0, 1)]),
+            (br"^\(a*\)\1$", b"", &[(0, 0), (0, 0)]),
+        ];
+        for &(pattern, input, expected) in cases {
+            let compiled = regex_compile_bytes(pattern, 0).unwrap();
+            let mut matches = vec![RegMatch::default(); expected.len()];
+            assert_eq!(regex_exec_bytes(&compiled, input, &mut matches, 0), 0);
+            assert_eq!(
+                matches
+                    .iter()
+                    .map(|m| (m.rm_so, m.rm_eo))
+                    .collect::<Vec<_>>(),
+                expected,
+                "pattern={pattern:?}, input={input:?}"
+            );
+        }
+        let absent = regex_compile_bytes(br"^\(a\)\?\1$", 0).unwrap();
+        assert_eq!(regex_exec_bytes(&absent, b"", &mut [], 0), REG_NOMATCH);
+    }
+
+    #[test]
+    fn backref_resource_errors_preserve_match_outputs() {
+        let mut input = vec![b'a'; 40];
+        input.push(b'b');
+        for (pattern, syntax) in [
+            (br"^\(a\|aa\)*\1$".as_slice(), 0),
+            // The first alternative finds a short match; it must not be
+            // published when finding the longest alternative exhausts work.
+            (br"^\(a\)\1\|\(a\|aa\)*\2$".as_slice(), 0),
+            (br"^(a|aa)*\1$".as_slice(), REG_EXTENDED),
+        ] {
+            for flags in [syntax, syntax | REG_NOSUB] {
+                let compiled = regex_compile_bytes(pattern, flags).unwrap();
+                let mut matches = [RegMatch {
+                    rm_so: -7,
+                    rm_eo: -9,
+                }; 3];
+                assert_eq!(
+                    regex_exec_bytes(&compiled, &input, &mut matches, 0),
+                    REG_ESPACE,
+                    "pattern={pattern:?}, flags={flags}"
+                );
+                assert!(matches.iter().all(|m| (m.rm_so, m.rm_eo) == (-7, -9)));
+                assert_eq!(regex_exec(&compiled, &input, &mut [], 0), REG_ESPACE);
+                assert_eq!(
+                    regex_exec_bytes_from(&compiled, &input, 0, &mut matches, 0),
+                    REG_ESPACE
+                );
+                assert!(matches.iter().all(|m| (m.rm_so, m.rm_eo) == (-7, -9)));
+                assert_eq!(
+                    regex_is_match_bytes_checked(&compiled, &input, 0),
+                    Err(REG_ESPACE)
+                );
+                assert_eq!(
+                    regex_match_bounds_bytes_from_checked(&compiled, &input, 0, 0),
+                    Err(REG_ESPACE)
+                );
+            }
+        }
     }
 
     #[test]

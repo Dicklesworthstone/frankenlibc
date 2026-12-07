@@ -218,7 +218,7 @@ jobs:
             grep -Eq '^test result: ok\. 4 passed; 0 failed; 0 ignored;' \
               "artifacts/native-files-parsers/allocate-once-$mode.log"
           done
-      - name: Verify complete regex epsilon traversal and existing core behavior
+      - name: Verify regex epsilon traversal, backreferences, and existing core behavior
         run: |
           set -euo pipefail
           cargo test --locked -p frankenlibc-core --lib long_epsilon \
@@ -229,17 +229,23 @@ jobs:
           cargo test --locked -p frankenlibc-core --lib string::regex::tests \
             -- --test-threads=1 --nocapture \
             2>&1 | tee artifacts/native-files-parsers/regex-core.log
-          grep -Eq '^test result: ok\. 50 passed; 0 failed; 0 ignored;' \
+          grep -Eq '^test result: ok\. 53 passed; 0 failed; 0 ignored;' \
             artifacts/native-files-parsers/regex-core.log
-      - name: Compare the regex ABI with GNU in both modes
+      - name: Compare regex ABI and locale responses in both modes
         run: |
           set -euo pipefail
           for mode in strict hardened; do
             FRANKENLIBC_MODE="$mode" cargo test --locked -p frankenlibc-abi \
               --test conformance_diff_regex -- --test-threads=1 --nocapture \
               2>&1 | tee "artifacts/native-files-parsers/regex-abi-$mode.log"
-            grep -Eq '^test result: ok\. 9 passed; 0 failed; 0 ignored;' \
+            grep -Eq '^test result: ok\. 11 passed; 0 failed; 0 ignored;' \
               "artifacts/native-files-parsers/regex-abi-$mode.log"
+            FRANKENLIBC_MODE="$mode" cargo test --locked -p frankenlibc-abi \
+              --test locale_abi_test rpmatch_regex_errors_do_not_become_negative_answers \
+              -- --exact --test-threads=1 --nocapture \
+              2>&1 | tee "artifacts/native-files-parsers/rpmatch-errors-$mode.log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' \
+              "artifacts/native-files-parsers/rpmatch-errors-$mode.log"
           done
       - name: Compare native yescrypt with the independent host provider
         run: |

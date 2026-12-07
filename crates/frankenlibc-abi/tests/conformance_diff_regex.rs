@@ -237,6 +237,218 @@ fn diff_regex_long_epsilon_closures() {
 }
 
 #[test]
+fn diff_regex_long_backreferences() {
+    assert_ne!(fl::regcomp as *const (), regcomp as *const ());
+    assert_ne!(fl::regexec as *const (), regexec as *const ());
+
+    const REG_NOSUB: c_int = 8;
+    let mut cases: Vec<(String, String, usize, bool)> = vec![
+        (r"^\(a*\)\1\(a*\)$".into(), "aaa".into(), 3, true),
+        (r"^\(a\|aa\)*\1$".into(), "aaaa".into(), 2, true),
+        (r"\(a*\)*a*\1".into(), "a".into(), 2, true),
+        (r"^\(\(a\)\|b\)*\2$".into(), "aba".into(), 3, true),
+        (r"^\(a\)\?\1$".into(), "".into(), 2, false),
+        (r"^\(a*\)\1$".into(), "".into(), 2, true),
+        (
+            r"\(a\+\)\1".into(),
+            format!("xx{}", "a".repeat(2049)),
+            2,
+            true,
+        ),
+    ];
+    for length in [1018usize, 1020, 2048] {
+        cases.push((r"^\(a*\)\1$".into(), "a".repeat(length), 2, true));
+        cases.push((r"^\(a*\)\1$".into(), "a".repeat(length + 1), 2, false));
+    }
+    // A fixed count crosses the former execution-depth limit at 8 KiB while
+    // keeping the independent GNU oracle's search tractable. Large ambiguous
+    // GNU controls can themselves exhaust memory; native bounds follow below.
+    cases.push((r"^\(a\{4096\}\)\1$".into(), "a".repeat(8192), 2, true));
+    cases.push((r"^\(a\{4096\}\)\1$".into(), "a".repeat(8193), 2, false));
+    for (pattern, input, slots, should_match) in cases {
+        for cflags in [0, REG_NOSUB] {
+            for nmatch in [0, slots] {
+                let (candidate, host, candidate_matches, host_matches) =
+                    run_match(&pattern, &input, cflags, nmatch);
+                assert_eq!(host.0, 0, "host compile {pattern:?}");
+                assert_eq!(
+                    host.1 == 0,
+                    should_match,
+                    "host pattern={pattern:?}, length={}",
+                    input.len()
+                );
+                assert_eq!(
+                    candidate,
+                    host,
+                    "pattern={pattern:?}, length={}, cflags={cflags}, nmatch={nmatch}",
+                    input.len()
+                );
+                if should_match && cflags & REG_NOSUB == 0 && nmatch > 0 {
+                    assert_eq!(
+                        candidate_matches,
+                        host_matches,
+                        "capture priority pattern={pattern:?}, length={}",
+                        input.len()
+                    );
+                }
+            }
+        }
+    }
+    #[repr(C, align(16))]
+    struct RegexStorage([u8; REGEX_T_BYTES]);
+    for flags in [0, REG_NOSUB] {
+        let mut storage = RegexStorage([0; REGEX_T_BYTES]);
+        let preg = storage.0.as_mut_ptr().cast::<c_void>();
+        assert_eq!(
+            unsafe { fl::regcomp(preg, c"^\\(a*\\)\\1$".as_ptr(), flags) },
+            0
+        );
+        for length in [8192usize, 8193, 16384, 16385] {
+            let input = CString::new("a".repeat(length)).unwrap();
+            let expected = if length % 2 == 0 { 0 } else { 1 };
+            for nmatch in [0, 2] {
+                let mut matches = [RegMatch {
+                    rm_so: -7,
+                    rm_eo: -9,
+                }; 2];
+                assert_eq!(
+                    unsafe {
+                        fl::regexec(preg, input.as_ptr(), nmatch, matches.as_mut_ptr().cast(), 0)
+                    },
+                    expected,
+                    "native length={length}, flags={flags}, nmatch={nmatch}"
+                );
+                if expected == 0 && flags & REG_NOSUB == 0 && nmatch > 0 {
+                    assert_eq!(
+                        matches[0],
+                        RegMatch {
+                            rm_so: 0,
+                            rm_eo: length as i32
+                        }
+                    );
+                    assert_eq!(
+                        matches[1],
+                        RegMatch {
+                            rm_so: 0,
+                            rm_eo: (length / 2) as i32
+                        }
+                    );
+                }
+            }
+        }
+        unsafe { fl::regfree(preg) };
+    }
+}
+
+#[test]
+fn regex_backreference_resource_errors_preserve_abi_outputs() {
+    const REG_NOSUB: c_int = 8;
+    const REG_STARTEND: c_int = 4;
+    const REG_ESPACE: c_int = 12;
+    #[repr(C, align(16))]
+    struct RegexStorage([u8; REGEX_T_BYTES]);
+
+    let input = CString::new(format!("{}b", "a".repeat(40))).unwrap();
+    let length = input.as_bytes().len() as c_int;
+    for pattern in [r"^\(a\|aa\)*\1$", r"^\(a\)\1\|\(a\|aa\)*\2$"] {
+        for cflags in [0, REG_NOSUB] {
+            let mut storage = RegexStorage([0; REGEX_T_BYTES]);
+            let preg = storage.0.as_mut_ptr().cast::<c_void>();
+            let pattern = CString::new(pattern).unwrap();
+            assert_eq!(unsafe { fl::regcomp(preg, pattern.as_ptr(), cflags) }, 0);
+            let sentinel = RegMatch {
+                rm_so: -7,
+                rm_eo: -9,
+            };
+            let mut matches = [sentinel; 3];
+
+            for nmatch in [0, matches.len()] {
+                assert_eq!(
+                    unsafe {
+                        fl::regexec(preg, input.as_ptr(), nmatch, matches.as_mut_ptr().cast(), 0)
+                    },
+                    REG_ESPACE
+                );
+                assert_eq!(matches, [sentinel; 3]);
+            }
+            assert_eq!(
+                unsafe { fl::regexec(preg, input.as_ptr(), 3, std::ptr::null_mut(), 0) },
+                REG_ESPACE
+            );
+
+            matches[0] = RegMatch {
+                rm_so: 0,
+                rm_eo: length,
+            };
+            let before = matches;
+            for nmatch in [0, matches.len()] {
+                assert_eq!(
+                    unsafe {
+                        fl::regexec(
+                            preg,
+                            input.as_ptr(),
+                            nmatch,
+                            matches.as_mut_ptr().cast(),
+                            REG_STARTEND,
+                        )
+                    },
+                    REG_ESPACE
+                );
+                assert_eq!(matches, before);
+            }
+
+            // GNU's old API distinguishes no match (-1) from an internal
+            // execution error (-2), including reverse searches and NOSUB.
+            for range in [length, -1] {
+                assert_eq!(
+                    unsafe {
+                        fl::re_search(preg, input.as_ptr(), length, 0, range, std::ptr::null_mut())
+                    },
+                    -2
+                );
+            }
+            assert_eq!(
+                unsafe { fl::re_match(preg, input.as_ptr(), length, 0, std::ptr::null_mut()) },
+                -2
+            );
+            let split = 20;
+            assert_eq!(
+                unsafe {
+                    fl::re_search_2(
+                        preg,
+                        input.as_ptr(),
+                        split,
+                        input.as_ptr().add(split as usize),
+                        length - split,
+                        0,
+                        length,
+                        std::ptr::null_mut(),
+                        length,
+                    )
+                },
+                -2
+            );
+            assert_eq!(
+                unsafe {
+                    fl::re_match_2(
+                        preg,
+                        input.as_ptr(),
+                        split,
+                        input.as_ptr().add(split as usize),
+                        length - split,
+                        0,
+                        std::ptr::null_mut(),
+                        length,
+                    )
+                },
+                -2
+            );
+            unsafe { fl::regfree(preg) };
+        }
+    }
+}
+
+#[test]
 fn diff_regex_capture_offsets() {
     let mut divs = Vec::new();
     // Pattern with capture; both impls should report the same rm_so/rm_eo
