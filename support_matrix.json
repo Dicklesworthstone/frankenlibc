@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "generated_at_utc": "2026-12-07T21:05:00Z",
-  "source_commit": "f71a1e0dc26e5cc4b72e088271cb9f92ea907c38",
+  "generated_at_utc": "2026-12-07T22:29:00Z",
+  "source_commit": "5d983d79c4dcbedc13ba1bb047487e35f4900dd6",
   "library": "source-derived:crates/frankenlibc-abi/src",
   "total_exported": 4744,
   "taxonomy": {
@@ -38899,21 +38899,21 @@
   "summary": {
     "total": 4744,
     "implemented": 4072,
-    "raw_syscall": 408,
-    "wraps_host_libc": 264,
+    "raw_syscall": 409,
+    "wraps_host_libc": 263,
     "glibc_call_through": 0,
     "stub": 0
   },
   "implemented": 4072,
-  "raw_syscall": 408,
+  "raw_syscall": 409,
   "glibc_call_through": 0,
   "stub": 0,
   "counts": {
     "implemented": 4072,
-    "raw_syscall": 408,
-    "wraps_host_libc": 264,
+    "raw_syscall": 409,
+    "wraps_host_libc": 263,
     "glibc_call_through": 0,
     "stub": 0
   },
-  "wraps_host_libc": 264
+  "wraps_host_libc": 263
 }

@@ -1,11 +1,11 @@
 {
   "schema_version": "v1",
   "bead": "bd-3g4p",
-  "generated_at": "2026-12-07T07:47:34Z",
-  "source_commit": "f71a1e0dc26e5cc4b72e088271cb9f92ea907c38",
-  "source_generated_at_utc": "2026-12-07T21:05:00Z",
-  "newest_abi_commit": "f71a1e0dc26e5cc4b72e088271cb9f92ea907c38",
-  "newest_abi_commit_time": "2026-12-07T11:54:32-05:00",
+  "generated_at": "2026-12-07T22:26:12Z",
+  "source_commit": "5d983d79c4dcbedc13ba1bb047487e35f4900dd6",
+  "source_generated_at_utc": "2026-12-07T22:29:00Z",
+  "newest_abi_commit": "5d983d79c4dcbedc13ba1bb047487e35f4900dd6",
+  "newest_abi_commit_time": "2026-12-07T17:28:27-05:00",
   "summary": {
     "total_symbols": 4744,
     "status_validated": 4744,
@@ -21,19 +21,19 @@
     "total_symbols": 4744,
     "status_counts": {
       "Implemented": 4072,
-      "RawSyscall": 408,
-      "WrapsHostLibc": 264,
+      "RawSyscall": 409,
+      "WrapsHostLibc": 263,
       "GlibcCallThrough": 0,
       "Stub": 0
     },
     "status_share_pct": {
       "Implemented": 85.8,
       "RawSyscall": 8.6,
-      "WrapsHostLibc": 5.6,
+      "WrapsHostLibc": 5.5,
       "GlibcCallThrough": 0.0,
       "Stub": 0.0
     },
-    "native_coverage_pct": 94.4
+    "native_coverage_pct": 94.5
   },
   "trend": {
     "baseline_report_path": "/data/projects/frankenlibc/tests/conformance/support_matrix_maintenance_report.v1.json",
@@ -64,17 +64,17 @@
       "/data/projects/frankenlibc/tests/conformance/glibc_internal_abi_promotion_tranche.v1.json"
     ],
     "promotion_proof_symbol_count": 256,
-    "promotion_triage_manifest_path": null,
-    "promotion_triage_manifest_loaded": false,
+    "promotion_triage_manifest_path": "/data/projects/frankenlibc/target/conformance/support_matrix_promotion_triage.v1.json",
+    "promotion_triage_manifest_loaded": true,
     "status_count_delta": {
       "GlibcCallThrough": 0,
-      "Implemented": -7,
-      "RawSyscall": 0,
+      "Implemented": 0,
+      "RawSyscall": 1,
       "Stub": 0,
-      "WrapsHostLibc": 7
+      "WrapsHostLibc": -1
     },
-    "native_coverage_pct_delta": -0.16,
-    "reclassified_symbol_count": 7,
+    "native_coverage_pct_delta": 0.06,
+    "reclassified_symbol_count": 1,
     "new_symbol_count": 0,
     "removed_symbol_count": 0,
     "new_symbols": [],
@@ -94,14 +94,14 @@
     "reclassification_requires_conformance": {
       "status": "pass",
       "baseline_symbol_map_loaded": true,
-      "total_reclassified": 7,
+      "total_reclassified": 1,
       "violations": []
     },
     "fixture_coverage_ratchet": {
       "status": "pass",
       "implemented_promotion_delta": 0,
       "violation_count": 0,
-      "promotion_triage_manifest_loaded": false
+      "promotion_triage_manifest_loaded": true
     },
     "downgrade_only_evidence": {
       "status": "pass",
@@ -122,14 +122,14 @@
     },
     "provenance": {
       "abi_source_dir": "/data/projects/frankenlibc/crates/frankenlibc-abi/src",
-      "stub_source_file_count": 141,
+      "stub_source_file_count": 142,
       "stub_generator_macros": [],
       "host_census": {
         "path": "/data/projects/frankenlibc/tests/conformance/host_delegation_census.v1.json",
-        "artifact_sha256": "e014e43e6af6f977882f841d2055768bf278171e118003ec9b95aba458e42e33",
+        "artifact_sha256": "4df65749c61fc76799afc156f6e41c2ad561b3c2ac868c9869ea031ec99fd3bc",
         "schema_version": "host_delegation_census.v1",
         "detector_version": 28,
-        "source_tree_sha256": "259f49e6c2de4b8274c2bb16ad937e5a89f99bca291295ccde4af31462390da7"
+        "source_tree_sha256": "8d86028958113abeee4d380318dd594db3d509329cba482e020aa3a0f5d76132"
       }
     },
     "summary": {
@@ -9067,7 +9067,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:14098",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:14081",
             "host_symbols": [
               "__pthread_register_cancel"
             ],
@@ -9076,7 +9076,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:__pthread_register_cancel:14098:001"
+              "pthread_abi:__pthread_register_cancel:14081:001"
             ]
           }
         }
@@ -9092,7 +9092,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:14129",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:14112",
             "host_symbols": [
               "__pthread_register_cancel_defer"
             ],
@@ -9101,7 +9101,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:__pthread_register_cancel_defer:14129:001"
+              "pthread_abi:__pthread_register_cancel_defer:14112:001"
             ]
           }
         }
@@ -9238,7 +9238,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:14114",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:14097",
             "host_symbols": [
               "__pthread_unregister_cancel"
             ],
@@ -9247,7 +9247,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:__pthread_unregister_cancel:14114:001"
+              "pthread_abi:__pthread_unregister_cancel:14097:001"
             ]
           }
         }
@@ -9263,7 +9263,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:14144",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:14127",
             "host_symbols": [
               "__pthread_unregister_cancel_restore"
             ],
@@ -9272,7 +9272,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:__pthread_unregister_cancel_restore:14144:001"
+              "pthread_abi:__pthread_unregister_cancel_restore:14127:001"
             ]
           }
         }
@@ -9288,7 +9288,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:14194",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:14177",
             "host_symbols": [
               "__pthread_unwind_next"
             ],
@@ -9297,7 +9297,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:__pthread_unwind_next:14194:001"
+              "pthread_abi:__pthread_unwind_next:14177:001"
             ]
           }
         }
@@ -12844,7 +12844,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:5349",
+            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:5398",
             "host_symbols": [
               "_dl_find_object"
             ],
@@ -12853,7 +12853,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "glibc_internal_abi:_dl_find_object:5349:001"
+              "glibc_internal_abi:_dl_find_object:5398:001"
             ]
           }
         }
@@ -17336,7 +17336,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10774",
+            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10777",
             "host_symbols": [
               "calloc"
             ],
@@ -17345,7 +17345,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "malloc_abi:calloc:10774:001"
+              "malloc_abi:calloc:10777:001"
             ]
           }
         }
@@ -20903,7 +20903,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2167",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2170",
             "host_symbols": [
               "dl_iterate_phdr"
             ],
@@ -20912,8 +20912,8 @@
             ],
             "callsite_count": 2,
             "callsite_ids": [
-              "dlfcn_abi:dl_iterate_phdr:2167:001",
-              "dlfcn_abi:dl_iterate_phdr:2167:002"
+              "dlfcn_abi:dl_iterate_phdr:2170:001",
+              "dlfcn_abi:dl_iterate_phdr:2170:002"
             ]
           }
         }
@@ -20929,7 +20929,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:4705",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:5150",
             "host_symbols": [
               "dladdr"
             ],
@@ -20938,7 +20938,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "dlfcn_abi:dladdr:4705:001"
+              "dlfcn_abi:dladdr:5150:001"
             ]
           }
         }
@@ -20954,7 +20954,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:6423",
+            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:6472",
             "host_symbols": [
               "dladdr1"
             ],
@@ -20963,7 +20963,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "glibc_internal_abi:dladdr1:6423:001"
+              "glibc_internal_abi:dladdr1:6472:001"
             ]
           }
         }
@@ -20979,7 +20979,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1949",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1952",
             "host_symbols": [
               "dlclose"
             ],
@@ -20988,8 +20988,8 @@
             ],
             "callsite_count": 2,
             "callsite_ids": [
-              "dlfcn_abi:dlclose:1949:001",
-              "dlfcn_abi:dlclose:1949:002"
+              "dlfcn_abi:dlclose:1952:001",
+              "dlfcn_abi:dlclose:1952:002"
             ]
           }
         }
@@ -21027,7 +21027,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:6624",
+            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:6673",
             "host_symbols": [
               "dlmopen"
             ],
@@ -21036,7 +21036,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "glibc_internal_abi:dlmopen:6624:001"
+              "glibc_internal_abi:dlmopen:6673:001"
             ]
           }
         }
@@ -21052,7 +21052,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1007",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1010",
             "host_symbols": [
               "dlopen"
             ],
@@ -21061,7 +21061,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "dlfcn_abi:dlopen:1007:001"
+              "dlfcn_abi:dlopen:1010:001"
             ]
           }
         }
@@ -21077,7 +21077,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1307",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1310",
             "host_symbols": [
               "dlsym"
             ],
@@ -21087,12 +21087,12 @@
             ],
             "callsite_count": 6,
             "callsite_ids": [
-              "dlfcn_abi:dlsym:1307:001",
-              "dlfcn_abi:dlsym:1307:002",
-              "dlfcn_abi:dlsym:1307:003",
-              "dlfcn_abi:dlsym:1307:004",
-              "dlfcn_abi:dlsym:1307:005",
-              "dlfcn_abi:dlsym:1307:006"
+              "dlfcn_abi:dlsym:1310:001",
+              "dlfcn_abi:dlsym:1310:002",
+              "dlfcn_abi:dlsym:1310:003",
+              "dlfcn_abi:dlsym:1310:004",
+              "dlfcn_abi:dlsym:1310:005",
+              "dlfcn_abi:dlsym:1310:006"
             ]
           }
         }
@@ -21108,7 +21108,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1639",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1642",
             "host_symbols": [
               "dlvsym"
             ],
@@ -21118,10 +21118,10 @@
             ],
             "callsite_count": 4,
             "callsite_ids": [
-              "dlfcn_abi:dlvsym:1639:001",
-              "dlfcn_abi:dlvsym:1639:002",
-              "dlfcn_abi:dlvsym:1639:003",
-              "dlfcn_abi:dlvsym:1639:004"
+              "dlfcn_abi:dlvsym:1642:001",
+              "dlfcn_abi:dlvsym:1642:002",
+              "dlfcn_abi:dlvsym:1642:003",
+              "dlfcn_abi:dlvsym:1642:004"
             ]
           }
         }
@@ -26420,7 +26420,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10170",
+            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10173",
             "host_symbols": [
               "free"
             ],
@@ -26429,7 +26429,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "malloc_abi:free:10170:001"
+              "malloc_abi:free:10173:001"
             ]
           }
         }
@@ -27402,7 +27402,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:6765",
+            "source": "crates/frankenlibc-abi/src/glibc_internal_abi.rs:6814",
             "host_symbols": [
               "fwide"
             ],
@@ -27411,7 +27411,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "glibc_internal_abi:fwide:6765:001"
+              "glibc_internal_abi:fwide:6814:001"
             ]
           }
         }
@@ -34027,7 +34027,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:9865",
+            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:9868",
             "host_symbols": [
               "malloc"
             ],
@@ -34036,7 +34036,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "malloc_abi:malloc:9865:001"
+              "malloc_abi:malloc:9868:001"
             ]
           }
         }
@@ -38914,7 +38914,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:8529",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:8531",
             "host_symbols": [
               "pthread_cancel"
             ],
@@ -38923,7 +38923,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:pthread_cancel:8529:001"
+              "pthread_abi:pthread_cancel:8531:001"
             ]
           }
         }
@@ -38939,7 +38939,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:12773",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:12779",
             "host_symbols": [
               "pthread_clockjoin_np"
             ],
@@ -38948,7 +38948,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:pthread_clockjoin_np:12773:001"
+              "pthread_abi:pthread_clockjoin_np:12779:001"
             ]
           }
         }
@@ -39107,7 +39107,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:5690",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:5692",
             "host_symbols": [
               "pthread_create"
             ],
@@ -39116,7 +39116,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:pthread_create:5690:001"
+              "pthread_abi:pthread_create:5692:001"
             ]
           }
         }
@@ -39132,7 +39132,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:5798",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:5800",
             "host_symbols": [
               "pthread_detach"
             ],
@@ -39141,7 +39141,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:pthread_detach:5798:001"
+              "pthread_abi:pthread_detach:5800:001"
             ]
           }
         }
@@ -39168,7 +39168,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:12997",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:13003",
             "host_symbols": [
               "pthread_exit"
             ],
@@ -39177,7 +39177,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:pthread_exit:12997:001"
+              "pthread_abi:pthread_exit:13003:001"
             ]
           }
         }
@@ -39292,7 +39292,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:5768",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:5770",
             "host_symbols": [
               "pthread_join"
             ],
@@ -39301,7 +39301,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:pthread_join:5768:001"
+              "pthread_abi:pthread_join:5770:001"
             ]
           }
         }
@@ -39856,7 +39856,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:5676",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:5678",
             "host_symbols": [
               "pthread_self"
             ],
@@ -39865,7 +39865,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:pthread_self:5676:001"
+              "pthread_abi:pthread_self:5678:001"
             ]
           }
         }
@@ -39903,7 +39903,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:8619",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:8621",
             "host_symbols": [
               "pthread_setcancelstate"
             ],
@@ -39912,7 +39912,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:pthread_setcancelstate:8619:001"
+              "pthread_abi:pthread_setcancelstate:8621:001"
             ]
           }
         }
@@ -39928,7 +39928,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:8667",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:8669",
             "host_symbols": [
               "pthread_setcanceltype"
             ],
@@ -39937,7 +39937,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:pthread_setcanceltype:8667:001"
+              "pthread_abi:pthread_setcanceltype:8669:001"
             ]
           }
         }
@@ -39997,7 +39997,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:7011",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:7013",
             "host_symbols": [
               "pthread_setspecific"
             ],
@@ -40006,8 +40006,8 @@
             ],
             "callsite_count": 2,
             "callsite_ids": [
-              "pthread_abi:pthread_setspecific:7011:001",
-              "pthread_abi:pthread_setspecific:7011:002"
+              "pthread_abi:pthread_setspecific:7013:001",
+              "pthread_abi:pthread_setspecific:7013:002"
             ]
           }
         }
@@ -40100,7 +40100,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:10271",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:10273",
             "host_symbols": [
               "pthread_testcancel"
             ],
@@ -40109,7 +40109,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:pthread_testcancel:10271:001"
+              "pthread_abi:pthread_testcancel:10273:001"
             ]
           }
         }
@@ -40125,7 +40125,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:12650",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:12656",
             "host_symbols": [
               "pthread_timedjoin_np"
             ],
@@ -40134,7 +40134,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:pthread_timedjoin_np:12650:001"
+              "pthread_abi:pthread_timedjoin_np:12656:001"
             ]
           }
         }
@@ -40150,7 +40150,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:12699",
+            "source": "crates/frankenlibc-abi/src/pthread_abi.rs:12705",
             "host_symbols": [
               "pthread_tryjoin_np"
             ],
@@ -40159,7 +40159,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "pthread_abi:pthread_tryjoin_np:12699:001"
+              "pthread_abi:pthread_tryjoin_np:12705:001"
             ]
           }
         }
@@ -40989,7 +40989,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10969",
+            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10972",
             "host_symbols": [
               "realloc"
             ],
@@ -40998,7 +40998,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "malloc_abi:realloc:10969:001"
+              "malloc_abi:realloc:10972:001"
             ]
           }
         }
@@ -50015,10 +50015,10 @@
       {
         "symbol": "vfork",
         "module": "process_abi",
-        "current_status": "WrapsHostLibc",
+        "current_status": "RawSyscall",
         "evidence_state": "none",
         "derived_status": null,
-        "recommended_status": "WrapsHostLibc",
+        "recommended_status": "RawSyscall",
         "promotion_suppressed": false,
         "downgrade_mismatch": false,
         "provenance": {}
@@ -52910,7 +52910,7 @@
   "fixture_coverage_ratchet": {
     "schema_version": "fixture_coverage_ratchet.v1",
     "bead": "bd-8t1chf",
-    "promotion_triage_manifest_loaded": false,
+    "promotion_triage_manifest_loaded": true,
     "policy": {
       "high_impact_modules": [
         "math_abi",
@@ -53580,12 +53580,12 @@
       "fixture_linked": 909
     },
     "RawSyscall": {
-      "count": 408,
-      "fixture_linked": 156
+      "count": 409,
+      "fixture_linked": 157
     },
     "WrapsHostLibc": {
-      "count": 264,
-      "fixture_linked": 140
+      "count": 263,
+      "fixture_linked": 139
     }
   },
   "module_coverage": {
@@ -58287,7 +58287,7 @@
     "verrx": "Implemented",
     "versionsort": "Implemented",
     "versionsort64": "Implemented",
-    "vfork": "WrapsHostLibc",
+    "vfork": "RawSyscall",
     "vfprintf": "WrapsHostLibc",
     "vfscanf": "WrapsHostLibc",
     "vfwprintf": "WrapsHostLibc",
@@ -58553,50 +58553,11 @@
   },
   "reclassified_symbols": [
     {
-      "symbol": "_IO_file_attach",
-      "module": "io_internal_abi",
-      "previous_status": "Implemented",
-      "current_status": "WrapsHostLibc",
-      "promotion_requires_evidence": false,
-      "strict_fixture_count": 0,
-      "hardened_fixture_count": 0,
-      "strict_conformance": null,
-      "hardened_conformance": null,
-      "conformance_evidence_passed": true,
-      "missing_evidence": []
-    },
-    {
-      "symbol": "_IO_file_finish",
-      "module": "io_internal_abi",
-      "previous_status": "Implemented",
-      "current_status": "WrapsHostLibc",
-      "promotion_requires_evidence": false,
-      "strict_fixture_count": 0,
-      "hardened_fixture_count": 0,
-      "strict_conformance": null,
-      "hardened_conformance": null,
-      "conformance_evidence_passed": true,
-      "missing_evidence": []
-    },
-    {
-      "symbol": "_IO_file_fopen",
-      "module": "io_internal_abi",
-      "previous_status": "Implemented",
-      "current_status": "WrapsHostLibc",
-      "promotion_requires_evidence": false,
-      "strict_fixture_count": 0,
-      "hardened_fixture_count": 0,
-      "strict_conformance": null,
-      "hardened_conformance": null,
-      "conformance_evidence_passed": true,
-      "missing_evidence": []
-    },
-    {
-      "symbol": "_IO_file_init",
-      "module": "io_internal_abi",
-      "previous_status": "Implemented",
-      "current_status": "WrapsHostLibc",
-      "promotion_requires_evidence": false,
+      "symbol": "vfork",
+      "module": "process_abi",
+      "previous_status": "WrapsHostLibc",
+      "current_status": "RawSyscall",
+      "promotion_requires_evidence": true,
       "strict_fixture_count": 1,
       "hardened_fixture_count": 1,
       "strict_conformance": {
@@ -58609,69 +58570,6 @@
       "hardened_conformance": {
         "total": 1,
         "passed": 1,
-        "failed": 0,
-        "errors": 0,
-        "pass_rate_percent": 100.0
-      },
-      "conformance_evidence_passed": true,
-      "missing_evidence": []
-    },
-    {
-      "symbol": "_IO_file_open",
-      "module": "io_internal_abi",
-      "previous_status": "Implemented",
-      "current_status": "WrapsHostLibc",
-      "promotion_requires_evidence": false,
-      "strict_fixture_count": 0,
-      "hardened_fixture_count": 0,
-      "strict_conformance": null,
-      "hardened_conformance": null,
-      "conformance_evidence_passed": true,
-      "missing_evidence": []
-    },
-    {
-      "symbol": "_IO_init",
-      "module": "io_internal_abi",
-      "previous_status": "Implemented",
-      "current_status": "WrapsHostLibc",
-      "promotion_requires_evidence": false,
-      "strict_fixture_count": 1,
-      "hardened_fixture_count": 1,
-      "strict_conformance": {
-        "total": 1,
-        "passed": 1,
-        "failed": 0,
-        "errors": 0,
-        "pass_rate_percent": 100.0
-      },
-      "hardened_conformance": {
-        "total": 1,
-        "passed": 1,
-        "failed": 0,
-        "errors": 0,
-        "pass_rate_percent": 100.0
-      },
-      "conformance_evidence_passed": true,
-      "missing_evidence": []
-    },
-    {
-      "symbol": "pthread_getattr_np",
-      "module": "pthread_abi",
-      "previous_status": "Implemented",
-      "current_status": "WrapsHostLibc",
-      "promotion_requires_evidence": false,
-      "strict_fixture_count": 5,
-      "hardened_fixture_count": 5,
-      "strict_conformance": {
-        "total": 5,
-        "passed": 5,
-        "failed": 0,
-        "errors": 0,
-        "pass_rate_percent": 100.0
-      },
-      "hardened_conformance": {
-        "total": 5,
-        "passed": 5,
         "failed": 0,
         "errors": 0,
         "pass_rate_percent": 100.0

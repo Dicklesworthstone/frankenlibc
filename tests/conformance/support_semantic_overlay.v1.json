@@ -7,8 +7,8 @@
     "total_exported": 4744,
     "status_counts": {
       "Implemented": 4072,
-      "RawSyscall": 408,
-      "WrapsHostLibc": 264,
+      "RawSyscall": 409,
+      "WrapsHostLibc": 263,
       "GlibcCallThrough": 0,
       "Stub": 0
     }
