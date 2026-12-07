@@ -128,7 +128,7 @@ pub fn parse_netgroup_triples(content: &[u8], group: &[u8]) -> Vec<NetgroupTripl
 /// the lookup status from the expanded members.
 #[must_use]
 pub fn contains_netgroup(content: &[u8], group: &[u8]) -> bool {
-    group_body(content, group).is_some()
+    netgroup_file_body(content, group).is_some()
 }
 
 /// One files record before nested names are resolved through NSS.
@@ -174,7 +174,7 @@ pub struct NetgroupBufferTooSmall(pub usize);
 
 impl NetgroupFileCursor {
     pub fn open(content: &[u8], group: &[u8]) -> Option<Self> {
-        let mut line = group_body(content, group)?.into_owned();
+        let mut line = netgroup_file_body(content, group)?.into_owned();
         if let Some(end) = line.iter().position(|&byte| byte == 0) {
             line.truncate(end);
         }
@@ -223,7 +223,7 @@ impl NetgroupFileCursor {
 /// the record is unrelated or looks like a comment. Otherwise a continued line
 /// could become a false independent group. GNU's files backend keeps the name
 /// on the first physical line and treats body continuation boundaries as spaces.
-fn group_body<'a>(content: &'a [u8], group: &[u8]) -> Option<Cow<'a, [u8]>> {
+pub fn netgroup_file_body<'a>(content: &'a [u8], group: &[u8]) -> Option<Cow<'a, [u8]>> {
     if group.is_empty() {
         return None;
     }
@@ -243,7 +243,7 @@ fn group_body<'a>(content: &'a [u8], group: &[u8]) -> Option<Cow<'a, [u8]>> {
         let next = if end < content.len() { end + 1 } else { end };
 
         if name_end != 0 && netgroup_name_matches(&first[..name_end], group) {
-            let body = &content[start + name_end..end];
+            let body = &content[start + name_end..next];
             if end == first_end {
                 return Some(Cow::Borrowed(body));
             }
@@ -464,11 +464,23 @@ mod tests {
     #[test]
     fn files_cursor_preserves_token_order_and_raw_scratch_footprint() {
         let mut cursor = NetgroupFileCursor::open(b"x child ( h , u , d ) other", b"x").unwrap();
-        assert!(matches!(cursor.next_member(0), Ok(Some(NetgroupFileMember::Group(g))) if g == b"child"));
-        assert!(matches!(cursor.next_member(6), Err(NetgroupBufferTooSmall(12))));
-        assert!(matches!(cursor.next_member(11), Err(NetgroupBufferTooSmall(12))));
-        assert!(matches!(cursor.next_member(12), Ok(Some(NetgroupFileMember::Triple(v))) if v == t(b"h", b"u", b"d")));
-        assert!(matches!(cursor.next_member(0), Ok(Some(NetgroupFileMember::Group(g))) if g == b"other"));
+        assert!(
+            matches!(cursor.next_member(0), Ok(Some(NetgroupFileMember::Group(g))) if g == b"child")
+        );
+        assert!(matches!(
+            cursor.next_member(6),
+            Err(NetgroupBufferTooSmall(12))
+        ));
+        assert!(matches!(
+            cursor.next_member(11),
+            Err(NetgroupBufferTooSmall(12))
+        ));
+        assert!(
+            matches!(cursor.next_member(12), Ok(Some(NetgroupFileMember::Triple(v))) if v == t(b"h", b"u", b"d"))
+        );
+        assert!(
+            matches!(cursor.next_member(0), Ok(Some(NetgroupFileMember::Group(g))) if g == b"other")
+        );
         assert!(matches!(cursor.next_member(0), Ok(None)));
     }
 

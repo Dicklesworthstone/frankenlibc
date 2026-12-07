@@ -546,11 +546,113 @@ fn read_entry(api: NetgroupApi, size: Option<usize>) -> (c_int, c_int, Fields) {
     (result, 0, values)
 }
 
+fn check_files_netgroup_cursor() {
+    use frankenlibc_abi::{errno_abi, unistd_abi as fl};
+    use std::ffi::c_void;
+
+    type Set = unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int;
+    type Get = unsafe extern "C" fn(*mut c_void, *mut c_char, usize, *mut c_int) -> c_int;
+    type End = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type Errno = unsafe extern "C" fn() -> *mut c_int;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct State {
+        kind: c_int,
+        fields: [*const c_char; 3],
+        data: *const c_char,
+        size: usize,
+        position: usize,
+        first: c_int,
+        private: [usize; 3],
+    }
+    assert_eq!(size_of::<State>(), 88);
+
+    let native = (
+        fl::_nss_files_setnetgrent as Set,
+        fl::_nss_files_getnetgrent_r as Get,
+        fl::_nss_files_endnetgrent as End,
+        errno_abi::__errno_location as Errno,
+    );
+    // SAFETY: signatures match <nss.h> and every oracle address is required
+    // to belong to a different implementation from the candidate.
+    let host = unsafe {
+        (
+            dlsym_oracle::host_fn(c"_nss_files_setnetgrent", native.0 as *const ()),
+            dlsym_oracle::host_fn(c"_nss_files_getnetgrent_r", native.1 as *const ()),
+            dlsym_oracle::host_fn(c"_nss_files_endnetgrent", native.2 as *const ()),
+            dlsym_oracle::host_fn(c"__errno_location", native.3 as *const ()),
+        )
+    };
+
+    for (set, get, end, errno) in [host, native] {
+        let mut state = State::default();
+        let result = (&raw mut state).cast::<c_void>();
+        let mut buffer = [0xa5u8; 12];
+        let scratch = buffer.as_mut_ptr().cast::<c_char>();
+        let mut error = 98;
+        // SAFETY: result and scratch remain allocated throughout the session.
+        // We examine each successful output before reset or the next read.
+        unsafe {
+            *errno() = 97;
+            assert_eq!(set(c"files_order".as_ptr(), result), 1);
+            assert_eq!(state.first, 1);
+            assert!(!state.data.is_null());
+            assert_eq!(state.position, state.data as usize);
+            assert_eq!(get(result, scratch, 0, &mut error), 1);
+            assert_eq!(state.kind, 1);
+            assert_eq!(state.first, 0);
+            assert_eq!(CStr::from_ptr(state.fields[0]), c"child");
+            assert!(
+                (state.data as usize..state.data as usize + state.size)
+                    .contains(&(state.fields[0] as usize))
+            );
+            let position = state.position;
+            let previous = state.fields;
+            for size in [6, 11] {
+                assert_eq!(get(result, scratch, size, &mut error), -2);
+                assert_eq!(error, libc::ERANGE);
+                assert_eq!(*errno(), 97);
+                assert_eq!(buffer, [0xa5; 12]);
+                assert_eq!(state.position, position);
+                assert_eq!(state.fields, previous);
+            }
+            *errno() = 97;
+            assert_eq!(get(result, scratch, 11, errno()), -2);
+            assert_eq!(*errno(), libc::ERANGE);
+            assert_eq!(state.position, position);
+
+            assert_eq!(get(result, scratch, 12, &mut error), 1);
+            assert_eq!(state.kind, 0);
+            assert_eq!(
+                state.fields.map(|field| CStr::from_ptr(field)),
+                [c"h", c"u", c"d"]
+            );
+            assert!(state.fields.iter().all(|&field| {
+                (scratch as usize..scratch as usize + 12).contains(&(field as usize))
+            }));
+            assert_eq!(get(result, scratch, 0, &mut error), 1);
+            assert_eq!(state.kind, 1);
+            assert_eq!(CStr::from_ptr(state.fields[0]), c"tail");
+            assert_eq!(get(result, scratch, 0, &mut error), 2);
+            assert_eq!(end(result), 1);
+            assert!(state.data.is_null());
+            assert_eq!((state.size, state.position), (0, 0));
+
+            assert_eq!(set(c"missing_commas".as_ptr(), result), 1);
+            assert_eq!(get(result, scratch, 12, &mut error), 0);
+            assert_eq!(state.first, 1);
+            assert_eq!(end(result), 1);
+        }
+    }
+}
+
 #[test]
 fn netgroup_iteration_and_buffer_retries_match_glibc() {
     if std::env::var_os("FRANKENLIBC_NETGROUP_ITER_CHILD").is_none() {
         let mut fixture = String::from(include_str!("fixtures/innetgr_synthetic.netgroup"));
         fixture.push_str("empty\nwild (,,)\nplain (build,alice,example.com)\n");
+        fixture.push_str("files_order child ( h , u , d ) tail\n");
         for (index, fields) in [
             ["h".repeat(1500), "alice".into(), "example.com".into()],
             ["build".into(), "u".repeat(1500), "example.com".into()],
@@ -623,6 +725,7 @@ fn netgroup_iteration_and_buffer_retries_match_glibc() {
         return;
     }
 
+    check_files_netgroup_cursor();
     let exhausted = (0, 0, [None, None, None]);
     let too_small = (0, libc::ERANGE, [None, None, None]);
     for (name, api) in netgroup_providers() {
@@ -660,7 +763,11 @@ fn netgroup_iteration_and_buffer_retries_match_glibc() {
 
             assert_eq!((api.set)(c"padded".as_ptr()), 1, "{name}");
             for size in [24, 29] {
-                assert_eq!(read_entry(api, Some(size)), too_small, "{name}: raw tuple body");
+                assert_eq!(
+                    read_entry(api, Some(size)),
+                    too_small,
+                    "{name}: raw tuple body"
+                );
             }
             assert_eq!(
                 read_entry(api, Some(30)),
@@ -724,7 +831,11 @@ fn netgroup_iteration_and_buffer_retries_match_glibc() {
                 ("blank_ends", 1, vec![first()]),
                 ("missing_commas", 1, vec![]),
                 ("missing_domain", 1, vec![]),
-                ("extra_comma", 1, vec![fields(b"build", b"alice", b"example.com,other")]),
+                (
+                    "extra_comma",
+                    1,
+                    vec![fields(b"build", b"alice", b"example.com,other")],
+                ),
             ] {
                 let group_name = CString::new(group).expect("logical record group");
                 assert_eq!((api.set)(group_name.as_ptr()), found, "{name}: set {group}");

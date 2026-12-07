@@ -603,9 +603,9 @@ enum NetgroupMember {
 pub(crate) struct NetgroupModuleState {
     pub(crate) kind: c_int,
     pub(crate) value: [*const c_char; 3],
-    data: *mut c_char,
-    data_size: usize,
-    position: usize,
+    pub(crate) data: *mut c_char,
+    pub(crate) data_size: usize,
+    pub(crate) position: usize,
     pub(crate) first: c_int,
     known_groups: *mut c_void,
     needed_groups: *mut c_void,
@@ -840,10 +840,12 @@ impl NetgroupSession {
                         .map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))
                 });
                 match content {
-                    Ok(bytes) => match frankenlibc_core::netgroup::NetgroupFileCursor::open(bytes, group) {
-                        Some(cursor) => (1, Some(NetgroupSource::Files(cursor)), 0),
-                        None => (0, None, 0),
-                    },
+                    Ok(bytes) => {
+                        match frankenlibc_core::netgroup::NetgroupFileCursor::open(bytes, group) {
+                            Some(cursor) => (1, Some(NetgroupSource::Files(cursor)), 0),
+                            None => (0, None, 0),
+                        }
+                    }
                     Err(error) if matches!(*error, libc::ENOMEM | libc::EAGAIN) => {
                         (-2, None, *error)
                     }

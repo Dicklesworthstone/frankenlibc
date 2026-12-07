@@ -28835,25 +28835,26 @@ pub(crate) const NETGROUP_PATH: &str = "/etc/netgroup";
 
 use crate::nss_module::{NetgroupModuleState, NetgroupSession, NetgroupTriple};
 
-struct FilesNetgroupCursor {
-    triples: std::collections::VecDeque<frankenlibc_core::netgroup::NetgroupTriple>,
-    groups: std::collections::VecDeque<Vec<u8>>,
-}
+// An initialized result owns a mutable, NUL-terminated source line. A nested
+// group's returned pointer aliases that line and remains live until reset/end.
+type FilesNetgroupCursors = std::collections::HashMap<usize, Vec<u8>>;
 
-static NSS_FILES_NETGROUP_CURSORS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<usize, FilesNetgroupCursor>>,
-> = std::sync::OnceLock::new();
-
-fn files_netgroup_cursors()
--> std::sync::MutexGuard<'static, std::collections::HashMap<usize, FilesNetgroupCursor>> {
-    NSS_FILES_NETGROUP_CURSORS
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+fn files_netgroup_cursors() -> std::sync::MutexGuard<'static, FilesNetgroupCursors> {
+    static CURSORS: std::sync::OnceLock<std::sync::Mutex<FilesNetgroupCursors>> =
+        std::sync::OnceLock::new();
+    CURSORS
+        .get_or_init(Default::default)
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|error| error.into_inner())
 }
 
 unsafe fn files_setnetgrent(group: *const c_char, result: *mut c_void) -> c_int {
     if group.is_null() || result.is_null() {
+        return NSS_STATUS_UNAVAIL;
+    }
+    let state = result.cast::<NetgroupModuleState>();
+    if !tracked_object_fits(state) {
+        unsafe { set_abi_errno(libc::EINVAL) };
         return NSS_STATUS_UNAVAIL;
     }
     let Some(group_bytes) = (unsafe { read_c_string_bytes(group) }) else {
@@ -28873,30 +28874,40 @@ unsafe fn files_setnetgrent(group: *const c_char, result: *mut c_void) -> c_int 
             };
         }
     };
+    let Some(body) = frankenlibc_core::netgroup::netgroup_file_body(&content, &group_bytes) else {
+        files_endnetgrent(result);
+        unsafe { set_abi_errno(saved_errno) };
+        return NSS_STATUS_NOTFOUND;
+    };
+    let body = body.trim_ascii_start();
+    let mut line = Vec::with_capacity(body.len() + 1);
+    line.extend_from_slice(body);
+    line.push(0);
     let mut cursors = files_netgroup_cursors();
-    match frankenlibc_core::netgroup::netgroup_record(&content, &group_bytes) {
-        Some(record) => {
-            cursors.insert(
-                result as usize,
-                FilesNetgroupCursor {
-                    triples: record.triples.into(),
-                    groups: record.groups.into(),
-                },
-            );
-            unsafe { set_abi_errno(saved_errno) };
-            NSS_STATUS_SUCCESS
-        }
-        None => {
-            cursors.remove(&(result as usize));
-            unsafe { set_abi_errno(saved_errno) };
-            NSS_STATUS_NOTFOUND
-        }
+    let line = cursors.entry(result as usize).insert_entry(line).into_mut();
+    // SAFETY: the complete state was admitted above. The registry retains the
+    // backing allocation across reads and excludes concurrent reset/end.
+    unsafe {
+        (*state).data = line.as_mut_ptr().cast();
+        (*state).data_size = line.len();
+        (*state).position = (*state).data as usize;
+        (*state).first = 1;
+        set_abi_errno(saved_errno);
     }
+    NSS_STATUS_SUCCESS
 }
 
 fn files_endnetgrent(result: *mut c_void) {
-    if !result.is_null() {
-        files_netgroup_cursors().remove(&(result as usize));
+    let mut cursors = files_netgroup_cursors();
+    if cursors.remove(&(result as usize)).is_some() {
+        // SAFETY: only a successfully admitted, caller-owned state has an
+        // entry. GNU clears the source fields and leaves the yielded union.
+        let state = result.cast::<NetgroupModuleState>();
+        unsafe {
+            (*state).data = std::ptr::null_mut();
+            (*state).data_size = 0;
+            (*state).position = 0;
+        }
     }
 }
 
@@ -28906,108 +28917,42 @@ unsafe fn files_getnetgrent_r(
     buflen: usize,
     errnop: *mut c_int,
 ) -> c_int {
-    if result.is_null() || buffer.is_null() {
+    if !errnop.is_null() && !tracked_object_fits(errnop) {
+        return NSS_STATUS_UNAVAIL;
+    }
+    if result.is_null() {
         unsafe { nss_set_errnop_enoent(errnop) };
         return NSS_STATUS_NOTFOUND;
     }
-    if !tracked_object_fits::<NetgroupModuleState>(result.cast()) {
-        unsafe {
-            set_abi_errno(libc::EINVAL);
-            nss_set_errnop(errnop, libc::EINVAL);
-        }
+    let state = result.cast::<NetgroupModuleState>();
+    if !tracked_object_fits(state) {
+        unsafe { nss_set_errnop(errnop, libc::EINVAL) };
         return NSS_STATUS_UNAVAIL;
     }
-    let saved_errno = current_abi_errno();
-    let capacity = tracked_output_capacity(buffer, buflen);
     let mut cursors = files_netgroup_cursors();
-    let Some(cursor) = cursors.get_mut(&(result as usize)) else {
+    let Some(line) = cursors.get_mut(&(result as usize)) else {
         unsafe { nss_set_errnop_enoent(errnop) };
         return NSS_STATUS_NOTFOUND;
     };
-    if let Some(triple) = cursor.triples.front() {
-        let fields = [&triple.host, &triple.user, &triple.domain];
-        let mut needed = 0usize;
-        for f in fields {
-            if !f.is_empty() {
-                let Some(next) = f.len().checked_add(1).and_then(|n| needed.checked_add(n)) else {
-                    unsafe {
-                        set_abi_errno(libc::ERANGE);
-                        nss_set_errnop(errnop, libc::ERANGE);
-                    }
-                    return NSS_STATUS_TRYAGAIN;
-                };
-                needed = next;
-            }
+    let base = line.as_mut_ptr().cast::<c_char>();
+    // Resolve the module-owned position against the still-live allocation.
+    // SAFETY: state was validated, and the registry lock pins its backing line.
+    let offset = unsafe { (*state).position }.checked_sub(base as usize);
+    let Some(offset) = offset.filter(|&offset| offset < line.len()) else {
+        unsafe { nss_set_errnop(errnop, libc::EINVAL) };
+        return NSS_STATUS_UNAVAIL;
+    };
+    // The GNU parser publishes the group pointer into this stable source or
+    // the tuple pointers into caller scratch. On ERANGE it advances nothing,
+    // including when errnop aliases the ordinary errno slot.
+    unsafe {
+        let mut position = base.add(offset);
+        let status = _nss_netgroup_parseline(&mut position, result, buffer, buflen, errnop);
+        if status == NSS_STATUS_SUCCESS {
+            (*state).position = position as usize;
         }
-        if needed > capacity {
-            unsafe {
-                set_abi_errno(libc::ERANGE);
-                nss_set_errnop(errnop, libc::ERANGE);
-            }
-            return NSS_STATUS_TRYAGAIN;
-        }
-        let triple = cursor.triples.pop_front().unwrap();
-        let buf_u8 = buffer.cast::<u8>();
-        let mut off = 0usize;
-        let mut ptrs = [std::ptr::null::<c_char>(); 3];
-        for (idx, field) in [&triple.host, &triple.user, &triple.domain]
-            .into_iter()
-            .enumerate()
-        {
-            if !field.is_empty() {
-                // SAFETY: `off + field.len() + 1 <= needed <= capacity`.
-                unsafe {
-                    let dst = buf_u8.add(off);
-                    std::ptr::copy_nonoverlapping(field.as_ptr(), dst, field.len());
-                    *dst.add(field.len()) = 0;
-                    ptrs[idx] = dst.cast::<c_char>();
-                }
-                off += field.len() + 1;
-            }
-        }
-        // SAFETY: `result` fits `NetgroupModuleState`; use unaligned field writes
-        // so caller buffers without 8-byte alignment never trigger `&mut` UB.
-        unsafe {
-            let state_ptr = result.cast::<NetgroupModuleState>();
-            std::ptr::write_unaligned(core::ptr::addr_of_mut!((*state_ptr).kind), 0);
-            std::ptr::write_unaligned(core::ptr::addr_of_mut!((*state_ptr).value), ptrs);
-            set_abi_errno(saved_errno);
-        }
-        return NSS_STATUS_SUCCESS;
+        status
     }
-    if let Some(group) = cursor.groups.front() {
-        let Some(needed) = group.len().checked_add(1) else {
-            unsafe {
-                set_abi_errno(libc::ERANGE);
-                nss_set_errnop(errnop, libc::ERANGE);
-            }
-            return NSS_STATUS_TRYAGAIN;
-        };
-        if needed > capacity {
-            unsafe {
-                set_abi_errno(libc::ERANGE);
-                nss_set_errnop(errnop, libc::ERANGE);
-            }
-            return NSS_STATUS_TRYAGAIN;
-        }
-        let group = cursor.groups.pop_front().unwrap();
-        let buf_u8 = buffer.cast::<u8>();
-        // SAFETY: `group.len() + 1 <= capacity` and `result` fits `NetgroupModuleState`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(group.as_ptr(), buf_u8, group.len());
-            *buf_u8.add(group.len()) = 0;
-            let state_ptr = result.cast::<NetgroupModuleState>();
-            std::ptr::write_unaligned(core::ptr::addr_of_mut!((*state_ptr).kind), 1);
-            std::ptr::write_unaligned(
-                core::ptr::addr_of_mut!((*state_ptr).value),
-                [buf_u8.cast::<c_char>(), std::ptr::null(), std::ptr::null()],
-            );
-            set_abi_errno(saved_errno);
-        }
-        return NSS_STATUS_SUCCESS;
-    }
-    unsafe { set_abi_errno(saved_errno) };
-    NSS_STATUS_RETURN
 }
 
 struct NetgroupIteration {
