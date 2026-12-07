@@ -3088,14 +3088,24 @@ def _strip_asm_comments(asm_text: str) -> str:
 
 
 def _extract_asm_defined_symbols_from_text(asm_text: str) -> set[str]:
-    """Return non-local symbols both defined (label/.set/.equ) and declared visible in asm."""
+    """Return non-local symbols defined and declared visible (or `.symver`-aliased) in asm."""
     cleaned = _strip_asm_comments(asm_text)
     defined_names: set[str] = set()
     declared_vis: set[str] = set()
+    symver_aliases: set[str] = set()
+    symver_re = re.compile(
+        r"^\.symver\s+([A-Za-z_.$][A-Za-z0-9_.$]*)\s*,\s*([A-Za-z_.$][A-Za-z0-9_.$]*)@{1,2}[A-Za-z0-9_.]+"
+    )
     for line in cleaned.splitlines():
         for stmt in line.split(";"):
             s = stmt.strip()
             if not s:
+                continue
+            symver_match = symver_re.match(s)
+            if symver_match is not None:
+                alias = symver_match.group(2)
+                if alias and not alias.startswith(".L"):
+                    symver_aliases.add(alias)
                 continue
             vis_match = ASM_VIS_DECL_RE.match(s)
             if vis_match is not None:
@@ -3120,7 +3130,7 @@ def _extract_asm_defined_symbols_from_text(asm_text: str) -> set[str]:
                 if not sym.startswith(".L") and not sym.isdigit():
                     defined_names.add(sym)
                 rem = rem[lbl_match.end() :].lstrip()
-    return defined_names & declared_vis
+    return (defined_names & declared_vis) | symver_aliases
 
 
 def parse_global_asm_defined_symbols(path: Path, text: str) -> set[str]:
