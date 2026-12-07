@@ -408,9 +408,8 @@ mod tests {
             let reported = read_completed_child_error(fd);
             let mut status = 0;
             let waited = loop {
-                let result = unsafe {
-                    raw_syscall::sys_wait4(pid, &mut status, 0, std::ptr::null_mut())
-                };
+                let result =
+                    unsafe { raw_syscall::sys_wait4(pid, &mut status, 0, std::ptr::null_mut()) };
                 if result != Err(libc::EINTR) {
                     break result;
                 }

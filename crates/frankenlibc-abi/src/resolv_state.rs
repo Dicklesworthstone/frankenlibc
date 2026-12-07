@@ -102,9 +102,14 @@ impl State {
     }
 
     fn sort_rules(&self) -> Vec<SortRule> {
-        let shift = if cfg!(target_endian = "little") { 4 } else { 24 };
+        let shift = if cfg!(target_endian = "little") {
+            4
+        } else {
+            24
+        };
         let count = ((self.ndots_nsort >> shift) & 15) as usize;
-        let mut rules: Vec<_> = self.sort_list
+        let mut rules: Vec<_> = self
+            .sort_list
             .iter()
             .take(count)
             .map(|entry| SortRule {

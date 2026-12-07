@@ -9372,52 +9372,236 @@ pub static __p_class_syms: [ResSym; 7] = [
 /// `libresolv` `__p_type_syms@@GLIBC_2.2.5` (46 entries = 1104 bytes on LP64).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static __p_type_syms: [ResSym; 46] = [
-    ResSym { number: 1, name: c"A".as_ptr(), humanname: c"address".as_ptr() },
-    ResSym { number: 2, name: c"NS".as_ptr(), humanname: c"name server".as_ptr() },
-    ResSym { number: 3, name: c"MD".as_ptr(), humanname: c"mail destination (deprecated)".as_ptr() },
-    ResSym { number: 4, name: c"MF".as_ptr(), humanname: c"mail forwarder (deprecated)".as_ptr() },
-    ResSym { number: 5, name: c"CNAME".as_ptr(), humanname: c"canonical name".as_ptr() },
-    ResSym { number: 6, name: c"SOA".as_ptr(), humanname: c"start of authority".as_ptr() },
-    ResSym { number: 7, name: c"MB".as_ptr(), humanname: c"mailbox".as_ptr() },
-    ResSym { number: 8, name: c"MG".as_ptr(), humanname: c"mail group member".as_ptr() },
-    ResSym { number: 9, name: c"MR".as_ptr(), humanname: c"mail rename".as_ptr() },
-    ResSym { number: 10, name: c"NULL".as_ptr(), humanname: c"null".as_ptr() },
-    ResSym { number: 11, name: c"WKS".as_ptr(), humanname: c"well-known service (deprecated)".as_ptr() },
-    ResSym { number: 12, name: c"PTR".as_ptr(), humanname: c"domain name pointer".as_ptr() },
-    ResSym { number: 13, name: c"HINFO".as_ptr(), humanname: c"host information".as_ptr() },
-    ResSym { number: 14, name: c"MINFO".as_ptr(), humanname: c"mailbox information".as_ptr() },
-    ResSym { number: 15, name: c"MX".as_ptr(), humanname: c"mail exchanger".as_ptr() },
-    ResSym { number: 16, name: c"TXT".as_ptr(), humanname: c"text".as_ptr() },
-    ResSym { number: 17, name: c"RP".as_ptr(), humanname: c"responsible person".as_ptr() },
-    ResSym { number: 18, name: c"AFSDB".as_ptr(), humanname: c"DCE or AFS server".as_ptr() },
-    ResSym { number: 19, name: c"X25".as_ptr(), humanname: c"X25 address".as_ptr() },
-    ResSym { number: 20, name: c"ISDN".as_ptr(), humanname: c"ISDN address".as_ptr() },
-    ResSym { number: 21, name: c"RT".as_ptr(), humanname: c"router".as_ptr() },
-    ResSym { number: 22, name: c"NSAP".as_ptr(), humanname: c"nsap address".as_ptr() },
-    ResSym { number: 23, name: c"NSAP_PTR".as_ptr(), humanname: c"domain name pointer".as_ptr() },
-    ResSym { number: 24, name: c"SIG".as_ptr(), humanname: c"signature".as_ptr() },
-    ResSym { number: 25, name: c"KEY".as_ptr(), humanname: c"key".as_ptr() },
-    ResSym { number: 26, name: c"PX".as_ptr(), humanname: c"mapping information".as_ptr() },
-    ResSym { number: 27, name: c"GPOS".as_ptr(), humanname: c"geographical position (withdrawn)".as_ptr() },
-    ResSym { number: 28, name: c"AAAA".as_ptr(), humanname: c"IPv6 address".as_ptr() },
-    ResSym { number: 29, name: c"LOC".as_ptr(), humanname: c"location".as_ptr() },
-    ResSym { number: 30, name: c"NXT".as_ptr(), humanname: c"next valid name (unimplemented)".as_ptr() },
-    ResSym { number: 31, name: c"EID".as_ptr(), humanname: c"endpoint identifier (unimplemented)".as_ptr() },
-    ResSym { number: 32, name: c"NIMLOC".as_ptr(), humanname: c"NIMROD locator (unimplemented)".as_ptr() },
-    ResSym { number: 33, name: c"SRV".as_ptr(), humanname: c"server selection".as_ptr() },
-    ResSym { number: 34, name: c"ATMA".as_ptr(), humanname: c"ATM address (unimplemented)".as_ptr() },
-    ResSym { number: 39, name: c"DNAME".as_ptr(), humanname: c"Non-terminal DNAME (for IPv6)".as_ptr() },
-    ResSym { number: 250, name: c"TSIG".as_ptr(), humanname: c"transaction signature".as_ptr() },
-    ResSym { number: 251, name: c"IXFR".as_ptr(), humanname: c"incremental zone transfer".as_ptr() },
-    ResSym { number: 252, name: c"AXFR".as_ptr(), humanname: c"zone transfer".as_ptr() },
-    ResSym { number: 253, name: c"MAILB".as_ptr(), humanname: c"mailbox-related data (deprecated)".as_ptr() },
-    ResSym { number: 254, name: c"MAILA".as_ptr(), humanname: c"mail agent (deprecated)".as_ptr() },
-    ResSym { number: 35, name: c"NAPTR".as_ptr(), humanname: c"URN Naming Authority".as_ptr() },
-    ResSym { number: 36, name: c"KX".as_ptr(), humanname: c"Key Exchange".as_ptr() },
-    ResSym { number: 37, name: c"CERT".as_ptr(), humanname: c"Certificate".as_ptr() },
-    ResSym { number: 255, name: c"ANY".as_ptr(), humanname: c"\"any\"".as_ptr() },
-    ResSym { number: 0, name: core::ptr::null(), humanname: core::ptr::null() },
-    ResSym { number: 0, name: core::ptr::null(), humanname: core::ptr::null() },
+    ResSym {
+        number: 1,
+        name: c"A".as_ptr(),
+        humanname: c"address".as_ptr(),
+    },
+    ResSym {
+        number: 2,
+        name: c"NS".as_ptr(),
+        humanname: c"name server".as_ptr(),
+    },
+    ResSym {
+        number: 3,
+        name: c"MD".as_ptr(),
+        humanname: c"mail destination (deprecated)".as_ptr(),
+    },
+    ResSym {
+        number: 4,
+        name: c"MF".as_ptr(),
+        humanname: c"mail forwarder (deprecated)".as_ptr(),
+    },
+    ResSym {
+        number: 5,
+        name: c"CNAME".as_ptr(),
+        humanname: c"canonical name".as_ptr(),
+    },
+    ResSym {
+        number: 6,
+        name: c"SOA".as_ptr(),
+        humanname: c"start of authority".as_ptr(),
+    },
+    ResSym {
+        number: 7,
+        name: c"MB".as_ptr(),
+        humanname: c"mailbox".as_ptr(),
+    },
+    ResSym {
+        number: 8,
+        name: c"MG".as_ptr(),
+        humanname: c"mail group member".as_ptr(),
+    },
+    ResSym {
+        number: 9,
+        name: c"MR".as_ptr(),
+        humanname: c"mail rename".as_ptr(),
+    },
+    ResSym {
+        number: 10,
+        name: c"NULL".as_ptr(),
+        humanname: c"null".as_ptr(),
+    },
+    ResSym {
+        number: 11,
+        name: c"WKS".as_ptr(),
+        humanname: c"well-known service (deprecated)".as_ptr(),
+    },
+    ResSym {
+        number: 12,
+        name: c"PTR".as_ptr(),
+        humanname: c"domain name pointer".as_ptr(),
+    },
+    ResSym {
+        number: 13,
+        name: c"HINFO".as_ptr(),
+        humanname: c"host information".as_ptr(),
+    },
+    ResSym {
+        number: 14,
+        name: c"MINFO".as_ptr(),
+        humanname: c"mailbox information".as_ptr(),
+    },
+    ResSym {
+        number: 15,
+        name: c"MX".as_ptr(),
+        humanname: c"mail exchanger".as_ptr(),
+    },
+    ResSym {
+        number: 16,
+        name: c"TXT".as_ptr(),
+        humanname: c"text".as_ptr(),
+    },
+    ResSym {
+        number: 17,
+        name: c"RP".as_ptr(),
+        humanname: c"responsible person".as_ptr(),
+    },
+    ResSym {
+        number: 18,
+        name: c"AFSDB".as_ptr(),
+        humanname: c"DCE or AFS server".as_ptr(),
+    },
+    ResSym {
+        number: 19,
+        name: c"X25".as_ptr(),
+        humanname: c"X25 address".as_ptr(),
+    },
+    ResSym {
+        number: 20,
+        name: c"ISDN".as_ptr(),
+        humanname: c"ISDN address".as_ptr(),
+    },
+    ResSym {
+        number: 21,
+        name: c"RT".as_ptr(),
+        humanname: c"router".as_ptr(),
+    },
+    ResSym {
+        number: 22,
+        name: c"NSAP".as_ptr(),
+        humanname: c"nsap address".as_ptr(),
+    },
+    ResSym {
+        number: 23,
+        name: c"NSAP_PTR".as_ptr(),
+        humanname: c"domain name pointer".as_ptr(),
+    },
+    ResSym {
+        number: 24,
+        name: c"SIG".as_ptr(),
+        humanname: c"signature".as_ptr(),
+    },
+    ResSym {
+        number: 25,
+        name: c"KEY".as_ptr(),
+        humanname: c"key".as_ptr(),
+    },
+    ResSym {
+        number: 26,
+        name: c"PX".as_ptr(),
+        humanname: c"mapping information".as_ptr(),
+    },
+    ResSym {
+        number: 27,
+        name: c"GPOS".as_ptr(),
+        humanname: c"geographical position (withdrawn)".as_ptr(),
+    },
+    ResSym {
+        number: 28,
+        name: c"AAAA".as_ptr(),
+        humanname: c"IPv6 address".as_ptr(),
+    },
+    ResSym {
+        number: 29,
+        name: c"LOC".as_ptr(),
+        humanname: c"location".as_ptr(),
+    },
+    ResSym {
+        number: 30,
+        name: c"NXT".as_ptr(),
+        humanname: c"next valid name (unimplemented)".as_ptr(),
+    },
+    ResSym {
+        number: 31,
+        name: c"EID".as_ptr(),
+        humanname: c"endpoint identifier (unimplemented)".as_ptr(),
+    },
+    ResSym {
+        number: 32,
+        name: c"NIMLOC".as_ptr(),
+        humanname: c"NIMROD locator (unimplemented)".as_ptr(),
+    },
+    ResSym {
+        number: 33,
+        name: c"SRV".as_ptr(),
+        humanname: c"server selection".as_ptr(),
+    },
+    ResSym {
+        number: 34,
+        name: c"ATMA".as_ptr(),
+        humanname: c"ATM address (unimplemented)".as_ptr(),
+    },
+    ResSym {
+        number: 39,
+        name: c"DNAME".as_ptr(),
+        humanname: c"Non-terminal DNAME (for IPv6)".as_ptr(),
+    },
+    ResSym {
+        number: 250,
+        name: c"TSIG".as_ptr(),
+        humanname: c"transaction signature".as_ptr(),
+    },
+    ResSym {
+        number: 251,
+        name: c"IXFR".as_ptr(),
+        humanname: c"incremental zone transfer".as_ptr(),
+    },
+    ResSym {
+        number: 252,
+        name: c"AXFR".as_ptr(),
+        humanname: c"zone transfer".as_ptr(),
+    },
+    ResSym {
+        number: 253,
+        name: c"MAILB".as_ptr(),
+        humanname: c"mailbox-related data (deprecated)".as_ptr(),
+    },
+    ResSym {
+        number: 254,
+        name: c"MAILA".as_ptr(),
+        humanname: c"mail agent (deprecated)".as_ptr(),
+    },
+    ResSym {
+        number: 35,
+        name: c"NAPTR".as_ptr(),
+        humanname: c"URN Naming Authority".as_ptr(),
+    },
+    ResSym {
+        number: 36,
+        name: c"KX".as_ptr(),
+        humanname: c"Key Exchange".as_ptr(),
+    },
+    ResSym {
+        number: 37,
+        name: c"CERT".as_ptr(),
+        humanname: c"Certificate".as_ptr(),
+    },
+    ResSym {
+        number: 255,
+        name: c"ANY".as_ptr(),
+        humanname: c"\"any\"".as_ptr(),
+    },
+    ResSym {
+        number: 0,
+        name: core::ptr::null(),
+        humanname: core::ptr::null(),
+    },
+    ResSym {
+        number: 0,
+        name: core::ptr::null(),
+        humanname: core::ptr::null(),
+    },
 ];
 
 /// `libresolv` `_res_opcodes@GLIBC_2.2.5` (16 entries = 128 bytes on LP64).
@@ -9687,11 +9871,7 @@ fn dns_message_bound(cp: *const u8, msg: *const u8) -> Option<c_int> {
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __p_cdname(
-    cp: *const u8,
-    msg: *const u8,
-    file: *mut c_void,
-) -> *const u8 {
+pub unsafe extern "C" fn __p_cdname(cp: *const u8, msg: *const u8, file: *mut c_void) -> *const u8 {
     let Some(msglen) = dns_message_bound(cp, msg) else {
         return core::ptr::null();
     };
@@ -9709,11 +9889,7 @@ pub unsafe extern "C" fn __p_cdnname(
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __p_fqname(
-    cp: *const u8,
-    msg: *const u8,
-    file: *mut c_void,
-) -> *const u8 {
+pub unsafe extern "C" fn __p_fqname(cp: *const u8, msg: *const u8, file: *mut c_void) -> *const u8 {
     let Some(msglen) = dns_message_bound(cp, msg) else {
         return core::ptr::null();
     };

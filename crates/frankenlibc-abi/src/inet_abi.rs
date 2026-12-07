@@ -1058,7 +1058,8 @@ unsafe fn service_query_bytes<'a>(
     let start = argument as usize;
     let end = start.saturating_add(bytes.len());
     let overlaps = |base: usize, len: usize| start < base.saturating_add(len) && base < end;
-    if overlaps(buffer as usize, capacity) || overlaps(output as usize, size_of::<libc::servent>()) {
+    if overlaps(buffer as usize, capacity) || overlaps(output as usize, size_of::<libc::servent>())
+    {
         Some(std::borrow::Cow::Owned(bytes.to_vec()))
     } else {
         Some(std::borrow::Cow::Borrowed(bytes))
@@ -1126,7 +1127,8 @@ pub unsafe extern "C" fn getservbyname_r(
     let proto_filter = if proto.is_null() {
         None
     } else {
-        let Some(proto_bytes) = (unsafe { service_query_bytes(proto, buf, capacity, result_buf) }) else {
+        let Some(proto_bytes) = (unsafe { service_query_bytes(proto, buf, capacity, result_buf) })
+        else {
             return libc::EINVAL;
         };
         Some(proto_bytes)
@@ -1175,7 +1177,8 @@ pub unsafe extern "C" fn getservbyport_r(
     let proto_filter = if proto.is_null() {
         None
     } else {
-        let Some(proto_bytes) = (unsafe { service_query_bytes(proto, buf, capacity, result_buf) }) else {
+        let Some(proto_bytes) = (unsafe { service_query_bytes(proto, buf, capacity, result_buf) })
+        else {
             return libc::EINVAL;
         };
         Some(proto_bytes)

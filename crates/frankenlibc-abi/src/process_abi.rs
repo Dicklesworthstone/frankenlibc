@@ -923,7 +923,9 @@ unsafe fn copy_spawn_path(path: *const c_char) -> Result<Vec<u8>, c_int> {
     }
     let capacity = path_len.checked_add(1).ok_or(libc::ENOMEM)?;
     let mut owned = Vec::new();
-    owned.try_reserve_exact(capacity).map_err(|_| libc::ENOMEM)?;
+    owned
+        .try_reserve_exact(capacity)
+        .map_err(|_| libc::ENOMEM)?;
     // SAFETY: the scan established path_len readable bytes. The owned Vec
     // has room for all bytes and the terminator before either append.
     owned.extend_from_slice(unsafe { std::slice::from_raw_parts(path.cast::<u8>(), path_len) });
@@ -1538,7 +1540,9 @@ unsafe extern "C" fn spawn_child_main(ctx: *const SpawnChildContext<'_>) -> ! {
     // Linux treats a NULL envp as an empty environment. The inherited PATH
     // is only a search input and must never replace the child's envp.
     let error = match program.search_path {
-        Some(path) => unsafe { search_exec_path::<false>(program.file.to_bytes(), path, argv, envp) },
+        Some(path) => unsafe {
+            search_exec_path::<false>(program.file.to_bytes(), path, argv, envp)
+        },
         None => unsafe { execve_error(program.file.as_ptr(), argv, envp) },
     };
     unsafe { child_spawn_fail(err_fd, err_slot, error) };
@@ -1751,7 +1755,8 @@ unsafe fn spawn_program(
     pid: *mut libc::pid_t,
     pidfd_out: *mut c_int,
 ) -> c_int {
-    let cgroup = program.spawn_attrs
+    let cgroup = program
+        .spawn_attrs
         .filter(|attr| attr.flags & POSIX_SPAWN_SETCGROUP != 0)
         .map(|attr| attr.cgroup_fd);
 
