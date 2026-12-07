@@ -16439,18 +16439,247 @@ fn nss_netgroup_parseline_returns_zero_skip_and_sets_errnop() {
 // Tests for 18 GLIBC_PRIVATE __libc_*/__res_*/__open_catalog stubs (bd-jb7p1)
 // ---------------------------------------------------------------------------
 
-#[test]
-fn libc_allocate_once_slow_is_void_noop() {
+mod allocate_once_contract {
+    use super::*;
     use frankenlibc_abi::unistd_abi::__libc_allocate_once_slow;
-    let mut slot: *mut c_void = std::ptr::null_mut();
-    unsafe {
-        __libc_allocate_once_slow(
-            &mut slot as *mut *mut c_void,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, AtomicPtr};
+
+    type Allocate = unsafe extern "C-unwind" fn(*mut c_void) -> *mut c_void;
+    type Deallocate = unsafe extern "C-unwind" fn(*mut c_void, *mut c_void);
+    type Once = unsafe extern "C-unwind" fn(
+        *mut *mut c_void,
+        Option<Allocate>,
+        Option<Deallocate>,
+        *mut c_void,
+    ) -> *mut c_void;
+
+    const INITIALIZED: usize = 0x5a17_cafe;
+
+    struct Context {
+        calls: AtomicUsize,
+        frees: AtomicUsize,
+        fail: AtomicBool,
+        barrier: Option<Barrier>,
     }
-    assert!(slot.is_null());
+
+    impl Context {
+        fn new(barrier: Option<Barrier>) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                frees: AtomicUsize::new(0),
+                fail: AtomicBool::new(false),
+                barrier,
+            }
+        }
+
+        fn closure(&self) -> *mut c_void {
+            (self as *const Self).cast_mut().cast()
+        }
+    }
+
+    unsafe extern "C-unwind" fn allocate(closure: *mut c_void) -> *mut c_void {
+        let context = unsafe { &*closure.cast::<Context>() };
+        let serial = context.calls.fetch_add(1, Ordering::Relaxed);
+        if context.fail.load(Ordering::Relaxed) {
+            return std::ptr::null_mut();
+        }
+        let value = Box::into_raw(Box::new([INITIALIZED, serial]));
+        if let Some(barrier) = &context.barrier {
+            barrier.wait();
+        }
+        value.cast()
+    }
+
+    unsafe extern "C-unwind" fn deallocate(closure: *mut c_void, value: *mut c_void) {
+        let context = unsafe { &*closure.cast::<Context>() };
+        let value = unsafe { Box::from_raw(value.cast::<[usize; 2]>()) };
+        assert_eq!(value[0], INITIALIZED);
+        context.frees.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn providers() -> [Once; 2] {
+        let host: Once = unsafe {
+            dlsym_oracle::host_fn(
+                c"__libc_allocate_once_slow",
+                __libc_allocate_once_slow as *const (),
+            )
+        };
+        [host, __libc_allocate_once_slow]
+    }
+
+    #[test]
+    fn failure_retry_and_losing_publication_match_host() {
+        for once in providers() {
+            let context = Context::new(None);
+            let slot = AtomicPtr::new(std::ptr::null_mut());
+            let invoke = || unsafe {
+                once(
+                    slot.as_ptr(),
+                    Some(allocate),
+                    Some(deallocate),
+                    context.closure(),
+                )
+            };
+
+            context.fail.store(true, Ordering::Relaxed);
+            assert!(invoke().is_null());
+            assert!(slot.load(Ordering::Acquire).is_null());
+            assert_eq!(context.frees.load(Ordering::Relaxed), 0);
+
+            context.fail.store(false, Ordering::Relaxed);
+            let winner = invoke();
+            assert!(!winner.is_null());
+            assert_eq!(slot.load(Ordering::Acquire), winner);
+            assert_eq!(unsafe { (*winner.cast::<[usize; 2]>())[0] }, INITIALIZED);
+            assert_eq!(invoke(), winner);
+            assert_eq!(context.calls.load(Ordering::Relaxed), 3);
+            assert_eq!(context.frees.load(Ordering::Relaxed), 1);
+
+            // The slow entry must report its own allocation failure even
+            // when a competing caller has already published the slot.
+            context.fail.store(true, Ordering::Relaxed);
+            assert!(invoke().is_null());
+            assert_eq!(slot.load(Ordering::Acquire), winner);
+            assert_eq!(context.frees.load(Ordering::Relaxed), 1);
+            unsafe { deallocate(context.closure(), winner) };
+        }
+    }
+
+    #[test]
+    fn concurrent_constructors_publish_one_initialized_object() {
+        const THREADS: usize = 8;
+        for once in providers() {
+            for _ in 0..8 {
+                let context = Context::new(Some(Barrier::new(THREADS)));
+                let slot = AtomicPtr::new(std::ptr::null_mut());
+                let values = std::thread::scope(|scope| {
+                    let threads: Vec<_> = (0..THREADS)
+                        .map(|_| {
+                            let context = &context;
+                            let slot = &slot;
+                            scope.spawn(move || {
+                                let value = unsafe {
+                                    once(
+                                        slot.as_ptr(),
+                                        Some(allocate),
+                                        Some(deallocate),
+                                        context.closure(),
+                                    )
+                                };
+                                assert!(!value.is_null());
+                                // Read each caller's result before joining
+                                // can supply any extra synchronization.
+                                assert_eq!(
+                                    unsafe { (*value.cast::<[usize; 2]>())[0] },
+                                    INITIALIZED
+                                );
+                                value as usize
+                            })
+                        })
+                        .collect();
+                    threads
+                        .into_iter()
+                        .map(|t| t.join().unwrap())
+                        .collect::<Vec<_>>()
+                });
+                let winner = slot.load(Ordering::Acquire);
+                assert!(values.iter().all(|&value| value == winner as usize));
+                assert_eq!(context.calls.load(Ordering::Relaxed), THREADS);
+                assert_eq!(context.frees.load(Ordering::Relaxed), THREADS - 1);
+                unsafe { deallocate(context.closure(), winner) };
+                assert_eq!(context.frees.load(Ordering::Relaxed), THREADS);
+            }
+        }
+    }
+
+    #[test]
+    fn default_deallocator_retires_losers_and_keeps_the_winner() {
+        type Malloc = unsafe extern "C" fn(usize) -> *mut c_void;
+        type Free = unsafe extern "C" fn(*mut c_void);
+        struct DefaultContext {
+            malloc: Malloc,
+            last: AtomicPtr<c_void>,
+        }
+        unsafe extern "C-unwind" fn allocate_bytes(closure: *mut c_void) -> *mut c_void {
+            let context = unsafe { &*closure.cast::<DefaultContext>() };
+            let value = unsafe { (context.malloc)(32) };
+            context.last.store(value, Ordering::Relaxed);
+            value
+        }
+        let host_malloc: Malloc = unsafe {
+            dlsym_oracle::host_fn(c"malloc", frankenlibc_abi::malloc_abi::malloc as *const ())
+        };
+        let host_free: Free = unsafe {
+            dlsym_oracle::host_fn(c"free", frankenlibc_abi::malloc_abi::free as *const ())
+        };
+        for (index, once) in providers().into_iter().enumerate() {
+            let native = index == 1;
+            let (malloc, free): (Malloc, Free) = if native {
+                (
+                    frankenlibc_abi::malloc_abi::malloc,
+                    frankenlibc_abi::malloc_abi::free,
+                )
+            } else {
+                (host_malloc, host_free)
+            };
+            let context = DefaultContext {
+                malloc,
+                last: AtomicPtr::new(std::ptr::null_mut()),
+            };
+            let closure = (&context as *const DefaultContext).cast_mut().cast();
+            let slot = AtomicPtr::new(std::ptr::null_mut());
+            let winner = unsafe { once(slot.as_ptr(), Some(allocate_bytes), None, closure) };
+            assert!(!winner.is_null());
+            unsafe { winner.cast::<u8>().write(0x6b) };
+            for _ in 0..32 {
+                assert_eq!(
+                    unsafe { once(slot.as_ptr(), Some(allocate_bytes), None, closure) },
+                    winner
+                );
+                let loser = context.last.load(Ordering::Relaxed);
+                assert!(!loser.is_null());
+                assert_ne!(loser, winner);
+                if native {
+                    let remaining = frankenlibc_abi::malloc_abi::malloc_known_remaining_for_tests;
+                    assert_eq!(remaining(winner), Some(32), "winner must remain live");
+                    assert_eq!(
+                        remaining(loser).unwrap_or(0),
+                        0,
+                        "loser must be retired or quarantined"
+                    );
+                }
+                assert_eq!(unsafe { winner.cast::<u8>().read() }, 0x6b);
+            }
+            unsafe { free(winner) };
+        }
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn callback_unwind_leaves_initialization_retryable() {
+        unsafe extern "C-unwind" fn fail(_: *mut c_void) -> *mut c_void {
+            panic!("constructor did not finish");
+        }
+        let slot = AtomicPtr::new(std::ptr::null_mut());
+        let result = std::panic::catch_unwind(|| unsafe {
+            __libc_allocate_once_slow(slot.as_ptr(), Some(fail), None, std::ptr::null_mut())
+        });
+        assert!(result.is_err());
+        assert!(slot.load(Ordering::Acquire).is_null());
+        let context = Context::new(None);
+        let winner = unsafe {
+            __libc_allocate_once_slow(
+                slot.as_ptr(),
+                Some(allocate),
+                Some(deallocate),
+                context.closure(),
+            )
+        };
+        assert!(!winner.is_null());
+        assert_eq!(slot.load(Ordering::Acquire), winner);
+        unsafe { deallocate(context.closure(), winner) };
+    }
 }
 
 #[test]

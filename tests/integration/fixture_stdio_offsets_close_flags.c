@@ -17,7 +17,34 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+extern int _IO_file_close(FILE *stream);
+
+static int raw_file_close_preserves_stream(void) {
+    FILE *stream = tmpfile();
+    if (!stream) return 1;
+    int fd = fileno(stream);
+    int witness = dup(fd);
+    if (witness < 0 || fgetc(stream) != EOF || !feof(stream) ||
+        fputc('Q', stream) != 'Q' || _IO_file_close(stream) != 0) return 1;
+
+    /* Check the descriptor and file contents before using the surviving FILE. */
+    struct stat st;
+    errno = 0;
+    if (fcntl(fd, F_GETFD) != -1 || errno != EBADF ||
+        fstat(witness, &st) != 0 || st.st_size != 0) return 1;
+    errno = 0;
+    if (_IO_file_close(stream) != -1 || errno != EBADF ||
+        fileno(stream) != fd || !feof(stream) || ferror(stream)) return 1;
+
+    /* Restore a descriptor at the recorded number so the retained buffer can flush. */
+    char byte;
+    if (dup2(witness, fd) != fd || fflush(stream) != 0 ||
+        pread(witness, &byte, 1, 0) != 1 || byte != 'Q') return 1;
+    return fclose(stream) != 0 || close(witness) != 0;
+}
 
 int main(void) {
     char path[] = "/tmp/fl_stdio_offsets_XXXXXX";
@@ -47,6 +74,11 @@ int main(void) {
     rc = fflush(f);
     printf("fdopen fgetc=%c fflush=%d fd at %ld\n", c, rc, (long)lseek(fd2, 0, SEEK_CUR));
     fclose(f);
+
+    if (raw_file_close_preserves_stream()) {
+        fprintf(stderr, "_IO_file_close lost FILE state or pending output\n");
+        return 1;
+    }
 
     /* External error bit (gnulib fseterr) and clearerr. */
     stdout->_flags |= 0x20; /* _IO_ERR_SEEN */

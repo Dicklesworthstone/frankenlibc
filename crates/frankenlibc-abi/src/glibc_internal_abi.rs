@@ -7960,7 +7960,9 @@ pub unsafe extern "C" fn rpmatch(response: *const c_char) -> c_int {
         return -1;
     }
     if let Some(patterns) = crate::locale_abi::named_response_patterns() {
-        use frankenlibc_core::string::regex::{REG_EXTENDED, REG_NOSUB, regex_is_match_bytes};
+        use frankenlibc_core::string::regex::{
+            REG_EXTENDED, REG_NOSUB, regex_is_match_bytes_checked,
+        };
         let (len, terminated) =
             unsafe { scan_c_string(response, known_remaining(response as usize)) };
         if !terminated {
@@ -7968,12 +7970,19 @@ pub unsafe extern "C" fn rpmatch(response: *const c_char) -> c_int {
         }
         let bytes = unsafe { std::slice::from_raw_parts(response.cast::<u8>(), len) };
         for (pattern, result) in patterns.into_iter().zip([1, 0]) {
-            if let Some(pattern) = pattern
-                && let Ok(compiled) =
+            if let Some(pattern) = pattern {
+                let Ok(compiled) =
                     crate::string_abi::compile_posix_regex(pattern, REG_EXTENDED | REG_NOSUB)
-                && regex_is_match_bytes(&compiled, bytes, 0)
-            {
-                return result;
+                else {
+                    return -1;
+                };
+                // A failed affirmative evaluation cannot establish a negative
+                // response. rpmatch reports compilation/execution errors as -1.
+                match regex_is_match_bytes_checked(&compiled, bytes, 0) {
+                    Ok(true) => return result,
+                    Ok(false) => {}
+                    Err(_) => return -1,
+                }
             }
         }
         return -1;

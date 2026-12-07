@@ -221,9 +221,11 @@ pub mod io_jump_fns {
     /// `__doallocate`: allocate internal buffer.
     pub type doallocate_t = unsafe extern "C" fn(fp: *mut c_void) -> c_int;
     /// `__read`: low-level read from fd.
-    pub type read_t = unsafe extern "C" fn(fp: *mut c_void, buf: *mut c_void, n: isize) -> isize;
+    pub type read_t =
+        unsafe extern "C-unwind" fn(fp: *mut c_void, buf: *mut c_void, n: isize) -> isize;
     /// `__write`: low-level write to fd.
-    pub type write_t = unsafe extern "C" fn(fp: *mut c_void, buf: *const c_void, n: isize) -> isize;
+    pub type write_t =
+        unsafe extern "C-unwind" fn(fp: *mut c_void, buf: *const c_void, n: isize) -> isize;
     /// `__seek`: low-level lseek on fd.
     pub type seek_t = unsafe extern "C" fn(fp: *mut c_void, offset: i64, dir: c_int) -> i64;
     /// `__close`: close underlying fd.
@@ -3381,25 +3383,9 @@ unsafe extern "C" fn trampoline_xsgetn(fp: *mut c_void, buf: *mut c_void, n: usi
     unsafe { stdio_abi::fread(buf, 1, n, fp) }
 }
 
-/// Trampoline for `__seekoff`: seek relative to whence.
-unsafe extern "C" fn trampoline_seekoff(
-    fp: *mut c_void,
-    offset: i64,
-    dir: c_int,
-    _mode: c_int,
-) -> i64 {
-    if unsafe { stdio_abi::fseeko(fp, offset, dir) } != 0 {
-        return -1;
-    }
-    unsafe { stdio_abi::ftello(fp) }
-}
-
-/// Trampoline for `__seekpos`: seek to absolute position.
-unsafe extern "C" fn trampoline_seekpos(fp: *mut c_void, pos: i64, _mode: c_int) -> i64 {
-    if unsafe { stdio_abi::fseeko(fp, pos, libc::SEEK_SET) } != 0 {
-        return -1;
-    }
-    unsafe { stdio_abi::ftello(fp) }
+/// The narrow file vtable shares the same positioning and query rules as seekoff.
+unsafe extern "C" fn trampoline_seekpos(fp: *mut c_void, pos: i64, mode: c_int) -> i64 {
+    unsafe { _IO_file_seekoff(fp, pos, libc::SEEK_SET, mode) }
 }
 
 /// Trampoline for `__setbuf`: set stream buffer.
@@ -3424,76 +3410,6 @@ unsafe extern "C" fn trampoline_sync(fp: *mut c_void) -> c_int {
 unsafe extern "C" fn trampoline_doallocate(_fp: *mut c_void) -> c_int {
     // Our stdio layer handles buffer allocation lazily on first I/O.
     0 // success
-}
-
-/// Trampoline for `__read`: low-level read from fd.
-///
-/// This is a low-level vtable method called BY the buffered stdio layer
-/// to perform raw I/O. It MUST use raw syscalls, not buffered stdio
-/// (fread/fwrite), or infinite recursion would occur.
-unsafe extern "C" fn trampoline_read(fp: *mut c_void, buf: *mut c_void, n: isize) -> isize {
-    if n < 0 {
-        return -1;
-    }
-    let len = n as usize;
-    if (buf.is_null() && len > 0) || !tracked_region_fits(buf.cast_const(), len) {
-        unsafe { set_abi_errno(errno::EFAULT) };
-        return -1;
-    }
-    let fd = unsafe { stdio_abi::fileno(fp) };
-    if fd < 0 {
-        return -1;
-    }
-    // Use the raw-syscall-backed unistd helper, not buffered stdio.
-    unsafe { crate::unistd_abi::sys_read_fd(fd, buf, len) }
-}
-
-/// Trampoline for `__write`: low-level write to fd.
-///
-/// This is a low-level vtable method called BY the buffered stdio layer
-/// to perform raw I/O. It MUST use raw syscalls, not buffered stdio,
-/// or infinite recursion would occur.
-unsafe extern "C" fn trampoline_write(fp: *mut c_void, buf: *const c_void, n: isize) -> isize {
-    if n < 0 {
-        return -1;
-    }
-    let len = n as usize;
-    if (buf.is_null() && len > 0) || !tracked_region_fits(buf, len) {
-        unsafe { set_abi_errno(errno::EFAULT) };
-        return -1;
-    }
-    let fd = unsafe { stdio_abi::fileno(fp) };
-    if fd < 0 {
-        return -1;
-    }
-    // Use the raw-syscall-backed unistd helper, not buffered stdio.
-    unsafe { crate::unistd_abi::sys_write_fd(fd, buf, len) }
-}
-
-/// Trampoline for `__seek`: low-level lseek on fd.
-///
-/// This is a low-level vtable method. Use raw lseek syscall directly.
-unsafe extern "C" fn trampoline_seek(fp: *mut c_void, offset: i64, dir: c_int) -> i64 {
-    let fd = unsafe { stdio_abi::fileno(fp) };
-    if fd < 0 {
-        return -1;
-    }
-    // Route through the raw-syscall-backed lseek implementation.
-    unsafe { crate::unistd_abi::lseek(fd, offset, dir) }
-}
-
-/// Trampoline for `__close`: close underlying fd.
-///
-/// CRITICAL: This is called BY fclose() to close the fd. We MUST NOT call
-/// fclose() here or we'd cause infinite recursion / double-close.
-/// Only close the raw fd.
-unsafe extern "C" fn trampoline_close(fp: *mut c_void) -> c_int {
-    let fd = unsafe { stdio_abi::fileno(fp) };
-    if fd < 0 {
-        return -1;
-    }
-    // Only close the raw fd; do not recurse through fclose.
-    unsafe { crate::unistd_abi::close(fd) }
 }
 
 /// Trampoline for `__stat`: fstat underlying fd.
@@ -3594,15 +3510,15 @@ pub static NATIVE_IO_JUMP_T: _IO_jump_t = _IO_jump_t {
     __pbackfail: trampoline_pbackfail,
     __xsputn: trampoline_xsputn,
     __xsgetn: trampoline_xsgetn,
-    __seekoff: trampoline_seekoff,
+    __seekoff: _IO_file_seekoff,
     __seekpos: trampoline_seekpos,
     __setbuf: trampoline_setbuf,
     __sync: trampoline_sync,
     __doallocate: trampoline_doallocate,
-    __read: trampoline_read,
-    __write: trampoline_write,
-    __seek: trampoline_seek,
-    __close: trampoline_close,
+    __read: _IO_file_read,
+    __write: _IO_file_write,
+    __seek: _IO_file_seek,
+    __close: _IO_file_close,
     __stat: trampoline_stat,
     __showmanyc: trampoline_showmanyc,
     __imbue: trampoline_imbue,
@@ -3904,15 +3820,15 @@ pub static mut _IO_file_jumps: _IO_jump_t = _IO_jump_t {
     __pbackfail: trampoline_pbackfail,
     __xsputn: trampoline_xsputn,
     __xsgetn: trampoline_xsgetn,
-    __seekoff: trampoline_seekoff,
+    __seekoff: _IO_file_seekoff,
     __seekpos: trampoline_seekpos,
     __setbuf: trampoline_setbuf,
     __sync: trampoline_sync,
     __doallocate: trampoline_doallocate,
-    __read: trampoline_read,
-    __write: trampoline_write,
-    __seek: trampoline_seek,
-    __close: trampoline_close,
+    __read: _IO_file_read,
+    __write: _IO_file_write,
+    __seek: _IO_file_seek,
+    __close: _IO_file_close,
     __stat: trampoline_stat,
     __showmanyc: trampoline_showmanyc,
     __imbue: trampoline_imbue,
@@ -3937,10 +3853,10 @@ pub static mut _IO_wfile_jumps: _IO_jump_t = _IO_jump_t {
     __setbuf: trampoline_wsetbuf,
     __sync: trampoline_wsync,
     __doallocate: trampoline_wdoallocate,
-    __read: trampoline_read,
-    __write: trampoline_write,
-    __seek: trampoline_seek,
-    __close: trampoline_close,
+    __read: _IO_file_read,
+    __write: _IO_file_write,
+    __seek: _IO_file_seek,
+    __close: _IO_file_close,
     __stat: trampoline_stat,
     __showmanyc: trampoline_showmanyc,
     __imbue: trampoline_imbue,
@@ -4373,7 +4289,12 @@ pub unsafe extern "C" fn _IO_file_attach(_fp: *mut c_void, fd: c_int) -> *mut c_
 /// `_IO_file_close` — close underlying fd.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _IO_file_close(fp: *mut c_void) -> c_int {
-    unsafe { stdio_abi::fclose(fp) }
+    let fd = unsafe { stdio_abi::fileno(fp) };
+    if fd < 0 {
+        return -1;
+    }
+    // This vtable method closes only the descriptor, without a cancellation point.
+    unsafe { crate::glibc_internal_abi::__close_nocancel(fd) }
 }
 
 /// `_IO_file_close_it` — close file, release buffers.
@@ -4511,22 +4432,56 @@ pub unsafe extern "C" fn _IO_file_overflow(fp: *mut c_void, ch: c_int) -> c_int 
     }
 }
 
-/// `_IO_file_read` — read from underlying fd.
+/// Resolve the descriptor and its cancellation policy without touching buffered data.
+unsafe fn file_io_descriptor(fp: *mut c_void, caller: usize) -> Option<(c_int, usize)> {
+    let fd = unsafe { stdio_abi::fileno(fp) };
+    if fd < 0 {
+        return None;
+    }
+    let caller = stdio_abi::native_file_io_caller(fp, caller).unwrap_or_else(|| {
+        // fileno succeeded on an unregistered stream, so this is a live host FILE.
+        // glibc records fopen's "c" mode as _IO_FLAGS2_NOTCANCEL (2).
+        if unsafe { (*fp.cast::<_IO_FILE_Layout>())._flags2 } & 2 != 0 {
+            0
+        } else {
+            caller
+        }
+    });
+    Some((fd, caller))
+}
+
+/// `_IO_file_read` — read from the descriptor without changing the FILE indicators.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _IO_file_read(fp: *mut c_void, buf: *mut c_void, n: isize) -> isize {
+pub unsafe extern "C-unwind" fn _IO_file_read(
+    fp: *mut c_void,
+    buf: *mut c_void,
+    n: isize,
+) -> isize {
     if n < 0 {
+        unsafe { set_abi_errno(errno::EINVAL) };
         return -1;
     }
-    unsafe { stdio_abi::fread(buf, 1, n as usize, fp) as isize }
+    let len = n as usize;
+    if (buf.is_null() && len != 0) || !tracked_region_fits(buf.cast_const(), len) {
+        unsafe { set_abi_errno(errno::EFAULT) };
+        return -1;
+    }
+    let Some((fd, caller)) =
+        (unsafe { file_io_descriptor(fp, core::intrinsics::return_address() as usize) })
+    else {
+        return -1;
+    };
+    unsafe { stdio_abi::stream_read_fd(caller, fd, buf, len) }
 }
 
 /// `_IO_file_seek` — seek on underlying fd.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn _IO_file_seek(fp: *mut c_void, offset: i64, dir: c_int) -> i64 {
-    if unsafe { stdio_abi::fseeko(fp, offset, dir) } != 0 {
+    let fd = unsafe { stdio_abi::fileno(fp) };
+    if fd < 0 {
         return -1;
     }
-    unsafe { stdio_abi::ftello(fp) }
+    unsafe { crate::unistd_abi::lseek(fd, offset, dir) }
 }
 
 /// `_IO_file_seekoff` — seek with mode flags.
@@ -4587,13 +4542,59 @@ pub unsafe extern "C" fn _IO_file_underflow(fp: *mut c_void) -> c_int {
     ch
 }
 
-/// `_IO_file_write` — write to underlying fd.
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn _IO_file_write(fp: *mut c_void, buf: *const c_void, n: isize) -> isize {
-    if n < 0 {
-        return -1;
+unsafe fn file_write_error(fp: *mut c_void, error: c_int) {
+    unsafe {
+        stdio_abi::set_stream_error(fp);
+        set_abi_errno(error);
     }
-    unsafe { stdio_abi::fwrite(buf, 1, n as usize, fp) as isize }
+}
+
+/// `_IO_file_write` — write directly to the descriptor and return acknowledged bytes.
+///
+/// Like the other low-level libio methods, the caller keeps the FILE live and
+/// serializes access to its state while dispatching this operation.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C-unwind" fn _IO_file_write(
+    fp: *mut c_void,
+    buf: *const c_void,
+    n: isize,
+) -> isize {
+    if n <= 0 {
+        return 0;
+    }
+    let len = n as usize;
+    if buf.is_null() || !tracked_region_fits(buf, len) {
+        unsafe { file_write_error(fp, errno::EFAULT) };
+        return 0;
+    }
+    let Some((fd, caller)) =
+        (unsafe { file_io_descriptor(fp, core::intrinsics::return_address() as usize) })
+    else {
+        unsafe { file_write_error(fp, *crate::errno_abi::__errno_location()) };
+        return 0;
+    };
+    let mut written = 0;
+    while written < len {
+        let count =
+            unsafe { stdio_abi::stream_write_fd(caller, fd, buf.byte_add(written), len - written) };
+        if count <= 0 {
+            let error = if count == 0 {
+                errno::EIO
+            } else {
+                unsafe { *crate::errno_abi::__errno_location() }
+            };
+            unsafe { file_write_error(fp, error) };
+            break;
+        }
+        written += count as usize;
+    }
+    let header = stdio_abi::resolve_header_flags_addr(fp) as *mut _IO_FILE_Layout;
+    if !header.is_null() && unsafe { (*header)._offset } >= 0 {
+        unsafe {
+            (*header)._offset = (*header)._offset.checked_add(written as i64).unwrap_or(-1);
+        }
+    }
+    written as isize
 }
 
 /// `_IO_file_xsputn` — multi-byte write for file stream.

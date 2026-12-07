@@ -91,6 +91,8 @@ use crate::util::{ArtifactHashMap, ArtifactHashSet, artifact_hash_map, artifact_
 mod cancel_poll;
 #[path = "pthread_cancel_wait.rs"]
 mod cancel_wait;
+#[path = "pthread_initial.rs"]
+mod initial_thread;
 
 type StartRoutine = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 #[cfg(not(feature = "standalone"))]
@@ -409,6 +411,9 @@ unsafe extern "C" fn native_last_thread_exit_hook() {
 }
 
 pub(crate) fn install_native_last_thread_exit_hook() {
+    if force_native_threading_enabled() && core_self_tid() == raw_syscall::sys_getpid() {
+        initial_thread::enable_owned_main();
+    }
     set_last_thread_exit_hook(native_last_thread_exit_hook);
 }
 
@@ -1253,6 +1258,7 @@ pub(crate) fn reset_threading_policy_in_fork_child() -> u64 {
         }
         cached
     };
+    initial_thread::reset_after_fork(core_current_thread_handle().is_some());
     MAIN_THREAD_FL_NAME.store(surviving_name, Ordering::Release);
     let active = if let Some(handle) = core_current_thread_handle() {
         // SAFETY: surviving native thread owns its handle across fork.
@@ -3880,6 +3886,13 @@ unsafe fn native_pthread_join_common(
     let handle_ptr = thread as *mut ThreadHandle;
     let my_tid = core_self_tid();
 
+    if initial_thread::matches(thread) {
+        if my_tid == raw_syscall::sys_getpid() {
+            return libc::EDEADLK;
+        }
+        return unsafe { initial_thread::join(retval, caller, deadline, false) };
+    }
+
     // Self-join detection: compare handles directly for O(1) reliability.
     if let Some(my_handle) = core_handle_for_tid(my_tid)
         && handle_ptr == my_handle
@@ -3927,10 +3940,24 @@ unsafe fn native_pthread_join_common(
         return libc::EINVAL;
     }
 
+    let rc = unsafe { wait_for_native_exit(&handle.tid, caller, deadline) };
+    if rc != 0 {
+        return rc;
+    }
+    unsafe { reclaim_joined_thread(handle_ptr, retval) }
+}
+
+/// Wait for the kernel's non-private clear-TID wake. All cancellation points
+/// precede the caller's join claim, including on an immediately ready target.
+unsafe fn wait_for_native_exit(
+    clear_tid: &AtomicI32,
+    caller: usize,
+    deadline: Option<(c_int, *const libc::timespec)>,
+) -> c_int {
     // A target that already exited is immediately joinable even with a past
     // deadline. Keep explicit nanosecond validation for live waits; negative
     // seconds with valid nanoseconds mean that the absolute deadline expired.
-    let deadline = if handle.tid.load(Ordering::Acquire) == 0 {
+    let deadline = if clear_tid.load(Ordering::Acquire) == 0 {
         None
     } else {
         match deadline {
@@ -3958,12 +3985,9 @@ unsafe fn native_pthread_join_common(
         unsafe { cancellation_window(caller, || ()) };
     }
 
-    // Native handles enter the registry only after CLONE_PARENT_SETTID and the
-    // startup handshake complete. Thereafter zero means kernel clear-tid, not
-    // an unpublished STARTING thread. Its exit wake is deliberately non-private.
-    let word = core::ptr::from_ref(&handle.tid).cast::<u32>().cast_mut();
+    let word = clear_tid.as_ptr().cast::<u32>();
     loop {
-        let tid = handle.tid.load(Ordering::Acquire);
+        let tid = clear_tid.load(Ordering::Acquire);
         if tid == 0 {
             break;
         }
@@ -4003,6 +4027,11 @@ unsafe fn native_pthread_join_common(
         unsafe { cancellation_window(caller, || ()) };
     }
 
+    0
+}
+
+unsafe fn reclaim_joined_thread(handle_ptr: *mut ThreadHandle, retval: *mut *mut c_void) -> c_int {
+    let thread_key = handle_ptr as usize;
     // Kernel clear-tid already completed, so core join cannot park after its
     // FINISHED -> JOINED claim. It can safely reclaim the target before retval
     // and registry ownership are committed together on the successful path.
@@ -4037,6 +4066,9 @@ unsafe fn native_pthread_join_common(
 
 #[allow(unsafe_code)]
 unsafe fn native_pthread_detach(thread: libc::pthread_t) -> c_int {
+    if initial_thread::matches(thread) {
+        return initial_thread::detach();
+    }
     let thread_key = thread as usize;
     let handle_ptr = thread as *mut ThreadHandle;
 
@@ -5716,6 +5748,7 @@ pub(crate) unsafe fn pthread_join_for_caller(
     #[cfg(not(feature = "standalone"))]
     if !force_native_threading_enabled()
         && !is_managed_thread_handle(thread)
+        && !initial_thread::matches(thread)
         && let Some(host_join) = resolved_thread_join_raw()
     {
         return unsafe { host_join(host_thread_handle(thread), retval) };
@@ -5729,6 +5762,7 @@ pub unsafe extern "C" fn pthread_detach(thread: libc::pthread_t) -> c_int {
     #[cfg(not(feature = "standalone"))]
     if !force_native_threading_enabled()
         && !is_managed_thread_handle(thread)
+        && !initial_thread::matches(thread)
         && let Some(host_detach) = resolved_thread_detach_raw()
     {
         return unsafe { host_detach(host_thread_handle(thread)) };
@@ -8436,12 +8470,14 @@ fn host_cancel_target(thread: libc::pthread_t) -> (libc::pthread_t, bool) {
         let handle = thread;
         return (handle, true);
     }
+    (main_host_thread_handle(thread).unwrap_or(thread), false)
+}
+
+fn main_host_thread_handle(thread: libc::pthread_t) -> Option<libc::pthread_t> {
     let main_name = MAIN_THREAD_FL_NAME.load(Ordering::Acquire);
     let main_handle = MAIN_THREAD_HOST_HANDLE.load(Ordering::Acquire);
-    if main_name != 0 && main_handle != 0 && thread as usize == main_name {
-        return (main_handle as libc::pthread_t, false);
-    }
-    (thread, false)
+    (main_name != 0 && thread as usize == main_name && main_handle != 0)
+        .then_some(main_handle as libc::pthread_t)
 }
 
 /// The handle glibc knows `thread` by, for every call forwarded to glibc with
@@ -10271,10 +10307,18 @@ pub unsafe extern "C" fn pthread_getattr_np(
     // A thread the host glibc created: ask the host, which knows its stack
     // block and guard exactly (glibc >= 2.42 guards stacks with
     // MADV_GUARD_INSTALL, invisible in /proc/self/maps).
-    if !force_native_threading_enabled()
-        && host_thread_is_registered(thread_key)
+    // The host's initial thread has a numeric public name and a separately
+    // recorded glibc descriptor. It never enters the created-worker registry.
+    let host = if force_native_threading_enabled() || initial_thread::matches(thread) {
+        None
+    } else if host_thread_is_registered(thread_key) {
+        Some(thread)
+    } else {
+        main_host_thread_handle(thread)
+    };
+    if let Some(host) = host
         && let Some((stack_addr, stack_size, guard_size, detach_state, inherit_sched)) =
-            crate::host_resolve::host_thread_stack(thread)
+            crate::host_resolve::host_thread_stack(host)
     {
         unsafe {
             (*data).detach_state = detach_state;
@@ -10306,9 +10350,11 @@ pub unsafe extern "C" fn pthread_getattr_np(
         && let Some((stack_start, stack_size, guard_size)) =
             stack_bounds_from_proc_maps(main_thread)
     {
-        // The main thread is always joinable (it cannot be detached).
         unsafe {
             (*data).detach_state = libc::PTHREAD_CREATE_JOINABLE;
+            if main_thread && initial_thread::matches(thread) && initial_thread::detached() {
+                (*data).detach_state = libc::PTHREAD_CREATE_DETACHED;
+            }
             (*data).stack_size = stack_size;
             (*data).guard_size = guard_size;
             (*data).stack_addr = stack_start;
@@ -12571,7 +12617,10 @@ unsafe fn pthread_timedjoin_for_caller(
     caller: usize,
 ) -> c_int {
     #[cfg(not(feature = "standalone"))]
-    if !force_native_threading_enabled() && !is_managed_thread_handle(thread) {
+    if !force_native_threading_enabled()
+        && !is_managed_thread_handle(thread)
+        && !initial_thread::matches(thread)
+    {
         if abstime.is_null() {
             return unsafe { pthread_join_for_caller(thread, retval, caller) };
         }
@@ -12603,6 +12652,9 @@ pub unsafe extern "C" fn pthread_tryjoin_np(
     thread: libc::pthread_t,
     retval: *mut *mut c_void,
 ) -> c_int {
+    if initial_thread::matches(thread) {
+        return unsafe { initial_thread::join(retval, 0, None, true) };
+    }
     #[cfg(not(feature = "standalone"))]
     if !force_native_threading_enabled()
         && !is_managed_thread_handle(thread)
@@ -12681,7 +12733,10 @@ pub unsafe extern "C-unwind" fn pthread_clockjoin_np(
         return libc::EINVAL;
     }
     #[cfg(not(feature = "standalone"))]
-    if !force_native_threading_enabled() && !is_managed_thread_handle(thread) {
+    if !force_native_threading_enabled()
+        && !is_managed_thread_handle(thread)
+        && !initial_thread::matches(thread)
+    {
         if abstime.is_null() {
             return unsafe { pthread_join_for_caller(thread, retval, caller) };
         }
@@ -12913,13 +12968,18 @@ pub unsafe extern "C-unwind" fn pthread_exit(retval: *mut c_void) -> ! {
         unsafe { continue_native_thread_exit() };
     }
 
+    let owned_initial = initial_thread::owns_caller(tid);
     #[cfg(not(feature = "standalone"))]
     if !force_native_threading_enabled()
+        && !owned_initial
         && let Some(host_exit) = resolved_thread_exit_raw()
     {
         unsafe { host_exit(retval) };
     }
 
+    if owned_initial {
+        initial_thread::record_result(retval);
+    }
     set_native_cancel_disabled(core_self_tid(), true);
     with_pthread_tls(|tls| tls.native_exit_started = true);
     unsafe { continue_native_thread_exit() };
@@ -13570,6 +13630,9 @@ unsafe fn finish_native_thread_exit() -> ! {
     frankenlibc_core::pthread::tls::run_exiting_thread_key_destructors(tid);
     crate::util::reclaim_current_thread_tls_heap_cells();
     unsafe { maybe_exit_process_as_last_native_thread() };
+    if initial_thread::owns_caller(tid) {
+        initial_thread::arm_exit_wake();
+    }
     raw_syscall::sys_exit_thread(0);
 }
 

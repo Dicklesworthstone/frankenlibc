@@ -1200,10 +1200,20 @@ fn catclose_invalid_descriptor_matches_host_ebadf() {
 
 #[cfg(feature = "conformance-testing")]
 fn write_messages_locale(root: &std::path::Path, name: &str) {
+    write_messages_locale_with_patterns(root, name, [c"^[yY]", c"^[nN]"]);
+}
+
+fn write_messages_locale_with_patterns(root: &std::path::Path, name: &str, patterns: [&CStr; 2]) {
     // The public compiled-locale format is a native-endian header and offset
     // table followed by the five LC_MESSAGES strings. The host control below
     // also loads this fixture, so rejection cannot pass on malformed input.
-    let items: [&[u8]; 5] = [b"^[yY]\0", b"^[nN]\0", b"yes\0", b"no\0", b"UTF-8\0"];
+    let items: [&[u8]; 5] = [
+        patterns[0].to_bytes_with_nul(),
+        patterns[1].to_bytes_with_nul(),
+        b"yes\0",
+        b"no\0",
+        b"UTF-8\0",
+    ];
     let mut image = Vec::new();
     image.extend_from_slice(&(0x2003_1115u32 ^ libc::LC_MESSAGES as u32).to_ne_bytes());
     image.extend_from_slice(&(items.len() as u32).to_ne_bytes());
@@ -1218,6 +1228,141 @@ fn write_messages_locale(root: &std::path::Path, name: &str) {
     let directory = root.join(name).join("LC_MESSAGES");
     fs::create_dir_all(&directory).unwrap();
     fs::write(directory.join("SYS_LC_MESSAGES"), image).unwrap();
+}
+
+#[test]
+fn rpmatch_regex_errors_do_not_become_negative_answers() {
+    if run_native_locale_test_in_child("rpmatch_regex_errors_do_not_become_negative_answers") {
+        return;
+    }
+    use frankenlibc_abi::glibc_internal_abi::rpmatch;
+    use frankenlibc_core::string::regex::{
+        REG_ESPACE, REG_EXTENDED, REG_NOSUB, regex_compile_bytes, regex_is_match_bytes_checked,
+    };
+
+    type HostNewlocale =
+        unsafe extern "C" fn(libc::c_int, *const c_char, *mut c_void) -> *mut c_void;
+    type HostUselocale = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type HostFreelocale = unsafe extern "C" fn(*mut c_void);
+    type HostLanginfo = unsafe extern "C" fn(libc::c_int, *mut c_void) -> *mut c_char;
+    type HostRpmatch = unsafe extern "C" fn(*const c_char) -> libc::c_int;
+    let host_new_ptr = unsafe { load_host_symbol("newlocale") }.expect("live GNU newlocale");
+    let host_use_ptr = unsafe { load_host_symbol("uselocale") }.expect("live GNU uselocale");
+    let host_free_ptr = unsafe { load_host_symbol("freelocale") }.expect("live GNU freelocale");
+    let host_info_ptr = unsafe { load_host_symbol("nl_langinfo_l") }.expect("live GNU langinfo");
+    let host_match_ptr = unsafe { load_host_symbol("rpmatch") }.expect("live GNU rpmatch");
+    assert_ne!(host_new_ptr as usize, newlocale as *const () as usize);
+    assert_ne!(host_use_ptr as usize, uselocale as *const () as usize);
+    assert_ne!(host_free_ptr as usize, freelocale as *const () as usize);
+    assert_ne!(host_info_ptr as usize, nl_langinfo_l as *const () as usize);
+    assert_ne!(host_match_ptr as usize, rpmatch as *const () as usize);
+    let host_new: HostNewlocale = unsafe { std::mem::transmute(host_new_ptr) };
+    let host_use: HostUselocale = unsafe { std::mem::transmute(host_use_ptr) };
+    let host_free: HostFreelocale = unsafe { std::mem::transmute(host_free_ptr) };
+    let host_info: HostLanginfo = unsafe { std::mem::transmute(host_info_ptr) };
+    let host_match: HostRpmatch = unsafe { std::mem::transmute(host_match_ptr) };
+
+    let root = temp_catalog_path("rpmatch_regex_errors");
+    // SAFETY: this isolated child owns its environment and locale selection.
+    unsafe { std::env::set_var("LOCPATH", &root) };
+    let fixtures = [
+        ("controls", [c"^accept$", c"^reject$"]),
+        ("invalid", [c"[", c"^a"]),
+        ("exhaustion", [c"^(a|aa)*\\1$", c"^a"]),
+    ];
+    let mut native_locales = Vec::new();
+    let mut host_locales = Vec::new();
+    for (tag, patterns) in fixtures {
+        let name = CString::new(format!("fl_rpmatch_{tag}_{}", std::process::id())).unwrap();
+        write_messages_locale_with_patterns(&root, name.to_str().unwrap(), patterns);
+        let native_locale =
+            unsafe { newlocale(libc::LC_MESSAGES_MASK, name.as_ptr(), ptr::null_mut()) };
+        let host_locale =
+            unsafe { host_new(libc::LC_MESSAGES_MASK, name.as_ptr(), ptr::null_mut()) };
+        assert!(!native_locale.is_null(), "native fixture selection: {tag}");
+        assert!(
+            !host_locale.is_null(),
+            "GNU must load the same fixture: {tag}"
+        );
+        for (item, expected) in [libc::YESEXPR, libc::NOEXPR].into_iter().zip(patterns) {
+            assert_eq!(
+                unsafe { CStr::from_ptr(nl_langinfo_l(item, native_locale)) },
+                expected,
+                "native expression: {tag}"
+            );
+            let host_expression = unsafe { host_info(item, host_locale) };
+            assert!(!host_expression.is_null());
+            assert_eq!(
+                unsafe { CStr::from_ptr(host_expression) },
+                expected,
+                "GNU expression: {tag}"
+            );
+        }
+        // Keep every locale and its returned strings live throughout the
+        // independent oracle calls, including between fixture selections.
+        native_locales.push(native_locale);
+        host_locales.push(host_locale);
+    }
+
+    let native_previous = unsafe { uselocale(native_locales[0]) };
+    let host_previous = unsafe { host_use(host_locales[0]) };
+    assert!(!native_previous.is_null());
+    assert!(!host_previous.is_null());
+    for (response, expected) in [(c"accept", 1), (c"reject", 0), (c"other", -1)] {
+        assert_eq!(unsafe { host_match(response.as_ptr()) }, expected);
+        assert_eq!(unsafe { rpmatch(response.as_ptr()) }, expected);
+    }
+
+    unsafe {
+        uselocale(native_locales[1]);
+        host_use(host_locales[1]);
+    }
+    // A malformed affirmative expression is an error even though the valid
+    // negative expression would recognize "a". Check this against live GNU.
+    assert_eq!(unsafe { host_match(c"a".as_ptr()) }, -1);
+    assert_eq!(unsafe { rpmatch(c"a".as_ptr()) }, -1);
+
+    unsafe {
+        uselocale(native_locales[2]);
+        host_use(host_locales[2]);
+    }
+    for (response, expected) in [(c"aa", 1), (c"a", 0), (c"z", -1)] {
+        assert_eq!(unsafe { host_match(response.as_ptr()) }, expected);
+        assert_eq!(unsafe { rpmatch(response.as_ptr()) }, expected);
+    }
+    let mut response = vec![b'a'; 40];
+    response.push(b'b');
+    let flags = REG_EXTENDED | REG_NOSUB;
+    let affirmative = regex_compile_bytes(c"^(a|aa)*\\1$".to_bytes(), flags).unwrap();
+    let negative = regex_compile_bytes(c"^a".to_bytes(), flags).unwrap();
+    assert_eq!(
+        regex_is_match_bytes_checked(&affirmative, &response, 0),
+        Err(REG_ESPACE),
+        "the affirmative expression must actually exhaust execution resources"
+    );
+    assert_eq!(
+        regex_is_match_bytes_checked(&negative, &response, 0),
+        Ok(true)
+    );
+    let response = CString::new(response).unwrap();
+    assert_eq!(
+        unsafe { rpmatch(response.as_ptr()) },
+        -1,
+        "an affirmative execution error must not become a negative answer"
+    );
+
+    // SAFETY: restore both providers' selections before releasing their own
+    // live handles. The private fixture files belong to this isolated test.
+    unsafe {
+        uselocale(native_previous);
+        host_use(host_previous);
+        for locale in native_locales {
+            freelocale(locale);
+        }
+        for locale in host_locales {
+            host_free(locale);
+        }
+    }
 }
 
 #[cfg(feature = "conformance-testing")]

@@ -13429,12 +13429,8 @@ pub unsafe extern "C" fn regexec(
     let input_bytes = unsafe { core::ffi::CStr::from_ptr(string) }.to_bytes_with_nul();
 
     if nmatch == 0 || pmatch.is_null() {
-        // No submatch extraction needed: only the boolean rc is observable.
-        if regex::regex_is_match(compiled, input_bytes, eflags) {
-            0
-        } else {
-            regex::REG_NOMATCH
-        }
+        // No output slots are requested, but resource errors remain observable.
+        regex::regex_exec(compiled, input_bytes, &mut [], eflags)
     } else {
         // Map pmatch to our RegMatch slice
         let pmatch_slice =
@@ -16319,16 +16315,19 @@ pub unsafe extern "C" fn re_search_2(
     // bytes before `from` stay context for `^`/`\<`/`\b` exactly as in glibc
     // (slicing the haystack at `from` would make every restart a line start).
     // Returns (start, end) with `match_slots` filled when registers are wanted.
-    let search_from = |from: usize, slots: &mut [regex::RegMatch]| -> Option<(usize, usize)> {
-        if nosub {
-            let (so, eo) = regex::regex_match_bounds_bytes_from(compiled, &haystack, from, eflags)?;
-            Some((so as usize, eo as usize))
-        } else if regex::regex_exec_bytes_from(compiled, &haystack, from, slots, eflags) == 0 {
-            Some((slots[0].rm_so as usize, slots[0].rm_eo as usize))
-        } else {
-            None
-        }
-    };
+    let search_from =
+        |from: usize, slots: &mut [regex::RegMatch]| -> Result<Option<(usize, usize)>, i32> {
+            if nosub {
+                regex::regex_match_bounds_bytes_from_checked(compiled, &haystack, from, eflags)
+                    .map(|bounds| bounds.map(|(so, eo)| (so as usize, eo as usize)))
+            } else {
+                match regex::regex_exec_bytes_from(compiled, &haystack, from, slots, eflags) {
+                    0 => Ok(Some((slots[0].rm_so as usize, slots[0].rm_eo as usize))),
+                    regex::REG_NOMATCH => Ok(None),
+                    error => Err(error),
+                }
+            }
+        };
 
     if range >= 0 {
         let search_end = search_start
@@ -16337,7 +16336,8 @@ pub unsafe extern "C" fn re_search_2(
         let mut from = search_start;
         while from <= search_end {
             let (so, eo) = match search_from(from, &mut *match_slots) {
-                Some(bounds) if bounds.0 <= search_end => bounds,
+                Ok(Some(bounds)) if bounds.0 <= search_end => bounds,
+                Err(_) => return -2,
                 _ => return -1,
             };
             if eo > stop_bound {
@@ -16356,8 +16356,10 @@ pub unsafe extern "C" fn re_search_2(
         // which a match begins.
         let search_end = search_start.saturating_sub(range.unsigned_abs() as usize);
         for pos in (search_end..=search_start).rev() {
-            let Some((so, eo)) = search_from(pos, &mut *match_slots) else {
-                continue;
+            let (so, eo) = match search_from(pos, &mut *match_slots) {
+                Ok(Some(bounds)) => bounds,
+                Ok(None) => continue,
+                Err(_) => return -2,
             };
             if so != pos || eo > stop_bound {
                 continue;
@@ -16431,10 +16433,12 @@ pub unsafe extern "C" fn re_match_2(
     // context for `^`/`\<`/`\b`; a match exists AT `start_pos` iff the leftmost
     // one from there starts there. The return value is the match LENGTH.
     if nosub {
-        let Some((rm_so, rm_eo)) =
-            regex::regex_match_bounds_bytes_from(compiled, &haystack, start_pos, eflags)
-        else {
-            return -1;
+        let (rm_so, rm_eo) = match regex::regex_match_bounds_bytes_from_checked(
+            compiled, &haystack, start_pos, eflags,
+        ) {
+            Ok(Some(bounds)) => bounds,
+            Ok(None) => return -1,
+            Err(_) => return -2,
         };
         if rm_so as usize != start_pos || rm_eo as usize > stop_bound {
             return -1;
@@ -16443,8 +16447,10 @@ pub unsafe extern "C" fn re_match_2(
     }
 
     let mut match_slots = vec![regex::RegMatch::default(); compiled.num_regs().max(2)];
-    if regex::regex_exec_bytes_from(compiled, &haystack, start_pos, &mut match_slots, eflags) != 0 {
-        return -1;
+    match regex::regex_exec_bytes_from(compiled, &haystack, start_pos, &mut match_slots, eflags) {
+        0 => {}
+        regex::REG_NOMATCH => return -1,
+        _ => return -2,
     }
     let (rm_so, rm_eo) = (match_slots[0].rm_so, match_slots[0].rm_eo);
     if rm_so as usize != start_pos || rm_eo as usize > stop_bound {

@@ -97,3 +97,95 @@ Rules:
 4. `pthread`/sync and dynamic linker-adjacent surfaces
 5. Remaining long-tail APIs and architecture-specific optimization passes
 
+## 7. GNU One-Time Allocation Helper
+
+`__libc_allocate_once_slow@@GLIBC_PRIVATE` has four arguments: a pointer to
+the shared pointer slot, an allocation callback, an optional deallocation
+callback, and a caller closure. It returns a pointer, not `void`. The callback
+signatures are `void *allocate(void *closure)` and
+`void deallocate(void *closure, void *allocation)`.
+
+The slow entry invokes the allocator even when another caller has already
+published a value. A NULL allocation returns NULL without modifying the slot
+or invoking the deallocator; a subsequent call may retry. A successful
+allocation is published only if the slot is still NULL. Exactly one allocation
+is retained, with release publication and acquire visibility for callers that
+observe the winning value. Losing allocations are destroyed with the supplied
+closure and deallocator, or with `free` when no deallocator was supplied. Every
+successful caller returns the same retained pointer. No global initialization
+lock may be held across user callbacks, and callback unwinding must not publish
+a partly initialized object.
+
+The contract is extracted from the GNU
+[allocate_once header documentation](https://sourceware.org/legacy-ml/glibc-cvs/2018-q2/msg00211.html).
+Differential regression cases in `unistd_abi_test::allocate_once_contract` use a
+separately resolved host symbol: first publication, competing publication,
+allocation failure and retry, default deallocation, synchronized concurrent
+constructors, and callback unwinding. These checks qualify the helper itself,
+not the outstanding standalone-runtime integration milestone.
+
+
+## 8. GNU Incremental Netgroup Parser
+
+`_nss_netgroup_parseline@@GLIBC_PRIVATE` consumes one triple or nested group
+reference through a mutable line cursor and an existing GNU netgroup state.
+A nested group points into the source, replacing its first trailing separator
+with NUL. A triple copies the complete parenthesized body, plus its terminal
+NUL, into caller scratch. Empty fields are wildcard NULL pointers; nonempty
+fields skip leading C whitespace and end at their first C whitespace. The
+first two commas delimit fields; additional commas belong to the domain.
+
+Insufficient triple scratch returns TRYAGAIN (-2) with ERANGE through
+`errnop`, without changing source, cursor, scratch, or result. Success returns
+SUCCESS (1), advances the cursor, and clears the state's first-item flag.
+Malformed or exhausted input returns NOTFOUND (0) before the first item and
+RETURN (2) after one has been produced. These outcomes leave the error slot
+unchanged. Ordinary errno is preserved when it is separate from `errnop`;
+when the pointers alias, the explicit error output must remain visible.
+Module-private state and inactive union bytes survive every parse.
+
+These behavioral observations come from independent live GNU symbol probes.
+The differential fixtures
+`native_netgroup_parser_matches_gnu_items_and_scratch` and
+`native_netgroup_parser_retries_and_iterates_without_losing_state` compare
+status, errors, pointer offsets, source and scratch bytes, and cursor/state
+preservation across whitespace, wildcard, nested-group, malformed-input,
+capacity-boundary, repeated-retry, and aliased-errno cases.
+
+## 9. Backreference Execution and Resource Errors
+
+The BRE `^\(a*\)\1$` matches an even-length sequence of `a` bytes, with the
+first capture covering its first half. Independent live GNU probes confirm
+this at lengths 500, 1000, 1018, 1020, 1024, 1200, and 2000. Consuming another
+input byte must not count as deeper pattern syntax or silently discard a
+valid match. Ordered alternatives, greedy repeats, capture-close positions,
+and the established empty-repeat capture rules must survive iterative
+execution. When several candidates have the same start, matching retains the
+longest overall match and the existing priority among equal-length results.
+
+The GNU [POSIX matching documentation](https://www.gnu.org/software/libc/manual/html_node/Matching-POSIX-Regexps.html)
+distinguishes a genuine mismatch (`REG_NOMATCH`) from exhausted matching
+storage (`REG_ESPACE`). A bounded executor must report resource exhaustion
+explicitly, including when the caller supplies no capture slots or compiles
+with `REG_NOSUB`. It must not return a shortened search result produced by
+silently dropping states. The GNU
+[matching and searching documentation](https://www.gnu.org/software/gnulib/manual/gnulib.pdf#page=998)
+specifies `-1` for no match and `-2` for internal errors in `re_match` and
+`re_search`; the split-input variants preserve that distinction.
+
+The [rpmatch error contract](https://man7.org/linux/man-pages/man3/rpmatch.3.html)
+maps regular-expression compilation or execution failure to `-1`, without a
+separate errno diagnostic. Failure while evaluating the affirmative expression
+must not be interpreted as a mismatch and then accepted as a negative response.
+
+FrankenLibc bounds the backreference executor independently of pattern nesting.
+For input length `n` and estimated NFA size `s`, its shared search work allowance
+is `64 * (n + 1) * max(s, 1) + (n + 1)^2`, clamped to `[2^18, 2^28]` units.
+Visited instructions, copied capture slots, and compared backreference bytes
+consume that allowance. The quadratic term permits straightforward greedy
+backreference comparisons on long rejecting inputs. Each attempted start also
+limits retained storage to `2^20` continuation nodes, `2^16` deferred threads,
+and `2^22` capture slots across active and deferred states. Allocation or budget
+failure returns `REG_ESPACE` before publishing match outputs. These are explicit
+resource limits, not a claim that arbitrary backreference matching or pattern
+compilation has bounded complexity.
