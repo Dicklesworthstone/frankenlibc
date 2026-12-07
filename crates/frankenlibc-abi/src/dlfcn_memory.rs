@@ -170,13 +170,62 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "free_aligned_sized" => Some((allocation::free_aligned_sized as *const (), "GLIBC_2.43")),
         "memalignment" => Some((internal::memalignment as *const (), "GLIBC_2.43")),
         "umaxabs" => Some((internal::umaxabs as *const (), "GLIBC_2.43")),
-        // TS 18661-3 binary32/binary64/binary32x string conversions (GLIBC_2.27).
+        // TS 18661-3 binary32/binary64/binary32x string/wide conversions (GLIBC_2.27).
         "strtof32" => Some((internal::strtof32 as *const (), "GLIBC_2.27")),
+        "strtof32_l" => Some((internal::strtof32_l as *const (), "GLIBC_2.27")),
         "strtof64" => Some((internal::strtof64 as *const (), "GLIBC_2.27")),
+        "strtof64_l" => Some((internal::strtof64_l as *const (), "GLIBC_2.27")),
         "strtof32x" => Some((internal::strtof32x as *const (), "GLIBC_2.27")),
+        "strtof32x_l" => Some((internal::strtof32x_l as *const (), "GLIBC_2.27")),
         "strfromf32" => Some((internal::strfromf32 as *const (), "GLIBC_2.27")),
         "strfromf64" => Some((internal::strfromf64 as *const (), "GLIBC_2.27")),
         "strfromf32x" => Some((internal::strfromf32x as *const (), "GLIBC_2.27")),
+        "wcstof32" => Some((internal::wcstof32 as *const (), "GLIBC_2.27")),
+        "wcstof32_l" => Some((internal::wcstof32_l as *const (), "GLIBC_2.27")),
+        "wcstof64" => Some((internal::wcstof64 as *const (), "GLIBC_2.27")),
+        "wcstof64_l" => Some((internal::wcstof64_l as *const (), "GLIBC_2.27")),
+        "wcstof32x" => Some((internal::wcstof32x as *const (), "GLIBC_2.27")),
+        "wcstof32x_l" => Some((internal::wcstof32x_l as *const (), "GLIBC_2.27")),
+        "isctype" => Some((
+            internal::isctype as *const (),
+            if cfg!(target_arch = "aarch64") {
+                baseline
+            } else {
+                "GLIBC_2.3"
+            },
+        )),
+        "getsourcefilter" => Some((
+            internal::getsourcefilter as *const (),
+            if cfg!(target_arch = "aarch64") {
+                baseline
+            } else {
+                "GLIBC_2.3.4"
+            },
+        )),
+        "setsourcefilter" => Some((
+            internal::setsourcefilter as *const (),
+            if cfg!(target_arch = "aarch64") {
+                baseline
+            } else {
+                "GLIBC_2.3.4"
+            },
+        )),
+        "getipv4sourcefilter" => Some((
+            internal::getipv4sourcefilter as *const (),
+            if cfg!(target_arch = "aarch64") {
+                baseline
+            } else {
+                "GLIBC_2.3.4"
+            },
+        )),
+        "setipv4sourcefilter" => Some((
+            internal::setipv4sourcefilter as *const (),
+            if cfg!(target_arch = "aarch64") {
+                baseline
+            } else {
+                "GLIBC_2.3.4"
+            },
+        )),
         #[cfg(target_arch = "x86_64")]
         "__x86_get_cpuid_feature_leaf" => Some((
             internal::__x86_get_cpuid_feature_leaf as *const (),
@@ -684,6 +733,10 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         return (version == Some(baseline))
             .then_some(allocation::cfree as *const () as usize as u64);
     }
+    if name == "__default_morecore" {
+        return (version == Some(baseline))
+            .then_some(internal::__default_morecore as *const () as usize as u64);
+    }
     if name == "uimaxabs" {
         return (version == Some("GLIBC_2.42"))
             .then_some(internal::uimaxabs as *const () as usize as u64);
@@ -1096,6 +1149,45 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "__dcgettext" => internal::__dcgettext as *const (),
         "__dgettext" => internal::__dgettext as *const (),
         "__cmsg_nxthdr" => internal::__cmsg_nxthdr as *const (),
+        // Core sched/mntent/process/ctype/syscall/utmp/fstab/ttyent helpers.
+        "__sched_yield" => internal::__sched_yield as *const (),
+        "__sched_getparam" => internal::__sched_getparam as *const (),
+        "__sched_getscheduler" => internal::__sched_getscheduler as *const (),
+        "__sched_setscheduler" => internal::__sched_setscheduler as *const (),
+        "__sched_get_priority_min" => internal::__sched_get_priority_min as *const (),
+        "__sched_get_priority_max" => internal::__sched_get_priority_max as *const (),
+        "__setmntent" => internal::__setmntent as *const (),
+        "__getmntent_r" => internal::__getmntent_r as *const (),
+        "__endmntent" => internal::__endmntent as *const (),
+        "__setpgid" => internal::__setpgid as *const (),
+        "__bsd_getpgrp" => internal::__bsd_getpgrp as *const (),
+        "__adjtimex" => internal::__adjtimex as *const (),
+        #[cfg(target_arch = "x86_64")]
+        "arch_prctl" => internal::arch_prctl as *const (),
+        #[cfg(target_arch = "x86_64")]
+        "__arch_prctl" => internal::__arch_prctl as *const (),
+        "klogctl" => internal::klogctl as *const (),
+        "reboot" => unistd::reboot as *const (),
+        "_tolower" => internal::_tolower as *const (),
+        "_toupper" => internal::_toupper as *const (),
+        "__iswctype" => internal::__iswctype as *const (),
+        "__towctrans" => internal::__towctrans as *const (),
+        "ftime" => internal::ftime as *const (),
+        "memfrob" => unistd::memfrob as *const (),
+        "strfry" => unistd::strfry as *const (),
+        "getutmp" => unistd::getutmp as *const (),
+        "getutmpx" => unistd::getutmpx as *const (),
+        "updwtmp" => unistd::updwtmp as *const (),
+        "updwtmpx" => unistd::updwtmpx as *const (),
+        "setfsent" => unistd::setfsent as *const (),
+        "getfsent" => unistd::getfsent as *const (),
+        "getfsfile" => unistd::getfsfile as *const (),
+        "getfsspec" => unistd::getfsspec as *const (),
+        "endfsent" => unistd::endfsent as *const (),
+        "setttyent" => unistd::setttyent as *const (),
+        "getttyent" => unistd::getttyent as *const (),
+        "getttynam" => unistd::getttynam as *const (),
+        "endttyent" => unistd::endttyent as *const (),
         _ => return None,
     };
     Some(function as usize as u64)

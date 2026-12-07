@@ -3386,6 +3386,91 @@ fn wave36_glibc243_math_termios_compat_stdbit_and_globals_resolve() {
                         ),
                         std::mem::size_of::<*const libc::c_char>()
                     );
+
+                    // Wave-38: live 1-arg `__x86_get_cpuid_feature_leaf` ABI,
+                    // 100% 6-library libresolv symbols, ELF OBJECT/FUNC fixes,
+                    // and newly wired libc / `_IO_*` libio helpers.
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let leaf_fn: unsafe extern "C" fn(
+                            libc::c_uint,
+                        ) -> *const frankenlibc_abi::glibc_internal_abi::CpuidFeature =
+                            std::mem::transmute(dynamic(
+                                c"__x86_get_cpuid_feature_leaf".as_ptr(),
+                                c"GLIBC_2.33".as_ptr(),
+                                &mut err,
+                            ));
+                        assert_eq!(err, 0);
+                        let f0 = *leaf_fn(0);
+                        assert_ne!(f0.active_array[3] & (1 << 26), 0, "SSE2 active via dlvsym");
+                        assert_eq!((*leaf_fn(99)).cpuid_array, [0; 4]);
+                    }
+                    let expected_wave38: &[(&CStr, &CStr)] = &[
+                        (c"__p_class_syms", baseline),
+                        (c"__p_type_syms", baseline),
+                        (c"__res_isourserver", baseline),
+                        (c"__res_nameinquery", baseline),
+                        (c"__res_queriesmatch", baseline),
+                        (c"__xpg_sigpause", baseline),
+                        (c"__sigpause", baseline),
+                        (c"strtof64_l", c"GLIBC_2.27"),
+                        (c"wcstof64", c"GLIBC_2.27"),
+                        (c"__vsnprintf", baseline),
+                        (c"__sched_yield", baseline),
+                        (c"_IO_iter_begin", baseline),
+                        (c"_IO_list_lock", baseline),
+                        (c"_IO_flush_all_linebuffered", baseline),
+                        (c"__libc_sa_len", baseline),
+                        (
+                            c"isctype",
+                            if cfg!(target_arch = "aarch64") {
+                                baseline
+                            } else {
+                                c"GLIBC_2.3"
+                            },
+                        ),
+                        (
+                            c"getsourcefilter",
+                            if cfg!(target_arch = "aarch64") {
+                                baseline
+                            } else {
+                                c"GLIBC_2.3.4"
+                            },
+                        ),
+                    ];
+                    for &(name, ver) in expected_wave38 {
+                        assert!(
+                            !dynamic(name.as_ptr(), ver.as_ptr(), &mut err).is_null(),
+                            "Wave-38 {name:?}@{ver:?} must resolve"
+                        );
+                        assert_eq!(err, 0);
+                    }
+                    // Newly wired compat-only objects & functions reject unversioned dlsym.
+                    for &(name, compat_ver) in &[
+                        (c"__default_morecore", baseline),
+                        (c"__morecore", baseline),
+                        (c"__ctype_b", baseline),
+                        (
+                            c"sys_errlist",
+                            if cfg!(target_arch = "aarch64") {
+                                baseline
+                            } else {
+                                c"GLIBC_2.12"
+                            },
+                        ),
+                        (c"_res_opcodes", baseline),
+                    ] {
+                        assert!(
+                            dynamic(name.as_ptr(), std::ptr::null(), &mut err).is_null(),
+                            "Wave-38 compat-only {name:?} must reject unversioned dlsym"
+                        );
+                        assert_eq!(err, 1);
+                        assert!(
+                            !dynamic(name.as_ptr(), compat_ver.as_ptr(), &mut err).is_null(),
+                            "Wave-38 compat-only {name:?}@{compat_ver:?} must resolve"
+                        );
+                        assert_eq!(err, 0);
+                    }
                 }
             }
             api.close(handle);

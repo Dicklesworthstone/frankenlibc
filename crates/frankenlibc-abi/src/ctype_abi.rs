@@ -138,7 +138,18 @@ const fn build_tolower_table() -> [i32; 384] {
     t
 }
 
+const fn build_ctype32_b_table() -> [u32; 384] {
+    let mut table = [0u32; 384];
+    let mut i = 0;
+    while i < 384 {
+        table[i] = CTYPE_B_TABLE[i] as u32;
+        i += 1;
+    }
+    table
+}
+
 pub(crate) static CTYPE_B_TABLE: [u16; 384] = build_ctype_b_table();
+pub(crate) static CTYPE32_B_TABLE: [u32; 384] = build_ctype32_b_table();
 pub(crate) static TOUPPER_TABLE: [i32; 384] = build_toupper_table();
 pub(crate) static TOLOWER_TABLE: [i32; 384] = build_tolower_table();
 

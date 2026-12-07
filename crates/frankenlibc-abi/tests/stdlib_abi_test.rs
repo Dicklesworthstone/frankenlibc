@@ -10960,3 +10960,55 @@ fn wave35_random_r_never_touches_state_minus_one_and_preserves_type0_fields() {
         assert_eq!(libc::munmap(map, page * 2), 0);
     }
 }
+
+#[test]
+fn wave38_setstate_r_invalid_statebuf_does_not_mutate_old_generator() {
+    #[repr(C)]
+    struct GlibcRandomData {
+        fptr: *mut i32,
+        rptr: *mut i32,
+        state: *mut i32,
+        rand_type: libc::c_int,
+        rand_deg: libc::c_int,
+        rand_sep: libc::c_int,
+        end_ptr: *mut i32,
+    }
+
+    unsafe {
+        let mut state_a = [0i32; 32];
+        let mut rd = std::mem::zeroed::<GlibcRandomData>();
+        assert_eq!(
+            frankenlibc_abi::stdlib_abi::initstate_r(
+                42,
+                state_a.as_mut_ptr().cast(),
+                state_a.len() * std::mem::size_of::<i32>(),
+                (&raw mut rd).cast(),
+            ),
+            0
+        );
+        // Advance the generator so the live cursor differs from state_a[0].
+        let mut out = 0i32;
+        assert_eq!(
+            frankenlibc_abi::stdlib_abi::random_r((&raw mut rd).cast(), &mut out),
+            0
+        );
+        let before_header = state_a[0];
+
+        // Pass an invalid statebuf (encoding type 99 -> EINVAL).
+        let mut bad_state = [99i32; 32];
+        *frankenlibc_abi::errno_abi::__errno_location() = 0;
+        let rc = frankenlibc_abi::stdlib_abi::setstate_r(
+            bad_state.as_mut_ptr().cast(),
+            (&raw mut rd).cast(),
+        );
+        assert_eq!(rc, -1);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EINVAL
+        );
+        assert_eq!(
+            state_a[0], before_header,
+            "failed setstate_r must not flush/mutate the previously bound generator header"
+        );
+    }
+}

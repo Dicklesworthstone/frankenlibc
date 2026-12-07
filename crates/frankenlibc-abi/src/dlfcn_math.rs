@@ -14,8 +14,7 @@ use crate::{
     target_os = "linux",
     target_arch = "x86_64",
     not(debug_assertions),
-    not(test),
-    not(feature = "standalone")
+    not(test)
 ))]
 use crate::fromfp_abi as c23_fromfp;
 
@@ -23,8 +22,7 @@ use crate::fromfp_abi as c23_fromfp;
     target_os = "linux",
     target_arch = "x86_64",
     not(debug_assertions),
-    not(test),
-    not(feature = "standalone")
+    not(test)
 )))]
 mod c23_fromfp {
     use frankenlibc_core::math::fromfp::{Format, Rounded, round_to_width};
@@ -582,6 +580,12 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "fesetenv" => environment::fesetenv as *const (),
         "feholdexcept" => environment::feholdexcept as *const (),
         "feupdateenv" => environment::feupdateenv as *const (),
+        #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
+        "nexttoward" => legacy_math::long_double_entry::nexttoward as *const (),
+        #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
+        "nexttowardf" => legacy_math::long_double_entry::nexttowardf as *const (),
+        #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
+        "nexttowardl" => legacy_math::long_double_entry::nexttowardl as *const (),
         _ => return None,
     };
     Some(function as usize as u64)

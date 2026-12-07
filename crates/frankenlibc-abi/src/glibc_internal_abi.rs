@@ -704,30 +704,21 @@ pub(crate) fn note_current_thread_activity() {
 }
 
 // ==========================================================================
-// __ctype_* internal table accessors (4 symbols)
+// __ctype_* legacy table pointer objects (6 STT_OBJECT pointers + __ctype_get_mb_cur_max)
 // ==========================================================================
-// __ctype_b, __ctype_tolower, __ctype_toupper — legacy glibc table pointers.
-// These return a direct pointer into the classification table at offset 128,
-// matching the C/POSIX locale tables defined in ctype_abi.rs.
-// Native implementation — no dlsym needed.
+// __ctype_b, __ctype_tolower, __ctype_toupper, __ctype32_b, __ctype32_tolower,
+// __ctype32_toupper — legacy glibc@GLIBC_2.2.5 global pointers (STT_OBJECT, 8B)
+// pointing at offset +128 into the C/POSIX classification & case tables.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __ctype_b() -> *const u16 {
-    // Re-use the static tables from ctype_abi via direct reference.
-    // SAFETY: CTYPE_B_TABLE is 'static with 384 entries; offset 128 is valid.
-    unsafe { crate::ctype_abi::ctype_b_table_ptr() }
-}
+pub static mut __ctype_b: *const u16 = crate::ctype_abi::CTYPE_B_TABLE.as_ptr().wrapping_add(128);
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __ctype_tolower() -> *const c_int {
-    // SAFETY: TOLOWER_TABLE is 'static with 384 entries; offset 128 is valid.
-    unsafe { crate::ctype_abi::tolower_table_ptr() }
-}
+pub static mut __ctype_tolower: *const c_int =
+    crate::ctype_abi::TOLOWER_TABLE.as_ptr().wrapping_add(128);
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __ctype_toupper() -> *const c_int {
-    // SAFETY: TOUPPER_TABLE is 'static with 384 entries; offset 128 is valid.
-    unsafe { crate::ctype_abi::toupper_table_ptr() }
-}
+pub static mut __ctype_toupper: *const c_int =
+    crate::ctype_abi::TOUPPER_TABLE.as_ptr().wrapping_add(128);
 
 /// `__ctype_get_mb_cur_max` — maximum width of the active UTF-8 codec.
 ///
@@ -738,20 +729,18 @@ pub unsafe extern "C" fn __ctype_get_mb_cur_max() -> SizeT {
     crate::locale_abi::mb_cur_max()
 }
 
-// __ctype32_* (3 symbols) — native, forward to ctype_abi tables
+// __ctype32_* (3 STT_OBJECT pointer globals, 8B each on LP64)
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __ctype32_b() -> *const c_uint {
-    // ctype32 tables are same as ctype16 on x86_64 glibc (32-bit entries not used)
-    unsafe { crate::ctype_abi::ctype_b_table_ptr().cast() }
-}
+pub static mut __ctype32_b: *const c_uint =
+    crate::ctype_abi::CTYPE32_B_TABLE.as_ptr().wrapping_add(128);
+
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __ctype32_tolower() -> *const c_int {
-    unsafe { crate::ctype_abi::tolower_table_ptr() }
-}
+pub static mut __ctype32_tolower: *const c_int =
+    crate::ctype_abi::TOLOWER_TABLE.as_ptr().wrapping_add(128);
+
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __ctype32_toupper() -> *const c_int {
-    unsafe { crate::ctype_abi::toupper_table_ptr() }
-}
+pub static mut __ctype32_toupper: *const c_int =
+    crate::ctype_abi::TOUPPER_TABLE.as_ptr().wrapping_add(128);
 
 // ==========================================================================
 // Ctype/wchar locale variants — non-duplicate natives only
@@ -2388,16 +2377,38 @@ const OBSTACK_DEFAULT_SIZE: usize = 4096 - OBSTACK_CHUNK_OVERHEAD;
 const OBSTACK_MAX_ALIGNMENT: usize = 1usize << 30;
 const OBSTACK_MAX_CHUNK_SIZE: usize = i32::MAX as usize;
 
+const OBSTACK_DEFAULT_ALIGNMENT: usize = {
+    let ptr_align = std::mem::size_of::<*mut c_void>();
+    if ptr_align < 16 { 16 } else { ptr_align }
+};
+
 fn obstack_normalized_alignment(alignment: c_int) -> Option<usize> {
     if alignment < 0 {
         return None;
     }
     let align = if alignment == 0 {
-        std::mem::size_of::<*mut c_void>()
+        OBSTACK_DEFAULT_ALIGNMENT
     } else {
         (alignment as usize).checked_next_power_of_two()?
     };
     (align <= OBSTACK_MAX_ALIGNMENT).then_some(align)
+}
+
+unsafe extern "C" fn obstack_print_and_abort() {
+    const MSG: &[u8] = b"memory exhausted\n";
+    let _ = unsafe { raw_syscall::sys_write(2, MSG.as_ptr(), MSG.len()) };
+    let code = unsafe { std::ptr::read_volatile(std::ptr::addr_of!(obstack_exit_failure)) };
+    unsafe { crate::stdlib_abi::exit(code) };
+}
+
+unsafe fn obstack_call_alloc_failed_handler() {
+    let raw = unsafe { std::ptr::read(std::ptr::addr_of!(obstack_alloc_failed_handler)) };
+    if !raw.is_null() {
+        let handler: unsafe extern "C" fn() = unsafe { std::mem::transmute(raw) };
+        unsafe { handler() };
+    } else {
+        unsafe { obstack_print_and_abort() };
+    }
 }
 
 fn obstack_chunk_total(payload_size: usize, align: usize) -> Option<usize> {
@@ -2489,6 +2500,7 @@ unsafe fn obstack_begin_common(
         let raw = obstack_call_chunkfun(&*h, total);
         if raw.is_null() {
             (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
+            obstack_call_alloc_failed_handler();
             return 0;
         }
         let chunk = raw as *mut ObstackChunk;
@@ -2562,7 +2574,12 @@ pub unsafe extern "C" fn _obstack_newchunk(h: *mut c_void, length: c_int) {
             return;
         };
         let chunk_size = usize::try_from((*h).chunk_size).unwrap_or(0);
-        let new_size = needed_payload.max(chunk_size);
+        // Geometric growth matching glibc `malloc/obstack.c`:
+        // `obj_size + length + (obj_size >> 3) + 100` (minimum `chunk_size`).
+        let geometric_payload = needed_payload
+            .saturating_add(obj_size >> 3)
+            .saturating_add(100);
+        let new_size = geometric_payload.max(chunk_size);
         let Some(align) = usize::try_from((*h).alignment_mask)
             .ok()
             .and_then(|mask| mask.checked_add(1))
@@ -2570,7 +2587,9 @@ pub unsafe extern "C" fn _obstack_newchunk(h: *mut c_void, length: c_int) {
             (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
             return;
         };
-        let Some(total) = obstack_chunk_total(new_size, align) else {
+        let Some(total) = obstack_chunk_total(new_size, align)
+            .or_else(|| obstack_chunk_total(needed_payload.max(chunk_size), align))
+        else {
             (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
             return;
         };
@@ -2578,11 +2597,13 @@ pub unsafe extern "C" fn _obstack_newchunk(h: *mut c_void, length: c_int) {
         let raw = obstack_call_chunkfun(&*h, total);
         if raw.is_null() {
             (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
+            obstack_call_alloc_failed_handler();
             return;
         }
         let new_chunk = raw as *mut ObstackChunk;
+        let old_chunk = (*h).chunk;
         (*new_chunk).limit = raw.add(total);
-        (*new_chunk).prev = (*h).chunk;
+        (*new_chunk).prev = old_chunk;
 
         let contents = raw.add(OBSTACK_CHUNK_OVERHEAD);
         let Some(aligned_addr) = obstack_align_addr(contents as usize, align) else {
@@ -2607,13 +2628,23 @@ pub unsafe extern "C" fn _obstack_newchunk(h: *mut c_void, length: c_int) {
             std::ptr::copy_nonoverlapping((*h).object_base, aligned, obj_size);
         }
 
-        // If old chunk has only this object and it's possibly empty, mark maybe_empty
-        if std::ptr::eq(
-            (*h).object_base,
-            ((*h).chunk as *mut u8).add(OBSTACK_CHUNK_OVERHEAD),
-        ) {
-            (*h).flags |= OBSTACK_FLAG_MAYBE_EMPTY;
+        // If the object being moved was the ONLY object in `old_chunk` (and
+        // `maybe_empty_object` is clear, meaning no earlier zero-length object
+        // could sit at the same base), unlink and free `old_chunk` to avoid
+        // O(N^2) chunk leaks while growing large objects.
+        let old_contents_aligned = (!old_chunk.is_null())
+            .then(|| {
+                let old_contents = (old_chunk as *mut u8).add(OBSTACK_CHUNK_OVERHEAD);
+                obstack_align_addr(old_contents as usize, align)
+            })
+            .flatten();
+        if ((*h).flags & OBSTACK_FLAG_MAYBE_EMPTY == 0)
+            && old_contents_aligned == Some((*h).object_base as usize)
+        {
+            (*new_chunk).prev = (*old_chunk).prev;
+            obstack_call_freefun(&*h, old_chunk as *mut u8);
         }
+        (*h).flags &= !OBSTACK_FLAG_MAYBE_EMPTY;
 
         (*h).chunk = new_chunk;
         (*h).object_base = aligned;
@@ -2643,6 +2674,7 @@ pub unsafe extern "C" fn _obstack_free(h: *mut c_void, obj: *mut c_void) {
                 (*h).next_free = obj;
                 (*h).chunk_limit = chunk_end;
                 (*h).chunk = chunk;
+                (*h).flags |= OBSTACK_FLAG_MAYBE_EMPTY;
                 return;
             }
             let prev = (*chunk).prev;
@@ -2723,7 +2755,8 @@ pub unsafe extern "C-unwind" fn __obstack_vprintf_chk(
 
 // obstack globals
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static mut obstack_alloc_failed_handler: *mut c_void = std::ptr::null_mut();
+pub static mut obstack_alloc_failed_handler: *mut c_void =
+    obstack_print_and_abort as unsafe extern "C" fn() as *const () as *mut c_void;
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut obstack_exit_failure: c_int = 1;
@@ -4494,10 +4527,14 @@ pub unsafe extern "C" fn __sigismember(set: *const c_void, signum: c_int) -> c_i
         0
     }
 }
-// __sigpause → sigpause (BSD compatibility)
+// __sigpause: glibc 2-arg dispatcher (`is_sig != 0` -> XPG signal number; else BSD mask).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C-unwind" fn __sigpause(sig_or_mask: c_int) -> c_int {
-    unsafe { super::unistd_abi::sigpause_cp(sig_or_mask) }
+pub unsafe extern "C-unwind" fn __sigpause(sig_or_mask: c_int, is_sig: c_int) -> c_int {
+    if is_sig != 0 {
+        unsafe { super::unistd_abi::xpg_sigpause_cp(sig_or_mask) }
+    } else {
+        unsafe { super::unistd_abi::sigpause_cp(sig_or_mask) }
+    }
 }
 // __sigsetjmp: NOT exported — setjmp-family functions must save the
 // caller's CPU context and cannot work through a trampoline.
@@ -4631,15 +4668,10 @@ pub unsafe extern "C" fn __xmknodat(
         }
     }
 }
-// __xpg_sigpause: native — XPG sigpause removes sig from mask then sigsuspend
+// __xpg_sigpause: native — XPG sigpause validates sig, removes it from mask, then sigsuspend
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn __xpg_sigpause(sig: c_int) -> c_int {
-    unsafe {
-        let mut mask: libc::sigset_t = std::mem::zeroed();
-        crate::signal_abi::sigprocmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask);
-        crate::signal_abi::sigdelset(&mut mask, sig);
-        crate::signal_abi::sigsuspend_cp(&mask)
-    }
+    unsafe { super::unistd_abi::xpg_sigpause_cp(sig) }
 }
 // --- Native math: long-double classification (long double = f64 in this ABI) ---
 #[cfg_attr(
@@ -4775,11 +4807,9 @@ pub unsafe extern "C" fn __strlcat_chk(
         let copy_len = src_len.min(dst_bound - dst_len - 1);
         unsafe {
             if copy_len > 0 {
-                std::ptr::copy_nonoverlapping(
-                    src.cast::<u8>(),
-                    dest.cast::<u8>().add(dst_len),
-                    copy_len,
-                );
+                // Use `ptr::copy` so overlapping caller buffers on the repair
+                // path never trigger Rust UB.
+                std::ptr::copy(src.cast::<u8>(), dest.cast::<u8>().add(dst_len), copy_len);
             }
             *dest.add(dst_len + copy_len) = 0;
         }
@@ -4810,7 +4840,9 @@ pub unsafe extern "C" fn __strlcpy_chk(
         let copy_len = src_len.min(dst_bound - 1);
         unsafe {
             if copy_len > 0 {
-                std::ptr::copy_nonoverlapping(src.cast::<u8>(), dest.cast::<u8>(), copy_len);
+                // Use `ptr::copy` so overlapping caller buffers on the repair
+                // path never trigger Rust UB.
+                std::ptr::copy(src.cast::<u8>(), dest.cast::<u8>(), copy_len);
             }
             *dest.add(copy_len) = 0;
         }
@@ -4999,12 +5031,10 @@ pub static mut optopt: c_int = b'?' as c_int;
 // ==========================================================================
 // sys_* error/signal tables (7 symbols)
 // ==========================================================================
-// These are arrays/ints, but we export as opaque statics.
-// Real programs use strerror/strsignal, not these directly.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static mut _sys_nerr: c_int = 134;
+pub static mut _sys_nerr: c_int = 135;
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static mut sys_nerr: c_int = 134;
+pub static mut sys_nerr: c_int = 135;
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut h_nerr: c_int = 5;
 
@@ -5050,11 +5080,151 @@ pub static mut sys_sigabbrev: [*const c_char; 65] = {
     table
 };
 
-// These are actually arrays, but export as statics the linker can find
+const fn build_sys_errlist() -> [*const c_char; 135] {
+    [
+        c"Success".as_ptr(),
+        c"Operation not permitted".as_ptr(),
+        c"No such file or directory".as_ptr(),
+        c"No such process".as_ptr(),
+        c"Interrupted system call".as_ptr(),
+        c"Input/output error".as_ptr(),
+        c"No such device or address".as_ptr(),
+        c"Argument list too long".as_ptr(),
+        c"Exec format error".as_ptr(),
+        c"Bad file descriptor".as_ptr(),
+        c"No child processes".as_ptr(),
+        c"Resource temporarily unavailable".as_ptr(),
+        c"Cannot allocate memory".as_ptr(),
+        c"Permission denied".as_ptr(),
+        c"Bad address".as_ptr(),
+        c"Block device required".as_ptr(),
+        c"Device or resource busy".as_ptr(),
+        c"File exists".as_ptr(),
+        c"Invalid cross-device link".as_ptr(),
+        c"No such device".as_ptr(),
+        c"Not a directory".as_ptr(),
+        c"Is a directory".as_ptr(),
+        c"Invalid argument".as_ptr(),
+        c"Too many open files in system".as_ptr(),
+        c"Too many open files".as_ptr(),
+        c"Inappropriate ioctl for device".as_ptr(),
+        c"Text file busy".as_ptr(),
+        c"File too large".as_ptr(),
+        c"No space left on device".as_ptr(),
+        c"Illegal seek".as_ptr(),
+        c"Read-only file system".as_ptr(),
+        c"Too many links".as_ptr(),
+        c"Broken pipe".as_ptr(),
+        c"Numerical argument out of domain".as_ptr(),
+        c"Numerical result out of range".as_ptr(),
+        c"Resource deadlock avoided".as_ptr(),
+        c"File name too long".as_ptr(),
+        c"No locks available".as_ptr(),
+        c"Function not implemented".as_ptr(),
+        c"Directory not empty".as_ptr(),
+        c"Too many levels of symbolic links".as_ptr(),
+        std::ptr::null(),
+        c"No message of desired type".as_ptr(),
+        c"Identifier removed".as_ptr(),
+        c"Channel number out of range".as_ptr(),
+        c"Level 2 not synchronized".as_ptr(),
+        c"Level 3 halted".as_ptr(),
+        c"Level 3 reset".as_ptr(),
+        c"Link number out of range".as_ptr(),
+        c"Protocol driver not attached".as_ptr(),
+        c"No CSI structure available".as_ptr(),
+        c"Level 2 halted".as_ptr(),
+        c"Invalid exchange".as_ptr(),
+        c"Invalid request descriptor".as_ptr(),
+        c"Exchange full".as_ptr(),
+        c"No anode".as_ptr(),
+        c"Invalid request code".as_ptr(),
+        c"Invalid slot".as_ptr(),
+        std::ptr::null(),
+        c"Bad font file format".as_ptr(),
+        c"Device not a stream".as_ptr(),
+        c"No data available".as_ptr(),
+        c"Timer expired".as_ptr(),
+        c"Out of streams resources".as_ptr(),
+        c"Machine is not on the network".as_ptr(),
+        c"Package not installed".as_ptr(),
+        c"Object is remote".as_ptr(),
+        c"Link has been severed".as_ptr(),
+        c"Advertise error".as_ptr(),
+        c"Srmount error".as_ptr(),
+        c"Communication error on send".as_ptr(),
+        c"Protocol error".as_ptr(),
+        c"Multihop attempted".as_ptr(),
+        c"RFS specific error".as_ptr(),
+        c"Bad message".as_ptr(),
+        c"Value too large for defined data type".as_ptr(),
+        c"Name not unique on network".as_ptr(),
+        c"File descriptor in bad state".as_ptr(),
+        c"Remote address changed".as_ptr(),
+        c"Can not access a needed shared library".as_ptr(),
+        c"Accessing a corrupted shared library".as_ptr(),
+        c".lib section in a.out corrupted".as_ptr(),
+        c"Attempting to link in too many shared libraries".as_ptr(),
+        c"Cannot exec a shared library directly".as_ptr(),
+        c"Invalid or incomplete multibyte or wide character".as_ptr(),
+        c"Interrupted system call should be restarted".as_ptr(),
+        c"Streams pipe error".as_ptr(),
+        c"Too many users".as_ptr(),
+        c"Socket operation on non-socket".as_ptr(),
+        c"Destination address required".as_ptr(),
+        c"Message too long".as_ptr(),
+        c"Protocol wrong type for socket".as_ptr(),
+        c"Protocol not available".as_ptr(),
+        c"Protocol not supported".as_ptr(),
+        c"Socket type not supported".as_ptr(),
+        c"Operation not supported".as_ptr(),
+        c"Protocol family not supported".as_ptr(),
+        c"Address family not supported by protocol".as_ptr(),
+        c"Address already in use".as_ptr(),
+        c"Cannot assign requested address".as_ptr(),
+        c"Network is down".as_ptr(),
+        c"Network is unreachable".as_ptr(),
+        c"Network dropped connection on reset".as_ptr(),
+        c"Software caused connection abort".as_ptr(),
+        c"Connection reset by peer".as_ptr(),
+        c"No buffer space available".as_ptr(),
+        c"Transport endpoint is already connected".as_ptr(),
+        c"Transport endpoint is not connected".as_ptr(),
+        c"Cannot send after transport endpoint shutdown".as_ptr(),
+        c"Too many references: cannot splice".as_ptr(),
+        c"Connection timed out".as_ptr(),
+        c"Connection refused".as_ptr(),
+        c"Host is down".as_ptr(),
+        c"No route to host".as_ptr(),
+        c"Operation already in progress".as_ptr(),
+        c"Operation now in progress".as_ptr(),
+        c"Stale file handle".as_ptr(),
+        c"Structure needs cleaning".as_ptr(),
+        c"Not a XENIX named type file".as_ptr(),
+        c"No XENIX semaphores available".as_ptr(),
+        c"Is a named type file".as_ptr(),
+        c"Remote I/O error".as_ptr(),
+        c"Disk quota exceeded".as_ptr(),
+        c"No medium found".as_ptr(),
+        c"Wrong medium type".as_ptr(),
+        c"Operation canceled".as_ptr(),
+        c"Required key not available".as_ptr(),
+        c"Key has expired".as_ptr(),
+        c"Key has been revoked".as_ptr(),
+        c"Key was rejected by service".as_ptr(),
+        c"Owner died".as_ptr(),
+        c"State not recoverable".as_ptr(),
+        c"Operation not possible due to RF-kill".as_ptr(),
+        c"Memory page has hardware error".as_ptr(),
+        std::ptr::null(),
+    ]
+}
+
+// Populated glibc-exact error message tables (135 * 8 = 1080 bytes on LP64).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static mut _sys_errlist: *const *const c_char = std::ptr::null();
+pub static mut _sys_errlist: [*const c_char; 135] = build_sys_errlist();
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static mut sys_errlist: *const *const c_char = std::ptr::null();
+pub static mut sys_errlist: [*const c_char; 135] = build_sys_errlist();
 // h_errlist is defined below as a populated array
 
 // ==========================================================================
@@ -5069,39 +5239,19 @@ pub static mut sys_errlist: *const *const c_char = std::ptr::null();
 // and `env -i PATH=/usr/bin cmd` handed it nothing. The deployed library
 // therefore defines the storage once, as `__environ`, and exports the other
 // two names as versioned aliases of the same address (glibc's GLIBC_2.2.5;
-// the node is in version_scripts/fromfp.map). Test binaries keep three Rust
-// statics, whose names are not exported and cannot shadow the host's.
+// the node is in version_scripts/fromfp.map / libc.map). Test binaries keep
+// three Rust statics, whose names are not exported and cannot shadow the host's.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut __environ: *mut *mut c_char = std::ptr::null_mut();
-#[cfg(not(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    not(debug_assertions),
-    not(feature = "standalone")
-)))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64", not(debug_assertions))))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut _environ: *mut *mut c_char = std::ptr::null_mut();
-#[cfg(not(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    not(debug_assertions),
-    not(feature = "standalone")
-)))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64", not(debug_assertions))))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut environ: *mut *mut c_char = std::ptr::null_mut();
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    not(debug_assertions),
-    not(feature = "standalone")
-))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(debug_assertions)))]
 pub use self::{__environ as _environ, __environ as environ};
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    not(debug_assertions),
-    not(feature = "standalone")
-))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(debug_assertions)))]
 core::arch::global_asm!(
     ".symver __environ, environ@@GLIBC_2.2.5",
     ".symver __environ, _environ@@GLIBC_2.2.5",
@@ -5137,14 +5287,28 @@ pub static mut __memalign_hook: *mut c_void = std::ptr::null_mut();
 pub static mut __malloc_initialize_hook: *mut c_void = std::ptr::null_mut();
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut __after_morecore_hook: *mut c_void = std::ptr::null_mut();
+/// glibc `__default_morecore(increment)` (`STT_FUNC`, `@GLIBC_2.2.5`):
+/// calls `sbrk(increment)` and translates `(void *)-1` to `NULL`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static mut __default_morecore: *mut c_void = std::ptr::null_mut();
+pub unsafe extern "C" fn __default_morecore(increment: isize) -> *mut c_void {
+    let result = unsafe { crate::unistd_abi::sbrk(increment) };
+    if result == (-1isize) as *mut c_void {
+        std::ptr::null_mut()
+    } else {
+        result
+    }
+}
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static mut __morecore: *mut c_void = std::ptr::null_mut();
+pub static mut __morecore: *mut c_void =
+    __default_morecore as unsafe extern "C" fn(isize) -> *mut c_void as *const () as *mut c_void;
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut __curbrk: *mut c_void = std::ptr::null_mut();
+#[cfg(target_arch = "aarch64")]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static mut __fpu_control: c_int = 0x037F; // default x87 control word
+pub static mut __fpu_control: u32 = 0;
+#[cfg(not(target_arch = "aarch64"))]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub static mut __fpu_control: u16 = 0x037F; // default x87 fpu_control_t (2 bytes)
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub static mut mallwatch: *mut c_void = std::ptr::null_mut();
 
@@ -5263,17 +5427,30 @@ pub unsafe extern "C" fn _toupper(c: c_int) -> c_int {
     }
     unsafe { *crate::ctype_abi::toupper_table_ptr().offset(c as isize) }
 }
-// __x86_get_cpuid_feature_leaf: native cpuid instruction
+/// glibc `<bits/platform/x86.h>` `struct cpuid_feature` (32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CpuidFeature {
+    pub cpuid_array: [u32; 4],
+    pub active_array: [u32; 4],
+}
+
+static ZERO_CPUID_FEATURE: CpuidFeature = CpuidFeature {
+    cpuid_array: [0; 4],
+    active_array: [0; 4],
+};
+
 #[cfg(target_arch = "x86_64")]
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __x86_get_cpuid_feature_leaf(leaf: c_uint, info: *mut c_void) -> c_int {
-    if info.is_null() {
-        return 0;
-    }
-    let out = info.cast::<[c_uint; 4]>();
+static X86_CPUID_FEATURE_LEAVES: std::sync::OnceLock<[CpuidFeature; 10]> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn x86_cpuid_raw(leaf: u32, subleaf: u32) -> [u32; 4] {
     let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
+    // SAFETY: baseline x86-64 guarantees CPUID support; rbx is preserved
+    // manually because LLVM reserves it.
     unsafe {
-        // rbx is reserved by LLVM — save/restore manually
         core::arch::asm!(
             "push rbx",
             "cpuid",
@@ -5281,18 +5458,132 @@ pub unsafe extern "C" fn __x86_get_cpuid_feature_leaf(leaf: c_uint, info: *mut c
             "pop rbx",
             inout("eax") leaf => eax,
             ebx_out = lateout(reg) ebx,
-            inout("ecx") 0u32 => ecx,
+            inout("ecx") subleaf => ecx,
             lateout("edx") edx,
         );
-        (*out) = [eax, ebx, ecx, edx];
     }
-    1
+    [eax, ebx, ecx, edx]
+}
+
+#[cfg(target_arch = "x86_64")]
+fn init_x86_cpuid_feature_leaves() -> [CpuidFeature; 10] {
+    let mut leaves = [ZERO_CPUID_FEATURE; 10];
+    let max_basic = x86_cpuid_raw(0, 0)[0];
+    let max_ext = x86_cpuid_raw(0x8000_0000, 0)[0];
+
+    if max_basic >= 1 {
+        leaves[0].cpuid_array = x86_cpuid_raw(1, 0);
+    }
+    if max_basic >= 7 {
+        leaves[1].cpuid_array = x86_cpuid_raw(7, 0);
+        if leaves[1].cpuid_array[0] >= 1 {
+            leaves[6].cpuid_array = x86_cpuid_raw(7, 1);
+        }
+    }
+    if max_ext >= 0x8000_0001 {
+        leaves[2].cpuid_array = x86_cpuid_raw(0x8000_0001, 0);
+    }
+    if max_basic >= 0x0d {
+        leaves[3].cpuid_array = x86_cpuid_raw(0x0d, 1);
+    }
+    if max_ext >= 0x8000_0007 {
+        leaves[4].cpuid_array = x86_cpuid_raw(0x8000_0007, 0);
+    }
+    if max_ext >= 0x8000_0008 {
+        leaves[5].cpuid_array = x86_cpuid_raw(0x8000_0008, 0);
+    }
+    if max_basic >= 0x19 {
+        leaves[7].cpuid_array = x86_cpuid_raw(0x19, 0);
+    }
+    if max_basic >= 0x14 {
+        leaves[8].cpuid_array = x86_cpuid_raw(0x14, 0);
+    }
+    if max_basic >= 0x24 {
+        leaves[9].cpuid_array = x86_cpuid_raw(0x24, 0);
+    }
+
+    // Use `std::arch::is_x86_feature_detected!` (allowlisted in
+    // `scripts/check_baseline_isa.sh`) to observe OSXSAVE/XCR0 state without
+    // emitting an inline `xgetbv` instruction in baseline x86-64 code.
+    let avx_usable = std::arch::is_x86_feature_detected!("avx");
+    let avx512_usable = avx_usable && std::arch::is_x86_feature_detected!("avx512f");
+    let osxsave = (leaves[0].cpuid_array[2] & (1 << 27)) != 0;
+
+    // CPUID_INDEX_1 (leaf 1, subleaf 0)
+    let ecx1_mask = 0x4ed8_2203u32 | if avx_usable { 0x3000_1000u32 } else { 0 };
+    leaves[0].active_array[2] = leaves[0].cpuid_array[2] & ecx1_mask;
+    leaves[0].active_array[3] = leaves[0].cpuid_array[3] & 0x1788_8110u32;
+
+    // CPUID_INDEX_7 (leaf 7, subleaf 0)
+    let ebx7_mask = 0x218c_0b19u32
+        | if avx_usable { 1 << 5 } else { 0 }
+        | if avx512_usable { 0xdc23_0000u32 } else { 0 };
+    leaves[1].active_array[1] = leaves[1].cpuid_array[1] & ebx7_mask;
+
+    let ospke = (leaves[1].cpuid_array[2] & (1 << 4)) != 0;
+    let ecx7_mask = 0x3a40_0131u32
+        | if ospke { 1 << 3 } else { 0 }
+        | if avx_usable { (1 << 9) | (1 << 10) } else { 0 }
+        | if avx512_usable { 0x5842u32 } else { 0 };
+    leaves[1].active_array[2] = leaves[1].cpuid_array[2] & ecx7_mask;
+
+    let edx7_mask = ((1 << 4) | (1 << 14) | (1 << 16) | (1 << 18))
+        | if avx512_usable {
+            (1 << 2) | (1 << 3) | (1 << 8) | (1 << 23)
+        } else {
+            0
+        };
+    leaves[1].active_array[3] = leaves[1].cpuid_array[3] & edx7_mask;
+
+    // CPUID_INDEX_80000001
+    let ecx_ext_mask = 0x0020_0161u32 | if avx_usable { (1 << 11) | (1 << 16) } else { 0 };
+    leaves[2].active_array[2] = leaves[2].cpuid_array[2] & ecx_ext_mask;
+    leaves[2].active_array[3] = leaves[2].cpuid_array[3] & (1 << 27);
+
+    // CPUID_INDEX_D_ECX_1
+    if osxsave {
+        leaves[3].active_array[0] = leaves[3].cpuid_array[0] & 0x7;
+    }
+
+    // CPUID_INDEX_80000008
+    leaves[5].active_array[1] = leaves[5].cpuid_array[1] & (1 << 9);
+
+    // CPUID_INDEX_7_ECX_1
+    let eax7_1_mask = ((1 << 3) | (1 << 7) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 22))
+        | if avx_usable { (1 << 4) | (1 << 23) } else { 0 }
+        | if avx512_usable { 1 << 5 } else { 0 };
+    leaves[6].active_array[0] = leaves[6].cpuid_array[0] & eax7_1_mask;
+    let edx7_1_mask = (1 << 14) | if avx_usable { (1 << 4) | (1 << 5) } else { 0 };
+    leaves[6].active_array[3] = leaves[6].cpuid_array[3] & edx7_1_mask;
+
+    // CPUID_INDEX_19 (Key Locker)
+    if (leaves[1].cpuid_array[2] & (1 << 23)) != 0 {
+        leaves[7].active_array[1] = leaves[7].cpuid_array[1] & ((1 << 0) | (1 << 2));
+    }
+
+    // CPUID_INDEX_14_ECX_0 (PTWRITE)
+    leaves[8].active_array[1] = leaves[8].cpuid_array[1] & (1 << 4);
+
+    leaves
+}
+
+/// glibc `<sys/platform/x86.h>` `__x86_get_cpuid_feature_leaf(index)`:
+/// takes `CPUID_INDEX_*` (`0..=9`) and returns a pointer to the 32-byte
+/// `struct cpuid_feature` (or a static zeroed struct when `index > 9`).
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn __x86_get_cpuid_feature_leaf(index: c_uint) -> *const CpuidFeature {
+    let leaves = X86_CPUID_FEATURE_LEAVES.get_or_init(init_x86_cpuid_feature_leaves);
+    match leaves.get(index as usize) {
+        Some(entry) => std::ptr::from_ref(entry),
+        None => std::ptr::from_ref(&ZERO_CPUID_FEATURE),
+    }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn __x86_get_cpuid_feature_leaf(_leaf: c_uint, _info: *mut c_void) -> c_int {
-    0
+pub unsafe extern "C" fn __x86_get_cpuid_feature_leaf(_index: c_uint) -> *const CpuidFeature {
+    std::ptr::from_ref(&ZERO_CPUID_FEATURE)
 }
 // __fentry__: GCC -pg function entry hook — no-op stub
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -10026,9 +10317,9 @@ pub unsafe extern "C" fn __strtof128_nan(
 // NPTL internals (thread debugging interface)
 // ---------------------------------------------------------------------------
 
-/// `__nptl_version` — NPTL version string.
+/// `__nptl_version` — NPTL version string (5 bytes matching glibc 2.43).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static __nptl_version: [u8; 6] = *b"2.39\0\0";
+pub static __nptl_version: [u8; 5] = *b"2.43\0";
 
 /// `__nptl_nthreads` — number of active threads.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -12354,11 +12645,10 @@ pub unsafe extern "C" fn __libc_fatal(message: *const c_char) -> ! {
 #[thread_local]
 pub static mut __libc_dlerror_result: *mut c_void = std::ptr::null_mut();
 
-/// `_itoa_lower_digits` — 17-byte (16 hex chars + NUL) lookup table
-/// for the lower-case digit set used by glibc's internal `_itoa`
-/// integer formatter.
+/// `_itoa_lower_digits` — 36-byte base-36 lower-case digit lookup table
+/// matching glibc `stdio-common/_itoa.c` (`st_size = 36`).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub static _itoa_lower_digits: [c_char; 17] = [
+pub static _itoa_lower_digits: [c_char; 36] = [
     b'0' as c_char,
     b'1' as c_char,
     b'2' as c_char,
@@ -12375,7 +12665,26 @@ pub static _itoa_lower_digits: [c_char; 17] = [
     b'd' as c_char,
     b'e' as c_char,
     b'f' as c_char,
-    0,
+    b'g' as c_char,
+    b'h' as c_char,
+    b'i' as c_char,
+    b'j' as c_char,
+    b'k' as c_char,
+    b'l' as c_char,
+    b'm' as c_char,
+    b'n' as c_char,
+    b'o' as c_char,
+    b'p' as c_char,
+    b'q' as c_char,
+    b'r' as c_char,
+    b's' as c_char,
+    b't' as c_char,
+    b'u' as c_char,
+    b'v' as c_char,
+    b'w' as c_char,
+    b'x' as c_char,
+    b'y' as c_char,
+    b'z' as c_char,
 ];
 
 /// `__libc_fcntl64(fd, cmd, arg) -> int` — GLIBC_PRIVATE 64-bit

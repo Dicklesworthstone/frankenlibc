@@ -3,7 +3,9 @@
 //! Lookups, enumeration cursors, borrowed answers, and h_errno must remain in
 //! the same owned runtime as ordinary ABI callers and configured NSS sources.
 
-use crate::{inet_abi as inet, resolv_abi as resolv, unistd_abi as unistd};
+use crate::{
+    glibc_internal_abi as internal, inet_abi as inet, resolv_abi as resolv, unistd_abi as unistd,
+};
 
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     // Files-backed NSS plugins pass FILE objects and saved byte offsets to
@@ -74,6 +76,21 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "getrpcent" => unistd::getrpcent as *const (),
         "getrpcent_r" => unistd::getrpcent_r as *const (),
         "endrpcent" => unistd::endrpcent as *const (),
+        "__libc_sa_len" => internal::__libc_sa_len as *const (),
+        "__nss_configure_lookup" => internal::__nss_configure_lookup as *const (),
+        "__nss_hostname_digits_dots" => internal::__nss_hostname_digits_dots as *const (),
+        "__res_randomid" => internal::__res_randomid as *const (),
+        "innetgr" => internal::innetgr as *const (),
+        "setnetgrent" => unistd::setnetgrent as *const (),
+        "getnetgrent" => unistd::getnetgrent as *const (),
+        "getnetgrent_r" => unistd::getnetgrent_r as *const (),
+        "endnetgrent" => unistd::endnetgrent as *const (),
+        "setaliasent" => internal::setaliasent as *const (),
+        "getaliasent" => unistd::getaliasent as *const (),
+        "getaliasent_r" => unistd::getaliasent_r as *const (),
+        "getaliasbyname" => unistd::getaliasbyname as *const (),
+        "getaliasbyname_r" => unistd::getaliasbyname_r as *const (),
+        "endaliasent" => unistd::endaliasent as *const (),
         _ => return None,
     };
     Some(function as usize as u64)

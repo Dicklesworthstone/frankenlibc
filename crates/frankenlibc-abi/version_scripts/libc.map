@@ -4718,6 +4718,45 @@ GLIBC_2.2.5 {
     ynf64x;
     ynl;
 
+    /* libresolv + libm _Float128 PUBLIC_DEFAULT exports */
+    __fp_nquery;
+    __fp_query;
+    __fp_resstat;
+    __fpclassifyf128;
+    __hostalias;
+    __isinff128;
+    __loc_aton;
+    __loc_ntoa;
+    __p_cdname;
+    __p_cdnname;
+    __p_class;
+    __p_class_syms;
+    __p_fqname;
+    __p_fqnname;
+    __p_option;
+    __p_query;
+    __p_rcode;
+    __p_time;
+    __p_type;
+    __p_type_syms;
+    __putlong;
+    __putshort;
+    __res_close;
+    __res_hostalias;
+    __res_isourserver;
+    __res_nameinquery;
+    __res_queriesmatch;
+    __signbitf128;
+    __sym_ntop;
+    __sym_ntos;
+    __sym_ston;
+    _getlong;
+    _getshort;
+    _res_opcodes;
+    inet_net_ntop;
+    inet_net_pton;
+    inet_neta;
+
   local:
         *;
 };
@@ -4731,6 +4770,12 @@ GLIBC_2.11 {
     global:
         __longjmp_chk;
 } GLIBC_2.3;
+
+/* Explicit .symver directives in fromfp_abi.rs own these nodes. */
+GLIBC_2.25 {} GLIBC_2.11;
+GLIBC_2.26 {} GLIBC_2.25;
+GLIBC_2.27 {} GLIBC_2.26;
+GLIBC_2.43 {} GLIBC_2.27;
 
 GCC_3.0 {
     global:

@@ -8,9 +8,7 @@
 use std::ffi::{c_char, c_int, c_void};
 
 use frankenlibc_core::dlfcn as dlfcn_core;
-#[cfg(feature = "standalone")]
 use frankenlibc_core::elf::{Elf64Header, Elf64ProgramHeader, ElfType, ProgramType};
-#[cfg(feature = "standalone")]
 use frankenlibc_core::proc_maps::MapsEntry;
 use frankenlibc_membrane::runtime_math::{ApiFamily, MembraneAction};
 
@@ -366,10 +364,16 @@ fn resolve_exported_symbol(symbol: &[u8]) -> *mut c_void {
 }
 
 /// Standalone public lookups share the native import provider/version map.
-/// A known name with an unsupported version must not reach the older generic
-/// builtin allowlist. Public loader entrypoints still use their public wrappers.
+/// Non-libc process objects (`-rdynamic` main executable and startup DSOs)
+/// preempt runtime exports for non-`GLIBC_*` lookups, matching ELF global
+/// scope order and `dlfcn_binding::select`.
 #[cfg(feature = "standalone")]
 fn resolve_standalone_export(symbol: &[u8], version: Option<&[u8]>) -> Option<*mut c_void> {
+    if version.is_none_or(|v| !v.starts_with(b"GLIBC_"))
+        && let Some(address) = standalone_process_lookup_non_libc_symbol_versioned(symbol, version)
+    {
+        return Some(address);
+    }
     let name = std::str::from_utf8(symbol).ok()?;
     let version_name = version.map(std::str::from_utf8).transpose().ok()?;
     // Keep public standalone `dlsym` and `dlvsym` aligned on the exported
@@ -394,11 +398,103 @@ fn resolve_standalone_export(symbol: &[u8], version: Option<&[u8]>) -> Option<*m
             return Some(address);
         }
     }
-    if version.is_none_or(|v| !v.starts_with(b"GLIBC_")) {
-        standalone_process_lookup_non_libc_symbol_versioned(symbol, version)
-    } else {
-        None
+    None
+}
+
+#[cfg(not(feature = "standalone"))]
+fn address_in_self_or_host_runtime(addr: *mut c_void) -> bool {
+    if addr.is_null() {
+        return false;
     }
+    let Some(host_dladdr_addr) = crate::host_resolve::host_dladdr_cached().or_else(|| {
+        crate::host_resolve::bootstrap_host_symbols();
+        crate::host_resolve::host_dladdr_cached()
+    }) else {
+        return false;
+    };
+    type DladdrFn = unsafe extern "C" fn(*const c_void, *mut libc::Dl_info) -> c_int;
+    // SAFETY: `host_dladdr_addr` is host glibc's `dladdr`.
+    let host_dladdr: DladdrFn = unsafe { core::mem::transmute(host_dladdr_addr) };
+    static SELF_FBASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut self_fbase = SELF_FBASE.load(std::sync::atomic::Ordering::Acquire);
+    if self_fbase == 0 {
+        let mut self_info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        let probe = address_in_self_or_host_runtime as *const () as *const c_void;
+        if unsafe { host_dladdr(probe, &mut self_info) } != 0 && !self_info.dli_fbase.is_null() {
+            self_fbase = self_info.dli_fbase as usize;
+            SELF_FBASE.store(self_fbase, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    if unsafe { host_dladdr(addr.cast_const(), &mut info) } == 0 {
+        return false;
+    }
+    if self_fbase != 0 && info.dli_fbase as usize == self_fbase {
+        return true;
+    }
+    if !info.dli_fname.is_null() {
+        // SAFETY: `dladdr` populates `dli_fname` with a NUL-terminated path.
+        let fname = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_bytes();
+        if standalone_is_host_runtime_soname(fname) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reconcile a non-standalone `host_dlvsym` result against FrankenLibC's owned
+/// runtime export table.
+///
+/// Under `LD_PRELOAD`, `fromfp_abi` adds a `DT_VERDEF` table to
+/// `libfrankenlibc_abi.so` while most other exports stay unversioned, so host
+/// `dlvsym(RTLD_DEFAULT, "free_sized", "GLIBC_2.43")` or
+/// `dlvsym(RTLD_DEFAULT, "_IO_fclose", "GLIBC_2.2.5")` skips FrankenLibC and
+/// leaks host `libc.so.6`'s allocator/libio pointer (cross-domain heap/FILE*
+/// corruption). Conversely, without `DT_VERDEF`, host `dlvsym` matches
+/// unversioned FrankenLibC symbols against arbitrary version strings.
+///
+/// When `raw_host_sym` resolved inside FrankenLibC itself or a host runtime
+/// library (`libc.so.6`, `libm.so.6`, `libresolv.so.2`, ...), substitute the
+/// owned FrankenLibC symbol (or `None` when that version is not exported).
+/// User `-rdynamic` main-executable and user-DSO definitions pass through
+/// untouched (`None`).
+#[cfg(not(feature = "standalone"))]
+fn reconcile_interpose_dlvsym(
+    symbol_name: &[u8],
+    version_name: &[u8],
+    raw_host_sym: *mut c_void,
+) -> Option<Option<*mut c_void>> {
+    if is_self_non_glibc_symbol(symbol_name, raw_host_sym) {
+        return Some(None);
+    }
+    if raw_host_sym.is_null() || !address_in_self_or_host_runtime(raw_host_sym) {
+        return None;
+    }
+    if let Some(intro) = introspection_export(symbol_name, version_name) {
+        return Some(intro);
+    }
+    if matches!(
+        symbol_name,
+        b"dlopen"
+            | b"dlsym"
+            | b"dlvsym"
+            | b"dlclose"
+            | b"dlerror"
+            | b"dl_iterate_phdr"
+            | b"dladdr"
+            | b"dlmopen"
+    ) {
+        let sym = if version_supported(version_name) {
+            let p = resolve_exported_symbol(symbol_name);
+            (!p.is_null()).then_some(p)
+        } else {
+            None
+        };
+        return Some(sym);
+    }
+    let name = std::str::from_utf8(symbol_name).ok()?;
+    let version = std::str::from_utf8(version_name).ok()?;
+    native::runtime_export(name, Some(version)).map(|opt| opt.map(|addr| addr as *mut c_void))
 }
 
 #[cfg(not(feature = "standalone"))]
@@ -611,10 +707,19 @@ unsafe fn resolve_main_program_versioned_symbol(
         }
     }
     #[cfg(not(feature = "standalone"))]
-    if let Some(sym) = unsafe { host_main_program_symbol(symbol, Some(version)) }
-        && !is_self_non_glibc_symbol(symbol_name, sym)
+    if let Some(sym) = unsafe { host_main_program_symbol(symbol, Some(version)) } {
+        if let Some(reconciled) = reconcile_interpose_dlvsym(symbol_name, version_name, sym) {
+            return reconciled;
+        }
+        if !is_self_non_glibc_symbol(symbol_name, sym) {
+            return Some(sym);
+        }
+    } else if let (Ok(name), Ok(ver)) = (
+        std::str::from_utf8(symbol_name),
+        std::str::from_utf8(version_name),
+    ) && let Some(owned) = native::runtime_export(name, Some(ver))
     {
-        return Some(sym);
+        return owned.map(|addr| addr as *mut c_void);
     }
     resolve_native_dso_symbol(main_program_handle(), symbol_name, Some(version_name)).flatten()
 }
@@ -1386,24 +1491,40 @@ pub unsafe extern "C" fn dlvsym(
             };
             let raw_host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }
                 .unwrap_or(std::ptr::null_mut());
-            let host_sym = if is_self_non_glibc_symbol(symbol_name, raw_host_sym) {
-                std::ptr::null_mut()
-            } else {
-                raw_host_sym
-            };
-            let resolved = if !host_sym.is_null() {
-                Some(host_sym)
-            } else if is_rtld_default(handle) {
-                let builtin = if version_supported(version_name) {
-                    resolve_exported_symbol(symbol_name)
-                } else {
+            let resolved = if is_rtld_next(handle) {
+                let sym = if is_self_non_glibc_symbol(symbol_name, raw_host_sym) {
                     std::ptr::null_mut()
-                };
-                if !builtin.is_null() {
-                    Some(builtin)
                 } else {
-                    native::resolve_program_default_symbol(symbol_name, Some(version_name))
-                        .flatten()
+                    raw_host_sym
+                };
+                (!sym.is_null()).then_some(sym)
+            } else if let Some(reconciled) =
+                reconcile_interpose_dlvsym(symbol_name, version_name, raw_host_sym)
+            {
+                reconciled
+            } else if !raw_host_sym.is_null() {
+                Some(raw_host_sym)
+            } else if is_rtld_default(handle) {
+                if let Some(intro) = introspection_export(symbol_name, version_name) {
+                    intro
+                } else if let (Ok(name), Ok(ver)) = (
+                    std::str::from_utf8(symbol_name),
+                    std::str::from_utf8(version_name),
+                ) && let Some(owned) = native::runtime_export(name, Some(ver))
+                {
+                    owned.map(|addr| addr as *mut c_void)
+                } else {
+                    let builtin = if version_supported(version_name) {
+                        resolve_exported_symbol(symbol_name)
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    if !builtin.is_null() {
+                        Some(builtin)
+                    } else {
+                        native::resolve_program_default_symbol(symbol_name, Some(version_name))
+                            .flatten()
+                    }
                 }
             } else {
                 None
@@ -1486,24 +1607,40 @@ pub unsafe extern "C" fn dlvsym(
             };
             let raw_host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }
                 .unwrap_or(std::ptr::null_mut());
-            let host_sym = if is_self_non_glibc_symbol(symbol_name, raw_host_sym) {
-                std::ptr::null_mut()
-            } else {
-                raw_host_sym
-            };
-            if !host_sym.is_null() {
-                Some(host_sym)
-            } else if is_rtld_default(handle) {
-                let builtin = if version_supported(version_name) {
-                    resolve_exported_symbol(symbol_name)
-                } else {
+            if is_rtld_next(handle) {
+                let sym = if is_self_non_glibc_symbol(symbol_name, raw_host_sym) {
                     std::ptr::null_mut()
-                };
-                if !builtin.is_null() {
-                    Some(builtin)
                 } else {
-                    native::resolve_program_default_symbol(symbol_name, Some(version_name))
-                        .flatten()
+                    raw_host_sym
+                };
+                (!sym.is_null()).then_some(sym)
+            } else if let Some(reconciled) =
+                reconcile_interpose_dlvsym(symbol_name, version_name, raw_host_sym)
+            {
+                reconciled
+            } else if !raw_host_sym.is_null() {
+                Some(raw_host_sym)
+            } else if is_rtld_default(handle) {
+                if let Some(intro) = introspection_export(symbol_name, version_name) {
+                    intro
+                } else if let (Ok(name), Ok(ver)) = (
+                    std::str::from_utf8(symbol_name),
+                    std::str::from_utf8(version_name),
+                ) && let Some(owned) = native::runtime_export(name, Some(ver))
+                {
+                    owned.map(|addr| addr as *mut c_void)
+                } else {
+                    let builtin = if version_supported(version_name) {
+                        resolve_exported_symbol(symbol_name)
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    if !builtin.is_null() {
+                        Some(builtin)
+                    } else {
+                        native::resolve_program_default_symbol(symbol_name, Some(version_name))
+                            .flatten()
+                    }
                 }
             } else {
                 None
@@ -1544,10 +1681,15 @@ pub unsafe extern "C" fn dlvsym(
     if !is_native_handle(handle) {
         #[cfg(not(feature = "standalone"))]
         {
-            // Handle is from host dlopen — delegate to host dlvsym.
+            // Handle is from host dlopen — delegate to host dlvsym, but keep
+            // host runtime symbols (allocator/libio/etc.) owned by FrankenLibC.
             let raw_sym =
                 unsafe { host_dlvsym(handle, symbol, version) }.unwrap_or(std::ptr::null_mut());
-            let sym = if is_self_non_glibc_symbol(symbol_name, raw_sym) {
+            let sym = if let Some(reconciled) =
+                reconcile_interpose_dlvsym(symbol_name, version_name, raw_sym)
+            {
+                reconciled.unwrap_or(std::ptr::null_mut())
+            } else if is_self_non_glibc_symbol(symbol_name, raw_sym) {
                 std::ptr::null_mut()
             } else {
                 raw_sym
@@ -1843,12 +1985,9 @@ pub unsafe extern "C-unwind" fn dl_iterate_phdr(
     }
 }
 
-#[cfg(feature = "standalone")]
 const STANDALONE_DL_ITERATE_MAX_OBJECTS: usize = 256;
-#[cfg(feature = "standalone")]
 const STANDALONE_DL_ITERATE_MAX_PHDRS: usize = 4096;
 
-#[cfg(feature = "standalone")]
 fn parse_maps_dev(dev: &str) -> Option<(u32, u32)> {
     let (maj, min) = dev.split_once(':')?;
     Some((
@@ -1857,14 +1996,12 @@ fn parse_maps_dev(dev: &str) -> Option<(u32, u32)> {
     ))
 }
 
-#[cfg(feature = "standalone")]
 fn linux_dev_major_minor(dev: u64) -> (u32, u32) {
     let major = (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32;
     let minor = ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32;
     (major, minor)
 }
 
-#[cfg(feature = "standalone")]
 pub(crate) struct StandalonePhdrObject {
     pub(crate) base: usize,
     pub(crate) source_table: usize,
@@ -1983,7 +2120,6 @@ pub(crate) unsafe fn standalone_find_object(
     false
 }
 
-#[cfg(feature = "standalone")]
 pub(crate) fn standalone_phdr_objects() -> Vec<StandalonePhdrObject> {
     let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
         return Vec::new();
@@ -2054,7 +2190,6 @@ pub(crate) fn standalone_phdr_objects() -> Vec<StandalonePhdrObject> {
     objects
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_main_phdr_object(
     entries: &[MapsEntry<'_>],
     table: usize,
@@ -2106,7 +2241,6 @@ fn standalone_main_phdr_object(
     })
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_mapped_phdr_object(
     origin: &MapsEntry<'_>,
     entries: &[MapsEntry<'_>],
@@ -2197,7 +2331,6 @@ fn standalone_mapped_phdr_object(
     None
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_load_base(
     header: &Elf64Header,
     phdrs: &[Elf64ProgramHeader],
@@ -2233,7 +2366,6 @@ fn standalone_load_base(
     None
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_loads_match_mappings(
     base: usize,
     phdrs: &[Elf64ProgramHeader],
@@ -2293,7 +2425,6 @@ fn standalone_loads_match_mappings(
     valid && table_is_loaded
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_mapped_range(
     entries: &[MapsEntry<'_>],
     origin: Option<&MapsEntry<'_>>,
@@ -2335,7 +2466,6 @@ fn standalone_mapped_range(
     true
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_copy_mapped(
     entries: &[MapsEntry<'_>],
     origin: &MapsEntry<'_>,
@@ -2367,7 +2497,6 @@ fn standalone_copy_mapped(
     .ok()
 }
 
-#[cfg(feature = "standalone")]
 fn libc_phdr_from_clean_room_header(phdr: &Elf64ProgramHeader) -> libc::Elf64_Phdr {
     libc::Elf64_Phdr {
         p_type: program_type_to_raw(phdr.p_type),
@@ -2381,7 +2510,6 @@ fn libc_phdr_from_clean_room_header(phdr: &Elf64ProgramHeader) -> libc::Elf64_Ph
     }
 }
 
-#[cfg(feature = "standalone")]
 fn program_type_to_raw(program_type: ProgramType) -> u32 {
     match program_type {
         ProgramType::Null => 0,
@@ -2783,8 +2911,8 @@ fn standalone_lookup_in_startup_handle(
                     StartupLookupNode::Object(idx) => idx,
                 };
                 let obj = &objects[idx];
-                if let Some((ptr, _)) =
-                    standalone_object_lookup_symbol_versioned(obj, symbol, version, false)
+                if let Some((ptr, _, _)) =
+                    standalone_object_lookup_symbol_versioned(obj, symbol, version, false, true)
                 {
                     hit = Some(ptr);
                     break;
@@ -2856,7 +2984,6 @@ fn intern_standalone_dladdr_name(bytes: &[u8]) -> *const c_char {
     ptr
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_object_contains_exec_range(
     obj: &StandalonePhdrObject,
     addr: usize,
@@ -2886,7 +3013,6 @@ fn standalone_object_contains_exec_range(
     })
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_object_contains_range(obj: &StandalonePhdrObject, addr: usize, len: usize) -> bool {
     let Some(end) = addr.checked_add(len) else {
         return false;
@@ -2911,7 +3037,6 @@ fn standalone_object_contains_range(obj: &StandalonePhdrObject, addr: usize, len
     })
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_read_object_bytes(
     obj: &StandalonePhdrObject,
     addr: usize,
@@ -2932,7 +3057,6 @@ fn standalone_read_object_bytes(
     .ok()
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_resolve_dyn_ptr(obj: &StandalonePhdrObject, raw: u64) -> Option<usize> {
     let val = usize::try_from(raw).ok()?;
     if val == 0 {
@@ -2945,7 +3069,6 @@ fn standalone_resolve_dyn_ptr(obj: &StandalonePhdrObject, raw: u64) -> Option<us
     standalone_object_contains_range(obj, rebased, 1).then_some(rebased)
 }
 
-#[cfg(feature = "standalone")]
 struct StandaloneDynSymInfo {
     symtab: usize,
     strtab: usize,
@@ -2954,18 +3077,20 @@ struct StandaloneDynSymInfo {
     dt_gnu_hash: Option<usize>,
     dt_soname: Option<usize>,
     dt_needed: Vec<usize>,
+    dt_debug: Option<usize>,
+    #[cfg_attr(not(feature = "standalone"), allow(dead_code))]
     dt_rpath: Option<usize>,
+    #[cfg_attr(not(feature = "standalone"), allow(dead_code))]
     dt_runpath: Option<usize>,
+    #[cfg_attr(not(feature = "standalone"), allow(dead_code))]
     dt_flags_1: u64,
     dt_versym: Option<usize>,
     dt_verdef: Option<usize>,
     dt_verdefnum: usize,
 }
 
-#[cfg(feature = "standalone")]
 const STANDALONE_MAX_DYNSYMS: usize = 262_144;
 
-#[cfg(feature = "standalone")]
 fn standalone_object_dynsym_info(obj: &StandalonePhdrObject) -> Option<StandaloneDynSymInfo> {
     const DT_NULL: i64 = 0;
     const DT_NEEDED: i64 = 1;
@@ -2976,6 +3101,7 @@ fn standalone_object_dynsym_info(obj: &StandalonePhdrObject) -> Option<Standalon
     const DT_SYMENT: i64 = 11;
     const DT_SONAME: i64 = 14;
     const DT_RPATH: i64 = 15;
+    const DT_DEBUG: i64 = 21;
     const DT_RUNPATH: i64 = 29;
     const DT_GNU_HASH: i64 = 0x6fff_fef5;
     const DT_VERSYM: i64 = 0x6fff_fff0;
@@ -3000,6 +3126,7 @@ fn standalone_object_dynsym_info(obj: &StandalonePhdrObject) -> Option<Standalon
     let mut dt_gnu_hash = 0u64;
     let mut dt_soname: Option<usize> = None;
     let mut dt_needed: Vec<usize> = Vec::new();
+    let mut dt_debug: Option<usize> = None;
     let mut dt_rpath: Option<usize> = None;
     let mut dt_runpath: Option<usize> = None;
     let mut dt_flags_1 = 0u64;
@@ -3028,6 +3155,13 @@ fn standalone_object_dynsym_info(obj: &StandalonePhdrObject) -> Option<Standalon
             DT_SYMENT => dt_syment = usize::try_from(val).ok()?,
             DT_SONAME => dt_soname = usize::try_from(val).ok(),
             DT_RPATH => dt_rpath = usize::try_from(val).ok(),
+            DT_DEBUG => {
+                if let Ok(addr) = usize::try_from(val)
+                    && addr != 0
+                {
+                    dt_debug = Some(addr);
+                }
+            }
             DT_RUNPATH => dt_runpath = usize::try_from(val).ok(),
             DT_FLAGS_1 => dt_flags_1 = val,
             DT_HASH => dt_hash = val,
@@ -3055,6 +3189,7 @@ fn standalone_object_dynsym_info(obj: &StandalonePhdrObject) -> Option<Standalon
         dt_gnu_hash: standalone_resolve_dyn_ptr(obj, dt_gnu_hash),
         dt_soname,
         dt_needed,
+        dt_debug,
         dt_rpath,
         dt_runpath,
         dt_flags_1,
@@ -3064,7 +3199,6 @@ fn standalone_object_dynsym_info(obj: &StandalonePhdrObject) -> Option<Standalon
     })
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_read_strtab_cstr(
     obj: &StandalonePhdrObject,
     info: &StandaloneDynSymInfo,
@@ -3082,7 +3216,6 @@ fn standalone_read_strtab_cstr(
     Some(buf)
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_strtab_matches(
     obj: &StandalonePhdrObject,
     info: &StandaloneDynSymInfo,
@@ -3116,7 +3249,6 @@ fn standalone_strtab_matches(
     }
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_object_verdef_matches(
     obj: &StandalonePhdrObject,
     info: &StandaloneDynSymInfo,
@@ -3167,7 +3299,6 @@ fn standalone_object_verdef_matches(
     false
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_gnu_hash(name: &[u8]) -> u32 {
     let mut h: u32 = 5381;
     for &b in name {
@@ -3176,7 +3307,6 @@ fn standalone_gnu_hash(name: &[u8]) -> u32 {
     h
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_sysv_hash(name: &[u8]) -> u32 {
     let mut h: u32 = 0;
     for &b in name {
@@ -3190,7 +3320,6 @@ fn standalone_sysv_hash(name: &[u8]) -> u32 {
     h
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_object_check_symbol_at(
     obj: &StandalonePhdrObject,
     info: &StandaloneDynSymInfo,
@@ -3198,7 +3327,8 @@ fn standalone_object_check_symbol_at(
     target_name: &[u8],
     target_version: Option<&[u8]>,
     data_only: bool,
-) -> Option<(*mut c_void, u64)> {
+    resolve_ifunc: bool,
+) -> Option<(*mut c_void, u64, bool)> {
     const STT_NOTYPE: u8 = 0;
     const STT_OBJECT: u8 = 1;
     const STT_TLS: u8 = 6;
@@ -3207,6 +3337,7 @@ fn standalone_object_check_symbol_at(
     standalone_read_object_bytes(obj, s_addr, &mut sym_buf)?;
     let st_name = u32::from_le_bytes(sym_buf[0..4].try_into().ok()?) as usize;
     let st_info = sym_buf[4];
+    let st_other = sym_buf[5];
     let st_shndx = u16::from_le_bytes(sym_buf[6..8].try_into().ok()?);
     let st_value = u64::from_le_bytes(sym_buf[8..16].try_into().ok()?);
     let st_size = u64::from_le_bytes(sym_buf[16..24].try_into().ok()?);
@@ -3214,9 +3345,11 @@ fn standalone_object_check_symbol_at(
     const SHN_COMMON: u16 = 0xfff2;
     let bind = st_info >> 4;
     let sym_type = st_info & 0x0f;
+    // Skip local, STV_INTERNAL (1), and STV_HIDDEN (2) definitions.
     if st_shndx == 0
         || st_shndx == SHN_COMMON
         || bind == 0
+        || matches!(st_other & 3, 1 | 2)
         || sym_type == STT_TLS
         || (data_only && !matches!(sym_type, STT_NOTYPE | STT_OBJECT))
         || st_value == 0
@@ -3278,6 +3411,11 @@ fn standalone_object_check_symbol_at(
         if !standalone_object_contains_exec_range(obj, sym_addr, 1) {
             return None;
         }
+        if !resolve_ifunc {
+            // Defer IFUNC execution to `dlfcn_ifunc::execute` after releasing
+            // `registry().lock()`.
+            return Some((sym_addr as *mut c_void, st_size, true));
+        }
         // SAFETY: `sym_addr` is inside an executable (`PF_X`) `PT_LOAD` segment
         // of this live object; invoking the STT_GNU_IFUNC resolver yields the
         // resolved target address.
@@ -3292,18 +3430,18 @@ fn standalone_object_check_symbol_at(
             let resolver: unsafe extern "C" fn(u64) -> *mut c_void = std::mem::transmute(sym_addr);
             resolver(hwcap)
         };
-        return Some((resolved, st_size));
+        return Some((resolved, st_size, false));
     }
-    Some((sym_addr as *mut c_void, st_size))
+    Some((sym_addr as *mut c_void, st_size, false))
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_object_lookup_symbol_versioned(
     obj: &StandalonePhdrObject,
     target_name: &[u8],
     target_version: Option<&[u8]>,
     data_only: bool,
-) -> Option<(*mut c_void, u64)> {
+    resolve_ifunc: bool,
+) -> Option<(*mut c_void, u64, bool)> {
     if target_name.is_empty() || target_name.len() > 4096 {
         return None;
     }
@@ -3340,16 +3478,17 @@ fn standalone_object_lookup_symbol_versioned(
                     }
                     let chain_val = u32::from_le_bytes(word);
                     if (chain_val | 1) == (h | 1)
-                        && let Some(ptr) = standalone_object_check_symbol_at(
+                        && let Some(entry) = standalone_object_check_symbol_at(
                             obj,
                             &info,
                             idx,
                             target_name,
                             target_version,
                             data_only,
+                            resolve_ifunc,
                         )
                     {
-                        return Some(ptr);
+                        return Some(entry);
                     }
                     if chain_val & 1 != 0 {
                         break;
@@ -3385,15 +3524,16 @@ fn standalone_object_lookup_symbol_versioned(
                 let mut idx = u32::from_le_bytes(word) as usize;
                 let mut steps = 0usize;
                 while idx != 0 && idx < nchain && steps < 4096 {
-                    if let Some(ptr) = standalone_object_check_symbol_at(
+                    if let Some(entry) = standalone_object_check_symbol_at(
                         obj,
                         &info,
                         idx,
                         target_name,
                         target_version,
                         data_only,
+                        resolve_ifunc,
                     ) {
-                        return Some(ptr);
+                        return Some(entry);
                     }
                     let c_addr = chains_addr.checked_add(idx.checked_mul(4)?)?;
                     if standalone_read_object_bytes(obj, c_addr, &mut word).is_none() {
@@ -3490,7 +3630,6 @@ pub(crate) fn standalone_runtime_version_supported(version: &[u8]) -> bool {
     }
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_object_soname_matches(obj: &StandalonePhdrObject, needle: &[u8]) -> bool {
     if needle.is_empty() || needle.len() > 255 {
         return false;
@@ -3504,7 +3643,6 @@ fn standalone_object_soname_matches(obj: &StandalonePhdrObject, needle: &[u8]) -
     standalone_strtab_matches(obj, &info, off, needle)
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_is_host_runtime_soname(name: &[u8]) -> bool {
     let trimmed = name.strip_suffix(b"\0").unwrap_or(name);
     let trimmed = trimmed.strip_suffix(b" (deleted)").unwrap_or(trimmed);
@@ -3539,7 +3677,6 @@ fn standalone_is_host_runtime_soname(name: &[u8]) -> bool {
             || base.starts_with(b"ld-")))
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_is_host_runtime_object(obj: &StandalonePhdrObject, self_addr: usize) -> bool {
     // If FrankenLibC itself is deployed directly as `libc.so.6`, never
     // misclassify our own mapped object as foreign host glibc.
@@ -3569,10 +3706,25 @@ fn standalone_is_host_runtime_object(obj: &StandalonePhdrObject, self_addr: usiz
     false
 }
 
-#[cfg(feature = "standalone")]
 fn standalone_object_matches_soname_or_basename(obj: &StandalonePhdrObject, needle: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
     let trimmed = obj.name.strip_suffix(b"\0").unwrap_or(&obj.name);
     let trimmed = trimmed.strip_suffix(b" (deleted)").unwrap_or(trimmed);
+    if needle.contains(&b'/') {
+        if !trimmed.is_empty() && trimmed == needle {
+            return true;
+        }
+        if obj.inode != 0
+            && let Some(obj_dev) = obj.dev
+            && let Ok(meta) = std::fs::metadata(std::ffi::OsStr::from_bytes(needle))
+            && meta.ino() != 0
+            && linux_dev_major_minor(meta.dev()) == obj_dev
+            && meta.ino() == obj.inode
+        {
+            return true;
+        }
+    }
     if !trimmed.is_empty() {
         let base = match trimmed.iter().rposition(|&b| b == b'/') {
             Some(pos) => &trimmed[pos + 1..],
@@ -3642,48 +3794,154 @@ pub(crate) fn standalone_phdr_satisfies_verneed(
     result
 }
 
-#[cfg(feature = "standalone")]
+fn object_dynamic_addr(obj: &StandalonePhdrObject) -> usize {
+    obj.phdrs
+        .iter()
+        .find(|p| p.p_type == libc::PT_DYNAMIC)
+        .and_then(|p| obj.base.checked_add(p.p_vaddr as usize))
+        .unwrap_or(0)
+}
+
 fn standalone_load_order(objects: &[StandalonePhdrObject], self_idx: Option<usize>) -> Vec<usize> {
-    // On Linux top-down `mmap`, `/proc/self/maps` lists shared libraries in
-    // ascending virtual-address order — the reverse of ELF load order. Place
-    // the main executable first, non-self startup DSOs in descending VA order,
-    // then `self_idx` in the canonical libc slot, and finally vDSO.
     let mut load_order: Vec<usize> = Vec::with_capacity(objects.len());
-    let mut vdso_idx = None;
-    for (idx, obj) in objects.iter().enumerate() {
-        if obj.name == [0] {
+    let mut placed = vec![false; objects.len()];
+    let mut push_idx = |idx: usize| {
+        if idx < placed.len() && !placed[idx] {
+            placed[idx] = true;
             load_order.push(idx);
-        } else if obj.name == b"linux-vdso.so.1\0" {
-            vdso_idx = Some(idx);
         }
+    };
+
+    // 1. Primary source of truth: the dynamic linker's `DT_DEBUG -> r_debug.r_map`
+    //    `l_next` chain, which records exact ELF load order regardless of 2 MiB
+    //    segment alignment holes or `ADDR_COMPAT_LAYOUT` (bottom-up mmap).
+    let main_idx = objects.iter().position(|obj| obj.name == [0]);
+    if let Some(midx) = main_idx
+        && let Some(main_info) = standalone_object_dynsym_info(&objects[midx])
+        && let Some(r_debug_addr) = main_info.dt_debug
+    {
+        let mut r_debug_buf = [0u8; 16];
+        // SAFETY: `copy_user_bytes_raw` reads safely without constructing a Rust reference.
+        if unsafe {
+            crate::io_abi::iov_snapshot::copy_user_bytes_raw(
+                r_debug_addr as *const u8,
+                r_debug_buf.as_mut_ptr(),
+                r_debug_buf.len(),
+            )
+        }
+        .is_ok()
+        {
+            let r_version = i32::from_le_bytes(r_debug_buf[0..4].try_into().unwrap_or([0; 4]));
+            let mut cur = usize::from_le_bytes(r_debug_buf[8..16].try_into().unwrap_or([0; 8]));
+            if r_version >= 1 && cur != 0 {
+                let obj_dynamics: Vec<usize> = objects.iter().map(object_dynamic_addr).collect();
+                let mut seen_nodes: Vec<usize> = Vec::new();
+                let max_nodes = objects.len().saturating_add(64);
+                let mut node_buf = [0u8; 32];
+                for _ in 0..max_nodes {
+                    if cur == 0 || seen_nodes.contains(&cur) {
+                        break;
+                    }
+                    seen_nodes.push(cur);
+                    if unsafe {
+                        crate::io_abi::iov_snapshot::copy_user_bytes_raw(
+                            cur as *const u8,
+                            node_buf.as_mut_ptr(),
+                            node_buf.len(),
+                        )
+                    }
+                    .is_err()
+                    {
+                        break;
+                    }
+                    let l_addr = usize::from_le_bytes(node_buf[0..8].try_into().unwrap_or([0; 8]));
+                    let l_ld = usize::from_le_bytes(node_buf[16..24].try_into().unwrap_or([0; 8]));
+                    let l_next =
+                        usize::from_le_bytes(node_buf[24..32].try_into().unwrap_or([0; 8]));
+                    let matched = if l_ld != 0 {
+                        objects
+                            .iter()
+                            .enumerate()
+                            .position(|(i, obj)| obj.base == l_addr && obj_dynamics[i] == l_ld)
+                    } else {
+                        objects
+                            .iter()
+                            .enumerate()
+                            .position(|(_, obj)| obj.base == l_addr)
+                    };
+                    if let Some(idx) = matched {
+                        push_idx(idx);
+                    }
+                    cur = l_next;
+                }
+            }
+        }
+    }
+
+    // 2. Fallback when `DT_DEBUG` is absent or incomplete (e.g. static PIE):
+    //    breadth-first traversal of `DT_NEEDED` starting from the main executable.
+    if load_order.is_empty()
+        && let Some(midx) = main_idx
+    {
+        let mut queue = std::collections::VecDeque::new();
+        push_idx(midx);
+        queue.push_back(midx);
+        while let Some(idx) = queue.pop_front() {
+            let Some(info) = standalone_object_dynsym_info(&objects[idx]) else {
+                continue;
+            };
+            for &needed_off in &info.dt_needed {
+                let Some(needed) = standalone_read_strtab_cstr(&objects[idx], &info, needed_off)
+                else {
+                    continue;
+                };
+                if let Some(dep_idx) = objects.iter().enumerate().position(|(i, cand)| {
+                    !placed[i]
+                        && cand.name != [0]
+                        && standalone_object_matches_soname_or_basename(cand, &needed)
+                }) {
+                    push_idx(dep_idx);
+                    queue.push_back(dep_idx);
+                }
+            }
+        }
+    }
+
+    // 3. Append any remaining unvisited startup objects (preloaded DSOs not
+    //    reached by BFS, `self_idx`, and vDSO).
+    let vdso_idx = objects
+        .iter()
+        .position(|obj| obj.name == b"linux-vdso.so.1\0");
+    if let Some(midx) = main_idx {
+        push_idx(midx);
     }
     for idx in (0..objects.len()).rev() {
-        if objects[idx].name != [0] && Some(idx) != vdso_idx && Some(idx) != self_idx {
-            load_order.push(idx);
+        if !placed[idx] && Some(idx) != vdso_idx && Some(idx) != self_idx {
+            push_idx(idx);
         }
     }
-    if let Some(sidx) = self_idx
-        && !load_order.contains(&sidx)
-    {
-        load_order.push(sidx);
+    if let Some(sidx) = self_idx {
+        push_idx(sidx);
     }
     if let Some(vidx) = vdso_idx {
-        load_order.push(vidx);
+        push_idx(vidx);
     }
     load_order
 }
 
-#[cfg(feature = "standalone")]
-pub(crate) fn standalone_process_lookup_non_libc_symbol_versioned_with_size(
+/// Search non-libc startup objects (`-rdynamic` main executable and startup
+/// DSOs, excluding FrankenLibC itself and host runtime libraries) in exact
+/// ELF load order. Returns `(address, st_size, is_deferred_ifunc)`.
+pub(crate) fn process_lookup_non_libc_symbol_versioned_with_size(
     symbol: &[u8],
     version: Option<&[u8]>,
     data_only: bool,
-) -> Option<(*mut c_void, u64)> {
+    resolve_ifunc: bool,
+) -> Option<(*mut c_void, u64, bool)> {
     if crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
         return None;
     }
-    let self_addr =
-        standalone_process_lookup_non_libc_symbol_versioned_with_size as *const () as usize;
+    let self_addr = process_lookup_non_libc_symbol_versioned_with_size as *const () as usize;
     let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
     let objects = standalone_phdr_objects();
     let self_idx = objects
@@ -3699,9 +3957,13 @@ pub(crate) fn standalone_process_lookup_non_libc_symbol_versioned_with_size(
         if standalone_is_host_runtime_object(obj, self_addr) {
             continue;
         }
-        if let Some(entry) =
-            standalone_object_lookup_symbol_versioned(obj, symbol, version, data_only)
-        {
+        if let Some(entry) = standalone_object_lookup_symbol_versioned(
+            obj,
+            symbol,
+            version,
+            data_only,
+            resolve_ifunc,
+        ) {
             found = Some(entry);
             break;
         }
@@ -3715,8 +3977,8 @@ pub(crate) fn standalone_process_lookup_non_libc_symbol_versioned(
     symbol: &[u8],
     version: Option<&[u8]>,
 ) -> Option<*mut c_void> {
-    standalone_process_lookup_non_libc_symbol_versioned_with_size(symbol, version, false)
-        .map(|(ptr, _)| ptr)
+    process_lookup_non_libc_symbol_versioned_with_size(symbol, version, false, true)
+        .map(|(ptr, _, _)| ptr)
 }
 
 #[cfg(feature = "standalone")]
@@ -3786,8 +4048,9 @@ fn standalone_resolve_rtld_next(
                         continue;
                     }
                     if version.is_none_or(|v| !v.starts_with(b"GLIBC_"))
-                        && let Some((ptr, _)) =
-                            standalone_object_lookup_symbol_versioned(obj, symbol, version, false)
+                        && let Some((ptr, _, _)) = standalone_object_lookup_symbol_versioned(
+                            obj, symbol, version, false, true,
+                        )
                     {
                         found = Some(ptr);
                         break;
@@ -3797,8 +4060,8 @@ fn standalone_resolve_rtld_next(
                 if standalone_is_host_runtime_object(obj, self_addr) {
                     continue;
                 }
-                if let Some((ptr, _)) =
-                    standalone_object_lookup_symbol_versioned(obj, symbol, version, false)
+                if let Some((ptr, _, _)) =
+                    standalone_object_lookup_symbol_versioned(obj, symbol, version, false, true)
                 {
                     found = Some(ptr);
                     break;
@@ -3839,7 +4102,9 @@ fn standalone_program_data_symbol(symbol: &[u8]) -> Option<*mut c_void> {
         if standalone_is_host_runtime_object(obj, self_addr) {
             continue;
         }
-        if let Some((ptr, _)) = standalone_object_lookup_symbol_versioned(obj, symbol, None, true) {
+        if let Some((ptr, _, _)) =
+            standalone_object_lookup_symbol_versioned(obj, symbol, None, true, false)
+        {
             found = Some(ptr);
             break;
         }

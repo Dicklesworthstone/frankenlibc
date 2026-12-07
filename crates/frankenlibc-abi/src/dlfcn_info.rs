@@ -714,7 +714,25 @@ unsafe fn standalone_startup_query(
                 origin_path,
                 &context,
             );
-            let dirs = paths.search_directories(&[], &context);
+            let inherited = if info.runpath.is_none() {
+                let main_origin_cstr = standalone_main_origin();
+                let main_origin_path = main_origin_cstr
+                    .as_ref()
+                    .map(|c| std::path::Path::new(std::ffi::OsStr::from_bytes(c.as_bytes())));
+                let (main_rpath, main_runpath, main_no_default) =
+                    abi::standalone_main_search_metadata().unwrap_or((None, None, false));
+                search::SearchPaths::from_raw_dynamic(
+                    main_rpath.as_deref(),
+                    main_runpath.as_deref(),
+                    main_no_default,
+                    main_origin_path,
+                    &context,
+                )
+                .child_rpaths(&[])
+            } else {
+                Vec::new()
+            };
+            let dirs = paths.search_directories(&inherited, &context);
             unsafe { store_serinfo(request, result, &dirs) }
         }
         6 => {

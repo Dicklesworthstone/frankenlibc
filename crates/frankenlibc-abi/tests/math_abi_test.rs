@@ -1347,3 +1347,40 @@ fn no_baseline_cfg_libm_split_or_self_interposed_math_plt() {
         "math_abi.rs must route unconditionally through frankenlibc_core::math without compile-time avx2+fma splits: {splits:?}"
     );
 }
+
+#[test]
+fn wave38_legacy_fromfp_sets_edom_on_domain_errors_and_truncates_unknown_rnd() {
+    use frankenlibc_abi::math_abi::{fromfp, ufromfp};
+
+    unsafe {
+        *frankenlibc_abi::errno_abi::__errno_location() = 0;
+        assert_eq!(fromfp(1.0, 0, 0), 0);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EDOM,
+            "fromfp width=0 must set EDOM"
+        );
+
+        *frankenlibc_abi::errno_abi::__errno_location() = 0;
+        assert_eq!(fromfp(f64::NAN, 0, 8), 127);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EDOM,
+            "fromfp NaN must set EDOM"
+        );
+
+        *frankenlibc_abi::errno_abi::__errno_location() = 0;
+        assert_eq!(ufromfp(-1.5, 1, 8), 0);
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EDOM,
+            "ufromfp negative out-of-range must set EDOM"
+        );
+
+        // Unknown rounding direction maps to toward-zero (trunc), matching glibc.
+        *frankenlibc_abi::errno_abi::__errno_location() = 0;
+        assert_eq!(fromfp(2.9, 99, 8), 2);
+        assert_eq!(fromfp(-2.9, 99, 8), -2);
+        assert_eq!(*frankenlibc_abi::errno_abi::__errno_location(), 0);
+    }
+}

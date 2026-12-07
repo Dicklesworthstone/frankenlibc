@@ -2769,7 +2769,7 @@ core::arch::global_asm!(
 /// only the symbol, never argument placement. Placement is entirely the asm's,
 /// and it is unchanged.
 #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
-mod long_double_entry {
+pub(crate) mod long_double_entry {
     use std::ffi::c_void;
 
     /// `double nexttoward(double x, long double y)` — x in xmm0, y in the stack

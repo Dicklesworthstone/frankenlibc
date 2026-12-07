@@ -3519,3 +3519,20 @@ fn bd_rc0923_epic_eeuy4f_28_hardened_memcmp_arena_bounds_and_quarantine_uaf() {
         }
     }
 }
+
+#[test]
+fn wave38_strlcat_null_dst_zero_size_returns_strlen_src() {
+    let n =
+        unsafe { frankenlibc_abi::string_abi::strlcat(std::ptr::null_mut(), c"hello".as_ptr(), 0) };
+    assert_eq!(n, 5, "strlcat(NULL, \"hello\", 0) must return strlen(src)");
+
+    let chk = unsafe {
+        frankenlibc_abi::glibc_internal_abi::__strlcat_chk(
+            std::ptr::null_mut(),
+            c"hello".as_ptr(),
+            0,
+            0,
+        )
+    };
+    assert_eq!(chk, 5);
+}

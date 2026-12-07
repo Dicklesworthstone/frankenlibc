@@ -170,6 +170,26 @@ fn lookup_in_providers(
             if found.is_tls() || (reject_ifunc && found.is_ifunc()) {
                 return Some(Err(()));
             }
+            // GNU `STB_GNU_UNIQUE` (bind == 10) enforces a single process-wide
+            // instance across `RTLD_DEEPBIND` / `DT_SYMBOLIC` boundaries: check
+            // startup non-libc DSOs before publishing a separate native copy.
+            if (found.st_info >> 4) == 10
+                && version.is_none_or(|v| !v.starts_with("GLIBC_"))
+                && let Some((address, st_size, is_ifunc)) =
+                    super::super::process_lookup_non_libc_symbol_versioned_with_size(
+                        name.as_bytes(),
+                        version.map(str::as_bytes),
+                        reject_ifunc,
+                        false,
+                    )
+            {
+                return Some(Ok(Definition {
+                    address: address as usize as u64,
+                    size: Some(st_size),
+                    provider: None,
+                    indirect: !reject_ifunc && is_ifunc,
+                }));
+            }
             let Some(selected) = unique.select(provider, found) else {
                 return Some(Err(()));
             };
@@ -251,16 +271,18 @@ pub(super) fn select(
     ) {
         return found.ok();
     }
-    // In standalone mode, non-DEEPBIND/non-SYMBOLIC relocations search the
-    // main executable (`-rdynamic`) and startup DSOs (excluding libc/host
-    // runtime) BEFORE `after_process` (loaded native plugins), matching ELF
-    // global preemption order.
-    #[cfg(feature = "standalone")]
+    // Non-DEEPBIND/non-SYMBOLIC relocations search the main executable
+    // (`-rdynamic`) and startup DSOs (excluding FrankenLibC and host runtime)
+    // BEFORE `after_process` (loaded native plugins), matching ELF global
+    // preemption order in ALL builds (`default`, `owned-tls-cache`, `standalone`).
+    // Startup `STT_GNU_IFUNC` resolvers are deferred to `dlfcn_ifunc::execute`
+    // (`resolve_ifunc = false`) so user machine code never runs under `registry().lock()`.
     if version.is_none_or(|v| !v.starts_with("GLIBC_"))
-        && let Some((address, st_size)) =
-            super::super::standalone_process_lookup_non_libc_symbol_versioned_with_size(
+        && let Some((address, st_size, is_ifunc)) =
+            super::super::process_lookup_non_libc_symbol_versioned_with_size(
                 name.as_bytes(),
                 version.map(str::as_bytes),
+                false,
                 false,
             )
     {
@@ -268,7 +290,7 @@ pub(super) fn select(
             address: address as usize as u64,
             size: Some(st_size),
             provider: None,
-            indirect: false,
+            indirect: is_ifunc,
         });
     }
     if let Some(found) = lookup_in_providers(
@@ -437,6 +459,86 @@ pub(super) fn runtime_data_export_checked(
                 )
             };
             return Some(ok.then_some((addr, core::mem::size_of::<c_int>() as u64)));
+        }
+        "sys_errlist" | "_sys_errlist" => {
+            let addr = if name == "sys_errlist" {
+                core::ptr::addr_of!(crate::glibc_internal_abi::sys_errlist) as usize as u64
+            } else {
+                core::ptr::addr_of!(crate::glibc_internal_abi::_sys_errlist) as usize as u64
+            };
+            let max_size = core::mem::size_of::<[*const c_char; 135]>() as u64;
+            let resolved = if cfg!(target_arch = "aarch64") {
+                (version == Some(baseline)).then_some((addr, max_size))
+            } else {
+                match version {
+                    Some("GLIBC_2.2.5") => Some((addr, 1000u64.min(max_size))),
+                    Some("GLIBC_2.3") => Some((addr, 1008u64.min(max_size))),
+                    Some("GLIBC_2.4") => Some((addr, 1056u64.min(max_size))),
+                    Some("GLIBC_2.12") => Some((addr, 1080u64.min(max_size))),
+                    _ => None,
+                }
+            };
+            return Some(resolved);
+        }
+        "__ctype_b" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::__ctype_b) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*const u16>() as u64)),
+            );
+        }
+        "__ctype_tolower" => {
+            let addr =
+                core::ptr::addr_of!(crate::glibc_internal_abi::__ctype_tolower) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*const c_int>() as u64)),
+            );
+        }
+        "__ctype_toupper" => {
+            let addr =
+                core::ptr::addr_of!(crate::glibc_internal_abi::__ctype_toupper) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*const c_int>() as u64)),
+            );
+        }
+        "__ctype32_b" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::__ctype32_b) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*const std::ffi::c_uint>() as u64)),
+            );
+        }
+        "__ctype32_tolower" => {
+            let addr =
+                core::ptr::addr_of!(crate::glibc_internal_abi::__ctype32_tolower) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*const c_int>() as u64)),
+            );
+        }
+        "__ctype32_toupper" => {
+            let addr =
+                core::ptr::addr_of!(crate::glibc_internal_abi::__ctype32_toupper) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*const c_int>() as u64)),
+            );
+        }
+        "__morecore" => {
+            let addr = core::ptr::addr_of!(crate::glibc_internal_abi::__morecore) as usize as u64;
+            return Some(
+                (version == Some(baseline))
+                    .then_some((addr, core::mem::size_of::<*mut c_void>() as u64)),
+            );
+        }
+        "_res_opcodes" => {
+            let addr = core::ptr::addr_of!(crate::resolv_abi::_res_opcodes) as usize as u64;
+            return Some((version == Some(baseline)).then_some((
+                addr,
+                core::mem::size_of_val(&crate::resolv_abi::_res_opcodes) as u64,
+            )));
         }
         "_res" => {
             let addr = core::ptr::addr_of!(crate::glibc_internal_abi::_res) as usize as u64;
@@ -793,6 +895,16 @@ pub(super) fn runtime_data_export_checked(
             core::mem::size_of::<c_int>() as u64,
             baseline,
         ),
+        "__p_class_syms" => (
+            core::ptr::addr_of!(crate::resolv_abi::__p_class_syms) as usize as u64,
+            core::mem::size_of_val(&crate::resolv_abi::__p_class_syms) as u64,
+            baseline,
+        ),
+        "__p_type_syms" => (
+            core::ptr::addr_of!(crate::resolv_abi::__p_type_syms) as usize as u64,
+            core::mem::size_of_val(&crate::resolv_abi::__p_type_syms) as u64,
+            baseline,
+        ),
         // `_LIB_VERSION` is a compat-only libm data global (`@GLIBC_2.2.5` /
         // `@GLIBC_2.17` with no default `@@` entry): unversioned lookups return
         // `Some(None)` so they do not escape to host lookup or claim a default.
@@ -841,13 +953,13 @@ fn select_copy_source(
     ) {
         return found.ok();
     }
-    #[cfg(feature = "standalone")]
     if version.is_none_or(|v| !v.starts_with("GLIBC_"))
-        && let Some((address, st_size)) =
-            super::super::standalone_process_lookup_non_libc_symbol_versioned_with_size(
+        && let Some((address, st_size, _is_ifunc)) =
+            super::super::process_lookup_non_libc_symbol_versioned_with_size(
                 name.as_bytes(),
                 version.map(str::as_bytes),
                 true,
+                false,
             )
     {
         return Some(Definition {

@@ -8253,10 +8253,9 @@ fn libc_dlerror_result_default_is_null() {
 #[test]
 fn itoa_lower_digits_table_is_lowercase_hex() {
     use frankenlibc_abi::glibc_internal_abi::_itoa_lower_digits;
-    let bytes: &[std::ffi::c_char; 17] = &_itoa_lower_digits;
-    let s: Vec<u8> = bytes[..16].iter().map(|c| *c as u8).collect();
-    assert_eq!(&s, b"0123456789abcdef");
-    assert_eq!(bytes[16], 0);
+    let bytes: &[std::ffi::c_char; 36] = &_itoa_lower_digits;
+    let s: Vec<u8> = bytes.iter().map(|c| *c as u8).collect();
+    assert_eq!(&s, b"0123456789abcdefghijklmnopqrstuvwxyz");
 }
 
 #[test]
@@ -8602,4 +8601,198 @@ fn test_dl_find_object_null_rejected_and_self_resolves() {
             && (self_addr as usize) < (obj.dlfo_map_end as usize),
         "returned [map_start, map_end) must contain queried address"
     );
+}
+
+#[test]
+fn wave38_x86_cpuid_feature_leaf_abi_and_bounds() {
+    use frankenlibc_abi::glibc_internal_abi::{__x86_get_cpuid_feature_leaf, CpuidFeature};
+
+    assert_eq!(std::mem::size_of::<CpuidFeature>(), 32);
+    let leaf0 = unsafe { __x86_get_cpuid_feature_leaf(0) };
+    assert!(!leaf0.is_null());
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f0 = unsafe { *leaf0 };
+        // Every x86_64 CPU has SSE2 (bit 26 of leaf 1 EDX) both present and active.
+        assert_ne!(f0.cpuid_array[3] & (1 << 26), 0, "SSE2 must be present");
+        assert_ne!(f0.active_array[3] & (1 << 26), 0, "SSE2 must be active");
+        // active_array must always be a subset of cpuid_array.
+        for idx in 0..10u32 {
+            let f = unsafe { *__x86_get_cpuid_feature_leaf(idx) };
+            for r in 0..4 {
+                assert_eq!(
+                    f.active_array[r] & !f.cpuid_array[r],
+                    0,
+                    "leaf {idx} reg {r} active_array has bit not in cpuid_array"
+                );
+            }
+        }
+    }
+    // Out-of-range index returns a static zeroed CpuidFeature (never NULL).
+    let oob = unsafe { __x86_get_cpuid_feature_leaf(99) };
+    assert!(!oob.is_null());
+    let zero = unsafe { *oob };
+    assert_eq!(zero.cpuid_array, [0; 4]);
+    assert_eq!(zero.active_array, [0; 4]);
+}
+
+#[test]
+fn wave38_obstack_default_16b_align_geometric_growth_and_oom_handler() {
+    use frankenlibc_abi::glibc_internal_abi::{
+        _obstack_begin, _obstack_free, _obstack_memory_used, _obstack_newchunk,
+        obstack_alloc_failed_handler,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Default alignment == 0 gives 16-byte alignment (alignof(max_align_t)).
+    let mut obstack_buf = [0u64; 16];
+    let h = obstack_buf.as_mut_ptr() as *mut c_void;
+    assert_eq!(
+        unsafe { _obstack_begin(h, 64, 0, malloc as *mut c_void, free as *mut c_void) },
+        1
+    );
+    let view = h as *mut ObstackTestView;
+    unsafe {
+        assert_eq!((*view).alignment_mask, 15, "default alignment must be 16B");
+        assert_eq!(((*view).object_base as usize) % 16, 0);
+    }
+
+    // 2. Geometric growth + empty old-chunk reclamation when growing an object.
+    static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+    static FREES: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn track_alloc(sz: usize) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::SeqCst);
+        unsafe { malloc(sz).cast::<u8>() }
+    }
+    unsafe extern "C" fn track_free(p: *mut u8) {
+        FREES.fetch_add(1, Ordering::SeqCst);
+        unsafe { free(p.cast()) };
+    }
+    unsafe { _obstack_free(h, ptr::null_mut()) };
+    ALLOCS.store(0, Ordering::SeqCst);
+    FREES.store(0, Ordering::SeqCst);
+    assert_eq!(
+        unsafe {
+            _obstack_begin(
+                h,
+                64,
+                0,
+                track_alloc as *mut c_void,
+                track_free as *mut c_void,
+            )
+        },
+        1
+    );
+    // Simulate growing a single object 20 times past chunk_limit; empty old
+    // chunks must be reclaimed so total memory stays linear and frees occur.
+    for step in 0..20usize {
+        unsafe {
+            let need = 64 + step * 32;
+            _obstack_newchunk(h, need as c_int);
+            (*view).next_free = (*view).next_free.add(need);
+        }
+    }
+    assert!(
+        FREES.load(Ordering::SeqCst) >= 15,
+        "empty old chunks must be reclaimed during geometric object growth (frees={})",
+        FREES.load(Ordering::SeqCst)
+    );
+    assert!(unsafe { _obstack_memory_used(h) } > 0);
+    unsafe { _obstack_free(h, ptr::null_mut()) };
+    assert_eq!(ALLOCS.load(Ordering::SeqCst), FREES.load(Ordering::SeqCst));
+
+    // 3. Default `obstack_alloc_failed_handler` is non-NULL, and OOM invokes it.
+    static OOM_CALLS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn custom_oom() {
+        OOM_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    unsafe extern "C" fn fail_alloc(_sz: usize) -> *mut u8 {
+        ptr::null_mut()
+    }
+    let prev = unsafe { std::ptr::read(&raw const obstack_alloc_failed_handler) };
+    assert!(
+        !prev.is_null(),
+        "default obstack_alloc_failed_handler must be initialized"
+    );
+    OOM_CALLS.store(0, Ordering::SeqCst);
+    unsafe {
+        std::ptr::write(
+            &raw mut obstack_alloc_failed_handler,
+            custom_oom as unsafe extern "C" fn() as *const () as *mut c_void,
+        );
+    }
+    let rc = unsafe { _obstack_begin(h, 64, 0, fail_alloc as *mut c_void, free as *mut c_void) };
+    unsafe {
+        std::ptr::write(&raw mut obstack_alloc_failed_handler, prev);
+    }
+    assert_eq!(rc, 0);
+    assert_eq!(
+        OOM_CALLS.load(Ordering::SeqCst),
+        1,
+        "OOM in _obstack_begin must invoke obstack_alloc_failed_handler"
+    );
+}
+
+#[test]
+fn wave38_elf_object_types_and_sizes_match_glibc() {
+    use frankenlibc_abi::glibc_internal_abi::{
+        __ctype_b, __ctype_tolower, __ctype_toupper, __ctype32_b, __ctype32_tolower,
+        __ctype32_toupper, __default_morecore, __fpu_control, __morecore, __nptl_version,
+        _sys_errlist, _sys_nerr, sys_errlist, sys_nerr,
+    };
+
+    unsafe {
+        // Legacy __ctype_* are 8B pointers into the -128..=255 tables.
+        let b = std::ptr::read(&raw const __ctype_b);
+        let lo = std::ptr::read(&raw const __ctype_tolower);
+        let hi = std::ptr::read(&raw const __ctype_toupper);
+        let b32 = std::ptr::read(&raw const __ctype32_b);
+        assert!(!b.is_null() && !lo.is_null() && !hi.is_null() && !b32.is_null());
+        assert_eq!(*lo.offset(b'A' as isize), b'a' as c_int);
+        assert_eq!(*hi.offset(b'a' as isize), b'A' as c_int);
+        assert_eq!(*b.offset(b'0' as isize) as u32, *b32.offset(b'0' as isize));
+        assert_eq!(
+            std::ptr::read(&raw const __ctype32_tolower),
+            std::ptr::read(&raw const __ctype_tolower)
+        );
+        assert_eq!(
+            std::ptr::read(&raw const __ctype32_toupper),
+            std::ptr::read(&raw const __ctype_toupper)
+        );
+
+        // __default_morecore is a callable function; __morecore points to it.
+        assert_eq!(
+            std::ptr::read(&raw const __morecore),
+            __default_morecore as *const () as *mut c_void
+        );
+        assert!(!__default_morecore(0).is_null());
+
+        // sys_errlist / _sys_errlist have 135 entries (1080B on LP64) with NULL at 41, 58, 134.
+        assert_eq!(std::ptr::read(&raw const sys_nerr), 135);
+        assert_eq!(std::ptr::read(&raw const _sys_nerr), 135);
+        assert_eq!(
+            std::mem::size_of_val(&*(&raw const sys_errlist)),
+            135 * std::mem::size_of::<*const c_char>()
+        );
+        assert_eq!(
+            std::mem::size_of_val(&*(&raw const _sys_errlist)),
+            135 * std::mem::size_of::<*const c_char>()
+        );
+        let e0 = std::ptr::read((&raw const sys_errlist).cast::<*const c_char>());
+        assert_eq!(CStr::from_ptr(e0).to_bytes(), b"Success");
+        assert!(std::ptr::read((&raw const sys_errlist).cast::<*const c_char>().add(41)).is_null());
+        assert!(std::ptr::read((&raw const sys_errlist).cast::<*const c_char>().add(58)).is_null());
+        assert!(
+            std::ptr::read((&raw const sys_errlist).cast::<*const c_char>().add(134)).is_null()
+        );
+
+        // __fpu_control is 2 bytes on x86_64, 4 bytes on aarch64.
+        #[cfg(not(target_arch = "aarch64"))]
+        assert_eq!(std::mem::size_of_val(&*(&raw const __fpu_control)), 2);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(std::mem::size_of_val(&*(&raw const __fpu_control)), 4);
+
+        // __nptl_version is 5 bytes ("2.43\0").
+        assert_eq!(&__nptl_version, b"2.43\0");
+    }
 }

@@ -4980,22 +4980,22 @@ int check_ns_msg_getflag(getflag_fn candidate, getflag_fn reference,
     // an explicit libresolv handle. Both C calls use the system header's
     // aggregate-by-value prototype, so a matching Rust-only typo cannot pass.
     unsafe {
-        let dlopen: Dlopen = dlsym_oracle::host_fn(
-            c"dlopen",
-            frankenlibc_abi::dlfcn_abi::dlopen as *const (),
+        let dlopen: Dlopen =
+            dlsym_oracle::host_fn(c"dlopen", frankenlibc_abi::dlfcn_abi::dlopen as *const ());
+        let dlsym: Dlsym =
+            dlsym_oracle::host_fn(c"dlsym", frankenlibc_abi::dlfcn_abi::dlsym as *const ());
+        let dlclose: Dlclose =
+            dlsym_oracle::host_fn(c"dlclose", frankenlibc_abi::dlfcn_abi::dlclose as *const ());
+        let oracle = dlopen(
+            c"libresolv.so.2".as_ptr(),
+            libc::RTLD_NOW | libc::RTLD_LOCAL,
         );
-        let dlsym: Dlsym = dlsym_oracle::host_fn(
-            c"dlsym",
-            frankenlibc_abi::dlfcn_abi::dlsym as *const (),
-        );
-        let dlclose: Dlclose = dlsym_oracle::host_fn(
-            c"dlclose",
-            frankenlibc_abi::dlfcn_abi::dlclose as *const (),
-        );
-        let oracle = dlopen(c"libresolv.so.2".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
         assert!(!oracle.is_null(), "GNU libresolv oracle unavailable");
         let reference = dlsym(oracle, c"ns_msg_getflag".as_ptr());
-        assert!(!reference.is_null(), "GNU ns_msg_getflag oracle unavailable");
+        assert!(
+            !reference.is_null(),
+            "GNU ns_msg_getflag oracle unavailable"
+        );
         assert_ne!(
             reference as *const (),
             resolv_abi::ns_msg_getflag as *const (),
@@ -10015,4 +10015,84 @@ fn resolver_idn_malformed_ace_preserves_the_complete_original_name() {
             assert_eq!(output[original.len()], 0);
         }
     });
+}
+
+#[test]
+fn wave38_p_secstodate_option_syms_and_file_emission() {
+    use frankenlibc_abi::resolv_abi::{
+        __p_cdname, __p_cdnname, __p_class_syms, __p_fqname, __p_option, __p_secstodate,
+        __p_type_syms, _res_opcodes, ResSym,
+    };
+
+    // 1. __p_secstodate rejects values > 0x7fff_ffff with "<overflow>" and EOVERFLOW.
+    unsafe {
+        *frankenlibc_abi::errno_abi::__errno_location() = 0;
+        let over = CStr::from_ptr(__p_secstodate(0x8000_0000u64 as libc::c_ulong));
+        assert_eq!(over.to_bytes(), b"<overflow>");
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EOVERFLOW
+        );
+
+        *frankenlibc_abi::errno_abi::__errno_location() = 0;
+        let high = CStr::from_ptr(__p_secstodate((1u64 << 32) as libc::c_ulong));
+        assert_eq!(high.to_bytes(), b"<overflow>");
+        assert_eq!(
+            *frankenlibc_abi::errno_abi::__errno_location(),
+            libc::EOVERFLOW
+        );
+
+        // 64-bit __p_option preserves upper 32 bits in hex fallback.
+        let opt = CStr::from_ptr(__p_option(0x1_0000_0001u64 as libc::c_ulong));
+        assert_eq!(opt.to_bytes(), b"?0x100000001?");
+    }
+
+    // 2. __p_class_syms (7 entries = 168B), __p_type_syms (46 entries = 1104B), _res_opcodes (16 = 128B).
+    assert_eq!(std::mem::size_of::<ResSym>(), 24);
+    assert_eq!(std::mem::size_of_val(&__p_class_syms), 168);
+    assert_eq!(std::mem::size_of_val(&__p_type_syms), 1104);
+    assert_eq!(std::mem::size_of_val(&_res_opcodes), 128);
+    unsafe {
+        assert_eq!(__p_class_syms[0].number, 1);
+        assert_eq!(CStr::from_ptr(__p_class_syms[0].name).to_bytes(), b"IN");
+        assert!(__p_class_syms[6].name.is_null());
+        assert_eq!(__p_type_syms[0].number, 1);
+        assert_eq!(CStr::from_ptr(__p_type_syms[0].name).to_bytes(), b"A");
+        assert_eq!(CStr::from_ptr(__p_type_syms[27].name).to_bytes(), b"AAAA");
+        assert_eq!(CStr::from_ptr(__p_type_syms[43].name).to_bytes(), b"ANY");
+        assert!(__p_type_syms[44].name.is_null());
+        assert_eq!(CStr::from_ptr(_res_opcodes[0].0).to_bytes(), b"QUERY");
+        assert_eq!(CStr::from_ptr(_res_opcodes[15].0).to_bytes(), b"ZONEREF");
+    }
+
+    // 3. __p_cdname / __p_cdnname / __p_fqname emit decoded names to FILE * streams.
+    let wire = b"\x07example\x03com\x00";
+    for (label, mode, expected) in [
+        ("cdname", 0u8, b"example.com".as_slice()),
+        ("cdnname", 1u8, b"example.com".as_slice()),
+        ("fqname", 2u8, b"example.com.".as_slice()),
+    ] {
+        let mut out = [0u8; 64];
+        let fp = unsafe {
+            frankenlibc_abi::stdio_abi::fmemopen(out.as_mut_ptr().cast(), out.len(), c"w+".as_ptr())
+        };
+        assert!(!fp.is_null(), "{label}: fmemopen failed");
+        let next = unsafe {
+            match mode {
+                0 => __p_cdname(wire.as_ptr(), wire.as_ptr(), fp),
+                1 => __p_cdnname(wire.as_ptr(), wire.as_ptr(), wire.len() as c_int, fp),
+                _ => __p_fqname(wire.as_ptr(), wire.as_ptr(), fp),
+            }
+        };
+        assert_eq!(next, unsafe { wire.as_ptr().add(wire.len()) }, "{label}");
+        unsafe {
+            frankenlibc_abi::stdio_abi::fflush(fp);
+            frankenlibc_abi::stdio_abi::fclose(fp);
+        }
+        assert_eq!(
+            &out[..expected.len()],
+            expected,
+            "{label}: unexpected FILE output"
+        );
+    }
 }

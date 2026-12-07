@@ -223,7 +223,7 @@ pub(super) struct Fixup {
     relocation: Elf64Rela,
     target: usize,
     resolver: usize,
-    provider: usize,
+    provider: Option<usize>,
 }
 
 // These are the dynamic IFUNC forms emitted by the supported PIC toolchains.
@@ -304,7 +304,7 @@ pub(super) fn prepare(
                 }
                 let address =
                     usize::try_from(dso.object.base as i128 + relocation.r_addend as i128).ok()?;
-                Some((dso.id, address))
+                Some((Some(dso.id), address))
             } else if matches!(
                 relocation.reloc_type(),
                 RelocationType::None | RelocationType::Relative | RelocationType::Copy
@@ -315,7 +315,7 @@ pub(super) fn prepare(
                     binding::select(dso, relocation.symbol_index() as usize, &scope, unique)?;
                 if definition.indirect {
                     Some((
-                        definition.provider?,
+                        definition.provider,
                         usize::try_from(definition.address).ok()?,
                     ))
                 } else {
@@ -328,9 +328,11 @@ pub(super) fn prepare(
                 if !indirect_form(relocation) {
                     return None;
                 }
-                let owner = super::find(resident, pending, provider)?;
-                if !lifecycle::executable_address(owner, address) {
-                    return None;
+                if let Some(provider_id) = provider {
+                    let owner = super::find(resident, pending, provider_id)?;
+                    if !lifecycle::executable_address(owner, address) {
+                        return None;
+                    }
                 }
                 fixups.push(Fixup {
                     relocation: *relocation,
@@ -402,14 +404,21 @@ pub(super) fn execute(
             // No registry lock or Rust reference to mapped bytes crosses this
             // call. Every ordinary relocation and TLS template is ready.
             let selected = unsafe { invoke(fixup.resolver) };
-            if !providers[index].contains(&fixup.provider) {
-                providers[index].push(fixup.provider);
-            }
-            if selected != 0 {
-                let provider = context.provider(selected)?;
-                if !providers[index].contains(&provider) {
-                    providers[index].push(provider);
+            if let Some(provider_id) = fixup.provider {
+                if !providers[index].contains(&provider_id) {
+                    providers[index].push(provider_id);
                 }
+                if selected != 0 {
+                    let provider = context.provider(selected)?;
+                    if !providers[index].contains(&provider) {
+                        providers[index].push(provider);
+                    }
+                }
+            } else if selected != 0
+                && let Some(provider) = context.provider(selected)
+                && !providers[index].contains(&provider)
+            {
+                providers[index].push(provider);
             }
             let value = if fixup.relocation.reloc_type() == RelocationType::R64 {
                 usize::try_from(selected as i128 + fixup.relocation.r_addend as i128).ok()?

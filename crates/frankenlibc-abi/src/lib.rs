@@ -107,8 +107,7 @@ mod expl_table;
     target_os = "linux",
     target_arch = "x86_64",
     not(debug_assertions),
-    not(test),
-    not(feature = "standalone")
+    not(test)
 ))]
 mod fromfp_abi;
 #[path = "math_abi.rs"]
@@ -407,6 +406,11 @@ unsafe extern "C" fn frankenlibc_abi_stdio_init_entry(
         glibc_internal_abi::init_host_single_threaded_ptr();
     }
     pthread_abi::record_initial_process_main_tcb();
+    #[cfg(all(
+        feature = "standalone",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pthread_abi::prewarm_standalone_tls_modules();
     // SAFETY: this runs during process initialization before user code and
     // publishes the stdio globals/aliases onto stable NativeFile storage while
     // patching host libio exit handling for the exported _IO symbols.
@@ -509,15 +513,15 @@ pub mod rpc_abi;
 // NSS service modules (libnss_<service>.so.2) for the passwd/group/shadow
 // and initgroups databases.
 #[cfg(not(test))]
-pub mod named_semaphore;
+pub(crate) mod aliases_abi;
 #[cfg(not(test))]
-pub(crate) mod nss_module;
+pub mod named_semaphore;
 #[cfg(not(test))]
 pub(crate) mod nss_compat;
 #[cfg(not(test))]
 pub(crate) mod nss_host_compat;
 #[cfg(not(test))]
-pub(crate) mod aliases_abi;
+pub(crate) mod nss_module;
 #[cfg(not(test))]
 pub mod semaphore_wait;
 
