@@ -1199,8 +1199,8 @@ fn wave41_native_dlerror_diagnostics_distinguish_failure_causes() {
     );
     let bad_reloc_msg = read_err();
     assert!(
-        bad_reloc_msg.contains("relocation failed"),
-        "expected relocation-failed dlerror for unknown non-TLS reloc, got: {bad_reloc_msg:?}"
+        bad_reloc_msg.contains("relocation failure"),
+        "expected relocation-failure dlerror for unknown non-TLS reloc, got: {bad_reloc_msg:?}"
     );
     assert!(
         !bad_reloc_msg.contains("unsupported TLS"),
