@@ -2560,7 +2560,7 @@
     "abi_source_dir": "crates/frankenlibc-abi/src",
     "function_identity": "<module>::<function>@<one-based-start-line>",
     "source_file_count": 142,
-    "source_tree_sha256": "72910dd906e24660dc29ff6a272931720b3a237a65c81f94034f8e8ed4f14e94",
+    "source_tree_sha256": "87a65d540de3ecf6b53d7660d62b4ef52c616e2b5982968fec9c42ca3dd155e1",
     "version": 28
   },
   "module_census": [
@@ -19347,7 +19347,7 @@
         }
       },
       "reachable_terminal_counts_by_symbol": {},
-      "resolved_call_edge_count": 23942,
+      "resolved_call_edge_count": 23944,
       "summary": {
         "exported_function_count": 4615,
         "exported_symbol_with_host_dependency_count": 0,
@@ -19559,7 +19559,7 @@
         }
       },
       "reachable_terminal_counts_by_symbol": {},
-      "resolved_call_edge_count": 23065,
+      "resolved_call_edge_count": 23067,
       "summary": {
         "exported_function_count": 4632,
         "exported_symbol_with_host_dependency_count": 0,
@@ -19773,7 +19773,7 @@
         }
       },
       "reachable_terminal_counts_by_symbol": {},
-      "resolved_call_edge_count": 23722,
+      "resolved_call_edge_count": 23724,
       "summary": {
         "exported_function_count": 4635,
         "exported_symbol_with_host_dependency_count": 0,
@@ -19858,7 +19858,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
-      "sha256": "3014131592fe372a94ade16ed1e7d8a02ffc814fac5babd59e86b22ccada312f"
+      "sha256": "6a80b562c856db2c4fdf11d7e59bf3e0e53ed0b1ac0a917d435e189fa2cabc85"
     },
     {
       "path": "crates/frankenlibc-abi/src/dlfcn_binding.rs",
@@ -19910,7 +19910,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/dlfcn_info.rs",
-      "sha256": "fb153850b606841a70bebcfdec6c03733ea37245cb9902ab4ce1064ffbd648f1"
+      "sha256": "0b4b223176007af0d455c62daa91027ed557c6137a950eb53a0c629f2be6baab"
     },
     {
       "path": "crates/frankenlibc-abi/src/dlfcn_initfirst.rs",

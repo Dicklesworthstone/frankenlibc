@@ -5061,7 +5061,7 @@ pub(crate) fn lookup_standalone_startup_tls_symbol(
                 cur = map_obj.next;
                 continue;
             }
-            if let Some(info) = standalone_object_parse_dynsym_info(&obj) {
+            if let Some(info) = standalone_object_dynsym_info(&obj) {
                 let tls_memsz = phdrs
                     .iter()
                     .find(|p| p.p_type == libc::PT_TLS)
@@ -5118,7 +5118,7 @@ fn lookup_standalone_object_tls_via_startup_map(
     let Some((modid, data)) = owned_startup_map_tls_info(obj.base, dynamic) else {
         return MainTlsLookup::NotFound;
     };
-    let Some(info) = standalone_object_parse_dynsym_info(obj) else {
+    let Some(info) = standalone_object_dynsym_info(obj) else {
         return MainTlsLookup::NotFound;
     };
     let tls_memsz = obj
