@@ -1135,4 +1135,75 @@ fn wave41_native_dlerror_diagnostics_distinguish_failure_causes() {
     assert_ne!(ie_msg, reloc_msg);
     assert_ne!(ie_msg, noopen_msg);
     assert_ne!(reloc_msg, noopen_msg);
+
+    // 4. Unsupported ELF e_version reports InvalidElf rather than VersionMismatch.
+    let reloc_base = f.compile(
+        "diag_reloc_base",
+        "static int target = 7; int *ptr_target = &target; int read_ptr(void) { return *ptr_target; }",
+        &[],
+        &[],
+    );
+    let orig_bytes = std::fs::read(&reloc_base).unwrap();
+    let mut bad_eversion = orig_bytes.clone();
+    bad_eversion[20..24].copy_from_slice(&2u32.to_le_bytes());
+    let bad_eversion_path = f.dir.join("diag_bad_eversion.so");
+    std::fs::write(&bad_eversion_path, &bad_eversion).unwrap();
+    assert!(
+        Loader::Native
+            .open(&bad_eversion_path, libc::RTLD_NOW)
+            .is_null()
+    );
+    let eversion_msg = read_err();
+    assert!(
+        eversion_msg.contains("invalid ELF"),
+        "expected invalid-ELF dlerror for bad e_version, got: {eversion_msg:?}"
+    );
+    assert!(
+        !eversion_msg.contains("version"),
+        "bad e_version must not be misreported as symbol version mismatch: {eversion_msg:?}"
+    );
+
+    // 5. Unsupported non-TLS relocation reports RelocationFailed, not UnsupportedTls.
+    let parsed = frankenlibc_core::elf::ElfLoader::new(0)
+        .parse(&orig_bytes)
+        .expect("compiled fixture must parse");
+    let mut bad_reloc = orig_bytes;
+    let mut patched = 0usize;
+    for sh in &parsed.section_headers {
+        if sh.sh_type == frankenlibc_core::elf::SectionType::Rela {
+            let start = usize::try_from(sh.sh_offset).unwrap();
+            let size = usize::try_from(sh.sh_size).unwrap();
+            let mut off = start;
+            while off + 24 <= start + size {
+                let r_type = u32::from_le_bytes(bad_reloc[off + 8..off + 12].try_into().unwrap());
+                if r_type == 8 {
+                    // Replace R_X86_64_RELATIVE with unknown non-TLS type 0xfe.
+                    bad_reloc[off + 8..off + 12].copy_from_slice(&0xfe_u32.to_le_bytes());
+                    patched += 1;
+                    break;
+                }
+                off += 24;
+            }
+        }
+    }
+    assert!(
+        patched > 0,
+        "expected at least one R_X86_64_RELATIVE entry to patch"
+    );
+    let bad_reloc_path = f.dir.join("diag_bad_non_tls_reloc.so");
+    std::fs::write(&bad_reloc_path, &bad_reloc).unwrap();
+    assert!(
+        Loader::Native
+            .open(&bad_reloc_path, libc::RTLD_NOW)
+            .is_null()
+    );
+    let bad_reloc_msg = read_err();
+    assert!(
+        bad_reloc_msg.contains("relocation failed"),
+        "expected relocation-failed dlerror for unknown non-TLS reloc, got: {bad_reloc_msg:?}"
+    );
+    assert!(
+        !bad_reloc_msg.contains("unsupported TLS"),
+        "unknown non-TLS reloc must not be misreported as unsupported TLS: {bad_reloc_msg:?}"
+    );
 }

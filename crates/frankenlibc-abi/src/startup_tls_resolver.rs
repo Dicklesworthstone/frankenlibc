@@ -1,14 +1,34 @@
 //! A zero slot means no owned ELF interpreter has installed its static TLS
-//! resolver. In particular, a foreign interpreter's DTV must not be inspected.
+//! resolver or startup object map. In particular, a foreign interpreter's DTV
+//! must not be inspected.
 
-use core::ffi::c_void;
+use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-static RESOLVER: AtomicUsize = AtomicUsize::new(0);
+/// ABI-stable FrankenLibC startup-map v1 record published by `ld-frankenlibc`
+/// (see `tools/ld_frankenlibc/src/debug_map.rs::StartupObject`). The leading
+/// five fields form a standard SVR4 `struct link_map` prefix.
+#[repr(C)]
+pub(crate) struct StartupMapObject {
+    pub(crate) addr: usize,
+    pub(crate) name: *const c_char,
+    pub(crate) ld: *const c_void,
+    pub(crate) next: *const StartupMapObject,
+    pub(crate) prev: *const StartupMapObject,
+    pub(crate) phdr: *const libc::Elf64_Phdr,
+    pub(crate) phnum: usize,
+    pub(crate) tls_modid: usize,
+    pub(crate) tls_offset: isize,
+}
 
-// The kernel-selected FrankenLibC interpreter fills this object's local slot
-// before relocation callbacks. The note-relative displacement is resolved at
-// link time. Neither the slot nor the handoff needs an exported ELF symbol.
+static RESOLVER: AtomicUsize = AtomicUsize::new(0);
+static STARTUP_MAP: AtomicUsize = AtomicUsize::new(0);
+
+// The kernel-selected FrankenLibC interpreter fills these object-local slots
+// before relocation callbacks:
+// - note type 2: noninterposed `__tls_get_addr` resolver for startup modules
+// - note type 3: `startup_map_v1` getter returning the immutable startup list
+// Note-relative displacements are resolved at link time without dynamic relocs.
 core::arch::global_asm!(
     ".pushsection .note.frankenlibc.tls,\"aR\",%note",
     ".balign 4",
@@ -16,10 +36,17 @@ core::arch::global_asm!(
     ".asciz \"FrankenLibC\"",
     ".balign 4",
     ".long 1, {slot_size}",
-    ".quad {slot} - .",
+    ".quad {resolver_slot} - .",
+    ".balign 4",
+    ".long 12, 16, 3",
+    ".asciz \"FrankenLibC\"",
+    ".balign 4",
+    ".long 1, {slot_size}",
+    ".quad {map_slot} - .",
     ".popsection",
     slot_size = const core::mem::size_of::<usize>(),
-    slot = sym RESOLVER,
+    resolver_slot = sym RESOLVER,
+    map_slot = sym STARTUP_MAP,
 );
 
 pub(super) unsafe fn resolve(index: *const [usize; 2]) -> *mut c_void {
@@ -32,4 +59,14 @@ pub(super) unsafe fn resolve(index: *const [usize; 2]) -> *mut c_void {
     let resolver: unsafe extern "C" fn(*const [usize; 2]) -> *mut c_void =
         unsafe { core::mem::transmute(address) };
     unsafe { resolver(index) }
+}
+
+pub(super) unsafe fn startup_map_head() -> *const StartupMapObject {
+    let address = STARTUP_MAP.load(Ordering::Acquire);
+    if address == 0 {
+        return core::ptr::null();
+    }
+    let getter: unsafe extern "C" fn() -> *const StartupMapObject =
+        unsafe { core::mem::transmute(address) };
+    unsafe { getter() }
 }

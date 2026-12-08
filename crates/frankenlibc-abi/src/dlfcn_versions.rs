@@ -169,9 +169,13 @@ impl<'a> Image<'a> {
     }
 }
 
-/// One relative-offset record, with its auxiliaries confined before the next
-/// record. Counts and forward-only offsets bound both nested walks.
-fn record(
+/// Validate one fixed-width record header at `offset` and compute the next
+/// record's offset in the same table. Forward-only offsets (`next >= width`)
+/// and terminal zero (`last == (next == 0)`) prevent cycles, while returning
+/// only the header slice allows auxiliary entries (`vd_aux`/`vn_aux`) to live
+/// either interleaved before `next` (GNU `ld.bfd`) or in a packed pool after
+/// all parent headers (`lld`/`gold`/`mold`).
+fn record_step(
     bytes: &[u8],
     offset: usize,
     width: usize,
@@ -183,12 +187,16 @@ fn record(
     if last != (next == 0) || (next != 0 && next < width) {
         return None;
     }
-    let end = if next == 0 {
+    let next_offset = if next == 0 {
         bytes.len()
     } else {
-        offset.checked_add(next)?
+        let advanced = offset.checked_add(next)?;
+        if advanced > bytes.len() {
+            return None;
+        }
+        advanced
     };
-    Some((bytes.get(offset..end)?, end))
+    Some((header, next_offset))
 }
 
 fn insert_name(names: &mut BTreeMap<u16, String>, index: u16, name: &str) -> Option<()> {
@@ -222,8 +230,10 @@ impl Table {
         };
         let (definitions, count) = image.records(&tags, VERDEF, VERDEFNUM, 20)?;
         let mut offset = 0;
+        let mut def_aux_budget = definitions.len() / 8;
         for ordinal in 0..count {
-            let (definition, next) = record(definitions, offset, 20, 16, ordinal + 1 == count)?;
+            let (definition, next) =
+                record_step(definitions, offset, 20, 16, ordinal + 1 == count)?;
             if word(definition, 0)? != 1 {
                 return None;
             }
@@ -231,15 +241,18 @@ impl Table {
             if index & 0x8000 != 0 {
                 return None;
             }
-            let count = usize::from(word(definition, 6)?);
-            let mut aux = usize::try_from(dword(definition, 12)?).ok()?;
-            if count == 0 || count > definition.len() / 8 || aux < 20 {
+            let aux_count = usize::from(word(definition, 6)?);
+            let aux_rel = usize::try_from(dword(definition, 12)?).ok()?;
+            if aux_count == 0 || aux_rel < 20 {
                 return None;
             }
-            for ordinal in 0..count {
-                let (entry, next_aux) = record(definition, aux, 8, 4, ordinal + 1 == count)?;
+            def_aux_budget = def_aux_budget.checked_sub(aux_count)?;
+            let mut aux = offset.checked_add(aux_rel)?;
+            for aux_ordinal in 0..aux_count {
+                let (entry, next_aux) =
+                    record_step(definitions, aux, 8, 4, aux_ordinal + 1 == aux_count)?;
                 let name = string(strings, dword(entry, 0)?)?;
-                if ordinal == 0 {
+                if aux_ordinal == 0 {
                     let hash = dword(definition, 8)?;
                     if hash != elf_hash(name.as_bytes()) {
                         return None;
@@ -255,12 +268,14 @@ impl Table {
         }
         let (requirements, count) = image.records(&tags, VERNEED, VERNEEDNUM, 16)?;
         let mut offset = 0;
+        let mut need_aux_budget = requirements.len() / 16;
         for ordinal in 0..count {
-            let (requirement, next) = record(requirements, offset, 16, 12, ordinal + 1 == count)?;
+            let (requirement, next) =
+                record_step(requirements, offset, 16, 12, ordinal + 1 == count)?;
             if word(requirement, 0)? != 1 {
                 return None;
             }
-            let count = usize::from(word(requirement, 2)?);
+            let aux_count = usize::from(word(requirement, 2)?);
             let library = string(strings, dword(requirement, 4)?)?;
             if library.is_empty() {
                 return None;
@@ -269,12 +284,15 @@ impl Table {
                 library: library.to_owned(),
                 versions: Vec::new(),
             };
-            let mut aux = usize::try_from(dword(requirement, 8)?).ok()?;
-            if count == 0 || count > requirement.len() / 16 || aux < 16 {
+            let aux_rel = usize::try_from(dword(requirement, 8)?).ok()?;
+            if aux_count == 0 || aux_rel < 16 {
                 return None;
             }
-            for ordinal in 0..count {
-                let (entry, next_aux) = record(requirement, aux, 16, 12, ordinal + 1 == count)?;
+            need_aux_budget = need_aux_budget.checked_sub(aux_count)?;
+            let mut aux = offset.checked_add(aux_rel)?;
+            for aux_ordinal in 0..aux_count {
+                let (entry, next_aux) =
+                    record_step(requirements, aux, 16, 12, aux_ordinal + 1 == aux_count)?;
                 let raw = word(entry, 6)?;
                 let index = raw & 0x7fff;
                 if index <= 1 {
@@ -410,5 +428,206 @@ impl Table {
             fallback = Some(symbol);
         }
         if ambiguous { None } else { fallback }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frankenlibc_core::elf::{Elf64ProgramHeader, ProgramFlags};
+
+    fn push_u16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_dyn(buf: &mut Vec<u8>, tag: i64, val: u64) {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn build_packed_version_fixture() -> (Vec<u8>, LoadedObject, usize) {
+        let mut bytes = Vec::new();
+        // String table at offset 0.
+        let strtab_off = bytes.len() as u64;
+        bytes.push(0);
+        let off_vdef_a = bytes.len() as u32;
+        bytes.extend_from_slice(b"VDEF_A\0");
+        let off_vdef_b = bytes.len() as u32;
+        bytes.extend_from_slice(b"VDEF_B\0");
+        let off_lib_a = bytes.len() as u32;
+        bytes.extend_from_slice(b"liba.so\0");
+        let off_lib_b = bytes.len() as u32;
+        bytes.extend_from_slice(b"libb.so\0");
+        let off_ver_a = bytes.len() as u32;
+        bytes.extend_from_slice(b"VER_A\0");
+        let off_ver_b = bytes.len() as u32;
+        bytes.extend_from_slice(b"VER_B\0");
+        let strtab_sz = bytes.len() as u64 - strtab_off;
+        while bytes.len() % 8 != 0 {
+            bytes.push(0);
+        }
+
+        // Packed VERDEF: two 20-byte headers followed by a 3x8-byte aux pool
+        // (`vd_aux = 40 > vd_next = 20`, matching lld/gold/mold layout).
+        let verdef_off = bytes.len() as u64;
+        // Verdef #0 at +0: index 2, aux_count 1, aux at +40, next at +20
+        push_u16(&mut bytes, 1);
+        push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 2);
+        push_u16(&mut bytes, 1);
+        push_u32(&mut bytes, elf_hash(b"VDEF_A"));
+        push_u32(&mut bytes, 40);
+        push_u32(&mut bytes, 20);
+        // Verdef #1 at +20: index 3, aux_count 2, aux at +28 (+48 from base), next 0
+        push_u16(&mut bytes, 1);
+        push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 3);
+        push_u16(&mut bytes, 2);
+        push_u32(&mut bytes, elf_hash(b"VDEF_B"));
+        push_u32(&mut bytes, 28);
+        push_u32(&mut bytes, 0);
+        // Verdaux pool at +40, +48, +56
+        push_u32(&mut bytes, off_vdef_a);
+        push_u32(&mut bytes, 0);
+        push_u32(&mut bytes, off_vdef_b);
+        push_u32(&mut bytes, 8);
+        push_u32(&mut bytes, off_vdef_a);
+        push_u32(&mut bytes, 0);
+
+        while bytes.len() % 8 != 0 {
+            bytes.push(0);
+        }
+        // Packed VERNEED: two 16-byte headers followed by two 16-byte vernaux
+        // entries (`vn_aux = 32 > vn_next = 16`, matching libLLVM.so.21.1).
+        let verneed_off = bytes.len() as u64;
+        // Verneed #0 at +0: aux_count 1, liba.so, aux at +32, next at +16
+        push_u16(&mut bytes, 1);
+        push_u16(&mut bytes, 1);
+        push_u32(&mut bytes, off_lib_a);
+        let vn0_aux_pos = bytes.len();
+        push_u32(&mut bytes, 32);
+        push_u32(&mut bytes, 16);
+        // Verneed #1 at +16: aux_count 1, libb.so, aux at +32 (+48 from base), next 0
+        push_u16(&mut bytes, 1);
+        push_u16(&mut bytes, 1);
+        push_u32(&mut bytes, off_lib_b);
+        push_u32(&mut bytes, 32);
+        push_u32(&mut bytes, 0);
+        // Vernaux #0 at +32: VER_A, index 4, strong
+        push_u32(&mut bytes, elf_hash(b"VER_A"));
+        push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 4);
+        push_u32(&mut bytes, off_ver_a);
+        push_u32(&mut bytes, 0);
+        // Vernaux #1 at +48: VER_B, index 5, weak (VER_FLG_WEAK = 2)
+        push_u32(&mut bytes, elf_hash(b"VER_B"));
+        push_u16(&mut bytes, 2);
+        push_u16(&mut bytes, 5);
+        push_u32(&mut bytes, off_ver_b);
+        push_u32(&mut bytes, 0);
+
+        // VERSYM for 1 null symbol
+        let versym_off = bytes.len() as u64;
+        push_u16(&mut bytes, 0);
+        while bytes.len() % 8 != 0 {
+            bytes.push(0);
+        }
+
+        // PT_DYNAMIC
+        let dyn_off = bytes.len() as u64;
+        push_dyn(&mut bytes, 5, strtab_off);
+        push_dyn(&mut bytes, 10, strtab_sz);
+        push_dyn(&mut bytes, VERDEF, verdef_off);
+        push_dyn(&mut bytes, VERDEFNUM, 2);
+        push_dyn(&mut bytes, VERNEED, verneed_off);
+        push_dyn(&mut bytes, VERNEEDNUM, 2);
+        push_dyn(&mut bytes, VERSYM, versym_off);
+        push_dyn(&mut bytes, 0, 0);
+        let dyn_sz = bytes.len() as u64 - dyn_off;
+
+        let total = bytes.len() as u64;
+        let object = LoadedObject {
+            base: 0,
+            entry: None,
+            program_headers: vec![
+                Elf64ProgramHeader {
+                    p_type: ProgramType::Load,
+                    p_flags: ProgramFlags(ProgramFlags::PF_R),
+                    p_offset: 0,
+                    p_vaddr: 0,
+                    p_paddr: 0,
+                    p_filesz: total,
+                    p_memsz: total,
+                    p_align: 0x1000,
+                },
+                Elf64ProgramHeader {
+                    p_type: ProgramType::Dynamic,
+                    p_flags: ProgramFlags(ProgramFlags::PF_R),
+                    p_offset: dyn_off,
+                    p_vaddr: dyn_off,
+                    p_paddr: dyn_off,
+                    p_filesz: dyn_sz,
+                    p_memsz: dyn_sz,
+                    p_align: 8,
+                },
+            ],
+            section_headers: Vec::new(),
+            dynsym: vec![Elf64Symbol {
+                st_name: 0,
+                st_info: 0,
+                st_other: 0,
+                st_shndx: 0,
+                st_value: 0,
+                st_size: 0,
+            }],
+            dynstr: bytes[..strtab_sz as usize].to_vec(),
+            gnu_hash: None,
+            elf_hash: None,
+            soname: None,
+            needed_libraries: Vec::new(),
+            symbol_versions: Vec::new(),
+            rela_dyn: Vec::new(),
+            rela_plt: Vec::new(),
+            relr_dyn: Vec::new(),
+            legacy_init: None,
+            legacy_fini: None,
+            init_array: Vec::new(),
+            fini_array: Vec::new(),
+            relro_start: None,
+            relro_size: 0,
+            tls_segment: None,
+        };
+        (bytes, object, vn0_aux_pos)
+    }
+
+    #[test]
+    fn packed_verdef_and_verneed_aux_pools_parse_and_reject_corruption() {
+        let (bytes, object, vn0_aux_pos) = build_packed_version_fixture();
+        let table = Table::parse(&bytes, &object)
+            .expect("packed lld/gold/mold VERDEF+VERNEED aux pools must parse");
+        assert!(table.has_definitions);
+        assert_eq!(table.definitions.get("VDEF_A"), Some(&elf_hash(b"VDEF_A")));
+        assert_eq!(table.definitions.get("VDEF_B"), Some(&elf_hash(b"VDEF_B")));
+        assert_eq!(table.requirements.len(), 2);
+        assert_eq!(table.requirements[0].library, "liba.so");
+        assert_eq!(table.requirements[0].versions.len(), 1);
+        assert_eq!(table.requirements[0].versions[0].name, "VER_A");
+        assert!(!table.requirements[0].versions[0].weak);
+        assert_eq!(table.requirements[1].library, "libb.so");
+        assert_eq!(table.requirements[1].versions.len(), 1);
+        assert_eq!(table.requirements[1].versions[0].name, "VER_B");
+        assert!(table.requirements[1].versions[0].weak);
+
+        // Out-of-bounds aux offset must be rejected.
+        let mut oob = bytes.clone();
+        oob[vn0_aux_pos..vn0_aux_pos + 4].copy_from_slice(&0xffff_u32.to_le_bytes());
+        assert!(Table::parse(&oob, &object).is_none());
+
+        // Overlapping vn_next (< 16) must still be rejected as malformed/cyclic.
+        let mut bad_next = bytes;
+        bad_next[vn0_aux_pos + 4..vn0_aux_pos + 8].copy_from_slice(&8_u32.to_le_bytes());
+        assert!(Table::parse(&bad_next, &object).is_none());
     }
 }

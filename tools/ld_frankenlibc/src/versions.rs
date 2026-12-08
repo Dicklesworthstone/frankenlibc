@@ -73,21 +73,32 @@ fn dword(buf: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(*bytes)
 }
 
-// Each record's next offset is relative to itself. Bound nested auxiliary
-// records to their own parent, including when processing the terminal record.
-fn records(mut bytes: &[u8], count: usize, header: usize, mut visit: impl FnMut(&[u8])) {
+// Each record's `next` and `aux` offsets are relative to the record itself.
+// Pass both the fixed-width header and the full tail from this record onward so
+// both interleaved (`ld.bfd`) and packed-header (`lld`/`gold`/`mold`) layouts
+// resolve auxiliary chains safely while staying strictly forward-only.
+fn records(
+    mut bytes: &'static [u8],
+    count: usize,
+    header: usize,
+    mut visit: impl FnMut(&'static [u8], &'static [u8]),
+) {
     if count > bytes.len() / header {
         malformed()
     }
     for i in 0..count {
+        if bytes.len() < header {
+            malformed()
+        }
         let next = dword(bytes, header - 4) as usize;
         let last = i + 1 == count;
         if (next == 0) != last || (!last && (next < header || next > bytes.len())) {
             malformed()
         }
-        let end = if last { bytes.len() } else { next };
-        visit(&bytes[..end]);
-        bytes = &bytes[end..];
+        visit(&bytes[..header], bytes);
+        if !last {
+            bytes = &bytes[next..];
+        }
     }
 }
 
@@ -227,22 +238,37 @@ impl Versions {
     }
 
     fn for_each_version(&self, mut visit: impl FnMut(u16, u32, u32, Option<&'static [u8]>, bool)) {
-        records(self.definitions, self.definition_count, 20, |rec| {
-            if word(rec, 0) != 1 || word(rec, 6) == 0 {
+        let mut def_aux_budget = self.definitions.len() / 8;
+        records(self.definitions, self.definition_count, 20, |rec, tail| {
+            let aux_count = word(rec, 6) as usize;
+            if word(rec, 0) != 1 || aux_count == 0 {
                 malformed()
             }
+            def_aux_budget = def_aux_budget
+                .checked_sub(aux_count)
+                .unwrap_or_else(|| malformed());
             let aux = dword(rec, 12) as usize;
             if aux < 20 {
                 malformed()
             }
-            let name = dword(rec.get(aux..).unwrap_or_else(|| malformed()), 0);
+            let aux_tail = tail.get(aux..).unwrap_or_else(|| malformed());
+            let mut primary_name = None;
+            records(aux_tail, aux_count, 8, |entry, _| {
+                let name = dword(entry, 0);
+                let _ = self.string(name);
+                if primary_name.is_none() {
+                    primary_name = Some(name);
+                }
+            });
+            let name = primary_name.unwrap_or_else(|| malformed());
             let index = word(rec, 4);
             if index == 0 || index & HIDDEN != 0 || self.string(name).is_empty() {
                 malformed()
             }
             visit(index, dword(rec, 8), name, None, false);
         });
-        records(self.needs, self.need_count, 16, |rec| {
+        let mut need_aux_budget = self.needs.len() / 16;
+        records(self.needs, self.need_count, 16, |rec, tail| {
             if word(rec, 0) != 1 {
                 malformed()
             }
@@ -252,11 +278,14 @@ impl Versions {
             if aux < 16 || count == 0 || library.is_empty() {
                 malformed()
             }
+            need_aux_budget = need_aux_budget
+                .checked_sub(count)
+                .unwrap_or_else(|| malformed());
             records(
-                rec.get(aux..).unwrap_or_else(|| malformed()),
+                tail.get(aux..).unwrap_or_else(|| malformed()),
                 count,
                 16,
-                |entry| {
+                |entry, _| {
                     let raw = word(entry, 6);
                     let name = dword(entry, 8);
                     if raw & INDEX < 2 || self.string(name).is_empty() {
@@ -285,11 +314,18 @@ impl Versions {
             {
                 let name = self.string(offset);
                 let mut found = false;
-                records(other.definitions, other.definition_count, 20, |rec| {
-                    if dword(rec, 8) == hash {
-                        found |= other.string(dword(rec, dword(rec, 12) as usize)) == name;
-                    }
-                });
+                records(
+                    other.definitions,
+                    other.definition_count,
+                    20,
+                    |rec, tail| {
+                        if dword(rec, 8) == hash {
+                            let aux = dword(rec, 12) as usize;
+                            let aux_slice = tail.get(aux..).unwrap_or_else(|| malformed());
+                            found |= other.string(dword(aux_slice, 0)) == name;
+                        }
+                    },
+                );
                 if !found {
                     super::sys_write_stderr(b"ld-frankenlibc: missing version ");
                     super::sys_write_stderr(name);

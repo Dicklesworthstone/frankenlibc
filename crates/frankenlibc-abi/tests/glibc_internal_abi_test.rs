@@ -8636,6 +8636,8 @@ fn wave38_x86_cpuid_feature_leaf_abi_and_bounds() {
     assert_eq!(zero.active_array, [0; 4]);
 }
 
+static OBSTACK_HANDLER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn wave38_obstack_default_16b_align_geometric_growth_and_oom_handler() {
     use frankenlibc_abi::glibc_internal_abi::{
@@ -8702,7 +8704,6 @@ fn wave38_obstack_default_16b_align_geometric_growth_and_oom_handler() {
     assert_eq!(ALLOCS.load(Ordering::SeqCst), FREES.load(Ordering::SeqCst));
 
     // 3. Default `obstack_alloc_failed_handler` is non-NULL, and OOM invokes it.
-    static OBSTACK_HANDLER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static OOM_CALLS: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "C" fn custom_oom() {
         OOM_CALLS.fetch_add(1, Ordering::SeqCst);
@@ -9057,4 +9058,106 @@ fn wave41_lll_lock_already_contended_errno_misaligned_and_obstack_unwind() {
         freed.len(),
         "no chunk may be double-freed after C-unwind out of _obstack_free: {freed:?}"
     );
+}
+
+#[test]
+fn obstack_begin_common_failure_and_unwind_leave_null_chunk() {
+    static FAIL_FREE_CALLS: AtomicI32 = AtomicI32::new(0);
+    static FAIL_OOM_CALLS: AtomicI32 = AtomicI32::new(0);
+
+    unsafe extern "C" fn non_exiting_oom() {
+        FAIL_OOM_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    unsafe extern "C-unwind" fn null_chunkfun(_size: usize) -> *mut u8 {
+        ptr::null_mut()
+    }
+    unsafe extern "C-unwind" fn panic_chunkfun(_size: usize) -> *mut u8 {
+        panic!("simulated C-unwind from obstack chunkfun");
+    }
+    unsafe extern "C-unwind" fn counting_freefun(_ptr: *mut u8) {
+        FAIL_FREE_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    struct HandlerRestore(*mut c_void);
+    impl Drop for HandlerRestore {
+        fn drop(&mut self) {
+            unsafe {
+                std::ptr::write(&raw mut obstack_alloc_failed_handler, self.0);
+            }
+        }
+    }
+
+    let _handler_guard = OBSTACK_HANDLER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = unsafe { std::ptr::read(&raw const obstack_alloc_failed_handler) };
+    let _restore = HandlerRestore(prev);
+    unsafe {
+        std::ptr::write(
+            &raw mut obstack_alloc_failed_handler,
+            non_exiting_oom as unsafe extern "C" fn() as *const () as *mut c_void,
+        );
+    }
+
+    FAIL_FREE_CALLS.store(0, Ordering::SeqCst);
+    FAIL_OOM_CALLS.store(0, Ordering::SeqCst);
+
+    // Case 1: chunkfun returns NULL on poisoned (uninitialized, 8-byte aligned) obstack storage.
+    let mut poisoned = [0xAAAA_AAAA_AAAA_AAAA_u64; 16];
+    let h = poisoned.as_mut_ptr().cast::<c_void>();
+    let rc = unsafe {
+        _obstack_begin(
+            h,
+            128,
+            8,
+            null_chunkfun as *const () as *mut c_void,
+            counting_freefun as *const () as *mut c_void,
+        )
+    };
+    assert_eq!(rc, 0, "_obstack_begin must return 0 on allocation failure");
+    assert_eq!(FAIL_OOM_CALLS.load(Ordering::SeqCst), 1);
+    let view = h.cast::<ObstackTestView>();
+    unsafe {
+        assert!(
+            (*view).chunk.is_null(),
+            "chunk must be null after failed begin"
+        );
+        assert!((*view).object_base.is_null());
+        assert!((*view).next_free.is_null());
+        assert!((*view).chunk_limit.is_null());
+        assert_ne!(
+            (*view).flags & (1 << 2),
+            0,
+            "OBSTACK_FLAG_ALLOC_FAILED must be set"
+        );
+        _obstack_free(h, ptr::null_mut());
+    }
+    assert_eq!(FAIL_FREE_CALLS.load(Ordering::SeqCst), 0);
+
+    // Case 2: chunkfun unwinds via C-unwind on poisoned storage; cleanup via
+    // _obstack_free(h, NULL) must observe null chunk rather than 0xBBBB... garbage.
+    let mut poisoned2 = [0xBBBB_BBBB_BBBB_BBBB_u64; 16];
+    let h2 = poisoned2.as_mut_ptr().cast::<c_void>();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let _ = _obstack_begin(
+            h2,
+            128,
+            8,
+            panic_chunkfun as *const () as *mut c_void,
+            counting_freefun as *const () as *mut c_void,
+        );
+    }));
+    assert!(
+        unwound.is_err(),
+        "expected chunkfun panic to unwind cleanly"
+    );
+    let view2 = h2.cast::<ObstackTestView>();
+    unsafe {
+        assert!(
+            (*view2).chunk.is_null(),
+            "chunk must be initialized to null before invoking chunkfun"
+        );
+        _obstack_free(h2, ptr::null_mut());
+    }
+    assert_eq!(FAIL_FREE_CALLS.load(Ordering::SeqCst), 0);
 }

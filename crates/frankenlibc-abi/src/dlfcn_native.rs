@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use frankenlibc_core::dlfcn as dlfcn_core;
 use frankenlibc_core::elf::{
-    Elf64Rela, ElfLoader, LoadImage, LoadedObject, PltBindingPolicy, ProgramType, RelocationResult,
-    SymbolLookup,
+    Elf64Rela, ElfLoader, LoadImagePlan, LoadedObject, PltBindingPolicy, ProgramType,
+    RelocationResult, SymbolLookup,
 };
 use frankenlibc_core::syscall as raw_syscall;
 
@@ -205,9 +205,9 @@ struct Mapping {
 }
 
 impl Mapping {
-    fn allocate(object: &LoadedObject, image: &LoadImage) -> Option<Self> {
+    fn allocate(object: &LoadedObject, image: &LoadImagePlan) -> Option<Self> {
         let layout = map_layout::Reservation::new(
-            image.memory.len(),
+            image.image_len,
             image.low_vaddr,
             object
                 .program_headers
@@ -379,8 +379,8 @@ struct PreparedDso {
     device: u64,
     inode: u64,
     bytes: Vec<u8>,
-    object: LoadedObject,
-    image: LoadImage,
+    object: Option<LoadedObject>,
+    image: LoadImagePlan,
     flags: u64,
     needed: Vec<Dependency>,
     needed_by_name: Vec<(String, Dependency)>,
@@ -818,17 +818,15 @@ fn prepare_file(
     {
         return Err(NativeLoadError::MissingDependency);
     }
-    // The metadata reader alone does not reject unsupported ELF versions.
+    // The metadata reader alone does not reject unsupported ELF header versions.
     if !candidate::versions_supported(&bytes) {
-        return Err(NativeLoadError::VersionMismatch);
+        return Err(NativeLoadError::InvalidElf);
     }
     // ET_EXEC cannot be safely relocated as an ordinary shared library.
     if bytes.get(16..18) != Some([3, 0].as_slice()) {
         return Err(NativeLoadError::InvalidElf);
     }
-    if tls::validate(object_ref, &bytes).is_none() {
-        return Err(NativeLoadError::UnsupportedTls);
-    }
+    tls::validate(object_ref, &bytes)?;
     let flags = dynamic_flags(&bytes, object_ref).ok_or(NativeLoadError::InvalidElf)?;
     // PIE also has ET_DYN, but is not a dlopen-able shared library. NOOPEN
     // applies to dependencies as well as the explicitly requested root.
@@ -838,9 +836,9 @@ fn prepare_file(
     let lifecycle =
         lifecycle::Layout::parse(&bytes, object_ref).ok_or(NativeLoadError::InvalidElf)?;
     let image = loader
-        .materialize_load_image(&bytes, object_ref)
+        .plan_load_image(&bytes, object_ref)
         .map_err(|_| NativeLoadError::InvalidElf)?;
-    if image.memory.is_empty() {
+    if image.image_len == 0 {
         return Err(NativeLoadError::InvalidElf);
     }
     // $ORIGIN follows the name used to load this object, not the symlink
@@ -864,7 +862,7 @@ fn prepare_file(
         device,
         inode,
         bytes,
-        object,
+        object: Some(object),
         image,
         flags,
         needed: Vec::new(),
@@ -925,8 +923,9 @@ impl Drop for GroupRootOnDrop<'_> {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take()
             && !self.group.is_empty()
+            && let Some(object) = self.group.swap_remove(0).object
         {
-            *slot = RootParseOutcome::Parsed(self.group.swap_remove(0).object);
+            *slot = RootParseOutcome::Parsed(object);
         }
     }
 }
@@ -947,7 +946,12 @@ fn prepare_group(
     let mut group = vec![root];
     let mut cursor = 0;
     while cursor < group.len() {
-        let names = group[cursor].object.needed_libraries.clone();
+        let names = group[cursor]
+            .object
+            .as_ref()
+            .ok_or(NativeLoadError::InvalidElf)?
+            .needed_libraries
+            .clone();
         let mut needed = Vec::new();
         let mut needed_by_name = Vec::new();
         for name in names {
@@ -972,10 +976,9 @@ fn prepare_group(
                     needed_by_name.push((name, dependency));
                     continue;
                 }
-                if let Some(index) = group
-                    .iter()
-                    .position(|dso| dso.object.soname.as_deref() == Some(name.as_str()))
-                {
+                if let Some(index) = group.iter().position(|dso| {
+                    dso.object.as_ref().and_then(|obj| obj.soname.as_deref()) == Some(name.as_str())
+                }) {
                     let dependency = Dependency::Prepared(index);
                     if !needed.contains(&dependency) {
                         needed.push(dependency);
@@ -1135,26 +1138,44 @@ fn reopen(dsos: &mut [NativeDso], index: usize, flags: c_int) -> Option<*mut c_v
 }
 
 fn map_object(
-    prepared: &PreparedDso,
+    prepared: &mut PreparedDso,
     id: usize,
     needed: Vec<usize>,
     needed_by_name: Vec<(String, usize)>,
 ) -> Option<NativeDso> {
     let file = prepared.file.try_clone().ok()?;
-    let len = prepared.image.memory.len();
-    let mapping = Mapping::allocate(&prepared.object, &prepared.image)?;
+    let len = prepared.image.image_len;
+    let mapping = Mapping::allocate(prepared.object.as_ref()?, &prepared.image)?;
     let base = mapping.base as *mut u8;
-    // SAFETY: the fresh mapping has exactly len writable bytes and is disjoint
-    // from the immutable source Vec. The guard unmaps it on every error path.
-    unsafe { core::slice::from_raw_parts_mut(base, len) }.copy_from_slice(&prepared.image.memory);
+    // SAFETY: the fresh anonymous mapping has exactly `len` writable zero-filled
+    // bytes and is disjoint from `prepared.bytes`. Copy each PT_LOAD segment's
+    // file range straight into the mapping (eliminating an intermediate Vec copy)
+    // while leaving BSS zero-filled; the guard unmaps on every error path.
+    let dst = unsafe { core::slice::from_raw_parts_mut(base, len) };
+    for segment in &prepared.image.segments {
+        if !segment.file_range.is_empty() {
+            let src = prepared.bytes.get(segment.file_range.clone())?;
+            let dst_start = segment.memory_range.start;
+            let dst_end = dst_start.checked_add(src.len())?;
+            dst.get_mut(dst_start..dst_end)?.copy_from_slice(src);
+        }
+    }
     let bias = (mapping.base as u64).checked_sub(prepared.image.low_vaddr)?;
-    let mut object = ElfLoader::new(bias).parse(&prepared.bytes).ok()?;
-    let symbolic = binding::symbolic(&prepared.bytes, &object)?;
-    let versions = versions::Table::parse(&prepared.bytes, &object)?;
-    let tls_relocations = tls::take_relocations(&mut object);
-    let phdrs = phdr::Headers::new(&object)?;
+    // Rebase the already-parsed ELF object in place instead of re-parsing the
+    // entire ELF file a second time.
+    prepared.object.as_mut()?.rebase(bias).ok()?;
+    let object_ref = prepared.object.as_ref()?;
+    let symbolic = binding::symbolic(&prepared.bytes, object_ref)?;
+    let versions = versions::Table::parse(&prepared.bytes, object_ref)?;
+    let phdrs = phdr::Headers::new(object_ref)?;
     let name = CString::new(prepared.path.as_os_str().as_bytes()).ok()?;
-    let info = introspection::Metadata::new(id, &object, &name, &prepared.bytes)?;
+    let info = introspection::Metadata::new(id, object_ref, &name, &prepared.bytes)?;
+    let open_metadata = open::Metadata::new(prepared)?;
+    // Commit ownership only after every fallible step succeeds, then release
+    // the raw file byte buffer immediately to keep peak RSS bounded.
+    let mut object = prepared.object.take()?;
+    let tls_relocations = tls::take_relocations(&mut object);
+    prepared.bytes = Vec::new();
     Some(NativeDso {
         id,
         device: prepared.device,
@@ -1162,7 +1183,7 @@ fn map_object(
         _file: file,
         name,
         info,
-        open_metadata: open::Metadata::new(prepared)?,
+        open_metadata,
         references: 0,
         load_pins: 0,
         nodelete: prepared.flags & DF_1_NODELETE != 0,
@@ -1192,7 +1213,7 @@ fn map_object(
     })
 }
 
-fn protect_object(dso: &NativeDso, image: &LoadImage, apply_relro: bool) -> Option<()> {
+fn protect_object(dso: &NativeDso, image: &LoadImagePlan, apply_relro: bool) -> Option<()> {
     // Anonymous gaps between PT_LOAD segments must not remain writable.
     // SAFETY: this guard owns the entire page-aligned anonymous mapping.
     unsafe {
@@ -1296,10 +1317,30 @@ impl SymbolLookup for Resolver<'_> {
     }
 }
 
-fn publish_group(group: &[PreparedDso], flags: c_int) -> Result<*mut c_void, NativeLoadError> {
-    // Rollback must release the registry mutex before dropping registrations,
-    // whose runtime may allocate/free its private unwind bookkeeping.
+fn publish_group(group: &mut [PreparedDso], flags: c_int) -> Result<*mut c_void, NativeLoadError> {
+    // Rollback must release the registry mutex (scoped inside
+    // `publish_group_inner`) before dropping pending registrations, whose
+    // runtime may allocate/free its private unwind bookkeeping.
     let mut pending = Vec::new();
+    let result = publish_group_inner(group, flags, &mut pending);
+    #[cfg(not(feature = "standalone"))]
+    if result.is_err()
+        && !group.is_empty()
+        && group[0].object.is_none()
+        && let Some(pos) = pending
+            .iter()
+            .position(|dso| dso.device == group[0].device && dso.inode == group[0].inode)
+    {
+        group[0].object = Some(pending.swap_remove(pos).object);
+    }
+    result
+}
+
+fn publish_group_inner(
+    group: &mut [PreparedDso],
+    flags: c_int,
+    pending: &mut Vec<NativeDso>,
+) -> Result<*mut c_void, NativeLoadError> {
     let mut dsos = registry().lock().map_err(|_| NativeLoadError::LoaderBusy)?;
     // Another opener may have completed while this transaction read its files.
     if let Some(index) = dsos
@@ -1371,7 +1412,7 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Result<*mut c_void, Nat
             .ok_or(NativeLoadError::MissingDependency)?;
         pending.push(
             map_object(
-                &group[index],
+                &mut group[index],
                 ids[index].ok_or(NativeLoadError::InvalidElf)?,
                 needed,
                 needed_by_name,
@@ -1382,7 +1423,7 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Result<*mut c_void, Nat
     // Version requirements are a dependency contract, not merely a filter on
     // symbols that happen to be relocated. Validate against the named direct
     // provider's ORIGINAL image before any resolver, initializer or publication.
-    for dso in &pending {
+    for dso in pending.iter() {
         let provider_requirements = &dso.versions.requirements;
         for requirement in provider_requirements {
             #[cfg(feature = "standalone")]
@@ -1419,13 +1460,13 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Result<*mut c_void, Nat
                 .map(|(_, id)| *id)
                 .or_else(|| {
                     dso.needed.iter().copied().find(|&id| {
-                        find(&dsos, &pending, id).is_some_and(|provider| {
+                        find(&dsos, pending, id).is_some_and(|provider| {
                             provider.object.soname.as_deref() == Some(requirement.library.as_str())
                         })
                     })
                 })
                 .ok_or(NativeLoadError::VersionMismatch)?;
-            if !find(&dsos, &pending, provider_id)
+            if !find(&dsos, pending, provider_id)
                 .ok_or(NativeLoadError::VersionMismatch)?
                 .versions
                 .satisfies(requirement)
@@ -1437,15 +1478,15 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Result<*mut c_void, Nat
     // A failed load must not reserve a process-lifetime unique name or pin a
     // resident provider. All binding passes share unpublished first selections.
     let unique = unique::Transaction::new();
-    let direct = binding::prepare(&dsos, &mut pending, root, flags, &unique)
+    let direct = binding::prepare(&dsos, pending, root, flags, &unique)
         .ok_or(NativeLoadError::RelocationFailed)?;
-    let indirect = ifunc::prepare(&dsos, &mut pending, root, flags, &unique)
+    let indirect = ifunc::prepare(&dsos, pending, root, flags, &unique)
         .ok_or(NativeLoadError::RelocationFailed)?;
     // Every member is mapped before the first relocation. Forward references,
     // siblings and cycles therefore resolve without publishing partial DSOs.
     let mut edges = Vec::new();
     for (dso, plan) in pending.iter().zip(&direct) {
-        let mut split = binding::split_scope(&dsos, &pending, root, dso, flags)
+        let mut split = binding::split_scope(&dsos, pending, root, dso, flags)
             .ok_or(NativeLoadError::RelocationFailed)?;
         let before_process_len = split.before_process.len();
         split.before_process.extend(split.after_process);
@@ -1503,8 +1544,8 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Result<*mut c_void, Nat
             protect_object(dso, &group[index].image, false)
                 .ok_or(NativeLoadError::RelocationFailed)?;
         }
-        let order = ifunc::execution_order(&dsos, &pending, root);
-        let context = ifunc::Context::new(&dsos, &pending);
+        let order = ifunc::execution_order(&dsos, pending, root);
+        let context = ifunc::Context::new(&dsos, pending);
         // OPERATIONS stays held. Recursive load/lookup/close is rejected while
         // resolving, so residents cannot disappear while their addresses are
         // in use. The pending transaction is never exposed as a live handle.
@@ -1533,7 +1574,7 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Result<*mut c_void, Nat
         for &address in callbacks.init.iter().chain(&callbacks.fini) {
             let provider = dsos
                 .iter()
-                .chain(&pending)
+                .chain(pending.iter())
                 .find(|provider| {
                     !provider.retiring && lifecycle::executable_address(provider, address)
                 })
@@ -1559,7 +1600,7 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Result<*mut c_void, Nat
     // asks the unwinder to read a temporarily inaccessible metadata page.
     // Keep OPERATIONS, but release the registry across runtime bookkeeping.
     drop(dsos);
-    for dso in &mut pending {
+    for dso in pending.iter_mut() {
         dso.unwind = unwind::Frames::register(&dso.object, &dso.mapping)
             .ok_or(NativeLoadError::InitFailed)?;
     }
@@ -1577,12 +1618,12 @@ fn publish_group(group: &[PreparedDso], flags: c_int) -> Result<*mut c_void, Nat
     // The last fallible publication step; successful unique ownership pins
     // only the selected provider, without making its local symbols global.
     unique
-        .commit(&mut dsos, &mut pending)
+        .commit(&mut dsos, pending)
         .ok_or(NativeLoadError::RelocationFailed)?;
-    initialization::select(&mut pending);
+    initialization::select(pending);
     phdr::published(pending.len());
     let published_start = dsos.len();
-    dsos.extend(pending);
+    dsos.extend(pending.drain(..));
     introspection::refresh_links(&mut dsos);
     // Signal readers see only fully bound groups with stable public link maps.
     // Pending IFUNC execution above remains outside this published namespace.

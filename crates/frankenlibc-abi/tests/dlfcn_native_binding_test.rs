@@ -426,3 +426,89 @@ fn native_binding_weak_references_and_first_provider_match_host() {
         loader.close(w);
     }
 }
+
+#[test]
+fn native_loader_accepts_lld_packed_version_tables() {
+    if !child_case("native_loader_accepts_lld_packed_version_tables") {
+        return;
+    }
+    // Skip gracefully on hosts where lld is not installed; unit tests in
+    // dlfcn_versions.rs exercise packed aux pools unconditionally.
+    if Command::new("ld.lld").arg("--version").output().is_err() {
+        return;
+    }
+    for loader in [Loader::Host, Loader::Native] {
+        let f = Fixture::new();
+        let map_a = f.dir.join("a.map");
+        let map_b = f.dir.join("b.map");
+        std::fs::write(&map_a, "VA_1 { global: fn_a; local: *; };\n").unwrap();
+        std::fs::write(&map_b, "VB_1 { global: fn_b; local: *; };\n").unwrap();
+        let src_a = f.dir.join("a.c");
+        let src_b = f.dir.join("b.c");
+        let src_c = f.dir.join("c.c");
+        let lib_a = f.dir.join("libva.so");
+        let lib_b = f.dir.join("libvb.so");
+        let lib_c = f.dir.join("consumer.so");
+        std::fs::write(&src_a, "int fn_a(int x) { return x + 10; }\n").unwrap();
+        std::fs::write(&src_b, "int fn_b(int x) { return x + 20; }\n").unwrap();
+        std::fs::write(
+            &src_c,
+            "extern int fn_a(int); extern int fn_b(int); int combined(int x) { return fn_a(x) + fn_b(x); }\n",
+        )
+        .unwrap();
+
+        for (src, map, soname, out) in [
+            (&src_a, &map_a, "libva.so", &lib_a),
+            (&src_b, &map_b, "libvb.so", &lib_b),
+        ] {
+            let status = Command::new("cc")
+                .args([
+                    "-fuse-ld=lld",
+                    "-shared",
+                    "-fPIC",
+                    "-nostdlib",
+                    "-Wl,--build-id=none",
+                ])
+                .arg(src)
+                .arg(format!(
+                    "-Wl,-soname,{soname},--version-script={}",
+                    map.display()
+                ))
+                .arg("-o")
+                .arg(out)
+                .output()
+                .unwrap();
+            assert!(
+                status.status.success(),
+                "lld provider link failed: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        let status = Command::new("cc")
+            .args([
+                "-fuse-ld=lld",
+                "-shared",
+                "-fPIC",
+                "-nostdlib",
+                "-Wl,--build-id=none",
+                "-Wl,--no-as-needed",
+            ])
+            .arg(format!("-Wl,-rpath,{}", f.dir.display()))
+            .arg(&src_c)
+            .arg(&lib_a)
+            .arg(&lib_b)
+            .arg("-o")
+            .arg(&lib_c)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "lld consumer link failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        let h = loader.open(&lib_c, libc::RTLD_NOW);
+        assert_eq!(loader.value(h, "combined", 5), 40);
+        loader.close(h);
+    }
+}

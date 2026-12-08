@@ -582,8 +582,8 @@ unsafe fn validated_lookup(
     if let Some(address) = resolver_address(symbol_name, version_name) {
         return Some(address as *mut c_void);
     }
-    if let Some(address) = unsafe { host_symbol(name, version) } {
-        return Some(address);
+    if let Some(result) = unsafe { host_symbol(name, version) } {
+        return result;
     }
     if let Some(result) = native_search(
         caller,
@@ -602,7 +602,7 @@ unsafe fn validated_lookup(
 }
 
 #[cfg(not(feature = "standalone"))]
-unsafe fn host_symbol(name: &CStr, version: Option<&CStr>) -> Option<*mut c_void> {
+unsafe fn host_symbol(name: &CStr, version: Option<&CStr>) -> Option<Option<*mut c_void>> {
     // Resolve both host entry points before clearing the host error state.
     // A helper resolution must not contaminate the result of the real lookup.
     type Error = unsafe extern "C" fn() -> *const c_char;
@@ -628,11 +628,11 @@ unsafe fn host_symbol(name: &CStr, version: Option<&CStr>) -> Option<*mut c_void
             unsafe { lookup(libc::RTLD_DEFAULT, name.as_ptr()) }
         }
     };
-    unsafe { error() }.is_null().then_some(address)
+    unsafe { error() }.is_null().then_some(Some(address))
 }
 
 #[cfg(feature = "standalone")]
-unsafe fn host_symbol(name: &CStr, version: Option<&CStr>) -> Option<*mut c_void> {
+unsafe fn host_symbol(name: &CStr, version: Option<&CStr>) -> Option<Option<*mut c_void>> {
     super::super::standalone_process_lookup_non_libc_symbol_versioned(
         name.to_bytes(),
         version.map(CStr::to_bytes),

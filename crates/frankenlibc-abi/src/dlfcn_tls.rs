@@ -75,7 +75,23 @@ fn load_contains(object: &LoadedObject, start: u64, size: u64) -> bool {
     })
 }
 
-pub(super) fn validate(object: &LoadedObject, bytes: &[u8]) -> Option<()> {
+#[cfg(target_arch = "x86_64")]
+fn is_unsupported_tls_reloc_type(raw_type: u32) -> bool {
+    matches!(raw_type, 18..=23 | 34 | 35)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn is_unsupported_tls_reloc_type(raw_type: u32) -> bool {
+    matches!(raw_type, 1030 | 1031)
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn is_unsupported_tls_reloc_type(_raw_type: u32) -> bool {
+    false
+}
+
+pub(super) fn validate(object: &LoadedObject, bytes: &[u8]) -> Result<(), super::NativeLoadError> {
+    use super::NativeLoadError;
     if object
         .program_headers
         .iter()
@@ -83,19 +99,31 @@ pub(super) fn validate(object: &LoadedObject, bytes: &[u8]) -> Option<()> {
         .count()
         > 1
     {
-        return None;
+        return Err(NativeLoadError::UnsupportedTls);
     }
     if let Some(segment) = &object.tls_segment {
-        let size = usize::try_from(segment.memsz).ok()?;
-        let align = usize::try_from(segment.align.max(1)).ok()?;
+        let size = usize::try_from(segment.memsz).map_err(|_| NativeLoadError::UnsupportedTls)?;
+        let align =
+            usize::try_from(segment.align.max(1)).map_err(|_| NativeLoadError::UnsupportedTls)?;
         if !align.is_power_of_two() || segment.filesz > segment.memsz {
-            return None;
+            return Err(NativeLoadError::UnsupportedTls);
         }
-        let first_byte = usize::try_from(segment.vaddr % align as u64).ok()?;
-        Layout::from_size_align(size.checked_add(first_byte)?.max(1), align).ok()?;
-        let start = usize::try_from(segment.file_offset).ok()?;
-        let count = usize::try_from(segment.filesz).ok()?;
-        bytes.get(start..start.checked_add(count)?)?;
+        let first_byte = usize::try_from(segment.vaddr % align as u64)
+            .map_err(|_| NativeLoadError::UnsupportedTls)?;
+        let total = size
+            .checked_add(first_byte)
+            .ok_or(NativeLoadError::UnsupportedTls)?;
+        Layout::from_size_align(total.max(1), align)
+            .map_err(|_| NativeLoadError::UnsupportedTls)?;
+        let start =
+            usize::try_from(segment.file_offset).map_err(|_| NativeLoadError::UnsupportedTls)?;
+        let count = usize::try_from(segment.filesz).map_err(|_| NativeLoadError::UnsupportedTls)?;
+        let end = start
+            .checked_add(count)
+            .ok_or(NativeLoadError::UnsupportedTls)?;
+        bytes
+            .get(start..end)
+            .ok_or(NativeLoadError::UnsupportedTls)?;
         if count != 0 {
             // The initialized template must agree with the PT_LOAD file view,
             // not point into an anonymous hole or an unrelated file range.
@@ -110,13 +138,13 @@ pub(super) fn validate(object: &LoadedObject, bytes: &[u8]) -> Option<()> {
                         .is_some_and(|end| end <= header.p_filesz)
             });
             if !backed || !load_contains(object, segment.vaddr, segment.filesz) {
-                return None;
+                return Err(NativeLoadError::UnsupportedTls);
             }
         }
     }
     for symbol in &object.dynsym {
         if symbol.is_tls() && !symbol.is_undefined() {
-            symbol_offset(object, symbol)?;
+            symbol_offset(object, symbol).ok_or(NativeLoadError::UnsupportedTls)?;
         }
     }
     for relocation in object.rela_dyn.iter().chain(&object.rela_plt) {
@@ -125,24 +153,29 @@ pub(super) fn validate(object: &LoadedObject, bytes: &[u8]) -> Option<()> {
             // let its argument overwrite a PT_LOAD gap or the end of a mapping.
             let width = if is_descriptor(relocation) { 16 } else { 8 };
             if !load_contains(object, relocation.r_offset, width) {
-                return None;
+                return Err(NativeLoadError::UnsupportedTls);
             }
         } else {
-            if !relocation.reloc_type().is_supported() {
-                return None;
-            }
-            // A TLS offset is not an ordinary load-biased data address.
-            if relocation.symbol_index() != 0
+            let targets_tls_symbol = relocation.symbol_index() != 0
                 && object
                     .dynsym
                     .get(relocation.symbol_index() as usize)
-                    .is_some_and(|symbol| symbol.is_tls())
-            {
-                return None;
+                    .is_some_and(|symbol| symbol.is_tls());
+            if !relocation.reloc_type().is_supported() {
+                if targets_tls_symbol
+                    || is_unsupported_tls_reloc_type(relocation.reloc_type().to_u32())
+                {
+                    return Err(NativeLoadError::UnsupportedTls);
+                }
+                return Err(NativeLoadError::RelocationFailed);
+            }
+            // A TLS offset is not an ordinary load-biased data address.
+            if targets_tls_symbol {
+                return Err(NativeLoadError::UnsupportedTls);
             }
         }
     }
-    Some(())
+    Ok(())
 }
 
 fn symbol_offset(object: &LoadedObject, symbol: &Elf64Symbol) -> Option<u64> {
@@ -178,15 +211,17 @@ enum Definition {
         offset: u64,
         limit: u64,
     },
-    /// Main-executable (`module == 1`) `STT_TLS` symbol in standalone mode,
-    /// whose static TLS block has an ABI-fixed displacement from the thread
-    /// pointer (no foreign DTV access, and never registered as a `NativeDso`
-    /// provider edge for `dlclose`).
+    /// Startup-object (`module_id` in `1..=MAX_STATIC_TLS_MODULES`) `STT_TLS`
+    /// symbol in standalone mode, resolved either via `ld-frankenlibc`'s owned
+    /// startup map/resolver (any startup DSO) or module 1's ABI-fixed static
+    /// TLS block under `LD_PRELOAD=standalone` (never registered as a
+    /// `NativeDso` provider edge for `dlclose`).
     #[cfg(all(
         feature = "standalone",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    StartupMainTls {
+    StartupTls {
+        module_id: usize,
         offset: u64,
         limit: u64,
     },
@@ -275,17 +310,26 @@ fn definition(dso: &NativeDso, resolver: &Resolver<'_>, index: usize) -> Option<
             super::versions::Lookup::Relocation { hidden } => Some(hidden),
             super::versions::Lookup::Public => None,
         };
-        match crate::dlfcn_abi::lookup_standalone_main_tls_symbol(
+        match crate::dlfcn_abi::lookup_standalone_startup_tls_symbol(
             name.as_bytes(),
             version.map(str::as_bytes),
             relocation_hidden,
         ) {
-            crate::dlfcn_abi::MainTlsLookup::Found { offset, limit } => {
-                return Some(Definition::StartupMainTls { offset, limit });
+            crate::dlfcn_abi::MainTlsLookup::Found {
+                module_id,
+                offset,
+                limit,
+            } => {
+                return Some(Definition::StartupTls {
+                    module_id,
+                    offset,
+                    limit,
+                });
             }
-            crate::dlfcn_abi::MainTlsLookup::NonTlsConflict => {
-                // Match `lookup_tls_in_providers`: a non-TLS or malformed
-                // definition in the main executable is a fatal type mismatch,
+            crate::dlfcn_abi::MainTlsLookup::NonTlsConflict
+            | crate::dlfcn_abi::MainTlsLookup::TlsUnavailable => {
+                // Match `lookup_tls_in_providers`: a non-TLS, malformed, or
+                // unmaterializable definition in a startup object is fatal,
                 // never silently skipped to bind against a later DSO.
                 return None;
             }
@@ -336,9 +380,13 @@ pub(super) fn relocate(dso: &NativeDso, memory: &mut [u8], resolver: &Resolver<'
                         (provider, usize::try_from(offset).ok()?)
                     }
                     #[cfg(feature = "standalone")]
-                    Definition::StartupMainTls { offset, limit } => {
+                    Definition::StartupTls {
+                        module_id,
+                        offset,
+                        limit,
+                    } => {
                         let offset = addend_offset(offset, limit, relocation.r_addend)?;
-                        (1, usize::try_from(offset).ok()?)
+                        (module_id, usize::try_from(offset).ok()?)
                     }
                     // The compiler adds the thread pointer to the resolver result.
                     // An unresolved weak TLS symbol must yield NULL + A, NOT TP+A.
@@ -369,7 +417,11 @@ pub(super) fn relocate(dso: &NativeDso, memory: &mut [u8], resolver: &Resolver<'
                     feature = "standalone",
                     any(target_arch = "x86_64", target_arch = "aarch64")
                 ))]
-                Definition::StartupMainTls { offset, limit } => (1, offset, limit, false),
+                Definition::StartupTls {
+                    module_id,
+                    offset,
+                    limit,
+                } => (module_id, offset, limit, false),
                 Definition::UndefinedWeak => return None,
             };
             let value = if is_dtpmod(relocation) {
@@ -615,9 +667,6 @@ unsafe extern "C" fn get_addr(index: *const TlsIndex) -> *mut c_void {
 /// Resolve only an owned loader module. Host module IDs share the same integer
 /// namespace and must never enter this path through an interposed public call.
 pub(super) fn module_address(module_id: usize, offset: usize) -> *mut c_void {
-    if module_id == 0 {
-        return std::ptr::null_mut();
-    }
     #[cfg(all(
         feature = "standalone",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -625,7 +674,8 @@ pub(super) fn module_address(module_id: usize, offset: usize) -> *mut c_void {
     if module_id <= frankenlibc_core::pthread::thread::MAX_STATIC_TLS_MODULES {
         let pair = [module_id, offset];
         // First consult an owned ELF interpreter's startup TLS resolver (covers
-        // all startup modules 1..=64 under ld-frankenlibc).
+        // startup modules 1..=64 and module 0 absent-weak traditional GD under
+        // ld-frankenlibc; lock-free single Acquire load when absent).
         let resolved = unsafe { crate::glibc_internal_abi::resolve_startup_tls(&pair) };
         if !resolved.is_null() {
             return resolved;
@@ -641,6 +691,9 @@ pub(super) fn module_address(module_id: usize, offset: usize) -> *mut c_void {
             // (including one-past-the-end, matching `address`).
             return unsafe { base.cast::<u8>().add(offset) }.cast();
         }
+        return std::ptr::null_mut();
+    }
+    if module_id == 0 {
         return std::ptr::null_mut();
     }
     let _operation = OPERATIONS.lock();

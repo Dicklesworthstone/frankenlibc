@@ -212,6 +212,27 @@ pub struct LoadSegmentMapping {
     pub bss_range: Range<usize>,
 }
 
+/// Validated PT_LOAD mapping layout without an intermediate heap copy of the
+/// image bytes. Callers backed by `mmap` can copy file bytes directly from the
+/// source buffer into their zero-filled mapping using `segments`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadImagePlan {
+    /// Runtime base used by the loader.
+    pub base: u64,
+    /// Lowest page-aligned ELF virtual address covered by PT_LOAD.
+    pub low_vaddr: u64,
+    /// Exclusive highest page-aligned ELF virtual address covered by PT_LOAD.
+    pub high_vaddr: u64,
+    /// Total contiguous virtual image size (`high_vaddr - low_vaddr`).
+    pub image_len: usize,
+    /// Per-segment mapping decisions.
+    pub segments: Vec<LoadSegmentMapping>,
+    /// RELRO range in the contiguous image, if the object has PT_GNU_RELRO.
+    pub relro_range: Option<Range<usize>>,
+    /// Runtime RELRO address range, if the object has PT_GNU_RELRO.
+    pub relro_runtime_range: Option<Range<u64>>,
+}
+
 /// A deterministic safe representation of the memory image for PT_LOAD segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadImage {
@@ -428,6 +449,35 @@ impl RelocationBatchReport {
 }
 
 impl LoadedObject {
+    /// Update this object's load bias in place without re-parsing the ELF image.
+    /// Adjusts every base-relative runtime address (`entry`, `legacy_init`,
+    /// `legacy_fini`, `relro_start`) with overflow checks matching `parse()`.
+    pub fn rebase(&mut self, new_base: u64) -> ElfResult<()> {
+        let old_base = self.base;
+        let shift = |kind: &'static str, addr: Option<u64>| -> ElfResult<Option<u64>> {
+            addr.map(|v| {
+                let rel = v
+                    .checked_sub(old_base)
+                    .ok_or(ElfError::InvalidOffset { kind, offset: v })?;
+                checked_add_u64(kind, new_base, rel)
+            })
+            .transpose()
+        };
+        let entry = shift("e_entry", self.entry)?;
+        let legacy_init = shift("DT_INIT", self.legacy_init)?;
+        let legacy_fini = shift("DT_FINI", self.legacy_fini)?;
+        let relro_start = shift("PT_GNU_RELRO start", self.relro_start)?;
+        if let Some(start) = relro_start {
+            checked_add_u64("PT_GNU_RELRO end", start, self.relro_size)?;
+        }
+        self.base = new_base;
+        self.entry = entry;
+        self.legacy_init = legacy_init;
+        self.legacy_fini = legacy_fini;
+        self.relro_start = relro_start;
+        Ok(())
+    }
+
     /// Check if this object has any unsupported relocations.
     pub fn has_unsupported_relocations(&self) -> bool {
         self.rela_dyn
@@ -975,13 +1025,9 @@ impl ElfLoader {
         })
     }
 
-    /// Materialize PT_LOAD segments into a deterministic in-memory image.
-    ///
-    /// The core crate stays safe Rust, so this does not call `mmap`. It performs
-    /// the same load-plan arithmetic an mmap-backed loader needs: validate
-    /// offset/alignment invariants, derive page-aligned mapping addresses and
-    /// protections, copy file-backed bytes, and leave the BSS tail zero-filled.
-    pub fn materialize_load_image(&self, data: &[u8], obj: &LoadedObject) -> ElfResult<LoadImage> {
+    /// Validate PT_LOAD segments and compute a deterministic mapping plan
+    /// without allocating an intermediate heap buffer for the image bytes.
+    pub fn plan_load_image(&self, data: &[u8], obj: &LoadedObject) -> ElfResult<LoadImagePlan> {
         let load_segments: Vec<(usize, &Elf64ProgramHeader)> = obj
             .program_headers
             .iter()
@@ -1014,36 +1060,33 @@ impl ElfLoader {
                     offset: high_vaddr,
                 })?,
         )?;
-        let mut memory = vec![0u8; image_len];
         let mut segments = Vec::with_capacity(load_segments.len());
 
         for (segment_index, header) in load_segments {
             let file_range = checked_file_range(data.len(), header.p_offset, header.p_filesz)?;
             let memory_range = image_range_for_vaddr(low_vaddr, header.p_vaddr, header.p_memsz)?;
-            if memory_range.end > memory.len() {
+            if memory_range.end > image_len {
                 return Err(ElfError::BufferTooSmall {
                     needed: memory_range.end,
-                    available: memory.len(),
+                    available: image_len,
                 });
             }
 
             let file_memory_range =
                 image_range_for_vaddr(low_vaddr, header.p_vaddr, header.p_filesz)?;
             if !file_range.is_empty() {
-                let source =
-                    data.get(file_range.start..file_range.end)
-                        .ok_or(ElfError::BufferTooSmall {
-                            needed: file_range.end,
-                            available: data.len(),
-                        })?;
-                let available = memory.len();
-                let target = memory
-                    .get_mut(file_memory_range.start..file_memory_range.end)
-                    .ok_or(ElfError::BufferTooSmall {
+                if file_range.end > data.len() {
+                    return Err(ElfError::BufferTooSmall {
+                        needed: file_range.end,
+                        available: data.len(),
+                    });
+                }
+                if file_memory_range.end > image_len {
+                    return Err(ElfError::BufferTooSmall {
                         needed: file_memory_range.end,
-                        available,
-                    })?;
-                target.copy_from_slice(source);
+                        available: image_len,
+                    });
+                }
             }
 
             let bss_start_vaddr =
@@ -1101,14 +1144,61 @@ impl ElfLoader {
             })
             .transpose()?;
 
-        Ok(LoadImage {
+        Ok(LoadImagePlan {
             base: self.ctx.base,
             low_vaddr,
             high_vaddr,
-            memory,
+            image_len,
             segments,
             relro_range,
             relro_runtime_range,
+        })
+    }
+
+    /// Materialize PT_LOAD segments into a deterministic in-memory image.
+    ///
+    /// The core crate stays safe Rust, so this does not call `mmap`. It performs
+    /// the same load-plan arithmetic an mmap-backed loader needs: validate
+    /// offset/alignment invariants, derive page-aligned mapping addresses and
+    /// protections, copy file-backed bytes, and leave the BSS tail zero-filled.
+    pub fn materialize_load_image(&self, data: &[u8], obj: &LoadedObject) -> ElfResult<LoadImage> {
+        let plan = self.plan_load_image(data, obj)?;
+        let mut memory = vec![0u8; plan.image_len];
+        for segment in &plan.segments {
+            if !segment.file_range.is_empty() {
+                let source =
+                    data.get(segment.file_range.clone())
+                        .ok_or(ElfError::BufferTooSmall {
+                            needed: segment.file_range.end,
+                            available: data.len(),
+                        })?;
+                let dst_start = segment.memory_range.start;
+                let dst_end =
+                    dst_start
+                        .checked_add(source.len())
+                        .ok_or(ElfError::InvalidOffset {
+                            kind: "PT_LOAD copy range",
+                            offset: dst_start as u64,
+                        })?;
+                let available = memory.len();
+                let target =
+                    memory
+                        .get_mut(dst_start..dst_end)
+                        .ok_or(ElfError::BufferTooSmall {
+                            needed: dst_end,
+                            available,
+                        })?;
+                target.copy_from_slice(source);
+            }
+        }
+        Ok(LoadImage {
+            base: plan.base,
+            low_vaddr: plan.low_vaddr,
+            high_vaddr: plan.high_vaddr,
+            memory,
+            segments: plan.segments,
+            relro_range: plan.relro_range,
+            relro_runtime_range: plan.relro_runtime_range,
         })
     }
 
@@ -3558,5 +3648,73 @@ mod tests {
             assert_eq!(report.stats.overflow, 2);
             assert_eq!(memory, [0xa5; 8]);
         }
+    }
+
+    #[test]
+    fn plan_load_image_matches_materialize_load_image() -> ElfResult<()> {
+        let loader = ElfLoader::new(0x7000_0000_0000);
+        let mut data = vec![0u8; 0x3000];
+        data[0x1000..0x1004].copy_from_slice(&[1, 2, 3, 4]);
+        let mut obj = empty_loaded_object();
+        obj.program_headers = vec![
+            load_header(
+                0x1000,
+                0x401000,
+                4,
+                8,
+                LOAD_PAGE_SIZE,
+                ProgramFlags(ProgramFlags::PF_R | ProgramFlags::PF_W),
+            ),
+            relro_header(0x401004, 4),
+        ];
+
+        let plan = loader.plan_load_image(&data, &obj)?;
+        let image = loader.materialize_load_image(&data, &obj)?;
+
+        assert_eq!(plan.base, image.base);
+        assert_eq!(plan.low_vaddr, image.low_vaddr);
+        assert_eq!(plan.high_vaddr, image.high_vaddr);
+        assert_eq!(plan.image_len, image.memory.len());
+        assert_eq!(plan.segments, image.segments);
+        assert_eq!(plan.relro_range, image.relro_range);
+        assert_eq!(plan.relro_runtime_range, image.relro_runtime_range);
+        Ok(())
+    }
+
+    #[test]
+    fn loaded_object_rebase_shifts_addresses_atomically() -> ElfResult<()> {
+        let mut obj = empty_loaded_object();
+        obj.base = 0x1000;
+        obj.entry = Some(0x1120);
+        obj.legacy_init = Some(0x1200);
+        obj.legacy_fini = Some(0x1300);
+        obj.relro_start = Some(0x2000);
+        obj.relro_size = 0x400;
+
+        // Forward rebase from 0x1000 to 0x7000_0000_0000.
+        obj.rebase(0x7000_0000_0000)?;
+        assert_eq!(obj.base, 0x7000_0000_0000);
+        assert_eq!(obj.entry, Some(0x7000_0000_0120));
+        assert_eq!(obj.legacy_init, Some(0x7000_0000_0200));
+        assert_eq!(obj.legacy_fini, Some(0x7000_0000_0300));
+        assert_eq!(obj.relro_start, Some(0x7000_0000_1000));
+
+        // Backward rebase to 0 restores unbased offsets.
+        obj.rebase(0)?;
+        assert_eq!(obj.base, 0);
+        assert_eq!(obj.entry, Some(0x120));
+        assert_eq!(obj.legacy_init, Some(0x200));
+        assert_eq!(obj.legacy_fini, Some(0x300));
+        assert_eq!(obj.relro_start, Some(0x1000));
+
+        // Overflowing RELRO end must fail atomically without mutating any field.
+        let err = obj.rebase(u64::MAX - 0x1200).unwrap_err();
+        assert!(matches!(err, ElfError::InvalidOffset { .. }));
+        assert_eq!(obj.base, 0);
+        assert_eq!(obj.entry, Some(0x120));
+        assert_eq!(obj.legacy_init, Some(0x200));
+        assert_eq!(obj.legacy_fini, Some(0x300));
+        assert_eq!(obj.relro_start, Some(0x1000));
+        Ok(())
     }
 }

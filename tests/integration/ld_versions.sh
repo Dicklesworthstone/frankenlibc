@@ -115,3 +115,45 @@ for hash in gnu sysv; do
         done
     done
 done
+
+# When lld is available, verify packed VERDEF/VERNEED auxiliary pools
+# (VERNEEDNUM == 2 where vn_aux > vn_next, as emitted by lld/gold/mold).
+if command -v ld.lld >/dev/null 2>&1; then
+    cat > provider2.c <<'C'
+int second_call(void) { return 73; }
+__asm__(".symver second_call,second_answer@@SECOND_V1");
+C
+    cat > versions2.map <<'MAP'
+SECOND_V1 { global: second_answer; local: *; };
+MAP
+    cat > consumer_lld.c <<'C'
+extern int answer(void), old_answer(void), second_answer(void);
+__asm__(".symver old_answer,answer@ONE");
+__attribute__((used)) static int check_lld(void) {
+    if (answer() != 23 || old_answer() != 17 || second_answer() != 73) return 41;
+    return 0;
+}
+#if defined(__x86_64__)
+__asm__(".text\n.global _start\n_start:\ncall check_lld\nmov %eax,%edi\nmov $60,%eax\nsyscall");
+#elif defined(__aarch64__)
+__asm__(".text\n.global _start\n_start:\nbl check_lld\nmov x8,#93\nsvc #0");
+#endif
+C
+    mkdir -p lld_good
+    "$cc" -fuse-ld=lld "${cflags[@]}" -shared provider.c \
+        -Wl,-soname,libversions.so,--version-script,versions.map -o lld_good/libversions.so
+    "$cc" -fuse-ld=lld "${cflags[@]}" -shared provider2.c \
+        -Wl,-soname,libversions2.so,--version-script,versions2.map -o lld_good/libversions2.so
+    for interp in "$host" "$candidate"; do
+        "$cc" -fuse-ld=lld "${cflags[@]}" -pie consumer_lld.c -Llld_good -lversions -lversions2 \
+            -Wl,-z,now,--dynamic-linker,"$interp" -o consumer_lld
+        status=0
+        env -u LD_PRELOAD LD_LIBRARY_PATH="$PWD/lld_good" ./consumer_lld 2>diagnostic || status=$?
+        if [[ $status != 0 ]]; then
+            cat diagnostic >&2
+            echo "FAIL lld packed-verneed $interp: exit $status" >&2
+            exit 1
+        fi
+        echo "PASS lld packed-verneed $interp"
+    done
+fi

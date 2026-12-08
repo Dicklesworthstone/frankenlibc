@@ -11,7 +11,7 @@ use frankenlibc_core::dlfcn::RTLD_DEEPBIND;
 use frankenlibc_core::elf::relocation::{
     RelocationContext, compute_copy_relocation, compute_relocation, compute_size_relocation,
 };
-use frankenlibc_core::elf::{Elf64Rela, LoadedObject, ProgramType, RelocationType};
+use frankenlibc_core::elf::{LoadedObject, ProgramType, RelocationType};
 
 use super::{NativeDso, Resolver, lookup_order, unique};
 
@@ -1148,14 +1148,12 @@ fn select_copy_source(
 }
 
 struct Write {
-    relocation: Elf64Rela,
     offset: usize,
     value: u64,
     width: usize,
 }
 
 struct CopyOp {
-    relocation: Elf64Rela,
     dst_offset: usize,
     src_addr: usize,
     len: usize,
@@ -1173,12 +1171,6 @@ impl Plan {
     }
 }
 
-fn same_entry(left: &Elf64Rela, right: &Elf64Rela) -> bool {
-    left.r_offset == right.r_offset
-        && left.r_info == right.r_info
-        && left.r_addend == right.r_addend
-}
-
 /// Prebind ordinary symbol relocations using the runtime scope, instead of
 /// submitting default-visible definitions to the core's definition-first
 /// helper. Indirect address selections stay for the explicit IFUNC pass;
@@ -1194,7 +1186,8 @@ pub(super) fn prepare(
     unique: &unique::Transaction,
 ) -> Option<Vec<Plan>> {
     let startup_snapshot = StartupSnapshotCell::new();
-    let mut plans = Vec::new();
+    let mut plans = Vec::with_capacity(pending.len());
+    let mut handled_masks = Vec::with_capacity(pending.len());
     for dso in pending.iter() {
         let scope = split_scope(resident, pending, root, dso, flags)?;
         let mut plan = Plan {
@@ -1202,7 +1195,16 @@ pub(super) fn prepare(
             copies: Vec::new(),
             providers: Vec::new(),
         };
-        for relocation in dso.object.rela_dyn.iter().chain(&dso.object.rela_plt) {
+        let dyn_len = dso.object.rela_dyn.len();
+        let mut handled_dyn = vec![false; dyn_len];
+        let mut handled_plt = vec![false; dso.object.rela_plt.len()];
+        for (idx, relocation) in dso
+            .object
+            .rela_dyn
+            .iter()
+            .chain(&dso.object.rela_plt)
+            .enumerate()
+        {
             if relocation.reloc_type().is_copy() {
                 if relocation.symbol_index() == 0 {
                     return None;
@@ -1254,11 +1256,15 @@ pub(super) fn prepare(
                     provider.mapping.range(&provider.object, src_vaddr, len)?;
                 }
                 plan.copies.push(CopyOp {
-                    relocation: *relocation,
                     dst_offset,
                     src_addr: usize::try_from(definition.address).ok()?,
                     len,
                 });
+                if idx < dyn_len {
+                    handled_dyn[idx] = true;
+                } else {
+                    handled_plt[idx - dyn_len] = true;
+                }
                 if let Some(provider) = definition.provider
                     && provider != dso.id
                     && !plan.providers.contains(&provider)
@@ -1327,11 +1333,15 @@ pub(super) fn prepare(
                 return None;
             }
             plan.writes.push(Write {
-                relocation: *relocation,
                 offset,
                 value,
                 width,
             });
+            if idx < dyn_len {
+                handled_dyn[idx] = true;
+            } else {
+                handled_plt[idx - dyn_len] = true;
+            }
             if let Some(provider) = definition.provider
                 && provider != dso.id
                 && !plan.providers.contains(&provider)
@@ -1340,20 +1350,21 @@ pub(super) fn prepare(
             }
         }
         plans.push(plan);
+        handled_masks.push((handled_dyn, handled_plt));
     }
-    for (dso, plan) in pending.iter_mut().zip(&plans) {
-        for table in [&mut dso.object.rela_dyn, &mut dso.object.rela_plt] {
-            table.retain(|entry| {
-                !plan
-                    .writes
-                    .iter()
-                    .any(|write| same_entry(entry, &write.relocation))
-                    && !plan
-                        .copies
-                        .iter()
-                        .any(|copy| same_entry(entry, &copy.relocation))
-            });
-        }
+    for (dso, (handled_dyn, handled_plt)) in pending.iter_mut().zip(handled_masks) {
+        let mut idx = 0usize;
+        dso.object.rela_dyn.retain(|_| {
+            let keep = !handled_dyn[idx];
+            idx += 1;
+            keep
+        });
+        let mut idx = 0usize;
+        dso.object.rela_plt.retain(|_| {
+            let keep = !handled_plt[idx];
+            idx += 1;
+            keep
+        });
     }
     Some(plans)
 }

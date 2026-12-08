@@ -870,6 +870,17 @@ pub unsafe extern "C" fn strfromf64(
 ) -> c_int {
     unsafe { crate::string_abi::strfromd(str, n, fmt, fp) }
 }
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn strfromf64x(
+    str: *mut c_char,
+    n: SizeT,
+    fmt: *const c_char,
+    fp: f128,
+) -> c_int {
+    unsafe { strfromf128(str, n, fmt, fp) }
+}
+#[cfg(not(target_arch = "aarch64"))]
 #[cfg_attr(
     all(not(debug_assertions), not(target_arch = "x86_64")),
     unsafe(no_mangle)
@@ -2494,6 +2505,10 @@ unsafe fn obstack_begin_common(
     unsafe {
         (*h).chunk_size = chunk_size as i64;
         (*h).alignment_mask = (align - 1) as i32;
+        (*h).chunk = std::ptr::null_mut();
+        (*h).object_base = std::ptr::null_mut();
+        (*h).next_free = std::ptr::null_mut();
+        (*h).chunk_limit = std::ptr::null_mut();
         (*h).chunkfun = chunkfun;
         (*h).freefun = freefun;
         if let Some(arg) = extra_arg {
@@ -2504,7 +2519,9 @@ unsafe fn obstack_begin_common(
             (*h).flags = 0;
         }
 
-        // Allocate first chunk (after `extra_arg` and `use_extra_arg` are set!).
+        // Allocate first chunk (after `extra_arg`, `use_extra_arg`, and null
+        // chunk pointers are set so a C-unwind or cleanup call to `_obstack_free`
+        // never observes uninitialized stack pointers).
         let raw = obstack_call_chunkfun(h, total);
         if raw.is_null() {
             (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
@@ -2514,20 +2531,21 @@ unsafe fn obstack_begin_common(
         let chunk = raw as *mut ObstackChunk;
         (*chunk).limit = raw.add(total);
         (*chunk).prev = std::ptr::null_mut();
-        (*h).chunk = chunk;
         let contents = raw.add(OBSTACK_CHUNK_OVERHEAD);
-        // Align contents
+        // Align contents before publishing `(*h).chunk` so error-path `freefun`
+        // (and any C-unwind out of it) never leaves a dangling chunk pointer.
         let Some(aligned_addr) = obstack_align_addr(contents as usize, align) else {
-            obstack_call_freefun(h, raw);
             (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
+            obstack_call_freefun(h, raw);
             return 0;
         };
         let aligned = aligned_addr as *mut u8;
         if aligned >= (*chunk).limit {
-            obstack_call_freefun(h, raw);
             (*h).flags |= OBSTACK_FLAG_ALLOC_FAILED;
+            obstack_call_freefun(h, raw);
             return 0;
         }
+        (*h).chunk = chunk;
         (*h).object_base = aligned;
         (*h).next_free = aligned;
         (*h).chunk_limit = (*chunk).limit;
@@ -11697,8 +11715,22 @@ mod startup_tls_resolver;
     feature = "standalone",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub(crate) use startup_tls_resolver::StartupMapObject;
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(crate) unsafe fn resolve_startup_tls(index: *const [usize; 2]) -> *mut c_void {
     unsafe { startup_tls_resolver::resolve(index) }
+}
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) unsafe fn owned_startup_map_head() -> *const StartupMapObject {
+    unsafe { startup_tls_resolver::startup_map_head() }
 }
 
 #[cfg(any(feature = "standalone", feature = "conformance-testing"))]
@@ -11716,11 +11748,11 @@ unsafe fn owned_tls_get_addr(ti: *const TlsIndex) -> *mut c_void {
         return std::ptr::null_mut();
     };
 
-    // Delegate uniformly to `native_tls_address` (which rejects `module == 0`,
-    // queries `resolve_startup_tls` with an aligned `[module, offset]` pair for
-    // startup modules `1..=MAX_STATIC_TLS_MODULES`, and falls back to the main
-    // executable's own `PT_TLS` for `module == 1` when no owned interpreter
-    // installed a startup resolver).
+    // Delegate uniformly to `native_tls_address` (which forwards startup
+    // modules `0..=MAX_STATIC_TLS_MODULES` to `resolve_startup_tls` when an
+    // owned ELF interpreter is active, falls back to the main executable's own
+    // `PT_TLS` for `module == 1` under `LD_PRELOAD=standalone`, and returns
+    // NULL for `module == 0` otherwise).
     crate::dlfcn_abi::native_tls_address(module, offset)
 }
 

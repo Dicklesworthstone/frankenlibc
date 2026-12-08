@@ -519,6 +519,39 @@ fn standalone_main_info() -> Option<&'static StandaloneMainInfo> {
     if crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
         return None;
     }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let head = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
+        if !head.is_null() {
+            // SAFETY: `ld-frankenlibc` publishes immutable `StartupMapObject`
+            // records in static storage before running any user/libc code.
+            let obj = unsafe { &*head };
+            if !obj.phdr.is_null() && obj.phnum > 0 && obj.phnum <= 4096 {
+                let phdrs = unsafe { core::slice::from_raw_parts(obj.phdr, obj.phnum) };
+                let (tls_memsz, tls_align, tls_vmod) = phdrs
+                    .iter()
+                    .find(|phdr| phdr.p_type == libc::PT_TLS && phdr.p_memsz > 0)
+                    .map_or((0, 1, 0), |phdr| {
+                        let align = (phdr.p_align as usize).max(1);
+                        (
+                            phdr.p_memsz as usize,
+                            align,
+                            (phdr.p_vaddr as usize) % align,
+                        )
+                    });
+                let built = StandaloneMainInfo {
+                    map_ptr: head as usize,
+                    phdr_addr: obj.phdr as usize,
+                    phdr_count: obj.phnum,
+                    tls_memsz,
+                    tls_align,
+                    tls_vmod,
+                };
+                let _ = STANDALONE_MAIN_INFO.set(built);
+                return STANDALONE_MAIN_INFO.get();
+            }
+        }
+    }
     let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
     let objects = abi::standalone_phdr_objects();
     abi::standalone_refresh_link_map_chain(&objects);
@@ -566,6 +599,19 @@ fn standalone_main_info() -> Option<&'static StandaloneMainInfo> {
 
 #[cfg(feature = "standalone")]
 pub(in crate::dlfcn_abi) fn standalone_main_tls_info() -> Option<(usize, *mut c_void)> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let head = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
+        if !head.is_null() {
+            let obj = unsafe { &*head };
+            if obj.tls_modid == 0 {
+                return Some((0, std::ptr::null_mut()));
+            }
+            let pair = [obj.tls_modid, 0usize];
+            let data = unsafe { crate::glibc_internal_abi::resolve_startup_tls(&pair) };
+            return Some((obj.tls_modid, data));
+        }
+    }
     let info = standalone_main_info()?;
     if info.tls_memsz == 0 {
         return Some((0, std::ptr::null_mut()));
@@ -688,14 +734,13 @@ unsafe fn standalone_main_query(request: c_int, result: *mut c_void) -> Outcome 
         }
         9 => {
             // RTLD_DI_TLS_MODID: main executable carries module ID 1 when it has PT_TLS, else 0.
-            let info = standalone_main_info().ok_or(ERR_QUERY)?;
-            let modid: usize = usize::from(info.tls_memsz > 0);
+            let (modid, _) = standalone_main_tls_info().ok_or(ERR_QUERY)?;
             unsafe { store(result, modid) }
         }
         10 => {
             // RTLD_DI_TLS_DATA: current thread's main-module static TLS block (or NULL if no PT_TLS).
-            let info = standalone_main_info().ok_or(ERR_QUERY)?;
-            unsafe { store(result, standalone_main_tls_data(info)) }
+            let (_, data) = standalone_main_tls_info().ok_or(ERR_QUERY)?;
+            unsafe { store(result, data) }
         }
         11 => {
             // RTLD_DI_PHDR returns the program header count on success.
@@ -761,8 +806,8 @@ unsafe fn standalone_startup_query(
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), result.cast(), bytes.len()) };
             Ok(0)
         }
-        9 => unsafe { store(result, 0usize) }, // RTLD_DI_TLS_MODID (no owned startup DSO TLS block)
-        10 => unsafe { store(result, std::ptr::null_mut::<c_void>()) }, // RTLD_DI_TLS_DATA
+        9 => unsafe { store(result, info.tls_modid) }, // RTLD_DI_TLS_MODID
+        10 => unsafe { store(result, info.tls_data) }, // RTLD_DI_TLS_DATA
         11 => {
             let count = c_int::try_from(info.phdr_count).map_err(|_| ERR_QUERY)?;
             unsafe { store(result, info.phdr_addr as *const libc::Elf64_Phdr) }?;

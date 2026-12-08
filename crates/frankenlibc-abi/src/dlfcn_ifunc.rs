@@ -294,11 +294,21 @@ pub(super) fn prepare(
     unique: &unique::Transaction,
 ) -> Option<Vec<Vec<Fixup>>> {
     let startup_snapshot = binding::StartupSnapshotCell::new();
-    let mut plans = Vec::new();
+    let mut plans = Vec::with_capacity(pending.len());
+    let mut handled_masks = Vec::with_capacity(pending.len());
     for dso in pending.iter() {
         let scope = binding::split_scope(resident, pending, root, dso, flags)?;
         let mut fixups = Vec::new();
-        for relocation in dso.object.rela_dyn.iter().chain(&dso.object.rela_plt) {
+        let dyn_len = dso.object.rela_dyn.len();
+        let mut handled_dyn = vec![false; dyn_len];
+        let mut handled_plt = vec![false; dso.object.rela_plt.len()];
+        for (idx, relocation) in dso
+            .object
+            .rela_dyn
+            .iter()
+            .chain(&dso.object.rela_plt)
+            .enumerate()
+        {
             let indirect = if relocation.reloc_type() == RelocationType::IRelative {
                 if relocation.symbol_index() != 0 {
                     return None;
@@ -346,22 +356,31 @@ pub(super) fn prepare(
                     provider,
                     target: writable_target(dso, relocation.r_offset)?,
                 });
+                if idx < dyn_len {
+                    handled_dyn[idx] = true;
+                } else {
+                    handled_plt[idx - dyn_len] = true;
+                }
             }
         }
         plans.push(fixups);
+        handled_masks.push((handled_dyn, handled_plt));
     }
     // Validate every plan before removing any entry. The tables retained here
     // are exactly the ones subsequently submitted to the ordinary core engine.
-    for (dso, plan) in pending.iter_mut().zip(&plans) {
-        for table in [&mut dso.object.rela_dyn, &mut dso.object.rela_plt] {
-            table.retain(|entry| {
-                !plan.iter().any(|fixup| {
-                    entry.r_offset == fixup.relocation.r_offset
-                        && entry.r_info == fixup.relocation.r_info
-                        && entry.r_addend == fixup.relocation.r_addend
-                })
-            });
-        }
+    for (dso, (handled_dyn, handled_plt)) in pending.iter_mut().zip(handled_masks) {
+        let mut idx = 0usize;
+        dso.object.rela_dyn.retain(|_| {
+            let keep = !handled_dyn[idx];
+            idx += 1;
+            keep
+        });
+        let mut idx = 0usize;
+        dso.object.rela_plt.retain(|_| {
+            let keep = !handled_plt[idx];
+            idx += 1;
+            keep
+        });
     }
     Some(plans)
 }

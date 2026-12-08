@@ -1,4 +1,5 @@
 #![cfg(target_os = "linux")]
+#![cfg_attr(target_arch = "aarch64", feature(f128))]
 
 //! Integration tests for `<string.h>` ABI entrypoints.
 
@@ -1439,6 +1440,9 @@ fn strfromf_and_strfroml_delegate_to_shared_formatter() {
     let mut l_buf = [0_i8; 32];
 
     let f_len = unsafe { strfromf(f_buf.as_mut_ptr(), f_buf.len(), c"%.1f".as_ptr(), 3.25) };
+    #[cfg(target_arch = "aarch64")]
+    let l_len = unsafe { strfroml(l_buf.as_mut_ptr(), l_buf.len(), c"%.3e".as_ptr(), 3.25_f128) };
+    #[cfg(not(target_arch = "aarch64"))]
     let l_len = unsafe { strfroml(l_buf.as_mut_ptr(), l_buf.len(), c"%.3e".as_ptr(), 3.25) };
 
     assert_eq!(f_len, 3);

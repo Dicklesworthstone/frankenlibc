@@ -393,9 +393,13 @@ pub(super) fn load(
         // host-coupled object must still consult host NOLOAD; it may already
         // be resident in that separate namespace. Never map either here.
         #[cfg(not(feature = "standalone"))]
-        if super::host_may_load_parsed_object(&root.object) {
-            if let Some(declined) = declined.as_mut() {
-                declined.parsed = RootParseOutcome::Parsed(root.object);
+        if let Some(obj) = root.object.as_ref()
+            && super::host_may_load_parsed_object(obj)
+        {
+            if let Some(declined) = declined.as_mut()
+                && let Some(obj) = root.object
+            {
+                declined.parsed = RootParseOutcome::Parsed(obj);
             }
             return Err(NativeLoadError::NotFound);
         }
@@ -405,7 +409,6 @@ pub(super) fn load(
     // dlopen creates an independent load group. Caller RPATH locates its root
     // but must NOT leak into that new root's transitive dependency search.
     // The new object's own RPATH/RUNPATH still govern ordinary DT_NEEDED.
-    #[cfg_attr(feature = "standalone", allow(unused_mut))]
     let mut group = prepare_group(
         root,
         &context,
@@ -415,23 +418,29 @@ pub(super) fn load(
     let _operation = OPERATIONS.lock();
     if process_exit::unloading() {
         #[cfg(not(feature = "standalone"))]
-        if let Some(declined) = declined.as_mut() {
-            declined.parsed = RootParseOutcome::Parsed(group.swap_remove(0).object);
+        if let Some(declined) = declined.as_mut()
+            && let Some(obj) = group.swap_remove(0).object
+        {
+            declined.parsed = RootParseOutcome::Parsed(obj);
         }
         return Err(NativeLoadError::LoaderBusy);
     }
     if process_exit::install().is_none() {
         #[cfg(not(feature = "standalone"))]
-        if let Some(declined) = declined.as_mut() {
-            declined.parsed = RootParseOutcome::Parsed(group.swap_remove(0).object);
+        if let Some(declined) = declined.as_mut()
+            && let Some(obj) = group.swap_remove(0).object
+        {
+            declined.parsed = RootParseOutcome::Parsed(obj);
         }
         return Err(NativeLoadError::LoaderBusy);
     }
     {
         let Ok(dsos) = registry().lock() else {
             #[cfg(not(feature = "standalone"))]
-            if let Some(declined) = declined.as_mut() {
-                declined.parsed = RootParseOutcome::Parsed(group.swap_remove(0).object);
+            if let Some(declined) = declined.as_mut()
+                && let Some(obj) = group.swap_remove(0).object
+            {
+                declined.parsed = RootParseOutcome::Parsed(obj);
             }
             return Err(NativeLoadError::LoaderBusy);
         };
@@ -444,12 +453,14 @@ pub(super) fn load(
             *declined = None;
         }
     }
-    let result = match publish_group(&group, flags) {
+    let result = match publish_group(&mut group, flags) {
         Ok(result) => result,
         Err(err) => {
             #[cfg(not(feature = "standalone"))]
-            if let Some(declined) = declined.as_mut() {
-                declined.parsed = RootParseOutcome::Parsed(group.swap_remove(0).object);
+            if let Some(declined) = declined.as_mut()
+                && let Some(obj) = group.swap_remove(0).object
+            {
+                declined.parsed = RootParseOutcome::Parsed(obj);
             }
             return Err(err);
         }

@@ -200,6 +200,8 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
             crate::legacy_math_abi::x87_math_entry::strfromf64x as *const (),
             "GLIBC_2.27",
         )),
+        #[cfg(target_arch = "aarch64")]
+        "strfromf64x" => Some((internal::strfromf128 as *const (), "GLIBC_2.27")),
         #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
         "strfroml" => Some((
             crate::legacy_math_abi::x87_math_entry::strfroml as *const (),

@@ -370,12 +370,17 @@ fn resolve_exported_symbol(symbol: &[u8]) -> *mut c_void {
 /// Non-libc process objects (`-rdynamic` main executable and startup DSOs)
 /// preempt runtime exports for non-`GLIBC_*` lookups, matching ELF global
 /// scope order and `dlfcn_binding::select`.
+///
+/// Outer `None` is a miss (callers may proceed to global native `dlopen` DSOs).
+/// `Some(None)` means an earlier startup object preempted the symbol with an
+/// unmaterializable definition (e.g. startup `STT_TLS` without a usable TLS
+/// block) and callers MUST fail closed.
 #[cfg(feature = "standalone")]
-fn resolve_standalone_export(symbol: &[u8], version: Option<&[u8]>) -> Option<*mut c_void> {
+fn resolve_standalone_export(symbol: &[u8], version: Option<&[u8]>) -> Option<Option<*mut c_void>> {
     if version.is_none_or(|v| !v.starts_with(b"GLIBC_"))
-        && let Some(address) = standalone_process_lookup_non_libc_symbol_versioned(symbol, version)
+        && let Some(result) = standalone_process_lookup_non_libc_symbol_versioned(symbol, version)
     {
-        return Some(address);
+        return Some(result);
     }
     let name = std::str::from_utf8(symbol).ok()?;
     let version_name = version.map(std::str::from_utf8).transpose().ok()?;
@@ -385,20 +390,20 @@ fn resolve_standalone_export(symbol: &[u8], version: Option<&[u8]>) -> Option<*m
     if matches!(name, "dlinfo" | "dladdr1") {
         let supported = native::info_resolver_address(name, version_name).is_some();
         return supported.then(|| {
-            if name == "dlinfo" {
+            Some(if name == "dlinfo" {
                 crate::glibc_internal_abi::dlinfo as *const () as usize as *mut c_void
             } else {
                 crate::glibc_internal_abi::dladdr1 as *const () as usize as *mut c_void
-            }
+            })
         });
     }
     if let Some(address) = native::runtime_export(name, version_name) {
-        return address.map(|address| address as *mut c_void);
+        return address.map(|address| Some(address as *mut c_void));
     }
     if version.is_none_or(version_supported) {
         let address = resolve_exported_symbol(symbol);
         if !address.is_null() {
-            return Some(address);
+            return Some(Some(address));
         }
     }
     None
@@ -1255,9 +1260,17 @@ pub(crate) unsafe fn dlsym_with_caller(
         return std::ptr::null_mut();
     }
     if is_main_program_handle(handle) || is_rtld_default(handle) {
-        if let Some(address) = resolve_standalone_export(symbol_name, None) {
-            clear_dlerror();
-            return address;
+        if let Some(result) = resolve_standalone_export(symbol_name, None) {
+            return match result {
+                Some(address) => {
+                    clear_dlerror();
+                    address
+                }
+                None => {
+                    set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+                    std::ptr::null_mut()
+                }
+            };
         }
         let global = if is_rtld_default(handle) {
             native::resolve_program_default_symbol(symbol_name, None)
@@ -1588,9 +1601,17 @@ pub(crate) unsafe fn dlvsym_with_caller(
                 }
             };
         }
-        if let Some(address) = resolve_standalone_export(symbol_name, Some(version_name)) {
-            clear_dlerror();
-            return address;
+        if let Some(result) = resolve_standalone_export(symbol_name, Some(version_name)) {
+            return match result {
+                Some(address) => {
+                    clear_dlerror();
+                    address
+                }
+                None => {
+                    set_dlerror(dlfcn_core::ERR_SYMBOL_NOT_FOUND);
+                    std::ptr::null_mut()
+                }
+            };
         }
         // Plugin versions are defined by the object's own version table,
         // not the GLIBC allowlist used for the builtin export surface.
@@ -2227,6 +2248,53 @@ pub(crate) struct StandalonePhdrObject {
     pub(crate) phdrs: Vec<libc::Elf64_Phdr>,
 }
 
+/// Maximum entries walked in an owned `ld-frankenlibc` `startup_map_v1` list
+/// (`MAX_OBJECTS + 2` for main + dependencies + vDSO + interpreter).
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const OWNED_STARTUP_MAP_MAX: usize = frankenlibc_core::pthread::thread::MAX_STATIC_TLS_MODULES + 2;
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn owned_startup_map_ptr_for_key(
+    base: usize,
+    dynamic: usize,
+) -> Option<*const crate::glibc_internal_abi::StartupMapObject> {
+    let mut cur = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
+    for _ in 0..OWNED_STARTUP_MAP_MAX {
+        if cur.is_null() {
+            break;
+        }
+        // SAFETY: `ld-frankenlibc` publishes static, immutable `StartupMapObject`
+        // records in `OBJECTS` before running any relocation/constructor callback.
+        let obj = unsafe { &*cur };
+        if obj.addr == base && (dynamic == 0 || obj.ld as usize == dynamic) {
+            return Some(cur);
+        }
+        cur = obj.next;
+    }
+    None
+}
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn owned_startup_map_tls_info(base: usize, dynamic: usize) -> Option<(usize, *mut c_void)> {
+    let cur = owned_startup_map_ptr_for_key(base, dynamic)?;
+    let obj = unsafe { &*cur };
+    if obj.tls_modid == 0 {
+        return Some((0, std::ptr::null_mut()));
+    }
+    let pair = [obj.tls_modid, 0usize];
+    let data = unsafe { crate::glibc_internal_abi::resolve_startup_tls(&pair) };
+    Some((obj.tls_modid, data))
+}
+
 #[cfg(feature = "standalone")]
 unsafe extern "C-unwind" fn standalone_dl_iterate_phdr(
     callback: Option<
@@ -2237,6 +2305,63 @@ unsafe extern "C-unwind" fn standalone_dl_iterate_phdr(
     let Some(callback) = callback else {
         return 0;
     };
+
+    // Fast path under `ld-frankenlibc`: consume the immutable `startup_map_v1`
+    // note-3 table directly (zero `/proc/self/maps`, zero heap allocation,
+    // async-signal-safe, and exact `dlpi_tls_modid`/`dlpi_tls_data` for every
+    // startup DSO).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let head = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
+        if !head.is_null() {
+            let mut adds = 0u64;
+            let mut cur = head;
+            for _ in 0..OWNED_STARTUP_MAP_MAX {
+                if cur.is_null() {
+                    break;
+                }
+                adds += 1;
+                cur = unsafe { (*cur).next };
+            }
+            cur = head;
+            for _ in 0..OWNED_STARTUP_MAP_MAX {
+                if cur.is_null() {
+                    break;
+                }
+                let obj = unsafe { &*cur };
+                if !obj.phdr.is_null() && obj.phnum <= STANDALONE_DL_ITERATE_MAX_PHDRS {
+                    let tls_data = if obj.tls_modid != 0 {
+                        let pair = [obj.tls_modid, 0usize];
+                        unsafe { crate::glibc_internal_abi::resolve_startup_tls(&pair) }
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    let mut info = libc::dl_phdr_info {
+                        dlpi_addr: obj.addr as libc::Elf64_Addr,
+                        dlpi_name: if obj.name.is_null() {
+                            c"".as_ptr()
+                        } else {
+                            obj.name
+                        },
+                        dlpi_phdr: obj.phdr,
+                        dlpi_phnum: obj.phnum as libc::Elf64_Half,
+                        dlpi_adds: adds as libc::c_ulonglong,
+                        dlpi_subs: 0,
+                        dlpi_tls_modid: obj.tls_modid,
+                        dlpi_tls_data: tls_data,
+                    };
+                    let rc = unsafe {
+                        callback(&mut info, core::mem::size_of::<libc::dl_phdr_info>(), data)
+                    };
+                    if rc != 0 {
+                        return rc;
+                    }
+                }
+                cur = obj.next;
+            }
+            return 0;
+        }
+    }
 
     let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
     let objects = standalone_phdr_objects();
@@ -2276,13 +2401,70 @@ pub(crate) unsafe fn standalone_find_object(
     if address.is_null() || result.is_null() {
         return false;
     }
+    let addr = address as usize;
+    // Fast path under `ld-frankenlibc`: walk the immutable `startup_map_v1`
+    // list with zero allocations and zero syscalls, so `_dl_find_object` stays
+    // async-signal-safe even inside signal handlers.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let mut cur = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
+        if !cur.is_null() {
+            for _ in 0..OWNED_STARTUP_MAP_MAX {
+                if cur.is_null() {
+                    break;
+                }
+                let obj = unsafe { &*cur };
+                if !obj.phdr.is_null() && obj.phnum <= STANDALONE_DL_ITERATE_MAX_PHDRS {
+                    let phdrs = unsafe { core::slice::from_raw_parts(obj.phdr, obj.phnum) };
+                    let mut min_start = usize::MAX;
+                    let mut max_end = 0usize;
+                    let mut matched = false;
+                    let mut eh_frame = std::ptr::null_mut();
+                    for phdr in phdrs {
+                        if phdr.p_type == libc::PT_LOAD {
+                            let Some(seg_start) = obj.addr.checked_add(phdr.p_vaddr as usize)
+                            else {
+                                continue;
+                            };
+                            let Some(seg_end) = seg_start.checked_add(phdr.p_memsz as usize) else {
+                                continue;
+                            };
+                            min_start = min_start.min(seg_start);
+                            max_end = max_end.max(seg_end);
+                            if addr >= seg_start && addr < seg_end {
+                                matched = true;
+                            }
+                        } else if phdr.p_type == libc::PT_GNU_EH_FRAME
+                            && let Some(eh_addr) = obj.addr.checked_add(phdr.p_vaddr as usize)
+                        {
+                            eh_frame = eh_addr as *mut c_void;
+                        }
+                    }
+                    if matched && min_start < max_end {
+                        let out = DlFindObject {
+                            dlfo_flags: 0,
+                            dlfo_map_start: min_start as *mut c_void,
+                            dlfo_map_end: max_end as *mut c_void,
+                            dlfo_link_map: cur.cast_mut().cast::<c_void>(),
+                            dlfo_eh_frame: eh_frame,
+                            dlfo_sframe: std::ptr::null_mut(),
+                            __dlfo_reserved: [0u64; 6],
+                        };
+                        unsafe { result.write(out) };
+                        return true;
+                    }
+                }
+                cur = obj.next;
+            }
+            return false;
+        }
+    }
     // `standalone_phdr_objects` reads `/proc/self/maps` and allocates `Vec`s;
     // fail closed in signal-handler context to remain async-signal-safe.
     if crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
         return false;
     }
     let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
-    let addr = address as usize;
     let objects = standalone_phdr_objects();
     standalone_refresh_link_map_chain(&objects);
     // SAFETY: preserve caller `errno` even if `/proc/self/maps` open/read failed.
@@ -2895,6 +3077,8 @@ pub(crate) struct StandaloneStartupObjectInfo {
     pub(crate) no_default: bool,
     pub(crate) phdr_addr: usize,
     pub(crate) phdr_count: usize,
+    pub(crate) tls_modid: usize,
+    pub(crate) tls_data: *mut c_void,
     pub(crate) is_main: bool,
 }
 
@@ -2938,6 +3122,20 @@ fn standalone_link_map_key_for_handle(handle: *mut c_void) -> Option<(usize, usi
     if target == 0 {
         return None;
     }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let mut cur = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
+        for _ in 0..OWNED_STARTUP_MAP_MAX {
+            if cur.is_null() {
+                break;
+            }
+            if cur as usize == target {
+                let obj = unsafe { &*cur };
+                return Some((obj.addr, obj.ld as usize));
+            }
+            cur = unsafe { (*cur).next };
+        }
+    }
     let cache = STANDALONE_DLADDR_LINK_MAPS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -2958,6 +3156,77 @@ pub(crate) fn standalone_startup_object_by_link_map(
 ) -> Option<StandaloneStartupObjectInfo> {
     if crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
         return None;
+    }
+    // Fast path under `ld-frankenlibc`: resolve a `StartupMapObject *`
+    // directly without reading `/proc/self/maps`, which also preserves
+    // PHDRs excluded from `PT_LOAD` and exact startup DSO TLS metadata.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let target = handle as usize;
+        if target != 0 {
+            let head = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
+            let mut cur = head;
+            for _ in 0..OWNED_STARTUP_MAP_MAX {
+                if cur.is_null() {
+                    break;
+                }
+                if cur as usize == target {
+                    let map_obj = unsafe { &*cur };
+                    if map_obj.phdr.is_null()
+                        || map_obj.phnum == 0
+                        || map_obj.phnum > STANDALONE_DL_ITERATE_MAX_PHDRS
+                    {
+                        return None;
+                    }
+                    let is_main = cur == head;
+                    let name_bytes = if map_obj.name.is_null() {
+                        &[][..]
+                    } else {
+                        unsafe { std::ffi::CStr::from_ptr(map_obj.name).to_bytes() }
+                    };
+                    let origin = if is_main {
+                        None
+                    } else {
+                        match name_bytes.iter().rposition(|&b| b == b'/') {
+                            Some(0) => Some(b"/".to_vec()),
+                            Some(pos) => Some(name_bytes[..pos].to_vec()),
+                            None => None,
+                        }
+                    };
+                    let phdrs = unsafe {
+                        core::slice::from_raw_parts(map_obj.phdr, map_obj.phnum).to_vec()
+                    };
+                    let synth = StandalonePhdrObject {
+                        base: map_obj.addr,
+                        source_table: map_obj.phdr as usize,
+                        dev: None,
+                        inode: 0,
+                        name: Vec::new(),
+                        phdrs,
+                    };
+                    let (rpath, runpath, no_default) = standalone_object_search_metadata(&synth);
+                    let tls_data = if map_obj.tls_modid != 0 {
+                        let pair = [map_obj.tls_modid, 0usize];
+                        unsafe { crate::glibc_internal_abi::resolve_startup_tls(&pair) }
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    return Some(StandaloneStartupObjectInfo {
+                        map_ptr: target,
+                        origin,
+                        rpath,
+                        runpath,
+                        no_default,
+                        phdr_addr: map_obj.phdr as usize,
+                        phdr_count: map_obj.phnum,
+                        tls_modid: map_obj.tls_modid,
+                        tls_data,
+                        is_main,
+                    });
+                }
+                cur = unsafe { (*cur).next };
+            }
+        }
     }
     let key = standalone_link_map_key_for_handle(handle)?;
     let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
@@ -2985,6 +3254,26 @@ pub(crate) fn standalone_startup_object_by_link_map(
             }
         };
         let (rpath, runpath, no_default) = standalone_object_search_metadata(obj);
+        let dynamic = obj
+            .phdrs
+            .iter()
+            .find(|p| p.p_type == libc::PT_DYNAMIC)
+            .and_then(|p| obj.base.checked_add(p.p_vaddr as usize))
+            .unwrap_or(0);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let (tls_modid, tls_data) = owned_startup_map_tls_info(obj.base, dynamic)
+            .or_else(|| {
+                is_main.then(|| {
+                    native::standalone_main_tls_info().unwrap_or((0, std::ptr::null_mut()))
+                })
+            })
+            .unwrap_or((0, std::ptr::null_mut()));
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let (tls_modid, tls_data) = if is_main {
+            native::standalone_main_tls_info().unwrap_or((0, std::ptr::null_mut()))
+        } else {
+            (0, std::ptr::null_mut())
+        };
         StandaloneStartupObjectInfo {
             map_ptr: handle as usize,
             origin,
@@ -2993,6 +3282,8 @@ pub(crate) fn standalone_startup_object_by_link_map(
             no_default,
             phdr_addr: obj.source_table,
             phdr_count: obj.phdrs.len(),
+            tls_modid,
+            tls_data,
             is_main,
         }
     });
@@ -3040,7 +3331,6 @@ pub(crate) fn standalone_startup_handle_by_soname(name: &[u8]) -> Option<*mut c_
         }
     });
     let handle = matched_idx.and_then(|idx| {
-        standalone_refresh_link_map_chain(&objects);
         let obj = &objects[idx];
         let dynamic = obj
             .phdrs
@@ -3048,6 +3338,11 @@ pub(crate) fn standalone_startup_handle_by_soname(name: &[u8]) -> Option<*mut c_
             .find(|p| p.p_type == libc::PT_DYNAMIC)
             .and_then(|p| obj.base.checked_add(p.p_vaddr as usize))
             .unwrap_or(0);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some(owned) = owned_startup_map_ptr_for_key(obj.base, dynamic) {
+            return Some(owned.cast_mut().cast::<c_void>());
+        }
+        standalone_refresh_link_map_chain(&objects);
         let name_ptr = standalone_link_map_name_ptr(obj);
         let ptr = intern_standalone_link_map(obj.base, name_ptr, dynamic);
         (!ptr.is_null()).then_some(ptr)
@@ -3087,9 +3382,10 @@ fn standalone_lookup_in_startup_handle(
         if root_obj.name == [0] {
             // Main executable link_map shares main-program handle lookup scope.
             unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
-            let resolved = resolve_standalone_export(symbol, version).or_else(|| {
-                resolve_native_dso_symbol(main_program_handle(), symbol, version).flatten()
-            });
+            let resolved = match resolve_standalone_export(symbol, version) {
+                Some(result) => result,
+                None => resolve_native_dso_symbol(main_program_handle(), symbol, version).flatten(),
+            };
             return Some(resolved);
         }
         if standalone_object_contains_range(root_obj, self_addr, 1) {
@@ -3132,6 +3428,20 @@ fn standalone_lookup_in_startup_handle(
                 {
                     hit = Some(ptr);
                     break;
+                }
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                match lookup_standalone_object_tls_via_startup_map(obj, symbol, version) {
+                    MainTlsLookup::Found {
+                        module_id, offset, ..
+                    } => {
+                        let addr = native::tls_address(module_id, offset as usize);
+                        hit = (!addr.is_null()).then_some(addr);
+                        break;
+                    }
+                    MainTlsLookup::TlsUnavailable => {
+                        break;
+                    }
+                    MainTlsLookup::NonTlsConflict | MainTlsLookup::NotFound => {}
                 }
                 let Some(info) = standalone_object_dynsym_info(obj) else {
                     continue;
@@ -4291,14 +4601,24 @@ impl StartupProcessSnapshot {
 ))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MainTlsLookup {
-    /// Main executable exports a valid `STT_TLS` symbol at `offset` within `limit`.
-    Found { offset: u64, limit: u64 },
-    /// Main executable exports a matching symbol that is NOT a valid `STT_TLS`
-    /// definition (e.g. an ordinary object/function, or a malformed/unresolvable
-    /// TLS definition). Callers performing TLS relocation MUST fail closed
-    /// instead of silently skipping `main` to a later DSO.
+    /// A startup object (`module_id` in `1..=MAX_STATIC_TLS_MODULES`) exports a
+    /// valid `STT_TLS` symbol at `offset` within `limit`.
+    Found {
+        module_id: usize,
+        offset: u64,
+        limit: u64,
+    },
+    /// A startup object exports a matching `STT_TLS` symbol, but its runtime
+    /// static TLS block is not currently materializable. Both TLS relocations
+    /// and ELF global-scope symbol lookups MUST fail closed rather than falling
+    /// through to preempted later DSOs.
+    TlsUnavailable,
+    /// A startup object exports a matching symbol that is NOT a valid `STT_TLS`
+    /// definition (e.g. an ordinary object/function or out-of-range TLS symbol).
+    /// Callers performing TLS relocation MUST fail closed instead of silently
+    /// skipping that object to a later DSO.
     NonTlsConflict,
-    /// Main executable exports no matching symbol of this name/version.
+    /// No startup object exports a matching symbol of this name/version.
     NotFound,
 }
 
@@ -4677,11 +4997,12 @@ pub(crate) fn lookup_standalone_main_tls_symbol(
                 .is_some_and(|(_, cached_limit)| cached_limit as u64 == cache.tls_memsz);
             if ready {
                 MainTlsLookup::Found {
+                    module_id: 1,
                     offset,
                     limit: cache.tls_memsz,
                 }
             } else {
-                MainTlsLookup::NonTlsConflict
+                MainTlsLookup::TlsUnavailable
             }
         }
         Some(MainSymKind::NonTlsOrInvalid) => MainTlsLookup::NonTlsConflict,
@@ -4689,14 +5010,155 @@ pub(crate) fn lookup_standalone_main_tls_symbol(
     }
 }
 
+/// Probe startup objects for a `STT_TLS` symbol in standalone mode.
+/// Under `ld-frankenlibc` (note type 3 `startup_map_v1` installed), searches
+/// every startup object in exact ELF load order (`module_id` in `1..=64`),
+/// enabling dynamically loaded plugins (e.g. C++ DSOs importing `libstdc++`
+/// TLS) to bind against startup DSO TLS without touching any foreign DTV.
+/// When no owned interpreter is present (`LD_PRELOAD=standalone`), falls back
+/// to the cached main-executable (`module == 1`) lookup.
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) fn lookup_standalone_startup_tls_symbol(
+    symbol: &[u8],
+    version: Option<&[u8]>,
+    relocation_hidden: Option<bool>,
+) -> MainTlsLookup {
+    let head = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
+    if head.is_null() {
+        return lookup_standalone_main_tls_symbol(symbol, version, relocation_hidden);
+    }
+    let at_vdso =
+        unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_SYSINFO_EHDR) } as usize;
+    let at_base = unsafe { crate::stdlib_abi::getauxval_preserving_errno(libc::AT_BASE) } as usize;
+    let mut cur = head;
+    for _ in 0..OWNED_STARTUP_MAP_MAX {
+        if cur.is_null() {
+            break;
+        }
+        let map_obj = unsafe { &*cur };
+        if !map_obj.phdr.is_null()
+            && map_obj.phnum > 0
+            && map_obj.phnum <= STANDALONE_DL_ITERATE_MAX_PHDRS
+        {
+            let phdrs = unsafe { core::slice::from_raw_parts(map_obj.phdr, map_obj.phnum) };
+            let obj = StandalonePhdrObject {
+                base: map_obj.addr,
+                source_table: map_obj.phdr as usize,
+                dev: None,
+                inode: 0,
+                name: Vec::new(),
+                phdrs: phdrs.to_vec(),
+            };
+            // Kernel vDSO and the ELF interpreter are outside the user
+            // DT_NEEDED global symbol scope and carry no static TLS block.
+            if map_obj.tls_modid == 0
+                && ((at_vdso != 0 && standalone_object_contains_range(&obj, at_vdso, 1))
+                    || (at_base != 0 && standalone_object_contains_range(&obj, at_base, 1)))
+            {
+                cur = map_obj.next;
+                continue;
+            }
+            if let Some(info) = standalone_object_parse_dynsym_info(&obj) {
+                let tls_memsz = phdrs
+                    .iter()
+                    .find(|p| p.p_type == libc::PT_TLS)
+                    .map_or(0, |p| p.p_memsz);
+                match standalone_object_lookup_main_sym_versioned(
+                    &obj,
+                    &info,
+                    symbol,
+                    version,
+                    relocation_hidden,
+                    tls_memsz,
+                ) {
+                    Some(MainSymKind::Tls(offset)) => {
+                        if map_obj.tls_modid != 0
+                            && map_obj.tls_modid
+                                <= frankenlibc_core::pthread::thread::MAX_STATIC_TLS_MODULES
+                        {
+                            let pair = [map_obj.tls_modid, 0usize];
+                            let ready =
+                                !unsafe { crate::glibc_internal_abi::resolve_startup_tls(&pair) }
+                                    .is_null();
+                            if ready {
+                                return MainTlsLookup::Found {
+                                    module_id: map_obj.tls_modid,
+                                    offset,
+                                    limit: tls_memsz,
+                                };
+                            }
+                        }
+                        return MainTlsLookup::TlsUnavailable;
+                    }
+                    Some(MainSymKind::NonTlsOrInvalid) => {
+                        return MainTlsLookup::NonTlsConflict;
+                    }
+                    None => {}
+                }
+            }
+        }
+        cur = map_obj.next;
+    }
+    MainTlsLookup::NotFound
+}
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn lookup_standalone_object_tls_via_startup_map(
+    obj: &StandalonePhdrObject,
+    symbol: &[u8],
+    version: Option<&[u8]>,
+) -> MainTlsLookup {
+    let dynamic = object_dynamic_addr(obj);
+    let Some((modid, data)) = owned_startup_map_tls_info(obj.base, dynamic) else {
+        return MainTlsLookup::NotFound;
+    };
+    let Some(info) = standalone_object_parse_dynsym_info(obj) else {
+        return MainTlsLookup::NotFound;
+    };
+    let tls_memsz = obj
+        .phdrs
+        .iter()
+        .find(|p| p.p_type == libc::PT_TLS)
+        .map_or(0, |p| p.p_memsz);
+    match standalone_object_lookup_main_sym_versioned(obj, &info, symbol, version, None, tls_memsz)
+    {
+        Some(MainSymKind::Tls(offset)) => {
+            if modid != 0
+                && modid <= frankenlibc_core::pthread::thread::MAX_STATIC_TLS_MODULES
+                && !data.is_null()
+            {
+                MainTlsLookup::Found {
+                    module_id: modid,
+                    offset,
+                    limit: tls_memsz,
+                }
+            } else {
+                MainTlsLookup::TlsUnavailable
+            }
+        }
+        Some(MainSymKind::NonTlsOrInvalid) => MainTlsLookup::NonTlsConflict,
+        None => MainTlsLookup::NotFound,
+    }
+}
+
+/// Outer `None` is a scope miss. `Some(None)` means an earlier startup object
+/// (e.g. `main` or a startup DSO's `STT_TLS` symbol) preempted the symbol but
+/// failed to materialize; callers MUST fail closed rather than falling through
+/// to later DSOs or libc runtime exports.
 #[cfg(feature = "standalone")]
 pub(crate) fn standalone_process_lookup_non_libc_symbol_versioned(
     symbol: &[u8],
     version: Option<&[u8]>,
-) -> Option<*mut c_void> {
+) -> Option<Option<*mut c_void>> {
     let snapshot = snapshot_startup_process_objects()?;
     let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
-    let mut found = None;
+    let mut found: Option<Option<*mut c_void>> = None;
     for &idx in &snapshot.load_order {
         let obj = &snapshot.objects[idx];
         if Some(idx) == snapshot.self_idx {
@@ -4731,20 +5193,35 @@ pub(crate) fn standalone_process_lookup_non_libc_symbol_versioned(
         if let Some((ptr, _, _)) =
             standalone_object_lookup_symbol_versioned(obj, symbol, version, false, true)
         {
-            found = Some(ptr);
+            found = Some(Some(ptr));
             break;
         }
-        // Check main-executable `STT_TLS` at `main`'s exact ELF load-order slot
-        // BEFORE inspecting later startup DSOs so `main` properly preempts them.
+        // Check `STT_TLS` at each startup object's exact ELF load-order slot
+        // BEFORE inspecting later startup DSOs so earlier objects properly
+        // preempt later ones (and fail closed if unmaterializable).
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if obj.name == [0]
-            && let MainTlsLookup::Found { offset, .. } =
-                lookup_standalone_main_tls_symbol(symbol, version, None)
         {
-            let addr = native::tls_address(1, offset as usize);
-            if !addr.is_null() {
-                found = Some(addr);
-                break;
+            let tls_lookup =
+                if !unsafe { crate::glibc_internal_abi::owned_startup_map_head() }.is_null() {
+                    lookup_standalone_object_tls_via_startup_map(obj, symbol, version)
+                } else if obj.name == [0] {
+                    lookup_standalone_main_tls_symbol(symbol, version, None)
+                } else {
+                    MainTlsLookup::NotFound
+                };
+            match tls_lookup {
+                MainTlsLookup::Found {
+                    module_id, offset, ..
+                } => {
+                    let addr = native::tls_address(module_id, offset as usize);
+                    found = Some((!addr.is_null()).then_some(addr));
+                    break;
+                }
+                MainTlsLookup::TlsUnavailable => {
+                    found = Some(None);
+                    break;
+                }
+                MainTlsLookup::NonTlsConflict | MainTlsLookup::NotFound => {}
             }
         }
     }
@@ -4802,7 +5279,7 @@ fn standalone_resolve_rtld_next(
         .iter()
         .position(|obj| standalone_object_contains_range(obj, call_pc, 1));
 
-    let mut found = None;
+    let mut found: Option<Option<*mut c_void>> = None;
     if let Some(caller_raw_idx) = caller_idx {
         let load_order = standalone_load_order(&objects, self_idx);
         if let Some(pos) = load_order.iter().position(|&idx| idx == caller_raw_idx) {
@@ -4811,7 +5288,7 @@ fn standalone_resolve_rtld_next(
                 if Some(idx) == self_idx {
                     if let Some(builtin) = resolve_standalone_builtin_only(symbol, version) {
                         if let Some(address) = builtin {
-                            found = Some(address);
+                            found = Some(Some(address));
                             break;
                         }
                         // Known FrankenLibC symbol with an unsupported version: do
@@ -4823,7 +5300,7 @@ fn standalone_resolve_rtld_next(
                             obj, symbol, version, false, true,
                         )
                     {
-                        found = Some(ptr);
+                        found = Some(Some(ptr));
                         break;
                     }
                     continue;
@@ -4834,15 +5311,30 @@ fn standalone_resolve_rtld_next(
                 if let Some((ptr, _, _)) =
                     standalone_object_lookup_symbol_versioned(obj, symbol, version, false, true)
                 {
-                    found = Some(ptr);
+                    found = Some(Some(ptr));
                     break;
+                }
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                match lookup_standalone_object_tls_via_startup_map(obj, symbol, version) {
+                    MainTlsLookup::Found {
+                        module_id, offset, ..
+                    } => {
+                        let addr = native::tls_address(module_id, offset as usize);
+                        found = Some((!addr.is_null()).then_some(addr));
+                        break;
+                    }
+                    MainTlsLookup::TlsUnavailable => {
+                        found = Some(None);
+                        break;
+                    }
+                    MainTlsLookup::NonTlsConflict | MainTlsLookup::NotFound => {}
                 }
             }
         }
     }
     unsafe { crate::errno_abi::set_abi_errno(saved_errno) };
-    if found.is_some() {
-        return found;
+    if let Some(result) = found {
+        return result;
     }
     // Only search global native `dlopen` DSOs when the caller belongs to a
     // startup object (preventing an `RTLD_GLOBAL` native plugin from
@@ -5114,15 +5606,27 @@ pub(crate) unsafe fn standalone_process_address_info_extra(
                     unsafe { *extra_info = sym_entry };
                 }
                 RTLD_DL_LINKMAP => {
-                    standalone_refresh_link_map_chain(&objects);
                     let dynamic = obj
                         .phdrs
                         .iter()
                         .find(|p| p.p_type == libc::PT_DYNAMIC)
                         .and_then(|p| obj.base.checked_add(p.p_vaddr as usize))
                         .unwrap_or(0);
-                    let map_name = standalone_link_map_name_ptr(obj);
-                    let map = intern_standalone_link_map(obj.base, map_name, dynamic);
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                    let map = if let Some(owned) = owned_startup_map_ptr_for_key(obj.base, dynamic)
+                    {
+                        owned.cast_mut().cast::<c_void>()
+                    } else {
+                        standalone_refresh_link_map_chain(&objects);
+                        let map_name = standalone_link_map_name_ptr(obj);
+                        intern_standalone_link_map(obj.base, map_name, dynamic)
+                    };
+                    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                    let map = {
+                        standalone_refresh_link_map_chain(&objects);
+                        let map_name = standalone_link_map_name_ptr(obj);
+                        intern_standalone_link_map(obj.base, map_name, dynamic)
+                    };
                     // SAFETY: caller passed a writable `struct link_map **` slot.
                     unsafe { *extra_info = map };
                 }

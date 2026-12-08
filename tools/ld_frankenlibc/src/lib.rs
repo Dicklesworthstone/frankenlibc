@@ -955,10 +955,31 @@ impl LoadedObj {
     }
 
     fn rela_tables(&self) -> [(*const Elf64Rela, usize); 2] {
-        [
-            (self.rela, self.rela_count),
-            (self.jmprel, self.jmprel_count),
-        ]
+        // Deduplicate DT_JMPREL when it is a subrange of DT_RELA (e.g. merged
+        // .rela.dyn/.rela.plt) so JUMP_SLOT / IRELATIVE entries never run twice.
+        let mut jmprel = (self.jmprel, self.jmprel_count);
+        if self.rela_count != 0
+            && self.jmprel_count != 0
+            && !self.rela.is_null()
+            && !self.jmprel.is_null()
+        {
+            let entry_size = core::mem::size_of::<Elf64Rela>();
+            let rela_start = self.rela as usize;
+            let jmp_start = self.jmprel as usize;
+            if let (Some(rela_bytes), Some(jmp_bytes)) = (
+                self.rela_count.checked_mul(entry_size),
+                self.jmprel_count.checked_mul(entry_size),
+            ) && let (Some(rela_end), Some(jmp_end)) = (
+                rela_start.checked_add(rela_bytes),
+                jmp_start.checked_add(jmp_bytes),
+            ) && jmp_start >= rela_start
+                && jmp_end <= rela_end
+                && (jmp_start - rela_start).is_multiple_of(entry_size)
+            {
+                jmprel = (core::ptr::null(), 0);
+            }
+        }
+        [(self.rela, self.rela_count), jmprel]
     }
 
     // ELF names and the initial LD_PRELOAD tokens outlive startup discovery.
@@ -1180,6 +1201,7 @@ unsafe fn lookup_in_obj_raw(
         let sym = *obj.symtab.add(idx);
         if sym.st_shndx == SHN_UNDEF
             || sym.st_info >> 4 == STB_LOCAL
+            || matches!(sym.st_other & 0x3, STV_INTERNAL | STV_HIDDEN)
             || !cstr_eq_bytes(obj.strtab.add(sym.st_name as usize), name)
         {
             return None;

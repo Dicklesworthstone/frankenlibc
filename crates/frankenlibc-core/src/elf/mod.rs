@@ -39,8 +39,8 @@ pub use hash::{ElfHashTable, GnuHashTable, elf_hash, gnu_hash};
 pub use header::{Elf64Header, ElfClass, ElfData, ElfMachine, ElfOsAbi, ElfType};
 pub use loader::{
     DependencyGraph, DependencyNode, ElfLoader, LifecycleFunction, LifecycleFunctionKind,
-    LifecyclePlan, LinkMapObject, LoadImage, LoadSegmentMapping, LoadedObject, NullSymbolLookup,
-    PltBindingPolicy, RelocationBatchReport, RelocationStats, RelocationTable,
+    LifecyclePlan, LinkMapObject, LoadImage, LoadImagePlan, LoadSegmentMapping, LoadedObject,
+    NullSymbolLookup, PltBindingPolicy, RelocationBatchReport, RelocationStats, RelocationTable,
     RelocationTraceEvent, ResolvedSymbol, RtldLookupScope, RtldVisibility, ScopedSymbolResolver,
     SymbolLookup, SymbolLookupReport, SymbolLookupTraceEvent,
 };
