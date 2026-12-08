@@ -9062,6 +9062,9 @@ fn wave41_lll_lock_already_contended_errno_misaligned_and_obstack_unwind() {
 
 #[test]
 fn obstack_begin_common_failure_and_unwind_leave_null_chunk() {
+    use frankenlibc_abi::glibc_internal_abi::obstack_alloc_failed_handler;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
     static FAIL_FREE_CALLS: AtomicI32 = AtomicI32::new(0);
     static FAIL_OOM_CALLS: AtomicI32 = AtomicI32::new(0);
 
