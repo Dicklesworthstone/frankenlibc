@@ -527,7 +527,7 @@ fn standalone_main_info() -> Option<&'static StandaloneMainInfo> {
             // records in static storage before running any user/libc code.
             let obj = unsafe { &*head };
             if !obj.phdr.is_null() && obj.phnum > 0 && obj.phnum <= 4096 {
-                let phdrs = unsafe { core::slice::from_raw_parts(obj.phdr, obj.phnum) };
+                let phdrs = unsafe { std::slice::from_raw_parts(obj.phdr, obj.phnum) };
                 let (tls_memsz, tls_align, tls_vmod) = phdrs
                     .iter()
                     .find(|phdr| phdr.p_type == libc::PT_TLS && phdr.p_memsz > 0)
