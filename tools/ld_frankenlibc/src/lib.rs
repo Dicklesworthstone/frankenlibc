@@ -164,6 +164,7 @@ const DT_SONAME: i64 = 14;
 const DT_RPATH: i64 = 15;
 const DT_SYMBOLIC: i64 = 16;
 const DT_DEBUG: i64 = 21;
+const DT_TEXTREL: i64 = 22;
 const DT_JMPREL: i64 = 23;
 const DT_INIT_ARRAY: i64 = 25;
 const DT_FINI_ARRAY: i64 = 26;
@@ -179,6 +180,7 @@ const DT_RELRENT: i64 = 37;
 const DT_GNU_HASH: i64 = 0x6fff_fef5;
 const DT_FLAGS_1: i64 = 0x6fff_fffb;
 const DF_SYMBOLIC: usize = 0x2;
+const DF_TEXTREL: usize = 0x4;
 const DF_1_INITFIRST: usize = 0x20;
 const DF_1_NODEFLIB: usize = 0x800;
 
@@ -817,6 +819,7 @@ struct LoadedObj {
     init_array_count: usize,
     initialize_first: bool,
     symbolic: bool,
+    textrel_page_size: usize,
     no_default_lib: bool,
     rpath_off: usize,
     runpath_off: usize,
@@ -865,6 +868,7 @@ impl LoadedObj {
             init_array_count: 0,
             initialize_first: false,
             symbolic: false,
+            textrel_page_size: 0,
             no_default_lib: false,
             rpath_off: usize::MAX,
             runpath_off: usize::MAX,
@@ -887,7 +891,7 @@ impl LoadedObj {
         }
     }
 
-    unsafe fn parse_dynamic(&mut self, phdrs: &[Elf64Phdr]) {
+    unsafe fn parse_dynamic(&mut self, phdrs: &[Elf64Phdr], page_size: usize) {
         tls_handoff::install_resolver(self.base, phdrs);
         if self.dyn_ptr.is_null() {
             return;
@@ -941,7 +945,13 @@ impl LoadedObj {
                 DT_RPATH => self.rpath_off = val,
                 DT_RUNPATH => self.runpath_off = val,
                 DT_SYMBOLIC => self.symbolic = true,
-                DT_FLAGS => self.symbolic |= val & DF_SYMBOLIC != 0,
+                DT_TEXTREL => self.textrel_page_size = page_size,
+                DT_FLAGS => {
+                    self.symbolic |= val & DF_SYMBOLIC != 0;
+                    if val & DF_TEXTREL != 0 {
+                        self.textrel_page_size = page_size;
+                    }
+                }
                 DT_FLAGS_1 => {
                     self.initialize_first |= val & DF_1_INITFIRST != 0;
                     self.no_default_lib |= val & DF_1_NODEFLIB != 0;
@@ -951,7 +961,36 @@ impl LoadedObj {
             p = p.add(1);
         }
         self.versions = versions::Versions::load(self.base, phdrs, self.strtab, version_tags);
-        relr.apply(self.base, phdrs);
+        relr.apply(self.base, phdrs, self.textrel_page_size);
+    }
+
+    unsafe fn write_relocation<T: Copy>(&self, addr: usize, value: T) {
+        self.with_relocation_target(addr, size_of::<T>(), || {
+            (addr as *mut T).write_unaligned(value);
+        });
+    }
+
+    unsafe fn with_relocation_target(&self, addr: usize, size: usize, write: impl FnOnce()) {
+        if self.textrel_page_size == 0 || size == 0 {
+            return write();
+        }
+        let phdrs = core::slice::from_raw_parts(self.phdr, self.phnum);
+        let offset = addr.wrapping_sub(self.base);
+        let segment = phdrs
+            .iter()
+            .find(|ph| {
+                ph.p_type == PT_LOAD
+                    && offset
+                        .checked_sub(ph.p_vaddr as usize)
+                        .and_then(|start| start.checked_add(size))
+                        .is_some_and(|end| end <= ph.p_memsz as usize)
+            })
+            .unwrap_or_else(|| fail(b"text relocation outside load segment"));
+        if segment.p_flags & PF_W != 0 {
+            write();
+        } else {
+            with_text_write(addr, size, self.textrel_page_size, segment.p_flags, write);
+        }
     }
 
     fn rela_tables(&self) -> [(*const Elf64Rela, usize); 2] {
@@ -1006,6 +1045,40 @@ impl LoadedObj {
     }
 }
 
+/// Temporarily enable writing on just the pages spanned by a text relocation.
+/// Restore the segment's permissions before calling any more IFUNCs or constructors.
+unsafe fn with_text_write(addr: usize, size: usize, page: usize, flags: u32, write: impl FnOnce()) {
+    let lo = align_down(addr, page);
+    let end = addr
+        .checked_add(size)
+        .unwrap_or_else(|| fail(b"text relocation overflow"));
+    let length = end - lo; // Linux mprotect rounds the trailing page up.
+    if sys_mprotect(lo, length, PROT_READ | PROT_WRITE) != 0 {
+        fail(b"cannot make text relocation writable");
+    }
+    write();
+    #[cfg(target_arch = "aarch64")]
+    if flags & PF_X != 0 {
+        // Publish changes to instruction bytes across the separate D/I caches.
+        // CTR_EL0 gives line sizes as log2(words).
+        let ctr: usize;
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack));
+        let dline = 4 << ((ctr >> 16) & 15);
+        let iline = 4 << (ctr & 15);
+        for line in (align_down(addr, dline)..end).step_by(dline) {
+            core::arch::asm!("dc cvau, {}", in(reg) line, options(nostack));
+        }
+        core::arch::asm!("dsb ish", options(nostack));
+        for line in (align_down(addr, iline)..end).step_by(iline) {
+            core::arch::asm!("ic ivau, {}", in(reg) line, options(nostack));
+        }
+        core::arch::asm!("dsb ish", "isb", options(nostack));
+    }
+    if sys_mprotect(lo, length, pf_to_prot(flags)) != 0 {
+        fail(b"cannot restore text relocation permissions");
+    }
+}
+
 /// ELF64 RELR words encode either a virtual address or a bitmap of the next
 /// 63 pointer slots. The addend lives in the slot itself, unlike ELF64 RELA.
 #[derive(Default)]
@@ -1016,7 +1089,7 @@ struct RelrTable {
 }
 
 impl RelrTable {
-    unsafe fn apply(&self, base: usize, phdrs: &[Elf64Phdr]) {
+    unsafe fn apply(&self, base: usize, phdrs: &[Elf64Phdr], textrel_page_size: usize) {
         if self.size == 0 {
             return;
         }
@@ -1041,27 +1114,33 @@ impl RelrTable {
             fail(b"DT_RELR outside load segment");
         }
         let table = base.wrapping_add(table_offset) as *const usize;
-        let mut writable = 0..0;
+        let mut segment = 0..0;
+        let mut flags = 0;
         let mut relocate = |offset: usize| {
             let Some(end) = offset.checked_add(word) else {
                 fail(b"invalid RELR target");
             };
-            if offset < writable.start || end > writable.end {
-                writable = phdrs
+            if offset < segment.start || end > segment.end {
+                (segment, flags) = phdrs
                     .iter()
                     .find_map(|ph| {
                         let start = ph.p_vaddr as usize;
                         let limit = start.checked_add(ph.p_memsz as usize)?;
                         (ph.p_type == PT_LOAD
-                            && ph.p_flags & PF_W != 0
+                            && (ph.p_flags & PF_W != 0 || textrel_page_size != 0)
                             && start <= offset
                             && end <= limit)
-                            .then_some(start..limit)
+                            .then_some((start..limit, ph.p_flags))
                     })
                     .unwrap_or_else(|| fail(b"RELR target outside writable load segment"));
             }
             let slot = base.wrapping_add(offset) as *mut usize;
-            slot.write_unaligned(slot.read_unaligned().wrapping_add(base));
+            let write = || slot.write_unaligned(slot.read_unaligned().wrapping_add(base));
+            if flags & PF_W != 0 {
+                write();
+            } else {
+                with_text_write(slot as usize, word, textrel_page_size, flags, write);
+            }
         };
         let mut next = None;
         for index in 0..self.size / word {
@@ -1140,6 +1219,7 @@ unsafe fn self_relocate(at_base: usize) -> *const Elf64Dyn {
     relr.apply(
         at_base,
         core::slice::from_raw_parts(phdrs, ehdr.e_phnum as usize),
+        0,
     );
     if rela.is_null() {
         return dyn_ptr;
@@ -1926,7 +2006,7 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
     let headers = core::slice::from_raw_parts(phdrs, phnum);
     obj.phdr = debug_map::retained_phdrs(fd, base, phoff, ph_end, headers);
     obj.phnum = phnum;
-    obj.parse_dynamic(headers);
+    obj.parse_dynamic(headers, page_size);
     obj
 }
 
@@ -2242,9 +2322,9 @@ unsafe fn apply_rela_table(
                     .map_or(0, |(_, definition)| definition.st_size);
                 let value = size.wrapping_add_signed(rel.r_addend);
                 if rtype == arch_reloc::R_SIZE32 {
-                    (target as *mut u32).write_unaligned(value as u32);
+                    obj.write_relocation(target, value as u32);
                 } else {
-                    (target as *mut u64).write_unaligned(value);
+                    obj.write_relocation(target, value);
                 }
             }
             i += 1;
@@ -2254,8 +2334,7 @@ unsafe fn apply_rela_table(
         if matches!(phase, RelocationPhase::RelativeAndTls) {
             // Phase 0: RELATIVE and the static/dynamic TLS relocation forms.
             if rtype == arch_reloc::R_RELATIVE {
-                *(target as *mut usize) =
-                    (obj.base as isize).wrapping_add(rel.r_addend as isize) as usize;
+                obj.write_relocation(target, obj.base.wrapping_add_signed(rel.r_addend as isize));
             } else if rtype == arch_reloc::R_DTPMOD64 || rtype == arch_reloc::R_DTPOFF64 {
                 let Some((def_idx, sym_val)) = tls_definition(objs, count, obj_idx, sym_idx) else {
                     // GNU leaves both original GOT words untouched for an
@@ -2264,16 +2343,20 @@ unsafe fn apply_rela_table(
                     continue;
                 };
                 if rtype == arch_reloc::R_DTPMOD64 {
-                    *(target as *mut usize) = objs[def_idx].tls_modid;
+                    obj.write_relocation(target, objs[def_idx].tls_modid);
                 } else {
-                    *(target as *mut usize) = sym_val.wrapping_add(rel.r_addend as isize) as usize;
+                    obj.write_relocation(target, sym_val.wrapping_add(rel.r_addend as isize));
                 }
             } else if rtype == arch_reloc::R_TPOFF64 || rtype == arch_reloc::R_TLSDESC {
                 let definition = tls_definition(objs, count, obj_idx, sym_idx);
                 if definition.is_none() && rtype == arch_reloc::R_TLSDESC {
-                    let slot = target as *mut usize;
-                    *slot = tlsdesc_undefined_weak_resolver as *const () as usize;
-                    *slot.add(1) = rel.r_addend as usize;
+                    obj.write_relocation(
+                        target,
+                        [
+                            tlsdesc_undefined_weak_resolver as *const () as usize,
+                            rel.r_addend as usize,
+                        ],
+                    );
                     i += 1;
                     continue;
                 }
@@ -2288,11 +2371,9 @@ unsafe fn apply_rela_table(
                     .wrapping_add(sym_val)
                     .wrapping_add(rel.r_addend as isize);
                 if rtype == arch_reloc::R_TPOFF64 {
-                    *(target as *mut isize) = tpoff;
+                    obj.write_relocation(target, tpoff);
                 } else {
-                    let slot = target as *mut usize;
-                    *slot = tlsdesc_fn;
-                    *slot.add(1) = tpoff as usize;
+                    obj.write_relocation(target, [tlsdesc_fn, tpoff as usize]);
                 }
             }
         } else if matches!(
@@ -2324,7 +2405,7 @@ unsafe fn apply_rela_table(
                 } else {
                     0
                 };
-                *(target as *mut usize) = value.wrapping_add(addend);
+                obj.write_relocation(target, value.wrapping_add(addend));
             }
         } else if matches!(phase, RelocationPhase::Symbols) {
             if rtype != arch_reloc::R_NONE
@@ -2346,11 +2427,10 @@ unsafe fn apply_rela_table(
                 lookup_global_with_obj(objs, count, name, true, obj.versions.request(sym_idx))
             {
                 let src_addr = definition.address(objs[idx].base);
-                mem_copy(
-                    target as *mut u8,
-                    src_addr as *const u8,
-                    sym.st_size.min(definition.st_size) as usize,
-                );
+                let size = sym.st_size.min(definition.st_size) as usize;
+                obj.with_relocation_target(target, size, || {
+                    mem_copy(target as *mut u8, src_addr as *const u8, size);
+                });
             } else {
                 sys_write_stderr(b"ld-frankenlibc: unresolved COPY symbol: ");
                 sys_write_stderr(name);
@@ -2361,7 +2441,7 @@ unsafe fn apply_rela_table(
             && rtype == arch_reloc::R_IRELATIVE
         {
             let resolver_addr = obj.base.wrapping_add(rel.r_addend as usize);
-            *(target as *mut usize) = args.invoke(resolver_addr);
+            obj.write_relocation(target, args.invoke(resolver_addr));
         }
 
         i += 1;
@@ -2660,7 +2740,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         }
         p_idx += 1;
     }
-    objs[0].parse_dynamic(core::slice::from_raw_parts(main_phdrs, at_phnum));
+    objs[0].parse_dynamic(core::slice::from_raw_parts(main_phdrs, at_phnum), at_pagesz);
     debug_map::begin(&objs[0], at_base);
     let mut obj_count = 1usize;
 
