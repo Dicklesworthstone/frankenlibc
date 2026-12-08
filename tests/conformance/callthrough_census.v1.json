@@ -4,8 +4,8 @@
   "description": "Current glibc callthrough census from support_matrix plus dependency-aware decommission sequencing.",
   "source": {
     "support_matrix_path": "support_matrix.json",
-    "support_matrix_sha256": "a05fd669599458bf41f6e7b489431e4b723ede0f8d934e7352478a470549506f",
-    "total_exported": 4119,
+    "support_matrix_sha256": "bc8ce87f88250d795c7b3934bf670765e4a6bfc1a7cde0d6d5edb5bc04d26eb4",
+    "total_exported": 4744,
     "status_summary_callthrough": 0,
     "derived_callthrough_symbols": 0,
     "summary_delta": 0
