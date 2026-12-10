@@ -20,8 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use frankenlibc_core::dlfcn as dlfcn_core;
 use frankenlibc_core::elf::{
-    Elf64Rela, ElfLoader, LoadImagePlan, LoadedObject, PltBindingPolicy, ProgramType,
-    RelocationResult, SymbolLookup,
+    Elf64Rela, ElfLoader, LoadImagePlan, LoadedObject, PltBindingPolicy, ProgramType, SymbolLookup,
 };
 use frankenlibc_core::syscall as raw_syscall;
 
@@ -1225,6 +1224,9 @@ fn protect_object(dso: &NativeDso, image: &LoadImagePlan, apply_relro: bool) -> 
     }
     .ok()?;
     for segment in &image.segments {
+        if segment.memory_size == 0 || segment.map_size == 0 {
+            continue;
+        }
         let offset = usize::try_from(segment.map_addr.checked_sub(image.low_vaddr)?).ok()?;
         let len = usize::try_from(segment.map_size).ok()?;
         if offset.checked_add(len)? > dso.mapping.len {
@@ -1504,15 +1506,10 @@ fn publish_group_inner(
         let image_vaddr = (dso.mapping.base as u64)
             .checked_sub(dso.object.base)
             .ok_or(NativeLoadError::RelocationFailed)?;
-        let report = ElfLoader::new(dso.object.base)
+        let ok = ElfLoader::new(dso.object.base)
             .with_image_vaddr(image_vaddr)
-            .apply_relocations_with_policy(&dso.object, memory, &resolver, PltBindingPolicy::Eager);
-        if !report.events.iter().all(|event| {
-            matches!(
-                event.result,
-                RelocationResult::Applied | RelocationResult::Skipped
-            )
-        }) {
+            .apply_relocations_checked(&dso.object, memory, &resolver, PltBindingPolicy::Eager);
+        if !ok {
             return Err(NativeLoadError::RelocationFailed);
         }
         binding::apply(plan, memory, &resolver).ok_or(NativeLoadError::RelocationFailed)?;
@@ -1525,11 +1522,8 @@ fn publish_group_inner(
         if !plan.has_copies() {
             continue;
         }
-        // SAFETY: pending mappings remain uniquely owned, disjoint, and writable.
-        let memory = unsafe {
-            core::slice::from_raw_parts_mut(dso.mapping.base as *mut u8, dso.mapping.len)
-        };
-        binding::apply_copies(plan, memory).ok_or(NativeLoadError::RelocationFailed)?;
+        binding::apply_copies(plan, dso.mapping.base, dso.mapping.len)
+            .ok_or(NativeLoadError::RelocationFailed)?;
     }
     for (dso, providers) in pending.iter_mut().zip(edges) {
         for provider in providers {
@@ -1559,6 +1553,16 @@ fn publish_group_inner(
                     dso.dependencies.push(provider);
                 }
             }
+        }
+        // Re-apply `R_X86_64_COPY` after IFUNC/IRELATIVE resolvers finish so
+        // any copied struct/vtable from a pending DSO captures resolved IFUNC
+        // pointers (COPY target segments remain writable prior to final RELRO).
+        for (dso, plan) in pending.iter().zip(&direct) {
+            if !plan.has_copies() {
+                continue;
+            }
+            binding::apply_copies(plan, dso.mapping.base, dso.mapping.len)
+                .ok_or(NativeLoadError::RelocationFailed)?;
         }
     }
     // Resolve every array from relocated memory before running constructors.
@@ -1707,6 +1711,7 @@ pub(super) fn load_native_dso_with_declined(
 const HOST_RUNTIME_SONAMES: &[&str] = &[
     "libc.so.6",
     "libm.so.6",
+    "libmvec.so.1",
     "libpthread.so.0",
     "libdl.so.2",
     "librt.so.1",

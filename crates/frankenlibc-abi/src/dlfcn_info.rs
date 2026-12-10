@@ -687,6 +687,11 @@ fn standalone_main_tls_data(info: &StandaloneMainInfo) -> *mut c_void {
         };
         tp.wrapping_add(offset) as *mut c_void
     }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = align;
+        std::ptr::null_mut()
+    }
 }
 
 #[cfg(feature = "standalone")]

@@ -989,7 +989,7 @@ impl LoadedObj {
         if segment.p_flags & PF_W != 0 {
             write();
         } else {
-            with_text_write(addr, size, self.textrel_page_size, segment.p_flags, write);
+            with_text_write(self.base, phdrs, addr, size, self.textrel_page_size, write);
         }
     }
 
@@ -1046,36 +1046,89 @@ impl LoadedObj {
 }
 
 /// Temporarily enable writing on just the pages spanned by a text relocation.
-/// Restore the segment's permissions before calling any more IFUNCs or constructors.
-unsafe fn with_text_write(addr: usize, size: usize, page: usize, flags: u32, write: impl FnOnce()) {
+/// Restore effective page permissions across all overlapping `PT_LOAD` segments
+/// before calling any more IFUNCs or constructors so shared-page `PT_LOAD`
+/// segments never lose `PROT_WRITE` or `PROT_EXEC`.
+unsafe fn with_text_write(
+    base: usize,
+    phdrs: &[Elf64Phdr],
+    addr: usize,
+    size: usize,
+    page: usize,
+    write: impl FnOnce(),
+) {
     let lo = align_down(addr, page);
     let end = addr
         .checked_add(size)
         .unwrap_or_else(|| fail(b"text relocation overflow"));
-    let length = end - lo; // Linux mprotect rounds the trailing page up.
+    let hi = align_up(end, page);
+    let length = hi - lo;
     if sys_mprotect(lo, length, PROT_READ | PROT_WRITE) != 0 {
         fail(b"cannot make text relocation writable");
     }
     write();
     #[cfg(target_arch = "aarch64")]
-    if flags & PF_X != 0 {
-        // Publish changes to instruction bytes across the separate D/I caches.
-        // CTR_EL0 gives line sizes as log2(words).
-        let ctr: usize;
-        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack));
-        let dline = 4 << ((ctr >> 16) & 15);
-        let iline = 4 << (ctr & 15);
-        for line in (align_down(addr, dline)..end).step_by(dline) {
-            core::arch::asm!("dc cvau, {}", in(reg) line, options(nostack));
+    {
+        let mut any_exec = false;
+        let mut p = lo;
+        while p < hi {
+            let mut combined_flags = 0u32;
+            for ph in phdrs {
+                if ph.p_type == PT_LOAD && ph.p_memsz > 0 {
+                    let seg_lo = align_down(base.wrapping_add(ph.p_vaddr as usize), page);
+                    let seg_hi = align_up(
+                        base.wrapping_add(ph.p_vaddr as usize)
+                            .wrapping_add(ph.p_memsz as usize),
+                        page,
+                    );
+                    if seg_lo <= p && p < seg_hi {
+                        combined_flags |= ph.p_flags;
+                    }
+                }
+            }
+            if combined_flags & PF_X != 0 {
+                any_exec = true;
+                break;
+            }
+            p += page;
         }
-        core::arch::asm!("dsb ish", options(nostack));
-        for line in (align_down(addr, iline)..end).step_by(iline) {
-            core::arch::asm!("ic ivau, {}", in(reg) line, options(nostack));
+        if any_exec {
+            // Publish changes to instruction bytes across the separate D/I caches.
+            // CTR_EL0 gives line sizes as log2(words).
+            let ctr: usize;
+            core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack));
+            let dline = 4 << ((ctr >> 16) & 15);
+            let iline = 4 << (ctr & 15);
+            for line in (align_down(addr, dline)..end).step_by(dline) {
+                core::arch::asm!("dc cvau, {}", in(reg) line, options(nostack));
+            }
+            core::arch::asm!("dsb ish", options(nostack));
+            for line in (align_down(addr, iline)..end).step_by(iline) {
+                core::arch::asm!("ic ivau, {}", in(reg) line, options(nostack));
+            }
+            core::arch::asm!("dsb ish", "isb", options(nostack));
         }
-        core::arch::asm!("dsb ish", "isb", options(nostack));
     }
-    if sys_mprotect(lo, length, pf_to_prot(flags)) != 0 {
-        fail(b"cannot restore text relocation permissions");
+    let mut p = lo;
+    while p < hi {
+        let mut combined_flags = 0u32;
+        for ph in phdrs {
+            if ph.p_type == PT_LOAD && ph.p_memsz > 0 {
+                let seg_lo = align_down(base.wrapping_add(ph.p_vaddr as usize), page);
+                let seg_hi = align_up(
+                    base.wrapping_add(ph.p_vaddr as usize)
+                        .wrapping_add(ph.p_memsz as usize),
+                    page,
+                );
+                if seg_lo <= p && p < seg_hi {
+                    combined_flags |= ph.p_flags;
+                }
+            }
+        }
+        if sys_mprotect(p, page, pf_to_prot(combined_flags)) != 0 {
+            fail(b"cannot restore text relocation permissions");
+        }
+        p += page;
     }
 }
 
@@ -1139,7 +1192,7 @@ impl RelrTable {
             if flags & PF_W != 0 {
                 write();
             } else {
-                with_text_write(slot as usize, word, textrel_page_size, flags, write);
+                with_text_write(base, phdrs, slot as usize, word, textrel_page_size, write);
             }
         };
         let mut next = None;
@@ -1300,10 +1353,20 @@ unsafe fn lookup_in_obj_raw(
         let nbuckets = *obj.gnu_hash as usize;
         let symoffset = *obj.gnu_hash.add(1) as usize;
         let bloom_size = *obj.gnu_hash.add(2) as usize;
+        let bloom_shift = *obj.gnu_hash.add(3);
         if nbuckets != 0 {
+            let h = gnu_hash(name);
+            if bloom_size != 0 {
+                let bloom = (obj.gnu_hash as *const u8).add(16) as *const u64;
+                let h64 = h as u64;
+                let word = bloom.add(((h as usize) / 64) % bloom_size).read_unaligned();
+                let mask = (1u64 << (h64 & 63)) | (1u64 << ((h64 >> (bloom_shift & 63)) & 63));
+                if word & mask != mask {
+                    return None;
+                }
+            }
             let buckets = (obj.gnu_hash as *const u8).add(16 + bloom_size * 8) as *const u32;
             let chains = buckets.add(nbuckets);
-            let h = gnu_hash(name);
             let mut idx = *buckets.add((h as usize) % nbuckets) as usize;
             if idx == 0 || idx < symoffset {
                 return None;
@@ -1906,10 +1969,10 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
     let start = reservation + prefix;
     let suffix = reserve_len - prefix - span;
     if prefix > 0 {
-        syscall2(sysnr::MUNMAP, reservation, prefix);
+        syscall3(sysnr::MUNMAP, reservation, prefix, 0);
     }
     if suffix > 0 {
-        syscall2(sysnr::MUNMAP, start + span, suffix);
+        syscall3(sysnr::MUNMAP, start + span, suffix, 0);
     }
     let base = start.wrapping_sub(min_vaddr);
 
@@ -1926,7 +1989,11 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
                 let seg_page = align_down(ph.p_vaddr as usize, page_size);
                 let off_page = align_down(ph.p_offset as usize, page_size);
                 let delta = (ph.p_vaddr as usize) - seg_page;
-                let file_map_len = align_up((ph.p_filesz as usize) + delta, page_size);
+                let file_map_len = if ph.p_filesz == 0 {
+                    0
+                } else {
+                    align_up((ph.p_filesz as usize) + delta, page_size)
+                };
                 let mem_map_len = align_up((ph.p_memsz as usize) + delta, page_size);
                 let prot = pf_to_prot(ph.p_flags);
                 if file_map_len > 0 {

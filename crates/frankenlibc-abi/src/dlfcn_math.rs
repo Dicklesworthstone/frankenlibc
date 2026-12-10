@@ -306,7 +306,274 @@ fn f128_address(name: &str, version: Option<&str>) -> Option<Option<u64>> {
     )
 }
 
+/// Baseline SSE2 (`_ZGVbN*`) vector math wrappers matching glibc `libmvec.so.1`'s
+/// x86-64 System V Vector ABI. Each wrapper uses exclusively baseline SSE2 load/store
+/// instructions (zero AVX/AVX2/FMA) and delegates per-lane to `crate::math_abi`,
+/// matching `libmvec.so.1`'s own SSE2 fallback behavior while staying internal to
+/// the native loader (`dlfcn_math`) with zero extra exported C symbols.
+#[cfg(target_arch = "x86_64")]
+#[allow(improper_ctypes_definitions)]
+mod libmvec_sse2 {
+    use core::arch::x86_64::{
+        __m128, __m128d, __m128i, _mm_loadu_pd, _mm_loadu_ps, _mm_storeu_pd, _mm_storeu_ps,
+        _mm_storeu_si128,
+    };
+
+    use crate::math_abi as math;
+
+    macro_rules! f64x2_unary {
+        ($($fn_name:ident => $scalar:ident),* $(,)?) => {
+            $(
+                unsafe extern "C" fn $fn_name(x: __m128d) -> __m128d {
+                    let mut lanes = [0.0f64; 2];
+                    // SAFETY: SSE2 is baseline on x86_64; `lanes` is 16 bytes.
+                    unsafe {
+                        _mm_storeu_pd(lanes.as_mut_ptr(), x);
+                        lanes[0] = math::$scalar(lanes[0]);
+                        lanes[1] = math::$scalar(lanes[1]);
+                        _mm_loadu_pd(lanes.as_ptr())
+                    }
+                }
+            )*
+        };
+    }
+
+    macro_rules! f32x4_unary {
+        ($($fn_name:ident => $scalar:ident),* $(,)?) => {
+            $(
+                unsafe extern "C" fn $fn_name(x: __m128) -> __m128 {
+                    let mut lanes = [0.0f32; 4];
+                    // SAFETY: SSE2 is baseline on x86_64; `lanes` is 16 bytes.
+                    unsafe {
+                        _mm_storeu_ps(lanes.as_mut_ptr(), x);
+                        lanes[0] = math::$scalar(lanes[0]);
+                        lanes[1] = math::$scalar(lanes[1]);
+                        lanes[2] = math::$scalar(lanes[2]);
+                        lanes[3] = math::$scalar(lanes[3]);
+                        _mm_loadu_ps(lanes.as_ptr())
+                    }
+                }
+            )*
+        };
+    }
+
+    macro_rules! f64x2_binary {
+        ($($fn_name:ident => $scalar:ident),* $(,)?) => {
+            $(
+                unsafe extern "C" fn $fn_name(x: __m128d, y: __m128d) -> __m128d {
+                    let mut lx = [0.0f64; 2];
+                    let mut ly = [0.0f64; 2];
+                    // SAFETY: SSE2 is baseline on x86_64; arrays are 16 bytes each.
+                    unsafe {
+                        _mm_storeu_pd(lx.as_mut_ptr(), x);
+                        _mm_storeu_pd(ly.as_mut_ptr(), y);
+                        lx[0] = math::$scalar(lx[0], ly[0]);
+                        lx[1] = math::$scalar(lx[1], ly[1]);
+                        _mm_loadu_pd(lx.as_ptr())
+                    }
+                }
+            )*
+        };
+    }
+
+    macro_rules! f32x4_binary {
+        ($($fn_name:ident => $scalar:ident),* $(,)?) => {
+            $(
+                unsafe extern "C" fn $fn_name(x: __m128, y: __m128) -> __m128 {
+                    let mut lx = [0.0f32; 4];
+                    let mut ly = [0.0f32; 4];
+                    // SAFETY: SSE2 is baseline on x86_64; arrays are 16 bytes each.
+                    unsafe {
+                        _mm_storeu_ps(lx.as_mut_ptr(), x);
+                        _mm_storeu_ps(ly.as_mut_ptr(), y);
+                        lx[0] = math::$scalar(lx[0], ly[0]);
+                        lx[1] = math::$scalar(lx[1], ly[1]);
+                        lx[2] = math::$scalar(lx[2], ly[2]);
+                        lx[3] = math::$scalar(lx[3], ly[3]);
+                        _mm_loadu_ps(lx.as_ptr())
+                    }
+                }
+            )*
+        };
+    }
+
+    f64x2_unary!(
+        v2_acos => acos,
+        v2_acosh => acosh,
+        v2_asin => asin,
+        v2_asinh => asinh,
+        v2_atan => atan,
+        v2_atanh => atanh,
+        v2_cbrt => cbrt,
+        v2_cos => cos,
+        v2_cosh => cosh,
+        v2_erf => erf,
+        v2_erfc => erfc,
+        v2_exp => exp,
+        v2_exp10 => exp10,
+        v2_exp2 => exp2,
+        v2_expm1 => expm1,
+        v2_log => log,
+        v2_log10 => log10,
+        v2_log1p => log1p,
+        v2_log2 => log2,
+        v2_sin => sin,
+        v2_sinh => sinh,
+        v2_tan => tan,
+        v2_tanh => tanh,
+    );
+
+    f32x4_unary!(
+        v4_acosf => acosf,
+        v4_acoshf => acoshf,
+        v4_asinf => asinf,
+        v4_asinhf => asinhf,
+        v4_atanf => atanf,
+        v4_atanhf => atanhf,
+        v4_cbrtf => cbrtf,
+        v4_cosf => cosf,
+        v4_coshf => coshf,
+        v4_erff => erff,
+        v4_erfcf => erfcf,
+        v4_expf => expf,
+        v4_exp10f => exp10f,
+        v4_exp2f => exp2f,
+        v4_expm1f => expm1f,
+        v4_logf => logf,
+        v4_log10f => log10f,
+        v4_log1pf => log1pf,
+        v4_log2f => log2f,
+        v4_sinf => sinf,
+        v4_sinhf => sinhf,
+        v4_tanf => tanf,
+        v4_tanhf => tanhf,
+    );
+
+    f64x2_binary!(
+        v2_atan2 => atan2,
+        v2_hypot => hypot,
+        v2_pow => pow,
+    );
+
+    f32x4_binary!(
+        v4_atan2f => atan2f,
+        v4_hypotf => hypotf,
+        v4_powf => powf,
+    );
+
+    unsafe extern "C" fn v2_sincos(x: __m128d, sinp: __m128i, cosp: __m128i) {
+        let mut lx = [0.0f64; 2];
+        let mut sp = [0usize; 2];
+        let mut cp = [0usize; 2];
+        // SAFETY: SSE2 is baseline on x86_64; caller supplies valid output pointers
+        // in `xmm1`/`xmm2` per the x86-64 Vector Function ABI (`_ZGVbN2vvv_sincos`).
+        unsafe {
+            _mm_storeu_pd(lx.as_mut_ptr(), x);
+            _mm_storeu_si128(sp.as_mut_ptr().cast::<__m128i>(), sinp);
+            _mm_storeu_si128(cp.as_mut_ptr().cast::<__m128i>(), cosp);
+            math::sincos(lx[0], sp[0] as *mut f64, cp[0] as *mut f64);
+            math::sincos(lx[1], sp[1] as *mut f64, cp[1] as *mut f64);
+        }
+    }
+
+    unsafe extern "C" fn v4_sincosf(
+        x: __m128,
+        sinp_lo: __m128i,
+        sinp_hi: __m128i,
+        cosp_lo: __m128i,
+        cosp_hi: __m128i,
+    ) {
+        let mut lx = [0.0f32; 4];
+        let mut sp = [0usize; 4];
+        let mut cp = [0usize; 4];
+        // SAFETY: SSE2 is baseline on x86_64; caller supplies valid output pointers
+        // in `xmm1..=xmm4` per the x86-64 Vector Function ABI (`_ZGVbN4vvv_sincosf`).
+        unsafe {
+            _mm_storeu_ps(lx.as_mut_ptr(), x);
+            _mm_storeu_si128(sp.as_mut_ptr().cast::<__m128i>(), sinp_lo);
+            _mm_storeu_si128(sp.as_mut_ptr().add(2).cast::<__m128i>(), sinp_hi);
+            _mm_storeu_si128(cp.as_mut_ptr().cast::<__m128i>(), cosp_lo);
+            _mm_storeu_si128(cp.as_mut_ptr().add(2).cast::<__m128i>(), cosp_hi);
+            for i in 0..4 {
+                math::sincosf(lx[i], sp[i] as *mut f32, cp[i] as *mut f32);
+            }
+        }
+    }
+
+    pub(super) fn address(name: &str, version: Option<&str>) -> Option<Option<u64>> {
+        if !name.starts_with("_ZGVbN") {
+            return None;
+        }
+        let (node, func): (&str, *const ()) = match name {
+            "_ZGVbN2v_cos" => ("GLIBC_2.22", v2_cos as *const ()),
+            "_ZGVbN2v_exp" => ("GLIBC_2.22", v2_exp as *const ()),
+            "_ZGVbN2v_log" => ("GLIBC_2.22", v2_log as *const ()),
+            "_ZGVbN2v_sin" => ("GLIBC_2.22", v2_sin as *const ()),
+            "_ZGVbN2vv_pow" => ("GLIBC_2.22", v2_pow as *const ()),
+            "_ZGVbN2vvv_sincos" => ("GLIBC_2.22", v2_sincos as *const ()),
+            "_ZGVbN4v_cosf" => ("GLIBC_2.22", v4_cosf as *const ()),
+            "_ZGVbN4v_expf" => ("GLIBC_2.22", v4_expf as *const ()),
+            "_ZGVbN4v_logf" => ("GLIBC_2.22", v4_logf as *const ()),
+            "_ZGVbN4v_sinf" => ("GLIBC_2.22", v4_sinf as *const ()),
+            "_ZGVbN4vv_powf" => ("GLIBC_2.22", v4_powf as *const ()),
+            "_ZGVbN4vvv_sincosf" => ("GLIBC_2.22", v4_sincosf as *const ()),
+            "_ZGVbN2v_acos" => ("GLIBC_2.35", v2_acos as *const ()),
+            "_ZGVbN2v_acosh" => ("GLIBC_2.35", v2_acosh as *const ()),
+            "_ZGVbN2v_asin" => ("GLIBC_2.35", v2_asin as *const ()),
+            "_ZGVbN2v_asinh" => ("GLIBC_2.35", v2_asinh as *const ()),
+            "_ZGVbN2v_atan" => ("GLIBC_2.35", v2_atan as *const ()),
+            "_ZGVbN2v_atanh" => ("GLIBC_2.35", v2_atanh as *const ()),
+            "_ZGVbN2v_cbrt" => ("GLIBC_2.35", v2_cbrt as *const ()),
+            "_ZGVbN2v_cosh" => ("GLIBC_2.35", v2_cosh as *const ()),
+            "_ZGVbN2v_erf" => ("GLIBC_2.35", v2_erf as *const ()),
+            "_ZGVbN2v_erfc" => ("GLIBC_2.35", v2_erfc as *const ()),
+            "_ZGVbN2v_exp10" => ("GLIBC_2.35", v2_exp10 as *const ()),
+            "_ZGVbN2v_exp2" => ("GLIBC_2.35", v2_exp2 as *const ()),
+            "_ZGVbN2v_expm1" => ("GLIBC_2.35", v2_expm1 as *const ()),
+            "_ZGVbN2v_log10" => ("GLIBC_2.35", v2_log10 as *const ()),
+            "_ZGVbN2v_log1p" => ("GLIBC_2.35", v2_log1p as *const ()),
+            "_ZGVbN2v_log2" => ("GLIBC_2.35", v2_log2 as *const ()),
+            "_ZGVbN2v_sinh" => ("GLIBC_2.35", v2_sinh as *const ()),
+            "_ZGVbN2v_tan" => ("GLIBC_2.35", v2_tan as *const ()),
+            "_ZGVbN2v_tanh" => ("GLIBC_2.35", v2_tanh as *const ()),
+            "_ZGVbN2vv_atan2" => ("GLIBC_2.35", v2_atan2 as *const ()),
+            "_ZGVbN2vv_hypot" => ("GLIBC_2.35", v2_hypot as *const ()),
+            "_ZGVbN4v_acosf" => ("GLIBC_2.35", v4_acosf as *const ()),
+            "_ZGVbN4v_acoshf" => ("GLIBC_2.35", v4_acoshf as *const ()),
+            "_ZGVbN4v_asinf" => ("GLIBC_2.35", v4_asinf as *const ()),
+            "_ZGVbN4v_asinhf" => ("GLIBC_2.35", v4_asinhf as *const ()),
+            "_ZGVbN4v_atanf" => ("GLIBC_2.35", v4_atanf as *const ()),
+            "_ZGVbN4v_atanhf" => ("GLIBC_2.35", v4_atanhf as *const ()),
+            "_ZGVbN4v_cbrtf" => ("GLIBC_2.35", v4_cbrtf as *const ()),
+            "_ZGVbN4v_coshf" => ("GLIBC_2.35", v4_coshf as *const ()),
+            "_ZGVbN4v_erff" => ("GLIBC_2.35", v4_erff as *const ()),
+            "_ZGVbN4v_erfcf" => ("GLIBC_2.35", v4_erfcf as *const ()),
+            "_ZGVbN4v_exp10f" => ("GLIBC_2.35", v4_exp10f as *const ()),
+            "_ZGVbN4v_exp2f" => ("GLIBC_2.35", v4_exp2f as *const ()),
+            "_ZGVbN4v_expm1f" => ("GLIBC_2.35", v4_expm1f as *const ()),
+            "_ZGVbN4v_log10f" => ("GLIBC_2.35", v4_log10f as *const ()),
+            "_ZGVbN4v_log1pf" => ("GLIBC_2.35", v4_log1pf as *const ()),
+            "_ZGVbN4v_log2f" => ("GLIBC_2.35", v4_log2f as *const ()),
+            "_ZGVbN4v_sinhf" => ("GLIBC_2.35", v4_sinhf as *const ()),
+            "_ZGVbN4v_tanf" => ("GLIBC_2.35", v4_tanf as *const ()),
+            "_ZGVbN4v_tanhf" => ("GLIBC_2.35", v4_tanhf as *const ()),
+            "_ZGVbN4vv_atan2f" => ("GLIBC_2.35", v4_atan2f as *const ()),
+            "_ZGVbN4vv_hypotf" => ("GLIBC_2.35", v4_hypotf as *const ()),
+            _ => return None,
+        };
+        Some(
+            version
+                .is_none_or(|v| v == node)
+                .then_some(func as usize as u64),
+        )
+    }
+}
+
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(resolved) = libmvec_sse2::address(name, version) {
+        return resolved;
+    }
     #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
     if let Some(resolved) = x87_address(name, version) {
         return resolved;

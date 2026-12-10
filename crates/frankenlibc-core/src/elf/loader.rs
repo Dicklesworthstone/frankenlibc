@@ -1109,12 +1109,16 @@ impl ElfLoader {
                 )?,
                 map_addr: checked_add_u64("PT_LOAD map address", self.ctx.base, map_vaddr)?,
                 map_file_offset: page_floor(header.p_offset),
-                map_size: map_end
-                    .checked_sub(map_vaddr)
-                    .ok_or(ElfError::InvalidOffset {
-                        kind: "PT_LOAD mapping range",
-                        offset: map_end,
-                    })?,
+                map_size: if header.p_memsz == 0 {
+                    0
+                } else {
+                    map_end
+                        .checked_sub(map_vaddr)
+                        .ok_or(ElfError::InvalidOffset {
+                            kind: "PT_LOAD mapping range",
+                            offset: map_end,
+                        })?
+                },
                 file_offset: header.p_offset,
                 file_size: header.p_filesz,
                 memory_size: header.p_memsz,
@@ -1408,6 +1412,49 @@ impl ElfLoader {
             events,
             stats,
         }
+    }
+
+    /// Apply all relocations in place without allocating a per-relocation trace
+    /// vector, returning `true` iff every entry resolved to `Applied` or
+    /// `Skipped` (or `Deferred` for lazy PLT entries).
+    pub fn apply_relocations_checked<S: SymbolLookup>(
+        &self,
+        obj: &LoadedObject,
+        memory: &mut [u8],
+        resolver: &S,
+        policy: PltBindingPolicy,
+    ) -> bool {
+        for &offset in &obj.relr_dyn {
+            let (result, _) = self.apply_relr_relative(memory, offset);
+            if !matches!(
+                result,
+                RelocationResult::Applied | RelocationResult::Skipped
+            ) {
+                return false;
+            }
+        }
+        for reloc in &obj.rela_dyn {
+            let (result, _) = self.apply_single_relocation(obj, memory, reloc, resolver);
+            if !matches!(
+                result,
+                RelocationResult::Applied | RelocationResult::Skipped
+            ) {
+                return false;
+            }
+        }
+        for reloc in &obj.rela_plt {
+            if policy == PltBindingPolicy::Lazy && reloc.reloc_type() == RelocationType::JumpSlot {
+                continue;
+            }
+            let (result, _) = self.apply_single_relocation(obj, memory, reloc, resolver);
+            if !matches!(
+                result,
+                RelocationResult::Applied | RelocationResult::Skipped
+            ) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Apply a single relocation.
@@ -3716,5 +3763,87 @@ mod tests {
         assert_eq!(obj.legacy_fini, Some(0x300));
         assert_eq!(obj.relro_start, Some(0x1000));
         Ok(())
+    }
+
+    #[test]
+    fn plan_load_image_zero_memsz_unaligned_segment_sets_zero_map_size() -> ElfResult<()> {
+        let loader = ElfLoader::new(0x7000_0000_0000);
+        let data = vec![0u8; 0x3000];
+        let mut obj = empty_loaded_object();
+        obj.program_headers = vec![
+            load_header(
+                0x1000,
+                0x1000,
+                0x100,
+                0x100,
+                LOAD_PAGE_SIZE,
+                ProgramFlags(ProgramFlags::PF_R),
+            ),
+            // Zero-sized unaligned PT_LOAD (e.g. empty section segment): map_size MUST be 0,
+            // never 4096, so mprotect does not overwrite an overlapping page's permissions.
+            load_header(
+                0x1080,
+                0x1080,
+                0,
+                0,
+                LOAD_PAGE_SIZE,
+                ProgramFlags(ProgramFlags::PF_R | ProgramFlags::PF_W),
+            ),
+        ];
+        let plan = loader.plan_load_image(&data, &obj)?;
+        assert_eq!(plan.segments.len(), 2);
+        assert_eq!(plan.segments[0].map_size, LOAD_PAGE_SIZE);
+        assert_eq!(plan.segments[1].memory_size, 0);
+        assert_eq!(plan.segments[1].map_size, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_relocations_checked_matches_apply_relocations_with_policy() {
+        let loader = ElfLoader::new(0x7000_0000).with_image_vaddr(0x1000);
+        let mut obj = empty_loaded_object();
+        obj.relr_dyn.push(0x1000);
+        obj.rela_dyn.push(Elf64Rela {
+            r_offset: 0x1008,
+            r_info: RelocationType::Relative.to_u32() as u64,
+            r_addend: 0x2000,
+        });
+
+        let mut mem_report = [0u8; 16];
+        mem_report[0..8].copy_from_slice(&0x100u64.to_le_bytes());
+        let mut mem_checked = mem_report;
+
+        let report = loader.apply_relocations_with_policy(
+            &obj,
+            &mut mem_report,
+            &NullSymbolLookup,
+            PltBindingPolicy::Eager,
+        );
+        let ok = loader.apply_relocations_checked(
+            &obj,
+            &mut mem_checked,
+            &NullSymbolLookup,
+            PltBindingPolicy::Eager,
+        );
+        assert!(ok);
+        assert!(report.events.iter().all(|e| matches!(
+            e.result,
+            RelocationResult::Applied | RelocationResult::Skipped
+        )));
+        assert_eq!(mem_checked, mem_report);
+
+        // Out-of-bounds offset must fail in both paths.
+        obj.rela_dyn.push(Elf64Rela {
+            r_offset: 0x9000,
+            r_info: RelocationType::Relative.to_u32() as u64,
+            r_addend: 0,
+        });
+        let mut mem_fail = [0u8; 16];
+        assert!(!loader.apply_relocations_checked(
+            &obj,
+            &mut mem_fail,
+            &NullSymbolLookup,
+            PltBindingPolicy::Eager,
+        ));
     }
 }

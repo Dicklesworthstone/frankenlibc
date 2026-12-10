@@ -191,39 +191,69 @@ impl GnuHashTable {
 
     /// Look up a symbol by name and return its dynsym index.
     pub fn lookup(&self, name: &[u8], dynsym: &[Elf64Symbol], dynstr: &[u8]) -> Option<u32> {
+        let mut found = None;
+        self.for_each_match(name, dynsym, dynstr, |idx| {
+            found = Some(idx as u32);
+            core::ops::ControlFlow::Break(())
+        });
+        found
+    }
+
+    /// Visit every dynsym index matching `name` in the `.gnu.hash` chain
+    /// (zero allocations, Bloom-filter accelerated). Supports multi-version
+    /// symbol tables where multiple dynsym slots share a name.
+    pub fn for_each_match(
+        &self,
+        name: &[u8],
+        dynsym: &[Elf64Symbol],
+        dynstr: &[u8],
+        mut visit: impl FnMut(usize) -> core::ops::ControlFlow<()>,
+    ) {
         if self.header.nbuckets == 0 || self.buckets.is_empty() {
-            return None;
+            return;
         }
 
         let hash = gnu_hash(name);
         if !self.bloom_check(hash) {
-            return None;
+            return;
         }
 
         let bucket_idx = (hash % self.header.nbuckets) as usize;
-        let mut sym_idx = *self.buckets.get(bucket_idx)?;
+        let Some(&start_idx) = self.buckets.get(bucket_idx) else {
+            return;
+        };
+        let mut sym_idx = start_idx;
         if sym_idx == 0 || sym_idx < self.header.symoffset {
-            return None;
+            return;
         }
 
         loop {
             if sym_idx as usize >= dynsym.len() {
-                return None;
+                return;
             }
-            let chain_idx = sym_idx.checked_sub(self.header.symoffset)? as usize;
-            let chain = *self.chains.get(chain_idx)?;
+            let Some(chain_idx) = sym_idx
+                .checked_sub(self.header.symoffset)
+                .map(|i| i as usize)
+            else {
+                return;
+            };
+            let Some(&chain) = self.chains.get(chain_idx) else {
+                return;
+            };
             if (chain | 1) == (hash | 1)
                 && symbol_name_matches(dynsym, dynstr, sym_idx as usize, name)
+                && visit(sym_idx as usize).is_break()
             {
-                return Some(sym_idx);
+                return;
             }
             if chain & 1 != 0 {
                 break;
             }
-            sym_idx = sym_idx.checked_add(1)?;
+            let Some(next) = sym_idx.checked_add(1) else {
+                return;
+            };
+            sym_idx = next;
         }
-
-        None
     }
 }
 
@@ -269,6 +299,16 @@ impl ElfHashTable {
         })
     }
 
+    /// Number of hash buckets in this SysV hash table.
+    pub fn bucket_count(&self) -> u32 {
+        self.nbucket
+    }
+
+    /// Number of symbol chain entries covered by this SysV hash table.
+    pub fn chain_len(&self) -> usize {
+        self.chains.len().min(self.nchain as usize)
+    }
+
     /// Look up a symbol by name hash.
     ///
     /// Returns the symbol index if found, or None if not found.
@@ -279,12 +319,33 @@ impl ElfHashTable {
         dynsym: &[Elf64Symbol],
         dynstr: &[u8],
     ) -> Option<u32> {
+        let mut found = None;
+        self.for_each_match(hash, name, dynsym, dynstr, |idx| {
+            found = Some(idx as u32);
+            core::ops::ControlFlow::Break(())
+        });
+        found
+    }
+
+    /// Visit every dynsym index matching `name` in the SysV hash chain
+    /// (zero allocations, cycle-bounded).
+    pub fn for_each_match(
+        &self,
+        hash: u32,
+        name: &[u8],
+        dynsym: &[Elf64Symbol],
+        dynstr: &[u8],
+        mut visit: impl FnMut(usize) -> core::ops::ControlFlow<()>,
+    ) {
         if self.buckets.is_empty() || self.nbucket == 0 {
-            return None;
+            return;
         }
 
         let bucket_idx = hash % self.nbucket;
-        let mut sym_idx = *self.buckets.get(bucket_idx as usize)?;
+        let Some(&start_idx) = self.buckets.get(bucket_idx as usize) else {
+            return;
+        };
+        let mut sym_idx = start_idx;
 
         // A valid chain visits each non-null symbol at most once. Bound the
         // walk by the available symbol/chain entries so corrupt self-links or
@@ -292,15 +353,18 @@ impl ElfHashTable {
         let max_steps = self.chains.len().min(dynsym.len());
         for _ in 0..max_steps {
             if sym_idx == 0 || sym_idx >= self.nchain || sym_idx as usize >= dynsym.len() {
-                return None;
+                return;
             }
-            if symbol_name_matches(dynsym, dynstr, sym_idx as usize, name) {
-                return Some(sym_idx);
+            if symbol_name_matches(dynsym, dynstr, sym_idx as usize, name)
+                && visit(sym_idx as usize).is_break()
+            {
+                return;
             }
-            sym_idx = *self.chains.get(sym_idx as usize)?;
+            let Some(&next) = self.chains.get(sym_idx as usize) else {
+                return;
+            };
+            sym_idx = next;
         }
-
-        None
     }
 }
 

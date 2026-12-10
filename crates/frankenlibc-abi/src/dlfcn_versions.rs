@@ -35,6 +35,18 @@ pub(super) struct Requirement {
     pub(super) versions: Vec<RequiredVersion>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SymbolIndexMode {
+    /// Probe `LoadedObject.gnu_hash` directly (O(1) bloom + bucket, zero alloc).
+    GnuHash,
+    /// Probe `LoadedObject.elf_hash` directly (O(1) bucket, zero alloc).
+    ElfHash,
+    /// Fallback map built only when neither ELF hash table covers all exports
+    /// (e.g. synthetic test objects without hash sections).
+    #[default]
+    FallbackMap,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Table {
     versioned: bool,
@@ -42,6 +54,7 @@ pub(super) struct Table {
     raw: Vec<u16>,
     names: BTreeMap<u16, String>,
     hidden_requests: BTreeMap<u16, bool>,
+    index_mode: SymbolIndexMode,
     symbols: BTreeMap<String, Vec<usize>>,
     pub(super) definitions: BTreeMap<String, u32>,
     pub(super) requirements: Vec<Requirement>,
@@ -216,10 +229,7 @@ impl Table {
     pub(super) fn parse(bytes: &[u8], object: &LoadedObject) -> Option<Self> {
         let image = Image { bytes, object };
         let tags = image.dynamic()?;
-        let mut table = Self {
-            has_definitions: tags.contains_key(&VERDEF),
-            ..Self::default()
-        };
+        let mut table = Self::default();
         let mut names = BTreeMap::new();
         let has_records =
             tags.contains_key(&VERDEF) || tags.contains_key(&VERNEED) || tags.contains_key(&VERSYM);
@@ -237,6 +247,7 @@ impl Table {
             if word(definition, 0)? != 1 {
                 return None;
             }
+            let flags = word(definition, 2)?;
             let index = word(definition, 4)?;
             if index & 0x8000 != 0 {
                 return None;
@@ -254,18 +265,26 @@ impl Table {
                 let name = string(strings, dword(entry, 0)?)?;
                 if aux_ordinal == 0 {
                     let hash = dword(definition, 8)?;
-                    if hash != elf_hash(name.as_bytes()) {
+                    if hash != elf_hash(name.as_bytes()) || index == 0 || name.is_empty() {
                         return None;
                     }
-                    insert_name(&mut names, index, name)?;
-                    if table.definitions.insert(name.to_owned(), hash).is_some() {
-                        return None;
+                    // Skip VER_FLG_BASE (bit 0): it names the object's own
+                    // SONAME (vd_ndx == 1), NOT a symbol version definition.
+                    // Libraries linked with `--default-symver` (e.g. libjansson,
+                    // libjson-glib, libraptor2) emit BOTH a VER_FLG_BASE record
+                    // and a real ndx=2 VERDEF record with the same SONAME string.
+                    if flags & 1 == 0 {
+                        insert_name(&mut names, index, name)?;
+                        if table.definitions.insert(name.to_owned(), hash).is_some() {
+                            return None;
+                        }
                     }
                 }
                 aux = next_aux;
             }
             offset = next;
         }
+        table.has_definitions = !table.definitions.is_empty();
         let (requirements, count) = image.records(&tags, VERNEED, VERNEEDNUM, 16)?;
         let mut offset = 0;
         let mut need_aux_budget = requirements.len() / 16;
@@ -335,17 +354,50 @@ impl Table {
             }
         }
         table.names = names;
-        for (index, symbol) in object.dynsym.iter().enumerate() {
-            if !symbol.is_defined() || symbol.is_local() || matches!(symbol.st_other & 3, 1 | 2) {
-                continue;
+        let gnu_covers_all = object.gnu_hash.as_ref().is_some_and(|gnu| {
+            let symoffset = gnu.header.symoffset as usize;
+            symoffset <= object.dynsym.len()
+                && object.dynsym[..symoffset]
+                    .iter()
+                    .all(|s| !s.is_defined() || s.is_local() || matches!(s.st_other & 3, 1 | 2))
+        });
+        if gnu_covers_all {
+            table.index_mode = SymbolIndexMode::GnuHash;
+            for symbol in &object.dynsym {
+                if !symbol.is_defined() || symbol.is_local() || matches!(symbol.st_other & 3, 1 | 2)
+                {
+                    continue;
+                }
+                let _ = object.symbol_name(symbol)?;
             }
-            let name = object.symbol_name(symbol)?;
-            if !name.is_empty() {
-                table
-                    .symbols
-                    .entry(name.to_owned())
-                    .or_default()
-                    .push(index);
+        } else if object
+            .elf_hash
+            .as_ref()
+            .is_some_and(|h| h.bucket_count() > 0 && h.chain_len() >= object.dynsym.len())
+        {
+            table.index_mode = SymbolIndexMode::ElfHash;
+            for symbol in &object.dynsym {
+                if !symbol.is_defined() || symbol.is_local() || matches!(symbol.st_other & 3, 1 | 2)
+                {
+                    continue;
+                }
+                let _ = object.symbol_name(symbol)?;
+            }
+        } else {
+            table.index_mode = SymbolIndexMode::FallbackMap;
+            for (index, symbol) in object.dynsym.iter().enumerate() {
+                if !symbol.is_defined() || symbol.is_local() || matches!(symbol.st_other & 3, 1 | 2)
+                {
+                    continue;
+                }
+                let name = object.symbol_name(symbol)?;
+                if !name.is_empty() {
+                    table
+                        .symbols
+                        .entry(name.to_owned())
+                        .or_default()
+                        .push(index);
+                }
             }
         }
         Some(table)
@@ -387,47 +439,111 @@ impl Table {
         requested: Option<&str>,
         mode: Lookup,
     ) -> Option<&'a Elf64Symbol> {
-        let mut fallback = None;
+        if name.is_empty() {
+            return None;
+        }
+        let mut exact: Option<&'a Elf64Symbol> = None;
+        let mut fallback: Option<&'a Elf64Symbol> = None;
         let mut ambiguous = false;
-        for &slot in self.symbols.get(name)? {
-            let symbol = object.dynsym.get(slot)?;
+        let mut malformed = false;
+        let mut consider = |slot: usize| -> core::ops::ControlFlow<()> {
+            let Some(symbol) = object.dynsym.get(slot) else {
+                malformed = true;
+                return core::ops::ControlFlow::Break(());
+            };
+            if !symbol.is_defined() || symbol.is_local() || matches!(symbol.st_other & 3, 1 | 2) {
+                return core::ops::ControlFlow::Continue(());
+            }
             // Unversioned providers can interpose versioned imports and are
             // accepted by dlvsym. Do not confuse them with index 1 in a DSO
             // that *does* have a version table.
             if !self.versioned {
-                return Some(symbol);
+                exact = Some(symbol);
+                return core::ops::ControlFlow::Break(());
             }
-            let raw = *self.raw.get(slot)?;
+            let Some(&raw) = self.raw.get(slot) else {
+                malformed = true;
+                return core::ops::ControlFlow::Break(());
+            };
             let index = raw & 0x7fff;
             if index == 0 {
-                continue;
+                return core::ops::ControlFlow::Continue(());
             }
             if let Some(requested) = requested {
                 if self.name(slot).unwrap_or("") == requested {
-                    return Some(symbol);
+                    exact = Some(symbol);
+                    return core::ops::ControlFlow::Break(());
                 }
                 if !matches!(mode, Lookup::Relocation { hidden: false })
                     || index != 1
                     || raw & 0x8000 != 0
                 {
-                    continue;
+                    return core::ops::ControlFlow::Continue(());
                 }
             } else {
                 let compatibility = matches!(mode, Lookup::Relocation { .. }) && index == 2;
                 if compatibility || (index == 1 && raw & 0x8000 == 0) {
-                    return Some(symbol);
+                    exact = Some(symbol);
+                    return core::ops::ControlFlow::Break(());
                 }
                 if raw & 0x8000 != 0 {
-                    continue;
+                    return core::ops::ControlFlow::Continue(());
                 }
             }
             // GNU accepts a unique public version when no exact/base match
             // exists. Never choose one arbitrarily when a malformed table
-            // exposes more than one public version of the same name.
-            ambiguous |= fallback.is_some();
+            // exposes more than one public version of the same name. Guard
+            // against cyclic SysV chains revisiting the same symbol slot.
+            if let Some(prev) = fallback
+                && !std::ptr::eq(prev, symbol)
+            {
+                ambiguous = true;
+            }
             fallback = Some(symbol);
+            core::ops::ControlFlow::Continue(())
+        };
+        match self.index_mode {
+            SymbolIndexMode::GnuHash => {
+                if let Some(gnu_hash) = &object.gnu_hash {
+                    gnu_hash.for_each_match(
+                        name.as_bytes(),
+                        &object.dynsym,
+                        &object.dynstr,
+                        &mut consider,
+                    );
+                }
+            }
+            SymbolIndexMode::ElfHash => {
+                if let Some(elf_hash_table) = &object.elf_hash {
+                    let hash = elf_hash(name.as_bytes());
+                    elf_hash_table.for_each_match(
+                        hash,
+                        name.as_bytes(),
+                        &object.dynsym,
+                        &object.dynstr,
+                        &mut consider,
+                    );
+                }
+            }
+            SymbolIndexMode::FallbackMap => {
+                if let Some(slots) = self.symbols.get(name) {
+                    for &slot in slots {
+                        if consider(slot).is_break() {
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        if ambiguous { None } else { fallback }
+        if malformed {
+            None
+        } else if let Some(symbol) = exact {
+            Some(symbol)
+        } else if ambiguous {
+            None
+        } else {
+            fallback
+        }
     }
 }
 
@@ -629,5 +745,257 @@ mod tests {
         let mut bad_next = bytes;
         bad_next[vn0_aux_pos + 4..vn0_aux_pos + 8].copy_from_slice(&8_u32.to_le_bytes());
         assert!(Table::parse(&bad_next, &object).is_none());
+    }
+
+    #[test]
+    fn default_symver_ver_flg_base_and_soname_verdef_parse_cleanly() {
+        // Exact `--default-symver` layout (libjansson, libjson-glib, libraptor2):
+        // Record 0 has VER_FLG_BASE (flags=1, vd_ndx=1, name="libjansson.so.4")
+        // Record 1 has flags=0, vd_ndx=2, name="libjansson.so.4" (same string!).
+        let mut bytes = vec![0u8];
+        let off_soname = bytes.len() as u32;
+        bytes.extend_from_slice(b"libjansson.so.4\0");
+        let off_sym = bytes.len() as u32;
+        bytes.extend_from_slice(b"json_loads\0");
+        let strtab_sz = bytes.len() as u64;
+        while bytes.len() % 8 != 0 {
+            bytes.push(0);
+        }
+
+        let verdef_off = bytes.len() as u64;
+        let soname_hash = elf_hash(b"libjansson.so.4");
+        // Verdef #0: VER_FLG_BASE (flags = 1), vd_ndx = 1, aux at +20, next at +28
+        push_u16(&mut bytes, 1);
+        push_u16(&mut bytes, 1); // VER_FLG_BASE
+        push_u16(&mut bytes, 1);
+        push_u16(&mut bytes, 1);
+        push_u32(&mut bytes, soname_hash);
+        push_u32(&mut bytes, 20);
+        push_u32(&mut bytes, 28);
+        push_u32(&mut bytes, off_soname);
+        push_u32(&mut bytes, 0);
+        // Verdef #1: flags = 0, vd_ndx = 2, same SONAME string, aux at +20, next = 0
+        push_u16(&mut bytes, 1);
+        push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 2);
+        push_u16(&mut bytes, 1);
+        push_u32(&mut bytes, soname_hash);
+        push_u32(&mut bytes, 20);
+        push_u32(&mut bytes, 0);
+        push_u32(&mut bytes, off_soname);
+        push_u32(&mut bytes, 0);
+
+        // VERSYM: slot 0 = 0 (UNDEF), slot 1 = 2 (libjansson.so.4)
+        let versym_off = bytes.len() as u64;
+        push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 2);
+        while bytes.len() % 8 != 0 {
+            bytes.push(0);
+        }
+
+        let dyn_off = bytes.len() as u64;
+        push_dyn(&mut bytes, 5, 0);
+        push_dyn(&mut bytes, 10, strtab_sz);
+        push_dyn(&mut bytes, VERDEF, verdef_off);
+        push_dyn(&mut bytes, VERDEFNUM, 2);
+        push_dyn(&mut bytes, VERSYM, versym_off);
+        push_dyn(&mut bytes, 0, 0);
+        let dyn_sz = bytes.len() as u64 - dyn_off;
+        let total = bytes.len() as u64;
+
+        let object = LoadedObject {
+            base: 0,
+            entry: None,
+            program_headers: vec![
+                Elf64ProgramHeader {
+                    p_type: ProgramType::Load,
+                    p_flags: ProgramFlags(ProgramFlags::PF_R),
+                    p_offset: 0,
+                    p_vaddr: 0,
+                    p_paddr: 0,
+                    p_filesz: total,
+                    p_memsz: total,
+                    p_align: 0x1000,
+                },
+                Elf64ProgramHeader {
+                    p_type: ProgramType::Dynamic,
+                    p_flags: ProgramFlags(ProgramFlags::PF_R),
+                    p_offset: dyn_off,
+                    p_vaddr: dyn_off,
+                    p_paddr: dyn_off,
+                    p_filesz: dyn_sz,
+                    p_memsz: dyn_sz,
+                    p_align: 8,
+                },
+            ],
+            section_headers: Vec::new(),
+            dynsym: vec![
+                Elf64Symbol {
+                    st_name: 0,
+                    st_info: 0,
+                    st_other: 0,
+                    st_shndx: 0,
+                    st_value: 0,
+                    st_size: 0,
+                },
+                Elf64Symbol {
+                    st_name: off_sym,
+                    st_info: (1 << 4) | 2, // STB_GLOBAL | STT_FUNC
+                    st_other: 0,
+                    st_shndx: 1,
+                    st_value: 0x1000,
+                    st_size: 16,
+                },
+            ],
+            dynstr: bytes[..strtab_sz as usize].to_vec(),
+            gnu_hash: None,
+            elf_hash: None,
+            soname: Some("libjansson.so.4".to_owned()),
+            needed_libraries: Vec::new(),
+            symbol_versions: Vec::new(),
+            rela_dyn: Vec::new(),
+            rela_plt: Vec::new(),
+            relr_dyn: Vec::new(),
+            legacy_init: None,
+            legacy_fini: None,
+            init_array: Vec::new(),
+            fini_array: Vec::new(),
+            relro_start: None,
+            relro_size: 0,
+            tls_segment: None,
+        };
+
+        let table = Table::parse(&bytes, &object)
+            .expect("--default-symver VER_FLG_BASE + matching ndx=2 VERDEF must parse");
+        assert!(table.has_definitions);
+        assert_eq!(table.definitions.len(), 1);
+        assert_eq!(table.definitions.get("libjansson.so.4"), Some(&soname_hash));
+        let req_ok = Requirement {
+            library: "libjansson.so.4".to_owned(),
+            versions: vec![RequiredVersion {
+                name: "libjansson.so.4".to_owned(),
+                hash: soname_hash,
+                weak: false,
+            }],
+        };
+        assert!(table.satisfies(&req_ok));
+        let req_missing = Requirement {
+            library: "libjansson.so.4".to_owned(),
+            versions: vec![RequiredVersion {
+                name: "OTHER_1.0".to_owned(),
+                hash: elf_hash(b"OTHER_1.0"),
+                weak: false,
+            }],
+        };
+        assert!(!table.satisfies(&req_missing));
+        assert!(
+            table
+                .lookup(
+                    &object,
+                    "json_loads",
+                    Some("libjansson.so.4"),
+                    Lookup::Public
+                )
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn ver_flg_base_only_does_not_publish_version_definitions() {
+        let mut bytes = vec![0u8];
+        let off_soname = bytes.len() as u32;
+        bytes.extend_from_slice(b"libbaseonly.so.1\0");
+        let strtab_sz = bytes.len() as u64;
+        while bytes.len() % 8 != 0 {
+            bytes.push(0);
+        }
+        let verdef_off = bytes.len() as u64;
+        let soname_hash = elf_hash(b"libbaseonly.so.1");
+        // Single VER_FLG_BASE record (flags = 1, vd_ndx = 1, next = 0).
+        push_u16(&mut bytes, 1);
+        push_u16(&mut bytes, 1);
+        push_u16(&mut bytes, 1);
+        push_u16(&mut bytes, 1);
+        push_u32(&mut bytes, soname_hash);
+        push_u32(&mut bytes, 20);
+        push_u32(&mut bytes, 0);
+        push_u32(&mut bytes, off_soname);
+        push_u32(&mut bytes, 0);
+        while bytes.len() % 8 != 0 {
+            bytes.push(0);
+        }
+        let dyn_off = bytes.len() as u64;
+        push_dyn(&mut bytes, 5, 0);
+        push_dyn(&mut bytes, 10, strtab_sz);
+        push_dyn(&mut bytes, VERDEF, verdef_off);
+        push_dyn(&mut bytes, VERDEFNUM, 1);
+        push_dyn(&mut bytes, 0, 0);
+        let dyn_sz = bytes.len() as u64 - dyn_off;
+        let total = bytes.len() as u64;
+        let object = LoadedObject {
+            base: 0,
+            entry: None,
+            program_headers: vec![
+                Elf64ProgramHeader {
+                    p_type: ProgramType::Load,
+                    p_flags: ProgramFlags(ProgramFlags::PF_R),
+                    p_offset: 0,
+                    p_vaddr: 0,
+                    p_paddr: 0,
+                    p_filesz: total,
+                    p_memsz: total,
+                    p_align: 0x1000,
+                },
+                Elf64ProgramHeader {
+                    p_type: ProgramType::Dynamic,
+                    p_flags: ProgramFlags(ProgramFlags::PF_R),
+                    p_offset: dyn_off,
+                    p_vaddr: dyn_off,
+                    p_paddr: dyn_off,
+                    p_filesz: dyn_sz,
+                    p_memsz: dyn_sz,
+                    p_align: 8,
+                },
+            ],
+            section_headers: Vec::new(),
+            dynsym: vec![Elf64Symbol {
+                st_name: 0,
+                st_info: 0,
+                st_other: 0,
+                st_shndx: 0,
+                st_value: 0,
+                st_size: 0,
+            }],
+            dynstr: bytes[..strtab_sz as usize].to_vec(),
+            gnu_hash: None,
+            elf_hash: None,
+            soname: Some("libbaseonly.so.1".to_owned()),
+            needed_libraries: Vec::new(),
+            symbol_versions: Vec::new(),
+            rela_dyn: Vec::new(),
+            rela_plt: Vec::new(),
+            relr_dyn: Vec::new(),
+            legacy_init: None,
+            legacy_fini: None,
+            init_array: Vec::new(),
+            fini_array: Vec::new(),
+            relro_start: None,
+            relro_size: 0,
+            tls_segment: None,
+        };
+
+        let table = Table::parse(&bytes, &object).expect("base-only VERDEF must parse");
+        assert!(!table.has_definitions);
+        assert!(table.definitions.is_empty());
+        // Unversioned provider satisfies requirements per GNU ELF spec.
+        let req = Requirement {
+            library: "libbaseonly.so.1".to_owned(),
+            versions: vec![RequiredVersion {
+                name: "ANY_1.0".to_owned(),
+                hash: elf_hash(b"ANY_1.0"),
+                weak: false,
+            }],
+        };
+        assert!(table.satisfies(&req));
     }
 }

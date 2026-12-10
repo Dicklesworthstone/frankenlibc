@@ -267,7 +267,16 @@ fn lookup_tls_in_providers(
     None
 }
 
-fn definition(dso: &NativeDso, resolver: &Resolver<'_>, index: usize) -> Option<Definition> {
+fn definition(
+    dso: &NativeDso,
+    resolver: &Resolver<'_>,
+    index: usize,
+    #[cfg(all(
+        feature = "standalone",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    startup_snapshot: &super::binding::StartupSnapshotCell,
+) -> Option<Definition> {
     if index == 0 {
         let limit = dso.object.tls_segment.as_ref()?.memsz;
         return Some(Definition::Tls {
@@ -310,11 +319,17 @@ fn definition(dso: &NativeDso, resolver: &Resolver<'_>, index: usize) -> Option<
             super::versions::Lookup::Relocation { hidden } => Some(hidden),
             super::versions::Lookup::Public => None,
         };
-        match crate::dlfcn_abi::lookup_standalone_startup_tls_symbol(
-            name.as_bytes(),
-            version.map(str::as_bytes),
-            relocation_hidden,
-        ) {
+        let lookup = startup_snapshot
+            .get_or_init(crate::dlfcn_abi::snapshot_startup_process_objects)
+            .as_ref()
+            .map_or(crate::dlfcn_abi::MainTlsLookup::NotFound, |snapshot| {
+                snapshot.lookup_startup_tls_symbol(
+                    name.as_bytes(),
+                    version.map(str::as_bytes),
+                    relocation_hidden,
+                )
+            });
+        match lookup {
             crate::dlfcn_abi::MainTlsLookup::Found {
                 module_id,
                 offset,
@@ -356,8 +371,22 @@ fn addend_offset(offset: u64, limit: u64, addend: i64) -> Option<u64> {
 }
 
 pub(super) fn relocate(dso: &NativeDso, memory: &mut [u8], resolver: &Resolver<'_>) -> Option<()> {
+    #[cfg(all(
+        feature = "standalone",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let startup_snapshot = super::binding::StartupSnapshotCell::new();
     for relocation in &dso.tls_relocations {
-        let definition = definition(dso, resolver, relocation.symbol_index() as usize)?;
+        let definition = definition(
+            dso,
+            resolver,
+            relocation.symbol_index() as usize,
+            #[cfg(all(
+                feature = "standalone",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            &startup_snapshot,
+        )?;
         let width = if is_descriptor(relocation) { 16 } else { 8 };
         let start = dso
             .mapping

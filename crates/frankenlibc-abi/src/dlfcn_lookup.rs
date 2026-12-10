@@ -519,13 +519,59 @@ unsafe fn validated_lookup(
     let version_name = version.map(CStr::to_str).transpose().ok()?;
     let _caller_pin = pin(caller)?;
     if request == Request::Next {
-        let order = {
+        let (order, tail_needs_runtime) = {
             let dsos = registry().lock().ok()?;
-            next_order(&dsos, caller)?
+            let order = next_order(&dsos, caller)?;
+            #[cfg(feature = "standalone")]
+            let needs_rt = std::iter::once(caller)
+                .chain(order.iter().copied())
+                .any(|id| {
+                    dsos.iter().find(|dso| dso.id == id).is_some_and(|dso| {
+                        dso.object
+                            .needed_libraries
+                            .iter()
+                            .any(|lib| abi::standalone_is_owned_runtime_soname(lib))
+                    })
+                });
+            #[cfg(not(feature = "standalone"))]
+            let needs_rt = false;
+            (order, needs_rt)
         };
-        // A local-tail miss is final. In particular, libc builtins, the host
-        // global scope and a later RTLD_GLOBAL plugin are NOT NEXT fallbacks.
-        return native_search(caller, &order, symbol_name, version_name, request).flatten();
+        if let Some(result) = native_search(caller, &order, symbol_name, version_name, request) {
+            return result;
+        }
+        // In standalone mode, owned runtime libraries (`libc.so.6`, `libm.so.6`,
+        // etc.) declared in `DT_NEEDED` are served in-process rather than as a
+        // separate `NativeDso` node. When the caller or its local `DT_NEEDED`
+        // tail explicitly links against an owned runtime library (e.g.
+        // `libeatmydata.so.1` interposing `open`/`fsync`), resolve it as the
+        // next dependency; `-nostdlib` plugins with no runtime `DT_NEEDED`
+        // retain the strict local-tail final miss.
+        #[cfg(feature = "standalone")]
+        if tail_needs_runtime {
+            let bound = {
+                let dsos = registry().lock().ok()?;
+                bound_resolver_address(
+                    dsos.iter().find(|dso| dso.id == caller)?,
+                    symbol_name,
+                    version_name,
+                )
+            };
+            if let Some(address) = bound {
+                return address.map(|address| address as *mut c_void);
+            }
+            if let Some(address) = resolver_address(symbol_name, version_name) {
+                return Some(address as *mut c_void);
+            }
+            if let Some(builtin) =
+                abi::resolve_standalone_builtin_only(name.to_bytes(), version.map(CStr::to_bytes))
+            {
+                return builtin;
+            }
+        }
+        #[cfg(not(feature = "standalone"))]
+        let _ = tail_needs_runtime;
+        return None;
     }
     let search = {
         let dsos = registry().lock().ok()?;

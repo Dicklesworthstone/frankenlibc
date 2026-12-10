@@ -121,6 +121,12 @@ impl Snapshot {
         let Some(registry) = NATIVE_DSOS.get() else {
             return Some(snapshot);
         };
+        // Avoid taking loader mutexes or heap-allocating inside signal-handler
+        // context so `dl_iterate_phdr` remains async-signal-safe (especially
+        // with the lock-free `startup_map_v1` prefix under `ld-frankenlibc`).
+        if crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
+            return Some(snapshot);
+        }
         let _operation = OPERATIONS.lock();
         let mut dsos = registry.lock().ok()?;
         snapshot.objects.try_reserve_exact(dsos.len()).ok()?;

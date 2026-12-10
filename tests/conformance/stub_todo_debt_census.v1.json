@@ -4726,7 +4726,7 @@
         "symbol": "__nss_hosts_lookup2",
         "family": "nss",
         "path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-        "line": 1969,
+        "line": 2005,
         "in_support_matrix": true,
         "support_status": "Implemented",
         "support_module": "glibc_internal_abi",

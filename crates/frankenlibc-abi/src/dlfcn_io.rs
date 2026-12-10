@@ -691,6 +691,8 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "ether_hostton" => unistd::ether_hostton as *const (),
         "ether_ntohost" => unistd::ether_ntohost as *const (),
         "ether_line" => unistd::ether_line as *const (),
+        "init_module" => internal::init_module as *const (),
+        "delete_module" => internal::delete_module as *const (),
         _ => return None,
     };
     Some(address as usize as u64)

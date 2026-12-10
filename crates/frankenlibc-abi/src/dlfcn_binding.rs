@@ -110,6 +110,7 @@ pub(super) fn split_scope<'a>(
     })
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Definition {
     pub(super) address: u64,
     // None for runtime builtins whose symbol-table metadata is not available.
@@ -139,13 +140,30 @@ fn lookup_startup_non_libc(
     startup_snapshot: &StartupSnapshotCell,
     symbol: &[u8],
     version: Option<&[u8]>,
+    relocation_hidden: Option<bool>,
     data_only: bool,
     resolve_ifunc: bool,
-) -> Option<(*mut c_void, u64, bool)> {
-    startup_snapshot
+) -> super::super::StandaloneSymLookup {
+    let Some(snapshot) = startup_snapshot
         .get_or_init(super::super::snapshot_startup_process_objects)
-        .as_ref()?
-        .lookup_non_libc_symbol_versioned_with_size(symbol, version, data_only, resolve_ifunc)
+        .as_ref()
+    else {
+        return super::super::StandaloneSymLookup::Miss;
+    };
+    snapshot.lookup_non_libc_symbol_versioned_with_size(
+        symbol,
+        version,
+        relocation_hidden,
+        data_only,
+        resolve_ifunc,
+    )
+}
+
+fn relocation_hidden_flag(dso: &NativeDso, index: usize) -> Option<bool> {
+    match dso.versions.relocation(index) {
+        super::versions::Lookup::Relocation { hidden } => Some(hidden),
+        super::versions::Lookup::Public => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -184,20 +202,26 @@ fn lookup_in_providers(
             if check_startup_unique
                 && (found.st_info >> 4) == 10
                 && version.is_none_or(|v| !v.starts_with("GLIBC_"))
-                && let Some((address, st_size, _is_ifunc)) = lookup_startup_non_libc(
+            {
+                match lookup_startup_non_libc(
                     startup_snapshot,
                     name.as_bytes(),
                     version.map(str::as_bytes),
+                    relocation_hidden_flag(dso, index),
                     true,
                     false,
-                )
-            {
-                return Some(Ok(Definition {
-                    address: address as usize as u64,
-                    size: Some(st_size),
-                    provider: None,
-                    indirect: false,
-                }));
+                ) {
+                    super::super::StandaloneSymLookup::Hit(address, st_size, _is_ifunc) => {
+                        return Some(Ok(Definition {
+                            address: address as usize as u64,
+                            size: Some(st_size),
+                            provider: None,
+                            indirect: false,
+                        }));
+                    }
+                    super::super::StandaloneSymLookup::TlsConflict => return Some(Err(())),
+                    super::super::StandaloneSymLookup::Miss => {}
+                }
             }
             let Some(selected) = unique.select(provider, found) else {
                 return Some(Err(()));
@@ -290,21 +314,26 @@ pub(super) fn select(
     // preemption order in ALL builds (`default`, `owned-tls-cache`, `standalone`).
     // Startup `STT_GNU_IFUNC` resolvers are deferred to `dlfcn_ifunc::execute`
     // (`resolve_ifunc = false`) so user machine code never runs under `registry().lock()`.
-    if version.is_none_or(|v| !v.starts_with("GLIBC_"))
-        && let Some((address, st_size, is_ifunc)) = lookup_startup_non_libc(
+    if version.is_none_or(|v| !v.starts_with("GLIBC_")) {
+        match lookup_startup_non_libc(
             startup_snapshot,
             name.as_bytes(),
             version.map(str::as_bytes),
+            relocation_hidden_flag(dso, index),
             false,
             false,
-        )
-    {
-        return Some(Definition {
-            address: address as usize as u64,
-            size: Some(st_size),
-            provider: None,
-            indirect: is_ifunc,
-        });
+        ) {
+            super::super::StandaloneSymLookup::Hit(address, st_size, is_ifunc) => {
+                return Some(Definition {
+                    address: address as usize as u64,
+                    size: Some(st_size),
+                    provider: None,
+                    indirect: is_ifunc,
+                });
+            }
+            super::super::StandaloneSymLookup::TlsConflict => return None,
+            super::super::StandaloneSymLookup::Miss => {}
+        }
     }
     if let Some(found) = lookup_in_providers(
         dso,
@@ -1101,21 +1130,26 @@ fn select_copy_source(
     ) {
         return found.ok();
     }
-    if version.is_none_or(|v| !v.starts_with("GLIBC_"))
-        && let Some((address, st_size, _is_ifunc)) = lookup_startup_non_libc(
+    if version.is_none_or(|v| !v.starts_with("GLIBC_")) {
+        match lookup_startup_non_libc(
             startup_snapshot,
             name.as_bytes(),
             version.map(str::as_bytes),
+            relocation_hidden_flag(dso, index),
             true,
             false,
-        )
-    {
-        return Some(Definition {
-            address: address as usize as u64,
-            size: Some(st_size),
-            provider: None,
-            indirect: false,
-        });
+        ) {
+            super::super::StandaloneSymLookup::Hit(address, st_size, _is_ifunc) => {
+                return Some(Definition {
+                    address: address as usize as u64,
+                    size: Some(st_size),
+                    provider: None,
+                    indirect: false,
+                });
+            }
+            super::super::StandaloneSymLookup::TlsConflict => return None,
+            super::super::StandaloneSymLookup::Miss => {}
+        }
     }
     if let Some(found) = lookup_in_providers(
         dso,
@@ -1198,6 +1232,10 @@ pub(super) fn prepare(
         let dyn_len = dso.object.rela_dyn.len();
         let mut handled_dyn = vec![false; dyn_len];
         let mut handled_plt = vec![false; dso.object.rela_plt.len()];
+        // Per-DSO `sym_idx` cache: large DSOs (e.g. `libLLVM.so.21.1`) reference
+        // the same symbol across many `.rela.dyn`/`.rela.plt` entries; caching
+        // resolved non-COPY definitions eliminates 6-7x redundant lookups.
+        let mut cached_defs: Vec<Option<Definition>> = vec![None; dso.object.dynsym.len()];
         for (idx, relocation) in dso
             .object
             .rela_dyn
@@ -1221,6 +1259,8 @@ pub(super) fn prepare(
                 let end = relocation.r_offset.checked_add(len as u64)?;
                 if !dso.object.program_headers.iter().any(|header| {
                     header.is_load()
+                        && header.p_flags.is_writable()
+                        && !header.p_flags.is_executable()
                         && header.p_vaddr <= relocation.r_offset
                         && header
                             .p_vaddr
@@ -1245,6 +1285,7 @@ pub(super) fn prepare(
                     let src_end = src_vaddr.checked_add(len as u64)?;
                     if !provider.object.program_headers.iter().any(|header| {
                         header.is_load()
+                            && header.p_flags.is_readable()
                             && header.p_vaddr <= src_vaddr
                             && header
                                 .p_vaddr
@@ -1291,13 +1332,16 @@ pub(super) fn prepare(
                     indirect: false,
                 }
             } else {
-                select(
-                    dso,
-                    relocation.symbol_index() as usize,
-                    &scope,
-                    &startup_snapshot,
-                    unique,
-                )?
+                let sym_idx = relocation.symbol_index() as usize;
+                if let Some(cached) = cached_defs.get(sym_idx).copied().flatten() {
+                    cached
+                } else {
+                    let resolved = select(dso, sym_idx, &scope, &startup_snapshot, unique)?;
+                    if let Some(slot) = cached_defs.get_mut(sym_idx) {
+                        *slot = Some(resolved);
+                    }
+                    resolved
+                }
             };
             let (value, width) = if size_relocation {
                 // Z belongs to the selected provider, including preempting
@@ -1385,18 +1429,34 @@ pub(super) fn apply(plan: &Plan, memory: &mut [u8], resolver: &Resolver<'_>) -> 
 }
 
 /// Apply prepared `R_X86_64_COPY` relocations after all pending providers have
-/// completed their direct/relative relocations.
-pub(super) fn apply_copies(plan: &Plan, memory: &mut [u8]) -> Option<()> {
+/// completed their direct/relative (or IFUNC) relocations.
+///
+/// Uses raw pointer copies into each validated writable `CopyOp` target range
+/// rather than constructing a whole-mapping `&mut [u8]`, because the post-IFUNC
+/// pass runs after `protect_object(..., false)` has set inter-segment gaps to
+/// `PROT_NONE` and read-only segments to `PROT_READ` / `PROT_READ | PROT_EXEC`.
+pub(super) fn apply_copies(plan: &Plan, base: usize, mapping_len: usize) -> Option<()> {
     for copy in &plan.copies {
         if copy.len == 0 || copy.src_addr == 0 {
             continue;
         }
-        let dst = memory.get_mut(copy.dst_offset..copy.dst_offset.checked_add(copy.len)?)?;
-        // SAFETY: `prepare` verified that `[src_addr, src_addr + len)` resides inside
-        // a mapped provider `PT_LOAD` segment (or exact-sized runtime data global) and
-        // is disjoint from the requesting object's mapping.
-        let src = unsafe { core::slice::from_raw_parts(copy.src_addr as *const u8, copy.len) };
-        dst.copy_from_slice(src);
+        let dst_end = copy.dst_offset.checked_add(copy.len)?;
+        if dst_end > mapping_len {
+            return None;
+        }
+        let dst_addr = base.checked_add(copy.dst_offset)?;
+        // SAFETY: `prepare` verified that `[dst_addr, dst_addr + len)` resides
+        // inside a writable, non-executable `PT_LOAD` segment of this uniquely
+        // owned pending mapping (pre-RELRO), and `[src_addr, src_addr + len)`
+        // resides inside a readable provider `PT_LOAD` segment (or exact-sized
+        // runtime data global) disjoint from the requesting object's mapping.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                copy.src_addr as *const u8,
+                dst_addr as *mut u8,
+                copy.len,
+            );
+        }
     }
     Some(())
 }

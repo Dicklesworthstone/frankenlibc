@@ -549,7 +549,7 @@ fn cie_record(
     record: &[u8],
     offset: usize,
     id_at: usize,
-    fixups: &mut Vec<PcrelFixup>,
+    mut fixups: Option<&mut Vec<PcrelFixup>>,
 ) -> Option<Cie> {
     let version = *record.get(4)?;
     if !matches!(version, 1 | 3 | 4) {
@@ -628,7 +628,10 @@ fn cie_record(
                     b'P' => {
                         let ptr_pos = id_at.checked_add(aug_start)?.checked_add(data_cursor)?;
                         let raw = encoded(data, &mut data_cursor, encoding)?;
-                        if encoding & 0x70 == 0x10 && raw != 0 {
+                        if let Some(fixups) = fixups.as_deref_mut()
+                            && encoding & 0x70 == 0x10
+                            && raw != 0
+                        {
                             fixups.try_reserve(1).ok()?;
                             fixups.push(PcrelFixup {
                                 pos: ptr_pos,
@@ -652,8 +655,8 @@ fn fde_record(
     id_at: usize,
     cie: &Cie,
     start: usize,
-    fixups: &mut Vec<PcrelFixup>,
-) -> Option<(usize, usize)> {
+    mut fixups: Option<&mut Vec<PcrelFixup>>,
+) -> Option<(usize, usize, Option<usize>)> {
     let mut cursor = 4;
     let init_pos = id_at.checked_add(cursor)?;
     let init_raw = encoded(record, &mut cursor, cie.fde_encoding)?;
@@ -668,7 +671,10 @@ fn fde_record(
     } else {
         usize::try_from(base as i128 + init_raw).ok()?
     };
-    if cie.fde_encoding & 0x70 == 0x10 && init_raw != 0 {
+    if let Some(fixups) = fixups.as_deref_mut()
+        && cie.fde_encoding & 0x70 == 0x10
+        && init_raw != 0
+    {
         fixups.try_reserve(1).ok()?;
         fixups.push(PcrelFixup {
             pos: init_pos,
@@ -679,6 +685,7 @@ fn fde_record(
     if encoded(record, &mut cursor, cie.fde_encoding & 0x0f)? < 0 {
         return None;
     }
+    let mut lsda_addr = None;
     if cie.augmentation {
         let length = usize::try_from(leb(record, &mut cursor, false)?).ok()?;
         let aug_start = cursor;
@@ -688,7 +695,10 @@ fn fde_record(
             let mut data_cursor = 0;
             let lsda_pos = id_at.checked_add(aug_start)?;
             let lsda_raw = encoded(data, &mut data_cursor, cie.lsda_encoding)?;
-            if cie.lsda_encoding & 0x70 == 0x10 && lsda_raw != 0 {
+            if let Some(fixups) = fixups
+                && cie.lsda_encoding & 0x70 == 0x10
+                && lsda_raw != 0
+            {
                 fixups.try_reserve(1).ok()?;
                 fixups.push(PcrelFixup {
                     pos: lsda_pos,
@@ -696,9 +706,59 @@ fn fde_record(
                     raw: lsda_raw,
                 });
             }
+            if (cie.lsda_encoding & 0x80) == 0 && lsda_raw != 0 {
+                let lsda_base = match cie.lsda_encoding & 0x70 {
+                    0x00 => Some(0usize),
+                    0x10 => start.checked_add(lsda_pos),
+                    _ => None,
+                };
+                if let Some(lsda_base) = lsda_base {
+                    lsda_addr = usize::try_from(lsda_base as i128 + lsda_raw).ok();
+                }
+            }
         }
     }
-    Some((initial_location, cursor))
+    Some((initial_location, cursor, lsda_addr))
+}
+
+/// Secondary pass run ONLY for rare unterminated `.eh_frame` streams (e.g.
+/// `-nostdlib` plugins or GCC DSOs like `libcc1.so.0` where `.gcc_except_table`
+/// or `.note.gnu.property` follows `.eh_frame` with no `0u32` terminator).
+/// Ordinarily terminated streams skip this completely (saving CFI decoding and
+/// `PcrelFixup` allocations across 100K+ FDEs in large DSOs like `libLLVM`).
+fn collect_copy_plan(prefix: &[u8], start: usize) -> Option<(bool, Vec<PcrelFixup>)> {
+    let mut at = 0usize;
+    let mut cies = Vec::new();
+    let mut pcrel_fixups = Vec::new();
+    while at < prefix.len() {
+        let length = u32::from_le_bytes(prefix.get(at..at.checked_add(4)?)?.try_into().ok()?);
+        if length < 4 || length == u32::MAX {
+            return None;
+        }
+        let id_at = at.checked_add(4)?;
+        let end = id_at.checked_add(length as usize)?;
+        let record = prefix.get(id_at..end)?;
+        let cie = u32::from_le_bytes(record.get(..4)?.try_into().ok()?) as usize;
+        if cie == 0 {
+            let cie = cie_record(record, at, id_at, Some(&mut pcrel_fixups))?;
+            if copy_safe_cfi(record.get(cie.instructions..)?).is_none() {
+                return Some((false, Vec::new()));
+            }
+            cies.try_reserve(1).ok()?;
+            cies.push(cie);
+        } else {
+            let target = id_at.checked_sub(cie)?;
+            let cie = &cies[cies.binary_search_by_key(&target, |cie| cie.offset).ok()?];
+            let (initial_location, instructions, _) =
+                fde_record(record, id_at, cie, start, Some(&mut pcrel_fixups))?;
+            // The narrow copy path does not normalize null/dead FDEs.
+            if initial_location == 0 || copy_safe_cfi(record.get(instructions..)?).is_none() {
+                return Some((false, Vec::new()));
+            }
+        }
+        at = end;
+    }
+    Some((true, pcrel_fixups))
 }
 
 fn validate_stream(
@@ -712,14 +772,21 @@ fn validate_stream(
     let bytes = bytes.get(..boundary.unwrap_or(bytes.len()))?;
     let mut at = 0usize;
     let mut fdes = Vec::new();
+    if let Some(count) = expected {
+        let _ = fdes.try_reserve(count.min(262_144));
+    }
     let mut cies = Vec::new();
-    let mut pcrel_fixups = Vec::new();
-    let mut copy_safe = true;
+    // Minimum forward LSDA offset referenced by parsed FDEs (marks the exact
+    // start of `.gcc_except_table` when an unterminated `.eh_frame` sits
+    // immediately before `.gcc_except_table` inside a `PT_GNU_PROPERTY`-bounded
+    // read-only span, e.g. GCC's `libcc1.so.0`).
+    let mut min_lsda_offset: Option<usize> = None;
     loop {
-        if boundary == Some(at) {
+        if boundary == Some(at) || (boundary.is_some() && min_lsda_offset == Some(at)) {
             if expected != Some(fdes.len()) {
                 return None;
             }
+            let (copy_safe, pcrel_fixups) = collect_copy_plan(&bytes[..at], start)?;
             return Some(StreamPlan {
                 byte_len: at,
                 terminated_in_place: false,
@@ -736,9 +803,9 @@ fn validate_stream(
             return Some(StreamPlan {
                 byte_len: at,
                 terminated_in_place: true,
-                pcrel_fixups,
+                pcrel_fixups: Vec::new(),
                 fdes,
-                copy_safe,
+                copy_safe: true,
             });
         }
         // The process registration ABI consumes ordinary 32-bit EH records.
@@ -751,18 +818,20 @@ fn validate_stream(
         let record = bytes.get(id_at..end)?;
         let cie = u32::from_le_bytes(record.get(..4)?.try_into().ok()?) as usize;
         if cie == 0 {
-            let cie = cie_record(record, at, id_at, &mut pcrel_fixups)?;
-            copy_safe &= copy_safe_cfi(record.get(cie.instructions..)?).is_some();
+            let cie = cie_record(record, at, id_at, None)?;
             cies.try_reserve(1).ok()?;
             cies.push(cie);
         } else {
             let target = id_at.checked_sub(cie)?;
             let cie = &cies[cies.binary_search_by_key(&target, |cie| cie.offset).ok()?];
-            let (initial_location, instructions) =
-                fde_record(record, id_at, cie, start, &mut pcrel_fixups)?;
-            // The narrow copy path does not normalize null/dead FDEs.
-            copy_safe &=
-                initial_location != 0 && copy_safe_cfi(record.get(instructions..)?).is_some();
+            let (initial_location, _instructions, lsda_addr) =
+                fde_record(record, id_at, cie, start, None)?;
+            if let Some(off) = lsda_addr.and_then(|addr| addr.checked_sub(start))
+                && off >= end
+                && off < bytes.len()
+            {
+                min_lsda_offset = Some(min_lsda_offset.map_or(off, |cur| cur.min(off)));
+            }
             fdes.try_reserve(1).ok()?;
             fdes.push(FdeEntry {
                 address: start.checked_add(at)?,

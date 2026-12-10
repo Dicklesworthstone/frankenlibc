@@ -1078,8 +1078,15 @@ pub unsafe extern "C" fn strtof64x(_nptr: *const c_char, _endptr: *mut *mut c_ch
     )
 }
 
-/// `strtof64x` where `_Float64x` is not x87; see [`crate::stdlib_abi::strtold`].
-#[cfg(not(target_arch = "x86_64"))]
+/// `strtof64x` on AArch64 — `_Float64x` is IEEE 754 binary128 (returned in `q0`).
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn strtof64x(nptr: *const c_char, endptr: *mut *mut c_char) -> f128 {
+    unsafe { strtof128(nptr, endptr) }
+}
+
+/// `strtof64x` where `_Float64x` is neither x87 nor binary128.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn strtof64x(nptr: *const c_char, endptr: *mut *mut c_char) -> f64 {
     unsafe { crate::stdlib_abi::strtod(nptr, endptr) }
@@ -1112,8 +1119,19 @@ pub unsafe extern "C" fn strtof64x_l(
     )
 }
 
-/// `strtof64x_l` where `_Float64x` is not x87; see [`crate::stdlib_abi::strtold`].
-#[cfg(not(target_arch = "x86_64"))]
+/// `strtof64x_l` on AArch64 — `_Float64x` is IEEE 754 binary128 (returned in `q0`).
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn strtof64x_l(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    loc: *mut c_void,
+) -> f128 {
+    unsafe { strtof128_l(nptr, endptr, loc) }
+}
+
+/// `strtof64x_l` where `_Float64x` is neither x87 nor binary128.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn strtof64x_l(
     nptr: *const c_char,
@@ -1230,8 +1248,15 @@ pub unsafe extern "C" fn wcstof64x(_nptr: *const WcharT, _endptr: *mut *mut Wcha
     )
 }
 
-/// `wcstof64x` where `_Float64x` is not x87; see [`crate::stdlib_abi::strtold`].
-#[cfg(not(target_arch = "x86_64"))]
+/// `wcstof64x` on AArch64 — `_Float64x` is IEEE 754 binary128 (returned in `q0`).
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn wcstof64x(nptr: *const WcharT, endptr: *mut *mut WcharT) -> f128 {
+    unsafe { wcstof128(nptr, endptr) }
+}
+
+/// `wcstof64x` where `_Float64x` is neither x87 nor binary128.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn wcstof64x(nptr: *const WcharT, endptr: *mut *mut WcharT) -> f64 {
     unsafe { crate::wchar_abi::wcstod(nptr.cast(), endptr.cast()) }
@@ -1264,8 +1289,19 @@ pub unsafe extern "C" fn wcstof64x_l(
     )
 }
 
-/// `wcstof64x_l` where `_Float64x` is not x87; see [`crate::stdlib_abi::strtold`].
-#[cfg(not(target_arch = "x86_64"))]
+/// `wcstof64x_l` on AArch64 — `_Float64x` is IEEE 754 binary128 (returned in `q0`).
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn wcstof64x_l(
+    nptr: *const WcharT,
+    endptr: *mut *mut WcharT,
+    loc: *mut c_void,
+) -> f128 {
+    unsafe { wcstof128_l(nptr, endptr, loc) }
+}
+
+/// `wcstof64x_l` where `_Float64x` is neither x87 nor binary128.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn wcstof64x_l(
     nptr: *const WcharT,

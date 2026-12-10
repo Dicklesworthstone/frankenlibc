@@ -314,19 +314,25 @@ impl Versions {
             {
                 let name = self.string(offset);
                 let mut found = false;
+                let mut has_non_base = false;
                 records(
                     other.definitions,
                     other.definition_count,
                     20,
                     |rec, tail| {
-                        if dword(rec, 8) == hash {
-                            let aux = dword(rec, 12) as usize;
-                            let aux_slice = tail.get(aux..).unwrap_or_else(|| malformed());
-                            found |= other.string(dword(aux_slice, 0)) == name;
+                        // Skip VER_FLG_BASE (bit 0), which names the file's SONAME
+                        // rather than an exported symbol version definition.
+                        if word(rec, 2) & 1 == 0 {
+                            has_non_base = true;
+                            if dword(rec, 8) == hash {
+                                let aux = dword(rec, 12) as usize;
+                                let aux_slice = tail.get(aux..).unwrap_or_else(|| malformed());
+                                found |= other.string(dword(aux_slice, 0)) == name;
+                            }
                         }
                     },
                 );
-                if !found {
+                if has_non_base && !found {
                     super::sys_write_stderr(b"ld-frankenlibc: missing version ");
                     super::sys_write_stderr(name);
                     super::sys_write_stderr(b" in ");

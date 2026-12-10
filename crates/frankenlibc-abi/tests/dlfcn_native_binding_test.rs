@@ -512,3 +512,275 @@ fn native_loader_accepts_lld_packed_version_tables() {
         loader.close(h);
     }
 }
+
+#[test]
+fn native_loader_accepts_default_symver_dso() {
+    if !child_case("native_loader_accepts_default_symver_dso") {
+        return;
+    }
+    for loader in [Loader::Host, Loader::Native] {
+        let f = Fixture::new();
+        let src_prov = f.dir.join("dsym_prov.c");
+        let src_cons = f.dir.join("dsym_cons.c");
+        let lib_prov = f.dir.join("libdsym.so.1");
+        let lib_cons = f.dir.join("dsym_cons.so");
+        std::fs::write(&src_prov, "int dsym_add(int x) { return x + 31; }\n").unwrap();
+        std::fs::write(
+            &src_cons,
+            "extern int dsym_add(int); int answer(int x) { return dsym_add(x) + 1; }\n",
+        )
+        .unwrap();
+
+        let status = Command::new("cc")
+            .args([
+                "-shared",
+                "-fPIC",
+                "-nostdlib",
+                "-Wl,--build-id=none",
+                "-Wl,-soname,libdsym.so.1",
+                "-Wl,--default-symver",
+            ])
+            .arg(&src_prov)
+            .arg("-o")
+            .arg(&lib_prov)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "default-symver provider link failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let status = Command::new("cc")
+            .args([
+                "-shared",
+                "-fPIC",
+                "-nostdlib",
+                "-Wl,--build-id=none",
+                "-Wl,--no-as-needed",
+            ])
+            .arg(format!("-Wl,-rpath,{}", f.dir.display()))
+            .arg(&src_cons)
+            .arg(&lib_prov)
+            .arg("-o")
+            .arg(&lib_cons)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "default-symver consumer link failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        let h = loader.open(&lib_cons, libc::RTLD_NOW);
+        assert_eq!(loader.value(h, "answer", 10), 42);
+        loader.close(h);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn native_loader_copy_relocation_captures_ifunc_resolved_pointer() {
+    if !child_case("native_loader_copy_relocation_captures_ifunc_resolved_pointer") {
+        return;
+    }
+    // Run on `Loader::Native`: host glibc's `ELF_RTYPE_CLASS_COPY` only skips
+    // `lt_executable` (never a `dlopen`-loaded object with `DF_1_PIE` cleared),
+    // matching `dlfcn_native_memory_test`'s native-only `R_X86_64_COPY` fixture.
+    let f = Fixture::new();
+    let src_prov = f.dir.join("copy_ifunc_prov.c");
+    let src_cons = f.dir.join("copy_ifunc_cons.c");
+    let lib_prov = f.dir.join("libcopyifunc.so");
+    let cons_pie = f.dir.join("cons_copy_ifunc.so");
+    std::fs::write(
+        &src_prov,
+        r#"
+static int real_add(int x) { return x + 77; }
+static void *resolve_add(void) { return (void *)real_add; }
+int ifunc_add(int x) __attribute__((ifunc("resolve_add")));
+struct Ops { int (*fn)(int); int tag; };
+struct Ops shared_ops = { ifunc_add, 42 };
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &src_cons,
+        r#"
+struct Ops { int (*fn)(int); int tag; };
+extern struct Ops shared_ops;
+int answer(int x) { return shared_ops.fn(x) + shared_ops.tag; }
+int _start(void) { return 0; }
+"#,
+    )
+    .unwrap();
+
+    let prov_out = Command::new("cc")
+        .args([
+            "-shared",
+            "-fPIC",
+            "-nostdlib",
+            "-Wl,--build-id=none",
+            "-Wl,-soname,libcopyifunc.so",
+        ])
+        .arg(&src_prov)
+        .arg("-o")
+        .arg(&lib_prov)
+        .output()
+        .unwrap();
+    assert!(
+        prov_out.status.success(),
+        "copy_ifunc provider failed: {}",
+        String::from_utf8_lossy(&prov_out.stderr)
+    );
+    let cons_out = Command::new("cc")
+        .args([
+            "-fPIE",
+            "-pie",
+            "-nostdlib",
+            "-Wl,--build-id=none",
+            "-Wl,--export-dynamic",
+            "-Wl,--no-as-needed",
+        ])
+        .arg(format!("-Wl,-rpath,{}", f.dir.display()))
+        .arg(&src_cons)
+        .arg("-L")
+        .arg(&f.dir)
+        .arg("-lcopyifunc")
+        .arg("-o")
+        .arg(&cons_pie)
+        .output()
+        .unwrap();
+    assert!(
+        cons_out.status.success(),
+        "copy_ifunc consumer failed: {}",
+        String::from_utf8_lossy(&cons_out.stderr)
+    );
+
+    let reloc_out = Command::new("readelf")
+        .args(["-r"])
+        .arg(&cons_pie)
+        .output()
+        .unwrap();
+    let reloc_text = String::from_utf8_lossy(&reloc_out.stdout);
+    assert!(
+        reloc_text.contains("R_X86_64_COPY") && reloc_text.contains("shared_ops"),
+        "expected linker-emitted R_X86_64_COPY for shared_ops:\n{reloc_text}"
+    );
+
+    // Clear DF_1_PIE so dlopen accepts this ET_DYN COPY fixture.
+    let mut elf_bytes = std::fs::read(&cons_pie).unwrap();
+    let phoff = u64::from_le_bytes(elf_bytes[32..40].try_into().unwrap()) as usize;
+    let phentsize = u16::from_le_bytes(elf_bytes[54..56].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(elf_bytes[56..58].try_into().unwrap()) as usize;
+    for i in 0..phnum {
+        let off = phoff + i * phentsize;
+        let p_type = u32::from_le_bytes(elf_bytes[off..off + 4].try_into().unwrap());
+        if p_type == 2 {
+            let d_off =
+                u64::from_le_bytes(elf_bytes[off + 8..off + 16].try_into().unwrap()) as usize;
+            let d_sz =
+                u64::from_le_bytes(elf_bytes[off + 32..off + 40].try_into().unwrap()) as usize;
+            for pos in (d_off..d_off + d_sz).step_by(16) {
+                let tag = u64::from_le_bytes(elf_bytes[pos..pos + 8].try_into().unwrap());
+                if tag == 0x6fff_fffb {
+                    let val = u64::from_le_bytes(elf_bytes[pos + 8..pos + 16].try_into().unwrap());
+                    let cleared = val & !0x0800_0000;
+                    elf_bytes[pos + 8..pos + 16].copy_from_slice(&cleared.to_le_bytes());
+                }
+            }
+        }
+    }
+    std::fs::write(&cons_pie, elf_bytes).unwrap();
+
+    let h = Loader::Native.open(&cons_pie, libc::RTLD_NOW);
+    assert_eq!(Loader::Native.value(h, "answer", 5), 124);
+    Loader::Native.close(h);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn native_loader_libmvec_sse2_wrappers_match_scalar() {
+    if !child_case("native_loader_libmvec_sse2_wrappers_match_scalar") {
+        return;
+    }
+    let f = Fixture::new();
+    let src = f.dir.join("mvec_probe.c");
+    let dso = f.dir.join("libmvec_probe.so");
+    std::fs::write(
+        &src,
+        r#"
+#include <emmintrin.h>
+extern __m128d _ZGVbN2v_cos(__m128d);
+extern __m128d _ZGVbN2v_log2(__m128d);
+extern __m128  _ZGVbN4v_sinf(__m128);
+extern __m128  _ZGVbN4v_expf(__m128);
+extern __m128d _ZGVbN2vv_pow(__m128d, __m128d);
+extern void _ZGVbN2vvv_sincos(__m128d, __m128i, __m128i);
+extern double cos(double);
+extern double log2(double);
+extern float sinf(float);
+extern float expf(float);
+extern double pow(double, double);
+extern double sin(double);
+
+int answer(int x) {
+    (void)x;
+    double d_in[2] = {0.25, 1.5};
+    double d_out[2] = {0.0, 0.0};
+    _mm_storeu_pd(d_out, _ZGVbN2v_cos(_mm_loadu_pd(d_in)));
+    if (d_out[0] != cos(d_in[0]) || d_out[1] != cos(d_in[1])) return 1;
+
+    double l_in[2] = {2.0, 8.0};
+    _mm_storeu_pd(d_out, _ZGVbN2v_log2(_mm_loadu_pd(l_in)));
+    if (d_out[0] != log2(l_in[0]) || d_out[1] != log2(l_in[1])) return 2;
+
+    float f_in[4] = {0.0f, 0.5f, 1.0f, -0.75f};
+    float f_out[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    _mm_storeu_ps(f_out, _ZGVbN4v_sinf(_mm_loadu_ps(f_in)));
+    for (int i = 0; i < 4; i++) {
+        if (f_out[i] != sinf(f_in[i])) return 10 + i;
+    }
+
+    _mm_storeu_ps(f_out, _ZGVbN4v_expf(_mm_loadu_ps(f_in)));
+    for (int i = 0; i < 4; i++) {
+        if (f_out[i] != expf(f_in[i])) return 20 + i;
+    }
+
+    double b_in[2] = {2.0, 3.0};
+    double e_in[2] = {3.0, 2.0};
+    _mm_storeu_pd(d_out, _ZGVbN2vv_pow(_mm_loadu_pd(b_in), _mm_loadu_pd(e_in)));
+    if (d_out[0] != pow(2.0, 3.0) || d_out[1] != pow(3.0, 2.0)) return 30;
+
+    double s_out[2] = {0.0, 0.0};
+    double c_out[2] = {0.0, 0.0};
+    long long sp[2] = {(long long)&s_out[0], (long long)&s_out[1]};
+    long long cp[2] = {(long long)&c_out[0], (long long)&c_out[1]};
+    _ZGVbN2vvv_sincos(
+        _mm_loadu_pd(d_in),
+        _mm_loadu_si128((const __m128i *)sp),
+        _mm_loadu_si128((const __m128i *)cp)
+    );
+    if (s_out[0] != sin(d_in[0]) || s_out[1] != sin(d_in[1])) return 40;
+    if (c_out[0] != cos(d_in[0]) || c_out[1] != cos(d_in[1])) return 41;
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let status = Command::new("cc")
+        .args(["-shared", "-fPIC", "-nostdlib", "-Wl,--build-id=none"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&dso)
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "libmvec probe compile failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let h = Loader::Native.open(&dso, libc::RTLD_NOW);
+    assert_eq!(Loader::Native.value(h, "answer", 0), 0);
+    Loader::Native.close(h);
+}

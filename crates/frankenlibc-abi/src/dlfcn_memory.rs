@@ -188,9 +188,9 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "strtof64_l" => Some((internal::strtof64_l as *const (), "GLIBC_2.27")),
         "strtof32x" => Some((internal::strtof32x as *const (), "GLIBC_2.27")),
         "strtof32x_l" => Some((internal::strtof32x_l as *const (), "GLIBC_2.27")),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         "strtof64x" => Some((internal::strtof64x as *const (), "GLIBC_2.27")),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         "strtof64x_l" => Some((internal::strtof64x_l as *const (), "GLIBC_2.27")),
         "strfromf32" => Some((internal::strfromf32 as *const (), "GLIBC_2.27")),
         "strfromf64" => Some((internal::strfromf64 as *const (), "GLIBC_2.27")),
@@ -215,9 +215,9 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "wcstof64_l" => Some((internal::wcstof64_l as *const (), "GLIBC_2.27")),
         "wcstof32x" => Some((internal::wcstof32x as *const (), "GLIBC_2.27")),
         "wcstof32x_l" => Some((internal::wcstof32x_l as *const (), "GLIBC_2.27")),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         "wcstof64x" => Some((internal::wcstof64x as *const (), "GLIBC_2.27")),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         "wcstof64x_l" => Some((internal::wcstof64x_l as *const (), "GLIBC_2.27")),
         // Private runtime helpers imported by glibc-ecosystem DSOs (GLIBC_PRIVATE).
         "__close_nocancel" => Some((internal::__close_nocancel as *const (), "GLIBC_PRIVATE")),
