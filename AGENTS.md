@@ -206,6 +206,16 @@ Concretely:
 
 ---
 
+## CI & Releases: NEVER Use GitHub Actions — ONLY `/dsr`
+
+**We NEVER use GitHub Actions (`gh actions` / `.github/workflows/`) for CI, releases, verification, or ANYTHING ELSE.**
+
+- **ONLY use `/dsr`** (local/RCH + `dsr` release/CI tooling) for all CI, verification, and release workflows.
+- **Never add, rely on, trigger, or treat GitHub Actions workflows as active CI** — any legacy `.github/workflows/` files in the repo are NOT our CI system and must never be used to gate or certify work (nor should new GitHub Actions workflows be created).
+- **Local/RCH gates run directly** (with RCH offloading to healthy remote workers when compiling) rather than expecting `GITHUB_ACTIONS=true` or GitHub-hosted runners.
+
+---
+
 ## Toolchain: Rust & Cargo
 
 We only use **Cargo** in this project, NEVER any other package manager.
