@@ -12,6 +12,7 @@
 #![no_main]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod cache;
 mod debug_map;
 // Use exactly the same CPU and OS-state checks at startup and in dlopen.
 #[path = "../../../crates/frankenlibc-abi/src/dlfcn_hwcaps.rs"]
@@ -1460,6 +1461,105 @@ struct SearchPath {
     len: usize,
 }
 
+/// One bounded snapshot of ldconfig's cache for the complete startup operation.
+/// Read into private anonymous memory instead of mapping the file: an in-place
+/// truncation cannot SIGBUS the loader, and rename-based updates stay coherent.
+struct SystemCache {
+    address: *mut u8,
+    len: usize,
+}
+
+impl SystemCache {
+    unsafe fn load() -> Option<Self> {
+        // SAFETY: this is a static, terminated administrator-owned pathname.
+        let fd = unsafe { sys_openat(c"/etc/ld.so.cache".as_ptr().cast()) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: the descriptor remains exclusively owned until the read is
+        // complete. Always close it, including malformed/unreadable snapshots.
+        let result = unsafe { Self::read(fd) };
+        unsafe { sys_close(fd) };
+        result
+    }
+
+    unsafe fn read(fd: isize) -> Option<Self> {
+        // Both supported Linux ABIs use SEEK_END=2 and SEEK_SET=0. A cache must
+        // be seekable; never allocate from an unbounded or negative file size.
+        let length = unsafe { syscall3(sysnr::LSEEK, fd as usize, 0, 2) };
+        if length <= 0 || length as usize > cache::MAX_BYTES {
+            return None;
+        }
+        if unsafe { syscall3(sysnr::LSEEK, fd as usize, 0, 0) } != 0 {
+            return None;
+        }
+        let len = length as usize;
+        // SAFETY: the anonymous mapping is owned by the returned guard, whose
+        // Drop releases it on every read/parse failure and after startup ends.
+        let mapping = unsafe {
+            sys_mmap(
+                0,
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if mapping < 0 {
+            return None;
+        }
+        let snapshot = Self {
+            address: mapping as *mut u8,
+            len,
+        };
+        let mut read = 0usize;
+        while read < len {
+            // SAFETY: only the still-uninitialized tail of our owned mapping
+            // is writable. EINTR does not advance the descriptor or destination.
+            let count = unsafe {
+                syscall3(
+                    sysnr::READ,
+                    fd as usize,
+                    snapshot.address.add(read) as usize,
+                    len - read,
+                )
+            };
+            if count == -4 {
+                // EINTR
+                continue;
+            }
+            if count <= 0 || count as usize > len - read {
+                return None;
+            }
+            read += count as usize;
+        }
+        if cache::Cache::parse(snapshot.bytes()).is_none() {
+            return None;
+        }
+        // SAFETY: no mutable alias escapes construction. Keeping this snapshot
+        // read-only also prevents later loader work from accidentally editing it.
+        if unsafe { sys_mprotect(snapshot.address as usize, len, PROT_READ) } != 0 {
+            return None;
+        }
+        Some(snapshot)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: construction fully initialized this owned mapping, and the
+        // borrowed slice cannot outlive the guard which unmaps it.
+        unsafe { core::slice::from_raw_parts(self.address, self.len) }
+    }
+}
+
+impl Drop for SystemCache {
+    fn drop(&mut self) {
+        // SAFETY: this mapping is exclusive and all borrowed cache paths have
+        // been copied into SearchPath before the startup search state is dropped.
+        unsafe { syscall3(sysnr::MUNMAP, self.address as usize, self.len, 0) };
+    }
+}
+
 unsafe fn dir_exists(path_nul: &[u8]) -> bool {
     let fd = syscall4(
         sysnr::OPENAT,
@@ -1679,16 +1779,34 @@ unsafe fn open_needed(
     {
         return Some(fd);
     }
+    if let Some(snapshot) = &search.cache
+        && let Some(cache) = cache::Cache::parse(snapshot.bytes())
+        && let Some(fd) = cache.find(
+            name,
+            search.capabilities,
+            objs[requester].no_default_lib,
+            |entry| {
+                // Cache entries are complete absolute filenames, not directories.
+                // A stale entry must not prevent trying another eligible candidate.
+                path.len = 0;
+                path.append(entry)?;
+                // SAFETY: SearchPath appends a terminator before opening; the
+                // selected entry passed bounded string and native-ABI validation.
+                unsafe { path.open() }
+            },
+        )
+    {
+        return Some(fd);
+    }
     if objs[requester].no_default_lib {
         return None;
     }
-    path.search(
-        b"/usr/lib/frankenlibc:/lib/frankenlibc",
-        name,
-        None,
-        false,
-        search,
-    )
+    for directory in cache::DEFAULT_DIRECTORIES {
+        if let Some(fd) = path.search(directory, name, None, false, search) {
+            return Some(fd);
+        }
+    }
+    None
 }
 
 struct StartupSearch<'a> {
@@ -1700,6 +1818,7 @@ struct StartupSearch<'a> {
     page_size: usize,
     secure: bool,
     capabilities: hwcaps::Capabilities,
+    cache: Option<SystemCache>,
 }
 
 /// Reject ordinary invalid preload inputs before the fatal DSO mapper, then
@@ -2829,6 +2948,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         page_size: at_pagesz,
         secure,
         capabilities: hwcaps::Capabilities::detect(),
+        cache: SystemCache::load(),
     };
     if objs[0].needed_count != 0 || !ld_preload.is_empty() {
         // The pathname arena is needed only for discovery. A full Linux path
@@ -2907,6 +3027,9 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         debug_map::retain_names(&mut objs[..obj_count], paths);
         syscall3(sysnr::MUNMAP, arena as usize, arena_size, 0);
     }
+    // Every accepted pathname is now owned by its loaded object. Release the
+    // cache snapshot and its interpreter borrow before relocation callbacks.
+    drop(search);
 
     for obj in &objs[..obj_count] {
         obj.versions.check_requirements(|library| {
