@@ -194,6 +194,18 @@ Concretely:
 
 ---
 
+## Git Worktrees: ABSOLUTELY FORBIDDEN (NEVER USE WORKTREES)
+
+**NEVER create or use git worktrees (`git worktree add`, agent worktree isolation modes, or detached/side worktrees) in this repository for any reason.**
+
+- **Always work directly on `main` in `/data/projects/frankenlibc`** — never on side branches and never in git worktrees.
+- **No exceptions for experiments, baselines, A/B benchmarks, or parallel agents:** concurrent agents coordinate directly on `main` via Agent Mail file reservations and `br` beads, never by creating worktrees.
+- **Why:** Worktrees scatter incremental, accretive work across detached directories, creating stranded changes, confusion, and integration drift.
+- **Need build isolation?** Use RCH or an isolated `CARGO_TARGET_DIR` — NEVER a git worktree.
+- **Keep canonical refs synchronized:** commit and push directly to `main`, and mirror to `master` (`git push origin main && git push origin main:master`).
+
+---
+
 ## Toolchain: Rust & Cargo
 
 We only use **Cargo** in this project, NEVER any other package manager.
