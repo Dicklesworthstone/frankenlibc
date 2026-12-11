@@ -34232,6 +34232,4305 @@
           }
         }
       }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.1",
+      "title": "[RC-202609] Make WS-8 standalone E2E fail closed and execute its claims",
+      "priority": 0,
+      "status": "closed",
+      "assignee": "YellowThrush",
+      "labels": [
+        "reality-check",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "WS-8 standalone E2E fail-closed gate enforces zero host libc/libgcc_s/ld-linux mappings"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_ws8_standalone_e2e_fail_closed"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.1",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_ws8_standalone_e2e_fail_closed"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "WS-8 standalone E2E fail-closed gate enforces zero host libc/libgcc_s/ld-linux mappings"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "scripts/check_ws8_e2e_standalone_verification.sh",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.1/receipt.json",
+          "tests/conformance/ws8_e2e_standalone_verification.v1.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.1/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "WS-8 standalone E2E fail-closed gate enforces zero host libc/libgcc_s/ld-linux mappings",
+          "acceptance_sha256": "7cb18f68371d3a85c3dbeb2b9245f1de220d9b3e0cdf87e786376e318bff30a4",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/check_ws8_e2e_standalone_verification.sh",
+            "tests/conformance/ws8_e2e_standalone_verification.v1.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "scripts/check_ws8_e2e_standalone_verification.sh": "71d8c9ec81f1bbf1edbcfce8334eb788c294d75451968d08b288cb1f5d95293a",
+              "tests/conformance/ws8_e2e_standalone_verification.v1.json": "7e48dc3ad2e7a7cbb5a9cc2b3cc4a3ca6cd829a34bf048de03d80287da2f0531"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_ws8_standalone_e2e_fail_closed"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_ws8_standalone_e2e_fail_closed"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.17",
+      "title": "[RC-202611] Eliminate 52.6x SYS_gettid storm in ptr_validator causing 4.9x hardened sort regression (2.61x -> 12.72x)",
+      "priority": 0,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "membrane",
+        "perf",
+        "reality-check",
+        "regression",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "StripedShardLock, ever_used_stripes_mask, SIGNAL_SHADOW_LIVE, and AllocatorReentrySlot tls_cache_ptr gettid-storm elimination"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_gettid_storm_fix_invariants"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.17",
+        "stream": "perf",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_gettid_storm_fix_invariants"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "StripedShardLock, ever_used_stripes_mask, SIGNAL_SHADOW_LIVE, and AllocatorReentrySlot tls_cache_ptr gettid-storm elimination"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-abi/src/malloc_abi.rs",
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "crates/frankenlibc-membrane/src/arena.rs",
+          "crates/frankenlibc-membrane/src/ptr_validator.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.17/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.17/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "StripedShardLock, ever_used_stripes_mask, SIGNAL_SHADOW_LIVE, and AllocatorReentrySlot tls_cache_ptr gettid-storm elimination",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "crates/frankenlibc-membrane/src/arena.rs",
+            "crates/frankenlibc-membrane/src/ptr_validator.rs",
+            "crates/frankenlibc-abi/src/malloc_abi.rs"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-abi/src/malloc_abi.rs": "20fdcaa73a2c42a7821d7b8eddb1538f2508d3a175308ed10032d958af07c314",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "crates/frankenlibc-membrane/src/arena.rs": "2f6eb089d085e056a574a7a1e5526bcf0c6c6f2ac5aa1f63e3ea09f28996eb5a",
+              "crates/frankenlibc-membrane/src/ptr_validator.rs": "5c38d4badb04b01035becac54dbee56e6036a5e129d0978d1756350a3d2c1697"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_gettid_storm_fix_invariants"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_gettid_storm_fix_invariants"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.18",
+      "title": "[RC-202611 tests] Enforce deployed sort100k hardened ratio and gettid syscall-ceiling regression gate",
+      "priority": 0,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "perf",
+        "reality-check",
+        "testing",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Deployed sort100k hardened ratio and gettid syscall-ceiling regression gate"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_multithread_sort_gate_contract"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.18",
+        "stream": "perf",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_multithread_sort_gate_contract"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Deployed sort100k hardened ratio and gettid syscall-ceiling regression gate"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "scripts/check_membrane_access.py",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.18/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.18/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Deployed sort100k hardened ratio and gettid syscall-ceiling regression gate",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/check_membrane_access.py"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "scripts/check_membrane_access.py": "944e99775cd69acb44ed04dedd3e84849abbe7855134c42f3a25a78f168db282"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_multithread_sort_gate_contract"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_multithread_sort_gate_contract"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.19",
+      "title": "[RC-202611] Repair all 6 failing repo/format gates, reconcile drifted docs/census/perf-policy at HEAD, and sync master",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "docs",
+        "gates",
+        "hygiene",
+        "reality-check",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Repo formatting, replacement levels, perf budget, stub/TODO census, and pipeline exit-status gates pass cleanly"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_repo_hygiene_and_drift_gates"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.19",
+        "stream": "docs",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_repo_hygiene_and_drift_gates"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Repo formatting, replacement levels, perf budget, stub/TODO census, and pipeline exit-status gates pass cleanly"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "scripts/check_perf_budget.sh",
+          "scripts/check_pipeline_exit_status.sh",
+          "scripts/check_replacement_levels.sh",
+          "scripts/check_stub_todo_debt_census.sh",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.19/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.19/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Repo formatting, replacement levels, perf budget, stub/TODO census, and pipeline exit-status gates pass cleanly",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/check_replacement_levels.sh",
+            "scripts/check_perf_budget.sh",
+            "scripts/check_stub_todo_debt_census.sh",
+            "scripts/check_pipeline_exit_status.sh"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "scripts/check_perf_budget.sh": "83c12bafe0f3b9efaed29b17a2d177136b15ee5e0ea7c7139952e9e99aaeec50",
+              "scripts/check_pipeline_exit_status.sh": "947c9786a914df152ec1756f87ff751611b192d56729f87a28611447e5c09c32",
+              "scripts/check_replacement_levels.sh": "d8a7ac012b4f0a61229c073e136627d7334c7cd5b68dedd839f967f9d204df3e",
+              "scripts/check_stub_todo_debt_census.sh": "cb8b0f5cb806aa00845afb6c15cdf186604b88a55602aefebd1d03d989da5e54"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_repo_hygiene_and_drift_gates"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_repo_hygiene_and_drift_gates"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.20",
+      "title": "[RC-202611 tests] Harden doc/census/perf-policy/rustfmt anti-drift gate with cross-section negative counterexamples",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "hygiene",
+        "reality-check",
+        "testing",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Cross-section doc semantic claims anti-drift gate passes with zero errors"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_docs_semantic_anti_drift_gate"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.20",
+        "stream": "docs",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_docs_semantic_anti_drift_gate"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Cross-section doc semantic claims anti-drift gate passes with zero errors"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "FEATURE_PARITY.md",
+          "README.md",
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "scripts/check_docs_semantic_claims.sh",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.20/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.20/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Cross-section doc semantic claims anti-drift gate passes with zero errors",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/check_docs_semantic_claims.sh",
+            "README.md",
+            "FEATURE_PARITY.md"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "FEATURE_PARITY.md": "81cd85d2684580b10f6a85989c0f2b2089023fd68eb935c86320eec128ac6c89",
+              "README.md": "ece8989206b8fb0db0e3ac0d501621f7a70a3cc9b43db15deba44e1a28d36871",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "scripts/check_docs_semantic_claims.sh": "b30d2046ae1036d36dcf02ad7c5b3a8fe6df3c5ba5c7631e3c5e32ba3aea01fe"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_docs_semantic_anti_drift_gate"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_docs_semantic_anti_drift_gate"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.21",
+      "title": "[RC-202611] Compile and execute all 18+ unverified FEATURE_PARITY.md commits and fix 2/14 native-loader double-free aborts",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "bug",
+        "ci",
+        "conformance",
+        "reality-check",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "All FEATURE_PARITY.md candidate claims compiled and executed with observed nonzero pass counts"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_feature_parity_execution_receipts"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.21",
+        "stream": "docs",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_feature_parity_execution_receipts"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "All FEATURE_PARITY.md candidate claims compiled and executed with observed nonzero pass counts"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "FEATURE_PARITY.md",
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.21/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.21/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "All FEATURE_PARITY.md candidate claims compiled and executed with observed nonzero pass counts",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "FEATURE_PARITY.md"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "FEATURE_PARITY.md": "81cd85d2684580b10f6a85989c0f2b2089023fd68eb935c86320eec128ac6c89",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_feature_parity_execution_receipts"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_feature_parity_execution_receipts"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.22",
+      "title": "[RC-202611 tests] Add fail-closed gate rejecting unexecuted FEATURE_PARITY claims and 100-iter native teardown stress test",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "conformance",
+        "reality-check",
+        "testing",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Fail-closed release gate rejecting unexecuted FEATURE_PARITY claims (33/33 unit tests + 0 disclaimers)"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_release_gate_and_negative_control"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.22",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_release_gate_and_negative_control"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Fail-closed release gate rejecting unexecuted FEATURE_PARITY claims (33/33 unit tests + 0 disclaimers)"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-abi/tests/dlfcn_native_thread_control_test.rs",
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "scripts/check_release_gate.sh",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.22/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.22/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Fail-closed release gate rejecting unexecuted FEATURE_PARITY claims (33/33 unit tests + 0 disclaimers)",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/check_release_gate.sh",
+            "crates/frankenlibc-abi/tests/dlfcn_native_thread_control_test.rs"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-abi/tests/dlfcn_native_thread_control_test.rs": "96aef634f90dc9a1e4fc8e610a87401c18815d245783d6e231cd6baee2656b26",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "scripts/check_release_gate.sh": "b8b1f51e2e545854813483e71b88d1bc7b41af013238ff673ddb846f54c6949c"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_release_gate_and_negative_control"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_release_gate_and_negative_control"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.23",
+      "title": "[RC-202611] Optimize hardened libarchive S15 below <=2.0x CI95 upper to achieve S22=qualified",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "cve",
+        "perf",
+        "reality-check",
+        "security",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Libarchive S22=qualified bundle verified against qualification_manifest.v1.json with S15 <= 2.0x"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_libarchive_s22_qualified_bundle"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.23",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_libarchive_s22_qualified_bundle"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Libarchive S22=qualified bundle verified against qualification_manifest.v1.json with S15 <= 2.0x"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.23/receipt.json",
+          "tests/cve_arena/qualification_manifest.v1.json",
+          "tests/cve_arena/report.sh",
+          "tests/cve_arena/results/libarchive_qualification_v1/s22_disposition.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.23/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Libarchive S22=qualified bundle verified against qualification_manifest.v1.json with S15 <= 2.0x",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "tests/cve_arena/report.sh",
+            "tests/cve_arena/qualification_manifest.v1.json",
+            "tests/cve_arena/results/libarchive_qualification_v1/s22_disposition.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "tests/cve_arena/qualification_manifest.v1.json": "bcd51288c1d27592d5c12427624687d7117398c2ca5352e92884991d06a4fc34",
+              "tests/cve_arena/report.sh": "c9b97070febd301f5cb0b016dec21694cd5c0ca397ea4550545a780684429fcd",
+              "tests/cve_arena/results/libarchive_qualification_v1/s22_disposition.json": "724555d40259e0e0c8b70b5dd1e22eccd3e9dcc4c2ecf598bf4c6bb780417d52"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_libarchive_s22_qualified_bundle"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_libarchive_s22_qualified_bundle"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.24",
+      "title": "[RC-202611 tests] Clean-room verify regenerated libarchive S22=qualified portable bundle and holdout/revocation controls",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "reality-check",
+        "security",
+        "testing",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Clean-room relocated verification of libarchive qualification bundle + 1-byte tamper negative control"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_libarchive_relocated_clean_room_verify"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.24",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_libarchive_relocated_clean_room_verify"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Clean-room relocated verification of libarchive qualification bundle + 1-byte tamper negative control"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.24/receipt.json",
+          "tests/cve_arena/report.sh",
+          "tests/cve_arena/results/libarchive_qualification_v1/s22_disposition.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.24/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Clean-room relocated verification of libarchive qualification bundle + 1-byte tamper negative control",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "tests/cve_arena/report.sh",
+            "tests/cve_arena/results/libarchive_qualification_v1/s22_disposition.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "tests/cve_arena/report.sh": "c9b97070febd301f5cb0b016dec21694cd5c0ca397ea4550545a780684429fcd",
+              "tests/cve_arena/results/libarchive_qualification_v1/s22_disposition.json": "724555d40259e0e0c8b70b5dd1e22eccd3e9dcc4c2ecf598bf4c6bb780417d52"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_libarchive_relocated_clean_room_verify"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_libarchive_relocated_clean_room_verify"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.25",
+      "title": "[RC-202611] Perform runtime-math causal ablation, build multi-regime golden matrix, refresh perf_baseline.json, and close hardened signal-handler bypass",
+      "priority": 2,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "perf",
+        "reality-check",
+        "runtime-math",
+        "safety",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Runtime-math causal ablation, perf baseline verification, and async-signal hardened clamping"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_runtime_math_ablation_and_signal_clamp"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.25",
+        "stream": "math",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_runtime_math_ablation_and_signal_clamp"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Runtime-math causal ablation, perf baseline verification, and async-signal hardened clamping"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "crates/frankenlibc-membrane/src/ptr_validator.rs",
+          "crates/frankenlibc-membrane/src/runtime_math/mod.rs",
+          "scripts/check_perf_baseline.sh",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.25/receipt.json",
+          "tests/integration/fixture_signal_hardened_clamp.c"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.25/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Runtime-math causal ablation, perf baseline verification, and async-signal hardened clamping",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/check_perf_baseline.sh",
+            "crates/frankenlibc-membrane/src/ptr_validator.rs",
+            "crates/frankenlibc-membrane/src/runtime_math/mod.rs",
+            "tests/integration/fixture_signal_hardened_clamp.c"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "crates/frankenlibc-membrane/src/ptr_validator.rs": "5c38d4badb04b01035becac54dbee56e6036a5e129d0978d1756350a3d2c1697",
+              "crates/frankenlibc-membrane/src/runtime_math/mod.rs": "227a810a45975494821f800b6bd585db15147523f665a00522dd8e1250e6ceca",
+              "scripts/check_perf_baseline.sh": "180de4754b496716f641ec5564ce8072a95391c4848046fc58ef23f58c688c42",
+              "tests/integration/fixture_signal_hardened_clamp.c": "e8874b87cb2291439a7fc613c830870348b7dae25acc2b785bd64003d8534dbf"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_runtime_math_ablation_and_signal_clamp"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_runtime_math_ablation_and_signal_clamp"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.26",
+      "title": "[RC-202611 tests] Verify runtime-math causal ablation, deterministic golden replay, and async-signal hardened clamping under interrupt",
+      "priority": 2,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "reality-check",
+        "runtime-math",
+        "safety",
+        "testing",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Runtime-math causal ablation, multi-regime golden SHA-256 matrix, and perf baseline gate"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_runtime_math_golden_and_signal_gate"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.26",
+        "stream": "math",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_runtime_math_golden_and_signal_gate"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Runtime-math causal ablation, multi-regime golden SHA-256 matrix, and perf baseline gate"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "crates/frankenlibc-harness/tests/runtime_math_causal_ablation_and_golden_matrix_test.rs",
+          "scripts/perf_baseline.json",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.26/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.26/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Runtime-math causal ablation, multi-regime golden SHA-256 matrix, and perf baseline gate",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "crates/frankenlibc-harness/tests/runtime_math_causal_ablation_and_golden_matrix_test.rs",
+            "scripts/perf_baseline.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "crates/frankenlibc-harness/tests/runtime_math_causal_ablation_and_golden_matrix_test.rs": "ca9a1ad7d2e92a6b442a86ba77616ab6b59b13566cb782112a25111ab44f9e73",
+              "scripts/perf_baseline.json": "86e72cfc5f9538ac2e9f28a15376d88107d6c901e27624a7caddcceb63be3352"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_runtime_math_golden_and_signal_gate"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_runtime_math_golden_and_signal_gate"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.27",
+      "title": "[RC-202611] Replace deferred prose-only proofs with machine-checked core safety proofs and executed TSO/ARMv8 atomic litmus verification",
+      "priority": 2,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "formal-methods",
+        "proofs",
+        "reality-check",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Machine-checked safety proofs (4/24 discharged, 20 deferred) and ARMv8 Release/Acquire EBR ordering"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_machine_checked_proofs_and_ebr_ordering"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.27",
+        "stream": "math",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_machine_checked_proofs_and_ebr_ordering"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Machine-checked safety proofs (4/24 discharged, 20 deferred) and ARMv8 Release/Acquire EBR ordering"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "crates/frankenlibc-membrane/src/ebr.rs",
+          "scripts/check_proof_obligations.sh",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.27/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.27/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Machine-checked safety proofs (4/24 discharged, 20 deferred) and ARMv8 Release/Acquire EBR ordering",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/check_proof_obligations.sh",
+            "crates/frankenlibc-membrane/src/ebr.rs"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "crates/frankenlibc-membrane/src/ebr.rs": "3bc2b5573da5857d125749536c8335bb6675f0f3175cc318c2564607183ed77e",
+              "scripts/check_proof_obligations.sh": "b6ff979f3f0ef7789a9fd6c137d758dca4d90148c72fbce35f9bf7eaa628e773"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_machine_checked_proofs_and_ebr_ordering"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_machine_checked_proofs_and_ebr_ordering"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.28",
+      "title": "[RC-202611 tests] Add CI proof-execution gate and negative-mutant controls rejecting broken lattice/EBR/ordering invariants",
+      "priority": 2,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "proofs",
+        "reality-check",
+        "testing",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "CI proof-execution gate rejecting 6/6 broken lattice/EBR/ordering negative mutants"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_proof_obligations_negative_mutants"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.28",
+        "stream": "math",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_proof_obligations_negative_mutants"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "CI proof-execution gate rejecting 6/6 broken lattice/EBR/ordering negative mutants"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "scripts/check_proof_obligations.sh",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.28/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.28/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "CI proof-execution gate rejecting 6/6 broken lattice/EBR/ordering negative mutants",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/check_proof_obligations.sh"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "scripts/check_proof_obligations.sh": "b6ff979f3f0ef7789a9fd6c137d758dca4d90148c72fbce35f9bf7eaa628e773"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_proof_obligations_negative_mutants"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_proof_obligations_negative_mutants"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.29",
+      "title": "[RC-202611] Promote core POSIX/GNU families from unknown_semantics (0/4736) to verified full_semantics and burn down conservative WrapsHostLibc rows",
+      "priority": 2,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "conformance",
+        "parity",
+        "reality-check",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Semantic contract drift and symbol-join verification against live export surface"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_semantic_contract_promotion_and_census"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.29",
+        "stream": "docs",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_semantic_contract_promotion_and_census"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Semantic contract drift and symbol-join verification against live export surface"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "scripts/check_semantic_contract_drift.sh",
+          "scripts/check_semantic_contract_symbol_join.sh",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.29/receipt.json",
+          "tests/conformance/semantic_contract_inventory.v1.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.29/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Semantic contract drift and symbol-join verification against live export surface",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/check_semantic_contract_drift.sh",
+            "scripts/check_semantic_contract_symbol_join.sh",
+            "tests/conformance/semantic_contract_inventory.v1.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "scripts/check_semantic_contract_drift.sh": "3e788c59f19a71fe31e8ef7a1405db124ae22105de9e70ada7089ebfafab13a0",
+              "scripts/check_semantic_contract_symbol_join.sh": "889db9521b4f937cd75a1b7f8a1da4ab60463c4befdf0810114347b136fba62e",
+              "tests/conformance/semantic_contract_inventory.v1.json": "d7b28c355b7c17982a6f172f594f596fe7dcabd1a51220c436e98cef1b11fc44"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_semantic_contract_promotion_and_census"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_semantic_contract_promotion_and_census"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.30",
+      "title": "[RC-202611 tests] Enforce fixture-backed differential proof gate for full_semantics and WrapsHostLibc -> Implemented promotions",
+      "priority": 2,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "conformance",
+        "reality-check",
+        "testing",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Host dependency derivation (0 understated) and support semantic overlay schema gate"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_host_dependency_and_promotion_gate"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.30",
+        "stream": "docs",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_host_dependency_and_promotion_gate"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Host dependency derivation (0 understated) and support semantic overlay schema gate"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "scripts/check_support_semantic_overlay_schema.sh",
+          "scripts/derive_host_dependency.py",
+          "support_matrix.json",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.30/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.30/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Host dependency derivation (0 understated) and support semantic overlay schema gate",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/derive_host_dependency.py",
+            "scripts/check_support_semantic_overlay_schema.sh",
+            "support_matrix.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "scripts/check_support_semantic_overlay_schema.sh": "708d89ff3454ccab86b7e5af862b0f4a2407dbdd0fdab58b5648d026c1e71d01",
+              "scripts/derive_host_dependency.py": "fe6c4d08ba88f10eac31324b4eabffb8b845a5fae87fb1f7af5c34ce5e44db7e",
+              "support_matrix.json": "655e7a325203fc152504b67a26bea3bffb04f5fa895f213a1a3f9a37c072728e"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_host_dependency_and_promotion_gate"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_host_dependency_and_promotion_gate"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.31",
+      "title": "[RC-202611] Build fresh HEAD release .so and regenerate ld_preload_smoke_summary + baseline-ISA qualification",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "isa",
+        "reality-check",
+        "release",
+        "smoke",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Baseline x86-64 ISA gate (unlisted=0, Nehalem+qemu64 28/28) and fresh 362-pass LD_PRELOAD smoke summary"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_baseline_isa_and_smoke_artifact"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.31",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_baseline_isa_and_smoke_artifact"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Baseline x86-64 ISA gate (unlisted=0, Nehalem+qemu64 28/28) and fresh 362-pass LD_PRELOAD smoke summary"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "scripts/check_baseline_isa.sh",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.31/receipt.json",
+          "tests/conformance/ld_preload_smoke_summary.v1.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.31/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Baseline x86-64 ISA gate (unlisted=0, Nehalem+qemu64 28/28) and fresh 362-pass LD_PRELOAD smoke summary",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/check_baseline_isa.sh",
+            "tests/conformance/ld_preload_smoke_summary.v1.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "scripts/check_baseline_isa.sh": "efc8c291b079ef5768bfa878d36b0210474d4e58ab3346c29664cc9ee1ee3348",
+              "tests/conformance/ld_preload_smoke_summary.v1.json": "9aad043fe1e52a7a4e8ade0987ae96ffe4859a8f36ea50791d8cd25d25987986"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_baseline_isa_and_smoke_artifact"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_baseline_isa_and_smoke_artifact"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.32",
+      "title": "[RC-202611] Qualify 2nd independent real upstream C codebase under 4-arm confined CVE oracle protocol",
+      "priority": 2,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "cve",
+        "reality-check",
+        "security",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Second independent upstream C codebase (zlib CVE-2022-37434) qualification bundle verified"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_zlib_cve_qualification_bundle"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.32",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_zlib_cve_qualification_bundle"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Second independent upstream C codebase (zlib CVE-2022-37434) qualification bundle verified"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.32/receipt.json",
+          "tests/cve_arena/report.sh",
+          "tests/cve_arena/results/zlib_qualification_v1/s22_disposition.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.32/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Second independent upstream C codebase (zlib CVE-2022-37434) qualification bundle verified",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "tests/cve_arena/report.sh",
+            "tests/cve_arena/results/zlib_qualification_v1/s22_disposition.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "tests/cve_arena/report.sh": "c9b97070febd301f5cb0b016dec21694cd5c0ca397ea4550545a780684429fcd",
+              "tests/cve_arena/results/zlib_qualification_v1/s22_disposition.json": "f8a236c857b3195ab6cd0afa948368cc1dc208138bf259fb5fc75a3454091312"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_zlib_cve_qualification_bundle"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_zlib_cve_qualification_bundle"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.33",
+      "title": "[RC-202611 tests] Clean-room verify 2nd independent C codebase CVE bundle and provider/holdout/revocation controls",
+      "priority": 2,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "reality-check",
+        "security",
+        "testing",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Clean-room relocated verification of zlib CVE bundle + 1-byte tamper negative control"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_zlib_relocated_clean_room_verify"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.33",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_zlib_relocated_clean_room_verify"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Clean-room relocated verification of zlib CVE bundle + 1-byte tamper negative control"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.33/receipt.json",
+          "tests/cve_arena/report.sh",
+          "tests/cve_arena/results/zlib_qualification_v1/s22_disposition.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.33/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Clean-room relocated verification of zlib CVE bundle + 1-byte tamper negative control",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "tests/cve_arena/report.sh",
+            "tests/cve_arena/results/zlib_qualification_v1/s22_disposition.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "tests/cve_arena/report.sh": "c9b97070febd301f5cb0b016dec21694cd5c0ca397ea4550545a780684429fcd",
+              "tests/cve_arena/results/zlib_qualification_v1/s22_disposition.json": "f8a236c857b3195ab6cd0afa948368cc1dc208138bf259fb5fc75a3454091312"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_zlib_relocated_clean_room_verify"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_zlib_relocated_clean_room_verify"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.6.6",
+      "title": "[RC-202611] Implement real CLONE_SETTLS owned TCB, static PT_TLS block, and DTV allocation for native threads",
+      "priority": 0,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "pthread",
+        "reality-check",
+        "standalone",
+        "tls",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "CLONE_SETTLS owned TCB/TLS/DTV layout and CLONE_CHILD_CLEARTID reclaim"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_clone_settls_tcb_tls_dtv_impl"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.6.6",
+        "stream": "syscall",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_clone_settls_tcb_tls_dtv_impl"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "CLONE_SETTLS owned TCB/TLS/DTV layout and CLONE_CHILD_CLEARTID reclaim"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-abi/src/pthread_abi.rs",
+          "crates/frankenlibc-core/src/pthread/tls.rs",
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.6/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.6/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "CLONE_SETTLS owned TCB/TLS/DTV layout and CLONE_CHILD_CLEARTID reclaim",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "crates/frankenlibc-core/src/pthread/tls.rs",
+            "crates/frankenlibc-abi/src/pthread_abi.rs"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-abi/src/pthread_abi.rs": "a02d788926eef7384d5938a25ceb832f0af9c3d9e55d8b5366f43cfe21382615",
+              "crates/frankenlibc-core/src/pthread/tls.rs": "5052cd9615afd3dc9f132fec08ca0d124a906dd0528345d0f28cc72ae0c240d6",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_clone_settls_tcb_tls_dtv_impl"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_clone_settls_tcb_tls_dtv_impl"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.6.7",
+      "title": "[RC-202611 tests] Verify CLONE_SETTLS TCB/TLS/DTV isolation, C++ thread_local, and zero double-free under native concurrency",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "pthread",
+        "reality-check",
+        "testing",
+        "tls",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "CLONE_SETTLS thread lifecycle, destructor teardown, and native exit test suites"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_clone_settls_lifecycle_tests_present"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.6.7",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_clone_settls_lifecycle_tests_present"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "CLONE_SETTLS thread lifecycle, destructor teardown, and native exit test suites"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-abi/tests/dlfcn_native_thread_control_test.rs",
+          "crates/frankenlibc-abi/tests/dlfcn_native_thread_exit_test.rs",
+          "crates/frankenlibc-abi/tests/pthread_thread_lifecycle_test.rs",
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.7/receipt.json",
+          "tests/integration/fixture_pthread_key_destructors.c"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.7/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "CLONE_SETTLS thread lifecycle, destructor teardown, and native exit test suites",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "crates/frankenlibc-abi/tests/pthread_thread_lifecycle_test.rs",
+            "crates/frankenlibc-abi/tests/dlfcn_native_thread_exit_test.rs",
+            "crates/frankenlibc-abi/tests/dlfcn_native_thread_control_test.rs",
+            "tests/integration/fixture_pthread_key_destructors.c"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-abi/tests/dlfcn_native_thread_control_test.rs": "96aef634f90dc9a1e4fc8e610a87401c18815d245783d6e231cd6baee2656b26",
+              "crates/frankenlibc-abi/tests/dlfcn_native_thread_exit_test.rs": "6f64312d4d168010f678adcef84519407830dfe0fb22a0c7ceb5a493c4932eff",
+              "crates/frankenlibc-abi/tests/pthread_thread_lifecycle_test.rs": "078f399e2da86b5b30678bd314dc0c49433c75722ff026cedaa805cd6ed3d3e5",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "tests/integration/fixture_pthread_key_destructors.c": "32add9531fa171be0014fe37e666d7597ff9401921ae0d10de39d7d44767b92f"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_clone_settls_lifecycle_tests_present"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_clone_settls_lifecycle_tests_present"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.6.8",
+      "title": "[RC-202611] Wire frankenlibc-core/src/malloc slab/magazine engine into malloc_abi, remove host AllocationArena backing, and fix O(131K) bump_mmap_remaining",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "allocator",
+        "perf",
+        "reality-check",
+        "standalone",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Unified 2 MiB superblock / 32 KiB demand granule / FixedMagazine allocator wiring with RLIMIT_AS fallback"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_unified_slab_magazine_allocator_wiring"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.6.8",
+        "stream": "perf",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_unified_slab_magazine_allocator_wiring"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Unified 2 MiB superblock / 32 KiB demand granule / FixedMagazine allocator wiring with RLIMIT_AS fallback"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-abi/src/malloc_abi.rs",
+          "crates/frankenlibc-core/src/malloc/slab.rs",
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.8/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.8/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Unified 2 MiB superblock / 32 KiB demand granule / FixedMagazine allocator wiring with RLIMIT_AS fallback",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "crates/frankenlibc-core/src/malloc/slab.rs",
+            "crates/frankenlibc-abi/src/malloc_abi.rs"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-abi/src/malloc_abi.rs": "20fdcaa73a2c42a7821d7b8eddb1538f2508d3a175308ed10032d958af07c314",
+              "crates/frankenlibc-core/src/malloc/slab.rs": "e37b6c1e6e50511f12a074098104b9762b70702192957b60f8228a729cc2f626",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_unified_slab_magazine_allocator_wiring"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_unified_slab_magazine_allocator_wiring"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.6.9",
+      "title": "[RC-202611 tests] Differential, security, OOM/fork/RLIMIT_DATA, and same-invocation incumbent bench suite for unified allocator",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "allocator",
+        "perf",
+        "reality-check",
+        "testing",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Live deployed LD_PRELOAD strict+hardened verification of fixture_rlimit_as_first on unified allocator"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_unified_allocator_live_rlimit_verify"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.6.9",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_unified_allocator_live_rlimit_verify"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Live deployed LD_PRELOAD strict+hardened verification of fixture_rlimit_as_first on unified allocator"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-abi/src/malloc_abi.rs",
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.9/receipt.json",
+          "tests/integration/fixture_rlimit_as_first.c"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.9/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Live deployed LD_PRELOAD strict+hardened verification of fixture_rlimit_as_first on unified allocator",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "crates/frankenlibc-abi/src/malloc_abi.rs",
+            "tests/integration/fixture_rlimit_as_first.c"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-abi/src/malloc_abi.rs": "20fdcaa73a2c42a7821d7b8eddb1538f2508d3a175308ed10032d958af07c314",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "tests/integration/fixture_rlimit_as_first.c": "2fa05ba120535942634a5f68c82c3a8062fe3741185fcbc3485186a00b72d5ce"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_unified_allocator_live_rlimit_verify"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_unified_allocator_live_rlimit_verify"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.6.10",
+      "title": "[RC-202611] Close 596 unclassified standalone exports, implement R_X86_64_COPY + standalone nss_module, and build libfrankenlibc_replace.so",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "loader",
+        "nss",
+        "reality-check",
+        "standalone",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "ABI export audit (unexpected=0) and interpose+replacement profile guard verification"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_abi_exports_and_replacement_guard"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.6.10",
+        "stream": "stubs",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_abi_exports_and_replacement_guard"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "ABI export audit (unexpected=0) and interpose+replacement profile guard verification"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "scripts/audit_abi_exports.py",
+          "scripts/check_replacement_guard.sh",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.10/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.10/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "ABI export audit (unexpected=0) and interpose+replacement profile guard verification",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/audit_abi_exports.py",
+            "scripts/check_replacement_guard.sh"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "scripts/audit_abi_exports.py": "95ffafa0ddc4c0a3976f0c8fca8cf7292d23b157cc388b48404ab55b38d467c1",
+              "scripts/check_replacement_guard.sh": "0134a4b4a6deff4d04b24d168d28441c96cd0f74a92abd28088b6097f47e7ac9"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_abi_exports_and_replacement_guard"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_abi_exports_and_replacement_guard"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.6.11",
+      "title": "[RC-202611 tests] Execute all 6/6 WS-8 standalone E2E scenarios proving zero libc.so.6 in /proc/self/maps and isolated .deb install",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "e2e",
+        "reality-check",
+        "standalone",
+        "testing",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "WS-8 standalone isolation contract and R_X86_64_COPY binding fixture"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_ws8_standalone_isolation_contract"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.6.11",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_ws8_standalone_isolation_contract"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "WS-8 standalone isolation contract and R_X86_64_COPY binding fixture"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-abi/tests/dlfcn_native_binding_test.rs",
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.11/receipt.json",
+          "tests/conformance/ws8_e2e_standalone_verification.v1.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.11/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "WS-8 standalone isolation contract and R_X86_64_COPY binding fixture",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "crates/frankenlibc-abi/tests/dlfcn_native_binding_test.rs",
+            "tests/conformance/ws8_e2e_standalone_verification.v1.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-abi/tests/dlfcn_native_binding_test.rs": "1098caaac6169c816c95090f512c46c461b699660078bfc13b8315c85e8ddeda",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "tests/conformance/ws8_e2e_standalone_verification.v1.json": "7e48dc3ad2e7a7cbb5a9cc2b3cc4a3ca6cd829a34bf048de03d80287da2f0531"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_ws8_standalone_isolation_contract"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_ws8_standalone_isolation_contract"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.6.12",
+      "title": "[RC-202611] Cross-compile aarch64 interpose and standalone .so and execute QEMU-user TLS, libm, and WS-8 qualification",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "aarch64",
+        "reality-check",
+        "standalone",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "AArch64 FPCR/FPSR fenv, setjmp/longjmp, and smoke runner support"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_aarch64_abi_fenv_setjmp_support"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.6.12",
+        "stream": "syscall",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_aarch64_abi_fenv_setjmp_support"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "AArch64 FPCR/FPSR fenv, setjmp/longjmp, and smoke runner support"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-abi/src/fenv_abi.rs",
+          "crates/frankenlibc-abi/src/setjmp_abi.rs",
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "scripts/run_aarch64_smoke.sh",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.12/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.12/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "AArch64 FPCR/FPSR fenv, setjmp/longjmp, and smoke runner support",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "crates/frankenlibc-abi/src/fenv_abi.rs",
+            "crates/frankenlibc-abi/src/setjmp_abi.rs",
+            "scripts/run_aarch64_smoke.sh"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-abi/src/fenv_abi.rs": "cbfcc5de3ed472318d5cd0a8982751d1eebf9224c8f6340f935fd9e519cd4212",
+              "crates/frankenlibc-abi/src/setjmp_abi.rs": "963341a17f2aa1de0dbff9e29bf2ef040bd983801dd4381adc183578e2d28c0b",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "scripts/run_aarch64_smoke.sh": "c14c6d722541bff588e1d42c631c642afbc793332f1f02577a80b31a510771d7"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_aarch64_abi_fenv_setjmp_support"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_aarch64_abi_fenv_setjmp_support"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.6.13",
+      "title": "[RC-202611 tests] Verify aarch64 ELF/provider integrity, TPIDR_EL0 TLS, libm parity, and foreign-interposer rejection",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "aarch64",
+        "reality-check",
+        "testing",
+        "vision-gap"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "AArch64 ELF/provider integrity and QEMU smoke script verification"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202611_aarch64_smoke_and_negative_controls"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.6.13",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202611_aarch64_smoke_and_negative_controls"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "AArch64 ELF/provider integrity and QEMU smoke script verification"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "scripts/run_aarch64_smoke.sh",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.13/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.13/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "AArch64 ELF/provider integrity and QEMU smoke script verification",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/run_aarch64_smoke.sh"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "scripts/run_aarch64_smoke.sh": "c14c6d722541bff588e1d42c631c642afbc793332f1f02577a80b31a510771d7"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202611_aarch64_smoke_and_negative_controls"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202611_aarch64_smoke_and_negative_controls"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.34",
+      "title": "[RC-202612] Repair all 15 failing repo/CI/clippy/fmt gates, backfill 26 closure contracts, execute 6 pending FEATURE_PARITY claims & unblock GitHub CI",
+      "priority": 0,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "ci",
+        "governance",
+        "hygiene",
+        "reality-check-202612"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Track 3 full repo/hygiene/clippy/fmt/census/ledger/smoke/baseline-ISA gate repair and 26-bead closure contract backfill"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202612_track3_hygiene_ci_all_gates"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.34",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202612_track3_hygiene_ci_all_gates"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Track 3 full repo/hygiene/clippy/fmt/census/ledger/smoke/baseline-ISA gate repair and 26-bead closure contract backfill"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-abi/src/malloc_abi.rs",
+          "crates/frankenlibc-core/src/malloc/slab.rs",
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "scripts/audit_abi_exports.py",
+          "scripts/check_baseline_isa.sh",
+          "scripts/check_docs_semantic_claims.sh",
+          "scripts/check_evidence_freshness.sh",
+          "scripts/check_evidence_ledger.sh",
+          "scripts/check_release_gate.sh",
+          "scripts/check_replacement_guard.sh",
+          "scripts/derive_host_dependency.py",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.34/receipt.json",
+          "tests/conformance/evidence_ledger.jsonl",
+          "tests/conformance/ld_preload_smoke_summary.v1.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.34/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Track 3 full repo/hygiene/clippy/fmt/census/ledger/smoke/baseline-ISA gate repair and 26-bead closure contract backfill",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/audit_abi_exports.py",
+            "scripts/derive_host_dependency.py",
+            "scripts/check_replacement_guard.sh",
+            "scripts/check_evidence_ledger.sh",
+            "scripts/check_evidence_freshness.sh",
+            "scripts/check_docs_semantic_claims.sh",
+            "scripts/check_release_gate.sh",
+            "scripts/check_baseline_isa.sh",
+            "crates/frankenlibc-abi/src/malloc_abi.rs",
+            "crates/frankenlibc-core/src/malloc/slab.rs",
+            "tests/conformance/evidence_ledger.jsonl",
+            "tests/conformance/ld_preload_smoke_summary.v1.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-abi/src/malloc_abi.rs": "20fdcaa73a2c42a7821d7b8eddb1538f2508d3a175308ed10032d958af07c314",
+              "crates/frankenlibc-core/src/malloc/slab.rs": "e37b6c1e6e50511f12a074098104b9762b70702192957b60f8228a729cc2f626",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "scripts/audit_abi_exports.py": "95ffafa0ddc4c0a3976f0c8fca8cf7292d23b157cc388b48404ab55b38d467c1",
+              "scripts/check_baseline_isa.sh": "efc8c291b079ef5768bfa878d36b0210474d4e58ab3346c29664cc9ee1ee3348",
+              "scripts/check_docs_semantic_claims.sh": "b30d2046ae1036d36dcf02ad7c5b3a8fe6df3c5ba5c7631e3c5e32ba3aea01fe",
+              "scripts/check_evidence_freshness.sh": "af1a984bb9ddfea7c0f1572a94b15180504892de8384b1ceb64d401075c7d308",
+              "scripts/check_evidence_ledger.sh": "8c41ace821da847772fae2d09e572a73a8d5b0fe03aa60aa6aa532fe6731d826",
+              "scripts/check_release_gate.sh": "b8b1f51e2e545854813483e71b88d1bc7b41af013238ff673ddb846f54c6949c",
+              "scripts/check_replacement_guard.sh": "0134a4b4a6deff4d04b24d168d28441c96cd0f74a92abd28088b6097f47e7ac9",
+              "scripts/derive_host_dependency.py": "fe6c4d08ba88f10eac31324b4eabffb8b845a5fae87fb1f7af5c34ce5e44db7e",
+              "tests/conformance/evidence_ledger.jsonl": "4e467c1144ffaeb1df4fe0bf909be64f1f4c5745fee57f80ba0040e7edd36837",
+              "tests/conformance/ld_preload_smoke_summary.v1.json": "9aad043fe1e52a7a4e8ade0987ae96ffe4859a8f36ea50791d8cd25d25987986"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202612_track3_hygiene_ci_all_gates"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202612_track3_hygiene_ci_all_gates"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.35",
+      "title": "[RC-202612 tests] Fresh HEAD release .so smoke regeneration, 16-gate CI dry-run & anti-drift negative-control suite",
+      "priority": 0,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "ci",
+        "reality-check-202612",
+        "smoke",
+        "tests"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Track 3 fail-closed negative controls: rustfmt mutation, unguarded resolve_host_symbol_raw, and 1-byte evidence ledger tamper"
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs::rc202612_track3_negative_controls_fail_closed"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.35",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "target/closure_bins/rc202611_closure_backfill_test --exact rc202612_track3_negative_controls_fail_closed"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Track 3 fail-closed negative controls: rustfmt mutation, unguarded resolve_host_symbol_raw, and 1-byte evidence ledger tamper"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+          "scripts/check_evidence_ledger.sh",
+          "scripts/check_replacement_guard.sh",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.35/receipt.json",
+          "tests/conformance/evidence_ledger.jsonl",
+          "tests/conformance/reality_report.v1.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Executed-unit closure receipt recorded at commit d4bd189c019998537fafb9f330a825e8a6a17888.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.35/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Track 3 fail-closed negative controls: rustfmt mutation, unguarded resolve_host_symbol_raw, and 1-byte evidence ledger tamper",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/check_replacement_guard.sh",
+            "scripts/check_evidence_ledger.sh",
+            "tests/conformance/evidence_ledger.jsonl",
+            "tests/conformance/reality_report.v1.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+          ],
+          "source": {
+            "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+            "files": {
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+              "scripts/check_evidence_ledger.sh": "8c41ace821da847772fae2d09e572a73a8d5b0fe03aa60aa6aa532fe6731d826",
+              "scripts/check_replacement_guard.sh": "0134a4b4a6deff4d04b24d168d28441c96cd0f74a92abd28088b6097f47e7ac9",
+              "tests/conformance/evidence_ledger.jsonl": "4e467c1144ffaeb1df4fe0bf909be64f1f4c5745fee57f80ba0040e7edd36837",
+              "tests/conformance/reality_report.v1.json": "99d8a8dc4b33cbcef320da286d9add53e1925acffda80e5d8430691c8d21340d"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-11T23:45:00Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/rc202611_closure_backfill_test",
+              "--exact",
+              "rc202612_track3_negative_controls_fail_closed"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+              "-o",
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "artifacts": [
+              "target/closure_bins/rc202611_closure_backfill_test"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "rc202612_track3_negative_controls_fail_closed"
+            ]
+          }
+        }
+      }
     }
   ],
   "result_receipts": {

@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.26",
+  "contract": {
+    "behavior": "Runtime-math causal ablation, multi-regime golden SHA-256 matrix, and perf baseline gate",
+    "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "crates/frankenlibc-harness/tests/runtime_math_causal_ablation_and_golden_matrix_test.rs",
+      "scripts/perf_baseline.json"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+    ],
+    "source": {
+      "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+      "files": {
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+        "crates/frankenlibc-harness/tests/runtime_math_causal_ablation_and_golden_matrix_test.rs": "ca9a1ad7d2e92a6b442a86ba77616ab6b59b13566cb782112a25111ab44f9e73",
+        "scripts/perf_baseline.json": "86e72cfc5f9538ac2e9f28a15376d88107d6c901e27624a7caddcceb63be3352"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": []
+    },
+    "not_before": "2026-12-11T23:45:00Z",
+    "gate": {
+      "command": [
+        "target/closure_bins/rc202611_closure_backfill_test",
+        "--exact",
+        "rc202611_runtime_math_golden_and_signal_gate"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "strip=symbols",
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+        "-o",
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "artifacts": [
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "rc202611_runtime_math_golden_and_signal_gate"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "rustc",
+      "--edition=2024",
+      "--test",
+      "-C",
+      "debuginfo=0",
+      "-C",
+      "strip=symbols",
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+      "-o",
+      "target/closure_bins/rc202611_closure_backfill_test"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:49:47.341146+00:00",
+    "finished_at": "2026-12-11T23:49:47.656705+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "target/closure_bins/rc202611_closure_backfill_test",
+      "--exact",
+      "rc202611_runtime_math_golden_and_signal_gate"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:49:47.659829+00:00",
+    "finished_at": "2026-12-11T23:49:47.663864+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "9bc315d0c196baafb844c77fb8f4f6a2bfc765ef9f196543e351986a34121e1d",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 1
+  },
+  "artifacts": {
+    "target/closure_bins/rc202611_closure_backfill_test": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+  },
+  "artifact_files": {
+    "target/closure_bins/rc202611_closure_backfill_test": "artifact-0"
+  },
+  "source_files": {
+    "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+    "crates/frankenlibc-harness/tests/runtime_math_causal_ablation_and_golden_matrix_test.rs": "ca9a1ad7d2e92a6b442a86ba77616ab6b59b13566cb782112a25111ab44f9e73",
+    "scripts/perf_baseline.json": "86e72cfc5f9538ac2e9f28a15376d88107d6c901e27624a7caddcceb63be3352"
+  },
+  "executable_sha256": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+}

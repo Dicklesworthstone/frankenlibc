@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.1",
+  "contract": {
+    "behavior": "WS-8 standalone E2E fail-closed gate enforces zero host libc/libgcc_s/ld-linux mappings",
+    "acceptance_sha256": "7cb18f68371d3a85c3dbeb2b9245f1de220d9b3e0cdf87e786376e318bff30a4",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "scripts/check_ws8_e2e_standalone_verification.sh",
+      "tests/conformance/ws8_e2e_standalone_verification.v1.json"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+    ],
+    "source": {
+      "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+      "files": {
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+        "scripts/check_ws8_e2e_standalone_verification.sh": "71d8c9ec81f1bbf1edbcfce8334eb788c294d75451968d08b288cb1f5d95293a",
+        "tests/conformance/ws8_e2e_standalone_verification.v1.json": "7e48dc3ad2e7a7cbb5a9cc2b3cc4a3ca6cd829a34bf048de03d80287da2f0531"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": []
+    },
+    "not_before": "2026-12-11T23:45:00Z",
+    "gate": {
+      "command": [
+        "target/closure_bins/rc202611_closure_backfill_test",
+        "--exact",
+        "rc202611_ws8_standalone_e2e_fail_closed"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "strip=symbols",
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+        "-o",
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "artifacts": [
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "rc202611_ws8_standalone_e2e_fail_closed"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "rustc",
+      "--edition=2024",
+      "--test",
+      "-C",
+      "debuginfo=0",
+      "-C",
+      "strip=symbols",
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+      "-o",
+      "target/closure_bins/rc202611_closure_backfill_test"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:49:16.642457+00:00",
+    "finished_at": "2026-12-11T23:49:16.957482+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "target/closure_bins/rc202611_closure_backfill_test",
+      "--exact",
+      "rc202611_ws8_standalone_e2e_fail_closed"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:49:16.961391+00:00",
+    "finished_at": "2026-12-11T23:49:16.977972+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "20aff63d82a42e1e66e90ee50d1c3e9e663e0217b5d1a4f9c34659bbe85b1819",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 1
+  },
+  "artifacts": {
+    "target/closure_bins/rc202611_closure_backfill_test": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+  },
+  "artifact_files": {
+    "target/closure_bins/rc202611_closure_backfill_test": "artifact-0"
+  },
+  "source_files": {
+    "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+    "scripts/check_ws8_e2e_standalone_verification.sh": "71d8c9ec81f1bbf1edbcfce8334eb788c294d75451968d08b288cb1f5d95293a",
+    "tests/conformance/ws8_e2e_standalone_verification.v1.json": "7e48dc3ad2e7a7cbb5a9cc2b3cc4a3ca6cd829a34bf048de03d80287da2f0531"
+  },
+  "executable_sha256": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+}

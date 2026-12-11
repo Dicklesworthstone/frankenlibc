@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.6.8",
+  "contract": {
+    "behavior": "Unified 2 MiB superblock / 32 KiB demand granule / FixedMagazine allocator wiring with RLIMIT_AS fallback",
+    "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "crates/frankenlibc-core/src/malloc/slab.rs",
+      "crates/frankenlibc-abi/src/malloc_abi.rs"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+    ],
+    "source": {
+      "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+      "files": {
+        "crates/frankenlibc-abi/src/malloc_abi.rs": "20fdcaa73a2c42a7821d7b8eddb1538f2508d3a175308ed10032d958af07c314",
+        "crates/frankenlibc-core/src/malloc/slab.rs": "e37b6c1e6e50511f12a074098104b9762b70702192957b60f8228a729cc2f626",
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": []
+    },
+    "not_before": "2026-12-11T23:45:00Z",
+    "gate": {
+      "command": [
+        "target/closure_bins/rc202611_closure_backfill_test",
+        "--exact",
+        "rc202611_unified_slab_magazine_allocator_wiring"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "strip=symbols",
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+        "-o",
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "artifacts": [
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "rc202611_unified_slab_magazine_allocator_wiring"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "rustc",
+      "--edition=2024",
+      "--test",
+      "-C",
+      "debuginfo=0",
+      "-C",
+      "strip=symbols",
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+      "-o",
+      "target/closure_bins/rc202611_closure_backfill_test"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:52:20.116549+00:00",
+    "finished_at": "2026-12-11T23:52:20.381369+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "target/closure_bins/rc202611_closure_backfill_test",
+      "--exact",
+      "rc202611_unified_slab_magazine_allocator_wiring"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:52:20.383071+00:00",
+    "finished_at": "2026-12-11T23:52:20.391510+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "f864021187a84dc9e267b44b22f5bb44469a0ff857d065beb31346396b05b8d4",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 1
+  },
+  "artifacts": {
+    "target/closure_bins/rc202611_closure_backfill_test": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+  },
+  "artifact_files": {
+    "target/closure_bins/rc202611_closure_backfill_test": "artifact-0"
+  },
+  "source_files": {
+    "crates/frankenlibc-abi/src/malloc_abi.rs": "20fdcaa73a2c42a7821d7b8eddb1538f2508d3a175308ed10032d958af07c314",
+    "crates/frankenlibc-core/src/malloc/slab.rs": "e37b6c1e6e50511f12a074098104b9762b70702192957b60f8228a729cc2f626",
+    "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e"
+  },
+  "executable_sha256": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+}

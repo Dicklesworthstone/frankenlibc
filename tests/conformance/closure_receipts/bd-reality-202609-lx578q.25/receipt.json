@@ -1,0 +1,118 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.25",
+  "contract": {
+    "behavior": "Runtime-math causal ablation, perf baseline verification, and async-signal hardened clamping",
+    "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "scripts/check_perf_baseline.sh",
+      "crates/frankenlibc-membrane/src/ptr_validator.rs",
+      "crates/frankenlibc-membrane/src/runtime_math/mod.rs",
+      "tests/integration/fixture_signal_hardened_clamp.c"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+    ],
+    "source": {
+      "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+      "files": {
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+        "crates/frankenlibc-membrane/src/ptr_validator.rs": "5c38d4badb04b01035becac54dbee56e6036a5e129d0978d1756350a3d2c1697",
+        "crates/frankenlibc-membrane/src/runtime_math/mod.rs": "227a810a45975494821f800b6bd585db15147523f665a00522dd8e1250e6ceca",
+        "scripts/check_perf_baseline.sh": "180de4754b496716f641ec5564ce8072a95391c4848046fc58ef23f58c688c42",
+        "tests/integration/fixture_signal_hardened_clamp.c": "e8874b87cb2291439a7fc613c830870348b7dae25acc2b785bd64003d8534dbf"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": []
+    },
+    "not_before": "2026-12-11T23:45:00Z",
+    "gate": {
+      "command": [
+        "target/closure_bins/rc202611_closure_backfill_test",
+        "--exact",
+        "rc202611_runtime_math_ablation_and_signal_clamp"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "strip=symbols",
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+        "-o",
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "artifacts": [
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "rc202611_runtime_math_ablation_and_signal_clamp"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "rustc",
+      "--edition=2024",
+      "--test",
+      "-C",
+      "debuginfo=0",
+      "-C",
+      "strip=symbols",
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+      "-o",
+      "target/closure_bins/rc202611_closure_backfill_test"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:49:46.400243+00:00",
+    "finished_at": "2026-12-11T23:49:46.665208+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "target/closure_bins/rc202611_closure_backfill_test",
+      "--exact",
+      "rc202611_runtime_math_ablation_and_signal_clamp"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:49:46.668306+00:00",
+    "finished_at": "2026-12-11T23:49:46.983641+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "bfaee3a9f2f773d77c1f88abba7eae5989ef678679e2624dac5948b75605b15c",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 1
+  },
+  "artifacts": {
+    "target/closure_bins/rc202611_closure_backfill_test": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+  },
+  "artifact_files": {
+    "target/closure_bins/rc202611_closure_backfill_test": "artifact-0"
+  },
+  "source_files": {
+    "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+    "crates/frankenlibc-membrane/src/ptr_validator.rs": "5c38d4badb04b01035becac54dbee56e6036a5e129d0978d1756350a3d2c1697",
+    "crates/frankenlibc-membrane/src/runtime_math/mod.rs": "227a810a45975494821f800b6bd585db15147523f665a00522dd8e1250e6ceca",
+    "scripts/check_perf_baseline.sh": "180de4754b496716f641ec5564ce8072a95391c4848046fc58ef23f58c688c42",
+    "tests/integration/fixture_signal_hardened_clamp.c": "e8874b87cb2291439a7fc613c830870348b7dae25acc2b785bd64003d8534dbf"
+  },
+  "executable_sha256": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+}

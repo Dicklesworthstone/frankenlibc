@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.29",
+  "contract": {
+    "behavior": "Semantic contract drift and symbol-join verification against live export surface",
+    "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "scripts/check_semantic_contract_drift.sh",
+      "scripts/check_semantic_contract_symbol_join.sh",
+      "tests/conformance/semantic_contract_inventory.v1.json"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+    ],
+    "source": {
+      "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+      "files": {
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+        "scripts/check_semantic_contract_drift.sh": "3e788c59f19a71fe31e8ef7a1405db124ae22105de9e70ada7089ebfafab13a0",
+        "scripts/check_semantic_contract_symbol_join.sh": "889db9521b4f937cd75a1b7f8a1da4ab60463c4befdf0810114347b136fba62e",
+        "tests/conformance/semantic_contract_inventory.v1.json": "d7b28c355b7c17982a6f172f594f596fe7dcabd1a51220c436e98cef1b11fc44"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": []
+    },
+    "not_before": "2026-12-11T23:45:00Z",
+    "gate": {
+      "command": [
+        "target/closure_bins/rc202611_closure_backfill_test",
+        "--exact",
+        "rc202611_semantic_contract_promotion_and_census"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "strip=symbols",
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+        "-o",
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "artifacts": [
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "rc202611_semantic_contract_promotion_and_census"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "rustc",
+      "--edition=2024",
+      "--test",
+      "-C",
+      "debuginfo=0",
+      "-C",
+      "strip=symbols",
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+      "-o",
+      "target/closure_bins/rc202611_closure_backfill_test"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:49:51.596292+00:00",
+    "finished_at": "2026-12-11T23:49:51.861101+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "target/closure_bins/rc202611_closure_backfill_test",
+      "--exact",
+      "rc202611_semantic_contract_promotion_and_census"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:49:51.865236+00:00",
+    "finished_at": "2026-12-11T23:50:29.134840+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "4f4a19477e70467ac0b6f6628451d358428773c8fd816d636bb6aee99fd5ec86",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 1
+  },
+  "artifacts": {
+    "target/closure_bins/rc202611_closure_backfill_test": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+  },
+  "artifact_files": {
+    "target/closure_bins/rc202611_closure_backfill_test": "artifact-0"
+  },
+  "source_files": {
+    "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+    "scripts/check_semantic_contract_drift.sh": "3e788c59f19a71fe31e8ef7a1405db124ae22105de9e70ada7089ebfafab13a0",
+    "scripts/check_semantic_contract_symbol_join.sh": "889db9521b4f937cd75a1b7f8a1da4ab60463c4befdf0810114347b136fba62e",
+    "tests/conformance/semantic_contract_inventory.v1.json": "d7b28c355b7c17982a6f172f594f596fe7dcabd1a51220c436e98cef1b11fc44"
+  },
+  "executable_sha256": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+}

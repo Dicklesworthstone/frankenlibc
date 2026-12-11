@@ -1,0 +1,118 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.19",
+  "contract": {
+    "behavior": "Repo formatting, replacement levels, perf budget, stub/TODO census, and pipeline exit-status gates pass cleanly",
+    "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "scripts/check_replacement_levels.sh",
+      "scripts/check_perf_budget.sh",
+      "scripts/check_stub_todo_debt_census.sh",
+      "scripts/check_pipeline_exit_status.sh"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+    ],
+    "source": {
+      "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+      "files": {
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+        "scripts/check_perf_budget.sh": "83c12bafe0f3b9efaed29b17a2d177136b15ee5e0ea7c7139952e9e99aaeec50",
+        "scripts/check_pipeline_exit_status.sh": "947c9786a914df152ec1756f87ff751611b192d56729f87a28611447e5c09c32",
+        "scripts/check_replacement_levels.sh": "d8a7ac012b4f0a61229c073e136627d7334c7cd5b68dedd839f967f9d204df3e",
+        "scripts/check_stub_todo_debt_census.sh": "cb8b0f5cb806aa00845afb6c15cdf186604b88a55602aefebd1d03d989da5e54"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": []
+    },
+    "not_before": "2026-12-11T23:45:00Z",
+    "gate": {
+      "command": [
+        "target/closure_bins/rc202611_closure_backfill_test",
+        "--exact",
+        "rc202611_repo_hygiene_and_drift_gates"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "strip=symbols",
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+        "-o",
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "artifacts": [
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "rc202611_repo_hygiene_and_drift_gates"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "rustc",
+      "--edition=2024",
+      "--test",
+      "-C",
+      "debuginfo=0",
+      "-C",
+      "strip=symbols",
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+      "-o",
+      "target/closure_bins/rc202611_closure_backfill_test"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:49:18.564823+00:00",
+    "finished_at": "2026-12-11T23:49:18.881148+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "target/closure_bins/rc202611_closure_backfill_test",
+      "--exact",
+      "rc202611_repo_hygiene_and_drift_gates"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:49:18.882807+00:00",
+    "finished_at": "2026-12-11T23:49:40.961695+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "67667a9c50425683c9968c475a0397b62b476a249a4c986f6ed03d8fa924d2b9",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 1
+  },
+  "artifacts": {
+    "target/closure_bins/rc202611_closure_backfill_test": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+  },
+  "artifact_files": {
+    "target/closure_bins/rc202611_closure_backfill_test": "artifact-0"
+  },
+  "source_files": {
+    "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+    "scripts/check_perf_budget.sh": "83c12bafe0f3b9efaed29b17a2d177136b15ee5e0ea7c7139952e9e99aaeec50",
+    "scripts/check_pipeline_exit_status.sh": "947c9786a914df152ec1756f87ff751611b192d56729f87a28611447e5c09c32",
+    "scripts/check_replacement_levels.sh": "d8a7ac012b4f0a61229c073e136627d7334c7cd5b68dedd839f967f9d204df3e",
+    "scripts/check_stub_todo_debt_census.sh": "cb8b0f5cb806aa00845afb6c15cdf186604b88a55602aefebd1d03d989da5e54"
+  },
+  "executable_sha256": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+}

@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.34",
+  "contract": {
+    "behavior": "Track 3 full repo/hygiene/clippy/fmt/census/ledger/smoke/baseline-ISA gate repair and 26-bead closure contract backfill",
+    "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "scripts/audit_abi_exports.py",
+      "scripts/derive_host_dependency.py",
+      "scripts/check_replacement_guard.sh",
+      "scripts/check_evidence_ledger.sh",
+      "scripts/check_evidence_freshness.sh",
+      "scripts/check_docs_semantic_claims.sh",
+      "scripts/check_release_gate.sh",
+      "scripts/check_baseline_isa.sh",
+      "crates/frankenlibc-abi/src/malloc_abi.rs",
+      "crates/frankenlibc-core/src/malloc/slab.rs",
+      "tests/conformance/evidence_ledger.jsonl",
+      "tests/conformance/ld_preload_smoke_summary.v1.json"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+    ],
+    "source": {
+      "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+      "files": {
+        "crates/frankenlibc-abi/src/malloc_abi.rs": "20fdcaa73a2c42a7821d7b8eddb1538f2508d3a175308ed10032d958af07c314",
+        "crates/frankenlibc-core/src/malloc/slab.rs": "e37b6c1e6e50511f12a074098104b9762b70702192957b60f8228a729cc2f626",
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+        "scripts/audit_abi_exports.py": "95ffafa0ddc4c0a3976f0c8fca8cf7292d23b157cc388b48404ab55b38d467c1",
+        "scripts/check_baseline_isa.sh": "efc8c291b079ef5768bfa878d36b0210474d4e58ab3346c29664cc9ee1ee3348",
+        "scripts/check_docs_semantic_claims.sh": "b30d2046ae1036d36dcf02ad7c5b3a8fe6df3c5ba5c7631e3c5e32ba3aea01fe",
+        "scripts/check_evidence_freshness.sh": "af1a984bb9ddfea7c0f1572a94b15180504892de8384b1ceb64d401075c7d308",
+        "scripts/check_evidence_ledger.sh": "8c41ace821da847772fae2d09e572a73a8d5b0fe03aa60aa6aa532fe6731d826",
+        "scripts/check_release_gate.sh": "b8b1f51e2e545854813483e71b88d1bc7b41af013238ff673ddb846f54c6949c",
+        "scripts/check_replacement_guard.sh": "0134a4b4a6deff4d04b24d168d28441c96cd0f74a92abd28088b6097f47e7ac9",
+        "scripts/derive_host_dependency.py": "fe6c4d08ba88f10eac31324b4eabffb8b845a5fae87fb1f7af5c34ce5e44db7e",
+        "tests/conformance/evidence_ledger.jsonl": "4e467c1144ffaeb1df4fe0bf909be64f1f4c5745fee57f80ba0040e7edd36837",
+        "tests/conformance/ld_preload_smoke_summary.v1.json": "9aad043fe1e52a7a4e8ade0987ae96ffe4859a8f36ea50791d8cd25d25987986"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": []
+    },
+    "not_before": "2026-12-11T23:45:00Z",
+    "gate": {
+      "command": [
+        "target/closure_bins/rc202611_closure_backfill_test",
+        "--exact",
+        "rc202612_track3_hygiene_ci_all_gates"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "strip=symbols",
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+        "-o",
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "artifacts": [
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "rc202612_track3_hygiene_ci_all_gates"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "rustc",
+      "--edition=2024",
+      "--test",
+      "-C",
+      "debuginfo=0",
+      "-C",
+      "strip=symbols",
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+      "-o",
+      "target/closure_bins/rc202611_closure_backfill_test"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:51:12.268043+00:00",
+    "finished_at": "2026-12-11T23:51:12.583088+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "target/closure_bins/rc202611_closure_backfill_test",
+      "--exact",
+      "rc202612_track3_hygiene_ci_all_gates"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:51:12.584948+00:00",
+    "finished_at": "2026-12-11T23:52:17.370736+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "617f2996cdd42ae3adbc75bf9db84f6126ab0667ee732c9a1f8cc07c67247d0c",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 1
+  },
+  "artifacts": {
+    "target/closure_bins/rc202611_closure_backfill_test": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+  },
+  "artifact_files": {
+    "target/closure_bins/rc202611_closure_backfill_test": "artifact-0"
+  },
+  "source_files": {
+    "crates/frankenlibc-abi/src/malloc_abi.rs": "20fdcaa73a2c42a7821d7b8eddb1538f2508d3a175308ed10032d958af07c314",
+    "crates/frankenlibc-core/src/malloc/slab.rs": "e37b6c1e6e50511f12a074098104b9762b70702192957b60f8228a729cc2f626",
+    "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+    "scripts/audit_abi_exports.py": "95ffafa0ddc4c0a3976f0c8fca8cf7292d23b157cc388b48404ab55b38d467c1",
+    "scripts/check_baseline_isa.sh": "efc8c291b079ef5768bfa878d36b0210474d4e58ab3346c29664cc9ee1ee3348",
+    "scripts/check_docs_semantic_claims.sh": "b30d2046ae1036d36dcf02ad7c5b3a8fe6df3c5ba5c7631e3c5e32ba3aea01fe",
+    "scripts/check_evidence_freshness.sh": "af1a984bb9ddfea7c0f1572a94b15180504892de8384b1ceb64d401075c7d308",
+    "scripts/check_evidence_ledger.sh": "8c41ace821da847772fae2d09e572a73a8d5b0fe03aa60aa6aa532fe6731d826",
+    "scripts/check_release_gate.sh": "b8b1f51e2e545854813483e71b88d1bc7b41af013238ff673ddb846f54c6949c",
+    "scripts/check_replacement_guard.sh": "0134a4b4a6deff4d04b24d168d28441c96cd0f74a92abd28088b6097f47e7ac9",
+    "scripts/derive_host_dependency.py": "fe6c4d08ba88f10eac31324b4eabffb8b845a5fae87fb1f7af5c34ce5e44db7e",
+    "tests/conformance/evidence_ledger.jsonl": "4e467c1144ffaeb1df4fe0bf909be64f1f4c5745fee57f80ba0040e7edd36837",
+    "tests/conformance/ld_preload_smoke_summary.v1.json": "9aad043fe1e52a7a4e8ade0987ae96ffe4859a8f36ea50791d8cd25d25987986"
+  },
+  "executable_sha256": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+}

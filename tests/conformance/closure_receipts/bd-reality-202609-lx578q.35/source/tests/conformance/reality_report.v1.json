@@ -1,0 +1,14 @@
+{
+  "schema_version": "v1",
+  "generated_at_utc": "2026-12-11T23:38:30Z",
+  "source_commit": "4dc2b366b2a59e873dd8c136c01a7d53a7e5b327",
+  "total_exported": 4744,
+  "counts": {
+    "implemented": 4071,
+    "raw_syscall": 409,
+    "wraps_host_libc": 264,
+    "glibc_call_through": 0,
+    "stub": 0
+  },
+  "stubs": []
+}

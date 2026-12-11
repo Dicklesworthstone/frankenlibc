@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.30",
+  "contract": {
+    "behavior": "Host dependency derivation (0 understated) and support semantic overlay schema gate",
+    "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "scripts/derive_host_dependency.py",
+      "scripts/check_support_semantic_overlay_schema.sh",
+      "support_matrix.json"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+    ],
+    "source": {
+      "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+      "files": {
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+        "scripts/check_support_semantic_overlay_schema.sh": "708d89ff3454ccab86b7e5af862b0f4a2407dbdd0fdab58b5648d026c1e71d01",
+        "scripts/derive_host_dependency.py": "fe6c4d08ba88f10eac31324b4eabffb8b845a5fae87fb1f7af5c34ce5e44db7e",
+        "support_matrix.json": "655e7a325203fc152504b67a26bea3bffb04f5fa895f213a1a3f9a37c072728e"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": []
+    },
+    "not_before": "2026-12-11T23:45:00Z",
+    "gate": {
+      "command": [
+        "target/closure_bins/rc202611_closure_backfill_test",
+        "--exact",
+        "rc202611_host_dependency_and_promotion_gate"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "strip=symbols",
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+        "-o",
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "artifacts": [
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "rc202611_host_dependency_and_promotion_gate"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "rustc",
+      "--edition=2024",
+      "--test",
+      "-C",
+      "debuginfo=0",
+      "-C",
+      "strip=symbols",
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+      "-o",
+      "target/closure_bins/rc202611_closure_backfill_test"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:50:29.464225+00:00",
+    "finished_at": "2026-12-11T23:50:29.779440+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "target/closure_bins/rc202611_closure_backfill_test",
+      "--exact",
+      "rc202611_host_dependency_and_promotion_gate"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:50:29.781265+00:00",
+    "finished_at": "2026-12-11T23:50:32.001984+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "c9c8520144c9fa7b0f24d64a682480e23f6b5916626f2538a701b2ff6a709114",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 1
+  },
+  "artifacts": {
+    "target/closure_bins/rc202611_closure_backfill_test": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+  },
+  "artifact_files": {
+    "target/closure_bins/rc202611_closure_backfill_test": "artifact-0"
+  },
+  "source_files": {
+    "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+    "scripts/check_support_semantic_overlay_schema.sh": "708d89ff3454ccab86b7e5af862b0f4a2407dbdd0fdab58b5648d026c1e71d01",
+    "scripts/derive_host_dependency.py": "fe6c4d08ba88f10eac31324b4eabffb8b845a5fae87fb1f7af5c34ce5e44db7e",
+    "support_matrix.json": "655e7a325203fc152504b67a26bea3bffb04f5fa895f213a1a3f9a37c072728e"
+  },
+  "executable_sha256": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+}

@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.6.12",
+  "contract": {
+    "behavior": "AArch64 FPCR/FPSR fenv, setjmp/longjmp, and smoke runner support",
+    "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "crates/frankenlibc-abi/src/fenv_abi.rs",
+      "crates/frankenlibc-abi/src/setjmp_abi.rs",
+      "scripts/run_aarch64_smoke.sh"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs"
+    ],
+    "source": {
+      "commit": "d4bd189c019998537fafb9f330a825e8a6a17888",
+      "files": {
+        "crates/frankenlibc-abi/src/fenv_abi.rs": "cbfcc5de3ed472318d5cd0a8982751d1eebf9224c8f6340f935fd9e519cd4212",
+        "crates/frankenlibc-abi/src/setjmp_abi.rs": "963341a17f2aa1de0dbff9e29bf2ef040bd983801dd4381adc183578e2d28c0b",
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+        "scripts/run_aarch64_smoke.sh": "c14c6d722541bff588e1d42c631c642afbc793332f1f02577a80b31a510771d7"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": []
+    },
+    "not_before": "2026-12-11T23:45:00Z",
+    "gate": {
+      "command": [
+        "target/closure_bins/rc202611_closure_backfill_test",
+        "--exact",
+        "rc202611_aarch64_abi_fenv_setjmp_support"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "strip=symbols",
+        "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+        "-o",
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "artifacts": [
+        "target/closure_bins/rc202611_closure_backfill_test"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "rc202611_aarch64_abi_fenv_setjmp_support"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "rustc",
+      "--edition=2024",
+      "--test",
+      "-C",
+      "debuginfo=0",
+      "-C",
+      "strip=symbols",
+      "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
+      "-o",
+      "target/closure_bins/rc202611_closure_backfill_test"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:52:24.692828+00:00",
+    "finished_at": "2026-12-11T23:52:25.007493+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "target/closure_bins/rc202611_closure_backfill_test",
+      "--exact",
+      "rc202611_aarch64_abi_fenv_setjmp_support"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T23:52:25.011402+00:00",
+    "finished_at": "2026-12-11T23:52:25.019869+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "75d2d9e085745fa79865ffa3466c0a8269df2579415de609991f399bfcd59991",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 1
+  },
+  "artifacts": {
+    "target/closure_bins/rc202611_closure_backfill_test": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+  },
+  "artifact_files": {
+    "target/closure_bins/rc202611_closure_backfill_test": "artifact-0"
+  },
+  "source_files": {
+    "crates/frankenlibc-abi/src/fenv_abi.rs": "cbfcc5de3ed472318d5cd0a8982751d1eebf9224c8f6340f935fd9e519cd4212",
+    "crates/frankenlibc-abi/src/setjmp_abi.rs": "963341a17f2aa1de0dbff9e29bf2ef040bd983801dd4381adc183578e2d28c0b",
+    "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs": "58f0dc80e7b310ef44289764f61db81e4806cd115279dfb511e43febca863f4e",
+    "scripts/run_aarch64_smoke.sh": "c14c6d722541bff588e1d42c631c642afbc793332f1f02577a80b31a510771d7"
+  },
+  "executable_sha256": "61a06efea36e2bea93a353aa00f4c763eb1758937d7d6e1bd53690a50e54516f"
+}
