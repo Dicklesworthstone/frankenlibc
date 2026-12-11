@@ -5805,9 +5805,12 @@ fn arena_sb_alloc_from_larger_active_class(
     size: usize,
     eff_align: usize,
 ) -> Option<*mut u8> {
-    let class_count = ARENA_SB_CLASS_ACTIVE.len();
-    for higher_idx in (min_class_index + 1)..class_count {
-        let active = ARENA_SB_CLASS_ACTIVE[higher_idx].load(Ordering::Acquire);
+    for (higher_idx, active_slot) in ARENA_SB_CLASS_ACTIVE
+        .iter()
+        .enumerate()
+        .skip(min_class_index + 1)
+    {
+        let active = active_slot.load(Ordering::Acquire);
         if active == 0 {
             continue;
         }
