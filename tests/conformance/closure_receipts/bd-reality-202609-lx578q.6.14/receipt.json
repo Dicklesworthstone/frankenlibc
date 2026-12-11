@@ -1,0 +1,165 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.6.14",
+  "contract": {
+    "behavior": "Zero-TLS TP-TID cache and direct slot-accelerated owned validation cache closing the owned-tls-cache hardened cliff (sort100k 2.141x, python3 2.043x, memcmp63 27.392 ns, 0 added TLS relocs)",
+    "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "crates/frankenlibc-core/src/pthread/tls.rs",
+      "crates/frankenlibc-membrane/src/util.rs",
+      "crates/frankenlibc-membrane/src/tls_cache.rs",
+      "crates/frankenlibc-abi/src/owned_tls_cache.rs",
+      "crates/frankenlibc-abi/src/malloc_abi.rs",
+      "crates/frankenlibc-abi/src/string_abi.rs",
+      "scripts/check_membrane_access.py"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-core/tests/native_membrane_tls_test.rs"
+    ],
+    "source": {
+      "commit": "053ea47fa02897c2bb710e3a6384fc3577324bfc",
+      "files": {
+        ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+        "Cargo.lock": "7947ccb5ad11051788711c52e5c09ea2974fceba37a56e666639992ecd59147c",
+        "Cargo.toml": "5861866376c710a7fedbd6bf2dbac45434890f968eaa91e2a7e704d88b78dc6b",
+        "crates/frankenlibc-abi/src/malloc_abi.rs": "c7cb9e90d5d6fdd309a098951906d5f4a7a4abed2b4a80bce4f3385ba4d0d93e",
+        "crates/frankenlibc-abi/src/owned_tls_cache.rs": "d3d3a2ce82290bbe968e8527c2ab0e1830f564fbe3a49972bac71e0e57bda560",
+        "crates/frankenlibc-abi/src/string_abi.rs": "4b9cc50fd5eb89b2b88663a2a82101106502b2cdfc9e29ae22da6e7862b969f2",
+        "crates/frankenlibc-core/src/pthread/tls.rs": "af5053b1ce98303bf1386e43ff17a223b30075b61d5008476d1df5fd1771701d",
+        "crates/frankenlibc-core/tests/native_membrane_tls_test.rs": "fb5f70f9bf258f314c14f768556ec84fb07871bb2bd97246808cb8ccb4240f30",
+        "crates/frankenlibc-membrane/src/tls_cache.rs": "6af5763bdfbaa4343ae51839ac116ae4c651af036370832309fceb6495421b8b",
+        "crates/frankenlibc-membrane/src/util.rs": "54a4ef26d4b20cdc2894d9ff5fca3be8619434c75c6e50ba1cab86feab4d2ce7",
+        "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf",
+        "scripts/check_membrane_access.py": "944e99775cd69acb44ed04dedd3e84849abbe7855134c42f3a25a78f168db282"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "hardened",
+      "profile": "test",
+      "features": [
+        "default",
+        "owned-tls-cache"
+      ]
+    },
+    "not_before": "2026-12-10T21:03:08.097512898Z",
+    "gate": {
+      "command": [
+        "/data/projects/frankenlibc/.rch-target-vmi1227854-pool-7e23f4942647cb5e8b369aed8e074144/debug/build/frankenlibc-core/12f02db882dcc62d/out/native_membrane_tls_test-12f02db882dcc62d",
+        "--test-threads=1"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "hardened"
+      },
+      "build_command": [
+        "cargo",
+        "test",
+        "-Zchecksum-freshness",
+        "--locked",
+        "--config",
+        "build.fingerprint=\"content\"",
+        "--config",
+        "profile.test.debug=0",
+        "--config",
+        "profile.test.strip=\"symbols\"",
+        "--config",
+        "profile.bench.debug=0",
+        "--config",
+        "profile.bench.strip=\"symbols\"",
+        "--target-dir",
+        "/data/projects/frankenlibc/.rch-target-vmi1227854-pool-7e23f4942647cb5e8b369aed8e074144",
+        "-p",
+        "frankenlibc-core",
+        "--features",
+        "owned-tls-cache",
+        "--test",
+        "native_membrane_tls_test",
+        "--no-run",
+        "--message-format=json"
+      ],
+      "artifacts": [
+        "/data/projects/frankenlibc/.rch-target-vmi1227854-pool-7e23f4942647cb5e8b369aed8e074144/debug/build/frankenlibc-core/12f02db882dcc62d/out/native_membrane_tls_test-12f02db882dcc62d"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "native_clone_keeps_membrane_state_thread_owned",
+        "owned_tls_cache_slot_and_tp_tid_cache_invariants"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "cargo",
+      "test",
+      "-Zchecksum-freshness",
+      "--locked",
+      "--config",
+      "build.fingerprint=\"content\"",
+      "--config",
+      "profile.test.debug=0",
+      "--config",
+      "profile.test.strip=\"symbols\"",
+      "--config",
+      "profile.bench.debug=0",
+      "--config",
+      "profile.bench.strip=\"symbols\"",
+      "--target-dir",
+      "/data/projects/frankenlibc/.rch-target-vmi1227854-pool-7e23f4942647cb5e8b369aed8e074144",
+      "-p",
+      "frankenlibc-core",
+      "--features",
+      "owned-tls-cache",
+      "--test",
+      "native_membrane_tls_test",
+      "--no-run",
+      "--message-format=json"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T22:20:58.580193+00:00",
+    "finished_at": "2026-12-11T22:21:29.394714+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "01757599ba0191821f3c19f15e2ae744fbd5fe69c22e46ec637ce0266828c8a1",
+    "stderr_sha256": "0999d9fd23532a7bd791abfab4bf96a48488389f7123211d5b87a17af1dd2216",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "/data/projects/frankenlibc/.rch-target-vmi1227854-pool-7e23f4942647cb5e8b369aed8e074144/debug/build/frankenlibc-core/12f02db882dcc62d/out/native_membrane_tls_test-12f02db882dcc62d",
+      "--test-threads=1"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-11T22:21:29.399287+00:00",
+    "finished_at": "2026-12-11T22:21:29.432532+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "a90145c428085175164957c45cd63b4765e999629087cdb92687a644f473d33d",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 2
+  },
+  "artifacts": {
+    "/data/projects/frankenlibc/.rch-target-vmi1227854-pool-7e23f4942647cb5e8b369aed8e074144/debug/build/frankenlibc-core/12f02db882dcc62d/out/native_membrane_tls_test-12f02db882dcc62d": "aa0af439f7d7e42565bac9053b8b34090541256bbebe505e2b1b099b3fffcf2b"
+  },
+  "artifact_files": {
+    "/data/projects/frankenlibc/.rch-target-vmi1227854-pool-7e23f4942647cb5e8b369aed8e074144/debug/build/frankenlibc-core/12f02db882dcc62d/out/native_membrane_tls_test-12f02db882dcc62d": "artifact-0"
+  },
+  "source_files": {
+    ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+    "Cargo.lock": "7947ccb5ad11051788711c52e5c09ea2974fceba37a56e666639992ecd59147c",
+    "Cargo.toml": "5861866376c710a7fedbd6bf2dbac45434890f968eaa91e2a7e704d88b78dc6b",
+    "crates/frankenlibc-abi/src/malloc_abi.rs": "c7cb9e90d5d6fdd309a098951906d5f4a7a4abed2b4a80bce4f3385ba4d0d93e",
+    "crates/frankenlibc-abi/src/owned_tls_cache.rs": "d3d3a2ce82290bbe968e8527c2ab0e1830f564fbe3a49972bac71e0e57bda560",
+    "crates/frankenlibc-abi/src/string_abi.rs": "4b9cc50fd5eb89b2b88663a2a82101106502b2cdfc9e29ae22da6e7862b969f2",
+    "crates/frankenlibc-core/src/pthread/tls.rs": "af5053b1ce98303bf1386e43ff17a223b30075b61d5008476d1df5fd1771701d",
+    "crates/frankenlibc-core/tests/native_membrane_tls_test.rs": "fb5f70f9bf258f314c14f768556ec84fb07871bb2bd97246808cb8ccb4240f30",
+    "crates/frankenlibc-membrane/src/tls_cache.rs": "6af5763bdfbaa4343ae51839ac116ae4c651af036370832309fceb6495421b8b",
+    "crates/frankenlibc-membrane/src/util.rs": "54a4ef26d4b20cdc2894d9ff5fca3be8619434c75c6e50ba1cab86feab4d2ce7",
+    "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf",
+    "scripts/check_membrane_access.py": "944e99775cd69acb44ed04dedd3e84849abbe7855134c42f3a25a78f168db282"
+  },
+  "executable_sha256": "aa0af439f7d7e42565bac9053b8b34090541256bbebe505e2b1b099b3fffcf2b"
+}

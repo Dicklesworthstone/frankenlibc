@@ -1,0 +1,1238 @@
+{
+  "schema_version": "v1",
+  "seed": 15086678205243199782,
+  "steps_per_regime": 512,
+  "total_submodules": 70,
+  "causal_decision_driver_count": 14,
+  "advisory_telemetry_count": 56,
+  "regimes": [
+    {
+      "regime_id": "benign_steady_state",
+      "mode": "strict",
+      "full_70": {
+        "steps": 512,
+        "allow_count": 7,
+        "full_validate_count": 505,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 7,
+        "full_profile_count": 505,
+        "mean_risk_ppm": 235348,
+        "max_risk_ppm": 353138,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 7,
+        "deescalation_observed": false,
+        "decisions_recorded": 512
+      },
+      "core_causal_only": {
+        "steps": 512,
+        "allow_count": 491,
+        "full_validate_count": 21,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 491,
+        "full_profile_count": 21,
+        "mean_risk_ppm": 24990,
+        "max_risk_ppm": 59922,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 7,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "no_adverse_feedback": {
+        "steps": 512,
+        "allow_count": 7,
+        "full_validate_count": 505,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 7,
+        "full_profile_count": 505,
+        "mean_risk_ppm": 235348,
+        "max_risk_ppm": 353138,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 7,
+        "deescalation_observed": false,
+        "decisions_recorded": 512
+      },
+      "routing_off": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "advisory_action_delta": 484,
+      "advisory_max_risk_delta_ppm": 293216,
+      "causal_feedback_action_delta": 0,
+      "causal_feedback_max_risk_delta_ppm": 0,
+      "routing_off_decision_delta": 512
+    },
+    {
+      "regime_id": "benign_steady_state",
+      "mode": "hardened",
+      "full_70": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 128,
+        "repair_count": 384,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 242438,
+        "max_risk_ppm": 403745,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 512
+      },
+      "core_causal_only": {
+        "steps": 512,
+        "allow_count": 491,
+        "full_validate_count": 21,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 491,
+        "full_profile_count": 21,
+        "mean_risk_ppm": 24990,
+        "max_risk_ppm": 59922,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 7,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "no_adverse_feedback": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 128,
+        "repair_count": 384,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 242438,
+        "max_risk_ppm": 403745,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 512
+      },
+      "routing_off": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "advisory_action_delta": 491,
+      "advisory_max_risk_delta_ppm": 343823,
+      "causal_feedback_action_delta": 0,
+      "causal_feedback_max_risk_delta_ppm": 0,
+      "routing_off_decision_delta": 512
+    },
+    {
+      "regime_id": "burst_spatial_overflow",
+      "mode": "strict",
+      "full_70": {
+        "steps": 512,
+        "allow_count": 3,
+        "full_validate_count": 253,
+        "repair_count": 0,
+        "deny_count": 256,
+        "fast_profile_count": 3,
+        "full_profile_count": 509,
+        "mean_risk_ppm": 578769,
+        "max_risk_ppm": 976056,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 1,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "core_causal_only": {
+        "steps": 512,
+        "allow_count": 189,
+        "full_validate_count": 323,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 189,
+        "full_profile_count": 323,
+        "mean_risk_ppm": 340968,
+        "max_risk_ppm": 751056,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 1,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "no_adverse_feedback": {
+        "steps": 512,
+        "allow_count": 55,
+        "full_validate_count": 457,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 55,
+        "full_profile_count": 457,
+        "mean_risk_ppm": 234014,
+        "max_risk_ppm": 305609,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 1,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "routing_off": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "advisory_action_delta": 186,
+      "advisory_max_risk_delta_ppm": 225000,
+      "causal_feedback_action_delta": 52,
+      "causal_feedback_max_risk_delta_ppm": 670447,
+      "routing_off_decision_delta": 512
+    },
+    {
+      "regime_id": "burst_spatial_overflow",
+      "mode": "hardened",
+      "full_70": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 72,
+        "repair_count": 440,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 617446,
+        "max_risk_ppm": 979514,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 512
+      },
+      "core_causal_only": {
+        "steps": 512,
+        "allow_count": 63,
+        "full_validate_count": 98,
+        "repair_count": 351,
+        "deny_count": 0,
+        "fast_profile_count": 63,
+        "full_profile_count": 449,
+        "mean_risk_ppm": 340968,
+        "max_risk_ppm": 751056,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 1,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "no_adverse_feedback": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 96,
+        "repair_count": 416,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 259943,
+        "max_risk_ppm": 357289,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 512
+      },
+      "routing_off": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "advisory_action_delta": 63,
+      "advisory_max_risk_delta_ppm": 228458,
+      "causal_feedback_action_delta": 0,
+      "causal_feedback_max_risk_delta_ppm": 622225,
+      "routing_off_decision_delta": 512
+    },
+    {
+      "regime_id": "sustained_uaf_double_free",
+      "mode": "strict",
+      "full_70": {
+        "steps": 512,
+        "allow_count": 1,
+        "full_validate_count": 63,
+        "repair_count": 0,
+        "deny_count": 448,
+        "fast_profile_count": 1,
+        "full_profile_count": 511,
+        "mean_risk_ppm": 861656,
+        "max_risk_ppm": 1000000,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 1,
+        "deescalation_observed": false,
+        "decisions_recorded": 512
+      },
+      "core_causal_only": {
+        "steps": 512,
+        "allow_count": 62,
+        "full_validate_count": 2,
+        "repair_count": 0,
+        "deny_count": 448,
+        "fast_profile_count": 62,
+        "full_profile_count": 450,
+        "mean_risk_ppm": 784653,
+        "max_risk_ppm": 963492,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 1,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "no_adverse_feedback": {
+        "steps": 512,
+        "allow_count": 5,
+        "full_validate_count": 503,
+        "repair_count": 0,
+        "deny_count": 4,
+        "fast_profile_count": 5,
+        "full_profile_count": 507,
+        "mean_risk_ppm": 233042,
+        "max_risk_ppm": 304398,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 1,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "routing_off": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "advisory_action_delta": 61,
+      "advisory_max_risk_delta_ppm": 36508,
+      "causal_feedback_action_delta": 4,
+      "causal_feedback_max_risk_delta_ppm": 695602,
+      "routing_off_decision_delta": 512
+    },
+    {
+      "regime_id": "sustained_uaf_double_free",
+      "mode": "hardened",
+      "full_70": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 64,
+        "repair_count": 448,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 861656,
+        "max_risk_ppm": 1000000,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 65536,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 512
+      },
+      "core_causal_only": {
+        "steps": 512,
+        "allow_count": 62,
+        "full_validate_count": 2,
+        "repair_count": 448,
+        "deny_count": 0,
+        "fast_profile_count": 62,
+        "full_profile_count": 450,
+        "mean_risk_ppm": 784653,
+        "max_risk_ppm": 963492,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 65536,
+        "first_escalation_step": 1,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "no_adverse_feedback": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 64,
+        "repair_count": 448,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 259449,
+        "max_risk_ppm": 356414,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8190,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 512
+      },
+      "routing_off": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "advisory_action_delta": 62,
+      "advisory_max_risk_delta_ppm": 36508,
+      "causal_feedback_action_delta": 0,
+      "causal_feedback_max_risk_delta_ppm": 643586,
+      "routing_off_decision_delta": 512
+    },
+    {
+      "regime_id": "multithread_contention_spike",
+      "mode": "strict",
+      "full_70": {
+        "steps": 512,
+        "allow_count": 18,
+        "full_validate_count": 261,
+        "repair_count": 0,
+        "deny_count": 233,
+        "fast_profile_count": 18,
+        "full_profile_count": 494,
+        "mean_risk_ppm": 363737,
+        "max_risk_ppm": 568779,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 2,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "core_causal_only": {
+        "steps": 512,
+        "allow_count": 146,
+        "full_validate_count": 4,
+        "repair_count": 0,
+        "deny_count": 362,
+        "fast_profile_count": 146,
+        "full_profile_count": 366,
+        "mean_risk_ppm": 125936,
+        "max_risk_ppm": 196273,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 2,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "no_adverse_feedback": {
+        "steps": 512,
+        "allow_count": 40,
+        "full_validate_count": 453,
+        "repair_count": 0,
+        "deny_count": 19,
+        "fast_profile_count": 40,
+        "full_profile_count": 472,
+        "mean_risk_ppm": 242159,
+        "max_risk_ppm": 324647,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 2,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "routing_off": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "advisory_action_delta": 128,
+      "advisory_max_risk_delta_ppm": 372506,
+      "causal_feedback_action_delta": 22,
+      "causal_feedback_max_risk_delta_ppm": 244132,
+      "routing_off_decision_delta": 512
+    },
+    {
+      "regime_id": "multithread_contention_spike",
+      "mode": "hardened",
+      "full_70": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 96,
+        "repair_count": 416,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 400394,
+        "max_risk_ppm": 671480,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8191,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 512
+      },
+      "core_causal_only": {
+        "steps": 512,
+        "allow_count": 62,
+        "full_validate_count": 119,
+        "repair_count": 331,
+        "deny_count": 0,
+        "fast_profile_count": 62,
+        "full_profile_count": 450,
+        "mean_risk_ppm": 125936,
+        "max_risk_ppm": 196273,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8191,
+        "first_escalation_step": 2,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "no_adverse_feedback": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 107,
+        "repair_count": 405,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 278285,
+        "max_risk_ppm": 427951,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8191,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 512
+      },
+      "routing_off": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "advisory_action_delta": 62,
+      "advisory_max_risk_delta_ppm": 475207,
+      "causal_feedback_action_delta": 0,
+      "causal_feedback_max_risk_delta_ppm": 243529,
+      "routing_off_decision_delta": 512
+    },
+    {
+      "regime_id": "sudden_workload_drift",
+      "mode": "strict",
+      "full_70": {
+        "steps": 512,
+        "allow_count": 65,
+        "full_validate_count": 447,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 65,
+        "full_profile_count": 447,
+        "mean_risk_ppm": 278857,
+        "max_risk_ppm": 1000000,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 1,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "core_causal_only": {
+        "steps": 512,
+        "allow_count": 484,
+        "full_validate_count": 28,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 484,
+        "full_profile_count": 28,
+        "mean_risk_ppm": 69929,
+        "max_risk_ppm": 1000000,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 1,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "no_adverse_feedback": {
+        "steps": 512,
+        "allow_count": 65,
+        "full_validate_count": 447,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 65,
+        "full_profile_count": 447,
+        "mean_risk_ppm": 241729,
+        "max_risk_ppm": 353138,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 1,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "routing_off": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "advisory_action_delta": 419,
+      "advisory_max_risk_delta_ppm": 0,
+      "causal_feedback_action_delta": 0,
+      "causal_feedback_max_risk_delta_ppm": 646862,
+      "routing_off_decision_delta": 512
+    },
+    {
+      "regime_id": "sudden_workload_drift",
+      "mode": "hardened",
+      "full_70": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 64,
+        "repair_count": 448,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 305644,
+        "max_risk_ppm": 1000000,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 512
+      },
+      "core_causal_only": {
+        "steps": 512,
+        "allow_count": 252,
+        "full_validate_count": 239,
+        "repair_count": 21,
+        "deny_count": 0,
+        "fast_profile_count": 252,
+        "full_profile_count": 260,
+        "mean_risk_ppm": 69929,
+        "max_risk_ppm": 1000000,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 1,
+        "deescalation_observed": true,
+        "decisions_recorded": 512
+      },
+      "no_adverse_feedback": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 64,
+        "repair_count": 448,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 272456,
+        "max_risk_ppm": 454945,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 512
+      },
+      "routing_off": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "advisory_action_delta": 252,
+      "advisory_max_risk_delta_ppm": 0,
+      "causal_feedback_action_delta": 0,
+      "causal_feedback_max_risk_delta_ppm": 545055,
+      "routing_off_decision_delta": 512
+    },
+    {
+      "regime_id": "runtime_math_off",
+      "mode": "strict",
+      "full_70": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "core_causal_only": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "no_adverse_feedback": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "routing_off": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "advisory_action_delta": 0,
+      "advisory_max_risk_delta_ppm": 0,
+      "causal_feedback_action_delta": 0,
+      "causal_feedback_max_risk_delta_ppm": 0,
+      "routing_off_decision_delta": 0
+    },
+    {
+      "regime_id": "runtime_math_off",
+      "mode": "hardened",
+      "full_70": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "core_causal_only": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "no_adverse_feedback": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "routing_off": {
+        "steps": 512,
+        "allow_count": 0,
+        "full_validate_count": 512,
+        "repair_count": 0,
+        "deny_count": 0,
+        "fast_profile_count": 0,
+        "full_profile_count": 512,
+        "mean_risk_ppm": 0,
+        "max_risk_ppm": 0,
+        "initial_quarantine_depth": 8192,
+        "final_quarantine_depth": 8192,
+        "first_escalation_step": 0,
+        "deescalation_observed": false,
+        "decisions_recorded": 0
+      },
+      "advisory_action_delta": 0,
+      "advisory_max_risk_delta_ppm": 0,
+      "causal_feedback_action_delta": 0,
+      "causal_feedback_max_risk_delta_ppm": 0,
+      "routing_off_decision_delta": 0
+    }
+  ],
+  "modules": [
+    {
+      "module": "admm_budget",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "allocator_telemetry",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "alpha_investing",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "approachability",
+      "classification": "causal_decision_driver",
+      "decision_path_role": "directly governs MembraneAction, ValidationProfile, risk_upper_bound_ppm, or admissibility"
+    },
+    {
+      "module": "atiyah_bott",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "azuma_hoeffding",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "bandit",
+      "classification": "causal_decision_driver",
+      "decision_path_role": "directly governs MembraneAction, ValidationProfile, risk_upper_bound_ppm, or admissibility"
+    },
+    {
+      "module": "barrier",
+      "classification": "causal_decision_driver",
+      "decision_path_role": "directly governs MembraneAction, ValidationProfile, risk_upper_bound_ppm, or admissibility"
+    },
+    {
+      "module": "bifurcation_detector",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "birkhoff_ergodic",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "borel_cantelli",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "changepoint",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "clifford",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "cohomology",
+      "classification": "causal_decision_driver",
+      "decision_path_role": "directly governs MembraneAction, ValidationProfile, risk_upper_bound_ppm, or admissibility"
+    },
+    {
+      "module": "commitment_audit",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "conformal",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "control",
+      "classification": "causal_decision_driver",
+      "decision_path_role": "directly governs MembraneAction, ValidationProfile, risk_upper_bound_ppm, or admissibility"
+    },
+    {
+      "module": "coupling",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "covering_array",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "cvar",
+      "classification": "causal_decision_driver",
+      "decision_path_role": "directly governs MembraneAction, ValidationProfile, risk_upper_bound_ppm, or admissibility"
+    },
+    {
+      "module": "derived_tstructure",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "design",
+      "classification": "causal_decision_driver",
+      "decision_path_role": "directly governs MembraneAction, ValidationProfile, risk_upper_bound_ppm, or admissibility"
+    },
+    {
+      "module": "dispersion_index",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "dobrushin_contraction",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "doob_decomposition",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "entropy_rate",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "eprocess",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "equivariant",
+      "classification": "causal_decision_driver",
+      "decision_path_role": "directly governs MembraneAction, ValidationProfile, risk_upper_bound_ppm, or admissibility"
+    },
+    {
+      "module": "evidence",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "fano_bound",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "fusion",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "grobner_normalizer",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "grothendieck_glue",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "higher_topos",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "hodge_decomposition",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "hurst_exponent",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "info_geometry",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "ito_quadratic_variation",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "kernel_mmd",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "ktheory",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "lempel_ziv",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "localization_chooser",
+      "classification": "causal_decision_driver",
+      "decision_path_role": "directly governs MembraneAction, ValidationProfile, risk_upper_bound_ppm, or admissibility"
+    },
+    {
+      "module": "loss_minimizer",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "lyapunov_stability",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "malliavin_sensitivity",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "matrix_concentration",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "microlocal",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "nerve_complex",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "obstruction_detector",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "operator_norm",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "ornstein_uhlenbeck",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "pac_bayes",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "pareto",
+      "classification": "causal_decision_driver",
+      "decision_path_role": "directly governs MembraneAction, ValidationProfile, risk_upper_bound_ppm, or admissibility"
+    },
+    {
+      "module": "policy_table",
+      "classification": "causal_decision_driver",
+      "decision_path_role": "directly governs MembraneAction, ValidationProfile, risk_upper_bound_ppm, or admissibility"
+    },
+    {
+      "module": "pomdp_repair",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "provenance_info",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "rademacher_complexity",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "redundancy_tuner",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "renewal_theory",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "risk",
+      "classification": "causal_decision_driver",
+      "decision_path_role": "directly governs MembraneAction, ValidationProfile, risk_upper_bound_ppm, or admissibility"
+    },
+    {
+      "module": "serre_spectral",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "sobol",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "sos_barrier",
+      "classification": "causal_decision_driver",
+      "decision_path_role": "directly governs MembraneAction, ValidationProfile, risk_upper_bound_ppm, or admissibility"
+    },
+    {
+      "module": "sos_invariant",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "sparse",
+      "classification": "causal_decision_driver",
+      "decision_path_role": "directly governs MembraneAction, ValidationProfile, risk_upper_bound_ppm, or admissibility"
+    },
+    {
+      "module": "spectral_gap",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "stein_discrepancy",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "submodular_coverage",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "transfer_entropy",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    },
+    {
+      "module": "wasserstein_drift",
+      "classification": "advisory_telemetry",
+      "decision_path_role": "cadence-sampled advisory risk bonus or offline/telemetry observer; decoupled from nominal hot path"
+    }
+  ]
+}

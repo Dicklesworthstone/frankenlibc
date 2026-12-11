@@ -1,0 +1,9 @@
+
+running 4 tests
+test all_70_runtime_math_submodules_are_classified_without_omissions ... ok
+test core_causal_kernel_budget_four_actions_and_live_pcpt_enforcement ... ok
+test multi_regime_golden_matrix_replays_bit_for_bit_and_matches_sha256_manifest ... ok
+test causal_ablation_proves_controller_influence_and_runtime_math_off_killswitch ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+

@@ -1,0 +1,2 @@
+warning: frankenlibc-core@0.1.0: No SMT solver found for /data/projects/frankenlibc/.rch-target-vmi1227854-pool-7e23f4942647cb5e8b369aed8e074144/debug/build/frankenlibc-core/8dc7b39e175d9f6f/out/stdio_synth/proof/stdio_tables.smt2. Skipping solver execution.
+    Finished `test` profile [unoptimized] target(s) in 0.16s
