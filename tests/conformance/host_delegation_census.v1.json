@@ -2024,79 +2024,79 @@
     {
       "delegation_kind": "cached_host_allocator_symbol",
       "evidence": "crates/frankenlibc-abi/src/malloc_abi.rs:4658",
-      "exported_function_id": "malloc_abi::calloc@10780",
+      "exported_function_id": "malloc_abi::calloc@10913",
       "exported_symbol": "calloc",
       "expression": "} else if let Some(raw_host_calloc) = crate::host_resolve::host_calloc_raw() {",
       "helper_function": "native_libc_calloc_with_slot",
       "helper_function_id": "malloc_abi::native_libc_calloc_with_slot@4626",
       "host_symbol": "calloc",
-      "id": "malloc_abi:calloc:10780:001",
+      "id": "malloc_abi:calloc:10913:001",
       "line": 4658,
       "module": "malloc_abi",
       "path": "crates/frankenlibc-abi/src/malloc_abi.rs",
       "reachability_hops": 2,
       "reachability_path": [
-        "malloc_abi::calloc@10780",
-        "malloc_abi::calloc_slow@10858",
+        "malloc_abi::calloc@10913",
+        "malloc_abi::calloc_slow@10991",
         "malloc_abi::native_libc_calloc_with_slot@4626"
       ]
     },
     {
       "delegation_kind": "cached_host_allocator_symbol",
       "evidence": "crates/frankenlibc-abi/src/malloc_abi.rs:4911",
-      "exported_function_id": "malloc_abi::free@10176",
+      "exported_function_id": "malloc_abi::free@10309",
       "exported_symbol": "free",
       "expression": "} else if let Some(raw_host_free) = crate::host_resolve::host_free_raw() {",
       "helper_function": "native_libc_free_host_only",
       "helper_function_id": "malloc_abi::native_libc_free_host_only@4896",
       "host_symbol": "free",
-      "id": "malloc_abi:free:10176:001",
+      "id": "malloc_abi:free:10309:001",
       "line": 4911,
       "module": "malloc_abi",
       "path": "crates/frankenlibc-abi/src/malloc_abi.rs",
       "reachability_hops": 2,
       "reachability_path": [
-        "malloc_abi::free@10176",
-        "malloc_abi::free_slow@10385",
+        "malloc_abi::free@10309",
+        "malloc_abi::free_slow@10518",
         "malloc_abi::native_libc_free_host_only@4896"
       ]
     },
     {
       "delegation_kind": "cached_host_allocator_symbol",
       "evidence": "crates/frankenlibc-abi/src/malloc_abi.rs:4581",
-      "exported_function_id": "malloc_abi::malloc@9871",
+      "exported_function_id": "malloc_abi::malloc@10004",
       "exported_symbol": "malloc",
       "expression": "} else if let Some(raw_host_malloc) = crate::host_resolve::host_malloc_raw() {",
       "helper_function": "native_libc_malloc",
       "helper_function_id": "malloc_abi::native_libc_malloc@4560",
       "host_symbol": "malloc",
-      "id": "malloc_abi:malloc:9871:001",
+      "id": "malloc_abi:malloc:10004:001",
       "line": 4581,
       "module": "malloc_abi",
       "path": "crates/frankenlibc-abi/src/malloc_abi.rs",
       "reachability_hops": 2,
       "reachability_path": [
-        "malloc_abi::malloc@9871",
-        "malloc_abi::malloc_strict_refill_from_slot@9921",
+        "malloc_abi::malloc@10004",
+        "malloc_abi::malloc_strict_refill_from_slot@10054",
         "malloc_abi::native_libc_malloc@4560"
       ]
     },
     {
       "delegation_kind": "cached_host_allocator_symbol",
       "evidence": "crates/frankenlibc-abi/src/malloc_abi.rs:4755",
-      "exported_function_id": "malloc_abi::realloc@10975",
+      "exported_function_id": "malloc_abi::realloc@11108",
       "exported_symbol": "realloc",
       "expression": "} else if let Some(raw_host_realloc) = crate::host_resolve::host_realloc_raw() {",
       "helper_function": "native_libc_realloc",
       "helper_function_id": "malloc_abi::native_libc_realloc@4684",
       "host_symbol": "realloc",
-      "id": "malloc_abi:realloc:10975:001",
+      "id": "malloc_abi:realloc:11108:001",
       "line": 4755,
       "module": "malloc_abi",
       "path": "crates/frankenlibc-abi/src/malloc_abi.rs",
       "reachability_hops": 1,
       "reachability_path": [
-        "malloc_abi::realloc@10975",
+        "malloc_abi::realloc@11108",
         "malloc_abi::native_libc_realloc@4684"
       ]
     },
@@ -2575,7 +2575,7 @@
     "abi_source_dir": "crates/frankenlibc-abi/src",
     "function_identity": "<module>::<function>@<one-based-start-line>",
     "source_file_count": 142,
-    "source_tree_sha256": "7b44369ba99d6fb7256bcb6f94e6f907bbae9591c77e05b435ddd643e4a510d5",
+    "source_tree_sha256": "68d6c37f69e69dee6c0643bf80d2a3df990010cd00c78c7f1b18fbbb57f8f861",
     "version": 28
   },
   "module_census": [
@@ -2808,7 +2808,7 @@
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
-      "function_count": 11129,
+      "function_count": 11131,
       "host_dependencies_by_symbol": {
         "_IO_adjust_column": [
           "<dynamic>",
@@ -17961,7 +17961,7 @@
         "ynf32x": 5,
         "ynf64": 5
       },
-      "resolved_call_edge_count": 24391,
+      "resolved_call_edge_count": 24393,
       "summary": {
         "exported_function_count": 4614,
         "exported_symbol_with_host_dependency_count": 1704,
@@ -19328,7 +19328,7 @@
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
-      "function_count": 11075,
+      "function_count": 11077,
       "host_dependencies_by_symbol": {},
       "profile": {
         "features": [
@@ -19362,7 +19362,7 @@
         }
       },
       "reachable_terminal_counts_by_symbol": {},
-      "resolved_call_edge_count": 23997,
+      "resolved_call_edge_count": 23999,
       "summary": {
         "exported_function_count": 4615,
         "exported_symbol_with_host_dependency_count": 0,
@@ -19539,7 +19539,7 @@
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
-      "function_count": 10431,
+      "function_count": 10435,
       "host_dependencies_by_symbol": {},
       "profile": {
         "features": [
@@ -19574,7 +19574,7 @@
         }
       },
       "reachable_terminal_counts_by_symbol": {},
-      "resolved_call_edge_count": 23222,
+      "resolved_call_edge_count": 23241,
       "summary": {
         "exported_function_count": 4632,
         "exported_symbol_with_host_dependency_count": 0,
@@ -19752,7 +19752,7 @@
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
-      "function_count": 11096,
+      "function_count": 11100,
       "host_dependencies_by_symbol": {},
       "profile": {
         "features": [
@@ -19788,7 +19788,7 @@
         }
       },
       "reachable_terminal_counts_by_symbol": {},
-      "resolved_call_edge_count": 23882,
+      "resolved_call_edge_count": 23901,
       "summary": {
         "exported_function_count": 4635,
         "exported_symbol_with_host_dependency_count": 0,
@@ -20149,7 +20149,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/malloc_abi.rs",
-      "sha256": "9aa15c4c756ba2a6193a5ec16f5fdf440ab346a8ddd2d0e5262111a39190c0ab"
+      "sha256": "c4280a4c5f261c8ef3af429a46f683274d26dc5b4929afa6e0672cf15c1c9aee"
     },
     {
       "path": "crates/frankenlibc-abi/src/math_abi.rs",
@@ -20197,7 +20197,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/owned_tls_cache.rs",
-      "sha256": "61c389f0f8e06b057fe6afb49089c2abc3e21c226d65bd4f06c415df0b3511d7"
+      "sha256": "d3d3a2ce82290bbe968e8527c2ab0e1830f564fbe3a49972bac71e0e57bda560"
     },
     {
       "path": "crates/frankenlibc-abi/src/owned_unwind_abi.rs",
@@ -20381,7 +20381,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/string_abi.rs",
-      "sha256": "7a85f22dcf218b845b0954db6116cf4da0aee85f7198dd75f70bfee7155cbb62"
+      "sha256": "4b9cc50fd5eb89b2b88663a2a82101106502b2cdfc9e29ae22da6e7862b969f2"
     },
     {
       "path": "crates/frankenlibc-abi/src/termios_abi.rs",
@@ -20679,65 +20679,65 @@
     {
       "callsite_count": 1,
       "callsite_ids": [
-        "malloc_abi:calloc:10780:001"
+        "malloc_abi:calloc:10913:001"
       ],
       "delegation_kinds": [
         "cached_host_allocator_symbol"
       ],
-      "function_id": "malloc_abi::calloc@10780",
+      "function_id": "malloc_abi::calloc@10913",
       "host_symbols": [
         "calloc"
       ],
       "module": "malloc_abi",
-      "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10780",
+      "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10913",
       "symbol": "calloc"
     },
     {
       "callsite_count": 1,
       "callsite_ids": [
-        "malloc_abi:free:10176:001"
+        "malloc_abi:free:10309:001"
       ],
       "delegation_kinds": [
         "cached_host_allocator_symbol"
       ],
-      "function_id": "malloc_abi::free@10176",
+      "function_id": "malloc_abi::free@10309",
       "host_symbols": [
         "free"
       ],
       "module": "malloc_abi",
-      "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10176",
+      "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10309",
       "symbol": "free"
     },
     {
       "callsite_count": 1,
       "callsite_ids": [
-        "malloc_abi:malloc:9871:001"
+        "malloc_abi:malloc:10004:001"
       ],
       "delegation_kinds": [
         "cached_host_allocator_symbol"
       ],
-      "function_id": "malloc_abi::malloc@9871",
+      "function_id": "malloc_abi::malloc@10004",
       "host_symbols": [
         "malloc"
       ],
       "module": "malloc_abi",
-      "source": "crates/frankenlibc-abi/src/malloc_abi.rs:9871",
+      "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10004",
       "symbol": "malloc"
     },
     {
       "callsite_count": 1,
       "callsite_ids": [
-        "malloc_abi:realloc:10975:001"
+        "malloc_abi:realloc:11108:001"
       ],
       "delegation_kinds": [
         "cached_host_allocator_symbol"
       ],
-      "function_id": "malloc_abi::realloc@10975",
+      "function_id": "malloc_abi::realloc@11108",
       "host_symbols": [
         "realloc"
       ],
       "module": "malloc_abi",
-      "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10975",
+      "source": "crates/frankenlibc-abi/src/malloc_abi.rs:11108",
       "symbol": "realloc"
     },
     {

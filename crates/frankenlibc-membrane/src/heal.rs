@@ -239,7 +239,19 @@ static NATIVE_WRITING_RUNTIME_TIDS: [std::sync::atomic::AtomicI32; NATIVE_LOG_RE
 #[inline]
 #[allow(unsafe_code)]
 pub(crate) fn raw_native_tid() -> i32 {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        feature = "owned-tls-cache"
+    ))]
+    {
+        crate::util::fast_tid_or_raw()
+    }
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(feature = "owned-tls-cache")
+    ))]
     {
         let ret: usize;
         // SAFETY: SYS_gettid (186 on x86_64) takes no arguments and never fails.
@@ -254,7 +266,11 @@ pub(crate) fn raw_native_tid() -> i32 {
         }
         ret as i32
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "aarch64",
+        not(feature = "owned-tls-cache")
+    ))]
     {
         let ret: usize;
         // SAFETY: SYS_gettid (178 on aarch64) takes no arguments and never fails.

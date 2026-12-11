@@ -5424,7 +5424,7 @@ pub unsafe extern "C" fn memset(dst: *mut c_void, c: c_int, n: usize) -> *mut c_
 
 #[inline(never)]
 unsafe extern "C" fn memset_validating(dst: *mut c_void, c: c_int, n: usize) -> *mut c_void {
-    let Some(_membrane_guard) = enter_string_membrane_guard() else {
+    let Some(membrane_guard) = enter_string_membrane_guard() else {
         let fill_len = signal_clamp_len_one(dst as usize, n);
         if fill_len > 0 {
             // SAFETY: reentrant/signal fallback avoids blocking locks and clamps to
@@ -5436,7 +5436,8 @@ unsafe extern "C" fn memset_validating(dst: *mut c_void, c: c_int, n: usize) -> 
         return dst;
     };
 
-    let dst_rem = crate::malloc_abi::known_remaining_write_in_guarded_string(dst as usize, n);
+    let dst_rem =
+        crate::malloc_abi::known_remaining_write_for_slot(membrane_guard.slot, dst as usize, n);
     let bloom_negative = dst_rem.is_none();
     if cfg!(not(test))
         && let Some(mode) = runtime_policy::try_decide_certified_string_pcc(
@@ -6246,7 +6247,7 @@ unsafe extern "C" fn memchr_validating(s: *const c_void, c: c_int, n: usize) -> 
         return std::ptr::null_mut();
     }
 
-    let Some(_membrane_guard) = enter_string_membrane_guard() else {
+    let Some(membrane_guard) = enter_string_membrane_guard() else {
         let scan_len = signal_clamp_len_one(s as usize, n);
         if scan_len == 0 {
             return std::ptr::null_mut();
@@ -6259,7 +6260,7 @@ unsafe extern "C" fn memchr_validating(s: *const c_void, c: c_int, n: usize) -> 
         };
     };
 
-    let rem = crate::malloc_abi::known_remaining_in_guarded_string(s as usize);
+    let rem = crate::malloc_abi::known_remaining_for_slot(membrane_guard.slot, s as usize);
     let bloom_negative = rem.is_none();
     if cfg!(not(test))
         && let Some(mode) = runtime_policy::try_decide_certified_string_pcc(
@@ -6548,7 +6549,7 @@ unsafe extern "C" fn memrchr_validating(s: *const c_void, c: c_int, n: usize) ->
         return std::ptr::null_mut();
     }
 
-    let Some(_membrane_guard) = enter_string_membrane_guard() else {
+    let Some(membrane_guard) = enter_string_membrane_guard() else {
         let scan_len = signal_clamp_len_one(s as usize, n);
         if scan_len == 0 {
             return std::ptr::null_mut();
@@ -6556,7 +6557,7 @@ unsafe extern "C" fn memrchr_validating(s: *const c_void, c: c_int, n: usize) ->
         return unsafe { core_memrchr_ptr(s, c, scan_len) };
     };
 
-    let rem = crate::malloc_abi::known_remaining_in_guarded_string(s as usize);
+    let rem = crate::malloc_abi::known_remaining_for_slot(membrane_guard.slot, s as usize);
     let bloom_negative = rem.is_none();
     if cfg!(not(test))
         && let Some(mode) = runtime_policy::try_decide_certified_string_pcc(
@@ -6774,13 +6775,17 @@ pub unsafe extern "C" fn strlen(s: *const c_char) -> usize {
     // #[inline(never)]` boundary. Everything from the trace scope down is ordinary
     // validating work and moves safely. Worth 17 Ir on the entry (measured on an
     // isolated split; `memrchr`/`memchr` measured 14.0 Ir for the same shape).
-    unsafe { strlen_validating(s, membrane_guard.token()) }
+    unsafe { strlen_validating(s, membrane_guard.token(), membrane_guard.slot) }
 }
 
 #[inline(never)]
-unsafe fn strlen_validating(s: *const c_char, membrane_token: StringMembraneToken) -> usize {
+unsafe fn strlen_validating(
+    s: *const c_char,
+    membrane_token: StringMembraneToken,
+    slot: crate::malloc_abi::StringMembraneSlot,
+) -> usize {
     // BOUND LOOKUP BEFORE THE TRACE SCOPE, and the order is the whole fix (bd-k3skh6).
-    let rem = crate::malloc_abi::known_remaining_in_guarded_string(s as usize);
+    let rem = crate::malloc_abi::known_remaining_for_slot(slot, s as usize);
     let bloom_negative = rem.is_none();
     if cfg!(not(test))
         && let Some(mode) = membrane_token.try_decide_pcc(
@@ -6982,12 +6987,12 @@ unsafe extern "C" fn strnlen_validating(s: *const c_char, n: usize) -> usize {
         return 0;
     }
 
-    let Some(_membrane_guard) = enter_string_membrane_guard() else {
+    let Some(membrane_guard) = enter_string_membrane_guard() else {
         let scan_len = signal_clamp_len_one(s as usize, n);
         return unsafe { scan_c_string_nul_or_bound(s, scan_len).0 };
     };
 
-    let rem = crate::malloc_abi::known_remaining_in_guarded_string(s as usize);
+    let rem = crate::malloc_abi::known_remaining_for_slot(membrane_guard.slot, s as usize);
     let bloom_negative = rem.is_none();
     if cfg!(not(test))
         && let Some(mode) = runtime_policy::try_decide_certified_string_pcc(
@@ -8517,7 +8522,7 @@ unsafe fn strchr_locate_validating(
         return None;
     }
 
-    let Some(_membrane_guard) = enter_string_membrane_guard() else {
+    let Some(membrane_guard) = enter_string_membrane_guard() else {
         let target = c as c_char;
         let bound = signal_bound_opt(s as usize);
         let (i, found_target, terminated) =
@@ -8528,7 +8533,7 @@ unsafe fn strchr_locate_validating(
         return Some((unsafe { s.add(i) } as *mut c_char, found_target));
     };
 
-    let rem = crate::malloc_abi::known_remaining_in_guarded_string(s as usize);
+    let rem = crate::malloc_abi::known_remaining_for_slot(membrane_guard.slot, s as usize);
     let bloom_negative = rem.is_none();
     let target = c as c_char;
     if cfg!(not(test))
@@ -8749,7 +8754,7 @@ unsafe extern "C" fn strrchr_validating(s: *const c_char, c: c_int) -> *mut c_ch
         return std::ptr::null_mut();
     }
 
-    let Some(_membrane_guard) = enter_string_membrane_guard() else {
+    let Some(membrane_guard) = enter_string_membrane_guard() else {
         let target = c as c_char;
         let bound = signal_bound_opt(s as usize);
         let (last_idx, _, terminated) = unsafe { scan_c_string_last_byte(s, target as u8, bound) };
@@ -8762,7 +8767,7 @@ unsafe extern "C" fn strrchr_validating(s: *const c_char, c: c_int) -> *mut c_ch
         };
     };
 
-    let rem = crate::malloc_abi::known_remaining_in_guarded_string(s as usize);
+    let rem = crate::malloc_abi::known_remaining_for_slot(membrane_guard.slot, s as usize);
     let bloom_negative = rem.is_none();
     let target = c as c_char;
     if cfg!(not(test))

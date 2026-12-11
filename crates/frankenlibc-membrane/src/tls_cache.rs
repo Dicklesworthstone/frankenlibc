@@ -445,11 +445,6 @@ mod owned_mmap_entries {
             unsafe { raw_munmap(self.ptr.as_ptr().cast::<u8>(), ENTRIES_MAP_BYTES) };
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn mapped_entry_tables() -> usize {
-        MAPPED_ENTRY_TABLES.load(Ordering::Acquire)
-    }
 }
 
 #[cfg(all(
@@ -1614,28 +1609,6 @@ impl TlsValidationCache {
         self.next_integrity_budget = 0;
     }
 
-    /// Flush batched hit metrics, release any mapped 1024-entry backing table,
-    /// and reset all inline range/counter state for clean slot reuse.
-    #[cfg(feature = "owned-tls-cache")]
-    fn reset_for_slot_reuse(&mut self, drop_entries: bool) {
-        self.flush_pipeline_hits();
-        let old_entries = self.entries.take();
-        if !drop_entries {
-            core::mem::forget(old_entries);
-        }
-        self.range_bounds = [(0, 0); 4];
-        self.ranges = [CacheEntry::EMPTY; 4];
-        self.hits = 0;
-        self.misses = 0;
-        self.unflushed_pipeline_hits = 0;
-        self.unflushed_bloom_misses = 0;
-        self.next_range = 0;
-        self.range_recheck_budgets = [0; 4];
-        self.integrity_budgets = [(0, 0); 4];
-        self.next_integrity_budget = 0;
-        self.unbacked = false;
-    }
-
     /// Get cache hit count.
     #[must_use]
     pub fn hits(&self) -> u64 {
@@ -2165,6 +2138,26 @@ pub fn retire_owned_tls_cache_for_current_thread() {}
 #[cfg(feature = "owned-tls-cache")]
 pub(crate) fn note_fork_child() {}
 
+#[cfg(all(test, feature = "owned-tls-cache"))]
+pub(crate) struct TestOwnedProviderScope(
+    #[allow(dead_code)] tests::owned_provider::ProviderScope,
+);
+
+#[cfg(all(test, not(feature = "owned-tls-cache")))]
+pub(crate) struct TestOwnedProviderScope;
+
+#[cfg(test)]
+pub(crate) fn enter_test_owned_cache_provider_scope() -> TestOwnedProviderScope {
+    #[cfg(feature = "owned-tls-cache")]
+    {
+        TestOwnedProviderScope(tests::owned_provider::ProviderScope::new())
+    }
+    #[cfg(not(feature = "owned-tls-cache"))]
+    {
+        TestOwnedProviderScope
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2465,7 +2458,7 @@ mod tests {
     }
 
     #[cfg(feature = "owned-tls-cache")]
-    mod owned_provider {
+    pub(in crate::tls_cache) mod owned_provider {
         use super::*;
         use std::cell::{Cell, RefCell};
 
@@ -2497,10 +2490,10 @@ mod tests {
             })
         }
 
-        struct ProviderScope;
+        pub(in crate::tls_cache) struct ProviderScope;
 
         impl ProviderScope {
-            fn new() -> Self {
+            pub(in crate::tls_cache) fn new() -> Self {
                 register_owned_tls_cache_provider(provide);
                 assert!(!ENABLED.replace(true));
                 assert!(CACHE.with(|slot| slot.borrow().is_none()));

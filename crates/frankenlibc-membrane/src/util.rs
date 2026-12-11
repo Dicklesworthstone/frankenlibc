@@ -127,33 +127,84 @@ thread_local! {
 
 #[cfg(all(
     target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "owned-tls-cache"
+))]
+pub type FastTidProvider = fn() -> i32;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "owned-tls-cache"
+))]
+static FAST_TID_PROVIDER: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Register a zero-syscall, fork- and teardown-safe TID provider (e.g.
+/// `frankenlibc_core::pthread::tls::current_tid`) for `owned-tls-cache` builds.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "owned-tls-cache"
+))]
+pub fn register_fast_tid_provider(provider: FastTidProvider) {
+    FAST_TID_PROVIDER.store(provider as *mut (), Ordering::Release);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "owned-tls-cache"
+))]
+#[inline(always)]
+#[allow(unsafe_code)]
+pub(crate) fn fast_tid_or_raw() -> i32 {
+    let raw = FAST_TID_PROVIDER.load(Ordering::Acquire);
+    if !raw.is_null() {
+        // SAFETY: `register_fast_tid_provider` only stores valid `FastTidProvider` fn pointers.
+        let provider: FastTidProvider = unsafe { std::mem::transmute(raw) };
+        let tid = provider();
+        if tid > 0 {
+            return tid;
+        }
+    }
+    raw_gettid_u64() as i32
+}
+
+#[cfg(all(
+    target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[inline]
 pub(crate) fn current_thread_id_u64() -> u64 {
-    #[cfg(not(feature = "owned-tls-cache"))]
-    if !crate::tls_cache::compiler_tls_disabled()
-        && !crate::tls_cache::native_threads_may_share_compiler_tls()
+    #[cfg(feature = "owned-tls-cache")]
     {
-        let generation = FORK_GENERATION.load(Ordering::Relaxed);
-        if let Ok(cached) = CACHED_EVIDENCE_TID.try_with(|cell| {
-            let (cached_gen, cached_tid) = cell.get();
-            if cached_gen == generation && cached_tid != 0 {
-                cached_tid
-            } else {
-                0
-            }
-        }) && cached != 0
-        {
-            return cached;
-        }
-        let tid = raw_gettid_u64();
-        if tid != 0 {
-            let _ = CACHED_EVIDENCE_TID.try_with(|cell| cell.set((generation, tid)));
-        }
-        return tid;
+        return fast_tid_or_raw().max(0) as u64;
     }
-    raw_gettid_u64()
+    #[cfg(not(feature = "owned-tls-cache"))]
+    {
+        if !crate::tls_cache::compiler_tls_disabled()
+            && !crate::tls_cache::native_threads_may_share_compiler_tls()
+        {
+            let generation = FORK_GENERATION.load(Ordering::Relaxed);
+            if let Ok(cached) = CACHED_EVIDENCE_TID.try_with(|cell| {
+                let (cached_gen, cached_tid) = cell.get();
+                if cached_gen == generation && cached_tid != 0 {
+                    cached_tid
+                } else {
+                    0
+                }
+            }) && cached != 0
+            {
+                return cached;
+            }
+            let tid = raw_gettid_u64();
+            if tid != 0 {
+                let _ = CACHED_EVIDENCE_TID.try_with(|cell| cell.set((generation, tid)));
+            }
+            return tid;
+        }
+        raw_gettid_u64()
+    }
 }
 
 /// Stable Rust thread identity on targets without the native Linux boundary.

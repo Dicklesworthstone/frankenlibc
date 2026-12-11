@@ -803,6 +803,9 @@ static VALIDATION_CACHE: OwnedTlsCache<OwnedValidationCache> = OwnedTlsCache::ne
 /// the safety substrate back to the ABI/thread lifecycle layer.
 #[cfg(all(feature = "owned-tls-cache", not(test)))]
 pub(crate) fn install_validation_cache_provider() {
+    frankenlibc_membrane::util::register_fast_tid_provider(
+        frankenlibc_core::pthread::tls::current_tid,
+    );
     frankenlibc_membrane::tls_cache::register_owned_tls_cache_provider(with_owned_validation_cache);
 }
 
@@ -844,6 +847,80 @@ fn with_owned_validation_cache(
     // SAFETY: same owned mirror, now after fallible lazy initialization. The
     // shared slot pin stays live until the membrane callback releases RefMut.
     unsafe { VALIDATION_CACHE.try_peek_with_slot(mirror, access) }.unwrap_or(false)
+}
+
+/// Direct, zero-indirect-dispatch single-pointer validation lookup using the
+/// caller's already-resolved per-thread `owned_validation_cache_ptr` mirror.
+///
+/// # Safety
+/// `mirror` must belong exclusively to the calling thread's live
+/// `AllocatorReentrySlot` (cleared on thread retirement and fork).
+#[cfg(all(feature = "owned-tls-cache", not(test)))]
+#[inline(always)]
+pub(crate) unsafe fn lookup_validation_cache_single_for_slot<const IS_WRITE: bool>(
+    mirror: &'static AtomicUsize,
+    pipeline: &frankenlibc_membrane::ptr_validator::ValidationPipeline,
+    addr: usize,
+    write_len: usize,
+    mode: frankenlibc_membrane::SafetyLevel,
+) -> frankenlibc_membrane::tls_cache::CachedRemaining {
+    use frankenlibc_membrane::tls_cache::CachedRemaining;
+    if crate::malloc_abi::native_thread_backend_active()
+        || frankenlibc_membrane::tls_cache::native_threads_may_share_compiler_tls()
+    {
+        return CachedRemaining::MISS;
+    }
+    // SAFETY: caller owns `mirror`, which is cleared before slot retirement or TCB reuse.
+    unsafe {
+        VALIDATION_CACHE.try_peek_with_slot(mirror, |state| {
+            let Ok(mut cache) = state.0.try_borrow_mut() else {
+                return CachedRemaining::MISS;
+            };
+            pipeline.try_validate_cached_remaining_with_cache::<IS_WRITE>(
+                &mut cache, addr, write_len, mode,
+            )
+        })
+    }
+    .unwrap_or(CachedRemaining::MISS)
+}
+
+/// Direct, zero-indirect-dispatch paired validation lookup using the caller's
+/// already-resolved per-thread `owned_validation_cache_ptr` mirror.
+///
+/// # Safety
+/// `mirror` must belong exclusively to the calling thread's live
+/// `AllocatorReentrySlot` (cleared on thread retirement and fork).
+#[cfg(all(feature = "owned-tls-cache", not(test)))]
+#[inline(always)]
+pub(crate) unsafe fn lookup_validation_cache_pair_for_slot<const LHS_IS_WRITE: bool>(
+    mirror: &'static AtomicUsize,
+    pipeline: &frankenlibc_membrane::ptr_validator::ValidationPipeline,
+    lhs: usize,
+    rhs: usize,
+    write_len: usize,
+    mode: frankenlibc_membrane::SafetyLevel,
+) -> (
+    frankenlibc_membrane::tls_cache::CachedRemaining,
+    frankenlibc_membrane::tls_cache::CachedRemaining,
+) {
+    use frankenlibc_membrane::tls_cache::CachedRemaining;
+    if crate::malloc_abi::native_thread_backend_active()
+        || frankenlibc_membrane::tls_cache::native_threads_may_share_compiler_tls()
+    {
+        return (CachedRemaining::MISS, CachedRemaining::MISS);
+    }
+    // SAFETY: caller owns `mirror`, which is cleared before slot retirement or TCB reuse.
+    unsafe {
+        VALIDATION_CACHE.try_peek_with_slot(mirror, |state| {
+            let Ok(mut cache) = state.0.try_borrow_mut() else {
+                return (CachedRemaining::MISS, CachedRemaining::MISS);
+            };
+            pipeline.try_validate_cached_remaining_pair_with_cache::<LHS_IS_WRITE>(
+                &mut cache, lhs, rhs, write_len, mode,
+            )
+        })
+    }
+    .unwrap_or((CachedRemaining::MISS, CachedRemaining::MISS))
 }
 
 #[cfg(test)]

@@ -579,6 +579,7 @@ fn fallback_table_remove(tid: i32) -> *mut TlsEntry {
         if stored_tid == tid {
             let ptr = FALLBACK_TLS_PTRS[idx].swap(0, Ordering::AcqRel);
             FALLBACK_TLS_TIDS[idx].store(TLS_SLOT_TOMBSTONE, Ordering::Release);
+            tp_tid_cache_invalidate(tid, ptr);
             return ptr as *mut TlsEntry;
         }
         if stored_tid == TLS_SLOT_EMPTY {
@@ -639,6 +640,8 @@ fn table_register_with_flags(
                     return false;
                 }
                 publish_tls_slot(idx, values_ptr, generation, registration_flags);
+                #[cfg(feature = "owned-tls-cache")]
+                tp_tid_cache_invalidate(tid, 0);
                 return true;
             }
 
@@ -660,6 +663,8 @@ fn table_register_with_flags(
                 {
                     publish_tls_slot(target, values_ptr, generation, registration_flags);
                     TLS_TIDS[target].store(tid, Ordering::Release);
+                    #[cfg(feature = "owned-tls-cache")]
+                    tp_tid_cache_invalidate(tid, 0);
                     return true;
                 }
                 continue 'retry;
@@ -677,6 +682,8 @@ fn table_register_with_flags(
             {
                 publish_tls_slot(tomb_idx, values_ptr, generation, registration_flags);
                 TLS_TIDS[tomb_idx].store(tid, Ordering::Release);
+                #[cfg(feature = "owned-tls-cache")]
+                tp_tid_cache_invalidate(tid, 0);
                 return true;
             }
             continue 'retry;
@@ -1116,7 +1123,11 @@ fn detach_table_ptr_keep_exiting_tid(tid: i32) {
         if stored_tid == tid {
             TLS_CANCEL_WORDS[idx].store(0, Ordering::Release);
             TLS_CANCEL_FLAGS[idx].store(0, Ordering::Release);
-            TLS_PTRS[idx].store(0, Ordering::Release);
+            let old_ptr = TLS_PTRS[idx].swap(0, Ordering::AcqRel);
+            #[cfg(feature = "owned-tls-cache")]
+            tp_tid_cache_invalidate(tid, old_ptr);
+            #[cfg(not(feature = "owned-tls-cache"))]
+            let _ = old_ptr;
             return;
         }
         if stored_tid == TLS_SLOT_EMPTY {
@@ -1171,6 +1182,8 @@ fn table_remove(tid: i32) -> *mut TlsEntry {
             TLS_CANCEL_FLAGS[idx].store(0, Ordering::Release);
             let ptr = TLS_PTRS[idx].swap(0, Ordering::AcqRel);
             TLS_TIDS[idx].store(TLS_SLOT_TOMBSTONE, Ordering::Release);
+            #[cfg(feature = "owned-tls-cache")]
+            tp_tid_cache_invalidate(tid, ptr);
             return ptr as *mut TlsEntry;
         }
         if stored_tid == TLS_SLOT_EMPTY {
@@ -1184,15 +1197,253 @@ fn table_remove(tid: i32) -> *mut TlsEntry {
 // Thread identification
 // ---------------------------------------------------------------------------
 
+/// Zero-compiler-TLS hardware-TP -> `(tid, values_ptr)` cache for
+/// `owned-tls-cache` builds (bd-reality-202609-lx578q.6.14).
+///
+/// Eliminates millions of per-call `SYS_gettid` syscalls and TID-table hash
+/// scans from `SIGNAL_OWNED_TLS`, `ERRNO_OWNED_TLS`, `RUNTIME_POLICY_OWNED_TLS`,
+/// and `internal_tls_getspecific` while emitting zero `.tbss`/TLSDESC relocations.
+///
+/// Soundness invariants:
+/// - Populated ONLY with the calling thread's genuine kernel TID when either
+///   (a) the thread owns a live registered or fallback `[TlsEntry; TLS_KEY_SLOTS]`
+///   block (guaranteed to invalidate on exit before block reclamation), or
+///   (b) it is the process main thread (`tid == pid`, TCB never recycles into
+///   `stack_cache`; `values_ptr == 0` until a block exists).
+/// - Every exit path (`teardown_thread_tls_impl`, `table_remove`,
+///   `detach_table_ptr_keep_exiting_tid`, `fallback_table_remove`) invalidates
+///   the cache before freeing any block or returning the TCB to glibc.
+/// - `fork()` bumps `TID_CACHE_EPOCH`, invalidating all 256 slots in O(1).
+/// - Legacy non-`CLONE_SETTLS` clones set `TID_CACHE_DISABLED`, bypassing the
+///   cache immediately.
+/// - Seqlock reads/writes are tear-free, lock-free, and async-signal-safe.
+#[cfg(feature = "owned-tls-cache")]
+mod tp_tid_cache {
+    use super::{TID_CACHE_DISABLED, TID_CACHE_EPOCH, TlsEntry};
+    use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering, fence};
+
+    const SLOTS: usize = 256;
+    const SLOT_MASK: usize = SLOTS - 1;
+
+    #[repr(C, align(32))]
+    struct TpTidSlot {
+        seq: AtomicU32,
+        epoch: AtomicU32,
+        tid: AtomicI32,
+        _pad: u32,
+        tp: AtomicUsize,
+        values_ptr: AtomicUsize,
+    }
+
+    impl TpTidSlot {
+        const fn new() -> Self {
+            Self {
+                seq: AtomicU32::new(0),
+                epoch: AtomicU32::new(0),
+                tid: AtomicI32::new(0),
+                _pad: 0,
+                tp: AtomicUsize::new(0),
+                values_ptr: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    static CACHE: [TpTidSlot; SLOTS] = [const { TpTidSlot::new() }; SLOTS];
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn current_thread_tp() -> usize {
+        let tp: usize;
+        // SAFETY: reading fs:0 loads the Linux x86_64 TCB self-pointer directly
+        // without invoking libc, touching errno, or emitting compiler TLS relocs.
+        unsafe {
+            core::arch::asm!(
+                "mov {}, qword ptr fs:[0]",
+                lateout(reg) tp,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        tp
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn current_thread_tp() -> usize {
+        let tp: usize;
+        // SAFETY: reading tpidr_el0 loads the Linux aarch64 userspace thread
+        // pointer register without invoking libc or emitting compiler TLS relocs.
+        unsafe {
+            core::arch::asm!(
+                "mrs {out}, tpidr_el0",
+                out = lateout(reg) tp,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        tp
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[inline(always)]
+    fn current_thread_tp() -> usize {
+        0
+    }
+
+    #[inline(always)]
+    fn slot_index(tp: usize) -> usize {
+        let mut z = (tp as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        z ^= z >> 30;
+        ((z ^ (z >> 16)) as usize) & SLOT_MASK
+    }
+
+    #[inline(always)]
+    pub(super) fn lookup() -> Option<(i32, *mut TlsEntry)> {
+        if TID_CACHE_DISABLED.load(Ordering::Relaxed) {
+            return None;
+        }
+        let tp = current_thread_tp();
+        if tp == 0 {
+            return None;
+        }
+        let epoch = TID_CACHE_EPOCH.load(Ordering::Acquire);
+        let slot = &CACHE[slot_index(tp)];
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if (s1 & 1) != 0 {
+            return None;
+        }
+        let cached_tp = slot.tp.load(Ordering::Relaxed);
+        let cached_epoch = slot.epoch.load(Ordering::Relaxed);
+        let cached_tid = slot.tid.load(Ordering::Relaxed);
+        let cached_ptr = slot.values_ptr.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        let s2 = slot.seq.load(Ordering::Relaxed);
+        if s1 == s2 && cached_tp == tp && cached_epoch == epoch && cached_tid > 0 {
+            Some((cached_tid, cached_ptr as *mut TlsEntry))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(super) fn publish(tid: i32, values_ptr: *mut TlsEntry) {
+        if tid <= 0 || TID_CACHE_DISABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        let tp = current_thread_tp();
+        if tp == 0 {
+            return;
+        }
+        let epoch = TID_CACHE_EPOCH.load(Ordering::Acquire);
+        let slot = &CACHE[slot_index(tp)];
+        let s = slot.seq.load(Ordering::Relaxed);
+        if (s & 1) != 0 {
+            return;
+        }
+        if slot
+            .seq
+            .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        slot.tp.store(tp, Ordering::Relaxed);
+        slot.epoch.store(epoch, Ordering::Relaxed);
+        slot.tid.store(tid, Ordering::Relaxed);
+        slot.values_ptr.store(values_ptr as usize, Ordering::Relaxed);
+        slot.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline]
+    fn clear_slot_if_matches(slot: &TpTidSlot, tp: usize, tid: i32, ptr: usize) -> bool {
+        for _ in 0..64 {
+            let s = slot.seq.load(Ordering::Acquire);
+            if (s & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let cached_tp = slot.tp.load(Ordering::Relaxed);
+            let cached_tid = slot.tid.load(Ordering::Relaxed);
+            let cached_ptr = slot.values_ptr.load(Ordering::Relaxed);
+            let matches = (tp != 0 && cached_tp == tp)
+                || (tid > 0 && cached_tid == tid)
+                || (ptr != 0 && cached_ptr == ptr);
+            if !matches {
+                return true;
+            }
+            if slot
+                .seq
+                .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                slot.tp.store(0, Ordering::Relaxed);
+                slot.tid.store(0, Ordering::Relaxed);
+                slot.values_ptr.store(0, Ordering::Relaxed);
+                slot.seq.store(s.wrapping_add(2), Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn invalidate(tid: i32, ptr: usize) {
+        if tid <= 0 && ptr == 0 {
+            return;
+        }
+        let tp = current_thread_tp();
+        if tp != 0 && tid > 0 {
+            let slot = &CACHE[slot_index(tp)];
+            let own_match = slot.tp.load(Ordering::Relaxed) == tp
+                && slot.tid.load(Ordering::Relaxed) == tid
+                && (ptr == 0 || slot.values_ptr.load(Ordering::Relaxed) == ptr);
+            if own_match {
+                if !clear_slot_if_matches(slot, tp, tid, ptr) {
+                    // Infallible fallback if a bucket was contended or interrupted.
+                    TID_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                }
+                return;
+            }
+        }
+        // Slow path: cross-thread teardown/reaping or hash-evicted slot.
+        for slot in &CACHE {
+            if !clear_slot_if_matches(slot, 0, tid, ptr) {
+                TID_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "owned-tls-cache")]
+#[inline]
+fn tp_tid_cache_invalidate(tid: i32, ptr: usize) {
+    tp_tid_cache::invalidate(tid, ptr);
+}
+
 /// Get the calling thread's kernel TID.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 pub fn current_tid() -> i32 {
     #[cfg(feature = "owned-tls-cache")]
     {
-        // This lookup is part of owned-cache bootstrap. Even the small host
-        // TLS cache can call __tls_get_addr before our key value is published.
-        syscall::sys_gettid()
+        if let Some((tid, _)) = tp_tid_cache::lookup() {
+            return tid;
+        }
+        let tid = syscall::sys_gettid();
+        if tid > 0 && !TID_CACHE_DISABLED.load(Ordering::Relaxed) {
+            let values_ptr = table_lookup(tid);
+            if !values_ptr.is_null() {
+                tp_tid_cache::publish(tid, values_ptr);
+            } else {
+                let fallback_ptr = fallback_table_lookup(tid);
+                if !fallback_ptr.is_null() {
+                    tp_tid_cache::publish(tid, fallback_ptr);
+                } else if tid == syscall::sys_getpid() {
+                    // Main thread TCB never recycles into pthread stack_cache;
+                    // fork() bumps TID_CACHE_EPOCH to invalidate this entry.
+                    tp_tid_cache::publish(tid, core::ptr::null_mut());
+                }
+            }
+        }
+        tid
     }
     #[cfg(not(feature = "owned-tls-cache"))]
     {
@@ -1422,6 +1673,7 @@ pub fn native_threads_may_share_tls() -> bool {
 
 /// Read a TLS value for the given TID and key index.
 /// Falls back to thread-local storage if the TID is not in the table.
+#[cfg(any(test, not(feature = "owned-tls-cache")))]
 fn read_tls_value(tid: i32, key_id: usize, expected_seq: u32) -> u64 {
     let ptr = table_lookup(tid);
     if !ptr.is_null() {
@@ -1602,7 +1854,41 @@ pub fn pthread_getspecific(key: PthreadKey) -> u64 {
     if id >= PTHREAD_KEYS_MAX {
         return 0;
     }
+    #[cfg(feature = "owned-tls-cache")]
+    if let Some((_tid, ptr)) = tp_tid_cache::lookup()
+        && !ptr.is_null()
+    {
+        // SAFETY: `ptr` is this thread's live registered or fallback
+        // `[TlsEntry; TLS_KEY_SLOTS]` block; invalidated on teardown/fork.
+        let entry = unsafe { *ptr.add(id) };
+        return if entry.seq == expected_seq {
+            entry.value
+        } else {
+            0
+        };
+    }
     let tid = current_tid();
+    #[cfg(feature = "owned-tls-cache")]
+    {
+        let ptr = table_lookup(tid);
+        let block = if !ptr.is_null() {
+            ptr
+        } else {
+            fallback_table_lookup(tid)
+        };
+        if !block.is_null() {
+            tp_tid_cache::publish(tid, block);
+            // SAFETY: `block` is this thread's live registered or fallback `[TlsEntry; TLS_KEY_SLOTS]`.
+            let entry = unsafe { *block.add(id) };
+            return if entry.seq == expected_seq {
+                entry.value
+            } else {
+                0
+            };
+        }
+        return 0;
+    }
+    #[cfg(not(feature = "owned-tls-cache"))]
     read_tls_value(tid, id, expected_seq)
 }
 
@@ -1622,12 +1908,51 @@ pub fn pthread_setspecific(key: PthreadKey, value: u64) -> i32 {
 
 /// Read only the calling thread's private libc key value.
 #[doc(hidden)]
+#[inline]
 pub fn internal_tls_getspecific(key: InternalTlsKey) -> u64 {
     let id = (key.id & 1023) as usize;
     if id >= INTERNAL_TLS_KEYS_MAX {
         return 0;
     }
-    read_tls_value(current_tid(), PTHREAD_KEYS_MAX + id, key.id >> 10)
+    let key_id = PTHREAD_KEYS_MAX + id;
+    let expected_seq = key.id >> 10;
+    #[cfg(feature = "owned-tls-cache")]
+    if let Some((_tid, ptr)) = tp_tid_cache::lookup()
+        && !ptr.is_null()
+    {
+        // SAFETY: `ptr` is this thread's live registered or fallback
+        // `[TlsEntry; TLS_KEY_SLOTS]` block; every teardown path invalidates
+        // `tp_tid_cache` before freeing or recycling the thread's TCB.
+        let entry = unsafe { *ptr.add(key_id) };
+        return if entry.seq == expected_seq {
+            entry.value
+        } else {
+            0
+        };
+    }
+    let tid = current_tid();
+    #[cfg(feature = "owned-tls-cache")]
+    {
+        let ptr = table_lookup(tid);
+        let block = if !ptr.is_null() {
+            ptr
+        } else {
+            fallback_table_lookup(tid)
+        };
+        if !block.is_null() {
+            tp_tid_cache::publish(tid, block);
+            // SAFETY: `block` is this thread's live registered or fallback `[TlsEntry; TLS_KEY_SLOTS]`.
+            let entry = unsafe { *block.add(key_id) };
+            return if entry.seq == expected_seq {
+                entry.value
+            } else {
+                0
+            };
+        }
+        return 0;
+    }
+    #[cfg(not(feature = "owned-tls-cache"))]
+    read_tls_value(tid, key_id, expected_seq)
 }
 
 /// Set only the calling thread's private libc key value.
@@ -1649,7 +1974,21 @@ fn set_specific_entry(id: usize, expected_seq: u32, value: u64) -> i32 {
     if expected_seq & 1 == 0 || KEY_SLOTS[id].generation.load(Ordering::Acquire) != expected_seq {
         return EINVAL;
     }
-    write_tls_value(current_tid(), id, expected_seq, value)
+    let tid = current_tid();
+    let rc = write_tls_value(tid, id, expected_seq, value);
+    #[cfg(feature = "owned-tls-cache")]
+    if rc == 0 && value != 0 {
+        let ptr = table_lookup(tid);
+        let block = if !ptr.is_null() {
+            ptr
+        } else {
+            fallback_table_lookup(tid)
+        };
+        if !block.is_null() {
+            tp_tid_cache::publish(tid, block);
+        }
+    }
+    rc
 }
 
 // ---------------------------------------------------------------------------
@@ -1916,6 +2255,8 @@ fn teardown_thread_tls_impl(tid: i32, native_exit: bool, drain_tls: Option<fn()>
         }
         retire_unregistered_cancellation(tid);
     }
+    #[cfg(feature = "owned-tls-cache")]
+    tp_tid_cache_invalidate(tid, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1958,6 +2299,7 @@ pub(crate) fn reset_tls_state() {
             // fallback table.
             unsafe { drop_fallback_tls_block(ptr as *mut TlsEntry) };
         }
+        TID_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -3743,5 +4085,83 @@ mod tests {
         retire_unregistered_cancellation(tid);
         assert!(!wait.pending());
         assert!(!take_unregistered_cancellation(tid));
+    }
+
+    #[cfg(feature = "owned-tls-cache")]
+    #[test]
+    fn tp_tid_cache_hits_and_invalidates_on_register_teardown_and_fork() {
+        let _g = lock_and_reset();
+        struct RestoreTidCacheDisabled(bool);
+        impl Drop for RestoreTidCacheDisabled {
+            fn drop(&mut self) {
+                TID_CACHE_DISABLED.store(self.0, AtomicOrdering::SeqCst);
+                TID_CACHE_EPOCH.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+        }
+        let _restore = RestoreTidCacheDisabled(TID_CACHE_DISABLED.swap(false, AtomicOrdering::SeqCst));
+        let tid = current_tid();
+        assert!(tid > 0);
+
+        // Unregistered thread writes private TLS -> allocates fallback block and caches on read.
+        let mut key = InternalTlsKey { id: 0 };
+        assert_eq!(internal_tls_key_create(&mut key, None), 0);
+        assert_eq!(unsafe { internal_tls_setspecific(key, 0x1122_3344) }, 0);
+        assert_eq!(internal_tls_getspecific(key), 0x1122_3344);
+        let cached = tp_tid_cache::lookup().expect("fallback block should populate tp_tid_cache");
+        assert_eq!(cached.0, tid);
+        assert!(!cached.1.is_null());
+
+        // Registering a dedicated block must invalidate the stale fallback pointer.
+        let mut block = TestTlsBlock::new();
+        assert!(table_register(tid, block.as_mut_ptr()));
+        assert!(
+            tp_tid_cache::lookup().is_none(),
+            "table_register must invalidate stale fallback tp_tid_cache entry"
+        );
+        // Reads now see the registered block (value 0) and re-populate with block's ptr.
+        assert_eq!(internal_tls_getspecific(key), 0);
+        let cached_reg =
+            tp_tid_cache::lookup().expect("registered block should repopulate tp_tid_cache");
+        assert_eq!(cached_reg.0, tid);
+        assert_eq!(cached_reg.1, block.as_mut_ptr());
+
+        // Fork epoch bump invalidates tp_tid_cache in O(1).
+        TID_CACHE_EPOCH.fetch_add(1, AtomicOrdering::AcqRel);
+        assert!(
+            tp_tid_cache::lookup().is_none(),
+            "TID_CACHE_EPOCH bump must invalidate tp_tid_cache"
+        );
+
+        // Re-populate then verify teardown invalidates before block drop.
+        assert_eq!(internal_tls_getspecific(key), 0);
+        assert!(tp_tid_cache::lookup().is_some());
+        teardown_thread_tls(tid);
+        assert!(
+            tp_tid_cache::lookup().is_none(),
+            "teardown_thread_tls must invalidate tp_tid_cache"
+        );
+
+        // Cross-thread invalidation clears a slot owned by another TID.
+        let synthetic_tid = tid.wrapping_add(99_999).abs().max(1);
+        let mut other_block = TestTlsBlock::new();
+        tp_tid_cache::publish(synthetic_tid, other_block.as_mut_ptr());
+        assert_eq!(
+            tp_tid_cache::lookup().map(|(t, p)| (t, p)),
+            Some((synthetic_tid, other_block.as_mut_ptr()))
+        );
+        tp_tid_cache_invalidate(synthetic_tid, other_block.as_mut_ptr() as usize);
+        assert!(
+            tp_tid_cache::lookup().is_none(),
+            "cross-thread invalidate must clear matching TID/ptr slot"
+        );
+
+        // Disabling TID cache (legacy non-CLONE_SETTLS clone) bypasses lookup immediately.
+        tp_tid_cache::publish(tid, other_block.as_mut_ptr());
+        assert!(tp_tid_cache::lookup().is_some());
+        TID_CACHE_DISABLED.store(true, AtomicOrdering::SeqCst);
+        assert!(
+            tp_tid_cache::lookup().is_none(),
+            "TID_CACHE_DISABLED must bypass tp_tid_cache"
+        );
     }
 }

@@ -416,6 +416,335 @@ def multithread_sort_gate(args, library: Path, output: Path, env: dict[str, str]
     return 0 if not failures else 1
 
 
+def count_tls_relocations(library: Path) -> int | None:
+    """Count ELF TLS relocations in a shared object via `readelf -rW`."""
+    readelf = shutil.which("readelf")
+    if not readelf:
+        return None
+    res = subprocess.run([readelf, "-rW", str(library)], capture_output=True, text=True, timeout=30)
+    if res.returncode != 0:
+        return None
+    return sum(
+        1
+        for line in res.stdout.splitlines()
+        if any(tok in line for tok in ("TPOFF", "DTPMOD", "DTPOFF", "TLSDESC", "__tls_get_addr"))
+    )
+
+
+def owned_tls_cache_gate(
+    args, library: Path, source: Path, executable: Path, output: Path, env: dict[str, str]
+) -> int:
+    """Same-invocation gate for `--features owned-tls-cache` (bd-reality-202609-lx578q.6.15).
+
+    Compares `library` (and optional `--incumbent`) in the SAME invocation against host glibc on:
+    - `/usr/bin/sort 100k` (`LC_ALL=C`): strict <= 1.5x, hardened <= 2.5x, gettid <= 1000, byte-exact SHA-256
+    - `python3` JSON + regex workload: strict <= 1.5x, hardened <= 2.5x, byte-exact output digest
+    - `memcmp(63)` microbench (`memcmp-heap 63`): hardened <= 50 ns/call
+    - Warm-cache trailing-canary corruption detection (`memcpy-dst`, `memcmp-lhs`, `strlen` canary faults)
+    """
+    if sys.platform != "linux":
+        raise ValueError("owned-tls-cache gate requires Linux/GNU libc")
+    sort = shutil.which("sort")
+    strace = shutil.which("strace")
+    py = sys.executable
+    if not sort:
+        raise ValueError("sort executable is required")
+    if not strace:
+        raise ValueError("strace executable is required")
+    samples = max(3, args.mt_samples)
+    env = dict(env, LC_ALL="C")
+    env.pop("LD_DEBUG", None)
+    env.pop("LD_AUDIT", None)
+
+    def arm_env(path: Path | None, mode: str) -> dict[str, str]:
+        child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH="on")
+        if path is not None:
+            child_env["LD_PRELOAD"] = str(path)
+        return child_env
+
+    lib_sha = sha256(library)
+    tls_relocs = count_tls_relocations(library)
+    trace_id = f"owned-tls-cache-{int(time.time())}-{lib_sha[:12]}"
+    bead_id = "bd-reality-202609-lx578q.6.15"
+    feature_set = args.feature_set
+
+    arms: list[tuple[str, Path | None, str]] = [
+        ("glibc", None, "strict"),
+        ("strict", library, "strict"),
+        ("hardened", library, "hardened"),
+    ]
+    if args.incumbent:
+        inc = args.incumbent.resolve(strict=True)
+        if not inc.is_file():
+            raise ValueError("incumbent library must be a regular file")
+        arms.extend((("incumbent-strict", inc, "strict"), ("incumbent-hardened", inc, "hardened")))
+
+    # 1. Warm-cache trailing-canary corruption verification (anti-weakening control).
+    canary_ops = ("memcpy-dst", "memcmp-lhs", "strlen")
+    canary_results: dict[str, bool] = {}
+    for op in canary_ops:
+        res = subprocess.run(
+            [str(executable), str(library), op, "canary"],
+            env=arm_env(library, "hardened"),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        expected = f"operation={op} fault=canary result=pass\n"
+        canary_results[op] = res.returncode == 0 and res.stdout == expected
+    canary_detected = all(canary_results.values())
+
+    # 2. `/usr/bin/sort 100k` corpus & parity reference.
+    rng = random.Random(20261022)
+    corpus = output / "sort100k_owned_tls.txt"
+    corpus.write_text("".join(f"{rng.uniform(-1e6, 1e6):.17g}\n" for _ in range(100_000)))
+    sort_ref = subprocess.run([sort, str(corpus)], env=env, capture_output=True, timeout=60)
+    if sort_ref.returncode or sort_ref.stderr:
+        raise ValueError(f"host sort failed: {sort_ref}")
+    sort_sha = hashlib.sha256(sort_ref.stdout).hexdigest()
+
+    sort_ms: dict[str, list[float]] = {arm: [] for arm, _, _ in arms}
+    for round_idx in range(-1, samples):
+        order = arms[round_idx % len(arms):] + arms[:round_idx % len(arms)]
+        for arm, path, mode in order:
+            child_env = arm_env(path, mode)
+            verify_bindings = round_idx == -1 and path is not None
+            if verify_bindings:
+                child_env["LD_DEBUG"] = "bindings"
+            t0 = time.perf_counter_ns()
+            res = subprocess.run([sort, str(corpus)], env=child_env, capture_output=True, timeout=90)
+            dt_ms = (time.perf_counter_ns() - t0) / 1e6
+            if res.returncode != 0 or res.stdout != sort_ref.stdout:
+                raise ValueError(f"sort100k parity failed ({arm}): rc={res.returncode}")
+            if verify_bindings:
+                assert path is not None
+                bound = False
+                for line in res.stderr.decode(errors="replace").splitlines():
+                    match = re.search(
+                        r"binding file (.*?) \[.*?\] to (.*?) \[.*?\]: normal symbol `(malloc|free)'",
+                        line,
+                    )
+                    if match and Path(match[1]).name == Path(sort).name:
+                        if Path(match[2]).resolve(strict=True).samefile(path):
+                            bound = True
+                            break
+                if not bound:
+                    raise ValueError(f"sort100k provider binding not observed ({arm})")
+            elif res.stderr:
+                raise ValueError(f"unexpected sort100k stderr ({arm}): {res.stderr[:200]!r}")
+            if round_idx >= 0:
+                sort_ms[arm].append(dt_ms)
+
+    sort_strace: dict[str, int] = {}
+    for arm, path, mode in arms:
+        if arm not in ("glibc", "strict", "hardened"):
+            continue
+        res = subprocess.run(
+            [strace, "-f", "-c", "-e", "trace=gettid", sort, str(corpus)],
+            env=arm_env(path, mode),
+            capture_output=True,
+            timeout=120,
+        )
+        if res.returncode != 0 or res.stdout != sort_ref.stdout:
+            raise ValueError(f"strace sort100k failed ({arm}): rc={res.returncode}")
+        sort_strace[arm] = parse_strace_syscall_counts(res.stderr.decode(errors="replace")).get("gettid", 0)
+
+    # 3. `python3` JSON + regex workload.
+    py_script = (
+        "import hashlib, json, re\n"
+        "rx = re.compile(r'[a-z]+_[0-9]+')\n"
+        "items = [{'id': i, 'tag': f'item_{i % 997}', 'vals': [i, i * 3, i ^ 0x5a5a]} for i in range(6000)]\n"
+        "blob = json.dumps(items, separators=(',', ':'))\n"
+        "parsed = json.loads(blob)\n"
+        "hits = sum(1 for row in parsed if rx.fullmatch(row['tag']))\n"
+        "print(f'{hits}:{hashlib.sha256(blob.encode()).hexdigest()[:16]}')\n"
+    )
+    py_ref = subprocess.run([py, "-c", py_script], env=env, capture_output=True, text=True, timeout=60)
+    if py_ref.returncode != 0 or py_ref.stderr:
+        raise ValueError(f"host python3 workload failed: {py_ref}")
+    py_ms: dict[str, list[float]] = {arm: [] for arm, _, _ in arms}
+    for round_idx in range(-1, samples):
+        order = arms[round_idx % len(arms):] + arms[:round_idx % len(arms)]
+        for arm, path, mode in order:
+            t0 = time.perf_counter_ns()
+            res = subprocess.run(
+                [py, "-c", py_script],
+                env=arm_env(path, mode),
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            dt_ms = (time.perf_counter_ns() - t0) / 1e6
+            if res.returncode != 0 or res.stdout != py_ref.stdout:
+                raise ValueError(f"python3 parity failed ({arm}): rc={res.returncode} out={res.stdout!r}")
+            if round_idx >= 0:
+                py_ms[arm].append(dt_ms)
+
+    py_strace: dict[str, int] = {}
+    for arm, path, mode in arms:
+        if arm not in ("glibc", "strict", "hardened"):
+            continue
+        res = subprocess.run(
+            [strace, "-f", "-c", "-e", "trace=gettid", py, "-c", py_script],
+            env=arm_env(path, mode),
+            capture_output=True,
+            timeout=120,
+        )
+        if res.returncode != 0 or res.stdout.decode(errors="replace") != py_ref.stdout:
+            raise ValueError(f"strace python3 failed ({arm}): rc={res.returncode}")
+        py_strace[arm] = parse_strace_syscall_counts(res.stderr.decode(errors="replace")).get("gettid", 0)
+
+    # 4. `memcmp(63)` deployed heap microbench.
+    memcmp_iters = min(args.iterations, 200_000)
+    memcmp_ns: dict[str, list[float]] = {arm: [] for arm, _, _ in arms}
+    for round_idx in range(-1, samples):
+        order = arms[round_idx % len(arms):] + arms[:round_idx % len(arms)]
+        for arm, path, mode in order:
+            res = subprocess.run(
+                [str(executable), str(path) if path else "host", "benchmark", "memcmp-heap", "63", str(memcmp_iters)],
+                env=arm_env(path, mode),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if res.returncode != 0 or res.stderr:
+                raise ValueError(f"memcmp(63) microbench failed ({arm}): {res}")
+            row = json.loads(res.stdout)
+            if row.get("checksum") != memcmp_iters // 2 or row.get("elapsed_ns", 0) <= 0:
+                raise ValueError(f"invalid memcmp(63) output ({arm}): {row}")
+            if round_idx >= 0:
+                memcmp_ns[arm].append(row["elapsed_ns"] / memcmp_iters)
+
+    sort_med = {arm: statistics.median(vals) for arm, vals in sort_ms.items()}
+    py_med = {arm: statistics.median(vals) for arm, vals in py_ms.items()}
+    memcmp_med = {arm: statistics.median(vals) for arm, vals in memcmp_ns.items()}
+
+    failures: list[dict[str, object]] = []
+    if not canary_detected:
+        failures.append(dict(metric="canary_detected", observed=canary_results, limit="all_true"))
+    if sort_med["strict"] / sort_med["glibc"] > args.max_strict_ratio:
+        failures.append(dict(
+            workload="sort100k", metric="strict_over_glibc",
+            observed=round(sort_med["strict"] / sort_med["glibc"], 4), limit=args.max_strict_ratio,
+        ))
+    if sort_med["hardened"] / sort_med["glibc"] > args.max_owned_tls_hardened_ratio:
+        failures.append(dict(
+            workload="sort100k", metric="hardened_over_glibc",
+            observed=round(sort_med["hardened"] / sort_med["glibc"], 4), limit=args.max_owned_tls_hardened_ratio,
+        ))
+    if sort_strace["hardened"] > args.max_gettid:
+        failures.append(dict(
+            workload="sort100k", metric="hardened_gettid_calls",
+            observed=sort_strace["hardened"], limit=args.max_gettid,
+        ))
+    if py_med["strict"] / py_med["glibc"] > args.max_strict_ratio:
+        failures.append(dict(
+            workload="python3_json_re", metric="strict_over_glibc",
+            observed=round(py_med["strict"] / py_med["glibc"], 4), limit=args.max_strict_ratio,
+        ))
+    if py_med["hardened"] / py_med["glibc"] > args.max_owned_tls_hardened_ratio:
+        failures.append(dict(
+            workload="python3_json_re", metric="hardened_over_glibc",
+            observed=round(py_med["hardened"] / py_med["glibc"], 4), limit=args.max_owned_tls_hardened_ratio,
+        ))
+    if memcmp_med["hardened"] > args.max_memcmp63_hardened_ns:
+        failures.append(dict(
+            workload="memcmp_heap_63", metric="hardened_ns_per_call",
+            observed=round(memcmp_med["hardened"], 3), limit=args.max_memcmp63_hardened_ns,
+        ))
+
+    records = []
+    for mode_name in ("strict", "hardened"):
+        records.append(dict(
+            trace_id=trace_id,
+            bead_id=bead_id,
+            artifact_sha256=lib_sha,
+            mode=mode_name,
+            feature_set=feature_set,
+            workload="sort100k",
+            glibc_ms=round(sort_med["glibc"], 3),
+            candidate_ms=round(sort_med[mode_name], 3),
+            ratio=round(sort_med[mode_name] / sort_med["glibc"], 4),
+            gettid_count=sort_strace[mode_name],
+            cache_hit_rate=None,
+            canary_detected=canary_detected,
+            output_sha256=sort_sha,
+            tls_relocs=tls_relocs,
+            status="pass" if not any(f.get("workload") == "sort100k" for f in failures) and canary_detected else "fail",
+        ))
+        records.append(dict(
+            trace_id=trace_id,
+            bead_id=bead_id,
+            artifact_sha256=lib_sha,
+            mode=mode_name,
+            feature_set=feature_set,
+            workload="python3_json_re",
+            glibc_ms=round(py_med["glibc"], 3),
+            candidate_ms=round(py_med[mode_name], 3),
+            ratio=round(py_med[mode_name] / py_med["glibc"], 4),
+            gettid_count=py_strace[mode_name],
+            cache_hit_rate=None,
+            canary_detected=canary_detected,
+            tls_relocs=tls_relocs,
+            status="pass" if not any(f.get("workload") == "python3_json_re" for f in failures) and canary_detected else "fail",
+        ))
+        records.append(dict(
+            trace_id=trace_id,
+            bead_id=bead_id,
+            artifact_sha256=lib_sha,
+            mode=mode_name,
+            feature_set=feature_set,
+            workload="memcmp_heap_63",
+            glibc_ms=round(memcmp_med["glibc"] * memcmp_iters / 1e6, 3),
+            candidate_ms=round(memcmp_med[mode_name] * memcmp_iters / 1e6, 3),
+            glibc_ns_per_call=round(memcmp_med["glibc"], 3),
+            candidate_ns_per_call=round(memcmp_med[mode_name], 3),
+            ratio=round(memcmp_med[mode_name] / memcmp_med["glibc"], 4),
+            gettid_count=0,
+            cache_hit_rate=None,
+            canary_detected=canary_detected,
+            tls_relocs=tls_relocs,
+            status="pass" if not any(f.get("workload") == "memcmp_heap_63" for f in failures) and canary_detected else "fail",
+        ))
+
+    log_path = (
+        args.jsonl_log.resolve()
+        if args.jsonl_log != Path("target/conformance/hardened_reentry_perf_gate.log.jsonl")
+        else Path("target/conformance/owned_tls_cache_verification.log.jsonl").resolve()
+    )
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+
+    summary = dict(
+        schema="frankenlibc.owned_tls_cache_gate.v1",
+        trace_id=trace_id,
+        bead_id=bead_id,
+        library=str(library),
+        artifact_sha256=lib_sha,
+        feature_set=feature_set,
+        tls_relocs=tls_relocs,
+        canary_detected=canary_detected,
+        canary_results=canary_results,
+        sort100k_ms={k: round(v, 3) for k, v in sort_med.items()},
+        sort100k_hardened_ratio=round(sort_med["hardened"] / sort_med["glibc"], 4),
+        sort100k_strict_ratio=round(sort_med["strict"] / sort_med["glibc"], 4),
+        sort100k_gettid=sort_strace,
+        python3_ms={k: round(v, 3) for k, v in py_med.items()},
+        python3_hardened_ratio=round(py_med["hardened"] / py_med["glibc"], 4),
+        python3_strict_ratio=round(py_med["strict"] / py_med["glibc"], 4),
+        python3_gettid=py_strace,
+        memcmp63_ns_per_call={k: round(v, 3) for k, v in memcmp_med.items()},
+        jsonl_log=str(log_path),
+        failures=failures,
+        verdict="pass" if not failures else "fail",
+    )
+    (output / "owned_tls_cache_gate.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    print(json.dumps(summary, indent=2, sort_keys=True), flush=True)
+    return 0 if not failures else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=Path)
@@ -423,6 +752,12 @@ def main() -> int:
     parser.add_argument("--benchmark", action="store_true", help="enforce deployed short-call and sort100k budgets")
     parser.add_argument("--multithread-sort-gate", action="store_true",
                         help="enforce multithreaded sort100k latency and gettid syscall ceiling")
+    parser.add_argument("--owned-tls-cache-gate", action="store_true",
+                        help="enforce owned-tls-cache sort100k, python3, memcmp(63), gettid, and warm canary gate")
+    parser.add_argument("--feature-set", default="owned-tls-cache",
+                        help="feature label recorded in owned-tls-cache JSONL verification log")
+    parser.add_argument("--max-owned-tls-hardened-ratio", type=float, default=2.5)
+    parser.add_argument("--max-memcmp63-hardened-ns", type=float, default=50.0)
     parser.add_argument("--mt-samples", type=int, default=5)
     parser.add_argument("--max-strict-ratio", type=float, default=1.5)
     parser.add_argument("--max-hardened-ratio", type=float, default=2.2)
@@ -457,6 +792,8 @@ def main() -> int:
     if build.returncode:
         print(build.stdout + build.stderr, file=sys.stderr)
         return 2
+    if args.owned_tls_cache_gate:
+        return owned_tls_cache_gate(args, library, source, executable, output, env)
     if args.benchmark:
         return deployed_benchmark(args, library, source, executable, output, env)
     cases = []

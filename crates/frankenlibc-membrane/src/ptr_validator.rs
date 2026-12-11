@@ -2387,6 +2387,74 @@ impl ValidationPipeline {
     }
 
     #[inline(always)]
+    pub fn try_validate_cached_remaining_with_cache<const IS_WRITE: bool>(
+        &self,
+        cache: &mut crate::tls_cache::TlsValidationCache,
+        addr: usize,
+        write_len: usize,
+        mode: SafetyLevel,
+    ) -> CachedRemaining {
+        if self.validation_logging_enabled() || !mode.validation_enabled() {
+            return CachedRemaining::MISS;
+        }
+        let mut r = cache.lookup_hit_remaining_with_oracle_const::<IS_WRITE>(
+            addr,
+            &self.page_oracle,
+            Some(&self.arena),
+            write_len,
+        );
+        if r.is_corrupted() {
+            r = if mode.heals_enabled() {
+                Self::record_warm_cache_corruption_heal(addr);
+                CachedRemaining::clamped_zero()
+            } else {
+                CachedRemaining::MISS
+            };
+        }
+        r
+    }
+
+    #[inline(always)]
+    pub fn try_validate_cached_remaining_pair_with_cache<const LHS_IS_WRITE: bool>(
+        &self,
+        cache: &mut crate::tls_cache::TlsValidationCache,
+        lhs: usize,
+        rhs: usize,
+        write_len: usize,
+        mode: SafetyLevel,
+    ) -> (CachedRemaining, CachedRemaining) {
+        if self.validation_logging_enabled() || !mode.validation_enabled() {
+            return (CachedRemaining::MISS, CachedRemaining::MISS);
+        }
+        let (mut l, mut r) = cache.lookup_hit_remaining_pair_with_oracle::<LHS_IS_WRITE>(
+            lhs,
+            rhs,
+            &self.page_oracle,
+            Some(&self.arena),
+            write_len,
+        );
+        let l_corrupt = l.is_corrupted();
+        let r_corrupt = r.is_corrupted();
+        if l_corrupt {
+            l = if mode.heals_enabled() {
+                Self::record_warm_cache_corruption_heal(lhs);
+                CachedRemaining::clamped_zero()
+            } else {
+                CachedRemaining::MISS
+            };
+        }
+        if r_corrupt {
+            r = if mode.heals_enabled() {
+                Self::record_warm_cache_corruption_heal(rhs);
+                CachedRemaining::clamped_zero()
+            } else {
+                CachedRemaining::MISS
+            };
+        }
+        (l, r)
+    }
+
+    #[inline(always)]
     fn try_validate_cached_remaining_pair_const_slot<const LHS_IS_WRITE: bool>(
         &self,
         slot_cache_ptr: &'static std::sync::atomic::AtomicUsize,
@@ -4238,6 +4306,8 @@ mod tests {
                     let pipeline = &pipeline;
                     let start = &start;
                     let reader = scope.spawn(move || {
+                        let _owned_provider =
+                            crate::tls_cache::enter_test_owned_cache_provider_scope();
                         let snapshot = {
                             // Release this test-only lock before the writer
                             // starts: free itself takes it to bump the epoch.
@@ -4349,6 +4419,7 @@ mod tests {
 
     #[test]
     fn cached_validation_faster_on_second_call() {
+        let _owned_provider = crate::tls_cache::enter_test_owned_cache_provider_scope();
         let pipeline = ValidationPipeline::new();
         let ptr = pipeline.allocate(512).expect("alloc");
         let addr = ptr as usize;
@@ -4370,6 +4441,7 @@ mod tests {
 
     #[test]
     fn warm_cache_corruption_is_detected_by_every_validation_entrypoint() {
+        let _owned_provider = crate::tls_cache::enter_test_owned_cache_provider_scope();
         use crate::tls_cache::INTEGRITY_RECHECK_INTERVAL;
 
         // Exercise both members of paired lookups: checking only the second
@@ -4472,6 +4544,7 @@ mod tests {
 
     #[test]
     fn forced_warm_cache_integrity_check_rejects_immediately() {
+        let _owned_provider = crate::tls_cache::enter_test_owned_cache_provider_scope();
         let pipeline = ValidationPipeline::with_runtime_math(false);
         let size = 1024;
         let ptr = pipeline.allocate(size).expect("tracked allocation");
@@ -4504,6 +4577,7 @@ mod tests {
 
     #[test]
     fn warm_cache_sampling_cannot_be_steered_to_healthy_allocations() {
+        let _owned_provider = crate::tls_cache::enter_test_owned_cache_provider_scope();
         let pipeline = ValidationPipeline::with_runtime_math(false);
         let size = 1024;
         let ptr = pipeline.allocate(size).expect("corruption target");
@@ -4561,6 +4635,7 @@ mod tests {
 
     #[test]
     fn default_cache_hit_fast_path_matches_logged_pipeline_hit() {
+        let _owned_provider = crate::tls_cache::enter_test_owned_cache_provider_scope();
         let pipeline = ValidationPipeline::new();
         let ptr = pipeline.allocate(512).expect("alloc");
         let addr = ptr as usize;
@@ -4659,6 +4734,7 @@ mod tests {
 
     #[test]
     fn tls_cache_does_not_allow_uaf_after_free() {
+        let _owned_provider = crate::tls_cache::enter_test_owned_cache_provider_scope();
         let pipeline = ValidationPipeline::new();
         let ptr = pipeline.allocate(64).expect("alloc");
         let addr = ptr as usize;
@@ -5295,6 +5371,7 @@ mod tests {
 
     #[test]
     fn pipeline_warm_tls_cache_detects_tail_and_header_corruption_and_records_clamp_heal() {
+        let _owned_provider = crate::tls_cache::enter_test_owned_cache_provider_scope();
         let pipeline = ValidationPipeline::new();
         let metrics = global_metrics();
         let policy = crate::heal::global_healing_policy();

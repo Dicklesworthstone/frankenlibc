@@ -8445,7 +8445,14 @@ impl StringMembraneSlot {
 
     #[inline(always)]
     pub(crate) fn tls_cache_ptr_slot(self) -> &'static AtomicUsize {
-        &self.0.tls_cache_ptr
+        #[cfg(feature = "owned-tls-cache")]
+        {
+            &self.0.owned_validation_cache_ptr
+        }
+        #[cfg(not(feature = "owned-tls-cache"))]
+        {
+            &self.0.tls_cache_ptr
+        }
     }
 
     #[inline(always)]
@@ -9315,9 +9322,97 @@ fn non_arena_remaining_pair(lhs: usize, rhs: usize) -> (KnownRemaining, KnownRem
     (resolve_one(lhs), resolve_one(rhs))
 }
 
+/// Slot-accelerated single-pointer read remaining lookup for callers holding
+/// `StringMembraneGuard`. Avoids indirect provider dispatch and redundant
+/// `KEY_SLOT_DIR` hash lookups under `owned-tls-cache`.
+#[inline(always)]
+pub(crate) fn known_remaining_for_slot(slot: StringMembraneSlot, addr: usize) -> Option<usize> {
+    #[cfg(all(feature = "owned-tls-cache", not(test)))]
+    {
+        if !runtime_policy::strict_passthrough_active()
+            && let Some(pipeline) = crate::membrane_state::ready_pipeline()
+        {
+            let cache_slot = slot.tls_cache_ptr_slot();
+            // SAFETY: `cache_slot` belongs exclusively to this thread's live reentry slot.
+            let cached = unsafe {
+                crate::owned_tls_cache::lookup_validation_cache_single_for_slot::<false>(
+                    cache_slot,
+                    pipeline,
+                    addr,
+                    0,
+                    frankenlibc_membrane::config::safety_level(),
+                )
+            };
+            if cached.is_known_bound() {
+                return Some(cached.raw());
+            }
+            if cached.is_hit() {
+                return if non_arena_may_contain(addr) {
+                    non_arena_remaining(addr)
+                } else {
+                    None
+                };
+            }
+            return known_remaining_uncached_in_guarded_string(addr, pipeline);
+        }
+        return known_remaining(addr);
+    }
+    #[cfg(not(all(feature = "owned-tls-cache", not(test))))]
+    {
+        let _ = slot;
+        known_remaining_in_guarded_string(addr)
+    }
+}
+
+/// Slot-accelerated single-pointer write remaining lookup for callers holding
+/// `StringMembraneGuard`.
+#[inline(always)]
+pub(crate) fn known_remaining_write_for_slot(
+    slot: StringMembraneSlot,
+    addr: usize,
+    write_len: usize,
+) -> Option<usize> {
+    #[cfg(all(feature = "owned-tls-cache", not(test)))]
+    {
+        if !runtime_policy::strict_passthrough_active()
+            && let Some(pipeline) = crate::membrane_state::ready_pipeline()
+        {
+            let cache_slot = slot.tls_cache_ptr_slot();
+            // SAFETY: `cache_slot` belongs exclusively to this thread's live reentry slot.
+            let cached = unsafe {
+                crate::owned_tls_cache::lookup_validation_cache_single_for_slot::<true>(
+                    cache_slot,
+                    pipeline,
+                    addr,
+                    write_len,
+                    frankenlibc_membrane::config::safety_level(),
+                )
+            };
+            if cached.is_known_bound() {
+                return Some(cached.raw());
+            }
+            if cached.is_hit() {
+                return if non_arena_may_contain(addr) {
+                    non_arena_remaining(addr)
+                } else {
+                    None
+                };
+            }
+            return known_remaining_uncached_in_guarded_string(addr, pipeline);
+        }
+        return known_remaining(addr);
+    }
+    #[cfg(not(all(feature = "owned-tls-cache", not(test))))]
+    {
+        let _ = slot;
+        known_remaining_write_in_guarded_string(addr, write_len)
+    }
+}
+
 /// Fast remaining-bytes lookup for a caller that has already entered
 /// `enter_string_membrane_guard` (which guarantees no bootstrap/policy/allocator/
 /// validation reentry and no signal handler).
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn known_remaining_in_guarded_string(addr: usize) -> Option<usize> {
     if !runtime_policy::strict_passthrough_active()
@@ -9342,6 +9437,7 @@ pub(crate) fn known_remaining_in_guarded_string(addr: usize) -> Option<usize> {
 /// Fast remaining-bytes lookup for a guarded write destination of `write_len`
 /// bytes, triggering immediate warm-`TLS_CACHE` header/canary verification on
 /// near-tail (`remaining <= 64`) or full-buffer (`write_len >= remaining`) writes.
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn known_remaining_write_in_guarded_string(
     addr: usize,
@@ -9514,6 +9610,18 @@ fn known_remaining_pair_hardened_inner_for_slot<const LHS_IS_WRITE: bool>(
 ) -> (KnownRemaining, KnownRemaining) {
     if let Some(pipeline) = crate::membrane_state::ready_pipeline() {
         let cache_slot = slot.tls_cache_ptr_slot();
+        #[cfg(all(feature = "owned-tls-cache", not(test)))]
+        let (lhs_cached, rhs_cached) = unsafe {
+            crate::owned_tls_cache::lookup_validation_cache_pair_for_slot::<LHS_IS_WRITE>(
+                cache_slot,
+                pipeline,
+                lhs,
+                rhs,
+                write_len,
+                frankenlibc_membrane::SafetyLevel::Hardened,
+            )
+        };
+        #[cfg(not(all(feature = "owned-tls-cache", not(test))))]
         let (lhs_cached, rhs_cached) = if LHS_IS_WRITE {
             pipeline.try_validate_cached_write_remaining_pair_hardened_for_slot(
                 cache_slot, lhs, rhs, write_len,
@@ -9552,6 +9660,31 @@ fn known_remaining_pair_fast_inner_for_slot(
         && let Some(pipeline) = crate::membrane_state::ready_pipeline()
     {
         let cache_slot = slot.tls_cache_ptr_slot();
+        #[cfg(all(feature = "owned-tls-cache", not(test)))]
+        let (lhs_cached, rhs_cached) = if lhs_is_write {
+            unsafe {
+                crate::owned_tls_cache::lookup_validation_cache_pair_for_slot::<true>(
+                    cache_slot,
+                    pipeline,
+                    lhs,
+                    rhs,
+                    write_len,
+                    frankenlibc_membrane::config::safety_level(),
+                )
+            }
+        } else {
+            unsafe {
+                crate::owned_tls_cache::lookup_validation_cache_pair_for_slot::<false>(
+                    cache_slot,
+                    pipeline,
+                    lhs,
+                    rhs,
+                    0,
+                    frankenlibc_membrane::config::safety_level(),
+                )
+            }
+        };
+        #[cfg(not(all(feature = "owned-tls-cache", not(test))))]
         let (lhs_cached, rhs_cached) = if lhs_is_write {
             pipeline
                 .try_validate_cached_write_remaining_pair_for_slot(cache_slot, lhs, rhs, write_len)
