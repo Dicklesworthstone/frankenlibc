@@ -1877,7 +1877,12 @@ pub(crate) fn lookup_tls_cache_hit_remaining<const IS_WRITE: bool>(
     write_len: usize,
 ) -> CachedRemaining {
     try_with_tls_cache_hit(CachedRemaining::MISS, |cache| {
-        cache.lookup_hit_remaining_with_oracle_const::<IS_WRITE>(addr, page_oracle, arena, write_len)
+        cache.lookup_hit_remaining_with_oracle_const::<IS_WRITE>(
+            addr,
+            page_oracle,
+            arena,
+            write_len,
+        )
     })
 }
 
@@ -2281,7 +2286,10 @@ mod tests {
             );
             with_tls_cache(|cache| {
                 assert!(!cache.unbacked);
-                assert!(cache.entries.is_none(), "initialization must be allocation-free");
+                assert!(
+                    cache.entries.is_none(),
+                    "initialization must be allocation-free"
+                );
                 cache.insert(0x1000, validation(0x1000, 256), &snapshot_shard_epochs());
                 cache.insert(0x4000, validation(0x4000, 512), &snapshot_shard_epochs());
             });
@@ -2319,7 +2327,10 @@ mod tests {
                     assert!(fallback.lookup(0x2000).is_none());
                     fallback.insert(0x2000, validation(0x2000, 16), &snapshot_shard_epochs());
                 });
-                assert_eq!(try_with_tls_cache_hit(23, |_| panic!("reentrant hit callback")), 23);
+                assert_eq!(
+                    try_with_tls_cache_hit(23, |_| panic!("reentrant hit callback")),
+                    23
+                );
                 assert_eq!(cache.lookup(0x2000).unwrap().user_size, 128);
             });
             assert_eq!(calls.get(), 1);
@@ -2362,7 +2373,9 @@ mod tests {
             let oracle = crate::page_oracle::PageOracle::new();
             let alloc = arena.allocate(256).expect("real hardened allocation");
             oracle.insert(alloc.raw_base, alloc.total_size);
-            let slot = arena.lookup(alloc.user_base).expect("live allocation metadata");
+            let slot = arena
+                .lookup(alloc.user_base)
+                .expect("live allocation metadata");
             let fp = crate::fingerprint::AllocationFingerprint::compute(
                 slot.user_base,
                 slot.user_size as u64,
@@ -2399,19 +2412,17 @@ mod tests {
             unsafe { tail.write(saved ^ 0x40) };
             let mut detected = false;
             for _ in 0..INTEGRITY_RECHECK_INTERVAL {
-                if lookup_tls_cache_hit_remaining::<false>(
-                    slot.user_base,
-                    &oracle,
-                    Some(&arena),
-                    0,
-                )
-                .is_corrupted()
+                if lookup_tls_cache_hit_remaining::<false>(slot.user_base, &oracle, Some(&arena), 0)
+                    .is_corrupted()
                 {
                     detected = true;
                     break;
                 }
             }
-            assert!(detected, "warm reads must probe each allocation within 16 hits");
+            assert!(
+                detected,
+                "warm reads must probe each allocation within 16 hits"
+            );
             // Rewarm a healthy entry so the next write cannot pass merely
             // because a newly inserted range's sampling budget starts at zero.
             // SAFETY: restore this test's live canary before the healthy probe.
@@ -2430,7 +2441,10 @@ mod tests {
                 Some(&arena),
                 8,
             );
-            assert!(pair.0.is_corrupted(), "near-tail writes must check immediately");
+            assert!(
+                pair.0.is_corrupted(),
+                "near-tail writes must check immediately"
+            );
             // SAFETY: restore the owned trailing canary before rewarming/free.
             unsafe { tail.write(saved) };
             populate();

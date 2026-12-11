@@ -76,6 +76,12 @@ fn initialize_global_pipeline() -> Option<&'static ValidationPipeline> {
         };
     }
 
+    // Register the lifecycle-owned cache before any pipeline lookup can use
+    // it. Publication only stores a function pointer; per-thread mappings stay
+    // lazy, and reentrant initialization continues to use an unbacked cache.
+    #[cfg(all(feature = "owned-tls-cache", not(test)))]
+    crate::owned_tls_cache::install_validation_cache_provider();
+
     // The lib's own unit-test build has no malloc_abi (see lib.rs): its arenas
     // keep the default block allocator.
     #[cfg(not(test))]

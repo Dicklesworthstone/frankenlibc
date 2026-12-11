@@ -17,6 +17,8 @@
 use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(any(test, feature = "owned-tls-cache"))]
+use std::sync::atomic::{AtomicPtr, AtomicUsize};
 
 use frankenlibc_core::pthread::tls::{self, InternalTlsKey};
 use frankenlibc_core::syscall;
@@ -103,21 +105,29 @@ struct OwnedTlsSlot<T> {
     shared_borrows: AtomicU32,
     initialized: AtomicBool,
     teardown_registered: AtomicBool,
+    /// Optional fast lookup owned by this same thread. The mirror never owns
+    /// the mapping: key teardown withdraws it before destroying the payload.
+    #[cfg(any(test, feature = "owned-tls-cache"))]
+    mirror: AtomicPtr<AtomicUsize>,
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
 impl<T> OwnedTlsSlot<T> {
     fn allocate(key: InternalTlsKey) -> *mut Self {
+        Self::try_allocate(key).unwrap_or_else(|| std::process::abort())
+    }
+
+    fn try_allocate(key: InternalTlsKey) -> Option<*mut Self> {
         let layout = std::alloc::Layout::new::<Self>();
-        let len = layout
-            .size()
-            .checked_add(layout.align() - 1)
-            .expect("owned TLS slot layout overflow");
+        let len = layout.size().checked_add(layout.align() - 1)?;
         // SAFETY: anonymous storage has no allocator or compiler-TLS dependency.
         let mapping = unsafe { syscall::sys_mmap(std::ptr::null_mut(), len, 3, 0x22, -1, 0) }
-            .unwrap_or_else(|_| std::process::abort());
+            .ok()?;
         if mapping.is_null() {
-            std::process::abort();
+            // SAFETY: a successful zero-address mapping is still ours, but
+            // cannot represent a Rust slot or its non-null publication token.
+            let _ = unsafe { syscall::sys_munmap(mapping, len) };
+            return None;
         }
         let padding = mapping.align_offset(layout.align());
         // SAFETY: mmap is page-aligned; the checked extent includes enough
@@ -137,8 +147,43 @@ impl<T> OwnedTlsSlot<T> {
             std::ptr::addr_of_mut!((*slot).initialized).write(AtomicBool::new(false));
             std::ptr::addr_of_mut!((*slot).teardown_registered)
                 .write(AtomicBool::new(cfg!(any(test, feature = "standalone"))));
+            #[cfg(any(test, feature = "owned-tls-cache"))]
+            std::ptr::addr_of_mut!((*slot).mirror).write(AtomicPtr::new(std::ptr::null_mut()));
         }
-        slot
+        Some(slot)
+    }
+
+    /// Rebind a surviving thread after fork, or publish its first warm lookup.
+    /// The caller holds a shared borrow pin, so no destructor can unmap us.
+    #[cfg(any(test, feature = "owned-tls-cache"))]
+    fn bind_mirror(&self, mirror: &'static AtomicUsize, raw: usize) {
+        let next = std::ptr::from_ref(mirror).cast_mut();
+        let previous = self.mirror.load(Ordering::Relaxed);
+        if previous != next {
+            if !previous.is_null() {
+                // SAFETY: mirrors have static storage. Only clear this slot's
+                // value; the old allocator slot may already have been reused.
+                let _ = unsafe { &*previous }.compare_exchange(
+                    raw,
+                    0,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
+            self.mirror.store(next, Ordering::Relaxed);
+        }
+        mirror.store(raw, Ordering::Release);
+    }
+
+    #[cfg(any(test, feature = "owned-tls-cache"))]
+    fn clear_mirror(&self, raw: usize) {
+        let mirror = self.mirror.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !mirror.is_null() {
+            // SAFETY: bind_mirror accepts only static storage. Compare-and-clear
+            // cannot erase a replacement published by a later cache generation.
+            let _ =
+                unsafe { &*mirror }.compare_exchange(raw, 0, Ordering::Release, Ordering::Relaxed);
+        }
     }
 }
 
@@ -226,6 +271,8 @@ unsafe fn reclaim_slot<T>(raw: *mut core::ffi::c_void) {
         let _ = unsafe { tls::internal_tls_setspecific(slot.key, raw as u64) };
         return;
     }
+    #[cfg(any(test, feature = "owned-tls-cache"))]
+    slot.clear_mirror(raw as usize);
     let _mapping = OwnedTlsMapping {
         base: slot.mapping,
         len: slot.mapping_len,
@@ -319,6 +366,147 @@ where
         let _guard = SharedBorrowGuard::enter(&slot.shared_borrows);
         // SAFETY: initialized, and the guard excludes mutation and reclamation.
         Some(f(unsafe { (*slot.value.get()).assume_init_ref() }))
+    }
+
+    /// Inspect an initialized slot through its owning thread's pointer mirror.
+    /// Warm access performs no key-table lookup, syscall, allocation, or atomic
+    /// read-modify-write. The shared pin still covers the complete callback.
+    ///
+    /// # Safety
+    /// `mirror` must belong exclusively to the calling thread and this cache.
+    /// Its nonzero values must have been published by this method, and thread
+    /// identity recycling must clear it before assigning it to another owner.
+    #[cfg(any(test, feature = "owned-tls-cache"))]
+    #[inline]
+    pub(crate) unsafe fn try_peek_with_slot<R>(
+        &self,
+        mirror: &'static AtomicUsize,
+        f: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        let mut raw = mirror.load(Ordering::Acquire) as *const OwnedTlsSlot<T>;
+        let needs_binding = raw.is_null();
+        if needs_binding {
+            let key = self.key.load(Ordering::Acquire);
+            if key == 0 {
+                return None;
+            }
+            raw =
+                tls::internal_tls_getspecific(InternalTlsKey { id: key }) as *const OwnedTlsSlot<T>;
+            if raw.is_null() {
+                return None;
+            }
+        }
+        // SAFETY: the caller owns the mirror, and private-key destruction
+        // clears it before dropping/unmapping the same thread's live slot.
+        let slot = unsafe { &*raw };
+        if slot.accessed.get()
+            || !slot.initialized.load(Ordering::Acquire)
+            || !slot.teardown_registered.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let _guard = SharedBorrowGuard::enter(&slot.shared_borrows);
+        if needs_binding {
+            slot.bind_mirror(mirror, raw as usize);
+        }
+        // SAFETY: initialized payload; the shared pin prevents mutable access
+        // and reclamation even if the callback asks to run key destructors.
+        Some(f(unsafe { (*slot.value.get()).assume_init_ref() }))
+    }
+
+    /// Initialize optional per-thread state without making resource exhaustion
+    /// or recursive initialization fatal. Validation caches may simply miss
+    /// when a key, mapping, or uninterrupted publication cannot be obtained.
+    #[cfg(any(test, feature = "owned-tls-cache"))]
+    pub(crate) fn try_initialize(&'static self) -> bool {
+        let signal_mask = SignalMaskGuard::block_user_signals();
+        if !signal_mask.active {
+            return false;
+        }
+        // Obtain the lifecycle owner before creating either a cache mapping or
+        // a private-key fallback block. A failed host registration must not
+        // strand per-thread storage with no destructor to reclaim it.
+        #[cfg(all(not(test), not(feature = "standalone")))]
+        if !crate::pthread_abi::try_ensure_host_thread_key_teardown() {
+            return false;
+        }
+        let Some(key) = self.try_key() else {
+            return false;
+        };
+        let mut raw = tls::internal_tls_getspecific(key) as *mut OwnedTlsSlot<T>;
+        if raw.is_null() {
+            let Some(allocated) = OwnedTlsSlot::try_allocate(key) else {
+                return false;
+            };
+            raw = allocated;
+            // SAFETY: the newly allocated mapping belongs to this private key
+            // and has no initialized payload until publication succeeds.
+            if unsafe { tls::internal_tls_setspecific(key, raw as u64) } != 0 {
+                // SAFETY: publication failed; the uninitialized slot is ours.
+                unsafe { destroy_slot::<T>(raw.cast()) };
+                return false;
+            }
+            if tls::internal_tls_getspecific(key) != raw as u64 {
+                // Successful publication transferred ownership to the key.
+                // A failed identity/readback does not establish withdrawal;
+                // retain the mapping for key teardown instead of freeing a
+                // pointer that the registry may still hold.
+                return false;
+            }
+        }
+        // SAFETY: signals remain masked across publication and initialization;
+        // the private key isolates this live slot to the calling thread.
+        let slot = unsafe { &*raw };
+        if slot.shared_borrows.load(Ordering::Acquire) != 0 || slot.accessed.replace(true) {
+            return false;
+        }
+        let access = AccessOwnerGuard(&slot.accessed);
+        if !slot.initialized.load(Ordering::Acquire) {
+            let value = (self.init)();
+            // SAFETY: the slot is exclusively borrowed and not yet initialized.
+            unsafe { (*slot.value.get()).write(value) };
+            slot.initialized.store(true, Ordering::Release);
+        }
+        drop(access);
+        slot.teardown_registered.store(true, Ordering::Release);
+        true
+    }
+
+    /// Optional-cache key publication never waits for another initializer.
+    /// The caller masks asynchronous user signals before entering this path.
+    #[cfg(any(test, feature = "owned-tls-cache"))]
+    fn try_key(&self) -> Option<InternalTlsKey> {
+        let published = self.key.load(Ordering::Acquire);
+        if published != 0 {
+            return Some(InternalTlsKey { id: published });
+        }
+        let pid = syscall::sys_getpid();
+        let tid = syscall::sys_gettid();
+        if pid <= 0 || tid <= 0 {
+            return None;
+        }
+        let identity = ((pid as u32 as u64) << 32) | tid as u32 as u64;
+        let owner = self.key_owner.load(Ordering::Acquire);
+        if (owner != 0 && owner >> 32 == pid as u32 as u64)
+            || self
+                .key_owner
+                .compare_exchange(owner, identity, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            let published = self.key.load(Ordering::Acquire);
+            return (published != 0).then_some(InternalTlsKey { id: published });
+        }
+        let _owner = KeyOwnerGuard(&self.key_owner);
+        let published = self.key.load(Ordering::Acquire);
+        if published != 0 {
+            return Some(InternalTlsKey { id: published });
+        }
+        let mut created = InternalTlsKey::default();
+        if tls::internal_tls_key_create(&mut created, Some(destroy_slot::<T>)) != 0 {
+            return None;
+        }
+        self.key.store(created.id, Ordering::Release);
+        Some(created)
     }
 
     fn key(&self) -> InternalTlsKey {
@@ -598,6 +786,66 @@ impl<T: Send + 'static> OwnedTlsForkGuard<T> {
     }
 }
 
+#[cfg(all(feature = "owned-tls-cache", not(test)))]
+#[repr(align(64))]
+struct OwnedValidationCache(
+    std::cell::RefCell<frankenlibc_membrane::tls_cache::TlsValidationCache>,
+);
+
+#[cfg(all(feature = "owned-tls-cache", not(test)))]
+static VALIDATION_CACHE: OwnedTlsCache<OwnedValidationCache> = OwnedTlsCache::new(|| {
+    OwnedValidationCache(std::cell::RefCell::new(
+        frankenlibc_membrane::tls_cache::TlsValidationCache::const_new(),
+    ))
+});
+
+/// Supply the membrane's optional cache without introducing a dependency from
+/// the safety substrate back to the ABI/thread lifecycle layer.
+#[cfg(all(feature = "owned-tls-cache", not(test)))]
+pub(crate) fn install_validation_cache_provider() {
+    frankenlibc_membrane::tls_cache::register_owned_tls_cache_provider(with_owned_validation_cache);
+}
+
+#[cfg(all(feature = "owned-tls-cache", not(test)))]
+fn with_owned_validation_cache(
+    initialize: bool,
+    callback: &mut dyn FnMut(&mut frankenlibc_membrane::tls_cache::TlsValidationCache),
+) -> bool {
+    let Some(mirror) = crate::malloc_abi::validation_cache_slot() else {
+        return false;
+    };
+    let mut access = |state: &OwnedValidationCache| {
+        let Ok(mut cache) = state.0.try_borrow_mut() else {
+            return false;
+        };
+        callback(&mut cache);
+        true
+    };
+    // SAFETY: the allocator accessor supplies the calling thread's dedicated
+    // validation-cache mirror; its retirement paths clear recycled identities.
+    if let Some(accessed) = unsafe { VALIDATION_CACHE.try_peek_with_slot(mirror, &mut access) } {
+        return accessed;
+    }
+    if !initialize
+        || VALIDATION_CACHE.is_accessed_by_current_thread()
+        || crate::malloc_abi::signal_handler_context_now() != Some(false)
+    {
+        return false;
+    }
+    let initialized = {
+        // Optional cache/bootstrap work must not alter the API caller's errno.
+        // End this guard before invoking the membrane's actual callback.
+        let _errno = crate::runtime_policy::ErrnoTransparencyGuard::capture();
+        VALIDATION_CACHE.try_initialize()
+    };
+    if !initialized {
+        return false;
+    }
+    // SAFETY: same owned mirror, now after fallible lazy initialization. The
+    // shared slot pin stays live until the membrane callback releases RefMut.
+    unsafe { VALIDATION_CACHE.try_peek_with_slot(mirror, access) }.unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::OwnedTlsCache;
@@ -729,6 +977,238 @@ mod tests {
         assert_eq!(CACHE.try_peek(|value| *value), None);
         assert_eq!(INITIALIZATIONS.load(Ordering::SeqCst), 1);
         CACHE.with(|value| assert_eq!(*value, 2));
+    }
+
+    #[test]
+    fn mirrored_peek_pins_the_slot_and_rejects_mutable_reentry() {
+        let _cleanup = ThreadTlsCleanup;
+        static MIRROR: AtomicUsize = AtomicUsize::new(0);
+        static CACHE: OwnedTlsCache<std::cell::RefCell<usize>> =
+            OwnedTlsCache::new(|| std::cell::RefCell::new(17));
+        let tid = frankenlibc_core::syscall::sys_gettid();
+        // SAFETY: this test alone owns MIRROR, exclusively for CACHE.
+        assert_eq!(unsafe { CACHE.try_peek_with_slot(&MIRROR, |_| ()) }, None);
+        assert_eq!(MIRROR.load(Ordering::Acquire), 0);
+        assert!(CACHE.try_initialize());
+        // SAFETY: same dedicated mirror, with all access confined to callbacks.
+        let value = unsafe {
+            CACHE.try_peek_with_slot(&MIRROR, |cell| {
+                let mut borrowed = cell.try_borrow_mut().unwrap();
+                *borrowed = 71;
+                assert!(!CACHE.try_initialize());
+                let nested =
+                    CACHE.try_peek_with_slot(&MIRROR, |inner| inner.try_borrow_mut().is_err());
+                assert_eq!(nested, Some(true));
+                let before = MIRROR.load(Ordering::Acquire);
+                assert_ne!(before, 0);
+                CACHE.release_tid(tid);
+                assert_eq!(MIRROR.load(Ordering::Acquire), before);
+                *borrowed
+            })
+        };
+        assert_eq!(value, Some(71));
+        CACHE.release_tid(tid);
+        assert_eq!(MIRROR.load(Ordering::Acquire), 0);
+        // SAFETY: retirement cleared the dedicated mirror before unmapping.
+        assert_eq!(unsafe { CACHE.try_peek_with_slot(&MIRROR, |_| ()) }, None);
+        assert!(CACHE.try_initialize());
+        // SAFETY: this is the same thread's freshly initialized cache slot.
+        assert_eq!(
+            unsafe { CACHE.try_peek_with_slot(&MIRROR, |cell| *cell.borrow()) },
+            Some(17)
+        );
+    }
+
+    #[test]
+    fn mirror_rebinding_clears_the_previous_fork_identity() {
+        let _cleanup = ThreadTlsCleanup;
+        static BEFORE_FORK: AtomicUsize = AtomicUsize::new(0);
+        static AFTER_FORK: AtomicUsize = AtomicUsize::new(0);
+        static CACHE: OwnedTlsCache<usize> = OwnedTlsCache::new(|| 23);
+        assert!(CACHE.try_initialize());
+        // SAFETY: both mirrors are confined to this thread and cache. Rebinding
+        // models the surviving key slot moving to the child's allocator identity.
+        unsafe {
+            assert_eq!(
+                CACHE.try_peek_with_slot(&BEFORE_FORK, |value| *value),
+                Some(23)
+            );
+            let original = BEFORE_FORK.load(Ordering::Acquire);
+            assert_ne!(original, 0);
+            assert_eq!(
+                CACHE.try_peek_with_slot(&AFTER_FORK, |value| *value),
+                Some(23)
+            );
+            assert_eq!(BEFORE_FORK.load(Ordering::Acquire), 0);
+            assert_eq!(AFTER_FORK.load(Ordering::Acquire), original);
+        }
+        CACHE.release_tid(frankenlibc_core::syscall::sys_gettid());
+        assert_eq!(AFTER_FORK.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn retiring_old_cache_does_not_clear_a_reassigned_mirror() {
+        let _cleanup = ThreadTlsCleanup;
+        static MIRROR: AtomicUsize = AtomicUsize::new(0);
+        static OLD: OwnedTlsCache<usize> = OwnedTlsCache::new(|| 11);
+        static NEW: OwnedTlsCache<usize> = OwnedTlsCache::new(|| 29);
+        assert!(OLD.try_initialize());
+        assert!(NEW.try_initialize());
+        // SAFETY: no callback retains a borrow. Clearing the mirror transfers
+        // its dedicated ownership from OLD to NEW, as allocator-slot recycling does.
+        unsafe {
+            assert_eq!(OLD.try_peek_with_slot(&MIRROR, |value| *value), Some(11));
+            MIRROR.store(0, Ordering::Release);
+            assert_eq!(NEW.try_peek_with_slot(&MIRROR, |value| *value), Some(29));
+        }
+        let replacement = MIRROR.load(Ordering::Acquire);
+        OLD.release_tid(frankenlibc_core::syscall::sys_gettid());
+        assert_eq!(MIRROR.load(Ordering::Acquire), replacement);
+        // SAFETY: NEW is still the exclusive owner of the mirror and live slot.
+        assert_eq!(
+            unsafe { NEW.try_peek_with_slot(&MIRROR, |value| *value) },
+            Some(29)
+        );
+        NEW.release_tid(frankenlibc_core::syscall::sys_gettid());
+        assert_eq!(MIRROR.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn mirror_is_withdrawn_before_payload_drop_repopulates_the_cache() {
+        let _cleanup = ThreadTlsCleanup;
+        static MIRROR: AtomicUsize = AtomicUsize::new(0);
+        static INITIALIZATIONS: AtomicUsize = AtomicUsize::new(0);
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct State(usize);
+        impl Drop for State {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(MIRROR.load(Ordering::Acquire), 0);
+                if self.0 == 1 {
+                    assert!(CACHE.try_initialize());
+                    // SAFETY: old publication is withdrawn; the same thread
+                    // now owns the replacement slot for this dedicated mirror.
+                    assert_eq!(
+                        unsafe { CACHE.try_peek_with_slot(&MIRROR, |state| state.0) },
+                        Some(2)
+                    );
+                }
+            }
+        }
+        static CACHE: OwnedTlsCache<State> =
+            OwnedTlsCache::new(|| State(INITIALIZATIONS.fetch_add(1, Ordering::SeqCst) + 1));
+        let tid = frankenlibc_core::syscall::sys_gettid();
+        assert!(CACHE.try_initialize());
+        // SAFETY: this thread owns MIRROR exclusively for CACHE.
+        assert_eq!(
+            unsafe { CACHE.try_peek_with_slot(&MIRROR, |state| state.0) },
+            Some(1)
+        );
+        CACHE.release_tid(tid);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+        assert_ne!(MIRROR.load(Ordering::Acquire), 0);
+        CACHE.release_tid(tid);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 2);
+        assert_eq!(MIRROR.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn optional_initialization_reentry_returns_unavailable_and_can_retry() {
+        let _cleanup = ThreadTlsCleanup;
+        static CACHE: OwnedTlsCache<usize> = OwnedTlsCache::new(|| {
+            assert!(!CACHE.try_initialize());
+            31
+        });
+        assert!(CACHE.try_initialize());
+        assert_eq!(CACHE.try_peek(|value| *value), Some(31));
+        CACHE.release_tid(frankenlibc_core::syscall::sys_gettid());
+        assert!(CACHE.try_initialize());
+        assert_eq!(CACHE.try_peek(|value| *value), Some(31));
+    }
+
+    fn assert_optional_cache_child_succeeds(test: &'static str, probe: fn() -> bool) {
+        use frankenlibc_core::syscall;
+        const CHILD: &str = "FRANKENLIBC_OPTIONAL_CACHE_EXHAUSTION_CHILD";
+        // A distinctive raw exit confirms that the requested exact test ran;
+        // ordinary success with zero matched tests must not pass this probe.
+        const PROBE_OK: i32 = 72;
+        if std::env::var(CHILD).ok().as_deref() == Some(test) {
+            syscall::sys_alarm(10);
+            syscall::sys_exit_group(if probe() { PROBE_OK } else { 1 });
+        }
+        // Exec provides fresh key registries and fallback locks. A raw fork
+        // from a parallel libtest worker could inherit another test's owner.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, test)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("start optional cache exhaustion child");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut timed_out = false;
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                timed_out = true;
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            !timed_out && output.status.code() == Some(PROBE_OK),
+            "optional cache probe {test}: timeout={timed_out}, status={}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    fn optional_cache_mapping_exhaustion_falls_back_without_abort() {
+        assert_optional_cache_child_succeeds(
+            "owned_tls_cache::tests::optional_cache_mapping_exhaustion_falls_back_without_abort",
+            || {
+                static CACHE: OwnedTlsCache<usize> = OwnedTlsCache::new(|| 37);
+                let limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                // SAFETY: only this isolated child loses address-space allocation;
+                // raw exit below needs neither malloc nor another mapping.
+                let result = unsafe {
+                    libc::syscall(
+                        libc::SYS_prlimit64,
+                        0,
+                        libc::RLIMIT_AS,
+                        &limit,
+                        std::ptr::null::<libc::rlimit>(),
+                    )
+                };
+                result == 0 && !CACHE.try_initialize() && CACHE.try_peek(|_| ()).is_none()
+            },
+        );
+    }
+
+    #[test]
+    fn optional_cache_private_key_exhaustion_falls_back_without_abort() {
+        assert_optional_cache_child_succeeds(
+            "owned_tls_cache::tests::optional_cache_private_key_exhaustion_falls_back_without_abort",
+            || {
+                use frankenlibc_core::pthread::tls;
+                static CACHE: OwnedTlsCache<usize> = OwnedTlsCache::new(|| 41);
+                let mut exhausted = false;
+                for _ in 0..=tls::PTHREAD_KEYS_MAX {
+                    let mut key = tls::InternalTlsKey::default();
+                    if tls::internal_tls_key_create(&mut key, None) != 0 {
+                        exhausted = true;
+                        break;
+                    }
+                }
+                exhausted && !CACHE.try_initialize() && CACHE.try_peek(|_| ()).is_none()
+            },
+        );
     }
 
     #[test]

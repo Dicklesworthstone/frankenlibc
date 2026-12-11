@@ -1094,15 +1094,11 @@ fn pthread_getname_zero_buflen_is_einval() {
 mod native_settls_tests {
     use super::lock_and_force_native;
     use frankenlibc_abi::errno_abi::__errno_location;
+    use frankenlibc_abi::malloc_abi::{free, known_remaining_for_tests, malloc};
     use frankenlibc_abi::pthread_abi::{pthread_create, pthread_detach, pthread_join};
+    use frankenlibc_abi::string_abi::{memcmp, signal_runtime_ready_for_tests};
     use frankenlibc_core::pthread::thread::{current_thread_handle, reap_retired_detached_handles};
-    #[cfg(not(feature = "owned-tls-cache"))]
-    use frankenlibc_membrane::lattice::SafetyState;
-    use frankenlibc_membrane::tls_cache::native_threads_may_share_compiler_tls;
-    #[cfg(not(feature = "owned-tls-cache"))]
-    use frankenlibc_membrane::tls_cache::{
-        CachedValidation, snapshot_shard_epochs, with_tls_cache,
-    };
+    use frankenlibc_membrane::tls_cache::{native_threads_may_share_compiler_tls, with_tls_cache};
     use std::cell::Cell;
     use std::collections::HashSet;
     use std::ffi::c_void;
@@ -1143,12 +1139,15 @@ mod native_settls_tests {
     struct WorkerSlot {
         idx: usize,
         ready_count: *const AtomicUsize,
+        cache_checked_count: *const AtomicUsize,
         release: *const AtomicBool,
         tp: AtomicUsize,
         tls_addr: AtomicUsize,
         abi_errno_addr: AtomicUsize,
         host_errno_addr: AtomicUsize,
         tls_value_ok: AtomicBool,
+        cache_value_ok: AtomicBool,
+        cache_addr: AtomicUsize,
         has_owned_tls: AtomicBool,
         tid: AtomicUsize,
     }
@@ -1176,6 +1175,21 @@ mod native_settls_tests {
         });
         slot.tls_addr.store(addr, Ordering::Release);
 
+        // Initialize the actual hardened cache and two arena allocations
+        // before the barrier. All worker caches stay alive concurrently.
+        let left = unsafe { malloc(16) };
+        let right = unsafe { malloc(16) };
+        if !left.is_null() && !right.is_null() {
+            unsafe {
+                std::ptr::write_bytes(left.cast::<u8>(), b'A', 16);
+                std::ptr::write_bytes(right.cast::<u8>(), b'A', 16);
+            }
+            with_tls_cache(|cache| {
+                slot.cache_addr
+                    .store(std::ptr::from_mut(cache) as usize, Ordering::Release);
+            });
+        }
+
         // Verify ABI errno and host glibc errno resolve to the EXACT same slot.
         let abi_errno = unsafe { __errno_location() };
         let host_errno = unsafe { libc::__errno_location() };
@@ -1197,6 +1211,45 @@ mod native_settls_tests {
             && after == expected_tag
             && unsafe { std::ptr::read_volatile(host_errno) } == errno_sentinel;
         slot.tls_value_ok.store(still_mine, Ordering::Release);
+
+        let cache_ok = if !left.is_null() && !right.is_null() {
+            let first = unsafe { memcmp(left, right, 16) } == 0;
+            let before = with_tls_cache(|cache| cache.hits());
+            let mut equal = true;
+            for _ in 0..32 {
+                equal &= unsafe { memcmp(left, right, 16) } == 0;
+            }
+            let after = with_tls_cache(|cache| cache.hits());
+            let live = with_tls_cache(|cache| {
+                cache
+                    .lookup(left as usize)
+                    .is_some_and(|entry| entry.user_base == left as usize && entry.user_size == 16)
+            });
+            first && equal && live && after > before
+        } else {
+            false
+        };
+        #[cfg(any(debug_assertions, feature = "conformance-testing"))]
+        let cache_ok = {
+            use frankenlibc_abi::string_abi::with_string_membrane_guard_for_tests;
+            cache_ok
+                && with_string_membrane_guard_for_tests(|| {
+                    with_string_membrane_guard_for_tests(|| ()).is_none()
+                        && unsafe { memcmp(left, right, 16) } == 0
+                }) == Some(true)
+                && with_string_membrane_guard_for_tests(|| ()).is_some()
+        };
+        slot.cache_value_ok.store(cache_ok, Ordering::Release);
+        unsafe { (*slot.cache_checked_count).fetch_add(1, Ordering::AcqRel) };
+        // No worker frees its buffers while a sibling still measures warm
+        // hits; a legitimate shard invalidation would obscure persistence.
+        while unsafe { (*slot.cache_checked_count).load(Ordering::Acquire) } < 16 {
+            std::hint::spin_loop();
+        }
+        unsafe {
+            free(left);
+            free(right);
+        }
         std::ptr::null_mut()
     }
 
@@ -1395,6 +1448,7 @@ mod native_settls_tests {
             let mut child = Command::new(std::env::current_exe().expect("test executable"))
                 .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
                 .env(CHILD, "1")
+                .env("FRANKENLIBC_MODE", "hardened")
                 .spawn()
                 .expect("spawn isolated CLONE_SETTLS child");
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -1413,6 +1467,12 @@ mod native_settls_tests {
         }
 
         let _guard = lock_and_force_native();
+        signal_runtime_ready_for_tests();
+        // A hardened ABI allocation installs the owned provider before any
+        // direct cache assertions, exactly as application startup does.
+        let probe = unsafe { malloc(16) };
+        assert!(!probe.is_null());
+        unsafe { free(probe) };
         let creator_tp = current_tp();
         let creator_tls_addr = WORKER_TLS_CELL.with(|cell| {
             cell.set(0xdead_beef);
@@ -1423,17 +1483,21 @@ mod native_settls_tests {
 
         const WORKERS: usize = 16;
         let ready_count = AtomicUsize::new(0);
+        let cache_checked_count = AtomicUsize::new(0);
         let release = AtomicBool::new(false);
         let slots: Vec<WorkerSlot> = (0..WORKERS)
             .map(|idx| WorkerSlot {
                 idx,
                 ready_count: &ready_count,
+                cache_checked_count: &cache_checked_count,
                 release: &release,
                 tp: AtomicUsize::new(0),
                 tls_addr: AtomicUsize::new(0),
                 abi_errno_addr: AtomicUsize::new(0),
                 host_errno_addr: AtomicUsize::new(0),
                 tls_value_ok: AtomicBool::new(false),
+                cache_value_ok: AtomicBool::new(false),
+                cache_addr: AtomicUsize::new(0),
                 has_owned_tls: AtomicBool::new(false),
                 tid: AtomicUsize::new(0),
             })
@@ -1478,6 +1542,7 @@ mod native_settls_tests {
         let mut seen_tps = HashSet::from([creator_tp]);
         let mut seen_tls = HashSet::from([creator_tls_addr]);
         let mut seen_errno = HashSet::from([creator_errno as usize]);
+        let mut seen_caches = HashSet::new();
         for (i, slot) in slots.iter().enumerate() {
             assert!(
                 slot.has_owned_tls.load(Ordering::Acquire),
@@ -1486,6 +1551,16 @@ mod native_settls_tests {
             assert!(
                 slot.tls_value_ok.load(Ordering::Acquire),
                 "worker {i} TLS/errno corrupted"
+            );
+            assert!(
+                slot.cache_value_ok.load(Ordering::Acquire),
+                "worker {i} did not retain its warmed arena validation cache"
+            );
+            let cache_addr = slot.cache_addr.load(Ordering::Acquire);
+            assert_ne!(cache_addr, 0, "worker {i} has no cache");
+            assert!(
+                seen_caches.insert(cache_addr),
+                "worker {i} aliased a sibling's live validation cache"
             );
             let tp = slot.tp.load(Ordering::Acquire);
             let tls_addr = slot.tls_addr.load(Ordering::Acquire);
@@ -1505,47 +1580,266 @@ mod native_settls_tests {
             );
         }
 
-        // Persistent compiler-TLS `TLS_CACHE` must stay enabled (> 90% hit rate)
-        // AFTER native CLONE_SETTLS threads have been created and joined.
-        // (`owned-tls-cache` deliberately disables compiler-TLS persistence.)
+        // Both cache backends must persist after native CLONE_SETTLS threads
+        // have been created and joined. Shared-TCB fallback remains disabled.
         assert!(
             !native_threads_may_share_compiler_tls(),
             "CLONE_SETTLS must not disable persistent compiler TLS_CACHE"
         );
-        #[cfg(not(feature = "owned-tls-cache"))]
-        {
-            let epochs = snapshot_shard_epochs();
-            for k in 0usize..64 {
-                // Use 64-byte-strided addresses so all 64 entries occupy distinct
-                // slots in the 1024-entry direct-mapped TLS cache.
-                let addr = 0x7000_0000usize + k * 64;
-                with_tls_cache(|cache| {
-                    cache.insert(
-                        addr,
-                        CachedValidation {
-                            user_base: addr,
-                            user_size: 64,
-                            generation: 1,
-                            state: SafetyState::Valid,
-                        },
-                        &epochs,
-                    );
-                });
-            }
-            let mut hits = 0usize;
-            let total = 64 * 4;
-            for _ in 0..4 {
-                for k in 0usize..64 {
-                    let addr = 0x7000_0000usize + k * 64;
-                    if with_tls_cache(|cache| cache.lookup(addr).is_some()) {
-                        hits += 1;
-                    }
+        let buffers: [*mut c_void; 64] = std::array::from_fn(|_| unsafe { malloc(64) });
+        for &buffer in &buffers {
+            assert!(!buffer.is_null());
+            assert_eq!(known_remaining_for_tests(buffer as usize), Some(64));
+        }
+        let mut hits = 0usize;
+        let total = buffers.len() * 4;
+        for _ in 0..4 {
+            for &buffer in &buffers {
+                if with_tls_cache(|cache| cache.lookup(buffer as usize).is_some()) {
+                    hits += 1;
                 }
             }
-            assert!(
-                hits * 100 >= total * 90,
-                "persistent TLS_CACHE hit rate dropped below 90%: {hits}/{total}"
+        }
+        for buffer in buffers {
+            unsafe { free(buffer) };
+        }
+        assert!(
+            hits * 100 >= total * 90,
+            "persistent TLS_CACHE hit rate dropped below 90%: {hits}/{total}"
+        );
+    }
+
+    #[cfg(all(debug_assertions, feature = "owned-tls-cache"))]
+    #[test]
+    fn owned_optional_cache_survives_host_key_exhaustion_and_retry() {
+        const CHILD: &str = "FRANKENLIBC_OPTIONAL_CACHE_HOST_KEYS_CHILD";
+        const NAME: &str =
+            "native_settls_tests::owned_optional_cache_survives_host_key_exhaustion_and_retry";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .spawn()
+                .expect("spawn isolated optional-cache key exhaustion child");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(status) = child.try_wait().expect("poll child") {
+                    assert!(
+                        status.success(),
+                        "optional-cache key child failed: {status}"
+                    );
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let status = child.wait().expect("reap timed-out child");
+                    panic!("optional-cache key child timed out: {status}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        // Run before initializing any FrankenLibC thread cache: the helper
+        // exhausts the real host key budget and must fail softly, then recover
+        // once it releases only the host keys that it allocated itself.
+        let (exhausted, fell_back, retried) =
+            frankenlibc_abi::pthread_abi::pthread_optional_host_key_exhaustion_retry_for_tests();
+        assert!(exhausted, "fixture must reach the host's real key limit");
+        assert!(
+            fell_back,
+            "optional cache must survive and roll back failed registration"
+        );
+        assert!(
+            retried,
+            "optional cache must register successfully after capacity returns"
+        );
+    }
+
+    #[cfg(all(
+        feature = "owned-tls-cache",
+        any(debug_assertions, feature = "conformance-testing")
+    ))]
+    #[test]
+    fn owned_cache_hosted_lifetimes_reentry_signal_and_fork() {
+        use frankenlibc_abi::malloc_abi::{
+            malloc_restore_reentry_depth_for_tests, malloc_swap_reentry_depth_for_tests,
+        };
+        use frankenlibc_abi::string_abi::with_string_membrane_guard_for_tests;
+        use frankenlibc_core::syscall;
+
+        const CHILD: &str = "FRANKENLIBC_OWNED_CACHE_LIFECYCLE_CHILD";
+        const NAME: &str =
+            "native_settls_tests::owned_cache_hosted_lifetimes_reentry_signal_and_fork";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("FRANKENLIBC_MODE", "hardened")
+                .spawn()
+                .expect("spawn isolated owned-cache lifecycle child");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(status) = child.try_wait().expect("poll child") {
+                    assert!(status.success(), "owned-cache child failed: {status}");
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let status = child.wait().expect("reap timed-out child");
+                    panic!("owned-cache child timed out: {status}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let _guard = super::lock_only();
+        signal_runtime_ready_for_tests();
+
+        fn allocate_pair() -> (*mut c_void, *mut c_void) {
+            let left = unsafe { malloc(16) };
+            let right = unsafe { malloc(16) };
+            assert!(!left.is_null() && !right.is_null());
+            unsafe {
+                std::ptr::write_bytes(left.cast::<u8>(), b'A', 16);
+                std::ptr::write_bytes(right.cast::<u8>(), b'A', 16);
+            }
+            assert_eq!(unsafe { memcmp(left, right, 16) }, 0);
+            assert!(with_tls_cache(|cache| cache
+                .lookup(left as usize)
+                .is_some()));
+            assert_eq!(unsafe { memcmp(left, right, 64) }, 0);
+            (left, right)
+        }
+
+        fn check_scoped_reentry(left: *mut c_void, right: *mut c_void) {
+            assert_eq!(
+                with_string_membrane_guard_for_tests(|| {
+                    with_string_membrane_guard_for_tests(|| ()).is_none()
+                        && unsafe { memcmp(left, right, 16) } == 0
+                }),
+                Some(true),
+                "nested string calls must use the reentry path"
             );
+            assert!(with_string_membrane_guard_for_tests(|| ()).is_some());
+            with_tls_cache(|outer| {
+                assert!(outer.lookup(left as usize).is_some());
+                assert!(with_tls_cache(|inner| inner
+                    .lookup(left as usize)
+                    .is_none()));
+                assert!(outer.lookup(left as usize).is_some());
+            });
+
+            let previous = malloc_swap_reentry_depth_for_tests(1);
+            let refused_guard = with_string_membrane_guard_for_tests(|| ()).is_none();
+            let refused_cache = with_tls_cache(|cache| cache.lookup(left as usize).is_none());
+            malloc_restore_reentry_depth_for_tests(previous);
+            assert!(refused_guard && refused_cache);
+            assert!(with_string_membrane_guard_for_tests(|| ()).is_some());
+            assert!(with_tls_cache(|cache| cache
+                .lookup(left as usize)
+                .is_some()));
+        }
+
+        // Repeated host pthread teardown commonly reuses the same TCB. Every
+        // new worker must get a valid cache and recover after nested borrows.
+        for _ in 0..16 {
+            std::thread::spawn(|| {
+                assert!(
+                    current_thread_handle().is_none(),
+                    "expected a hosted worker"
+                );
+                let (left, right) = allocate_pair();
+                check_scoped_reentry(left, right);
+                unsafe {
+                    free(left);
+                    free(right);
+                }
+            })
+            .join()
+            .expect("hosted cache worker");
+        }
+
+        let (left, right) = allocate_pair();
+        check_scoped_reentry(left, right);
+
+        static SIGNAL_LEFT: AtomicUsize = AtomicUsize::new(0);
+        static SIGNAL_RIGHT: AtomicUsize = AtomicUsize::new(0);
+        static SIGNAL_OK: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn cache_signal_handler(_: libc::c_int) {
+            let left = SIGNAL_LEFT.load(Ordering::Acquire) as *const c_void;
+            let right = SIGNAL_RIGHT.load(Ordering::Acquire) as *const c_void;
+            let guard_refused = with_string_membrane_guard_for_tests(|| ()).is_none();
+            let cache_refused = with_tls_cache(|cache| cache.lookup(left as usize).is_none());
+            let clamped = unsafe { memcmp(left, right, 64) } == 0;
+            SIGNAL_OK.store(guard_refused && cache_refused && clamped, Ordering::Release);
+        }
+
+        SIGNAL_LEFT.store(left as usize, Ordering::Release);
+        SIGNAL_RIGHT.store(right as usize, Ordering::Release);
+        let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        let mut previous_action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        action.sa_sigaction = cache_signal_handler as *const () as usize;
+        assert_eq!(
+            unsafe {
+                frankenlibc_abi::signal_abi::sigaction(libc::SIGUSR1, &action, &mut previous_action)
+            },
+            0
+        );
+        assert_eq!(unsafe { memcmp(left, right, 16) }, 0);
+        with_tls_cache(|outer| {
+            assert!(outer.lookup(left as usize).is_some());
+            assert_eq!(
+                with_string_membrane_guard_for_tests(|| {
+                    syscall::sys_tgkill(syscall::sys_getpid(), syscall::sys_gettid(), libc::SIGUSR1)
+                }),
+                Some(Ok(()))
+            );
+            assert!(outer.lookup(left as usize).is_some());
+        });
+        assert!(SIGNAL_OK.load(Ordering::Acquire));
+        assert_eq!(
+            unsafe {
+                frankenlibc_abi::signal_abi::sigaction(
+                    libc::SIGUSR1,
+                    &previous_action,
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        assert!(with_string_membrane_guard_for_tests(|| ()).is_some());
+
+        // A fork keeps the survivor's owned allocation, invalidates its bounds,
+        // and lets the child refill the same cache under the repaired identity.
+        assert_eq!(unsafe { memcmp(left, right, 16) }, 0);
+        assert!(with_tls_cache(|cache| cache
+            .lookup(left as usize)
+            .is_some()));
+        let child = unsafe { frankenlibc_abi::process_abi::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            syscall::sys_alarm(10);
+            let invalidated = with_tls_cache(|cache| cache.lookup(left as usize).is_none());
+            let clamped = unsafe { memcmp(left, right, 64) } == 0;
+            let repopulated = with_tls_cache(|cache| cache.lookup(left as usize).is_some());
+            syscall::sys_exit_group(if invalidated && clamped && repopulated {
+                0
+            } else {
+                92
+            });
+        }
+        let mut status = 0;
+        assert_eq!(
+            unsafe { syscall::sys_wait4(child, &mut status, 0, std::ptr::null_mut()) },
+            Ok(child)
+        );
+        assert_eq!(status, 0, "forked cache failed to invalidate and refill");
+        assert!(with_tls_cache(|cache| cache
+            .lookup(left as usize)
+            .is_some()));
+        unsafe {
+            free(left);
+            free(right);
         }
     }
 

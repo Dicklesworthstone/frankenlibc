@@ -24,10 +24,6 @@ use crate::malloc_abi::known_remaining;
 use crate::runtime_policy;
 use frankenlibc_core::syscall as raw_syscall;
 
-#[cfg(feature = "owned-tls-cache")]
-static STRING_MEMBRANE_DEPTH_OWNED_TLS: crate::owned_tls_cache::OwnedTlsCache<u32> =
-    crate::owned_tls_cache::OwnedTlsCache::new(|| 0);
-
 const MEMCPY_HTM_MAX_BYTES: usize = 256;
 static MEMCPY_HTM_SITE: HtmSite = HtmSite::new("memcpy");
 const SIMD_FEATURE_SSE42: u32 = 1 << 0;
@@ -106,7 +102,6 @@ impl StringMembraneToken {
 }
 
 struct StringMembraneGuard {
-    #[cfg(not(feature = "owned-tls-cache"))]
     slot: crate::malloc_abi::StringMembraneSlot,
 }
 
@@ -184,18 +179,9 @@ impl StringMembraneGuard {
 impl Drop for StringMembraneGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        #[cfg(feature = "owned-tls-cache")]
-        {
-            STRING_MEMBRANE_DEPTH_OWNED_TLS.with(|depth| {
-                *depth = depth.saturating_sub(1);
-            });
-        }
-        #[cfg(not(feature = "owned-tls-cache"))]
-        {
-            self.slot
-                .active_flag()
-                .store(false, AtomicOrdering::Relaxed);
-        }
+        self.slot
+            .active_flag()
+            .store(false, AtomicOrdering::Relaxed);
     }
 }
 
@@ -210,43 +196,21 @@ fn enter_string_membrane_guard() -> Option<StringMembraneGuard> {
     {
         return None;
     }
-    #[cfg(feature = "owned-tls-cache")]
+    let slot = crate::malloc_abi::try_string_membrane_slot()?;
+    let flag = slot.active_flag();
+    // A signal handler must not re-enter the membrane/policy state the frame
+    // it interrupted on this thread may be in the middle of (bd-na6ede).
+    // Both TLS backends keep recursion ownership in the allocator's thread-owned
+    // slot, avoiding private-key lookup and `gettid` for this guard's lifetime.
+    if flag.load(AtomicOrdering::Relaxed)
+        || frankenlibc_membrane::ptr_validator::in_validation_context()
+        || runtime_policy::in_policy_reentry_context()
+        || crate::pthread_abi::in_threading_policy_context()
     {
-        let (in_allocator_reentry, in_signal_handler) =
-            crate::malloc_abi::allocator_reentry_and_signal_state();
-        if in_allocator_reentry
-            || in_signal_handler
-            || frankenlibc_membrane::ptr_validator::in_validation_context()
-            || runtime_policy::in_policy_reentry_context()
-            || crate::pthread_abi::in_threading_policy_context()
-        {
-            return None;
-        }
-        STRING_MEMBRANE_DEPTH_OWNED_TLS.with(|depth| {
-            if *depth > 0 {
-                None
-            } else {
-                *depth += 1;
-                Some(StringMembraneGuard {})
-            }
-        })
+        return None;
     }
-    #[cfg(not(feature = "owned-tls-cache"))]
-    {
-        let slot = crate::malloc_abi::try_string_membrane_slot()?;
-        let flag = slot.active_flag();
-        // A signal handler must not re-enter the membrane/policy state the frame
-        // it interrupted on this thread may be in the middle of (bd-na6ede).
-        if flag.load(AtomicOrdering::Relaxed)
-            || frankenlibc_membrane::ptr_validator::in_validation_context()
-            || runtime_policy::in_policy_reentry_context()
-            || crate::pthread_abi::in_threading_policy_context()
-        {
-            return None;
-        }
-        flag.store(true, AtomicOrdering::Relaxed);
-        Some(StringMembraneGuard { slot })
-    }
+    flag.store(true, AtomicOrdering::Relaxed);
+    Some(StringMembraneGuard { slot })
 }
 
 #[inline]
@@ -2418,6 +2382,15 @@ pub fn memcpy_htm_snapshot_for_tests() -> HtmSiteSnapshot {
 #[doc(hidden)]
 pub fn signal_runtime_ready_for_tests() {
     runtime_policy::signal_runtime_ready();
+}
+
+/// Execute a callback inside the actual string entry guard so integration
+/// tests can exercise nested calls, signals, and guard recovery on each backend.
+#[cfg(any(debug_assertions, feature = "conformance-testing"))]
+#[doc(hidden)]
+pub fn with_string_membrane_guard_for_tests<R>(action: impl FnOnce() -> R) -> Option<R> {
+    let _guard = enter_string_membrane_guard()?;
+    Some(action())
 }
 
 #[doc(hidden)]
