@@ -62,11 +62,18 @@ pub(super) unsafe fn resolve(index: *const [usize; 2]) -> *mut c_void {
 }
 
 pub(super) unsafe fn startup_map_head() -> *const StartupMapObject {
+    unsafe { startup_map_provider() }.map_or(core::ptr::null(), |(_, head)| head)
+}
+
+/// Distinguish an absent handoff from an installed getter whose table is not
+/// published yet. The getter address also identifies the exact interpreter
+/// image when direct invocation leaves the public AT_BASE value at zero.
+pub(super) unsafe fn startup_map_provider() -> Option<(usize, *const StartupMapObject)> {
     let address = STARTUP_MAP.load(Ordering::Acquire);
     if address == 0 {
-        return core::ptr::null();
+        return None;
     }
     let getter: unsafe extern "C" fn() -> *const StartupMapObject =
         unsafe { core::mem::transmute(address) };
-    unsafe { getter() }
+    Some((address, unsafe { getter() }))
 }
