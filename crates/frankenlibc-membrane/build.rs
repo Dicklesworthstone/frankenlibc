@@ -1199,10 +1199,10 @@ const MEMORY_MODEL_SOURCES: &[MemoryModelSource] = &[
     MemoryModelSource {
         relative_path: "src/tls_cache.rs",
         domain: "tsm",
-        expected_sites: 20,
+        expected_sites: 23,
         expected_orderings: ExpectedOrderingCounts {
-            relaxed: 6,
-            acquire: 5,
+            relaxed: 8,
+            acquire: 6,
             release: 8,
             acq_rel: 0,
             seq_cst: 1,

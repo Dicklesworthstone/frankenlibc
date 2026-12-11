@@ -263,6 +263,7 @@ struct CacheEntry {
 }
 
 const _: () = assert!(core::mem::size_of::<CacheEntry>() <= 64);
+const _: () = assert!(SafetyState::Unknown as u8 == 0);
 
 impl CacheEntry {
     const EMPTY: Self = Self {
@@ -281,11 +282,210 @@ impl CacheEntry {
     };
 }
 
-fn allocate_entries() -> Option<Box<[CacheEntry; CACHE_SIZE]>> {
-    let mut vec = Vec::new();
-    vec.try_reserve_exact(CACHE_SIZE).ok()?;
-    vec.resize(CACHE_SIZE, CacheEntry::EMPTY);
-    vec.into_boxed_slice().try_into().ok()
+#[cfg(all(
+    feature = "owned-tls-cache",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[allow(unsafe_code)]
+mod owned_mmap_entries {
+    use super::{CACHE_SIZE, CacheEntry};
+    use std::ops::{Deref, DerefMut};
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const ENTRIES_RAW_BYTES: usize = core::mem::size_of::<[CacheEntry; CACHE_SIZE]>();
+    // Round up to 64 KiB so mmap/munmap spans exact whole pages on 4K, 16K, and 64K kernels.
+    const ENTRIES_MAP_BYTES: usize = (ENTRIES_RAW_BYTES + 65535) & !65535;
+    const PROT_READ_WRITE: usize = 0x1 | 0x2;
+    const MAP_PRIVATE_ANON: usize = 0x02 | 0x20;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_MMAP: usize = 9;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_MUNMAP: usize = 11;
+
+    #[cfg(target_arch = "aarch64")]
+    const SYS_MMAP: usize = 222;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_MUNMAP: usize = 215;
+
+    static MAPPED_ENTRY_TABLES: AtomicUsize = AtomicUsize::new(0);
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(super) fn raw_mmap_anon(len: usize) -> *mut u8 {
+        let ret: isize;
+        // SAFETY: anonymous private mapping with kernel-chosen address; does not
+        // touch allocator state, errno, or compiler TLS.
+        unsafe {
+            core::arch::asm!(
+                "syscall",
+                inlateout("rax") SYS_MMAP => ret,
+                in("rdi") 0usize,
+                in("rsi") len,
+                in("rdx") PROT_READ_WRITE,
+                in("r10") MAP_PRIVATE_ANON,
+                in("r8") usize::MAX,
+                in("r9") 0usize,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        if (-4095..=0).contains(&ret) {
+            core::ptr::null_mut()
+        } else {
+            ret as *mut u8
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    pub(super) fn raw_mmap_anon(len: usize) -> *mut u8 {
+        let ret: isize;
+        // SAFETY: anonymous private mapping with kernel-chosen address; does not
+        // touch allocator state, errno, or compiler TLS.
+        unsafe {
+            core::arch::asm!(
+                "svc 0",
+                in("x8") SYS_MMAP,
+                inlateout("x0") 0usize => ret,
+                in("x1") len,
+                in("x2") PROT_READ_WRITE,
+                in("x3") MAP_PRIVATE_ANON,
+                in("x4") usize::MAX,
+                in("x5") 0usize,
+                options(nostack),
+            );
+        }
+        if (-4095..=0).contains(&ret) {
+            core::ptr::null_mut()
+        } else {
+            ret as *mut u8
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(super) unsafe fn raw_munmap(ptr: *mut u8, len: usize) {
+        let _ret: isize;
+        // SAFETY: caller passes a live mapping returned by `raw_mmap_anon` with its exact length.
+        unsafe {
+            core::arch::asm!(
+                "syscall",
+                inlateout("rax") SYS_MUNMAP => _ret,
+                in("rdi") ptr as usize,
+                in("rsi") len,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    pub(super) unsafe fn raw_munmap(ptr: *mut u8, len: usize) {
+        let _ret: isize;
+        // SAFETY: caller passes a live mapping returned by `raw_mmap_anon` with its exact length.
+        unsafe {
+            core::arch::asm!(
+                "svc 0",
+                in("x8") SYS_MUNMAP,
+                inlateout("x0") ptr as usize => _ret,
+                in("x1") len,
+                options(nostack),
+            );
+        }
+    }
+
+    pub(super) struct CacheEntriesBox {
+        ptr: NonNull<[CacheEntry; CACHE_SIZE]>,
+    }
+
+    // SAFETY: `CacheEntriesBox` exclusively owns its anonymous mmap mapping of `Copy` entries.
+    unsafe impl Send for CacheEntriesBox {}
+
+    impl CacheEntriesBox {
+        pub(super) fn allocate() -> Option<Self> {
+            let raw = raw_mmap_anon(ENTRIES_MAP_BYTES);
+            let ptr = NonNull::new(raw.cast::<[CacheEntry; CACHE_SIZE]>())?;
+            MAPPED_ENTRY_TABLES.fetch_add(1, Ordering::Relaxed);
+            // Kernel zero-fills MAP_ANONYMOUS pages, and every field of
+            // `CacheEntry::EMPTY` (including `SafetyState::Unknown == 0`,
+            // `valid == false`, `has_integrity == false`) is all-zero bits.
+            Some(Self { ptr })
+        }
+    }
+
+    impl Deref for CacheEntriesBox {
+        type Target = [CacheEntry; CACHE_SIZE];
+
+        #[inline(always)]
+        fn deref(&self) -> &Self::Target {
+            // SAFETY: `ptr` is a live, exclusively owned, page-aligned mapping.
+            unsafe { self.ptr.as_ref() }
+        }
+    }
+
+    impl DerefMut for CacheEntriesBox {
+        #[inline(always)]
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            // SAFETY: `&mut self` guarantees exclusive access to the owned mapping.
+            unsafe { self.ptr.as_mut() }
+        }
+    }
+
+    impl Drop for CacheEntriesBox {
+        fn drop(&mut self) {
+            MAPPED_ENTRY_TABLES.fetch_sub(1, Ordering::Relaxed);
+            // SAFETY: `ptr` was mapped by `raw_mmap_anon(ENTRIES_MAP_BYTES)` and is
+            // dropped exactly once here.
+            unsafe { raw_munmap(self.ptr.as_ptr().cast::<u8>(), ENTRIES_MAP_BYTES) };
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn mapped_entry_tables() -> usize {
+        MAPPED_ENTRY_TABLES.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(all(
+    feature = "owned-tls-cache",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+type CacheEntriesBox = owned_mmap_entries::CacheEntriesBox;
+
+#[cfg(not(all(
+    feature = "owned-tls-cache",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+type CacheEntriesBox = Box<[CacheEntry; CACHE_SIZE]>;
+
+fn allocate_entries() -> Option<CacheEntriesBox> {
+    #[cfg(all(
+        feature = "owned-tls-cache",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        owned_mmap_entries::CacheEntriesBox::allocate()
+    }
+    #[cfg(not(all(
+        feature = "owned-tls-cache",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let mut vec = Vec::new();
+        vec.try_reserve_exact(CACHE_SIZE).ok()?;
+        vec.resize(CACHE_SIZE, CacheEntry::EMPTY);
+        vec.into_boxed_slice().try_into().ok()
+    }
 }
 
 const HIT_METRICS_FLUSH_BATCH: u64 = 4096;
@@ -366,7 +566,6 @@ pub fn set_pipeline_runtime_math_disabled(disabled: bool) {
 /// Near-tail write threshold in bytes: any hardened write whose destination has
 /// `remaining <= WARM_WRITE_TAIL_THRESHOLD` (or `write_len >= remaining`) re-verifies
 /// header and trailing canary immediately on warm `TLS_CACHE` hits.
-#[cfg(any(test, not(feature = "owned-tls-cache")))]
 pub(crate) const WARM_WRITE_TAIL_THRESHOLD: usize = 64;
 /// Upper bound on hits to one allocation between integrity probes.
 pub(crate) const INTEGRITY_RECHECK_INTERVAL: u8 = 16;
@@ -377,7 +576,7 @@ pub struct TlsValidationCache {
     /// all 4 recent allocations for both `lhs` and `rhs` touches one L1 cache
     /// line instead of four 64-byte `CacheEntry` lines.
     range_bounds: [(usize, usize); 4],
-    entries: Option<Box<[CacheEntry; CACHE_SIZE]>>,
+    entries: Option<CacheEntriesBox>,
     /// The four allocations validated most recently, matched by RANGE: an
     /// interior pointer into one of them hits with exactly the guarantee an
     /// exact-address hit gives (the allocation was fully validated and has
@@ -416,9 +615,8 @@ impl TlsValidationCache {
     /// `Option<RefCell<TlsValidationCache>>` via exported `memcpy` before the
     /// `RefCell` borrow guard was active, re-entering validation and
     /// overflowing 32 KiB thread stacks).
-    #[cfg(not(feature = "owned-tls-cache"))]
     #[must_use]
-    const fn const_new() -> Self {
+    pub const fn const_new() -> Self {
         Self {
             range_bounds: [(0, 0); 4],
             entries: None,
@@ -431,6 +629,7 @@ impl TlsValidationCache {
             range_recheck_budgets: [0; 4],
             integrity_budgets: [(0, 0); 4],
             next_integrity_budget: 0,
+            #[cfg(not(feature = "owned-tls-cache"))]
             drop_clear_slot: None,
             unbacked: false,
         }
@@ -486,7 +685,6 @@ impl TlsValidationCache {
             .is_some_and(|entries| entries[idx].valid)
     }
 
-    #[cfg(any(test, not(feature = "owned-tls-cache")))]
     #[inline(always)]
     fn remaining_for_state(state: SafetyState, remaining: usize) -> Option<usize> {
         match state {
@@ -517,7 +715,6 @@ impl TlsValidationCache {
         }
     }
 
-    #[cfg(any(test, not(feature = "owned-tls-cache")))]
     #[inline(always)]
     pub(crate) fn record_bloom_misses(&mut self, count: u64) {
         if self.unbacked {
@@ -591,7 +788,6 @@ impl TlsValidationCache {
         }
     }
 
-    #[cfg(any(test, not(feature = "owned-tls-cache")))]
     #[cold]
     #[inline(never)]
     fn verify_entry_remaining_slow(
@@ -644,7 +840,6 @@ impl TlsValidationCache {
         self.verify_entry_validation_slow(entry, arena)
     }
 
-    #[cfg(any(test, not(feature = "owned-tls-cache")))]
     #[cold]
     #[inline(never)]
     fn verify_range_remaining_slow(
@@ -657,7 +852,6 @@ impl TlsValidationCache {
         self.verify_entry_remaining_slow(entry, rem, arena)
     }
 
-    #[cfg(any(test, not(feature = "owned-tls-cache")))]
     #[inline(always)]
     fn check_entry_remaining_if_needed(
         &mut self,
@@ -911,7 +1105,6 @@ impl TlsValidationCache {
         true
     }
 
-    #[cfg(any(test, not(feature = "owned-tls-cache")))]
     #[inline]
     fn lookup_hit_remaining_entries(
         &mut self,
@@ -954,7 +1147,6 @@ impl TlsValidationCache {
         CachedRemaining::MISS
     }
 
-    #[cfg(any(test, not(feature = "owned-tls-cache")))]
     #[inline(always)]
     fn lookup_range_remaining_const<const IS_WRITE: bool>(
         &mut self,
@@ -1017,7 +1209,6 @@ impl TlsValidationCache {
         }
     }
 
-    #[cfg(any(test, not(feature = "owned-tls-cache")))]
     #[inline(always)]
     pub(crate) fn lookup_hit_remaining_with_oracle_const<const IS_WRITE: bool>(
         &mut self,
@@ -1052,7 +1243,6 @@ impl TlsValidationCache {
         self.lookup_hit_remaining_slow(addr, arena.map(|a| (a, IS_WRITE, write_len)))
     }
 
-    #[cfg(any(test, not(feature = "owned-tls-cache")))]
     #[inline(never)]
     fn lookup_hit_remaining_slow(
         &mut self,
@@ -1066,7 +1256,6 @@ impl TlsValidationCache {
         hit
     }
 
-    #[cfg(any(test, not(feature = "owned-tls-cache")))]
     #[inline(always)]
     pub(crate) fn lookup_hit_remaining_pair_with_oracle<const LHS_IS_WRITE: bool>(
         &mut self,
@@ -1217,7 +1406,6 @@ impl TlsValidationCache {
         )
     }
 
-    #[cfg(any(test, not(feature = "owned-tls-cache")))]
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn lookup_hit_remaining_pair_slow_with_oracle(
@@ -1424,6 +1612,28 @@ impl TlsValidationCache {
         self.range_recheck_budgets = [0; 4];
         self.integrity_budgets = [(0, 0); 4];
         self.next_integrity_budget = 0;
+    }
+
+    /// Flush batched hit metrics, release any mapped 1024-entry backing table,
+    /// and reset all inline range/counter state for clean slot reuse.
+    #[cfg(feature = "owned-tls-cache")]
+    fn reset_for_slot_reuse(&mut self, drop_entries: bool) {
+        self.flush_pipeline_hits();
+        let old_entries = self.entries.take();
+        if !drop_entries {
+            core::mem::forget(old_entries);
+        }
+        self.range_bounds = [(0, 0); 4];
+        self.ranges = [CacheEntry::EMPTY; 4];
+        self.hits = 0;
+        self.misses = 0;
+        self.unflushed_pipeline_hits = 0;
+        self.unflushed_bloom_misses = 0;
+        self.next_range = 0;
+        self.range_recheck_budgets = [0; 4];
+        self.integrity_budgets = [(0, 0); 4];
+        self.next_integrity_budget = 0;
+        self.unbacked = false;
     }
 
     /// Get cache hit count.
@@ -1793,6 +2003,12 @@ pub(crate) fn flush_current_thread_hit_metrics() {
 }
 
 #[cfg(not(feature = "owned-tls-cache"))]
+pub fn retire_owned_tls_cache_for_current_thread() {}
+
+#[cfg(not(feature = "owned-tls-cache"))]
+pub(crate) fn note_fork_child() {}
+
+#[cfg(not(feature = "owned-tls-cache"))]
 const _: () = assert!(!std::mem::needs_drop::<
     std::cell::Cell<*const std::cell::RefCell<TlsValidationCache>>,
 >());
@@ -1807,51 +2023,147 @@ thread_local! {
     };
 }
 
-/// Access the validation cache without emitting Rust TLS in replacement-mode
-/// artifact experiments.
+/// Scoped access supplied by the ABI runtime's thread-owned storage.
+///
+/// `initialize` permits cold allocation outside signal/reentry contexts. A
+/// hit-only request must not initialize storage. The provider invokes `action`
+/// at most once, while holding an exclusive payload borrow and a reclamation
+/// guard, and returns whether it invoked it. Unavailable, exiting, or reentrant
+/// threads return `false` so callers retain their allocation-free fallback.
+/// Keeping the borrow scoped prevents a cache pointer from outliving thread
+/// teardown, and keeps compiler TLS and runtime lifecycle dependencies out of
+/// the membrane crate.
 #[cfg(feature = "owned-tls-cache")]
+pub type OwnedTlsCacheProvider = fn(bool, &mut dyn FnMut(&mut TlsValidationCache)) -> bool;
+
+#[cfg(feature = "owned-tls-cache")]
+static OWNED_TLS_CACHE_PROVIDER: std::sync::OnceLock<OwnedTlsCacheProvider> =
+    std::sync::OnceLock::new();
+
+/// Install the runtime's owned-cache access function before publishing its
+/// validation pipeline. Registration is immutable and does not initialize a
+/// thread's cache or execute the provider, so bootstrap reentry remains safe.
+#[cfg(feature = "owned-tls-cache")]
+pub fn register_owned_tls_cache_provider(provider: OwnedTlsCacheProvider) {
+    if OWNED_TLS_CACHE_PROVIDER.get().is_none() {
+        let _ = OWNED_TLS_CACHE_PROVIDER.set(provider);
+    }
+}
+
+/// Access a persistent, runtime-owned cache without emitting compiler TLS.
+/// Early bootstrap, reentry, and teardown keep the same unbacked fallback as
+/// the compiler-TLS backend; only the storage owner differs between backends.
+#[cfg(feature = "owned-tls-cache")]
+#[inline]
 pub fn with_tls_cache<F, R>(f: F) -> R
 where
     F: FnOnce(&mut TlsValidationCache) -> R,
 {
+    let mut action = Some(f);
+    if let Some(provider) = OWNED_TLS_CACHE_PROVIDER.get() {
+        let mut result = None;
+        provider(true, &mut |cache| {
+            if let Some(action) = action.take() {
+                result = Some(action(cache));
+            }
+        });
+        if let Some(result) = result {
+            return result;
+        }
+    }
     let mut fallback = TlsValidationCache::unbacked();
-    f(&mut fallback)
+    action
+        .take()
+        .expect("with_tls_cache fallback closure must be available")(&mut fallback)
 }
 
 #[cfg(feature = "owned-tls-cache")]
 #[inline(always)]
-pub(crate) fn try_with_tls_cache_hit<F, R: Copy>(default: R, _f: F) -> R
+pub(crate) fn try_with_tls_cache_hit<F, R: Copy>(default: R, f: F) -> R
 where
     F: FnOnce(&mut TlsValidationCache) -> R,
 {
-    default
+    let Some(provider) = OWNED_TLS_CACHE_PROVIDER.get() else {
+        return default;
+    };
+    let mut action = Some(f);
+    let mut result = default;
+    provider(false, &mut |cache| {
+        if let Some(action) = action.take() {
+            result = action(cache);
+        }
+    });
+    result
 }
 
 #[cfg(feature = "owned-tls-cache")]
 #[inline(always)]
 pub(crate) fn lookup_tls_cache_hit_remaining<const IS_WRITE: bool>(
-    _addr: usize,
-    _page_oracle: &crate::page_oracle::PageOracle,
-    _arena: Option<&crate::arena::AllocationArena>,
-    _write_len: usize,
+    addr: usize,
+    page_oracle: &crate::page_oracle::PageOracle,
+    arena: Option<&crate::arena::AllocationArena>,
+    write_len: usize,
 ) -> CachedRemaining {
-    CachedRemaining::MISS
+    try_with_tls_cache_hit(CachedRemaining::MISS, |cache| {
+        cache.lookup_hit_remaining_with_oracle_const::<IS_WRITE>(
+            addr,
+            page_oracle,
+            arena,
+            write_len,
+        )
+    })
 }
 
 #[cfg(feature = "owned-tls-cache")]
 #[inline(always)]
 pub(crate) fn lookup_tls_cache_hit_remaining_pair<const LHS_IS_WRITE: bool>(
-    _lhs: usize,
-    _rhs: usize,
-    _page_oracle: &crate::page_oracle::PageOracle,
-    _arena: Option<&crate::arena::AllocationArena>,
-    _write_len: usize,
+    lhs: usize,
+    rhs: usize,
+    page_oracle: &crate::page_oracle::PageOracle,
+    arena: Option<&crate::arena::AllocationArena>,
+    write_len: usize,
 ) -> (CachedRemaining, CachedRemaining) {
-    (CachedRemaining::MISS, CachedRemaining::MISS)
+    try_with_tls_cache_hit((CachedRemaining::MISS, CachedRemaining::MISS), |cache| {
+        cache.lookup_hit_remaining_pair_with_oracle::<LHS_IS_WRITE>(
+            lhs,
+            rhs,
+            page_oracle,
+            arena,
+            write_len,
+        )
+    })
 }
 
 #[cfg(feature = "owned-tls-cache")]
-pub(crate) fn flush_current_thread_hit_metrics() {}
+pub(crate) fn flush_current_thread_hit_metrics() {
+    try_with_tls_cache_hit((), TlsValidationCache::flush_pipeline_hits);
+}
+
+#[cfg(feature = "owned-tls-cache")]
+#[inline(always)]
+pub(crate) fn lookup_tls_cache_hit_remaining_pair_with_slot<const LHS_IS_WRITE: bool>(
+    slot_cache_ptr: &'static std::sync::atomic::AtomicUsize,
+    lhs: usize,
+    rhs: usize,
+    page_oracle: &crate::page_oracle::PageOracle,
+    arena: Option<&crate::arena::AllocationArena>,
+    write_len: usize,
+) -> (CachedRemaining, CachedRemaining) {
+    // The caller already holds this thread's reentry slot. The registered ABI
+    // provider owns the cache, so this mirror is not a second storage path.
+    let _ = slot_cache_ptr;
+    lookup_tls_cache_hit_remaining_pair::<LHS_IS_WRITE>(lhs, rhs, page_oracle, arena, write_len)
+}
+
+/// Lifecycle release for the owned backend is `OwnedTlsCache::release_tid`
+/// on the ABI pthread exit path. Membrane code has no second cache table.
+#[cfg(feature = "owned-tls-cache")]
+pub fn retire_owned_tls_cache_for_current_thread() {}
+
+/// Fork children already run `util::note_fork_child`. The owned provider's
+/// cache is address-space local and is not a membrane mmap table.
+#[cfg(feature = "owned-tls-cache")]
+pub(crate) fn note_fork_child() {}
 
 #[cfg(test)]
 mod tests {
@@ -2127,7 +2439,7 @@ mod tests {
 
     #[cfg(feature = "owned-tls-cache")]
     #[test]
-    fn owned_tls_cache_lane_uses_ephemeral_storage() {
+    fn owned_tls_cache_without_runtime_storage_uses_ephemeral_fallback() {
         let addr = 0x1000;
         let validation = CachedValidation {
             user_base: 0x1000,
@@ -2150,6 +2462,256 @@ mod tests {
         with_tls_cache(|cache| {
             assert!(cache.lookup(addr).is_none());
         });
+    }
+
+    #[cfg(feature = "owned-tls-cache")]
+    mod owned_provider {
+        use super::*;
+        use std::cell::{Cell, RefCell};
+
+        // Only this test provider uses compiler TLS. Production ownership,
+        // signal safety, and teardown are exercised by the ABI runtime tests.
+        // Opt-in per test thread keeps bootstrap tests independent of the
+        // process-wide immutable provider registration.
+        thread_local! {
+            static ENABLED: Cell<bool> = const { Cell::new(false) };
+            static CACHE: RefCell<Option<TlsValidationCache>> = const { RefCell::new(None) };
+        }
+
+        fn provide(initialize: bool, action: &mut dyn FnMut(&mut TlsValidationCache)) -> bool {
+            if !ENABLED.get() {
+                return false;
+            }
+            CACHE.with(|slot| {
+                let Ok(mut slot) = slot.try_borrow_mut() else {
+                    return false;
+                };
+                if slot.is_none() && initialize {
+                    *slot = Some(TlsValidationCache::const_new());
+                }
+                let Some(cache) = slot.as_mut() else {
+                    return false;
+                };
+                action(cache);
+                true
+            })
+        }
+
+        struct ProviderScope;
+
+        impl ProviderScope {
+            fn new() -> Self {
+                register_owned_tls_cache_provider(provide);
+                assert!(!ENABLED.replace(true));
+                assert!(CACHE.with(|slot| slot.borrow().is_none()));
+                Self
+            }
+        }
+
+        impl Drop for ProviderScope {
+            fn drop(&mut self) {
+                ENABLED.set(false);
+                let cache = CACHE.with(|slot| slot.borrow_mut().take());
+                drop(cache);
+            }
+        }
+
+        fn validation(base: usize, size: usize) -> CachedValidation {
+            CachedValidation {
+                user_base: base,
+                user_size: size,
+                generation: 7,
+                state: SafetyState::Valid,
+            }
+        }
+
+        #[test]
+        fn owned_provider_persists_single_pair_bounds_and_batched_metrics() {
+            let _scope = ProviderScope::new();
+            let _epochs = lock_tls_cache_epoch_for_tests();
+            let oracle = crate::page_oracle::PageOracle::new();
+            assert_eq!(
+                lookup_tls_cache_hit_remaining::<false>(0x1008, &oracle, None, 0),
+                CachedRemaining::MISS
+            );
+            assert!(
+                CACHE.with(|slot| slot.borrow().is_none()),
+                "hit-only access must stay cold"
+            );
+            with_tls_cache(|cache| {
+                assert!(!cache.unbacked);
+                assert!(
+                    cache.entries.is_none(),
+                    "initialization must be allocation-free"
+                );
+                cache.insert(0x1000, validation(0x1000, 256), &snapshot_shard_epochs());
+                cache.insert(0x4000, validation(0x4000, 512), &snapshot_shard_epochs());
+            });
+            assert_eq!(
+                lookup_tls_cache_hit_remaining::<false>(0x1008, &oracle, None, 0),
+                CachedRemaining::from_option(Some(248))
+            );
+            assert_eq!(
+                lookup_tls_cache_hit_remaining_pair::<true>(0x1010, 0x4020, &oracle, None, 16),
+                (
+                    CachedRemaining::from_option(Some(240)),
+                    CachedRemaining::from_option(Some(480)),
+                )
+            );
+            with_tls_cache(|cache| assert_eq!(cache.unflushed_pipeline_hits, 3));
+            flush_current_thread_hit_metrics();
+            with_tls_cache(|cache| {
+                assert_eq!(cache.unflushed_pipeline_hits, 0);
+                assert_eq!(cache.hits(), 3);
+            });
+        }
+
+        #[test]
+        fn owned_provider_reentry_and_unwind_preserve_the_outer_cache() {
+            let _scope = ProviderScope::new();
+            let _epochs = lock_tls_cache_epoch_for_tests();
+            let calls = Cell::new(0);
+            let payload = String::from("consumed once");
+            with_tls_cache(|cache| {
+                calls.set(calls.get() + 1);
+                drop(payload);
+                cache.insert(0x2000, validation(0x2000, 128), &snapshot_shard_epochs());
+                with_tls_cache(|fallback| {
+                    assert!(fallback.unbacked);
+                    assert!(fallback.lookup(0x2000).is_none());
+                    fallback.insert(0x2000, validation(0x2000, 16), &snapshot_shard_epochs());
+                });
+                assert_eq!(
+                    try_with_tls_cache_hit(23, |_| panic!("reentrant hit callback")),
+                    23
+                );
+                assert_eq!(cache.lookup(0x2000).unwrap().user_size, 128);
+            });
+            assert_eq!(calls.get(), 1);
+            let result = std::panic::catch_unwind(|| {
+                with_tls_cache(|_| panic!("unwind through scoped owned-cache access"));
+            });
+            assert!(result.is_err());
+            with_tls_cache(|cache| assert_eq!(cache.lookup(0x2000).unwrap().user_size, 128));
+        }
+
+        #[test]
+        fn owned_provider_isolates_threads_and_invalidates_after_epoch_change() {
+            let _scope = ProviderScope::new();
+            {
+                let _epochs = lock_tls_cache_epoch_for_tests();
+                with_tls_cache(|cache| {
+                    cache.insert(0x6000, validation(0x6000, 256), &snapshot_shard_epochs());
+                });
+                std::thread::spawn(|| {
+                    let _scope = ProviderScope::new();
+                    with_tls_cache(|cache| {
+                        assert!(cache.lookup(0x6000).is_none());
+                        cache.insert(0x6000, validation(0x6000, 64), &snapshot_shard_epochs());
+                    });
+                    with_tls_cache(|cache| assert_eq!(cache.lookup(0x6000).unwrap().user_size, 64));
+                })
+                .join()
+                .expect("independent owned-cache thread");
+                with_tls_cache(|cache| assert_eq!(cache.lookup(0x6000).unwrap().user_size, 256));
+            }
+            bump_shard_epoch(tls_cache_shard_for(0x6000));
+            with_tls_cache(|cache| assert!(cache.lookup(0x6000).is_none()));
+        }
+
+        #[test]
+        #[allow(unsafe_code)]
+        fn owned_provider_keeps_warm_canary_checks_and_rejects_freed_entries() {
+            let _scope = ProviderScope::new();
+            let arena = crate::arena::AllocationArena::new();
+            let oracle = crate::page_oracle::PageOracle::new();
+            let alloc = arena.allocate(256).expect("real hardened allocation");
+            oracle.insert(alloc.raw_base, alloc.total_size);
+            let slot = arena
+                .lookup(alloc.user_base)
+                .expect("live allocation metadata");
+            let fp = crate::fingerprint::AllocationFingerprint::compute(
+                slot.user_base,
+                slot.user_size as u64,
+                slot.generation,
+            );
+            let canary = fp.canary_for(slot.user_base);
+            let epoch_guard = lock_tls_cache_epoch_for_tests();
+            let populate = || {
+                with_tls_cache(|cache| {
+                    cache.insert_with_integrity(
+                        slot.user_base,
+                        CachedValidation {
+                            user_base: slot.user_base,
+                            user_size: slot.user_size,
+                            generation: slot.generation,
+                            state: slot.state,
+                        },
+                        slot.slot_idx,
+                        fp.hash,
+                        canary.as_u64(),
+                        &snapshot_shard_epochs(),
+                    );
+                });
+            };
+            populate();
+            assert_eq!(
+                lookup_tls_cache_hit_remaining::<false>(slot.user_base, &oracle, Some(&arena), 0),
+                CachedRemaining::from_option(Some(256))
+            );
+            let tail = (slot.user_base + slot.user_size) as *mut u8;
+            // SAFETY: this test exclusively owns the live allocation and its
+            // trailing canary; restore the original byte before arena teardown.
+            let saved = unsafe { tail.read() };
+            unsafe { tail.write(saved ^ 0x40) };
+            let mut detected = false;
+            for _ in 0..INTEGRITY_RECHECK_INTERVAL {
+                if lookup_tls_cache_hit_remaining::<false>(slot.user_base, &oracle, Some(&arena), 0)
+                    .is_corrupted()
+                {
+                    detected = true;
+                    break;
+                }
+            }
+            assert!(
+                detected,
+                "warm reads must probe each allocation within 16 hits"
+            );
+            // Rewarm a healthy entry so the next write cannot pass merely
+            // because a newly inserted range's sampling budget starts at zero.
+            // SAFETY: restore this test's live canary before the healthy probe.
+            unsafe { tail.write(saved) };
+            populate();
+            assert_eq!(
+                lookup_tls_cache_hit_remaining::<false>(slot.user_base, &oracle, Some(&arena), 0),
+                CachedRemaining::from_option(Some(256))
+            );
+            // SAFETY: only this test accesses the allocation's canary.
+            unsafe { tail.write(saved ^ 0x40) };
+            let pair = lookup_tls_cache_hit_remaining_pair::<true>(
+                slot.user_base + 248,
+                slot.user_base,
+                &oracle,
+                Some(&arena),
+                8,
+            );
+            assert!(
+                pair.0.is_corrupted(),
+                "near-tail writes must check immediately"
+            );
+            // SAFETY: restore the owned trailing canary before rewarming/free.
+            unsafe { tail.write(saved) };
+            populate();
+            drop(epoch_guard);
+            let (freed, drained) = arena.free(alloc.ptr);
+            assert_eq!(freed, crate::arena::FreeResult::Freed);
+            assert_eq!(
+                lookup_tls_cache_hit_remaining::<false>(slot.user_base, &oracle, Some(&arena), 0),
+                CachedRemaining::MISS
+            );
+            // SAFETY: only this test owns the drained quarantine allocations.
+            unsafe { crate::arena::AllocationArena::deallocate_drained(&drained) };
+        }
     }
 
     #[test]

@@ -426,7 +426,7 @@ fn runtime_math_enabled_slow() -> bool {
     };
     RUNTIME_MATH_STATE.store(state, AtomicOrdering::Release);
     sync_pipeline_runtime_math_state(!enabled);
-    #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+    #[cfg(not(test))]
     refresh_fast_string_pcc_state();
     if !enabled {
         push_mode_event("info", "runtime_math_disabled", mode(), None);
@@ -944,7 +944,7 @@ fn ffi_pcc_verify_once() -> bool {
                 AtomicOrdering::Release,
             );
             FFI_PCC_STATE.store(FFI_PCC_STATE_VERIFIED, AtomicOrdering::Release);
-            #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+            #[cfg(not(test))]
             refresh_fast_string_pcc_state();
             true
         }
@@ -952,7 +952,7 @@ fn ffi_pcc_verify_once() -> bool {
             FFI_PCC_HASH_PREFIX.store(0, AtomicOrdering::Release);
             FFI_PCC_ROW_COUNT.store(0, AtomicOrdering::Release);
             FFI_PCC_STATE.store(FFI_PCC_STATE_REJECTED, AtomicOrdering::Release);
-            #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+            #[cfg(not(test))]
             refresh_fast_string_pcc_state();
             false
         }
@@ -1451,7 +1451,7 @@ pub(crate) fn mode() -> SafetyLevel {
             MODE_STATE.store(mode_to_u8(level), AtomicOrdering::Release);
             #[cfg(not(test))]
             crate::malloc_abi::refresh_strict_hot_mode();
-            #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+            #[cfg(not(test))]
             refresh_fast_string_pcc_state();
             store_thread_local_mode_cache(level);
             level
@@ -1460,7 +1460,7 @@ pub(crate) fn mode() -> SafetyLevel {
             MODE_STATE.store(MODE_STRICT, AtomicOrdering::Release);
             #[cfg(not(test))]
             crate::malloc_abi::refresh_strict_hot_mode();
-            #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+            #[cfg(not(test))]
             refresh_fast_string_pcc_state();
             store_thread_local_mode_cache(SafetyLevel::Strict);
             SafetyLevel::Strict
@@ -1469,7 +1469,7 @@ pub(crate) fn mode() -> SafetyLevel {
             MODE_STATE.store(MODE_UNRESOLVED, AtomicOrdering::Release);
             #[cfg(not(test))]
             crate::malloc_abi::refresh_strict_hot_mode();
-            #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+            #[cfg(not(test))]
             refresh_fast_string_pcc_state();
             SafetyLevel::Strict
         }
@@ -2731,8 +2731,8 @@ fn set_family_escalated_state(family: ApiFamily, escalated: bool) {
         frankenlibc_membrane::tls_cache::INTEGRITY_SOURCE_ABI_HOT_FAMILIES,
         (updated_mask & INTEGRITY_FAMILIES_MASK) != 0,
     );
-    #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
-    if matches!(family, ApiFamily::StringMemory) {
+    #[cfg(not(test))]
+    if matches!(family, ApiFamily::StringMemory | ApiFamily::Allocator) {
         refresh_fast_string_pcc_state();
     }
 }
@@ -4055,19 +4055,19 @@ pub(crate) fn decide_certified_memcmp(
 /// Single-byte steady-state summary for `try_decide_certified_string_pcc_for_slot`:
 /// `0` = run slow check; `1` = runtime ready + PCC verified + Hardened + math enabled +
 /// StringMemory not escalated; `2` = runtime ready + PCC verified + Strict.
-#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[cfg(not(test))]
 static FAST_STRING_PCC_READY: AtomicU8 = AtomicU8::new(0);
-#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[cfg(not(test))]
 static FAST_ALLOCATOR_PCC_READY: AtomicU8 = AtomicU8::new(0);
 
-#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[cfg(not(test))]
 const FAST_STRING_PCC_SLOW: u8 = 0;
-#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[cfg(not(test))]
 const FAST_STRING_PCC_HARDENED: u8 = 1;
-#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[cfg(not(test))]
 const FAST_STRING_PCC_STRICT: u8 = 2;
 
-#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[cfg(not(test))]
 fn refresh_fast_string_pcc_state() {
     let ready =
         is_runtime_ready() && FFI_PCC_STATE.load(AtomicOrdering::Acquire) == FFI_PCC_STATE_VERIFIED;
@@ -4097,7 +4097,7 @@ fn refresh_fast_string_pcc_state() {
     FAST_ALLOCATOR_PCC_READY.store(next_alloc, AtomicOrdering::Release);
 }
 
-#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[cfg(not(test))]
 #[cold]
 #[inline(never)]
 fn try_decide_certified_string_pcc_for_slot_slow(
@@ -4141,25 +4141,25 @@ fn try_decide_certified_string_pcc_for_slot_slow(
     Some(mode)
 }
 
-#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[cfg(not(test))]
 #[inline(always)]
 pub(crate) fn fast_string_pcc_hardened_ready() -> bool {
     FAST_STRING_PCC_READY.load(AtomicOrdering::Relaxed) == FAST_STRING_PCC_HARDENED
 }
 
-#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[cfg(not(test))]
 #[inline(always)]
 pub(crate) fn fast_allocator_pcc_hardened_ready() -> bool {
     FAST_ALLOCATOR_PCC_READY.load(AtomicOrdering::Relaxed) == FAST_STRING_PCC_HARDENED
 }
 
-#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[cfg(not(test))]
 #[inline(always)]
 pub(crate) fn fast_allocator_pcc_packed_hardened(pcc_index: u8) -> u16 {
     (u16::from(MODE_HARDENED) << 8) | u16::from(pcc_index)
 }
 
-#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[cfg(not(test))]
 #[inline(always)]
 pub(crate) fn try_decide_certified_string_pcc_hardened_for_slot(
     slot: crate::malloc_abi::StringMembraneSlot,
@@ -4184,7 +4184,7 @@ pub(crate) fn try_decide_certified_string_pcc_hardened_for_slot(
     true
 }
 
-#[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+#[cfg(not(test))]
 #[inline(always)]
 pub(crate) fn try_decide_certified_string_pcc_for_slot(
     slot: crate::malloc_abi::StringMembraneSlot,

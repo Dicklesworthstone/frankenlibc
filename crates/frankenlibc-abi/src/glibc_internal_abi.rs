@@ -11769,6 +11769,22 @@ pub(crate) unsafe fn owned_startup_map_head() -> *const StartupMapObject {
     unsafe { startup_tls_resolver::startup_map_head() }
 }
 
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) unsafe fn owned_startup_map_provider() -> Option<(usize, *const StartupMapObject)> {
+    unsafe { startup_tls_resolver::startup_map_provider() }
+}
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) unsafe fn owned_startup_auxv() -> Option<*const usize> {
+    unsafe { startup_tls_resolver::startup_auxv() }
+}
+
 #[cfg(any(feature = "standalone", feature = "conformance-testing"))]
 unsafe fn owned_tls_get_addr(ti: *const TlsIndex) -> *mut c_void {
     if ti.is_null() {

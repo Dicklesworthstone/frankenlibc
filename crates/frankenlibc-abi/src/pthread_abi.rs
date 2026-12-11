@@ -7040,6 +7040,8 @@ const HOST_KEY_TEARDOWN_DECIDED: u8 = 1;
 #[cfg(not(feature = "standalone"))]
 const HOST_KEY_TEARDOWN_REARM: u8 = 2;
 #[cfg(not(feature = "standalone"))]
+const HOST_KEY_TEARDOWN_PREPARING: u8 = 3;
+#[cfg(not(feature = "standalone"))]
 thread_local! {
     static HOST_KEY_TEARDOWN_STATE: Cell<u8> = const { Cell::new(HOST_KEY_TEARDOWN_UNCHECKED) };
 }
@@ -7075,9 +7077,15 @@ pub(crate) fn ensure_host_thread_key_teardown() {
         // its lifetime, and they cost a gettid and a getpid syscall on every
         // non-null pthread_setspecific when they ran first.
         let previous = HOST_KEY_TEARDOWN_STATE
-            .try_with(|state| state.replace(HOST_KEY_TEARDOWN_DECIDED))
+            .try_with(|state| {
+                let previous = state.get();
+                if previous != HOST_KEY_TEARDOWN_PREPARING {
+                    state.set(HOST_KEY_TEARDOWN_DECIDED);
+                }
+                previous
+            })
             .unwrap_or(HOST_KEY_TEARDOWN_DECIDED);
-        if previous == HOST_KEY_TEARDOWN_DECIDED {
+        if previous == HOST_KEY_TEARDOWN_DECIDED || previous == HOST_KEY_TEARDOWN_PREPARING {
             return;
         }
         if previous != HOST_KEY_TEARDOWN_REARM {
@@ -7120,6 +7128,61 @@ pub(crate) fn ensure_host_thread_key_teardown() {
     }
 }
 
+/// Fallible registration for optional owned caches. A cache must obtain this
+/// lifecycle owner before publishing its first mapping; exhaustion of the host
+/// key budget may leave the cache unavailable, but must never abort the process
+/// or advertise a destructor that was not registered.
+#[cfg(all(feature = "owned-tls-cache", not(feature = "standalone")))]
+pub(crate) fn try_ensure_host_thread_key_teardown() -> bool {
+    if core_current_thread_handle().is_some()
+        || frankenlibc_core::pthread::tls::current_thread_is_exiting_native()
+        || try_peek_pthread_tls(|tls| tls.native_exit_started).unwrap_or(false)
+    {
+        return true;
+    }
+    let tid = raw_syscall::sys_gettid();
+    let pid = raw_syscall::sys_getpid();
+    if tid <= 0 || pid <= 0 {
+        return false;
+    }
+    if tid == pid {
+        // The initial thread has process lifetime; glibc does not run its
+        // public-key destructors at process exit.
+        return true;
+    }
+    let Ok(previous) = HOST_KEY_TEARDOWN_STATE.try_with(|state| {
+        let previous = state.get();
+        if previous != HOST_KEY_TEARDOWN_PREPARING {
+            state.set(HOST_KEY_TEARDOWN_PREPARING);
+        }
+        previous
+    }) else {
+        return false;
+    };
+    if previous == HOST_KEY_TEARDOWN_PREPARING {
+        return false;
+    }
+    struct RestoreRegistrationState(u8);
+    impl Drop for RestoreRegistrationState {
+        fn drop(&mut self) {
+            let _ = HOST_KEY_TEARDOWN_STATE.try_with(|state| state.set(self.0));
+        }
+    }
+    let mut registration = RestoreRegistrationState(previous);
+    let Ok((key, set)) = try_host_key_teardown_bridge() else {
+        return false;
+    };
+    // SAFETY: both the key and function come from the same host libc. Repeating
+    // this store is intentional: DECIDED alone does not prove registration if
+    // this is a late callback, or a previous attempt was still being prepared.
+    if unsafe { set(key, std::ptr::dangling::<c_void>()) } != 0 {
+        return false;
+    }
+    crate::util::mark_thread_has_pending_key_destructors();
+    registration.0 = HOST_KEY_TEARDOWN_DECIDED;
+    true
+}
+
 #[cfg(all(feature = "owned-tls-cache", not(feature = "standalone")))]
 type HostKeySetFn = unsafe extern "C" fn(libc::pthread_key_t, *const c_void) -> c_int;
 
@@ -7142,65 +7205,75 @@ impl Drop for HostKeyInitializationGuard {
 
 #[cfg(all(feature = "owned-tls-cache", not(feature = "standalone")))]
 fn host_key_teardown_bridge() -> (libc::pthread_key_t, HostKeySetFn) {
+    loop {
+        match try_host_key_teardown_bridge() {
+            Ok(bridge) => return bridge,
+            Err(HostKeyBridgeError::Busy) => raw_syscall::sys_sched_yield(),
+            Err(HostKeyBridgeError::Unavailable) => std::process::abort(),
+        }
+    }
+}
+
+#[cfg(all(feature = "owned-tls-cache", not(feature = "standalone")))]
+enum HostKeyBridgeError {
+    Busy,
+    Unavailable,
+}
+
+#[cfg(all(feature = "owned-tls-cache", not(feature = "standalone")))]
+fn try_host_key_teardown_bridge() -> Result<(libc::pthread_key_t, HostKeySetFn), HostKeyBridgeError>
+{
     let mut encoded = HOST_TEARDOWN_KEY.load(Ordering::Acquire);
     if encoded == 0 {
         let pid = raw_syscall::sys_getpid() as u32 as u64;
         let identity = (pid << 32) | raw_syscall::sys_gettid() as u32 as u64;
-        loop {
-            let owner = HOST_TEARDOWN_KEY_OWNER.load(Ordering::Acquire);
-            if (owner == 0 || owner >> 32 != pid)
-                && HOST_TEARDOWN_KEY_OWNER
-                    .compare_exchange(owner, identity, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-            {
-                let _guard = HostKeyInitializationGuard;
-                encoded = HOST_TEARDOWN_KEY.load(Ordering::Acquire);
-                if encoded == 0 {
-                    type Create = unsafe extern "C" fn(
-                        *mut libc::pthread_key_t,
-                        Option<unsafe extern "C" fn(*mut c_void)>,
-                    ) -> c_int;
-                    // Direct ELF lookup avoids interposed dlsym and its own
-                    // TLS. DECIDED was set before this call, so loader/string
-                    // reentry cannot recursively initialize the bridge.
-                    let create = crate::host_resolve::resolve_host_symbol_raw("pthread_key_create")
-                        .unwrap_or_else(|| std::process::abort());
-                    let set = crate::host_resolve::resolve_host_symbol_raw("pthread_setspecific")
-                        .unwrap_or_else(|| std::process::abort());
-                    // SAFETY: both symbols have their POSIX signatures. The
-                    // actual callback permits unwinding through this bridge.
-                    let (create, callback) = unsafe {
-                        (
-                            std::mem::transmute::<usize, Create>(create),
-                            std::mem::transmute::<
-                                unsafe extern "C-unwind" fn(*mut c_void),
-                                unsafe extern "C" fn(*mut c_void),
-                            >(run_host_thread_key_destructors),
-                        )
-                    };
-                    let mut key = 0;
-                    // SAFETY: key is writable and callback has a stable address.
-                    if unsafe { create(&mut key, Some(callback)) } != 0 {
-                        std::process::abort();
-                    }
-                    HOST_TEARDOWN_SET.store(set, Ordering::Relaxed);
-                    encoded = u64::from(key) + 1;
-                    HOST_TEARDOWN_KEY.store(encoded, Ordering::Release);
-                }
-                break;
+        let owner = HOST_TEARDOWN_KEY_OWNER.load(Ordering::Acquire);
+        if (owner != 0 && owner >> 32 == pid)
+            || HOST_TEARDOWN_KEY_OWNER
+                .compare_exchange(owner, identity, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return Err(HostKeyBridgeError::Busy);
+        }
+        let _guard = HostKeyInitializationGuard;
+        encoded = HOST_TEARDOWN_KEY.load(Ordering::Acquire);
+        if encoded == 0 {
+            type Create = unsafe extern "C" fn(
+                *mut libc::pthread_key_t,
+                Option<unsafe extern "C" fn(*mut c_void)>,
+            ) -> c_int;
+            // Direct ELF lookup avoids interposed dlsym and its own TLS. The
+            // caller's DECIDED/PREPARING state prevents recursive registration.
+            let create = crate::host_resolve::resolve_host_symbol_raw("pthread_key_create")
+                .ok_or(HostKeyBridgeError::Unavailable)?;
+            let set = crate::host_resolve::resolve_host_symbol_raw("pthread_setspecific")
+                .ok_or(HostKeyBridgeError::Unavailable)?;
+            // SAFETY: both symbols have their POSIX signatures. The actual
+            // callback permits unwinding through this bridge.
+            let (create, callback) = unsafe {
+                (
+                    std::mem::transmute::<usize, Create>(create),
+                    std::mem::transmute::<
+                        unsafe extern "C-unwind" fn(*mut c_void),
+                        unsafe extern "C" fn(*mut c_void),
+                    >(run_host_thread_key_destructors),
+                )
+            };
+            let mut key = 0;
+            // SAFETY: key is writable and callback has a stable address.
+            if unsafe { create(&mut key, Some(callback)) } != 0 {
+                return Err(HostKeyBridgeError::Unavailable);
             }
-            encoded = HOST_TEARDOWN_KEY.load(Ordering::Acquire);
-            if encoded != 0 {
-                break;
-            }
-            raw_syscall::sys_sched_yield();
+            HOST_TEARDOWN_SET.store(set, Ordering::Relaxed);
+            encoded = u64::from(key) + 1;
+            HOST_TEARDOWN_KEY.store(encoded, Ordering::Release);
         }
     }
     // SAFETY: acquiring the published key also acquires its matching function.
     let set = unsafe {
         std::mem::transmute::<usize, HostKeySetFn>(HOST_TEARDOWN_SET.load(Ordering::Relaxed))
     };
-    ((encoded - 1) as libc::pthread_key_t, set)
+    Ok(((encoded - 1) as libc::pthread_key_t, set))
 }
 
 #[cfg(not(feature = "standalone"))]
@@ -7240,6 +7313,84 @@ unsafe extern "C-unwind" fn run_host_thread_key_destructors(_: *mut c_void) {
     // may already be destroyed when a later C++ callback needs this rearm.
     #[cfg(not(feature = "owned-tls-cache"))]
     let _ = HOST_KEY_TEARDOWN_STATE.try_with(|state| state.set(HOST_KEY_TEARDOWN_REARM));
+}
+
+/// Exhaust the actual host key budget in an isolated integration-test process,
+/// then release it and retry the same optional cache. The caller must be a host
+/// worker and must not have initialized this library's host teardown bridge.
+#[cfg(all(
+    debug_assertions,
+    feature = "owned-tls-cache",
+    not(feature = "standalone")
+))]
+#[doc(hidden)]
+pub fn pthread_optional_host_key_exhaustion_retry_for_tests() -> (bool, bool, bool) {
+    type Create = unsafe extern "C" fn(
+        *mut libc::pthread_key_t,
+        Option<unsafe extern "C" fn(*mut c_void)>,
+    ) -> c_int;
+    type Delete = unsafe extern "C" fn(libc::pthread_key_t) -> c_int;
+    static CACHE: crate::owned_tls_cache::OwnedTlsCache<usize> =
+        crate::owned_tls_cache::OwnedTlsCache::new(|| 73);
+    if HOST_TEARDOWN_KEY.load(Ordering::Acquire) != 0
+        || raw_syscall::sys_gettid() == raw_syscall::sys_getpid()
+    {
+        return (false, false, false);
+    }
+    let (Some(create), Some(delete)) = (
+        crate::host_resolve::resolve_host_symbol_raw("pthread_key_create"),
+        crate::host_resolve::resolve_host_symbol_raw("pthread_key_delete"),
+    ) else {
+        return (false, false, false);
+    };
+    // SAFETY: direct host symbols have their POSIX signatures and belong to the
+    // same loaded libc. Only keys created by this probe are later deleted.
+    let (create, delete) = unsafe {
+        (
+            std::mem::transmute::<usize, Create>(create),
+            std::mem::transmute::<usize, Delete>(delete),
+        )
+    };
+    let previous = HOST_KEY_TEARDOWN_STATE.with(Cell::get);
+    let mut keys = [0; frankenlibc_core::pthread::tls::PTHREAD_KEYS_MAX];
+    let mut count = 0;
+    let mut exhausted = false;
+    while count < keys.len() {
+        // SAFETY: writable key storage, with no callback or associated value.
+        let result = unsafe { create(&mut keys[count], None) };
+        if result != 0 {
+            exhausted = result == libc::EAGAIN;
+            break;
+        }
+        count += 1;
+    }
+    if count == keys.len() {
+        let mut extra = 0;
+        // SAFETY: same host API; delete an unexpected extra key immediately.
+        let result = unsafe { create(&mut extra, None) };
+        exhausted = result == libc::EAGAIN;
+        if result == 0 {
+            unsafe { delete(extra) };
+        }
+    }
+    let fell_back = exhausted
+        && !CACHE.try_initialize()
+        && CACHE.try_peek(|_| ()).is_none()
+        && HOST_TEARDOWN_KEY.load(Ordering::Acquire) == 0
+        && HOST_TEARDOWN_KEY_OWNER.load(Ordering::Acquire) == 0
+        && HOST_KEY_TEARDOWN_STATE.with(Cell::get) == previous;
+    let mut released = true;
+    for key in keys[..count].iter().copied() {
+        // SAFETY: each key was created by this probe and has no associated data.
+        released &= unsafe { delete(key) } == 0;
+    }
+    let retried = released
+        && CACHE.try_initialize()
+        && CACHE.try_peek(|value| *value) == Some(73)
+        && HOST_TEARDOWN_KEY.load(Ordering::Acquire) != 0
+        && HOST_KEY_TEARDOWN_STATE.with(Cell::get) == HOST_KEY_TEARDOWN_DECIDED;
+    CACHE.release_tid(raw_syscall::sys_gettid());
+    (exhausted, fell_back, retried)
 }
 
 /// Run once in an isolated integration-test process. Returns the cache value

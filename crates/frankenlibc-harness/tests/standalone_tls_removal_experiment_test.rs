@@ -1502,12 +1502,13 @@ fn owned_tls_cache_feature_gate_is_wired_but_not_promoted() -> TestResult {
     let string = std::fs::read_to_string(abi_string_path(&root))
         .map_err(|err| format!("read string_abi.rs: {err}"))?;
     require(
-        string.contains("STRING_MEMBRANE_DEPTH_OWNED_TLS")
+        string.contains("try_string_membrane_slot")
+            && string.contains("active_flag")
             && string.contains("STRTOK_SAVE_OWNED_TLS")
             && string.contains("STRERROR_BUF_OWNED_TLS")
             && string.contains("STRSIGNAL_BUF_OWNED_TLS")
             && string.contains("crate::owned_tls_cache::OwnedTlsCache"),
-        "string ABI must route membrane recursion depth, strtok save pointer, strerror buffer, and strsignal buffer through owned TLS cache",
+        "string ABI must route membrane recursion via AllocatorReentrySlot and strtok/strerror/strsignal buffers through owned TLS cache",
     )?;
 
     let rpc = std::fs::read_to_string(abi_rpc_path(&root))

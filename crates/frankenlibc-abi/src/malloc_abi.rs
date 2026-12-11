@@ -498,7 +498,6 @@ struct AllocatorReentrySlot {
     in_fallback_table: AtomicBool,
     /// Set (by this thread only) while `StringMembraneGuard` is active on this
     /// thread, avoiding a separate TLS macro lookup on entry and drop.
-    #[cfg(not(feature = "owned-tls-cache"))]
     string_membrane_active: AtomicBool,
     /// Per-thread compact fast-PCC explainability word (`(mode_raw << 8) | pcc_index`).
     last_fast_pcc_packed: AtomicU16,
@@ -509,11 +508,15 @@ struct AllocatorReentrySlot {
     /// Cumulative owner-only fast-PCC decisions (`Relaxed` load + `wrapping_add(1)` + `store`,
     /// zero `LOCK` prefix on x86_64), summed into `RuntimeRouteCountsSnapshot::ffi_pcc_decisions`.
     fast_pcc_decisions: AtomicU64,
-    /// Per-thread pointer mirror of `frankenlibc_membrane::tls_cache::TLS_CACHE`
-    /// cleared automatically on `TlsValidationCache::drop` and thread exit so
-    /// guarded string fast paths avoid `_dl_tlsdesc_return` on every call.
-    #[cfg(not(feature = "owned-tls-cache"))]
+    /// Per-thread pointer mirror of `frankenlibc_membrane::tls_cache` per-thread
+    /// validation cache, cleared automatically on drop/retire/fork and thread exit
+    /// so guarded string fast paths resolve the cache in one load with zero syscalls.
     tls_cache_ptr: AtomicUsize,
+    /// Mirror of this thread's lifecycle-owned validation-cache slot. The
+    /// owned-cache provider pins the slot while borrowing its payload and
+    /// withdraws this mirror before destruction; this word never owns it.
+    #[cfg(feature = "owned-tls-cache")]
+    owned_validation_cache_ptr: AtomicUsize,
 
     /// Multi-threaded stats: cumulative counters only this slot's thread
     /// writes, and the values already folded into the global stats (touched
@@ -546,7 +549,6 @@ impl AllocatorReentrySlot {
             st_stats_dirty: AtomicBool::new(false),
             native_guard_bits: AtomicU8::new(0),
             in_fallback_table: AtomicBool::new(false),
-            #[cfg(not(feature = "owned-tls-cache"))]
             string_membrane_active: AtomicBool::new(false),
             last_fast_pcc_packed: AtomicU16::new(0),
             wide_io_depth: AtomicU16::new(0),
@@ -555,8 +557,9 @@ impl AllocatorReentrySlot {
             // (bd-rc0923-epic-eeuy4f.25).
             fallback_cache_index: AtomicUsize::new(0),
             fast_pcc_decisions: AtomicU64::new(0),
-            #[cfg(not(feature = "owned-tls-cache"))]
             tls_cache_ptr: AtomicUsize::new(0),
+            #[cfg(feature = "owned-tls-cache")]
+            owned_validation_cache_ptr: AtomicUsize::new(0),
             mt_counts: SlotMtCounters::new(),
             mt_folded: UnsafeCell::new(SlotMtFolded::new()),
             segment_local: UnsafeCell::new(SegmentLocalState::new()),
@@ -1554,11 +1557,10 @@ pub(crate) fn retire_native_thread_reentry_slot(tid: i32) {
             slot.wide_io_depth.store(0, Ordering::Release);
             slot.fallback_cache_index.store(0, Ordering::Release);
             slot.in_fallback_table.store(false, Ordering::Release);
-            #[cfg(not(feature = "owned-tls-cache"))]
-            {
-                slot.string_membrane_active.store(false, Ordering::Release);
-                slot.tls_cache_ptr.store(0, Ordering::Release);
-            }
+            slot.string_membrane_active.store(false, Ordering::Release);
+            slot.tls_cache_ptr.store(0, Ordering::Release);
+            #[cfg(feature = "owned-tls-cache")]
+            slot.owned_validation_cache_ptr.store(0, Ordering::Release);
             slot.last_fast_pcc_packed.store(0, Ordering::Release);
             slot.signal_handler_sp.store(0, Ordering::Release);
             slot.thread_key.store(0, Ordering::Release);
@@ -1570,6 +1572,7 @@ pub(crate) fn retire_native_thread_reentry_slot(tid: i32) {
             );
         }
     });
+    frankenlibc_membrane::tls_cache::retire_owned_tls_cache_for_current_thread();
 }
 
 /// Get the reentry slot for the current thread, without a syscall unless FrankenLibC's
@@ -6490,8 +6493,9 @@ impl MallocForkGuard {
                 slot.fallback_cache_index.store(0, Ordering::Relaxed);
                 slot.in_fallback_table.store(false, Ordering::Relaxed);
                 slot.st_stats_dirty.store(false, Ordering::Relaxed);
-                #[cfg(not(feature = "owned-tls-cache"))]
                 slot.string_membrane_active.store(false, Ordering::Relaxed);
+                #[cfg(feature = "owned-tls-cache")]
+                slot.owned_validation_cache_ptr.store(0, Ordering::Relaxed);
                 slot.last_fast_pcc_packed.store(0, Ordering::Relaxed);
                 slot.signal_handler_sp.store(0, Ordering::Relaxed);
                 slot.fast_pcc_decisions.store(0, Ordering::Relaxed);
@@ -6537,7 +6541,6 @@ impl MallocForkGuard {
                 old_slot.in_fallback_table.swap(false, Ordering::Relaxed),
                 Ordering::Relaxed,
             );
-            #[cfg(not(feature = "owned-tls-cache"))]
             dst.string_membrane_active.store(
                 old_slot
                     .string_membrane_active
@@ -6575,6 +6578,11 @@ impl MallocForkGuard {
             old_slot.tid.store(0, Ordering::Release);
             dst.tid.store(child_tid, Ordering::Release);
         }
+        // The survivor keeps its private cache allocation, but cached bounds
+        // must be re-established after adopting the child's allocator state.
+        // This is a fixed-size atomic update, with no allocator or cache lock.
+        #[cfg(feature = "owned-tls-cache")]
+        frankenlibc_membrane::tls_cache::bump_tls_cache_epoch();
         #[cfg(not(test))]
         {
             let active_gates = crate::runtime_policy::reset_policy_reentry_in_fork_child()
@@ -8402,27 +8410,33 @@ pub(crate) fn in_allocator_reentry_context() -> bool {
         .unwrap_or(true)
 }
 
-/// `(in_allocator_reentry_context(), signal_handler_context_now())` from ONE slot
-/// lookup. Under multi-threading the lookup is a keyed table probe, and the
-/// hardened string entry guard asked both questions on every call.
+/// Borrow the current thread's validation-cache mirror without compiler TLS.
+///
+/// Hosted and `CLONE_SETTLS` threads own distinct hardware thread pointers, so
+/// the existing allocator directory resolves their immortal mirror in constant
+/// time with no `gettid` call. A raw clone sharing its creator's TCB must keep
+/// the uncached fallback; no pointer-only lookup can distinguish those owners.
+/// The mirror is unavailable in allocator reentry and signal handlers, where
+/// cold cache initialization or an interrupted mutable borrow is inadmissible.
 #[cfg(feature = "owned-tls-cache")]
 #[inline]
-pub(crate) fn allocator_reentry_and_signal_state() -> (bool, bool) {
-    match current_allocator_reentry_slot() {
-        Some(slot) => (
-            slot.allocator_depth.load(Ordering::Acquire) > 0,
-            in_signal_handler(slot),
-        ),
-        None => (true, false),
+pub(crate) fn validation_cache_slot() -> Option<&'static AtomicUsize> {
+    if native_thread_backend_active()
+        || frankenlibc_membrane::tls_cache::native_threads_may_share_compiler_tls()
+    {
+        return None;
     }
+    let slot = current_allocator_reentry_slot()?;
+    if slot.allocator_depth.load(Ordering::Acquire) != 0 || in_signal_handler(slot) {
+        return None;
+    }
+    Some(&slot.owned_validation_cache_ptr)
 }
 
-/// Combined slot check for `enter_string_membrane_guard`: verifies this thread
-#[cfg(not(feature = "owned-tls-cache"))]
+/// Thread-owned state retained for the lifetime of a string membrane guard.
 #[derive(Clone, Copy)]
 pub(crate) struct StringMembraneSlot(&'static AllocatorReentrySlot);
 
-#[cfg(not(feature = "owned-tls-cache"))]
 impl StringMembraneSlot {
     #[inline(always)]
     pub(crate) fn active_flag(self) -> &'static AtomicBool {
@@ -8449,7 +8463,6 @@ impl StringMembraneSlot {
 /// Resolves the current thread's reentry slot, verifies that this thread
 /// is not in allocator reentry or a signal handler, and returns its per-slot
 /// handle in a single slot lookup.
-#[cfg(not(feature = "owned-tls-cache"))]
 #[inline(always)]
 pub(crate) fn try_string_membrane_slot() -> Option<StringMembraneSlot> {
     let slot = current_allocator_reentry_slot()?;
@@ -8465,34 +8478,30 @@ pub(crate) fn try_string_membrane_slot() -> Option<StringMembraneSlot> {
 #[inline]
 #[must_use]
 pub(crate) fn in_string_membrane_or_validation_now() -> bool {
-    #[cfg(feature = "owned-tls-cache")]
-    {
-        frankenlibc_membrane::ptr_validator::in_validation_context()
+    if frankenlibc_membrane::ptr_validator::in_validation_context() {
+        return true;
     }
-    #[cfg(not(feature = "owned-tls-cache"))]
+    if let Some(slot) = current_allocator_reentry_slot()
+        && slot.string_membrane_active.load(Ordering::Relaxed)
     {
-        if frankenlibc_membrane::ptr_validator::in_validation_context() {
-            return true;
-        }
-        if let Some(slot) = current_allocator_reentry_slot()
-            && slot.string_membrane_active.load(Ordering::Relaxed)
-        {
-            return true;
-        }
-        false
+        return true;
     }
+    false
 }
 
 /// Clear `signal_handler_sp` and per-thread fast-PCC explainability on thread exit
 /// so a recycled TCB (`stack_cache`) never inherits stale stack-pointer state.
 #[inline]
 pub(crate) fn clear_current_thread_exit_slot_state() {
+    frankenlibc_membrane::tls_cache::retire_owned_tls_cache_for_current_thread();
     if let Some(slot) = current_allocator_reentry_slot() {
         slot.signal_handler_sp.store(0, Ordering::Relaxed);
         slot.last_fast_pcc_packed.store(0, Ordering::Relaxed);
         slot.wide_io_depth.store(0, Ordering::Relaxed);
-        #[cfg(not(feature = "owned-tls-cache"))]
+        slot.string_membrane_active.store(false, Ordering::Relaxed);
         slot.tls_cache_ptr.store(0, Ordering::Release);
+        #[cfg(feature = "owned-tls-cache")]
+        slot.owned_validation_cache_ptr.store(0, Ordering::Release);
         if let Some(key) = current_thread_key() {
             let _ = KEY_SLOT_DIR[key_slot_dir_index(key)].compare_exchange(
                 slot as *const AllocatorReentrySlot as usize,
@@ -9453,7 +9462,6 @@ fn resolve_pair_uncached_or_unknown_in_guarded_string(
 
 /// Slot-accelerated variant of [`known_remaining_pair_fast_in_guarded_string`]
 /// that bypasses `_dl_tlsdesc_return` via the thread's already-resolved reentry slot.
-#[cfg(not(feature = "owned-tls-cache"))]
 #[inline(always)]
 pub(crate) fn known_remaining_pair_fast_for_slot(
     slot: StringMembraneSlot,
@@ -9464,7 +9472,6 @@ pub(crate) fn known_remaining_pair_fast_for_slot(
 }
 
 /// Slot-accelerated variant of [`known_remaining_write_pair_fast_in_guarded_string`].
-#[cfg(not(feature = "owned-tls-cache"))]
 #[inline(always)]
 pub(crate) fn known_remaining_write_pair_fast_for_slot(
     slot: StringMembraneSlot,
@@ -9478,7 +9485,6 @@ pub(crate) fn known_remaining_write_pair_fast_for_slot(
 /// Hardened-mode slot-accelerated pair lookup for callers that already proved
 /// `FAST_STRING_PCC_READY == FAST_STRING_PCC_HARDENED`, skipping redundant
 /// `strict_passthrough_active()` and `safety_level()` atomic checks.
-#[cfg(not(feature = "owned-tls-cache"))]
 #[inline(always)]
 pub(crate) fn known_remaining_pair_hardened_fast_for_slot(
     slot: StringMembraneSlot,
@@ -9489,7 +9495,6 @@ pub(crate) fn known_remaining_pair_hardened_fast_for_slot(
 }
 
 /// Write variant of [`known_remaining_pair_hardened_fast_for_slot`].
-#[cfg(not(feature = "owned-tls-cache"))]
 #[inline(always)]
 pub(crate) fn known_remaining_write_pair_hardened_fast_for_slot(
     slot: StringMembraneSlot,
@@ -9500,7 +9505,6 @@ pub(crate) fn known_remaining_write_pair_hardened_fast_for_slot(
     known_remaining_pair_hardened_inner_for_slot::<true>(slot, dst, src, write_len)
 }
 
-#[cfg(not(feature = "owned-tls-cache"))]
 #[inline(always)]
 fn known_remaining_pair_hardened_inner_for_slot<const LHS_IS_WRITE: bool>(
     slot: StringMembraneSlot,
@@ -9535,7 +9539,6 @@ fn known_remaining_pair_hardened_inner_for_slot<const LHS_IS_WRITE: bool>(
     )
 }
 
-#[cfg(not(feature = "owned-tls-cache"))]
 #[inline(always)]
 fn known_remaining_pair_fast_inner_for_slot(
     slot: StringMembraneSlot,
@@ -9575,7 +9578,7 @@ fn known_remaining_pair_fast_inner_for_slot(
 
 /// Fast single-register remaining-bytes lookup for two pointers in a caller that
 /// has already entered `enter_string_membrane_guard`.
-#[cfg_attr(not(feature = "owned-tls-cache"), allow(dead_code))]
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn known_remaining_pair_fast_in_guarded_string(
     lhs: usize,
@@ -9586,7 +9589,7 @@ pub(crate) fn known_remaining_pair_fast_in_guarded_string(
 
 /// Fast single-register remaining-bytes lookup for `(dst, src)` where `dst` is
 /// a guarded write destination of `write_len` bytes.
-#[cfg_attr(not(feature = "owned-tls-cache"), allow(dead_code))]
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn known_remaining_write_pair_fast_in_guarded_string(
     dst: usize,
@@ -9596,7 +9599,7 @@ pub(crate) fn known_remaining_write_pair_fast_in_guarded_string(
     known_remaining_pair_fast_inner_in_guarded_string(dst, src, true, write_len)
 }
 
-#[cfg_attr(not(feature = "owned-tls-cache"), allow(dead_code))]
+#[allow(dead_code)]
 #[inline(always)]
 fn known_remaining_pair_fast_inner_in_guarded_string(
     lhs: usize,
@@ -10045,7 +10048,7 @@ unsafe fn malloc_strict_pcc_path(slot: &'static AllocatorReentrySlot, req: usize
 
 #[inline(never)]
 unsafe fn malloc_membrane_path(reentry_guard: &AllocatorReentryGuard, req: usize) -> *mut c_void {
-    #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+    #[cfg(not(test))]
     if runtime_policy::fast_allocator_pcc_hardened_ready() {
         let _signal_guard =
             enter_signal_critical_section(SignalCriticalSectionKind::MallocArenaLockAcquire);
@@ -10519,7 +10522,7 @@ unsafe fn free_membrane_path(
     reentry_guard: &AllocatorReentryGuard,
     ptr: *mut c_void,
 ) -> Option<(HealingAction, Option<&'static str>)> {
-    #[cfg(all(not(test), not(feature = "owned-tls-cache")))]
+    #[cfg(not(test))]
     if runtime_policy::fast_allocator_pcc_hardened_ready() {
         let _signal_guard =
             enter_signal_critical_section(SignalCriticalSectionKind::MallocFastbinMutation);

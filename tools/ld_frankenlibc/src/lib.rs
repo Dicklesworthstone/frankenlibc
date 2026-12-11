@@ -7,15 +7,23 @@
 //! applies `RELATIVE` / `GLOB_DAT` / `JUMP_SLOT` / `64` / `COPY` / `TPOFF64` /
 //! `TLSDESC` relocations, enforces `PT_GNU_RELRO`, invokes DSO `DT_INIT` /
 //! `DT_INIT_ARRAY` constructors, and transfers control to `AT_ENTRY`.
+//!
+//! Direct invocation accepts `ld-frankenlibc.so [--library-path PATH] [--list]
+//! PROGRAM [ARGS]...`, maps PIE or fixed-address ELF64 programs, and preserves
+//! the initial stack ABI. Dependency discovery includes RPATH/RUNPATH, admitted
+//! environment paths, the system ldconfig cache, and distro default directories.
+//! Private ELF notes connect the standalone libc to owned startup TLS/object
+//! records and publish logical auxv before application relocation callbacks run.
 
 #![no_std]
 #![no_main]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod cache;
 mod debug_map;
 // Use exactly the same CPU and OS-state checks at startup and in dlopen.
 #[path = "../../../crates/frankenlibc-abi/src/dlfcn_hwcaps.rs"]
-#[allow(dead_code, reason = "ldconfig cache ranking is used by dlopen only")]
+#[allow(dead_code, reason = "shared CPU policy also contains dlopen-only helpers")]
 mod hwcaps;
 mod main_image;
 mod tls_handoff;
@@ -212,6 +220,7 @@ const PROT_EXEC: usize = 4;
 const MAP_PRIVATE: usize = 0x02;
 const MAP_FIXED: usize = 0x10;
 const MAP_ANONYMOUS: usize = 0x20;
+const MAP_FIXED_NOREPLACE: usize = 0x100000;
 
 const STB_LOCAL: u8 = 0;
 const STB_WEAK: u8 = 2;
@@ -1460,6 +1469,105 @@ struct SearchPath {
     len: usize,
 }
 
+/// One bounded snapshot of ldconfig's cache for the complete startup operation.
+/// Read into private anonymous memory instead of mapping the file: an in-place
+/// truncation cannot SIGBUS the loader, and rename-based updates stay coherent.
+struct SystemCache {
+    address: *mut u8,
+    len: usize,
+}
+
+impl SystemCache {
+    unsafe fn load() -> Option<Self> {
+        // SAFETY: this is a static, terminated administrator-owned pathname.
+        let fd = unsafe { sys_openat(c"/etc/ld.so.cache".as_ptr().cast()) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: the descriptor remains exclusively owned until the read is
+        // complete. Always close it, including malformed/unreadable snapshots.
+        let result = unsafe { Self::read(fd) };
+        unsafe { sys_close(fd) };
+        result
+    }
+
+    unsafe fn read(fd: isize) -> Option<Self> {
+        // Both supported Linux ABIs use SEEK_END=2 and SEEK_SET=0. A cache must
+        // be seekable; never allocate from an unbounded or negative file size.
+        let length = unsafe { syscall3(sysnr::LSEEK, fd as usize, 0, 2) };
+        if length <= 0 || length as usize > cache::MAX_BYTES {
+            return None;
+        }
+        if unsafe { syscall3(sysnr::LSEEK, fd as usize, 0, 0) } != 0 {
+            return None;
+        }
+        let len = length as usize;
+        // SAFETY: the anonymous mapping is owned by the returned guard, whose
+        // Drop releases it on every read/parse failure and after startup ends.
+        let mapping = unsafe {
+            sys_mmap(
+                0,
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if mapping < 0 {
+            return None;
+        }
+        let snapshot = Self {
+            address: mapping as *mut u8,
+            len,
+        };
+        let mut read = 0usize;
+        while read < len {
+            // SAFETY: only the still-uninitialized tail of our owned mapping
+            // is writable. EINTR does not advance the descriptor or destination.
+            let count = unsafe {
+                syscall3(
+                    sysnr::READ,
+                    fd as usize,
+                    snapshot.address.add(read) as usize,
+                    len - read,
+                )
+            };
+            if count == -4 {
+                // EINTR
+                continue;
+            }
+            if count <= 0 || count as usize > len - read {
+                return None;
+            }
+            read += count as usize;
+        }
+        if cache::Cache::parse(snapshot.bytes()).is_none() {
+            return None;
+        }
+        // SAFETY: no mutable alias escapes construction. Keeping this snapshot
+        // read-only also prevents later loader work from accidentally editing it.
+        if unsafe { sys_mprotect(snapshot.address as usize, len, PROT_READ) } != 0 {
+            return None;
+        }
+        Some(snapshot)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: construction fully initialized this owned mapping, and the
+        // borrowed slice cannot outlive the guard which unmaps it.
+        unsafe { core::slice::from_raw_parts(self.address, self.len) }
+    }
+}
+
+impl Drop for SystemCache {
+    fn drop(&mut self) {
+        // SAFETY: this mapping is exclusive and all borrowed cache paths have
+        // been copied into SearchPath before the startup search state is dropped.
+        unsafe { syscall3(sysnr::MUNMAP, self.address as usize, self.len, 0) };
+    }
+}
+
 unsafe fn dir_exists(path_nul: &[u8]) -> bool {
     let fd = syscall4(
         sysnr::OPENAT,
@@ -1679,16 +1787,34 @@ unsafe fn open_needed(
     {
         return Some(fd);
     }
+    if let Some(snapshot) = &search.cache
+        && let Some(cache) = cache::Cache::parse(snapshot.bytes())
+        && let Some(fd) = cache.find(
+            name,
+            search.capabilities,
+            objs[requester].no_default_lib,
+            |entry| {
+                // Cache entries are complete absolute filenames, not directories.
+                // A stale entry must not prevent trying another eligible candidate.
+                path.len = 0;
+                path.append(entry)?;
+                // SAFETY: SearchPath appends a terminator before opening; the
+                // selected entry passed bounded string and native-ABI validation.
+                unsafe { path.open() }
+            },
+        )
+    {
+        return Some(fd);
+    }
     if objs[requester].no_default_lib {
         return None;
     }
-    path.search(
-        b"/usr/lib/frankenlibc:/lib/frankenlibc",
-        name,
-        None,
-        false,
-        search,
-    )
+    for directory in cache::DEFAULT_DIRECTORIES {
+        if let Some(fd) = path.search(directory, name, None, false, search) {
+            return Some(fd);
+        }
+    }
+    None
 }
 
 struct StartupSearch<'a> {
@@ -1700,6 +1826,7 @@ struct StartupSearch<'a> {
     page_size: usize,
     secure: bool,
     capabilities: hwcaps::Capabilities,
+    cache: Option<SystemCache>,
 }
 
 /// Reject ordinary invalid preload inputs before the fatal DSO mapper, then
@@ -1819,7 +1946,7 @@ unsafe fn load_startup_object(
     if *count >= MAX_OBJECTS {
         fail(b"too many startup shared objects");
     }
-    let mut mapped = map_dso_from_fd(fd, search.page_size, name);
+    let (mut mapped, _) = map_object_from_fd(fd, search.page_size, name, false);
     sys_close(fd);
     mapped.parent = requester;
     mapped.identity = identity;
@@ -1878,7 +2005,16 @@ unsafe fn interpreter_scope(base: usize, mut dynamic: *const Elf64Dyn) -> Loaded
     obj
 }
 
-unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedObj {
+unsafe fn map_object_from_fd(
+    fd: isize,
+    page_size: usize,
+    name: &[u8],
+    is_main: bool,
+) -> (LoadedObj, usize) {
+    let file_size = syscall3(sysnr::LSEEK, fd as usize, 0, 2);
+    if file_size < 0 || syscall3(sysnr::LSEEK, fd as usize, 0, 0) != 0 {
+        fail(b"cannot determine ELF file size");
+    }
     // The program header slice must remain aligned even in unoptimized builds.
     let mut storage = [0u64; 512];
     let hdr_buf = core::slice::from_raw_parts_mut(
@@ -1889,19 +2025,29 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
         fail(b"short ELF header read");
     }
     let ehdr = *(hdr_buf.as_ptr() as *const Elf64Ehdr);
-    if ehdr.e_ident[0] != EI_MAG0
-        || ehdr.e_ident[1] != b'E'
-        || ehdr.e_ident[2] != b'L'
-        || ehdr.e_ident[3] != b'F'
+    #[cfg(target_arch = "x86_64")]
+    const MACHINE: u16 = 62;
+    #[cfg(target_arch = "aarch64")]
+    const MACHINE: u16 = 183;
+    if ehdr.e_ident[..7] != *b"\x7fELF\x02\x01\x01"
+        || ehdr.e_machine != MACHINE
+        || ehdr.e_version != 1
+        || ehdr.e_ehsize as usize != core::mem::size_of::<Elf64Ehdr>()
+        || !(ehdr.e_type == 3 || (is_main && ehdr.e_type == 2))
     {
-        fail(b"bad ELF magic in DSO");
+        fail(b"unsupported ELF image");
     }
     let phoff = ehdr.e_phoff as usize;
     let ph_end = phoff
         .checked_add(usize::from(ehdr.e_phnum) * usize::from(ehdr.e_phentsize))
         .filter(|_| phoff.is_multiple_of(core::mem::align_of::<Elf64Phdr>()))
         .unwrap_or_else(|| fail(b"invalid phdr offset"));
-    if ph_end > hdr_buf.len() || ehdr.e_phentsize as usize != core::mem::size_of::<Elf64Phdr>() {
+    if ehdr.e_phnum == 0
+        || phoff < core::mem::size_of::<Elf64Ehdr>()
+        || ph_end > hdr_buf.len()
+        || ph_end > file_size as usize
+        || ehdr.e_phentsize as usize != core::mem::size_of::<Elf64Phdr>()
+    {
         fail(b"unsupported phdr table size");
     }
     let already = core::mem::size_of::<Elf64Ehdr>();
@@ -1924,6 +2070,10 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
                 || ph.p_vaddr % alignment as u64 != ph.p_offset % alignment as u64
                 || ph.p_vaddr % page_size as u64 != ph.p_offset % page_size as u64
                 || ph.p_filesz > ph.p_memsz
+                || ph
+                    .p_offset
+                    .checked_add(ph.p_filesz)
+                    .is_none_or(|end| end > file_size as u64)
             {
                 fail(b"invalid PT_LOAD geometry");
             }
@@ -1946,18 +2096,36 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
     if min_vaddr >= max_vaddr {
         fail(b"DSO has no PT_LOAD segments");
     }
+    if is_main
+        && (ehdr.e_entry == 0
+            || !(0..phnum).any(|index| {
+                let ph = unsafe { *phdrs.add(index) };
+                ph.p_type == PT_LOAD
+                    && ph.p_flags & PF_X != 0
+                    && ehdr
+                        .e_entry
+                        .checked_sub(ph.p_vaddr)
+                        .is_some_and(|offset| offset < ph.p_memsz)
+            }))
+    {
+        fail(b"program entry is outside executable load segments");
+    }
 
     let span = max_vaddr - min_vaddr;
     // p_align constrains the load bias, even when only one segment contains
     // over-aligned data. Reserve slack, then trim to the selected image span.
-    let reserve_len = span
-        .checked_add(load_align - page_size)
-        .unwrap_or_else(|| fail(b"DSO reservation overflow"));
+    let fixed = ehdr.e_type == 2;
+    let reserve_len = if fixed {
+        span
+    } else {
+        span.checked_add(load_align - page_size)
+            .unwrap_or_else(|| fail(b"DSO reservation overflow"))
+    };
     let res = sys_mmap(
-        0,
+        if fixed { min_vaddr } else { 0 },
         reserve_len,
         PROT_NONE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
+        MAP_PRIVATE | MAP_ANONYMOUS | if fixed { MAP_FIXED_NOREPLACE } else { 0 },
         -1,
         0,
     );
@@ -1965,7 +2133,17 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
         fail(b"mmap reservation failed");
     }
     let reservation = res as usize;
-    let prefix = min_vaddr.wrapping_sub(reservation) & (load_align - 1);
+    // Older kernels may ignore MAP_FIXED_NOREPLACE. Never overwrite an
+    // existing mapping if they returned a different address for ET_EXEC.
+    if fixed && reservation != min_vaddr {
+        syscall3(sysnr::MUNMAP, reservation, reserve_len, 0);
+        fail(b"cannot reserve fixed executable address");
+    }
+    let prefix = if fixed {
+        0
+    } else {
+        min_vaddr.wrapping_sub(reservation) & (load_align - 1)
+    };
     let start = reservation + prefix;
     let suffix = reserve_len - prefix - span;
     if prefix > 0 {
@@ -1978,8 +2156,11 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
 
     let mut obj = LoadedObj::empty();
     obj.active = true;
+    obj.is_main = is_main;
     obj.base = base;
-    obj.set_name(soname);
+    if !is_main {
+        obj.set_name(name);
+    }
 
     let mut idx = 0;
     while idx < phnum {
@@ -2074,7 +2255,7 @@ unsafe fn map_dso_from_fd(fd: isize, page_size: usize, soname: &[u8]) -> LoadedO
     obj.phdr = debug_map::retained_phdrs(fd, base, phoff, ph_end, headers);
     obj.phnum = phnum;
     obj.parse_dynamic(headers, page_size);
-    obj
+    (obj, base.wrapping_add(ehdr.e_entry as usize))
 }
 
 // ---------------------------------------------------------------------------
@@ -2647,9 +2828,9 @@ unsafe fn call_init_array(
 // ---------------------------------------------------------------------------
 
 unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
-    let argc = *sp;
-    let argv = sp.add(1) as *const *const u8;
-    let envp = sp.add(1 + argc + 1) as *const *const u8;
+    let mut argc = *sp;
+    let mut argv = sp.add(1) as *const *const u8;
+    let mut envp = sp.add(1 + argc + 1) as *const *const u8;
 
     // Walk envp to locate auxv & LD_LIBRARY_PATH
     let mut e = envp;
@@ -2727,8 +2908,29 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         aux = aux.add(2);
     }
 
-    // Stage 0: relocate ld-frankenlibc itself before using any global/const refs.
+    // Stage 0: directly executed ET_DYN images have no interpreter AT_BASE.
+    // Materialize our hidden header with PC-relative instructions before any
+    // operation that could consult an unrelocated GOT or a constant slice.
+    let direct = at_base == 0;
+    if direct {
+        at_base = main_image::interpreter_base();
+    }
     let interp_dynamic = self_relocate(at_base);
+    let aux_end = aux.add(2);
+    let invocation = if direct {
+        // Invoking an interpreter cannot safely confer the executable's
+        // set-id privileges. Normal kernel PT_INTERP secure startup remains
+        // supported, including its existing environment filtering below.
+        if secure {
+            fail(b"direct invocation is unavailable in secure execution");
+        }
+        Some(main_image::Invocation::parse(argc, argv))
+    } else {
+        None
+    };
+    if let Some(path) = invocation.as_ref().and_then(|args| args.library_path) {
+        ld_library_path = path;
+    }
 
     // This prefix can use a string literal only after self-relocation. Secure
     // execution never admits an environment-selected preload object.
@@ -2759,55 +2961,102 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     let storage = startup_storage(object_bytes).cast::<LoadedObj>();
     storage.write(LoadedObj::empty());
     let mut objs = core::slice::from_raw_parts_mut(storage, 1);
-    let main_phdrs = at_phdr as *const Elf64Phdr;
-    let main_base = main_image::load_bias(
-        core::slice::from_raw_parts(main_phdrs, at_phnum),
-        at_entry,
-        at_pagesz,
-    );
-
+    let mut program_path = SearchPath {
+        bytes: [0; MAX_PATH_BUF],
+        len: 0,
+    };
     let mut interp_path: &[u8] = &[];
-    objs[0].active = true;
-    objs[0].is_main = true;
-    objs[0].base = main_base;
-    objs[0].phdr = main_phdrs;
-    objs[0].phnum = at_phnum;
-    let mut p_idx = 0;
-    while p_idx < at_phnum {
-        let ph = *main_phdrs.add(p_idx);
-        match ph.p_type {
-            PT_INTERP if ph.p_filesz > 0 => {
-                let bytes = core::slice::from_raw_parts(
-                    main_base.wrapping_add(ph.p_vaddr as usize) as *const u8,
-                    ph.p_filesz as usize,
-                );
-                if let Some(path) = bytes.strip_suffix(&[0]) {
-                    interp_path = path;
-                }
-            }
-            PT_DYNAMIC => {
-                objs[0].dyn_ptr = (main_base.wrapping_add(ph.p_vaddr as usize)) as *const Elf64Dyn;
-            }
-            PT_GNU_RELRO => {
-                objs[0].relro_start = main_base.wrapping_add(ph.p_vaddr as usize);
-                objs[0].relro_len = ph.p_memsz as usize;
-            }
-            PT_TLS => {
-                objs[0].tls_vaddr = main_base.wrapping_add(ph.p_vaddr as usize);
-                objs[0].tls_p_vaddr = ph.p_vaddr as usize;
-                objs[0].tls_filesz = ph.p_filesz as usize;
-                objs[0].tls_memsz = ph.p_memsz as usize;
-                objs[0].tls_align = if ph.p_align > 1 {
-                    ph.p_align as usize
-                } else {
-                    1
-                };
-            }
-            _ => {}
+    if let Some(args) = invocation.as_ref() {
+        let fd = sys_openat(args.program);
+        if fd < 0 {
+            fail(b"cannot open program");
         }
-        p_idx += 1;
+        program_path = main_image::opened_path(fd, args.name);
+        let identity = file_identity(fd);
+        let (mut object, entry) = map_object_from_fd(fd, at_pagesz, args.name, true);
+        sys_close(fd);
+        object.identity = identity;
+        objs[0] = object;
+        at_entry = entry;
+
+        // Retain the ACTUAL interpreter pathname for debugger records. The
+        // target's PT_INTERP may name a different loader, and /proc/self/exe
+        // still names us throughout direct execution. This string must outlive
+        // the bootstrap stack, just like the retained dependency names.
+        let mut path = SearchPath {
+            bytes: [0; MAX_PATH_BUF],
+            len: 0,
+        };
+        let len = sys_readlink_exe(&mut path.bytes);
+        if len != 0 && len < MAX_PATH_BUF {
+            path.len = len;
+        } else {
+            let name = *argv;
+            path.append(core::slice::from_raw_parts(name, cstr_len(name)))
+                .unwrap_or_else(|| fail(b"interpreter pathname is too long"));
+        }
+        let retained = startup_storage(path.len + 1);
+        mem_copy(retained, path.bytes.as_ptr(), path.len);
+        retained.add(path.len).write(0);
+        interp_path = core::slice::from_raw_parts(retained, path.len);
+        (argc, argv, envp) = args.prepare_stack(sp, aux_end, &objs[0], entry);
+    } else {
+        let main_phdrs = at_phdr as *const Elf64Phdr;
+        let main_base = main_image::load_bias(
+            core::slice::from_raw_parts(main_phdrs, at_phnum),
+            at_entry,
+            at_pagesz,
+        );
+        objs[0].active = true;
+        objs[0].is_main = true;
+        objs[0].base = main_base;
+        objs[0].phdr = main_phdrs;
+        objs[0].phnum = at_phnum;
+        let mut p_idx = 0;
+        while p_idx < at_phnum {
+            let ph = *main_phdrs.add(p_idx);
+            match ph.p_type {
+                PT_INTERP if ph.p_filesz > 0 => {
+                    let bytes = core::slice::from_raw_parts(
+                        main_base.wrapping_add(ph.p_vaddr as usize) as *const u8,
+                        ph.p_filesz as usize,
+                    );
+                    if let Some(path) = bytes.strip_suffix(&[0]) {
+                        interp_path = path;
+                    }
+                }
+                PT_DYNAMIC => {
+                    objs[0].dyn_ptr = (main_base.wrapping_add(ph.p_vaddr as usize)) as *const Elf64Dyn;
+                }
+                PT_GNU_RELRO => {
+                    objs[0].relro_start = main_base.wrapping_add(ph.p_vaddr as usize);
+                    objs[0].relro_len = ph.p_memsz as usize;
+                }
+                PT_TLS => {
+                    objs[0].tls_vaddr = main_base.wrapping_add(ph.p_vaddr as usize);
+                    objs[0].tls_p_vaddr = ph.p_vaddr as usize;
+                    objs[0].tls_filesz = ph.p_filesz as usize;
+                    objs[0].tls_memsz = ph.p_memsz as usize;
+                    objs[0].tls_align = if ph.p_align > 1 {
+                        ph.p_align as usize
+                    } else {
+                        1
+                    };
+                }
+                _ => {}
+            }
+            p_idx += 1;
+        }
+        objs[0].parse_dynamic(core::slice::from_raw_parts(main_phdrs, at_phnum), at_pagesz);
     }
-    objs[0].parse_dynamic(core::slice::from_raw_parts(main_phdrs, at_phnum), at_pagesz);
+    // The logical auxv may have moved when direct invocation removed loader
+    // arguments. Publish it before IFUNCs or preinit can initialize libc's
+    // auxiliary-vector cache from the kernel's stale /proc/self/auxv image.
+    let mut auxv_environment = envp;
+    while !(*auxv_environment).is_null() {
+        auxv_environment = auxv_environment.add(1);
+    }
+    tls_handoff::publish_auxv(auxv_environment.add(1).cast::<usize>());
     debug_map::begin(&objs[0], at_base);
     let mut obj_count = 1usize;
 
@@ -2829,6 +3078,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         page_size: at_pagesz,
         secure,
         capabilities: hwcaps::Capabilities::detect(),
+        cache: SystemCache::load(),
     };
     if objs[0].needed_count != 0 || !ld_preload.is_empty() {
         // The pathname arena is needed only for discovery. A full Linux path
@@ -2836,9 +3086,13 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         let arena_size = core::mem::size_of::<SearchPath>() * MAX_OBJECTS;
         let arena = startup_storage(arena_size);
         let paths = core::slice::from_raw_parts_mut(arena as *mut SearchPath, MAX_OBJECTS);
-        let exe_len = sys_readlink_exe(&mut paths[0].bytes);
-        if exe_len < MAX_PATH_BUF {
-            paths[0].len = exe_len;
+        if direct {
+            paths[0] = program_path;
+        } else {
+            let exe_len = sys_readlink_exe(&mut paths[0].bytes);
+            if exe_len < MAX_PATH_BUF {
+                paths[0].len = exe_len;
+            }
         }
         // Scope is main, preload roots in list order, then ordinary breadth-
         // first dependencies. Repeated tokens and inode aliases share a root.
@@ -2907,6 +3161,9 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         debug_map::retain_names(&mut objs[..obj_count], paths);
         syscall3(sysnr::MUNMAP, arena as usize, arena_size, 0);
     }
+    // Every accepted pathname is now owned by its loaded object. Release the
+    // cache snapshot and its interpreter borrow before relocation callbacks.
+    drop(search);
 
     for obj in &objs[..obj_count] {
         obj.versions.check_requirements(|library| {
@@ -2915,6 +3172,9 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                 .find(|obj| obj.matches_name(library))
                 .map(|obj| obj.versions)
         });
+    }
+    if invocation.as_ref().is_some_and(|args| args.list) {
+        main_image::list(&objs[..obj_count]);
     }
 
     // Allocate initial static TLS + TCB and set thread pointer (%fs / tpidr_el0)

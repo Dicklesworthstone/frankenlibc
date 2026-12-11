@@ -2316,7 +2316,6 @@ impl ValidationPipeline {
 
     /// Resolve remaining bytes for two pointers using a caller-owned per-thread
     /// `TLS_CACHE` mirror slot (avoiding `_dl_tlsdesc_return` on steady-state string calls).
-    #[cfg(not(feature = "owned-tls-cache"))]
     #[inline(always)]
     pub fn try_validate_cached_remaining_pair_for_slot(
         &self,
@@ -2334,7 +2333,6 @@ impl ValidationPipeline {
     }
 
     /// Write variant of [`Self::try_validate_cached_remaining_pair_for_slot`].
-    #[cfg(not(feature = "owned-tls-cache"))]
     #[inline(always)]
     pub fn try_validate_cached_write_remaining_pair_for_slot(
         &self,
@@ -2354,7 +2352,6 @@ impl ValidationPipeline {
 
     /// Hardened-mode pair lookup for callers that already proved `SafetyLevel::Hardened`
     /// via `FAST_STRING_PCC_READY`, skipping the redundant `safety_level()` atomic load.
-    #[cfg(not(feature = "owned-tls-cache"))]
     #[inline(always)]
     pub fn try_validate_cached_remaining_pair_hardened_for_slot(
         &self,
@@ -2372,7 +2369,6 @@ impl ValidationPipeline {
     }
 
     /// Write variant of [`Self::try_validate_cached_remaining_pair_hardened_for_slot`].
-    #[cfg(not(feature = "owned-tls-cache"))]
     #[inline(always)]
     pub fn try_validate_cached_write_remaining_pair_hardened_for_slot(
         &self,
@@ -2390,7 +2386,6 @@ impl ValidationPipeline {
         )
     }
 
-    #[cfg(not(feature = "owned-tls-cache"))]
     #[inline(always)]
     fn try_validate_cached_remaining_pair_const_slot<const LHS_IS_WRITE: bool>(
         &self,
@@ -4222,7 +4217,6 @@ mod tests {
         assert!(!outcome.can_write());
     }
 
-    #[cfg(not(feature = "owned-tls-cache"))]
     #[test]
     fn concurrent_free_invalidates_reader_cache_but_not_prior_snapshot() {
         use std::sync::{Barrier, mpsc};
@@ -4353,7 +4347,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "owned-tls-cache"))]
     #[test]
     fn cached_validation_faster_on_second_call() {
         let pipeline = ValidationPipeline::new();
@@ -4375,7 +4368,6 @@ mod tests {
         assert_eq!(result, FreeResult::Freed);
     }
 
-    #[cfg(not(feature = "owned-tls-cache"))]
     #[test]
     fn warm_cache_corruption_is_detected_by_every_validation_entrypoint() {
         use crate::tls_cache::INTEGRITY_RECHECK_INTERVAL;
@@ -4478,7 +4470,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "owned-tls-cache"))]
     #[test]
     fn forced_warm_cache_integrity_check_rejects_immediately() {
         let pipeline = ValidationPipeline::with_runtime_math(false);
@@ -4568,7 +4559,6 @@ mod tests {
         assert_eq!(pipeline.free(peer), FreeResult::Freed);
     }
 
-    #[cfg(not(feature = "owned-tls-cache"))]
     #[test]
     fn default_cache_hit_fast_path_matches_logged_pipeline_hit() {
         let pipeline = ValidationPipeline::new();
@@ -4667,7 +4657,6 @@ mod tests {
         assert_eq!(result, FreeResult::Freed);
     }
 
-    #[cfg(not(feature = "owned-tls-cache"))]
     #[test]
     fn tls_cache_does_not_allow_uaf_after_free() {
         let pipeline = ValidationPipeline::new();
@@ -5304,7 +5293,6 @@ mod tests {
         assert_eq!(pipeline.free(ptr_fp), FreeResult::Freed);
     }
 
-    #[cfg(not(feature = "owned-tls-cache"))]
     #[test]
     fn pipeline_warm_tls_cache_detects_tail_and_header_corruption_and_records_clamp_heal() {
         let pipeline = ValidationPipeline::new();

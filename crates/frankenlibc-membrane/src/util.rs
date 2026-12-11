@@ -199,6 +199,7 @@ static FORK_GENERATION: AtomicU32 = AtomicU32::new(0);
 pub fn note_fork_child() {
     FORK_GENERATION.fetch_add(1, Ordering::AcqRel);
     crate::fingerprint::recover_key_init_in_fork_child();
+    crate::tls_cache::note_fork_child();
 }
 
 #[inline(always)]

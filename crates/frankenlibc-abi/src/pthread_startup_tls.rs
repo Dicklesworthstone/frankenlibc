@@ -1,4 +1,5 @@
-//! Read the startup TLS table from the ELF interpreter selected by the kernel.
+//! Read the startup TLS table from the ELF interpreter selected by the kernel
+//! or the owned startup-map handoff after direct interpreter invocation.
 //! Only the privately named PT_NOTE describes this ABI; other loaders use the
 //! existing standalone discovery path.
 use core::{mem::size_of, ptr, slice};
@@ -77,6 +78,7 @@ fn table_address(bytes: &[u8]) -> Result<Option<usize>, i32> {
 ///
 /// # Safety
 /// A nonzero base must be the kernel's AT_BASE for the live interpreter.
+/// A zero base uses only the trusted loader-installed startup-map getter.
 /// The interpreter owns its ELF headers, PT_LOAD mappings and, when it
 /// advertises the private ABI, its process-lifetime relocated TLS templates.
 pub(super) unsafe fn modules(
@@ -84,7 +86,17 @@ pub(super) unsafe fn modules(
     out: &mut [StaticTlsModule],
 ) -> Result<Option<usize>, i32> {
     if base == 0 {
-        return Ok(None);
+        // Direct invocation preserves GNU's AT_BASE=0 contract. The loader
+        // still installs its noninterposed startup-map getter before any
+        // relocation callbacks, so discover that getter's exact provider.
+        let Some((provider, head)) =
+            (unsafe { crate::glibc_internal_abi::owned_startup_map_provider() })
+        else {
+            return Ok(None);
+        };
+        // SAFETY: the installed getter owns immutable, process-lifetime
+        // records and program headers once it publishes a non-null head.
+        return unsafe { provider_modules(provider, head, out) };
     }
     let header = unsafe { ptr::read_unaligned(base as *const Elf64_Ehdr) };
     let stride = size_of::<Elf64_Phdr>();
@@ -104,6 +116,68 @@ pub(super) unsafe fn modules(
         return Ok(None);
     }
     let phdrs = unsafe { slice::from_raw_parts((base + offset) as *const Elf64_Phdr, count) };
+    // SAFETY: the kernel-selected interpreter owns the checked header table.
+    unsafe { modules_from_headers(base, phdrs, out) }
+}
+
+/// Follow only the owned map and select the image containing its registered
+/// getter. A same-named note in an executable or another DSO cannot substitute
+/// its table for the interpreter's. No ELF header is guessed from a load bias:
+/// valid startup objects may have holes or omit mapped file headers entirely.
+unsafe fn provider_modules(
+    provider: usize,
+    mut head: *const crate::glibc_internal_abi::StartupMapObject,
+    out: &mut [StaticTlsModule],
+) -> Result<Option<usize>, i32> {
+    if head.is_null() {
+        return Err(libc::EAGAIN);
+    }
+    for _ in 0..4096 {
+        // SAFETY: the owned getter publishes these records for process life.
+        let object = unsafe { &*head };
+        if object.phdr.is_null()
+            || !object.phdr.is_aligned()
+            || object.phnum == 0
+            || object.phnum > 4096
+        {
+            return Err(EINVAL);
+        }
+        // SAFETY: the owned record retains its complete, aligned PHDR table.
+        let phdrs = unsafe { slice::from_raw_parts(object.phdr, object.phnum) };
+        let contains_getter = phdrs.iter().any(|ph| {
+            ph.p_type == libc::PT_LOAD
+                && ph.p_flags & libc::PF_X != 0
+                && object
+                    .addr
+                    .checked_add(ph.p_vaddr as usize)
+                    .is_some_and(|start| {
+                        provider >= start
+                            && start
+                                .checked_add(ph.p_memsz as usize)
+                                .is_some_and(|end| provider < end)
+                    })
+        });
+        if contains_getter {
+            // A recognized owned provider must supply its TLS handoff; do not
+            // silently fall back to a guessed module order on malformed data.
+            return unsafe { modules_from_headers(object.addr, phdrs, out) }?
+                .map(Some)
+                .ok_or(EINVAL);
+        }
+        head = object.next;
+        if head.is_null() {
+            return Err(EINVAL);
+        }
+    }
+    // Bound a corrupt/cyclic map without allocating during thread bootstrap.
+    Err(EINVAL)
+}
+
+unsafe fn modules_from_headers(
+    base: usize,
+    phdrs: &[Elf64_Phdr],
+    out: &mut [StaticTlsModule],
+) -> Result<Option<usize>, i32> {
     for note in phdrs.iter().filter(|p| p.p_type == libc::PT_NOTE) {
         let Some(address) = base.checked_add(note.p_vaddr as usize) else {
             continue;
@@ -162,4 +236,210 @@ pub(super) unsafe fn modules(
         return Ok(Some(n));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glibc_internal_abi::StartupMapObject;
+
+    #[repr(C)]
+    struct Image {
+        headers: [Elf64_Phdr; 2],
+        note: [u8; 40],
+        table: [usize; 1 + 2 * RECORD_WORDS],
+        template: [u8; 8],
+        code: [u8; 1],
+    }
+
+    fn image() -> Box<Image> {
+        // SAFETY: Image consists solely of integer fields and byte arrays.
+        let mut image: Box<Image> = Box::new(unsafe { core::mem::zeroed() });
+        let base = ptr::from_ref(&*image) as usize;
+        image.headers[0].p_type = libc::PT_LOAD;
+        image.headers[0].p_flags = libc::PF_R | libc::PF_X;
+        image.headers[0].p_memsz = size_of::<Image>() as u64;
+        image.headers[0].p_filesz = size_of::<Image>() as u64;
+        image.headers[1].p_type = libc::PT_NOTE;
+        image.headers[1].p_vaddr = (image.note.as_ptr() as usize - base) as u64;
+        image.headers[1].p_filesz = image.note.len() as u64;
+        image.note[..4].copy_from_slice(&(OWNER.len() as u32).to_ne_bytes());
+        image.note[4..8].copy_from_slice(&16u32.to_ne_bytes());
+        image.note[8..12].copy_from_slice(&NOTE_TYPE.to_ne_bytes());
+        image.note[12..24].copy_from_slice(OWNER);
+        image.note[24..28].copy_from_slice(&1u32.to_ne_bytes());
+        image.note[28..32]
+            .copy_from_slice(&((RECORD_WORDS * size_of::<usize>()) as u32).to_ne_bytes());
+        let displacement = (image.table.as_ptr() as usize)
+            .wrapping_sub(image.note[32..].as_ptr() as usize) as isize;
+        image.note[32..40].copy_from_slice(&displacement.to_ne_bytes());
+        image.template = [1, 2, 3, 4, 5, 6, 7, 8];
+        let first = image.template.as_ptr() as usize;
+        let second = image.template[4..].as_ptr() as usize;
+        image.table[0] = 2;
+        image.table[1..7].copy_from_slice(&[1, first, 4, 8, 8, 0]);
+        image.table[7..13].copy_from_slice(&[2, second, 4, 16, 16, 8]);
+        image
+    }
+
+    fn object(image: &Image) -> StartupMapObject {
+        StartupMapObject {
+            addr: ptr::from_ref(image) as usize,
+            name: c"test-object".as_ptr(),
+            ld: ptr::null(),
+            next: ptr::null(),
+            prev: ptr::null(),
+            phdr: image.headers.as_ptr(),
+            phnum: image.headers.len(),
+            tls_modid: 0,
+            tls_offset: 0,
+        }
+    }
+
+    fn empty_module() -> StaticTlsModule {
+        StaticTlsModule {
+            modid: 0,
+            image: ptr::null(),
+            filesz: 0,
+            memsz: 0,
+            align: 1,
+            first_byte_offset: 0,
+        }
+    }
+
+    #[test]
+    fn direct_invocation_selects_registered_getter_provider() {
+        let actual = image();
+        let mut foreign = image();
+        // A fake note in the main executable must not override the owned
+        // interpreter. It would fail the module-ID contract if inspected.
+        foreign.table[1] = 99;
+        let actual_record = object(&actual);
+        let mut first = object(&foreign);
+        first.next = ptr::from_ref(&actual_record);
+        let mut modules = [empty_module(); 2];
+        // SAFETY: both records, PHDRs, notes and templates remain live.
+        let result = unsafe {
+            provider_modules(
+                actual.code.as_ptr() as usize,
+                ptr::from_ref(&first),
+                &mut modules,
+            )
+        };
+        assert_eq!(result, Ok(Some(2)));
+        assert_eq!(modules[0].modid, 1);
+        assert_eq!(modules[0].image, actual.template.as_ptr());
+        assert_eq!(
+            (modules[0].filesz, modules[0].memsz, modules[0].align),
+            (4, 8, 8)
+        );
+        assert_eq!(modules[1].modid, 2);
+        assert_eq!(modules[1].image, actual.template[4..].as_ptr());
+        assert_eq!(
+            (
+                modules[1].memsz,
+                modules[1].align,
+                modules[1].first_byte_offset
+            ),
+            (16, 16, 8)
+        );
+    }
+
+    #[test]
+    fn direct_invocation_does_not_fall_back_before_publication() {
+        let mut modules = [empty_module(); 2];
+        // SAFETY: a null head represents an installed but unpublished getter.
+        assert_eq!(
+            unsafe { provider_modules(1, ptr::null(), &mut modules) },
+            Err(libc::EAGAIN)
+        );
+        let mut image = image();
+        image.table[0] = usize::MAX;
+        let record = object(&image);
+        // SAFETY: the table contains the loader's unpublished sentinel.
+        assert_eq!(
+            unsafe {
+                provider_modules(
+                    image.code.as_ptr() as usize,
+                    ptr::from_ref(&record),
+                    &mut modules,
+                )
+            },
+            Err(libc::EAGAIN)
+        );
+    }
+
+    #[test]
+    fn direct_invocation_rejects_inconsistent_tables_and_small_outputs() {
+        let mut image = image();
+        let record = object(&image);
+        let provider = image.code.as_ptr() as usize;
+        let mut modules = [empty_module(); 2];
+        // SAFETY: the live image describes two entries; the output holds one.
+        assert_eq!(
+            unsafe { provider_modules(provider, ptr::from_ref(&record), &mut modules[..1]) },
+            Err(EINVAL)
+        );
+        image.table[7] = 1;
+        // SAFETY: the input is live but its duplicate module ID is invalid.
+        assert_eq!(
+            unsafe { provider_modules(provider, ptr::from_ref(&record), &mut modules) },
+            Err(EINVAL)
+        );
+        image.table[7] = 2;
+        image.note[8..12].copy_from_slice(&2u32.to_ne_bytes());
+        // SAFETY: the live provider advertises no recognized TLS table.
+        assert_eq!(
+            unsafe { provider_modules(provider, ptr::from_ref(&record), &mut modules) },
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn direct_invocation_rejects_unknown_provider_and_cyclic_map() {
+        let image = image();
+        let mut record = object(&image);
+        let mut modules = [empty_module(); 2];
+        // SAFETY: this finite map contains no image owning the supplied PC.
+        assert_eq!(
+            unsafe { provider_modules(usize::MAX, ptr::from_ref(&record), &mut modules) },
+            Err(EINVAL)
+        );
+        record.next = ptr::from_ref(&record);
+        // SAFETY: the cycle contains a live record; traversal must be bounded.
+        assert_eq!(
+            unsafe { provider_modules(usize::MAX, ptr::from_ref(&record), &mut modules) },
+            Err(EINVAL)
+        );
+        record.phdr = ptr::null();
+        // SAFETY: malformed record fields are rejected before dereferencing.
+        assert_eq!(
+            unsafe {
+                provider_modules(
+                    image.code.as_ptr() as usize,
+                    ptr::from_ref(&record),
+                    &mut modules,
+                )
+            },
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn direct_invocation_accepts_completed_empty_tls_table() {
+        let mut image = image();
+        image.table[0] = 0;
+        let record = object(&image);
+        // SAFETY: the immutable table has been published with no TLS modules.
+        assert_eq!(
+            unsafe {
+                provider_modules(
+                    image.code.as_ptr() as usize,
+                    ptr::from_ref(&record),
+                    &mut [],
+                )
+            },
+            Ok(Some(0))
+        );
+    }
 }
