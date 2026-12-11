@@ -1,8 +1,11 @@
-//! Publish the initial static TLS layout to the standalone libc. The consumer
-//! finds this vendor note in the kernel's AT_BASE image. The note and its table
-//! have no dynamic symbol, so application symbol interposition cannot select a
-//! different provider. Each image address refers to its original, relocated
-//! PT_TLS template, never to a particular thread's mutable TLS block.
+//! Publish startup TLS and logical auxiliary-vector state to standalone libc.
+//! The TLS consumer finds the vendor note in the kernel's AT_BASE image or,
+//! after direct invocation leaves AT_BASE at zero, in the exact provider of the
+//! owned startup-map getter. Notes and tables have no dynamic symbol, so
+//! application interposition cannot select a different provider. Each TLS image
+//! is its original, relocated PT_TLS template, not a thread's mutable block.
+//! Type 4 installs a logical auxv getter before relocation callbacks: direct
+//! invocation rewrites the stack vector while /proc/self/auxv still names us.
 
 use super::{LoadedObj, MAX_OBJECTS};
 use core::mem::{MaybeUninit, size_of};
@@ -29,6 +32,23 @@ static mut TABLE: Table = Table {
     count: AtomicUsize::new(usize::MAX),
     modules: [const { MaybeUninit::uninit() }; MAX_OBJECTS],
 };
+
+// Direct invocation replaces the initial stack's logical executable metadata,
+// while /proc/self/auxv continues to describe the interpreter. Publish the live
+// stack vector before any relocation callback can query libc's auxv cache.
+static STARTUP_AUXV: AtomicUsize = AtomicUsize::new(0);
+
+/// The published pointer remains valid for the process lifetime. A null result
+/// means the owned interpreter has not completed initial stack preparation.
+unsafe extern "C" fn startup_auxv_v1() -> *const usize {
+    STARTUP_AUXV.load(Ordering::Acquire) as *const usize
+}
+
+/// # Safety
+/// `auxv` must be the process-lifetime, AT_NULL-terminated logical startup vector.
+pub(super) unsafe fn publish_auxv(auxv: *const usize) {
+    STARTUP_AUXV.store(auxv as usize, Ordering::Release);
+}
 
 // ELF64 note: owner "FrankenLibC", type 1. The 16-byte descriptor contains
 // the ABI version, record size, and a signed displacement from the address of
@@ -75,8 +95,9 @@ pub(super) unsafe fn publish(objects: &[LoadedObj]) {
     (*table).count.store(count, Ordering::Release);
 }
 
-/// Install the TLS resolver (type 2) and startup object getter (type 3). Only a recognized
-/// descriptor inside this very object can name one of its own writable slots.
+/// Install the TLS resolver (type 2), startup object getter (type 3), and logical
+/// auxv getter (type 4). Only a recognized descriptor inside this very object
+/// can name one of its own writable slots.
 pub(super) unsafe fn install_resolver(base: usize, headers: &[super::Elf64Phdr]) {
     const PT_NOTE: u32 = 4;
     let contains = |offset: usize, len: usize, writable: bool| {
@@ -123,6 +144,7 @@ pub(super) unsafe fn install_resolver(base: usize, headers: &[super::Elf64Phdr])
             let function = match word(8) {
                 2 => super::__tls_get_addr as *const () as usize,
                 3 => super::debug_map::startup_map_v1 as *const () as usize,
+                4 => startup_auxv_v1 as *const () as usize,
                 _ => continue,
             };
             let displacement = isize::from_ne_bytes(desc[8..16].try_into().unwrap());

@@ -1,6 +1,6 @@
 //! A zero slot means no owned ELF interpreter has installed its static TLS
-//! resolver or startup object map. In particular, a foreign interpreter's DTV
-//! must not be inspected.
+//! resolver, startup object map, or auxiliary vector. In particular, a foreign
+//! interpreter's DTV must not be inspected.
 
 use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -23,11 +23,13 @@ pub(crate) struct StartupMapObject {
 
 static RESOLVER: AtomicUsize = AtomicUsize::new(0);
 static STARTUP_MAP: AtomicUsize = AtomicUsize::new(0);
+static STARTUP_AUXV: AtomicUsize = AtomicUsize::new(0);
 
-// The kernel-selected FrankenLibC interpreter fills these object-local slots
+// The owned FrankenLibC interpreter fills these object-local slots
 // before relocation callbacks:
 // - note type 2: noninterposed `__tls_get_addr` resolver for startup modules
 // - note type 3: `startup_map_v1` getter returning the immutable startup list
+// - note type 4: logical auxv getter, including a directly invoked program
 // Note-relative displacements are resolved at link time without dynamic relocs.
 core::arch::global_asm!(
     ".pushsection .note.frankenlibc.tls,\"aR\",%note",
@@ -43,10 +45,17 @@ core::arch::global_asm!(
     ".balign 4",
     ".long 1, {slot_size}",
     ".quad {map_slot} - .",
+    ".balign 4",
+    ".long 12, 16, 4",
+    ".asciz \"FrankenLibC\"",
+    ".balign 4",
+    ".long 1, {slot_size}",
+    ".quad {auxv_slot} - .",
     ".popsection",
     slot_size = const core::mem::size_of::<usize>(),
     resolver_slot = sym RESOLVER,
     map_slot = sym STARTUP_MAP,
+    auxv_slot = sym STARTUP_AUXV,
 );
 
 pub(super) unsafe fn resolve(index: *const [usize; 2]) -> *mut c_void {
@@ -76,4 +85,17 @@ pub(super) unsafe fn startup_map_provider() -> Option<(usize, *const StartupMapO
     let getter: unsafe extern "C" fn() -> *const StartupMapObject =
         unsafe { core::mem::transmute(address) };
     Some((address, unsafe { getter() }))
+}
+
+/// `None` means a foreign interpreter supplied no handoff. An installed getter
+/// may return null before stack preparation; callers must not replace that
+/// pending owned vector with /proc/self/auxv, which describes the wrong image
+/// after direct invocation.
+pub(super) unsafe fn startup_auxv() -> Option<*const usize> {
+    let address = STARTUP_AUXV.load(Ordering::Acquire);
+    if address == 0 {
+        return None;
+    }
+    let getter: unsafe extern "C" fn() -> *const usize = unsafe { core::mem::transmute(address) };
+    Some(unsafe { getter() })
 }

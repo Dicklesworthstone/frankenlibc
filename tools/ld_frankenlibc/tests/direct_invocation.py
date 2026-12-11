@@ -54,7 +54,7 @@ def rejected(result, context):
     )
 
 
-def environment(program, arguments, answer, library_path=""):
+def environment(program, arguments, answer, library_path="", *, owned=False):
     return {
         "DIRECT_ARGC": str(1 + len(arguments)),
         "DIRECT_ARGV0": str(program),
@@ -63,6 +63,7 @@ def environment(program, arguments, answer, library_path=""):
         "DIRECT_EMPTY": "",
         "LD_LIBRARY_PATH": str(library_path),
         "DIRECT_ENV_PATH": str(library_path),
+        "DIRECT_OWNED_AUXV": str(int(owned)),
         "DIRECT_LAST": "tail",
     }
 
@@ -190,7 +191,7 @@ def exercise(loader, targets, locations, root, candidate):
         for case, options, argument0, arguments, env_path, answer in cases:
             result = invoke(
                 [loader, *options, argument0, *arguments], working,
-                environment(argument0, arguments, answer, env_path),
+                environment(argument0, arguments, answer, env_path, owned=candidate),
             )
             context = (label, target_label, case)
             completed(result, context)
@@ -204,7 +205,7 @@ def exercise(loader, targets, locations, root, candidate):
         ]:
             result = invoke(
                 [loader, *options, "--list", relative], working,
-                environment(relative, [], 42, env_path),
+                environment(relative, [], 42, env_path, owned=candidate),
             )
             context = (label, target_label, case)
             completed(result, context)
@@ -232,7 +233,7 @@ def exercise(loader, targets, locations, root, candidate):
     argument0 = str(Path(alias.name) / program.name)
     result = invoke(
         [loader, "--", argument0, *ARGUMENTS], root,
-        environment(argument0, ARGUMENTS, 42),
+        environment(argument0, ARGUMENTS, 42, owned=candidate),
     )
     completed(result, (label, "hyphen-program"))
     assert result.stdout == EXPECTED, (label, "hyphen-program", result.stdout)
@@ -245,7 +246,9 @@ def exercise(loader, targets, locations, root, candidate):
         bad = root / "malformed"
         bad.mkdir()
         for case, path in malformed_programs(program, bad):
-            result = invoke([loader, path], working, environment(path, [], 42))
+            result = invoke(
+                [loader, path], working, environment(path, [], 42, owned=candidate),
+            )
             rejected(result, (label, case))
             count += 1
         for options in [[], ["--list"]]:

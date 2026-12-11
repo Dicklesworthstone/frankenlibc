@@ -7,6 +7,13 @@
 //! applies `RELATIVE` / `GLOB_DAT` / `JUMP_SLOT` / `64` / `COPY` / `TPOFF64` /
 //! `TLSDESC` relocations, enforces `PT_GNU_RELRO`, invokes DSO `DT_INIT` /
 //! `DT_INIT_ARRAY` constructors, and transfers control to `AT_ENTRY`.
+//!
+//! Direct invocation accepts `ld-frankenlibc.so [--library-path PATH] [--list]
+//! PROGRAM [ARGS]...`, maps PIE or fixed-address ELF64 programs, and preserves
+//! the initial stack ABI. Dependency discovery includes RPATH/RUNPATH, admitted
+//! environment paths, the system ldconfig cache, and distro default directories.
+//! Private ELF notes connect the standalone libc to owned startup TLS/object
+//! records and publish logical auxv before application relocation callbacks run.
 
 #![no_std]
 #![no_main]
@@ -16,7 +23,7 @@ mod cache;
 mod debug_map;
 // Use exactly the same CPU and OS-state checks at startup and in dlopen.
 #[path = "../../../crates/frankenlibc-abi/src/dlfcn_hwcaps.rs"]
-#[allow(dead_code, reason = "ldconfig cache ranking is used by dlopen only")]
+#[allow(dead_code, reason = "shared CPU policy also contains dlopen-only helpers")]
 mod hwcaps;
 mod main_image;
 mod tls_handoff;
@@ -3042,6 +3049,14 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         }
         objs[0].parse_dynamic(core::slice::from_raw_parts(main_phdrs, at_phnum), at_pagesz);
     }
+    // The logical auxv may have moved when direct invocation removed loader
+    // arguments. Publish it before IFUNCs or preinit can initialize libc's
+    // auxiliary-vector cache from the kernel's stale /proc/self/auxv image.
+    let mut auxv_environment = envp;
+    while !(*auxv_environment).is_null() {
+        auxv_environment = auxv_environment.add(1);
+    }
+    tls_handoff::publish_auxv(auxv_environment.add(1).cast::<usize>());
     debug_map::begin(&objs[0], at_base);
     let mut obj_count = 1usize;
 

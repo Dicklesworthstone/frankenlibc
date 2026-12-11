@@ -3,6 +3,7 @@
  * stack, TLS image, relocation, or initializer argument vector. */
 #include <elf.h>
 #include <stddef.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <sys/syscall.h>
 
@@ -32,6 +33,27 @@ static void write_text(int fd, const char *text) {
     }
 }
 
+/* A private note asks the owned loader to install its logical-auxv getter.
+ * GNU leaves the initially zero slot untouched. Neither object publishes a
+ * dynamic symbol that could accidentally select another getter. */
+static _Atomic(uintptr_t) direct_auxv_slot __attribute__((used));
+__asm__(".pushsection .note.frankenlibc.direct,\"aR\",%note\n"
+        ".balign 4\n.long 12,16,4\n.asciz \"FrankenLibC\"\n.balign 4\n"
+        ".long 1,8\n.quad direct_auxv_slot - .\n.popsection\n");
+
+static const Elf64_auxv_t *owned_auxv(void) {
+    uintptr_t address = atomic_load_explicit(&direct_auxv_slot, memory_order_acquire);
+    if (!address) return 0;
+    const Elf64_auxv_t *(*getter)(void) = (const Elf64_auxv_t *(*)(void))address;
+    return getter();
+}
+
+struct auxv_snapshot {
+    const Elf64_auxv_t *vector;
+    uintptr_t phdr, phent, phnum, entry, execfn, base;
+    unsigned seen;
+};
+
 #if defined(PROVIDER)
 
 #ifndef PROVIDER_VALUE
@@ -40,11 +62,30 @@ static void write_text(int fd, const char *text) {
 
 static __thread int provider_initialized = 37;
 static __thread int provider_zero;
+static struct auxv_snapshot relocation_auxv;
 extern void fixture_provider_hook(int, char **, char **, int *, int *);
 
 static int answer(void) { return PROVIDER_VALUE; }
 
 static int (*select_answer(void))(void) {
+    /* A libc getauxval call can happen this early, before any initializer has
+     * an opportunity to seed its cache from argc/argv/envp. */
+    relocation_auxv.vector = owned_auxv();
+    if (relocation_auxv.vector) {
+        for (size_t i = 0; i < 128; ++i) {
+            const Elf64_auxv_t *pair = &relocation_auxv.vector[i];
+            uintptr_t value = pair->a_un.a_val;
+            if (pair->a_type == AT_NULL) break;
+            switch (pair->a_type) {
+            case AT_PHDR: relocation_auxv.phdr = value; relocation_auxv.seen |= 1; break;
+            case AT_PHENT: relocation_auxv.phent = value; relocation_auxv.seen |= 2; break;
+            case AT_PHNUM: relocation_auxv.phnum = value; relocation_auxv.seen |= 4; break;
+            case AT_ENTRY: relocation_auxv.entry = value; relocation_auxv.seen |= 8; break;
+            case AT_EXECFN: relocation_auxv.execfn = value; relocation_auxv.seen |= 16; break;
+            case AT_BASE: relocation_auxv.base = value; relocation_auxv.seen |= 32; break;
+            }
+        }
+    }
     /* --list must not invoke IFUNC resolvers or any initializers. */
     write_text(1, "direct-invocation:IFUNC\n");
     return answer;
@@ -61,10 +102,15 @@ int provider_tls_values(void) {
     return provider_initialized == 38 && provider_zero == 7;
 }
 
+const struct auxv_snapshot *provider_initial_auxv(void) { return &relocation_auxv; }
+const Elf64_auxv_t *provider_current_auxv(void) { return owned_auxv(); }
+
 #else
 
 extern int provider_answer(void);
 extern int provider_tls_values(void);
+extern const struct auxv_snapshot *provider_initial_auxv(void);
+extern const Elf64_auxv_t *provider_current_auxv(void);
 extern const Elf64_Ehdr __ehdr_start;
 extern void _start(void);
 extern void (*__init_array_start[])(int, char **, char **);
@@ -119,6 +165,40 @@ static int number(const char *value) {
     return result;
 }
 
+static uintptr_t auxiliary(const Elf64_auxv_t *auxv, uintptr_t tag);
+
+static void verify_auxv_handoff(char **argv, char **envp) {
+    int expected = number(environment(envp, "DIRECT_OWNED_AUXV"));
+    uintptr_t getter = atomic_load_explicit(&direct_auxv_slot, memory_order_acquire);
+    require((getter != 0) == expected, "logical auxv getter installation", 45);
+    const Elf64_auxv_t *auxv = owned_auxv();
+    const struct auxv_snapshot *early = provider_initial_auxv();
+    if (!expected) {
+        require(auxv == 0 && early->vector == 0 && early->seen == 0 &&
+                provider_current_auxv() == 0,
+                "foreign loader unexpectedly installed owned auxv", 46);
+        return;
+    }
+    char **end = envp;
+    while (*end) ++end;
+    require(auxv == (const void *)(end + 1), "logical auxv stack identity", 47);
+    require(early->vector == auxv && early->seen == 63 && provider_current_auxv() == auxv,
+            "logical auxv unavailable during IFUNC relocation", 48);
+    const Elf64_Ehdr *header = &__ehdr_start;
+    require(auxiliary(auxv, AT_PHDR) == (uintptr_t)header + header->e_phoff &&
+            auxiliary(auxv, AT_PHENT) == sizeof(Elf64_Phdr) &&
+            auxiliary(auxv, AT_PHNUM) == header->e_phnum &&
+            auxiliary(auxv, AT_ENTRY) == (uintptr_t)_start &&
+            auxiliary(auxv, AT_BASE) == 0 &&
+            equal((const char *)auxiliary(auxv, AT_EXECFN), argv[0]),
+            "owned auxv describes the interpreter instead of the program", 49);
+    require(early->phdr == (uintptr_t)header + header->e_phoff &&
+            early->phent == sizeof(Elf64_Phdr) && early->phnum == header->e_phnum &&
+            early->entry == (uintptr_t)_start && early->base == 0 &&
+            equal((const char *)early->execfn, argv[0]),
+            "IFUNC observed interpreter auxv before its later replacement", 50);
+}
+
 static void verify_arguments(int argc, char **argv, char **envp) {
     int expected = number(environment(envp, "DIRECT_ARGC"));
     require(argc == expected && argv[argc] == 0, "argc or argv terminator", 12);
@@ -140,6 +220,7 @@ static void verify_arguments(int argc, char **argv, char **envp) {
 
 static void preinitialize(int argc, char **argv, char **envp) {
     verify_arguments(argc, argv, envp);
+    verify_auxv_handoff(argv, envp);
     require(stage == 0 && main_initializers == 0, "main preinit ordering", 20);
     require(main_initialized == 21 && main_zero == 0, "main initial TLS image", 21);
     require(relocated_pointer == &initialized_data && *relocated_pointer == 59,
@@ -161,6 +242,7 @@ static void (*const preinit_slot)(int, char **, char **) = preinitialize;
 
 void fixture_provider_hook(int argc, char **argv, char **envp, int *initialized, int *zero) {
     verify_arguments(argc, argv, envp);
+    verify_auxv_handoff(argv, envp);
     require(stage == 1 && main_initializers == 0, "dependency constructor ordering", 24);
     require(argv == initial_argv && envp == initial_envp, "initializer vector identity", 25);
     require(main_initialized == 22 && main_zero == 6, "main TLS persistence", 26);
@@ -194,6 +276,7 @@ void direct_run(uintptr_t *sp) {
     int argc = (int)*sp;
     char **argv = (char **)(sp + 1), **envp = argv + argc + 1;
     verify_arguments(argc, argv, envp);
+    verify_auxv_handoff(argv, envp);
     require(argv == initial_argv && envp == initial_envp, "entry vector identity", 31);
     char **end = envp;
     while (*end) ++end;

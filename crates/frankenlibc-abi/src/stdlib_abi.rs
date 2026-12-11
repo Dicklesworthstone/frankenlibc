@@ -6434,16 +6434,51 @@ const AUXV_CACHE_READY: u8 = 2;
 // `getauxval` is used while the loader and allocator are still coming up, so a
 // blocking one-time primitive is not admissible here.  In particular, a
 // re-entrant call must not wait on the thread that it interrupted, and a child
-// may inherit INITIALIZING across `fork`.  Such callers retain the raw-syscall
-// path below; READY is the only state that reads the snapshot.
+// may inherit INITIALIZING across `fork`. Such callers reread the owned vector
+// or use raw syscalls below; READY is the only state that reads the snapshot.
 static AUXV_CACHE_STATE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(AUXV_CACHE_EMPTY);
 static AUXV_CACHE_PRESENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AUXV_CACHE_VALUES: [std::sync::atomic::AtomicUsize; AUXV_CACHE_SLOTS] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; AUXV_CACHE_SLOTS];
 
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+unsafe fn copy_startup_auxv(auxv: *const usize, buf: &mut [u8; 4096]) -> Option<usize> {
+    if auxv.is_null() || !auxv.is_aligned() {
+        return None;
+    }
+    let word_size = std::mem::size_of::<usize>();
+    let pair_size = 2 * word_size;
+    for index in 0..buf.len() / pair_size {
+        // SAFETY: the owned loader publishes the process-lifetime logical auxv
+        // on the initial stack. Bound the scan and require its AT_NULL record.
+        let tag = unsafe { auxv.add(index * 2).read() };
+        let value = unsafe { auxv.add(index * 2 + 1).read() };
+        let offset = index * pair_size;
+        buf[offset..offset + word_size].copy_from_slice(&tag.to_ne_bytes());
+        buf[offset + word_size..offset + pair_size].copy_from_slice(&value.to_ne_bytes());
+        if tag == 0 {
+            return Some(offset + pair_size);
+        }
+    }
+    None
+}
+
 #[inline]
 unsafe fn read_process_auxv(buf: &mut [u8; 4096]) -> Option<usize> {
+    #[cfg(all(
+        feature = "standalone",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(auxv) = unsafe { crate::glibc_internal_abi::owned_startup_auxv() } {
+        // This also governs reentrant/fork-safe calls and future AT_* keys
+        // outside the dense cache. An installed but unpublished handoff must
+        // never cache /proc/self/auxv's interpreter metadata in direct mode.
+        return unsafe { copy_startup_auxv(auxv, buf) };
+    }
     // Raw syscalls avoid recursion through the interposed libc surface.
     let fd = unsafe {
         raw_syscall::sys_openat(
@@ -10425,4 +10460,81 @@ fn parse_decimal_pid(input: &[u8]) -> Option<libc::pid_t> {
 fn render_pid_decimal(pid: i64, out: &mut [u8]) -> usize {
     // Lifted to frankenlibc_core::stdlib::pidfile (bd-jdq6k).
     frankenlibc_core::stdlib::pidfile::render_pid_decimal(pid, out)
+}
+
+#[cfg(all(
+    test,
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod logical_auxv_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_program_metadata_unknown_tags_and_first_duplicate() {
+        let program = c"./program";
+        let source = [
+            libc::AT_PHDR as usize,
+            0x5000_0040,
+            libc::AT_PHENT as usize,
+            56,
+            libc::AT_PHNUM as usize,
+            9,
+            libc::AT_ENTRY as usize,
+            0x5000_1100,
+            libc::AT_BASE as usize,
+            0,
+            libc::AT_EXECFN as usize,
+            program.as_ptr() as usize,
+            0x1000,
+            0xfeed,
+            libc::AT_PHDR as usize,
+            0xdead,
+            0,
+            77,
+        ];
+        let mut buffer = [0xa5; 4096];
+        let bytes = unsafe { copy_startup_auxv(source.as_ptr(), &mut buffer) }.unwrap();
+        let pair_size = 2 * std::mem::size_of::<usize>();
+        assert_eq!(bytes, std::mem::size_of_val(&source));
+        for (index, pair) in source.chunks_exact(2).enumerate() {
+            assert_eq!(
+                auxv_pair(&buffer, index * pair_size),
+                (pair[0] as c_ulong, pair[1] as c_ulong)
+            );
+        }
+        assert_eq!(buffer[bytes], 0xa5);
+        let requested = (0..bytes / pair_size)
+            .map(|index| auxv_pair(&buffer, index * pair_size))
+            .find(|&(tag, _)| tag == libc::AT_PHDR as c_ulong);
+        assert_eq!(requested, Some((libc::AT_PHDR as c_ulong, 0x5000_0040)));
+    }
+
+    #[test]
+    fn accepts_completed_empty_vector_but_rejects_pending_handoff() {
+        let mut buffer = [0xa5; 4096];
+        assert_eq!(
+            unsafe { copy_startup_auxv(std::ptr::null(), &mut buffer) },
+            None
+        );
+        assert_eq!(buffer, [0xa5; 4096]);
+        let source = [0, 77];
+        assert_eq!(
+            unsafe { copy_startup_auxv(source.as_ptr(), &mut buffer) },
+            Some(std::mem::size_of_val(&source))
+        );
+        assert_eq!(auxv_pair(&buffer, 0), (0, 77));
+    }
+
+    #[test]
+    fn rejects_unterminated_or_unaligned_vectors() {
+        let source = [1usize; 512];
+        let mut buffer = [0; 4096];
+        assert_eq!(
+            unsafe { copy_startup_auxv(source.as_ptr(), &mut buffer) },
+            None
+        );
+        let unaligned = unsafe { source.as_ptr().cast::<u8>().add(1) }.cast::<usize>();
+        assert_eq!(unsafe { copy_startup_auxv(unaligned, &mut buffer) }, None);
+    }
 }
