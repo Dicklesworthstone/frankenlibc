@@ -353,7 +353,8 @@ impl Library {
 
     fn protocol(&self, name: &CStr) {
         // SAFETY: these generated protocols all export int(void).
-        let run: unsafe extern "C" fn() -> c_int = unsafe { std::mem::transmute(self.symbol(name)) };
+        let run: unsafe extern "C" fn() -> c_int =
+            unsafe { std::mem::transmute(self.symbol(name)) };
         assert_eq!(
             unsafe { run() },
             0,
@@ -437,8 +438,10 @@ fn native_math_plugins_match_independent_gnu_numerical_results() {
                 let native = Library::new(true, got, false);
                 // SAFETY: exact generated prototype; 80 output elements exceed
                 // the fixture's bounded set of scalar and output-pointer results.
-                let oracle: Values = unsafe { std::mem::transmute(host.symbol(c"numerical_values")) };
-                let run: Values = unsafe { std::mem::transmute(native.symbol(c"numerical_values")) };
+                let oracle: Values =
+                    unsafe { std::mem::transmute(host.symbol(c"numerical_values")) };
+                let run: Values =
+                    unsafe { std::mem::transmute(native.symbol(c"numerical_values")) };
                 for input in [0.125, 0.375, 0.625, 0.875] {
                     let (mut expected64, mut expected32) = ([0.0_f64; 80], [0.0_f32; 80]);
                     let (mut actual64, mut actual32) = ([0.0_f64; 80], [0.0_f32; 80]);
@@ -493,12 +496,14 @@ fn native_math_imports_and_dynamic_lookup_use_exact_supported_versions() {
     isolated(
         "native_math_imports_and_dynamic_lookup_use_exact_supported_versions",
         || {
-            type Dynamic = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_int) -> *mut c_void;
+            type Dynamic =
+                unsafe extern "C" fn(*const c_char, *const c_char, *mut c_int) -> *mut c_void;
             for got in [false, true] {
                 for native in [false, true] {
                     let library = Library::new(native, got, false);
                     // SAFETY: exact C prototype, with a live error output for each call.
-                    let lookup: Dynamic = unsafe { std::mem::transmute(library.symbol(c"dynamic")) };
+                    let lookup: Dynamic =
+                        unsafe { std::mem::transmute(library.symbol(c"dynamic")) };
                     for (name, version, address) in exports() {
                         for requested in [None, Some(version)] {
                             // Newer GNU releases may change the default while
@@ -533,8 +538,10 @@ fn native_math_imports_and_dynamic_lookup_use_exact_supported_versions() {
                         if native && version != c"GLIBC_2.2.5" {
                             let mut error = -1;
                             assert!(
-                                unsafe { lookup(name.as_ptr(), c"GLIBC_2.2.5".as_ptr(), &mut error) }
-                                    .is_null(),
+                                unsafe {
+                                    lookup(name.as_ptr(), c"GLIBC_2.2.5".as_ptr(), &mut error)
+                                }
+                                .is_null(),
                                 "unsupported historical {name:?}"
                             );
                             assert_eq!(error, 1);

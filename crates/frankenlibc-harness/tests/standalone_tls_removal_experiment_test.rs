@@ -1259,7 +1259,8 @@ fn netgroup_enumeration_keeps_its_process_cursor_out_of_tls() -> TestResult {
         .split_once("// RPC database (/etc/rpc)")
         .ok_or_else(|| "end of netgroup enumeration missing".to_string())?;
     require(
-        enumeration.contains("static NETGROUP_ENUMERATION: std::sync::Mutex<NetgroupEnumerationState>")
+        enumeration
+            .contains("static NETGROUP_ENUMERATION: std::sync::Mutex<NetgroupEnumerationState>")
             && !enumeration.contains("thread_local!")
             && !enumeration.contains("OwnedTlsCache"),
         "netgroup enumeration must share one process cursor across callers in both TLS configurations",
@@ -1471,7 +1472,9 @@ fn owned_tls_cache_feature_gate_is_wired_but_not_promoted() -> TestResult {
         .map_err(|err| format!("read aliases_abi.rs: {err}"))?;
     require(
         aliases.contains("static ENUMERATION: Mutex<EnumerationState>")
-            && aliases.contains("static OWNED_OUTPUT: crate::owned_tls_cache::OwnedTlsCache<ThreadOutput>")
+            && aliases.contains(
+                "static OWNED_OUTPUT: crate::owned_tls_cache::OwnedTlsCache<ThreadOutput>",
+            )
             && aliases.contains("OWNED_OUTPUT.with(callback)"),
         "aliases must share one enumeration cursor and use owned TLS for caller-local results",
     )?;

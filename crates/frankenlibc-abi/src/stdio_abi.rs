@@ -4714,7 +4714,15 @@ fn sync_native_stdio_buffering(stream: *mut c_void, mode: BufMode, buf: *mut c_c
 
 #[inline]
 unsafe fn host_stdio_symbol(slot: &OnceLock<usize>, symbol: &'static str) -> Option<usize> {
-    crate::host_resolve::resolve_host_symbol_cached(slot, symbol)
+    #[cfg(feature = "standalone")]
+    {
+        let _ = (slot, symbol);
+        None
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        crate::host_resolve::resolve_host_symbol_cached(slot, symbol)
+    }
 }
 
 #[inline]
@@ -5447,15 +5455,15 @@ unsafe fn flush_stdout_before_input(input: *const StdioStream, caller: usize) {
             // Apply stdout's own cancellation mode to the descriptor write.
             let _ = unsafe { flush_stream_for_caller(s, caller) };
         }
-        return;
-    }
-    #[cfg(not(feature = "standalone"))]
-    if may_delegate_to_host(output, id) {
-        let _lock = unsafe { StdioLockGuard::acquire(output) };
-        if unsafe { crate::glibc_internal_abi::__flbf(output) } != 0
-            && unsafe { crate::glibc_internal_abi::__fwritable(output) } != 0
-        {
-            let _ = unsafe { fflush_unlocked_for_caller(output, caller) };
+    } else {
+        #[cfg(not(feature = "standalone"))]
+        if may_delegate_to_host(output, id) {
+            let _lock = unsafe { StdioLockGuard::acquire(output) };
+            if unsafe { crate::glibc_internal_abi::__flbf(output) } != 0
+                && unsafe { crate::glibc_internal_abi::__fwritable(output) } != 0
+            {
+                let _ = unsafe { fflush_unlocked_for_caller(output, caller) };
+            }
         }
     }
 }
@@ -5850,7 +5858,8 @@ fn active_standard_stream(fd: c_int) -> *mut c_void {
 }
 
 #[cfg(not(debug_assertions))]
-#[cfg_attr(feature = "standalone", allow(dead_code))]
+#[cfg(not(feature = "standalone"))]
+#[cfg_attr(debug_assertions, allow(dead_code))]
 unsafe fn sync_copy_relocated_stdio_symbol(
     symbol: &CStr,
     owned_cell: *mut *mut c_void,
@@ -21998,7 +22007,12 @@ unsafe fn cookie_buffer_write(id: usize, stream: &mut StreamGuard<'_>, bytes: &[
         && let Some(memory) = &fixed_memory
         && let Some(inner) = memory.try_lock_inner()
     {
-        Some(inner.cursor.content_end().saturating_add(stream.pending_flush().len()) as i64)
+        Some(
+            inner
+                .cursor
+                .content_end()
+                .saturating_add(stream.pending_flush().len()) as i64,
+        )
     } else {
         None
     };

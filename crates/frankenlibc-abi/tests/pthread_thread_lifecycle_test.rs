@@ -1303,7 +1303,9 @@ mod native_settls_tests {
                                 break;
                             }
                             if Instant::now() >= deadline {
-                                child.kill().expect("terminate stuck native TLS failure probe");
+                                child
+                                    .kill()
+                                    .expect("terminate stuck native TLS failure probe");
                                 let status = child.wait().expect("reap native TLS failure probe");
                                 panic!("native TLS {case}/{mode} timed out: {status}");
                             }
@@ -1315,7 +1317,10 @@ mod native_settls_tests {
             }
         };
         let (fault, expected) = match case.as_str() {
-            "allocate-hook" => (TlsAllocationFaultForTests::MissingAllocateHook, libc::ENOSYS),
+            "allocate-hook" => (
+                TlsAllocationFaultForTests::MissingAllocateHook,
+                libc::ENOSYS,
+            ),
             "deallocate-hook" => (
                 TlsAllocationFaultForTests::MissingDeallocateHook,
                 libc::ENOSYS,

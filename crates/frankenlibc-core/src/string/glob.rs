@@ -732,8 +732,7 @@ fn glob_recursive(
                 full_path.push(b'/');
             }
             results.push(full_path);
-        } else if resolves_to_dir
-            && !((name_bytes == b"." || name_bytes == b"..") && !explicit_dot)
+        } else if resolves_to_dir && !((name_bytes == b"." || name_bytes == b"..") && !explicit_dot)
         {
             // More pattern components remain — recurse with the matched
             // directory absorbed into resolved_prefix (treated as literal).
@@ -758,7 +757,13 @@ fn glob_recursive(
                 full_path.push(b'/');
             }
             glob_recursive(
-                &full_path, &rest[extra..], flags, results, errfunc, fs, locale,
+                &full_path,
+                &rest[extra..],
+                flags,
+                results,
+                errfunc,
+                fs,
+                locale,
             )?;
         }
     }

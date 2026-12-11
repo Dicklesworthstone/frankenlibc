@@ -349,7 +349,9 @@ fn every_proof_obligation_is_discharged_or_honestly_deferred() -> TestResult {
                     .ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("{id} discharged obligation requires mechanized_proof.artifacts"),
+                            format!(
+                                "{id} discharged obligation requires mechanized_proof.artifacts"
+                            ),
                         )
                     })?;
                 assert!(

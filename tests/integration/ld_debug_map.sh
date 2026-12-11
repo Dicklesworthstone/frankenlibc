@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Exercise the debugger's public ABI through kernel-interpreted ELF files.
-set -eu
+set -euo pipefail
 loader=$(realpath "${1:?usage: ld_debug_map.sh /path/to/interpreter}")
 root=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)

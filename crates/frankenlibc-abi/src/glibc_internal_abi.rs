@@ -6572,7 +6572,7 @@ pub unsafe extern "C" fn dladdr1(
             return 1;
         }
         // Matching glibc `dladdr1`, leave `*extra_info` untouched on failure.
-        return 0;
+        0
     }
     // Retain the existing self/builtin fallback for otherwise unmatched addresses.
     // Matching glibc `dladdr1`, leave `*extra_info` untouched on failure.

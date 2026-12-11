@@ -479,7 +479,7 @@ pub const SIGNAL_SAFETY_MAP: [SignalSafetyRange; 10] = [
     },
 ];
 
-const UNMASKABLE_OR_SYNC_FAULT_MASK: u64 = (signal_core::GLIBC_RESERVED_SIGNAL_MASK as u64)
+const UNMASKABLE_OR_SYNC_FAULT_MASK: u64 = signal_core::GLIBC_RESERVED_SIGNAL_MASK
     | (1u64 << ((libc::SIGKILL - 1) as u32))
     | (1u64 << ((libc::SIGSTOP - 1) as u32))
     | (1u64 << ((libc::SIGILL - 1) as u32))
@@ -489,7 +489,7 @@ const UNMASKABLE_OR_SYNC_FAULT_MASK: u64 = (signal_core::GLIBC_RESERVED_SIGNAL_M
     | (1u64 << ((libc::SIGSEGV - 1) as u32))
     | (1u64 << ((libc::SIGSYS - 1) as u32));
 
-const RESERVED_OR_UNCATCHABLE_MASK: u64 = (signal_core::GLIBC_RESERVED_SIGNAL_MASK as u64)
+const RESERVED_OR_UNCATCHABLE_MASK: u64 = signal_core::GLIBC_RESERVED_SIGNAL_MASK
     | (1u64 << ((libc::SIGKILL - 1) as u32))
     | (1u64 << ((libc::SIGSTOP - 1) as u32));
 
@@ -2641,7 +2641,7 @@ pub unsafe extern "C" fn sigaction(
             // SAFETY: act was supplied by the caller for this syscall wrapper.
             let user_act = unsafe { &*act };
             let mut kernel_act = user_to_kernel_sigaction(user_act);
-            let mask_word = (kernel_act.sa_mask as u64) & !RESERVED_OR_UNCATCHABLE_MASK;
+            let mask_word = kernel_act.sa_mask & !RESERVED_OR_UNCATCHABLE_MASK;
             let user_handler = kernel_act.sa_handler;
             if !is_default_or_ignore_handler(user_handler) {
                 installing_caught_handler = true;

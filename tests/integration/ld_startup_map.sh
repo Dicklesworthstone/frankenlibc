@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verify the owned startup-map v1 handoff against the real GNU negative control.
-set -eu
+set -euo pipefail
 loader=$(realpath "${1:?usage: ld_startup_map.sh /path/to/interpreter}")
 root=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)

@@ -1826,8 +1826,16 @@ mod tests {
         assert!(!w("*ü", ".ü", FnmatchFlags::PERIOD));
         assert!(w(".ü", ".ü", FnmatchFlags::PERIOD));
         assert!(!w("*.ü", ".ü", FnmatchFlags::PERIOD));
-        assert!(!w("ü/*.é", "ü/.é", FnmatchFlags::PATHNAME | FnmatchFlags::PERIOD));
-        assert!(w("ü/*.é", "ü/x.é", FnmatchFlags::PATHNAME | FnmatchFlags::PERIOD));
+        assert!(!w(
+            "ü/*.é",
+            "ü/.é",
+            FnmatchFlags::PATHNAME | FnmatchFlags::PERIOD
+        ));
+        assert!(w(
+            "ü/*.é",
+            "ü/x.é",
+            FnmatchFlags::PATHNAME | FnmatchFlags::PERIOD
+        ));
         assert!(!w("ü\\", "ü\\", none));
         assert!(w("ü\\", "ü\\", FnmatchFlags::NOESCAPE));
         assert!(!w(

@@ -535,10 +535,10 @@ fn push_position_weight(key: &mut Vec<u8>, distance: usize) {
     }
     let (prefix, trailing) = match distance {
         ..0x800 => (0xc0, 1),
-        ..0x1_0000 => (0xe0, 2),
-        ..0x20_0000 => (0xf0, 3),
-        ..0x400_0000 => (0xf8, 4),
-        ..0x8000_0000 => (0xfc, 5),
+        0x800..0x1_0000 => (0xe0, 2),
+        0x1_0000..0x20_0000 => (0xf0, 3),
+        0x20_0000..0x400_0000 => (0xf8, 4),
+        0x400_0000..0x8000_0000 => (0xfc, 5),
         // Beyond the GNU signed-int domain, keep keys NUL-free and ordered.
         // The reserved prefix precedes a fixed-width base-64 representation.
         _ => (0xfe, usize::BITS.div_ceil(6)),
@@ -560,8 +560,11 @@ fn i32_at_unaligned(bytes: &[u8], at: usize) -> Option<i32> {
 
 fn words(bytes: &[u8]) -> impl DoubleEndedIterator<Item = u32> + '_ {
     bytes
-        .chunks_exact(4)
-        .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_ne_bytes)
 }
 
 /// One string's weight-sequence stream at one level.

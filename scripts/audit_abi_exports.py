@@ -42,13 +42,35 @@ from collections import defaultdict
 SRC = pathlib.Path(__file__).resolve().parent.parent / "crates" / "frankenlibc-abi" / "src"
 DEFINITION = re.compile(r'\s*pub (?:unsafe )?extern "C" fn (\w+)\s*[(<]')
 
-# Deliberately internal: bench drivers and test hooks that are `extern "C"` for
-# call-shape reasons and must NOT appear in the deployed ABI surface.
+# Deliberately internal: bench drivers, test hooks, x87 asm-shim helpers, and
+# native-loader internal entrypoints that are `extern "C"` for call-shape
+# reasons and must NOT appear in the deployed public C ABI surface.
 INTERNAL = {
     "bench_malloc_orig_strict_path",
     "bench_free_orig_strict_path",
     "bsearch_strict_slice_for_bench",
     "__frankenlibc_set_startup_host_delegate_for_tests",
+    # Conformance-testing-only hook (`#[cfg(feature = "conformance-testing")]`).
+    "tls_get_addr_owned_for_conformance",
+    # Internal `extern "C"` helpers called by x87 `naked_asm!` shims exporting
+    # `strtold`/`strtold_l`/`wcstold`/`wcstold_l`/`qecvt*`/`qfcvt*`/`qgcvt`.
+    "strtold_into",
+    "strtold_l_into",
+    "wcstold_into",
+    "wcstold_l_into",
+    "qecvt_x87",
+    "qecvt_r_x87",
+    "qfcvt_x87",
+    "qfcvt_r_x87",
+    "qgcvt_x87",
+    # Internal module functions bound by function pointer from the native
+    # dynamic loader / semaphore dispatch tables; public C exports (`dlinfo`,
+    # `dladdr1`, `sem_open`, `sem_close`, `sem_post`) live in `*_abi.rs`.
+    "query",
+    "address_query",
+    "open",
+    "close",
+    "post",
 }
 
 # Defined by a global_asm! trampoline AND compiled only under
@@ -71,20 +93,41 @@ KNOWN_UNEXPORTED: set[str] = set()
 def exports(lines: list[str], index: int) -> bool:
     """Whether the definition at `index` carries an export attribute.
 
-    Walks back over contiguous attribute, comment and blank lines only. See the
-    module docstring for why this is not made cleverer.
+    Walks back over contiguous attribute (including multi-line rustfmt
+    `#[cfg_attr(...)]` blocks), comment, and blank lines only. Never crosses
+    `;`, `{`, or `}`, so it cannot over-reach into a previous function.
     """
     j = index - 1
+    in_attr = False
+    attr_buf: list[str] = []
     while j >= 0:
         line = lines[j].strip()
-        if line.startswith("#["):
-            if "no_mangle" in line:
-                return True
-        elif line.startswith("//") or not line:
-            pass
-        else:
+        if not in_attr:
+            if not line or line.startswith("//"):
+                j -= 1
+                continue
+            if line.startswith("#["):
+                if "no_mangle" in line or "export_name" in line:
+                    return True
+                j -= 1
+                continue
+            if line.endswith("]") and not any(tok in line for tok in (";", "{", "}")):
+                in_attr = True
+                attr_buf = [line]
+                j -= 1
+                continue
             break
-        j -= 1
+        else:
+            if any(tok in line for tok in (";", "{", "}")):
+                break
+            attr_buf.append(line)
+            if line.startswith("#["):
+                full_attr = " ".join(reversed(attr_buf))
+                if "no_mangle" in full_attr or "export_name" in full_attr:
+                    return True
+                in_attr = False
+                attr_buf = []
+            j -= 1
     return False
 
 

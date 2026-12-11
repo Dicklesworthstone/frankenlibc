@@ -121,8 +121,8 @@ impl<T> OwnedTlsSlot<T> {
         let layout = std::alloc::Layout::new::<Self>();
         let len = layout.size().checked_add(layout.align() - 1)?;
         // SAFETY: anonymous storage has no allocator or compiler-TLS dependency.
-        let mapping = unsafe { syscall::sys_mmap(std::ptr::null_mut(), len, 3, 0x22, -1, 0) }
-            .ok()?;
+        let mapping =
+            unsafe { syscall::sys_mmap(std::ptr::null_mut(), len, 3, 0x22, -1, 0) }.ok()?;
         if mapping.is_null() {
             // SAFETY: a successful zero-address mapping is still ours, but
             // cannot represent a Rust slot or its non-null publication token.

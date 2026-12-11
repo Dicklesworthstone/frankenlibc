@@ -104,17 +104,52 @@ def externally_declared(text: str) -> set[str]:
     return names
 
 
+def strip_line_comments(text: str) -> str:
+    """Strip `//` line comments so prose mentions like `// libc::malloc` do not
+    trigger false-positive host call matches while preserving all code lines.
+    """
+    cleaned: list[str] = []
+    for line in text.splitlines():
+        in_str = False
+        esc = False
+        cut = len(line)
+        for idx, ch in enumerate(line):
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and in_str:
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if not in_str and ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
+                cut = idx
+                break
+        cleaned.append(line[:cut])
+    return "\n".join(cleaned)
+
+
+HOST_RESOLVER_RE = re.compile(
+    r'\b(?:resolve_host_symbol(?:_raw)?|dlsym|dlvsym|host_resolve::)\b'
+)
+
+
 def main() -> int:
     check_only = "--check" in sys.argv
     bodies: dict[str, str] = {}
     exported: set[str] = set()
     declared: set[str] = set()
     defined_c_abi: set[str] = set()
+    host_resolve_fns: set[str] = set()
 
     for path in sorted(SRC.rglob("*.rs")):
         text = path.read_text()
         for name, body in function_bodies(text).items():
-            bodies.setdefault(name, body)
+            code_body = strip_line_comments(body)
+            bodies.setdefault(name, code_body)
+            if path.name == "host_resolve.rs" or HOST_RESOLVER_RE.search(code_body):
+                host_resolve_fns.add(name)
         for line in text.splitlines():
             found = EXPORTED_FN.match(line)
             if found:
@@ -125,9 +160,18 @@ def main() -> int:
     # Route 3 only counts when FrankenLibC does not define the symbol itself.
     host_externs = declared - defined_c_abi
 
+    # Only treat `host_*()` calls as host-libc delegates when the callee is
+    # genuinely a host-resolver / libc-calling helper (or undefined locally),
+    # not an `/etc/hosts` or network-host helper (e.g. `host_from_c`, `host_iter_*`).
     direct: set[str] = set()
     for name, body in bodies.items():
-        if LIBC_CALL.search(body) or HOST_CALL.search(body):
+        if LIBC_CALL.search(body) or HOST_RESOLVER_RE.search(body):
+            direct.add(name)
+            continue
+        if any(
+            callee in host_resolve_fns or callee not in bodies
+            for callee in HOST_CALL.findall(body)
+        ):
             direct.add(name)
             continue
         if any(re.search(rf'\b{re.escape(ext)}\s*\(', body) for ext in host_externs):

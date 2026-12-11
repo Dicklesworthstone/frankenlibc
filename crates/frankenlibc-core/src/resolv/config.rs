@@ -317,7 +317,8 @@ impl ResolverConfig {
                     .next()
                     .unwrap_or_default();
                 self.sort_list.extend(
-                    items.split(u8::is_ascii_whitespace)
+                    items
+                        .split(u8::is_ascii_whitespace)
                         .filter_map(SortRule::parse),
                 );
             }
@@ -493,18 +494,39 @@ mod tests {
             b"sortlist bad 10.2.0.0/255.255.0.0 10.0.0.0\nsortlist 172.16.0.0 # 192.0.2.0; 127.0.0.0\n",
         );
         assert_eq!(
-            config.sort_list.iter().map(|rule| rule.mask.octets()).collect::<Vec<_>>(),
-            [[255, 255, 0, 0], [255, 0, 0, 0], [255, 255, 0, 0], [255, 255, 255, 0]],
+            config
+                .sort_list
+                .iter()
+                .map(|rule| rule.mask.octets())
+                .collect::<Vec<_>>(),
+            [
+                [255, 255, 0, 0],
+                [255, 0, 0, 0],
+                [255, 255, 0, 0],
+                [255, 255, 255, 0]
+            ],
         );
         let mut addresses = [
-            [203, 0, 113, 3], [10, 3, 1, 1], [10, 2, 1, 9],
-            [203, 0, 113, 2], [10, 2, 1, 7], [192, 0, 2, 1],
-        ].map(Ipv4Addr::from);
+            [203, 0, 113, 3],
+            [10, 3, 1, 1],
+            [10, 2, 1, 9],
+            [203, 0, 113, 2],
+            [10, 2, 1, 7],
+            [192, 0, 2, 1],
+        ]
+        .map(Ipv4Addr::from);
         sort_ipv4_addresses(&mut addresses, &config.sort_list);
-        assert_eq!(addresses.map(|a| a.octets()), [
-            [10, 2, 1, 9], [10, 2, 1, 7], [10, 3, 1, 1], [192, 0, 2, 1],
-            [203, 0, 113, 3], [203, 0, 113, 2],
-        ]);
+        assert_eq!(
+            addresses.map(|a| a.octets()),
+            [
+                [10, 2, 1, 9],
+                [10, 2, 1, 7],
+                [10, 3, 1, 1],
+                [192, 0, 2, 1],
+                [203, 0, 113, 3],
+                [203, 0, 113, 2],
+            ]
+        );
     }
 
     #[test]

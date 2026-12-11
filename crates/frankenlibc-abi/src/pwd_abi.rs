@@ -1247,8 +1247,7 @@ fn with_shadow_storage<R>(callback: impl FnOnce(&mut ShadowTlsStorage) -> R) -> 
     }
 }
 
-static SHADOW_ENUMERATION: std::sync::Mutex<Option<ShadowTlsStorage>> =
-    std::sync::Mutex::new(None);
+static SHADOW_ENUMERATION: std::sync::Mutex<Option<ShadowTlsStorage>> = std::sync::Mutex::new(None);
 
 fn with_shadow_enumeration<R>(callback: impl FnOnce(&mut ShadowTlsStorage) -> R) -> R {
     let mut storage = SHADOW_ENUMERATION.lock().unwrap_or_else(|e| e.into_inner());
@@ -1793,7 +1792,9 @@ static GSHADOW_ENUMERATION: std::sync::Mutex<Option<GshadowTlsStorage>> =
     std::sync::Mutex::new(None);
 
 fn with_gshadow_enumeration<R>(callback: impl FnOnce(&mut GshadowTlsStorage) -> R) -> R {
-    let mut storage = GSHADOW_ENUMERATION.lock().unwrap_or_else(|e| e.into_inner());
+    let mut storage = GSHADOW_ENUMERATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     callback(storage.get_or_insert_with(GshadowTlsStorage::new))
 }
 

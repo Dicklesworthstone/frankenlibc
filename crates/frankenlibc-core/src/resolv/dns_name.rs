@@ -374,7 +374,9 @@ pub fn name_unpack(msg: &[u8], src_offset: usize, dst: &mut [u8]) -> Result<usiz
             // Count traversed bytes rather than imposing a fixed pointer cap.
             // Cycles exhaust the message budget; long acyclic chains can still
             // reach their terminating name.
-            checked = checked.checked_add(2).ok_or(NameError::CompressionPointer)?;
+            checked = checked
+                .checked_add(2)
+                .ok_or(NameError::CompressionPointer)?;
             if checked >= msg.len() {
                 return Err(NameError::CompressionPointer);
             }

@@ -8566,17 +8566,27 @@ pub unsafe extern "C" fn qgcvt_x87(
     buf
 }
 
+struct QcvtOut {
+    decpt: *mut c_int,
+    sign: *mut c_int,
+    buf: *mut c_char,
+    buflen: usize,
+}
+
 unsafe fn write_qcvt_r(
     symbol: &'static str,
     digits: &[u8],
     dp: i32,
     negative: bool,
     required: usize,
-    decpt: *mut c_int,
-    sign: *mut c_int,
-    buf: *mut c_char,
-    buflen: usize,
+    out: QcvtOut,
 ) -> c_int {
+    let QcvtOut {
+        decpt,
+        sign,
+        buf,
+        buflen,
+    } = out;
     let mut effective_buflen = buflen;
     if !runtime_policy::strict_passthrough_active()
         && runtime_policy::mode().heals_enabled()
@@ -8656,7 +8666,17 @@ pub unsafe extern "C" fn qecvt_r_x87(
     };
     unsafe {
         write_qcvt_r(
-            "qecvt_r", &digits, dp, negative, required, decpt, sign, buf, buflen,
+            "qecvt_r",
+            &digits,
+            dp,
+            negative,
+            required,
+            QcvtOut {
+                decpt,
+                sign,
+                buf,
+                buflen,
+            },
         )
     }
 }
@@ -8694,7 +8714,17 @@ pub unsafe extern "C" fn qfcvt_r_x87(
     };
     unsafe {
         write_qcvt_r(
-            "qfcvt_r", &digits, dp, negative, required, decpt, sign, buf, buflen,
+            "qfcvt_r",
+            &digits,
+            dp,
+            negative,
+            required,
+            QcvtOut {
+                decpt,
+                sign,
+                buf,
+                buflen,
+            },
         )
     }
 }

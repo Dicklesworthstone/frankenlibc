@@ -883,8 +883,10 @@ fn format_strftime_general(
                     None => (width_override.map_or(nat, |wo| wo.max(nat)), $default),
                 };
                 let value = $val as i64;
-                if alternate && fmt[i] != b's'
-                    && let Some(digits) = usize::try_from(value).ok()
+                if alternate
+                    && fmt[i] != b's'
+                    && let Some(digits) = usize::try_from(value)
+                        .ok()
                         .and_then(|n| loc?.alt_digits.get(n))
                         .filter(|digits| !digits.is_empty())
                 {

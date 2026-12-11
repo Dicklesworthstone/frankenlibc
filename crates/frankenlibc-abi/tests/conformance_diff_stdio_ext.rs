@@ -924,7 +924,8 @@ fn midstream_rebuffer_subprocess() {
             "{case}/{action}: host FILE through candidate"
         );
         if case != "error" {
-            let native = midstream_rebuffer(&candidate, candidate.stdio.fopen, false, &case, action);
+            let native =
+                midstream_rebuffer(&candidate, candidate.stdio.fopen, false, &case, action);
             assert_eq!(native, expected, "{case}/{action}: native FILE");
         }
     }

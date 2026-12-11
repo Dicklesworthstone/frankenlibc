@@ -150,7 +150,10 @@ fn calendar_carries_respect_tm_year_limits() {
         std::env::set_var("TZ", "UTC0");
         tzset();
     }
-    for (name, candidate) in [(c"timegm", fl::timegm as Convert), (c"mktime", fl::mktime as Convert)] {
+    for (name, candidate) in [
+        (c"timegm", fl::timegm as Convert),
+        (c"mktime", fl::mktime as Convert),
+    ] {
         let reference: Convert = unsafe { dlsym_oracle::host_fn(name, candidate as *const ()) };
         // A C caller may initialize only the calendar inputs and (for
         // mktime) the DST hint. Read output fields only after success.
@@ -199,17 +202,31 @@ fn calendar_carries_respect_tm_year_limits() {
                 assert_eq!((expected, expected_errno), (-1, libc::EOVERFLOW));
                 assert_eq!(actual_errno, libc::EOVERFLOW);
                 assert_eq!(ours.tm_wday, -77);
-                assert_eq!((ours.tm_year, ours.tm_mon, ours.tm_mday), (year, month, day));
+                assert_eq!(
+                    (ours.tm_year, ours.tm_mon, ours.tm_mday),
+                    (year, month, day)
+                );
             } else {
                 assert_eq!(
-                    (ours.tm_year, ours.tm_mon, ours.tm_mday, ours.tm_wday, ours.tm_yday),
-                    (host.tm_year, host.tm_mon, host.tm_mday, host.tm_wday, host.tm_yday),
+                    (
+                        ours.tm_year,
+                        ours.tm_mon,
+                        ours.tm_mday,
+                        ours.tm_wday,
+                        ours.tm_yday
+                    ),
+                    (
+                        host.tm_year,
+                        host.tm_mon,
+                        host.tm_mday,
+                        host.tm_wday,
+                        host.tm_yday
+                    ),
                 );
                 assert!(!ours.tm_zone.is_null() && !host.tm_zone.is_null());
-                assert_eq!(
-                    unsafe { CStr::from_ptr(ours.tm_zone) },
-                    unsafe { CStr::from_ptr(host.tm_zone) },
-                );
+                assert_eq!(unsafe { CStr::from_ptr(ours.tm_zone) }, unsafe {
+                    CStr::from_ptr(host.tm_zone)
+                },);
                 if expected == -1 {
                     assert_ne!(actual_errno, libc::EOVERFLOW);
                 }

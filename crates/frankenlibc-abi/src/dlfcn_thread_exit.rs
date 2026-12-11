@@ -255,42 +255,46 @@ pub(crate) fn prepare_native_public_tls_destructors() {
         main: executable_image(),
         runtime: OnceLock::new(),
     });
-    let runtime_address = prepare_native_public_tls_destructors as *const () as usize;
-    if owners.runtime.get().is_some()
-        || owners
-            .main
-            .as_ref()
-            .is_some_and(|image| image.contains(runtime_address, true))
-    {
-        return;
-    }
     #[cfg(not(feature = "standalone"))]
-    let _ = PREPARING_RUNTIME_OWNER.try_with(|preparing| {
-        if preparing.replace(true) {
+    {
+        let runtime_address = prepare_native_public_tls_destructors as *const () as usize;
+        if owners.runtime.get().is_some()
+            || owners
+                .main
+                .as_ref()
+                .is_some_and(|image| image.contains(runtime_address, true))
+        {
             return;
         }
-        struct Reset<'a>(&'a std::cell::Cell<bool>);
-        impl Drop for Reset<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
+        let _ = PREPARING_RUNTIME_OWNER.try_with(|preparing| {
+            if preparing.replace(true) {
+                return;
             }
-        }
-        let _reset = Reset(preparing);
-        // A pending or previously returned dlerror pointer can temporarily
-        // prevent pinning. Cache only a successful pin so a later eligible
-        // creator can retry after the caller retires that pointer.
-        // Do not hold a shared initialization lock across host loader calls:
-        // callbacks and concurrent creators may enter this preparation again.
-        if let Some((owner, close)) = pin_runtime_image()
-            && let Err(redundant) = owners.runtime.set(owner)
-        {
-            // SAFETY: pin_runtime_image acquired this independent valid host
-            // handle and resolved its matching host dlclose. The published
-            // winner retains a separate reference, so closing ours cannot
-            // invalidate any admitted runtime callback.
-            unsafe { close(redundant._runtime_pin as *mut c_void) };
-        }
-    });
+            struct Reset<'a>(&'a std::cell::Cell<bool>);
+            impl Drop for Reset<'_> {
+                fn drop(&mut self) {
+                    self.0.set(false);
+                }
+            }
+            let _reset = Reset(preparing);
+            // A pending or previously returned dlerror pointer can temporarily
+            // prevent pinning. Cache only a successful pin so a later eligible
+            // creator can retry after the caller retires that pointer.
+            // Do not hold a shared initialization lock across host loader calls:
+            // callbacks and concurrent creators may enter this preparation again.
+            if let Some((owner, close)) = pin_runtime_image()
+                && let Err(redundant) = owners.runtime.set(owner)
+            {
+                // SAFETY: pin_runtime_image acquired this independent valid host
+                // handle and resolved its matching host dlclose. The published
+                // winner retains a separate reference, so closing ours cannot
+                // invalidate any admitted runtime callback.
+                unsafe { close(redundant._runtime_pin as *mut c_void) };
+            }
+        });
+    }
+    #[cfg(feature = "standalone")]
+    let _ = owners;
 }
 
 fn process_lifetime_address(address: usize, executable: bool) -> bool {
@@ -797,17 +801,19 @@ pub(crate) fn drain_current() -> bool {
         return native_state(handle, false).is_some_and(drain_state);
     }
     if use_tid_keyed_thread_exit() {
-        return drain_state(lookup_native_state(current_exit_tid()));
+        drain_state(lookup_native_state(current_exit_tid()))
     } else {
         #[cfg(not(feature = "owned-tls-cache"))]
         {
-            return STATE
+            STATE
                 .try_with(|slot| drain_state(slot.get()))
-                .unwrap_or(false);
+                .unwrap_or(false)
+        }
+        #[cfg(feature = "owned-tls-cache")]
+        {
+            false
         }
     }
-    #[cfg(feature = "owned-tls-cache")]
-    false
 }
 
 fn drain(state: &ThreadState, final_drain: bool) -> bool {

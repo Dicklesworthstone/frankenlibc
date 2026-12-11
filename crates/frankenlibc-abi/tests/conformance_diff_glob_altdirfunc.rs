@@ -188,7 +188,6 @@ fn glob_altdirfunc_matches_glibc() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
 #[path = "common/dlsym_oracle.rs"]
 mod virtual_glob_oracle;
@@ -215,8 +214,7 @@ mod virtual_filesystem {
         (b"linkdir", libc::DT_LNK),
         (b"plain", libc::DT_REG),
     ];
-    const CHILD_ENTRIES: &[(&[u8], u8)] =
-        &[(b"broken", libc::DT_LNK), (b"leaf", libc::DT_REG)];
+    const CHILD_ENTRIES: &[(&[u8], u8)] = &[(b"broken", libc::DT_LNK), (b"leaf", libc::DT_REG)];
 
     #[derive(Clone, Copy, Debug, Default)]
     struct Calls {
@@ -439,7 +437,12 @@ mod virtual_filesystem {
         let error = std::fs::symlink_metadata(ROOT).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         let providers = [
-            (c"glob", c"globfree", fl::glob as Glob, fl::globfree as GlobFree),
+            (
+                c"glob",
+                c"globfree",
+                fl::glob as Glob,
+                fl::globfree as GlobFree,
+            ),
             (
                 c"glob64",
                 c"globfree64",
@@ -449,8 +452,7 @@ mod virtual_filesystem {
         ]
         .map(|(name, free_name, candidate, free)| {
             // SAFETY: the function pointer types match the named C symbols.
-            let host: Glob =
-                unsafe { virtual_glob_oracle::host_fn(name, candidate as *const ()) };
+            let host: Glob = unsafe { virtual_glob_oracle::host_fn(name, candidate as *const ()) };
             let host_free: GlobFree =
                 unsafe { virtual_glob_oracle::host_fn(free_name, free as *const ()) };
             (name, candidate, free, host, host_free)
@@ -477,7 +479,11 @@ mod virtual_filesystem {
                     .iter()
                     .map(|name| format!("{ROOT}/{name}").into_bytes())
                     .collect();
-                let expected_rc = if expected_names.is_empty() { libc::GLOB_NOMATCH } else { 0 };
+                let expected_rc = if expected_names.is_empty() {
+                    libc::GLOB_NOMATCH
+                } else {
+                    0
+                };
                 let reference = expand(host, host_free, &pattern, flags);
                 assert_eq!(
                     (reference.0, &reference.1),
@@ -582,8 +588,7 @@ mod virtual_filesystem {
         ]
         .map(|(name, free_name, candidate, free)| {
             // SAFETY: the function types match these named GNU symbols.
-            let host: Glob =
-                unsafe { virtual_glob_oracle::host_fn(name, candidate as *const ()) };
+            let host: Glob = unsafe { virtual_glob_oracle::host_fn(name, candidate as *const ()) };
             let host_free: GlobFree =
                 unsafe { virtual_glob_oracle::host_fn(free_name, free as *const ()) };
             (name, candidate, free, host, host_free)
@@ -640,12 +645,7 @@ mod virtual_filesystem {
                 "linkdir/",
             ] {
                 let pattern = CString::new(full_path(suffix)).unwrap();
-                for flags in [
-                    0,
-                    libc::GLOB_MARK,
-                    libc::GLOB_ONLYDIR,
-                    libc::GLOB_NOCHECK,
-                ] {
+                for flags in [0, libc::GLOB_MARK, libc::GLOB_ONLYDIR, libc::GLOB_NOCHECK] {
                     let reference = expand_real(host, host_free, &pattern, flags);
                     let actual = expand_real(candidate, free, &pattern, flags);
                     assert_eq!(

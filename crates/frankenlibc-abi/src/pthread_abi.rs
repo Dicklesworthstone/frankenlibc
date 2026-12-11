@@ -3037,7 +3037,9 @@ mod native_settls {
             let mut tls_phdr: Option<Elf64ProgramHeader> = None;
             let mut parsed_phdrs = [None; 64];
             for (idx, chunk) in ph_buf[..ph_bytes_len]
-                .chunks_exact(Elf64ProgramHeader::SIZE)
+                .as_chunks::<{ Elf64ProgramHeader::SIZE }>()
+                .0
+                .iter()
                 .enumerate()
             {
                 let Ok(ph) = Elf64ProgramHeader::parse(chunk) else {
@@ -3113,7 +3115,7 @@ mod native_settls {
         if let Ok(fd) = unsafe {
             raw_syscall::sys_openat(
                 libc::AT_FDCWD,
-                b"/proc/self/maps\0".as_ptr(),
+                c"/proc/self/maps".as_ptr().cast(),
                 libc::O_RDONLY | libc::O_CLOEXEC,
                 0,
             )

@@ -84,8 +84,7 @@ impl OwnedMain {
                 || (segment.p_align > 1
                     && (!segment.p_align.is_power_of_two()
                         || !(self.bias as u64).is_multiple_of(segment.p_align)
-                        || segment.p_vaddr % segment.p_align
-                            != segment.p_offset % segment.p_align))
+                        || segment.p_vaddr % segment.p_align != segment.p_offset % segment.p_align))
             {
                 return Err(());
             }
@@ -331,14 +330,7 @@ pub(crate) unsafe fn call_executable_init(
 ) -> Result<(), ()> {
     // SAFETY: this forwards the caller's live startup vectors and mappings.
     unsafe {
-        call_executable_init_with_owner(
-            auxv,
-            argc,
-            argv,
-            envp,
-            register_fini,
-            owned_startup(),
-        )
+        call_executable_init_with_owner(auxv, argc, argv, envp, register_fini, owned_startup())
     }
 }
 
@@ -697,12 +689,7 @@ mod executable_init_tests {
                     }),
                 };
                 assert_eq!(
-                    executable_load_bias_with_owner(
-                        table,
-                        &headers,
-                        Some(bias + 0x401080),
-                        owned,
-                    ),
+                    executable_load_bias_with_owner(table, &headers, Some(bias + 0x401080), owned,),
                     Ok(bias),
                     "fixed and relocated targets must not read the test runner's /proc/self/exe",
                 );

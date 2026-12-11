@@ -159,7 +159,7 @@ impl<'a> CategoryBlob<'a> {
     pub fn transliterations(&self, scalar: u32) -> impl Iterator<Item = &'a [u8]> {
         let mut list = self.translit_rule(scalar).unwrap_or_default();
         let alternatives = std::iter::from_fn(move || {
-            let end = list.chunks_exact(4).position(|w| w == [0; 4])? * 4;
+            let end = list.as_chunks::<4>().0.iter().position(|w| *w == [0; 4])? * 4;
             let candidate = &list[..end];
             list = &list[end + 4..];
             if list.starts_with(&[0; 4]) {
@@ -447,8 +447,11 @@ mod tests {
                 .unwrap()
                 .transliterations(scalar)
                 .map(|alt| {
-                    alt.chunks_exact(4)
-                        .map(|w| char::from_u32(u32::from_ne_bytes(w.try_into().unwrap())).unwrap())
+                    alt.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(|w| char::from_u32(u32::from_ne_bytes(w)).unwrap())
                         .collect::<String>()
                 })
                 .collect::<Vec<_>>()

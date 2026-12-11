@@ -704,27 +704,34 @@ pub fn query_with_hostent_metadata(
     options: QueryOptions,
     metadata: Option<&mut HostentMetadata>,
 ) -> Result<QueryReply, QueryError> {
-    exchange_host_query(hostname, record_type, timeout, options, metadata, |wire, deadline| {
-        if options.no_aaaa && record_type == qtype::AAAA {
-            let translated = raw::no_aaaa_query(wire).ok_or(QueryError::InvalidQuery)?;
-            let packet = exchange_until(
-                server,
-                &translated,
-                deadline,
-                options.use_vc,
-                options.ignore_truncation,
-            )?;
-            raw::no_aaaa_reply(&translated, packet)
-        } else {
-            exchange_until(
-                server,
-                wire,
-                deadline,
-                options.use_vc,
-                options.ignore_truncation,
-            )
-        }
-    })
+    exchange_host_query(
+        hostname,
+        record_type,
+        timeout,
+        options,
+        metadata,
+        |wire, deadline| {
+            if options.no_aaaa && record_type == qtype::AAAA {
+                let translated = raw::no_aaaa_query(wire).ok_or(QueryError::InvalidQuery)?;
+                let packet = exchange_until(
+                    server,
+                    &translated,
+                    deadline,
+                    options.use_vc,
+                    options.ignore_truncation,
+                )?;
+                raw::no_aaaa_reply(&translated, packet)
+            } else {
+                exchange_until(
+                    server,
+                    wire,
+                    deadline,
+                    options.use_vc,
+                    options.ignore_truncation,
+                )
+            }
+        },
+    )
 }
 
 #[cfg(test)]
@@ -2745,7 +2752,13 @@ mod tests {
                         let records = if calls == 1 {
                             vec![
                                 rr(&[0xc0, 12], qtype::CNAME, 1, 19, &name(b"middle.test")),
-                                rr(&name(b"middle.test"), qtype::CNAME, 1, 37, &name(b"v6-canonical.test")),
+                                rr(
+                                    &name(b"middle.test"),
+                                    qtype::CNAME,
+                                    1,
+                                    37,
+                                    &name(b"v6-canonical.test"),
+                                ),
                             ]
                         } else {
                             assert_eq!(calls, 2);
@@ -2765,7 +2778,10 @@ mod tests {
         .unwrap();
         assert_eq!(calls, 2);
         assert_eq!(metadata.ttl, 19);
-        assert_eq!(metadata.aliases, [b"alias.test".to_vec(), b"middle.test".to_vec()]);
+        assert_eq!(
+            metadata.aliases,
+            [b"alias.test".to_vec(), b"middle.test".to_vec()]
+        );
         assert_eq!(result.canonical_name, b"v6-canonical.test");
         assert_eq!(result.addresses.ipv6, [Ipv6Addr::LOCALHOST]);
     }
@@ -2858,12 +2874,22 @@ mod tests {
                 QueryOptions::default(),
                 Some(&mut metadata),
                 |sent, _| {
-                    Ok(response_with_records(sent, &[
-                        rr(&[0xc0, 12], qtype::CNAME, 1, alias_ttl, &name(b"host.test")),
-                        rr(&name(b"host.test"), qtype::A, 1, address_ttl, &[192, 0, 2, 3]),
-                    ]))
+                    Ok(response_with_records(
+                        sent,
+                        &[
+                            rr(&[0xc0, 12], qtype::CNAME, 1, alias_ttl, &name(b"host.test")),
+                            rr(
+                                &name(b"host.test"),
+                                qtype::A,
+                                1,
+                                address_ttl,
+                                &[192, 0, 2, 3],
+                            ),
+                        ],
+                    ))
                 },
-            ).unwrap();
+            )
+            .unwrap();
             assert_eq!(reply.records[0].ttl, 0);
             assert_eq!(metadata.ttl, 0);
         }

@@ -210,7 +210,11 @@ fn glob_tilde_home_matches_glibc() {
             for pattern in ["~/marker_zq7x", "~/marker*", "~/*"] {
                 let host = run_host(pattern, flags);
                 assert_eq!(host, expected, "host {home:?} {pattern:?} {flags:#x}");
-                assert_eq!(run_fl(pattern, flags), host, "{home:?} {pattern:?} {flags:#x}");
+                assert_eq!(
+                    run_fl(pattern, flags),
+                    host,
+                    "{home:?} {pattern:?} {flags:#x}"
+                );
             }
         }
         let mut marked_home = home.as_os_str().as_bytes().to_vec();
@@ -228,7 +232,11 @@ fn glob_tilde_home_matches_glibc() {
         let pattern = "~/{marker_zq7x,missing_zq7x}";
         let host = run_host(pattern, flags);
         assert_eq!(host, expected, "host brace expansion under {home:?}");
-        assert_eq!(run_fl(pattern, flags), host, "brace expansion under {home:?}");
+        assert_eq!(
+            run_fl(pattern, flags),
+            host,
+            "brace expansion under {home:?}"
+        );
 
         let flags = GLOB_TILDE | libc::GLOB_NOCHECK;
         let pattern = "~/missing_zq7x";
@@ -238,7 +246,11 @@ fn glob_tilde_home_matches_glibc() {
         );
         let host = run_host(pattern, flags);
         assert_eq!(host, expected, "host no-match expansion under {home:?}");
-        assert_eq!(run_fl(pattern, flags), host, "no-match expansion under {home:?}");
+        assert_eq!(
+            run_fl(pattern, flags),
+            host,
+            "no-match expansion under {home:?}"
+        );
     }
     // SAFETY: HOME_ENV_LOCK and restore_home still protect this mutation.
     unsafe { std::env::set_var("HOME", "/") };

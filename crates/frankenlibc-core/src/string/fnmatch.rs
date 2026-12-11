@@ -46,7 +46,11 @@ pub fn fnmatch_wide(
     if !has_extglob(&pattern_syntax, flags.contains(FnmatchFlags::NOESCAPE)) {
         return legacy::fnmatch_wide(pattern, text, flags, ctype);
     }
-    let units = WideUnits { pattern, text, ctype };
+    let units = WideUnits {
+        pattern,
+        text,
+        ctype,
+    };
     evaluate_units(&pattern_syntax, &syntax(text), flags, Some(&units)).0
 }
 
@@ -414,7 +418,8 @@ impl Frame {
                             {
                                 return Step::Done(false);
                             }
-                            if let Some((end, matched)) = match_bracket(state, pattern, text, wide) {
+                            if let Some((end, matched)) = match_bracket(state, pattern, text, wide)
+                            {
                                 next = end;
                                 matched
                             } else {

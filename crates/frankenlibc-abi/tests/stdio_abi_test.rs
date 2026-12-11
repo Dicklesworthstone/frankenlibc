@@ -5195,8 +5195,8 @@ fn io_internal_file_close_it_closes_stream_natively() {
 
 #[test]
 fn io_internal_file_rebinds_the_same_file_and_preserves_orientation() {
-    use frankenlibc_abi::io_internal_abi::{_IO_file_attach, _IO_file_fopen, _IO_file_open};
     use frankenlibc_abi::glibc_internal_abi::fwide;
+    use frankenlibc_abi::io_internal_abi::{_IO_file_attach, _IO_file_fopen, _IO_file_open};
 
     let path = temp_path("io_internal_file_rebind");
     let path_c = path_cstring(&path);

@@ -102,7 +102,11 @@ fn glob_matches_and_orders_paths_in_the_selected_locale() {
             0,
             Some("star*dir/nest?dir/leaf.txt"),
         ),
-        (r"sta*/nest\?dir/*.txt", 0, Some("star*dir/nest?dir/leaf.txt")),
+        (
+            r"sta*/nest\?dir/*.txt",
+            0,
+            Some("star*dir/nest?dir/leaf.txt"),
+        ),
         (
             r"back*/nest\?dir/*.txt",
             0,
@@ -156,7 +160,10 @@ fn glob_matches_and_orders_paths_in_the_selected_locale() {
             for (name, candidate, free, host, host_free) in providers {
                 let expected = expand(host, host_free, &pattern, flags);
                 let actual = expand(candidate, free, &pattern, flags);
-                assert_eq!(actual, expected, "{name:?} {locale:?} {pattern:?} {flags:#x}");
+                assert_eq!(
+                    actual, expected,
+                    "{name:?} {locale:?} {pattern:?} {flags:#x}"
+                );
             }
         }
         for &(pattern, flags, path) in escaped_cases {
@@ -165,7 +172,11 @@ fn glob_matches_and_orders_paths_in_the_selected_locale() {
                 .map(|path| vec![dir.join(path).as_os_str().as_bytes().to_vec()])
                 .unwrap_or_default();
             let fixture_expected = (
-                if path.is_some() { 0 } else { libc::GLOB_NOMATCH },
+                if path.is_some() {
+                    0
+                } else {
+                    libc::GLOB_NOMATCH
+                },
                 expected_paths,
             );
             for (name, candidate, free, host, host_free) in providers {
@@ -175,7 +186,10 @@ fn glob_matches_and_orders_paths_in_the_selected_locale() {
                     "oracle {name:?} {locale:?} {pattern:?} {flags:#x}"
                 );
                 let actual = expand(candidate, free, &pattern, flags);
-                assert_eq!(actual, expected, "{name:?} {locale:?} {pattern:?} {flags:#x}");
+                assert_eq!(
+                    actual, expected,
+                    "{name:?} {locale:?} {pattern:?} {flags:#x}"
+                );
             }
         }
     }
@@ -189,8 +203,7 @@ fn glob_matches_and_orders_paths_in_the_selected_locale() {
     assert!(!unsafe { locale_abi::setlocale(libc::LC_ALL, c"C".as_ptr()) }.is_null());
     if !unsafe { host_setlocale(libc::LC_CTYPE, c"ja_JP.SJIS".as_ptr()) }.is_null() {
         assert!(
-            !unsafe { locale_abi::setlocale(libc::LC_CTYPE, c"ja_JP.SJIS".as_ptr()) }
-                .is_null()
+            !unsafe { locale_abi::setlocale(libc::LC_CTYPE, c"ja_JP.SJIS".as_ptr()) }.is_null()
         );
         let pattern = CString::new(sjis_dir.join("*.txt").as_os_str().as_bytes()).unwrap();
         let fixture_expected = (
@@ -205,7 +218,10 @@ fn glob_matches_and_orders_paths_in_the_selected_locale() {
                     "oracle {name:?} ja_JP.SJIS {pattern:?} {flags:#x}"
                 );
                 let actual = expand(candidate, free, &pattern, flags);
-                assert_eq!(actual, expected, "{name:?} ja_JP.SJIS {pattern:?} {flags:#x}");
+                assert_eq!(
+                    actual, expected,
+                    "{name:?} ja_JP.SJIS {pattern:?} {flags:#x}"
+                );
             }
         }
     } else {

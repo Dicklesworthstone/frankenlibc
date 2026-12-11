@@ -3612,7 +3612,9 @@ fn module_addrinfo_lookup(
         // The hostent name is the callback input. If canonicalization is
         // absent or unsuccessful, the public wrapper uses the original query.
         canonical_name: if flags & libc::AI_CANONNAME != 0 {
-            entry.canonical_name.or_else(|| crate::nss_module::getcanonname(service, &entry.name))
+            entry
+                .canonical_name
+                .or_else(|| crate::nss_module::getcanonname(service, &entry.name))
         } else {
             None
         },
@@ -8069,7 +8071,7 @@ const MODERN_RDATA_DIALECT: ResolverRdataDialect = ResolverRdataDialect {
 fn resolver_rdata_dialect() -> ResolverRdataDialect {
     #[cfg(feature = "standalone")]
     {
-        return LEGACY_RDATA_DIALECT;
+        LEGACY_RDATA_DIALECT
     }
     #[cfg(not(feature = "standalone"))]
     {
@@ -9634,7 +9636,7 @@ pub static _res_opcodes: [ConstCStrPtr; 16] = [
 pub unsafe extern "C" fn __p_option(option: libc::c_ulong) -> *const c_char {
     // RES_* option flags (from <resolv.h>). glibc returns the symbol
     // name for known single-bit flags or "?0xVAL?" for unknown.
-    match option as u64 {
+    match option {
         0x0001 => c"init".as_ptr(),
         0x0002 => c"debug".as_ptr(),
         0x0008 => c"use-vc".as_ptr(),
@@ -9753,7 +9755,7 @@ pub unsafe extern "C" fn __p_secstodate(secs: libc::c_ulong) -> *const c_char {
     // glibc renders the SOA SERIAL / RRSIG signature time as
     // YYYYMMDDHHMMSS in UTC and rejects values > 0x7fff_ffff with
     // EOVERFLOW and "<overflow>".
-    if (secs as u64) > 0x7fff_ffff {
+    if secs > 0x7fff_ffff {
         unsafe { set_abi_errno(libc::EOVERFLOW) };
         return c"<overflow>".as_ptr();
     }

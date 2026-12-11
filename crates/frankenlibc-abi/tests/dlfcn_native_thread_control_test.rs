@@ -138,8 +138,16 @@ fn bindings() -> Vec<(&'static str, &'static str, Option<&'static str>, *const (
         row!(pthread_mutexattr_setprotocol, "GLIBC_2.4", true),
         row!(internal::pthread_mutex_getprioceiling, "GLIBC_2.4", true),
         row!(internal::pthread_mutex_setprioceiling, "GLIBC_2.4", true),
-        row!(internal::pthread_mutexattr_getprioceiling, "GLIBC_2.4", true),
-        row!(internal::pthread_mutexattr_setprioceiling, "GLIBC_2.4", true),
+        row!(
+            internal::pthread_mutexattr_getprioceiling,
+            "GLIBC_2.4",
+            true
+        ),
+        row!(
+            internal::pthread_mutexattr_setprioceiling,
+            "GLIBC_2.4",
+            true
+        ),
         row!(pthread_mutexattr_getrobust, "GLIBC_2.12", true),
         row!(pthread_mutexattr_setrobust, "GLIBC_2.12", true),
         row!(pthread_mutex_clocklock, "GLIBC_2.30", true),

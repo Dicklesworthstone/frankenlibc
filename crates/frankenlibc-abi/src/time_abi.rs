@@ -3277,9 +3277,7 @@ unsafe fn parse_time_fields(
             // and a REJECTED combination (e.g. `%EH`, `%Oa`) is a match failure,
             // mirroring glibc strptime exactly.
             let spec = if first == b'E' || first == b'O' {
-                let Some(&base) = fmt.get(fi) else {
-                    return None;
-                };
+                let &base = fmt.get(fi)?;
                 fi += 1;
                 const STRPTIME_E_OK: &[u8] = b"YCxXc";
                 const STRPTIME_O_OK: &[u8] = b"ymdeHIMSUWVwbBh";

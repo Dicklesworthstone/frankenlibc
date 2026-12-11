@@ -2139,9 +2139,7 @@ pub fn retire_owned_tls_cache_for_current_thread() {}
 pub(crate) fn note_fork_child() {}
 
 #[cfg(all(test, feature = "owned-tls-cache"))]
-pub(crate) struct TestOwnedProviderScope(
-    #[allow(dead_code)] tests::owned_provider::ProviderScope,
-);
+pub(crate) struct TestOwnedProviderScope(#[allow(dead_code)] tests::owned_provider::ProviderScope);
 
 #[cfg(all(test, not(feature = "owned-tls-cache")))]
 pub(crate) struct TestOwnedProviderScope;

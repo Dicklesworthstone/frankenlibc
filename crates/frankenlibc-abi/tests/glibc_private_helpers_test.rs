@@ -369,8 +369,7 @@ mod nss_line_protocol {
 
     use frankenlibc_abi::{errno_abi, stdio_abi, unistd_abi};
 
-    type ReadLine =
-        unsafe extern "C-unwind" fn(*mut c_void, *mut c_char, usize, *mut i64) -> c_int;
+    type ReadLine = unsafe extern "C-unwind" fn(*mut c_void, *mut c_char, usize, *mut i64) -> c_int;
     type ParseLine = unsafe extern "C-unwind" fn(*mut c_void, i64, c_int) -> c_int;
     type MemOpen = unsafe extern "C" fn(*mut c_void, usize, *const c_char) -> *mut c_void;
     type FdOpen = unsafe extern "C" fn(c_int, *const c_char) -> *mut c_void;
@@ -404,14 +403,10 @@ mod nss_line_protocol {
     }
 
     unsafe fn host_symbol<F: Copy>(name: &CStr, private: bool, native: *const ()) -> F {
-        assert_eq!(
-            std::mem::size_of::<F>(),
-            std::mem::size_of::<*mut c_void>()
-        );
+        assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<*mut c_void>());
         // SAFETY: libc is already loaded; names are NUL-terminated constants.
-        let library = unsafe {
-            libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD)
-        };
+        let library =
+            unsafe { libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD) };
         assert!(!library.is_null(), "GNU libc oracle must be available");
         let address = if private {
             unsafe { libc::dlvsym(library, name.as_ptr(), c"GLIBC_PRIVATE".as_ptr()) }
@@ -510,11 +505,7 @@ mod nss_line_protocol {
             let mut storage = input.to_vec();
             // SAFETY: writable backing storage stays alive in this fixture.
             let pointer = unsafe {
-                (api.file.open)(
-                    storage.as_mut_ptr().cast(),
-                    storage.len(),
-                    mode.as_ptr(),
-                )
+                (api.file.open)(storage.as_mut_ptr().cast(), storage.len(), mode.as_ptr())
             };
             assert!(!pointer.is_null(), "{}: fmemopen", api.name);
             // The private NSS protocol uses unlocked stdio operations.
@@ -527,14 +518,15 @@ mod nss_line_protocol {
         }
 
         fn pipe(api: Api, input: &[u8]) -> Self {
-            assert!(input.len() < 4096, "write must fit before starting the reader");
+            assert!(
+                input.len() < 4096,
+                "write must fit before starting the reader"
+            );
             let mut descriptors = [-1; 2];
             // SAFETY: the array has space for both descriptors.
             assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
             assert_eq!(
-                unsafe {
-                    libc::write(descriptors[1], input.as_ptr().cast(), input.len())
-                },
+                unsafe { libc::write(descriptors[1], input.as_ptr().cast(), input.len()) },
                 input.len() as isize
             );
             assert_eq!(unsafe { libc::close(descriptors[1]) }, 0);
@@ -633,11 +625,7 @@ mod nss_line_protocol {
         record: Vec<u8>,
     }
 
-    fn memory_transcript(
-        api: Api,
-        input: &[u8],
-        capacities: &[usize],
-    ) -> Vec<Observation> {
+    fn memory_transcript(api: Api, input: &[u8], capacities: &[usize]) -> Vec<Observation> {
         let mut stream = Stream::memory(api, input, c"r");
         capacities.iter().map(|size| stream.read(*size)).collect()
     }
@@ -740,7 +728,11 @@ mod nss_line_protocol {
         let [native, host, foreign] = implementations();
         let transcript = |api: Api, offset, parsed| {
             let mut stream = Stream::memory(api, b"first\nsecond\n", c"r");
-            vec![stream.read(64), stream.parse(offset, parsed), stream.read(64)]
+            vec![
+                stream.read(64),
+                stream.parse(offset, parsed),
+                stream.read(64),
+            ]
         };
         for (offset, parsed) in [(0, 1), (0, 0), (0, -1), (-1, -1), (3, -1)] {
             let expected = transcript(host, offset, parsed);
@@ -813,7 +805,12 @@ mod nss_line_protocol {
         assert_eq!(expected[1].result, libc::ESPIPE);
         assert!(expected[1].error);
         for candidate in [native, foreign] {
-            assert_eq!(failed_seek(candidate), expected, "{}: failed seek", candidate.name);
+            assert_eq!(
+                failed_seek(candidate),
+                expected,
+                "{}: failed seek",
+                candidate.name
+            );
         }
 
         let write_only = |api: Api| {

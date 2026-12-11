@@ -3613,8 +3613,5 @@ fn swscanf_bit_widths_follow_wide_input_and_numbered_destinations() {
     assert_eq!(expected.0, 2);
     assert_eq!(expected.1[0], 4567890123);
     assert_eq!(expected.3[0], 15);
-    assert_eq!(
-        run(fl::swscanf, "%*lc%2$3w016d %1$wf32u%3$w8n"),
-        expected
-    );
+    assert_eq!(run(fl::swscanf, "%*lc%2$3w016d %1$wf32u%3$w8n"), expected);
 }

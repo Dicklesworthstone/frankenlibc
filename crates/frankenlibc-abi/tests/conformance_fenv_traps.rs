@@ -249,13 +249,23 @@ fn synchronous_exception_delivery() {
     for (op, bits, traps) in [
         (
             "raise",
-            &[FE_INVALID, FE_DIVBYZERO, FE_OVERFLOW, FE_UNDERFLOW, FE_INEXACT][..],
+            &[
+                FE_INVALID,
+                FE_DIVBYZERO,
+                FE_OVERFLOW,
+                FE_UNDERFLOW,
+                FE_INEXACT,
+            ][..],
             true,
         ),
         ("restore", &[FE_DIVBYZERO][..], true),
         ("preset-raise", &[FE_OVERFLOW][..], true),
         ("preset-update", &[FE_INVALID][..], true),
-        ("convert", &[FE_OVERFLOW, FE_UNDERFLOW, FE_INEXACT][..], true),
+        (
+            "convert",
+            &[FE_OVERFLOW, FE_UNDERFLOW, FE_INEXACT][..],
+            true,
+        ),
         ("exact", &[FE_INEXACT][..], false),
         ("set", &[FE_OVERFLOW][..], false),
         ("copy", &[FE_INEXACT][..], false),

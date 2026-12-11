@@ -18,7 +18,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ABI_SRC="${ROOT}/crates/frankenlibc-abi/src"
+ABI_SRC="${FRANKENLIBC_REPLACEMENT_GUARD_ABI_SRC:-${ROOT}/crates/frankenlibc-abi/src}"
 PROFILE_DEF="${ROOT}/tests/conformance/replacement_profile.json"
 SUPPORT_MATRIX="${ROOT}/support_matrix.json"
 MODE="${1:-interpose}"
@@ -97,6 +97,9 @@ for row in support_rows:
 
 call_through_re = re.compile(r'libc::([a-z_][a-z0-9_]*)\s*\(')
 host_pthread_re = re.compile(r'host_pthread_([a-z_][a-z0-9_]*)\s*\(')
+host_resolve_raw_re = re.compile(
+    r'(?:host_resolve::)?resolve_host_symbol_(?:raw|cached)\s*\(([^)]*)\)'
+)
 function_re = re.compile(r'\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(')
 
 exception_lookup = defaultdict(lambda: defaultdict(set))
@@ -140,13 +143,39 @@ for fname in sorted(os.listdir(abi_src)):
     pending_fn = None
     current_fn = None
     current_fn_base_depth = 0
+    in_cfg_attr = False
+    cfg_attr_buf = []
+    pending_non_standalone_cfg = False
+    non_standalone_depths = []
     for lineno, line in enumerate(lines, 1):
         stripped = line.strip()
         if not stripped.startswith('//'):
+            if not in_cfg_attr and stripped.startswith('#[cfg('):
+                in_cfg_attr = True
+                cfg_attr_buf = [stripped]
+            elif in_cfg_attr:
+                cfg_attr_buf.append(stripped)
+            if in_cfg_attr and stripped.endswith(']'):
+                full_cfg = ' '.join(cfg_attr_buf)
+                if (
+                    'not(feature = ' + chr(34) + 'standalone' + chr(34) + ')' in full_cfg
+                    or 'feature = ' + chr(34) + 'conformance-testing' + chr(34) in full_cfg
+                    or full_cfg == '#[cfg(test)]'
+                ):
+                    pending_non_standalone_cfg = True
+                in_cfg_attr = False
+                cfg_attr_buf = []
             fn_match = function_re.search(line)
             if fn_match:
                 pending_fn = fn_match.group(1)
         new_brace_depth = brace_depth if stripped.startswith('//') else brace_depth + count_braces(line)
+        if not stripped.startswith('//') and pending_non_standalone_cfg:
+            if '{' in line:
+                non_standalone_depths.append(brace_depth)
+                pending_non_standalone_cfg = False
+            elif stripped.endswith(';') and not stripped.startswith('#['):
+                pending_non_standalone_cfg = False
+        in_non_standalone_cfg = bool(non_standalone_depths) or pending_non_standalone_cfg
         if current_fn is None and pending_fn is not None and new_brace_depth > brace_depth:
             current_fn = pending_fn
             current_fn_base_depth = brace_depth
@@ -170,6 +199,8 @@ for fname in sorted(os.listdir(abi_src)):
             if current_fn is not None and new_brace_depth <= current_fn_base_depth:
                 current_fn = None
             brace_depth = new_brace_depth
+            while non_standalone_depths and brace_depth <= non_standalone_depths[-1]:
+                non_standalone_depths.pop()
             continue
         for m in host_pthread_re.finditer(line):
             wrapped = m.group(1)
@@ -181,9 +212,22 @@ for fname in sorted(os.listdir(abi_src)):
                 'source': 'host_pthread',
                 'context': stripped[:120],
             })
+        if mode == 'replacement' and not in_non_standalone_cfg and 'fn resolve_host_symbol_' not in stripped:
+            for m in host_resolve_raw_re.finditer(line):
+                arg_text = m.group(1)
+                sym_match = re.search(r'\"([A-Za-z0-9_]+)\"', arg_text)
+                sym_name = sym_match.group(1) if sym_match else 'resolve_host_symbol_raw'
+                module_calls.append({
+                    'line': lineno,
+                    'function': sym_name,
+                    'source': 'host_resolve_raw',
+                    'context': stripped[:120],
+                })
         if current_fn is not None and new_brace_depth <= current_fn_base_depth:
             current_fn = None
         brace_depth = new_brace_depth
+        while non_standalone_depths and brace_depth <= non_standalone_depths[-1]:
+            non_standalone_depths.pop()
 
     if module_calls:
         module_counts[module] = len(module_calls)

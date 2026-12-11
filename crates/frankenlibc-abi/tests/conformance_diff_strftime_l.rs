@@ -453,7 +453,9 @@ fn named_months_and_alternative_numbers_match_glibc() {
         if host.is_null() {
             continue;
         }
-        let fl = unsafe { locale_abi::newlocale(libc::LC_TIME_MASK, name.as_ptr(), std::ptr::null_mut()) };
+        let fl = unsafe {
+            locale_abi::newlocale(libc::LC_TIME_MASK, name.as_ptr(), std::ptr::null_mut())
+        };
         assert!(!fl.is_null(), "candidate {name:?}");
         for fmt in [
             c"%B|%OB|%b|%Ob|%Oh",
@@ -463,12 +465,26 @@ fn named_months_and_alternative_numbers_match_glibc() {
             c"[%12Od][%012Om][%-Oe]",
         ] {
             let mut reference = [0u8; 256];
-            let end = unsafe { format(reference.as_mut_ptr().cast(), reference.len(), fmt.as_ptr(), &tm, host) };
+            let end = unsafe {
+                format(
+                    reference.as_mut_ptr().cast(),
+                    reference.len(),
+                    fmt.as_ptr(),
+                    &tm,
+                    host,
+                )
+            };
             assert!(end > 0, "{fmt:?}, {name:?}");
             for size in [end, end + 1, reference.len()] {
                 let mut result = [0xa5u8; 256];
-                let n = unsafe { fl_strftime_l(result.as_mut_ptr().cast(), size, fmt.as_ptr(), &tm, fl) };
-                assert_eq!(n, if size > end { end } else { 0 }, "{fmt:?}, {name:?}, cap {size}");
+                let n = unsafe {
+                    fl_strftime_l(result.as_mut_ptr().cast(), size, fmt.as_ptr(), &tm, fl)
+                };
+                assert_eq!(
+                    n,
+                    if size > end { end } else { 0 },
+                    "{fmt:?}, {name:?}, cap {size}"
+                );
                 if n > 0 {
                     assert_eq!(&result[..=n], &reference[..=end], "{fmt:?}, {name:?}");
                 }

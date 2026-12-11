@@ -5712,7 +5712,8 @@ mod tests {
 
     #[test]
     fn backref_iterative_capture_priority_matches_gnu() {
-        let cases: &[(&[u8], &[u8], &[(i32, i32)])] = &[
+        type CaptureCase<'a> = (&'a [u8], &'a [u8], &'a [(i32, i32)]);
+        let cases: &[CaptureCase<'_>] = &[
             (br"^\(a*\)\1\(a*\)$", b"aaa", &[(0, 3), (0, 1), (2, 3)]),
             (br"^\(a\|aa\)*\1$", b"aaaa", &[(0, 4), (2, 3)]),
             (br"\(a*\)*a*\1", b"a", &[(0, 1), (0, 0)]),

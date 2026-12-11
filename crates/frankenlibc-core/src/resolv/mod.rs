@@ -364,7 +364,6 @@ pub fn first_reverse_hosts_entry<'a>(content: &'a [u8], addr: &[u8]) -> Option<H
     None
 }
 
-
 /// Reverse lookup: find hostnames for an IP address in /etc/hosts content.
 pub fn reverse_lookup_hosts(content: &[u8], addr: &[u8]) -> Vec<Vec<u8>> {
     let mut results = Vec::new();

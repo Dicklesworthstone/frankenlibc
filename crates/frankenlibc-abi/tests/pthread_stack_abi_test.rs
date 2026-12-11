@@ -191,7 +191,10 @@ unsafe extern "C" fn probe_stack(arg: *mut c_void) -> *mut c_void {
 fn wait_for_kernel_exit(tid: i32) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while syscall::sys_tgkill(syscall::sys_getpid(), tid, 0).is_ok() {
-        assert!(std::time::Instant::now() < deadline, "native worker did not exit");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "native worker did not exit"
+        );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }

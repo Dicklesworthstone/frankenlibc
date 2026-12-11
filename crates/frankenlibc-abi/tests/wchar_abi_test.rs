@@ -3416,7 +3416,10 @@ fn mbsnrtowcs_tracked_source_bounds_preserve_streaming_state() {
             assert_eq!(errno_value(), if nms == 2 { 0 } else { libc::EILSEQ });
             assert_eq!(source, start.add(2));
             assert_eq!(mbsinit(state.as_ptr().cast()), 0);
-            assert_eq!(output, [CANARY, b'A' as i32, CANARY, CANARY, CANARY, CANARY]);
+            assert_eq!(
+                output,
+                [CANARY, b'A' as i32, CANARY, CANARY, CANARY, CANARY]
+            );
 
             // Both an ordinary byte limit and a healed allocation boundary
             // retain the partial character. Sizing must not consume that state.
@@ -3488,7 +3491,12 @@ fn mbsnrtowcs_tracked_source_bounds_preserve_streaming_state() {
         // Zero input or output capacity must preserve an already-pending prefix.
         let mut state = [0u64; 1];
         assert_eq!(
-            mbrtowc(std::ptr::null_mut(), start.add(1), 1, state.as_mut_ptr().cast()),
+            mbrtowc(
+                std::ptr::null_mut(),
+                start.add(1),
+                1,
+                state.as_mut_ptr().cast()
+            ),
             usize::MAX - 1
         );
         let pending = state;
@@ -3531,7 +3539,10 @@ fn mbsnrtowcs_tracked_source_bounds_preserve_streaming_state() {
         assert_eq!(source, start.add(1));
         assert_ne!(mbsinit(state.as_ptr().cast()), 0);
         assert_eq!(errno_value(), 0);
-        assert_eq!(output, [CANARY, b'A' as i32, CANARY, CANARY, CANARY, CANARY]);
+        assert_eq!(
+            output,
+            [CANARY, b'A' as i32, CANARY, CANARY, CANARY, CANARY]
+        );
 
         if hardened {
             // Entirely ASCII input reaches the post-loop exhaustion check,
@@ -3663,6 +3674,9 @@ fn mbsnrtowcs_tracked_source_bounds_preserve_streaming_state() {
         assert_eq!(errno_value(), 0);
         assert_eq!(source, edge.cast::<c_char>().cast_const());
         assert_eq!(mbsinit(state.as_ptr().cast()), 0);
-        assert_eq!(output, [CANARY, b'A' as i32, CANARY, CANARY, CANARY, CANARY]);
+        assert_eq!(
+            output,
+            [CANARY, b'A' as i32, CANARY, CANARY, CANARY, CANARY]
+        );
     }
 }

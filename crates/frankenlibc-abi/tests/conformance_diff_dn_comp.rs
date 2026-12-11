@@ -248,7 +248,10 @@ fn dn_comp_escaped_binary_labels_and_suffix_reuse_match_gnu() {
         &[r"a\\b.example", r"x.a\\b.example", r"a\092b.example"],
         &[r"nul\000label.example", r"x.nul\000label.example"],
         &[r"tail\.", r"tail\046", r"x.tail\."],
-        &[r"\032\034\040\041\059\064\036.example", r"x.\032\034\040\041\059\064\036.example"],
+        &[
+            r"\032\034\040\041\059\064\036.example",
+            r"x.\032\034\040\041\059\064\036.example",
+        ],
     ];
     for names in fixed {
         assert_eq!(build(flu::dn_comp, names), build(gnu, names), "{names:?}");
@@ -330,7 +333,9 @@ fn dn_comp_rejects_invalid_names_without_publishing_dictionary_entries() {
                 );
             } else {
                 assert!(
-                    actual_dictionary[1..].iter().all(|pointer| pointer.is_null()),
+                    actual_dictionary[1..]
+                        .iter()
+                        .all(|pointer| pointer.is_null()),
                     "failed packing published a dictionary entry: {name:?}"
                 );
             }

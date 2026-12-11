@@ -1038,7 +1038,7 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
             clear_dlerror();
             return startup_handle;
         }
-        return match load_native_dso(name, flags) {
+        match load_native_dso(name, flags) {
             Ok(handle) => {
                 clear_dlerror();
                 handle
@@ -1047,7 +1047,7 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
                 set_dlerror(err.as_dlerror());
                 std::ptr::null_mut()
             }
-        };
+        }
     }
     #[cfg(not(feature = "standalone"))]
     {
@@ -2764,7 +2764,7 @@ fn standalone_mapped_phdr_object(
         headers
             .try_reserve_exact(usize::from(header.e_phnum))
             .ok()?;
-        for bytes in bytes.chunks_exact(Elf64ProgramHeader::SIZE) {
+        for bytes in bytes.as_chunks::<{ Elf64ProgramHeader::SIZE }>().0 {
             let Ok(header) = Elf64ProgramHeader::parse(bytes) else {
                 continue 'candidate;
             };
@@ -3163,8 +3163,10 @@ fn standalone_object_search_metadata(
 }
 
 #[cfg(feature = "standalone")]
-pub(crate) fn standalone_main_search_metadata() -> Option<(Option<Vec<u8>>, Option<Vec<u8>>, bool)>
-{
+pub(crate) type StandaloneSearchMetadata = (Option<Vec<u8>>, Option<Vec<u8>>, bool);
+
+#[cfg(feature = "standalone")]
+pub(crate) fn standalone_main_search_metadata() -> Option<StandaloneSearchMetadata> {
     if crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
         return None;
     }

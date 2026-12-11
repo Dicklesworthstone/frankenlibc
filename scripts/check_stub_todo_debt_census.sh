@@ -206,8 +206,8 @@ required_comment_stub_symbols = {
     "_nss_dns_getcanonname_r",
     "__nss_lookup",
     "__libc_unwind_link_get",
-    "__fp_query",
-    "__res_close",
+    "__libc_early_init",
+    "__libc_ifunc_impl_list",
 }
 missing_comment_stub_symbols = sorted(required_comment_stub_symbols - set(comment_stub_symbols))
 if missing_comment_stub_symbols:

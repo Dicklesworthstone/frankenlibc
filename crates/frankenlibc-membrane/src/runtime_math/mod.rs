@@ -1947,19 +1947,19 @@ impl RuntimeMathKernel {
     #[inline]
     fn invalidate_family_core_decisions(&self, family: ApiFamily) {
         let family_idx = family as usize;
-        for m in 0..RUNTIME_DECISION_TELEMETRY_MODE_COUNT {
-            if self.cached_core_decision[m][family_idx].load(Ordering::Relaxed) != 0 {
-                self.cached_core_decision[m][family_idx].store(0, Ordering::Relaxed);
+        for mode_slots in &self.cached_core_decision {
+            if mode_slots[family_idx].load(Ordering::Relaxed) != 0 {
+                mode_slots[family_idx].store(0, Ordering::Relaxed);
             }
         }
     }
 
     #[inline]
     fn invalidate_all_core_decisions(&self) {
-        for m in 0..RUNTIME_DECISION_TELEMETRY_MODE_COUNT {
-            for f in 0..ApiFamily::COUNT {
-                if self.cached_core_decision[m][f].load(Ordering::Relaxed) != 0 {
-                    self.cached_core_decision[m][f].store(0, Ordering::Relaxed);
+        for mode_slots in &self.cached_core_decision {
+            for slot in mode_slots {
+                if slot.load(Ordering::Relaxed) != 0 {
+                    slot.store(0, Ordering::Relaxed);
                 }
             }
         }
@@ -1967,77 +1967,46 @@ impl RuntimeMathKernel {
 
     fn aggregate_total_decisions(&self) -> u64 {
         let mut total = 0u64;
-        for m in 0..RUNTIME_DECISION_TELEMETRY_MODE_COUNT {
-            for f in 0..ApiFamily::COUNT {
-                for b in 0..(RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT
-                    * RUNTIME_DECISION_TELEMETRY_ACTION_COUNT)
-                {
-                    total = total
-                        .saturating_add(self.cached_decision_cube[m][f][b].load(Ordering::Relaxed));
+        for mode_cube in &self.cached_decision_cube {
+            for family_cube in mode_cube {
+                for counter in family_cube {
+                    total = total.saturating_add(counter.load(Ordering::Relaxed));
                 }
             }
         }
         total
     }
 
-    fn aggregate_decision_cube(
-        &self,
-    ) -> (
-        [u64; RUNTIME_DECISION_TELEMETRY_MODE_COUNT],
-        [u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT],
-        [[u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT]; RUNTIME_DECISION_TELEMETRY_MODE_COUNT],
-        [[u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT]; ApiFamily::COUNT],
-        [[u64; RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT]; RUNTIME_DECISION_TELEMETRY_MODE_COUNT],
-        [[u64; RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT]; ApiFamily::COUNT],
-    ) {
-        let mut mode_decision_counts = [0u64; RUNTIME_DECISION_TELEMETRY_MODE_COUNT];
-        let mut action_counts = [0u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT];
-        let mut mode_action_counts = [[0u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT];
-            RUNTIME_DECISION_TELEMETRY_MODE_COUNT];
-        let mut family_action_counts =
-            [[0u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT]; ApiFamily::COUNT];
-        let mut mode_profile_counts = [[0u64; RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT];
-            RUNTIME_DECISION_TELEMETRY_MODE_COUNT];
-        let mut family_profile_counts =
-            [[0u64; RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT]; ApiFamily::COUNT];
-
-        for m in 0..RUNTIME_DECISION_TELEMETRY_MODE_COUNT {
-            for f in 0..ApiFamily::COUNT {
+    fn aggregate_decision_cube(&self) -> DecisionCubeTotals {
+        let mut totals = DecisionCubeTotals::default();
+        for (m, mode_cube) in self.cached_decision_cube.iter().enumerate() {
+            for (f, family_cube) in mode_cube.iter().enumerate() {
                 for p in 0..RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT {
                     for a in 0..RUNTIME_DECISION_TELEMETRY_ACTION_COUNT {
-                        let count = self.cached_decision_cube[m][f]
-                            [p * RUNTIME_DECISION_TELEMETRY_ACTION_COUNT + a]
+                        let count = family_cube[p * RUNTIME_DECISION_TELEMETRY_ACTION_COUNT + a]
                             .load(Ordering::Relaxed);
                         if count != 0 {
-                            mode_decision_counts[m] += count;
-                            action_counts[a] += count;
-                            mode_action_counts[m][a] += count;
-                            family_action_counts[f][a] += count;
-                            mode_profile_counts[m][p] += count;
-                            family_profile_counts[f][p] += count;
+                            totals.mode_decision_counts[m] += count;
+                            totals.action_counts[a] += count;
+                            totals.mode_action_counts[m][a] += count;
+                            totals.family_action_counts[f][a] += count;
+                            totals.mode_profile_counts[m][p] += count;
+                            totals.family_profile_counts[f][p] += count;
                         }
                     }
                 }
             }
         }
-        (
-            mode_decision_counts,
-            action_counts,
-            mode_action_counts,
-            family_action_counts,
-            mode_profile_counts,
-            family_profile_counts,
-        )
+        totals
     }
 
     fn aggregate_policy_action_dist(&self) -> [u64; 4] {
         let mut dist = [0u64; 4];
-        for m in 0..RUNTIME_DECISION_TELEMETRY_MODE_COUNT {
-            for f in 0..ApiFamily::COUNT {
+        for mode_cube in &self.cached_decision_cube {
+            for family_cube in mode_cube {
                 for p in 0..RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT {
-                    for a in 0..RUNTIME_DECISION_TELEMETRY_ACTION_COUNT {
-                        dist[a] += self.cached_decision_cube[m][f]
-                            [p * RUNTIME_DECISION_TELEMETRY_ACTION_COUNT + a]
+                    for (a, slot) in dist.iter_mut().enumerate() {
+                        *slot += family_cube[p * RUNTIME_DECISION_TELEMETRY_ACTION_COUNT + a]
                             .load(Ordering::Relaxed);
                     }
                 }
@@ -6272,14 +6241,14 @@ impl RuntimeMathKernel {
             .last_telemetry_tls_cache_misses
             .swap(tls_cache_misses, Ordering::Relaxed);
 
-        let (
+        let DecisionCubeTotals {
             mode_decision_counts,
             action_counts,
             mode_action_counts,
             family_action_counts,
             mode_profile_counts,
             family_profile_counts,
-        ) = self.aggregate_decision_cube();
+        } = self.aggregate_decision_cube();
 
         let total_decisions: u64 = mode_decision_counts.iter().sum();
         RuntimeDecisionTelemetrySnapshot {
@@ -7255,6 +7224,18 @@ impl RuntimeMathKernel {
     pub fn family_conformal_risk_ppm(&self, family: ApiFamily) -> u32 {
         self.risk.upper_bound_ppm(family)
     }
+}
+
+#[derive(Default)]
+struct DecisionCubeTotals {
+    mode_decision_counts: [u64; RUNTIME_DECISION_TELEMETRY_MODE_COUNT],
+    action_counts: [u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT],
+    mode_action_counts:
+        [[u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT]; RUNTIME_DECISION_TELEMETRY_MODE_COUNT],
+    family_action_counts: [[u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT]; ApiFamily::COUNT],
+    mode_profile_counts:
+        [[u64; RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT]; RUNTIME_DECISION_TELEMETRY_MODE_COUNT],
+    family_profile_counts: [[u64; RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT]; ApiFamily::COUNT],
 }
 
 impl CoreCausalKernel {

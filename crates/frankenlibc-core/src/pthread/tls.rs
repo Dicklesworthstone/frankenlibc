@@ -597,11 +597,7 @@ fn table_register(tid: i32, values_ptr: *mut TlsEntry) -> bool {
     table_register_with_flags(tid, values_ptr, 0)
 }
 
-fn table_register_with_flags(
-    tid: i32,
-    values_ptr: *mut TlsEntry,
-    registration_flags: u32,
-) -> bool {
+fn table_register_with_flags(tid: i32, values_ptr: *mut TlsEntry, registration_flags: u32) -> bool {
     if tid <= 0 {
         return false;
     }
@@ -1348,7 +1344,8 @@ mod tp_tid_cache {
         slot.tp.store(tp, Ordering::Relaxed);
         slot.epoch.store(epoch, Ordering::Relaxed);
         slot.tid.store(tid, Ordering::Relaxed);
-        slot.values_ptr.store(values_ptr as usize, Ordering::Relaxed);
+        slot.values_ptr
+            .store(values_ptr as usize, Ordering::Relaxed);
         slot.seq.store(s.wrapping_add(2), Ordering::Release);
     }
 
@@ -2506,14 +2503,12 @@ mod tests {
             .div_ceil(REGION)
             .max(1)
             * REGION;
-        let values_size = core::mem::size_of::<[TlsEntry; TLS_KEY_SLOTS]>()
-            .div_ceil(REGION)
-            * REGION;
+        let values_size =
+            core::mem::size_of::<[TlsEntry; TLS_KEY_SLOTS]>().div_ceil(REGION) * REGION;
         let mapping_size = prefix + values_size;
-        let mapping = unsafe {
-            syscall::sys_mmap(core::ptr::null_mut(), mapping_size, 0, 0x22, -1, 0)
-        }
-        .unwrap();
+        let mapping =
+            unsafe { syscall::sys_mmap(core::ptr::null_mut(), mapping_size, 0, 0x22, -1, 0) }
+                .unwrap();
         let pointer = unsafe { mapping.add(prefix).cast::<TlsEntry>() };
         unsafe { syscall::sys_mprotect(pointer.cast::<u8>(), values_size, 3) }.unwrap();
 
@@ -4098,7 +4093,8 @@ mod tests {
                 TID_CACHE_EPOCH.fetch_add(1, AtomicOrdering::AcqRel);
             }
         }
-        let _restore = RestoreTidCacheDisabled(TID_CACHE_DISABLED.swap(false, AtomicOrdering::SeqCst));
+        let _restore =
+            RestoreTidCacheDisabled(TID_CACHE_DISABLED.swap(false, AtomicOrdering::SeqCst));
         let tid = current_tid();
         assert!(tid > 0);
 

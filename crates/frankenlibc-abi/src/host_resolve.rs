@@ -866,7 +866,7 @@ fn loaded_tables(
     #[cfg(feature = "standalone")]
     {
         let _ = (needle, cache);
-        return None;
+        None
     }
     #[cfg(not(feature = "standalone"))]
     {

@@ -424,7 +424,10 @@ fn wide_file_bridge_overflow_defers_characters_until_weof() {
         assert_eq!(glibc_internal_abi::__fpending(stream), 0);
         assert_eq!(raw_syscall::sys_lseek(fd, 0, libc::SEEK_CUR), Ok(2));
         let mut output = [0u8; 2];
-        assert_eq!(libc::pread(fd, output.as_mut_ptr().cast(), output.len(), 0), 2);
+        assert_eq!(
+            libc::pread(fd, output.as_mut_ptr().cast(), output.len(), 0),
+            2
+        );
         assert_eq!(&output, b"AB");
         assert_eq!(raw_syscall::sys_lseek(fd, 0, libc::SEEK_CUR), Ok(2));
         assert_eq!(stdio_abi::fclose(stream), 0);
@@ -467,7 +470,10 @@ fn wide_file_bridge_seekoff_distinguishes_tell_from_seek() {
         assert_eq!(glibc_internal_abi::__fpending(stream), 0);
         assert_eq!(raw_syscall::sys_lseek(fd, 0, libc::SEEK_CUR), Ok(1));
         let mut output = [0u8; 3];
-        assert_eq!(libc::pread(fd, output.as_mut_ptr().cast(), output.len(), 0), 3);
+        assert_eq!(
+            libc::pread(fd, output.as_mut_ptr().cast(), output.len(), 0),
+            3
+        );
         assert_eq!(&output, b"ABC");
         assert_eq!(raw_syscall::sys_lseek(fd, 0, libc::SEEK_CUR), Ok(1));
         assert_eq!(wchar_abi::fgetwc(stream), u32::from(b'B'));

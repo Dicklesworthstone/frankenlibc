@@ -8675,8 +8675,11 @@ unsafe fn scan_wide_buffer(
 ) -> Option<WideScanOutcome> {
     let locale = NumericLocale::current();
     let directives = super::stdio_abi::scanf_wide_directives(format, dialect, locale)?;
-    let mut session = WideScanSession::new(directives.as_slice(), locale.wide_radix)
-        .with_grouping(locale.separator, locale.wide_separator, locale.grouping);
+    let mut session = WideScanSession::new(directives.as_slice(), locale.wide_radix).with_grouping(
+        locale.separator,
+        locale.wide_separator,
+        locale.grouping,
+    );
     let mut writer = WideScanWriter::new(ap);
     let mut cursor = input;
     let mut supplied = None;
@@ -8735,8 +8738,11 @@ unsafe fn scan_wide_stream(
 ) -> Option<WideScanOutcome> {
     let locale = NumericLocale::current();
     let directives = super::stdio_abi::scanf_wide_directives(format, dialect, locale)?;
-    let mut session = WideScanSession::new(directives.as_slice(), locale.wide_radix)
-        .with_grouping(locale.separator, locale.wide_separator, locale.grouping);
+    let mut session = WideScanSession::new(directives.as_slice(), locale.wide_radix).with_grouping(
+        locale.separator,
+        locale.wide_separator,
+        locale.grouping,
+    );
     let mut writer = WideScanWriter::new(ap);
     let mut input = None;
     // Keep errno outside temporary allocation and pushback cleanup. Explicit

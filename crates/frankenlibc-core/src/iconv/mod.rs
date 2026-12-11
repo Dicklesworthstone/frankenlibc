@@ -3489,10 +3489,16 @@ impl IconvDescriptor {
     /// Start a fresh conversion segment with the same codecs and options.
     /// A caller that omits the output buffer discards the previous shift sequence.
     pub fn reset_without_output(&mut self) {
-        self.emit_bom = matches!(self.to, Encoding::Utf32 | Encoding::Utf16 | Encoding::Unicode);
+        self.emit_bom = matches!(
+            self.to,
+            Encoding::Utf32 | Encoding::Utf16 | Encoding::Unicode
+        );
         // glibc inspects a new segment's BOM but retains a previously selected
         // byte swap. A native-order BOM is consumed without clearing that swap.
-        self.from_bom_pending = matches!(self.from, Encoding::Utf32 | Encoding::Utf16 | Encoding::Unicode);
+        self.from_bom_pending = matches!(
+            self.from,
+            Encoding::Utf32 | Encoding::Utf16 | Encoding::Unicode
+        );
         self.utf7_active = false;
         self.utf7_bits = 0;
         self.utf7_nbits = 0;

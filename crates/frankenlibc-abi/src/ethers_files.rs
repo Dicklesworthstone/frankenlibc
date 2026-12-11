@@ -27,11 +27,13 @@ fn open_source(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+type EtherEntry = ([u8; 6], Vec<u8>);
+
 fn scan(
     mut reader: impl BufRead,
     key: Key<'_>,
     capacity: usize,
-) -> Result<Option<([u8; 6], Vec<u8>)>, c_int> {
+) -> Result<Option<EtherEntry>, c_int> {
     if capacity < 3 {
         return Err(libc::ERANGE);
     }

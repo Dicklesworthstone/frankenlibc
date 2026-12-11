@@ -254,14 +254,15 @@ impl Call {
         Reply::status(status)
     }
 
-    fn reserve(self, overrides: &Overrides) -> Result<Self, Reply> {
+    fn reserve(self, overrides: &Overrides) -> Option<Self> {
         let Some(capacity) = overrides
             .reserved()
             .and_then(|size| self.capacity.checked_sub(size))
         else {
-            return Err(self.fail(TRYAGAIN, libc::ERANGE));
+            let _ = self.fail(TRYAGAIN, libc::ERANGE);
+            return None;
         };
-        Ok(Self { capacity, ..self })
+        Some(Self { capacity, ..self })
     }
 }
 
@@ -630,9 +631,8 @@ impl Cursor {
         }
         loop {
             if let Some(remote) = &mut self.remote {
-                let nested = match call.reserve(&remote.overrides) {
-                    Ok(call) => call,
-                    Err(reply) => return reply,
+                let Some(nested) = call.reserve(&remote.overrides) else {
+                    return Reply::status(TRYAGAIN);
                 };
                 let (reply, all) = match &mut remote.import {
                     Import::All => (self.backend.next(nested), true),
@@ -790,9 +790,8 @@ fn lookup(database: Db, key: Key<'_>, call: Call) -> Reply {
                     }
                     Selector::All => key,
                 };
-                let nested = match call.reserve(&overrides) {
-                    Ok(call) => call,
-                    Err(reply) => return reply,
+                let Some(nested) = call.reserve(&overrides) else {
+                    return Reply::status(TRYAGAIN);
                 };
                 let reply = backend.by_key(selected_key, nested);
                 let Some(mut entry) = reply.entry else {

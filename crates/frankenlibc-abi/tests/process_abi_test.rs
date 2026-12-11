@@ -1777,7 +1777,10 @@ fn spawn_allocation_failures_preserve_objects_and_actions() {
             posix_spawn_file_actions_addchdir_np(warm.as_mut_ptr().cast(), c"/".as_ptr()),
             0
         );
-        assert_eq!(posix_spawn_file_actions_destroy(warm.as_mut_ptr().cast()), 0);
+        assert_eq!(
+            posix_spawn_file_actions_destroy(warm.as_mut_ptr().cast()),
+            0
+        );
     }
 
     for attributes in [false, true] {
@@ -1795,10 +1798,7 @@ fn spawn_allocation_failures_preserve_objects_and_actions() {
         unsafe {
             if attributes {
                 assert_eq!(posix_spawnattr_init(object.as_mut_ptr().cast()), 0);
-                assert_eq!(
-                    posix_spawnattr_setpgroup(object.as_mut_ptr().cast(), 73),
-                    0
-                );
+                assert_eq!(posix_spawnattr_setpgroup(object.as_mut_ptr().cast(), 73), 0);
                 let mut group = 0;
                 assert_eq!(
                     posix_spawnattr_getpgroup(object.as_ptr().cast(), &mut group),
@@ -1901,11 +1901,7 @@ fn spawn_allocation_failures_preserve_objects_and_actions() {
                     Action::TcSetPgrp => posix_spawn_file_actions_addtcsetpgrp_np(fa, 1),
                 }
             });
-            assert_eq!(
-                outcome,
-                (libc::ENOMEM, 1, 0),
-                "{action:?} stage={allowed}"
-            );
+            assert_eq!(outcome, (libc::ENOMEM, 1, 0), "{action:?} stage={allowed}");
             // A failed call must leave enough state to append again and to
             // execute the original redirection. Any accidentally committed
             // action above either breaks the pipe or fails child setup.
@@ -1940,8 +1936,7 @@ fn spawn_allocation_failures_preserve_objects_and_actions() {
             assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
             assert_eq!(status, 0, "{action:?} stage={allowed}");
             let mut output = [0_u8; 32];
-            let count =
-                unsafe { libc::read(pipe[0], output.as_mut_ptr().cast(), output.len()) };
+            let count = unsafe { libc::read(pipe[0], output.as_mut_ptr().cast(), output.len()) };
             assert_eq!(unsafe { libc::close(pipe[0]) }, 0);
             assert_eq!(count, 8, "{action:?} stage={allowed}");
             assert_eq!(&output[..8], b"retained");
