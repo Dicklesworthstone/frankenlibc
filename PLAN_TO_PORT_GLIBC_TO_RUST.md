@@ -89,9 +89,9 @@ with:
 - strict mode preserving ABI semantics by default,
 - hardened mode enabling deterministic repair under bounded risk/latency budgets.
 
-Implementation status (reconciled 2026-11-27 against the source-derived maintenance evidence in `support_matrix.json`; the earlier "3,705 Implemented / 100% native" status line in this spot was a stale 2026-05 snapshot and false as a present-tense claim):
-- **4,744 exported symbols classified**: 4,072 Implemented + 409 RawSyscall = 4,481 (94.5%) native coverage
-- **263 WrapsHostLibc, 0 GlibcCallThrough, 0 Stub** in support taxonomy
+Implementation status (reconciled 2026-12-11 against the source-derived maintenance evidence in `support_matrix.json`; the earlier "3,705 Implemented / 100% native" status line in this spot was a stale 2026-05 snapshot and false as a present-tense claim):
+- **4,744 exported symbols classified**: 4,071 Implemented + 409 RawSyscall = 4,480 (94.4%) native coverage
+- **264 WrapsHostLibc, 0 GlibcCallThrough, 0 Stub** in support taxonomy
 - **L1 (Hardened Interpose)** deployment level per `replacement_levels.json` (`bd-rc0923-epic-eeuy4f.47`, resolved; host glibc remains required for `WrapsHostLibc` rows until L2/L3 standalone closure)
 - Membrane live in `frankenlibc-membrane` for pointer validation
 - ~71 runtime-math control kernels implemented and wired

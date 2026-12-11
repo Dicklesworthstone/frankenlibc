@@ -5,7 +5,7 @@
   "description": "Unified stub/TODO debt census combining exported taxonomy status with critical non-exported source debt and deterministic risk ranking.",
   "source": {
     "support_matrix_path": "support_matrix.json",
-    "support_matrix_sha256": "bc8ce87f88250d795c7b3934bf670765e4a6bfc1a7cde0d6d5edb5bc04d26eb4",
+    "support_matrix_sha256": "19e4be6f657ea3cc5e5c59d04cd1eb7a5975ece8bb07c3bb42a3c9ba19b573ac",
     "replacement_profile_path": "tests/conformance/replacement_profile.json",
     "replacement_profile_sha256": "10d46050c38416bb416209f2999b891be0ff57f6d86034e3657adc7796884523",
     "scan_roots": [
@@ -24,16 +24,16 @@
   "exported_taxonomy_view": {
     "declared_summary": {
       "total": 4744,
-      "implemented": 4072,
+      "implemented": 4071,
       "raw_syscall": 409,
-      "wraps_host_libc": 263,
+      "wraps_host_libc": 264,
       "glibc_call_through": 0,
       "stub": 0
     },
     "derived_summary": {
-      "Implemented": 4072,
+      "Implemented": 4071,
       "RawSyscall": 409,
-      "WrapsHostLibc": 263,
+      "WrapsHostLibc": 264,
       "GlibcCallThrough": 0,
       "Stub": 0,
       "DefaultStub": 0
@@ -41,8 +41,8 @@
     "summary_delta": [
       {
         "status": "Implemented",
-        "declared": 4072,
-        "derived": 4072,
+        "declared": 4071,
+        "derived": 4071,
         "delta_derived_minus_declared": 0
       },
       {
@@ -53,8 +53,8 @@
       },
       {
         "status": "WrapsHostLibc",
-        "declared": 263,
-        "derived": 263,
+        "declared": 264,
+        "derived": 264,
         "delta_derived_minus_declared": 0
       },
       {
@@ -218,6 +218,13 @@
         "status": "WrapsHostLibc",
         "module": "glibc_internal_abi",
         "perf_class": "",
+        "priority": 0
+      },
+      {
+        "symbol": "__tls_get_addr",
+        "status": "WrapsHostLibc",
+        "module": "glibc_internal_abi",
+        "perf_class": "coldpath",
         "priority": 0
       },
       {
@@ -2150,6 +2157,14 @@
         "status": "WrapsHostLibc",
         "module": "glibc_internal_abi",
         "perf_class": "",
+        "priority": 0,
+        "interpose_allowlisted": true
+      },
+      {
+        "symbol": "__tls_get_addr",
+        "status": "WrapsHostLibc",
+        "module": "glibc_internal_abi",
+        "perf_class": "coldpath",
         "priority": 0,
         "interpose_allowlisted": true
       },
@@ -4181,7 +4196,7 @@
       }
     ],
     "summary": {
-      "replacement_blocker_count": 263,
+      "replacement_blocker_count": 264,
       "interpose_unapproved_callthrough_count": 10,
       "claim_alignment_ok": false
     }
@@ -6712,6 +6727,31 @@
       "rank": 64
     },
     {
+      "symbol": "__tls_get_addr",
+      "family": "other",
+      "debt_scope": "replacement_policy_gap",
+      "in_support_matrix": true,
+      "support_status": "WrapsHostLibc",
+      "support_module": "glibc_internal_abi",
+      "occurrences": 0,
+      "replacement_blocker": true,
+      "interpose_allowlisted": true,
+      "interpose_policy_violation": false,
+      "risk_score": 56,
+      "risk_tier": "low",
+      "rationale": [
+        "family=other",
+        "scope=replacement_policy_gap",
+        "support_status=WrapsHostLibc",
+        "occurrences=0",
+        "replacement_profile_blocker=true"
+      ],
+      "locations": [
+        "support_matrix::glibc_internal_abi::__tls_get_addr"
+      ],
+      "rank": 65
+    },
+    {
       "symbol": "_authenticate",
       "family": "other",
       "debt_scope": "replacement_policy_gap",
@@ -6734,7 +6774,7 @@
       "locations": [
         "support_matrix::rpc_abi::_authenticate"
       ],
-      "rank": 65
+      "rank": 66
     },
     {
       "symbol": "_dl_find_object",
@@ -6759,7 +6799,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::_dl_find_object"
       ],
-      "rank": 66
+      "rank": 67
     },
     {
       "symbol": "_pthread_cleanup_pop",
@@ -6784,7 +6824,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::_pthread_cleanup_pop"
       ],
-      "rank": 67
+      "rank": 68
     },
     {
       "symbol": "_pthread_cleanup_pop_restore",
@@ -6809,7 +6849,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::_pthread_cleanup_pop_restore"
       ],
-      "rank": 68
+      "rank": 69
     },
     {
       "symbol": "_pthread_cleanup_push",
@@ -6834,7 +6874,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::_pthread_cleanup_push"
       ],
-      "rank": 69
+      "rank": 70
     },
     {
       "symbol": "_pthread_cleanup_push_defer",
@@ -6859,7 +6899,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::_pthread_cleanup_push_defer"
       ],
-      "rank": 70
+      "rank": 71
     },
     {
       "symbol": "aligned_alloc",
@@ -6884,7 +6924,7 @@
       "locations": [
         "support_matrix::malloc_abi::aligned_alloc"
       ],
-      "rank": 71
+      "rank": 72
     },
     {
       "symbol": "asprintf",
@@ -6909,7 +6949,7 @@
       "locations": [
         "support_matrix::stdio_abi::asprintf"
       ],
-      "rank": 72
+      "rank": 73
     },
     {
       "symbol": "bdflush",
@@ -6934,7 +6974,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::bdflush"
       ],
-      "rank": 73
+      "rank": 74
     },
     {
       "symbol": "calloc",
@@ -6959,7 +6999,7 @@
       "locations": [
         "support_matrix::malloc_abi::calloc"
       ],
-      "rank": 74
+      "rank": 75
     },
     {
       "symbol": "callrpc",
@@ -6984,7 +7024,7 @@
       "locations": [
         "support_matrix::rpc_abi::callrpc"
       ],
-      "rank": 75
+      "rank": 76
     },
     {
       "symbol": "cfree",
@@ -7009,7 +7049,7 @@
       "locations": [
         "support_matrix::malloc_abi::cfree"
       ],
-      "rank": 76
+      "rank": 77
     },
     {
       "symbol": "chflags",
@@ -7034,7 +7074,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::chflags"
       ],
-      "rank": 77
+      "rank": 78
     },
     {
       "symbol": "clearerr",
@@ -7059,7 +7099,7 @@
       "locations": [
         "support_matrix::stdio_abi::clearerr"
       ],
-      "rank": 78
+      "rank": 79
     },
     {
       "symbol": "clearerr_unlocked",
@@ -7084,7 +7124,7 @@
       "locations": [
         "support_matrix::stdio_abi::clearerr_unlocked"
       ],
-      "rank": 79
+      "rank": 80
     },
     {
       "symbol": "create_module",
@@ -7109,7 +7149,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::create_module"
       ],
-      "rank": 80
+      "rank": 81
     },
     {
       "symbol": "crypt",
@@ -7134,7 +7174,7 @@
       "locations": [
         "support_matrix::unistd_abi::crypt"
       ],
-      "rank": 81
+      "rank": 82
     },
     {
       "symbol": "crypt_r",
@@ -7159,7 +7199,7 @@
       "locations": [
         "support_matrix::unistd_abi::crypt_r"
       ],
-      "rank": 82
+      "rank": 83
     },
     {
       "symbol": "crypt_ra",
@@ -7184,7 +7224,7 @@
       "locations": [
         "support_matrix::unistd_abi::crypt_ra"
       ],
-      "rank": 83
+      "rank": 84
     },
     {
       "symbol": "crypt_rn",
@@ -7209,7 +7249,7 @@
       "locations": [
         "support_matrix::unistd_abi::crypt_rn"
       ],
-      "rank": 84
+      "rank": 85
     },
     {
       "symbol": "daemon",
@@ -7234,7 +7274,7 @@
       "locations": [
         "support_matrix::unistd_abi::daemon"
       ],
-      "rank": 85
+      "rank": 86
     },
     {
       "symbol": "delete_module",
@@ -7259,7 +7299,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::delete_module"
       ],
-      "rank": 86
+      "rank": 87
     },
     {
       "symbol": "dl_iterate_phdr",
@@ -7284,7 +7324,7 @@
       "locations": [
         "support_matrix::dlfcn_abi::dl_iterate_phdr"
       ],
-      "rank": 87
+      "rank": 88
     },
     {
       "symbol": "dladdr",
@@ -7309,7 +7349,7 @@
       "locations": [
         "support_matrix::dlfcn_abi::dladdr"
       ],
-      "rank": 88
+      "rank": 89
     },
     {
       "symbol": "dladdr1",
@@ -7334,7 +7374,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::dladdr1"
       ],
-      "rank": 89
+      "rank": 90
     },
     {
       "symbol": "dlclose",
@@ -7359,7 +7399,7 @@
       "locations": [
         "support_matrix::dlfcn_abi::dlclose"
       ],
-      "rank": 90
+      "rank": 91
     },
     {
       "symbol": "dlmopen",
@@ -7384,7 +7424,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::dlmopen"
       ],
-      "rank": 91
+      "rank": 92
     },
     {
       "symbol": "dlopen",
@@ -7409,7 +7449,7 @@
       "locations": [
         "support_matrix::dlfcn_abi::dlopen"
       ],
-      "rank": 92
+      "rank": 93
     },
     {
       "symbol": "dlsym",
@@ -7434,7 +7474,7 @@
       "locations": [
         "support_matrix::dlfcn_abi::dlsym"
       ],
-      "rank": 93
+      "rank": 94
     },
     {
       "symbol": "dlvsym",
@@ -7459,7 +7499,7 @@
       "locations": [
         "support_matrix::dlfcn_abi::dlvsym"
       ],
-      "rank": 94
+      "rank": 95
     },
     {
       "symbol": "dprintf",
@@ -7484,7 +7524,7 @@
       "locations": [
         "support_matrix::stdio_abi::dprintf"
       ],
-      "rank": 95
+      "rank": 96
     },
     {
       "symbol": "fattach",
@@ -7509,7 +7549,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::fattach"
       ],
-      "rank": 96
+      "rank": 97
     },
     {
       "symbol": "fchflags",
@@ -7534,7 +7574,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::fchflags"
       ],
-      "rank": 97
+      "rank": 98
     },
     {
       "symbol": "fclose",
@@ -7559,7 +7599,7 @@
       "locations": [
         "support_matrix::stdio_abi::fclose"
       ],
-      "rank": 98
+      "rank": 99
     },
     {
       "symbol": "fcloseall",
@@ -7584,7 +7624,7 @@
       "locations": [
         "support_matrix::stdio_abi::fcloseall"
       ],
-      "rank": 99
+      "rank": 100
     },
     {
       "symbol": "fcrypt",
@@ -7609,7 +7649,7 @@
       "locations": [
         "support_matrix::unistd_abi::fcrypt"
       ],
-      "rank": 100
+      "rank": 101
     },
     {
       "symbol": "fdetach",
@@ -7634,7 +7674,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::fdetach"
       ],
-      "rank": 101
+      "rank": 102
     },
     {
       "symbol": "feof",
@@ -7659,7 +7699,7 @@
       "locations": [
         "support_matrix::stdio_abi::feof"
       ],
-      "rank": 102
+      "rank": 103
     },
     {
       "symbol": "feof_unlocked",
@@ -7684,7 +7724,7 @@
       "locations": [
         "support_matrix::stdio_abi::feof_unlocked"
       ],
-      "rank": 103
+      "rank": 104
     },
     {
       "symbol": "ferror",
@@ -7709,7 +7749,7 @@
       "locations": [
         "support_matrix::stdio_abi::ferror"
       ],
-      "rank": 104
+      "rank": 105
     },
     {
       "symbol": "ferror_unlocked",
@@ -7734,7 +7774,7 @@
       "locations": [
         "support_matrix::stdio_abi::ferror_unlocked"
       ],
-      "rank": 105
+      "rank": 106
     },
     {
       "symbol": "fflush",
@@ -7759,7 +7799,7 @@
       "locations": [
         "support_matrix::stdio_abi::fflush"
       ],
-      "rank": 106
+      "rank": 107
     },
     {
       "symbol": "fflush_unlocked",
@@ -7784,7 +7824,7 @@
       "locations": [
         "support_matrix::stdio_abi::fflush_unlocked"
       ],
-      "rank": 107
+      "rank": 108
     },
     {
       "symbol": "fgetc",
@@ -7809,7 +7849,7 @@
       "locations": [
         "support_matrix::stdio_abi::fgetc"
       ],
-      "rank": 108
+      "rank": 109
     },
     {
       "symbol": "fgetc_unlocked",
@@ -7834,7 +7874,7 @@
       "locations": [
         "support_matrix::stdio_abi::fgetc_unlocked"
       ],
-      "rank": 109
+      "rank": 110
     },
     {
       "symbol": "fgetln",
@@ -7859,7 +7899,7 @@
       "locations": [
         "support_matrix::stdio_abi::fgetln"
       ],
-      "rank": 110
+      "rank": 111
     },
     {
       "symbol": "fgetpos",
@@ -7884,7 +7924,7 @@
       "locations": [
         "support_matrix::stdio_abi::fgetpos"
       ],
-      "rank": 111
+      "rank": 112
     },
     {
       "symbol": "fgetpos64",
@@ -7909,7 +7949,7 @@
       "locations": [
         "support_matrix::stdio_abi::fgetpos64"
       ],
-      "rank": 112
+      "rank": 113
     },
     {
       "symbol": "fgets",
@@ -7934,7 +7974,7 @@
       "locations": [
         "support_matrix::stdio_abi::fgets"
       ],
-      "rank": 113
+      "rank": 114
     },
     {
       "symbol": "fgets_unlocked",
@@ -7959,7 +7999,7 @@
       "locations": [
         "support_matrix::stdio_abi::fgets_unlocked"
       ],
-      "rank": 114
+      "rank": 115
     },
     {
       "symbol": "fgetwc",
@@ -7984,7 +8024,7 @@
       "locations": [
         "support_matrix::wchar_abi::fgetwc"
       ],
-      "rank": 115
+      "rank": 116
     },
     {
       "symbol": "fgetwln",
@@ -8009,7 +8049,7 @@
       "locations": [
         "support_matrix::wchar_abi::fgetwln"
       ],
-      "rank": 116
+      "rank": 117
     },
     {
       "symbol": "fgetws",
@@ -8034,7 +8074,7 @@
       "locations": [
         "support_matrix::wchar_abi::fgetws"
       ],
-      "rank": 117
+      "rank": 118
     },
     {
       "symbol": "fileno",
@@ -8059,7 +8099,7 @@
       "locations": [
         "support_matrix::stdio_abi::fileno"
       ],
-      "rank": 118
+      "rank": 119
     },
     {
       "symbol": "fileno_unlocked",
@@ -8084,7 +8124,7 @@
       "locations": [
         "support_matrix::stdio_abi::fileno_unlocked"
       ],
-      "rank": 119
+      "rank": 120
     },
     {
       "symbol": "flockfile",
@@ -8109,7 +8149,7 @@
       "locations": [
         "support_matrix::stdio_abi::flockfile"
       ],
-      "rank": 120
+      "rank": 121
     },
     {
       "symbol": "fork",
@@ -8134,7 +8174,7 @@
       "locations": [
         "support_matrix::process_abi::fork"
       ],
-      "rank": 121
+      "rank": 122
     },
     {
       "symbol": "forkpty",
@@ -8159,7 +8199,7 @@
       "locations": [
         "support_matrix::unistd_abi::forkpty"
       ],
-      "rank": 122
+      "rank": 123
     },
     {
       "symbol": "fparseln",
@@ -8184,7 +8224,7 @@
       "locations": [
         "support_matrix::stdio_abi::fparseln"
       ],
-      "rank": 123
+      "rank": 124
     },
     {
       "symbol": "fprintf",
@@ -8209,7 +8249,7 @@
       "locations": [
         "support_matrix::stdio_abi::fprintf"
       ],
-      "rank": 124
+      "rank": 125
     },
     {
       "symbol": "fputc",
@@ -8234,7 +8274,7 @@
       "locations": [
         "support_matrix::stdio_abi::fputc"
       ],
-      "rank": 125
+      "rank": 126
     },
     {
       "symbol": "fputc_unlocked",
@@ -8259,7 +8299,7 @@
       "locations": [
         "support_matrix::stdio_abi::fputc_unlocked"
       ],
-      "rank": 126
+      "rank": 127
     },
     {
       "symbol": "fputs",
@@ -8284,7 +8324,7 @@
       "locations": [
         "support_matrix::stdio_abi::fputs"
       ],
-      "rank": 127
+      "rank": 128
     },
     {
       "symbol": "fputs_unlocked",
@@ -8309,7 +8349,7 @@
       "locations": [
         "support_matrix::stdio_abi::fputs_unlocked"
       ],
-      "rank": 128
+      "rank": 129
     },
     {
       "symbol": "fputwc",
@@ -8334,7 +8374,7 @@
       "locations": [
         "support_matrix::wchar_abi::fputwc"
       ],
-      "rank": 129
+      "rank": 130
     },
     {
       "symbol": "fputws",
@@ -8359,7 +8399,7 @@
       "locations": [
         "support_matrix::wchar_abi::fputws"
       ],
-      "rank": 130
+      "rank": 131
     },
     {
       "symbol": "fread",
@@ -8384,7 +8424,7 @@
       "locations": [
         "support_matrix::stdio_abi::fread"
       ],
-      "rank": 131
+      "rank": 132
     },
     {
       "symbol": "fread_unlocked",
@@ -8409,7 +8449,7 @@
       "locations": [
         "support_matrix::stdio_abi::fread_unlocked"
       ],
-      "rank": 132
+      "rank": 133
     },
     {
       "symbol": "free",
@@ -8434,7 +8474,7 @@
       "locations": [
         "support_matrix::malloc_abi::free"
       ],
-      "rank": 133
+      "rank": 134
     },
     {
       "symbol": "free_aligned_sized",
@@ -8459,7 +8499,7 @@
       "locations": [
         "support_matrix::malloc_abi::free_aligned_sized"
       ],
-      "rank": 134
+      "rank": 135
     },
     {
       "symbol": "free_sized",
@@ -8484,7 +8524,7 @@
       "locations": [
         "support_matrix::malloc_abi::free_sized"
       ],
-      "rank": 135
+      "rank": 136
     },
     {
       "symbol": "freezero",
@@ -8509,7 +8549,7 @@
       "locations": [
         "support_matrix::stdlib_abi::freezero"
       ],
-      "rank": 136
+      "rank": 137
     },
     {
       "symbol": "freopen",
@@ -8534,7 +8574,7 @@
       "locations": [
         "support_matrix::stdio_abi::freopen"
       ],
-      "rank": 137
+      "rank": 138
     },
     {
       "symbol": "freopen64",
@@ -8559,7 +8599,7 @@
       "locations": [
         "support_matrix::stdio_abi::freopen64"
       ],
-      "rank": 138
+      "rank": 139
     },
     {
       "symbol": "fscanf",
@@ -8584,7 +8624,7 @@
       "locations": [
         "support_matrix::stdio_abi::fscanf"
       ],
-      "rank": 139
+      "rank": 140
     },
     {
       "symbol": "fseek",
@@ -8609,7 +8649,7 @@
       "locations": [
         "support_matrix::stdio_abi::fseek"
       ],
-      "rank": 140
+      "rank": 141
     },
     {
       "symbol": "fseeko",
@@ -8634,7 +8674,7 @@
       "locations": [
         "support_matrix::stdio_abi::fseeko"
       ],
-      "rank": 141
+      "rank": 142
     },
     {
       "symbol": "fseeko64",
@@ -8659,7 +8699,7 @@
       "locations": [
         "support_matrix::stdio_abi::fseeko64"
       ],
-      "rank": 142
+      "rank": 143
     },
     {
       "symbol": "fsetpos",
@@ -8684,7 +8724,7 @@
       "locations": [
         "support_matrix::stdio_abi::fsetpos"
       ],
-      "rank": 143
+      "rank": 144
     },
     {
       "symbol": "fsetpos64",
@@ -8709,7 +8749,7 @@
       "locations": [
         "support_matrix::stdio_abi::fsetpos64"
       ],
-      "rank": 144
+      "rank": 145
     },
     {
       "symbol": "ftell",
@@ -8734,7 +8774,7 @@
       "locations": [
         "support_matrix::stdio_abi::ftell"
       ],
-      "rank": 145
+      "rank": 146
     },
     {
       "symbol": "ftello",
@@ -8759,7 +8799,7 @@
       "locations": [
         "support_matrix::stdio_abi::ftello"
       ],
-      "rank": 146
+      "rank": 147
     },
     {
       "symbol": "ftello64",
@@ -8784,7 +8824,7 @@
       "locations": [
         "support_matrix::stdio_abi::ftello64"
       ],
-      "rank": 147
+      "rank": 148
     },
     {
       "symbol": "ftrylockfile",
@@ -8809,7 +8849,7 @@
       "locations": [
         "support_matrix::stdio_abi::ftrylockfile"
       ],
-      "rank": 148
+      "rank": 149
     },
     {
       "symbol": "funlockfile",
@@ -8834,7 +8874,7 @@
       "locations": [
         "support_matrix::stdio_abi::funlockfile"
       ],
-      "rank": 149
+      "rank": 150
     },
     {
       "symbol": "fwide",
@@ -8859,7 +8899,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::fwide"
       ],
-      "rank": 150
+      "rank": 151
     },
     {
       "symbol": "fwprintf",
@@ -8884,7 +8924,7 @@
       "locations": [
         "support_matrix::wchar_abi::fwprintf"
       ],
-      "rank": 151
+      "rank": 152
     },
     {
       "symbol": "fwrite",
@@ -8909,7 +8949,7 @@
       "locations": [
         "support_matrix::stdio_abi::fwrite"
       ],
-      "rank": 152
+      "rank": 153
     },
     {
       "symbol": "fwrite_unlocked",
@@ -8934,7 +8974,7 @@
       "locations": [
         "support_matrix::stdio_abi::fwrite_unlocked"
       ],
-      "rank": 153
+      "rank": 154
     },
     {
       "symbol": "fwscanf",
@@ -8959,7 +8999,7 @@
       "locations": [
         "support_matrix::wchar_abi::fwscanf"
       ],
-      "rank": 154
+      "rank": 155
     },
     {
       "symbol": "get_kernel_syms",
@@ -8984,7 +9024,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::get_kernel_syms"
       ],
-      "rank": 155
+      "rank": 156
     },
     {
       "symbol": "getc",
@@ -9009,7 +9049,7 @@
       "locations": [
         "support_matrix::stdio_abi::getc"
       ],
-      "rank": 156
+      "rank": 157
     },
     {
       "symbol": "getc_unlocked",
@@ -9034,7 +9074,7 @@
       "locations": [
         "support_matrix::stdio_abi::getc_unlocked"
       ],
-      "rank": 157
+      "rank": 158
     },
     {
       "symbol": "getchar",
@@ -9059,7 +9099,7 @@
       "locations": [
         "support_matrix::stdio_abi::getchar"
       ],
-      "rank": 158
+      "rank": 159
     },
     {
       "symbol": "getchar_unlocked",
@@ -9084,7 +9124,7 @@
       "locations": [
         "support_matrix::stdio_abi::getchar_unlocked"
       ],
-      "rank": 159
+      "rank": 160
     },
     {
       "symbol": "getdelim",
@@ -9109,7 +9149,7 @@
       "locations": [
         "support_matrix::stdio_abi::getdelim"
       ],
-      "rank": 160
+      "rank": 161
     },
     {
       "symbol": "getline",
@@ -9134,7 +9174,7 @@
       "locations": [
         "support_matrix::stdio_abi::getline"
       ],
-      "rank": 161
+      "rank": 162
     },
     {
       "symbol": "getmsg",
@@ -9159,7 +9199,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::getmsg"
       ],
-      "rank": 162
+      "rank": 163
     },
     {
       "symbol": "getpmsg",
@@ -9184,7 +9224,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::getpmsg"
       ],
-      "rank": 163
+      "rank": 164
     },
     {
       "symbol": "getw",
@@ -9209,7 +9249,7 @@
       "locations": [
         "support_matrix::stdio_abi::getw"
       ],
-      "rank": 164
+      "rank": 165
     },
     {
       "symbol": "getwchar",
@@ -9234,7 +9274,7 @@
       "locations": [
         "support_matrix::wchar_abi::getwchar"
       ],
-      "rank": 165
+      "rank": 166
     },
     {
       "symbol": "gtty",
@@ -9259,7 +9299,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::gtty"
       ],
-      "rank": 166
+      "rank": 167
     },
     {
       "symbol": "init_module",
@@ -9284,7 +9324,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::init_module"
       ],
-      "rank": 167
+      "rank": 168
     },
     {
       "symbol": "ioperm",
@@ -9309,7 +9349,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::ioperm"
       ],
-      "rank": 168
+      "rank": 169
     },
     {
       "symbol": "iopl",
@@ -9334,7 +9374,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::iopl"
       ],
-      "rank": 169
+      "rank": 170
     },
     {
       "symbol": "klogctl",
@@ -9359,7 +9399,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::klogctl"
       ],
-      "rank": 170
+      "rank": 171
     },
     {
       "symbol": "lchmod",
@@ -9384,7 +9424,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::lchmod"
       ],
-      "rank": 171
+      "rank": 172
     },
     {
       "symbol": "malloc",
@@ -9409,7 +9449,7 @@
       "locations": [
         "support_matrix::malloc_abi::malloc"
       ],
-      "rank": 172
+      "rank": 173
     },
     {
       "symbol": "memalign",
@@ -9434,7 +9474,7 @@
       "locations": [
         "support_matrix::malloc_abi::memalign"
       ],
-      "rank": 173
+      "rank": 174
     },
     {
       "symbol": "modify_ldt",
@@ -9459,7 +9499,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::modify_ldt"
       ],
-      "rank": 174
+      "rank": 175
     },
     {
       "symbol": "nfsservctl",
@@ -9484,7 +9524,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::nfsservctl"
       ],
-      "rank": 175
+      "rank": 176
     },
     {
       "symbol": "pclose",
@@ -9509,7 +9549,7 @@
       "locations": [
         "support_matrix::stdio_abi::pclose"
       ],
-      "rank": 176
+      "rank": 177
     },
     {
       "symbol": "perror",
@@ -9534,7 +9574,7 @@
       "locations": [
         "support_matrix::stdio_abi::perror"
       ],
-      "rank": 177
+      "rank": 178
     },
     {
       "symbol": "pidfile_signal",
@@ -9559,7 +9599,7 @@
       "locations": [
         "support_matrix::stdlib_abi::pidfile_signal"
       ],
-      "rank": 178
+      "rank": 179
     },
     {
       "symbol": "popen",
@@ -9584,7 +9624,7 @@
       "locations": [
         "support_matrix::stdio_abi::popen"
       ],
-      "rank": 179
+      "rank": 180
     },
     {
       "symbol": "posix_close",
@@ -9609,7 +9649,7 @@
       "locations": [
         "support_matrix::unistd_abi::posix_close"
       ],
-      "rank": 180
+      "rank": 181
     },
     {
       "symbol": "posix_memalign",
@@ -9634,7 +9674,7 @@
       "locations": [
         "support_matrix::malloc_abi::posix_memalign"
       ],
-      "rank": 181
+      "rank": 182
     },
     {
       "symbol": "printf",
@@ -9659,7 +9699,7 @@
       "locations": [
         "support_matrix::stdio_abi::printf"
       ],
-      "rank": 182
+      "rank": 183
     },
     {
       "symbol": "putc",
@@ -9684,7 +9724,7 @@
       "locations": [
         "support_matrix::stdio_abi::putc"
       ],
-      "rank": 183
+      "rank": 184
     },
     {
       "symbol": "putc_unlocked",
@@ -9709,7 +9749,7 @@
       "locations": [
         "support_matrix::stdio_abi::putc_unlocked"
       ],
-      "rank": 184
+      "rank": 185
     },
     {
       "symbol": "putchar",
@@ -9734,7 +9774,7 @@
       "locations": [
         "support_matrix::stdio_abi::putchar"
       ],
-      "rank": 185
+      "rank": 186
     },
     {
       "symbol": "putchar_unlocked",
@@ -9759,7 +9799,7 @@
       "locations": [
         "support_matrix::stdio_abi::putchar_unlocked"
       ],
-      "rank": 186
+      "rank": 187
     },
     {
       "symbol": "putmsg",
@@ -9784,7 +9824,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::putmsg"
       ],
-      "rank": 187
+      "rank": 188
     },
     {
       "symbol": "putpmsg",
@@ -9809,7 +9849,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::putpmsg"
       ],
-      "rank": 188
+      "rank": 189
     },
     {
       "symbol": "puts",
@@ -9834,7 +9874,7 @@
       "locations": [
         "support_matrix::stdio_abi::puts"
       ],
-      "rank": 189
+      "rank": 190
     },
     {
       "symbol": "putw",
@@ -9859,7 +9899,7 @@
       "locations": [
         "support_matrix::stdio_abi::putw"
       ],
-      "rank": 190
+      "rank": 191
     },
     {
       "symbol": "putwchar",
@@ -9884,7 +9924,7 @@
       "locations": [
         "support_matrix::wchar_abi::putwchar"
       ],
-      "rank": 191
+      "rank": 192
     },
     {
       "symbol": "putwchar_unlocked",
@@ -9909,7 +9949,7 @@
       "locations": [
         "support_matrix::unistd_abi::putwchar_unlocked"
       ],
-      "rank": 192
+      "rank": 193
     },
     {
       "symbol": "pvalloc",
@@ -9934,7 +9974,7 @@
       "locations": [
         "support_matrix::malloc_abi::pvalloc"
       ],
-      "rank": 193
+      "rank": 194
     },
     {
       "symbol": "query_module",
@@ -9959,7 +9999,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::query_module"
       ],
-      "rank": 194
+      "rank": 195
     },
     {
       "symbol": "rcmd",
@@ -9984,7 +10024,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::rcmd"
       ],
-      "rank": 195
+      "rank": 196
     },
     {
       "symbol": "rcmd_af",
@@ -10009,7 +10049,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::rcmd_af"
       ],
-      "rank": 196
+      "rank": 197
     },
     {
       "symbol": "realloc",
@@ -10034,7 +10074,7 @@
       "locations": [
         "support_matrix::malloc_abi::realloc"
       ],
-      "rank": 197
+      "rank": 198
     },
     {
       "symbol": "reallocarr",
@@ -10059,7 +10099,7 @@
       "locations": [
         "support_matrix::stdlib_abi::reallocarr"
       ],
-      "rank": 198
+      "rank": 199
     },
     {
       "symbol": "recallocarray",
@@ -10084,7 +10124,7 @@
       "locations": [
         "support_matrix::stdlib_abi::recallocarray"
       ],
-      "rank": 199
+      "rank": 200
     },
     {
       "symbol": "res_nquerydomain",
@@ -10109,7 +10149,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::res_nquerydomain"
       ],
-      "rank": 200
+      "rank": 201
     },
     {
       "symbol": "res_nsend",
@@ -10134,7 +10174,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::res_nsend"
       ],
-      "rank": 201
+      "rank": 202
     },
     {
       "symbol": "res_querydomain",
@@ -10159,7 +10199,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::res_querydomain"
       ],
-      "rank": 202
+      "rank": 203
     },
     {
       "symbol": "res_send",
@@ -10184,7 +10224,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::res_send"
       ],
-      "rank": 203
+      "rank": 204
     },
     {
       "symbol": "revoke",
@@ -10209,7 +10249,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::revoke"
       ],
-      "rank": 204
+      "rank": 205
     },
     {
       "symbol": "rewind",
@@ -10234,7 +10274,7 @@
       "locations": [
         "support_matrix::stdio_abi::rewind"
       ],
-      "rank": 205
+      "rank": 206
     },
     {
       "symbol": "rexec",
@@ -10259,7 +10299,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::rexec"
       ],
-      "rank": 206
+      "rank": 207
     },
     {
       "symbol": "rexec_af",
@@ -10284,7 +10324,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::rexec_af"
       ],
-      "rank": 207
+      "rank": 208
     },
     {
       "symbol": "scanf",
@@ -10309,7 +10349,7 @@
       "locations": [
         "support_matrix::stdio_abi::scanf"
       ],
-      "rank": 208
+      "rank": 209
     },
     {
       "symbol": "setbuf",
@@ -10334,7 +10374,7 @@
       "locations": [
         "support_matrix::stdio_abi::setbuf"
       ],
-      "rank": 209
+      "rank": 210
     },
     {
       "symbol": "setbuffer",
@@ -10359,7 +10399,7 @@
       "locations": [
         "support_matrix::stdio_abi::setbuffer"
       ],
-      "rank": 210
+      "rank": 211
     },
     {
       "symbol": "sethostid",
@@ -10384,7 +10424,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::sethostid"
       ],
-      "rank": 211
+      "rank": 212
     },
     {
       "symbol": "setlinebuf",
@@ -10409,7 +10449,7 @@
       "locations": [
         "support_matrix::stdio_abi::setlinebuf"
       ],
-      "rank": 212
+      "rank": 213
     },
     {
       "symbol": "setlogin",
@@ -10434,7 +10474,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::setlogin"
       ],
-      "rank": 213
+      "rank": 214
     },
     {
       "symbol": "settimeofday",
@@ -10459,7 +10499,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::settimeofday"
       ],
-      "rank": 214
+      "rank": 215
     },
     {
       "symbol": "setvbuf",
@@ -10484,7 +10524,7 @@
       "locations": [
         "support_matrix::stdio_abi::setvbuf"
       ],
-      "rank": 215
+      "rank": 216
     },
     {
       "symbol": "snprintf",
@@ -10509,7 +10549,7 @@
       "locations": [
         "support_matrix::stdio_abi::snprintf"
       ],
-      "rank": 216
+      "rank": 217
     },
     {
       "symbol": "sprintf",
@@ -10534,7 +10574,7 @@
       "locations": [
         "support_matrix::stdio_abi::sprintf"
       ],
-      "rank": 217
+      "rank": 218
     },
     {
       "symbol": "sprofil",
@@ -10559,7 +10599,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::sprofil"
       ],
-      "rank": 218
+      "rank": 219
     },
     {
       "symbol": "sstk",
@@ -10584,7 +10624,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::sstk"
       ],
-      "rank": 219
+      "rank": 220
     },
     {
       "symbol": "stime",
@@ -10609,7 +10649,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::stime"
       ],
-      "rank": 220
+      "rank": 221
     },
     {
       "symbol": "strtof64x",
@@ -10634,7 +10674,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::strtof64x"
       ],
-      "rank": 221
+      "rank": 222
     },
     {
       "symbol": "strtof64x_l",
@@ -10659,7 +10699,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::strtof64x_l"
       ],
-      "rank": 222
+      "rank": 223
     },
     {
       "symbol": "stty",
@@ -10684,7 +10724,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::stty"
       ],
-      "rank": 223
+      "rank": 224
     },
     {
       "symbol": "sysctl",
@@ -10709,7 +10749,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::sysctl"
       ],
-      "rank": 224
+      "rank": 225
     },
     {
       "symbol": "ungetc",
@@ -10734,7 +10774,7 @@
       "locations": [
         "support_matrix::stdio_abi::ungetc"
       ],
-      "rank": 225
+      "rank": 226
     },
     {
       "symbol": "ungetwc",
@@ -10759,7 +10799,7 @@
       "locations": [
         "support_matrix::wchar_abi::ungetwc"
       ],
-      "rank": 226
+      "rank": 227
     },
     {
       "symbol": "uselib",
@@ -10784,7 +10824,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::uselib"
       ],
-      "rank": 227
+      "rank": 228
     },
     {
       "symbol": "ustat",
@@ -10809,7 +10849,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::ustat"
       ],
-      "rank": 228
+      "rank": 229
     },
     {
       "symbol": "valloc",
@@ -10834,7 +10874,7 @@
       "locations": [
         "support_matrix::malloc_abi::valloc"
       ],
-      "rank": 229
+      "rank": 230
     },
     {
       "symbol": "vasprintf",
@@ -10859,7 +10899,7 @@
       "locations": [
         "support_matrix::stdio_abi::vasprintf"
       ],
-      "rank": 230
+      "rank": 231
     },
     {
       "symbol": "vdprintf",
@@ -10884,7 +10924,7 @@
       "locations": [
         "support_matrix::stdio_abi::vdprintf"
       ],
-      "rank": 231
+      "rank": 232
     },
     {
       "symbol": "vfprintf",
@@ -10909,7 +10949,7 @@
       "locations": [
         "support_matrix::stdio_abi::vfprintf"
       ],
-      "rank": 232
+      "rank": 233
     },
     {
       "symbol": "vfscanf",
@@ -10934,7 +10974,7 @@
       "locations": [
         "support_matrix::stdio_abi::vfscanf"
       ],
-      "rank": 233
+      "rank": 234
     },
     {
       "symbol": "vfwprintf",
@@ -10959,7 +10999,7 @@
       "locations": [
         "support_matrix::wchar_abi::vfwprintf"
       ],
-      "rank": 234
+      "rank": 235
     },
     {
       "symbol": "vfwscanf",
@@ -10984,7 +11024,7 @@
       "locations": [
         "support_matrix::wchar_abi::vfwscanf"
       ],
-      "rank": 235
+      "rank": 236
     },
     {
       "symbol": "vhangup",
@@ -11009,7 +11049,7 @@
       "locations": [
         "support_matrix::glibc_internal_abi::vhangup"
       ],
-      "rank": 236
+      "rank": 237
     },
     {
       "symbol": "vprintf",
@@ -11034,7 +11074,7 @@
       "locations": [
         "support_matrix::stdio_abi::vprintf"
       ],
-      "rank": 237
+      "rank": 238
     },
     {
       "symbol": "vscanf",
@@ -11059,7 +11099,7 @@
       "locations": [
         "support_matrix::stdio_abi::vscanf"
       ],
-      "rank": 238
+      "rank": 239
     },
     {
       "symbol": "vsnprintf",
@@ -11084,7 +11124,7 @@
       "locations": [
         "support_matrix::stdio_abi::vsnprintf"
       ],
-      "rank": 239
+      "rank": 240
     },
     {
       "symbol": "vsprintf",
@@ -11109,7 +11149,7 @@
       "locations": [
         "support_matrix::stdio_abi::vsprintf"
       ],
-      "rank": 240
+      "rank": 241
     },
     {
       "symbol": "vwprintf",
@@ -11134,7 +11174,7 @@
       "locations": [
         "support_matrix::wchar_abi::vwprintf"
       ],
-      "rank": 241
+      "rank": 242
     },
     {
       "symbol": "vwscanf",
@@ -11159,7 +11199,7 @@
       "locations": [
         "support_matrix::wchar_abi::vwscanf"
       ],
-      "rank": 242
+      "rank": 243
     },
     {
       "symbol": "wprintf",
@@ -11184,7 +11224,7 @@
       "locations": [
         "support_matrix::wchar_abi::wprintf"
       ],
-      "rank": 243
+      "rank": 244
     },
     {
       "symbol": "wscanf",
@@ -11209,7 +11249,7 @@
       "locations": [
         "support_matrix::wchar_abi::wscanf"
       ],
-      "rank": 244
+      "rank": 245
     },
     {
       "symbol": "xcrypt",
@@ -11234,7 +11274,7 @@
       "locations": [
         "support_matrix::unistd_abi::xcrypt"
       ],
-      "rank": 245
+      "rank": 246
     },
     {
       "symbol": "xcrypt_r",
@@ -11259,7 +11299,7 @@
       "locations": [
         "support_matrix::unistd_abi::xcrypt_r"
       ],
-      "rank": 246
+      "rank": 247
     },
     {
       "symbol": "pthread_cancel",
@@ -11284,7 +11324,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_cancel"
       ],
-      "rank": 247
+      "rank": 248
     },
     {
       "symbol": "pthread_clockjoin_np",
@@ -11309,7 +11349,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_clockjoin_np"
       ],
-      "rank": 248
+      "rank": 249
     },
     {
       "symbol": "pthread_cond_clockwait",
@@ -11334,7 +11374,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_cond_clockwait"
       ],
-      "rank": 249
+      "rank": 250
     },
     {
       "symbol": "pthread_cond_timedwait",
@@ -11359,7 +11399,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_cond_timedwait"
       ],
-      "rank": 250
+      "rank": 251
     },
     {
       "symbol": "pthread_cond_wait",
@@ -11384,7 +11424,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_cond_wait"
       ],
-      "rank": 251
+      "rank": 252
     },
     {
       "symbol": "pthread_create",
@@ -11409,7 +11449,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_create"
       ],
-      "rank": 252
+      "rank": 253
     },
     {
       "symbol": "pthread_detach",
@@ -11434,7 +11474,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_detach"
       ],
-      "rank": 253
+      "rank": 254
     },
     {
       "symbol": "pthread_exit",
@@ -11459,7 +11499,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_exit"
       ],
-      "rank": 254
+      "rank": 255
     },
     {
       "symbol": "pthread_getattr_np",
@@ -11484,7 +11524,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_getattr_np"
       ],
-      "rank": 255
+      "rank": 256
     },
     {
       "symbol": "pthread_join",
@@ -11509,7 +11549,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_join"
       ],
-      "rank": 256
+      "rank": 257
     },
     {
       "symbol": "pthread_self",
@@ -11534,7 +11574,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_self"
       ],
-      "rank": 257
+      "rank": 258
     },
     {
       "symbol": "pthread_setcancelstate",
@@ -11559,7 +11599,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_setcancelstate"
       ],
-      "rank": 258
+      "rank": 259
     },
     {
       "symbol": "pthread_setcanceltype",
@@ -11584,7 +11624,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_setcanceltype"
       ],
-      "rank": 259
+      "rank": 260
     },
     {
       "symbol": "pthread_setspecific",
@@ -11609,7 +11649,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_setspecific"
       ],
-      "rank": 260
+      "rank": 261
     },
     {
       "symbol": "pthread_testcancel",
@@ -11634,7 +11674,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_testcancel"
       ],
-      "rank": 261
+      "rank": 262
     },
     {
       "symbol": "pthread_timedjoin_np",
@@ -11659,7 +11699,7 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_timedjoin_np"
       ],
-      "rank": 262
+      "rank": 263
     },
     {
       "symbol": "pthread_tryjoin_np",
@@ -11684,13 +11724,13 @@
       "locations": [
         "support_matrix::pthread_abi::pthread_tryjoin_np"
       ],
-      "rank": 263
+      "rank": 264
     }
   ],
   "reconciliation": {
     "exported_stub_count": 0,
-    "exported_non_implemented_count": 263,
-    "replacement_blocker_count": 263,
+    "exported_non_implemented_count": 264,
+    "replacement_blocker_count": 264,
     "interpose_unapproved_callthrough_count": 10,
     "critical_non_exported_todo_count": 0,
     "critical_exported_shadow_todo_count": 0,
@@ -11717,6 +11757,7 @@
       "__res_send",
       "__resolv_context_freeres",
       "__sysctl",
+      "__tls_get_addr",
       "_dl_find_object",
       "_pthread_cleanup_pop",
       "_pthread_cleanup_pop_restore",
@@ -12052,10 +12093,10 @@
     ]
   },
   "summary": {
-    "priority_item_count": 263,
+    "priority_item_count": 264,
     "top_priority_symbol": "getgrgid",
     "top_priority_risk_score": 74,
-    "replacement_blocker_count": 263,
+    "replacement_blocker_count": 264,
     "interpose_unapproved_callthrough_count": 10,
     "critical_non_exported_share_pct": 0.0,
     "nonzero_matrix_delta_count": 0,

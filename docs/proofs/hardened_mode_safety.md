@@ -1,7 +1,7 @@
 # Hardened Mode Safety Proof Note & Guarantee Boundary (`bd-34s.1` / `bd-reality-202609-lx578q.8`)
 
 ## Evidence Class & Proof-Binder Scope (`PO-02`)
-- **Formal status (`tests/conformance/proof_obligations_binder.v1.json`):** `PO-02` (`Hardened Safety Theorem`) and all 24 proof-binder obligations remain **`deferred`** under owner decision `bd-e4phe.1` (`reframe_as_tested_invariant_catalogs`, target mechanization bead `bd-e4phe.2`). No Lean, Coq, Kani, or SMT theorem artifact is committed; missing SMT solvers remain skipped/unproved rather than verified, and no finite unit/fixture/probe corpus constitutes a universal theorem across all symbols, inputs, or thread interleavings.
+- **Formal status (`tests/conformance/proof_obligations_binder.v1.json`):** `PO-02` (`Hardened Safety Theorem`) and 19 other proof-binder obligations (20 of 24 total; `PO-09`, `PO-22`, `PO-23`, `PO-24` are discharged via bounded/executable checks) remain **`deferred`** under owner decision `bd-e4phe.1` (`reframe_as_tested_invariant_catalogs`, target mechanization bead `bd-e4phe.2` / `bd-reality-202609-lx578q.40`). No Lean, Coq, Kani, or SMT theorem artifact for `PO-02` is committed; missing SMT solvers remain skipped/unproved rather than verified, and no finite unit/fixture/probe corpus constitutes a universal theorem across all symbols, inputs, or thread interleavings.
 - **Executable invariant scope in this artifact:** deterministic repair/deny behavior for the declared invalid-input classes in `tests/conformance/hardened_repair_deny_matrix.v1.json`, unit-model temporal/spatial/concurrency invariants in `crates/frankenlibc-membrane/src/ptr_validator.rs`, and contained `strict` vs `hardened` ABI boundary probes in `crates/frankenlibc-abi/tests/hardened_mode_safety_test.rs`.
 - **Matrix family coverage today:** `StringMemory`, `WideChar`, `Iconv`, `Poll`, `Locale`, `VirtualMemory`, `Startup`, `Socket`, `Signal`, `Resource`, and `Termios`.
 
@@ -75,4 +75,4 @@ For covered valid inputs on those routes, hardened mode remains behavior-compati
 
 ## Status
 This artifact documents the `bd-34s.1` deterministic repair/deny invariant catalog together with the `bd-reality-202609-lx578q.8` temporal, spatial, concurrency, and C-ABI provenance boundary matrix.
-It maintains binder traceability for `PO-02` while preserving `PO-02` (and all 24 binder obligations) as `deferred` under `bd-e4phe.1` / `bd-e4phe.2` until machine-checked formal proofs exist.
+It maintains binder traceability for `PO-02` while preserving `PO-02` (along with 19 other deferred binder obligations, 20/24 total) as `deferred` under `bd-e4phe.1` / `bd-e4phe.2` until machine-checked formal proofs exist.

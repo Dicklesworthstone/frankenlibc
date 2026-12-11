@@ -119,9 +119,10 @@ ALLOWED = [
     r"^frankenlibc_native_tlsdesc$",
     # Out-of-line core::arch intrinsics, called only from the kernels above.
     r"^core::core_arch::x86(_64)?::",
-    # Dependencies with their own CPUID dispatch: libm's fma, sha2 (cpufeatures).
+    # Dependencies with their own CPUID dispatch: libm's fma, sha2 & pure-Rust blake3 (cpufeatures).
     r"^libm::math::arch::x86::fma::",
     r"^sha2::sha(256|512)::x86_",
+    r"^blake3::(avx2|sse41)::",
     # pkey_get/pkey_set: RDPKRU/WRPKRU only after the arguments validate, the
     # order glibc uses; a valid-key call faults without OSPKE under glibc too
     # (unistd_abi.rs, `pkey_arg_is_valid`). Not a dispatch: the caller asked.

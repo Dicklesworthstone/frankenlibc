@@ -5251,13 +5251,13 @@ fn ensure_arena_sb_spill_word(desc_idx: usize, word_index: usize) -> Option<&'st
 fn arena_sb_promote_granules(
     desc: &SuperblockDescriptor,
     sb_base: usize,
-    required_mask: u32,
+    required_mask: u64,
 ) -> bool {
     let mut missing = desc.missing_granules(required_mask);
     if missing == 0 {
         return true;
     }
-    let mut promoted = 0u32;
+    let mut promoted = 0u64;
     while missing != 0 {
         let g = missing.trailing_zeros() as usize;
         missing &= missing - 1;
@@ -5279,7 +5279,7 @@ fn arena_sb_promote_granules(
             desc.mark_granules_writable(promoted);
             return false;
         }
-        promoted |= 1u32 << g;
+        promoted |= 1u64 << g;
     }
     desc.mark_granules_writable(promoted);
     true
@@ -5460,8 +5460,11 @@ fn arena_sb_refill_from_bump(
     let Some((sb_base, layout)) = desc.live_layout() else {
         return ArenaSbBumpRefill::Exhausted;
     };
+    let granule_slots = (SUPERBLOCK_GRANULE / layout.slot_size as usize).max(1) as u32;
     let chunk = if mag.is_some() {
-        SUPERBLOCK_BUMP_CHUNK.min(ARENA_SB_MAGAZINE_BATCH as u32 + 1)
+        SUPERBLOCK_BUMP_CHUNK
+            .min(ARENA_SB_MAGAZINE_BATCH as u32 + 1)
+            .min(granule_slots)
     } else {
         1
     };
@@ -5783,9 +5786,47 @@ unsafe fn arena_native_block_alloc(size: usize, align: usize) -> *mut u8 {
             ARENA_SUPERBLOCK_ALLOCS.fetch_add(1, Ordering::Relaxed);
             return ptr;
         }
+        // Tight RLIMIT_AS / RLIMIT_DATA fallback: reuse a slot from an
+        // already-mapped larger superblock class without issuing a new mmap.
+        // `arena_native_block_dealloc` resolves the owning class from the
+        // superblock descriptor address, so frees return to the exact class.
+        if let Some(ptr) = arena_sb_alloc_from_larger_active_class(class_index, size, eff_align) {
+            ARENA_SUPERBLOCK_ALLOCS.fetch_add(1, Ordering::Relaxed);
+            return ptr;
+        }
     }
     // Large (`> 32 KiB`), over-aligned (`> 4096`), or tight `RLIMIT_AS` fallback.
     unsafe { arena_large_mmap_alloc(size, eff_align) }
+}
+
+#[cold]
+fn arena_sb_alloc_from_larger_active_class(
+    min_class_index: usize,
+    size: usize,
+    eff_align: usize,
+) -> Option<*mut u8> {
+    let class_count = ARENA_SB_CLASS_ACTIVE.len();
+    for higher_idx in (min_class_index + 1)..class_count {
+        let active = ARENA_SB_CLASS_ACTIVE[higher_idx].load(Ordering::Acquire);
+        if active == 0 {
+            continue;
+        }
+        let desc_idx = (active - 1) as usize;
+        let Some((_sb_base, layout)) = ARENA_SB_DESCS[desc_idx].live_layout() else {
+            continue;
+        };
+        let slot_size = layout.slot_size as usize;
+        if slot_size < size || (slot_size & (eff_align - 1)) != 0 {
+            continue;
+        }
+        if let Some(ptr) = arena_sb_refill_from_spill(higher_idx, None) {
+            return Some(ptr);
+        }
+        if let ArenaSbBumpRefill::Allocated(ptr) = arena_sb_refill_from_bump(desc_idx, None) {
+            return Some(ptr);
+        }
+    }
+    None
 }
 
 #[cold]
@@ -5848,9 +5889,10 @@ unsafe fn arena_native_block_dealloc(ptr: *mut u8, size: usize, _align: usize) {
 
 #[cold]
 fn prewarm_arena_superblocks_for_rlimit() {
-    // Pre-commit one 64 KiB granule for small hardened classes (64B, 128B, 256B, 512B)
-    // so subsequent hardened `malloc`/`realloc` calls succeed after tight `RLIMIT_AS` clamps.
-    for size in [64usize, 128, 256, 512] {
+    // Pre-commit one 64 KiB granule for anchor hardened classes up to 4 KiB
+    // so subsequent hardened `malloc`/`realloc` and internal Rust allocations
+    // succeed after tight `RLIMIT_AS` clamps without issuing new `mmap`s.
+    for size in [64usize, 128, 256, 512, 2048, 4096] {
         let ptr = unsafe { arena_native_block_alloc(size, 32) };
         if !ptr.is_null() {
             unsafe { arena_native_block_dealloc(ptr, size, 32) };

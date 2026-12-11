@@ -173,7 +173,11 @@
         "passing user workload behavior proof",
         "fresh compatibility report"
       ],
-      "present_evidence": ["workload selection", "smoke-suite binding", "claim-block policy"],
+      "present_evidence": [
+        "workload selection",
+        "smoke-suite binding",
+        "claim-block policy"
+      ],
       "missing_evidence": [
         "current host baseline sample",
         "strict-mode timing sample",
@@ -311,7 +315,12 @@
   ],
   "waiver_policy": {
     "description": "Budget exceptions require explicit temporary waiver beads. Each waiver must specify affected symbols, justification, and expiry.",
-    "required_fields": ["bead_id", "symbols", "justification", "expires_at"],
+    "required_fields": [
+      "bead_id",
+      "symbols",
+      "justification",
+      "expires_at"
+    ],
     "max_waiver_duration_days": 90,
     "review_cadence": "Monthly review of all active waivers"
   },
@@ -319,8 +328,14 @@
     {
       "bead_id": "bd-242",
       "owner": "bd-b92jd.5",
-      "suite_ids": ["string", "malloc"],
-      "symbols": ["string::*", "malloc::*"],
+      "suite_ids": [
+        "string",
+        "malloc"
+      ],
+      "symbols": [
+        "string::*",
+        "malloc::*"
+      ],
       "justification": "Reviewed on 2026-06-02 during the gauntlet pass. ABI-level string and malloc benchmarks are present but still not wired to perf_gate.sh enforcement (see perf_regression_prevention.v1.json#bench_file_inventory: enforced_in_gate=false for both). Narrowed from symbols=[*] (bd-b92jd.2.3) to the two enforced=false suite_ids only; runtime_math, membrane, and errno suites remain enforced.",
       "expires_at": "2026-08-31",
       "scope": "target_violation_only",
@@ -332,7 +347,7 @@
     "total_symbols": 4744,
     "strict_hotpath_count": 152,
     "hardened_hotpath_count": 0,
-    "coldpath_count": 2773,
+    "coldpath_count": 2781,
     "strict_hotpath_by_module": {
       "c11threads_abi": 6,
       "ctype_abi": 14,
@@ -348,13 +363,25 @@
       "wchar_abi": 22
     },
     "strict_hotpath_by_status": {
-      "Implemented": 117,
-      "WrapsHostLibc": 35
+      "Implemented": 126,
+      "WrapsHostLibc": 26
     },
     "benchmark_coverage": {
-      "internal_benches": ["runtime_math_bench", "membrane_bench", "runtime_math_kernels_bench"],
-      "abi_symbol_benches": ["string_bench", "malloc_bench"],
-      "not_yet_benched": ["ctype_abi", "errno_abi", "wchar_abi", "pthread_abi"],
+      "internal_benches": [
+        "runtime_math_bench",
+        "membrane_bench",
+        "runtime_math_kernels_bench"
+      ],
+      "abi_symbol_benches": [
+        "string_bench",
+        "malloc_bench"
+      ],
+      "not_yet_benched": [
+        "ctype_abi",
+        "errno_abi",
+        "wchar_abi",
+        "pthread_abi"
+      ],
       "note": "ABI-level symbol benchmarks exist for string/malloc but are not yet wired to perf_gate.sh enforcement"
     }
   },
@@ -590,12 +617,12 @@
       {
         "symbol": "mbrtowc",
         "module": "wchar_abi",
-        "status": "WrapsHostLibc"
+        "status": "Implemented"
       },
       {
         "symbol": "mbsrtowcs",
         "module": "wchar_abi",
-        "status": "WrapsHostLibc"
+        "status": "Implemented"
       },
       {
         "symbol": "memalign",
@@ -685,7 +712,7 @@
       {
         "symbol": "pthread_cond_init",
         "module": "pthread_abi",
-        "status": "WrapsHostLibc"
+        "status": "Implemented"
       },
       {
         "symbol": "pthread_cond_signal",
@@ -755,17 +782,17 @@
       {
         "symbol": "pthread_rwlock_rdlock",
         "module": "pthread_abi",
-        "status": "WrapsHostLibc"
+        "status": "Implemented"
       },
       {
         "symbol": "pthread_rwlock_unlock",
         "module": "pthread_abi",
-        "status": "WrapsHostLibc"
+        "status": "Implemented"
       },
       {
         "symbol": "pthread_rwlock_wrlock",
         "module": "pthread_abi",
-        "status": "WrapsHostLibc"
+        "status": "Implemented"
       },
       {
         "symbol": "pthread_self",
@@ -1035,7 +1062,7 @@
       {
         "symbol": "wcrtomb",
         "module": "wchar_abi",
-        "status": "WrapsHostLibc"
+        "status": "Implemented"
       },
       {
         "symbol": "wcscat",
@@ -1085,7 +1112,7 @@
       {
         "symbol": "wcsrtombs",
         "module": "wchar_abi",
-        "status": "WrapsHostLibc"
+        "status": "Implemented"
       },
       {
         "symbol": "wcsstr",
@@ -1095,7 +1122,7 @@
       {
         "symbol": "wcswidth",
         "module": "wchar_abi",
-        "status": "WrapsHostLibc"
+        "status": "Implemented"
       },
       {
         "symbol": "wctob",

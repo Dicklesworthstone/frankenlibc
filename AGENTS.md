@@ -99,8 +99,8 @@ form. Deletions exceeding insertions really is only a screen:
   form.
 - `ff2ef56aa` removed `towupper_search`/`towlower_search` and the direct-BMP ctype/case tables added
   2026-06-13 by `3d48c9b7c` and `cbde329b0`, whose own messages claim "~4.2x, beats glibc" and
-  "~6-7x, now beats glibc". At HEAD `towcase_table.rs` is back to the 2026-06-08 design: a binary
-  search over 1477/1460 delta pairs.
+  "~6-7x, now beats glibc". Later restored as a 2-level O(1) BMP page directory (`struct BmpCaseTable`
+  in `crates/frankenlibc-core/src/string/towcase_table.rs`) with binary search only for non-BMP scalars.
 
 **Adjudicated 2026-09-19 (bd-stale-win-silent-revert-audit-xezk5d), the last two of the five —
 SCREEN NOW FULLY DISPOSED, all nine commits have verdicts:**

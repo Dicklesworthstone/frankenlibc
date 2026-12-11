@@ -1,7 +1,7 @@
 {
   "schema_version": "v1",
   "bead": "bd-bp8fl.6.3",
-  "source_commit": "current",
+  "source_commit": "d7410e61bcf9e8b079b1cb3d1c5d98a3754cf903",
   "source_commit_freshness_policy": {
     "recorded_source_commit_field": "source_commit",
     "comparison_target": "current git HEAD",
@@ -63,8 +63,14 @@
       "id": "process_startup",
       "dimension": "crt_startup",
       "title": "__libc_start_main and phase-0 startup path",
-      "symbols": ["__libc_start_main", "__frankenlibc_startup_phase0"],
-      "runtime_modes": ["strict", "hardened"],
+      "symbols": [
+        "__libc_start_main",
+        "__frankenlibc_startup_phase0"
+      ],
+      "runtime_modes": [
+        "strict",
+        "hardened"
+      ],
       "replacement_level": "L1",
       "expected_order": [
         "runtime_policy_decide",
@@ -107,8 +113,14 @@
       "id": "argc_argv_envp_handoff",
       "dimension": "crt_startup",
       "title": "argc/argv/envp handoff invariants",
-      "symbols": ["__frankenlibc_startup_phase0", "__frankenlibc_startup_snapshot"],
-      "runtime_modes": ["strict", "hardened"],
+      "symbols": [
+        "__frankenlibc_startup_phase0",
+        "__frankenlibc_startup_snapshot"
+      ],
+      "runtime_modes": [
+        "strict",
+        "hardened"
+      ],
       "replacement_level": "L1",
       "expected_order": [
         "normalize_argc",
@@ -141,8 +153,15 @@
       "id": "tls_initialization",
       "dimension": "tls",
       "title": "Process and thread TLS initialization before L1 claim",
-      "symbols": ["__errno_location", "pthread_create", "pthread_join"],
-      "runtime_modes": ["strict", "hardened"],
+      "symbols": [
+        "__errno_location",
+        "pthread_create",
+        "pthread_join"
+      ],
+      "runtime_modes": [
+        "strict",
+        "hardened"
+      ],
       "replacement_level": "L1",
       "expected_order": [
         "startup_policy_gate",
@@ -184,7 +203,10 @@
         "pthread_getspecific",
         "pthread_setspecific"
       ],
-      "runtime_modes": ["strict", "hardened"],
+      "runtime_modes": [
+        "strict",
+        "hardened"
+      ],
       "replacement_level": "L1",
       "expected_order": [
         "key_create",
@@ -217,11 +239,24 @@
       "id": "constructors",
       "dimension": "init_fini",
       "title": "ELF constructors run before main in the L1 startup envelope",
-      "symbols": ["__libc_start_main"],
-      "runtime_modes": ["strict", "hardened"],
+      "symbols": [
+        "__libc_start_main"
+      ],
+      "runtime_modes": [
+        "strict",
+        "hardened"
+      ],
       "replacement_level": "L1",
-      "expected_order": ["preinit_array", "init_array", "main"],
-      "actual_order": ["preinit_array", "init_array", "main"],
+      "expected_order": [
+        "preinit_array",
+        "init_array",
+        "main"
+      ],
+      "actual_order": [
+        "preinit_array",
+        "init_array",
+        "main"
+      ],
       "expected_status": "required",
       "actual_status": "pass",
       "promotion_decision": "satisfied",
@@ -240,11 +275,24 @@
       "id": "destructors",
       "dimension": "init_fini",
       "title": "ELF destructors and rtld_fini run after main in deterministic order",
-      "symbols": ["__libc_start_main"],
-      "runtime_modes": ["strict", "hardened"],
+      "symbols": [
+        "__libc_start_main"
+      ],
+      "runtime_modes": [
+        "strict",
+        "hardened"
+      ],
       "replacement_level": "L1",
-      "expected_order": ["main_return", "fini_array", "rtld_fini"],
-      "actual_order": ["main_return", "fini_array", "rtld_fini"],
+      "expected_order": [
+        "main_return",
+        "fini_array",
+        "rtld_fini"
+      ],
+      "actual_order": [
+        "main_return",
+        "fini_array",
+        "rtld_fini"
+      ],
       "expected_status": "required",
       "actual_status": "pass",
       "promotion_decision": "satisfied",
@@ -264,8 +312,16 @@
       "id": "atexit_on_exit",
       "dimension": "teardown",
       "title": "atexit/on_exit callback ordering and status propagation",
-      "symbols": ["atexit", "on_exit", "__cxa_atexit", "__cxa_finalize"],
-      "runtime_modes": ["strict", "hardened"],
+      "symbols": [
+        "atexit",
+        "on_exit",
+        "__cxa_atexit",
+        "__cxa_finalize"
+      ],
+      "runtime_modes": [
+        "strict",
+        "hardened"
+      ],
       "replacement_level": "L1",
       "expected_order": [
         "register_callbacks",
@@ -273,7 +329,12 @@
         "callbacks_lifo",
         "status_propagated"
       ],
-      "actual_order": ["register_callbacks", "main_return", "callbacks_lifo", "status_propagated"],
+      "actual_order": [
+        "register_callbacks",
+        "main_return",
+        "callbacks_lifo",
+        "status_propagated"
+      ],
       "expected_status": "required",
       "actual_status": "pass",
       "promotion_decision": "satisfied",
@@ -295,11 +356,26 @@
       "id": "init_fini_arrays",
       "dimension": "init_fini",
       "title": ".preinit_array/.init_array/.fini_array compatibility",
-      "symbols": ["__libc_start_main"],
-      "runtime_modes": ["strict", "hardened"],
+      "symbols": [
+        "__libc_start_main"
+      ],
+      "runtime_modes": [
+        "strict",
+        "hardened"
+      ],
       "replacement_level": "L1",
-      "expected_order": ["preinit_array", "init_array", "main", "fini_array"],
-      "actual_order": ["preinit_array", "init_array", "main", "fini_array"],
+      "expected_order": [
+        "preinit_array",
+        "init_array",
+        "main",
+        "fini_array"
+      ],
+      "actual_order": [
+        "preinit_array",
+        "init_array",
+        "main",
+        "fini_array"
+      ],
       "expected_status": "required",
       "actual_status": "pass",
       "promotion_decision": "satisfied",
@@ -321,8 +397,15 @@
       "id": "errno_tls_isolation",
       "dimension": "tls",
       "title": "errno stays thread-local across startup, pthread, and teardown paths",
-      "symbols": ["__errno_location", "pthread_create", "pthread_join"],
-      "runtime_modes": ["strict", "hardened"],
+      "symbols": [
+        "__errno_location",
+        "pthread_create",
+        "pthread_join"
+      ],
+      "runtime_modes": [
+        "strict",
+        "hardened"
+      ],
       "replacement_level": "L1",
       "expected_order": [
         "thread_a_set_errno",
@@ -356,11 +439,25 @@
       "id": "secure_mode",
       "dimension": "crt_startup",
       "title": "auxv secure-mode classification gates startup policy",
-      "symbols": ["__libc_start_main", "__frankenlibc_startup_phase0"],
-      "runtime_modes": ["strict", "hardened"],
+      "symbols": [
+        "__libc_start_main",
+        "__frankenlibc_startup_phase0"
+      ],
+      "runtime_modes": [
+        "strict",
+        "hardened"
+      ],
       "replacement_level": "L1",
-      "expected_order": ["scan_auxv", "classify_secure_mode", "apply_startup_policy"],
-      "actual_order": ["scan_auxv", "classify_secure_mode", "apply_startup_policy"],
+      "expected_order": [
+        "scan_auxv",
+        "classify_secure_mode",
+        "apply_startup_policy"
+      ],
+      "actual_order": [
+        "scan_auxv",
+        "classify_secure_mode",
+        "apply_startup_policy"
+      ],
       "expected_status": "pass",
       "actual_status": "pass",
       "promotion_decision": "satisfied",
@@ -369,15 +466,22 @@
         "tests/conformance/fixtures/startup_ops.json",
         "crates/frankenlibc-harness/tests/startup_ops_conformance_test.rs"
       ],
-      "check_commands": ["cargo test -p frankenlibc-harness --test startup_ops_conformance_test"],
+      "check_commands": [
+        "cargo test -p frankenlibc-harness --test startup_ops_conformance_test"
+      ],
       "failure_signature": "l1_secure_mode_evidence_missing"
     },
     {
       "id": "failure_diagnostics",
       "dimension": "diagnostics",
       "title": "Missing, stale, or contradictory startup/TLS evidence fails closed with structured diagnostics",
-      "symbols": ["replacement_levels_l1_gate"],
-      "runtime_modes": ["strict", "hardened"],
+      "symbols": [
+        "replacement_levels_l1_gate"
+      ],
+      "runtime_modes": [
+        "strict",
+        "hardened"
+      ],
       "replacement_level": "L1",
       "expected_order": [
         "load_proof_matrix",

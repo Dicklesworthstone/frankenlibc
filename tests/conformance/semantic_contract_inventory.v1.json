@@ -1,8 +1,8 @@
 {
   "schema_version": "v1",
   "bead": "bd-bp8fl.1.1",
-  "source_commit": "current",
-  "generated_at_utc": "2026-11-17T23:40:00Z",
+  "source_commit": "d7410e61bcf9e8b079b1cb3d1c5d98a3754cf903",
+  "generated_at_utc": "2026-12-11T22:55:17Z",
   "purpose": "Inventory every declared export as an explicit semantic unknown, with representative source-observed limitations retained as obligations. Inventory completeness is not semantic review, runtime execution, dynamic-symbol availability or replacement readiness.",
   "source_artifacts": {
     "seed_overlay": "tests/conformance/support_semantic_overlay.v1.json",
@@ -58,7 +58,7 @@
       ],
       "module": "frankenlibc-abi::pthread_abi",
       "source_path": "crates/frankenlibc-abi/src/pthread_abi.rs",
-      "source_line": 14149,
+      "source_line": 14543,
       "line_marker": "pub unsafe extern \"C-unwind\" fn __pthread_register_cancel(",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "proof_gap",
@@ -686,10 +686,10 @@
         }
       }
     },
-    "source_tree_sha256": "87a65d540de3ecf6b53d7660d62b4ef52c616e2b5982968fec9c42ca3dd155e1",
+    "source_tree_sha256": "3956a6ac1a409cd33673a08d7335254997988ff813ce6b16065d1228f8e5a27e",
     "version_script_sha256": "f80f6efae268989fc1642a59ba4fdd90232890686bf8c1404f761bff0a2e1cb2",
-    "support_rows_sha256": "b8b70ce271859b3d6089fdd84aed446adec56078d4741607833e14dfe4eb9c7f",
-    "contract_rows_sha256": "6a73d42335a99ee41c19870d1f8189512208f88dc4a4f8fdc274edbbc562ff87",
+    "support_rows_sha256": "969d3f418e87998242ff8022be170160060c377bc47bca5754d2b017a3b147aa",
+    "contract_rows_sha256": "8d6fbbce9e0d2ee81e0605e9ec75de253b02fb586a76896651808e70ef004e5a",
     "summary": {
       "declared_symbol_count": 4744,
       "raw_source_symbol_count": 4744,
@@ -5521,36 +5521,6 @@
         "next_action": "Review each named symbol against its ISO C/POSIX/GNU contract and existing family differential cases in both modes; record measured behavior gaps in bd-reality-202609-lx578q.7."
       },
       {
-        "id": "unknown-0ca67d11326e77f1",
-        "profiles": [
-          "standalone-release-linux-x86_64",
-          "standalone-replace-release-linux-aarch64",
-          "standalone-replace-release-linux-x86_64"
-        ],
-        "function_profiles": [
-          "standalone-release-linux-x86_64",
-          "standalone-replace-release-linux-aarch64",
-          "standalone-replace-release-linux-x86_64"
-        ],
-        "declaration_kinds": [
-          "function"
-        ],
-        "source_modules": [
-          "glibc_internal_abi"
-        ],
-        "version_nodes": [
-          "GLIBC_2.3"
-        ],
-        "support_status": "Implemented",
-        "contract_ids": [],
-        "semantic_status": "unknown",
-        "backend_review": "unreviewed",
-        "symbols": [
-          "__tls_get_addr"
-        ],
-        "next_action": "Review each named symbol against its ISO C/POSIX/GNU contract and existing family differential cases in both modes; record measured behavior gaps in bd-reality-202609-lx578q.7."
-      },
-      {
         "id": "unknown-0d11173447dfcb63",
         "profiles": [
           "interpose-release-linux-x86_64",
@@ -9360,6 +9330,36 @@
         "symbols": [
           "__gconv_close",
           "__gconv_open"
+        ],
+        "next_action": "Review each named symbol against its ISO C/POSIX/GNU contract and existing family differential cases in both modes; record measured behavior gaps in bd-reality-202609-lx578q.7."
+      },
+      {
+        "id": "unknown-a5cf37d3be2824cc",
+        "profiles": [
+          "standalone-release-linux-x86_64",
+          "standalone-replace-release-linux-aarch64",
+          "standalone-replace-release-linux-x86_64"
+        ],
+        "function_profiles": [
+          "standalone-release-linux-x86_64",
+          "standalone-replace-release-linux-aarch64",
+          "standalone-replace-release-linux-x86_64"
+        ],
+        "declaration_kinds": [
+          "function"
+        ],
+        "source_modules": [
+          "glibc_internal_abi"
+        ],
+        "version_nodes": [
+          "GLIBC_2.3"
+        ],
+        "support_status": "WrapsHostLibc",
+        "contract_ids": [],
+        "semantic_status": "unknown",
+        "backend_review": "unreviewed",
+        "symbols": [
+          "__tls_get_addr"
         ],
         "next_action": "Review each named symbol against its ISO C/POSIX/GNU contract and existing family differential cases in both modes; record measured behavior gaps in bd-reality-202609-lx578q.7."
       },

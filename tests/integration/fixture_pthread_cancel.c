@@ -1323,8 +1323,8 @@ static int sigcancel_setup_local_scenario(void) {
 
 static int sigcancel_setup_scenario(const char *which) {
   const int deny_query = strcmp(which, "query") == 0;
-  const int thread_local = strcmp(which, "thread-local") == 0;
-  sigcancel_setup_require(deny_query || strcmp(which, "install") == 0 || thread_local,
+  const int is_thread_local = strcmp(which, "thread-local") == 0;
+  sigcancel_setup_require(deny_query || strcmp(which, "install") == 0 || is_thread_local,
                          "unknown denial scenario");
   const int denied_error = deny_query ? EPERM : EACCES;
   const char *expected = getenv("FRANKENLIBC_TEST_LIBRARY");
@@ -1340,7 +1340,7 @@ static int sigcancel_setup_scenario(const char *which) {
                              strcmp(provider.dli_fname, expected) == 0,
                            "wrong symbol provider");
   }
-  if (thread_local) {
+  if (is_thread_local) {
     return sigcancel_setup_local_scenario();
   }
 

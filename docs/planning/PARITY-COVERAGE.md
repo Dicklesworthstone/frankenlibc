@@ -4,7 +4,7 @@
 
 ## Current Scope
 
-The declared replacement level is **L1 hardened interposition over host glibc**. The committed `support_matrix.json` classifies 4,744 exports as 4,072 `Implemented`, 409 `RawSyscall`, 263 `WrapsHostLibc`, zero `GlibcCallThrough`, and zero `Stub`. The 4,481 native/direct-syscall classifications (94.5%) measure ownership, not complete semantics or a standalone process.
+The declared replacement level is **L1 hardened interposition over host glibc**. The committed `support_matrix.json` classifies 4,744 exports as 4,071 `Implemented`, 409 `RawSyscall`, 264 `WrapsHostLibc`, zero `GlibcCallThrough`, and zero `Stub`. The 4,480 native/direct-syscall classifications (94.4%) measure ownership, not complete semantics or a standalone process.
 
 The committed support-maintenance report validates 4,744/4,744 classifications (0 status-invalid rows) while conservatively retaining unproven native wrapper rows under `WrapsHostLibc` until fixture/promotion-proof evidence is attached. Fixture linkage covers 1,205/4,744 rows (25.4%); linkage is not an executed pass rate. The 36-entry semantic overlay (`tests/conformance/support_semantic_overlay.v1.json`) is representative, not exhaustive.
 
@@ -46,15 +46,15 @@ The full POSIX/GNU objective remains. Historical exclusions must not silently re
 
 | Status | Count | Description |
 |--------|-------|-------------|
-| Implemented | 4072 | Classified native Rust behavior |
+| Implemented | 4071 | Classified native Rust behavior |
 | RawSyscall | 409 | Classified direct syscall path |
-| WrapsHostLibc | 263 | Explicit host-backed subset |
+| WrapsHostLibc | 264 | Explicit host-backed subset |
 | GlibcCallThrough | 0 | Opaque call-through subset |
 | Stub | 0 | Explicit unsupported contracts |
 
-**Native-classified:** 4,481 symbols (`Implemented + RawSyscall`). This is not a standalone-capable process claim.
+**Native-classified:** 4,480 symbols (`Implemented + RawSyscall`). This is not a standalone-capable process claim.
 
-**Host-backed:** 263 symbols (`WrapsHostLibc`). Conservative promotion-evidence boundaries are described above.
+**Host-backed:** 264 symbols (`WrapsHostLibc`). Conservative promotion-evidence boundaries are described above.
 
 ## Behavioral Parity Verification
 

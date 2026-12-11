@@ -4,14 +4,14 @@
 //! shared between `frankenlibc-core` and deployed `frankenlibc-abi`:
 //! - Exact 2 MiB superblock alignment (`ptr & SUPERBLOCK_MASK` in 1 bitwise AND)
 //! - `RLIMIT_DATA`/`RLIMIT_AS`-safe 4 MiB `PROT_NONE | MAP_NORESERVE` trim plan
-//! - Demand-committed 64 KiB granules (32 granules per 2 MiB superblock)
+//! - Demand-committed 32 KiB granules (64 granules per 2 MiB superblock)
 //! - Division-free slot indexing via [`size_class::slot_index_from_reciprocal`]
 //! - Lock-free per-superblock bump cursor and spill-bitmap coordination
 
 use super::size_class::{
     SizeClassIndex, size_for_index, slot_index_from_reciprocal, slot_index_reciprocal,
 };
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Log2 of a superblock size (`2 MiB = 1 << 21`).
 pub const SUPERBLOCK_SHIFT: usize = 21;
@@ -22,10 +22,10 @@ pub const SUPERBLOCK_SIZE: usize = 1 << SUPERBLOCK_SHIFT;
 /// Bitmask extracting the 2 MiB-aligned superblock base from any interior address.
 pub const SUPERBLOCK_MASK: usize = !(SUPERBLOCK_SIZE - 1);
 
-/// Demand-committed write granule inside a superblock (`64 KiB`).
-pub const SUPERBLOCK_GRANULE: usize = 64 * 1024;
+/// Demand-committed write granule inside a superblock (`32 KiB`).
+pub const SUPERBLOCK_GRANULE: usize = 32 * 1024;
 
-/// Number of `64 KiB` granules inside one `2 MiB` superblock (`32`).
+/// Number of `32 KiB` granules inside one `2 MiB` superblock (`64`).
 pub const SUPERBLOCK_GRANULES: usize = SUPERBLOCK_SIZE / SUPERBLOCK_GRANULE;
 
 /// Number of consecutive slots claimed per slow-path bump refill.
@@ -153,10 +153,10 @@ impl SuperblockLayout {
         Some(idx as u32)
     }
 
-    /// Return the 32-bit mask of `64 KiB` granules touched by slots `start..end`.
+    /// Return the 64-bit mask of `32 KiB` granules touched by slots `start..end`.
     #[inline(always)]
     #[must_use]
-    pub const fn granule_mask_for_slots(self, start: u32, end: u32) -> u32 {
+    pub const fn granule_mask_for_slots(self, start: u32, end: u32) -> u64 {
         if start >= end || end > self.slot_count {
             return 0;
         }
@@ -168,10 +168,10 @@ impl SuperblockLayout {
             return 0;
         }
         let width = last_g - first_g + 1;
-        let raw_mask = if width >= 32 {
-            u32::MAX
+        let raw_mask = if width >= 64 {
+            u64::MAX
         } else {
-            (1u32 << width) - 1
+            (1u64 << width) - 1
         };
         raw_mask << first_g
     }
@@ -197,8 +197,8 @@ pub struct SuperblockDescriptor {
     pub slot_count: AtomicU32,
     /// Magic reciprocal for division-free slot index calculation.
     pub slot_reciprocal: AtomicU32,
-    /// 32-bit mask of `64 KiB` granules already promoted to `PROT_READ | PROT_WRITE`.
-    pub writable_granules: AtomicU32,
+    /// 64-bit mask of `32 KiB` granules already promoted to `PROT_READ | PROT_WRITE`.
+    pub writable_granules: AtomicU64,
     /// Lock-free bump cursor (`0..=slot_count`).
     pub next_unused_slot: AtomicU32,
     /// Exact atomic count of slots currently published in this superblock's spill bitmap.
@@ -217,7 +217,7 @@ impl SuperblockDescriptor {
             slot_size: AtomicU32::new(0),
             slot_count: AtomicU32::new(0),
             slot_reciprocal: AtomicU32::new(0),
-            writable_granules: AtomicU32::new(0),
+            writable_granules: AtomicU64::new(0),
             next_unused_slot: AtomicU32::new(0),
             has_spills: AtomicU32::new(0),
             spill_hint: AtomicU32::new(0),
@@ -303,16 +303,16 @@ impl SuperblockDescriptor {
         }
     }
 
-    /// Compute the bitmask of `64 KiB` granules within `required_mask` that
+    /// Compute the bitmask of `32 KiB` granules within `required_mask` that
     /// have not yet been marked writable.
     #[inline(always)]
-    pub fn missing_granules(&self, required_mask: u32) -> u32 {
+    pub fn missing_granules(&self, required_mask: u64) -> u64 {
         required_mask & !self.writable_granules.load(Ordering::Acquire)
     }
 
     /// Record that `promoted_mask` granules are now `PROT_READ | PROT_WRITE`.
     #[inline(always)]
-    pub fn mark_granules_writable(&self, promoted_mask: u32) {
+    pub fn mark_granules_writable(&self, promoted_mask: u64) {
         if promoted_mask != 0 {
             self.writable_granules
                 .fetch_or(promoted_mask, Ordering::Release);
