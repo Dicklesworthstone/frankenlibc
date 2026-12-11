@@ -58,8 +58,9 @@ use frankenlibc_core::pthread::{
     self_tid as core_self_tid,
 };
 use frankenlibc_core::syscall as raw_syscall;
+use frankenlibc_membrane::SafetyLevel;
 use frankenlibc_membrane::check_oracle::CheckStage;
-use frankenlibc_membrane::runtime_math::ApiFamily;
+use frankenlibc_membrane::runtime_math::{ApiFamily, MembraneAction, ValidationProfile};
 
 use crate::errno_abi::set_abi_errno;
 #[cfg(not(feature = "standalone"))]
@@ -5685,6 +5686,63 @@ pub unsafe extern "C" fn pthread_equal(a: libc::pthread_t, b: libc::pthread_t) -
     native_pthread_equal(a, b)
 }
 
+#[inline]
+fn threading_policy_gate(
+    addr_hint: usize,
+    requested_bytes: usize,
+    is_write: bool,
+) -> Result<Option<(SafetyLevel, ValidationProfile)>, c_int> {
+    if runtime_policy::bootstrap_passthrough_active()
+        || !runtime_policy::is_runtime_ready()
+        || in_threading_policy_context()
+        || runtime_policy::in_policy_reentry_context()
+        || crate::malloc_abi::in_allocator_reentry_context()
+        || frankenlibc_membrane::ptr_validator::in_validation_context()
+    {
+        return Ok(None);
+    }
+    if runtime_policy::strict_passthrough_active()
+        && !runtime_policy::has_policy_table_override_for(ApiFamily::Threading)
+    {
+        return Ok(None);
+    }
+    let Some(_guard) = enter_threading_policy_guard() else {
+        return Ok(None);
+    };
+    let (mode, decision) = runtime_policy::decide(
+        ApiFamily::Threading,
+        addr_hint,
+        requested_bytes,
+        is_write,
+        false,
+        0,
+    );
+    if matches!(decision.action, MembraneAction::Deny) {
+        runtime_policy::observe(ApiFamily::Threading, decision.profile, 8, true);
+        return Err(libc::EACCES);
+    }
+    Ok(Some((mode, decision.profile)))
+}
+
+#[inline]
+fn validate_threading_ptr(
+    mode: SafetyLevel,
+    profile: ValidationProfile,
+    addr: usize,
+    min_bytes: usize,
+) -> Result<(), c_int> {
+    if !mode.heals_enabled() || addr == 0 {
+        return Ok(());
+    }
+    if let Some(rem) = known_remaining(addr)
+        && rem < min_bytes
+    {
+        runtime_policy::observe(ApiFamily::Threading, profile, 12, true);
+        return Err(libc::EINVAL);
+    }
+    Ok(())
+}
+
 /// POSIX `pthread_create`.
 ///
 /// Returns `0` on success, otherwise an errno-style integer.
@@ -5697,6 +5755,34 @@ pub unsafe extern "C" fn pthread_create(
 ) -> c_int {
     if thread_out.is_null() || start_routine.is_none() {
         return libc::EINVAL;
+    }
+    let policy = match threading_policy_gate(
+        thread_out as usize,
+        std::mem::size_of::<libc::pthread_t>(),
+        true,
+    ) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    if let Some((mode, profile)) = policy {
+        if let Err(rc) = validate_threading_ptr(
+            mode,
+            profile,
+            thread_out as usize,
+            std::mem::size_of::<libc::pthread_t>(),
+        ) {
+            return rc;
+        }
+        if !attr.is_null()
+            && let Err(rc) = validate_threading_ptr(
+                mode,
+                profile,
+                attr as usize,
+                std::mem::size_of::<libc::pthread_attr_t>(),
+            )
+        {
+            return rc;
+        }
     }
     // GNU process defaults govern creation with a null attr, including the
     // extended affinity/signal settings. Snapshot them into a normal managed
@@ -5757,6 +5843,9 @@ pub unsafe extern "C" fn pthread_create(
         // borrows its storage. Destroy its temporary extension record too.
         let _ = unsafe { pthread_attr_destroy(default_attr.as_mut_ptr()) };
     }
+    if let Some((_, profile)) = policy {
+        runtime_policy::observe(ApiFamily::Threading, profile, 25, result != 0);
+    }
     result
 }
 
@@ -5784,15 +5873,41 @@ pub(crate) unsafe fn pthread_join_for_caller(
     retval: *mut *mut c_void,
     caller: usize,
 ) -> c_int {
+    let policy = match threading_policy_gate(
+        retval as usize,
+        std::mem::size_of::<*mut c_void>(),
+        !retval.is_null(),
+    ) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    if let Some((mode, profile)) = policy
+        && !retval.is_null()
+        && let Err(rc) = validate_threading_ptr(
+            mode,
+            profile,
+            retval as usize,
+            std::mem::size_of::<*mut c_void>(),
+        )
+    {
+        return rc;
+    }
     #[cfg(not(feature = "standalone"))]
-    if !force_native_threading_enabled()
+    let result = if !force_native_threading_enabled()
         && !is_managed_thread_handle(thread)
         && !initial_thread::matches(thread)
         && let Some(host_join) = resolved_thread_join_raw()
     {
-        return unsafe { host_join(host_thread_handle(thread), retval) };
+        unsafe { host_join(host_thread_handle(thread), retval) }
+    } else {
+        unsafe { native_pthread_join(thread, retval, caller) }
+    };
+    #[cfg(feature = "standalone")]
+    let result = unsafe { native_pthread_join(thread, retval, caller) };
+    if let Some((_, profile)) = policy {
+        runtime_policy::observe(ApiFamily::Threading, profile, 20, result != 0);
     }
-    unsafe { native_pthread_join(thread, retval, caller) }
+    result
 }
 
 /// POSIX `pthread_detach`.
@@ -5864,6 +5979,34 @@ pub unsafe extern "C" fn pthread_mutex_init(
     if mutex.is_null() {
         return libc::EINVAL;
     }
+    let policy = match threading_policy_gate(
+        mutex as usize,
+        std::mem::size_of::<libc::pthread_mutex_t>(),
+        true,
+    ) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    if let Some((mode, profile)) = policy {
+        if let Err(rc) = validate_threading_ptr(
+            mode,
+            profile,
+            mutex as usize,
+            std::mem::size_of::<libc::pthread_mutex_t>(),
+        ) {
+            return rc;
+        }
+        if !attr.is_null()
+            && let Err(rc) = validate_threading_ptr(
+                mode,
+                profile,
+                attr as usize,
+                std::mem::size_of::<libc::pthread_mutexattr_t>(),
+            )
+        {
+            return rc;
+        }
+    }
 
     // Read the mutex type from the attr if provided.
     let mutex_type = if attr.is_null() {
@@ -5931,6 +6074,9 @@ pub unsafe extern "C" fn pthread_mutex_init(
     if let Some(pid_ptr) = mutex_owner_pid_ptr(mutex) {
         // SAFETY: alignment checked; within pthread_mutex_t storage.
         unsafe { &*pid_ptr }.store(0, Ordering::Release);
+    }
+    if let Some((_, profile)) = policy {
+        runtime_policy::observe(ApiFamily::Threading, profile, 12, false);
     }
     0
 }
@@ -6242,6 +6388,34 @@ pub unsafe extern "C" fn pthread_cond_init(
     if cond.is_null() {
         return libc::EINVAL;
     }
+    let policy = match threading_policy_gate(
+        cond as usize,
+        std::mem::size_of::<libc::pthread_cond_t>(),
+        true,
+    ) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    if let Some((mode, profile)) = policy {
+        if let Err(rc) = validate_threading_ptr(
+            mode,
+            profile,
+            cond as usize,
+            std::mem::size_of::<libc::pthread_cond_t>(),
+        ) {
+            return rc;
+        }
+        if !attr.is_null()
+            && let Err(rc) = validate_threading_ptr(
+                mode,
+                profile,
+                attr as usize,
+                std::mem::size_of::<libc::pthread_condattr_t>(),
+            )
+        {
+            return rc;
+        }
+    }
 
     let Some(cond_ptr) = condvar_data_ptr(cond) else {
         return libc::EINVAL;
@@ -6267,6 +6441,9 @@ pub unsafe extern "C" fn pthread_cond_init(
     {
         // SAFETY: initialized just above.
         unsafe { &*cond_ptr }.mark_process_shared();
+    }
+    if let Some((_, profile)) = policy {
+        runtime_policy::observe(ApiFamily::Threading, profile, 12, rc != 0);
     }
     rc
 }
@@ -6930,10 +7107,28 @@ pub unsafe extern "C" fn pthread_key_create(
     if key.is_null() {
         return libc::EINVAL;
     }
+    let policy = match threading_policy_gate(
+        key as usize,
+        std::mem::size_of::<libc::pthread_key_t>(),
+        true,
+    ) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    if let Some((mode, profile)) = policy
+        && let Err(rc) = validate_threading_ptr(
+            mode,
+            profile,
+            key as usize,
+            std::mem::size_of::<libc::pthread_key_t>(),
+        )
+    {
+        return rc;
+    }
     let sensitive_context = runtime_policy::bootstrap_passthrough_active()
         || crate::malloc_abi::in_allocator_reentry_context()
         || frankenlibc_membrane::ptr_validator::in_validation_context();
-    with_threading_policy_guard(
+    let rc = with_threading_policy_guard(
         || {
             if sensitive_context {
                 libc::EAGAIN
@@ -6956,7 +7151,11 @@ pub unsafe extern "C" fn pthread_key_create(
             }
             rc
         },
-    )
+    );
+    if let Some((_, profile)) = policy {
+        runtime_policy::observe(ApiFamily::Threading, profile, 12, rc != 0);
+    }
+    rc
 }
 
 /// POSIX `pthread_key_delete`.
@@ -7967,6 +8166,24 @@ pub unsafe extern "C" fn pthread_attr_init(attr: *mut libc::pthread_attr_t) -> c
     let Some(data) = attr_data_ptr(attr) else {
         return libc::EINVAL;
     };
+    let policy = match threading_policy_gate(
+        attr as usize,
+        std::mem::size_of::<libc::pthread_attr_t>(),
+        true,
+    ) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    if let Some((mode, profile)) = policy
+        && let Err(rc) = validate_threading_ptr(
+            mode,
+            profile,
+            attr as usize,
+            std::mem::size_of::<libc::pthread_attr_t>(),
+        )
+    {
+        return rc;
+    }
     // SAFETY: pointer is non-null and aligned; caller owns the memory.
     unsafe {
         (*data).magic = MANAGED_ATTR_MAGIC;
@@ -7979,6 +8196,9 @@ pub unsafe extern "C" fn pthread_attr_init(attr: *mut libc::pthread_attr_t) -> c
         (*data).sched_priority = 0;
         (*data).flags = 0;
     }
+    if let Some((_, profile)) = policy {
+        runtime_policy::observe(ApiFamily::Threading, profile, 10, false);
+    }
     0
 }
 
@@ -7987,6 +8207,24 @@ pub unsafe extern "C" fn pthread_attr_destroy(attr: *mut libc::pthread_attr_t) -
     let Some(data) = managed_attr_data_ptr(attr) else {
         return libc::EINVAL;
     };
+    let policy = match threading_policy_gate(
+        attr as usize,
+        std::mem::size_of::<libc::pthread_attr_t>(),
+        true,
+    ) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    if let Some((mode, profile)) = policy
+        && let Err(rc) = validate_threading_ptr(
+            mode,
+            profile,
+            attr as usize,
+            std::mem::size_of::<libc::pthread_attr_t>(),
+        )
+    {
+        return rc;
+    }
     // Clean up any extended data (affinity/sigmask).
     let key = attr as usize;
     if let Ok(mut reg) = EXTENDED_ATTR_REGISTRY.lock() {
@@ -7995,6 +8233,9 @@ pub unsafe extern "C" fn pthread_attr_destroy(attr: *mut libc::pthread_attr_t) -
     // SAFETY: pointer is non-null and aligned; caller owns the memory.
     unsafe {
         std::ptr::write_bytes(data, 0, 1);
+    }
+    if let Some((_, profile)) = policy {
+        runtime_policy::observe(ApiFamily::Threading, profile, 10, false);
     }
     0
 }

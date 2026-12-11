@@ -72,6 +72,7 @@ impl ConformalRiskEngine {
     /// Expensive upper-bound computation (sqrt + f64 divisions).
     /// Called only on cadence from `observe()`, never on the hot path.
     fn compute_upper_bound(&self, idx: usize, calls: u64) -> u32 {
+        let _floating_environment = super::floating_environment::Guard::enter();
         let adverse = self.adverse[idx].load(Ordering::Relaxed);
         let n = calls as f64;
         let p_hat = (adverse as f64 + 1.0) / (n + 2.0);

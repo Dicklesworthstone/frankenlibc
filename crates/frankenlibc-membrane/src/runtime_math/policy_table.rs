@@ -881,14 +881,43 @@ impl PolicyTableLookup {
     pub fn hash_prefix(&self) -> u64 {
         self.table_hash_prefix
     }
+
+    /// Bitmask of `ApiFamily` indices (`1 << family as u8`) that contain at
+    /// least one non-`Allow` cell in hardened mode. Computed once at table
+    /// load time so static FFI-PCC fast exits never shadow live `.pcpt`
+    /// `FullValidate`/`Repair`/`Deny` policy rules.
+    #[must_use]
+    pub fn non_allow_family_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for family_idx in 0..ApiFamily::COUNT {
+            let family = family_from_index(family_idx);
+            let bit = 1u32 << (family as u8);
+            'family_scan: for risk_b in 0..RISK_BUCKETS as u8 {
+                for budget_b in 0..BUDGET_BUCKETS as u8 {
+                    for cons_b in 0..CONSISTENCY_BUCKETS as u8 {
+                        let idx =
+                            key_v1_index(SafetyLevel::Hardened, family, risk_b, budget_b, cons_b);
+                        if let Some(off) = idx.checked_mul(CELL_BYTES_V1)
+                            && let Some(cell) = self.table.get(off..off + CELL_BYTES_V1)
+                            && (cell[0] != 0 || cell[1] != 0)
+                        {
+                            mask |= bit;
+                            break 'family_scan;
+                        }
+                    }
+                }
+            }
+        }
+        mask
+    }
 }
 
-/// Build a minimal valid PCPT artifact for testing.
+/// Build a BLAKE3-verified v1 PCPT binary artifact.
 ///
-/// All cells default to (Fast, Allow, None). Callers can override specific
-/// cells by index before recomputing hashes.
-#[cfg(test)]
-pub(crate) fn build_test_pcpt(
+/// All cells default to `(Fast, Allow, None)`. Callers can override specific
+/// `(idx, profile, action, repair)` cells before hashes are computed.
+#[must_use]
+pub fn build_pcpt_v1(
     overrides: &[(usize, u8, u8, u8)], // (idx, profile, action, repair)
 ) -> Vec<u8> {
     let table_len = 2u32
@@ -950,6 +979,11 @@ pub(crate) fn build_test_pcpt(
     out.extend_from_slice(&table);
     out.extend_from_slice(&meta);
     out
+}
+
+#[cfg(test)]
+pub(crate) fn build_test_pcpt(overrides: &[(usize, u8, u8, u8)]) -> Vec<u8> {
+    build_pcpt_v1(overrides)
 }
 
 #[cfg(test)]

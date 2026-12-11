@@ -9202,7 +9202,9 @@ fn validate_ptr_in_slot(
     addr: usize,
     slot: Option<&'static AllocatorReentrySlot>,
 ) -> Option<PointerAbstraction> {
-    if runtime_policy::proof_carried_pointer_validation_active() {
+    if !runtime_policy::mode().heals_enabled()
+        && runtime_policy::proof_carried_pointer_validation_active()
+    {
         return Some(PointerAbstraction::unknown(addr));
     }
     // A signal handler must not re-enter the membrane: the frame it interrupted
@@ -9223,7 +9225,9 @@ fn validate_ptr_in_slot(
 /// Returns `false` if the pipeline is not yet initialized.
 #[must_use]
 pub(crate) fn check_ownership(addr: usize) -> bool {
-    if runtime_policy::proof_carried_pointer_validation_active() {
+    if !runtime_policy::mode().heals_enabled()
+        && runtime_policy::proof_carried_pointer_validation_active()
+    {
         return false;
     }
     crate::membrane_state::ready_pipeline()
@@ -9865,7 +9869,8 @@ pub(crate) fn known_remaining(addr: usize) -> Option<usize> {
             .or_else(|| fallback_remaining(addr));
     }
 
-    if !runtime_policy::proof_carried_pointer_validation_active()
+    if (runtime_policy::mode().heals_enabled()
+        || !runtime_policy::proof_carried_pointer_validation_active())
         && !slot.is_some_and(in_signal_handler)
         && let Some(pipeline) = crate::membrane_state::ready_pipeline()
         && let Some(rem) = pipeline.try_validate_cached_remaining(addr)

@@ -96,8 +96,8 @@ pub use metrics::MembraneMetrics;
 pub use pressure_sensor::{PressureSensor, PressureSignals, SystemRegime};
 pub use ptr_validator::{ValidationOutcome, ValidationPipeline, ValidationSecurityContext};
 pub use runtime_math::{
-    ApiFamily, MembraneAction, RuntimeContext, RuntimeDecision, RuntimeMathKernel,
-    ValidationProfile,
+    ApiFamily, CoreCausalKernel, MembraneAction, RuntimeContext, RuntimeDecision,
+    RuntimeMathKernel, ValidationProfile, full_observers_enabled,
 };
 
 #[cfg(test)]

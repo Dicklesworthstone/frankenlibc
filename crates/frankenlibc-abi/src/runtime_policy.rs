@@ -2609,6 +2609,11 @@ static HOT_HARDENED_OBSERVE_TICKS: AtomicU64 = AtomicU64::new(0);
 static CACHED_HOT_HARDENED_DECISION: [AtomicU64; ApiFamily::COUNT] =
     [const { AtomicU64::new(0) }; ApiFamily::COUNT];
 static HOT_FAMILY_ESCALATED_MASK: AtomicU32 = AtomicU32::new(0);
+const POLICY_TABLE_STATUS_UNSET: u8 = 0;
+const POLICY_TABLE_STATUS_LOADED: u8 = 1;
+const POLICY_TABLE_STATUS_FAILED_CLOSED: u8 = 2;
+static POLICY_TABLE_LOAD_STATUS: AtomicU8 = AtomicU8::new(POLICY_TABLE_STATUS_UNSET);
+static POLICY_TABLE_OVERRIDE_MASK: AtomicU32 = AtomicU32::new(0);
 static ROUTE_FFI_PCC_DECISIONS: AtomicU64 = AtomicU64::new(0);
 static ROUTE_HOT_CACHED_DECISIONS: AtomicU64 = AtomicU64::new(0);
 static ROUTE_MATH_OFF_BYPASSES: AtomicU64 = AtomicU64::new(0);
@@ -2633,16 +2638,36 @@ fn sync_pipeline_runtime_math_state(disabled: bool) {
 }
 
 #[inline(always)]
+fn has_policy_table_override(family: ApiFamily) -> bool {
+    (POLICY_TABLE_OVERRIDE_MASK.load(AtomicOrdering::Relaxed) & (1u32 << (family as u8))) != 0
+}
+
+#[inline(always)]
+#[must_use]
+pub(crate) fn has_policy_table_override_for(family: ApiFamily) -> bool {
+    has_policy_table_override(family)
+}
+
+#[inline(always)]
+fn policy_table_failed_closed() -> bool {
+    POLICY_TABLE_LOAD_STATUS.load(AtomicOrdering::Relaxed) == POLICY_TABLE_STATUS_FAILED_CLOSED
+}
+
+#[inline(always)]
 #[must_use]
 pub(crate) fn is_family_escalated(family: ApiFamily) -> bool {
-    (HOT_FAMILY_ESCALATED_MASK.load(AtomicOrdering::Relaxed) & (1u32 << (family as u8))) != 0
+    ((HOT_FAMILY_ESCALATED_MASK.load(AtomicOrdering::Relaxed)
+        | POLICY_TABLE_OVERRIDE_MASK.load(AtomicOrdering::Relaxed))
+        & (1u32 << (family as u8)))
+        != 0
 }
 
 #[inline]
 fn active_unescalated_ffi_pcc_by_index(pcc_index: u8) -> Option<&'static FfiPccCertificate> {
     let row = ffi_pcc_certificate_by_index(pcc_index)?;
-    if matches!(resolved_mode(), SafetyLevel::Hardened)
-        && (runtime_math_disabled() || is_family_escalated(row.family))
+    if has_policy_table_override(row.family)
+        || (matches!(resolved_mode(), SafetyLevel::Hardened)
+            && (runtime_math_disabled() || is_family_escalated(row.family)))
     {
         return None;
     }
@@ -2724,18 +2749,25 @@ fn set_family_escalated_state(family: ApiFamily, escalated: bool) {
     } else {
         HOT_FAMILY_ESCALATED_MASK.fetch_and(!bit, AtomicOrdering::Relaxed) & !bit
     };
+    let effective_mask = updated_mask | POLICY_TABLE_OVERRIDE_MASK.load(AtomicOrdering::Relaxed);
     const INTEGRITY_FAMILIES_MASK: u32 = (1u32 << (ApiFamily::Allocator as u8))
         | (1u32 << (ApiFamily::StringMemory as u8))
         | (1u32 << (ApiFamily::Stdio as u8));
     frankenlibc_membrane::tls_cache::set_warm_integrity_source_escalated(
         frankenlibc_membrane::tls_cache::INTEGRITY_SOURCE_ABI_HOT_FAMILIES,
-        (updated_mask & INTEGRITY_FAMILIES_MASK) != 0,
+        (effective_mask & INTEGRITY_FAMILIES_MASK) != 0,
     );
     #[cfg(not(test))]
     if matches!(family, ApiFamily::StringMemory | ApiFamily::Allocator) {
         refresh_fast_string_pcc_state();
     }
 }
+
+/// Conformal risk floor (in ppm) above which a `FullValidate` decision without
+/// an explicit `.pcpt` override tightens warm-cache integrity cadence to 1-in-1.
+/// Keeps zero-adverse cold-start bandit exploration probes from permanently
+/// disabling the fast string/allocator paths on benign workloads.
+pub(crate) const FULL_VALIDATE_ESCALATION_RISK_PPM: u32 = 100_000;
 
 fn update_cached_hot_hardened_decision(
     family: ApiFamily,
@@ -2747,7 +2779,10 @@ fn update_cached_hot_hardened_decision(
         AtomicOrdering::Relaxed,
     );
     let escalated = conformal_risk_ppm >= ESCALATED_RISK_THRESHOLD_PPM
-        || matches!(decision.action, MembraneAction::Deny);
+        || matches!(decision.action, MembraneAction::Deny)
+        || (matches!(decision.action, MembraneAction::FullValidate)
+            && conformal_risk_ppm >= FULL_VALIDATE_ESCALATION_RISK_PPM)
+        || has_policy_table_override(family);
     set_family_escalated_state(family, escalated);
 }
 
@@ -2803,7 +2838,8 @@ pub(crate) unsafe fn read_route_counts_snapshot(out: *mut RuntimeRouteCountsSnap
         hot_cached_decisions: ROUTE_HOT_CACHED_DECISIONS.load(AtomicOrdering::Relaxed),
         math_off_bypasses: ROUTE_MATH_OFF_BYPASSES.load(AtomicOrdering::Relaxed),
         warm_integrity_cadence_mask: frankenlibc_membrane::tls_cache::warm_integrity_cadence_mask(),
-        hot_escalated_mask: HOT_FAMILY_ESCALATED_MASK.load(AtomicOrdering::Relaxed),
+        hot_escalated_mask: HOT_FAMILY_ESCALATED_MASK.load(AtomicOrdering::Relaxed)
+            | POLICY_TABLE_OVERRIDE_MASK.load(AtomicOrdering::Relaxed),
     };
     unsafe { out.write_unaligned(snapshot) };
     1
@@ -3319,6 +3355,148 @@ fn kernel() -> Option<&'static RuntimeMathKernel> {
     Some(kernel)
 }
 
+fn find_env_policy_table_path() -> Option<*const c_char> {
+    const KEY_EQ: &[u8] = b"FRANKENLIBC_POLICY_TABLE=";
+
+    #[cfg(not(test))]
+    if !crate::stdlib_abi::secure_environment_allowed() {
+        return None;
+    }
+
+    // SAFETY: process-owned env pointer table.
+    let mut envp = unsafe { environ };
+    if envp.is_null() {
+        return None;
+    }
+
+    for _ in 0..crate::startup_helpers::EXEC_VECTOR_SLOTS {
+        // SAFETY: envp points to a readable pointer slot.
+        let entry = unsafe { *envp };
+        if entry.is_null() {
+            return None;
+        }
+        // SAFETY: entry points to a NUL-terminated env string.
+        if unsafe { cstr_has_byte_prefix(entry, KEY_EQ) } {
+            // SAFETY: KEY_EQ matched; value points at NUL-terminated path tail.
+            let value = unsafe { entry.add(KEY_EQ.len()) };
+            if unsafe { *value == 0 } {
+                return None;
+            }
+            return Some(value);
+        }
+        // SAFETY: advance to next env vector slot.
+        envp = unsafe { envp.add(1) };
+    }
+    None
+}
+
+/// Returns true when `FRANKENLIBC_POLICY_TABLE` is configured in the process
+/// environment so startup can eagerly verify and install it before `main()`.
+#[must_use]
+pub(crate) fn env_policy_table_configured() -> bool {
+    find_env_policy_table_path().is_some()
+}
+
+/// Load and verify an external `.pcpt` artifact pointed to by
+/// `FRANKENLIBC_POLICY_TABLE` using raw syscalls (`openat`/`read`/`close`).
+///
+/// Any I/O, size-limit (> 256 KiB), magic, BLAKE3 digest, or structural error
+/// fails closed: all families are marked escalated, static FFI-PCC bypasses are
+/// disabled, warm-cache canary cadence tightens to 1-in-1, and the kernel
+/// records `runtime_certificate_verification_failed`.
+#[cold]
+#[inline(never)]
+fn try_load_env_policy_table(kernel: &mut RuntimeMathKernel) {
+    const MAX_PCPT_BYTES: usize = 256 * 1024;
+    const INTEGRITY_FAMILIES_MASK: u32 = (1u32 << (ApiFamily::Allocator as u8))
+        | (1u32 << (ApiFamily::StringMemory as u8))
+        | (1u32 << (ApiFamily::Stdio as u8));
+
+    let Some(path_ptr) = find_env_policy_table_path() else {
+        POLICY_TABLE_LOAD_STATUS.store(POLICY_TABLE_STATUS_UNSET, AtomicOrdering::Release);
+        return;
+    };
+
+    let mut read_ok = false;
+    let mut artifact = Vec::new();
+    // SAFETY: `path_ptr` is a NUL-terminated environment string tail.
+    if let Ok(fd) = unsafe {
+        frankenlibc_core::syscall::sys_openat(
+            libc::AT_FDCWD,
+            path_ptr.cast::<u8>(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+            0,
+        )
+    } {
+        let mut chunk = [0u8; 4096];
+        read_ok = true;
+        loop {
+            // SAFETY: `chunk` is valid writable storage for `chunk.len()` bytes.
+            match unsafe {
+                frankenlibc_core::syscall::sys_read(fd, chunk.as_mut_ptr(), chunk.len())
+            } {
+                Ok(0) => break,
+                Ok(n) => {
+                    if artifact.len().saturating_add(n) > MAX_PCPT_BYTES {
+                        read_ok = false;
+                        break;
+                    }
+                    artifact.extend_from_slice(&chunk[..n]);
+                }
+                Err(err) if err == libc::EINTR => continue,
+                Err(_) => {
+                    read_ok = false;
+                    break;
+                }
+            }
+        }
+        let _ = frankenlibc_core::syscall::sys_close(fd);
+    }
+
+    let load_res = if read_ok {
+        kernel.load_policy_table(&artifact)
+    } else {
+        // Trigger kernel's verify-failed state so diagnostics/snapshot JSON
+        // report `runtime_certificate_verification_failed`.
+        kernel.load_policy_table(&[])
+    };
+
+    match load_res {
+        Ok(()) => {
+            let override_mask = kernel.policy_table_non_allow_family_mask();
+            POLICY_TABLE_OVERRIDE_MASK.store(override_mask, AtomicOrdering::Release);
+            POLICY_TABLE_LOAD_STATUS.store(POLICY_TABLE_STATUS_LOADED, AtomicOrdering::Release);
+            if override_mask != 0 {
+                let updated = HOT_FAMILY_ESCALATED_MASK
+                    .fetch_or(override_mask, AtomicOrdering::Release)
+                    | override_mask;
+                if (updated & INTEGRITY_FAMILIES_MASK) != 0 {
+                    frankenlibc_membrane::tls_cache::set_warm_integrity_source_escalated(
+                        frankenlibc_membrane::tls_cache::INTEGRITY_SOURCE_ABI_HOT_FAMILIES,
+                        true,
+                    );
+                }
+                #[cfg(not(test))]
+                refresh_fast_string_pcc_state();
+            }
+            push_mode_event("info", "policy_table_loaded", mode(), None);
+        }
+        Err(_) => {
+            POLICY_TABLE_LOAD_STATUS
+                .store(POLICY_TABLE_STATUS_FAILED_CLOSED, AtomicOrdering::Release);
+            POLICY_TABLE_OVERRIDE_MASK.store(u32::MAX, AtomicOrdering::Release);
+            HOT_FAMILY_ESCALATED_MASK.store(u32::MAX, AtomicOrdering::Release);
+            frankenlibc_membrane::tls_cache::set_warm_integrity_source_escalated(
+                frankenlibc_membrane::tls_cache::INTEGRITY_SOURCE_ABI_HOT_FAMILIES,
+                true,
+            );
+            #[cfg(not(test))]
+            refresh_fast_string_pcc_state();
+            push_mode_event("error", "policy_table_load_failed_closed", mode(), None);
+        }
+    }
+}
+
 /// [`kernel`]'s initialization path, kept out of line. With the kernel's
 /// constructor inlined, `kernel` had a ~158 KiB stack frame, and its prologue
 /// probed all 38 pages of it on EVERY call, fast path included. After a fork
@@ -3379,13 +3557,14 @@ fn kernel_init() -> Option<&'static RuntimeMathKernel> {
     let _floating_environment =
         frankenlibc_membrane::runtime_math::RuntimeMathEnvironmentGuard::enter();
     ensure_minimal_panic_hook();
-    let kernel = match runtime_policy_guard(RuntimeMathKernel::new) {
+    let mut kernel = match runtime_policy_guard(RuntimeMathKernel::new) {
         Ok(k) => Box::new(k),
         Err(_) => {
             mark_kernel_broken();
             return None;
         }
     };
+    try_load_env_policy_table(&mut kernel);
     // READY must include the evidence rings. A strict native worker can exist
     // before a host diagnostic first creates the kernel; publishing a lazy
     // kernel would make that worker allocate on its first observation.
@@ -3819,8 +3998,9 @@ pub(crate) fn decide(
     }
 
     // Strict mode observation path (bd-06bxm.3): consult kernel for evidence
-    // but override to passthrough. High-frequency families still fast-path.
-    if strict_passthrough_active() {
+    // but override to passthrough. High-frequency families still fast-path
+    // unless a loaded `.pcpt` table explicitly overrides this family.
+    if strict_passthrough_active() && !has_policy_table_override(family) {
         // In deployed strict mode, never lazily construct the 50-controller
         // RuntimeMathKernel (~158 KiB stack frame, ~2.5M instructions): normal
         // strict processes never need it, and building it after a caller caps
@@ -3899,8 +4079,8 @@ pub(crate) fn decide(
         record_last_explainability(mode, ctx, decision, DECISION_GATE_MATH_OFF);
         return (mode, decision);
     }
-    let allow_pcc_fast_exit =
-        !(matches!(mode, SafetyLevel::Hardened) && is_family_escalated(family));
+    let allow_pcc_fast_exit = !has_policy_table_override(family)
+        && !(matches!(mode, SafetyLevel::Hardened) && is_family_escalated(family));
     if allow_pcc_fast_exit
         && let Some((pcc_index, cert)) = lookup_active_ffi_pcc_certificate_with_index(
             family,
@@ -3927,7 +4107,7 @@ pub(crate) fn decide(
         }
         return (mode, decision);
     }
-    if strict_runtime_kernel_fast_path(mode) {
+    if strict_runtime_kernel_fast_path(mode) && !has_policy_table_override(family) {
         let decision = passthrough_decision();
         record_last_explainability(mode, ctx, decision, DECISION_GATE_PASSTHROUGH);
         return (mode, decision);
@@ -3952,7 +4132,10 @@ pub(crate) fn decide(
     // or ensemble latency on benign loops. If a cached probe latched `Deny`,
     // fall through to synchronous `k.decide` so `Deny` is evaluated against the
     // exact request context, audited via `record_deny`, and allowed to decay.
-    if cfg!(not(test)) && is_hardened_hot_cached_family(family) {
+    if cfg!(not(test))
+        && is_hardened_hot_cached_family(family)
+        && !has_policy_table_override(family)
+    {
         let packed = CACHED_HOT_HARDENED_DECISION[family as usize].load(AtomicOrdering::Relaxed);
         let decision = unpack_hot_hardened_decision(packed);
         if !matches!(decision.action, MembraneAction::Deny) {
@@ -3984,7 +4167,17 @@ pub(crate) fn decide(
         return (mode, decision);
     };
     let decision = match runtime_policy_guard(|| k.decide(mode, ctx)) {
-        Ok(decision) => decision,
+        Ok(decision) => {
+            if policy_table_failed_closed() && matches!(decision.action, MembraneAction::Allow) {
+                RuntimeDecision {
+                    action: MembraneAction::FullValidate,
+                    profile: ValidationProfile::Full,
+                    ..decision
+                }
+            } else {
+                decision
+            }
+        }
         Err(_) => {
             mark_kernel_broken();
             let decision = passthrough_decision();
@@ -4000,7 +4193,10 @@ pub(crate) fn decide(
             set_family_escalated_state(
                 family,
                 conformal_risk_ppm >= ESCALATED_RISK_THRESHOLD_PPM
-                    || matches!(decision.action, MembraneAction::Deny),
+                    || matches!(decision.action, MembraneAction::Deny)
+                    || (matches!(decision.action, MembraneAction::FullValidate)
+                        && conformal_risk_ppm >= FULL_VALIDATE_ESCALATION_RISK_PPM)
+                    || has_policy_table_override(family),
             );
         }
     }
@@ -4077,7 +4273,9 @@ fn refresh_fast_string_pcc_state() {
         FAST_STRING_PCC_SLOW
     } else {
         match mode_raw {
-            MODE_STRICT => FAST_STRING_PCC_STRICT,
+            MODE_STRICT if !has_policy_table_override(ApiFamily::StringMemory) => {
+                FAST_STRING_PCC_STRICT
+            }
             MODE_HARDENED if math_on && !is_family_escalated(ApiFamily::StringMemory) => {
                 FAST_STRING_PCC_HARDENED
             }
@@ -4124,6 +4322,9 @@ fn try_decide_certified_string_pcc_for_slot_slow(
         return None;
     }
     let mode = u8_to_mode(mode_raw);
+    if has_policy_table_override(ApiFamily::StringMemory) {
+        return None;
+    }
     if matches!(mode, SafetyLevel::Strict) {
         refresh_fast_string_pcc_state();
         return Some(mode);
@@ -4255,6 +4456,9 @@ pub(crate) fn try_decide_certified_string_pcc(
         return None;
     }
     let mode = u8_to_mode(mode_raw);
+    if has_policy_table_override(ApiFamily::StringMemory) {
+        return None;
+    }
     if matches!(mode, SafetyLevel::Hardened)
         && !runtime_math_disabled()
         && is_family_escalated(ApiFamily::StringMemory)
@@ -4973,7 +5177,10 @@ pub(crate) fn observe(
             k.observe_validation_result(mode, family, profile, estimated_cost_ns, adverse);
             if matches!(mode, SafetyLevel::Hardened) {
                 let conformal_risk_ppm = k.family_conformal_risk_ppm(family);
-                if cfg!(not(test)) && is_hardened_hot_cached_family(family) {
+                if cfg!(not(test))
+                    && is_hardened_hot_cached_family(family)
+                    && !has_policy_table_override(family)
+                {
                     let refreshed = k.decide(
                         SafetyLevel::Hardened,
                         RuntimeContext {
@@ -4989,7 +5196,8 @@ pub(crate) fn observe(
                 } else {
                     set_family_escalated_state(
                         family,
-                        conformal_risk_ppm >= ESCALATED_RISK_THRESHOLD_PPM,
+                        conformal_risk_ppm >= ESCALATED_RISK_THRESHOLD_PPM
+                            || has_policy_table_override(family),
                     );
                 }
             }

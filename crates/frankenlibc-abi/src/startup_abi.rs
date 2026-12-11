@@ -1251,12 +1251,13 @@ unsafe fn startup_phase0_impl(
     // `ulimit -v`-style self limits) otherwise built them afterwards: strict
     // faulted growing the stack for the kernel's ~158 KiB constructor frame,
     // hardened aborted at exit (stdio flush) on the pipeline's ~8 MB.
-    if publish_environment
-        && crate::runtime_policy::mode().heals_enabled()
-        && process_malloc_is_ours()
-    {
+    let heals = crate::runtime_policy::mode().heals_enabled();
+    let has_policy_table = crate::runtime_policy::env_policy_table_configured();
+    if publish_environment && (heals || has_policy_table) && process_malloc_is_ours() {
         crate::runtime_policy::prewarm_kernel();
-        let _ = crate::membrane_state::try_global_pipeline();
+        if heals {
+            let _ = crate::membrane_state::try_global_pipeline();
+        }
     }
 
     path.push(StartupCheckpoint::CallMain);

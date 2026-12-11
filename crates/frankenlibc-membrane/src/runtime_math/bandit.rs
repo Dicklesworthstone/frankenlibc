@@ -137,6 +137,47 @@ impl ConstrainedBanditRouter {
         }
     }
 
+    /// Core-causal observation variant that converges immediately after both
+    /// arms have been explored once (`total == 2`) instead of holding
+    /// `STATE_CACHED_FULL` for the first 64 calls per family.
+    pub fn observe_fast_converge(
+        &self,
+        family: ApiFamily,
+        profile: ValidationProfile,
+        estimated_cost_ns: u64,
+        adverse: bool,
+    ) {
+        let family_idx = usize::from(family as u8);
+        let arm = match profile {
+            ValidationProfile::Fast => ARM_FAST,
+            ValidationProfile::Full => ARM_FULL,
+        };
+        let slot = idx(family_idx, arm);
+
+        self.pulls[slot].fetch_add(1, Ordering::Relaxed);
+        let total = self.family_pulls[family_idx].fetch_add(1, Ordering::Relaxed) + 1;
+
+        self.record_exploration(family_idx, arm);
+
+        let clamped_cost_ns = estimated_cost_ns.min(i64::MAX as u64) as i64;
+        let latency_penalty = clamped_cost_ns.saturating_mul(8);
+        let adverse_penalty = if adverse { 20_000 } else { 0 };
+        let utility = 100_000_i64
+            .saturating_sub(latency_penalty)
+            .saturating_sub(adverse_penalty);
+        self.utility_milli[slot].fetch_add(utility, Ordering::Relaxed);
+
+        if total == 2
+            || (total > 2 && (arm == ARM_FULL || total.is_multiple_of(UCB_RECOMPUTE_CADENCE)))
+        {
+            let ucb_profile = self.compute_core_causal_ucb_profile(family_idx);
+            let state = self.profile_state[family_idx].load(Ordering::Relaxed);
+            if state <= STATE_CACHED_FULL {
+                self.profile_state[family_idx].store(ucb_profile, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Advance the one-byte exploration automaton after observing `arm`.
     ///
     /// The first observation of each arm is order-independent. Once both arms
@@ -198,6 +239,41 @@ impl ConstrainedBanditRouter {
             self.utility_milli[fast_idx].load(Ordering::Relaxed) as f64 / fast_pulls as f64;
         let full_mean =
             self.utility_milli[full_idx].load(Ordering::Relaxed) as f64 / full_pulls as f64;
+
+        let fast_ucb = fast_mean + c * (2.0 * log_total / fast_pulls as f64).sqrt();
+        let full_ucb = full_mean + c * (2.0 * log_total / full_pulls as f64).sqrt();
+
+        if full_ucb > fast_ucb { 1 } else { 0 }
+    }
+
+    /// Core-causal UCB recomputation calibrated to the latency-utility scale
+    /// (`8 * delta_ns`, ~500 milli-units between Fast and Full) rather than the
+    /// legacy `35_000` exploration bonus that caused 50% Fast/Full oscillation
+    /// on zero-adverse steady-state workloads. High risk (`>= 100k` hardened /
+    /// `>= 300k` strict) and adverse outcomes (`-20_000` penalty) still escalate
+    /// immediately to `Full`.
+    fn compute_core_causal_ucb_profile(&self, family_idx: usize) -> u8 {
+        let _floating_environment = super::floating_environment::Guard::enter();
+        let fast_idx = idx(family_idx, ARM_FAST);
+        let full_idx = idx(family_idx, ARM_FULL);
+
+        let fast_pulls = self.pulls[fast_idx].load(Ordering::Relaxed);
+        let full_pulls = self.pulls[full_idx].load(Ordering::Relaxed);
+
+        if fast_pulls == 0 || full_pulls == 0 {
+            return 1;
+        }
+
+        let total = (fast_pulls + full_pulls) as f64;
+        let log_total = crate::util::ln_f64(total).max(1.0);
+        let c = 400.0;
+
+        const FULL_PROFILE_STRUCTURAL_OVERHEAD_MILLI: f64 = 600.0;
+        let fast_mean =
+            self.utility_milli[fast_idx].load(Ordering::Relaxed) as f64 / fast_pulls as f64;
+        let full_mean = self.utility_milli[full_idx].load(Ordering::Relaxed) as f64
+            / full_pulls as f64
+            - FULL_PROFILE_STRUCTURAL_OVERHEAD_MILLI;
 
         let fast_ucb = fast_mean + c * (2.0 * log_total / fast_pulls as f64).sqrt();
         let full_ucb = full_mean + c * (2.0 * log_total / full_pulls as f64).sqrt();

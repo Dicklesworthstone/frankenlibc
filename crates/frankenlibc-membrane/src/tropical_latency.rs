@@ -395,6 +395,7 @@ pub struct TropicalMetrics {
     pub full_wcl_ns: AtomicU64,
     pub alarm_wcl_ns: AtomicU64,
     pub budget_violations: AtomicU64,
+    pub publish_epoch: AtomicU64,
 }
 
 impl TropicalMetrics {
@@ -405,6 +406,7 @@ impl TropicalMetrics {
             full_wcl_ns: AtomicU64::new(0),
             alarm_wcl_ns: AtomicU64::new(0),
             budget_violations: AtomicU64::new(0),
+            publish_epoch: AtomicU64::new(0),
         }
     }
 
@@ -427,6 +429,7 @@ impl TropicalMetrics {
         );
         self.budget_violations
             .store(compositor.violation_count(), Ordering::Relaxed);
+        self.publish_epoch.fetch_add(1, Ordering::Relaxed);
     }
 }
 

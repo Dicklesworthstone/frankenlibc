@@ -277,3 +277,58 @@ fn native_clone_keeps_membrane_state_thread_owned() {
         output.status
     );
 }
+
+#[test]
+fn owned_tls_cache_slot_and_tp_tid_cache_invariants() {
+    use frankenlibc_core::pthread::tls::current_tid;
+
+    // Verify the zero-TLS TP-TID cache (when compiled with --features owned-tls-cache)
+    // tracks exact kernel TIDs across main + concurrent worker threads.
+    let main_sys = syscall::sys_gettid();
+    assert_eq!(current_tid(), main_sys);
+    assert_eq!(current_tid(), main_sys);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            handles.push(scope.spawn(|| {
+                let expected = syscall::sys_gettid();
+                for _ in 0..128 {
+                    assert_eq!(current_tid(), expected);
+                }
+                expected
+            }));
+        }
+        let tids: std::collections::BTreeSet<i32> = handles
+            .into_iter()
+            .map(|h| h.join().expect("worker joined"))
+            .collect();
+        assert_eq!(tids.len(), 8);
+        assert!(!tids.contains(&main_sys));
+    });
+
+    // Validate allocation caching, hit retrieval, and free invalidation
+    // across a dedicated pipeline without altering global native-thread state.
+    let pipeline = ValidationPipeline::with_runtime_math(false);
+    let ptr = pipeline.allocate(SIZE).expect("allocate test block");
+    let addr = ptr as usize;
+    let first = pipeline.validate(addr);
+    assert!(first.can_read() && first.can_write());
+    assert_eq!(
+        first.abstraction().and_then(|v| v.remaining),
+        Some(SIZE),
+        "initial validation must report exact remaining size"
+    );
+    let cached = pipeline.try_validate_cached_remaining(addr);
+    assert_eq!(
+        cached,
+        Some(Some(SIZE)),
+        "warm validation cache hit must return exact remaining bytes"
+    );
+    assert_eq!(pipeline.free(ptr), FreeResult::Freed);
+    assert_eq!(
+        pipeline.try_validate_cached_remaining(addr),
+        None,
+        "freed allocation must invalidate warm validation cache entry"
+    );
+}

@@ -86,6 +86,9 @@ pub struct ParetoController {
     pulls: [AtomicU64; ApiFamily::COUNT * ARM_COUNT],
     latency_sum_ns: [AtomicU64; ApiFamily::COUNT * ARM_COUNT],
     adverse_count: [AtomicU64; ApiFamily::COUNT * ARM_COUNT],
+    /// Packed `(mean_latency_ns << 33) | (empirical_ppm << 1) | 1` updated in
+    /// `observe()`, avoiding 64-bit divisions on the `decide()` hot path.
+    cached_arm_packed: [AtomicU64; ApiFamily::COUNT * ARM_COUNT],
     cumulative_regret_milli: [AtomicU64; ApiFamily::COUNT],
     cap_enforcements: [AtomicU64; ApiFamily::COUNT],
 }
@@ -97,6 +100,7 @@ impl ParetoController {
             pulls: std::array::from_fn(|_| AtomicU64::new(0)),
             latency_sum_ns: std::array::from_fn(|_| AtomicU64::new(0)),
             adverse_count: std::array::from_fn(|_| AtomicU64::new(0)),
+            cached_arm_packed: std::array::from_fn(|_| AtomicU64::new(0)),
             cumulative_regret_milli: std::array::from_fn(|_| AtomicU64::new(0)),
             cap_enforcements: std::array::from_fn(|_| AtomicU64::new(0)),
         }
@@ -104,6 +108,7 @@ impl ParetoController {
 
     /// Recommend `Fast` vs `Full` from the current Pareto envelope.
     #[must_use]
+    #[inline]
     pub fn recommend_profile(
         &self,
         mode: SafetyLevel,
@@ -111,6 +116,27 @@ impl ParetoController {
         risk_upper_bound_ppm: u32,
         full_validation_trigger_ppm: u32,
         repair_trigger_ppm: u32,
+    ) -> ValidationProfile {
+        let budget_exhausted = self.is_budget_exhausted(mode, family);
+        self.recommend_profile_with_budget(
+            mode,
+            family,
+            risk_upper_bound_ppm,
+            full_validation_trigger_ppm,
+            repair_trigger_ppm,
+            budget_exhausted,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn recommend_profile_with_budget(
+        &self,
+        mode: SafetyLevel,
+        family: ApiFamily,
+        risk_upper_bound_ppm: u32,
+        full_validation_trigger_ppm: u32,
+        repair_trigger_ppm: u32,
+        budget_exhausted: bool,
     ) -> ValidationProfile {
         if matches!(mode, SafetyLevel::Off) {
             return ValidationProfile::Fast;
@@ -123,7 +149,7 @@ impl ParetoController {
             return ValidationProfile::Full;
         }
 
-        if self.is_budget_exhausted(mode, family) {
+        if budget_exhausted {
             self.cap_enforcements[usize::from(family as u8)].fetch_add(1, Ordering::Relaxed);
             return self.best_empirical_profile(mode, family, risk_upper_bound_ppm);
         }
@@ -160,11 +186,23 @@ impl ParetoController {
         let counter = self.estimated_arm(family, other_profile, risk_upper_bound_ppm);
         let counter_loss = objective_milli(mode, counter.mean_latency_ns, counter.adverse_ppm);
 
-        self.pulls[chosen_slot].fetch_add(1, Ordering::Relaxed);
-        self.latency_sum_ns[chosen_slot].fetch_add(latency_ns, Ordering::Relaxed);
-        if adverse {
-            self.adverse_count[chosen_slot].fetch_add(1, Ordering::Relaxed);
-        }
+        let pulls = self.pulls[chosen_slot].fetch_add(1, Ordering::Relaxed) + 1;
+        let latency_sum =
+            self.latency_sum_ns[chosen_slot].fetch_add(latency_ns, Ordering::Relaxed) + latency_ns;
+        let adverse_total = if adverse {
+            self.adverse_count[chosen_slot].fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.adverse_count[chosen_slot].load(Ordering::Relaxed)
+        };
+        let mean_latency_ns = (latency_sum / pulls).min(0x7FFF_FFFF);
+        let empirical_ppm = adverse_total
+            .saturating_mul(1_000_000)
+            .saturating_div(pulls)
+            .min(1_000_000);
+        self.cached_arm_packed[chosen_slot].store(
+            (mean_latency_ns << 33) | (empirical_ppm << 1) | 1u64,
+            Ordering::Relaxed,
+        );
 
         let realized_risk_ppm = if adverse { 1_000_000 } else { 0 };
         let realized_loss = objective_milli(mode, latency_ns, realized_risk_ppm);
@@ -219,6 +257,7 @@ impl ParetoController {
         self.cumulative_regret_milli[idx].load(Ordering::Relaxed) >= regret_cap_milli(mode, family)
     }
 
+    #[inline]
     fn estimated_arm(
         &self,
         family: ApiFamily,
@@ -227,11 +266,11 @@ impl ParetoController {
     ) -> ArmMoments {
         let family_idx = usize::from(family as u8);
         let slot = slot(family_idx, arm(profile));
-        let pulls = self.pulls[slot].load(Ordering::Relaxed);
+        let packed = self.cached_arm_packed[slot].load(Ordering::Relaxed);
 
-        if pulls == 0 {
+        if packed == 0 {
             return ArmMoments {
-                pulls,
+                pulls: 0,
                 mean_latency_ns: match profile {
                     ValidationProfile::Fast => FAST_LATENCY_PRIOR_NS,
                     ValidationProfile::Full => FULL_LATENCY_PRIOR_NS,
@@ -243,13 +282,8 @@ impl ParetoController {
             };
         }
 
-        let latency_sum = self.latency_sum_ns[slot].load(Ordering::Relaxed);
-        let adverse = self.adverse_count[slot].load(Ordering::Relaxed);
-        let mean_latency_ns = latency_sum / pulls.max(1);
-        let empirical_ppm = adverse
-            .saturating_mul(1_000_000)
-            .saturating_div(pulls.max(1))
-            .min(1_000_000) as u32;
+        let mean_latency_ns = packed >> 33;
+        let empirical_ppm = ((packed >> 1) & 0xFFFF_FFFF) as u32;
 
         // Blend empirical risk with global risk envelope to avoid stale local
         // arm estimates in nonstationary bursts.
@@ -260,7 +294,7 @@ impl ParetoController {
         let adverse_ppm = ((empirical_ppm as u64 * 3 + prior_ppm as u64) / 4) as u32;
 
         ArmMoments {
-            pulls,
+            pulls: 1,
             mean_latency_ns,
             adverse_ppm,
         }

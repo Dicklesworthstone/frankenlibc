@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "version": 4,
-  "generated_at_utc": "2026-11-26T16:50:00Z",
+  "generated_at_utc": "2026-12-11T21:57:24Z",
   "source_commit": "a981c3c1a28d995edfca573d69ca134e7124c5d2",
   "targets_ns_op": {
     "strict": {
@@ -42,14 +42,14 @@
   "baseline_p50_ns_op": {
     "runtime_math": {
       "strict": {
-        "decide": 266.831,
-        "observe_fast": 391.05,
-        "decide_observe": 632.982
+        "decide": 15.322,
+        "observe_fast": 83.211,
+        "decide_observe": 112.859
       },
       "hardened": {
-        "decide": 463.563,
-        "observe_fast": 583.007,
-        "decide_observe": 1034.651
+        "decide": 14.787,
+        "observe_fast": 85.544,
+        "decide_observe": 119.484
       }
     },
     "membrane": {
@@ -124,14 +124,14 @@
   "baseline_p95_ns_op": {
     "runtime_math": {
       "strict": {
-        "decide": 905.129,
-        "observe_fast": 1299.037,
-        "decide_observe": 1725.289
+        "decide": 34.331,
+        "observe_fast": 102.843,
+        "decide_observe": 129.688
       },
       "hardened": {
-        "decide": 1070.104,
-        "observe_fast": 1570.821,
-        "decide_observe": 2348.254
+        "decide": 43.292,
+        "observe_fast": 108.375,
+        "decide_observe": 188.506
       }
     },
     "membrane": {
@@ -206,14 +206,14 @@
   "baseline_p99_ns_op": {
     "runtime_math": {
       "strict": {
-        "decide": 2433.619,
-        "observe_fast": 2475.891,
-        "decide_observe": 3332.908
+        "decide": 170.0,
+        "observe_fast": 180.0,
+        "decide_observe": 330.0
       },
       "hardened": {
-        "decide": 2109.347,
-        "observe_fast": 2581.861,
-        "decide_observe": 5283.702
+        "decide": 407.188,
+        "observe_fast": 250.0,
+        "decide_observe": 581.0
       }
     },
     "membrane": {
@@ -287,8 +287,8 @@
   },
   "baseline_samples": {
     "runtime_math": {
-      "strict": { "decide": 122, "observe_fast": 121, "decide_observe": 121 },
-      "hardened": { "decide": 121, "observe_fast": 121, "decide_observe": 120 }
+      "strict": { "decide": 51, "observe_fast": 49, "decide_observe": 49 },
+      "hardened": { "decide": 51, "observe_fast": 49, "decide_observe": 48 }
     },
     "membrane": {
       "strict": {
@@ -349,8 +349,8 @@
   },
   "baseline_sources": {
     "runtime_math": {
-      "strict": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=strict FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench runtime_math_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2",
-      "hardened": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=hardened FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench runtime_math_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2"
+      "strict": "rch exec --worker vmi1152480 -- env CARGO_TARGET_DIR=/tmp/rch_target_fl_track2_owned FRANKENLIBC_MODE=strict FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench runtime_math_bench -- --warm-up-time 1 --measurement-time 2 --sample-size 25",
+      "hardened": "rch exec --worker vmi1152480 -- env CARGO_TARGET_DIR=/tmp/rch_target_fl_track2_owned FRANKENLIBC_MODE=hardened FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench runtime_math_bench -- --warm-up-time 1 --measurement-time 2 --sample-size 25"
     },
     "membrane": {
       "strict": "rch exec --worker vmi1149989 -- env CARGO_TARGET_DIR=/data/tmp/rch_target_frankenlibc_bench_25c FRANKENLIBC_MODE=strict FRANKENLIBC_BENCH_PIN=1 cargo bench -p frankenlibc-bench --bench membrane_bench -- --noplot --sample-size 100 --warm-up-time 1 --measurement-time 2",
@@ -371,8 +371,8 @@
   },
   "machine_fingerprint": {
     "runtime_math": {
-      "strict": "AMD EPYC Processor (with IBPB) [vmi1149989]",
-      "hardened": "AMD EPYC Processor (with IBPB) [vmi1149989]"
+      "strict": "AMD EPYC Processor (with IBPB) [vmi1152480]",
+      "hardened": "AMD EPYC Processor (with IBPB) [vmi1152480]"
     },
     "membrane": {
       "strict": "AMD EPYC Processor (with IBPB) [vmi1149989]",

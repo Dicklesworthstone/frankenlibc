@@ -1300,16 +1300,16 @@ pub struct RuntimeMathKernel {
     policy_lookup: Option<policy_table::PolicyTableLookup>,
     cached_policy_hash: AtomicU64,
     cached_policy_load_state: AtomicU8,
-    cached_policy_action_dist: [AtomicU64; 4], // Allow, FullValidate, Repair, Deny
-    cached_mode_decision_counts: [AtomicU64; RUNTIME_DECISION_TELEMETRY_MODE_COUNT],
-    cached_mode_action_counts: [[AtomicU64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT];
-        RUNTIME_DECISION_TELEMETRY_MODE_COUNT],
-    cached_family_action_counts:
-        [[AtomicU64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT]; ApiFamily::COUNT],
-    cached_mode_profile_counts: [[AtomicU64; RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT];
-        RUNTIME_DECISION_TELEMETRY_MODE_COUNT],
-    cached_family_profile_counts:
-        [[AtomicU64; RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT]; ApiFamily::COUNT],
+    // Compact [mode][family][profile * 4 + action] decision cube: replaces six
+    // redundant atomic telemetry arrays (reducing 6 hot-path LOCK XADDs to 1)
+    // while projecting bit-for-bit identical snapshot/telemetry tables on read.
+    cached_decision_cube: [[[AtomicU64;
+        RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT * RUNTIME_DECISION_TELEMETRY_ACTION_COUNT];
+        ApiFamily::COUNT]; RUNTIME_DECISION_TELEMETRY_MODE_COUNT],
+    // Per-(mode, family) packed core-causal nominal decision cache (zero when
+    // empty/invalidated). Invalidated on every causal state mutation (`observe`,
+    // `note_overlap`, `load_policy_table`, pressure/SOS/tropical epoch change).
+    cached_core_decision: [[AtomicU64; ApiFamily::COUNT]; RUNTIME_DECISION_TELEMETRY_MODE_COUNT],
     cached_repair_action_counts: [AtomicU64; RUNTIME_DECISION_TELEMETRY_REPAIR_ACTION_COUNT],
     last_telemetry_tls_cache_hits: AtomicU64,
     last_telemetry_tls_cache_misses: AtomicU64,
@@ -1514,11 +1514,81 @@ pub const RUNTIME_MATH_SUBMODULES: &[(&str, &str)] = &[
 /// `observe_validation_result_enabled`).
 const CASCADE_STRIDE: u32 = 8;
 
+/// Cached observer profile from `FRANKENLIBC_RUNTIME_MATH_OBSERVERS`:
+/// 0 = uninitialized, 1 = core causal (default), 2 = full (all 56 advisory monitors).
+static RUNTIME_MATH_OBSERVERS_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// Returns `true` when `FRANKENLIBC_RUNTIME_MATH_OBSERVERS=full` is set.
+///
+/// Defaults to `false` (core causal drivers only on the hot `decide()` path)
+/// so strict/hardened latency stays within budget and benign steady state
+/// stays free of advisory false-escalation, while keeping all 56 advisory
+/// monitors intact and deterministic under opt-in `=full`.
+#[must_use]
+#[inline]
+pub fn full_observers_enabled() -> bool {
+    let cached = RUNTIME_MATH_OBSERVERS_MODE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
+    }
+    full_observers_enabled_slow()
+}
+
+#[cold]
+#[inline(never)]
+fn full_observers_enabled_slow() -> bool {
+    let full = std::env::var_os("FRANKENLIBC_RUNTIME_MATH_OBSERVERS")
+        .and_then(|v| v.into_string().ok())
+        .is_some_and(|s| s.eq_ignore_ascii_case("full"));
+    RUNTIME_MATH_OBSERVERS_MODE.store(if full { 2 } else { 1 }, Ordering::Relaxed);
+    full
+}
+
+/// Cache-line-compact (`<= 4 KiB`), zero-lock hot-path causal decision kernel.
+///
+/// Runs the core causal drivers (conformal risk upper bound, constrained bandit
+/// router, primal-dual hysteresis limits, barrier admissibility, Pareto frontier,
+/// and optional BLAKE3-verified `.pcpt` policy lookup) with zero mutexes, zero
+/// heap allocations, and zero floating-point instructions on `decide()`, making
+/// it safe to initialize in-place even on `PTHREAD_STACK_MIN` stacks.
+pub struct CoreCausalKernel {
+    risk: ConformalRiskEngine,
+    router: ConstrainedBanditRouter,
+    controller: PrimalDualController,
+    barrier: BarrierOracle,
+    pareto: ParetoController,
+    policy_lookup: Option<policy_table::PolicyTableLookup>,
+    decisions: AtomicU64,
+    routing_enabled: bool,
+}
+
 impl RuntimeMathKernel {
     /// Read the consultation count without initializing, locking, or changing telemetry.
     #[must_use]
     pub fn decision_count(&self) -> u64 {
-        self.decisions.load(Ordering::Relaxed)
+        self.aggregate_total_decisions()
+    }
+
+    /// Whether the 56 advisory telemetry/meta controllers are active on `decide()`
+    /// and `observe_validation_result()`.
+    #[must_use]
+    pub fn advisory_bonuses_enabled(&self) -> bool {
+        self.advisory_bonuses_enabled
+    }
+
+    /// Policy table verification state (`0=none`, `1=loaded`, `2=verify_failed`).
+    #[must_use]
+    pub fn policy_table_load_state(&self) -> u8 {
+        self.cached_policy_load_state.load(Ordering::Relaxed)
+    }
+
+    /// Bitmask of `ApiFamily` indices with any non-`Allow` hardened rule in
+    /// the loaded `.pcpt` table (0 if no policy table is loaded).
+    #[must_use]
+    pub fn policy_table_non_allow_family_mask(&self) -> u32 {
+        self.policy_lookup
+            .as_ref()
+            .map_or(0, policy_table::PolicyTableLookup::non_allow_family_mask)
     }
 
     /// Create a new runtime kernel.
@@ -1540,7 +1610,7 @@ impl RuntimeMathKernel {
     /// Disabled routing requests full basic validation, never a fast-path bypass.
     #[must_use]
     pub fn new_with_routing(mode: SafetyLevel, routing_enabled: bool) -> Self {
-        Self::new_internal(mode, routing_enabled, true, true)
+        Self::new_internal(mode, routing_enabled, full_observers_enabled(), true)
     }
 
     /// Create a hermetically isolated kernel with explicit routing and
@@ -1662,18 +1732,10 @@ impl RuntimeMathKernel {
             policy_lookup: None,
             cached_policy_hash: AtomicU64::new(0),
             cached_policy_load_state: AtomicU8::new(POLICY_LOAD_STATE_NONE),
-            cached_policy_action_dist: std::array::from_fn(|_| AtomicU64::new(0)),
-            cached_mode_decision_counts: std::array::from_fn(|_| AtomicU64::new(0)),
-            cached_mode_action_counts: std::array::from_fn(|_| {
-                std::array::from_fn(|_| AtomicU64::new(0))
+            cached_decision_cube: std::array::from_fn(|_| {
+                std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)))
             }),
-            cached_family_action_counts: std::array::from_fn(|_| {
-                std::array::from_fn(|_| AtomicU64::new(0))
-            }),
-            cached_mode_profile_counts: std::array::from_fn(|_| {
-                std::array::from_fn(|_| AtomicU64::new(0))
-            }),
-            cached_family_profile_counts: std::array::from_fn(|_| {
+            cached_core_decision: std::array::from_fn(|_| {
                 std::array::from_fn(|_| AtomicU64::new(0))
             }),
             cached_repair_action_counts: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -1837,6 +1899,7 @@ impl RuntimeMathKernel {
         &mut self,
         artifact: &[u8],
     ) -> Result<(), policy_table::PolicyTableError> {
+        self.invalidate_all_core_decisions();
         match policy_table::PolicyTableLookup::from_artifact(artifact) {
             Ok(lookup) => {
                 self.cached_policy_hash
@@ -1856,28 +1919,131 @@ impl RuntimeMathKernel {
         }
     }
 
+    #[inline(always)]
     fn record_decision_telemetry(
         &self,
         mode: SafetyLevel,
         family: ApiFamily,
         profile: ValidationProfile,
         action: MembraneAction,
-    ) {
+    ) -> u64 {
         let mode_idx = mode_telemetry_index(mode);
         let family_idx = family as usize;
         let profile_idx = profile_telemetry_index(profile);
         let action_idx = action_telemetry_index(action);
+        let bucket = profile_idx * RUNTIME_DECISION_TELEMETRY_ACTION_COUNT + action_idx;
 
-        self.cached_mode_decision_counts[mode_idx].fetch_add(1, Ordering::Relaxed);
-        self.cached_mode_action_counts[mode_idx][action_idx].fetch_add(1, Ordering::Relaxed);
-        self.cached_family_action_counts[family_idx][action_idx].fetch_add(1, Ordering::Relaxed);
-        self.cached_mode_profile_counts[mode_idx][profile_idx].fetch_add(1, Ordering::Relaxed);
-        self.cached_family_profile_counts[family_idx][profile_idx].fetch_add(1, Ordering::Relaxed);
+        let bucket_seq = self.cached_decision_cube[mode_idx][family_idx][bucket]
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
 
         if let MembraneAction::Repair(healing_action) = action {
             let repair_idx = repair_action_telemetry_index(healing_action);
             self.cached_repair_action_counts[repair_idx].fetch_add(1, Ordering::Relaxed);
         }
+        bucket_seq
+    }
+
+    #[inline]
+    fn invalidate_family_core_decisions(&self, family: ApiFamily) {
+        let family_idx = family as usize;
+        for m in 0..RUNTIME_DECISION_TELEMETRY_MODE_COUNT {
+            if self.cached_core_decision[m][family_idx].load(Ordering::Relaxed) != 0 {
+                self.cached_core_decision[m][family_idx].store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn invalidate_all_core_decisions(&self) {
+        for m in 0..RUNTIME_DECISION_TELEMETRY_MODE_COUNT {
+            for f in 0..ApiFamily::COUNT {
+                if self.cached_core_decision[m][f].load(Ordering::Relaxed) != 0 {
+                    self.cached_core_decision[m][f].store(0, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn aggregate_total_decisions(&self) -> u64 {
+        let mut total = 0u64;
+        for m in 0..RUNTIME_DECISION_TELEMETRY_MODE_COUNT {
+            for f in 0..ApiFamily::COUNT {
+                for b in 0..(RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT
+                    * RUNTIME_DECISION_TELEMETRY_ACTION_COUNT)
+                {
+                    total = total
+                        .saturating_add(self.cached_decision_cube[m][f][b].load(Ordering::Relaxed));
+                }
+            }
+        }
+        total
+    }
+
+    fn aggregate_decision_cube(
+        &self,
+    ) -> (
+        [u64; RUNTIME_DECISION_TELEMETRY_MODE_COUNT],
+        [u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT],
+        [[u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT]; RUNTIME_DECISION_TELEMETRY_MODE_COUNT],
+        [[u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT]; ApiFamily::COUNT],
+        [[u64; RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT]; RUNTIME_DECISION_TELEMETRY_MODE_COUNT],
+        [[u64; RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT]; ApiFamily::COUNT],
+    ) {
+        let mut mode_decision_counts = [0u64; RUNTIME_DECISION_TELEMETRY_MODE_COUNT];
+        let mut action_counts = [0u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT];
+        let mut mode_action_counts = [[0u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT];
+            RUNTIME_DECISION_TELEMETRY_MODE_COUNT];
+        let mut family_action_counts =
+            [[0u64; RUNTIME_DECISION_TELEMETRY_ACTION_COUNT]; ApiFamily::COUNT];
+        let mut mode_profile_counts = [[0u64; RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT];
+            RUNTIME_DECISION_TELEMETRY_MODE_COUNT];
+        let mut family_profile_counts =
+            [[0u64; RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT]; ApiFamily::COUNT];
+
+        for m in 0..RUNTIME_DECISION_TELEMETRY_MODE_COUNT {
+            for f in 0..ApiFamily::COUNT {
+                for p in 0..RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT {
+                    for a in 0..RUNTIME_DECISION_TELEMETRY_ACTION_COUNT {
+                        let count = self.cached_decision_cube[m][f]
+                            [p * RUNTIME_DECISION_TELEMETRY_ACTION_COUNT + a]
+                            .load(Ordering::Relaxed);
+                        if count != 0 {
+                            mode_decision_counts[m] += count;
+                            action_counts[a] += count;
+                            mode_action_counts[m][a] += count;
+                            family_action_counts[f][a] += count;
+                            mode_profile_counts[m][p] += count;
+                            family_profile_counts[f][p] += count;
+                        }
+                    }
+                }
+            }
+        }
+        (
+            mode_decision_counts,
+            action_counts,
+            mode_action_counts,
+            family_action_counts,
+            mode_profile_counts,
+            family_profile_counts,
+        )
+    }
+
+    fn aggregate_policy_action_dist(&self) -> [u64; 4] {
+        let mut dist = [0u64; 4];
+        for m in 0..RUNTIME_DECISION_TELEMETRY_MODE_COUNT {
+            for f in 0..ApiFamily::COUNT {
+                for p in 0..RUNTIME_DECISION_TELEMETRY_PROFILE_COUNT {
+                    for a in 0..RUNTIME_DECISION_TELEMETRY_ACTION_COUNT {
+                        dist[a] += self.cached_decision_cube[m][f]
+                            [p * RUNTIME_DECISION_TELEMETRY_ACTION_COUNT + a]
+                            .load(Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        dist
     }
 
     /// Decide runtime validation/repair strategy for one call context.
@@ -1892,7 +2058,11 @@ impl RuntimeMathKernel {
                 evidence_seqno: 0,
             };
         }
-        let _floating_environment = floating_environment::Guard::enter();
+        if !self.advisory_bonuses_enabled
+            && let Some(decision) = self.try_core_causal_fast_decision(mode, ctx)
+        {
+            return decision;
+        }
         let sequence = self.decisions.fetch_add(1, Ordering::Relaxed) + 1;
         // Cadence-gate expensive sampling/oracle updates. Strict mode prioritizes
         // latency stability over reactivity; hardened can resample more often.
@@ -1903,6 +2073,7 @@ impl RuntimeMathKernel {
                 SafetyLevel::Off => sequence.is_multiple_of(1024),
             };
         if do_resample {
+            let _floating_environment = floating_environment::Guard::enter();
             self.resample_high_order_kernels(mode, ctx);
         }
         if let Some(decision) = self.try_strict_nominal_allow_decision(mode, sequence, ctx) {
@@ -1925,426 +2096,429 @@ impl RuntimeMathKernel {
             (false, true) => 60_000u32,
             _ => 0u32,
         };
-        // Spectral phase transition: boost risk by 100k ppm when workload regime changes.
-        let spectral_bonus = match self.cached_spectral_phase.load(Ordering::Relaxed) {
-            2 => 100_000u32, // NewRegime
-            1 => 50_000u32,  // Transitioning
-            _ => 0u32,       // Stationary
-        };
-        // Rough-path signature anomaly: the signature captures ALL moments and
-        // temporal ordering — strictly more powerful than spectral (2nd-order only).
-        let sig_bonus = match self.cached_signature_state.load(Ordering::Relaxed) {
-            2 => 75_000u32, // Anomalous
-            _ => 0u32,      // Calibrating/Normal
-        };
-        // Persistent homology anomaly: detects structural changes in the data
-        // shape that are invisible to all statistical methods.
-        let topo_bonus = match self.cached_topological_state.load(Ordering::Relaxed) {
-            2 => 80_000u32, // Anomalous
-            _ => 0u32,      // Calibrating/Normal
-        };
-        let anytime_bonus = match self.cached_anytime_state[usize::from(ctx.family as u8)]
-            .load(Ordering::Relaxed)
-        {
-            3 => 150_000u32, // Alarm
-            2 => 60_000u32,  // Warning
-            _ => 0u32,       // Calibrating/Normal
-        };
-        let cvar_bonus =
-            match self.cached_cvar_state[usize::from(ctx.family as u8)].load(Ordering::Relaxed) {
+        // Aggregate core causal risk contributions without saturating arithmetic;
+        // advisory monitors are ONLY loaded when `advisory_bonuses_enabled` is true.
+        let mut pre_design_risk_ppm_acc = u64::from(base_risk_ppm)
+            + u64::from(sampled_bonus)
+            + u64::from(cohomology_bonus)
+            + u64::from(tropical_bonus);
+        if self.advisory_bonuses_enabled {
+            // Spectral phase transition: boost risk by 100k ppm when workload regime changes.
+            let spectral_bonus = match self.cached_spectral_phase.load(Ordering::Relaxed) {
+                2 => 100_000u32, // NewRegime
+                1 => 50_000u32,  // Transitioning
+                _ => 0u32,       // Stationary
+            };
+            // Rough-path signature anomaly: the signature captures ALL moments and
+            // temporal ordering — strictly more powerful than spectral (2nd-order only).
+            let sig_bonus = match self.cached_signature_state.load(Ordering::Relaxed) {
+                2 => 75_000u32, // Anomalous
+                _ => 0u32,      // Calibrating/Normal
+            };
+            // Persistent homology anomaly: detects structural changes in the data
+            // shape that are invisible to all statistical methods.
+            let topo_bonus = match self.cached_topological_state.load(Ordering::Relaxed) {
+                2 => 80_000u32, // Anomalous
+                _ => 0u32,      // Calibrating/Normal
+            };
+            let anytime_bonus = match self.cached_anytime_state[usize::from(ctx.family as u8)]
+                .load(Ordering::Relaxed)
+            {
+                3 => 150_000u32, // Alarm
+                2 => 60_000u32,  // Warning
+                _ => 0u32,       // Calibrating/Normal
+            };
+            let cvar_bonus = match self.cached_cvar_state[usize::from(ctx.family as u8)]
+                .load(Ordering::Relaxed)
+            {
                 3 => 130_000u32, // Alarm
                 2 => 45_000u32,  // Warning
                 _ => 0u32,       // Calibrating/Normal
             };
-        // Schrödinger bridge: entropic optimal transport detects regime
-        // transitions as the W_ε distance between current and equilibrium policy.
-        let bridge_bonus = match self.cached_bridge_state.load(Ordering::Relaxed) {
-            2 => 90_000u32, // Transitioning
-            _ => 0u32,      // Calibrating/Stable
-        };
-        // Large-deviations rate function: Cramér bound gives rigorous
-        // exponential probability guarantees for catastrophic failure sequences.
-        let ld_bonus =
-            match self.cached_ld_state[usize::from(ctx.family as u8)].load(Ordering::Relaxed) {
-                3 => 140_000u32, // Critical — rate function collapse
-                2 => 55_000u32,  // Elevated
+            // Schrödinger bridge: entropic optimal transport detects regime
+            // transitions as the W_ε distance between current and equilibrium policy.
+            let bridge_bonus = match self.cached_bridge_state.load(Ordering::Relaxed) {
+                2 => 90_000u32, // Transitioning
+                _ => 0u32,      // Calibrating/Stable
+            };
+            // Large-deviations rate function: Cramér bound gives rigorous
+            // exponential probability guarantees for catastrophic failure sequences.
+            let ld_bonus =
+                match self.cached_ld_state[usize::from(ctx.family as u8)].load(Ordering::Relaxed) {
+                    3 => 140_000u32, // Critical — rate function collapse
+                    2 => 55_000u32,  // Elevated
+                    _ => 0u32,       // Calibrating/Normal
+                };
+            // Hamilton-Jacobi-Isaacs reachability: formal worst-case safety
+            // certificate. Breached = adversary has a winning strategy.
+            let hji_bonus = match self.cached_hji_state.load(Ordering::Relaxed) {
+                3 => 200_000u32, // Breached — inside backward reachable tube
+                2 => 70_000u32,  // Approaching — near BRT boundary
+                _ => 0u32,       // Calibrating/Safe
+            };
+            // Mean-field game congestion: Nash equilibrium deviation signals
+            // resource coordination failure (tragedy of the commons).
+            let mfg_bonus = match self.cached_mfg_state.load(Ordering::Relaxed) {
+                3 => 100_000u32, // Collapsed — severe congestion failure
+                2 => 40_000u32,  // Congested — above equilibrium
+                _ => 0u32,       // Calibrating/Equilibrium
+            };
+            // p-adic valuation: non-Archimedean regime drift in floating-point
+            // exponents. ExceptionalRegime means NaN/Inf/subnormal flood.
+            let padic_bonus = match self.cached_padic_state.load(Ordering::Relaxed) {
+                3 => 110_000u32, // ExceptionalRegime
+                2 => 45_000u32,  // DenormalDrift
                 _ => 0u32,       // Calibrating/Normal
             };
-        // Hamilton-Jacobi-Isaacs reachability: formal worst-case safety
-        // certificate. Breached = adversary has a winning strategy.
-        let hji_bonus = match self.cached_hji_state.load(Ordering::Relaxed) {
-            3 => 200_000u32, // Breached — inside backward reachable tube
-            2 => 70_000u32,  // Approaching — near BRT boundary
-            _ => 0u32,       // Calibrating/Safe
-        };
-        // Mean-field game congestion: Nash equilibrium deviation signals
-        // resource coordination failure (tragedy of the commons).
-        let mfg_bonus = match self.cached_mfg_state.load(Ordering::Relaxed) {
-            3 => 100_000u32, // Collapsed — severe congestion failure
-            2 => 40_000u32,  // Congested — above equilibrium
-            _ => 0u32,       // Calibrating/Equilibrium
-        };
-        // p-adic valuation: non-Archimedean regime drift in floating-point
-        // exponents. ExceptionalRegime means NaN/Inf/subnormal flood.
-        let padic_bonus = match self.cached_padic_state.load(Ordering::Relaxed) {
-            3 => 110_000u32, // ExceptionalRegime
-            2 => 45_000u32,  // DenormalDrift
-            _ => 0u32,       // Calibrating/Normal
-        };
-        // Symplectic reduction: resource lifecycle admissibility guard.
-        // Inadmissible means outside the conservation-law polytope.
-        let symplectic_bonus = match self.cached_symplectic_state.load(Ordering::Relaxed) {
-            3 => 120_000u32, // Inadmissible — outside polytope
-            2 => 50_000u32,  // NearBoundary — approaching capacity
-            _ => 0u32,       // Calibrating/Admissible
-        };
-        // Sparse-recovery root-cause concentration:
-        // focused high-energy support indicates a coherent fault source; critical
-        // indicates high-residual adversarial or unstable latent dynamics.
-        let sparse_bonus = match self.cached_sparse_state.load(Ordering::Relaxed) {
-            4 => 150_000u32, // Critical
-            3 => 70_000u32,  // Diffuse
-            2 => 40_000u32,  // Focused
-            _ => 0u32,       // Calibrating/Stable
-        };
-        let equivariant_bonus = match self.cached_equivariant_state.load(Ordering::Relaxed) {
-            3 => 160_000u32, // Fractured cross-family symmetry
-            2 => 60_000u32,  // Drift
-            _ => 0u32,       // Calibrating/Aligned
-        };
-        // Higher-topos descent: locale/catalog coherence violation
-        // signals i18n fallback chain corruption.
-        let topos_bonus = match self.cached_topos_state.load(Ordering::Relaxed) {
-            3 => 110_000u32, // Incoherent — sustained descent violation
-            2 => 45_000u32,  // DescentViolation
-            _ => 0u32,       // Calibrating/Coherent
-        };
-        // Commitment audit: martingale-based tamper detection for
-        // session/accounting traces.
-        let audit_bonus = match self.cached_audit_state.load(Ordering::Relaxed) {
-            3 => 130_000u32, // TamperDetected — martingale alarm
-            2 => 55_000u32,  // Anomalous — martingale warning
-            _ => 0u32,       // Calibrating/Consistent
-        };
-        // Bayesian change-point: posterior mass on short run-lengths
-        // signals abrupt shift in adverse-rate regime.
-        let changepoint_bonus = match self.cached_changepoint_state.load(Ordering::Relaxed) {
-            3 => 140_000u32, // ChangePoint — high posterior short mass
-            2 => 50_000u32,  // Drift — moderate posterior shift
-            _ => 0u32,       // Calibrating/Stable
-        };
-        // Conformal prediction: empirical coverage dropping below
-        // finite-sample guarantee indicates distribution shift.
-        let conformal_bonus = match self.cached_conformal_state.load(Ordering::Relaxed) {
-            3 => 120_000u32, // CoverageFailure — severe miscoverage
-            2 => 45_000u32,  // Undercoverage — coverage drifting
-            _ => 0u32,       // Calibrating/Covered
-        };
-        // Decision-theoretic loss minimizer: cost explosion across all
-        // action categories signals a fundamentally adversarial regime.
-        let loss_min_bonus = match self.cached_loss_minimizer_state.load(Ordering::Relaxed) {
-            4 => 160_000u32, // CostExplosion — all actions losing
-            3 => 50_000u32,  // DenyBiased — deny is cheapest (suspicious)
-            2 => 35_000u32,  // RepairBiased — repairs dominating
-            _ => 0u32,       // Calibrating/Balanced
-        };
-        // Probabilistic coupling: strict/hardened divergence beyond
-        // Hoeffding concentration bound signals mode inconsistency.
-        let coupling_bonus = match self.cached_coupling_state.load(Ordering::Relaxed) {
-            4 => 170_000u32, // CertificationFailure — modes incompatible
-            3 => 65_000u32,  // Diverged — significant disagreement
-            2 => 30_000u32,  // Drifting — mild disagreement
-            _ => 0u32,       // Calibrating/Coupled
-        };
-        let fusion_bonus = self.cached_fusion_bonus_ppm.load(Ordering::Relaxed) as u32;
-        // Microlocal sheaf: wavefront set propagation fault-surface control.
-        // SingularSupport means dense active microsupport.
-        let microlocal_bonus = match self.cached_microlocal_state.load(Ordering::Relaxed) {
-            3 => 130_000u32, // SingularSupport — dense fault surface
-            2 => 55_000u32,  // FaultBoundary — localized fault
-            _ => 0u32,       // Calibrating/Propagating
-        };
-        // Serre spectral sequence: cross-layer lifting failure detection.
-        let serre_bonus = match self.cached_serre_state.load(Ordering::Relaxed) {
-            3 => 140_000u32, // Collapsed — diverging spectral sequence
-            2 => 50_000u32,  // LiftingFailure — non-trivial differentials
-            _ => 0u32,       // Calibrating/Converged
-        };
-        // Clifford algebra: SIMD alignment/overlap correctness.
-        let clifford_bonus = match self.cached_clifford_state.load(Ordering::Relaxed) {
-            3 => 120_000u32, // OverlapViolation — Pin parity break
-            2 => 45_000u32,  // MisalignmentDrift — bivector energy rising
-            _ => 0u32,       // Calibrating/Aligned
-        };
-        // K-theory transport: ABI compatibility integrity.
-        // Fractured K-class means ABI contract bundle diverged from baseline.
-        let ktheory_bonus = match self.cached_ktheory_state.load(Ordering::Relaxed) {
-            3 => 130_000u32, // Fractured — ABI compatibility broken
-            2 => 50_000u32,  // Drift — compatibility degrading
-            _ => 0u32,       // Calibrating/Compatible
-        };
-        // Covering-array matroid: conformance interaction coverage.
-        // CriticalGap means many interaction tuples are untested.
-        let covering_bonus = match self.cached_covering_state.load(Ordering::Relaxed) {
-            3 => 100_000u32, // CriticalGap — many untested interactions
-            2 => 40_000u32,  // CoverageGap — some missing coverage
-            _ => 0u32,       // Calibrating/Complete
-        };
-        // Derived t-structure: bootstrap ordering invariants.
-        // OrthogonalityViolation means stages executing severely out of order.
-        let tstructure_bonus = match self.cached_tstructure_state.load(Ordering::Relaxed) {
-            3 => 140_000u32, // OrthogonalityViolation — severe ordering fault
-            2 => 55_000u32,  // Disorder — minor ordering issues
-            _ => 0u32,       // Calibrating/WellOrdered
-        };
-        // Atiyah-Bott fixed-point localization: concentrated anomaly detection.
-        // ConcentratedAnomaly means risk localizes at very few controllers
-        // while the rest are perfectly stable — an isolated severe fault.
-        let atiyah_bott_bonus = match self.cached_atiyah_bott_state.load(Ordering::Relaxed) {
-            3 => 150_000u32, // ConcentratedAnomaly — isolated severe fault
-            2 => 45_000u32,  // Localized — risk concentrating
-            _ => 0u32,       // Calibrating/Distributed
-        };
-        // POMDP repair policy: optimality gap monitoring.
-        // PolicyDivergence means the threshold cascade is severely miscalibrated
-        // relative to the Bellman-optimal policy.
-        let pomdp_bonus = match self.cached_pomdp_state.load(Ordering::Relaxed) {
-            3 => 120_000u32, // PolicyDivergence — severe miscalibration
-            2 => 50_000u32,  // SuboptimalPolicy — growing gap
-            _ => 0u32,       // Calibrating/Optimal
-        };
-        // SOS polynomial invariant: cross-controller coherence guard.
-        // InvariantViolated means the combined controller state is in a region
-        // that the SOS certificate proved impossible under normal operation.
-        let sos_bonus = match self.cached_sos_state.load(Ordering::Relaxed) {
-            3 => 180_000u32, // InvariantViolated — structurally impossible state
-            2 => 60_000u32,  // InvariantStressed — approaching violation
-            _ => 0u32,       // Calibrating/InvariantSatisfied
-        };
-        // ADMM budget allocator: primal-dual convergence of budget allocation.
-        // ConstraintViolation means the risk/latency/coverage budget split
-        // is significantly suboptimal — shadow prices indicate binding constraints.
-        let admm_bonus = match self.cached_admm_state.load(Ordering::Relaxed) {
-            3 => 130_000u32, // ConstraintViolation — budget severely suboptimal
-            2 => 45_000u32,  // DualDrift — budget allocation adapting
-            _ => 0u32,       // Calibrating/Converged
-        };
-        // Spectral-sequence obstruction: cross-layer consistency defects.
-        // CriticalObstruction means d² ≠ 0 — the controller ensemble has
-        // a global consistency defect invisible to individual controllers.
-        let obstruction_bonus = match self.cached_obstruction_state.load(Ordering::Relaxed) {
-            3 => 160_000u32, // CriticalObstruction — ensemble breakdown
-            2 => 50_000u32,  // MinorObstruction — emerging defect
-            _ => 0u32,       // Calibrating/Exact
-        };
-        // Operator-norm spectral radius: ensemble dynamics stability.
-        // Unstable means perturbations are amplifying across the controller
-        // ensemble — a positive feedback cascade.
-        let operator_norm_bonus = match self.cached_operator_norm_state.load(Ordering::Relaxed) {
-            3 => 170_000u32, // Unstable — perturbation amplification
-            2 => 55_000u32,  // Marginal — near stability boundary
-            _ => 0u32,       // Calibrating/Contractive
-        };
-        // Malliavin sensitivity: fragile configuration near decision boundary.
-        // Fragile means small perturbations could flip the safety decision.
-        let malliavin_bonus = match self.cached_malliavin_state.load(Ordering::Relaxed) {
-            3 => 140_000u32, // Fragile — dominated by unpredictable perturbations
-            2 => 50_000u32,  // Sensitive — near decision boundary
-            _ => 0u32,       // Calibrating/Robust
-        };
-        // Information geometry: Fisher-Rao geodesic distance on state manifold.
-        // StructuralBreak means the shape of the ensemble distribution shifted.
-        let info_geo_bonus = match self.cached_info_geometry_state.load(Ordering::Relaxed) {
-            3 => 150_000u32, // StructuralBreak — distributional shape change
-            2 => 55_000u32,  // Drifting — gradual regime drift
-            _ => 0u32,       // Calibrating/Stationary
-        };
-        // Matrix concentration: Bernstein bound violation on covariance.
-        // BoundViolation means statistically significant structural change.
-        let matrix_conc_bonus = match self
-            .cached_matrix_concentration_state
-            .load(Ordering::Relaxed)
-        {
-            3 => 160_000u32, // BoundViolation — covariance change significant
-            2 => 50_000u32,  // BoundaryApproach — approaching bound
-            _ => 0u32,       // Calibrating/WithinBound
-        };
-        // Nerve complex: Čech nerve correlation coherence. Fragmented means
-        // controllers have decorrelated into disjoint behavior clusters.
-        let nerve_bonus = match self.cached_nerve_state.load(Ordering::Relaxed) {
-            3 => 140_000u32, // Fragmented — severe decorrelation
-            2 => 50_000u32,  // Weakening — partial decorrelation
-            _ => 0u32,       // Calibrating/Cohesive
-        };
-        // Wasserstein drift: Earth Mover's distance on severity histograms.
-        // Displaced means the metric distance to baseline is large.
-        let wasserstein_bonus = match self.cached_wasserstein_state.load(Ordering::Relaxed) {
-            3 => 150_000u32, // Displaced — large metric shift
-            2 => 55_000u32,  // Transporting — moderate drift
-            _ => 0u32,       // Calibrating/Stable
-        };
-        // Kernel MMD: distribution-free two-sample test in RKHS.
-        // Anomalous means arbitrary distributional shift detected.
-        let mmd_bonus = match self.cached_kernel_mmd_state.load(Ordering::Relaxed) {
-            3 => 160_000u32, // Anomalous — significant discrepancy
-            2 => 50_000u32,  // Drifting — moderate distributional shift
-            _ => 0u32,       // Calibrating/Conforming
-        };
-        // PAC-Bayes generalization bound: trust monitoring for the ensemble.
-        // Unreliable means the bound is too loose to trust ensemble decisions.
-        let pac_bayes_bonus = match self.cached_pac_bayes_state.load(Ordering::Relaxed) {
-            3 => 140_000u32, // Unreliable — ensemble cannot be trusted
-            2 => 50_000u32,  // Uncertain — bound loosening
-            _ => 0u32,       // Calibrating/Tight
-        };
-        // Stein discrepancy: goodness-of-fit vs reference model.
-        // Rejected means strong evidence the system has left the reference regime.
-        let stein_bonus = match self.cached_stein_state.load(Ordering::Relaxed) {
-            3 => 150_000u32, // Rejected — model misspecification
-            2 => 55_000u32,  // Deviant — moderate deviation
-            _ => 0u32,       // Calibrating/Consistent
-        };
-        // Lyapunov stability: trajectory-level divergence detection.
-        // Chaotic means perturbations are growing exponentially.
-        let lyapunov_bonus = match self.cached_lyapunov_state.load(Ordering::Relaxed) {
-            3 => 160_000u32, // Chaotic — exponential divergence
-            2 => 55_000u32,  // Marginal — near stability boundary
-            _ => 0u32,       // Calibrating/Stable
-        };
-        // Rademacher complexity: data-dependent ensemble capacity monitoring.
-        // Overfit means the ensemble can fit noise — predictions unreliable.
-        let rademacher_bonus = match self.cached_rademacher_state.load(Ordering::Relaxed) {
-            3 => 140_000u32, // Overfit — ensemble too expressive
-            2 => 50_000u32,  // Elevated — approaching capacity limit
-            _ => 0u32,       // Calibrating/Controlled
-        };
-        // Transfer entropy: directed causal information flow detection.
-        // CascadeRisk means strong directional dependencies between controllers.
-        let transfer_entropy_bonus =
-            match self.cached_transfer_entropy_state.load(Ordering::Relaxed) {
-                3 => 150_000u32, // CascadeRisk — strong causal coupling
-                2 => 50_000u32,  // CausalCoupling — moderate dependencies
+            // Symplectic reduction: resource lifecycle admissibility guard.
+            // Inadmissible means outside the conservation-law polytope.
+            let symplectic_bonus = match self.cached_symplectic_state.load(Ordering::Relaxed) {
+                3 => 120_000u32, // Inadmissible — outside polytope
+                2 => 50_000u32,  // NearBoundary — approaching capacity
+                _ => 0u32,       // Calibrating/Admissible
+            };
+            // Sparse-recovery root-cause concentration:
+            // focused high-energy support indicates a coherent fault source; critical
+            // indicates high-residual adversarial or unstable latent dynamics.
+            let sparse_bonus = match self.cached_sparse_state.load(Ordering::Relaxed) {
+                4 => 150_000u32, // Critical
+                3 => 70_000u32,  // Diffuse
+                2 => 40_000u32,  // Focused
+                _ => 0u32,       // Calibrating/Stable
+            };
+            let equivariant_bonus = match self.cached_equivariant_state.load(Ordering::Relaxed) {
+                3 => 160_000u32, // Fractured cross-family symmetry
+                2 => 60_000u32,  // Drift
+                _ => 0u32,       // Calibrating/Aligned
+            };
+            // Higher-topos descent: locale/catalog coherence violation
+            // signals i18n fallback chain corruption.
+            let topos_bonus = match self.cached_topos_state.load(Ordering::Relaxed) {
+                3 => 110_000u32, // Incoherent — sustained descent violation
+                2 => 45_000u32,  // DescentViolation
+                _ => 0u32,       // Calibrating/Coherent
+            };
+            // Commitment audit: martingale-based tamper detection for
+            // session/accounting traces.
+            let audit_bonus = match self.cached_audit_state.load(Ordering::Relaxed) {
+                3 => 130_000u32, // TamperDetected — martingale alarm
+                2 => 55_000u32,  // Anomalous — martingale warning
+                _ => 0u32,       // Calibrating/Consistent
+            };
+            // Bayesian change-point: posterior mass on short run-lengths
+            // signals abrupt shift in adverse-rate regime.
+            let changepoint_bonus = match self.cached_changepoint_state.load(Ordering::Relaxed) {
+                3 => 140_000u32, // ChangePoint — high posterior short mass
+                2 => 50_000u32,  // Drift — moderate posterior shift
+                _ => 0u32,       // Calibrating/Stable
+            };
+            // Conformal prediction: empirical coverage dropping below
+            // finite-sample guarantee indicates distribution shift.
+            let conformal_bonus = match self.cached_conformal_state.load(Ordering::Relaxed) {
+                3 => 120_000u32, // CoverageFailure — severe miscoverage
+                2 => 45_000u32,  // Undercoverage — coverage drifting
+                _ => 0u32,       // Calibrating/Covered
+            };
+            // Decision-theoretic loss minimizer: cost explosion across all
+            // action categories signals a fundamentally adversarial regime.
+            let loss_min_bonus = match self.cached_loss_minimizer_state.load(Ordering::Relaxed) {
+                4 => 160_000u32, // CostExplosion — all actions losing
+                3 => 50_000u32,  // DenyBiased — deny is cheapest (suspicious)
+                2 => 35_000u32,  // RepairBiased — repairs dominating
+                _ => 0u32,       // Calibrating/Balanced
+            };
+            // Probabilistic coupling: strict/hardened divergence beyond
+            // Hoeffding concentration bound signals mode inconsistency.
+            let coupling_bonus = match self.cached_coupling_state.load(Ordering::Relaxed) {
+                4 => 170_000u32, // CertificationFailure — modes incompatible
+                3 => 65_000u32,  // Diverged — significant disagreement
+                2 => 30_000u32,  // Drifting — mild disagreement
+                _ => 0u32,       // Calibrating/Coupled
+            };
+            let fusion_bonus = self.cached_fusion_bonus_ppm.load(Ordering::Relaxed) as u32;
+            // Microlocal sheaf: wavefront set propagation fault-surface control.
+            // SingularSupport means dense active microsupport.
+            let microlocal_bonus = match self.cached_microlocal_state.load(Ordering::Relaxed) {
+                3 => 130_000u32, // SingularSupport — dense fault surface
+                2 => 55_000u32,  // FaultBoundary — localized fault
+                _ => 0u32,       // Calibrating/Propagating
+            };
+            // Serre spectral sequence: cross-layer lifting failure detection.
+            let serre_bonus = match self.cached_serre_state.load(Ordering::Relaxed) {
+                3 => 140_000u32, // Collapsed — diverging spectral sequence
+                2 => 50_000u32,  // LiftingFailure — non-trivial differentials
+                _ => 0u32,       // Calibrating/Converged
+            };
+            // Clifford algebra: SIMD alignment/overlap correctness.
+            let clifford_bonus = match self.cached_clifford_state.load(Ordering::Relaxed) {
+                3 => 120_000u32, // OverlapViolation — Pin parity break
+                2 => 45_000u32,  // MisalignmentDrift — bivector energy rising
+                _ => 0u32,       // Calibrating/Aligned
+            };
+            // K-theory transport: ABI compatibility integrity.
+            // Fractured K-class means ABI contract bundle diverged from baseline.
+            let ktheory_bonus = match self.cached_ktheory_state.load(Ordering::Relaxed) {
+                3 => 130_000u32, // Fractured — ABI compatibility broken
+                2 => 50_000u32,  // Drift — compatibility degrading
+                _ => 0u32,       // Calibrating/Compatible
+            };
+            // Covering-array matroid: conformance interaction coverage.
+            // CriticalGap means many interaction tuples are untested.
+            let covering_bonus = match self.cached_covering_state.load(Ordering::Relaxed) {
+                3 => 100_000u32, // CriticalGap — many untested interactions
+                2 => 40_000u32,  // CoverageGap — some missing coverage
+                _ => 0u32,       // Calibrating/Complete
+            };
+            // Derived t-structure: bootstrap ordering invariants.
+            // OrthogonalityViolation means stages executing severely out of order.
+            let tstructure_bonus = match self.cached_tstructure_state.load(Ordering::Relaxed) {
+                3 => 140_000u32, // OrthogonalityViolation — severe ordering fault
+                2 => 55_000u32,  // Disorder — minor ordering issues
+                _ => 0u32,       // Calibrating/WellOrdered
+            };
+            // Atiyah-Bott fixed-point localization: concentrated anomaly detection.
+            // ConcentratedAnomaly means risk localizes at very few controllers
+            // while the rest are perfectly stable — an isolated severe fault.
+            let atiyah_bott_bonus = match self.cached_atiyah_bott_state.load(Ordering::Relaxed) {
+                3 => 150_000u32, // ConcentratedAnomaly — isolated severe fault
+                2 => 45_000u32,  // Localized — risk concentrating
+                _ => 0u32,       // Calibrating/Distributed
+            };
+            // POMDP repair policy: optimality gap monitoring.
+            // PolicyDivergence means the threshold cascade is severely miscalibrated
+            // relative to the Bellman-optimal policy.
+            let pomdp_bonus = match self.cached_pomdp_state.load(Ordering::Relaxed) {
+                3 => 120_000u32, // PolicyDivergence — severe miscalibration
+                2 => 50_000u32,  // SuboptimalPolicy — growing gap
+                _ => 0u32,       // Calibrating/Optimal
+            };
+            // SOS polynomial invariant: cross-controller coherence guard.
+            // InvariantViolated means the combined controller state is in a region
+            // that the SOS certificate proved impossible under normal operation.
+            let sos_bonus = match self.cached_sos_state.load(Ordering::Relaxed) {
+                3 => 180_000u32, // InvariantViolated — structurally impossible state
+                2 => 60_000u32,  // InvariantStressed — approaching violation
+                _ => 0u32,       // Calibrating/InvariantSatisfied
+            };
+            // ADMM budget allocator: primal-dual convergence of budget allocation.
+            // ConstraintViolation means the risk/latency/coverage budget split
+            // is significantly suboptimal — shadow prices indicate binding constraints.
+            let admm_bonus = match self.cached_admm_state.load(Ordering::Relaxed) {
+                3 => 130_000u32, // ConstraintViolation — budget severely suboptimal
+                2 => 45_000u32,  // DualDrift — budget allocation adapting
+                _ => 0u32,       // Calibrating/Converged
+            };
+            // Spectral-sequence obstruction: cross-layer consistency defects.
+            // CriticalObstruction means d² ≠ 0 — the controller ensemble has
+            // a global consistency defect invisible to individual controllers.
+            let obstruction_bonus = match self.cached_obstruction_state.load(Ordering::Relaxed) {
+                3 => 160_000u32, // CriticalObstruction — ensemble breakdown
+                2 => 50_000u32,  // MinorObstruction — emerging defect
+                _ => 0u32,       // Calibrating/Exact
+            };
+            // Operator-norm spectral radius: ensemble dynamics stability.
+            // Unstable means perturbations are amplifying across the controller
+            // ensemble — a positive feedback cascade.
+            let operator_norm_bonus = match self.cached_operator_norm_state.load(Ordering::Relaxed)
+            {
+                3 => 170_000u32, // Unstable — perturbation amplification
+                2 => 55_000u32,  // Marginal — near stability boundary
+                _ => 0u32,       // Calibrating/Contractive
+            };
+            // Malliavin sensitivity: fragile configuration near decision boundary.
+            // Fragile means small perturbations could flip the safety decision.
+            let malliavin_bonus = match self.cached_malliavin_state.load(Ordering::Relaxed) {
+                3 => 140_000u32, // Fragile — dominated by unpredictable perturbations
+                2 => 50_000u32,  // Sensitive — near decision boundary
+                _ => 0u32,       // Calibrating/Robust
+            };
+            // Information geometry: Fisher-Rao geodesic distance on state manifold.
+            // StructuralBreak means the shape of the ensemble distribution shifted.
+            let info_geo_bonus = match self.cached_info_geometry_state.load(Ordering::Relaxed) {
+                3 => 150_000u32, // StructuralBreak — distributional shape change
+                2 => 55_000u32,  // Drifting — gradual regime drift
+                _ => 0u32,       // Calibrating/Stationary
+            };
+            // Matrix concentration: Bernstein bound violation on covariance.
+            // BoundViolation means statistically significant structural change.
+            let matrix_conc_bonus = match self
+                .cached_matrix_concentration_state
+                .load(Ordering::Relaxed)
+            {
+                3 => 160_000u32, // BoundViolation — covariance change significant
+                2 => 50_000u32,  // BoundaryApproach — approaching bound
+                _ => 0u32,       // Calibrating/WithinBound
+            };
+            // Nerve complex: Čech nerve correlation coherence. Fragmented means
+            // controllers have decorrelated into disjoint behavior clusters.
+            let nerve_bonus = match self.cached_nerve_state.load(Ordering::Relaxed) {
+                3 => 140_000u32, // Fragmented — severe decorrelation
+                2 => 50_000u32,  // Weakening — partial decorrelation
+                _ => 0u32,       // Calibrating/Cohesive
+            };
+            // Wasserstein drift: Earth Mover's distance on severity histograms.
+            // Displaced means the metric distance to baseline is large.
+            let wasserstein_bonus = match self.cached_wasserstein_state.load(Ordering::Relaxed) {
+                3 => 150_000u32, // Displaced — large metric shift
+                2 => 55_000u32,  // Transporting — moderate drift
+                _ => 0u32,       // Calibrating/Stable
+            };
+            // Kernel MMD: distribution-free two-sample test in RKHS.
+            // Anomalous means arbitrary distributional shift detected.
+            let mmd_bonus = match self.cached_kernel_mmd_state.load(Ordering::Relaxed) {
+                3 => 160_000u32, // Anomalous — significant discrepancy
+                2 => 50_000u32,  // Drifting — moderate distributional shift
+                _ => 0u32,       // Calibrating/Conforming
+            };
+            // PAC-Bayes generalization bound: trust monitoring for the ensemble.
+            // Unreliable means the bound is too loose to trust ensemble decisions.
+            let pac_bayes_bonus = match self.cached_pac_bayes_state.load(Ordering::Relaxed) {
+                3 => 140_000u32, // Unreliable — ensemble cannot be trusted
+                2 => 50_000u32,  // Uncertain — bound loosening
+                _ => 0u32,       // Calibrating/Tight
+            };
+            // Stein discrepancy: goodness-of-fit vs reference model.
+            // Rejected means strong evidence the system has left the reference regime.
+            let stein_bonus = match self.cached_stein_state.load(Ordering::Relaxed) {
+                3 => 150_000u32, // Rejected — model misspecification
+                2 => 55_000u32,  // Deviant — moderate deviation
+                _ => 0u32,       // Calibrating/Consistent
+            };
+            // Lyapunov stability: trajectory-level divergence detection.
+            // Chaotic means perturbations are growing exponentially.
+            let lyapunov_bonus = match self.cached_lyapunov_state.load(Ordering::Relaxed) {
+                3 => 160_000u32, // Chaotic — exponential divergence
+                2 => 55_000u32,  // Marginal — near stability boundary
+                _ => 0u32,       // Calibrating/Stable
+            };
+            // Rademacher complexity: data-dependent ensemble capacity monitoring.
+            // Overfit means the ensemble can fit noise — predictions unreliable.
+            let rademacher_bonus = match self.cached_rademacher_state.load(Ordering::Relaxed) {
+                3 => 140_000u32, // Overfit — ensemble too expressive
+                2 => 50_000u32,  // Elevated — approaching capacity limit
+                _ => 0u32,       // Calibrating/Controlled
+            };
+            // Transfer entropy: directed causal information flow detection.
+            // CascadeRisk means strong directional dependencies between controllers.
+            let transfer_entropy_bonus =
+                match self.cached_transfer_entropy_state.load(Ordering::Relaxed) {
+                    3 => 150_000u32, // CascadeRisk — strong causal coupling
+                    2 => 50_000u32,  // CausalCoupling — moderate dependencies
+                    _ => 0u32,       // Calibrating/Independent
+                };
+            // Hodge decomposition: cyclic inconsistency in controller ordering.
+            // Incoherent means the severity ordering is deeply cyclically inconsistent.
+            let hodge_bonus = match self.cached_hodge_state.load(Ordering::Relaxed) {
+                3 => 140_000u32, // Incoherent — deep cyclic inconsistency
+                2 => 50_000u32,  // Inconsistent — some cyclic structure
+                _ => 0u32,       // Calibrating/Coherent
+            };
+            // Doob decomposition: systematic non-random drift in severity process.
+            // Runaway means the predictable component dominates — severity worsening.
+            let doob_bonus = match self.cached_doob_state.load(Ordering::Relaxed) {
+                3 => 150_000u32, // Runaway — strong systematic drift
+                2 => 50_000u32,  // Drifting — moderate non-random trend
+                _ => 0u32,       // Calibrating/Stationary
+            };
+            // Fano bound: information-theoretic error lower bound.
+            // Opaque means the severity process is inherently unpredictable.
+            let fano_bonus = match self.cached_fano_state.load(Ordering::Relaxed) {
+                3 => 120_000u32, // Opaque — nearly i.i.d., no temporal structure
+                2 => 45_000u32,  // Uncertain — reduced predictability
+                _ => 0u32,       // Calibrating/Predictable
+            };
+            // Dobrushin contraction: Markov chain mixing/ergodicity failure.
+            // NonMixing means the severity chain cannot recover from perturbations.
+            let dobrushin_bonus = match self.cached_dobrushin_state.load(Ordering::Relaxed) {
+                3 => 160_000u32, // NonMixing — chain trapped, no recovery
+                2 => 55_000u32,  // SlowMixing — chain mixing slowly
+                _ => 0u32,       // Calibrating/Ergodic
+            };
+            // Azuma-Hoeffding: concentration bound violation on noise component.
+            // Explosive means severity jumps exceed bounded-difference assumption.
+            let azuma_bonus = match self.cached_azuma_state.load(Ordering::Relaxed) {
+                3 => 170_000u32, // Explosive — Azuma bounds violated
+                2 => 60_000u32,  // Diffuse — approaching bounds
+                _ => 0u32,       // Calibrating/Concentrated
+            };
+            // Renewal theory: inter-arrival time of return-to-healthy.
+            // Stale means the system is stuck in high severity without recovering.
+            let renewal_bonus = match self.cached_renewal_state.load(Ordering::Relaxed) {
+                3 => 140_000u32, // Stale — system stuck, recovery overdue
+                2 => 50_000u32,  // Aging — recovery taking longer than expected
+                _ => 0u32,       // Calibrating/Renewing
+            };
+            // Lempel-Ziv complexity: algorithmic compressibility of severity.
+            // Repetitive means stuck/looping; Entropic means loss of structure.
+            let lz_bonus = match self.cached_lz_state.load(Ordering::Relaxed) {
+                2 => 110_000u32, // Repetitive — stuck in pattern
+                3 => 80_000u32,  // Entropic — near-random, lost structure
+                _ => 0u32,       // Calibrating/Structured
+            };
+            // Ito quadratic variation: realized volatility of severity noise.
+            // Volatile means severity transitions are erratic; Frozen means deterministic.
+            let ito_qv_bonus = match self.cached_ito_qv_state.load(Ordering::Relaxed) {
+                3 => 130_000u32, // Volatile — noise is exploding
+                2 => 45_000u32,  // Frozen — process stuck/deterministic
+                _ => 0u32,       // Calibrating/Stable
+            };
+            // Borel-Cantelli recurrence: tail event persistence classification.
+            // Absorbing means stuck in failure; Recurrent means failures persist.
+            let borel_cantelli_bonus =
+                match self.cached_borel_cantelli_state.load(Ordering::Relaxed) {
+                    3 => 150_000u32, // Absorbing — stuck in exceedance
+                    2 => 55_000u32,  // Recurrent — persistent exceedances
+                    _ => 0u32,       // Calibrating/Transient
+                };
+            // Ornstein-Uhlenbeck mean reversion: equilibrium attraction strength.
+            // Explosive means severity diverges from mean; Diffusing means random walk.
+            let ou_bonus = match self.cached_ou_state.load(Ordering::Relaxed) {
+                3 => 160_000u32, // Explosive — mean-diverging
+                2 => 50_000u32,  // Diffusing — random walk, no restoring force
+                _ => 0u32,       // Calibrating/Stable
+            };
+            // Hurst exponent: long-range dependence in severity process.
+            // Persistent means failures cluster at multiple time scales beyond EWMA reach.
+            let hurst_bonus = match self.cached_hurst_state.load(Ordering::Relaxed) {
+                2 => 120_000u32, // Persistent — long-range clustering
+                3 => 80_000u32,  // AntiPersistent — self-correcting oscillations
                 _ => 0u32,       // Calibrating/Independent
             };
-        // Hodge decomposition: cyclic inconsistency in controller ordering.
-        // Incoherent means the severity ordering is deeply cyclically inconsistent.
-        let hodge_bonus = match self.cached_hodge_state.load(Ordering::Relaxed) {
-            3 => 140_000u32, // Incoherent — deep cyclic inconsistency
-            2 => 50_000u32,  // Inconsistent — some cyclic structure
-            _ => 0u32,       // Calibrating/Coherent
-        };
-        // Doob decomposition: systematic non-random drift in severity process.
-        // Runaway means the predictable component dominates — severity worsening.
-        let doob_bonus = match self.cached_doob_state.load(Ordering::Relaxed) {
-            3 => 150_000u32, // Runaway — strong systematic drift
-            2 => 50_000u32,  // Drifting — moderate non-random trend
-            _ => 0u32,       // Calibrating/Stationary
-        };
-        // Fano bound: information-theoretic error lower bound.
-        // Opaque means the severity process is inherently unpredictable.
-        let fano_bonus = match self.cached_fano_state.load(Ordering::Relaxed) {
-            3 => 120_000u32, // Opaque — nearly i.i.d., no temporal structure
-            2 => 45_000u32,  // Uncertain — reduced predictability
-            _ => 0u32,       // Calibrating/Predictable
-        };
-        // Dobrushin contraction: Markov chain mixing/ergodicity failure.
-        // NonMixing means the severity chain cannot recover from perturbations.
-        let dobrushin_bonus = match self.cached_dobrushin_state.load(Ordering::Relaxed) {
-            3 => 160_000u32, // NonMixing — chain trapped, no recovery
-            2 => 55_000u32,  // SlowMixing — chain mixing slowly
-            _ => 0u32,       // Calibrating/Ergodic
-        };
-        // Azuma-Hoeffding: concentration bound violation on noise component.
-        // Explosive means severity jumps exceed bounded-difference assumption.
-        let azuma_bonus = match self.cached_azuma_state.load(Ordering::Relaxed) {
-            3 => 170_000u32, // Explosive — Azuma bounds violated
-            2 => 60_000u32,  // Diffuse — approaching bounds
-            _ => 0u32,       // Calibrating/Concentrated
-        };
-        // Renewal theory: inter-arrival time of return-to-healthy.
-        // Stale means the system is stuck in high severity without recovering.
-        let renewal_bonus = match self.cached_renewal_state.load(Ordering::Relaxed) {
-            3 => 140_000u32, // Stale — system stuck, recovery overdue
-            2 => 50_000u32,  // Aging — recovery taking longer than expected
-            _ => 0u32,       // Calibrating/Renewing
-        };
-        // Lempel-Ziv complexity: algorithmic compressibility of severity.
-        // Repetitive means stuck/looping; Entropic means loss of structure.
-        let lz_bonus = match self.cached_lz_state.load(Ordering::Relaxed) {
-            2 => 110_000u32, // Repetitive — stuck in pattern
-            3 => 80_000u32,  // Entropic — near-random, lost structure
-            _ => 0u32,       // Calibrating/Structured
-        };
-        // Ito quadratic variation: realized volatility of severity noise.
-        // Volatile means severity transitions are erratic; Frozen means deterministic.
-        let ito_qv_bonus = match self.cached_ito_qv_state.load(Ordering::Relaxed) {
-            3 => 130_000u32, // Volatile — noise is exploding
-            2 => 45_000u32,  // Frozen — process stuck/deterministic
-            _ => 0u32,       // Calibrating/Stable
-        };
-        // Borel-Cantelli recurrence: tail event persistence classification.
-        // Absorbing means stuck in failure; Recurrent means failures persist.
-        let borel_cantelli_bonus = match self.cached_borel_cantelli_state.load(Ordering::Relaxed) {
-            3 => 150_000u32, // Absorbing — stuck in exceedance
-            2 => 55_000u32,  // Recurrent — persistent exceedances
-            _ => 0u32,       // Calibrating/Transient
-        };
-        // Ornstein-Uhlenbeck mean reversion: equilibrium attraction strength.
-        // Explosive means severity diverges from mean; Diffusing means random walk.
-        let ou_bonus = match self.cached_ou_state.load(Ordering::Relaxed) {
-            3 => 160_000u32, // Explosive — mean-diverging
-            2 => 50_000u32,  // Diffusing — random walk, no restoring force
-            _ => 0u32,       // Calibrating/Stable
-        };
-        // Hurst exponent: long-range dependence in severity process.
-        // Persistent means failures cluster at multiple time scales beyond EWMA reach.
-        let hurst_bonus = match self.cached_hurst_state.load(Ordering::Relaxed) {
-            2 => 120_000u32, // Persistent — long-range clustering
-            3 => 80_000u32,  // AntiPersistent — self-correcting oscillations
-            _ => 0u32,       // Calibrating/Independent
-        };
-        // Index of dispersion: alarm clustering vs independence.
-        // Clustered means failures come in correlated bursts (common-cause).
-        let dispersion_bonus = match self.cached_dispersion_state.load(Ordering::Relaxed) {
-            2 => 130_000u32, // Clustered — overdispersed, cascading failures
-            3 => 60_000u32,  // Underdispersed — unnaturally regular
-            _ => 0u32,       // Calibrating/Poisson
-        };
-        // Birkhoff ergodic convergence: time-average convergence rate.
-        // NonErgodic means the system is trapped in a subset of states.
-        let birkhoff_bonus = match self.cached_birkhoff_state.load(Ordering::Relaxed) {
-            3 => 150_000u32, // NonErgodic — trapped in states
-            2 => 55_000u32,  // SlowConvergence — near non-ergodic boundary
-            _ => 0u32,       // Calibrating/Ergodic
-        };
-        // Provenance info-theoretic: fingerprint entropy degradation signals
-        // collision resistance loss in the allocation integrity subsystem.
-        let provenance_bonus = match self.cached_provenance_state.load(Ordering::Relaxed) {
-            3 => 160_000u32, // CollisionRisk — key rotation needed
-            2 => 55_000u32,  // EntropyDrift — entropy degrading
-            _ => 0u32,       // Calibrating/Secure
-        };
-        // Grobner normalizer: confluent constraint verification over the
-        // controller state vector. StructuralFault = state outside the ideal.
-        let grobner_bonus = match self.cached_grobner_state.load(Ordering::Relaxed) {
-            3 => 170_000u32, // StructuralFault — impossible controller config
-            2 => 50_000u32,  // MinorInconsistency — some constraints breached
-            _ => 0u32,       // Calibrating/Consistent
-        };
-        // Grothendieck glue: cocycle/descent coherence for NSS/resolv/locale.
-        // StackificationFault = equivalence classes don't compose.
-        let grothendieck_bonus = match self.cached_grothendieck_state.load(Ordering::Relaxed) {
-            3 => 140_000u32, // StackificationFault — deep incoherence
-            2 => 55_000u32,  // DescentFailure — cocycle violations
-            _ => 0u32,       // Calibrating/Coherent
-        };
-        // Aggregate risk contributions without saturating arithmetic; we clamp at 1_000_000 ppm.
-        // This avoids dozens of per-call saturating ops on the decide hot path.
-        let mut pre_design_risk_ppm_acc = u64::from(base_risk_ppm);
-        pre_design_risk_ppm_acc += u64::from(cohomology_bonus);
-        pre_design_risk_ppm_acc += u64::from(tropical_bonus);
-        if self.advisory_bonuses_enabled {
-            pre_design_risk_ppm_acc += u64::from(sampled_bonus);
+            // Index of dispersion: alarm clustering vs independence.
+            // Clustered means failures come in correlated bursts (common-cause).
+            let dispersion_bonus = match self.cached_dispersion_state.load(Ordering::Relaxed) {
+                2 => 130_000u32, // Clustered — overdispersed, cascading failures
+                3 => 60_000u32,  // Underdispersed — unnaturally regular
+                _ => 0u32,       // Calibrating/Poisson
+            };
+            // Birkhoff ergodic convergence: time-average convergence rate.
+            // NonErgodic means the system is trapped in a subset of states.
+            let birkhoff_bonus = match self.cached_birkhoff_state.load(Ordering::Relaxed) {
+                3 => 150_000u32, // NonErgodic — trapped in states
+                2 => 55_000u32,  // SlowConvergence — near non-ergodic boundary
+                _ => 0u32,       // Calibrating/Ergodic
+            };
+            // Provenance info-theoretic: fingerprint entropy degradation signals
+            // collision resistance loss in the allocation integrity subsystem.
+            let provenance_bonus = match self.cached_provenance_state.load(Ordering::Relaxed) {
+                3 => 160_000u32, // CollisionRisk — key rotation needed
+                2 => 55_000u32,  // EntropyDrift — entropy degrading
+                _ => 0u32,       // Calibrating/Secure
+            };
+            // Grobner normalizer: confluent constraint verification over the
+            // controller state vector. StructuralFault = state outside the ideal.
+            let grobner_bonus = match self.cached_grobner_state.load(Ordering::Relaxed) {
+                3 => 170_000u32, // StructuralFault — impossible controller config
+                2 => 50_000u32,  // MinorInconsistency — some constraints breached
+                _ => 0u32,       // Calibrating/Consistent
+            };
+            // Grothendieck glue: cocycle/descent coherence for NSS/resolv/locale.
+            // StackificationFault = equivalence classes don't compose.
+            let grothendieck_bonus = match self.cached_grothendieck_state.load(Ordering::Relaxed) {
+                3 => 140_000u32, // StackificationFault — deep incoherence
+                2 => 55_000u32,  // DescentFailure — cocycle violations
+                _ => 0u32,       // Calibrating/Coherent
+            };
             pre_design_risk_ppm_acc += u64::from(spectral_bonus);
             pre_design_risk_ppm_acc += u64::from(sig_bonus);
             pre_design_risk_ppm_acc += u64::from(topo_bonus);
@@ -2407,12 +2581,16 @@ impl RuntimeMathKernel {
         }
         let pre_design_risk_ppm = pre_design_risk_ppm_acc.min(1_000_000) as u32;
 
-        let ident_ppm = self.cached_design_ident_ppm.load(Ordering::Relaxed) as u32;
         let design_bonus = {
-            if ident_ppm < 150_000 {
-                95_000u32
-            } else if ident_ppm < 300_000 {
-                40_000u32
+            if self.advisory_bonuses_enabled {
+                let ident_ppm = self.cached_design_ident_ppm.load(Ordering::Relaxed) as u32;
+                if ident_ppm < 150_000 {
+                    95_000u32
+                } else if ident_ppm < 300_000 {
+                    40_000u32
+                } else {
+                    0u32
+                }
             } else {
                 0u32
             }
@@ -2440,6 +2618,7 @@ impl RuntimeMathKernel {
             || ctx.bloom_negative
             || risk_upper_bound_ppm >= 250_000;
         let pressure_regime = if should_observe_pressure {
+            let _floating_environment = floating_environment::Guard::enter();
             let pressure_signals = pressure_signals_from_runtime(
                 ctx,
                 risk_upper_bound_ppm,
@@ -2481,13 +2660,15 @@ impl RuntimeMathKernel {
         // plan on a cadence and cache its outputs in atomics.
         // Cadence-gate design updates; the controller performs floating-point + logdet
         // work under a mutex, so strict mode updates less frequently.
-        let do_design_update = self.cached_design_budget_ns.load(Ordering::Relaxed) == 0
-            || match mode {
-                SafetyLevel::Strict => sequence.is_multiple_of(4096),
-                SafetyLevel::Hardened => sequence.is_multiple_of(4096),
-                SafetyLevel::Off => sequence.is_multiple_of(8192),
-            };
+        let do_design_update = self.advisory_bonuses_enabled
+            && (self.cached_design_budget_ns.load(Ordering::Relaxed) == 0
+                || match mode {
+                    SafetyLevel::Strict => sequence.is_multiple_of(4096),
+                    SafetyLevel::Hardened => sequence.is_multiple_of(4096),
+                    SafetyLevel::Off => sequence.is_multiple_of(8192),
+                });
         if do_design_update {
+            let _floating_environment = floating_environment::Guard::enter();
             let adverse_hint = ctx.bloom_negative || (ctx.is_write && ctx.requested_bytes > 4096);
             let mut design = self.design.lock();
             let plan =
@@ -2511,7 +2692,8 @@ impl RuntimeMathKernel {
         // Sobol quasi-random probe augmentation: deterministically rotate additional probes
         // beyond the D-optimal base set. Runs on cadence (every 512 decisions) to keep
         // the decide hot path fast.
-        if sequence.is_multiple_of(512) {
+        if self.advisory_bonuses_enabled && sequence.is_multiple_of(512) {
+            let _floating_environment = floating_environment::Guard::enter();
             let current_mask = self.cached_probe_mask.load(Ordering::Relaxed) as u32;
             let augmented_diff = self.cached_sobol_augmented_mask.load(Ordering::Relaxed) as u32;
             let base_mask = current_mask ^ augmented_diff;
@@ -2596,16 +2778,19 @@ impl RuntimeMathKernel {
         if consistency_faults > 0 && mode.heals_enabled() {
             profile = ValidationProfile::Full;
         }
-        if self.cached_design_selected.load(Ordering::Relaxed) <= 2
+        if self.advisory_bonuses_enabled
+            && self.cached_design_selected.load(Ordering::Relaxed) <= 2
             && risk_upper_bound_ppm >= limits.full_validation_trigger_ppm / 2
         {
             profile = ValidationProfile::Full;
         }
-        let sparse_requires_full = self.cached_sparse_state.load(Ordering::Relaxed) >= 4;
+        let sparse_requires_full =
+            self.advisory_bonuses_enabled && self.cached_sparse_state.load(Ordering::Relaxed) >= 4;
         if sparse_requires_full {
             profile = ValidationProfile::Full;
         }
-        let equivariant_requires_full = self.cached_equivariant_state.load(Ordering::Relaxed) >= 3;
+        let equivariant_requires_full = self.advisory_bonuses_enabled
+            && self.cached_equivariant_state.load(Ordering::Relaxed) >= 3;
         if equivariant_requires_full {
             profile = ValidationProfile::Full;
         }
@@ -2619,13 +2804,17 @@ impl RuntimeMathKernel {
         // Blackwell approachability: if the controller detects the cumulative
         // payoff vector is outside the safe set (Violated), force full validation.
         // Drifting is a warning; only Violated (code 3) triggers escalation.
-        if self.cached_approachability_state.load(Ordering::Relaxed) >= 3 {
+        if self.advisory_bonuses_enabled
+            && self.cached_approachability_state.load(Ordering::Relaxed) >= 3
+        {
             profile = ValidationProfile::Full;
         }
         // Localization chooser: if the policy arm is Thorough (2) or higher,
         // force full validation. Conservative escalation only — the chooser
         // cannot de-escalate below the current profile.
-        if self.cached_localization_arm.load(Ordering::Relaxed) >= 2 {
+        if self.advisory_bonuses_enabled
+            && self.cached_localization_arm.load(Ordering::Relaxed) >= 2
+        {
             profile = ValidationProfile::Full;
         }
 
@@ -2653,8 +2842,8 @@ impl RuntimeMathKernel {
         if allocator_requires_full {
             profile = ValidationProfile::Full;
         }
-        let cvar_requires_full =
-            self.cached_cvar_state[usize::from(ctx.family as u8)].load(Ordering::Relaxed) >= 3;
+        let cvar_requires_full = self.advisory_bonuses_enabled
+            && self.cached_cvar_state[usize::from(ctx.family as u8)].load(Ordering::Relaxed) >= 3;
         if cvar_requires_full {
             profile = ValidationProfile::Full;
         }
@@ -2805,14 +2994,7 @@ impl RuntimeMathKernel {
             };
         }
 
-        // Track policy table action distribution for snapshot.
-        let action_idx = match action {
-            MembraneAction::Allow => 0,
-            MembraneAction::FullValidate => 1,
-            MembraneAction::Repair(_) => 2,
-            MembraneAction::Deny => 3,
-        };
-        self.cached_policy_action_dist[action_idx].fetch_add(1, Ordering::Relaxed);
+        // Track policy table action distribution + decision cube in 1 atomic op.
         self.record_decision_telemetry(mode, ctx.family, profile, action);
 
         let mut decision = RuntimeDecision {
@@ -2888,6 +3070,218 @@ impl RuntimeMathKernel {
         decision
     }
 
+    /// Zero-lock, zero-FP core causal fast path used when advisory monitors are
+    /// decoupled (`!self.advisory_bonuses_enabled`). Handles both `Strict` and
+    /// `Hardened` modes across all `ApiFamily`s (including verified `.pcpt`
+    /// policy table lookup) in ~8-16 ns while falling back cleanly to the slow
+    /// path for adverse evidence recording, elevated pressure, or cadence ticks.
+    #[inline(always)]
+    fn try_core_causal_fast_decision(
+        &self,
+        mode: SafetyLevel,
+        ctx: RuntimeContext,
+    ) -> Option<RuntimeDecision> {
+        if ctx.bloom_negative
+            || ctx.contention_hint >= 64
+            || ctx.requested_bytes > 128 * 1024 * 1024
+        {
+            return None;
+        }
+        let mode_idx = mode_telemetry_index(mode);
+        let family_idx = ctx.family as usize;
+        let tropical_epoch = TROPICAL_METRICS.publish_epoch.load(Ordering::Relaxed) as u8;
+        let packed = self.cached_core_decision[mode_idx][family_idx].load(Ordering::Relaxed);
+        if packed != 0 && (packed >> 56) as u8 == tropical_epoch {
+            let cached_risk_ppm = ((packed >> 4) & 0xF_FFFF) as u32;
+            if self.cached_pressure_regime.load(Ordering::Relaxed) == PRESSURE_REGIME_NOMINAL
+                && self.cached_risk_bonus_ppm.load(Ordering::Relaxed) == 0
+                && self.cached_sos_barrier_state.load(Ordering::Relaxed)
+                    < SosBarrierState::Warning as u8
+                && self.risk.upper_bound_ppm(ctx.family).min(1_000_000) == cached_risk_ppm
+                && (!matches!(ctx.family, ApiFamily::Allocator)
+                    || !mode.heals_enabled()
+                    || self.effective_quarantine_depth() >= 128)
+            {
+                let profile_is_full = (packed & 2) != 0;
+                let action_is_full = (packed & 4) != 0;
+                let profile = if profile_is_full {
+                    ValidationProfile::Full
+                } else {
+                    ValidationProfile::Fast
+                };
+                let action = if action_is_full {
+                    MembraneAction::FullValidate
+                } else {
+                    MembraneAction::Allow
+                };
+                let policy_id = ((packed >> 24) & 0xFFFF_FFFF) as u32;
+                let bucket = usize::from(profile_is_full) * RUNTIME_DECISION_TELEMETRY_ACTION_COUNT
+                    + usize::from(action_is_full);
+                let bucket_seq = self.cached_decision_cube[mode_idx][family_idx][bucket]
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                let mut decision = RuntimeDecision {
+                    profile,
+                    action,
+                    policy_id,
+                    risk_upper_bound_ppm: cached_risk_ppm,
+                    evidence_seqno: 0,
+                };
+                if (bucket_seq & 0x3FF) == 0 {
+                    self.refresh_core_pressure_sensor(
+                        ctx,
+                        cached_risk_ppm,
+                        TROPICAL_METRICS.fast_wcl_ns.load(Ordering::Relaxed),
+                        TROPICAL_METRICS.full_wcl_ns.load(Ordering::Relaxed),
+                    );
+                    if (bucket_seq & 0x3FFF) == 0 && !matches!(mode, SafetyLevel::Off) {
+                        decision.evidence_seqno =
+                            self.record_core_cadence_evidence(mode, ctx, decision);
+                    }
+                }
+                return Some(decision);
+            }
+        }
+        if self.cached_pressure_epoch.load(Ordering::Relaxed) == 0
+            || self.cached_pressure_regime.load(Ordering::Relaxed) != PRESSURE_REGIME_NOMINAL
+            || self.cached_risk_bonus_ppm.load(Ordering::Relaxed) != 0
+            || self.cohomology.fault_count() != 0
+            || self.cached_sos_barrier_state.load(Ordering::Relaxed)
+                >= SosBarrierState::Warning as u8
+        {
+            return None;
+        }
+        let fast_wcl = TROPICAL_METRICS.fast_wcl_ns.load(Ordering::Relaxed);
+        let full_wcl = TROPICAL_METRICS.full_wcl_ns.load(Ordering::Relaxed);
+        if fast_wcl > FAST_PATH_BUDGET_NS || full_wcl > FULL_PATH_BUDGET_NS {
+            return None;
+        }
+
+        let risk_upper_bound_ppm = self.risk.upper_bound_ppm(ctx.family).min(1_000_000);
+        if risk_upper_bound_ppm >= 250_000 {
+            return None;
+        }
+        let limits = self.controller.limits(mode);
+        let mut profile =
+            self.router
+                .select_profile(ctx.family, mode, risk_upper_bound_ppm, ctx.contention_hint);
+        let pareto_budget_exhausted = self.pareto.is_budget_exhausted(mode, ctx.family);
+        let pareto_profile = self.pareto.recommend_profile_with_budget(
+            mode,
+            ctx.family,
+            risk_upper_bound_ppm,
+            limits.full_validation_trigger_ppm,
+            limits.repair_trigger_ppm,
+            pareto_budget_exhausted,
+        );
+        if matches!(pareto_profile, ValidationProfile::Full) {
+            profile = ValidationProfile::Full;
+        }
+        if matches!(mode, SafetyLevel::Strict)
+            && pareto_budget_exhausted
+            && risk_upper_bound_ppm < limits.full_validation_trigger_ppm
+        {
+            profile = pareto_profile;
+        }
+        if matches!(ctx.family, ApiFamily::Allocator)
+            && mode.heals_enabled()
+            && risk_upper_bound_ppm >= limits.repair_trigger_ppm / 2
+            && self.effective_quarantine_depth() < 128
+        {
+            profile = ValidationProfile::Full;
+        }
+
+        let policy_cell = self.policy_lookup.as_ref().and_then(|pt| {
+            pt.lookup(
+                mode,
+                ctx.family,
+                risk_upper_bound_ppm,
+                false,
+                false,
+                pareto_budget_exhausted,
+                0,
+            )
+        });
+        if let Some(cell) = policy_cell
+            && cell.profile.requires_full()
+        {
+            profile = ValidationProfile::Full;
+        }
+        if ConstrainedBanditRouter::requires_full_profile(
+            mode,
+            risk_upper_bound_ppm,
+            ctx.contention_hint,
+        ) {
+            profile = ValidationProfile::Full;
+        }
+        if !self
+            .barrier
+            .admissible(&ctx, mode, profile, risk_upper_bound_ppm, limits)
+        {
+            return None;
+        }
+
+        let policy_escalation = policy_cell.and_then(|cell| match cell.action {
+            MembraneAction::Deny if mode.heals_enabled() => Some(MembraneAction::Deny),
+            MembraneAction::Repair(heal) if mode.heals_enabled() => {
+                Some(MembraneAction::Repair(heal))
+            }
+            MembraneAction::Deny | MembraneAction::Repair(_) | MembraneAction::FullValidate => {
+                Some(MembraneAction::FullValidate)
+            }
+            MembraneAction::Allow => None,
+        });
+        if matches!(
+            policy_escalation,
+            Some(MembraneAction::Deny | MembraneAction::Repair(_))
+        ) || (mode.heals_enabled() && risk_upper_bound_ppm >= limits.repair_trigger_ppm)
+        {
+            // Adverse outcomes always emit an evidence record on the slow path.
+            return None;
+        }
+
+        let action = if matches!(policy_escalation, Some(MembraneAction::FullValidate))
+            || profile.requires_full()
+            || risk_upper_bound_ppm >= limits.full_validation_trigger_ppm
+        {
+            MembraneAction::FullValidate
+        } else {
+            MembraneAction::Allow
+        };
+
+        if self.cached_overload_policy_tag.load(Ordering::Relaxed) != OVERLOAD_POLICY_NONE {
+            self.cached_overload_policy_tag
+                .store(OVERLOAD_POLICY_NONE, Ordering::Relaxed);
+        }
+        let policy_id = compute_policy_id(mode, ctx.family, profile, action);
+        if risk_upper_bound_ppm < limits.repair_trigger_ppm {
+            let profile_bit = u64::from(profile.requires_full()) << 1;
+            let action_bit = u64::from(matches!(action, MembraneAction::FullValidate)) << 2;
+            let packed_next = (u64::from(tropical_epoch) << 56)
+                | (u64::from(policy_id) << 24)
+                | (u64::from(risk_upper_bound_ppm & 0xF_FFFF) << 4)
+                | action_bit
+                | profile_bit
+                | 1u64;
+            self.cached_core_decision[mode_idx][family_idx].store(packed_next, Ordering::Relaxed);
+        }
+        let bucket_seq = self.record_decision_telemetry(mode, ctx.family, profile, action);
+        let mut decision = RuntimeDecision {
+            profile,
+            action,
+            policy_id,
+            risk_upper_bound_ppm,
+            evidence_seqno: 0,
+        };
+        if (bucket_seq & 0x3FF) == 0 {
+            self.refresh_core_pressure_sensor(ctx, risk_upper_bound_ppm, fast_wcl, full_wcl);
+            if (bucket_seq & 0x3FFF) == 0 && !matches!(mode, SafetyLevel::Off) {
+                decision.evidence_seqno = self.record_core_cadence_evidence(mode, ctx, decision);
+            }
+        }
+        Some(decision)
+    }
+
     fn try_strict_nominal_allow_decision(
         &self,
         mode: SafetyLevel,
@@ -2960,9 +3354,10 @@ impl RuntimeMathKernel {
             return None;
         }
 
-        self.cached_overload_policy_tag
-            .store(OVERLOAD_POLICY_NONE, Ordering::Relaxed);
-        self.cached_policy_action_dist[0].fetch_add(1, Ordering::Relaxed);
+        if self.cached_overload_policy_tag.load(Ordering::Relaxed) != OVERLOAD_POLICY_NONE {
+            self.cached_overload_policy_tag
+                .store(OVERLOAD_POLICY_NONE, Ordering::Relaxed);
+        }
         self.record_decision_telemetry(
             mode,
             ctx.family,
@@ -3137,9 +3532,10 @@ impl RuntimeMathKernel {
             return None;
         }
 
-        self.cached_overload_policy_tag
-            .store(OVERLOAD_POLICY_NONE, Ordering::Relaxed);
-        self.cached_policy_action_dist[1].fetch_add(1, Ordering::Relaxed);
+        if self.cached_overload_policy_tag.load(Ordering::Relaxed) != OVERLOAD_POLICY_NONE {
+            self.cached_overload_policy_tag
+                .store(OVERLOAD_POLICY_NONE, Ordering::Relaxed);
+        }
         self.record_decision_telemetry(
             mode,
             ctx.family,
@@ -3254,11 +3650,21 @@ impl RuntimeMathKernel {
         estimated_cost_ns: u64,
         adverse: bool,
     ) {
-        let _floating_environment = floating_environment::Guard::enter();
-        let probe_mask = self.cached_probe_mask.load(Ordering::Relaxed) as u32;
+        let probe_mask = if self.advisory_bonuses_enabled {
+            self.cached_probe_mask.load(Ordering::Relaxed) as u32
+        } else {
+            0
+        };
         self.risk.observe(family, adverse);
-        self.router
-            .observe(family, profile, estimated_cost_ns, adverse);
+        if self.advisory_bonuses_enabled {
+            let _floating_environment = floating_environment::Guard::enter();
+            self.router
+                .observe(family, profile, estimated_cost_ns, adverse);
+        } else {
+            self.router
+                .observe_fast_converge(family, profile, estimated_cost_ns, adverse);
+        }
+        let prev_limits = self.controller.limits(mode);
         self.controller.observe(estimated_cost_ns, adverse);
         let risk_bound_ppm = self.risk.upper_bound_ppm(family);
         self.pareto.observe(
@@ -3269,6 +3675,11 @@ impl RuntimeMathKernel {
             adverse,
             risk_bound_ppm,
         );
+        if self.controller.limits(mode) != prev_limits {
+            self.invalidate_all_core_decisions();
+        } else {
+            self.invalidate_family_core_decisions(family);
+        }
 
         // Keep allocator provenance/quarantine guard evaluation ahead of the
         // statistical cascade. Generic outcomes carry neither retirement
@@ -3291,6 +3702,7 @@ impl RuntimeMathKernel {
         if !tick.wrapping_add(1).is_multiple_of(CASCADE_STRIDE) {
             return;
         }
+        let _floating_environment = floating_environment::Guard::enter();
 
         let mut spectral_anomaly = None;
         let mut rough_anomaly = None;
@@ -3325,6 +3737,13 @@ impl RuntimeMathKernel {
             }
             observe_seq
         };
+
+        // In default core-causal mode (`!advisory_bonuses_enabled`), stop here
+        // instead of acquiring 56 advisory mutexes. All 56 monitors remain
+        // intact and active under `FRANKENLIBC_RUNTIME_MATH_OBSERVERS=full`.
+        if !self.advisory_bonuses_enabled {
+            return;
+        }
 
         // Cadence-gate the expensive meta-controller cascade (PAC-Bayes, fusion, etc.).
         // The core probe set is still selected by the design kernel via `probe_mask`.
@@ -5128,6 +5547,91 @@ impl RuntimeMathKernel {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn refresh_core_pressure_sensor(
+        &self,
+        ctx: RuntimeContext,
+        risk_upper_bound_ppm: u32,
+        fast_wcl: u64,
+        full_wcl: u64,
+    ) {
+        let _floating_environment = floating_environment::Guard::enter();
+        let pressure_signals = pressure_signals_from_runtime(
+            ctx,
+            risk_upper_bound_ppm,
+            fast_wcl,
+            full_wcl,
+            self.cohomology.fault_count(),
+        );
+        let pressure_snapshot = {
+            let mut sensor = self.pressure_sensor.lock();
+            let _ = sensor.observe(&pressure_signals);
+            sensor.snapshot()
+        };
+        self.cached_pressure_regime.store(
+            pressure_regime_code(pressure_snapshot.regime),
+            Ordering::Relaxed,
+        );
+        self.cached_pressure_score_milli.store(
+            score_to_milli(pressure_snapshot.pressure_score),
+            Ordering::Relaxed,
+        );
+        self.cached_pressure_raw_score_milli.store(
+            score_to_milli(pressure_snapshot.raw_score),
+            Ordering::Relaxed,
+        );
+        self.cached_pressure_epoch
+            .store(pressure_snapshot.epoch, Ordering::Relaxed);
+        self.cached_pressure_transitions
+            .store(pressure_snapshot.transition_count, Ordering::Relaxed);
+        if pressure_snapshot.regime != SystemRegime::Nominal {
+            self.invalidate_all_core_decisions();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_core_cadence_evidence(
+        &self,
+        mode: SafetyLevel,
+        ctx: RuntimeContext,
+        decision: RuntimeDecision,
+    ) -> u64 {
+        let loss_evidence = evidence::LossEvidenceV1 {
+            posterior_adverse_ppm: self
+                .cached_loss_posterior_ppm
+                .load(Ordering::Relaxed)
+                .min(1_000_000) as u32,
+            selected_action: self.cached_loss_selected_action.load(Ordering::Relaxed),
+            competing_action: self.cached_loss_competing_action.load(Ordering::Relaxed),
+            selected_expected_loss_milli: self
+                .cached_loss_selected_cost_milli
+                .load(Ordering::Relaxed)
+                .min(u64::from(u32::MAX)) as u32,
+            competing_expected_loss_milli: self
+                .cached_loss_competing_cost_milli
+                .load(Ordering::Relaxed)
+                .min(u64::from(u32::MAX)) as u32,
+        };
+        let seqno = self.evidence_log.record_decision(
+            mode,
+            ctx,
+            decision,
+            0,
+            false,
+            Some(loss_evidence),
+            0,
+            None,
+        );
+        self.cached_evidence_seqno.store(seqno, Ordering::Relaxed);
+        self.cached_evidence_loss.fetch_max(
+            self.evidence_log.publication_loss_count(),
+            Ordering::Relaxed,
+        );
+        seqno
+    }
+
     fn observe_allocator_sos(&self, profile: ValidationProfile, risk_bound_ppm: u32) {
         let depth_u32 = self.effective_quarantine_depth().min(u32::MAX as usize) as u32;
         let peak_contention = self.effective_contention_peak();
@@ -5338,8 +5842,13 @@ impl RuntimeMathKernel {
     ///
     /// Returns true when overlap is consistent, false when a cocycle fault is detected.
     pub fn note_overlap(&self, left_shard: usize, right_shard: usize, witness_hash: u64) -> bool {
-        self.cohomology
-            .note_overlap(left_shard, right_shard, witness_hash)
+        let ok = self
+            .cohomology
+            .note_overlap(left_shard, right_shard, witness_hash);
+        if !ok {
+            self.invalidate_all_core_decisions();
+        }
+        ok
     }
 
     /// Apply bounded observations from actual segment class selections.
@@ -5511,7 +6020,7 @@ impl RuntimeMathKernel {
         let redundancy_summary = self.redundancy_tuner.lock().summary();
         RuntimeKernelSnapshot {
             schema_version: RUNTIME_KERNEL_SNAPSHOT_SCHEMA_VERSION,
-            decisions: self.decisions.load(Ordering::Relaxed),
+            decisions: self.aggregate_total_decisions(),
             consistency_faults: self.cohomology.fault_count(),
             full_validation_trigger_ppm: limits.full_validation_trigger_ppm,
             repair_trigger_ppm: limits.repair_trigger_ppm,
@@ -5729,12 +6238,7 @@ impl RuntimeMathKernel {
             sobol_augmented_count: (self.cached_sobol_augmented_mask.load(Ordering::Relaxed) as u32)
                 .count_ones() as u8,
             policy_hash_prefix: self.cached_policy_hash.load(Ordering::Relaxed),
-            policy_action_dist: [
-                self.cached_policy_action_dist[0].load(Ordering::Relaxed),
-                self.cached_policy_action_dist[1].load(Ordering::Relaxed),
-                self.cached_policy_action_dist[2].load(Ordering::Relaxed),
-                self.cached_policy_action_dist[3].load(Ordering::Relaxed),
-            ],
+            policy_action_dist: self.aggregate_policy_action_dist(),
             evidence_seqno: self.cached_evidence_seqno.load(Ordering::Relaxed),
             evidence_loss_count: self.cached_evidence_loss.load(Ordering::Relaxed),
             evidence_max_epoch: self.cached_evidence_max_epoch.load(Ordering::Relaxed),
@@ -5768,20 +6272,20 @@ impl RuntimeMathKernel {
             .last_telemetry_tls_cache_misses
             .swap(tls_cache_misses, Ordering::Relaxed);
 
-        let mode_action_counts = load_atomic_u64_matrix(&self.cached_mode_action_counts);
-        let family_action_counts = load_atomic_u64_matrix(&self.cached_family_action_counts);
-        let mode_profile_counts = load_atomic_u64_matrix(&self.cached_mode_profile_counts);
-        let family_profile_counts = load_atomic_u64_matrix(&self.cached_family_profile_counts);
+        let (
+            mode_decision_counts,
+            action_counts,
+            mode_action_counts,
+            family_action_counts,
+            mode_profile_counts,
+            family_profile_counts,
+        ) = self.aggregate_decision_cube();
 
+        let total_decisions: u64 = mode_decision_counts.iter().sum();
         RuntimeDecisionTelemetrySnapshot {
-            decisions: self.decisions.load(Ordering::Relaxed),
-            mode_decision_counts: load_atomic_u64_array(&self.cached_mode_decision_counts),
-            action_counts: [
-                self.cached_policy_action_dist[0].load(Ordering::Relaxed),
-                self.cached_policy_action_dist[1].load(Ordering::Relaxed),
-                self.cached_policy_action_dist[2].load(Ordering::Relaxed),
-                self.cached_policy_action_dist[3].load(Ordering::Relaxed),
-            ],
+            decisions: total_decisions,
+            mode_decision_counts,
+            action_counts,
             mode_action_counts,
             family_action_counts,
             profile_counts: profile_counts_from_family_counts(&family_profile_counts),
@@ -6349,6 +6853,7 @@ fn load_atomic_u64_array<const N: usize>(values: &[AtomicU64; N]) -> [u64; N] {
     std::array::from_fn(|idx| values[idx].load(Ordering::Relaxed))
 }
 
+#[allow(dead_code)]
 fn load_atomic_u64_matrix<const ROWS: usize, const COLS: usize>(
     values: &[[AtomicU64; COLS]; ROWS],
 ) -> [[u64; COLS]; ROWS] {
@@ -6749,6 +7254,156 @@ impl RuntimeMathKernel {
     #[must_use]
     pub fn family_conformal_risk_ppm(&self, family: ApiFamily) -> u32 {
         self.risk.upper_bound_ppm(family)
+    }
+}
+
+impl CoreCausalKernel {
+    #[must_use]
+    pub fn new(routing_enabled: bool) -> Self {
+        Self {
+            risk: ConformalRiskEngine::new(20_000, 3.0),
+            router: ConstrainedBanditRouter::new(),
+            controller: PrimalDualController::new(),
+            barrier: BarrierOracle::new(),
+            pareto: ParetoController::new(),
+            policy_lookup: None,
+            decisions: AtomicU64::new(0),
+            routing_enabled,
+        }
+    }
+
+    pub fn load_policy_table(
+        &mut self,
+        artifact: &[u8],
+    ) -> Result<(), policy_table::PolicyTableError> {
+        let lookup = policy_table::PolicyTableLookup::from_artifact(artifact)?;
+        self.policy_lookup = Some(lookup);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn decision_count(&self) -> u64 {
+        self.decisions.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn decide(&self, mode: SafetyLevel, ctx: RuntimeContext) -> RuntimeDecision {
+        if !self.routing_enabled {
+            return RuntimeDecision {
+                action: MembraneAction::FullValidate,
+                profile: ValidationProfile::Full,
+                policy_id: 0,
+                risk_upper_bound_ppm: 0,
+                evidence_seqno: 0,
+            };
+        }
+        let _ = self.decisions.fetch_add(1, Ordering::Relaxed);
+        let risk_upper_bound_ppm = self.risk.upper_bound_ppm(ctx.family).min(1_000_000);
+        let limits = self.controller.limits(mode);
+        let mut profile =
+            self.router
+                .select_profile(ctx.family, mode, risk_upper_bound_ppm, ctx.contention_hint);
+        let pareto_profile = self.pareto.recommend_profile(
+            mode,
+            ctx.family,
+            risk_upper_bound_ppm,
+            limits.full_validation_trigger_ppm,
+            limits.repair_trigger_ppm,
+        );
+        if matches!(pareto_profile, ValidationProfile::Full) {
+            profile = ValidationProfile::Full;
+        }
+        let policy_cell = self.policy_lookup.as_ref().and_then(|pt| {
+            pt.lookup(
+                mode,
+                ctx.family,
+                risk_upper_bound_ppm,
+                false,
+                false,
+                self.pareto.is_budget_exhausted(mode, ctx.family),
+                0,
+            )
+        });
+        if let Some(cell) = policy_cell
+            && cell.profile.requires_full()
+        {
+            profile = ValidationProfile::Full;
+        }
+        if ConstrainedBanditRouter::requires_full_profile(
+            mode,
+            risk_upper_bound_ppm,
+            ctx.contention_hint,
+        ) {
+            profile = ValidationProfile::Full;
+        }
+        let admissible = self
+            .barrier
+            .admissible(&ctx, mode, profile, risk_upper_bound_ppm, limits);
+        let policy_escalation = policy_cell.and_then(|cell| match cell.action {
+            MembraneAction::Deny if mode.heals_enabled() => Some(MembraneAction::Deny),
+            MembraneAction::Repair(heal) if mode.heals_enabled() => {
+                Some(MembraneAction::Repair(heal))
+            }
+            MembraneAction::Deny | MembraneAction::Repair(_) | MembraneAction::FullValidate => {
+                Some(MembraneAction::FullValidate)
+            }
+            MembraneAction::Allow => None,
+        });
+        let action = if !admissible {
+            if mode.heals_enabled() {
+                MembraneAction::Repair(HealingAction::ReturnSafeDefault)
+            } else {
+                MembraneAction::Deny
+            }
+        } else if let Some(escalated @ (MembraneAction::Deny | MembraneAction::Repair(_))) =
+            policy_escalation
+        {
+            escalated
+        } else if mode.heals_enabled() && risk_upper_bound_ppm >= limits.repair_trigger_ppm {
+            profile = ValidationProfile::Full;
+            MembraneAction::Repair(HealingAction::UpgradeToSafeVariant)
+        } else if matches!(policy_escalation, Some(MembraneAction::FullValidate))
+            || profile.requires_full()
+            || risk_upper_bound_ppm >= limits.full_validation_trigger_ppm
+        {
+            MembraneAction::FullValidate
+        } else {
+            MembraneAction::Allow
+        };
+        RuntimeDecision {
+            profile,
+            action,
+            policy_id: compute_policy_id(mode, ctx.family, profile, action),
+            risk_upper_bound_ppm,
+            evidence_seqno: 0,
+        }
+    }
+
+    pub fn observe(
+        &self,
+        mode: SafetyLevel,
+        family: ApiFamily,
+        profile: ValidationProfile,
+        estimated_cost_ns: u64,
+        adverse: bool,
+    ) {
+        if !self.routing_enabled {
+            return;
+        }
+        self.risk.observe(family, adverse);
+        self.router
+            .observe_fast_converge(family, profile, estimated_cost_ns, adverse);
+        self.controller.observe(estimated_cost_ns, adverse);
+        let risk_bound_ppm = self.risk.upper_bound_ppm(family);
+        self.pareto.observe(
+            mode,
+            family,
+            profile,
+            estimated_cost_ns,
+            adverse,
+            risk_bound_ppm,
+        );
     }
 }
 
@@ -7904,7 +8559,7 @@ mod tests {
 
     #[test]
     fn pressured_regime_can_apply_fast_allow_overload_policy() {
-        let kernel = RuntimeMathKernel::new();
+        let kernel = RuntimeMathKernel::new_for_causal_ablation(SafetyLevel::Strict, true, true);
         drive_pressure_sensor_to(&kernel, SystemRegime::Pressured);
         // Force the pre-policy action path through FullValidate so the pressured
         // policy branch can deterministically downshift to fast/allow.
@@ -9566,7 +10221,7 @@ mod tests {
         let mut above_repair = 0;
         for mode in [SafetyLevel::Strict, SafetyLevel::Hardened] {
             for prior in [0, 79_999, 80_000, 139_999, 140_000, 299_999, 300_000] {
-                let mut kernel = RuntimeMathKernel::new_for_mode(mode);
+                let mut kernel = RuntimeMathKernel::new_for_causal_ablation(mode, true, true);
                 kernel.risk = ConformalRiskEngine::new(prior, 3.0);
                 kernel
                     .cached_design_ident_ppm
@@ -9672,7 +10327,8 @@ mod tests {
         }
 
         for alarm in 0..3 {
-            let mut kernel = RuntimeMathKernel::new_for_mode(SafetyLevel::Strict);
+            let mut kernel =
+                RuntimeMathKernel::new_for_causal_ablation(SafetyLevel::Strict, true, true);
             kernel.risk = ConformalRiskEngine::new(0, 3.0);
             kernel
                 .cached_design_ident_ppm
@@ -9918,7 +10574,7 @@ mod tests {
 
     #[test]
     fn hardened_nominal_pointer_shortcut_preserves_visible_state() {
-        let kernel = RuntimeMathKernel::new_for_mode(SafetyLevel::Hardened);
+        let kernel = RuntimeMathKernel::new_for_causal_ablation(SafetyLevel::Hardened, true, true);
         let ctx = RuntimeContext::pointer_validation(0x1000, false);
 
         for _ in 0..4 {
@@ -10057,7 +10713,7 @@ mod tests {
 
     #[test]
     fn sobol_scheduler_advances_after_decide() {
-        let kernel = RuntimeMathKernel::new();
+        let kernel = RuntimeMathKernel::new_for_causal_ablation(SafetyLevel::Hardened, true, true);
         // Initial state: sobol index is 0, no augmented mask.
         let snap0 = kernel.snapshot(SafetyLevel::Hardened);
         assert_eq!(snap0.sobol_index, 0);
@@ -10392,5 +11048,114 @@ mod tests {
         assert!(snap.loss_posterior_adverse_ppm <= 1_000_000);
         assert!(snap.loss_recommended_action <= 3);
         assert!(snap.loss_competing_action <= 3);
+    }
+
+    #[test]
+    fn core_causal_kernel_fits_in_4kib_and_reaches_all_four_actions() {
+        assert!(
+            std::mem::size_of::<CoreCausalKernel>() <= 4096,
+            "CoreCausalKernel must fit within 4 KiB for PTHREAD_STACK_MIN safety, got {} bytes",
+            std::mem::size_of::<CoreCausalKernel>()
+        );
+        let mut core = CoreCausalKernel::new(true);
+        let ctx = RuntimeContext::pointer_validation(0x1000, false);
+        // 1. Benign Allow
+        let d_allow = core.decide(SafetyLevel::Hardened, ctx);
+        assert_eq!(d_allow.action, MembraneAction::Allow);
+        // 2. Adverse burst escalates to Repair
+        for i in 0..64 {
+            core.observe(
+                SafetyLevel::Hardened,
+                ApiFamily::PointerValidation,
+                ValidationProfile::Full,
+                20,
+                i % 4 == 0,
+            );
+        }
+        let d_repair = core.decide(SafetyLevel::Hardened, ctx);
+        assert!(matches!(d_repair.action, MembraneAction::Repair(_)));
+        // 3. Verified .pcpt Deny rule produces Deny in hardened mode and FullValidate in strict
+        let mut overrides = Vec::new();
+        for risk_b in 0..policy_table::RISK_BUCKETS_V1 as u8 {
+            for budget_b in 0..policy_table::BUDGET_BUCKETS_V1 as u8 {
+                for cons_b in 0..policy_table::CONSISTENCY_BUCKETS_V1 as u8 {
+                    let strict_idx = policy_table::key_v1_index(
+                        SafetyLevel::Strict,
+                        ApiFamily::Threading,
+                        risk_b,
+                        budget_b,
+                        cons_b,
+                    );
+                    overrides.push((strict_idx, 1, 1, 0)); // Full, FullValidate
+                    let hard_idx = policy_table::key_v1_index(
+                        SafetyLevel::Hardened,
+                        ApiFamily::Threading,
+                        risk_b,
+                        budget_b,
+                        cons_b,
+                    );
+                    overrides.push((hard_idx, 1, 3, 0)); // Full, Deny
+                }
+            }
+        }
+        let pcpt = policy_table::build_pcpt_v1(&overrides);
+        core.load_policy_table(&pcpt)
+            .expect("valid BLAKE3 PCPT artifact must load");
+        let thread_ctx = RuntimeContext {
+            family: ApiFamily::Threading,
+            addr_hint: 0x2000,
+            requested_bytes: 0,
+            is_write: false,
+            contention_hint: 0,
+            bloom_negative: false,
+        };
+        assert_eq!(
+            core.decide(SafetyLevel::Strict, thread_ctx).action,
+            MembraneAction::FullValidate
+        );
+        assert_eq!(
+            core.decide(SafetyLevel::Hardened, thread_ctx).action,
+            MembraneAction::Deny
+        );
+        // Negative control: single flipped byte in .pcpt must fail closed.
+        let mut tampered = pcpt;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(core.load_policy_table(&tampered).is_err());
+    }
+
+    #[test]
+    fn core_causal_benign_steady_state_deescalates_and_stays_below_5pct_escalation() {
+        for mode in [SafetyLevel::Strict, SafetyLevel::Hardened] {
+            let kernel = RuntimeMathKernel::new_for_causal_ablation(mode, true, false);
+            let ctx = RuntimeContext::pointer_validation(0x1000, false);
+            let mut escalated = 0u32;
+            let mut saw_escalated = false;
+            let mut deescalated = false;
+            for _ in 0..512 {
+                let d = kernel.decide(mode, ctx);
+                if d.action != MembraneAction::Allow {
+                    escalated += 1;
+                    saw_escalated = true;
+                } else if saw_escalated {
+                    deescalated = true;
+                }
+                kernel.observe_validation_result(
+                    mode,
+                    ctx.family,
+                    d.profile,
+                    if d.profile.requires_full() { 80 } else { 12 },
+                    false,
+                );
+            }
+            assert!(
+                escalated * 20 < 512,
+                "{mode:?} benign steady state false escalation too high: {escalated}/512"
+            );
+            assert!(
+                deescalated,
+                "{mode:?} benign steady state must observe de-escalation back to Allow"
+            );
+        }
     }
 }

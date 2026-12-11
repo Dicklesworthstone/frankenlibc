@@ -111,10 +111,10 @@ mod expl_table;
     not(test)
 ))]
 mod fromfp_abi;
-#[path = "math_abi.rs"]
-mod legacy_math_abi;
 #[cfg(not(test))]
 mod grouped_numeric_abi;
+#[path = "math_abi.rs"]
+mod legacy_math_abi;
 pub mod locale_abi;
 mod locale_catalog;
 #[path = "math_exports.rs"]
@@ -442,10 +442,16 @@ unsafe extern "C" fn frankenlibc_abi_stdio_init_entry(
     // Guarded by `process_malloc_is_ours()`: a binary that brings its own
     // `malloc` (e.g. a small fixed bump arena) must not have the 8 MiB bloom
     // filter carved out of its allocator during `.init_array`.
-    if runtime_policy::mode().heals_enabled() && startup_abi::process_malloc_is_ours() {
-        malloc_abi::prewarm_host_allocator_symbols();
+    let heals = runtime_policy::mode().heals_enabled();
+    let has_policy_table = runtime_policy::env_policy_table_configured();
+    if (heals || has_policy_table) && startup_abi::process_malloc_is_ours() {
+        if heals {
+            malloc_abi::prewarm_host_allocator_symbols();
+        }
         runtime_policy::prewarm_kernel();
-        let _ = membrane_state::try_global_pipeline();
+        if heals {
+            let _ = membrane_state::try_global_pipeline();
+        }
     }
 }
 

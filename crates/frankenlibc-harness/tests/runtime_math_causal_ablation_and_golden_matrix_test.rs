@@ -215,3 +215,121 @@ fn causal_ablation_proves_controller_influence_and_runtime_math_off_killswitch()
         );
     }
 }
+
+#[test]
+fn core_causal_kernel_budget_four_actions_and_live_pcpt_enforcement() {
+    use frankenlibc_membrane::config::SafetyLevel;
+    use frankenlibc_membrane::runtime_math::policy_table::{
+        PolicyTableLookup, build_pcpt_v1, key_v1_index,
+    };
+    use frankenlibc_membrane::runtime_math::{
+        ApiFamily, CoreCausalKernel, MembraneAction, RuntimeContext, RuntimeMathKernel,
+        ValidationProfile, full_observers_enabled,
+    };
+
+    // 1. Default runtime posture keeps advisory observers opt-in and compact core <= 4 KiB.
+    if std::env::var_os("FRANKENLIBC_RUNTIME_MATH_OBSERVERS").is_none() {
+        assert!(
+            !full_observers_enabled(),
+            "advisory observers must remain opt-in by default"
+        );
+    }
+    assert!(
+        std::mem::size_of::<CoreCausalKernel>() <= 4096,
+        "CoreCausalKernel must fit in <= 4 KiB, got {} bytes",
+        std::mem::size_of::<CoreCausalKernel>()
+    );
+
+    // 2. CoreCausalKernel stays below 5% escalation under benign steady-state and de-escalates.
+    for mode in [SafetyLevel::Strict, SafetyLevel::Hardened] {
+        let core = CoreCausalKernel::new(true);
+        let ctx = RuntimeContext::pointer_validation(0x4000, false);
+        let mut full_count = 0u32;
+        let mut saw_full = false;
+        let mut saw_allow_after_full = false;
+        for _ in 0..512 {
+            let d = core.decide(mode, ctx);
+            if matches!(d.action, MembraneAction::FullValidate) {
+                full_count += 1;
+                saw_full = true;
+            } else if saw_full && matches!(d.action, MembraneAction::Allow) {
+                saw_allow_after_full = true;
+            }
+            core.observe(mode, ctx.family, d.profile, 15, false);
+        }
+        assert!(
+            full_count * 100 < 512 * 5,
+            "mode={mode:?} benign steady-state escalation {full_count}/512 exceeded 5%"
+        );
+        assert!(
+            saw_allow_after_full,
+            "mode={mode:?} CoreCausalKernel must de-escalate back to Allow"
+        );
+    }
+
+    // 3. Live BLAKE3-verified .pcpt artifact enforces FullValidate and Deny in RuntimeMathKernel,
+    //    strict mode downgrades Deny -> FullValidate, and tampered bytes fail closed.
+    let mut overrides = Vec::new();
+    for rb in 0..16u8 {
+        for bb in 0..8u8 {
+            for cb in 0..4u8 {
+                let th_strict = key_v1_index(SafetyLevel::Strict, ApiFamily::Threading, rb, bb, cb);
+                overrides.push((th_strict, 1u8, 3u8, 0u8)); // Strict: Full + Deny (downgraded to FullValidate)
+                let th_hardened =
+                    key_v1_index(SafetyLevel::Hardened, ApiFamily::Threading, rb, bb, cb);
+                overrides.push((th_hardened, 1u8, 3u8, 0u8)); // Hardened: Full + Deny
+                let sm_strict =
+                    key_v1_index(SafetyLevel::Strict, ApiFamily::StringMemory, rb, bb, cb);
+                overrides.push((sm_strict, 1u8, 1u8, 0u8)); // Strict: Full + FullValidate
+                let sm_hardened =
+                    key_v1_index(SafetyLevel::Hardened, ApiFamily::StringMemory, rb, bb, cb);
+                overrides.push((sm_hardened, 1u8, 1u8, 0u8)); // Hardened: Full + FullValidate
+            }
+        }
+    }
+    let valid_pcpt = build_pcpt_v1(&overrides);
+    let mut tampered_pcpt = valid_pcpt.clone();
+    let last = tampered_pcpt.len() - 1;
+    tampered_pcpt[last] ^= 0xFF;
+
+    let mut kernel = RuntimeMathKernel::new();
+    assert!(
+        kernel.load_policy_table(&tampered_pcpt).is_err(),
+        "tampered .pcpt must fail BLAKE3 verification"
+    );
+    let lookup = PolicyTableLookup::from_artifact(&valid_pcpt).expect("valid .pcpt lookup parses");
+    let expected_mask =
+        (1u32 << (ApiFamily::Threading as u8)) | (1u32 << (ApiFamily::StringMemory as u8));
+    assert_eq!(lookup.non_allow_family_mask(), expected_mask);
+    kernel
+        .load_policy_table(&valid_pcpt)
+        .expect("valid .pcpt must verify and install");
+
+    let th_ctx = RuntimeContext {
+        family: ApiFamily::Threading,
+        addr_hint: 0x8000,
+        requested_bytes: 64,
+        is_write: true,
+        contention_hint: 0,
+        bloom_negative: false,
+    };
+    let sm_ctx = RuntimeContext {
+        family: ApiFamily::StringMemory,
+        addr_hint: 0x9000,
+        requested_bytes: 64,
+        is_write: false,
+        contention_hint: 0,
+        bloom_negative: false,
+    };
+    let th_hardened = kernel.decide(SafetyLevel::Hardened, th_ctx);
+    assert_eq!(th_hardened.action, MembraneAction::Deny);
+    assert_eq!(th_hardened.profile, ValidationProfile::Full);
+
+    let th_strict = kernel.decide(SafetyLevel::Strict, th_ctx);
+    assert_eq!(th_strict.action, MembraneAction::FullValidate);
+    assert_eq!(th_strict.profile, ValidationProfile::Full);
+
+    let sm_hardened = kernel.decide(SafetyLevel::Hardened, sm_ctx);
+    assert_eq!(sm_hardened.action, MembraneAction::FullValidate);
+    assert_eq!(sm_hardened.profile, ValidationProfile::Full);
+}
