@@ -1,11 +1,11 @@
 {
   "schema_version": "v1",
   "bead": "bd-3g4p",
-  "generated_at": "2026-12-11T23:03:37Z",
-  "source_commit": "d7410e61bcf9e8b079b1cb3d1c5d98a3754cf903",
-  "source_generated_at_utc": "2026-12-11T22:55:17Z",
-  "newest_abi_commit": "d7410e61bcf9e8b079b1cb3d1c5d98a3754cf903",
-  "newest_abi_commit_time": "2026-12-11T17:54:21-05:00",
+  "generated_at": "2026-12-11T23:41:20Z",
+  "source_commit": "4dc2b366b2a59e873dd8c136c01a7d53a7e5b327",
+  "source_generated_at_utc": "2026-12-11T23:38:30Z",
+  "newest_abi_commit": "4dc2b366b2a59e873dd8c136c01a7d53a7e5b327",
+  "newest_abi_commit_time": "2026-12-11T18:36:01-05:00",
   "summary": {
     "total_symbols": 4744,
     "status_validated": 4744,
@@ -126,10 +126,10 @@
       "stub_generator_macros": [],
       "host_census": {
         "path": "/data/projects/frankenlibc/tests/conformance/host_delegation_census.v1.json",
-        "artifact_sha256": "d1ab917d7fc6be324ba49b25c32c94cd496588bed022aea65630cb1e708396af",
+        "artifact_sha256": "c142c1e5dd363e7ce3e5f46156a42850f8b62bbbb0039be2403a493802536ec1",
         "schema_version": "host_delegation_census.v1",
         "detector_version": 28,
-        "source_tree_sha256": "beacf1859de129dd4d53e617814162f1b082e815c12ad58426f3460c3d687f1b"
+        "source_tree_sha256": "3fd92a0a888a80dcd441da0d67a27bc06bc6cae55862010329ac3fb46b039f2c"
       }
     },
     "summary": {
@@ -17336,7 +17336,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10918",
+            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10963",
             "host_symbols": [
               "calloc"
             ],
@@ -17345,7 +17345,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "malloc_abi:calloc:10918:001"
+              "malloc_abi:calloc:10963:001"
             ]
           }
         }
@@ -26420,7 +26420,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10314",
+            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10359",
             "host_symbols": [
               "free"
             ],
@@ -26429,7 +26429,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "malloc_abi:free:10314:001"
+              "malloc_abi:free:10359:001"
             ]
           }
         }
@@ -34027,7 +34027,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10009",
+            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:10054",
             "host_symbols": [
               "malloc"
             ],
@@ -34036,7 +34036,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "malloc_abi:malloc:10009:001"
+              "malloc_abi:malloc:10054:001"
             ]
           }
         }
@@ -40989,7 +40989,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:11113",
+            "source": "crates/frankenlibc-abi/src/malloc_abi.rs:11158",
             "host_symbols": [
               "realloc"
             ],
@@ -40998,7 +40998,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "malloc_abi:realloc:11113:001"
+              "malloc_abi:realloc:11158:001"
             ]
           }
         }

@@ -9,7 +9,7 @@
     "reality_report": "tests/conformance/reality_report.v1.json"
   },
   "reality_snapshot": {
-    "generated_at_utc": "2026-12-11T22:55:17Z",
+    "generated_at_utc": "2026-12-11T23:38:30Z",
     "total_exported": 4744,
     "counts": {
       "implemented": 4071,

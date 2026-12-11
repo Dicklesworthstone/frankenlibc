@@ -8,7 +8,7 @@ The declared replacement level is **L1 hardened interposition over host glibc**.
 
 The committed support-maintenance report validates 4,744/4,744 classifications (0 status-invalid rows) while conservatively retaining unproven native wrapper rows under `WrapsHostLibc` until fixture/promotion-proof evidence is attached. Fixture linkage covers 1,205/4,744 rows (25.4%); linkage is not an executed pass rate. The 36-entry semantic overlay (`tests/conformance/support_semantic_overlay.v1.json`) is representative, not exhaustive.
 
-The November 26 committed preload summary (`tests/conformance/ld_preload_smoke_summary.v1.json`, run `20261126T060600Z-a981c3c1` at source commit `a981c3c1…`) records 360 passes, zero failures, four optional skips and zero xfails (`178` strict passes and `182` hardened passes) for its identified artifact, backing integrated L1 graduation (`bd-rc0923-epic-eeuy4f.47`, resolved). See [the bridge plan](REALITY_CHECK_BRIDGE_PLAN.md) and [compatibility guide](COMPATIBILITY.md) for evidence boundaries and active tasks.
+The December 11 committed preload summary (`tests/conformance/ld_preload_smoke_summary.v1.json`, run `20261211T232700Z-rc34` at source commit `4dc2b366…`) records 362 passes, zero failures, four optional skips and zero xfails (`179` strict passes and `183` hardened passes) for its identified artifact, backing integrated L1 graduation (`bd-rc0923-epic-eeuy4f.47`, resolved). See [the bridge plan](REALITY_CHECK_BRIDGE_PLAN.md) and [compatibility guide](COMPATIBILITY.md) for evidence boundaries and active tasks.
 
 ## Historical Symbol-Presence Comparison — May 25, 2026
 

@@ -5,7 +5,7 @@
   "description": "Unified stub/TODO debt census combining exported taxonomy status with critical non-exported source debt and deterministic risk ranking.",
   "source": {
     "support_matrix_path": "support_matrix.json",
-    "support_matrix_sha256": "19e4be6f657ea3cc5e5c59d04cd1eb7a5975ece8bb07c3bb42a3c9ba19b573ac",
+    "support_matrix_sha256": "655e7a325203fc152504b67a26bea3bffb04f5fa895f213a1a3f9a37c072728e",
     "replacement_profile_path": "tests/conformance/replacement_profile.json",
     "replacement_profile_sha256": "10d46050c38416bb416209f2999b891be0ff57f6d86034e3657adc7796884523",
     "scan_roots": [

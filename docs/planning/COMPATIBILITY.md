@@ -2,19 +2,19 @@
 
 > **Evidence source**: `tests/conformance/ld_preload_smoke_summary.v1.json`
 >
-> **Guide reconciled**: 2026-11-26. The committed workload run is November 26, 2026 (`run_id`: `20261126T060600Z-a981c3c1`) at `a981c3c1a28d995edfca573d69ca134e7124c5d2`.
+> **Guide reconciled**: 2026-12-11. The committed workload run is December 11, 2026 (`run_id`: `20261211T232700Z-rc34`) at `4dc2b366b2a59e873dd8c136c01a7d53a7e5b327`.
 
 FrankenLibC currently declares **L1 hardened interposition over host glibc**. This guide describes the committed workload snapshot and its limitations. A recorded pass on the curated battery does not establish that an arbitrary later commit or unqualified workload passes.
 
-## Recorded Smoke Status — November 26, 2026
+## Recorded Smoke Status — December 11, 2026
 
 | Mode | Pass | Fail | Skip | Xfail |
 |------|------|------|------|-------|
-| **Strict** | 178 | 0 | 2 | 0 |
-| **Hardened** | 182 | 0 | 2 | 0 |
-| **Total** | 360 | 0 | 4 | 0 |
+| **Strict** | 179 | 0 | 2 | 0 |
+| **Hardened** | 183 | 0 | 2 | 0 |
+| **Total** | 362 | 0 | 4 | 0 |
 
-These mode assignments come from `tests/conformance/ld_preload_smoke_summary.v1.json` (`run_id`: `20261126T060600Z-a981c3c1`, source commit `a981c3c1…`). Historical snapshots (June 3 and September 24) covered smaller batteries and are superseded by this recorded corpus.
+These mode assignments come from `tests/conformance/ld_preload_smoke_summary.v1.json` (`run_id`: `20261211T232700Z-rc34`, source commit `4dc2b366…`). Historical snapshots (June 3, September 24, and November 26) covered smaller batteries and are superseded by this recorded corpus.
 
 The 4 skips are the optional `redis-cli --version` and `nginx -v` probes (2 per mode), skipped only when those binaries are not installed. They are tracked separately from failures.
 
@@ -32,13 +32,13 @@ The corpus includes the following workload families; consult the per-case transc
 
 ## What Works (Hardened Mode)
 
-The structured snapshot records 182 hardened-mode passes (`0` failures, `2` optional skips, `0` xfails). Hardened mode can repair or deny invalid operations on explicitly wired paths; valid-program smoke cases do not establish universal memory safety.
+The structured snapshot records 183 hardened-mode passes (`0` failures, `2` optional skips, `0` xfails). Hardened mode can repair or deny invalid operations on explicitly wired paths; valid-program smoke cases do not establish universal memory safety.
 
 ## Known Issues
 
 ### Signature Guard Failures (0 cases in the checked run)
 
-No signature-guard failures are recorded in the November 26 artifact (`20261126T060600Z-a981c3c1`). This is a statement about that run, not a blanket guarantee for unverified commits.
+No signature-guard failures are recorded in the December 11 artifact (`20261211T232700Z-rc34`). This is a statement about that run, not a blanket guarantee for unverified commits.
 
 ### Performance Failures (0 cases in the checked run)
 

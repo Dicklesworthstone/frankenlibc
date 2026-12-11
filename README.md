@@ -45,7 +45,7 @@ FrankenLibC puts a **Transparent Safety Membrane (TSM)** behind selected parts o
 | Large classified ABI surface | **4,744 exported symbols** all classified |
 | Recorded native classifications | **4,071 `Implemented` + 409 `RawSyscall` = 4,480 / 4,744 (94.4% native coverage)** |
 | Host-backed and unsupported subsets are explicit | **264 `WrapsHostLibc` (5.6%), 0 `GlibcCallThrough`, 0 `Stub` (0%)** |
-| Interposition has a checked workload snapshot | The committed 2026-11-26 preload artifact reports **360 passes / 0 fails / 4 optional skips / 0 xfails** across strict + hardened modes (`tests/conformance/ld_preload_smoke_summary.v1.json`) |
+| Interposition has a checked workload snapshot | The committed 2026-12-11 preload artifact reports **362 passes / 0 fails / 4 optional skips / 0 xfails** across strict + hardened modes (`tests/conformance/ld_preload_smoke_summary.v1.json`) |
 | Two runtime safety modes | `FRANKENLIBC_MODE=strict` (compatibility-first) and `FRANKENLIBC_MODE=hardened` (deterministic repair) |
 | Architecture scope | x86_64 is primary; aarch64 has bounded linked-release and provider-verified QEMU interposition coverage in strict and hardened modes |
 | Verification is first-class | Harness CLI, **132 fixture JSONs covering 94 distinct `family` values**, **282 completion-contract artifacts**, **69 CLI-contract manifests**, **66 `cargo-fuzz` targets**, and 9 proof notes / obligation mappings (counts checked by `scripts/check_docs_semantic_claims.sh`) |
@@ -183,7 +183,7 @@ The repair actions are deterministic for the validated input and state. Hardened
 ## Checked Taxonomy State
 
 Checked taxonomy source: `support_matrix.json`; replacement-level declarations live in `tests/conformance/replacement_levels.json`.
-`tests/conformance/reality_report.v1.json` is the base snapshot from 2026-12-11, bound to ABI source `d7410e61b`. The matrix includes conditional host-backed cancellation/identity helpers as well as installed NSS modules that use the host dynamic loader. These are recorded classifications validated against live source and host-delegation census (`status_invalid = 0`), not semantic-parity evidence: unproven native wrapper rows remain conservatively retained under `WrapsHostLibc` until fixture or promotion-proof evidence is attached.
+`tests/conformance/reality_report.v1.json` is the base snapshot from 2026-12-11, bound to ABI source `4dc2b366b`. The matrix includes conditional host-backed cancellation/identity helpers as well as installed NSS modules that use the host dynamic loader. These are recorded classifications validated against live source and host-delegation census (`status_invalid = 0`), not semantic-parity evidence: unproven native wrapper rows remain conservatively retained under `WrapsHostLibc` until fixture or promotion-proof evidence is attached.
 Reality snapshot: total_exported=4744, implemented=4071, raw_syscall=409, wraps_host_libc=264, glibc_call_through=0, stub=0.
 
 Declared replacement level: **L1 — Hardened Interpose**.
@@ -230,19 +230,19 @@ User-facing support and replacement claims must keep these fields separate:
 
 ### Curated LD_PRELOAD Smoke Battery
 
-Canonical checked smoke artifact: `tests/conformance/ld_preload_smoke_summary.v1.json` (run `20261126T060600Z-a981c3c1`, checked November 26, 2026) reports 360 passes / 0 fails / 4 skips overall, with strict 178/0/2 and hardened 182/0/2 across the curated preload smoke battery.
+Canonical checked smoke artifact: `tests/conformance/ld_preload_smoke_summary.v1.json` (run `20261211T232700Z-rc34`, checked December 11, 2026) reports 362 passes / 0 fails / 4 skips overall, with strict 179/0/2 and hardened 183/0/2 across the curated preload smoke battery.
 
 | Mode | Pass | Fail | Skip | Xfail | Programs exercised |
 |---|---:|---:|---:|---:|---|
-| `strict` | 178 | 0 | 2 | 0 | coreutils (`ls`, `cat`, `echo`, `env`, `sort`, `wc`, `date`), `python3` incl. C extensions, `busybox`, `sqlite3`, sed, grep, awk, find, tar gzip/xz, make, perl, git, a C++ runtime program, glibc `FILE`-layout / small-stack-thread / hardened-first-heal / TZ `localtime` / argp / multithreaded `fork` fixtures, `getent`, `iconv`, `node -e`, integration fixture, stress iterations |
-| `hardened` | 182 | 0 | 2 | 0 | same battery with `FRANKENLIBC_MODE=hardened` |
-| **Total** | **360** | **0** | **4** | **0** | The 4 skips are the optional `redis-cli --version` and `nginx -v` probes when those binaries are not installed |
+| `strict` | 179 | 0 | 2 | 0 | coreutils (`ls`, `cat`, `echo`, `env`, `sort`, `wc`, `date`), `python3` incl. C extensions, `busybox`, `sqlite3`, sed, grep, awk, find, tar gzip/xz, make, perl, git, a C++ runtime program, glibc `FILE`-layout / small-stack-thread / hardened-first-heal / TZ `localtime` / argp / multithreaded `fork` fixtures, `getent`, `iconv`, `node -e`, integration fixture, stress iterations |
+| `hardened` | 183 | 0 | 2 | 0 | same battery with `FRANKENLIBC_MODE=hardened` |
+| **Total** | **362** | **0** | **4** | **0** | The 4 skips are the optional `redis-cli --version` and `nginx -v` probes when those binaries are not installed |
 
 | Workload family | Commands |
 |---|---|
 | Coreutils | `/bin/ls -la /tmp`, `/bin/cat /etc/hosts`, `/bin/echo`, `/usr/bin/env`, `/bin/sort`, `/bin/wc` |
 
-The committed curated preload snapshot has 360 pass / 0 fail / 4 optional skips across strict and hardened modes, plus 0 xfail. Those numbers describe run `20261126T060600Z-a981c3c1` at source commit `a981c3c1…`. The artifact establishes that the cases recorded in that run passed under its library; it does not establish broad production readiness (`tests/conformance/ld_preload_smoke_summary.v1.json`).
+The committed curated preload snapshot has 362 pass / 0 fail / 4 optional skips across strict and hardened modes, plus 0 xfail. Those numbers describe run `20261211T232700Z-rc34` at source commit `4dc2b366…`. The artifact establishes that the cases recorded in that run passed under its library; it does not establish broad production readiness (`tests/conformance/ld_preload_smoke_summary.v1.json`).
 
 ### Known broken or not yet freshly evidenced under preload
 
@@ -1473,7 +1473,7 @@ In the checked-in `support_matrix.json`, the classified surface is 94.4% native:
 
 ### Today
 
-- Interpose shared library exists; the committed curated-workload result is the checked 2026-11-26 snapshot described above (`run 20261126T060600Z-a981c3c1`)
+- Interpose shared library exists; the committed curated-workload result is the checked 2026-12-11 snapshot described above (`run 20261211T232700Z-rc34`)
 - Host glibc is still part of the deployment story because the shipping artifact is interpose-first
 - Support taxonomy is machine-checked and separates native rows from host-backed L1 interpose rows
 - Hardened mode and verification flows are live on explicitly wired paths
@@ -1555,7 +1555,7 @@ The remaining hard areas are difficult for real systems reasons, not because the
 
 - The current shipping artifact is the **interpose** shared library, not a fully standalone libc replacement.
 - The deployment model is `LD_PRELOAD`; setuid/setgid binaries are out of scope because the kernel loader ignores `LD_PRELOAD` for them.
-- The preload smoke battery (`scripts/ld_preload_smoke.sh`), recorded in `tests/conformance/ld_preload_smoke_summary.v1.json` (`run 20261126T060600Z-a981c3c1`, source `a981c3c1…`), reports 360 pass / 0 fail / 4 optional skips / 0 xfail across strict and hardened modes, though strict-mode short-process wall ratios remain sensitive to machine load. See `docs/planning/COMPATIBILITY.md` for workload status details.
+- The preload smoke battery (`scripts/ld_preload_smoke.sh`), recorded in `tests/conformance/ld_preload_smoke_summary.v1.json` (`run 20261211T232700Z-rc34`, source `4dc2b366…`), reports 362 pass / 0 fail / 4 optional skips / 0 xfail across strict and hardened modes, though strict-mode short-process wall ratios remain sensitive to machine load. See `docs/planning/COMPATIBILITY.md` for workload status details.
 - Hardened signal-handler bounds clamping is now active for `memcpy`/`memmove`/`memset`/`strcpy`/`strncpy`/`strlen`/`strnlen` via the lock-free, allocation-free, syscall-free fast path (`ValidationPipeline::remaining_async_signal_safe` using the `PageOracle` bitmap, lock-free signal shadow ring, `try_read` shard lookup, and header lifecycle-sentinel verification; `tests/integration/fixture_signal_hardened_clamp.c`). However, `free()` on a foreign pointer inside a signal handler still falls through to the host allocator so an interrupted frame holding arena locks or a pinned reclamation epoch cannot deadlock (bd-na6ede).
 - Hardened mode is fixture-and-oracle-verified for the defined healing taxonomy; that is not a blanket production-readiness claim for arbitrary workloads.
 - Performance: strict-mode overhead is budgeted at < 20 ns/call and hardened-mode at < 200 ns/call; perf gates measure rather than assume, and regressions surface in `scripts/check_perf_regression_gate.sh`.
@@ -1633,7 +1633,7 @@ The membrane crate's `build.rs` fails if supplied-matrix Cholesky verification t
 
 ### Is FrankenLibC a drop-in replacement for glibc today?
 
-The practical artifact today is `libfrankenlibc_abi.so` used via `LD_PRELOAD`. The current support matrix classifies 94.4% of rows as native/direct-syscall, and the committed 2026-11-26 smoke artifact (`run 20261126T060600Z-a981c3c1`) reports 360 passes / 0 fails / 4 optional skips / 0 xfails at source `a981c3c1…`. The matrix includes the NSS module dependency reclassification described above; the smoke result establishes bounded preload behavior on its curated battery rather than universal production readiness. A fully standalone replacement artifact (`libfrankenlibc_replace.so`) is gated by eliminating the host-backed subset and by L2/L3 contracts; it is not yet declared ready.
+The practical artifact today is `libfrankenlibc_abi.so` used via `LD_PRELOAD`. The current support matrix classifies 94.4% of rows as native/direct-syscall, and the committed 2026-12-11 smoke artifact (`run 20261211T232700Z-rc34`) reports 362 passes / 0 fails / 4 optional skips / 0 xfails at source `4dc2b366…`. The matrix includes the NSS module dependency reclassification described above; the smoke result establishes bounded preload behavior on its curated battery rather than universal production readiness. A fully standalone replacement artifact (`libfrankenlibc_replace.so`) is gated by eliminating the host-backed subset and by L2/L3 contracts; it is not yet declared ready.
 
 ### Does it implement a lot of symbols natively?
 
@@ -3972,8 +3972,8 @@ Selected project health snapshot:
 | Snapshot basis | Counts below are derived from the current working tree; historical smoke/perf rows retain their artifact dates |
 | Classified ABI surface | 4,744 symbols; 4,480 native/direct-syscall rows (94.4%), 264 host-backed wrapper rows (5.6%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
-| Tracked Rust files in `crates/` | 2,953 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 300,886 lines |
+| Tracked Rust files in `crates/` | 2,954 |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 300,889 lines |
 | `crates/frankenlibc-membrane/src/` | 114 Rust files, 94,499 lines |
 | `crates/frankenlibc-core/src/` | 209 Rust files, 1,193,820 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
@@ -3987,7 +3987,7 @@ Selected project health snapshot:
 | Top-level shell/scripts files | 744 files under `scripts/` |
 | GNU ld version script | 4,833 lines, `GLIBC_2.2.5` |
 | Membrane `build.rs` | 1,723 lines (exact rational SOS polynomial verification + atomic-site inventory) |
-| Curated `LD_PRELOAD` snapshot | 360 pass / 0 fail / 4 optional skip / 0 xfail (`run 20261126T060600Z-a981c3c1`, source `a981c3c1…`) |
+| Curated `LD_PRELOAD` snapshot | 362 pass / 0 fail / 4 optional skip / 0 xfail (`run 20261211T232700Z-rc34`, source `4dc2b366…`) |
 
 ---
 

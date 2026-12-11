@@ -1,7 +1,7 @@
 {
   "schema_version": "v1",
   "bead": "bd-bp8fl.6.3",
-  "source_commit": "d7410e61bcf9e8b079b1cb3d1c5d98a3754cf903",
+  "source_commit": "4dc2b366b2a59e873dd8c136c01a7d53a7e5b327",
   "source_commit_freshness_policy": {
     "recorded_source_commit_field": "source_commit",
     "comparison_target": "current git HEAD",

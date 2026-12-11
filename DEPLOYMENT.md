@@ -16,7 +16,7 @@ Canonical source artifacts for deployment claims:
 - [`tests/conformance/runtime_env_inventory.v1.json`](tests/conformance/runtime_env_inventory.v1.json)
 - [`tests/conformance/ld_preload_smoke_summary.v1.json`](tests/conformance/ld_preload_smoke_summary.v1.json)
 
-The committed smoke summary (`tests/conformance/ld_preload_smoke_summary.v1.json`) is run `20261126T060600Z-a981c3c1` at source commit `a981c3c1…` (`360 pass / 0 fail / 4 optional skips / 0 xfail`: `178` strict passes and `182` hardened passes), not an automatic qualification of arbitrary later commits. Read each report's source, artifact identity and blocked obligations before using it to justify deployment. A passing declaration/schema checker does not itself promote the replacement level.
+The committed smoke summary (`tests/conformance/ld_preload_smoke_summary.v1.json`) is run `20261211T232700Z-rc34` at source commit `4dc2b366…` (`362 pass / 0 fail / 4 optional skips / 0 xfail`: `179` strict passes and `183` hardened passes), not an automatic qualification of arbitrary later commits. Read each report's source, artifact identity and blocked obligations before using it to justify deployment. A passing declaration/schema checker does not itself promote the replacement level.
 
 ## Supported Deployment Model
 
