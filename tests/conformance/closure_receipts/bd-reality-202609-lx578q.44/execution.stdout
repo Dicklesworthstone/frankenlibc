@@ -1,0 +1,16 @@
+
+running 11 tests
+test rc26_diff_render_uses_live_ftui_diff_text_with_zero_discarded_binding ... ok
+test seeded_lab_replay_reports_tool_failure_distinctly_when_lab_adapter_unavailable ... ok
+test seeded_lab_replay_catches_schedule_dependent_ebr_bug_and_emits_shrunk_witness_jsonl ... ok
+test rc26_tooling_contract_manifest_negative_mutants_flip_booleans_to_false ... ok
+test seeded_lab_replay_ten_runs_byte_identical_and_distinct_seeds_vary_schedule ... ok
+test rc26_changelog_is_modernized_through_december_2026_with_zero_contradiction ... ok
+test rc26_multi_substrate_seeded_lab_replay_50_seeds_bit_identical_and_fault_detecting ... ok
+test rc26_emit_companion_tooling_verification_jsonl ... ok
+test frankentui_snapshot_golden_checksum_is_deterministic_and_catches_one_row_regression ... ok
+test tooling_dependency_boundary_passes_at_head_and_rejects_synthetic_runtime_leakage ... ok
+test rc26_every_crate_declaring_companion_deps_has_live_source_imports ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+

@@ -38531,6 +38531,383 @@
           }
         }
       }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.44",
+      "title": "[RC-202612] Wire real ftui diff, manifest-driven tooling-contract, real asupersync Lab concurrency replay & modernize CHANGELOG.md",
+      "priority": 2,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "reality-check-202612",
+        "security",
+        "soak",
+        "tooling"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Wire live ftui_harness::diff_text rendering in diff.rs, manifest-driven tooling_contract_from_manifest in explainability_workbench.rs, 50-seed multi-substrate Lab concurrency replay over EbrCollector/AllocationArena/pthread::tls, live companion-dep import hygiene, and modernized CHANGELOG.md through 2026-12-11"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "scripts/check_tooling_dependency_boundary.sh --validate-only && scripts/check_docs_semantic_claims.sh"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "target/conformance/rc26_companion_tooling_verification.log.jsonl"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test -p frankenlibc-harness --test asupersync_frankentui_tooling_e2e_test"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "scripts/check_tooling_dependency_boundary.sh --validate-only"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "target/conformance/rc26_companion_tooling_verification.log.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 3,
+        "complete": 3,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.44",
+        "stream": "tooling",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test -p frankenlibc-harness --test asupersync_frankentui_tooling_e2e_test"
+        ],
+        "e2e_cmds": [
+          "bash scripts/check_tooling_dependency_boundary.sh --validate-only",
+          "bash scripts/check_docs_semantic_claims.sh"
+        ],
+        "expected_assertions": [
+          "Wire live ftui_harness::diff_text rendering in diff.rs, manifest-driven tooling_contract_from_manifest in explainability_workbench.rs, 50-seed multi-substrate Lab concurrency replay over EbrCollector/AllocationArena/pthread::tls, live companion-dep import hygiene, and modernized CHANGELOG.md through 2026-12-11"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "CHANGELOG.md",
+          "crates/frankenlibc-harness/src/asupersync_lab_replay.rs",
+          "crates/frankenlibc-harness/src/diff.rs",
+          "crates/frankenlibc-harness/src/explainability_workbench.rs",
+          "crates/frankenlibc-harness/tests/asupersync_frankentui_tooling_e2e_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.44/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Verified and recorded via check_closure_gate.sh at commit 93839b7c3619c33f92a7b6613fdb7b7b447b47f3.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.44/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Wire live ftui_harness::diff_text rendering in diff.rs, manifest-driven tooling_contract_from_manifest in explainability_workbench.rs, 50-seed multi-substrate Lab concurrency replay over EbrCollector/AllocationArena/pthread::tls, live companion-dep import hygiene, and modernized CHANGELOG.md through 2026-12-11",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "CHANGELOG.md",
+            "crates/frankenlibc-harness/src/asupersync_lab_replay.rs",
+            "crates/frankenlibc-harness/src/diff.rs",
+            "crates/frankenlibc-harness/src/explainability_workbench.rs"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/asupersync_frankentui_tooling_e2e_test.rs"
+          ],
+          "source": {
+            "commit": "93839b7c3619c33f92a7b6613fdb7b7b447b47f3",
+            "files": {
+              ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+              "CHANGELOG.md": "b4f2d846fdb7d0300f04d3a4320872a2390ff5f585dbaa0c1e5dbba35c45723a",
+              "Cargo.lock": "7947ccb5ad11051788711c52e5c09ea2974fceba37a56e666639992ecd59147c",
+              "Cargo.toml": "ca068fdfa8a572d5e5e090ac7f126eca0846f3cfd937fe61b64020e4f38fef4a",
+              "crates/frankenlibc-harness/src/asupersync_lab_replay.rs": "2cf546444d727e71c87af74a36a261a9ab7aca26d9cfc80afc8b608e2dc9901f",
+              "crates/frankenlibc-harness/src/diff.rs": "13e8adc619e40da710dd93aa6682d82d77f80aa1d3e222d961ab782a351392bf",
+              "crates/frankenlibc-harness/src/explainability_workbench.rs": "113a37e43512590e8f45e9617eb3d2c9b19a1ad12998f50d486ab11156dcabde",
+              "crates/frankenlibc-harness/tests/asupersync_frankentui_tooling_e2e_test.rs": "abd4b421dc066771d293f6f679ab07c6876025fc66accfd8c6a46e514e6c27a6",
+              "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": [
+              "default"
+            ]
+          },
+          "not_before": "2026-12-10T21:03:23.204608995Z",
+          "gate": {
+            "command": [
+              "/data/projects/frankenlibc/.rch-target-hz4-pool-bc9d242822fbc9a4645ae06f1333541d/debug/build/frankenlibc-harness/774a6f96f453aa30/out/asupersync_frankentui_tooling_e2e_test-774a6f96f453aa30"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "cargo",
+              "test",
+              "-Zchecksum-freshness",
+              "--locked",
+              "--config",
+              "build.fingerprint=\"content\"",
+              "--config",
+              "profile.test.debug=0",
+              "--config",
+              "profile.test.strip=\"symbols\"",
+              "--config",
+              "profile.bench.debug=0",
+              "--config",
+              "profile.bench.strip=\"symbols\"",
+              "--target-dir",
+              "/data/projects/frankenlibc/.rch-target-hz4-pool-bc9d242822fbc9a4645ae06f1333541d",
+              "-p",
+              "frankenlibc-harness",
+              "--test",
+              "asupersync_frankentui_tooling_e2e_test",
+              "--no-run",
+              "--message-format=json"
+            ],
+            "artifacts": [
+              "/data/projects/frankenlibc/.rch-target-hz4-pool-bc9d242822fbc9a4645ae06f1333541d/debug/build/frankenlibc-harness/774a6f96f453aa30/out/asupersync_frankentui_tooling_e2e_test-774a6f96f453aa30"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "seeded_lab_replay_ten_runs_byte_identical_and_distinct_seeds_vary_schedule",
+              "seeded_lab_replay_catches_schedule_dependent_ebr_bug_and_emits_shrunk_witness_jsonl",
+              "seeded_lab_replay_reports_tool_failure_distinctly_when_lab_adapter_unavailable",
+              "frankentui_snapshot_golden_checksum_is_deterministic_and_catches_one_row_regression",
+              "tooling_dependency_boundary_passes_at_head_and_rejects_synthetic_runtime_leakage",
+              "rc26_diff_render_uses_live_ftui_diff_text_with_zero_discarded_binding",
+              "rc26_tooling_contract_manifest_negative_mutants_flip_booleans_to_false",
+              "rc26_every_crate_declaring_companion_deps_has_live_source_imports",
+              "rc26_multi_substrate_seeded_lab_replay_50_seeds_bit_identical_and_fault_detecting",
+              "rc26_changelog_is_modernized_through_december_2026_with_zero_contradiction",
+              "rc26_emit_companion_tooling_verification_jsonl"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.45",
+      "title": "[RC-202612 tests] Companion-tooling anti-theater gate (ftui diff, tooling-contract negative mutant, asupersync Lab replay & CHANGELOG freshness)",
+      "priority": 2,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "reality-check-202612",
+        "security",
+        "soak",
+        "tests",
+        "tooling"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Anti-theater verification gate proving live ftui diff consumption, negative-control Cargo.toml mutations flipping tooling-contract booleans to false, live workspace companion-dep imports, bit-identical 50-seed multi-substrate Lab replay plus fault-injection detection, CHANGELOG currency, and structured JSONL emission"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "scripts/check_tooling_dependency_boundary.sh --validate-only && scripts/check_docs_semantic_claims.sh"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "target/conformance/rc26_companion_tooling_verification.log.jsonl"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test -p frankenlibc-harness --test asupersync_frankentui_tooling_e2e_test"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "scripts/check_tooling_dependency_boundary.sh --validate-only"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "target/conformance/rc26_companion_tooling_verification.log.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 3,
+        "complete": 3,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.45",
+        "stream": "tooling",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test -p frankenlibc-harness --test asupersync_frankentui_tooling_e2e_test"
+        ],
+        "e2e_cmds": [
+          "bash scripts/check_tooling_dependency_boundary.sh --validate-only",
+          "bash scripts/check_docs_semantic_claims.sh"
+        ],
+        "expected_assertions": [
+          "Anti-theater verification gate proving live ftui diff consumption, negative-control Cargo.toml mutations flipping tooling-contract booleans to false, live workspace companion-dep imports, bit-identical 50-seed multi-substrate Lab replay plus fault-injection detection, CHANGELOG currency, and structured JSONL emission"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "CHANGELOG.md",
+          "crates/frankenlibc-harness/src/asupersync_lab_replay.rs",
+          "crates/frankenlibc-harness/src/diff.rs",
+          "crates/frankenlibc-harness/src/explainability_workbench.rs",
+          "crates/frankenlibc-harness/tests/asupersync_frankentui_tooling_e2e_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.45/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Verified and recorded via check_closure_gate.sh at commit 93839b7c3619c33f92a7b6613fdb7b7b447b47f3.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.45/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Anti-theater verification gate proving live ftui diff consumption, negative-control Cargo.toml mutations flipping tooling-contract booleans to false, live workspace companion-dep imports, bit-identical 50-seed multi-substrate Lab replay plus fault-injection detection, CHANGELOG currency, and structured JSONL emission",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "CHANGELOG.md",
+            "crates/frankenlibc-harness/src/asupersync_lab_replay.rs",
+            "crates/frankenlibc-harness/src/diff.rs",
+            "crates/frankenlibc-harness/src/explainability_workbench.rs"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/asupersync_frankentui_tooling_e2e_test.rs"
+          ],
+          "source": {
+            "commit": "93839b7c3619c33f92a7b6613fdb7b7b447b47f3",
+            "files": {
+              ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+              "CHANGELOG.md": "b4f2d846fdb7d0300f04d3a4320872a2390ff5f585dbaa0c1e5dbba35c45723a",
+              "Cargo.lock": "7947ccb5ad11051788711c52e5c09ea2974fceba37a56e666639992ecd59147c",
+              "Cargo.toml": "ca068fdfa8a572d5e5e090ac7f126eca0846f3cfd937fe61b64020e4f38fef4a",
+              "crates/frankenlibc-harness/src/asupersync_lab_replay.rs": "2cf546444d727e71c87af74a36a261a9ab7aca26d9cfc80afc8b608e2dc9901f",
+              "crates/frankenlibc-harness/src/diff.rs": "13e8adc619e40da710dd93aa6682d82d77f80aa1d3e222d961ab782a351392bf",
+              "crates/frankenlibc-harness/src/explainability_workbench.rs": "113a37e43512590e8f45e9617eb3d2c9b19a1ad12998f50d486ab11156dcabde",
+              "crates/frankenlibc-harness/tests/asupersync_frankentui_tooling_e2e_test.rs": "abd4b421dc066771d293f6f679ab07c6876025fc66accfd8c6a46e514e6c27a6",
+              "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": [
+              "default"
+            ]
+          },
+          "not_before": "2026-12-10T21:03:24.167435715Z",
+          "gate": {
+            "command": [
+              "/data/projects/frankenlibc/.rch-target-hz4-pool-bc9d242822fbc9a4645ae06f1333541d/debug/build/frankenlibc-harness/774a6f96f453aa30/out/asupersync_frankentui_tooling_e2e_test-774a6f96f453aa30"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "cargo",
+              "test",
+              "-Zchecksum-freshness",
+              "--locked",
+              "--config",
+              "build.fingerprint=\"content\"",
+              "--config",
+              "profile.test.debug=0",
+              "--config",
+              "profile.test.strip=\"symbols\"",
+              "--config",
+              "profile.bench.debug=0",
+              "--config",
+              "profile.bench.strip=\"symbols\"",
+              "--target-dir",
+              "/data/projects/frankenlibc/.rch-target-hz4-pool-bc9d242822fbc9a4645ae06f1333541d",
+              "-p",
+              "frankenlibc-harness",
+              "--test",
+              "asupersync_frankentui_tooling_e2e_test",
+              "--no-run",
+              "--message-format=json"
+            ],
+            "artifacts": [
+              "/data/projects/frankenlibc/.rch-target-hz4-pool-bc9d242822fbc9a4645ae06f1333541d/debug/build/frankenlibc-harness/774a6f96f453aa30/out/asupersync_frankentui_tooling_e2e_test-774a6f96f453aa30"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "seeded_lab_replay_ten_runs_byte_identical_and_distinct_seeds_vary_schedule",
+              "seeded_lab_replay_catches_schedule_dependent_ebr_bug_and_emits_shrunk_witness_jsonl",
+              "seeded_lab_replay_reports_tool_failure_distinctly_when_lab_adapter_unavailable",
+              "frankentui_snapshot_golden_checksum_is_deterministic_and_catches_one_row_regression",
+              "tooling_dependency_boundary_passes_at_head_and_rejects_synthetic_runtime_leakage",
+              "rc26_diff_render_uses_live_ftui_diff_text_with_zero_discarded_binding",
+              "rc26_tooling_contract_manifest_negative_mutants_flip_booleans_to_false",
+              "rc26_every_crate_declaring_companion_deps_has_live_source_imports",
+              "rc26_multi_substrate_seeded_lab_replay_50_seeds_bit_identical_and_fault_detecting",
+              "rc26_changelog_is_modernized_through_december_2026_with_zero_contradiction",
+              "rc26_emit_companion_tooling_verification_jsonl"
+            ]
+          }
+        }
+      }
     }
   ],
   "result_receipts": {
@@ -38549,6 +38926,8 @@
     "bd-reality-202609-lx578q.6.14": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.14/receipt.json",
     "bd-reality-202609-lx578q.6.15": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.15/receipt.json",
     "bd-reality-202609-lx578q.38": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.38/receipt.json",
-    "bd-reality-202609-lx578q.39": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.39/receipt.json"
+    "bd-reality-202609-lx578q.39": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.39/receipt.json",
+    "bd-reality-202609-lx578q.44": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.44/receipt.json",
+    "bd-reality-202609-lx578q.45": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.45/receipt.json"
   }
 }

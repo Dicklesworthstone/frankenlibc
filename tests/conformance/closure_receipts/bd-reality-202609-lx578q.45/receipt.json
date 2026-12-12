@@ -1,0 +1,158 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.45",
+  "contract": {
+    "behavior": "Anti-theater verification gate proving live ftui diff consumption, negative-control Cargo.toml mutations flipping tooling-contract booleans to false, live workspace companion-dep imports, bit-identical 50-seed multi-substrate Lab replay plus fault-injection detection, CHANGELOG currency, and structured JSONL emission",
+    "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "CHANGELOG.md",
+      "crates/frankenlibc-harness/src/asupersync_lab_replay.rs",
+      "crates/frankenlibc-harness/src/diff.rs",
+      "crates/frankenlibc-harness/src/explainability_workbench.rs"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/asupersync_frankentui_tooling_e2e_test.rs"
+    ],
+    "source": {
+      "commit": "93839b7c3619c33f92a7b6613fdb7b7b447b47f3",
+      "files": {
+        ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+        "CHANGELOG.md": "b4f2d846fdb7d0300f04d3a4320872a2390ff5f585dbaa0c1e5dbba35c45723a",
+        "Cargo.lock": "7947ccb5ad11051788711c52e5c09ea2974fceba37a56e666639992ecd59147c",
+        "Cargo.toml": "ca068fdfa8a572d5e5e090ac7f126eca0846f3cfd937fe61b64020e4f38fef4a",
+        "crates/frankenlibc-harness/src/asupersync_lab_replay.rs": "2cf546444d727e71c87af74a36a261a9ab7aca26d9cfc80afc8b608e2dc9901f",
+        "crates/frankenlibc-harness/src/diff.rs": "13e8adc619e40da710dd93aa6682d82d77f80aa1d3e222d961ab782a351392bf",
+        "crates/frankenlibc-harness/src/explainability_workbench.rs": "113a37e43512590e8f45e9617eb3d2c9b19a1ad12998f50d486ab11156dcabde",
+        "crates/frankenlibc-harness/tests/asupersync_frankentui_tooling_e2e_test.rs": "abd4b421dc066771d293f6f679ab07c6876025fc66accfd8c6a46e514e6c27a6",
+        "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": [
+        "default"
+      ]
+    },
+    "not_before": "2026-12-10T21:03:24.167435715Z",
+    "gate": {
+      "command": [
+        "/data/projects/frankenlibc/.rch-target-hz4-pool-bc9d242822fbc9a4645ae06f1333541d/debug/build/frankenlibc-harness/774a6f96f453aa30/out/asupersync_frankentui_tooling_e2e_test-774a6f96f453aa30"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "cargo",
+        "test",
+        "-Zchecksum-freshness",
+        "--locked",
+        "--config",
+        "build.fingerprint=\"content\"",
+        "--config",
+        "profile.test.debug=0",
+        "--config",
+        "profile.test.strip=\"symbols\"",
+        "--config",
+        "profile.bench.debug=0",
+        "--config",
+        "profile.bench.strip=\"symbols\"",
+        "--target-dir",
+        "/data/projects/frankenlibc/.rch-target-hz4-pool-bc9d242822fbc9a4645ae06f1333541d",
+        "-p",
+        "frankenlibc-harness",
+        "--test",
+        "asupersync_frankentui_tooling_e2e_test",
+        "--no-run",
+        "--message-format=json"
+      ],
+      "artifacts": [
+        "/data/projects/frankenlibc/.rch-target-hz4-pool-bc9d242822fbc9a4645ae06f1333541d/debug/build/frankenlibc-harness/774a6f96f453aa30/out/asupersync_frankentui_tooling_e2e_test-774a6f96f453aa30"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "seeded_lab_replay_ten_runs_byte_identical_and_distinct_seeds_vary_schedule",
+        "seeded_lab_replay_catches_schedule_dependent_ebr_bug_and_emits_shrunk_witness_jsonl",
+        "seeded_lab_replay_reports_tool_failure_distinctly_when_lab_adapter_unavailable",
+        "frankentui_snapshot_golden_checksum_is_deterministic_and_catches_one_row_regression",
+        "tooling_dependency_boundary_passes_at_head_and_rejects_synthetic_runtime_leakage",
+        "rc26_diff_render_uses_live_ftui_diff_text_with_zero_discarded_binding",
+        "rc26_tooling_contract_manifest_negative_mutants_flip_booleans_to_false",
+        "rc26_every_crate_declaring_companion_deps_has_live_source_imports",
+        "rc26_multi_substrate_seeded_lab_replay_50_seeds_bit_identical_and_fault_detecting",
+        "rc26_changelog_is_modernized_through_december_2026_with_zero_contradiction",
+        "rc26_emit_companion_tooling_verification_jsonl"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "cargo",
+      "test",
+      "-Zchecksum-freshness",
+      "--locked",
+      "--config",
+      "build.fingerprint=\"content\"",
+      "--config",
+      "profile.test.debug=0",
+      "--config",
+      "profile.test.strip=\"symbols\"",
+      "--config",
+      "profile.bench.debug=0",
+      "--config",
+      "profile.bench.strip=\"symbols\"",
+      "--target-dir",
+      "/data/projects/frankenlibc/.rch-target-hz4-pool-bc9d242822fbc9a4645ae06f1333541d",
+      "-p",
+      "frankenlibc-harness",
+      "--test",
+      "asupersync_frankentui_tooling_e2e_test",
+      "--no-run",
+      "--message-format=json"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-12T01:15:26.571341+00:00",
+    "finished_at": "2026-12-12T01:15:26.885982+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "9178cf34a006e4b6b47ac476a91eb3bff692cc79a16cb10d750bdc839a2af385",
+    "stderr_sha256": "851f6a01918608f21ec741cbc724e4afceaa9972d8a3173b4fa3dbb81da97b60",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "/data/projects/frankenlibc/.rch-target-hz4-pool-bc9d242822fbc9a4645ae06f1333541d/debug/build/frankenlibc-harness/774a6f96f453aa30/out/asupersync_frankentui_tooling_e2e_test-774a6f96f453aa30"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-12T01:15:26.905159+00:00",
+    "finished_at": "2026-12-12T01:15:27.219715+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "ad7c992002a4e62f7bf1ba725c2374f6089ad2a0b8dbef905d73db864c3d2b57",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 11
+  },
+  "artifacts": {
+    "/data/projects/frankenlibc/.rch-target-hz4-pool-bc9d242822fbc9a4645ae06f1333541d/debug/build/frankenlibc-harness/774a6f96f453aa30/out/asupersync_frankentui_tooling_e2e_test-774a6f96f453aa30": "07d5488844762d4479dab57cde78d1f244aa4b2d194cac595df7784ad16076b7"
+  },
+  "artifact_files": {
+    "/data/projects/frankenlibc/.rch-target-hz4-pool-bc9d242822fbc9a4645ae06f1333541d/debug/build/frankenlibc-harness/774a6f96f453aa30/out/asupersync_frankentui_tooling_e2e_test-774a6f96f453aa30": "artifact-0"
+  },
+  "source_files": {
+    ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+    "CHANGELOG.md": "b4f2d846fdb7d0300f04d3a4320872a2390ff5f585dbaa0c1e5dbba35c45723a",
+    "Cargo.lock": "7947ccb5ad11051788711c52e5c09ea2974fceba37a56e666639992ecd59147c",
+    "Cargo.toml": "ca068fdfa8a572d5e5e090ac7f126eca0846f3cfd937fe61b64020e4f38fef4a",
+    "crates/frankenlibc-harness/src/asupersync_lab_replay.rs": "2cf546444d727e71c87af74a36a261a9ab7aca26d9cfc80afc8b608e2dc9901f",
+    "crates/frankenlibc-harness/src/diff.rs": "13e8adc619e40da710dd93aa6682d82d77f80aa1d3e222d961ab782a351392bf",
+    "crates/frankenlibc-harness/src/explainability_workbench.rs": "113a37e43512590e8f45e9617eb3d2c9b19a1ad12998f50d486ab11156dcabde",
+    "crates/frankenlibc-harness/tests/asupersync_frankentui_tooling_e2e_test.rs": "abd4b421dc066771d293f6f679ab07c6876025fc66accfd8c6a46e514e6c27a6",
+    "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf"
+  },
+  "executable_sha256": "07d5488844762d4479dab57cde78d1f244aa4b2d194cac595df7784ad16076b7"
+}
