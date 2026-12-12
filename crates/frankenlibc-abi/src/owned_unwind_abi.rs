@@ -1323,6 +1323,346 @@ core::arch::global_asm!(
     ".symver _Unwind_GetIPInfo, _Unwind_GetIPInfo@@GCC_4.2.0, remove",
 );
 
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct U128AbiPair {
+    lo: u64,
+    hi: u64,
+}
+
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+impl U128AbiPair {
+    #[inline]
+    fn from_u128(v: u128) -> Self {
+        Self {
+            lo: v as u64,
+            hi: (v >> 64) as u64,
+        }
+    }
+
+    #[inline]
+    fn into_u128(self) -> u128 {
+        (self.lo as u128) | ((self.hi as u128) << 64)
+    }
+}
+
+/// Pure-Rust 128-bit unsigned division/remainder avoiding any recursive call to
+/// compiler-rt `__udivti3` / `__udivmodti4` when exported from the same DSO.
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+#[inline]
+fn u128_divmod_no_builtin(n: u128, d: u128) -> (u128, u128) {
+    if d == 0 {
+        return (u128::MAX, n);
+    }
+    if n < d {
+        return (0, n);
+    }
+    if (n >> 64) == 0 && (d >> 64) == 0 {
+        let n64 = n as u64;
+        let d64 = d as u64;
+        return ((n64 / d64) as u128, (n64 % d64) as u128);
+    }
+    let shift = d.leading_zeros().saturating_sub(n.leading_zeros());
+    let mut divisor = d << shift;
+    let mut rem = n;
+    let mut quot = 0u128;
+    let mut bit = 1u128 << shift;
+    while bit != 0 {
+        if rem >= divisor {
+            rem -= divisor;
+            quot |= bit;
+        }
+        divisor >>= 1;
+        bit >>= 1;
+    }
+    (quot, rem)
+}
+
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+extern "C" fn owned_udivti3(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> U128AbiPair {
+    let a = U128AbiPair { lo: a_lo, hi: a_hi }.into_u128();
+    let b = U128AbiPair { lo: b_lo, hi: b_hi }.into_u128();
+    let (q, _) = u128_divmod_no_builtin(a, b);
+    U128AbiPair::from_u128(q)
+}
+
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+unsafe extern "C" fn owned_udivmodti4(
+    a_lo: u64,
+    a_hi: u64,
+    b_lo: u64,
+    b_hi: u64,
+    rem_out: *mut U128AbiPair,
+) -> U128AbiPair {
+    let a = U128AbiPair { lo: a_lo, hi: a_hi }.into_u128();
+    let b = U128AbiPair { lo: b_lo, hi: b_hi }.into_u128();
+    let (q, r) = u128_divmod_no_builtin(a, b);
+    if !rem_out.is_null() {
+        unsafe { rem_out.write(U128AbiPair::from_u128(r)) };
+    }
+    U128AbiPair::from_u128(q)
+}
+
+/// IEEE-754 binary128 (`TFmode`) classification & comparison helpers matching
+/// GCC libgcc `soft-fp` return conventions (`__eqtf2`, `__getf2`, `__letf2`, `__unordtf2`).
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+#[inline]
+fn f128_bits_is_nan(bits: u128) -> bool {
+    const ABS_MASK: u128 = (1u128 << 127) - 1;
+    const INF_BITS: u128 = 0x7fffu128 << 112;
+    (bits & ABS_MASK) > INF_BITS
+}
+
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+#[inline]
+fn f128_bits_cmp(a: u128, b: u128) -> Option<core::cmp::Ordering> {
+    if f128_bits_is_nan(a) || f128_bits_is_nan(b) {
+        return None;
+    }
+    const ABS_MASK: u128 = (1u128 << 127) - 1;
+    let abs_a = a & ABS_MASK;
+    let abs_b = b & ABS_MASK;
+    if abs_a == 0 && abs_b == 0 {
+        return Some(core::cmp::Ordering::Equal);
+    }
+    let sign_a = (a >> 127) != 0;
+    let sign_b = (b >> 127) != 0;
+    match (sign_a, sign_b) {
+        (true, false) => Some(core::cmp::Ordering::Less),
+        (false, true) => Some(core::cmp::Ordering::Greater),
+        (false, false) => Some(abs_a.cmp(&abs_b)),
+        (true, true) => Some(abs_b.cmp(&abs_a)),
+    }
+}
+
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+#[inline]
+fn f128_bits_eqtf2(a: u128, b: u128) -> c_int {
+    match f128_bits_cmp(a, b) {
+        Some(core::cmp::Ordering::Equal) => 0,
+        _ => 1,
+    }
+}
+
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+#[inline]
+fn f128_bits_getf2(a: u128, b: u128) -> c_int {
+    match f128_bits_cmp(a, b) {
+        Some(core::cmp::Ordering::Greater) => 1,
+        Some(core::cmp::Ordering::Equal) => 0,
+        Some(core::cmp::Ordering::Less) | None => -1,
+    }
+}
+
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+#[inline]
+fn f128_bits_letf2(a: u128, b: u128) -> c_int {
+    match f128_bits_cmp(a, b) {
+        Some(core::cmp::Ordering::Less) => -1,
+        Some(core::cmp::Ordering::Equal) => 0,
+        Some(core::cmp::Ordering::Greater) | None => 1,
+    }
+}
+
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+#[inline]
+fn f128_bits_unordtf2(a: u128, b: u128) -> c_int {
+    if f128_bits_is_nan(a) || f128_bits_is_nan(b) {
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_eqtf2(
+    a: core::arch::x86_64::__m128i,
+    b: core::arch::x86_64::__m128i,
+) -> c_int {
+    f128_bits_eqtf2(
+        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(a) },
+        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(b) },
+    )
+}
+
+#[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_getf2(
+    a: core::arch::x86_64::__m128i,
+    b: core::arch::x86_64::__m128i,
+) -> c_int {
+    f128_bits_getf2(
+        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(a) },
+        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(b) },
+    )
+}
+
+#[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_letf2(
+    a: core::arch::x86_64::__m128i,
+    b: core::arch::x86_64::__m128i,
+) -> c_int {
+    f128_bits_letf2(
+        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(a) },
+        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(b) },
+    )
+}
+
+#[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_unordtf2(
+    a: core::arch::x86_64::__m128i,
+    b: core::arch::x86_64::__m128i,
+) -> c_int {
+    f128_bits_unordtf2(
+        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(a) },
+        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(b) },
+    )
+}
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_eqtf2(
+    a: core::arch::aarch64::uint8x16_t,
+    b: core::arch::aarch64::uint8x16_t,
+) -> c_int {
+    f128_bits_eqtf2(
+        unsafe { core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(a) },
+        unsafe { core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(b) },
+    )
+}
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_getf2(
+    a: core::arch::aarch64::uint8x16_t,
+    b: core::arch::aarch64::uint8x16_t,
+) -> c_int {
+    f128_bits_getf2(
+        unsafe { core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(a) },
+        unsafe { core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(b) },
+    )
+}
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_letf2(
+    a: core::arch::aarch64::uint8x16_t,
+    b: core::arch::aarch64::uint8x16_t,
+) -> c_int {
+    f128_bits_letf2(
+        unsafe { core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(a) },
+        unsafe { core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(b) },
+    )
+}
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_unordtf2(
+    a: core::arch::aarch64::uint8x16_t,
+    b: core::arch::aarch64::uint8x16_t,
+) -> c_int {
+    f128_bits_unordtf2(
+        unsafe { core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(a) },
+        unsafe { core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(b) },
+    )
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(debug_assertions),
+    not(test),
+    feature = "owned-unwind-stub"
+))]
+core::arch::global_asm!(
+    ".globl __fl_owned_udivti3",
+    ".type __fl_owned_udivti3, @function",
+    "__fl_owned_udivti3:",
+    "    jmp {udivti3}",
+    ".symver __fl_owned_udivti3, __udivti3@@GCC_3.0, remove",
+    ".globl __fl_owned_udivmodti4",
+    ".type __fl_owned_udivmodti4, @function",
+    "__fl_owned_udivmodti4:",
+    "    jmp {udivmodti4}",
+    ".symver __fl_owned_udivmodti4, __udivmodti4@@GCC_3.0, remove",
+    ".globl __fl_owned_eqtf2",
+    ".type __fl_owned_eqtf2, @function",
+    "__fl_owned_eqtf2:",
+    "    jmp {eqtf2}",
+    ".symver __fl_owned_eqtf2, __eqtf2@@GCC_4.3.0, remove",
+    ".globl __fl_owned_getf2",
+    ".type __fl_owned_getf2, @function",
+    "__fl_owned_getf2:",
+    "    jmp {getf2}",
+    ".symver __fl_owned_getf2, __getf2@@GCC_4.3.0, remove",
+    ".globl __fl_owned_letf2",
+    ".type __fl_owned_letf2, @function",
+    "__fl_owned_letf2:",
+    "    jmp {letf2}",
+    ".symver __fl_owned_letf2, __letf2@@GCC_4.3.0, remove",
+    ".globl __fl_owned_unordtf2",
+    ".type __fl_owned_unordtf2, @function",
+    "__fl_owned_unordtf2:",
+    "    jmp {unordtf2}",
+    ".symver __fl_owned_unordtf2, __unordtf2@@GCC_4.3.0, remove",
+    udivti3 = sym owned_udivti3,
+    udivmodti4 = sym owned_udivmodti4,
+    eqtf2 = sym owned_eqtf2,
+    getf2 = sym owned_getf2,
+    letf2 = sym owned_letf2,
+    unordtf2 = sym owned_unordtf2,
+);
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "aarch64",
+    not(debug_assertions),
+    not(test),
+    feature = "owned-unwind-stub"
+))]
+core::arch::global_asm!(
+    ".globl __fl_owned_udivti3",
+    ".type __fl_owned_udivti3, @function",
+    "__fl_owned_udivti3:",
+    "    b {udivti3}",
+    ".symver __fl_owned_udivti3, __udivti3@@GCC_3.0, remove",
+    ".globl __fl_owned_udivmodti4",
+    ".type __fl_owned_udivmodti4, @function",
+    "__fl_owned_udivmodti4:",
+    "    b {udivmodti4}",
+    ".symver __fl_owned_udivmodti4, __udivmodti4@@GCC_3.0, remove",
+    ".globl __fl_owned_eqtf2",
+    ".type __fl_owned_eqtf2, @function",
+    "__fl_owned_eqtf2:",
+    "    b {eqtf2}",
+    ".symver __fl_owned_eqtf2, __eqtf2@@GCC_4.3.0, remove",
+    ".globl __fl_owned_getf2",
+    ".type __fl_owned_getf2, @function",
+    "__fl_owned_getf2:",
+    "    b {getf2}",
+    ".symver __fl_owned_getf2, __getf2@@GCC_4.3.0, remove",
+    ".globl __fl_owned_letf2",
+    ".type __fl_owned_letf2, @function",
+    "__fl_owned_letf2:",
+    "    b {letf2}",
+    ".symver __fl_owned_letf2, __letf2@@GCC_4.3.0, remove",
+    ".globl __fl_owned_unordtf2",
+    ".type __fl_owned_unordtf2, @function",
+    "__fl_owned_unordtf2:",
+    "    b {unordtf2}",
+    ".symver __fl_owned_unordtf2, __unordtf2@@GCC_4.3.0, remove",
+    udivti3 = sym owned_udivti3,
+    udivmodti4 = sym owned_udivmodti4,
+    eqtf2 = sym owned_eqtf2,
+    getf2 = sym owned_getf2,
+    letf2 = sym owned_letf2,
+    unordtf2 = sym owned_unordtf2,
+);
+
 #[doc(hidden)]
 pub fn owned_frame_is_registered_for_tests(fde: *const c_void) -> bool {
     frame_registry()
@@ -4818,5 +5158,60 @@ mod tests {
         )
         .expect("FDE program with 0x2f executes");
         assert_eq!(row.register_rule(6), CfiRegisterRule::Offset(16));
+    }
+
+    #[test]
+    fn owned_libgcc_u128_and_f128_helpers_match_ieee754() {
+        let cases: &[(u128, u128)] = &[
+            (0, 1),
+            (1, 1),
+            (42, 7),
+            (u128::MAX, 1),
+            (u128::MAX, u128::MAX),
+            (u128::MAX, 10),
+            (1u128 << 100, (1u128 << 40) + 17),
+            (0xDEAD_BEEF_CAFE_BABE_1234_5678_9ABC_DEF0, 0x1_0000_0000_0000_0003),
+        ];
+        for &(n, d) in cases {
+            let (q, r) = u128_divmod_no_builtin(n, d);
+            assert_eq!(q, n / d);
+            assert_eq!(r, n % d);
+            let a = U128AbiPair::from_u128(n);
+            let b = U128AbiPair::from_u128(d);
+            let mut rem = U128AbiPair { lo: 0, hi: 0 };
+            let q2 = unsafe { owned_udivmodti4(a.lo, a.hi, b.lo, b.hi, &mut rem) };
+            assert_eq!(q2.into_u128(), n / d);
+            assert_eq!(rem.into_u128(), n % d);
+            assert_eq!(owned_udivti3(a.lo, a.hi, b.lo, b.hi).into_u128(), n / d);
+        }
+
+        // IEEE-754 binary128: +0.0, -0.0, +1.0 (0x3fff << 112), -1.0, +2.0 (0x4000 << 112), +Inf, -Inf, qNaN
+        let pzero = 0u128;
+        let nzero = 1u128 << 127;
+        let pone = 0x3fffu128 << 112;
+        let none = (1u128 << 127) | pone;
+        let ptwo = 0x4000u128 << 112;
+        let pinf = 0x7fffu128 << 112;
+        let ninf = (1u128 << 127) | pinf;
+        let qnan = (0x7fffu128 << 112) | (1u128 << 111);
+
+        assert_eq!(f128_bits_eqtf2(pzero, nzero), 0);
+        assert_eq!(f128_bits_letf2(pzero, nzero), 0);
+        assert_eq!(f128_bits_getf2(pzero, nzero), 0);
+        assert_eq!(f128_bits_unordtf2(pzero, nzero), 0);
+
+        assert!(f128_bits_letf2(none, pone) < 0);
+        assert!(f128_bits_getf2(pone, none) > 0);
+        assert!(f128_bits_letf2(pone, ptwo) < 0);
+        assert!(f128_bits_letf2(ninf, pinf) < 0);
+        assert!(f128_bits_getf2(pinf, ptwo) > 0);
+        assert_ne!(f128_bits_eqtf2(pone, ptwo), 0);
+
+        // NaN: unordered, never equal, never <=, never >=
+        assert_ne!(f128_bits_unordtf2(qnan, pone), 0);
+        assert_ne!(f128_bits_unordtf2(pone, qnan), 0);
+        assert_ne!(f128_bits_eqtf2(qnan, qnan), 0);
+        assert!(f128_bits_letf2(qnan, pone) > 0);
+        assert!(f128_bits_getf2(qnan, pone) < 0);
     }
 }

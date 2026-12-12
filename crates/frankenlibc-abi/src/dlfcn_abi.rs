@@ -362,6 +362,36 @@ fn resolve_exported_symbol(symbol: &[u8]) -> *mut c_void {
                 as unsafe extern "C" fn(*const c_char, *const c_char) -> c_int
                 as usize) as *mut c_void
         }
+        b"__frankenlibc_is_runtime_ready" => {
+            crate::startup_abi::__frankenlibc_is_runtime_ready as *const () as *mut c_void
+        }
+        b"__frankenlibc_runtime_phase" => {
+            crate::startup_abi::__frankenlibc_runtime_phase as *const () as *mut c_void
+        }
+        b"__frankenlibc_is_feedback_enabled" => {
+            crate::startup_abi::__frankenlibc_is_feedback_enabled as *const () as *mut c_void
+        }
+        b"__frankenlibc_decision_count" => {
+            crate::startup_abi::__frankenlibc_decision_count as *const () as *mut c_void
+        }
+        b"__frankenlibc_runtime_decision_snapshot" => {
+            crate::startup_abi::__frankenlibc_runtime_decision_snapshot as *const () as *mut c_void
+        }
+        b"__frankenlibc_runtime_route_counts" => {
+            crate::startup_abi::__frankenlibc_runtime_route_counts as *const () as *mut c_void
+        }
+        b"__frankenlibc_healing_double_free_count" => {
+            crate::startup_abi::__frankenlibc_healing_double_free_count as *const () as *mut c_void
+        }
+        b"__frankenlibc_healing_foreign_free_count" => {
+            crate::startup_abi::__frankenlibc_healing_foreign_free_count as *const () as *mut c_void
+        }
+        b"__frankenlibc_healing_action_count" => {
+            crate::startup_abi::__frankenlibc_healing_action_count as *const () as *mut c_void
+        }
+        b"__frankenlibc_is_runtime_math_enabled" => {
+            crate::startup_abi::__frankenlibc_is_runtime_math_enabled as *const () as *mut c_void
+        }
         _ => std::ptr::null_mut(),
     }
 }

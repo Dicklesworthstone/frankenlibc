@@ -1944,6 +1944,7 @@ impl PolicyTlsForkGuard {
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::needless_bool)]
 fn runtime_policy_owned_tls_access_active_slow() -> bool {
     if RUNTIME_POLICY_OWNED_TLS.is_accessed_by_current_thread() {
         return true;

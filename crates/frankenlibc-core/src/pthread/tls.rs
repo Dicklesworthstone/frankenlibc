@@ -1877,13 +1877,14 @@ pub fn pthread_getspecific(key: PthreadKey) -> u64 {
             tp_tid_cache::publish(tid, block);
             // SAFETY: `block` is this thread's live registered or fallback `[TlsEntry; TLS_KEY_SLOTS]`.
             let entry = unsafe { *block.add(id) };
-            return if entry.seq == expected_seq {
+            if entry.seq == expected_seq {
                 entry.value
             } else {
                 0
-            };
+            }
+        } else {
+            0
         }
-        return 0;
     }
     #[cfg(not(feature = "owned-tls-cache"))]
     read_tls_value(tid, id, expected_seq)
@@ -1940,13 +1941,14 @@ pub fn internal_tls_getspecific(key: InternalTlsKey) -> u64 {
             tp_tid_cache::publish(tid, block);
             // SAFETY: `block` is this thread's live registered or fallback `[TlsEntry; TLS_KEY_SLOTS]`.
             let entry = unsafe { *block.add(key_id) };
-            return if entry.seq == expected_seq {
+            if entry.seq == expected_seq {
                 entry.value
             } else {
                 0
-            };
+            }
+        } else {
+            0
         }
-        return 0;
     }
     #[cfg(not(feature = "owned-tls-cache"))]
     read_tls_value(tid, key_id, expected_seq)

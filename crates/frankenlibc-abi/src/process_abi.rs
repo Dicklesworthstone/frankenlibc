@@ -2239,16 +2239,19 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addchdir_np(
     fa.append(SpawnFileAction::Chdir { path: owned_path })
 }
 
-/// POSIX.1-2024 `posix_spawn_file_actions_addchdir` — delegates to
-/// `posix_spawn_file_actions_addchdir_np` and resolves Rust `std`'s weak
-/// undefined probe without leaving `WEAK UND` in standalone `libc.so`.
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn posix_spawn_file_actions_addchdir(
-    file_actions: *mut c_void,
-    path: *const c_char,
-) -> c_int {
-    unsafe { posix_spawn_file_actions_addchdir_np(file_actions, path) }
-}
+// Hidden POSIX.1-2024 link-time alias for `posix_spawn_file_actions_addchdir`.
+//
+// Rust `std::process::Command` emits a `WEAK UND posix_spawn_file_actions_addchdir`
+// probe even though glibc 2.42 only exports `posix_spawn_file_actions_addchdir_np`.
+// Resolving it as a hidden internal alias eliminates the stray `WEAK UND` dynamic
+// symbol in standalone `libfrankenlibc_replace.so` without altering the public
+// glibc-matched export surface in `libc.map` / `support_matrix.json`.
+#[cfg(not(debug_assertions))]
+core::arch::global_asm!(
+    ".globl posix_spawn_file_actions_addchdir",
+    ".hidden posix_spawn_file_actions_addchdir",
+    ".set posix_spawn_file_actions_addchdir, posix_spawn_file_actions_addchdir_np",
+);
 
 // ---------------------------------------------------------------------------
 // posix_spawn_file_actions_addfchdir_np — Implemented (glibc 2.29+)
@@ -2273,16 +2276,6 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addfchdir_np(
         return libc::EINVAL;
     };
     fa.append(SpawnFileAction::Fchdir(fd))
-}
-
-/// POSIX.1-2024 `posix_spawn_file_actions_addfchdir` — delegates to
-/// `posix_spawn_file_actions_addfchdir_np`.
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn posix_spawn_file_actions_addfchdir(
-    file_actions: *mut c_void,
-    fd: c_int,
-) -> c_int {
-    unsafe { posix_spawn_file_actions_addfchdir_np(file_actions, fd) }
 }
 
 pub unsafe fn posix_spawn_file_actions_addclosefrom_np_impl(

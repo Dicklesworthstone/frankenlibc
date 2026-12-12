@@ -853,7 +853,7 @@ fn compute_startup_tcb_offset(tp: usize) -> Option<usize> {
                 max_neg = max_neg.max(tp - block);
             }
             if !obj.phdr.is_null() && obj.phnum > 0 {
-                let phdrs = unsafe { std::slice::from_raw_parts(obj.phdr, obj.phnum as usize) };
+                let phdrs = unsafe { std::slice::from_raw_parts(obj.phdr, obj.phnum) };
                 for ph in phdrs {
                     if ph.p_type == libc::PT_TLS {
                         let a = (ph.p_align as usize).max(1);

@@ -178,7 +178,7 @@ pub(crate) fn fast_tid_or_raw() -> i32 {
 pub(crate) fn current_thread_id_u64() -> u64 {
     #[cfg(feature = "owned-tls-cache")]
     {
-        return fast_tid_or_raw().max(0) as u64;
+        fast_tid_or_raw().max(0) as u64
     }
     #[cfg(not(feature = "owned-tls-cache"))]
     {

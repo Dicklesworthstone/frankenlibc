@@ -9566,7 +9566,7 @@ pub(crate) fn known_remaining_for_slot(slot: StringMembraneSlot, addr: usize) ->
             }
             return known_remaining_uncached_in_guarded_string(addr, pipeline);
         }
-        return known_remaining(addr);
+        known_remaining(addr)
     }
     #[cfg(not(all(feature = "owned-tls-cache", not(test))))]
     {
@@ -9611,7 +9611,7 @@ pub(crate) fn known_remaining_write_for_slot(
             }
             return known_remaining_uncached_in_guarded_string(addr, pipeline);
         }
-        return known_remaining(addr);
+        known_remaining(addr)
     }
     #[cfg(not(all(feature = "owned-tls-cache", not(test))))]
     {

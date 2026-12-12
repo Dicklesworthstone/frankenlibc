@@ -4685,25 +4685,82 @@ GLIBC_2.2.5 {
         *;
 };
 
+GLIBC_2.2.6 {
+} GLIBC_2.2.5;
+
 GLIBC_2.3 {
     global:
         __tls_get_addr;
-} GLIBC_2.2.5;
+} GLIBC_2.2.6;
 
 GLIBC_2.3.2 {
     global:
         __p_rcode;
 } GLIBC_2.3;
 
+GLIBC_2.3.3 {
+} GLIBC_2.3.2;
+
+GLIBC_2.3.4 {
+} GLIBC_2.3.3;
+
+GLIBC_2.4 {
+} GLIBC_2.3.4;
+
+GLIBC_2.5 {
+} GLIBC_2.4;
+
+GLIBC_2.6 {
+} GLIBC_2.5;
+
+GLIBC_2.7 {
+} GLIBC_2.6;
+
+GLIBC_2.8 {
+} GLIBC_2.7;
+
 GLIBC_2.9 {
     global:
         ns_parse_ttl;
-} GLIBC_2.3.2;
+} GLIBC_2.8;
+
+GLIBC_2.10 {
+} GLIBC_2.9;
 
 GLIBC_2.11 {
     global:
         __longjmp_chk;
-} GLIBC_2.9;
+} GLIBC_2.10;
+
+GLIBC_2.12 {
+} GLIBC_2.11;
+
+GLIBC_2.13 {
+} GLIBC_2.12;
+
+GLIBC_2.14 {
+} GLIBC_2.13;
+
+GLIBC_2.15 {
+} GLIBC_2.14;
+
+GLIBC_2.16 {
+} GLIBC_2.15;
+
+GLIBC_2.17 {
+} GLIBC_2.16;
+
+GLIBC_2.18 {
+} GLIBC_2.17;
+
+GLIBC_2.22 {
+} GLIBC_2.18;
+
+GLIBC_2.23 {
+} GLIBC_2.22;
+
+GLIBC_2.24 {
+} GLIBC_2.23;
 
 /* Explicit .symver directives in fromfp_abi.rs own the x86_64 C23 dual nodes
    (legacy @GLIBC_2.25/@GLIBC_2.26/@GLIBC_2.27 integer-return + default
@@ -4726,7 +4783,7 @@ GLIBC_2.25 {
         ufromfpx;
         ufromfpxf;
         ufromfpxl;
-} GLIBC_2.11;
+} GLIBC_2.24;
 GLIBC_2.26 {
     global:
         __finitef128;
@@ -4763,14 +4820,49 @@ GLIBC_2.27 {
         ufromfpxf64;
         ufromfpxf64x;
 } GLIBC_2.26;
+GLIBC_2.28 {
+} GLIBC_2.27;
+GLIBC_2.29 {
+} GLIBC_2.28;
+GLIBC_2.30 {
+} GLIBC_2.29;
+GLIBC_2.31 {
+} GLIBC_2.30;
+GLIBC_2.32 {
+} GLIBC_2.31;
 GLIBC_2.33 {
     global:
         __x86_get_cpuid_feature_leaf;
-} GLIBC_2.27;
+} GLIBC_2.32;
 GLIBC_2.34 {
 } GLIBC_2.33;
-GLIBC_2.43 {
+GLIBC_2.35 {
 } GLIBC_2.34;
+GLIBC_2.36 {
+} GLIBC_2.35;
+GLIBC_2.37 {
+} GLIBC_2.36;
+GLIBC_2.38 {
+} GLIBC_2.37;
+GLIBC_2.39 {
+} GLIBC_2.38;
+GLIBC_2.40 {
+} GLIBC_2.39;
+GLIBC_2.41 {
+} GLIBC_2.40;
+GLIBC_2.42 {
+} GLIBC_2.41;
+GLIBC_2.43 {
+} GLIBC_2.42;
+
+GLIBC_ABI_DT_RELR {
+};
+
+GLIBC_ABI_DT_X86_64_PLT {
+};
+
+GLIBC_ABI_GNU2_TLS {
+};
 
 GLIBC_PRIVATE {
     global:
@@ -4818,6 +4910,8 @@ GCC_3.0 {
         __register_frame_info;
         __deregister_frame;
         __deregister_frame_info;
+        __udivti3;
+        __udivmodti4;
 };
 
 GCC_3.3 {
@@ -4827,7 +4921,48 @@ GCC_3.3 {
         _Unwind_Resume_or_Rethrow;
 } GCC_3.0;
 
+GCC_3.3.1 {
+} GCC_3.3;
+
+GCC_3.4 {
+} GCC_3.3.1;
+
+GCC_3.4.2 {
+} GCC_3.4;
+
+GCC_3.4.4 {
+} GCC_3.4.2;
+
+GCC_4.0.0 {
+} GCC_3.4.4;
+
 GCC_4.2.0 {
     global:
         _Unwind_GetIPInfo;
-} GCC_3.3;
+} GCC_4.0.0;
+
+GCC_4.3.0 {
+    global:
+        __eqtf2;
+        __getf2;
+        __letf2;
+        __unordtf2;
+} GCC_4.2.0;
+
+GCC_4.7.0 {
+} GCC_4.3.0;
+
+GCC_4.8.0 {
+} GCC_4.7.0;
+
+GCC_7.0.0 {
+} GCC_4.8.0;
+
+GCC_12.0.0 {
+} GCC_7.0.0;
+
+GCC_13.0.0 {
+} GCC_12.0.0;
+
+GCC_14.0.0 {
+} GCC_13.0.0;

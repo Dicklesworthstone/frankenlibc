@@ -1055,7 +1055,30 @@ impl LoadedObj {
             (!self.needed_name.is_null()
                 && core::slice::from_raw_parts(self.needed_name, self.name_len) == name)
                 || self.dynamic_string(self.soname_off) == Some(name)
+                || (self.dynamic_string(self.soname_off) == Some(b"ld-frankenlibc.so")
+                    && is_platform_interpreter_alias(name))
         }
+    }
+}
+
+fn is_platform_interpreter_alias(name: &[u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        matches!(
+            name,
+            b"ld-linux-x86-64.so.2"
+                | b"/lib64/ld-linux-x86-64.so.2"
+                | b"/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+        )
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        matches!(
+            name,
+            b"ld-linux-aarch64.so.1"
+                | b"/lib/ld-linux-aarch64.so.1"
+                | b"/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+        )
     }
 }
 
@@ -1912,6 +1935,7 @@ unsafe fn load_startup_object(
         && !name.is_empty()
         && (name == search.interpreter_path
             || name == basename
+            || is_platform_interpreter_alias(name)
             || (!name.contains(&b'/') && interpreter.matches_name(name)));
     if let Some(index) = (1..*count).find(|&index| {
         (needs_interpreter && objs[index].base == interpreter.base)

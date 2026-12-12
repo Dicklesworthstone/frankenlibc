@@ -780,13 +780,12 @@ mod libmvec_avx {
                 return None;
             }
             rest
-        } else if let Some(rest) = name.strip_prefix("_ZGVdN") {
+        } else {
+            let rest = name.strip_prefix("_ZGVdN")?;
             if !std::arch::is_x86_feature_detected!("avx2") {
                 return None;
             }
             rest
-        } else {
-            return None;
         };
 
         let (node, func): (&str, *const ()) = match suffix {

@@ -411,7 +411,9 @@ const FIRST_NATIVE_ID: usize = frankenlibc_core::pthread::thread::MAX_STATIC_TLS
 )))]
 const FIRST_NATIVE_ID: usize = 1;
 static NEXT_ID: AtomicUsize = AtomicUsize::new(FIRST_NATIVE_ID);
+#[cfg(feature = "standalone")]
 static NEXT_NAMESPACE_ID: AtomicUsize = AtomicUsize::new(1);
+#[cfg(feature = "standalone")]
 const MAX_NATIVE_NAMESPACES: libc::c_long = 16;
 
 #[cfg(feature = "standalone")]
@@ -1709,6 +1711,7 @@ pub(super) enum NativeReopen {
 /// Reopen an already-owned SONAME without filesystem I/O. The same operation
 /// lock, reference accounting and promotion rules apply as for pathname opens.
 /// Keep rejection distinct from absence, including during IFUNC/process exit.
+#[allow(dead_code)]
 pub(super) fn reopen_native_soname(name: &[u8], flags: c_int) -> NativeReopen {
     reopen_native_soname_in_namespace(name, flags, 0)
 }

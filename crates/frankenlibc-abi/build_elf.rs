@@ -36,7 +36,8 @@ fn main() {
 /* Explicit .symver directives in owned_unwind_abi.rs own these assignments. */\n\
 GCC_3.0 {{}};\n\
 GCC_3.3 {{}} GCC_3.0;\n\
-GCC_4.2.0 {{}} GCC_3.3;\n"
+GCC_4.2.0 {{}} GCC_3.3;\n\
+GCC_4.3.0 {{}} GCC_4.2.0;\n"
                     );
                     let combined_path = format!("{out_dir}/owned_unwind_fromfp.map");
                     std::fs::write(&combined_path, owned_map)
@@ -65,7 +66,8 @@ GCC_4.2.0 {{}} GCC_3.3;\n"
 /* Explicit .symver directives in owned_unwind_abi.rs own these assignments. */\n\
 GCC_3.0 {};\n\
 GCC_3.3 {} GCC_3.0;\n\
-GCC_4.2.0 {} GCC_3.3;\n";
+GCC_4.2.0 {} GCC_3.3;\n\
+GCC_4.3.0 {} GCC_4.2.0;\n";
                 let map_path = format!("{out_dir}/owned_unwind_aarch64.map");
                 std::fs::write(&map_path, owned_map).expect("write owned_unwind_aarch64.map");
                 println!("cargo:rustc-cdylib-link-arg=-Wl,--version-script={map_path}");
