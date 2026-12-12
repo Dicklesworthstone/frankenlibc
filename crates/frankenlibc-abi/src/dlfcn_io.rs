@@ -96,7 +96,11 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "GLIBC_2.28"
     } else if matches!(
         name,
-        "posix_spawn_file_actions_addchdir_np" | "posix_spawn_file_actions_addfchdir_np" | "getcpu"
+        "posix_spawn_file_actions_addchdir_np"
+            | "posix_spawn_file_actions_addfchdir_np"
+            | "posix_spawn_file_actions_addchdir"
+            | "posix_spawn_file_actions_addfchdir"
+            | "getcpu"
     ) {
         "GLIBC_2.29"
     } else if matches!(name, "gettid" | "getdents64" | "twalk_r") {
@@ -295,10 +299,10 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
         "posix_spawn_file_actions_addopen" => {
             process::posix_spawn_file_actions_addopen as *const ()
         }
-        "posix_spawn_file_actions_addchdir_np" => {
+        "posix_spawn_file_actions_addchdir_np" | "posix_spawn_file_actions_addchdir" => {
             process::posix_spawn_file_actions_addchdir_np as *const ()
         }
-        "posix_spawn_file_actions_addfchdir_np" => {
+        "posix_spawn_file_actions_addfchdir_np" | "posix_spawn_file_actions_addfchdir" => {
             process::posix_spawn_file_actions_addfchdir_np as *const ()
         }
         "posix_spawn_file_actions_addclosefrom_np" => {

@@ -2239,6 +2239,17 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addchdir_np(
     fa.append(SpawnFileAction::Chdir { path: owned_path })
 }
 
+/// POSIX.1-2024 `posix_spawn_file_actions_addchdir` — delegates to
+/// `posix_spawn_file_actions_addchdir_np` and resolves Rust `std`'s weak
+/// undefined probe without leaving `WEAK UND` in standalone `libc.so`.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn posix_spawn_file_actions_addchdir(
+    file_actions: *mut c_void,
+    path: *const c_char,
+) -> c_int {
+    unsafe { posix_spawn_file_actions_addchdir_np(file_actions, path) }
+}
+
 // ---------------------------------------------------------------------------
 // posix_spawn_file_actions_addfchdir_np — Implemented (glibc 2.29+)
 // ---------------------------------------------------------------------------
@@ -2262,6 +2273,16 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addfchdir_np(
         return libc::EINVAL;
     };
     fa.append(SpawnFileAction::Fchdir(fd))
+}
+
+/// POSIX.1-2024 `posix_spawn_file_actions_addfchdir` — delegates to
+/// `posix_spawn_file_actions_addfchdir_np`.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn posix_spawn_file_actions_addfchdir(
+    file_actions: *mut c_void,
+    fd: c_int,
+) -> c_int {
+    unsafe { posix_spawn_file_actions_addfchdir_np(file_actions, fd) }
 }
 
 pub unsafe fn posix_spawn_file_actions_addclosefrom_np_impl(
