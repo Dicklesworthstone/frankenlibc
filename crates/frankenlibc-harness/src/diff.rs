@@ -8,6 +8,10 @@ pub fn render_ftui_raw_diff(expected: &str, actual: &str) -> String {
 }
 
 /// Render a text diff between expected and actual output.
+///
+/// When the `frankentui-ui` feature is enabled, line deltas are computed by
+/// `ftui_harness::diff_text` and formatted with explicit `@@ line N @@` hunk
+/// headers while omitting unchanged lines.
 #[must_use]
 pub fn render_diff(expected: &str, actual: &str) -> String {
     if expected == actual {
@@ -15,9 +19,6 @@ pub fn render_diff(expected: &str, actual: &str) -> String {
         debug_assert!(ftui_harness::diff_text(expected, actual).is_empty());
         return String::from("[identical]");
     }
-
-    #[cfg(feature = "frankentui-ui")]
-    let _ftui_raw = ftui_harness::diff_text(expected, actual);
 
     let mut out = String::new();
     out.push_str("--- expected\n");
@@ -27,23 +28,62 @@ pub fn render_diff(expected: &str, actual: &str) -> String {
     let act_lines: Vec<&str> = actual.lines().collect();
     let max_lines = exp_lines.len().max(act_lines.len());
 
-    for i in 0..max_lines {
-        let e = exp_lines.get(i).copied().unwrap_or("");
-        let a = act_lines.get(i).copied().unwrap_or("");
-        let e_missing = i >= exp_lines.len();
-        let a_missing = i >= act_lines.len();
-
-        if e != a || e_missing || a_missing {
-            out.push_str(&format!("@@ line {} @@\n", i + 1));
-            if a_missing {
-                out.push_str(&format!("-{e}\n"));
-                out.push_str("+[missing]\n");
-            } else if e_missing {
+    #[cfg(feature = "frankentui-ui")]
+    {
+        let ftui_raw = ftui_harness::diff_text(expected, actual);
+        let raw_lines: Vec<&str> = ftui_raw.lines().collect();
+        let mut idx = 0usize;
+        let mut line_no = 1usize;
+        while idx < raw_lines.len() {
+            let line = raw_lines[idx];
+            if line.starts_with(' ') {
+                line_no += 1;
+                idx += 1;
+            } else if let Some(exp_body) = line.strip_prefix('-') {
+                out.push_str(&format!("@@ line {line_no} @@\n"));
+                out.push_str(&format!("-{exp_body}\n"));
+                if idx + 1 < raw_lines.len()
+                    && let Some(act_body) = raw_lines[idx + 1].strip_prefix('+')
+                {
+                    out.push_str(&format!("+{act_body}\n"));
+                    idx += 2;
+                } else {
+                    out.push_str("+[missing]\n");
+                    idx += 1;
+                }
+                line_no += 1;
+            } else if let Some(act_body) = line.strip_prefix('+') {
+                out.push_str(&format!("@@ line {line_no} @@\n"));
                 out.push_str("-[missing]\n");
-                out.push_str(&format!("+{a}\n"));
+                out.push_str(&format!("+{act_body}\n"));
+                line_no += 1;
+                idx += 1;
             } else {
-                out.push_str(&format!("-{e}\n"));
-                out.push_str(&format!("+{a}\n"));
+                idx += 1;
+            }
+        }
+    }
+
+    #[cfg(not(feature = "frankentui-ui"))]
+    {
+        for i in 0..max_lines {
+            let e = exp_lines.get(i).copied().unwrap_or("");
+            let a = act_lines.get(i).copied().unwrap_or("");
+            let e_missing = i >= exp_lines.len();
+            let a_missing = i >= act_lines.len();
+
+            if e != a || e_missing || a_missing {
+                out.push_str(&format!("@@ line {} @@\n", i + 1));
+                if a_missing {
+                    out.push_str(&format!("-{e}\n"));
+                    out.push_str("+[missing]\n");
+                } else if e_missing {
+                    out.push_str("-[missing]\n");
+                    out.push_str(&format!("+{a}\n"));
+                } else {
+                    out.push_str(&format!("-{e}\n"));
+                    out.push_str(&format!("+{a}\n"));
+                }
             }
         }
     }

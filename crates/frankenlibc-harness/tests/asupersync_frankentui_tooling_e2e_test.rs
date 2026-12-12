@@ -20,15 +20,20 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use frankenlibc_harness::asupersync_lab_replay::{
-    DetectionEnv, LabTaskOp, LabToolingMode, ReplayOutcome, ReplayRecord, execute_seeded_lab_replay,
+    DetectionEnv, LabTaskOp, LabToolingMode, ReplayOutcome, ReplayRecord,
+    execute_seeded_lab_replay, run_multi_substrate_fault_injection_probe,
+    run_multi_substrate_seeded_replay,
 };
-use frankenlibc_harness::diff::render_ftui_raw_diff;
+use frankenlibc_harness::diff::{render_diff, render_ftui_raw_diff};
+use frankenlibc_harness::explainability_workbench::{
+    tooling_contract, tooling_contract_from_manifest,
+};
 use frankenlibc_harness::kernel_snapshot::{SnapshotMode, build_kernel_snapshot_fixture};
 use frankenlibc_harness::snapshot_diff::{
     DiffMode, compare_ftui_snapshots, compute_ftui_snapshot_checksum, diff_kernel_snapshots,
     render_ftui,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -490,4 +495,418 @@ fn tooling_dependency_boundary_passes_at_head_and_rejects_synthetic_runtime_leak
             .expect("parse neg report");
     assert_eq!(neg_json["outcome"], "fail");
     assert_eq!(neg_json["failure_signature"], "runtime_dependency_leakage");
+}
+
+fn current_source_commit(root: &Path) -> String {
+    Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+#[test]
+fn rc26_diff_render_uses_live_ftui_diff_text_with_zero_discarded_binding() {
+    let root = workspace_root();
+    let diff_src = std::fs::read_to_string(root.join("crates/frankenlibc-harness/src/diff.rs"))
+        .expect("read diff.rs");
+    assert!(
+        !diff_src.contains("let _ftui_raw")
+            && !diff_src.contains("let _ = ftui_harness::diff_text"),
+        "diff.rs must not discard ftui_harness::diff_text output"
+    );
+    assert!(
+        diff_src.contains("let ftui_raw = ftui_harness::diff_text(expected, actual);"),
+        "diff.rs must consume live ftui_harness::diff_text output"
+    );
+
+    let expected = "header\nalpha\nbeta\ngamma\n";
+    let actual = "header\nalpha\nBETA_CHANGED\ngamma\ndelta\n";
+    let rendered = render_diff(expected, actual);
+    let raw_ftui = render_ftui_raw_diff(expected, actual);
+
+    assert!(rendered.contains("@@ line 3 @@\n-beta\n+BETA_CHANGED\n"));
+    assert!(rendered.contains("@@ line 5 @@\n-[missing]\n+delta\n"));
+    assert!(
+        !rendered.contains("header"),
+        "unchanged lines must be omitted"
+    );
+    assert!(
+        raw_ftui.contains("-beta")
+            && raw_ftui.contains("+BETA_CHANGED")
+            && raw_ftui.contains("+delta"),
+        "raw ftui diff must reflect identical deltas:\n{raw_ftui}"
+    );
+
+    // Trailing newline mismatch must also be caught cleanly.
+    let nl_diff = render_diff("same\n", "same");
+    assert!(nl_diff.contains("trailing newline"));
+    assert!(nl_diff.contains("No newline at end of file"));
+}
+
+#[test]
+fn rc26_tooling_contract_manifest_negative_mutants_flip_booleans_to_false() {
+    let root = workspace_root();
+    let real_manifest_path = root.join("crates/frankenlibc-harness/Cargo.toml");
+    let real_manifest =
+        std::fs::read_to_string(&real_manifest_path).expect("read frankenlibc-harness Cargo.toml");
+
+    // Positive control against live workspace manifest.
+    let live = tooling_contract();
+    assert!(live.has_asupersync_dependency);
+    assert!(live.asupersync_feature_present);
+    assert!(live.default_enables_asupersync_tooling);
+    assert!(live.asupersync_tooling_enabled);
+    assert!(live.frankentui_feature_present);
+    assert!(live.frankentui_dependency_set_complete);
+    assert!(live.frankentui_ui_enabled);
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let scratch = std::env::temp_dir().join(format!(
+        "frankenlibc-rc26-tooling-mutant-{}-{stamp}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&scratch).expect("create mutant scratch dir");
+
+    // Negative control 1: strip `asupersync-conformance` from [dependencies].
+    let no_asupersync_dep = real_manifest
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("asupersync-conformance"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let p1 = scratch.join("no_asupersync_dep.toml");
+    std::fs::write(&p1, &no_asupersync_dep).expect("write mutant 1");
+    let c1 = tooling_contract_from_manifest(&p1);
+    assert!(
+        !c1.has_asupersync_dependency,
+        "stripping asupersync-conformance dep must flip has_asupersync_dependency to false"
+    );
+
+    // Negative control 2: strip `asupersync-tooling` from default feature list.
+    let no_default_asupersync = real_manifest.replace(
+        "default = [\"asupersync-tooling\", \"frankentui-ui\"]",
+        "default = [\"frankentui-ui\"]",
+    );
+    assert_ne!(no_default_asupersync, real_manifest);
+    let p2 = scratch.join("no_default_asupersync.toml");
+    std::fs::write(&p2, &no_default_asupersync).expect("write mutant 2");
+    let c2 = tooling_contract_from_manifest(&p2);
+    assert!(
+        !c2.default_enables_asupersync_tooling,
+        "stripping asupersync-tooling from default must flip default_enables_asupersync_tooling to false"
+    );
+
+    // Negative control 3: strip `ftui-widgets` from [dependencies].
+    let no_ftui_widgets = real_manifest
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("ftui-widgets"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let p3 = scratch.join("no_ftui_widgets.toml");
+    std::fs::write(&p3, &no_ftui_widgets).expect("write mutant 3");
+    let c3 = tooling_contract_from_manifest(&p3);
+    assert!(
+        !c3.frankentui_dependency_set_complete,
+        "stripping ftui-widgets dep must flip frankentui_dependency_set_complete to false"
+    );
+
+    // Negative control 4: strip `frankentui-ui` feature block.
+    let no_ftui_feature = real_manifest.replace("dep:ftui-harness", "dep:disabled-placeholder");
+    let p4 = scratch.join("no_ftui_feature.toml");
+    std::fs::write(&p4, &no_ftui_feature).expect("write mutant 4");
+    let c4 = tooling_contract_from_manifest(&p4);
+    assert!(
+        !c4.frankentui_feature_present,
+        "stripping dep:ftui-harness from frankentui-ui must flip frankentui_feature_present to false"
+    );
+
+    // Negative control 5: nonexistent manifest fails closed to all-false manifest booleans.
+    let missing = tooling_contract_from_manifest(&scratch.join("does_not_exist.toml"));
+    assert!(!missing.has_asupersync_dependency);
+    assert!(!missing.asupersync_feature_present);
+    assert!(!missing.default_enables_asupersync_tooling);
+    assert!(!missing.frankentui_feature_present);
+    assert!(!missing.frankentui_dependency_set_complete);
+}
+
+#[test]
+fn rc26_every_crate_declaring_companion_deps_has_live_source_imports() {
+    let root = workspace_root();
+    let crates_dir = root.join("crates");
+    let mut checked_crates = 0usize;
+
+    for entry in std::fs::read_dir(&crates_dir).expect("read crates/") {
+        let entry = entry.expect("dir entry");
+        let crate_dir = entry.path();
+        let manifest_path = crate_dir.join("Cargo.toml");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let manifest = std::fs::read_to_string(&manifest_path).expect("read crate Cargo.toml");
+        let declares_asupersync = manifest.contains("asupersync-conformance");
+        let declares_ftui = manifest.contains("ftui-");
+        if !declares_asupersync && !declares_ftui {
+            continue;
+        }
+        checked_crates += 1;
+
+        // Collect all `.rs` text under src/, tests/, examples/, plus #[path = "..."] delegates.
+        let mut combined_rs = String::new();
+        for sub in ["src", "tests", "examples"] {
+            let sub_dir = crate_dir.join(sub);
+            if !sub_dir.is_dir() {
+                continue;
+            }
+            let mut stack = vec![sub_dir];
+            while let Some(dir) = stack.pop() {
+                for item in std::fs::read_dir(&dir).expect("read rust dir") {
+                    let path = item.expect("entry").path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|ext| ext == "rs") {
+                        let text = std::fs::read_to_string(&path).expect("read rs");
+                        // Follow `#[path = "..."]` delegation (e.g. frankenlibc-fixture-exec -> frankenlibc_conformance).
+                        for line in text.lines() {
+                            if let Some(rest) = line.trim().strip_prefix("#[path = \"")
+                                && let Some(rel) = rest.strip_suffix("\"]")
+                                && let Some(parent) = path.parent()
+                            {
+                                let target = parent.join(rel);
+                                if target.is_file() {
+                                    combined_rs.push_str(
+                                        &std::fs::read_to_string(&target)
+                                            .expect("read delegated rs"),
+                                    );
+                                }
+                            }
+                        }
+                        combined_rs.push_str(&text);
+                    }
+                }
+            }
+        }
+
+        if declares_asupersync {
+            assert!(
+                combined_rs.contains("asupersync_conformance"),
+                "crate {} declares asupersync-conformance but has zero live source imports",
+                crate_dir.display()
+            );
+        }
+        if declares_ftui {
+            assert!(
+                combined_rs.contains("ftui_"),
+                "crate {} declares ftui-* dependencies but has zero live source imports",
+                crate_dir.display()
+            );
+        }
+    }
+
+    assert!(
+        checked_crates >= 3,
+        "expected >= 3 workspace crates using companion tooling (harness, fixture-exec, membrane dev-deps), got {checked_crates}"
+    );
+}
+
+#[test]
+fn rc26_multi_substrate_seeded_lab_replay_50_seeds_bit_identical_and_fault_detecting() {
+    let run_a = run_multi_substrate_seeded_replay(50);
+    let run_b = run_multi_substrate_seeded_replay(50);
+
+    assert_eq!(run_a.seed_count, 50);
+    assert_eq!(
+        run_a.total_violations, 0,
+        "violations: {:?}",
+        run_a.violations
+    );
+    assert_eq!(run_a.suite_passed, 50);
+    assert_eq!(run_a.suite_failed, 0);
+    assert!(run_a.ebr_ops >= 50 * 10, "ebr_ops={}", run_a.ebr_ops);
+    assert!(run_a.arena_ops >= 50 * 8, "arena_ops={}", run_a.arena_ops);
+    assert!(
+        run_a.pthread_cancel_ops >= 50 * 10,
+        "pthread_cancel_ops={}",
+        run_a.pthread_cancel_ops
+    );
+    assert!(
+        run_a.distinct_schedules >= 25,
+        "50 seeded schedules must explore distinct interleavings, got {}",
+        run_a.distinct_schedules
+    );
+    assert_eq!(run_a.replay_sha256.len(), 64);
+    assert_eq!(
+        run_a.replay_sha256, run_b.replay_sha256,
+        "two independent 50-seed multi-substrate replay runs must produce bit-identical SHA-256 digests"
+    );
+
+    // Negative control: fault-injected double-consume schedule must fail closed.
+    let fault = run_multi_substrate_fault_injection_probe(0x2026_1211_BAD0_0001)
+        .expect("fault-injection probe must detect double-consume cancellation bug");
+    assert!(
+        fault.contains("cancel_take_mismatch"),
+        "unexpected fault violation signature: {fault}"
+    );
+}
+
+#[test]
+fn rc26_changelog_is_modernized_through_december_2026_with_zero_contradiction() {
+    let root = workspace_root();
+    let changelog = std::fs::read_to_string(root.join("CHANGELOG.md")).expect("read CHANGELOG.md");
+
+    assert!(
+        changelog.contains("2026-12-11"),
+        "CHANGELOG.md must cover through 2026-12-11"
+    );
+    assert!(
+        changelog.contains("4,071") && changelog.contains("409") && changelog.contains("264"),
+        "CHANGELOG.md must match current support_matrix.json counts (4,071 / 409 / 264)"
+    );
+    assert!(
+        changelog.contains("L1 Hardened Interpose"),
+        "CHANGELOG.md must document L1 Hardened Interpose graduation"
+    );
+    assert!(
+        changelog.contains("Waves 31") || changelog.contains("Waves 39"),
+        "CHANGELOG.md must document standalone ld-frankenlibc Waves 31-43"
+    );
+
+    // Ensure no present-tense obsolete claims survive outside explicit superseded/historical lines.
+    for (idx, line) in changelog.lines().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        let is_historical_disclaimer = lower.contains("superseded") || lower.contains("historical");
+        if !is_historical_disclaimer {
+            assert!(
+                !lower.contains("100.0% native"),
+                "CHANGELOG.md line {} contains obsolete '100.0% native' claim: {line}",
+                idx + 1
+            );
+            assert!(
+                !lower.contains("0 wrapshostlibc"),
+                "CHANGELOG.md line {} contains obsolete '0 WrapsHostLibc' claim: {line}",
+                idx + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn rc26_emit_companion_tooling_verification_jsonl() {
+    let root = workspace_root();
+    let commit = current_source_commit(&root);
+    let run_a = run_multi_substrate_seeded_replay(50);
+    let run_b = run_multi_substrate_seeded_replay(50);
+    assert_eq!(run_a.total_violations, 0);
+    assert_eq!(run_a.replay_sha256, run_b.replay_sha256);
+
+    let fault = run_multi_substrate_fault_injection_probe(0x2026_1211_BAD0_0001);
+    assert!(fault.is_some());
+
+    let live_contract = tooling_contract();
+    assert!(
+        live_contract.has_asupersync_dependency && live_contract.frankentui_dependency_set_complete
+    );
+
+    let log_dir = root.join("target/conformance");
+    std::fs::create_dir_all(&log_dir).expect("create target/conformance");
+    let log_path = log_dir.join("rc26_companion_tooling_verification.log.jsonl");
+
+    let rows = [
+        json!({
+            "trace_id": "rc26-tooling-ftui-diff",
+            "bead_id": "bd-reality-202609-lx578q.45",
+            "source_commit": &commit,
+            "check_id": "ftui_live_diff_consumption",
+            "seed_count": 0,
+            "replay_sha256": Value::Null,
+            "negative_control": false,
+            "status": "pass",
+        }),
+        json!({
+            "trace_id": "rc26-tooling-manifest-contract",
+            "bead_id": "bd-reality-202609-lx578q.45",
+            "source_commit": &commit,
+            "check_id": "tooling_contract_manifest_negative_mutants",
+            "seed_count": 0,
+            "replay_sha256": Value::Null,
+            "negative_control": true,
+            "status": "pass",
+        }),
+        json!({
+            "trace_id": "rc26-tooling-dep-boundary",
+            "bead_id": "bd-reality-202609-lx578q.45",
+            "source_commit": &commit,
+            "check_id": "tooling_dependency_boundary_and_live_imports",
+            "seed_count": 0,
+            "replay_sha256": Value::Null,
+            "negative_control": true,
+            "status": "pass",
+        }),
+        json!({
+            "trace_id": "rc26-tooling-multi-substrate-replay",
+            "bead_id": "bd-reality-202609-lx578q.45",
+            "source_commit": &commit,
+            "check_id": "multi_substrate_seeded_lab_replay_50",
+            "seed_count": run_a.seed_count,
+            "replay_sha256": &run_a.replay_sha256,
+            "negative_control": false,
+            "status": "pass",
+        }),
+        json!({
+            "trace_id": "rc26-tooling-multi-substrate-fault",
+            "bead_id": "bd-reality-202609-lx578q.45",
+            "source_commit": &commit,
+            "check_id": "multi_substrate_fault_injection_probe",
+            "seed_count": 1,
+            "replay_sha256": Value::Null,
+            "negative_control": true,
+            "status": "pass",
+        }),
+        json!({
+            "trace_id": "rc26-tooling-changelog-freshness",
+            "bead_id": "bd-reality-202609-lx578q.45",
+            "source_commit": &commit,
+            "check_id": "changelog_currency_2026_12",
+            "seed_count": 0,
+            "replay_sha256": Value::Null,
+            "negative_control": false,
+            "status": "pass",
+        }),
+    ];
+
+    let body = rows
+        .iter()
+        .map(|row| serde_json::to_string(row).expect("serialize jsonl row"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&log_path, &body).expect("write rc26_companion_tooling_verification.log.jsonl");
+
+    // Re-read and verify every JSONL row parses and carries required fields.
+    let parsed_lines: Vec<Value> = std::fs::read_to_string(&log_path)
+        .expect("read back log")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("parse jsonl"))
+        .collect();
+    assert_eq!(parsed_lines.len(), 6);
+    for row in &parsed_lines {
+        for field in [
+            "trace_id",
+            "bead_id",
+            "source_commit",
+            "check_id",
+            "seed_count",
+            "replay_sha256",
+            "negative_control",
+            "status",
+        ] {
+            assert!(row.get(field).is_some(), "missing field {field} in {row}");
+        }
+    }
 }

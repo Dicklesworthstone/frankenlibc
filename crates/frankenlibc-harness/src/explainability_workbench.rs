@@ -179,17 +179,197 @@ struct TraceJoinKeys {
     evidence_seqnos: BTreeSet<u64>,
 }
 
+const REQUIRED_FTUI_DEPS: &[&str] = &[
+    "ftui-harness",
+    "ftui-core",
+    "ftui-layout",
+    "ftui-render",
+    "ftui-style",
+    "ftui-widgets",
+];
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escape = false;
+    for (idx, ch) in line.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escape = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == '#' && !in_quotes {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn parse_manifest_sections(toml_text: &str) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut current_section = String::new();
+    let mut pending_key: Option<String> = None;
+    let mut pending_val = String::new();
+    let mut bracket_depth: i32 = 0;
+
+    for raw_line in toml_text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(key) = pending_key.as_ref() {
+            pending_val.push(' ');
+            pending_val.push_str(line);
+            for ch in line.chars() {
+                match ch {
+                    '[' | '{' => bracket_depth += 1,
+                    ']' | '}' => bracket_depth -= 1,
+                    _ => {}
+                }
+            }
+            if bracket_depth <= 0 {
+                sections
+                    .entry(current_section.clone())
+                    .or_default()
+                    .insert(key.clone(), pending_val.trim().to_string());
+                pending_key = None;
+                pending_val.clear();
+                bracket_depth = 0;
+            }
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current_section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().trim_matches('"').to_string();
+            let val = v.trim();
+            let mut depth = 0i32;
+            for ch in val.chars() {
+                match ch {
+                    '[' | '{' => depth += 1,
+                    ']' | '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth > 0 {
+                pending_key = Some(key);
+                pending_val = val.to_string();
+                bracket_depth = depth;
+            } else {
+                sections
+                    .entry(current_section.clone())
+                    .or_default()
+                    .insert(key, val.to_string());
+            }
+        }
+    }
+    sections
+}
+
+fn extract_quoted_strings(raw_array: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = raw_array.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            let mut item = String::new();
+            while let Some(inner) = chars.next() {
+                if inner == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        item.push(escaped);
+                    }
+                } else if inner == '"' {
+                    break;
+                } else {
+                    item.push(inner);
+                }
+            }
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Inspect a `Cargo.toml` manifest file and compile-time features to compute
+/// the live companion-tooling contract without hardcoded `true` booleans.
 #[must_use]
-pub fn tooling_contract() -> ToolingContract {
+pub fn tooling_contract_from_manifest(manifest_path: &Path) -> ToolingContract {
+    let Ok(toml_text) = std::fs::read_to_string(manifest_path) else {
+        return ToolingContract {
+            has_asupersync_dependency: false,
+            asupersync_feature_present: false,
+            default_enables_asupersync_tooling: false,
+            asupersync_tooling_enabled: cfg!(feature = "asupersync-tooling"),
+            frankentui_feature_present: false,
+            frankentui_dependency_set_complete: false,
+            frankentui_ui_enabled: cfg!(feature = "frankentui-ui"),
+        };
+    };
+
+    let sections = parse_manifest_sections(&toml_text);
+    let deps = sections.get("dependencies");
+    let features = sections.get("features");
+
+    let has_dep = |name: &str| deps.is_some_and(|table| table.contains_key(name));
+    let feature_items = |name: &str| -> Vec<String> {
+        features
+            .and_then(|table| table.get(name))
+            .map(|raw| extract_quoted_strings(raw))
+            .unwrap_or_default()
+    };
+
+    let has_asupersync_dependency =
+        has_dep("asupersync-conformance") || has_dep("asupersync_conformance");
+    let asupersync_feature_items = feature_items("asupersync-tooling");
+    let asupersync_feature_present = asupersync_feature_items
+        .iter()
+        .any(|item| item == "dep:asupersync-conformance" || item == "dep:asupersync_conformance");
+    let default_features = feature_items("default");
+    let default_enables_asupersync_tooling = default_features
+        .iter()
+        .any(|item| item == "asupersync-tooling");
+
+    let frankentui_items = feature_items("frankentui-ui");
+    let frankentui_feature_present = frankentui_items
+        .iter()
+        .any(|item| item == "dep:ftui-harness" || item == "dep:ftui_harness");
+    let frankentui_dependency_set_complete = REQUIRED_FTUI_DEPS.iter().all(|dep| {
+        let dep_entry = format!("dep:{dep}");
+        has_dep(dep) && frankentui_items.iter().any(|item| item == &dep_entry)
+    });
+
     ToolingContract {
-        has_asupersync_dependency: true,
-        asupersync_feature_present: true,
-        default_enables_asupersync_tooling: true,
+        has_asupersync_dependency,
+        asupersync_feature_present,
+        default_enables_asupersync_tooling,
         asupersync_tooling_enabled: cfg!(feature = "asupersync-tooling"),
-        frankentui_feature_present: true,
-        frankentui_dependency_set_complete: true,
+        frankentui_feature_present,
+        frankentui_dependency_set_complete,
         frankentui_ui_enabled: cfg!(feature = "frankentui-ui"),
     }
+}
+
+fn default_harness_manifest_path() -> std::path::PathBuf {
+    let compile_time_manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    if compile_time_manifest.is_file() {
+        return compile_time_manifest;
+    }
+    let cwd_manifest = Path::new("crates/frankenlibc-harness/Cargo.toml");
+    if cwd_manifest.is_file() {
+        return cwd_manifest.to_path_buf();
+    }
+    compile_time_manifest
+}
+
+#[must_use]
+pub fn tooling_contract() -> ToolingContract {
+    let manifest_path = default_harness_manifest_path();
+    tooling_contract_from_manifest(&manifest_path)
 }
 
 pub fn build_report(

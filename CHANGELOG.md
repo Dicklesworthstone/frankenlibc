@@ -2,45 +2,64 @@
 
 All notable changes to FrankenLibC are documented in this file.
 
-FrankenLibC has no formal releases, version tags, or GitHub Releases (`git for-each-ref refs/tags` and `gh release list -R Dicklesworthstone/frankenlibc` are both empty as of 2026-08-19). The project is at **v0.1.0** (pre-release) and ships a single artifact: `target/release/libfrankenlibc_abi.so` used via `LD_PRELOAD`. This changelog is organized by capability milestones derived from the commit history on `main`.
+FrankenLibC has no formal releases, version tags, or GitHub Releases (`git for-each-ref refs/tags` is empty as of 2026-12-11). The project is at **v0.1.0** (pre-release) and ships the interpose-first artifact `target/release/libfrankenlibc_abi.so` used via `LD_PRELOAD` (declared replacement level: **L1 — Hardened Interpose**; standalone L2/L3 replacement remains in progress). This changelog is organized by capability milestones derived from the commit history on `main`.
 
 Repository: <https://github.com/Dicklesworthstone/frankenlibc>
 
-Scope window: project inception on 2026-02-08 through HEAD on 2026-08-19.
-This 2026-08-19 refresh covers the previously undocumented window **2026-05-17 through 2026-08-19** (Phases 17–21 plus the repo-janitor docs reorganization). Phases 1–16 are unchanged.
+Scope window: project inception on 2026-02-08 through HEAD on 2026-12-11.
+This 2026-12-11 refresh covers the post-August-2026 window **2026-08-20 through 2026-12-11** (Phases 22–25). Phases 1–21 are retained below as historical record.
 Representative commits in each phase are live-linked to GitHub.
 
 ## Version Timeline
 
-`Kind` distinguishes a published GitHub Release from a plain git tag.
+`Kind` distinguishes a published release from a plain git tag.
 
 | Version | Kind | Date | Summary |
 |---------|------|------|---------|
-| `[Unreleased]` | dev head | 2026-08-19 | 10,519 non-merge commits; no tags; no GitHub Releases. Phases 17–21 cover 2026-05-17 → 2026-08-19. |
-| `0.1.0` | untagged workspace version | ongoing | Pre-release `LD_PRELOAD` artifact `libfrankenlibc_abi.so`. |
+| `[Unreleased]` | dev head | 2026-12-11 | 13,333+ non-merge commits; no tags; no formal releases. Phases 22–25 cover 2026-08-20 → 2026-12-11. |
+| `0.1.0` | untagged workspace version | ongoing | Pre-release `LD_PRELOAD` artifact `libfrankenlibc_abi.so` (L1 Hardened Interpose). |
 
 ---
 
-## [Unreleased] -- HEAD (as of 2026-08-19)
+## [Unreleased] -- HEAD (as of 2026-12-11)
 
-**10,519** non-merge commits on `main` from 2026-02-08 through 2026-08-19; **5,297** of those landed after the previous changelog snapshot (2026-05-16). Workspace version remains **0.1.0**. No tags, no GitHub Releases.
+**13,333+** non-merge commits on `main` from 2026-02-08 through 2026-12-11; **2,808+** landed after the 2026-08-19 changelog snapshot. Workspace version remains **0.1.0**. No tags, no formal releases.
 
-**Snapshot as of 2026-05-16 (close of Phase 16):** **4119 classified symbols | 3705 Implemented + 414 RawSyscall = 100.0% native coverage** | 0 GlibcCallThrough | 0 WrapsHostLibc | 0 Stub. The shipping artifact is still the interpose-first `LD_PRELOAD` library (`libfrankenlibc_abi.so`). Source of truth: `support_matrix.json` and `tests/conformance/reality_report.v1.json`.
+**Current checked taxonomy snapshot (as of 2026-12-11, bound to `4dc2b366b`):** **4,744 classified symbols | 4,071 `Implemented` + 409 `RawSyscall` = 4,480 / 4,744 (94.4% native taxonomy coverage) | 264 `WrapsHostLibc` (5.6%) | 0 `GlibcCallThrough` | 0 `Stub`**. Declared replacement level: **L1 — Hardened Interpose** (`tests/conformance/replacement_levels.json`). Curated `LD_PRELOAD` smoke battery (`tests/conformance/ld_preload_smoke_summary.v1.json`, run `20261211T232700Z-rc34`): **362 passes / 0 fails / 4 optional skips / 0 xfails** (`179` strict, `183` hardened; hardened `/bin/grep` `VmData = 3,664 KiB < 4,096 KiB`; baseline x86-64 ISA gate `unlisted = 0`, `Nehalem` + `qemu64` `28/28`). Source of truth: `support_matrix.json` and `tests/conformance/reality_report.v1.json`.
 
-Closed beads in the 2026-05-17 → 2026-08-19 window: 1,776 (of 7,272 closed overall). Tracker: `.beads/issues.jsonl`.
+*(Historical note: the earlier Phase 16 2026-05-16 snapshot of `4119` symbols / `3705 Implemented + 414 RawSyscall` predated the host-delegation census reclassification and full Ubuntu glibc 2.43 export audit and is superseded by the live taxonomy above.)*
 
-Methodology note: phases 1–7 were assembled from raw commit history. Phases 8–16 cover 2026-03-22 .. 2026-05-16. Phases 17–21 cover 2026-05-17 .. 2026-08-19 and were assembled by mining git history plus closed beads. Bead IDs in `[bd-xxxxx]` correspond to issues tracked in `.beads/`.
+Methodology note: phases 1–7 were assembled from raw commit history. Phases 8–16 cover 2026-03-22 .. 2026-05-16. Phases 17–21 cover 2026-05-17 .. 2026-08-19. Phases 22–25 cover 2026-08-20 .. 2026-12-11 and were assembled from verified git commits, closure receipts (`tests/conformance/closure_receipts/`), and `.beads/issues.jsonl`. Bead IDs in `[bd-xxxxx]` correspond to issues tracked in `.beads/`.
 
-`FEATURE_PARITY.md`, `PLAN_TO_PORT_GLIBC_TO_RUST.md`, and `PROPOSED_ARCHITECTURE.md` remain at the repo root because they are test-pinned; other planning docs moved to `docs/planning/` on 2026-08-19.
+`FEATURE_PARITY.md`, `PLAN_TO_PORT_GLIBC_TO_RUST.md`, and `PROPOSED_ARCHITECTURE.md` remain at the repo root because they are test-pinned; other planning docs live under `docs/planning/`.
 
-### Delivered capability
+### Delivered capability (2026-08-20 .. 2026-12-11)
 
-- Phases 17–21: Debian/proof, iconv/complex math, string/malloc/wchar, stdio/time, crypt + standalone packaging.
-- Non-locked planning docs relocated under `docs/planning/`; test-pinned plans stay at root.
+- **Phase 25 (2026-12-01 .. 2026-12-11) — Standalone Loader Waves 39–43, Zero-TLS TP-TID Cache, `<20 ns` Core Causal Kernel, 32 KiB Superblock Granules & `POST_FAIL=0` Closure Convergence:**
+  - Zero-TLS TP-TID cache (`tp_tid_cache`), fast TID provider, and direct slot-accelerated owned validation cache (`--owned-tls-cache-gate` PASS: hardened `memcmp(63)` `27.392 ns/call`, `sort100k` `2.141x`, `python3_json_re` `2.043x`, `canary_detected=true`, `tls_relocs=13`) ([b1766d1](https://github.com/Dicklesworthstone/frankenlibc/commit/b1766d159)).
+  - Converged `CoreCausalKernel` (`<= 4 KiB` hot state, `runtime_math/decide` strict `15.322 ns` p50 `< 20 ns`, hardened `14.787 ns` p50 `< 200 ns`), decoupled 56 advisory monitors behind opt-in `FRANKENLIBC_RUNTIME_MATH_OBSERVERS=full`, wired live raw-syscall `.pcpt` `FullValidate`/`Deny`, closed `pthread_abi` TSM gate, and added hardened RO string clamping ([053ea47](https://github.com/Dicklesworthstone/frankenlibc/commit/053ea47fa)).
+  - Eliminated hardened `RLIMIT_AS` OOM aborts (`scanf_m_allocation`, `rlimit_as_first`) via larger-active-superblock fallback and `32 KiB` superblock demand granules (`AtomicU64` bitmask) with 1-granule bump refill cap, dropping hardened `/bin/grep` `VmData` from `5,368 KiB` to `3,664 KiB` (`< 4,096 KiB`) and passing all `362/0/4` `ld_preload_smoke.sh` cases ([980634e](https://github.com/Dicklesworthstone/frankenlibc/commit/980634ec7), [4dc2b36](https://github.com/Dicklesworthstone/frankenlibc/commit/4dc2b366b)).
+  - Repaired workspace clippy/fmt hygiene, export/host/replacement/pipeline/evidence-ledger gates, and backfilled all 28 executed-unit closure receipts to reach `POST_TOTAL=142, POST_PASS=142, POST_FAIL=0` ([d7410e6](https://github.com/Dicklesworthstone/frankenlibc/commit/d7410e61b), [6f0643e](https://github.com/Dicklesworthstone/frankenlibc/commit/6f0643e0e), [0db886b](https://github.com/Dicklesworthstone/frankenlibc/commit/0db886bad), [91455be](https://github.com/Dicklesworthstone/frankenlibc/commit/91455bed8)).
+  - Standalone dynamic loader Waves 31–43 (`ld-frankenlibc` + `dlfcn`): `ldconfig` cache search, direct ELF launch with owned TLS handoff, read-only segment relocation permissions, `VER_FLG_BASE`, `COPY`+`IFUNC`, SSE2 `libmvec`, and AArch64 `f128` parity ([eaffed3](https://github.com/Dicklesworthstone/frankenlibc/commit/eaffed399), [4523c02](https://github.com/Dicklesworthstone/frankenlibc/commit/4523c02fd), [e944c06](https://github.com/Dicklesworthstone/frankenlibc/commit/e944c0604)).
+- **Phase 24 (2026-11-12 .. 2026-11-30) — `CLONE_SETTLS` Owned TCB/DTV, Unified 2 MiB Superblock Allocator, AArch64 QEMU Qualification & Dual Upstream CVE Qualification:**
+  - Real `CLONE_SETTLS` owned TCB, static `PT_TLS`, and DTV allocation for native threads (`bd-reality-202609-lx578q.6.6`/`.6.7`).
+  - Wired `frankenlibc-core/src/malloc/{slab,thread_cache,size_class,large}` into deployed `malloc_abi.rs` with zero host `memalign`/`free` calls in hardened `AllocationArena` (`bd-reality-202609-lx578q.6.8`/`.6.9`).
+  - Cross-compiled AArch64 interpose and standalone `.so` with QEMU-user `TPIDR_EL0` TLS, native `FPCR`/`FPSR` `fenv`, and `setjmp`/`longjmp` qualification (`bd-reality-202609-lx578q.6.12`/`.6.13`).
+  - Qualified two independent real upstream C codebases (`libarchive` and `zlib` CVE-2022-37434) under the 4-arm confined CVE oracle protocol with portable clean-room verification (`S15` hardened/stock `1.30x` / `1.35x`, `S22=profile_accepted_bounded`) (`bd-reality-202609-lx578q.23`/`.24`, `.32`/`.33`).
+  - Discharged 4/24 core machine-checked proof obligations with 6/6 negative mutants rejected and ARMv8 Release/Acquire `ebr.rs` ordering fixes (`bd-reality-202609-lx578q.27`/`.28`).
+- **Phase 23 (2026-10-15 .. 2026-11-11) — Baseline x86-64 ISA Dispatch, `RLIMIT_DATA=10MB` VM Geometry & Executable Closure Gate:**
+  - Switched default release build to baseline x86-64 with runtime CPUID dispatch and `scripts/check_baseline_isa.sh` (`objdump` allow-list + QEMU `Nehalem`/`qemu64`) (`bd-rc0923-epic-eeuy4f.13`).
+  - Replaced 29.24 MiB of static `.bss` allocator tables with `PROT_NONE | MAP_NORESERVE` demand slabs and compacted `.tbss` below 4 KiB ([5f1a000](https://github.com/Dicklesworthstone/frankenlibc/commit/5f1a00068)).
+  - Enforced post-cutoff (`2026-10-15T00:00:00Z`) executed-unit closure receipts via `scripts/check_closure_gate.sh` (`bd-rc0923-epic-eeuy4f.51`).
+  - Completed integrated L1 Hardened Interpose graduation (`bd-rc0923-epic-eeuy4f.47`), GNU custom `register_printf_*` runtime (`bd-rc0923-epic-eeuy4f.33`/`.34`), and SunRPC/XDR native client/service transports (`bd-rc0923-epic-eeuy4f.35`).
+- **Phase 22 (2026-08-20 .. 2026-10-14) — Silent-Revert Restoration Audit, `RLIMIT_AS` Startup Prewarm, Async-Signal Clamping & GNU ABI Surface Closure:**
+  - Audited and disposed all 9 June-26 deletion-excess commits (`AGENTS.md`), restored `qsort` fast/radix lanes, `f128`/`fromfp`, `towcase_table` O(1) BMP page directory, and `strict_direct_snprintf_fused`.
+  - Prewarmed startup runtime state before `main()` and made `printf` padding/splicing fallible with `ENOMEM`/`EINVAL` ([3837322](https://github.com/Dicklesworthstone/frankenlibc/commit/383732207), [09cdb27](https://github.com/Dicklesworthstone/frankenlibc/commit/09cdb2725)).
+  - Expanded classified export surface to Ubuntu glibc 2.43 parity (`4,744` classified symbols, zero `Stub` rows, zero `GlibcCallThrough` rows) ([2dea729](https://github.com/Dicklesworthstone/frankenlibc/commit/2dea729c6)).
 
 ### Closed workstreams
 
-- 1,776 beads closed in the 2026-05-17 → 2026-08-19 window. Tracker: [`.beads/issues.jsonl`](https://github.com/Dicklesworthstone/frankenlibc/blob/main/.beads/issues.jsonl).
+- Post-cutoff (`2026-10-15` onward) executed-unit receipts: **142/142 passing, 0 failing** (`scripts/check_closure_gate.sh`). Tracker: [`.beads/issues.jsonl`](https://github.com/Dicklesworthstone/frankenlibc/blob/main/.beads/issues.jsonl).
 
 ---
 
