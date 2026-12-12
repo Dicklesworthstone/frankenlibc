@@ -3313,7 +3313,7 @@ mod native_settls {
         };
 
         let page_size = (unsafe { crate::unistd_abi::getpagesize() } as usize).max(4096);
-        unsafe {
+        let allocated = unsafe {
             allocate_standalone_thread_tls(
                 variant,
                 &modules[..count],
@@ -3323,7 +3323,12 @@ mod native_settls {
                 stack_guard,
                 pointer_guard,
             )
+        };
+        #[cfg(target_arch = "x86_64")]
+        if let Ok(ref tls) = allocated {
+            unsafe { crate::dlfcn_abi::initialize_surplus_static_tls_for_new_thread(tls.tp) };
         }
+        allocated
     }
     fn discover_legacy_modules(modules: &mut [StaticTlsModule]) -> Result<usize, c_int> {
         if let Some(cached) = load_startup_tls_cache(modules) {
@@ -3574,10 +3579,13 @@ unsafe fn native_pthread_create(
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     let rseq = native_settls::prepare_rseq(&owned_tls);
-    #[cfg(any(
+    #[cfg(all(
         feature = "standalone",
-        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+        any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
+    let rseq = crate::unistd_abi::standalone_rseq_supported_for_children()
+        .then(|| frankenlibc_core::pthread::thread::standalone_rseq_area(&owned_tls));
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let rseq = None;
     crate::malloc_abi::note_native_settls_thread_backend();
     let stack = if !caller_stack {

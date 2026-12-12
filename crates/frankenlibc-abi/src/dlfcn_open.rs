@@ -17,7 +17,7 @@ use super::{
     NativeLoadError, NativeReopen, OPERATIONS, PreparedDso, ResidentPin, SearchContext,
     SearchPaths, absolute_path, dlfcn_core, ifunc, initialize, lifecycle, lookup,
     native_dso_id_from_handle, open_file, prepare_file, prepare_group, process_exit, publish_group,
-    registry, reopen, reopen_native_soname,
+    registry, reopen, reopen_native_soname_in_namespace,
 };
 use crate::runtime_policy;
 
@@ -297,6 +297,16 @@ pub(super) fn load(
     caller: Option<&Metadata>,
     declined: &mut Option<Declined>,
 ) -> Result<*mut c_void, NativeLoadError> {
+    load_in_namespace(name, flags, caller, declined, 0)
+}
+
+pub(super) fn load_in_namespace(
+    name: &[u8],
+    flags: c_int,
+    caller: Option<&Metadata>,
+    declined: &mut Option<Declined>,
+    namespace_id: libc::c_long,
+) -> Result<*mut c_void, NativeLoadError> {
     *declined = None;
     if ifunc::active() || process_exit::unloading() {
         return Err(NativeLoadError::LoaderBusy);
@@ -309,7 +319,7 @@ pub(super) fn load(
     // an IFUNC resolver replaces environ before initialization begins.
     let arguments = lifecycle::InitArguments::current();
     if !name.contains(&b'/') {
-        match reopen_native_soname(name, flags) {
+        match reopen_native_soname_in_namespace(name, flags, namespace_id) {
             NativeReopen::Opened(handle) => return Ok(handle),
             NativeReopen::Rejected => return Err(NativeLoadError::LoaderBusy),
             NativeReopen::Missing => {}
@@ -356,10 +366,9 @@ pub(super) fn load(
             return Err(NativeLoadError::LoaderBusy);
         }
         let mut dsos = registry().lock().map_err(|_| NativeLoadError::LoaderBusy)?;
-        if let Some(index) = dsos
-            .iter()
-            .position(|dso| dso.device == device && dso.inode == inode)
-        {
+        if let Some(index) = dsos.iter().position(|dso| {
+            dso.namespace_id == namespace_id && dso.device == device && dso.inode == inode
+        }) {
             let handle = reopen(&mut dsos, index, flags).ok_or(NativeLoadError::LoaderBusy)?;
             let id = dsos[index].id;
             drop(dsos);
@@ -412,6 +421,7 @@ pub(super) fn load(
     let mut group = prepare_group(
         root,
         &context,
+        namespace_id,
         #[cfg(not(feature = "standalone"))]
         declined.as_mut().map(|d| &mut d.parsed),
     )?;
@@ -444,16 +454,15 @@ pub(super) fn load(
             }
             return Err(NativeLoadError::LoaderBusy);
         };
-        if dsos
-            .iter()
-            .any(|dso| dso.device == device && dso.inode == inode)
-        {
+        if dsos.iter().any(|dso| {
+            dso.namespace_id == namespace_id && dso.device == device && dso.inode == inode
+        }) {
             // Another transaction may have published while file I/O ran.
             // Even if its reopen is rejected, it remains the sole owner.
             *declined = None;
         }
     }
-    let result = match publish_group(&mut group, flags) {
+    let result = match publish_group(&mut group, flags, namespace_id) {
         Ok(result) => result,
         Err(err) => {
             #[cfg(not(feature = "standalone"))]

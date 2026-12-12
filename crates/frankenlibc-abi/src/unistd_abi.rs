@@ -32684,9 +32684,141 @@ fn rseq_cpu_id() -> Option<c_int> {
     (cpu >= 0).then_some(cpu)
 }
 
-// Standalone workers own a different TCB layout. A host loader in the
-// process may publish an rseq offset that belongs only to its own TCBs.
-#[cfg(any(not(target_arch = "x86_64"), feature = "standalone"))]
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[repr(C, align(32))]
+struct StandaloneMainRseq(core::cell::UnsafeCell<[u32; 8]>);
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+// SAFETY: only the registered initial thread reads/registers this area, and
+// the kernel updates `cpu_id` asynchronously using atomic/volatile semantics.
+unsafe impl Sync for StandaloneMainRseq {}
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+static STANDALONE_MAIN_RSEQ: StandaloneMainRseq =
+    StandaloneMainRseq(core::cell::UnsafeCell::new([0, u32::MAX, 0, 0, 0, 0, 0, 0]));
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+/// 0 = unregistered, 1 = unavailable (ENOSYS/EBUSY/EPERM), 2 = registered.
+static STANDALONE_MAIN_RSEQ_STATE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+static STANDALONE_MAIN_RSEQ_TID: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn ensure_standalone_main_rseq_registered() -> bool {
+    use std::sync::atomic::Ordering;
+    let state = STANDALONE_MAIN_RSEQ_STATE.load(Ordering::Acquire);
+    if state == 2 {
+        return true;
+    }
+    if state == 1 {
+        return false;
+    }
+    // Only register STANDALONE_MAIN_RSEQ on the initial thread (not a worker thread).
+    if frankenlibc_core::pthread::thread::current_thread_handle().is_some() {
+        return false;
+    }
+    if STANDALONE_MAIN_RSEQ_STATE
+        .compare_exchange(0, 3, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return STANDALONE_MAIN_RSEQ_STATE.load(Ordering::Acquire) == 2;
+    }
+    #[cfg(target_arch = "x86_64")]
+    const RSEQ_SIG: u32 = 0x5305_3053;
+    #[cfg(target_arch = "aarch64")]
+    const RSEQ_SIG: u32 = u32::from_le(0xd428_bc00);
+    let area = STANDALONE_MAIN_RSEQ.0.get().cast::<u8>();
+    // SAFETY: `STANDALONE_MAIN_RSEQ` is 32-byte aligned, static lifetime, and
+    // initialized with `cpu_id = -1`.
+    let registered = unsafe { syscall::sys_rseq(area, 32, 0, RSEQ_SIG) }.is_ok();
+    if registered {
+        STANDALONE_MAIN_RSEQ_TID.store(syscall::sys_gettid(), Ordering::Relaxed);
+        STANDALONE_MAIN_RSEQ_STATE.store(2, Ordering::Release);
+        true
+    } else {
+        STANDALONE_MAIN_RSEQ_STATE.store(1, Ordering::Release);
+        false
+    }
+}
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) fn standalone_rseq_supported_for_children() -> bool {
+    use std::sync::atomic::Ordering;
+    let state = STANDALONE_MAIN_RSEQ_STATE.load(Ordering::Acquire);
+    if state == 2 {
+        return true;
+    }
+    if state == 1 {
+        return false;
+    }
+    ensure_standalone_main_rseq_registered()
+}
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[inline]
+fn rseq_cpu_id() -> Option<c_int> {
+    use std::sync::atomic::Ordering;
+    if frankenlibc_core::pthread::thread::current_thread_handle().is_some() {
+        let tp: usize;
+        // SAFETY: native standalone workers own their hardware thread pointer
+        // with `NativeTlsInlineHeader::rseq_area` at the fixed TP-relative offset.
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("mov {tp}, fs:[0]", tp = out(reg) tp, options(nostack, readonly));
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("mrs {tp}, tpidr_el0", tp = out(reg) tp, options(nostack, nomem, preserves_flags));
+        }
+        #[cfg(target_arch = "x86_64")]
+        let offset = frankenlibc_core::pthread::thread::STANDALONE_RSEQ_TP_OFFSET_X86_64;
+        #[cfg(target_arch = "aarch64")]
+        let offset = frankenlibc_core::pthread::thread::STANDALONE_RSEQ_TP_OFFSET_AARCH64;
+        let cpu_ptr = (tp as isize).wrapping_add(offset).wrapping_add(4) as *const u32;
+        // SAFETY: `rseq_area` is 32 bytes inside `NativeTlsInlineHeader`; volatile read
+        // observes the kernel-maintained `cpu_id`.
+        let cpu = unsafe { core::ptr::read_volatile(cpu_ptr) } as i32;
+        return (cpu >= 0).then_some(cpu);
+    }
+    if ensure_standalone_main_rseq_registered()
+        && STANDALONE_MAIN_RSEQ_TID.load(Ordering::Relaxed) == syscall::sys_gettid()
+    {
+        let cpu_ptr = unsafe { STANDALONE_MAIN_RSEQ.0.get().cast::<u32>().add(1) };
+        let cpu = unsafe { core::ptr::read_volatile(cpu_ptr) } as i32;
+        return (cpu >= 0).then_some(cpu);
+    }
+    None
+}
+
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(feature = "standalone", target_arch = "aarch64")
+)))]
 #[inline]
 fn rseq_cpu_id() -> Option<c_int> {
     None

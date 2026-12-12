@@ -358,10 +358,10 @@ unsafe fn inspect(
     result: *mut c_void,
 ) -> Outcome {
     match request {
-        // Only the base native namespace exists; dlmopen namespaces are not
-        // invented by this query. Foreign namespaces are queried on the host.
-        1 => unsafe { store(result, 0 as c_long) }, // RTLD_DI_LMID
-        2 => unsafe { store(result, dso.info.address()) }, // RTLD_DI_LINKMAP
+        // Report this object's owning dynamic linker namespace (`0 = LM_ID_BASE`,
+        // `1..16 = dlmopen` secondary namespaces).
+        1 => unsafe { store(result, dso.namespace_id as c_long) }, // RTLD_DI_LMID
+        2 => unsafe { store(result, dso.info.address()) },         // RTLD_DI_LINKMAP
         4 | 5 => {
             let dirs = open::Metadata::search_directories_for(dsos, dso.id);
             unsafe { store_serinfo(request, result, &dirs) }

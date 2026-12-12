@@ -949,6 +949,11 @@ fn close_main_program_handle() -> c_int {
 
 #[path = "dlfcn_native.rs"]
 mod native;
+
+#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+pub(crate) unsafe fn initialize_surplus_static_tls_for_new_thread(tp: usize) {
+    unsafe { native::initialize_surplus_static_tls_for_new_thread(tp) };
+}
 #[cfg(feature = "standalone")]
 use native::DlFindObject;
 pub(crate) use native::fork_prepare as native_fork_prepare;
@@ -1071,11 +1076,40 @@ pub(crate) unsafe fn open_namespace(
 
     #[cfg(feature = "standalone")]
     {
-        let _ = (filename, flags);
-        // The owned loader currently has one namespace. Report that boundary
-        // instead of returning a successful base-namespace alias.
-        set_dlerror(dlfcn_core::ERR_OPERATION_UNAVAILABLE);
-        std::ptr::null_mut()
+        if !dlfcn_core::valid_flags(flags) {
+            set_dlerror(dlfcn_core::ERR_INVALID_FLAGS);
+            return std::ptr::null_mut();
+        }
+        if filename.is_null() {
+            set_dlerror(dlfcn_core::ERR_NOT_FOUND);
+            return std::ptr::null_mut();
+        }
+        let Some(name_bytes) = (unsafe { bounded_cstr_bytes(filename) }) else {
+            set_dlerror(dlfcn_core::ERR_NOT_FOUND);
+            return std::ptr::null_mut();
+        };
+        let target_ns = if lmid == -1 {
+            let Some(fresh) = native::allocate_namespace_id() else {
+                set_dlerror(b"no more namespaces available for dlmopen()\0");
+                return std::ptr::null_mut();
+            };
+            fresh
+        } else if native::namespace_is_valid(lmid) {
+            lmid
+        } else {
+            set_dlerror(b"invalid target namespace in dlmopen()\0");
+            return std::ptr::null_mut();
+        };
+        match native::load_native_dso_in_namespace(name_bytes, flags, target_ns) {
+            Ok(handle) => {
+                clear_dlerror();
+                handle
+            }
+            Err(err) => {
+                set_dlerror(err.as_dlerror());
+                std::ptr::null_mut()
+            }
+        }
     }
     #[cfg(not(feature = "standalone"))]
     {
@@ -2254,7 +2288,7 @@ pub(crate) struct StandalonePhdrObject {
     feature = "standalone",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-const OWNED_STARTUP_MAP_MAX: usize = 256 + 2;
+const OWNED_STARTUP_MAP_MAX: usize = 512 + 2;
 
 #[cfg(all(
     feature = "standalone",

@@ -872,8 +872,6 @@ pub(crate) fn leave_alloc_slow_gate() {
 #[inline]
 fn compute_desired_strict_hot_mode() -> u64 {
     if cfg!(test)
-        || cfg!(feature = "owned-tls-cache")
-        || cfg!(feature = "standalone")
         || NATIVE_THREAD_BACKEND.load(Ordering::SeqCst)
         || !runtime_policy::is_runtime_ready()
         || !runtime_policy::explicit_strict_passthrough_resolved()
@@ -1718,6 +1716,86 @@ const BUMP_ALIGN: usize = 16;
 const BUMP_HEADER_WORDS: usize = 2;
 const BUMP_HEADER_SIZE: usize = std::mem::size_of::<usize>() * BUMP_HEADER_WORDS;
 const BUMP_MAGIC: usize = 0x4652_414E_4B42_554D;
+/// Magic prefix for recyclable bump slab allocations; low 8 bits encode the
+/// power-of-two recycle bin index (`0..BUMP_RECYCLE_BIN_COUNT`).
+const BUMP_RECYCLE_MAGIC_BASE: usize = 0x4652_414E_4B52_4500;
+const BUMP_RECYCLE_MAGIC_MASK: usize = !0xFFusize;
+/// Sentinel stored in `header[0]` while a bump block resides on a recycle list
+/// so double-frees are cleanly ignored instead of corrupting the freelist.
+const BUMP_FREED_MAGIC: usize = 0x4652_414E_4B46_5245;
+const BUMP_RECYCLE_MIN_SHIFT: u32 = 5; // 32 B
+const BUMP_RECYCLE_BIN_COUNT: usize = 10; // 32 B ..= 16384 B
+const BUMP_RECYCLE_MAX_CLASS: usize =
+    1usize << (BUMP_RECYCLE_MIN_SHIFT + (BUMP_RECYCLE_BIN_COUNT as u32) - 1);
+
+#[repr(align(16))]
+struct BumpRecycleBin {
+    /// Non-blocking try-lock (`0` = unlocked, `1` = held) to stay 100% async-signal-safe
+    /// and reentrancy-safe without mutexes or ABA pointer-tagging hazards.
+    lock: AtomicU8,
+    head: std::cell::UnsafeCell<usize>,
+}
+
+// SAFETY: `head` is only accessed while the corresponding `lock` CAS succeeded (`0 -> 1`).
+unsafe impl Sync for BumpRecycleBin {}
+
+impl BumpRecycleBin {
+    const fn new() -> Self {
+        Self {
+            lock: AtomicU8::new(0),
+            head: std::cell::UnsafeCell::new(0),
+        }
+    }
+}
+
+static BUMP_RECYCLE_BINS: [BumpRecycleBin; BUMP_RECYCLE_BIN_COUNT] =
+    [const { BumpRecycleBin::new() }; BUMP_RECYCLE_BIN_COUNT];
+
+#[inline]
+fn bump_recycle_bin_for_size(request: usize) -> Option<(usize, usize)> {
+    if request > BUMP_RECYCLE_MAX_CLASS {
+        return None;
+    }
+    let cap = request
+        .max(1usize << BUMP_RECYCLE_MIN_SHIFT)
+        .next_power_of_two();
+    let idx = (cap.trailing_zeros() - BUMP_RECYCLE_MIN_SHIFT) as usize;
+    (idx < BUMP_RECYCLE_BIN_COUNT).then_some((idx, cap))
+}
+
+#[inline]
+unsafe fn bump_recycle_pop(bin_idx: usize, request: usize) -> *mut c_void {
+    let bin = &BUMP_RECYCLE_BINS[bin_idx];
+    if bin
+        .lock
+        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: exclusive ownership while `bin.lock == 1`.
+    let head_slot = unsafe { &mut *bin.head.get() };
+    let ptr = *head_slot;
+    if ptr != 0 {
+        // SAFETY: freed bump block stores next pointer in its first user word (`cap >= 32`).
+        let next = unsafe { *(ptr as *const usize) };
+        *head_slot = next;
+    }
+    bin.lock.store(0, Ordering::Release);
+    if ptr == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `ptr` came from `BUMP_HEAP_SLAB` with a live 2-word header and `cap >= request`.
+    unsafe {
+        let header = (ptr as *mut u8).sub(BUMP_HEADER_SIZE).cast::<usize>();
+        let magic_slot = &*(header as *const AtomicUsize);
+        magic_slot.store(BUMP_RECYCLE_MAGIC_BASE | bin_idx, Ordering::Release);
+        header.add(1).write(request);
+        // Zero user bytes so callers like `native_libc_calloc` observe zero-initialized memory.
+        std::ptr::write_bytes(ptr as *mut u8, 0, request);
+    }
+    ptr as *mut c_void
+}
 
 #[repr(align(16))]
 struct EarlyBumpHeap(std::cell::UnsafeCell<[u8; EARLY_BUMP_SIZE]>);
@@ -3366,8 +3444,17 @@ pub(crate) fn finish_host_realloc_buffer(ptr: *mut c_void, capacity: usize) {
 #[cold]
 unsafe fn bump_alloc(size: usize) -> *mut c_void {
     let request = size.max(1);
-    let total = BUMP_HEADER_SIZE.saturating_add(request);
-    if total <= EARLY_BUMP_SIZE {
+    let Some((bin_idx, bin_cap)) = bump_recycle_bin_for_size(request) else {
+        // Large bootstrap/reentrant allocations use reclaimable mmap mappings
+        // (freed via `bump_mmap_release`) so they never exhaust the static bump slab.
+        return unsafe { bump_alloc_overflow(request, BUMP_ALIGN) };
+    };
+    let recycled = unsafe { bump_recycle_pop(bin_idx, request) };
+    if !recycled.is_null() {
+        return recycled;
+    }
+    let total = BUMP_HEADER_SIZE.saturating_add(bin_cap);
+    if total <= EARLY_BUMP_SIZE && BUMP_HEAP_SLAB.base_if_ready().is_none() {
         loop {
             let pos = EARLY_BUMP_POS.load(Ordering::Relaxed);
             let aligned_pos = (pos + BUMP_ALIGN - 1) & !(BUMP_ALIGN - 1);
@@ -3409,7 +3496,8 @@ unsafe fn bump_alloc(size: usize) -> *mut c_void {
             // SAFETY: aligned_pos..new_pos is promoted RW and uniquely reserved.
             unsafe {
                 let header = base.add(aligned_pos).cast::<usize>();
-                header.write(BUMP_MAGIC);
+                let magic_slot = &*(header as *const AtomicUsize);
+                magic_slot.store(BUMP_RECYCLE_MAGIC_BASE | bin_idx, Ordering::Release);
                 header.add(1).write(request);
                 return header.add(BUMP_HEADER_WORDS).cast();
             }
@@ -4289,6 +4377,13 @@ pub unsafe fn malloc_bump_allocation_size_for_tests(ptr: *mut c_void) -> Option<
 }
 
 #[inline]
+fn is_live_bump_magic(magic: usize) -> bool {
+    magic == BUMP_MAGIC
+        || ((magic & BUMP_RECYCLE_MAGIC_MASK) == BUMP_RECYCLE_MAGIC_BASE
+            && (magic & 0xFF) < BUMP_RECYCLE_BIN_COUNT)
+}
+
+#[inline]
 fn is_static_bump_ptr(ptr: *mut c_void) -> bool {
     let addr = ptr as usize;
     if !addr.is_multiple_of(BUMP_ALIGN) {
@@ -4311,7 +4406,74 @@ fn is_static_bump_ptr(ptr: *mut c_void) -> bool {
         {
             // SAFETY: `writable_base_if_ready` proves the header granule is promoted RW.
             let header = unsafe { (ptr as *mut u8).sub(BUMP_HEADER_SIZE).cast::<usize>() };
-            return unsafe { header.read_unaligned() == BUMP_MAGIC };
+            return is_live_bump_magic(unsafe { header.read_unaligned() });
+        }
+    }
+    false
+}
+
+/// Reclaim a static bump allocation if `ptr` belongs to `EARLY_BUMP_HEAP` or
+/// `BUMP_HEAP_SLAB`. Recyclable slab blocks are returned to their segregated
+/// power-of-two freelist (non-blocking try-lock, async-signal-safe, double-free-safe).
+/// Returns `true` if `ptr` belonged to the static bump domain.
+#[inline]
+fn try_recycle_static_bump_ptr(ptr: *mut c_void) -> bool {
+    let addr = ptr as usize;
+    if !addr.is_multiple_of(BUMP_ALIGN) {
+        return false;
+    }
+    let early_base = EARLY_BUMP_HEAP.0.get() as usize;
+    if addr >= early_base + BUMP_HEADER_SIZE && addr < early_base + EARLY_BUMP_SIZE {
+        let header = unsafe { (ptr as *mut u8).sub(BUMP_HEADER_SIZE).cast::<usize>() };
+        return unsafe { header.read_unaligned() == BUMP_MAGIC };
+    }
+    if let Some(slab_base) = BUMP_HEAP_SLAB.base_if_ready()
+        && addr >= slab_base + BUMP_HEADER_SIZE
+        && addr < slab_base + BUMP_SIZE
+    {
+        let header_off = (addr - BUMP_HEADER_SIZE) - slab_base;
+        if BUMP_HEAP_SLAB
+            .writable_base_if_ready(header_off, header_off + BUMP_HEADER_SIZE)
+            .is_some()
+        {
+            // SAFETY: header granule is promoted RW and aligned to `BUMP_ALIGN` (16 >= align_of::<AtomicUsize>()).
+            let magic_slot = unsafe { &*((addr - BUMP_HEADER_SIZE) as *const AtomicUsize) };
+            let magic = magic_slot.load(Ordering::Acquire);
+            if magic == BUMP_MAGIC || magic == BUMP_FREED_MAGIC {
+                return true;
+            }
+            if (magic & BUMP_RECYCLE_MAGIC_MASK) == BUMP_RECYCLE_MAGIC_BASE {
+                let bin_idx = magic & 0xFF;
+                if bin_idx < BUMP_RECYCLE_BIN_COUNT {
+                    // Atomically transition LIVE -> FREED so concurrent or duplicate
+                    // frees can never push the same block onto the recycle list twice.
+                    if magic_slot
+                        .compare_exchange(
+                            magic,
+                            BUMP_FREED_MAGIC,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        let bin = &BUMP_RECYCLE_BINS[bin_idx];
+                        if bin
+                            .lock
+                            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                            .is_ok()
+                        {
+                            // SAFETY: exclusive ownership while `bin.lock == 1`, and user block >= 32 B.
+                            unsafe {
+                                let head_slot = &mut *bin.head.get();
+                                *(addr as *mut usize) = *head_slot;
+                                *head_slot = addr;
+                            }
+                            bin.lock.store(0, Ordering::Release);
+                        }
+                    }
+                    return true;
+                }
+            }
         }
     }
     false
@@ -4838,10 +5000,10 @@ unsafe fn native_libc_free(ptr: *mut c_void) {
     if unsafe { bump_mmap_release(ptr) }.is_some() {
         return;
     }
-    if is_static_bump_ptr(ptr) {
-        return; // Bump allocator: free is a no-op.
+    if try_recycle_static_bump_ptr(ptr) {
+        return;
     }
-    // In standalone mode, free is a no-op (bump allocator doesn't support freeing)
+    // In standalone mode, non-bump pointers are owned by the segment/arena allocators.
     #[cfg(feature = "standalone")]
     {
         return;
@@ -4863,8 +5025,8 @@ unsafe fn native_libc_free_with_slot(slot: &'static AllocatorReentrySlot, ptr: *
     if unsafe { bump_mmap_release(ptr) }.is_some() {
         return;
     }
-    if is_static_bump_ptr(ptr) {
-        return; // Bump allocator: free is a no-op.
+    if try_recycle_static_bump_ptr(ptr) {
+        return;
     }
     // SAFETY: the two ownership probes above have answered, so the pointer is
     // neither an overflow mapping nor a static bump allocation.
@@ -8337,7 +8499,7 @@ pub unsafe extern "C" fn bench_free_orig_strict_path(ptr: *mut c_void) {
         let _ = unsafe { bump_mmap_release(ptr) };
         return;
     }
-    if is_static_bump_ptr(ptr) {
+    if try_recycle_static_bump_ptr(ptr) {
         let _ = fallback_remove(ptr);
         return;
     }
@@ -10181,8 +10343,6 @@ unsafe extern "C" fn malloc_slow(size: usize) -> *mut c_void {
                 }
             }
             if !cfg!(test)
-                && !cfg!(feature = "owned-tls-cache")
-                && !cfg!(feature = "standalone")
                 && !NATIVE_THREAD_BACKEND.load(Ordering::Relaxed)
                 && (STRICT_HOT_MODE_STATE.load(Ordering::Relaxed) & 3) == 0
                 && GLOBAL_ALLOC_STATS.get().is_some()
@@ -10544,7 +10704,7 @@ unsafe extern "C" fn free_strict_not_segment_from_slot(
         let _ = fallback_remove(ptr);
         return;
     }
-    if is_static_bump_ptr(ptr) {
+    if try_recycle_static_bump_ptr(ptr) {
         let _ = fallback_remove(ptr);
         return;
     }
@@ -10585,8 +10745,6 @@ unsafe extern "C" fn free_slow(ptr: *mut c_void) {
 
     if strict_host_path
         && !cfg!(test)
-        && !cfg!(feature = "owned-tls-cache")
-        && !cfg!(feature = "standalone")
         && !NATIVE_THREAD_BACKEND.load(Ordering::Relaxed)
         && (STRICT_HOT_MODE_STATE.load(Ordering::Relaxed) & 3) == 0
         && GLOBAL_ALLOC_STATS.get().is_some()
@@ -10615,7 +10773,7 @@ unsafe extern "C" fn free_slow(ptr: *mut c_void) {
         let _ = unsafe { bump_mmap_release(ptr) };
         return;
     }
-    if is_static_bump_ptr(ptr) {
+    if try_recycle_static_bump_ptr(ptr) {
         let _ = fallback_remove(ptr);
         return;
     }
@@ -11069,8 +11227,6 @@ unsafe extern "C" fn calloc_slow(nmemb: usize, size: usize) -> *mut c_void {
                 }
             }
             if !cfg!(test)
-                && !cfg!(feature = "owned-tls-cache")
-                && !cfg!(feature = "standalone")
                 && !NATIVE_THREAD_BACKEND.load(Ordering::Relaxed)
                 && (STRICT_HOT_MODE_STATE.load(Ordering::Relaxed) & 3) == 0
                 && GLOBAL_ALLOC_STATS.get().is_some()

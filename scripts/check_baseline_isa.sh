@@ -110,6 +110,8 @@ ALLOWED = [
     r"math_abi::hardware_fmaf?::fused$",
     # HTM fast path: RTM behind is_x86_feature_detected!("rtm").
     r"frankenlibc_abi::htm_fast_path::",
+    # AVX/AVX2 libmvec wrappers: behind is_x86_feature_detected!("avx"/"avx2").
+    r"libmvec_avx::",
     # CPU detection itself (std_detect, the hwcaps classifier, cpu guard).
     r"std_detect::detect::",
     r"hwcaps::detect\b",

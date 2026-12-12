@@ -23,7 +23,10 @@ mod cache;
 mod debug_map;
 // Use exactly the same CPU and OS-state checks at startup and in dlopen.
 #[path = "../../../crates/frankenlibc-abi/src/dlfcn_hwcaps.rs"]
-#[allow(dead_code, reason = "shared CPU policy also contains dlopen-only helpers")]
+#[allow(
+    dead_code,
+    reason = "shared CPU policy also contains dlopen-only helpers"
+)]
 mod hwcaps;
 mod main_image;
 mod tls_handoff;
@@ -796,10 +799,12 @@ fn pf_to_prot(flags: u32) -> usize {
 // Loaded object descriptor
 // ---------------------------------------------------------------------------
 
-// Object indices in dependency rows and initializer order occupy one byte.
-const MAX_OBJECTS: usize = u8::MAX as usize + 1;
+// Object indices in dependency rows and initializer order occupy two bytes (u16).
+const MAX_OBJECTS: usize = 512;
 // Standalone pthread reproduces each initial TLS module in its own DTV.
-const MAX_STATIC_TLS_MODULES: usize = 64;
+const MAX_STATIC_TLS_MODULES: usize = 128;
+// Static TLS surplus reserved for `dlopen()` of `DF_STATIC_TLS` DSOs (matches core).
+const STATIC_TLS_SURPLUS: usize = 4096;
 const MAX_PATH_BUF: usize = 4096;
 
 #[derive(Clone, Copy)]
@@ -833,7 +838,7 @@ struct LoadedObj {
     rpath_off: usize,
     runpath_off: usize,
     needed_count: usize,
-    dependencies: *mut u8,
+    dependencies: *mut u16,
     parent: usize,
     identity: Option<(u64, u64)>,
     relro_start: usize,
@@ -2295,7 +2300,7 @@ unsafe fn setup_initial_tls(
             }
             i += 1;
         }
-        let tls_total = align_up(cursor, max_align);
+        let tls_total = align_up(cursor + STATIC_TLS_SURPLUS, max_align);
         let tcb_bytes = 256usize; // self(0), dtv(8), stack_guard(0x28), pointer_guard(0x30)
         let dtv_entries = next_modid + 2; // slot 0 = generation, 1..next_modid = static modules
         let dtv_bytes = dtv_entries * 2 * core::mem::size_of::<usize>();
@@ -2369,7 +2374,7 @@ unsafe fn setup_initial_tls(
             }
             i += 1;
         }
-        let dtv_off = align_up(cursor, 16);
+        let dtv_off = align_up(cursor + STATIC_TLS_SURPLUS, 16);
         let dtv_entries = next_modid + 2;
         let dtv_bytes = dtv_entries * 2 * core::mem::size_of::<usize>();
         let alloc_size = align_up(dtv_off + dtv_bytes + max_align + 64, page_size);
@@ -2717,7 +2722,7 @@ impl ObjectFinalizers {
 static mut FINALIZERS: [ObjectFinalizers; MAX_OBJECTS] = [ObjectFinalizers::EMPTY; MAX_OBJECTS];
 static FINALIZER_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-unsafe fn publish_finalizers(objs: &[LoadedObj], order: &[u8]) {
+unsafe fn publish_finalizers(objs: &[LoadedObj], order: &[u16]) {
     let slots = (&raw mut FINALIZERS).cast::<ObjectFinalizers>();
     for (i, &index) in order.iter().enumerate() {
         slots.add(i).write(objs[index as usize].finalizers);
@@ -2749,11 +2754,11 @@ unsafe extern "C" fn run_finalizers() {
 
 /// Visit dependencies before their users, keeping unrelated objects in reverse
 /// mapping order. Every mapped object is a root, including standalone preloads.
-unsafe fn initialization_order(objs: &[LoadedObj], order: &mut [u8; MAX_OBJECTS]) -> usize {
+unsafe fn initialization_order(objs: &[LoadedObj], order: &mut [u16; MAX_OBJECTS]) -> usize {
     // Mark on entry to break cycles. A frame's cursor follows its original
     // DT_NEEDED order, including when its dependencies were earlier roots.
     let mut visited = [false; MAX_OBJECTS];
-    let mut stack = [(0u8, 0usize); MAX_OBJECTS];
+    let mut stack = [(0u16, 0usize); MAX_OBJECTS];
     // Executable constructors belong to the CRT. Keep its relocation/finalizer
     // slot last even when a dependency edge refers back to the main object.
     visited[0] = true;
@@ -2763,7 +2768,7 @@ unsafe fn initialization_order(objs: &[LoadedObj], order: &mut [u8; MAX_OBJECTS]
             continue;
         }
         visited[root] = true;
-        stack[0] = (root as u8, 0);
+        stack[0] = (root as u16, 0);
         let mut depth = 1;
         while depth != 0 {
             let (index, next) = stack[depth - 1];
@@ -3026,7 +3031,8 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                     }
                 }
                 PT_DYNAMIC => {
-                    objs[0].dyn_ptr = (main_base.wrapping_add(ph.p_vaddr as usize)) as *const Elf64Dyn;
+                    objs[0].dyn_ptr =
+                        (main_base.wrapping_add(ph.p_vaddr as usize)) as *const Elf64Dyn;
                 }
                 PT_GNU_RELRO => {
                     objs[0].relro_start = main_base.wrapping_add(ph.p_vaddr as usize);
@@ -3120,7 +3126,8 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
             }
             // Dynamic tags remain mapped until exit. Keep only the resolved
             // object index of each edge, including repeated names and aliases.
-            objs[scan].dependencies = startup_storage(n_needed);
+            objs[scan].dependencies =
+                startup_storage(n_needed * core::mem::size_of::<u16>()).cast::<u16>();
             let mut tag = objs[scan].dyn_ptr;
             let mut n = 0;
             while n < n_needed {
@@ -3152,7 +3159,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                     sys_exit_group(127)
                 });
                 objs = core::slice::from_raw_parts_mut(storage, obj_count);
-                objs[scan].dependencies.add(n).write(index as u8);
+                objs[scan].dependencies.add(n).write(index as u16);
                 n += 1;
             }
             scan += 1;
@@ -3195,14 +3202,14 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     }
     // Complete the providers before the executable's COPY relocations: a
     // copied data object may itself contain an IFUNC-selected function pointer.
-    let mut order = [0; MAX_OBJECTS];
+    let mut order = [0u16; MAX_OBJECTS];
     let count = initialization_order(&objs[..obj_count], &mut order);
     for obj in &objs[..obj_count] {
         if obj.needed_count != 0 {
             syscall3(
                 sysnr::MUNMAP,
                 obj.dependencies as usize,
-                obj.needed_count,
+                obj.needed_count * core::mem::size_of::<u16>(),
                 0,
             );
         }

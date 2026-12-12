@@ -48,6 +48,11 @@ pub(super) fn tls_address(module_id: usize, offset: usize) -> *mut c_void {
     tls::module_address(module_id, offset)
 }
 
+#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+pub(super) unsafe fn initialize_surplus_static_tls_for_new_thread(tp: usize) {
+    unsafe { tls::initialize_surplus_static_tls_for_new_thread(tp) };
+}
+
 #[path = "dlfcn_thread_exit.rs"]
 mod thread_exit;
 #[cfg(not(test))]
@@ -292,6 +297,8 @@ impl Drop for Mapping {
 #[derive(Debug)]
 struct NativeDso {
     id: usize,
+    /// Dynamic linker namespace (`0 = LM_ID_BASE`, `1..16 = dlmopen` secondary namespaces).
+    namespace_id: libc::c_long,
     device: u64,
     inode: u64,
     // Keep the opened inode alive even after unlink/replacement of the path.
@@ -404,6 +411,33 @@ const FIRST_NATIVE_ID: usize = frankenlibc_core::pthread::thread::MAX_STATIC_TLS
 )))]
 const FIRST_NATIVE_ID: usize = 1;
 static NEXT_ID: AtomicUsize = AtomicUsize::new(FIRST_NATIVE_ID);
+static NEXT_NAMESPACE_ID: AtomicUsize = AtomicUsize::new(1);
+const MAX_NATIVE_NAMESPACES: libc::c_long = 16;
+
+#[cfg(feature = "standalone")]
+pub(super) fn allocate_namespace_id() -> Option<libc::c_long> {
+    let mut cur = NEXT_NAMESPACE_ID.load(Ordering::Acquire);
+    while (cur as libc::c_long) < MAX_NATIVE_NAMESPACES {
+        match NEXT_NAMESPACE_ID.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(cur as libc::c_long),
+            Err(actual) => cur = actual,
+        }
+    }
+    None
+}
+
+#[cfg(feature = "standalone")]
+pub(super) fn namespace_is_valid(lmid: libc::c_long) -> bool {
+    lmid == 0
+        || (lmid > 0
+            && lmid < MAX_NATIVE_NAMESPACES
+            && (lmid as usize) < NEXT_NAMESPACE_ID.load(Ordering::Acquire))
+}
 
 fn registry() -> &'static Mutex<Vec<NativeDso>> {
     NATIVE_DSOS.get_or_init(|| Mutex::new(Vec::new()))
@@ -881,6 +915,7 @@ fn prepare_file(
 fn pin_resident_dependency(
     name: &str,
     identity: Option<(u64, u64)>,
+    namespace_id: libc::c_long,
 ) -> Option<Option<ResidentPin>> {
     let _operation = OPERATIONS.lock();
     if process_exit::unloading() {
@@ -888,7 +923,7 @@ fn pin_resident_dependency(
     }
     let mut dsos = registry().lock().ok()?;
     let index = dsos.iter().position(|dso| {
-        if dso.retiring {
+        if dso.retiring || dso.namespace_id != namespace_id {
             return false;
         }
         if let Some((device, inode)) = identity {
@@ -897,6 +932,7 @@ fn pin_resident_dependency(
         dso.object.soname.as_deref() == Some(name)
             || dsos.iter().any(|consumer| {
                 !consumer.retiring
+                    && consumer.namespace_id == namespace_id
                     && consumer
                         .needed_by_name
                         .iter()
@@ -932,6 +968,7 @@ impl Drop for GroupRootOnDrop<'_> {
 fn prepare_group(
     root: PreparedDso,
     context: &SearchContext,
+    namespace_id: libc::c_long,
     #[cfg(not(feature = "standalone"))] parsed_out: Option<&mut RootParseOutcome>,
 ) -> Result<Vec<PreparedDso>, NativeLoadError> {
     #[cfg(not(feature = "standalone"))]
@@ -964,8 +1001,8 @@ fn prepare_group(
                 continue;
             }
             if !name.as_bytes().contains(&b'/') {
-                if let Some(pin) =
-                    pin_resident_dependency(&name, None).ok_or(NativeLoadError::LoaderBusy)?
+                if let Some(pin) = pin_resident_dependency(&name, None, namespace_id)
+                    .ok_or(NativeLoadError::LoaderBusy)?
                 {
                     let dependency = Dependency::Resident(pin.id);
                     group[cursor].resident_pins.push(pin);
@@ -1007,7 +1044,7 @@ fn prepare_group(
                     open_file(&path).map(|(file, device, inode)| (path, file, device, inode))
                 })
                 .ok_or(NativeLoadError::MissingDependency)?;
-            if let Some(pin) = pin_resident_dependency(&name, Some((device, inode)))
+            if let Some(pin) = pin_resident_dependency(&name, Some((device, inode)), namespace_id)
                 .ok_or(NativeLoadError::LoaderBusy)?
             {
                 let dependency = Dependency::Resident(pin.id);
@@ -1086,11 +1123,12 @@ fn lookup_order(resident: &[NativeDso], pending: &[NativeDso], root: usize) -> V
 }
 
 // Must be called with the registry locked. No additional lock or callback
-// is involved, so relocation, TLS and IFUNC see one consistent global order.
-fn global_scope_order(dsos: &[NativeDso]) -> Vec<usize> {
+// is involved, so relocation, TLS and IFUNC see one consistent global order
+// scoped strictly to `namespace_id`.
+fn global_scope_order(dsos: &[NativeDso], namespace_id: libc::c_long) -> Vec<usize> {
     let mut globals = dsos
         .iter()
-        .filter(|dso| dso.global && !dso.retiring)
+        .filter(|dso| dso.global && !dso.retiring && dso.namespace_id == namespace_id)
         .map(|dso| (dso.global_rank, dso.id))
         .collect::<Vec<_>>();
     globals.sort_unstable();
@@ -1098,9 +1136,13 @@ fn global_scope_order(dsos: &[NativeDso]) -> Vec<usize> {
 }
 
 fn promote_global(dsos: &mut [NativeDso], root: usize) {
+    let namespace_id = dsos
+        .iter()
+        .find(|dso| dso.id == root)
+        .map_or(0, |dso| dso.namespace_id);
     // A LOCAL object can predate every GLOBAL object. Promoting it appends
     // its BFS dependency closure; it must not jump ahead of existing globals.
-    let mut order = global_scope_order(dsos);
+    let mut order = global_scope_order(dsos, namespace_id);
     for id in lookup_order(dsos, &[], root) {
         if !order.contains(&id) {
             order.push(id);
@@ -1109,7 +1151,10 @@ fn promote_global(dsos: &mut [NativeDso], root: usize) {
     // Compact ranks after unload. Ranks are bounded by resident count, so
     // repeated opens cannot overflow a process-lifetime sequence counter.
     for (rank, id) in order.into_iter().enumerate() {
-        if let Some(dso) = dsos.iter_mut().find(|dso| dso.id == id && !dso.retiring) {
+        if let Some(dso) = dsos
+            .iter_mut()
+            .find(|dso| dso.id == id && !dso.retiring && dso.namespace_id == namespace_id)
+        {
             dso.global = true;
             dso.global_rank = rank;
         }
@@ -1139,6 +1184,7 @@ fn reopen(dsos: &mut [NativeDso], index: usize, flags: c_int) -> Option<*mut c_v
 fn map_object(
     prepared: &mut PreparedDso,
     id: usize,
+    namespace_id: libc::c_long,
     needed: Vec<usize>,
     needed_by_name: Vec<(String, usize)>,
 ) -> Option<NativeDso> {
@@ -1177,6 +1223,7 @@ fn map_object(
     prepared.bytes = Vec::new();
     Some(NativeDso {
         id,
+        namespace_id,
         device: prepared.device,
         inode: prepared.inode,
         _file: file,
@@ -1319,12 +1366,16 @@ impl SymbolLookup for Resolver<'_> {
     }
 }
 
-fn publish_group(group: &mut [PreparedDso], flags: c_int) -> Result<*mut c_void, NativeLoadError> {
+fn publish_group(
+    group: &mut [PreparedDso],
+    flags: c_int,
+    namespace_id: libc::c_long,
+) -> Result<*mut c_void, NativeLoadError> {
     // Rollback must release the registry mutex (scoped inside
     // `publish_group_inner`) before dropping pending registrations, whose
     // runtime may allocate/free its private unwind bookkeeping.
     let mut pending = Vec::new();
-    let result = publish_group_inner(group, flags, &mut pending);
+    let result = publish_group_inner(group, flags, namespace_id, &mut pending);
     #[cfg(not(feature = "standalone"))]
     if result.is_err()
         && !group.is_empty()
@@ -1341,14 +1392,16 @@ fn publish_group(group: &mut [PreparedDso], flags: c_int) -> Result<*mut c_void,
 fn publish_group_inner(
     group: &mut [PreparedDso],
     flags: c_int,
+    namespace_id: libc::c_long,
     pending: &mut Vec<NativeDso>,
 ) -> Result<*mut c_void, NativeLoadError> {
     let mut dsos = registry().lock().map_err(|_| NativeLoadError::LoaderBusy)?;
     // Another opener may have completed while this transaction read its files.
-    if let Some(index) = dsos
-        .iter()
-        .position(|dso| dso.device == group[0].device && dso.inode == group[0].inode)
-    {
+    if let Some(index) = dsos.iter().position(|dso| {
+        dso.namespace_id == namespace_id
+            && dso.device == group[0].device
+            && dso.inode == group[0].inode
+    }) {
         return reopen(&mut dsos, index, flags).ok_or(NativeLoadError::LoaderBusy);
     }
 
@@ -1362,10 +1415,11 @@ fn publish_group_inner(
         let index = visit[cursor];
         if ids[index].is_none() {
             let prepared = &group[index];
-            if let Some(dso) = dsos
-                .iter()
-                .find(|dso| dso.device == prepared.device && dso.inode == prepared.inode)
-            {
+            if let Some(dso) = dsos.iter().find(|dso| {
+                dso.namespace_id == namespace_id
+                    && dso.device == prepared.device
+                    && dso.inode == prepared.inode
+            }) {
                 if dso.retiring {
                     return Err(NativeLoadError::LoaderBusy);
                 }
@@ -1416,6 +1470,7 @@ fn publish_group_inner(
             map_object(
                 &mut group[index],
                 ids[index].ok_or(NativeLoadError::InvalidElf)?,
+                namespace_id,
                 needed,
                 needed_by_name,
             )
@@ -1655,6 +1710,14 @@ pub(super) enum NativeReopen {
 /// lock, reference accounting and promotion rules apply as for pathname opens.
 /// Keep rejection distinct from absence, including during IFUNC/process exit.
 pub(super) fn reopen_native_soname(name: &[u8], flags: c_int) -> NativeReopen {
+    reopen_native_soname_in_namespace(name, flags, 0)
+}
+
+pub(super) fn reopen_native_soname_in_namespace(
+    name: &[u8],
+    flags: c_int,
+    namespace_id: libc::c_long,
+) -> NativeReopen {
     if ifunc::active() || process_exit::unloading() {
         return NativeReopen::Rejected;
     }
@@ -1671,10 +1734,12 @@ pub(super) fn reopen_native_soname(name: &[u8], flags: c_int) -> NativeReopen {
         return NativeReopen::Rejected;
     };
     let Some(index) = dsos.iter().position(|dso| {
-        dso.object
-            .soname
-            .as_deref()
-            .is_some_and(|soname| soname.as_bytes() == name)
+        dso.namespace_id == namespace_id
+            && dso
+                .object
+                .soname
+                .as_deref()
+                .is_some_and(|soname| soname.as_bytes() == name)
     }) else {
         return NativeReopen::Missing;
     };
@@ -1692,7 +1757,16 @@ pub(super) fn reopen_native_soname(name: &[u8], flags: c_int) -> NativeReopen {
 
 #[allow(dead_code)]
 pub(super) fn load_native_dso(name: &[u8], flags: c_int) -> Result<*mut c_void, NativeLoadError> {
-    open::load(name, flags, None, &mut None)
+    open::load_in_namespace(name, flags, None, &mut None, 0)
+}
+
+#[cfg(feature = "standalone")]
+pub(super) fn load_native_dso_in_namespace(
+    name: &[u8],
+    flags: c_int,
+    namespace_id: libc::c_long,
+) -> Result<*mut c_void, NativeLoadError> {
+    open::load_in_namespace(name, flags, None, &mut None, namespace_id)
 }
 
 #[cfg(not(feature = "standalone"))]
@@ -1845,7 +1919,7 @@ fn resolve_native_dso_symbol_inner(
         dsos.iter().find(|dso| dso.id == id)?;
         lookup_order(&dsos, &[], id)
     } else {
-        global_scope_order(&dsos)
+        global_scope_order(&dsos, 0)
     };
     for candidate in order {
         let dso = dsos.iter().find(|dso| dso.id == candidate)?;

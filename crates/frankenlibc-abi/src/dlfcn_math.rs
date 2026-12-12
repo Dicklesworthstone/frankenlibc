@@ -569,9 +569,298 @@ mod libmvec_sse2 {
     }
 }
 
+/// Runtime-CPU-dispatched AVX (`_ZGVcN*`) and AVX2 (`_ZGVdN*`) 256-bit YMM vector
+/// math wrappers matching glibc `libmvec.so.1`'s x86-64 System V Vector ABI.
+/// Only returned after `is_x86_feature_detected!("avx")` / `is_x86_feature_detected!("avx2")`
+/// succeeds so baseline x86-64 CPUs never execute VEX instructions.
+#[cfg(target_arch = "x86_64")]
+#[allow(improper_ctypes_definitions)]
+mod libmvec_avx {
+    use core::arch::x86_64::{
+        __m256, __m256d, __m256i, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_storeu_pd,
+        _mm256_storeu_ps, _mm256_storeu_si256,
+    };
+
+    use crate::math_abi as math;
+
+    macro_rules! f64x4_unary {
+        ($($fn_name:ident => $scalar:ident),* $(,)?) => {
+            $(
+                #[target_feature(enable = "avx")]
+                unsafe extern "C" fn $fn_name(x: __m256d) -> __m256d {
+                    let mut lanes = [0.0f64; 4];
+                    // SAFETY: caller only resolves this symbol after verifying AVX support;
+                    // `lanes` is 32 bytes.
+                    unsafe {
+                        _mm256_storeu_pd(lanes.as_mut_ptr(), x);
+                        lanes[0] = math::$scalar(lanes[0]);
+                        lanes[1] = math::$scalar(lanes[1]);
+                        lanes[2] = math::$scalar(lanes[2]);
+                        lanes[3] = math::$scalar(lanes[3]);
+                        _mm256_loadu_pd(lanes.as_ptr())
+                    }
+                }
+            )*
+        };
+    }
+
+    macro_rules! f32x8_unary {
+        ($($fn_name:ident => $scalar:ident),* $(,)?) => {
+            $(
+                #[target_feature(enable = "avx")]
+                unsafe extern "C" fn $fn_name(x: __m256) -> __m256 {
+                    let mut lanes = [0.0f32; 8];
+                    // SAFETY: caller only resolves this symbol after verifying AVX support;
+                    // `lanes` is 32 bytes.
+                    unsafe {
+                        _mm256_storeu_ps(lanes.as_mut_ptr(), x);
+                        for slot in &mut lanes {
+                            *slot = math::$scalar(*slot);
+                        }
+                        _mm256_loadu_ps(lanes.as_ptr())
+                    }
+                }
+            )*
+        };
+    }
+
+    macro_rules! f64x4_binary {
+        ($($fn_name:ident => $scalar:ident),* $(,)?) => {
+            $(
+                #[target_feature(enable = "avx")]
+                unsafe extern "C" fn $fn_name(x: __m256d, y: __m256d) -> __m256d {
+                    let mut lx = [0.0f64; 4];
+                    let mut ly = [0.0f64; 4];
+                    // SAFETY: caller only resolves this symbol after verifying AVX support;
+                    // arrays are 32 bytes each.
+                    unsafe {
+                        _mm256_storeu_pd(lx.as_mut_ptr(), x);
+                        _mm256_storeu_pd(ly.as_mut_ptr(), y);
+                        for i in 0..4 {
+                            lx[i] = math::$scalar(lx[i], ly[i]);
+                        }
+                        _mm256_loadu_pd(lx.as_ptr())
+                    }
+                }
+            )*
+        };
+    }
+
+    macro_rules! f32x8_binary {
+        ($($fn_name:ident => $scalar:ident),* $(,)?) => {
+            $(
+                #[target_feature(enable = "avx")]
+                unsafe extern "C" fn $fn_name(x: __m256, y: __m256) -> __m256 {
+                    let mut lx = [0.0f32; 8];
+                    let mut ly = [0.0f32; 8];
+                    // SAFETY: caller only resolves this symbol after verifying AVX support;
+                    // arrays are 32 bytes each.
+                    unsafe {
+                        _mm256_storeu_ps(lx.as_mut_ptr(), x);
+                        _mm256_storeu_ps(ly.as_mut_ptr(), y);
+                        for i in 0..8 {
+                            lx[i] = math::$scalar(lx[i], ly[i]);
+                        }
+                        _mm256_loadu_ps(lx.as_ptr())
+                    }
+                }
+            )*
+        };
+    }
+
+    f64x4_unary!(
+        v4_acos => acos,
+        v4_acosh => acosh,
+        v4_asin => asin,
+        v4_asinh => asinh,
+        v4_atan => atan,
+        v4_atanh => atanh,
+        v4_cbrt => cbrt,
+        v4_cos => cos,
+        v4_cosh => cosh,
+        v4_erf => erf,
+        v4_erfc => erfc,
+        v4_exp => exp,
+        v4_exp10 => exp10,
+        v4_exp2 => exp2,
+        v4_expm1 => expm1,
+        v4_log => log,
+        v4_log10 => log10,
+        v4_log1p => log1p,
+        v4_log2 => log2,
+        v4_sin => sin,
+        v4_sinh => sinh,
+        v4_tan => tan,
+        v4_tanh => tanh,
+    );
+
+    f32x8_unary!(
+        v8_acosf => acosf,
+        v8_acoshf => acoshf,
+        v8_asinf => asinf,
+        v8_asinhf => asinhf,
+        v8_atanf => atanf,
+        v8_atanhf => atanhf,
+        v8_cbrtf => cbrtf,
+        v8_cosf => cosf,
+        v8_coshf => coshf,
+        v8_erff => erff,
+        v8_erfcf => erfcf,
+        v8_expf => expf,
+        v8_exp10f => exp10f,
+        v8_exp2f => exp2f,
+        v8_expm1f => expm1f,
+        v8_logf => logf,
+        v8_log10f => log10f,
+        v8_log1pf => log1pf,
+        v8_log2f => log2f,
+        v8_sinf => sinf,
+        v8_sinhf => sinhf,
+        v8_tanf => tanf,
+        v8_tanhf => tanhf,
+    );
+
+    f64x4_binary!(
+        v4_atan2 => atan2,
+        v4_hypot => hypot,
+        v4_pow => pow,
+    );
+
+    f32x8_binary!(
+        v8_atan2f => atan2f,
+        v8_hypotf => hypotf,
+        v8_powf => powf,
+    );
+
+    #[target_feature(enable = "avx")]
+    unsafe extern "C" fn v4_sincos(x: __m256d, sinp: __m256i, cosp: __m256i) {
+        let mut lx = [0.0f64; 4];
+        let mut sp = [0usize; 4];
+        let mut cp = [0usize; 4];
+        // SAFETY: caller supplies 4 writable `f64` sin pointers in `ymm1` and 4 cos
+        // pointers in `ymm2` per the x86-64 Vector Function ABI (`_ZGV{c,d}N4vvv_sincos`).
+        unsafe {
+            _mm256_storeu_pd(lx.as_mut_ptr(), x);
+            _mm256_storeu_si256(sp.as_mut_ptr().cast::<__m256i>(), sinp);
+            _mm256_storeu_si256(cp.as_mut_ptr().cast::<__m256i>(), cosp);
+            for i in 0..4 {
+                math::sincos(lx[i], sp[i] as *mut f64, cp[i] as *mut f64);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx")]
+    unsafe extern "C" fn v8_sincosf(
+        x: __m256,
+        sinp_lo: __m256i,
+        sinp_hi: __m256i,
+        cosp_lo: __m256i,
+        cosp_hi: __m256i,
+    ) {
+        let mut lx = [0.0f32; 8];
+        let mut sp = [0usize; 8];
+        let mut cp = [0usize; 8];
+        // SAFETY: caller supplies 8 writable `f32` sin/cos pointers packed across
+        // `ymm1..=ymm4` per the x86-64 Vector Function ABI (`_ZGV{c,d}N8vvv_sincosf`).
+        unsafe {
+            _mm256_storeu_ps(lx.as_mut_ptr(), x);
+            _mm256_storeu_si256(sp.as_mut_ptr().cast::<__m256i>(), sinp_lo);
+            _mm256_storeu_si256(sp.as_mut_ptr().add(4).cast::<__m256i>(), sinp_hi);
+            _mm256_storeu_si256(cp.as_mut_ptr().cast::<__m256i>(), cosp_lo);
+            _mm256_storeu_si256(cp.as_mut_ptr().add(4).cast::<__m256i>(), cosp_hi);
+            for i in 0..8 {
+                math::sincosf(lx[i], sp[i] as *mut f32, cp[i] as *mut f32);
+            }
+        }
+    }
+
+    pub(super) fn address(name: &str, version: Option<&str>) -> Option<Option<u64>> {
+        let suffix = if let Some(rest) = name.strip_prefix("_ZGVcN") {
+            if !std::arch::is_x86_feature_detected!("avx") {
+                return None;
+            }
+            rest
+        } else if let Some(rest) = name.strip_prefix("_ZGVdN") {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return None;
+            }
+            rest
+        } else {
+            return None;
+        };
+
+        let (node, func): (&str, *const ()) = match suffix {
+            "4v_cos" => ("GLIBC_2.22", v4_cos as *const ()),
+            "4v_exp" => ("GLIBC_2.22", v4_exp as *const ()),
+            "4v_log" => ("GLIBC_2.22", v4_log as *const ()),
+            "4v_sin" => ("GLIBC_2.22", v4_sin as *const ()),
+            "4vv_pow" => ("GLIBC_2.22", v4_pow as *const ()),
+            "4vvv_sincos" => ("GLIBC_2.22", v4_sincos as *const ()),
+            "8v_cosf" => ("GLIBC_2.22", v8_cosf as *const ()),
+            "8v_expf" => ("GLIBC_2.22", v8_expf as *const ()),
+            "8v_logf" => ("GLIBC_2.22", v8_logf as *const ()),
+            "8v_sinf" => ("GLIBC_2.22", v8_sinf as *const ()),
+            "8vv_powf" => ("GLIBC_2.22", v8_powf as *const ()),
+            "8vvv_sincosf" => ("GLIBC_2.22", v8_sincosf as *const ()),
+            "4v_acos" => ("GLIBC_2.35", v4_acos as *const ()),
+            "4v_acosh" => ("GLIBC_2.35", v4_acosh as *const ()),
+            "4v_asin" => ("GLIBC_2.35", v4_asin as *const ()),
+            "4v_asinh" => ("GLIBC_2.35", v4_asinh as *const ()),
+            "4v_atan" => ("GLIBC_2.35", v4_atan as *const ()),
+            "4v_atanh" => ("GLIBC_2.35", v4_atanh as *const ()),
+            "4v_cbrt" => ("GLIBC_2.35", v4_cbrt as *const ()),
+            "4v_cosh" => ("GLIBC_2.35", v4_cosh as *const ()),
+            "4v_erf" => ("GLIBC_2.35", v4_erf as *const ()),
+            "4v_erfc" => ("GLIBC_2.35", v4_erfc as *const ()),
+            "4v_exp10" => ("GLIBC_2.35", v4_exp10 as *const ()),
+            "4v_exp2" => ("GLIBC_2.35", v4_exp2 as *const ()),
+            "4v_expm1" => ("GLIBC_2.35", v4_expm1 as *const ()),
+            "4v_log10" => ("GLIBC_2.35", v4_log10 as *const ()),
+            "4v_log1p" => ("GLIBC_2.35", v4_log1p as *const ()),
+            "4v_log2" => ("GLIBC_2.35", v4_log2 as *const ()),
+            "4v_sinh" => ("GLIBC_2.35", v4_sinh as *const ()),
+            "4v_tan" => ("GLIBC_2.35", v4_tan as *const ()),
+            "4v_tanh" => ("GLIBC_2.35", v4_tanh as *const ()),
+            "4vv_atan2" => ("GLIBC_2.35", v4_atan2 as *const ()),
+            "4vv_hypot" => ("GLIBC_2.35", v4_hypot as *const ()),
+            "8v_acosf" => ("GLIBC_2.35", v8_acosf as *const ()),
+            "8v_acoshf" => ("GLIBC_2.35", v8_acoshf as *const ()),
+            "8v_asinf" => ("GLIBC_2.35", v8_asinf as *const ()),
+            "8v_asinhf" => ("GLIBC_2.35", v8_asinhf as *const ()),
+            "8v_atanf" => ("GLIBC_2.35", v8_atanf as *const ()),
+            "8v_atanhf" => ("GLIBC_2.35", v8_atanhf as *const ()),
+            "8v_cbrtf" => ("GLIBC_2.35", v8_cbrtf as *const ()),
+            "8v_coshf" => ("GLIBC_2.35", v8_coshf as *const ()),
+            "8v_erff" => ("GLIBC_2.35", v8_erff as *const ()),
+            "8v_erfcf" => ("GLIBC_2.35", v8_erfcf as *const ()),
+            "8v_exp10f" => ("GLIBC_2.35", v8_exp10f as *const ()),
+            "8v_exp2f" => ("GLIBC_2.35", v8_exp2f as *const ()),
+            "8v_expm1f" => ("GLIBC_2.35", v8_expm1f as *const ()),
+            "8v_log10f" => ("GLIBC_2.35", v8_log10f as *const ()),
+            "8v_log1pf" => ("GLIBC_2.35", v8_log1pf as *const ()),
+            "8v_log2f" => ("GLIBC_2.35", v8_log2f as *const ()),
+            "8v_sinhf" => ("GLIBC_2.35", v8_sinhf as *const ()),
+            "8v_tanf" => ("GLIBC_2.35", v8_tanf as *const ()),
+            "8v_tanhf" => ("GLIBC_2.35", v8_tanhf as *const ()),
+            "8vv_atan2f" => ("GLIBC_2.35", v8_atan2f as *const ()),
+            "8vv_hypotf" => ("GLIBC_2.35", v8_hypotf as *const ()),
+            _ => return None,
+        };
+        Some(
+            version
+                .is_none_or(|v| v == node)
+                .then_some(func as usize as u64),
+        )
+    }
+}
+
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     #[cfg(target_arch = "x86_64")]
     if let Some(resolved) = libmvec_sse2::address(name, version) {
+        return resolved;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(resolved) = libmvec_avx::address(name, version) {
         return resolved;
     }
     #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]

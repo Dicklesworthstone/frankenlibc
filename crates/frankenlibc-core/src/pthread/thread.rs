@@ -282,7 +282,12 @@ pub struct StaticTlsModulePlacement {
 }
 
 /// Maximum number of static `PT_TLS` modules tracked inline without heap allocation.
-pub const MAX_STATIC_TLS_MODULES: usize = 64;
+pub const MAX_STATIC_TLS_MODULES: usize = 128;
+
+/// Static TLS surplus reserved below Variant II (x86_64) / above Variant I (aarch64)
+/// startup TLS blocks so `dlopen()` can materialize `DF_STATIC_TLS` (`R_X86_64_TPOFF64`)
+/// libraries (such as `libgomp` / Initial-Exec plugins) without reallocating TCBs.
+pub const STATIC_TLS_SURPLUS: usize = 4096;
 
 /// Reserved `tcbhead_t` prefix on x86_64 (`+0x00..+0x38`, rounded to 64 bytes).
 pub const TCB_HEAD_RESERVED_X86_64: usize = 64;
@@ -292,15 +297,30 @@ pub const TCB_HEAD_SIZE_AARCH64: usize = 16;
 /// reserved `tcbhead_t` fields: `+0x40` on x86_64, `-0x40` on aarch64).
 pub const NATIVE_TLS_INLINE_HEADER_SLOT: usize = 64;
 
+/// Fixed TP-relative offset of the embedded 32-byte `struct rseq` area inside
+/// `NativeTlsInlineHeader` (`+0x40 + 0x20 = +0x60` on x86_64; `-0x40 + 0x20 = -0x20`
+/// on aarch64 — both 32-byte aligned because `tp` is aligned to `>= 64`).
+pub const STANDALONE_RSEQ_TP_OFFSET_X86_64: isize = 96;
+pub const STANDALONE_RSEQ_TP_OFFSET_AARCH64: isize = -32;
+
 /// FrankenLibC private per-thread inline fast-reentry header stored at a fixed
-/// offset outside glibc's reserved `tcbhead_t` fields.
-#[repr(C, align(16))]
+/// offset outside glibc's reserved `tcbhead_t` fields, plus an embedded 32-byte
+/// aligned `struct rseq` slot for standalone `sched_getcpu()` fast-path reads.
+#[repr(C, align(32))]
 pub struct NativeTlsInlineHeader {
     pub tid: AtomicI32,
     pub validation_depth: AtomicU32,
     pub allocator_depth: AtomicU32,
     pub signal_depth: AtomicU32,
+    _rseq_pad: [u32; 4],
+    /// 32-byte Linux `struct rseq` (`cpu_id_start`, `cpu_id`, `rseq_cs`, `flags`,
+    /// `node_id`, `mm_cid`, pad). Initialized with `cpu_id = -1` (`RSEQ_CPU_ID_UNINITIALIZED`).
+    pub rseq_area: [u32; 8],
 }
+
+const _: () =
+    assert!(core::mem::size_of::<NativeTlsInlineHeader>() == NATIVE_TLS_INLINE_HEADER_SLOT);
+const _: () = assert!(core::mem::offset_of!(NativeTlsInlineHeader, rseq_area) == 32);
 
 impl NativeTlsInlineHeader {
     pub const fn new() -> Self {
@@ -309,8 +329,22 @@ impl NativeTlsInlineHeader {
             validation_depth: AtomicU32::new(0),
             allocator_depth: AtomicU32::new(0),
             signal_depth: AtomicU32::new(0),
+            _rseq_pad: [0; 4],
+            // Linux ABI: rseq.cpu_id (word 1) starts at RSEQ_CPU_ID_UNINITIALIZED (-1).
+            rseq_area: [0, u32::MAX, 0, 0, 0, 0, 0, 0],
         }
     }
+}
+
+/// Return the `(area_ptr, 32)` `struct rseq` descriptor inside an owned standalone TCB.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+pub fn standalone_rseq_area(tls: &OwnedThreadTls) -> (*mut u8, u32) {
+    #[cfg(target_arch = "x86_64")]
+    let offset = STANDALONE_RSEQ_TP_OFFSET_X86_64;
+    #[cfg(target_arch = "aarch64")]
+    let offset = STANDALONE_RSEQ_TP_OFFSET_AARCH64;
+    ((tls.tp as isize).wrapping_add(offset) as *mut u8, 32)
 }
 
 impl Default for NativeTlsInlineHeader {
@@ -803,10 +837,12 @@ pub unsafe fn allocate_standalone_thread_tls(
     let meta_bytes =
         align_up_checked(core::mem::size_of::<StandaloneTlsMeta>(), 64).ok_or(ENOMEM)?;
     let align_slack = layout.alignment.saturating_sub(page_size);
+    let surplus_bytes = STATIC_TLS_SURPLUS;
     let writable_bytes = align_up_checked(
         layout
             .total_size
-            .checked_add(meta_bytes)
+            .checked_add(surplus_bytes)
+            .and_then(|n| n.checked_add(meta_bytes))
             .and_then(|n| n.checked_add(align_slack))
             .ok_or(ENOMEM)?,
         page_size,
@@ -836,7 +872,16 @@ pub unsafe fn allocate_standalone_thread_tls(
     }
 
     let writable_start = (mapping_base as usize) + guard_bytes;
-    let region_start = align_up_checked(writable_start, layout.alignment).ok_or_else(|| {
+    let region_base_hint = match variant {
+        TlsVariant::Variant2X86_64 => {
+            writable_start.checked_add(surplus_bytes).ok_or_else(|| {
+                let _ = unsafe { syscall::sys_munmap(mapping_base, total_map_len) };
+                ENOMEM
+            })?
+        }
+        TlsVariant::Variant1Aarch64 => writable_start,
+    };
+    let region_start = align_up_checked(region_base_hint, layout.alignment).ok_or_else(|| {
         let _ = unsafe { syscall::sys_munmap(mapping_base, total_map_len) };
         ENOMEM
     })?;
@@ -905,8 +950,12 @@ pub unsafe fn allocate_standalone_thread_tls(
         (tp as isize).wrapping_add(layout.inline_header_tp_offset) as *mut NativeTlsInlineHeader;
     unsafe { inline_hdr.write(NativeTlsInlineHeader::new()) };
 
-    // Store reclamation metadata right after the aligned TLS/TCB region.
-    let meta_addr = align_up_checked(region_start + layout.total_size, 16).ok_or_else(|| {
+    // Store reclamation metadata right after the aligned TLS/TCB region (plus Variant I surplus).
+    let meta_offset_base = match variant {
+        TlsVariant::Variant2X86_64 => region_start + layout.total_size,
+        TlsVariant::Variant1Aarch64 => region_start + layout.total_size + surplus_bytes,
+    };
+    let meta_addr = align_up_checked(meta_offset_base, 16).ok_or_else(|| {
         unsafe { ThreadDtv::reclaim(dtv) };
         let _ = unsafe { syscall::sys_munmap(mapping_base, total_map_len) };
         ENOMEM

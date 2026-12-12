@@ -436,7 +436,7 @@ fn search_order(dsos: &[NativeDso], caller: usize) -> Option<Search> {
         .lookup_scopes
         .first()
         .is_some_and(|scope| scope.deepbind);
-    let mut global = global_scope_order(dsos);
+    let mut global = global_scope_order(dsos, dso.namespace_id);
     let mut before = if dso.symbolic {
         vec![caller]
     } else {

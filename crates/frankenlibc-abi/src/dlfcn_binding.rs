@@ -64,7 +64,7 @@ pub(super) fn split_scope<'a>(
     flags: c_int,
 ) -> Option<SplitScope<'a>> {
     let local = lookup_order(resident, pending, root);
-    let global = super::global_scope_order(resident);
+    let global = super::global_scope_order(resident, requester.namespace_id);
     let mut before_ids = Vec::new();
     let mut after_ids = Vec::new();
     if requester.symbolic {
