@@ -190,10 +190,7 @@ impl<'a> Cache<'a> {
         no_default: bool,
         mut accept: impl FnMut(&[u8]) -> Option<T>,
     ) -> Option<T> {
-        if name.is_empty()
-            || name.len() >= MAX_STRING
-            || name.contains(&0)
-            || name.contains(&b'/')
+        if name.is_empty() || name.len() >= MAX_STRING || name.contains(&0) || name.contains(&b'/')
         {
             return None;
         }
@@ -366,7 +363,10 @@ mod tests {
         put(&mut bytes, OLD_HEADER, native_flags());
         put(&mut bytes, OLD_HEADER + 8, 13);
         bytes.extend_from_slice(b"libchoice.so\0/vendor/libchoice.so\0");
-        assert_eq!(paths(&bytes, 1, false), vec![b"/vendor/libchoice.so".to_vec()]);
+        assert_eq!(
+            paths(&bytes, 1, false),
+            vec![b"/vendor/libchoice.so".to_vec()]
+        );
         put(&mut bytes, OLD_HEADER + 8, u32::MAX);
         assert!(paths(&bytes, 1, false).is_empty());
     }
@@ -423,8 +423,18 @@ mod tests {
             &[
                 (b"libchoice.so", b"/base.so", native_flags(), 0),
                 (b"libchoice.so", b"/v2.so", native_flags(), HWCAP_EXTENSION),
-                (b"libchoice.so", b"/v4.so", native_flags(), HWCAP_EXTENSION | 2),
-                (b"libchoice.so", b"/v3.so", native_flags(), HWCAP_EXTENSION | 1),
+                (
+                    b"libchoice.so",
+                    b"/v4.so",
+                    native_flags(),
+                    HWCAP_EXTENSION | 2,
+                ),
+                (
+                    b"libchoice.so",
+                    b"/v3.so",
+                    native_flags(),
+                    HWCAP_EXTENSION | 1,
+                ),
             ],
             &[b"x86-64-v2", b"x86-64-v3", b"x86-64-v4"],
         )
@@ -501,8 +511,18 @@ mod tests {
         let bytes = fixture(
             &[
                 (b"libchoice.so", b"/lib64/libchoice.so", native_flags(), 0),
-                (b"libchoice.so", b"/usr/lib/./libchoice.so", native_flags(), 0),
-                (b"libchoice.so", b"/lib64-extra/libchoice.so", native_flags(), 0),
+                (
+                    b"libchoice.so",
+                    b"/usr/lib/./libchoice.so",
+                    native_flags(),
+                    0,
+                ),
+                (
+                    b"libchoice.so",
+                    b"/lib64-extra/libchoice.so",
+                    native_flags(),
+                    0,
+                ),
                 (b"libchoice.so", b"/vendor/libchoice.so", native_flags(), 0),
             ],
             &[],
@@ -515,7 +535,9 @@ mod tests {
                 b"/vendor/libchoice.so".to_vec()
             ]
         );
-        assert!(is_default_path(b"/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/x.so"));
+        assert!(is_default_path(
+            b"/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/x.so"
+        ));
         assert!(!is_default_path(b"/usr/library/x.so"));
     }
 

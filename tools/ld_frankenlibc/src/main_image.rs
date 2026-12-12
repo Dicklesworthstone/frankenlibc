@@ -62,13 +62,15 @@ impl<'a> Invocation<'a> {
             let bytes = unsafe { core::slice::from_raw_parts(pointer, super::cstr_len(pointer)) };
             match bytes {
                 b"--help" => {
-                    stdout(b"Usage: ld-frankenlibc.so [OPTION]... PROGRAM [ARGS]...\n\
+                    stdout(
+                        b"Usage: ld-frankenlibc.so [OPTION]... PROGRAM [ARGS]...\n\
 Load and run an ELF64 program with the FrankenLibC dynamic linker.\n\
   --library-path PATH  use PATH instead of LD_LIBRARY_PATH\n\
   --list               list dependencies without running program code\n\
   --help               display this help\n\
   --version            display the loader version\n\
-  --                   end loader options\n");
+  --                   end loader options\n",
+                    );
                     super::sys_exit_group(0);
                 }
                 b"--version" => {

@@ -57,8 +57,24 @@ fn is_descriptor(_relocation: &Elf64Rela) -> bool {
     false
 }
 
+#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+const R_X86_64_TPOFF64: u32 = 18;
+
+#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+fn is_tpoff(relocation: &Elf64Rela) -> bool {
+    relocation.reloc_type().to_u32() == R_X86_64_TPOFF64
+}
+
+#[cfg(not(all(feature = "standalone", target_arch = "x86_64")))]
+fn is_tpoff(_relocation: &Elf64Rela) -> bool {
+    false
+}
+
 pub(super) fn handles(relocation: &Elf64Rela) -> bool {
-    is_dtpmod(relocation) || is_dtpoff(relocation) || is_descriptor(relocation)
+    is_dtpmod(relocation)
+        || is_dtpoff(relocation)
+        || is_descriptor(relocation)
+        || is_tpoff(relocation)
 }
 
 fn load_contains(object: &LoadedObject, start: u64, size: u64) -> bool {
@@ -75,7 +91,12 @@ fn load_contains(object: &LoadedObject, start: u64, size: u64) -> bool {
     })
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+fn is_unsupported_tls_reloc_type(raw_type: u32) -> bool {
+    matches!(raw_type, 19..=23 | 34 | 35)
+}
+
+#[cfg(all(not(feature = "standalone"), target_arch = "x86_64"))]
 fn is_unsupported_tls_reloc_type(raw_type: u32) -> bool {
     matches!(raw_type, 18..=23 | 34 | 35)
 }
@@ -433,6 +454,18 @@ pub(super) fn relocate(dso: &NativeDso, memory: &mut [u8], resolver: &Resolver<'
             {
                 return None;
             }
+        } else if is_tpoff(relocation) {
+            #[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+            {
+                let value = resolve_tpoff64_value(dso, resolver, definition, relocation.r_addend)?;
+                memory
+                    .get_mut(start..start.checked_add(8)?)?
+                    .copy_from_slice(&value.to_le_bytes());
+            }
+            #[cfg(not(all(feature = "standalone", target_arch = "x86_64")))]
+            {
+                return None;
+            }
         } else {
             // Preserve the existing GD/LD contract; missing weak module-index
             // pairs are not implicitly treated as host DTV module zero.
@@ -735,6 +768,10 @@ pub(super) fn module_address(module_id: usize, offset: usize) -> *mut c_void {
                 .and_then(|dso| dso.tls.clone())
         })
     });
+    #[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+    if let Some(addr) = surplus_static_tls_address(module_id, offset) {
+        return addr;
+    }
     module
         .and_then(|module| address(&module, offset))
         .unwrap_or(std::ptr::null_mut())
@@ -751,4 +788,249 @@ pub(super) fn resolver_address(version: Option<&str>) -> Option<u64> {
         return None;
     }
     Some(get_addr as *const () as usize as u64)
+}
+
+#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+struct SurplusStaticTlsSlot {
+    module_id: usize,
+    tp_offset: isize,
+    memsz: usize,
+    template: Vec<u8>,
+}
+
+#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+struct SurplusStaticTlsState {
+    startup_tcb_offset: Option<usize>,
+    used: usize,
+    slots: Vec<SurplusStaticTlsSlot>,
+}
+
+#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+static SURPLUS_STATIC_TLS: std::sync::OnceLock<std::sync::Mutex<SurplusStaticTlsState>> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+fn surplus_state() -> &'static std::sync::Mutex<SurplusStaticTlsState> {
+    SURPLUS_STATIC_TLS.get_or_init(|| {
+        std::sync::Mutex::new(SurplusStaticTlsState {
+            startup_tcb_offset: None,
+            used: 0,
+            slots: Vec::new(),
+        })
+    })
+}
+
+#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+#[inline]
+fn current_x86_64_tp() -> usize {
+    let tp: usize;
+    // SAFETY: reading `%fs:0` yields the calling thread's x86_64 TCB self-pointer.
+    unsafe {
+        core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, readonly, preserves_flags));
+    }
+    tp
+}
+
+#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+fn compute_startup_tcb_offset(tp: usize) -> Option<usize> {
+    let head = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
+    if head.is_null() || tp == 0 {
+        return None;
+    }
+    let mut cur = head;
+    let mut max_neg = 0usize;
+    let mut max_align = 64usize;
+    for _ in 0..514 {
+        if cur.is_null() {
+            break;
+        }
+        // SAFETY: `ld-frankenlibc` publishes immutable process-lifetime `StartupMapObject` nodes.
+        let obj = unsafe { &*cur };
+        if obj.tls_modid != 0 {
+            let pair = [obj.tls_modid, 0usize];
+            let block = unsafe { crate::glibc_internal_abi::resolve_startup_tls(&pair) } as usize;
+            if block != 0 && block < tp {
+                max_neg = max_neg.max(tp - block);
+            }
+            if !obj.phdr.is_null() && obj.phnum > 0 {
+                let phdrs = unsafe { std::slice::from_raw_parts(obj.phdr, obj.phnum as usize) };
+                for ph in phdrs {
+                    if ph.p_type == libc::PT_TLS {
+                        let a = (ph.p_align as usize).max(1);
+                        if a.is_power_of_two() && a > max_align {
+                            max_align = a;
+                        }
+                    }
+                }
+            }
+        }
+        cur = obj.next;
+    }
+    let mask = max_align - 1;
+    Some((max_neg + mask) & !mask)
+}
+
+#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+fn surplus_static_tls_address(module_id: usize, offset: usize) -> Option<*mut c_void> {
+    let guard = surplus_state().lock().ok()?;
+    let slot = guard.slots.iter().find(|s| s.module_id == module_id)?;
+    if offset > slot.memsz {
+        return None;
+    }
+    let tp = current_x86_64_tp();
+    if tp == 0 {
+        return None;
+    }
+    Some(
+        (tp as isize)
+            .wrapping_add(slot.tp_offset)
+            .wrapping_add(offset as isize) as *mut c_void,
+    )
+}
+
+#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+fn resolve_tpoff64_value(
+    dso: &NativeDso,
+    resolver: &Resolver<'_>,
+    definition: Definition,
+    addend: i64,
+) -> Option<u64> {
+    let tp = current_x86_64_tp();
+    if tp == 0 || unsafe { crate::glibc_internal_abi::owned_startup_map_head() }.is_null() {
+        return None;
+    }
+    match definition {
+        Definition::UndefinedWeak => Some(addend as u64),
+        Definition::StartupTls {
+            module_id,
+            offset,
+            limit,
+        } => {
+            let sym_off = addend_offset(offset, limit, addend)?;
+            let pair = [module_id, 0usize];
+            let block = unsafe { crate::glibc_internal_abi::resolve_startup_tls(&pair) } as usize;
+            if block == 0 {
+                return None;
+            }
+            let tp_off = (block as isize).wrapping_sub(tp as isize);
+            Some((tp_off.wrapping_add(sym_off as isize)) as i64 as u64)
+        }
+        Definition::Tls {
+            provider,
+            offset,
+            limit,
+        } => {
+            let sym_off = addend_offset(offset, limit, addend)?;
+            let provider_dso = if provider == dso.id {
+                dso
+            } else {
+                resolver
+                    .scope
+                    .iter()
+                    .copied()
+                    .find(|candidate| candidate.id == provider)?
+            };
+            let segment = provider_dso.object.tls_segment.as_ref()?;
+            let memsz = usize::try_from(segment.memsz).ok()?;
+            let align = usize::try_from(segment.align.max(1)).ok()?;
+            if !align.is_power_of_two() {
+                return None;
+            }
+            let first_byte = usize::try_from(segment.vaddr % align as u64).ok()?;
+            let filesz = usize::try_from(segment.filesz).ok()?;
+
+            let mut state = surplus_state().lock().ok()?;
+            let base_offset = match state.startup_tcb_offset {
+                Some(v) => v,
+                None => {
+                    let computed = compute_startup_tcb_offset(tp)?;
+                    state.startup_tcb_offset = Some(computed);
+                    computed
+                }
+            };
+            let tp_offset = if let Some(existing) =
+                state.slots.iter().find(|s| s.module_id == provider)
+            {
+                existing.tp_offset
+            } else {
+                let raw_end = state.used.checked_add(memsz)?.checked_add(first_byte)?;
+                let aligned_end = (raw_end.checked_add(align - 1)?) & !(align - 1);
+                let next_used = aligned_end.checked_sub(first_byte)?;
+                if next_used > frankenlibc_core::pthread::thread::STATIC_TLS_SURPLUS {
+                    return None;
+                }
+                let total_neg = base_offset.checked_add(next_used)?;
+                let tp_off = -(isize::try_from(total_neg).ok()?);
+                let mut template = Vec::new();
+                if filesz > 0 {
+                    let start = provider_dso
+                        .mapping
+                        .range(&provider_dso.object, segment.vaddr, filesz)?
+                        .start;
+                    template.try_reserve_exact(filesz).ok()?;
+                    // SAFETY: validated PT_TLS template inside `provider_dso`'s mapped ELF image.
+                    let src = unsafe {
+                        std::slice::from_raw_parts(
+                            (provider_dso.mapping.base + start) as *const u8,
+                            filesz,
+                        )
+                    };
+                    template.extend_from_slice(src);
+                }
+                // Populate the current thread's surplus static TLS slot immediately.
+                let dst = (tp as isize).wrapping_add(tp_off) as *mut u8;
+                // SAFETY: `[tp - base_offset - STATIC_TLS_SURPLUS .. tp - base_offset)`
+                // was mapped RW by `ld-frankenlibc` / `allocate_standalone_thread_tls`.
+                unsafe {
+                    if !template.is_empty() {
+                        std::ptr::copy_nonoverlapping(template.as_ptr(), dst, template.len());
+                    }
+                    if memsz > template.len() {
+                        std::ptr::write_bytes(dst.add(template.len()), 0, memsz - template.len());
+                    }
+                }
+                state.used = next_used;
+                state.slots.push(SurplusStaticTlsSlot {
+                    module_id: provider,
+                    tp_offset: tp_off,
+                    memsz,
+                    template,
+                });
+                tp_off
+            };
+            drop(state);
+
+            let mut providers = resolver.providers.borrow_mut();
+            if !providers.contains(&provider) {
+                providers.push(provider);
+            }
+            Some((tp_offset.wrapping_add(sym_off as isize)) as i64 as u64)
+        }
+    }
+}
+
+/// Populate all dynamically loaded `DF_STATIC_TLS` surplus slots into a newly
+/// allocated standalone worker thread's TCB before `clone(CLONE_SETTLS)`.
+#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+pub(super) unsafe fn initialize_surplus_static_tls_for_new_thread(tp: usize) {
+    let Ok(state) = surplus_state().lock() else {
+        return;
+    };
+    for slot in &state.slots {
+        let dst = (tp as isize).wrapping_add(slot.tp_offset) as *mut u8;
+        // SAFETY: `allocate_standalone_thread_tls` reserved `STATIC_TLS_SURPLUS` bytes
+        // strictly below `tp - startup_tcb_offset`, matching `slot.tp_offset`.
+        unsafe {
+            if !slot.template.is_empty() {
+                std::ptr::copy_nonoverlapping(slot.template.as_ptr(), dst, slot.template.len());
+            }
+            if slot.memsz > slot.template.len() {
+                std::ptr::write_bytes(
+                    dst.add(slot.template.len()),
+                    0,
+                    slot.memsz - slot.template.len(),
+                );
+            }
+        }
+    }
 }
