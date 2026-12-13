@@ -393,6 +393,17 @@ def main() -> int:
                 source_loader = cand_loader
                 shutil.copy2(source_loader, payload_dir / "ld-frankenlibc.so")
                 os.chmod(payload_dir / "ld-frankenlibc.so", 0o755)
+                for soname in (
+                    "libc.so.6",
+                    "libm.so.6",
+                    "libpthread.so.0",
+                    "libdl.so.2",
+                    "librt.so.1",
+                    "libgcc_s.so.1",
+                    "libcrypt.so.1",
+                    "libmvec.so.1",
+                ):
+                    os.symlink(payload_artifact.name, payload_dir / soname)
         installed_bytes = payload_artifact.stat().st_size + (
             (payload_dir / "ld-frankenlibc.so").stat().st_size if source_loader is not None else 0
         )
@@ -632,46 +643,65 @@ def main() -> int:
                                 r"^(?:libc[.-]|libpthread[.-]|libdl[.-]|libm[.-]|librt[.-]|libgcc_s[.-]|ld-linux|ld-musl)"
                             )
                             for fl_mode in ("strict", "hardened"):
-                                cmd_env = os.environ.copy()
-                                cmd_env.pop("LD_PRELOAD", None)
-                                cmd_env.pop("LD_AUDIT", None)
-                                cmd_env["FRANKENLIBC_MODE"] = fl_mode
-                                proc = subprocess.run(
-                                    [str(probe_bin)],
-                                    cwd=str(work_dir),
-                                    env=cmd_env,
-                                    text=True,
-                                    capture_output=True,
-                                    timeout=30,
-                                    check=False,
-                                )
-                                host_hits = sorted(
-                                    {
-                                        fields[5]
-                                        for line in proc.stdout.splitlines()
-                                        for fields in [line.split(maxsplit=5)]
-                                        if len(fields) == 6
-                                        and fields[5].startswith("/")
-                                        and host_re.match(Path(fields[5]).name)
+                                for launch_kind, argv in (
+                                    ("pt_interp", [str(probe_bin)]),
+                                    (
+                                        "explicit_loader",
+                                        [
+                                            str(installed_loader),
+                                            "--library-path",
+                                            str(installed_artifact.parent),
+                                            str(probe_bin),
+                                        ],
+                                    ),
+                                ):
+                                    cmd_env = os.environ.copy()
+                                    cmd_env.pop("LD_PRELOAD", None)
+                                    cmd_env.pop("LD_AUDIT", None)
+                                    cmd_env.pop("LD_LIBRARY_PATH", None)
+                                    cmd_env["FRANKENLIBC_MODE"] = fl_mode
+                                    proc = subprocess.run(
+                                        argv,
+                                        cwd=str(work_dir),
+                                        env=cmd_env,
+                                        text=True,
+                                        capture_output=True,
+                                        timeout=30,
+                                        check=False,
+                                    )
+                                    host_hits = sorted(
+                                        {
+                                            fields[5]
+                                            for line in proc.stdout.splitlines()
+                                            for fields in [line.split(maxsplit=5)]
+                                            if len(fields) == 6
+                                            and fields[5].startswith("/")
+                                            and host_re.match(Path(fields[5]).name)
+                                        }
+                                    )
+                                    has_loader = str(installed_loader.resolve()) in proc.stdout
+                                    has_libc = str(installed_artifact.resolve()) in proc.stdout
+                                    has_build_tree_fallback = (
+                                        str(source_artifact.resolve()) in proc.stdout
+                                        or str(source_loader.resolve()) in proc.stdout
+                                    )
+                                    mode_ok = (
+                                        proc.returncode == 0
+                                        and not host_hits
+                                        and has_loader
+                                        and has_libc
+                                        and not has_build_tree_fallback
+                                    )
+                                    mode_results[f"{fl_mode}:{launch_kind}"] = {
+                                        "exit_code": proc.returncode,
+                                        "host_mappings": host_hits,
+                                        "installed_loader_mapped": has_loader,
+                                        "installed_libc_mapped": has_libc,
+                                        "build_tree_fallback": has_build_tree_fallback,
+                                        "status": "pass" if mode_ok else "fail",
                                     }
-                                )
-                                has_loader = str(installed_loader.resolve()) in proc.stdout
-                                has_libc = str(installed_artifact.resolve()) in proc.stdout
-                                mode_ok = (
-                                    proc.returncode == 0
-                                    and not host_hits
-                                    and has_loader
-                                    and has_libc
-                                )
-                                mode_results[fl_mode] = {
-                                    "exit_code": proc.returncode,
-                                    "host_mappings": host_hits,
-                                    "installed_loader_mapped": has_loader,
-                                    "installed_libc_mapped": has_libc,
-                                    "status": "pass" if mode_ok else "fail",
-                                }
-                                if not mode_ok:
-                                    all_modes_ok = False
+                                    if not mode_ok:
+                                        all_modes_ok = False
                             exec_detail["modes"] = mode_results
                             exec_ok = all_modes_ok
                             if not all_modes_ok:
