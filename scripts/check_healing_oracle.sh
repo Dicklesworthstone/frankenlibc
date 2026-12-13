@@ -179,23 +179,62 @@ computed = {
 
 summary_mismatches = []
 for key, value in computed.items():
-    if summary.get(key) != value:
+    if type(summary.get(key)) is not int or summary.get(key) != value:
         summary_mismatches.append(f"summary.{key}={summary.get(key)} != computed={value}")
+rate = 100.0 * computed["passed"] / len(rows) if rows else 0.0
+if summary.get("pass_rate_percent") != rate:
+    summary_mismatches.append(f"wrong pass_rate_percent, expected {rate}")
 
 mode_values = {row.get("mode") for row in rows}
-mode_coverage_ok = {"strict", "hardened"}.issubset(mode_values)
+mode_coverage_ok = mode_values == {"strict", "hardened"} and all(
+    sum(row.get("mode") == mode for row in rows) == 14 for mode in mode_values
+)
 
 # A green aggregate cannot stand in for the observation of a specific repair.
 evidence_errors = []
+library, probe = str(Path(library).resolve(strict=True)), str(Path(probe).resolve(strict=True))
+if (current.get("library") != library or current.get("campaign") != "healing_oracle" or
+        current.get("mode") != "both"):
+    evidence_errors.append("wrong library, campaign or mode")
+
+def matches(left, right, fields):
+    # Python otherwise considers false == 0 and true == 1, even inside dicts.
+    return all(k in left and k in right and
+               json.dumps(left[k], sort_keys=True) == json.dumps(right[k], sort_keys=True)
+               for k in fields)
+
+def valid_observation(obs, expected, hardened):
+    # The strict control watches the same numeric action as its fault case.
+    # The counter delta, not the action ID, distinguishes a repair.
+    if not matches(obs, expected, ("case_id", "mode", "action", "errno", "value", "prefix", "nul")):
+        return False
+    before, after = obs.get("counter_before"), obs.get("counter_after")
+    if not all(type(n) is int and 0 <= n < (1 << 64) - 1 for n in (before, after)):
+        return False
+    if after - before != int(hardened) or type(obs.get("same_pointer")) is not bool:
+        return False
+    if hardened and obs["action"] == 5 and obs["same_pointer"]:
+        return False
+    # Guard contents can vary between processes. Check bounds and preservation
+    # without baking a process-specific canary into the expected results.
+    for key in ("guard_before", "guard_after"):
+        guard = obs.get(key)
+        if not isinstance(guard, list) or len(guard) != 8 or not all(
+                type(byte) is int and 0 <= byte <= 255 for byte in guard):
+            return False
+    if obs["action"] in (1, 2):
+        return obs["guard_after"] == (obs["guard_before"] if hardened else list(b"IJKLMNOP"))
+    return True
+
 with open(log_path, encoding="utf-8") as f:
     events = [json.loads(line) for line in f if line.strip()]
 records = [e for e in events if e["event"] == "healing_oracle.case_result"]
 by_id = {e["trace_id"]: e for e in records}
 if len(records) != 28 or len(by_id) != 28 or by_id.keys() != current_cases.keys():
     evidence_errors.append("expected exactly one log record per live trace")
-if len(events) != 29 or events[-1]["event"] != "healing_oracle.summary" or any(
-    events[-1]["details"].get(key) != value for key, value in summary.items()
-):
+if (len(events) != 29 or events[-1]["event"] != "healing_oracle.summary" or
+        events[-1].get("outcome") != "pass" or events[-1].get("mode") != "both" or
+        not matches(events[-1]["details"], summary, required_summary)):
     evidence_errors.append("expected one matching final summary")
 hashes = {key: hashlib.sha256(Path(path).read_bytes()).hexdigest()
           for key, path in [("library_sha256", library), ("probe_sha256", probe)]}
@@ -207,21 +246,26 @@ for trace, row in current_cases.items():
     detail = event.get("details", {})
     obs = row.get("observation") or {}
     hardened = row.get("mode") == "hardened"
-    if any(row.get(k) != expected.get(k) for k in ("case_id", "mode", "symbol", "expected_action")):
+    if not matches(row, expected, ("case_id", "mode", "symbol", "api_family", "condition",
+                                    "input_kind", "posix_valid", "expected_action", "evidence_kind")):
         evidence_errors.append(f"{trace}: case contract changed")
+    command = ["timeout", "--signal=KILL", "10s", "env", f"LD_PRELOAD={library}",
+               f"FRANKENLIBC_MODE={row.get('mode')}", probe, "--healing-case",
+               row.get("case_id"), library]
+    if row.get("command") != command or type(row.get("exit_code")) is not int:
+        evidence_errors.append(f"{trace}: invalid probe invocation")
     if any(detail.get(k) != value for k, value in hashes.items()):
         evidence_errors.append(f"{trace}: missing or mismatched artifact hash")
     if (event.get("mode") != row.get("mode") or event.get("outcome") != "pass" or
         event.get("symbol") != row.get("symbol") or event.get("healing_action") != row.get("expected_action") or
-        any(detail.get(k) != row.get(k) for k in ("case_id", "command", "observation", "exit_code",
-            "expected_action", "observed_action", "contract_valid", "evidence_logged", "detected", "repaired"))):
+        not matches(detail, row, ("case_id", "command", "observation", "exit_code", "condition",
+            "expected_action", "observed_action", "contract_valid", "evidence_logged", "detected",
+            "repaired", "posix_valid", "evidence_kind"))):
         evidence_errors.append(f"{trace}: report and case log disagree")
     if (row.get("observed_action") != row.get("expected_action") or
         row.get("detected") is not hardened or row.get("repaired") is not hardened or
         row.get("contract_valid") is not True or row.get("evidence_logged") is not True or
-        obs.get("mode") != row.get("mode") or obs.get("case_id") != row.get("case_id") or
-        type(obs.get("counter_before")) is not int or type(obs.get("counter_after")) is not int or
-        obs["counter_after"] - obs["counter_before"] != int(hardened)):
+        not valid_observation(obs, expected.get("observation", {}), hardened)):
         evidence_errors.append(f"{trace}: wrong action, counter delta or observation")
 
 report = {
