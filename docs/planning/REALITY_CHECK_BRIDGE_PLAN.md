@@ -184,6 +184,28 @@ to pass. To include a C run, pass both `--c-fixture-results` (the suite's
 `posix-obligation-report` or `traceability` from the repository root.
 Keep the run directory intact for verification.
 
+Harness `dcd824971c0df717…` used matrix `c2d65852846263a5…` and the
+same 132 fixture files for all four reports. The Rust matrix alone
+covered 465 of 544 mapped obligations. Adding just the printf run
+raised that to 475. Each full C run raised it to 544, including 158
+strict and hardened C test references. Traceability agreed on all
+1,294 mapped tests and kept 420 related executions separate. Two GNU
+`posix_spawn_file_actions_add*chdir_np` extensions left the denominator.
+The family key now assigns three `dlopen` results to `dlfcn_ops` and
+two to `loader_edges` even though both use `dlopen_nonexistent_strict`.
+All 36 invalid receipt controls and 12 case substitutions were detected.
+
+The denominator still needs review. Of 4,744 tracked symbols, 4,277
+have no mapping. Three additional mapped names are harness scenarios
+outside the support matrix. The symbol report counted 2,844 of 3,475
+executions for implemented functions and raw syscalls. It excluded
+567 host wrappers and 64 executions outside the matrix of supported
+symbols. The errno report matched 3,350 executions, including 603 outside
+that symbol report. Neither reported a failure. The separate historical
+`conformance_matrix.v1.json` produced 359 covered obligations, 79 missing
+executions and 106 failed obligations under the new checks. Its checked-in
+524-row obligation snapshot still describes an older catalog.
+
 At `89220064e`, seven fixture binaries imported all 78 required
 fixture and symbol pairs, covering 75 distinct names. Compiling the
 earlier sources at `77c3cea01` with the same check exposed 23 missing
