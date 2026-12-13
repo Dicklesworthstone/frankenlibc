@@ -23,8 +23,8 @@ and smoke counts. The assessment tables retain the original audit baseline.
 `36e409b7276c0c07…` passed the 28 healing cases. Harness `b51ffb8ec43ce88d…`
 passed all 3,475 isolated executions across 132 fixture files, preserving
 all case identities. Of those, 2,492 lack a usable host reference. The other
-983 comparisons still need independent provider verification. The errno
-counterexample remains open in VR.74.
+983 comparisons still need independent provider verification. The passing
+count predates the independent error checks in VR.74.
 
 The same library matched all 352 required output comparisons in a fresh
 preload run. The default 2× limit failed on 12 hardened cases, with 350
@@ -33,6 +33,47 @@ three paired trials measured a median of 47.52× glibc wall time in hardened
 mode. Keep VR.36 open. The raw report SHA-256 starts with `c334bf6146c0a41a`.
 The separately checked historical L1 report still refers to a different
 run. The replacement check now exits unsuccessfully on that disagreement.
+
+**Release follow-up, December 13 ET (VR.74 and VR.75).** The rebuilt
+x86-64 library `e56ce81a675a4ea3…` passed all 28 deployed healing cases
+and 28 baseline ISA cases per emulated CPU (Nehalem and qemu64). The
+default smoke gate matched all 352 required output comparisons and failed
+14 hardened timing checks at the unchanged 2× limit. It recorded 348 passes
+and four skips. Signal reentry during allocation took 32.18× host wall time.
+Report SHA-256 starts with `f3cdcca2531d9b45…`. VR.36 remains open.
+
+The host and release measurements distinguish the double and x87
+`GLIBC_2.15` finite hyperbolic aliases. On glibc 2.43 the double entries
+set errno on domain errors and poles while the x87 entries preserve it.
+The old release disagreed in 32 of 48 checks per mode. The rebuilt one
+matched all 48 per mode on result class and errno. Run
+`bash scripts/check_errno_edge_report.sh --probe-finite "$so"` with the
+release library to repeat this comparison. The Rust fixture executor's
+f64 mapping alone cannot establish x87 behavior.
+
+**Fixture follow-up at `939c0d4d2`.** Harness `07da850b9557d701…` ran all
+3,475 isolated executions in both `verify` and `conformance-matrix`.
+The runners agreed on 3,459 passes and 16 failures with no lost case keys.
+The output-only baseline accepted all 16. Of the 357 nonzero error
+expectations, 341 matched and 16 disagreed. All 129 previously unparsed
+values now have observations, with 115 matches and 14 disagreements.
+Another 70 zero-valued expectations were checked directly. The remaining
+3,048 have no enforced errno assertion. The 2,492 missing host references
+remain a separate limitation.
+
+| Cases across both modes | Expected | Measured | Evidence to resolve |
+|---|---|---|---|
+| 4 unknown `strerror` values | EINVAL | Preserved | Host and preload agree for −1 and 9999 with initial errno 0 and 123. |
+| 2 null XSI `strerror_r` buffers | EINVAL | ERANGE | The fixture omits length. The adapter supplies zero. Review the intended invalid-input policy. |
+| 2 null-info `dlinfo` calls | ENOSYS | EINVAL | The native loader rejects null info before request dispatch. Review the obsolete stub expectation. |
+| 8 finite domain cases | EDOM | Unchanged | Confirm the reference kind for `__acos_finite`, `__asin_finite`, `__acoshl_finite` and `__atanhl_finite`. Live host and preload agree on the tested inputs. |
+
+The two XSI rows fail output and direct status. The other 14 fail only the
+error check. No fixture or golden was regenerated. The old checked-in
+matrix lacks typed observations for 425 report rows and conflicts with
+16 fixture contracts. Generate the edge report from the same execution
+as the matrix. The historical comparison remains red. Keep VR.74 and
+VR.75 open for contract review and retained evidence.
 
 **What the source checks establish.** At `450996d92` the support check
 validated all 4,744 classifications, with 1,205 linked to a fixture and 303
@@ -561,7 +602,7 @@ and `conformance_matrix.rs:280–306` forward those values.
 `verify.rs:246–252` counts the presence of either boolean as oracle coverage,
 and `report.rs:794–837` counts true as agreement.
 
-#### Return values and errno
+#### Return values and errno at the December 12 audit baseline
 
 The actual `errno-edge-report` counted 357 nonzero expectations. It marked
 all 357 covered, including 129 with no parsed errno and two with a conflicting
