@@ -2,15 +2,9 @@
 
 //! Differential conformance harness for `<ctype.h>`.
 //!
-//! For every byte 0..=255 (plus the EOF=-1 sentinel, plus a sample of
-//! out-of-range inputs that POSIX leaves as undefined behavior but glibc
-//! defines), call BOTH the FrankenLibC implementation and the host glibc
-//! reference implementation and assert that the boolean truthiness of the
-//! return value matches.
-//!
-//! POSIX ctype: any non-zero return is "true". We compare normalized to 0/1
-//! so that an impl returning, say, 8 (glibc bitmask) and another returning
-//! 1 are both "true" and considered equivalent.
+//! Check the exact glibc classification masks for EOF and all 256 byte
+//! values. A truth-value comparison alone would accept 1 for isalpha('A')
+//! even when the host symbol and the header macro both return 1024.
 //!
 //! Case-conversion (toupper/tolower) compares the exact returned value:
 //! POSIX requires the returned int to equal the converted character (or the
@@ -272,22 +266,20 @@ void *ctype_function(unsigned i, unsigned wrappers) {
     return i < 19 ? (wrappers ? calls[i] : imports[i]) : 0;
 }
 
-/* Actual function calls and ordinary ctype.h macro expansions in one record.
- * Boolean normalization is the established POSIX ctype contract; table masks
- * and conversion results are compared exactly, not normalized. */
+/* Keep the raw mask from each symbol and its ctype.h macro expansion. */
 void ctype_probe(int c, int out[33]) {
-    out[0]=!!ctype_call_isalnum(c); out[1]=!!ctype_call_isalpha(c);
-    out[2]=!!ctype_call_isblank(c); out[3]=!!ctype_call_iscntrl(c);
-    out[4]=!!ctype_call_isdigit(c); out[5]=!!ctype_call_isgraph(c);
-    out[6]=!!ctype_call_islower(c); out[7]=!!ctype_call_isprint(c);
-    out[8]=!!ctype_call_ispunct(c); out[9]=!!ctype_call_isspace(c);
-    out[10]=!!ctype_call_isupper(c); out[11]=!!ctype_call_isxdigit(c);
+    out[0]=ctype_call_isalnum(c); out[1]=ctype_call_isalpha(c);
+    out[2]=ctype_call_isblank(c); out[3]=ctype_call_iscntrl(c);
+    out[4]=ctype_call_isdigit(c); out[5]=ctype_call_isgraph(c);
+    out[6]=ctype_call_islower(c); out[7]=ctype_call_isprint(c);
+    out[8]=ctype_call_ispunct(c); out[9]=ctype_call_isspace(c);
+    out[10]=ctype_call_isupper(c); out[11]=ctype_call_isxdigit(c);
     out[12]=!!ctype_call_isascii(c); out[13]=ctype_call_toascii(c);
     out[14]=ctype_call_tolower(c); out[15]=ctype_call_toupper(c);
-    out[16]=!!isalnum(c); out[17]=!!isalpha(c); out[18]=!!isblank(c);
-    out[19]=!!iscntrl(c); out[20]=!!isdigit(c); out[21]=!!isgraph(c);
-    out[22]=!!islower(c); out[23]=!!isprint(c); out[24]=!!ispunct(c);
-    out[25]=!!isspace(c); out[26]=!!isupper(c); out[27]=!!isxdigit(c);
+    out[16]=isalnum(c); out[17]=isalpha(c); out[18]=isblank(c);
+    out[19]=iscntrl(c); out[20]=isdigit(c); out[21]=isgraph(c);
+    out[22]=islower(c); out[23]=isprint(c); out[24]=ispunct(c);
+    out[25]=isspace(c); out[26]=isupper(c); out[27]=isxdigit(c);
     out[28]=tolower(c); out[29]=toupper(c);
     out[30]=(*ctype_call___ctype_b_loc())[c];
     out[31]=(*ctype_call___ctype_tolower_loc())[c];
@@ -355,15 +347,10 @@ struct Divergence {
     glibc: c_int,
 }
 
-fn truthy(v: c_int) -> bool {
-    v != 0
-}
-
 /// Inputs we sweep:
 /// - `EOF` (-1) — POSIX requires every classifier accept it and return false.
 /// - 0..=127 — printable + control ASCII (POSIX-defined behavior).
-/// - 128..=255 — high-bit bytes (POSIX leaves undefined for the C locale,
-///   but glibc has consistent behavior we should match in the C locale).
+/// - 128..=255 — valid unsigned char inputs, including high-bit bytes.
 fn sweep_inputs() -> impl Iterator<Item = c_int> {
     std::iter::once(-1_i32).chain((0..=255i32).map(|x| x as c_int))
 }
@@ -411,33 +398,13 @@ impl Drop for CLocalePair {
     }
 }
 
-/// Compare a classifier impl against the reference; record any divergences.
-macro_rules! diff_classifier {
+/// Compare a byte classifier or conversion function with the host symbol.
+macro_rules! diff_byte {
     ($name:ident) => {{
         let mut divs: Vec<Divergence> = Vec::new();
         for x in sweep_inputs() {
-            let fl_v = unsafe { fl::$name(x) };
-            let lc_v = unsafe { libc::$name(x) };
-            if truthy(fl_v) != truthy(lc_v) {
-                divs.push(Divergence {
-                    function: stringify!($name),
-                    input: x,
-                    frankenlibc: fl_v,
-                    glibc: lc_v,
-                });
-            }
-        }
-        divs
-    }};
-}
-
-/// Compare a transformer impl (toupper/tolower) — exact value match.
-macro_rules! diff_transformer {
-    ($name:ident) => {{
-        let mut divs: Vec<Divergence> = Vec::new();
-        for x in sweep_inputs() {
-            let fl_v = unsafe { fl::$name(x) };
-            let lc_v = unsafe { libc::$name(x) };
+            // SAFETY: sweep_inputs yields EOF and unsigned char values only.
+            let (fl_v, lc_v) = unsafe { (fl::$name(x), libc::$name(x)) };
             if fl_v != lc_v {
                 divs.push(Divergence {
                     function: stringify!($name),
@@ -453,7 +420,7 @@ macro_rules! diff_transformer {
 
 type LocaleFn = unsafe extern "C" fn(c_int, *mut c_void) -> c_int;
 
-fn diff_locale_classifier(
+fn diff_locale_function(
     function: &'static str,
     fl_fn: LocaleFn,
     lc_fn: LocaleFn,
@@ -461,30 +428,9 @@ fn diff_locale_classifier(
 ) -> Vec<Divergence> {
     let mut divs = Vec::new();
     for x in sweep_inputs() {
-        let fl_v = unsafe { fl_fn(x, locales.fl) };
-        let lc_v = unsafe { lc_fn(x, locales.lc) };
-        if truthy(fl_v) != truthy(lc_v) {
-            divs.push(Divergence {
-                function,
-                input: x,
-                frankenlibc: fl_v,
-                glibc: lc_v,
-            });
-        }
-    }
-    divs
-}
-
-fn diff_locale_transformer(
-    function: &'static str,
-    fl_fn: LocaleFn,
-    lc_fn: LocaleFn,
-    locales: &CLocalePair,
-) -> Vec<Divergence> {
-    let mut divs = Vec::new();
-    for x in sweep_inputs() {
-        let fl_v = unsafe { fl_fn(x, locales.fl) };
-        let lc_v = unsafe { lc_fn(x, locales.lc) };
+        // SAFETY: each function receives its own provider's live C locale
+        // and a valid byte or EOF.
+        let (fl_v, lc_v) = unsafe { (fl_fn(x, locales.fl), lc_fn(x, locales.lc)) };
         if fl_v != lc_v {
             divs.push(Divergence {
                 function,
@@ -521,7 +467,7 @@ fn render_divergences(divs: &[Divergence]) -> String {
 
 #[test]
 fn diff_isalpha_full_range() {
-    let divs = diff_classifier!(isalpha);
+    let divs = diff_byte!(isalpha);
     assert!(
         divs.is_empty(),
         "isalpha divergences:\n{}",
@@ -531,7 +477,7 @@ fn diff_isalpha_full_range() {
 
 #[test]
 fn diff_isdigit_full_range() {
-    let divs = diff_classifier!(isdigit);
+    let divs = diff_byte!(isdigit);
     assert!(
         divs.is_empty(),
         "isdigit divergences:\n{}",
@@ -541,7 +487,7 @@ fn diff_isdigit_full_range() {
 
 #[test]
 fn diff_isalnum_full_range() {
-    let divs = diff_classifier!(isalnum);
+    let divs = diff_byte!(isalnum);
     assert!(
         divs.is_empty(),
         "isalnum divergences:\n{}",
@@ -551,7 +497,7 @@ fn diff_isalnum_full_range() {
 
 #[test]
 fn diff_isspace_full_range() {
-    let divs = diff_classifier!(isspace);
+    let divs = diff_byte!(isspace);
     assert!(
         divs.is_empty(),
         "isspace divergences:\n{}",
@@ -561,7 +507,7 @@ fn diff_isspace_full_range() {
 
 #[test]
 fn diff_isupper_full_range() {
-    let divs = diff_classifier!(isupper);
+    let divs = diff_byte!(isupper);
     assert!(
         divs.is_empty(),
         "isupper divergences:\n{}",
@@ -571,7 +517,7 @@ fn diff_isupper_full_range() {
 
 #[test]
 fn diff_islower_full_range() {
-    let divs = diff_classifier!(islower);
+    let divs = diff_byte!(islower);
     assert!(
         divs.is_empty(),
         "islower divergences:\n{}",
@@ -581,7 +527,7 @@ fn diff_islower_full_range() {
 
 #[test]
 fn diff_isprint_full_range() {
-    let divs = diff_classifier!(isprint);
+    let divs = diff_byte!(isprint);
     assert!(
         divs.is_empty(),
         "isprint divergences:\n{}",
@@ -591,7 +537,7 @@ fn diff_isprint_full_range() {
 
 #[test]
 fn diff_ispunct_full_range() {
-    let divs = diff_classifier!(ispunct);
+    let divs = diff_byte!(ispunct);
     assert!(
         divs.is_empty(),
         "ispunct divergences:\n{}",
@@ -601,7 +547,7 @@ fn diff_ispunct_full_range() {
 
 #[test]
 fn diff_isxdigit_full_range() {
-    let divs = diff_classifier!(isxdigit);
+    let divs = diff_byte!(isxdigit);
     assert!(
         divs.is_empty(),
         "isxdigit divergences:\n{}",
@@ -611,7 +557,7 @@ fn diff_isxdigit_full_range() {
 
 #[test]
 fn diff_isblank_full_range() {
-    let divs = diff_classifier!(isblank);
+    let divs = diff_byte!(isblank);
     assert!(
         divs.is_empty(),
         "isblank divergences:\n{}",
@@ -621,7 +567,7 @@ fn diff_isblank_full_range() {
 
 #[test]
 fn diff_iscntrl_full_range() {
-    let divs = diff_classifier!(iscntrl);
+    let divs = diff_byte!(iscntrl);
     assert!(
         divs.is_empty(),
         "iscntrl divergences:\n{}",
@@ -631,7 +577,7 @@ fn diff_iscntrl_full_range() {
 
 #[test]
 fn diff_isgraph_full_range() {
-    let divs = diff_classifier!(isgraph);
+    let divs = diff_byte!(isgraph);
     assert!(
         divs.is_empty(),
         "isgraph divergences:\n{}",
@@ -667,7 +613,7 @@ fn diff_isascii_extended_range() {
 
 #[test]
 fn diff_toupper_full_range() {
-    let divs = diff_transformer!(toupper);
+    let divs = diff_byte!(toupper);
     assert!(
         divs.is_empty(),
         "toupper divergences:\n{}",
@@ -677,7 +623,7 @@ fn diff_toupper_full_range() {
 
 #[test]
 fn diff_tolower_full_range() {
-    let divs = diff_transformer!(tolower);
+    let divs = diff_byte!(tolower);
     assert!(
         divs.is_empty(),
         "tolower divergences:\n{}",
@@ -713,10 +659,7 @@ fn diff_toascii_extended_range() {
 
 #[test]
 fn diff_locale_classifiers_full_range() {
-    let Some(locales) = CLocalePair::new() else {
-        eprintln!("newlocale failed; skipping");
-        return;
-    };
+    let locales = CLocalePair::new().expect("both providers must create the C locale");
     let mut divs = Vec::new();
     let pairs: &[(&str, LocaleFn, LocaleFn)] = &[
         ("isalpha_l", fl::isalpha_l, isalpha_l),
@@ -733,7 +676,7 @@ fn diff_locale_classifiers_full_range() {
         ("isgraph_l", fl::isgraph_l, isgraph_l),
     ];
     for (name, fl_fn, lc_fn) in pairs {
-        divs.extend(diff_locale_classifier(name, *fl_fn, *lc_fn, &locales));
+        divs.extend(diff_locale_function(name, *fl_fn, *lc_fn, &locales));
     }
     assert!(
         divs.is_empty(),
@@ -744,17 +687,14 @@ fn diff_locale_classifiers_full_range() {
 
 #[test]
 fn diff_locale_transformers_full_range() {
-    let Some(locales) = CLocalePair::new() else {
-        eprintln!("newlocale failed; skipping");
-        return;
-    };
+    let locales = CLocalePair::new().expect("both providers must create the C locale");
     let mut divs = Vec::new();
     let pairs: &[(&str, LocaleFn, LocaleFn)] = &[
         ("toupper_l", fl::toupper_l, toupper_l),
         ("tolower_l", fl::tolower_l, tolower_l),
     ];
     for (name, fl_fn, lc_fn) in pairs {
-        divs.extend(diff_locale_transformer(name, *fl_fn, *lc_fn, &locales));
+        divs.extend(diff_locale_function(name, *fl_fn, *lc_fn, &locales));
     }
     assert!(
         divs.is_empty(),
@@ -852,7 +792,7 @@ fn diff_named_locale_byte_tables() {
             }
             for (label, f, l) in classifiers {
                 let (fv, lv) = unsafe { (f(c, fl_loc), l(c, lc)) };
-                if truthy(fv) != truthy(lv) {
+                if fv != lv {
                     divs.push(Divergence {
                         function: label,
                         input: c,
@@ -884,10 +824,35 @@ fn diff_named_locale_byte_tables() {
 
 #[test]
 fn ctype_diff_coverage_report() {
+    // This test also runs under a name filter. Exercise the sweeps before
+    // reporting zero divergences, even when no sibling test is selected.
+    let base = [
+        diff_isalpha_full_range,
+        diff_isdigit_full_range,
+        diff_isalnum_full_range,
+        diff_isspace_full_range,
+        diff_isupper_full_range,
+        diff_islower_full_range,
+        diff_isprint_full_range,
+        diff_ispunct_full_range,
+        diff_isxdigit_full_range,
+        diff_isblank_full_range,
+        diff_iscntrl_full_range,
+        diff_isgraph_full_range,
+        diff_toupper_full_range,
+        diff_tolower_full_range,
+    ];
+    for sweep in base {
+        sweep();
+    }
+    diff_locale_classifiers_full_range();
+    diff_locale_transformers_full_range();
+    diff_isascii_extended_range();
+    diff_toascii_extended_range();
     let inputs = sweep_inputs().count();
-    // 14 base functions + 14 C-locale _l functions. isascii/toascii also
-    // sweep a small extended int range to cover their GNU full-int contract.
-    let functions = 28;
+    // Each base function has a C-locale counterpart. The two GNU functions
+    // additionally exercise inputs outside the unsigned char domain.
+    let functions = base.len() * 2 + 2;
     let total_calls = inputs * functions + ascii_extension_inputs().count() * 2;
     eprintln!(
         "{{\"family\":\"ctype.h\",\"reference\":\"glibc\",\"inputs_per_fn\":{},\"functions\":{},\"total_diff_calls\":{},\"divergences\":0}}",

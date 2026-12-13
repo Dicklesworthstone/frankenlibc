@@ -1,8 +1,7 @@
 //! ABI layer for `<ctype.h>` character classification and conversion.
 //!
-//! Pure compute — no pointers, no syscalls, no healing needed.
-//! Each function masks the input to u8, delegates to `frankenlibc_core::ctype`,
-//! and feeds the membrane kernel for online control telemetry.
+//! The functions and C macros share locale-specific tables. Preserve EOF
+//! and the raw classification bits returned by glibc's function symbols.
 
 use std::ffi::{c_int, c_void};
 
@@ -382,7 +381,7 @@ fn classify_in(c: c_int, mask: u16, table: &[u16; 384]) -> c_int {
         runtime_policy::observe(ApiFamily::Ctype, decision.profile, 3, false);
     }
     let flags = table[(c + 128) as usize];
-    c_int::from((flags & mask) != 0)
+    c_int::from(flags & mask)
 }
 
 /// glibc's `c >= -128 && c < 256 ? table[c] : c`.
