@@ -244,7 +244,19 @@ Canonical checked smoke artifact: `tests/conformance/ld_preload_smoke_summary.v1
 |---|---|
 | Coreutils | `/bin/ls -la /tmp`, `/bin/cat /etc/hosts`, `/bin/echo`, `/usr/bin/env`, `/bin/sort`, `/bin/wc` |
 
-The committed curated preload snapshot has 362 pass / 0 fail / 4 optional skips across strict and hardened modes, plus 0 xfail. Those numbers describe run `20261211T232700Z-rc34` at source commit `4dc2b366…`. The artifact establishes that the cases recorded in that run passed under its library; it does not establish broad production readiness (`tests/conformance/ld_preload_smoke_summary.v1.json`).
+The December 11 run used source commit `4dc2b366…`. Its raw case records require output parity for 177 strict and 175 hardened cases. They require the startup latency limit for **177 strict and zero hardened cases**. The summary note claiming startup timing coverage in both modes is incorrect. The separate hardened access benchmarks measure a different workload.
+
+The full smoke command now applies the same 2× startup limit in both modes by
+default. Confirmation runs also compare exit status, stdout and stderr. To
+check both modes against a specific build, run
+
+```bash
+FRANKENLIBC_SMOKE_LIB_PATH="$PWD/target/release/libfrankenlibc_abi.so" \
+ENFORCE_PARITY_MODES=strict,hardened ENFORCE_PERF_MODES=strict,hardened \
+  bash scripts/ld_preload_smoke.sh
+```
+
+In the resulting `abi_compat_report.json`, count `perf_required` and `perf_pass` together for each mode. A zero failure count alone can also mean no startup limit was applied.
 
 ### Known broken or not yet freshly evidenced under preload
 
@@ -1019,6 +1031,20 @@ bash scripts/check_support_matrix_maintenance.sh
 bash scripts/check_c_fixture_suite.sh
 TIMEOUT_SECONDS=10 bash scripts/ld_preload_smoke.sh
 ```
+
+The original `malloc_signal_reentry` case keeps its timing limit. Its glibc
+handler only counts signals, while the candidate handler also allocates,
+checks and frees a block. Use `bash scripts/ld_preload_smoke.sh --allocator-work-only`
+to isolate the common work. This check also runs in the full suite. Each
+of eight workers executes 250,000 operations. All eight traces must match
+an independent replay in every run. Timer runs must receive signals, and
+each candidate reentry signal must complete its allocation and integrity check.
+
+`malloc-signal.json` separates the six candidate stress runs from the 18
+common runs. Only common runs produce ratios against live glibc. Use the
+no-timer samples for equal work. Counting runs can receive different numbers
+of signals. The range shows the spread of three paired samples. A wrong
+provider, timeout or failed check blocks all ratios and fails the suite.
 
 The smoke script also enforces deployed hardened overhead: separate short
 `strlen`/`memcmp` stack and heap cases must stay within 200 ns per warmed batch

@@ -43,19 +43,19 @@ if [[ "${1:-}" != "--verify-only" ]]; then
 BUILD_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
 # Bound compiler memory on shared workers; this does not change test coverage.
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
-cargo build -p frankenlibc-abi --release --target-dir "${BUILD_DIR}"
-cargo build -p frankenlibc-harness --bin harness --target-dir "${BUILD_DIR}"
+cargo build --keep-going -p frankenlibc-abi --release --target-dir "${BUILD_DIR}"
+cargo build --keep-going -p frankenlibc-harness --bin harness --target-dir "${BUILD_DIR}"
 cc -O0 -fno-builtin -Wall -Wextra tests/integration/fixture_malloc.c -ldl -o "${OUT_DIR}/healing_probe"
 export FRANKENLIBC_HEALING_LIBRARY="${BUILD_DIR}/release/libfrankenlibc_abi.so"
 export FRANKENLIBC_HEALING_PROBE="${OUT_DIR}/healing_probe"
 export FRANKENLIBC_HARNESS_BIN="${BUILD_DIR}/debug/harness"
-cargo test --keep-going -p frankenlibc-harness --lib healing_oracle --target-dir "${BUILD_DIR}" \
+cargo test --no-fail-fast -p frankenlibc-harness --lib healing_oracle --target-dir "${BUILD_DIR}" \
   2>&1 | tee "${OUT_DIR}/healing_unit_tests.log"
 rg -q 'test result: ok\. [1-9][0-9]* passed;' "${OUT_DIR}/healing_unit_tests.log"
-cargo test --keep-going -p frankenlibc-harness --test verify_membrane_cli_contract_test --target-dir "${BUILD_DIR}" \
+cargo test --no-fail-fast -p frankenlibc-harness --test verify_membrane_cli_contract_test --target-dir "${BUILD_DIR}" \
   2>&1 | tee "${OUT_DIR}/healing_cli_tests.log"
 rg -q 'test result: ok\. [1-9][0-9]* passed;' "${OUT_DIR}/healing_cli_tests.log"
-cargo test --keep-going -p frankenlibc-harness --test healing_oracle_test --target-dir "${BUILD_DIR}" \
+cargo test --no-fail-fast -p frankenlibc-harness --test healing_oracle_test --target-dir "${BUILD_DIR}" \
   2>&1 | tee "${OUT_DIR}/healing_integration_tests.log"
 rg -q 'test result: ok\. [1-9][0-9]* passed;' "${OUT_DIR}/healing_integration_tests.log"
 fi
@@ -96,12 +96,15 @@ if ! jq empty "${CURRENT}" >/dev/null 2>&1; then
   exit 1
 fi
 
-python3 - "${BASELINE}" "${CURRENT}" "${REPORT}" "${GATE_LOG}" <<'PY'
+python3 - "${BASELINE}" "${CURRENT}" "${REPORT}" "${GATE_LOG}" "${LOG}" \
+  "${FRANKENLIBC_HEALING_LIBRARY}" "${FRANKENLIBC_HEALING_PROBE}" <<'PY'
+import hashlib
 import json
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
-baseline_path, current_path, report_path, gate_log_path = sys.argv[1:]
+baseline_path, current_path, report_path, gate_log_path, log_path, library, probe = sys.argv[1:]
 
 with open(baseline_path, "r", encoding="utf-8") as f:
     baseline = json.load(f)
@@ -182,6 +185,45 @@ for key, value in computed.items():
 mode_values = {row.get("mode") for row in rows}
 mode_coverage_ok = {"strict", "hardened"}.issubset(mode_values)
 
+# A green aggregate cannot stand in for the observation of a specific repair.
+evidence_errors = []
+with open(log_path, encoding="utf-8") as f:
+    events = [json.loads(line) for line in f if line.strip()]
+records = [e for e in events if e["event"] == "healing_oracle.case_result"]
+by_id = {e["trace_id"]: e for e in records}
+if len(records) != 28 or len(by_id) != 28 or by_id.keys() != current_cases.keys():
+    evidence_errors.append("expected exactly one log record per live trace")
+if len(events) != 29 or events[-1]["event"] != "healing_oracle.summary" or any(
+    events[-1]["details"].get(key) != value for key, value in summary.items()
+):
+    evidence_errors.append("expected one matching final summary")
+hashes = {key: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+          for key, path in [("library_sha256", library), ("probe_sha256", probe)]}
+if any(current.get(key) != value for key, value in hashes.items()):
+    evidence_errors.append("report does not match library and probe")
+for trace, row in current_cases.items():
+    expected = baseline_cases.get(trace, {})
+    event = by_id.get(trace, {})
+    detail = event.get("details", {})
+    obs = row.get("observation") or {}
+    hardened = row.get("mode") == "hardened"
+    if any(row.get(k) != expected.get(k) for k in ("case_id", "mode", "symbol", "expected_action")):
+        evidence_errors.append(f"{trace}: case contract changed")
+    if any(detail.get(k) != value for k, value in hashes.items()):
+        evidence_errors.append(f"{trace}: missing or mismatched artifact hash")
+    if (event.get("mode") != row.get("mode") or event.get("outcome") != "pass" or
+        event.get("symbol") != row.get("symbol") or event.get("healing_action") != row.get("expected_action") or
+        any(detail.get(k) != row.get(k) for k in ("case_id", "command", "observation", "exit_code",
+            "expected_action", "observed_action", "contract_valid", "evidence_logged", "detected", "repaired"))):
+        evidence_errors.append(f"{trace}: report and case log disagree")
+    if (row.get("observed_action") != row.get("expected_action") or
+        row.get("detected") is not hardened or row.get("repaired") is not hardened or
+        row.get("contract_valid") is not True or row.get("evidence_logged") is not True or
+        obs.get("mode") != row.get("mode") or obs.get("case_id") != row.get("case_id") or
+        type(obs.get("counter_before")) is not int or type(obs.get("counter_after")) is not int or
+        obs["counter_after"] - obs["counter_before"] != int(hardened)):
+        evidence_errors.append(f"{trace}: wrong action, counter delta or observation")
+
 report = {
     "schema_version": "v1",
     "bead": "bd-l93x.4",
@@ -196,6 +238,7 @@ report = {
         "no_missing_baseline_cases": "pass" if not missing_from_current else "fail",
         "summary_consistent": "pass" if not summary_mismatches else "fail",
         "strict_and_hardened_covered": "pass" if mode_coverage_ok else "fail",
+        "case_evidence_matches": "pass" if not evidence_errors else "fail",
     },
     "counts": {
         "baseline_case_count": len(baseline_cases),
@@ -204,6 +247,7 @@ report = {
         "missing_from_current_count": len(missing_from_current),
     },
     "shape_issues": shape_issues,
+    "evidence_errors": evidence_errors,
     "summary_mismatches": summary_mismatches,
     "regressions": regressions,
     "missing_from_current": missing_from_current[:100],
@@ -253,6 +297,10 @@ if summary_mismatches:
     sys.exit(1)
 if not mode_coverage_ok:
     print("FAIL: strict+hardened coverage missing in current report", file=sys.stderr)
+    sys.exit(1)
+if evidence_errors:
+    for issue in evidence_errors:
+        print(f"FAIL: {issue}", file=sys.stderr)
     sys.exit(1)
 if len(rows) != 28 or computed["failed"] != 0:
     print("FAIL: expected 28 executed, passing live ABI cases", file=sys.stderr)

@@ -5,8 +5,8 @@
 # any non-zero/timeout outcome.
 set -euo pipefail
 
-if [[ "$#" -gt 1 || ( "$#" -eq 1 && "${1:-}" != "--performance-only" && "${1:-}" != "--canary-only" ) ]]; then
-  echo "usage: $0 [--performance-only|--canary-only]" >&2
+if [[ "$#" -gt 1 || ( "$#" -eq 1 && "${1:-}" != "--performance-only" && "${1:-}" != "--canary-only" && "${1:-}" != "--allocator-work-only" ) ]]; then
+  echo "usage: $0 [--performance-only|--canary-only|--allocator-work-only]" >&2
   exit 2
 fi
 
@@ -37,7 +37,7 @@ export RCH_REQUIRE_REMOTE=1
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-10}"
 STRESS_ITERS="${STRESS_ITERS:-5}"
 ENFORCE_PARITY_MODES="${ENFORCE_PARITY_MODES:-strict,hardened}"
-ENFORCE_PERF_MODES="${ENFORCE_PERF_MODES:-strict}"
+ENFORCE_PERF_MODES="${ENFORCE_PERF_MODES:-strict,hardened}"
 PERF_RATIO_MAX_PPM="${PERF_RATIO_MAX_PPM:-2000000}"
 VALGRIND_POLICY="${VALGRIND_POLICY:-auto}" # auto|off|required
 MAX_BSS_BYTES="${FRANKENLIBC_SMOKE_MAX_BSS_BYTES:-2097152}"
@@ -86,6 +86,10 @@ LIB_CANDIDATES+=(
 )
 
 LIB_PATH=""
+if [[ -n "${FRANKENLIBC_SMOKE_LIB_PATH:-}" && ! -f "${FRANKENLIBC_SMOKE_LIB_PATH}" ]]; then
+  echo "ld_preload_smoke: requested library missing: ${FRANKENLIBC_SMOKE_LIB_PATH}" >&2
+  exit 2
+fi
 for candidate in "${LIB_CANDIDATES[@]}"; do
   if [[ -f "${candidate}" ]]; then
     LIB_PATH="${candidate}"
@@ -155,6 +159,127 @@ fi
 if ! command -v cc >/dev/null 2>&1; then
   echo "ld_preload_smoke: required compiler 'cc' not found" >&2
   exit 2
+fi
+
+MALLOC_SIGNAL_BIN="${BIN_DIR}/fixture_malloc_signal_reentry"
+MALLOC_SIGNAL_SRC="${ROOT}/tests/integration/fixture_malloc_signal_reentry.c"
+cc -O2 -pthread -fno-builtin-malloc -fno-builtin-free "${MALLOC_SIGNAL_SRC}" -ldl -o "${MALLOC_SIGNAL_BIN}"
+
+# Keep the original timed corpus case. Its host and candidate handlers do
+# different work, so measure comparable work separately and require both.
+run_malloc_signal_comparison() {
+  python3 - "${MALLOC_SIGNAL_BIN}" "${LIB_PATH}" "${RUN_DIR}/malloc-signal.json" \
+    "${TIMEOUT_SECONDS}" "${MALLOC_SIGNAL_SRC}" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import statistics
+import subprocess
+import sys
+import time
+
+binary, library, output, timeout, source = sys.argv[1:]
+library = str(Path(library).resolve(strict=True))
+env = {k: v for k, v in os.environ.items()
+       if k not in ("LD_PRELOAD", "LD_AUDIT", "FRANKENLIBC_MODE", "FRANKENLIBC_LOG")}
+modes = ["host", "strict", "hardened"]
+rows = []
+errors = []
+
+
+def cpu_seconds():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
+def measure(arm, mode, iteration):
+    child_env = env.copy()
+    if mode != "host":
+        child_env.update(LD_PRELOAD=library, FRANKENLIBC_MODE=mode)
+    provider = "host" if mode == "host" else library
+    row = dict(arm=arm, mode=mode, iteration=iteration, provider=provider, workers=[])
+    rows.append(row)
+    cpu = cpu_seconds()
+    start = time.monotonic_ns()
+    try:
+        proc = subprocess.run([binary, arm, provider], env=child_env, capture_output=True,
+                              timeout=int(timeout))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        row["error"] = str(exc)
+        return
+    finally:
+        row.update(wall_ns=time.monotonic_ns() - start, cpu_s=cpu_seconds() - cpu)
+    row.update(exit_code=proc.returncode, stderr=proc.stderr.decode(errors="replace"),
+               stdout_sha256=hashlib.sha256(proc.stdout).hexdigest())
+    lines = proc.stdout.splitlines()
+    if proc.returncode or len(lines) != 8:
+        row["error"] = "fixture failed or missing worker records"
+        return
+    for seed, line in enumerate(lines, 1):
+        fields = re.fullmatch(rb"([1-8]) 250000 ([0-9a-f]{16}) ([0-9]{1,10}) ([0-9]{1,10})", line)
+        if not fields or int(fields[1]) != seed:
+            row["error"] = "wrong worker, operation count or digest format"
+            return
+        signals, allocs = int(fields[3]), int(fields[4])
+        row["workers"].append(dict(seed=seed, operations=250000, digest=fields[2].decode(),
+                                   signals=signals, handler_allocations=allocs))
+        if allocs != (signals if arm == "reentry" else 0):
+            row["error"] = "unexpected handler allocation count"
+    if any(w["signals"] for w in row["workers"]) != (arm != "no-timer"):
+        row["error"] = "unexpected signal delivery"
+
+
+# Rotate the live incumbent through all three positions. Handler allocation
+# is a candidate-only correctness test and never enters a ratio.
+for i in range(3):
+    for arm in ("no-timer", "count"):
+        for mode in modes[i:] + modes[:i]:
+            measure(arm, mode, i)
+    for mode in modes[1:]:
+        measure("reentry", mode, i)
+
+# Independent glibc rand_r replay (seeds 1..8, live slot map) counted
+# 1,000,124 allocations of 200,022,662 bytes. Pin its per-worker hashes
+# too, so shortening or changing *all* arms equally cannot buy a speedup.
+reference = ["64099d0d7e442bc1", "35b44759a97cb6ed", "4dcf947081ba6fd8", "c49216fdc6598a64",
+             "61fecf22bfd7ccef", "6a2160be0ede29a7", "a35f0e613a79eaf5", "3fad38257caab0e8"]
+for row in rows:
+    if "error" not in row and [w["digest"] for w in row["workers"]] != reference:
+        row["error"] = "worker allocation trace differs from independent replay"
+    if "error" in row:
+        errors.append(f"{row['arm']}/{row['mode']}/{row['iteration']}: {row['error']}")
+
+ratios = {}
+if not errors:
+    times = {(r["arm"], r["mode"], r["iteration"]): r["wall_ns"] for r in rows}
+    for arm in ("no-timer", "count"):
+        ratios[arm] = {}
+        for mode in modes[1:]:
+            values = [times[arm, mode, i] / times[arm, "host", i] for i in range(3)]
+            ratios[arm][mode] = dict(median=statistics.median(values), minimum=min(values),
+                                     maximum=max(values), paired_samples=values)
+
+report = dict(passed=not errors, errors=errors, timeout_seconds=int(timeout),
+              compiler=subprocess.check_output(["cc", "--version"], text=True).splitlines()[0],
+              sha256={p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
+                      for p in (binary, library, source)},
+              common_work=[r for r in rows if r["arm"] != "reentry"],
+              candidate_stress=[r for r in rows if r["arm"] == "reentry"],
+              candidate_over_host_wall_time=ratios)
+Path(output).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+print("ld_preload_smoke: allocator work", "FAIL" if errors else "PASS", output)
+for error in errors:
+    print(error, file=sys.stderr)
+sys.exit(int(bool(errors)))
+PY
+}
+
+if [[ "${1:-}" == "--allocator-work-only" ]]; then
+  run_malloc_signal_comparison
+  exit 0
 fi
 
 INTEGRATION_BIN="${BIN_DIR}/link_test"
@@ -369,8 +494,6 @@ REGEX_CTX_BIN="${BIN_DIR}/fixture_regex_search_context"
 cc -O2 "${ROOT}/tests/integration/fixture_regex_search_context.c" -o "${REGEX_CTX_BIN}"
 SPAWN_FORK_BIN="${BIN_DIR}/fixture_spawn_concurrent_fork"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_spawn_concurrent_fork.c" -o "${SPAWN_FORK_BIN}"
-MALLOC_SIGNAL_BIN="${BIN_DIR}/fixture_malloc_signal_reentry"
-cc -O2 -pthread "${ROOT}/tests/integration/fixture_malloc_signal_reentry.c" -o "${MALLOC_SIGNAL_BIN}"
 
 NONTRIVIAL_BIN=""
 NONTRIVIAL_DESC=""
@@ -640,6 +763,17 @@ record_failure_bundle() {
   cat /proc/self/maps > "${case_dir}/proc_self_maps.txt" || true
 }
 
+compare_case_stdout() {
+  local label="$1" baseline="$2" preloaded="$3"
+  if [[ "${label}" == "coreutils_env" ]]; then
+    grep -Ev '^(FRANKENLIBC_MODE|LD_PRELOAD)=' "${baseline}" > "${baseline%.txt}.normalized.txt" || [[ "$?" == 1 ]] || return 1
+    grep -Ev '^(FRANKENLIBC_MODE|LD_PRELOAD)=' "${preloaded}" > "${preloaded%.txt}.normalized.txt" || [[ "$?" == 1 ]] || return 1
+    baseline="${baseline%.txt}.normalized.txt"
+    preloaded="${preloaded%.txt}.normalized.txt"
+  fi
+  cmp -s "${baseline}" "${preloaded}"
+}
+
 run_case() {
   local mode="$1"
   local label="$2"
@@ -696,17 +830,7 @@ run_case() {
 
   local stdout_match=1
   local stderr_match=1
-  local compare_baseline_stdout="${baseline_stdout}"
-  local compare_preload_stdout="${preload_stdout}"
-  if [[ "${label}" == "coreutils_env" ]]; then
-    local baseline_stdout_normalized="${case_dir}/baseline.stdout.normalized.txt"
-    local preload_stdout_normalized="${case_dir}/stdout.normalized.txt"
-    grep -Ev '^(FRANKENLIBC_MODE|LD_PRELOAD)=' "${baseline_stdout}" > "${baseline_stdout_normalized}" || true
-    grep -Ev '^(FRANKENLIBC_MODE|LD_PRELOAD)=' "${preload_stdout}" > "${preload_stdout_normalized}" || true
-    compare_baseline_stdout="${baseline_stdout_normalized}"
-    compare_preload_stdout="${preload_stdout_normalized}"
-  fi
-  cmp -s "${compare_baseline_stdout}" "${compare_preload_stdout}" || stdout_match=0
+  compare_case_stdout "${label}" "${baseline_stdout}" "${preload_stdout}" || stdout_match=0
   cmp -s "${baseline_stderr}" "${preload_stderr}" || stderr_match=0
 
   local parity_required=0
@@ -731,7 +855,7 @@ run_case() {
 
   # Single-shot 10-20ms process spawns on a shared host exhibit ~1.1% OS
   # scheduler-jitter outliers (~86% suite-wide false-fail rate across 178 strict
-  # cases even at p50=1.10x). When sample 1 passes exit+parity but trips
+  # cases even at p50=1.10x). In both modes, when sample 1 passes exit+parity but trips
   # PERF_RATIO_MAX_PPM, collect 2 more paired (baseline, preload) samples and
   # take the 3-sample median pair against the unchanged PERF_RATIO_MAX_PPM
   # threshold. True >=2.0x regressions still fail the median; any confirmation
@@ -741,11 +865,13 @@ run_case() {
     local sample_pres=("${preload_latency_ns}")
     local sample_ratios=("${latency_ratio_ppm}")
     local confirm_idx
+    printf '1\t%s\t%s\t%s\n' "${baseline_latency_ns}" "${preload_latency_ns}" "${latency_ratio_ppm}" >> "${case_dir}/timing.tsv"
     for confirm_idx in 2 3; do
       local c_base_start c_base_end c_base_rc c_pre_start c_pre_end c_pre_rc
+      local prefix="${case_dir}/confirm-${confirm_idx}"
       c_base_start="$(date +%s%N)"
       set +e
-      timeout --kill-after=2s "${TIMEOUT_SECONDS}" env "$@" > /dev/null 2> /dev/null
+      timeout --kill-after=2s "${TIMEOUT_SECONDS}" env "$@" > "${prefix}.baseline.stdout.txt" 2> "${prefix}.baseline.stderr.txt"
       c_base_rc=$?
       set -e
       c_base_end="$(date +%s%N)"
@@ -754,12 +880,15 @@ run_case() {
       set +e
       timeout --kill-after=2s "${TIMEOUT_SECONDS}" \
         env FRANKENLIBC_MODE="${mode}" LD_PRELOAD="${LIB_PATH}" "$@" \
-        > /dev/null 2> /dev/null
+        > "${prefix}.stdout.txt" 2> "${prefix}.stderr.txt"
       c_pre_rc=$?
       set -e
       c_pre_end="$(date +%s%N)"
 
-      if [[ "${c_pre_rc}" -ne 0 || "${c_base_rc}" -ne "${c_pre_rc}" ]]; then
+      compare_case_stdout "${label}" "${prefix}.baseline.stdout.txt" "${prefix}.stdout.txt" || stdout_match=0
+      cmp -s "${prefix}.baseline.stderr.txt" "${prefix}.stderr.txt" || stderr_match=0
+      if [[ "${c_pre_rc}" -ne 0 || "${c_base_rc}" -ne "${c_pre_rc}" || "${stdout_match}" -ne 1 || "${stderr_match}" -ne 1 ]]; then
+        baseline_rc="${c_base_rc}"
         preload_rc="${c_pre_rc}"
         parity_pass=0
         break
@@ -769,6 +898,10 @@ run_case() {
       local c_ratio_ppm=0
       if [[ "${c_base_ns}" -gt 0 ]]; then
         c_ratio_ppm=$((c_pre_ns * 1000000 / c_base_ns))
+      fi
+      printf '%s\t%s\t%s\t%s\n' "${confirm_idx}" "${c_base_ns}" "${c_pre_ns}" "${c_ratio_ppm}" >> "${case_dir}/timing.tsv"
+      if [[ "${c_base_ns}" -le 0 || "${c_pre_ns}" -le 0 ]]; then
+        break
       fi
       sample_bases+=("${c_base_ns}")
       sample_pres+=("${c_pre_ns}")
@@ -791,7 +924,7 @@ run_case() {
   fi
 
   local perf_pass=1
-  if [[ "${perf_required}" -eq 1 && "${latency_ratio_ppm}" -gt "${PERF_RATIO_MAX_PPM}" ]]; then
+  if [[ "${perf_required}" -eq 1 && ( "${baseline_latency_ns}" -le 0 || "${preload_latency_ns}" -le 0 || "${latency_ratio_ppm}" -gt "${PERF_RATIO_MAX_PPM}" ) ]]; then
     perf_pass=0
   fi
 
@@ -1511,6 +1644,11 @@ overall_failed=0
 check_elf_vm_geometry || overall_failed=1
 run_suite_for_mode strict || overall_failed=1
 run_suite_for_mode hardened || overall_failed=1
+malloc_signal_exit=0
+run_malloc_signal_comparison || malloc_signal_exit=$?
+if [[ "${malloc_signal_exit}" -ne 0 ]]; then
+  overall_failed=1
+fi
 allocation_integrity_exit=0
 run_deployed_allocation_integrity || allocation_integrity_exit=$?
 if [[ "${allocation_integrity_exit}" -ne 0 ]]; then
@@ -1526,6 +1664,8 @@ emit_trace "info" "suite_end" "all" "all" "$([[ "${overall_failed}" -eq 0 ]] && 
 
 export LD_PRELOAD_SMOKE_BEAD_ID="${BEAD_ID}"
 export LD_PRELOAD_SMOKE_ELF_GEOMETRY_FILE="${ELF_GEOMETRY_FILE}"
+export LD_PRELOAD_SMOKE_MALLOC_SIGNAL_EXIT="${malloc_signal_exit}"
+export LD_PRELOAD_SMOKE_MALLOC_SIGNAL_REPORT="${RUN_DIR}/malloc-signal.json"
 export LD_PRELOAD_SMOKE_ALLOCATION_INTEGRITY_EXIT="${allocation_integrity_exit}"
 export LD_PRELOAD_SMOKE_ALLOCATION_INTEGRITY_REPORT="${RUN_DIR}/allocation-integrity/report.json"
 export LD_PRELOAD_SMOKE_DEPLOYED_OVERHEAD_EXIT="${deployed_overhead_exit}"
@@ -1644,6 +1784,12 @@ payload = {
         if m.strip()
     ],
     "perf_ratio_max_ppm": int(env["LD_PRELOAD_SMOKE_PERF_RATIO_MAX_PPM"]),
+    "malloc_signal": {
+        "required": True,
+        "exit_code": int(env["LD_PRELOAD_SMOKE_MALLOC_SIGNAL_EXIT"]),
+        "passed": env["LD_PRELOAD_SMOKE_MALLOC_SIGNAL_EXIT"] == "0",
+        "report": env["LD_PRELOAD_SMOKE_MALLOC_SIGNAL_REPORT"],
+    },
     "allocation_integrity": {
         "required": True,
         "modes": ["strict", "hardened"],
