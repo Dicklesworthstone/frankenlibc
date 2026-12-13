@@ -213,13 +213,54 @@ fn gate_script_passes_and_emits_artifacts() {
         );
     }
 
-    let first_line = std::fs::read_to_string(&log_path)
+    let records = std::fs::read_to_string(&log_path)
         .expect("gate log should be readable")
         .lines()
-        .find(|line| !line.trim().is_empty())
-        .expect("gate log should contain at least one row")
-        .to_string();
-    let event: serde_json::Value = serde_json::from_str(&first_line).expect("log row should parse");
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("parse gate record"))
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 29);
+    let event = &records[0];
+    let run_id = report["run_id"].as_str().expect("fresh run identity");
+    assert_eq!(run_id.len(), 32);
+    assert_eq!(event["run_id"], run_id);
+    let current = load_json(&out_dir.join("healing_oracle.current.v1.json"));
+    let cases = current["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 28);
+    let mut lookups = 0;
+    let mut ids = BTreeSet::new();
+    for (row, record) in cases.iter().zip(&records[1..]) {
+        assert_eq!(record["trace_id"], row["trace_id"]);
+        assert!(ids.insert(record["evidence_id"].as_str().unwrap()));
+        assert_eq!(record["hashes"], report["hashes"]);
+        assert!(record["latency_ns"].as_u64().unwrap() > 0);
+        assert_eq!(record["latency_ns"], row["subprocess_ns"]);
+        assert_eq!(record["details"]["exit_code"], 0);
+        assert_eq!(
+            record["details"]["counter_delta"],
+            u64::from(row["mode"] == "hardened")
+        );
+        assert_eq!(row["observation"]["run_id"], run_id);
+        if row["symbol"] == "cfree" {
+            lookups += 1;
+            let version = &row["observation"]["cfree_version"];
+            assert_eq!(version, &report["cfree_lookup"]["version"]);
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(version, "GLIBC_2.2.5");
+        }
+    }
+    assert_eq!(lookups, 4);
+
+    // Keep every previous artifact intact and let a no-op exit successfully.
+    // Reusing the prior report and log must still fail on the run identity.
+    let replay = Command::new(&script)
+        .arg("--verify-only")
+        .env("FRANKENLIBC_HEALING_OUT_DIR", &out_dir)
+        .env("FRANKENLIBC_HARNESS_BIN", "/bin/true")
+        .current_dir(&root)
+        .output()
+        .expect("run stale healing control");
+    assert!(!replay.status.success());
+    assert!(String::from_utf8_lossy(&replay.stderr).contains("stale healing run ID"));
     for key in [
         "trace_id",
         "mode",

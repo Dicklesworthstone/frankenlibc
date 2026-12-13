@@ -68,12 +68,29 @@ fi
 
 # A compatibility-only lookup must reach the requested file. Exercise the
 # loader separately so a failure here cannot be mistaken for a failed repair.
+# Use the libc mapped by an unpreloaded process, including on multiarch hosts.
+host_libc=$(env -u LD_AUDIT -u LD_PRELOAD python3 - <<'PY'
+from pathlib import Path
+paths = {line.split(None, 5)[-1].strip() for line in Path("/proc/self/maps").read_text().splitlines()
+         if line.endswith("/libc.so.6")}
+if len(paths) != 1:
+    raise SystemExit("FAIL: could not identify host libc")
+print(paths.pop())
+PY
+)
+lookup_log="${OUT_DIR}/healing_cfree_lookup.log"
+timeout --signal=KILL 10s env -u LD_AUDIT -u LD_PRELOAD -u FRANKENLIBC_MODE \
+  "${FRANKENLIBC_HEALING_PROBE}" --check-cfree-lookup "$host_libc" | tee "$lookup_log"
 for mode in strict hardened; do
   timeout --signal=KILL 10s env -u LD_AUDIT LD_PRELOAD="${FRANKENLIBC_HEALING_LIBRARY}" \
     FRANKENLIBC_MODE="${mode}" "${FRANKENLIBC_HEALING_PROBE}" \
-    --check-cfree-lookup "${FRANKENLIBC_HEALING_LIBRARY}"
+    --check-cfree-lookup "${FRANKENLIBC_HEALING_LIBRARY}" | tee -a "$lookup_log"
 done
 
+# Every new subprocess must echo this run's ID. A successful no-op must
+# never be able to certify an old report and log left in the output directory.
+FRANKENLIBC_HEALING_RUN_ID=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+export FRANKENLIBC_HEALING_RUN_ID
 RUN_CMD=("${FRANKENLIBC_HARNESS_BIN}" verify-membrane
   --library "${FRANKENLIBC_HEALING_LIBRARY}"
   --probe "${FRANKENLIBC_HEALING_PROBE}"
@@ -97,14 +114,19 @@ if ! jq empty "${CURRENT}" >/dev/null 2>&1; then
 fi
 
 python3 - "${BASELINE}" "${CURRENT}" "${REPORT}" "${GATE_LOG}" "${LOG}" \
-  "${FRANKENLIBC_HEALING_LIBRARY}" "${FRANKENLIBC_HEALING_PROBE}" <<'PY'
+  "${FRANKENLIBC_HEALING_LIBRARY}" "${FRANKENLIBC_HEALING_PROBE}" \
+  "${FRANKENLIBC_HARNESS_BIN}" "$host_libc" "$lookup_log" <<'PY'
 import hashlib
 import json
+import os
+import platform
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-baseline_path, current_path, report_path, gate_log_path, log_path, library, probe = sys.argv[1:]
+baseline_path, current_path, report_path, gate_log_path, log_path, library, probe, harness, host, lookup_log = sys.argv[1:]
+run_id = os.environ["FRANKENLIBC_HEALING_RUN_ID"]
+version = {"x86_64": "GLIBC_2.2.5", "aarch64": "GLIBC_2.17"}[platform.machine()]
 
 with open(baseline_path, "r", encoding="utf-8") as f:
     baseline = json.load(f)
@@ -192,6 +214,12 @@ mode_coverage_ok = mode_values == {"strict", "hardened"} and all(
 
 # A green aggregate cannot stand in for the observation of a specific repair.
 evidence_errors = []
+lookups = Path(lookup_log).read_text().splitlines()
+if lookups != [f"cfree: default=absent {version}=resolved GLIBC_0.0=absent provider={path}"
+               for path in (host, library, library)]:
+    evidence_errors.append("missing or incorrect host/strict/hardened cfree lookup")
+if len(baseline_cases) != 28 or len(baseline["cases"]) != 28 or current_cases.keys() != baseline_cases.keys():
+    evidence_errors.append("expected the exact 28 baseline traces")
 library, probe = str(Path(library).resolve(strict=True)), str(Path(probe).resolve(strict=True))
 if (current.get("library") != library or current.get("campaign") != "healing_oracle" or
         current.get("mode") != "both"):
@@ -245,6 +273,10 @@ for trace, row in current_cases.items():
     event = by_id.get(trace, {})
     detail = event.get("details", {})
     obs = row.get("observation") or {}
+    if obs.get("run_id") != run_id:
+        evidence_errors.append(f"{trace}: missing or stale healing run ID")
+    if obs.get("cfree_version") != (version if row.get("symbol") == "cfree" else None):
+        evidence_errors.append(f"{trace}: incorrect cfree lookup version")
     hardened = row.get("mode") == "hardened"
     if not matches(row, expected, ("case_id", "mode", "symbol", "api_family", "condition",
                                     "input_kind", "posix_valid", "expected_action", "evidence_kind")):
@@ -252,8 +284,13 @@ for trace, row in current_cases.items():
     command = ["timeout", "--signal=KILL", "10s", "env", f"LD_PRELOAD={library}",
                f"FRANKENLIBC_MODE={row.get('mode')}", probe, "--healing-case",
                row.get("case_id"), library]
-    if row.get("command") != command or type(row.get("exit_code")) is not int:
+    if row.get("command") != command or type(row.get("exit_code")) is not int or row["exit_code"] != 0:
         evidence_errors.append(f"{trace}: invalid probe invocation")
+    if (type(row.get("subprocess_ns")) is not int or row["subprocess_ns"] <= 0 or
+        event.get("latency_ns") != row["subprocess_ns"] or detail.get("latency_measured") is not True or
+        detail.get("latency_scope") != "probe_subprocess" or
+        type(detail.get("counter_delta")) is not int or detail["counter_delta"] != int(hardened)):
+        evidence_errors.append(f"{trace}: invalid subprocess duration or counter delta")
     if any(detail.get(k) != value for k, value in hashes.items()):
         evidence_errors.append(f"{trace}: missing or mismatched artifact hash")
     if (event.get("mode") != row.get("mode") or event.get("outcome") != "pass" or
@@ -268,9 +305,27 @@ for trace, row in current_cases.items():
         not valid_observation(obs, expected.get("observation", {}), hardened)):
         evidence_errors.append(f"{trace}: wrong action, counter delta or observation")
 
+def digest(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 report = {
     "schema_version": "v1",
     "bead": "bd-l93x.4",
+    "run_id": run_id,
+    "cfree_lookup": {
+        "version": version,
+        "host": host,
+        "preload": library,
+        "modes": ["strict", "hardened"],
+        "log": lookup_log,
+    },
+    "hashes": {**hashes, "host_sha256": digest(host), "harness_sha256": digest(harness),
+               "lookup_sha256": digest(lookup_log), "baseline_sha256": digest(baseline_path),
+               "log_sha256": digest(log_path), "current_sha256": digest(current_path)},
     "generated_at_utc": datetime.now(timezone.utc).isoformat(),
     "artifacts": {
         "baseline": baseline_path,
@@ -301,6 +356,8 @@ with open(report_path, "w", encoding="utf-8") as f:
     json.dump(report, f, indent=2, sort_keys=True)
 
 gate_log = {
+    "run_id": run_id,
+    "hashes": report["hashes"],
     "timestamp": datetime.now(timezone.utc).isoformat(),
     "trace_id": "bd-l93x.4::healing_oracle_gate",
     "level": "INFO",
@@ -319,6 +376,15 @@ gate_log = {
 }
 with open(gate_log_path, "w", encoding="utf-8") as f:
     f.write(json.dumps(gate_log, sort_keys=True) + "\n")
+    for event in records:
+        # Retain the original case log and bind each gate record to the
+        # additional artifacts checked here, including the host control.
+        event["run_id"] = run_id
+        event["hashes"] = report["hashes"]
+        event["evidence_id"] = f'{run_id}/{event["trace_id"]}'
+        if event.get("symbol") == "cfree":
+            event["cfree_lookup"] = report["cfree_lookup"]
+        f.write(json.dumps(event, sort_keys=True) + "\n")
 
 if shape_issues:
     print("FAIL: healing oracle shape issues detected", file=sys.stderr)

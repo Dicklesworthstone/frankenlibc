@@ -6223,7 +6223,7 @@ fn emit_healing_oracle_logs(
                 .with_api(row.api_family.clone(), row.symbol.clone())
                 .with_outcome(outcome)
                 .with_errno(row.observation.as_ref().map_or(0, |raw| raw.errno))
-                .with_latency_ns(0)
+                .with_latency_ns(row.subprocess_ns)
                 .with_healing_action(row.observed_action.clone())
                 .with_artifacts(artifact_refs.clone())
                 .with_details(serde_json::json!({
@@ -6244,7 +6244,10 @@ fn emit_healing_oracle_logs(
                     "note": row.note,
                     "library_sha256": report.library_sha256,
                     "probe_sha256": report.probe_sha256,
-                    "latency_measured": false,
+                    "latency_measured": true,
+                    "latency_scope": "probe_subprocess",
+                    "counter_delta": row.observation.as_ref().and_then(|raw|
+                        raw.counter_after.checked_sub(raw.counter_before)),
                     "decision_path": "healing_oracle->case_result"
                 })),
         )?;

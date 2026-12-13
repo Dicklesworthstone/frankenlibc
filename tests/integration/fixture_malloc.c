@@ -12,6 +12,7 @@
 #include <limits.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #if defined(__linux__)
 #include <sys/personality.h>
 #endif
@@ -23,19 +24,26 @@
  * Strict runs use valid counterparts; invalid strict C calls have no portable
  * oracle. Compile with -fno-builtin, and resolve every operation from the exact
  * library rather than accidentally measuring the host or a compiler intrinsic. */
+static const char *cfree_version(void) {
+#if defined(__aarch64__)
+    return "GLIBC_2.17";
+#elif defined(__x86_64__)
+    return "GLIBC_2.2.5";
+#else
+    return NULL;
+#endif
+}
+
 static void *probe_symbol(const char *symbol, const char *library) {
     /* cfree is a compatibility symbol with no default version. Match the
      * baseline used by dlfcn_memory without redirecting the call to free. */
     const char *version = NULL;
     if (!strcmp(symbol, "cfree")) {
-#if defined(__aarch64__)
-        version = "GLIBC_2.17";
-#elif defined(__x86_64__)
-        version = "GLIBC_2.2.5";
-#else
-        fprintf(stderr, "healing probe: unknown cfree ABI version on this target\n");
-        return NULL;
-#endif
+        version = cfree_version();
+        if (!version) {
+            fprintf(stderr, "healing probe: unknown cfree ABI version on this target\n");
+            return NULL;
+        }
     }
     void *address = version ? dlvsym(RTLD_DEFAULT, symbol, version)
                             : dlsym(RTLD_DEFAULT, symbol);
@@ -46,12 +54,15 @@ static void *probe_symbol(const char *symbol, const char *library) {
     }
     Dl_info info;
     char actual[PATH_MAX], expected[PATH_MAX];
+    struct stat provided, wanted;
     if (!dladdr(address, &info) || !info.dli_fname ||
-        !realpath(info.dli_fname, actual) || !realpath(library, expected)) {
+        !realpath(info.dli_fname, actual) || !realpath(library, expected) ||
+        stat(actual, &provided) || stat(expected, &wanted)) {
         fprintf(stderr, "healing probe: cannot verify provider for %s\n", symbol);
         return NULL;
     }
-    if (strcmp(actual, expected) != 0) {
+    if (strcmp(actual, expected) != 0 || provided.st_dev != wanted.st_dev ||
+        provided.st_ino != wanted.st_ino) {
         fprintf(stderr, "healing probe: wrong provider for %s (got %s, expected %s)\n",
                 symbol, actual, expected);
         return NULL;
@@ -70,11 +81,14 @@ static int check_cfree_lookup(const char *library) {
         return 1;
     }
     if (!probe_symbol("cfree", library)) return 2;
-    printf("cfree: compatibility lookup verified in %s\n", library);
+    printf("cfree: default=absent %s=resolved GLIBC_0.0=absent provider=%s\n",
+           cfree_version(), library);
     return 0;
 }
 
 static int healing_probe(const char *id, const char *library) {
+    const char *run_id = getenv("FRANKENLIBC_HEALING_RUN_ID");
+    if (run_id && (strlen(run_id) != 32 || strspn(run_id, "0123456789abcdef") != 32)) return 2;
     const char *mode = getenv("FRANKENLIBC_MODE");
     if (!mode || (strcmp(mode, "strict") && strcmp(mode, "hardened"))) return 2;
     int hardened = strcmp(mode, "hardened") == 0;
@@ -86,7 +100,8 @@ static int healing_probe(const char *id, const char *library) {
     void (*release)(void *) = probe_symbol("free", library);
     uint64_t (*counter)(unsigned) = probe_symbol("__frankenlibc_healing_action_count", library);
     int (*ready)(void) = probe_symbol("__frankenlibc_is_runtime_ready", library);
-    if (!operation || !allocate || !release || !counter || !ready || !ready()) return 2;
+    if (!operation || !allocate || !release || !counter || !ready) return 3;
+    if (!ready()) return 2;
 
     unsigned action;
     if (!strncmp(id, "null-pointer-", 13)) action = 6;
@@ -165,7 +180,10 @@ static int healing_probe(const char *id, const char *library) {
     } else if (action == 4 && hardened) {
         for (size_t i = 0; i < 8; i++) if (foreign[i] == 'J') prefix++;
     }
-    printf("{\"case_id\":\"%s\",\"mode\":\"%s\",\"action\":%u,"
+    printf("{");
+    if (run_id) printf("\"run_id\":\"%s\",", run_id);
+    if (!strcmp(symbol, "cfree")) printf("\"cfree_version\":\"%s\",", cfree_version());
+    printf("\"case_id\":\"%s\",\"mode\":\"%s\",\"action\":%u,"
            "\"value\":%ld,\"errno\":%d,\"prefix\":%u,\"nul\":%d,\"same_pointer\":%s,"
            "\"counter_before\":%llu,\"counter_after\":%llu,\"guard_before\":[",
            id, mode, action, value, observed_errno, prefix, nul, result == p ? "true" : "false",
