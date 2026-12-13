@@ -18,6 +18,7 @@
 #endif
 #include <stdarg.h>
 #include <wchar.h>
+#include "allocator_provider.h"
 
 /* Isolated, deployed-ABI observations for harness verify-membrane. No expected
  * answer is emitted here: the Rust runner checks these raw results independently.
@@ -1049,6 +1050,7 @@ int main(int argc, char **argv) {
         return errno_fenv_probe(argv[2], argv[3]);
     }
     if (argc != 1) return 2;
+    if (!allocator_provider_ok()) return 2;
     int fails = 0;
     fails += test_malloc_free();
     fails += test_calloc_zeroed();

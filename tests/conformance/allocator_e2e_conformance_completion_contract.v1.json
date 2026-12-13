@@ -11,7 +11,10 @@
         "fixture_malloc_stress",
         "strict_match",
         "hardened_match",
-        "normalize_stdout",
+        "stress_signature()",
+        "stdout == expected[fixture]",
+        "FRANKENLIBC_ALLOCATOR_PROVIDER",
+        "MALLOC_PERTURB_",
         "allocator_e2e: PASS"
       ]
     },

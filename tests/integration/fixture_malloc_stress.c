@@ -2,12 +2,14 @@
  * Covers concurrent alloc/free pressure + fragmentation wave behavior.
  * Exit 0 = PASS, nonzero = FAIL with diagnostics to stderr.
  */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "allocator_provider.h"
 
 #define STRESS_THREADS 4
 #define STRESS_ITERS 5000
@@ -262,6 +264,7 @@ static int test_conformance_signature(uint64_t *out_checksum) {
 }
 
 int main(void) {
+    if (!allocator_provider_ok()) return 2;
     int fails = 0;
     uint64_t checksum = 0;
 

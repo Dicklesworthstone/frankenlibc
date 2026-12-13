@@ -14,7 +14,7 @@ shopt -s nullglob
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FIXTURE_DIR="${ROOT}/tests/integration"
 OUT_ROOT="${ROOT}/target/c_fixture_suite"
-RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 RUN_DIR="${OUT_ROOT}/${RUN_ID}"
 BIN_DIR="${RUN_DIR}/bin"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-30}"
@@ -60,7 +60,8 @@ for candidate in "${LIB_CANDIDATES[@]}"; do
   fi
 done
 
-mkdir -p "${RUN_DIR}" "${BIN_DIR}"
+mkdir -p "${OUT_ROOT}"
+mkdir "${RUN_DIR}" "${BIN_DIR}"
 : > "${TRACE_FILE}"
 
 now_iso_utc() {
@@ -231,7 +232,9 @@ for src in "${matched_sources[@]}"; do
   if [[ "${src}" == *.cpp ]]; then
     compiler=c++
     ldflags="-pthread"
-  elif [[ "${name}" == fixture_pthread* || "${name}" == fixture_malloc_stress ]]; then
+  elif [[ "${name}" == fixture_malloc_stress ]]; then
+    ldflags="-pthread -ldl"
+  elif [[ "${name}" == fixture_pthread* ]]; then
     ldflags="-pthread"
   elif [[ "${name}" == fixture_malloc || "${name}" == fixture_stdio ]]; then
     ldflags="-ldl"
@@ -528,6 +531,11 @@ run_fixture() {
   local case_dir="${RUN_DIR}/${mode}/${name}"
   local runtime_log="${case_dir}/runtime.jsonl"
   local preload="${LIB_PATH}"
+  local allocator_env=()
+  if [[ "${name}" == fixture_malloc || "${name}" == fixture_malloc_stress ]]; then
+    allocator_env=("FRANKENLIBC_ALLOCATOR_PROVIDER=${LIB_PATH}"
+                   "FRANKENLIBC_ALLOCATOR_RECORD=${case_dir}/provider.tsv")
+  fi
   if [[ "${name}" == "fixture_hardened_first_heal" ]]; then
     preload="${LIB_PATH}:${BIN_DIR}/${name}_fork_signal_injector.so"
   fi
@@ -542,11 +550,16 @@ run_fixture() {
   set +e
   timeout "${TIMEOUT_SECONDS}" \
     env FRANKENLIBC_MODE="${mode}" FRANKENLIBC_LOG="${runtime_log}" \
-      LD_PRELOAD="${preload}" "${RUNNER_ARGV[@]}" "${bin}" \
+      LD_PRELOAD="${preload}" "${allocator_env[@]}" "${RUNNER_ARGV[@]}" "${bin}" \
     > "${case_dir}/stdout.txt" 2> "${case_dir}/stderr.txt"
   local rc=$?
   set -e
 
+  if [[ "${rc}" -eq 0 && ${#allocator_env[@]} -gt 0 ]] &&
+      ! cmp -s "${case_dir}/provider.tsv" <(printf '%s\t%s\n' "${mode}" "${LIB_PATH}"); then
+    echo "Missing or mismatched allocator binding for ${mode} ${LIB_PATH}" >> "${case_dir}/runtime_log_validation.txt"
+    rc=86
+  fi
   if [[ "${rc}" -eq 0 ]]; then
     set +e
     validate_runtime_log "${runtime_log}" "${name}" "${mode}" \

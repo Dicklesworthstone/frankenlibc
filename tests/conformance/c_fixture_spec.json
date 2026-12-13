@@ -29,7 +29,7 @@
       "covered_modules": ["malloc_abi", "string_abi", "pthread_abi"],
       "tests": 3,
       "compile_flags": ["-O2", "-Wall", "-Wextra"],
-      "link_flags": ["-pthread"],
+      "link_flags": ["-pthread", "-ldl"],
       "spec_traceability": {
         "posix": [
           "POSIX.1-2017 allocation/thread behavior for malloc/calloc/realloc/free and pthread create/join lifecycle under concurrent execution"

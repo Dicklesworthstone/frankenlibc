@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# completion-contract-class: executes
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 CONTRACT="${FRANKENLIBC_ALLOCATOR_E2E_COMPLETION_CONTRACT:-$ROOT/tests/conformance/allocator_e2e_completion_contract.v1.json}"
 OUT_DIR="${FRANKENLIBC_ALLOCATOR_E2E_COMPLETION_OUT_DIR:-$ROOT/target/conformance}"
@@ -254,7 +255,10 @@ if isinstance(gate_script, str):
             "FRANKENLIBC_MODE",
             "LD_PRELOAD",
             "TIMEOUT_SECONDS",
-            "normalize_stdout",
+            "stress_signature()",
+            "stdout == expected[fixture]",
+            "FRANKENLIBC_ALLOCATOR_PROVIDER",
+            "MALLOC_PERTURB_",
             "strict_match",
             "hardened_match",
             "overall_ok",
@@ -387,6 +391,39 @@ require(conformance_binding.get("kind") == "conformance", "tests.conformance.pri
 require_set(e2e_binding.get("required_test_refs"), REQUIRED_E2E_TEST_REFS, "tests.e2e.primary.required_test_refs")
 require_set(conformance_binding.get("required_test_refs"), REQUIRED_CONFORMANCE_TEST_REFS, "tests.conformance.primary.required_test_refs")
 
+# Run the bound workload before publishing the verdict. A missing provider or
+# a bad stress signature must fail the JSON report as well as the shell exit.
+execution = None
+if not errors:
+    candidates = [ROOT / "target/release/libfrankenlibc_abi.so",
+                  pathlib.Path("/data/tmp/cargo-target/release/libfrankenlibc_abi.so")]
+    if os.environ.get("CARGO_TARGET_DIR"):
+        candidates.insert(0, pathlib.Path(os.environ["CARGO_TARGET_DIR"]) / "release/libfrankenlibc_abi.so")
+    if os.environ.get("FRANKENLIBC_LIB"):
+        candidates = [pathlib.Path(os.environ["FRANKENLIBC_LIB"])]
+    library = next((p.resolve() for p in candidates if p.is_file()), None)
+    if library is None:
+        err("allocator E2E requires a deployed ABI library")
+    else:
+        run = subprocess.run(["bash", str(ROOT / "scripts/check_allocator_e2e.sh")],
+                             env=dict(os.environ, FRANKENLIBC_LIB=str(library)),
+                             capture_output=True, text=True)
+        run_dirs = re.findall(r"^run_dir=(.+)$", run.stdout, re.M)
+        execution = {"library": str(library), "exit_code": run.returncode, "runs": run_dirs}
+        if run.returncode or len(run_dirs) != 1:
+            print(run.stdout, run.stderr, file=sys.stderr)
+            err("allocator E2E execution failed or did not report one run")
+        else:
+            try:
+                report = json.loads((pathlib.Path(run_dirs[0]) / "report.json").read_text())
+                counts = {row["fixture"]: row["runs_per_mode"] for row in report["fixtures"]
+                          if row["fixture_ok"] is True}
+                require(report["overall_ok"] is True and len(report["fixtures"]) == 2 and
+                        counts == {"fixture_malloc": 1, "fixture_malloc_stress": 9},
+                        "allocator E2E incomplete fixture coverage")
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                err(f"invalid allocator E2E report: {exc}")
+
 source_commit = git_head()
 status = "fail" if errors else "pass"
 failure_signature = "validation_errors" if errors else "none"
@@ -438,6 +475,7 @@ report = {
         "errors": len(errors),
     },
     "events": event_names,
+    "execution": execution,
     "artifact_refs": artifact_refs,
     "test_refs": test_refs,
     "fixtures": sorted(expected_fixtures),
@@ -456,20 +494,3 @@ if errors:
 
 print(f"PASS: allocator E2E completion contract validated {len(expected_fixtures)} fixtures and {len(cases)} conformance cases")
 PY
-
-# completion-contract-class: executes
-ABI_SO="$ROOT/target/release/libfrankenlibc_abi.so"
-if [[ ! -f "$ABI_SO" ]] && [[ -n "${CARGO_TARGET_DIR:-}" ]] && [[ -f "$CARGO_TARGET_DIR/release/libfrankenlibc_abi.so" ]]; then
-  ABI_SO="$CARGO_TARGET_DIR/release/libfrankenlibc_abi.so"
-fi
-if [[ ! -f "$ABI_SO" ]] && [[ -f "/data/tmp/cargo-target/release/libfrankenlibc_abi.so" ]]; then
-  ABI_SO="/data/tmp/cargo-target/release/libfrankenlibc_abi.so"
-fi
-if [[ ! -f "$ABI_SO" ]]; then
-  echo "FAIL: libfrankenlibc_abi.so not found; executing completion contract requires deployed ABI" >&2
-  exit 1
-fi
-EXEC_TMP_BIN="$(mktemp)"
-trap 'rm -f "$EXEC_TMP_BIN"' EXIT
-gcc -O2 "$ROOT/tests/integration/fixture_malloc.c" -o "$EXEC_TMP_BIN" -lpthread -lm
-LD_PRELOAD="$ABI_SO" FRANKENLIBC_MODE=strict "$EXEC_TMP_BIN" >/dev/null
