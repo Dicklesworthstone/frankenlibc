@@ -1,0 +1,49 @@
+{
+  "artifacts": {
+    "baseline": "/data/projects/frankenlibc/tests/conformance/healing_oracle_report.v1.json",
+    "current": "/data/projects/frankenlibc/target/gentle-review.WdZvfEae/runR7/healing/healing_oracle.current.v1.json"
+  },
+  "bead": "bd-l93x.4",
+  "cfree_lookup": {
+    "host": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+    "log": "/data/projects/frankenlibc/target/gentle-review.WdZvfEae/runR7/healing/healing_cfree_lookup.log",
+    "modes": [
+      "strict",
+      "hardened"
+    ],
+    "preload": "/data/projects/frankenlibc/target/gentle-errno74-R7/libfrankenlibc_abi.so",
+    "version": "GLIBC_2.2.5"
+  },
+  "checks": {
+    "case_evidence_matches": "pass",
+    "no_missing_baseline_cases": "pass",
+    "no_pass_to_nonpass_regressions": "pass",
+    "shape_valid": "pass",
+    "strict_and_hardened_covered": "pass",
+    "summary_consistent": "pass"
+  },
+  "counts": {
+    "baseline_case_count": 28,
+    "current_case_count": 28,
+    "missing_from_current_count": 0,
+    "regression_count": 0
+  },
+  "evidence_errors": [],
+  "generated_at_utc": "2026-12-13T07:02:57.926791+00:00",
+  "hashes": {
+    "baseline_sha256": "cf88bf4398ce1b040a1ec29956b85111e5f5697c2ca3a8036b9c5f448670bc29",
+    "current_sha256": "7fa7920476c811ecba5efba5d7b0d348dea6ffd09fdc92c7fa8e2d6badf1dbdc",
+    "harness_sha256": "5887e07cbcfe9624f9591f9c863272690f11e05f33c880fba659a7936e476e7d",
+    "host_sha256": "84039e504775f21108120293af37094656c586ae974c9b9b13aae26463e4a476",
+    "library_sha256": "5776e3613041014bf903eef48abf50995bfa422f42a94cf367f809bc7ed355b6",
+    "log_sha256": "3821cef5c70300efafbce7345bda5065cf4007f07f8f3b6d9e2cf0ef7910313a",
+    "lookup_sha256": "fc48bfaec5d4b84f1ba045cddd064cfadd305f944eb9e18a049e217dd8610ba3",
+    "probe_sha256": "a08e28d687a14f5e40c45bb05488179a6fa24beec4c07615d3d91dcea95d6c2b"
+  },
+  "missing_from_current": [],
+  "regressions": [],
+  "run_id": "61944e465a26b71a86ab9f5615edef39",
+  "schema_version": "v1",
+  "shape_issues": [],
+  "summary_mismatches": []
+}

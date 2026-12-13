@@ -1,0 +1,9 @@
+
+running 4 tests
+test artifact_exists_and_has_required_shape ... ok
+test strict_and_hardened_rows_cover_all_conditions ... ok
+test summary_counts_match_case_rows ... ok
+test gate_script_passes_and_emits_artifacts ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.19s
+
