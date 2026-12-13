@@ -14,6 +14,8 @@
 //! environment paths, the system ldconfig cache, and distro default directories.
 //! Private ELF notes connect the standalone libc to owned startup TLS/object
 //! records and publish logical auxv before application relocation callbacks run.
+//! Startup object/graph storage grows with the dependency set. Static TLS is
+//! separately limited to the 128 modules supported by the owned pthread runtime.
 
 #![no_std]
 #![no_main]
@@ -34,7 +36,7 @@ mod versions;
 
 use core::arch::naked_asm;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -799,8 +801,6 @@ fn pf_to_prot(flags: u32) -> usize {
 // Loaded object descriptor
 // ---------------------------------------------------------------------------
 
-// Object indices in dependency rows and initializer order occupy two bytes (u16).
-const MAX_OBJECTS: usize = 512;
 // Standalone pthread reproduces each initial TLS module in its own DTV.
 const MAX_STATIC_TLS_MODULES: usize = 128;
 // Static TLS surplus reserved for `dlopen()` of `DF_STATIC_TLS` DSOs (matches core).
@@ -838,7 +838,7 @@ struct LoadedObj {
     rpath_off: usize,
     runpath_off: usize,
     needed_count: usize,
-    dependencies: *mut u16,
+    dependencies: *mut usize,
     parent: usize,
     identity: Option<(u64, u64)>,
     relro_start: usize,
@@ -1492,6 +1492,7 @@ impl Elf64Sym {
 
 /// Storage for one accepted pathname. Keep the paths used to open DSOs (including
 /// symlinks) so each object's dynamic strings expand against its own directory.
+#[derive(Clone, Copy)]
 struct SearchPath {
     bytes: [u8; MAX_PATH_BUF],
     len: usize,
@@ -1917,14 +1918,12 @@ unsafe fn check_preload_header(fd: isize) -> Result<(), &'static [u8]> {
 /// preload roots and DT_NEEDED edges. Only preload admission errors recover.
 unsafe fn load_startup_object(
     name: &[u8],
-    storage: *mut LoadedObj,
-    count: &mut usize,
-    paths: &mut [SearchPath],
+    objects: &mut StartupVec<LoadedObj>,
+    paths: &mut StartupVec<SearchPath>,
     requester: usize,
     search: &StartupSearch<'_>,
     preload: bool,
 ) -> Result<usize, &'static [u8]> {
-    let objs = core::slice::from_raw_parts(storage, *count);
     let interpreter = search.interpreter;
     let basename = search
         .interpreter_path
@@ -1937,31 +1936,32 @@ unsafe fn load_startup_object(
             || name == basename
             || is_platform_interpreter_alias(name)
             || (!name.contains(&b'/') && interpreter.matches_name(name)));
-    if let Some(index) = (1..*count).find(|&index| {
-        (needs_interpreter && objs[index].base == interpreter.base)
-            || (!name.contains(&b'/') && !name.contains(&b'$') && objs[index].matches_name(name))
+    if let Some(index) = (1..objects.len()).find(|&index| {
+        (needs_interpreter && objects[index].base == interpreter.base)
+            || (!name.contains(&b'/') && !name.contains(&b'$') && objects[index].matches_name(name))
     }) {
         return Ok(index);
     }
     if needs_interpreter {
-        if *count >= MAX_OBJECTS {
-            fail(b"too many startup shared objects");
-        }
-        let index = *count;
-        storage.add(index).write(*interpreter);
-        (*storage.add(index)).set_name(name);
-        *count += 1;
+        let index = objects.len();
+        let mut object = *interpreter;
+        object.set_name(name);
+        objects.push(object);
+        paths.push(SearchPath {
+            bytes: [0; MAX_PATH_BUF],
+            len: 0,
+        });
         return Ok(index);
     }
     let mut path = SearchPath {
         bytes: [0; MAX_PATH_BUF],
         len: 0,
     };
-    let Some(fd) = open_needed(name, objs, paths, requester, search, &mut path) else {
+    let Some(fd) = open_needed(name, objects, paths, requester, search, &mut path) else {
         return Err(b"cannot open shared object");
     };
     let identity = file_identity(fd);
-    if let Some(index) = objs
+    if let Some(index) = objects
         .iter()
         .position(|obj| identity.is_some() && obj.identity == identity)
     {
@@ -1972,17 +1972,13 @@ unsafe fn load_startup_object(
         sys_close(fd);
         return Err(error);
     }
-    if *count >= MAX_OBJECTS {
-        fail(b"too many startup shared objects");
-    }
     let (mut mapped, _) = map_object_from_fd(fd, search.page_size, name, false);
     sys_close(fd);
     mapped.parent = requester;
     mapped.identity = identity;
-    let index = *count;
-    storage.add(index).write(mapped);
-    paths[index] = path;
-    *count += 1;
+    let index = objects.len();
+    objects.push(mapped);
+    paths.push(path);
     Ok(index)
 }
 
@@ -2743,14 +2739,15 @@ impl ObjectFinalizers {
 
 // The loader's stack frame goes away before libc registers the rtld_fini hook.
 // Publish the startup objects once, keeping only pointers into their live ELF mappings.
-static mut FINALIZERS: [ObjectFinalizers; MAX_OBJECTS] = [ObjectFinalizers::EMPTY; MAX_OBJECTS];
+static FINALIZERS: AtomicPtr<ObjectFinalizers> = AtomicPtr::new(core::ptr::null_mut());
 static FINALIZER_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-unsafe fn publish_finalizers(objs: &[LoadedObj], order: &[u16]) {
-    let slots = (&raw mut FINALIZERS).cast::<ObjectFinalizers>();
+unsafe fn publish_finalizers(objs: &[LoadedObj], order: &[usize]) {
+    let slots = startup_array::<ObjectFinalizers>(order.len());
     for (i, &index) in order.iter().enumerate() {
-        slots.add(i).write(objs[index as usize].finalizers);
+        slots.add(i).write(objs[index].finalizers);
     }
+    FINALIZERS.store(slots, Ordering::Relaxed);
     FINALIZER_COUNT.store(order.len(), Ordering::Release);
 }
 
@@ -2764,7 +2761,10 @@ unsafe fn call_finalizer(addr: usize) {
 unsafe extern "C" fn run_finalizers() {
     // Claim the immutable table before calling user code, which can re-enter exit.
     let count = FINALIZER_COUNT.swap(0, Ordering::AcqRel);
-    let slots = (&raw const FINALIZERS).cast::<ObjectFinalizers>();
+    if count == 0 {
+        return;
+    }
+    let slots = FINALIZERS.swap(core::ptr::null_mut(), Ordering::Relaxed);
     for i in (0..count).rev() {
         let obj = *slots.add(i);
         if !obj.array.is_null() {
@@ -2774,15 +2774,23 @@ unsafe extern "C" fn run_finalizers() {
         }
         call_finalizer(obj.function);
     }
+    // No callback or repeated rtld_fini invocation can reclaim this table twice:
+    // only the caller that claimed the nonzero count reaches this unmap.
+    syscall3(
+        sysnr::MUNMAP,
+        slots as usize,
+        count * core::mem::size_of::<ObjectFinalizers>(),
+        0,
+    );
 }
 
 /// Visit dependencies before their users, keeping unrelated objects in reverse
 /// mapping order. Every mapped object is a root, including standalone preloads.
-unsafe fn initialization_order(objs: &[LoadedObj], order: &mut [u16; MAX_OBJECTS]) -> usize {
+unsafe fn initialization_order(objs: &[LoadedObj], order: &mut [usize]) -> usize {
     // Mark on entry to break cycles. A frame's cursor follows its original
     // DT_NEEDED order, including when its dependencies were earlier roots.
-    let mut visited = [false; MAX_OBJECTS];
-    let mut stack = [(0u16, 0usize); MAX_OBJECTS];
+    let mut visited = StartupVec::filled(objs.len(), false);
+    let mut stack = StartupVec::filled(objs.len(), (0usize, 0usize));
     // Executable constructors belong to the CRT. Keep its relocation/finalizer
     // slot last even when a dependency edge refers back to the main object.
     visited[0] = true;
@@ -2792,19 +2800,19 @@ unsafe fn initialization_order(objs: &[LoadedObj], order: &mut [u16; MAX_OBJECTS
             continue;
         }
         visited[root] = true;
-        stack[0] = (root as u16, 0);
+        stack[0] = (root, 0);
         let mut depth = 1;
         while depth != 0 {
             let (index, next) = stack[depth - 1];
-            if next == objs[index as usize].needed_count {
+            if next == objs[index].needed_count {
                 order[count] = index;
                 count += 1;
                 depth -= 1;
             } else {
                 stack[depth - 1].1 = next + 1;
-                let child = *objs[index as usize].dependencies.add(next);
-                if !visited[child as usize] {
-                    visited[child as usize] = true;
+                let child = *objs[index].dependencies.add(next);
+                if !visited[child] {
+                    visited[child] = true;
                     stack[depth] = (child, 0);
                     depth += 1;
                 }
@@ -2828,6 +2836,121 @@ unsafe fn startup_storage(bytes: usize) -> *mut u8 {
         fail(b"cannot allocate startup dependency graph");
     }
     addr as *mut u8
+}
+
+/// Allocate an uninitialized array without entering the libc allocator. All
+/// callers use ordinary scalar/descriptor alignment, supported by Linux's
+/// minimum page size on the two loader architectures.
+unsafe fn startup_array<T>(count: usize) -> *mut T {
+    let bytes = count
+        .checked_mul(core::mem::size_of::<T>())
+        .filter(|&bytes| bytes != 0 && bytes <= isize::MAX as usize)
+        .unwrap_or_else(|| fail(b"startup dependency graph is too large"));
+    if core::mem::align_of::<T>() > 4096 {
+        fail(b"unsupported startup storage alignment");
+    }
+    startup_storage(bytes).cast()
+}
+
+/// Bootstrap-only growable storage. Its elements cannot require drop, and
+/// references into the mapping borrow the vector so no live view can survive
+/// growth. Object descriptors only point into ELF images or independent edge
+/// mappings; dependency relationships use indices rather than descriptor addresses.
+struct StartupVec<T: Copy> {
+    pointer: *mut T,
+    len: usize,
+    capacity: usize,
+}
+
+impl<T: Copy> StartupVec<T> {
+    fn new() -> Self {
+        Self {
+            pointer: core::ptr::NonNull::<T>::dangling().as_ptr(),
+            len: 0,
+            capacity: 0,
+        }
+    }
+
+    fn filled(len: usize, value: T) -> Self {
+        let mut result = Self::new();
+        result.reserve(len);
+        for index in 0..len {
+            // SAFETY: reserve established capacity for every element, and
+            // the initialized prefix is not exposed until these writes finish.
+            unsafe { result.pointer.add(index).write(value) };
+        }
+        result.len = len;
+        result
+    }
+
+    fn reserve(&mut self, needed: usize) {
+        if needed <= self.capacity {
+            return;
+        }
+        let capacity = needed.max(self.capacity.saturating_mul(2)).max(8);
+        // SAFETY: startup_array checks size/alignment and fails before returning
+        // if mmap cannot supply a disjoint writable region of this capacity.
+        let pointer = unsafe { startup_array::<T>(capacity) };
+        if self.len != 0 {
+            // SAFETY: only the initialized prefix is copied. The new mapping
+            // is disjoint and &mut self excludes outstanding borrowed slices.
+            unsafe { core::ptr::copy_nonoverlapping(self.pointer, pointer, self.len) };
+        }
+        self.release();
+        self.pointer = pointer;
+        self.capacity = capacity;
+    }
+
+    fn push(&mut self, value: T) {
+        let len = self
+            .len
+            .checked_add(1)
+            .unwrap_or_else(|| fail(b"startup dependency graph is too large"));
+        self.reserve(len);
+        // SAFETY: this slot lies within the reserved mapping and is outside
+        // the initialized prefix until the length is increased below.
+        unsafe { self.pointer.add(self.len).write(value) };
+        self.len = len;
+    }
+
+    fn release(&mut self) {
+        if self.capacity != 0 {
+            // SAFETY: capacity came from a successful checked array allocation.
+            // Only this vector owns the mapping and T has no destructor.
+            unsafe {
+                syscall3(
+                    sysnr::MUNMAP,
+                    self.pointer as usize,
+                    self.capacity * core::mem::size_of::<T>(),
+                    0,
+                );
+            }
+        }
+    }
+}
+
+impl<T: Copy> core::ops::Deref for StartupVec<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        // SAFETY: len is the initialized prefix, or the pointer is the aligned
+        // dangling sentinel for an empty vector. The borrow prevents growth.
+        unsafe { core::slice::from_raw_parts(self.pointer, self.len) }
+    }
+}
+
+impl<T: Copy> core::ops::DerefMut for StartupVec<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        // SAFETY: the vector exclusively owns its initialized prefix, and
+        // callers cannot grow it while this exclusive slice remains borrowed.
+        unsafe { core::slice::from_raw_parts_mut(self.pointer, self.len) }
+    }
+}
+
+impl<T: Copy> Drop for StartupVec<T> {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 unsafe fn call_initializer(addr: usize, argc: i32, argv: *const *const u8, envp: *const *const u8) {
@@ -2983,13 +3106,10 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         fail(b"missing required auxv entries");
     }
 
-    // Inspect main executable's program headers
-    // Reserve virtual address space, but touch only the descriptors actually
-    // discovered. Each appended descriptor is written before extending the slice.
-    let object_bytes = core::mem::size_of::<[LoadedObj; MAX_OBJECTS]>();
-    let storage = startup_storage(object_bytes).cast::<LoadedObj>();
-    storage.write(LoadedObj::empty());
-    let mut objs = core::slice::from_raw_parts_mut(storage, 1);
+    // Inspect the main executable, then grow the mapping as dependencies are
+    // discovered. Nothing published externally points into this working vector.
+    let mut objects = StartupVec::new();
+    objects.push(LoadedObj::empty());
     let mut program_path = SearchPath {
         bytes: [0; MAX_PATH_BUF],
         len: 0,
@@ -3005,7 +3125,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         let (mut object, entry) = map_object_from_fd(fd, at_pagesz, args.name, true);
         sys_close(fd);
         object.identity = identity;
-        objs[0] = object;
+        objects[0] = object;
         at_entry = entry;
 
         // Retain the ACTUAL interpreter pathname for debugger records. The
@@ -3028,7 +3148,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         mem_copy(retained, path.bytes.as_ptr(), path.len);
         retained.add(path.len).write(0);
         interp_path = core::slice::from_raw_parts(retained, path.len);
-        (argc, argv, envp) = args.prepare_stack(sp, aux_end, &objs[0], entry);
+        (argc, argv, envp) = args.prepare_stack(sp, aux_end, &objects[0], entry);
     } else {
         let main_phdrs = at_phdr as *const Elf64Phdr;
         let main_base = main_image::load_bias(
@@ -3036,11 +3156,11 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
             at_entry,
             at_pagesz,
         );
-        objs[0].active = true;
-        objs[0].is_main = true;
-        objs[0].base = main_base;
-        objs[0].phdr = main_phdrs;
-        objs[0].phnum = at_phnum;
+        objects[0].active = true;
+        objects[0].is_main = true;
+        objects[0].base = main_base;
+        objects[0].phdr = main_phdrs;
+        objects[0].phnum = at_phnum;
         let mut p_idx = 0;
         while p_idx < at_phnum {
             let ph = *main_phdrs.add(p_idx);
@@ -3055,19 +3175,19 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                     }
                 }
                 PT_DYNAMIC => {
-                    objs[0].dyn_ptr =
+                    objects[0].dyn_ptr =
                         (main_base.wrapping_add(ph.p_vaddr as usize)) as *const Elf64Dyn;
                 }
                 PT_GNU_RELRO => {
-                    objs[0].relro_start = main_base.wrapping_add(ph.p_vaddr as usize);
-                    objs[0].relro_len = ph.p_memsz as usize;
+                    objects[0].relro_start = main_base.wrapping_add(ph.p_vaddr as usize);
+                    objects[0].relro_len = ph.p_memsz as usize;
                 }
                 PT_TLS => {
-                    objs[0].tls_vaddr = main_base.wrapping_add(ph.p_vaddr as usize);
-                    objs[0].tls_p_vaddr = ph.p_vaddr as usize;
-                    objs[0].tls_filesz = ph.p_filesz as usize;
-                    objs[0].tls_memsz = ph.p_memsz as usize;
-                    objs[0].tls_align = if ph.p_align > 1 {
+                    objects[0].tls_vaddr = main_base.wrapping_add(ph.p_vaddr as usize);
+                    objects[0].tls_p_vaddr = ph.p_vaddr as usize;
+                    objects[0].tls_filesz = ph.p_filesz as usize;
+                    objects[0].tls_memsz = ph.p_memsz as usize;
+                    objects[0].tls_align = if ph.p_align > 1 {
                         ph.p_align as usize
                     } else {
                         1
@@ -3077,7 +3197,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
             }
             p_idx += 1;
         }
-        objs[0].parse_dynamic(core::slice::from_raw_parts(main_phdrs, at_phnum), at_pagesz);
+        objects[0].parse_dynamic(core::slice::from_raw_parts(main_phdrs, at_phnum), at_pagesz);
     }
     // The logical auxv may have moved when direct invocation removed loader
     // arguments. Publish it before IFUNCs or preinit can initialize libc's
@@ -3087,8 +3207,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         auxv_environment = auxv_environment.add(1);
     }
     tls_handoff::publish_auxv(auxv_environment.add(1).cast::<usize>());
-    debug_map::begin(&objs[0], at_base);
-    let mut obj_count = 1usize;
+    debug_map::begin(&objects[0], at_base);
 
     let platform = if at_platform != 0 {
         let p = at_platform as *const u8;
@@ -3110,12 +3229,14 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
         capabilities: hwcaps::Capabilities::detect(),
         cache: SystemCache::load(),
     };
-    if objs[0].needed_count != 0 || !ld_preload.is_empty() {
-        // The pathname arena is needed only for discovery. A full Linux path
-        // for each object would otherwise consume over 128 KiB of initial stack.
-        let arena_size = core::mem::size_of::<SearchPath>() * MAX_OBJECTS;
-        let arena = startup_storage(arena_size);
-        let paths = core::slice::from_raw_parts_mut(arena as *mut SearchPath, MAX_OBJECTS);
+    if objects[0].needed_count != 0 || !ld_preload.is_empty() {
+        // Keep discovery paths off the initial stack. Both vectors are indexed
+        // together and grow without retaining pointers into one another.
+        let mut paths = StartupVec::new();
+        paths.push(SearchPath {
+            bytes: [0; MAX_PATH_BUF],
+            len: 0,
+        });
         if direct {
             paths[0] = program_path;
         } else {
@@ -3131,7 +3252,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
             .filter(|name| !name.is_empty())
         {
             if let Err(error) =
-                load_startup_object(name, storage, &mut obj_count, paths, 0, &search, true)
+                load_startup_object(name, &mut objects, &mut paths, 0, &search, true)
             {
                 sys_write_stderr(b"ld-frankenlibc: cannot preload shared object: ");
                 sys_write_stderr(name);
@@ -3140,19 +3261,17 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                 sys_write_stderr(b"); ignored\n");
             }
         }
-        objs = core::slice::from_raw_parts_mut(storage, obj_count);
         let mut scan = 0usize;
-        while scan < obj_count {
-            let n_needed = objs[scan].needed_count;
+        while scan < objects.len() {
+            let n_needed = objects[scan].needed_count;
             if n_needed == 0 {
                 scan += 1;
                 continue;
             }
             // Dynamic tags remain mapped until exit. Keep only the resolved
             // object index of each edge, including repeated names and aliases.
-            objs[scan].dependencies =
-                startup_storage(n_needed * core::mem::size_of::<u16>()).cast::<u16>();
-            let mut tag = objs[scan].dyn_ptr;
+            objects[scan].dependencies = startup_array::<usize>(n_needed);
+            let mut tag = objects[scan].dyn_ptr;
             let mut n = 0;
             while n < n_needed {
                 let entry = *tag;
@@ -3163,38 +3282,32 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                 if entry.d_tag != DT_NEEDED {
                     continue;
                 }
-                let p = objs[scan].strtab.add(entry.d_val as usize);
+                let p = objects[scan].strtab.add(entry.d_val as usize);
                 let soname = core::slice::from_raw_parts(p, cstr_len(p));
-                let index = load_startup_object(
-                    soname,
-                    storage,
-                    &mut obj_count,
-                    paths,
-                    scan,
-                    &search,
-                    false,
-                )
-                .unwrap_or_else(|error| {
-                    sys_write_stderr(b"ld-frankenlibc: ");
-                    sys_write_stderr(error);
-                    sys_write_stderr(b": ");
-                    sys_write_stderr(soname);
-                    sys_write_stderr(b"\n");
-                    sys_exit_group(127)
-                });
-                objs = core::slice::from_raw_parts_mut(storage, obj_count);
-                objs[scan].dependencies.add(n).write(index as u16);
+                let index =
+                    load_startup_object(soname, &mut objects, &mut paths, scan, &search, false)
+                        .unwrap_or_else(|error| {
+                            sys_write_stderr(b"ld-frankenlibc: ");
+                            sys_write_stderr(error);
+                            sys_write_stderr(b": ");
+                            sys_write_stderr(soname);
+                            sys_write_stderr(b"\n");
+                            sys_exit_group(127)
+                        });
+                objects[scan].dependencies.add(n).write(index);
                 n += 1;
             }
             scan += 1;
         }
 
-        debug_map::retain_names(&mut objs[..obj_count], paths);
-        syscall3(sysnr::MUNMAP, arena as usize, arena_size, 0);
+        debug_map::retain_names(&mut objects, &paths);
     }
     // Every accepted pathname is now owned by its loaded object. Release the
     // cache snapshot and its interpreter borrow before relocation callbacks.
     drop(search);
+    // Discovery is finished: slices now remain stable until bootstrap returns.
+    let obj_count = objects.len();
+    let objs = &mut *objects;
 
     for obj in &objs[..obj_count] {
         obj.versions.check_requirements(|library| {
@@ -3216,7 +3329,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
 
     // Resolve ordinary references everywhere before invoking indirect resolvers.
     // Only tables containing named IFUNC definitions need a second symbol lookup.
-    let mut deferred = [[false; 2]; MAX_OBJECTS];
+    let mut deferred = StartupVec::filled(obj_count, [false; 2]);
     for phase in [RelocationPhase::RelativeAndTls, RelocationPhase::Symbols] {
         for idx in (0..obj_count).rev() {
             for (slot, (table, len)) in objs[idx].rela_tables().into_iter().enumerate() {
@@ -3226,20 +3339,20 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     }
     // Complete the providers before the executable's COPY relocations: a
     // copied data object may itself contain an IFUNC-selected function pointer.
-    let mut order = [0u16; MAX_OBJECTS];
+    let mut order = StartupVec::filled(obj_count, 0usize);
     let count = initialization_order(&objs[..obj_count], &mut order);
     for obj in &objs[..obj_count] {
         if obj.needed_count != 0 {
             syscall3(
                 sysnr::MUNMAP,
                 obj.dependencies as usize,
-                obj.needed_count * core::mem::size_of::<u16>(),
+                obj.needed_count * core::mem::size_of::<usize>(),
                 0,
             );
         }
     }
     for &index in &order[..count] {
-        let idx = index as usize;
+        let idx = index;
         let obj = &objs[idx];
         if obj.is_main {
             for (table, len) in obj.rela_tables() {
@@ -3322,13 +3435,12 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     );
     publish_finalizers(&objs[..obj_count], &order[..count]);
     for &index in &order[..count] {
-        let obj = &objs[index as usize];
-        if !obj.is_main && initialize_first != Some(index as usize) {
+        let obj = &objs[index];
+        if !obj.is_main && initialize_first != Some(index) {
             call_initializer(obj.init_fn, argc, argv, envp);
             call_init_array(obj.init_array, obj.init_array_count, argc, argv, envp);
         }
     }
 
-    syscall3(sysnr::MUNMAP, storage as usize, object_bytes, 0);
     at_entry
 }

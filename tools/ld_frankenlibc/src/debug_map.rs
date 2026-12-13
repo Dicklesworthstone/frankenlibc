@@ -78,8 +78,9 @@ unsafe extern "C" fn _dl_debug_state() {
     core::arch::asm!("nop", options(nostack, preserves_flags));
 }
 
-// The vDSO and interpreter may both be outside the DT_NEEDED graph.
-static mut OBJECTS: [StartupObject; MAX_OBJECTS + 2] = [StartupObject::EMPTY; MAX_OBJECTS + 2];
+// Preserve the main node's address from RT_ADD through RT_CONSISTENT. Other
+// nodes are allocated after discovery, once the actual object count is known.
+static mut MAIN_OBJECT: StartupObject = StartupObject::EMPTY;
 static READY: AtomicPtr<StartupObject> = AtomicPtr::new(ptr::null_mut());
 
 pub(super) unsafe extern "C" fn startup_map_v1() -> *const StartupObject {
@@ -87,7 +88,7 @@ pub(super) unsafe extern "C" fn startup_map_v1() -> *const StartupObject {
 }
 
 pub(super) unsafe fn begin(main: &LoadedObj, at_base: usize) {
-    let head = (&raw mut OBJECTS).cast::<StartupObject>();
+    let head = &raw mut MAIN_OBJECT;
     head.write(StartupObject::from_object(main));
     let debug = &raw mut _r_debug;
     (*debug).map = head;
@@ -128,13 +129,14 @@ pub(super) unsafe fn begin(main: &LoadedObj, at_base: usize) {
 }
 
 // Keep precisely the successful pathnames, including the terminators written
-// by SearchPath::open. The 128 KiB search arena can then be released.
+// by SearchPath::open. The growable search arena can then be released.
 pub(super) unsafe fn retain_names(objects: &mut [LoadedObj], paths: &[SearchPath]) {
     let size = paths[1..objects.len()]
         .iter()
         .filter(|p| p.len != 0)
-        .map(|p| p.len + 1)
-        .sum();
+        .try_fold(0usize, |size, p| size.checked_add(p.len + 1))
+        .filter(|&size| size <= isize::MAX as usize)
+        .unwrap_or_else(|| fail(b"loaded object names are too large"));
     if size == 0 {
         return;
     }
@@ -248,18 +250,26 @@ pub(super) unsafe fn finish(
     at_vdso: usize,
     interp_path: &[u8],
 ) {
-    let head = (&raw mut OBJECTS).cast::<StartupObject>();
+    // Apart from the static main node, the vDSO and interpreter may both be
+    // outside the DT_NEEDED graph. The final links have process lifetime and
+    // never point back into the movable discovery vectors.
+    let capacity = objects
+        .len()
+        .checked_add(1)
+        .unwrap_or_else(|| fail(b"startup object map is too large"));
+    let nodes = startup_array::<StartupObject>(capacity);
+    let head = &raw mut MAIN_OBJECT;
+    head.write(StartupObject::from_object(&objects[0]));
+    let mut previous = head;
     let mut count = 0;
     let mut append = |mut obj: StartupObject| {
-        let node = head.add(count);
-        if count != 0 {
-            obj.prev = node.sub(1);
-            (*node.sub(1)).next = node;
-        }
+        let node = nodes.add(count);
+        obj.prev = previous;
+        (*previous).next = node;
         node.write(obj);
+        previous = node;
         count += 1;
     };
-    append(StartupObject::from_object(&objects[0]));
     if let Some(vdso) = kernel_image(at_vdso, ptr::null()) {
         append(vdso);
     }

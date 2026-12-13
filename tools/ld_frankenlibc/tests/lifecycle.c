@@ -1,4 +1,153 @@
 /* Built as a freestanding executable and its DT_NEEDED objects. */
+#if defined(GRAPH_COUNT)
+#include <link.h>
+#include <stdint.h>
+
+#define JOIN_INNER(a, b) a##b
+#define JOIN(a, b) JOIN_INNER(a, b)
+
+#if defined(GRAPH_INDEX)
+extern void graph_record(unsigned int, int);
+#if GRAPH_INDEX % 128 == 0
+static __thread unsigned int module_tls = GRAPH_INDEX + 17;
+#endif
+
+__attribute__((constructor)) static void graph_init(void) {
+#if GRAPH_INDEX % 128 == 0
+    if (module_tls != GRAPH_INDEX + 17) graph_record(GRAPH_INDEX, -1);
+    ++module_tls;
+#endif
+    graph_record(GRAPH_INDEX, 1);
+}
+
+__attribute__((destructor)) static void graph_fini(void) {
+#if GRAPH_INDEX % 128 == 0
+    if (module_tls != GRAPH_INDEX + 18) graph_record(GRAPH_INDEX, -1);
+#endif
+    graph_record(GRAPH_INDEX, 2);
+}
+
+#if GRAPH_INDEX + 1 < GRAPH_COUNT
+extern unsigned int JOIN(graph_value_, GRAPH_NEXT)(void);
+#endif
+
+unsigned int JOIN(graph_value_, GRAPH_INDEX)(void) {
+#if GRAPH_INDEX % 128 == 0
+    if (module_tls != GRAPH_INDEX + 18) return 0x80000000u;
+#endif
+    return GRAPH_INDEX + 1u
+#if GRAPH_INDEX + 1 < GRAPH_COUNT
+        + JOIN(graph_value_, GRAPH_NEXT)()
+#endif
+        ;
+}
+#else
+extern unsigned int graph_value_0(void);
+static unsigned int initialized, finalized;
+static int early, entered, status;
+static struct link_map *first_map;
+static volatile unsigned char seen[GRAPH_COUNT];
+
+void graph_record(unsigned int index, int phase) {
+    if (!early || index >= GRAPH_COUNT) {
+        status = 41;
+    } else if (phase == 1) {
+        if (entered || initialized >= GRAPH_COUNT ||
+            index != GRAPH_COUNT - 1u - initialized) status = 42;
+        ++initialized;
+    } else if (phase == 2) {
+        if (!entered || finalized >= GRAPH_COUNT || index != finalized) status = 43;
+        ++finalized;
+    } else {
+        status = 44;
+    }
+}
+
+static int graph_map(void) {
+    struct r_debug *debug = 0;
+    for (ElfW(Dyn) *entry = _DYNAMIC; entry->d_tag; ++entry)
+        if (entry->d_tag == DT_DEBUG) debug = (void *)entry->d_un.d_ptr;
+    if (!debug || debug->r_state != RT_CONSISTENT || !debug->r_map ||
+        (first_map && first_map != debug->r_map)) return 45;
+    first_map = debug->r_map;
+    for (unsigned int i = 0; i < GRAPH_COUNT; ++i) seen[i] = 0;
+    unsigned int count = 0, modules = 0;
+    struct link_map *previous = 0;
+    for (struct link_map *map = debug->r_map; map; map = map->l_next) {
+        if (++count > GRAPH_COUNT + 3 || map->l_prev != previous ||
+            !map->l_name || !map->l_ld) return 46;
+        previous = map;
+        const char *name = map->l_name;
+        for (const char *p = name; *p; ++p) if (*p == '/') name = p + 1;
+        const char *prefix = "libcapacity-";
+        while (*prefix && *prefix == *name) { ++prefix; ++name; }
+        if (*prefix) continue;
+        unsigned int index = 0, digits = 0;
+        while (*name >= '0' && *name <= '9') {
+            if (index >= GRAPH_COUNT) return 47;
+            index = index * 10 + (unsigned int)(*name++ - '0');
+            ++digits;
+        }
+        if (!digits || name[0] != '.' || name[1] != 's' || name[2] != 'o' ||
+            name[3] || index >= GRAPH_COUNT || seen[index]) return 48;
+        seen[index] = 1;
+        ++modules;
+    }
+    return modules == GRAPH_COUNT ? 0 : 49;
+}
+
+static void graph_preinit(int argc, char **argv, char **envp) {
+    if (argc != 2 || !argv || !argv[1] || argv[1][0] != 'x' ||
+        !envp || initialized) status = 50;
+    int result = graph_map();
+    if (result) status = result;
+    early = 1;
+}
+__attribute__((section(".preinit_array"), used))
+static void (*const graph_early)(int, char **, char **) = graph_preinit;
+
+void at_entry(void (*rtld_fini)(void)) {
+    if (!early || initialized != GRAPH_COUNT || finalized || !rtld_fini ||
+        graph_value_0() != GRAPH_COUNT * (GRAPH_COUNT + 1u) / 2u) status = 51;
+    entered = 1;
+    int result = graph_map();
+    if (result) status = result;
+    if (rtld_fini) {
+        rtld_fini();
+        rtld_fini();
+    }
+    if (finalized != GRAPH_COUNT) status = 52;
+    result = graph_map();
+    if (result) status = result;
+    static const char message[] = "capacity:PASS\n";
+#if defined(__x86_64__)
+    if (!status)
+        __asm__ volatile("syscall" : : "a"(1L), "D"(1L), "S"(message),
+                         "d"((long)(sizeof(message) - 1)) : "rcx", "r11", "memory");
+    __asm__ volatile("syscall" : : "a"(60L), "D"((long)status) : "rcx", "r11", "memory");
+#elif defined(__aarch64__)
+    register long x8 __asm__("x8") = 64;
+    register long x0 __asm__("x0") = 1;
+    register const char *x1 __asm__("x1") = message;
+    register long x2 __asm__("x2") = sizeof(message) - 1;
+    if (!status)
+        __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+    x8 = 93;
+    x0 = status;
+    __asm__ volatile("svc #0" : : "r"(x0), "r"(x8) : "memory");
+#else
+#error Unsupported architecture
+#endif
+    __builtin_unreachable();
+}
+
+#if defined(__x86_64__)
+__asm__(".text\n.global _start\n_start:\n xor %ebp,%ebp\n mov %rdx,%rdi\n call at_entry\n ud2");
+#elif defined(__aarch64__)
+__asm__(".text\n.global _start\n_start:\n bl at_entry\n brk #0");
+#endif
+#endif
+#else
 extern void record(char);
 typedef void (*initializer)(int, char **, char **);
 
@@ -74,5 +223,6 @@ void at_entry(void (*rtld_fini)(void)) {
 __asm__(".text\n.global _start\n_start:\n xor %ebp,%ebp\n mov %rdx,%rdi\n call at_entry\n ud2");
 #elif defined(__aarch64__)
 __asm__(".text\n.global _start\n_start:\n bl at_entry\n brk #0");
+#endif
 #endif
 #endif
