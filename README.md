@@ -276,8 +276,8 @@ In the resulting `abi_compat_report.json`, count `perf_required` and `perf_pass`
                                             ▼
               ┌────────────────────────────────────────────────────────┐
               │ glibc-shaped extern "C" ABI                            │
-              │ crates/frankenlibc-abi  (142 Rust files, ~296 kLOC)    │
-              │ libc.map version script  (4,833 lines, GLIBC_2.2.5)    │
+              │ crates/frankenlibc-abi  (142 Rust files, ~303 kLOC)    │
+              │ libc.map version script  (4,968 lines, GLIBC_2.2.5)    │
               └────────────────────────────────────────────────────────┘
                                             │
                                             ▼
@@ -330,7 +330,7 @@ In the resulting `abi_compat_report.json`, count `perf_required` and `perf_pass`
 
 | Crate | Purpose | Approx size |
 |---|---|---:|
-| `frankenlibc-abi` | `extern "C"` boundary, interpose `cdylib`, version script | 142 Rust source files, ~296 kLOC |
+| `frankenlibc-abi` | `extern "C"` boundary, interpose `cdylib`, version script | 142 Rust source files, ~303 kLOC |
 | `frankenlibc-membrane` | TSM pipeline, healing, runtime math, concurrency primitives, evidence ledger | 114 Rust source files, ~91 kLOC |
 | `frankenlibc-core` | Safe-Rust semantic kernels (`#![deny(unsafe_code)]` except for explicitly-marked SIMD/arena modules) | 209 Rust source files, ~1.19 MLOC including generated codec tables |
 | `frankenlibc-harness` | Conformance CLI, fixture capture/verify, reports, evidence tooling | 44 files, ~34 kLOC |
@@ -382,7 +382,7 @@ These invariants are maintained as the codebase grows:
 | Every exported symbol must be explicitly classified | Prevents silent unknown-support zones |
 | Documentation and machine artifacts are expected to agree | Drift is treated as a bug, not a cosmetic issue |
 | Bead closure should cite executable evidence | Pre-cutoff historical coverage is incomplete (282 heterogeneous completion-contract files do not bind every legacy bead); post-cutoff (`2026-10-15T00:00:00Z`) executable receipt enforcement is live via `scripts/check_closure_gate.sh` (`bd-rc0923-epic-eeuy4f.51`) |
-| CLI-contract manifests are mechanically checked | 69 manifests are subject to roughly 50 meta-gates; count alone does not prove one executable gate per subcommand |
+| CLI-contract manifests are mechanically checked | The 69 files include the gate inventory. Compare command names and behavior to check coverage. |
 | Clean-room implementation remains the rule | Keeps the project from degenerating into line-by-line translation |
 
 ---
@@ -397,7 +397,7 @@ These invariants are maintained as the codebase grows:
 | Per-symbol implementation census | No | No | No | Yes — `support_matrix.json` |
 | Host-glibc dependency in classified surface | N/A | No | Yes | **Partial — 264 explicit `WrapsHostLibc` rows call host libc internally; 0 opaque `GlibcCallThrough`** |
 | Raw syscall fallback paths | Internal | Internal | No | Explicit taxonomy: 409 `RawSyscall` |
-| Auditable structured verification artifacts | Limited | Limited | Limited | Core workflow — 282 completion contracts + 69 CLI contracts |
+| Auditable structured verification artifacts | Limited | Limited | Limited | Core workflow — 282 completion contracts and 69 CLI files including the inventory |
 | Machine-checked proof catalog | No | No | No | Not yet; `docs/proofs/` currently holds proof notes and obligation mappings |
 | Build-time matrix consistency / atomic-site inventory | No | No | No | Yes — `crates/frankenlibc-membrane/build.rs`; not a proof of the named system invariants |
 
@@ -1202,7 +1202,7 @@ C caller
 
 ## Harness CLI Reference
 
-`cargo run -p frankenlibc-harness --bin harness` is the verification frontend. The `Subcommand` enum in `crates/frankenlibc-harness/src/bin/harness.rs` exposes **66 subcommands via `--help`** (verified at the latest commit) spanning fixture capture, replay, reality reports, POSIX conformance, healing-oracle verification, runtime-math proofs, shadow runs, fault injection, evidence compliance, kernel snapshots, tail-stats, and certificate / probe / policy utilities. Representative entries:
+`cargo run -p frankenlibc-harness --bin harness -- --help` lists **68 public commands** in the default build, excluding the built-in `help` command. The `Command` enum in `crates/frankenlibc-harness/src/bin/harness.rs` defines the parser. The table covers common verification tasks.
 
 | Subcommand | Purpose | Key output |
 |---|---|---|
@@ -1214,6 +1214,7 @@ C caller
 | `posix-obligation-report` | Obligation traceability across unit + C fixtures | `posix_obligation_matrix.current.v1.json` |
 | `errno-edge-report` | Errno and edge-case prioritization | `errno_edge_report.current.v1.json` |
 | `verify-membrane` | Strict/hardened healing-oracle verification | JSON healing evidence |
+| `replay-classify` | Compare expected and observed outputs using the available replay tooling | One JSONL outcome |
 | `evidence-compliance` | Validate a structured-log + artifact-index bundle | JSON compliance report |
 | `runtime-math-linkage-proofs` | Runtime math linkage integrity | Proof JSON |
 | `runtime-math-determinism-proofs` | Snapshot determinism for runtime-math controllers | Proof JSON |
@@ -1223,7 +1224,17 @@ C caller
 | `fault-inject` | Targeted fault-injection campaign | Per-case evidence |
 | `tail-stats` | Tail-latency distribution analysis from evidence ring | JSON statistics |
 
-The repository has 69 `*_cli_contract.v1.json` manifests under `tests/conformance/`, covering schema, naming, flag shape, JSONL output contracts, and policy keys. They are validated by roughly 50 meta-gates (see [CLI-Contract Manifest Meta-Gates](#cli-contract-manifest-meta-gates) below); manifest count alone does not prove a one-to-one executable gate for every subcommand.
+For `replay-classify`, pass `--input` and `--observed` files of at most 16 MiB
+each, with exactly one nonblank JSONL record per file. Check the process exit
+status before reading `--output`. An input error leaves a previous result in
+place. On success, read the record's `outcome` to distinguish `pass`,
+`code_failure` and `tool_failure`.
+
+The 69 files counted by the documentation check include
+`cli_contract_gate_inventory.v1.json` and 68 individual
+`*_cli_contract.v1.json` manifests. The latter include the internal
+`conformance-matrix-case` command. The public `regime-matrix` command has
+no corresponding manifest yet. See [CLI-Contract Manifest Meta-Gates](#cli-contract-manifest-meta-gates).
 
 ### Healing Oracle Test Matrix
 
@@ -1266,7 +1277,7 @@ Categories include:
 - Runtime math: 15+ contracts covering risk, control, anomaly, certified safety
 - Replacement levels: `replacement_levels` (the canonical taxonomy), `standalone_replacement_artifact` (L2/L3 packaging contract); per-level dashboard freshness scenarios live in `claim_gate_positive_negative_matrix.v1.json`
 - TSM and evidence: `tsm_*`, `evidence_ledger_*`
-- CLI contracts: `*_cli_contract.v1.json` for every harness subcommand and gate
+- CLI contracts in `*_cli_contract.v1.json` and the separate gate inventory
 
 ### CLI-Contract Manifest Meta-Gates
 
@@ -1672,7 +1683,7 @@ cargo test -p frankenlibc-harness --test cli_contract_manifest_paired_gate_file_
 cargo test -p frankenlibc-harness --test cli_contract_manifest_jsonl_required_fields_unique_test
 ```
 
-CLI-contract manifests are subject to roughly 50 meta-gates. The repository currently has 69 manifests; their existence does not by itself prove one executable gate per harness subcommand.
+Compare the failing command's name and flags with the [harness CLI reference](#harness-cli-reference) and its individual manifest. The inventory includes internal commands.
 
 ### Build-script matrix / atomic-site check fails
 
@@ -1766,7 +1777,7 @@ Limitations of interposition:
 - `LD_PRELOAD` is ignored for setuid/setgid binaries (kernel security policy)
 - The interpose library must export symbols with the correct version tags
 
-The version script (`crates/frankenlibc-abi/version_scripts/libc.map`, 4,758 lines) defines the full `GLIBC_2.2.5`+ symbol-version hierarchy used when linking `libfrankenlibc_abi.a` or standalone replacement targets. Default `cargo build -p frankenlibc-abi --release` runs `crates/frankenlibc-abi/build_elf.rs`, which supplies `version_scripts/fromfp.map` for the C23 `fromfp` version nodes on Linux x86_64 interpose builds while specific symbols carry explicit `.symver` assembly bindings.
+The version script (`crates/frankenlibc-abi/version_scripts/libc.map`) defines the full `GLIBC_2.2.5`+ symbol-version hierarchy used when linking `libfrankenlibc_abi.a` or standalone replacement targets. Default `cargo build -p frankenlibc-abi --release` runs `crates/frankenlibc-abi/build_elf.rs`, which supplies `version_scripts/fromfp.map` for the C23 `fromfp` version nodes on Linux x86_64 interpose builds while specific symbols carry explicit `.symver` assembly bindings.
 
 ---
 
@@ -3259,7 +3270,7 @@ Wrong ordering here can surface only under heavy multi-thread load and resist re
 
 Linux dynamic linking is *versioned*. A binary built against glibc-2.34 expects `__libc_start_main@@GLIBC_2.34`; a binary built against glibc-2.17 expects `__libc_start_main@@GLIBC_2.17`. The two have different argument conventions.
 
-FrankenLibC's `version_scripts/libc.map` (4,758 lines) is a GNU ld version script that maps symbols to versions. The actual structure on disk:
+FrankenLibC's GNU ld version script, `version_scripts/libc.map`, maps symbols to versions.
 
 ```
 GLIBC_2.2.5 {
@@ -3747,7 +3758,7 @@ In FrankenLibC's hardened mode, the double-free is caught *at the offending call
      for `frankenlibc-abi`; workspace-wide LTO and strip remain disabled
      by default.
 8. Native packaging and standalone checks that require the full
-   4,758-line `version_scripts/libc.map` hierarchy link
+   `version_scripts/libc.map` hierarchy link
    `libfrankenlibc_abi.a` with `cc -Wl,--version-script=libc.map`
    (see `scripts/check_setjmp_native.sh`).
 ```
@@ -4024,9 +4035,9 @@ Selected project health snapshot:
 | Classified ABI surface | 4,744 symbols; 4,480 native/direct-syscall rows (94.4%), 264 host-backed wrapper rows (5.6%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
 | Tracked Rust files in `crates/` | 2,954 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 300,889 lines |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 302,724 lines |
 | `crates/frankenlibc-membrane/src/` | 114 Rust files, 94,499 lines |
-| `crates/frankenlibc-core/src/` | 209 Rust files, 1,193,820 lines including generated codec tables |
+| `crates/frankenlibc-core/src/` | 209 Rust files, 1,193,871 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
 | `cargo-fuzz` targets | 66 |
 | Conformance fixtures | 132 JSON files; 94 distinct non-empty `family` values |
@@ -4036,9 +4047,10 @@ Selected project health snapshot:
 | CLI meta-gates per contract | ~50 |
 | Proof notes / obligations | 9 (not yet machine-checked) |
 | Top-level shell/scripts files | 744 files under `scripts/` |
-| GNU ld version script | 4,833 lines, `GLIBC_2.2.5` |
+| GNU ld version script | 4,968 lines, `GLIBC_2.2.5` |
 | Membrane `build.rs` | 1,723 lines (exact rational SOS polynomial verification + atomic-site inventory) |
-| Curated `LD_PRELOAD` snapshot | 362 pass / 0 fail / 4 optional skip / 0 xfail (`run 20261211T232700Z-rc34`, source `4dc2b366…`) |
+| Historical `LD_PRELOAD` snapshot | 362 pass / 0 fail / 4 optional skips across strict and hardened modes, plus 0 xfail (`run 20261211T232700Z-rc34`, source `4dc2b366…`). The historical timing check covered strict mode only. |
+| December 12 retest with timing required in both modes | 350 passed, 12 hardened timing failures and 4 optional skips. All 352 required output comparisons matched. Release library SHA-256 prefix `36e409b7276c0c07`. |
 
 ---
 
@@ -4083,7 +4095,7 @@ Selected project health snapshot:
 | `crates/frankenlibc-core/` | Safe semantic kernels |
 | `crates/frankenlibc-harness/` | Verification and evidence tooling |
 | `crates/frankenlibc-membrane/build.rs` | Exact rational SOS polynomial checks + atomic-site inventory |
-| `crates/frankenlibc-abi/version_scripts/libc.map` | GNU ld version script (`GLIBC_2.2.5`, 4,758 lines) |
+| `crates/frankenlibc-abi/version_scripts/libc.map` | GNU ld version script (`GLIBC_2.2.5`) |
 | `tests/conformance/` | Canonical reports, fixtures, completion contracts, CLI contracts |
 | `tests/conformance/fixtures/` | Host-libc fixture corpus |
 | `tests/integration/` | C integration fixtures linked against `libfrankenlibc_abi.so` |

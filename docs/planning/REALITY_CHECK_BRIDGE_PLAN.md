@@ -16,6 +16,25 @@
 ## Current assessment — 2026-12-12
 
 **Keep the deployment boundary at experimental per-process interposition.**
+The implementation follow-up below supersedes the earlier fixture, healing
+and smoke counts. The assessment tables retain the original audit baseline.
+
+**Implementation follow-up, December 12 ET.** The RCH release library
+`36e409b7276c0c07…` passed the 28 healing cases. Harness `b51ffb8ec43ce88d…`
+passed all 3,475 isolated executions across 132 fixture files, preserving
+all case identities. Of those, 2,492 lack a usable host reference. The other
+983 comparisons still need independent provider verification. The errno
+counterexample remains open in VR.74.
+
+The same library matched all 352 required output comparisons in a fresh
+preload run. The default 2× limit failed on 12 hardened cases, with 350
+passes and four optional skips. For the allocator workload without a timer,
+three paired trials measured a median of 47.52× glibc wall time in hardened
+mode. Keep VR.36 open. The raw report SHA-256 starts with `c334bf6146c0a41a`.
+The separately checked historical L1 report still refers to a different
+run. The replacement check now exits unsuccessfully on that disagreement.
+
+**Original assessment.**
 The December 11 interposer ran all 17 selected workloads in both modes with
 host-equivalent output. The replacement loader can already run a shell and a
 SQLite transaction under specific library layouts. A fresh L1 qualification
