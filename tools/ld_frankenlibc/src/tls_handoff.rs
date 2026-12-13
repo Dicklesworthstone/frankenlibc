@@ -7,7 +7,7 @@
 //! Type 4 installs a logical auxv getter before relocation callbacks: direct
 //! invocation rewrites the stack vector while /proc/self/auxv still names us.
 
-use super::{LoadedObj, MAX_OBJECTS};
+use super::{LoadedObj, MAX_STATIC_TLS_MODULES};
 use core::mem::{MaybeUninit, size_of};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -24,13 +24,13 @@ struct Module {
 #[repr(C)]
 struct Table {
     count: AtomicUsize,
-    modules: [MaybeUninit<Module>; MAX_OBJECTS],
+    modules: [MaybeUninit<Module>; MAX_STATIC_TLS_MODULES],
 }
 
 // usize::MAX distinguishes pre-publication from a completed empty table.
 static mut TABLE: Table = Table {
     count: AtomicUsize::new(usize::MAX),
-    modules: [const { MaybeUninit::uninit() }; MAX_OBJECTS],
+    modules: [const { MaybeUninit::uninit() }; MAX_STATIC_TLS_MODULES],
 };
 
 // Direct invocation replaces the initial stack's logical executable metadata,
