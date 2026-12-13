@@ -1330,6 +1330,97 @@ fn gate_script_rejects_stale_l1_crt_startup_tls_source_commit() {
 }
 
 #[test]
+fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
+    let root = workspace_root();
+    for scenario in ["consistent", "blocked", "swapped", "missing", "malformed"] {
+        let dir = unique_temp_path("replacement-levels-isolated", "");
+        let data = dir.join("tests/conformance");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir(dir.join("scripts")).unwrap();
+        for path in [
+            "scripts/check_replacement_levels.sh",
+            "support_matrix.json",
+            "README.md",
+            "tests/conformance/l1_crt_startup_tls_proof_matrix.v1.json",
+        ] {
+            std::fs::copy(root.join(path), dir.join(path)).unwrap();
+        }
+        let mut levels = load_levels();
+        let mut smoke = load_smoke_summary();
+        smoke["run_id"] = "isolated-run".into();
+        let gate = &mut levels["levels"][1]["objective_gate"];
+        let obligations = gate["obligations"].as_array_mut().unwrap();
+        let battery = obligations
+            .iter_mut()
+            .find(|row| row["id"] == "hardened_smoke_battery")
+            .unwrap();
+        battery["actual"]["run_id"] = smoke["run_id"].clone();
+        match scenario {
+            "blocked" => {
+                smoke["summary"]["xfails"] = 1.into();
+                battery["actual"]["xfails"] = 1.into();
+                battery["outcome"] = "blocked".into();
+                gate["status"] = "blocked".into();
+            }
+            "swapped" => smoke["run_id"] = "other-run".into(),
+            "missing" => obligations.retain(|row| row["id"] != "perf_budget_alignment"),
+            "malformed" => {
+                let crt = obligations
+                    .iter_mut()
+                    .find(|row| row["id"] == "crt_startup_tls_proof_matrix")
+                    .unwrap();
+                crt["actual"]["blocked_row_count"] = "invalid".into();
+            }
+            _ => {}
+        }
+        for (file, value) in [
+            ("replacement_levels.json", levels),
+            ("ld_preload_smoke_summary.v1.json", smoke),
+        ] {
+            std::fs::write(data.join(file), value.to_string()).unwrap();
+        }
+        let report_path = dir.join("report.json");
+        let log_path = dir.join("log.jsonl");
+        let output = Command::new("bash")
+            .arg(dir.join("scripts/check_replacement_levels.sh"))
+            .env("FLC_REPLACEMENT_LEVELS_REPORT_PATH", &report_path)
+            .env("FLC_REPLACEMENT_LEVELS_LOG_PATH", &log_path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let valid = matches!(scenario, "consistent" | "blocked");
+        assert_eq!(output.status.success(), valid, "{scenario}: {text}");
+        let outcome = if valid { "PASS" } else { "FAILED" };
+        assert!(
+            text.trim_end()
+                .ends_with(&format!("check_replacement_levels: {outcome}"))
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(report_path).unwrap()).unwrap();
+        assert_eq!(report["status"], if valid { "pass" } else { "fail" });
+        if scenario == "blocked" {
+            assert_eq!(report["objective_gate_status"], "blocked");
+        }
+        let checks = report["script_checks"].as_array().unwrap();
+        let log = std::fs::read_to_string(log_path).unwrap();
+        let rows: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|row: &serde_json::Value| row["source"] == "script_check")
+            .collect();
+        assert_eq!(checks.len(), rows.len());
+        assert_eq!(checks.iter().all(|c| c["outcome"] == "pass"), valid);
+        for (check, row) in checks.iter().zip(rows) {
+            assert_eq!(check["id"], row["obligation_id"]);
+            assert_eq!(check["outcome"], row["outcome"]);
+        }
+        if scenario == "malformed" {
+            assert!(text.contains("validation_error") && text.contains("check_coverage"));
+        }
+    }
+}
+
+#[test]
 fn gate_script_refreshes_l1_objective_gate_artifacts() {
     let root = workspace_root();
     let script = root.join("scripts/check_replacement_levels.sh");

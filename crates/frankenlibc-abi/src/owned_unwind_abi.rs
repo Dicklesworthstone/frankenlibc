@@ -1477,10 +1477,7 @@ fn f128_bits_unordtf2(a: u128, b: u128) -> c_int {
 
 #[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
 #[allow(improper_ctypes_definitions)]
-extern "C" fn owned_eqtf2(
-    a: core::arch::x86_64::__m128i,
-    b: core::arch::x86_64::__m128i,
-) -> c_int {
+extern "C" fn owned_eqtf2(a: core::arch::x86_64::__m128i, b: core::arch::x86_64::__m128i) -> c_int {
     f128_bits_eqtf2(
         unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(a) },
         unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(b) },
@@ -1489,10 +1486,7 @@ extern "C" fn owned_eqtf2(
 
 #[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
 #[allow(improper_ctypes_definitions)]
-extern "C" fn owned_getf2(
-    a: core::arch::x86_64::__m128i,
-    b: core::arch::x86_64::__m128i,
-) -> c_int {
+extern "C" fn owned_getf2(a: core::arch::x86_64::__m128i, b: core::arch::x86_64::__m128i) -> c_int {
     f128_bits_getf2(
         unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(a) },
         unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(b) },
@@ -1501,10 +1495,7 @@ extern "C" fn owned_getf2(
 
 #[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
 #[allow(improper_ctypes_definitions)]
-extern "C" fn owned_letf2(
-    a: core::arch::x86_64::__m128i,
-    b: core::arch::x86_64::__m128i,
-) -> c_int {
+extern "C" fn owned_letf2(a: core::arch::x86_64::__m128i, b: core::arch::x86_64::__m128i) -> c_int {
     f128_bits_letf2(
         unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(a) },
         unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(b) },
@@ -5170,7 +5161,10 @@ mod tests {
             (u128::MAX, u128::MAX),
             (u128::MAX, 10),
             (1u128 << 100, (1u128 << 40) + 17),
-            (0xDEAD_BEEF_CAFE_BABE_1234_5678_9ABC_DEF0, 0x1_0000_0000_0000_0003),
+            (
+                0xDEAD_BEEF_CAFE_BABE_1234_5678_9ABC_DEF0,
+                0x1_0000_0000_0000_0003,
+            ),
         ];
         for &(n, d) in cases {
             let (q, r) = u128_divmod_no_builtin(n, d);

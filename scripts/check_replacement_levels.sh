@@ -695,8 +695,9 @@ echo ""
 # ---------------------------------------------------------------------------
 echo "--- Check 8: Structured L1 objective gate artifacts ---"
 
-artifact_output=$(
+if artifact_output=$(
 ROOT="${ROOT}" \
+SHELL_FAILURES="${failures}" \
 LEVELS="${LEVELS}" \
 MATRIX="${MATRIX}" \
 README="${README}" \
@@ -911,6 +912,20 @@ def validate_l1_objective_gate_consistency(
     if not isinstance(objective_gate, dict):
         return ["L1 objective_gate must be an object"]
 
+    required = {
+        "stub_free_taxonomy", "callthrough_pct_within_l1_bound",
+        "implemented_pct_meets_l1_floor", "hardened_smoke_battery",
+        "claim_reconciliation_clean", "perf_budget_alignment",
+        "promotion_claim_control", "crt_startup_tls_proof_matrix",
+    }
+    obligations = objective_gate.get("obligations", [])
+    ids = [row["id"] for row in obligations]
+    if len(ids) != len(set(ids)) or not required.issubset(ids):
+        failures.append("L1 objective obligations must be unique and complete")
+    for row in obligations:
+        if row.get("outcome") not in ("pass", "blocked"):
+            failures.append(f"{row['id']}: missing or invalid objective outcome")
+
     summary = l1_crt_matrix.get("summary", {}) if isinstance(l1_crt_matrix, dict) else {}
     expected_gate_status = summary.get("current_gate_status")
     expected_blocked_rows = int(summary.get("blocked_row_count", -1) or 0)
@@ -1060,14 +1075,21 @@ def load_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-report_path = default_report_path
-log_path = default_log_path
+report_env = os.environ.get("FLC_REPLACEMENT_LEVELS_REPORT_PATH")
+log_env = os.environ.get("FLC_REPLACEMENT_LEVELS_LOG_PATH")
+report_path = root / report_env if report_env else default_report_path
+log_path = root / log_env if log_env else default_log_path
 levels = None
 l1_entry = {}
 objective_gate = {}
 l1_crt_matrix = {}
 
 script_checks = []
+required_checks = (
+    "levels_file_valid", "level_definitions", "assessment_matches_support_matrix",
+    "status_progression", "gate_criteria_monotonicity", "claim_drift",
+    "l1_crt_startup_tls_proof_matrix", "l1_objective_gate_consistency",
+)
 
 
 def add_check(check_id: str, name: str, artifact_ref: str, failures: list[str]) -> None:
@@ -1115,18 +1137,10 @@ try:
     objective_gate = l1_entry.get("objective_gate", {}) if isinstance(l1_entry, dict) else {}
     generated_report = objective_gate.get("generated_report", {})
 
-    report_env = os.environ.get("FLC_REPLACEMENT_LEVELS_REPORT_PATH")
-    log_env = os.environ.get("FLC_REPLACEMENT_LEVELS_LOG_PATH")
-    report_path = Path(report_env) if report_env else root / generated_report.get(
-        "report_path", rel(default_report_path)
-    )
-    log_path = Path(log_env) if log_env else root / generated_report.get(
-        "log_path", rel(default_log_path)
-    )
-    if not report_path.is_absolute():
-        report_path = root / report_path
-    if not log_path.is_absolute():
-        log_path = root / log_path
+    if not report_env:
+        report_path = root / generated_report.get("report_path", rel(default_report_path))
+    if not log_env:
+        log_path = root / generated_report.get("log_path", rel(default_log_path))
 
     required_fields = [
         "level",
@@ -1377,13 +1391,21 @@ try:
         validate_l1_objective_gate_consistency(levels, objective_gate, l1_crt_matrix, smoke_summary),
     )
 except Exception as exc:
-    if not script_checks:
-        add_check(
-            "levels_file_valid",
-            "Levels file exists and is valid",
-            rel(levels_path),
-            [str(exc)],
-        )
+    # Keep completed checks, but never let a partial report certify the run.
+    add_check("validation_error", "Failed while validating replacement levels",
+              rel(levels_path), [f"{type(exc).__name__}: {exc}"])
+    # Malformed objects must not crash the diagnostic writer a second time.
+    levels = levels if isinstance(levels, dict) else {}
+    objective_gate = {}
+    l1_crt_matrix = {}
+
+observed = [check["id"] for check in script_checks]
+if observed != list(required_checks):
+    add_check("check_coverage", "All required checks ran once in order", rel(levels_path),
+              [f"expected {list(required_checks)}, observed {observed}"])
+if int(os.environ["SHELL_FAILURES"]) and all(c["outcome"] == "pass" for c in script_checks):
+    add_check("shell_validation", "Earlier shell checks failed", rel(levels_path),
+              [f"{os.environ['SHELL_FAILURES']} earlier check(s) failed"])
 
 objective_obligations = objective_gate.get("obligations", []) if isinstance(objective_gate, dict) else []
 required_log_fields = (
@@ -1526,11 +1548,21 @@ with log_path.open("w", encoding="utf-8") as handle:
 
 print(f"REPORT_PATH={rel(report_path)}")
 print(f"LOG_PATH={rel(log_path)}")
+if script_failure_count:
+    for check in script_checks:
+        for detail in check["details"]:
+            print(f"FAIL: {check['id']}: {detail}")
+    raise SystemExit(1)
 PY
 )
-
-echo "${artifact_output}"
-echo "PASS: Structured L1 objective gate artifacts refreshed"
+then
+    echo "${artifact_output}"
+    echo "PASS: Structured L1 objective gate artifacts refreshed"
+else
+    echo "${artifact_output}"
+    echo "FAIL: Structured L1 objective gate validation or artifact write failed"
+    failures=$((failures + 1))
+fi
 echo ""
 
 # ---------------------------------------------------------------------------
