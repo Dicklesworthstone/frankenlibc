@@ -21,7 +21,15 @@ host-equivalent output. The replacement loader can already run a shell and a
 SQLite transaction under specific library layouts. A fresh L1 qualification
 is blocked. A general system replacement and L3 distribution remain unproven.
 
-The last smoke artifact predates this source tree by 11 commits, including
+**Follow-up at `379fbc0f6`.** The largest uncertainty is now the quality of
+the comparisons. Of 3,475 fixture results, 2,392 paired a skipped host call
+with a positive parity flag. A deliberately incorrect errno expectation also
+passed both verification commands. The 3,461 passes describe the checks
+actually enforced. [The final work queue](#phase-5-refinement-and-implementation-queue)
+lists the prerequisites for stronger claims. The intervening commit changed
+the plan and tracker only.
+
+The last smoke artifact predates the audited code at `2e7f46a32` by 11 commits, including
 loader, TLS, unwind and ABI changes. The suite disk preflight
 (`sbh check --need 20G`) returned critical pressure. No new build, Rust suite, package install,
 fuzz campaign or 24-hour soak ran in this pass. Live results below apply to the
@@ -70,7 +78,7 @@ original scope.
 | 4 | Full POSIX and GNU behavior, AGENTS §Non-Negotiable Goals | PARTIAL | 2,494 full and 2,250 unknown semantic labels. Only 1,205 matrix rows link to fixtures. |
 | 5 | NIS wire semantics, README line 3586 | STUB for 31 helpers | Rust AST search found 31 `xdr_stub!` calls. `unistd_abi.rs:12372` returns false unconditionally. The matrix describes that behavior for `xdr_domainname` under Implemented. |
 | 6 | All fourteen healing scenarios in both modes, README L1 | REGRESSED at probe | 24/28 pass. Four fail before injection. Historical October report used different bytes. |
-| 7 | Fixture-based conformance and traceability, AGENTS §Testing & Conformance Workflow | PARTIAL | 3,461/3,475 pass in the isolated harness. A malformed input beside a valid fixture still yields exit 0 after a warning. |
+| 7 | Fixture-based conformance and traceability, AGENTS §Testing & Conformance Workflow | PARTIAL | 3,461/3,475 pass their current checks. At most 983 rows may have independent host comparisons. An omitted case, a malformed sibling and an incorrect errno can each escape detection. |
 | 8 | Path-specific TSM, allocation integrity, quarantine and per-thread cache, AGENTS lines 506–610 | PARTIAL | Arena, generations and owned cache paths exist. Strict, bootstrap and signal paths differ. No stale-pointer identity after address reuse. The healing suite tests a subset. |
 | 9 | Deterministic decisions and replay, README lines 2224–31, 2968, 3357–67 | UNPROVEN | Static row validation and card comparison do not demonstrate replay from inputs in a second process. |
 | 10 | Compact, causal runtime policy and formal guarantees, PROPOSED_ARCHITECTURE §3 | PARTIAL | Four of 24 obligations discharged in the binder. Finite checks and six rejected mutants succeeded. The other twenty remain deferred. |
@@ -225,10 +233,10 @@ strict and 183 hardened passes, no failures or xfails and four optional skips
 The tracked summary says startup latency was enforced in both modes. Raw rows
 contradict that sentence. `scripts/ld_preload_smoke.sh:36–42` defaults to
 strict timing. Separate deployed overhead budgets remain mandatory. The
-largest hardened ratios were signal reentry during allocation (52.414×),
-page-boundary memchr (6.083×) and fork from a threaded parent (4.562×).
-Signal reentry took 2.006 s against 38.277 ms. Check timeout behavior as well
-as CPU cost before attributing the difference to the allocator.
+large recorded ratios include page-boundary memchr (6.083×) and fork
+from a threaded parent (4.562×). Signal reentry took 2.006 s against
+38.277 ms (52.414×). That stress case changes the handler workload across
+providers. Exclude it from equal-work rankings and retain the stress gate.
 
 For the fresh preload comparison each arm ran echo, ls, Python with SQLite
 and math, getent localhost, iconv, and the retained fixtures for static mutex,
@@ -419,7 +427,7 @@ families, platforms or sustained qualification.
    tooling and proof claims additionally require their own .59, .61, .65 and
    .71 evidence. No level is promoted by this planning pass.
 
-### Tracker verification
+### Tracker at the end of the first December 12 review
 
 The exported graph contains 7,678 records, with 40 open, nine in progress,
 five blocked, four tombstones and 7,620 closed. The database and JSONL counts
@@ -429,6 +437,420 @@ without prerequisites are intentional starting points. Each has a parent
 and a downstream test. The active graph and the graph including archived
 records both returned zero cycles from `br dep cycles`. The large-graph cycle
 calculation in `bv` was skipped, so its empty cycle array adds no evidence.
+
+### Phase 1 follow-up findings at `379fbc0f6`
+
+**How to read the evidence.** The README and both governing AGENTS files
+define the current operating rules. The port plan, proposed architecture,
+feature parity and deployment documents define the deliverables and their
+limits. A filename inventory of tracked Markdown matching plan, spec,
+design, architecture, vision or roadmap returned 27 paths. Seven are
+preserved copies under `tests/conformance/closure_receipts`. Comparing the
+older port plans with the active one shows why a historical L0 or L1 label
+cannot establish the level of the binary under review.
+
+The stdio replacement plan informs goals 4 and 13. The runtime evidence
+architecture separates recording from offline recovery in goal 9. The
+controller designs inform goal 10. Several still say design-only while
+`runtime_math/mod.rs:1443–1503` names implemented controllers. Check the
+observer and decision branches before inferring their effect. The sandbox
+design informs the bounded application work in goal 12. Historical timing
+cards and archived receipts are useful controls for regression tests.
+Only a current execution can establish present behavior.
+
+The 54 active issues at entry included 40 open, nine in progress and five
+blocked. A second review compared the numbered goals with the titles,
+descriptions, acceptance criteria and notes in that active set. Historical
+receipts establish the version and scope of an earlier result. They cannot
+replace a missing current test.
+
+| Goals | Would that queue suffice? | Evidence and remaining gap |
+|---|---|---|
+| 1, 2, 21 | Partly | VR.34–35, .48–49 and .68–69 can enforce consistent releases. Agreement among reports can still propagate false parity or errno evidence. |
+| 3, 18 | Yes for the stated review | VR.52–53 cover versioned profiles and exemptions. Require a real consumer per profile. No fresh build ran. |
+| 4, 5, 7 | Partly | VR.42–43, .54–55 and .58–59 cover the intended behavior. NO_BEAD for the specific host, errno and C execution accounting defects below. |
+| 6, 8 | Yes for the bounded probes | VR.50–51 and .66–67 require versioned resolution, effects and path-specific bypasses. Keep the four failed lookups red. |
+| 9, 19 | Partly | VR.56–57 and .62–65 cover replay and tooling. NO_BEAD for discarded extra input in the replay classifier. |
+| 10 | Partly | VR.40–41 and .70–71 cover proof evidence. NO_BEAD for the live discrepancy between the monitor specification, alarm accounting and production implementation. |
+| 11 | Partly | VR.36–37 cover the slow cases. NO_BEAD for the comparator doing different work in the signal handler. |
+| 12, 17 | Yes for qualification decisions | VR.46–47 and .6.17 require relocated application evidence, package execution and a full soak. A negative decision remains possible. |
+| 13–16 | Yes for the named programs and architectures | VR.6.1–3 and .6.16–19 cover the current probe set. Broader compatibility still requires the semantic work in goal 4. |
+| 20 | Yes for seed reproducibility | VR.60–61 have the clean-input control. A finite fuzz campaign cannot establish absence of defects. |
+
+#### Independent reference coverage
+
+The retained runner executed `conformance-matrix --mode both --isolate
+--fail-on-mismatch` on all tracked fixtures. It exited 1 with 3,461 passes,
+14 failures and zero execution errors, matching `verify`. Both commands
+also returned 0 for 74 valid rows alongside a malformed sibling. The two
+CLI readers skip invalid files at `harness.rs:1722–1730` and `6326–6334`.
+
+The `verify` Markdown and the matrix agree on all 3,475 verdicts and
+parity flags after joining their unique trace IDs without the command
+prefix. Only the matrix shows the skipped host value. Agreement between
+these readers is insufficient to establish the independence of their source.
+
+| Disjoint row class | Strict | Hardened | Total |
+|---|---:|---:|---:|
+| Host output SKIP, parity true | 1,207 | 1,185 | 2,392 |
+| Undefined host behavior (UB) | 2 | 8 | 10 |
+| Unsupported host long-double oracle | 2 | 0 | 2 |
+| Legacy RPC with candidate output copied to the host field | 44 | 44 | 88 |
+| Remaining candidates for independent comparison | 737 | 246 | 983 |
+| All rows | 1,992 | 1,483 | 3,475 |
+
+At most 983 rows (28.3%) survive these four exclusions. They span 36 of 94
+families and 207 of 1,223 distinct fixture symbols. Only 120 symbols remain
+in both modes. Actual independence still needs provider and input evidence.
+In particular, none of the fourteen failed rows ran the host oracle. Six
+hardened UB cases and two strict unsupported-oracle cases account for all
+eight false parity flags. Neither the true nor false flag count estimates
+valid-input compatibility.
+
+The causal path is concrete. `frankenlibc_conformance/src/lib.rs:3949`
+constructs SKIP with true parity. Lines 1706–1721 document RPC's intentional
+local contract and copy the implementation output into the host field for
+the non-`get_myaddress` cases. In `frankenlibc-harness/src`, `runner.rs:84–126`
+and `conformance_matrix.rs:280–306` forward those values.
+`verify.rs:246–252` counts the presence of either boolean as oracle coverage,
+and `report.rs:794–837` counts true as agreement.
+
+#### Return values and errno
+
+The actual `errno-edge-report` counted 357 nonzero expectations. It marked
+all 357 covered, including 129 with no parsed errno and two with a conflicting
+number. Both `isatty(-1)` cases expect EBADF (9). In separate processes,
+host, strict and hardened returned 0 and set errno to 9, measured with
+`ctypes.CDLL(None, use_errno=True)`. The adapter at `lib.rs:21151` retains
+only the return category. `report.rs:1546` and `1767` parse the number 0
+from the output, and `classify_errno_edge_failure_kind` at line 1831 treats
+a passing status as covered before comparing errno. The other 226 equal
+numbers still need direct measurement.
+
+For a falsifying control, use only `errno_set_read_roundtrip` from
+`errno_ops.json` in a scratch directory. Keep set value and expected output
+at 22. Change only expected errno to 33. Both `verify` and
+`conformance-matrix --fail-on-mismatch` exited 0 with 2/2 passes.
+The edge report printed expected 33, actual 22 and covered in each mode.
+This proves an error in the acceptance logic. The live isatty observation
+argues against changing that libc implementation to satisfy the report.
+
+#### Three reports over one execution
+
+The following commands use an empty output directory and the retained
+harness identified above. Preserve the matrix exit even when generating
+diagnostic reports after a failure.
+
+```bash
+matrix_rc=0
+"$h" conformance-matrix --fixture tests/conformance/fixtures --mode both --isolate \
+  --output "$out/full-matrix.json" --log "$out/full-matrix.log" --fail-on-mismatch || matrix_rc=$?
+for report in posix-obligation-report posix-conformance-report errno-edge-report; do
+  "$h" "$report" --conformance-matrix "$out/full-matrix.json" --output "$out/$report.json"
+done
+printf 'matrix exit %s\n' "$matrix_rc"
+```
+
+| Report | Observed | Interpretation |
+|---|---|---|
+| POSIX obligations | 541 of 546 covered, five mapped without execution, zero execution failures, 4,275 of 4,744 names unmapped | `report.rs:1722` selects references containing the word POSIX. The 546 rows are a discovered subset. |
+| POSIX conformance | 1,066 of 4,480 eligible names have cases, 128 have an errno case, five names have failures | Only `getbsize` has all three heuristic categories in this report. Reconcile category definitions before setting a target. |
+| Errno edges | 3,347 edges, 14 failures across seven symbols | Different eligibility rules account for different totals. Preserve each declared scope and list the exclusions. |
+
+Of 79 obligation rows referencing `c_fixture_spec.json`, 74 received
+execution credit from the Rust case matrix. The other five are
+`_dl_find_object`, `fgetwc`, `fputwc`, `pthread_once` and `tmpfile`.
+`report.rs:1140–1192` intentionally joins shared symbols and modes and
+attaches a fixed matrix path. For example, an `asprintf_literal` result
+contributes to the formatted I/O C obligation. This run supplied no separate
+C execution receipt to that command. Keep supporting symbol-level evidence
+distinct from execution of a named C program. The tracked historical
+obligation report has a different universe of 4,119 exports and 524 rows.
+
+#### CLI and runtime checks
+
+Help completed for the union of 68 public names and the internal
+`conformance-matrix-case`. The current parser exposes extra options for
+`traceability` and `verify`. Five manifests list defaultable options as
+required for `capture`, `diff-kernel-snapshot`, `evidence-ring-stress`,
+`live-measurement` and `reality-report`. Determine whether each flag is
+required by the parser or by an evidence policy. Include `input_flags` in
+the inventory so the six support-vector flags are recognized.
+
+`replay-classify` requires one record per stream. With the well-formed
+test record and `--override-var 1`, a matching observation followed by a
+conflict produced pass. Reversing the observations produced code_failure.
+A valid input followed by an empty object also passed. An empty object
+alone exited 1. Both readers at `harness.rs:5017,5061` stop at the first
+nonempty line. The override tests parsing and classification only.
+Separately, `seqlock-model-check` reported 210 bounded schedules, 12 stable
+reads, 198 retries and zero violations. `lane-isomorphism` reproduced the
+same 16 outcomes in both lanes. Neither command executed hardware races.
+
+### Phase 2 follow-up work
+
+| Gap and classification | Planned change | Independent acceptance | Size |
+|---|---|---|---|
+| A. Host evidence, WRONG_APPROACH | Carry oracle kind, provenance and an optional result from the executor through both runners and all reports. | Only an observed independent reference may increase parity counts. A skipped case may still pass its own contract. | L |
+| B. Errno, WRONG_APPROACH | Capture the thread's errno immediately and model exact, preserved and unspecified contracts separately. | The 22/33 control fails and isatty reports return 0 with errno 9. | L |
+| C. Coverage attribution, PARTIAL | Bind obligations to case IDs, provider, mode and the actual file consumed. Report related evidence separately. | A same-name Rust result cannot establish an absent C execution. | L |
+| D. Input completeness, PARTIAL | Validate exact replay cardinality before classification and align both fixture readers. | Both orders of conflicting records fail input validation. Valid single-row classifications remain unchanged. | S |
+| E. Sequential guarantees, UNPROVEN | Reconcile the runtime transition with the claimed statistical guarantee and test its assumptions. | A reachable state contradicting the claim blocks certification. | L |
+| F. Performance attribution, PARTIAL | Separate signal-handler stress from a common baseline, retain the original stress test and profile independently. | Require work counters and outputs before accepting a paired ratio. | M |
+
+### Phase 3a initial assignments
+
+The project has an active Beads graph. Each pair below has a separate
+implementation and test owner under VR. These extend the assignments for the
+21 goals above. The direct-resolution branch of the workflow applies to
+projects without a tracker.
+
+| Gap | Work → independent test | Decision affected |
+|---|---|---|
+| A | .72 → .73 | Which comparisons can support a host parity claim? |
+| B | .74 → .75 | Did the actual call meet its errno contract? |
+| C | .76 → .77 | Which requirement and which C program ran? |
+| D | .78 → .79 and .54 → .55 | Are all records and files accounted for? |
+| E | .80 → .81 | What guarantee survives the implemented arithmetic? |
+| F | .82 → .83 | What work did each timed program perform? |
+
+### Phase 4, round 1. Can another case replace a missing observation?
+
+Yes. The 3,475 matrix rows have distinct trace IDs. Reducing the key to
+`(symbol, case_name, mode)` at `report.rs:1481–1491,1534` produces four
+collisions. They involve `atoi_basic`, `atoi_negative`, `atoi_whitespace`
+and `dlopen_nonexistent_strict`. Three enter the errno report. A map
+overwrite makes report order significant even if every scalar is captured
+correctly. This gap also lacked an owner in the incoming queue.
+
+| Matrix supplied to errno-edge-report | Conversion case, expects 123 | Numeric case, expects 99 | Failing edges |
+|---|---|---|---:|
+| Original | pass with 99 | pass with 99 | 14 |
+| Reversed | pass with 123 | pass with 123 | 14 |
+| Omit just the conversion row | pass with 99 | pass with 99 | 14 |
+| Omit both rows | missing | missing | 16 |
+
+Reproduce on a copy or stream using the filters below. All four reports
+contain 3,347 edges. Compare the trace, family, source, expected and actual
+fields per edge even when the totals agree.
+
+```bash
+for variant in reverse half neither; do
+  case "$variant" in
+    reverse) filter='.cases |= reverse' ;;
+    half) filter='.cases |= map(select(.case_name!="atoi_whitespace" or .family!="stdlib/conversion"))' ;;
+    neither) filter='.cases |= map(select(.case_name!="atoi_whitespace"))' ;;
+  esac
+  jq "$filter" "$out/full-matrix.json" | "$h" errno-edge-report \
+    --conformance-matrix /dev/stdin --output "$out/edges-$variant.json"
+done
+```
+
+**Change to B and C, P0, M.** Validate the full execution identity before
+joining. Bind the run, fixture path, family, original case ID, symbol and
+version where applicable, mode, provider and digest of the input. Preserve
+declared aliases explicitly. Treat duplicates, wrong inputs and absent
+references as separate problems. Reversing a complete run must preserve
+the same semantic records. Deleting one must leave exactly its own gap.
+This test can proceed independently of adding typed errno observations.
+
+### Phase 4, round 2. Can matching output hide unequal work?
+
+Yes. The same preload object as above ran against the retained
+`20261211T232700Z-rc34/bin/fixture_*` executables. Each program ran one
+warm-up per arm and ten measured triplets, rotating the first arm each time.
+Use `LC_ALL=C`, `PATH=/usr/bin:/bin`, a 12 s deadline and the available
+CPUs 0–15 without pinning. Measure wall time at subprocess boundaries with
+`monotonic_ns` and subtract child resource counters before and after each run.
+All 90 measured runs exited 0 with empty stderr and matching stdout per
+program. These are exploratory medians in ms on one machine.
+
+| Program and SHA-256 prefix | Host | Strict | Hardened | Hardened user / system | Median voluntary switches, strict → hardened |
+|---|---:|---:|---:|---:|---:|
+| memchr_page_boundary `70782c13307b` | 21.95 | 52.88 | 205.06 | 199.76 / 3.99 | hardened 1 |
+| fork_mt `3e4da21b3890` | 450.16 | 834.06 | 2,136.38 | 2,519.73 / 4,745.53 | 1,684.5 → 59,307.5 |
+| malloc_signal_reentry `be03c773173b` | 28.56 | 31.84 | 2,014.57 | 8,747.96 / 2,188.14 | 67.5 → 180,758 |
+
+* **Scanning.** 5,194,314 memchr checks and 300 memccpy checks reported no
+  bad results. Profile by offset, page end, length and hit position. Count
+  validation cache misses and bytes scanned separately. A guard-page fault,
+  changed return offset or lost validation rejects a faster implementation.
+* **Fork.** Retain 100 allocation/stdio forks, 100 exec cases and 20 each
+  of popen, system and posix_spawn. Separate parent quiescence, child work
+  and exec latency. Profile waits per call site before changing synchronization.
+  Recheck child status, descriptor state, thread progress and timeouts.
+* **Signals.** The handler in `fixture_malloc_signal_reentry.c` counts host
+  signals. It allocates, fills, checks and frees under the interposer.
+  Disassembly of `on_prof` confirms the conditional calls. A separate
+  reconstruction using each process's `rand_r` with seeds 1–8 reproduced
+  1,000,124 allocations and 200,022,662 requested bytes per arm. The SHA-256
+  of the ordered two million worker steps was `f4efd1c49992c78d17bfa981871476ad61a23b2dc0fca8590af68e1c5b56a5e4`
+  using three bytes per step (worker, slot, zero for free or size minus 99).
+  This checks the generator only. Actual handler work depends on CPU time
+  via the 200 μs profiling timer. Hardened wall times ranged from 1,930.8
+  to 2,068.41 ms.
+
+A separate `strace -f -qq -c` sample scoped to futex, mmap, munmap, mprotect,
+gettid and rt_sigreturn recorded 22 / 28 / 208,907 futex calls and
+91 / 102 / 6,559 signal returns in host / strict / hardened order. Futex
+accounted for 97.14% of hardened time in the selected syscalls. Tracing
+changes scheduling. This locates a wait hypothesis without identifying the
+lock. Attribute stacks and counts in a separate run. Require a common
+no-timer comparison, a counting-handler control and a separate required
+candidate reentry test. Retain the original deadline and losses. Reject a
+speedup from fewer operations, dropped signals, weaker checks or fewer arms.
+
+**Another gap in goal 11, P1, M.** The retained allocator stress binary
+`526bd9ac83d885486b122ca07f1b3d68730660264845c2d7bc721c90a6411a88`
+passed three subtests in all 27 processes (three runs per provider with
+`MALLOC_PERTURB_` unset, 85 or 170). The host emitted nine distinct
+checksums. Strict always emitted 9734935648041278302 and hardened always
+emitted 247876912803612286. The current fixture spec accepts a PASS
+substring. `scripts/check_baseline_isa.sh:251` masks the hardened checksum.
+
+In `tests/integration/fixture_malloc_stress.c:test_conformance_signature`,
+998 of 1,000 realloc attempts grow the block. The test hashes the last
+byte before assigning it. The allocator can legally return different
+contents there. Keep the 3,000 iterations and seed `0xC0FFEE1234567890`.
+Check every preserved byte before writing any new data. Fill only the
+extension with `(i+j)&255` using the absolute byte index. Independent
+unsigned 64-bit replays in Python and JavaScript predict fragmentation
+8620323416484677949, signature 7159155149163931987 and combined
+7534576072275484270 for that proposed change. These are predictions.
+Verify them with fresh C executions, perturbation, prefix corruption and
+wrong-output controls before tightening the spec and retiring normalization.
+Publish the old and new accepted sets. No fixture or golden changed here.
+
+### Phase 4, round 3. Which monitoring guarantee survives rounding?
+
+`bash scripts/check_anytime_valid_monitor.sh` passed seven checks.
+`tests/conformance/anytime_valid_monitor_spec.json:51,132–183` claims
+anytime validity, evidence-based alarm admission, a spending bound and
+suppression on depletion. README lines 2120 and 3181 already qualify the
+clamp. The following are independent calculations from source. They still
+need execution against a freshly compiled controller.
+
+1. **Reflection.** In `runtime_math/eprocess.rs:14,112`, the default clean
+   log increment is approximately −202,941 millionths. Starting at zero,
+   99 clean events reach −20. A clean step there leaves evidence unchanged.
+   At the declared null probability 0.02 the expected next/current ratio is
+   `0.98 + 0.02 × exp(2.302585) ≈ 1.18`. This single reachable state
+   contradicts the supermartingale inequality.
+2. **Spending.** In `alpha_investing.rs:158–243`, use one controller, start
+   after warm-up at 64 and alternate a fresh severity-2 onset with clean
+   observations in each eight-update window. From 500, subtract
+   `max(1, floor(W/20))` while wealth is positive. After 74 onsets wealth
+   is 19. The next spend of one exceeds 0.95 (ABC-3). After 83 onsets it
+   is 10, labeled Depleted. A severity-3 onset spends one and earns ten,
+   reaching 19 (ABC-4). The admission branch receives no likelihood value.
+3. **Outcome labels.** The design in `alpha_investing_design.md` rewards
+   observed adverse outcomes. Production uses severity. The snapshot at
+   `alpha_investing.rs:253` reports accepted alarms divided by tests.
+   With one accepted alarm in 100 tests, all false, that ratio is 1%.
+   The observed false share of accepted alarms is 100%. The former cannot
+   upper-bound the latter. The arithmetic 500 / 10 = 50 in the harness
+   test cannot settle either question.
+4. **Integration.** Atomic updates inside the evidence object coexist with
+   mutex acquisitions in the selected observer branches at
+   `runtime_math/mod.rs:3812,5286`. Record the actual probe mask, ordering
+   and path. A statement about every call needs separate evidence.
+
+**Candidate for a narrower, checkable guarantee.** Preserve the advisory
+signal. In a separate validation stream use integer capital K starting at
+a fixed positive scale S. At conditional adverse probability at most 1/50
+given the past, update to `floor(40K/49)` on clean and `min(cap,10K)` on
+adverse with widened arithmetic. Zero stays zero. At each state up to the
+cap, `49 × floor(40K/49) + min(cap,10K) ≤ 50K`. The bound follows directly
+from rounding down. An independent integer enumeration also passed for
+all 1,000,001 states at cap 1,000,000.
+
+For fixed positive stream budgets summing to at most α, use a first crossing
+at `ceil(S/αᵢ)` and account for every restart. The nonnegative process
+maximal inequality and a union bound give a family-wise false crossing
+bound under those conditional assumptions. Require attainable thresholds,
+a defined event order and an audit of selection before observing the outcome.
+If the assumptions fail, leave the claim unsupported. This narrower bound
+does not establish the proposed modified false discovery rate (mFDR).
+Retain the separate mFDR obligation and never downgrade a required safety
+check because a statistical budget is depleted.
+
+**Research priorities.** These scores reflect engineering judgment.
+Value is impact × confidence / effort on 1–5 scales. Fit weights symptom,
+architecture, proof readiness and operability by 35%, 25%, 20% and 20%.
+Reassess after observing each experiment.
+
+| Candidate | Inputs → value | Fit inputs → fit | Stop or fall back when |
+|---|---|---|---|
+| Permutation and omission checks | 5 × 5 / 2 = 12.5 | 5,5,5,5 → 5 | An ambiguous join requires a blocked row. Preserve all raw observations. |
+| Defined allocator signature | 4 × 5 / 2 = 10 | 5,5,5,4 → 4.8 | A prefix mismatch blocks adoption. Keep the prior diagnostic and report both results. |
+| Split stress and common work | 5 × 4 / 3 ≈ 6.7 | 5,5,4,4 → 4.6 | The traces differ or the stress case disappears. Withhold the ranking. |
+| Integer first-crossing monitor | 4 × 3 / 4 = 3 | 5,4,4,3 → 4.15 | Selection, power, event order or cost fails. Preserve advisory behavior and leave formal status open. |
+| Change allocator locking immediately | 5 × 1 / 5 = 1 | 3,2,1,1 → 1.95 | Defer until stack attribution and a reentry invariant exist. |
+
+### Phase 3a after the three rounds
+
+The missing case identity check now has VR.84 → .85. The undefined allocator
+signature now has VR.86 → .87. VR.36–37 and .82–83 include the repeated
+measurements, the independent worker sequence and the work each program
+must preserve. VR.80–81 include the two counterexamples, narrower statistical
+proposal, separate mFDR obligation and rejection conditions. This adds eight
+implementation and test pairs to the twelve from the first review.
+
+### Phase 5 refinement and implementation queue
+
+| Pass | Question checked | Result |
+|---|---|---|
+| 1 | Can a second reader lose the same input? | Extended .54–55 to seven commands and .62–63 to argument defaults, evidence requirements and hidden commands. |
+| 2 | Can an aggregate pass before its evidence is checked? | Added twelve prerequisite edges below and corrected the 85% boundary in .42–43. |
+| 3 | Can a task close on compilation, help text or a filter matching zero tests? | Checked all twenty pairs. Specified executable unit and end-to-end gates, negative controls, counts, structured logs and verification-matrix entries. Added explicit unit tests for CLI arguments and tier decisions. |
+| 4 | Can reports agree and still mislead an operator? | Cross-checked 3,475 trace suffixes. Tightened .72–74 on provenance and errno, .64–65 on unavailable percentages, and .37 on separating the original stress ceiling from equal-work evidence. |
+| 5 | Is there any remaining assignment, dependency, test or handoff defect in this set? | No further tracker change identified. Rechecked parent, paired test path, acceptance, negative controls, raw evidence and downstream consumers. No existing blocker or issue was removed. |
+
+**Input completeness.** In an isolated fixture directory, name a copy of
+`ctype_ops.json` as `good.json` and a copy of README as `bad.json`. Both
+verification commands, `capture --family all`, `traceability`, both POSIX
+reports and the errno report returned 0. Capture refreshed 37 cases with
+zero warnings and zero skipped. The errno report showed 74 rows and zero
+failures. The additional readers discard parse errors at `capture.rs:97`
+and `report.rs:2097`. Retain diagnostic rows while rejecting incomplete
+input for certification. Include the missing filename and stage.
+
+**Milestone arithmetic.** The inherited requirement equated 4,000 with
+85% of 4,744. That gives 84.32%. Even 1,500 additional verified names from
+2,494 produce only 3,994. Require `100 × verified ≥ 85 × required` over
+the independently frozen set. At this denominator test 3,994, 4,000 and
+4,032 as failures. At 4,033 insist on 1,539 net additions with actual
+evidence. The remaining 711 still block full parity.
+
+| Consumer | Additional prerequisite tests | Decision protected |
+|---|---|---|
+| .37 | .83, .87 | Preserve reentry and verify allocator outputs before claiming a performance gain. |
+| .43 | .73, .75, .85 | Require a valid reference, typed errno and correct identity at the 85% milestone. |
+| .77 | .85 | Bind C evidence to the intended cases. |
+| .59 | .77 | Verify complete required coverage after the intermediate milestone. |
+| .63 | .79 | Check malformed replay input through the real CLI. |
+| .69 | .73, .75, .85 | Reject substituted, skipped and mismatched evidence in dependent release claims. |
+| .71 | .81 | Check that the proof addresses the implemented monitor. |
+
+**Final queue at this review.** Of 7,694 records, 7,620 are closed, 56
+open, nine in progress, five blocked and four tombstoned. Compared with
+`379fbc0f6`, 16 records were added and 19 updated. No status changed.
+Both database and JSONL `br ready` return the same 17 issues. Under VR they
+are .34, .36, .50, .52, .54, .56, .60, .62, .64, .72, .74, .76, .78, .80,
+.82, .84 and .86. The `bv` actionable count of 25 is a separate ranking
+input. Use `br ready` to choose unclaimed tasks. The new issues listed as
+orphans by `bv` are intentional starting points with a parent and downstream
+tests. The active JSONL and all-status database cycle checks both found
+zero cycles. The `bv` cycle calculation was skipped due to graph size.
+
+**Start with .34, .52 and .84**, the final `bv --robot-triage` picks.
+`bv --robot-plan` ranks .34 highest with four downstream tasks directly
+unblocked. Reconcile the L1 run, determine the actual export set and bind
+the case identities. Coordinate overlapping harness edits for .72, .74
+and .84. Rerun the same controls on a fresh build before assigning any
+runtime defect or advertising a stronger deployment level. Completing the
+queue would supply a decision for each scoped claim. The decision can
+still be a failure, a measured loss or an explicit deferral.
 
 ---
 
