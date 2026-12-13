@@ -163,13 +163,44 @@ fi
 
 MALLOC_SIGNAL_BIN="${BIN_DIR}/fixture_malloc_signal_reentry"
 MALLOC_SIGNAL_SRC="${ROOT}/tests/integration/fixture_malloc_signal_reentry.c"
-cc -O2 -pthread -fno-builtin-malloc -fno-builtin-free "${MALLOC_SIGNAL_SRC}" -ldl -o "${MALLOC_SIGNAL_BIN}"
+cc -O2 -pthread -fno-builtin-malloc -fno-builtin-free -c "${MALLOC_SIGNAL_SRC}" -o "${MALLOC_SIGNAL_BIN}.o"
+cc -pthread "${MALLOC_SIGNAL_BIN}.o" -ldl -o "${MALLOC_SIGNAL_BIN}"
+
+# Link the very same optimized object with independent call counters. Counting
+# alters contention, so this executable must never supply a timing ratio.
+cc -O2 -pthread "${MALLOC_SIGNAL_BIN}.o" -Wl,--wrap=malloc,--wrap=free -ldl \
+  -o "${MALLOC_SIGNAL_BIN}.observed" -x c - <<'C'
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+_Static_assert(ATOMIC_LONG_LOCK_FREE == 2, "SIGPROF observer needs lock-free counters");
+static atomic_ulong small, regular, bytes, released;
+extern void *__real_malloc(size_t);
+extern void __real_free(void *);
+void *__wrap_malloc(size_t n) {
+    void *p = __real_malloc(n);
+    if (p && n == 24) {
+        atomic_fetch_add_explicit(&small, 1, memory_order_relaxed);
+    } else if (p) {
+        atomic_fetch_add_explicit(&regular, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&bytes, n, memory_order_relaxed);
+    }
+    return p;
+}
+void __wrap_free(void *p) {
+    if (p) atomic_fetch_add_explicit(&released, 1, memory_order_relaxed);
+    __real_free(p);
+}
+__attribute__((destructor)) static void observed_calls(void) {
+    fprintf(stderr, "observed %lu %lu %lu %lu\n", small, regular, bytes, released);
+}
+C
 
 # Keep the original timed corpus case. Its host and candidate handlers do
 # different work, so measure comparable work separately and require both.
 run_malloc_signal_comparison() {
   python3 - "${MALLOC_SIGNAL_BIN}" "${LIB_PATH}" "${RUN_DIR}/malloc-signal.json" \
-    "${TIMEOUT_SECONDS}" "${MALLOC_SIGNAL_SRC}" <<'PY'
+    "${TIMEOUT_SECONDS}" "${MALLOC_SIGNAL_SRC}" "${BASH_SOURCE[0]}" <<'PY'
 import hashlib
 import json
 import os
@@ -181,13 +212,17 @@ import subprocess
 import sys
 import time
 
-binary, library, output, timeout, source = sys.argv[1:]
+binary, library, output, timeout, source, script = sys.argv[1:]
+observer = binary + ".observed"
 library = str(Path(library).resolve(strict=True))
 env = {k: v for k, v in os.environ.items()
        if k not in ("LD_PRELOAD", "LD_AUDIT", "FRANKENLIBC_MODE", "FRANKENLIBC_LOG")}
 modes = ["host", "strict", "hardened"]
 rows = []
 errors = []
+compiler = subprocess.check_output(["cc", "--version"], text=True).splitlines()[0]
+hashes = {p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
+          for p in (binary, binary + ".o", observer, library, source, script)}
 
 
 def cpu_seconds():
@@ -195,20 +230,26 @@ def cpu_seconds():
     return usage.ru_utime + usage.ru_stime
 
 
-def measure(arm, mode, iteration):
+def measure(arm, mode, iteration, observe=False):
     child_env = env.copy()
     if mode != "host":
         child_env.update(LD_PRELOAD=library, FRANKENLIBC_MODE=mode)
     provider = "host" if mode == "host" else library
-    row = dict(arm=arm, mode=mode, iteration=iteration, provider=provider, workers=[])
+    exe = observer if observe else binary
+    row = dict(arm=arm, mode=mode, iteration=iteration, provider=provider, workers=[],
+               observed=observe, compiler=compiler, source_sha256=hashes[source],
+               binary_sha256=hashes[exe], exit_code=None, stdout_sha256=None)
     rows.append(row)
     cpu = cpu_seconds()
     start = time.monotonic_ns()
     try:
-        proc = subprocess.run([binary, arm, provider], env=child_env, capture_output=True,
+        proc = subprocess.run([exe, arm, provider], env=child_env, capture_output=True,
                               timeout=int(timeout))
     except (OSError, subprocess.TimeoutExpired) as exc:
         row["error"] = str(exc)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            row["timed_out"] = True
+            row["stdout_sha256"] = hashlib.sha256(exc.stdout or b"").hexdigest()
         return
     finally:
         row.update(wall_ns=time.monotonic_ns() - start, cpu_s=cpu_seconds() - cpu)
@@ -230,6 +271,16 @@ def measure(arm, mode, iteration):
             row["error"] = "unexpected handler allocation count"
     if any(w["signals"] for w in row["workers"]) != (arm != "no-timer"):
         row["error"] = "unexpected signal delivery"
+    if observe:
+        # Nine 24-byte warmups (main and eight workers) precede the timer.
+        # Worker sizes are 100..300. Only the handler can add a small call.
+        small = 9 + sum(w["handler_allocations"] for w in row["workers"])
+        expected = [small, 1000124, 200022662, small + 1000124]
+        evidence = re.findall(rb"^observed (\d+) (\d+) (\d+) (\d+)$", proc.stderr, re.M)
+        actual = list(map(int, evidence[0])) if len(evidence) == 1 else []
+        row["observed_calls"] = dict(small_regular_bytes_frees=actual, expected=expected)
+        if actual != expected:
+            row["error"] = "actual allocator calls disagree with workload or handler counts"
 
 
 # Rotate the live incumbent through all three positions. Handler allocation
@@ -240,6 +291,19 @@ for i in range(3):
             measure(arm, mode, i)
     for mode in modes[1:]:
         measure("reentry", mode, i)
+
+arms = [(arm, mode) for arm in ("no-timer", "count", "reentry") for mode in modes
+        if (arm, mode) != ("reentry", "host")]
+for arm, mode in arms:
+    measure(arm, mode, 0, observe=True)
+
+expected_keys = {(arm, mode, i, False) for arm, mode in arms for i in range(3)}
+expected_keys.update((arm, mode, 0, True) for arm, mode in arms)
+actual_keys = {(r["arm"], r["mode"], r["iteration"], r["observed"]) for r in rows}
+if len(rows) != len(expected_keys) or actual_keys != expected_keys:
+    errors.append("missing, duplicate or unexpected allocator arm")
+if any(hashlib.sha256(Path(p).read_bytes()).hexdigest() != h for p, h in hashes.items()):
+    errors.append("allocator inputs changed during measurement")
 
 # Independent glibc rand_r replay (seeds 1..8, live slot map) counted
 # 1,000,124 allocations of 200,022,662 bytes. Pin its per-worker hashes
@@ -254,7 +318,8 @@ for row in rows:
 
 ratios = {}
 if not errors:
-    times = {(r["arm"], r["mode"], r["iteration"]): r["wall_ns"] for r in rows}
+    times = {(r["arm"], r["mode"], r["iteration"]): r["wall_ns"]
+             for r in rows if not r["observed"]}
     for arm in ("no-timer", "count"):
         ratios[arm] = {}
         for mode in modes[1:]:
@@ -262,12 +327,19 @@ if not errors:
             ratios[arm][mode] = dict(median=statistics.median(values), minimum=min(values),
                                      maximum=max(values), paired_samples=values)
 
+for row in rows:
+    row["worker_count"] = len(row["workers"])
+    row["ratio_eligible"] = not errors and not row["observed"] and row["arm"] != "reentry"
+    row["paired_ratio_range"] = None
+    if row["ratio_eligible"] and row["mode"] != "host":
+        spread = ratios[row["arm"]][row["mode"]]
+        row["paired_ratio_range"] = [spread["minimum"], spread["maximum"]]
+
 report = dict(passed=not errors, errors=errors, timeout_seconds=int(timeout),
-              compiler=subprocess.check_output(["cc", "--version"], text=True).splitlines()[0],
-              sha256={p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
-                      for p in (binary, library, source)},
-              common_work=[r for r in rows if r["arm"] != "reentry"],
-              candidate_stress=[r for r in rows if r["arm"] == "reentry"],
+              compiler=compiler, sha256=hashes,
+              common_work=[r for r in rows if not r["observed"] and r["arm"] != "reentry"],
+              candidate_stress=[r for r in rows if not r["observed"] and r["arm"] == "reentry"],
+              call_observations=[r for r in rows if r["observed"]],
               candidate_over_host_wall_time=ratios)
 Path(output).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 print("ld_preload_smoke: allocator work", "FAIL" if errors else "PASS", output)
