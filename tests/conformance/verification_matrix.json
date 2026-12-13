@@ -228,11 +228,11 @@
     ]
   },
   "dashboard": {
-    "total_critique_beads": 273,
-    "total_entries": 273,
+    "total_critique_beads": 274,
+    "total_entries": 274,
     "by_coverage_status": {
       "complete": 206,
-      "partial": 6,
+      "partial": 7,
       "missing": 61
     },
     "by_priority": {
@@ -243,9 +243,9 @@
         "missing": 16
       },
       "P1": {
-        "total": 152,
+        "total": 153,
         "complete": 132,
-        "partial": 3,
+        "partial": 4,
         "missing": 17
       },
       "P2": {
@@ -263,21 +263,21 @@
     },
     "by_obligation_type": {
       "unit_tests": {
-        "required": 272,
+        "required": 273,
         "complete": 210,
-        "partial": 1,
+        "partial": 2,
         "missing": 61
       },
       "e2e_scripts": {
-        "required": 133,
+        "required": 134,
         "complete": 100,
-        "partial": 1,
+        "partial": 2,
         "missing": 32
       },
       "structured_logs": {
-        "required": 157,
+        "required": 158,
         "complete": 95,
-        "partial": 1,
+        "partial": 2,
         "missing": 61
       },
       "perf_evidence": {
@@ -307,9 +307,9 @@
         "missing": 0
       },
       "conformance": {
-        "total": 5,
+        "total": 6,
         "complete": 4,
-        "partial": 1,
+        "partial": 2,
         "missing": 0
       },
       "core": {
@@ -40320,6 +40320,73 @@
         "perf_proof_refs": [],
         "close_blockers": ["missing_execution_contract", "bd-reality-202609-lx578q.74"],
         "notes": "The live probe writes raw C output, matrix traces and evidence.jsonl in a distinct run directory. The historical matrix cannot establish errno coverage."
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.55",
+      "title": "[RC tests] Reject partial fixture directories and cross-check tell, DES and locale results independently",
+      "priority": 1,
+      "labels": ["reality-check-20261212"],
+      "status": "in_progress",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Exercise case identity, mode overlap, display collisions and the seven seek, DES and wide conversion cases."
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "Reject partial or stale inputs before publication. Compare the inventory to the Rust loader and run independent reference probes."
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "Retain the input hashes, command, mode, trace, library, expected and actual results, exit and duration."
+        },
+        "perf_evidence": {"required": false, "scope": ""},
+        "conformance_fixtures": {"required": false, "scope": ""},
+        "golden_artifacts": {"required": false, "scope": ""}
+      },
+      "coverage": {
+        "unit_tests": {"status": "partial", "artifacts": "crates/frankenlibc-harness/src/fixtures.rs"},
+        "e2e_scripts": {"status": "partial", "artifacts": "scripts/check_conformance_fixture_pipeline.sh"},
+        "structured_logs": {"status": "partial", "artifacts": "target/gentle-ctype.*/run*/consumers.*/controls.jsonl"},
+        "perf_evidence": {"status": "not_required"},
+        "conformance_fixtures": {"status": "not_required"},
+        "golden_artifacts": {"status": "not_required"}
+      },
+      "coverage_summary": {"overall": "partial", "required": 3, "complete": 0, "partial": 3, "missing": 0},
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.55",
+        "stream": "conformance",
+        "status": "partial",
+        "unit_cmds": [
+          "cargo test --no-fail-fast -p frankenlibc-harness --lib fixtures::tests",
+          "cargo test --no-fail-fast -p frankenlibc-harness --bin harness case_io_",
+          "cargo test --no-fail-fast -p frankenlibc-fixture-exec --lib seek_des_and_explicit_locale"
+        ],
+        "e2e_cmds": [
+          "cargo test --no-fail-fast -p frankenlibc-harness --test verify_cli_contract_test --test conformance_matrix_cli_contract_test --test conformance_fixture_pipeline_test",
+          "bash scripts/check_conformance_fixture_pipeline.sh"
+        ],
+        "expected_assertions": [
+          "Every fixture filename and per-file case count in the current inventory agrees with the loader.",
+          "A large child response can fill both output pipes without blocking input. The deadline covers a blocked input writer and early child failure retains the exit status.",
+          "Overlapping modes, duplicate traces and ambiguous display names block publication, even in diagnostic mode.",
+          "Missing generators and malformed siblings cannot reuse a passing report.",
+          "Seek position, DES bytes and wide conversion endpoints match independent references in both modes."
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/src/fixtures.rs",
+          "crates/frankenlibc-harness/src/bin/harness.rs",
+          "crates/frankenlibc-harness/tests/verify_cli_contract_test.rs",
+          "crates/frankenlibc-harness/tests/conformance_fixture_pipeline_test.rs",
+          "crates/frankenlibc_conformance/src/lib.rs",
+          "scripts/check_conformance_fixture_pipeline.sh",
+          "scripts/generate_conformance_fixture_pipeline.py"
+        ],
+        "log_schema_refs": ["tests/conformance/closure_evidence_schema.json"],
+        "perf_proof_refs": [],
+        "close_blockers": ["missing_execution_contract"],
+        "notes": "Input completeness alone cannot certify the independent reference calls or failure handling for killed children."
       }
     }
   ],
