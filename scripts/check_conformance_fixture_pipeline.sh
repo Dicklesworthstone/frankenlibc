@@ -5,14 +5,16 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-REPORT="$REPO_ROOT/tests/conformance/fixture_pipeline.v1.json"
+mkdir -p "$REPO_ROOT/target/conformance"
+RUN_DIR="$(mktemp -d "$REPO_ROOT/target/conformance/fixture-pipeline.XXXXXXXX")"
+REPORT="$RUN_DIR/report.json"
 
 echo "=== Conformance Fixture Pipeline Gate (bd-2hh.1) ==="
 
 echo "--- Generating fixture pipeline report ---"
-python3 "$SCRIPT_DIR/generate_conformance_fixture_pipeline.py" -o "$REPORT" 2>&1 || true
+python3 "$SCRIPT_DIR/generate_conformance_fixture_pipeline.py" -o "$REPORT"
 
-if [ ! -f "$REPORT" ]; then
+if [ ! -s "$REPORT" ]; then
     echo "FAIL: fixture pipeline report not generated"
     exit 1
 fi
@@ -82,6 +84,9 @@ else:
 # No format issues
 if format_issues > 0:
     print(f"FAIL: {format_issues} fixture format issues")
+    for fixture in report["fixture_files"]:
+        for reason in fixture["issues"]:
+            print(f"  {fixture['file']}: {reason}")
     errors += 1
 else:
     print(f"PASS: All fixture files valid format")
