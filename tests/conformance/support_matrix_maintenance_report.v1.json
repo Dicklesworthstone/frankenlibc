@@ -1,7 +1,7 @@
 {
   "schema_version": "v1",
   "bead": "bd-3g4p",
-  "generated_at": "2026-12-13T08:39:48Z",
+  "generated_at": "2026-12-13T08:42:43Z",
   "source_commit": "53b43c47230e1ba423a6768d93043f63958df209",
   "source_generated_at_utc": "2026-12-13T08:38:30Z",
   "newest_abi_commit": "53b43c47230e1ba423a6768d93043f63958df209",
@@ -126,7 +126,7 @@
       "stub_generator_macros": [],
       "host_census": {
         "path": "/data/projects/frankenlibc/tests/conformance/host_delegation_census.v1.json",
-        "artifact_sha256": "9b23282e6da6d7e0cea5e3dae6889d3287420d23bf689e35c431b669a854ef87",
+        "artifact_sha256": "5e15a1e7601b7863760f52fdc06f829f3f8186ea8552442ab91171bac57fd7df",
         "schema_version": "host_delegation_census.v1",
         "detector_version": 28,
         "source_tree_sha256": "70c3b1c654db3511e90e60b7c0540ed831757837fc76f71431d4438dfd1af9cb"
