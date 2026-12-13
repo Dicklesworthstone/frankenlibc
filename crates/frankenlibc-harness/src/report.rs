@@ -1556,21 +1556,21 @@ impl ErrnoEdgeCaseReport {
                             r.errno_check.and_then(|check| check.observation),
                         )
                     });
-                    if stale
-                        || row.is_none_or(|r| !r.passed || r.status != "pass")
-                        || check.is_some_and(|c| !c.passed())
-                    {
+                    let failure = row
+                        .zip(check)
+                        .and_then(|(r, check)| errno_edge_failure(case, r, check));
+                    if stale || row.is_none() || failure.is_some() {
                         *symbol_failure_counts
                             .entry(case.function.clone())
                             .or_insert(0) += 1;
                     }
-                    edges.push((entry, case, case_name, mode, row, stale, check));
+                    edges.push((entry, case, case_name, mode, row, stale, check, failure));
                 }
             }
         }
 
         let mut rows = Vec::new();
-        for (entry, case, case_name, mode, candidate, stale, check) in edges {
+        for (entry, case, case_name, mode, candidate, stale, check, failure) in edges {
             let matrix_row = candidate.filter(|_| !stale);
             let support_meta = tracked_symbols.get(&case.function);
             let symbol_family = if !entry.set.family.trim().is_empty() {
@@ -1593,16 +1593,13 @@ impl ErrnoEdgeCaseReport {
             let actual_output = matrix_row.map(|row| row.actual_output.clone());
             let host_output = matrix_row.and_then(|row| row.host_output.clone());
             let actual_errno = check.and_then(crate::verify::ErrnoCheck::observed_errno);
-            if status == "pass"
-                && (check.is_some_and(|check| !check.passed())
-                    || matrix_row.is_some_and(|row| !row.passed))
-            {
+            if status == "pass" && failure.is_some() {
                 status = "fail".to_string();
             }
             let failure_kind = if stale {
                 "fixture_contract_mismatch".to_string()
             } else {
-                classify_errno_edge_failure_kind(&status, matrix_row, check)
+                classify_errno_edge_failure_kind(&status, matrix_row, check, failure)
             };
             let diff_ref = candidate
                 .map(|row| format!("conformance_matrix::trace_id::{}", row.trace_id))
@@ -1655,18 +1652,7 @@ impl ErrnoEdgeCaseReport {
                 expected_errno: case.expected_errno,
                 actual_errno,
                 errno_check: check,
-                first_failing_field: matrix_row.and_then(|row| {
-                    row.first_failing_field.or_else(|| {
-                        check?.first_failure(
-                            crate::verify::expected_output_match(
-                                &case.expected_output,
-                                &row.actual_output,
-                            )
-                            .is_some(),
-                            row.host_parity != Some(false),
-                        )
-                    })
-                }),
+                first_failing_field: failure,
                 status,
                 failure_kind,
                 diff_ref,
@@ -1799,7 +1785,8 @@ fn obligation_ref_slug(spec_ref: &str) -> String {
 }
 
 fn is_errno_or_edge_case(case: &FixtureCase) -> bool {
-    case.expected_errno != 0 || !matches!(classify_posix_case(case), PosixCaseClass::Normal)
+    !crate::verify::ErrnoCheck::evaluate(case, None).passed()
+        || !matches!(classify_posix_case(case), PosixCaseClass::Normal)
 }
 
 fn classify_errno_edge_class(case: &FixtureCase) -> &'static str {
@@ -1833,11 +1820,37 @@ fn errno_edge_status_weight(status: &str) -> u64 {
     }
 }
 
+// Replay the matrix comparison once. Never promote a rejected execution or
+// let a stale pass flag overrule the evidence used for counts and triage.
+fn errno_edge_failure(
+    case: &FixtureCase,
+    row: &ConformanceCaseRow,
+    check: crate::verify::ErrnoCheck,
+) -> Option<crate::verify::FailureField> {
+    use crate::verify::{FailureField, expected_output_match};
+
+    if row.error.is_some() || !matches!(row.status.as_str(), "pass" | "fail") {
+        return Some(FailureField::Execution);
+    }
+    let output_matches = expected_output_match(&case.expected_output, &row.actual_output).is_some();
+    check
+        .first_failure(output_matches, row.host_parity != Some(false))
+        .or_else(|| {
+            (!row.passed
+                || row.status != "pass"
+                || row.first_failing_field.is_some()
+                || row.errno_check.is_some_and(|stored| stored != check))
+            .then_some(FailureField::Execution)
+        })
+}
+
 fn classify_errno_edge_failure_kind(
     status: &str,
     matrix_row: Option<&ConformanceCaseRow>,
     check: Option<crate::verify::ErrnoCheck>,
+    failure: Option<crate::verify::FailureField>,
 ) -> String {
+    use crate::verify::FailureField;
     match status {
         "pass" => String::from("covered"),
         "missing_execution" => String::from("missing_execution"),
@@ -1858,13 +1871,9 @@ fn classify_errno_edge_failure_kind(
                 String::from("execution_error")
             }
         }
-        "fail"
-            if matrix_row.is_some_and(|row| {
-                row.first_failing_field == Some(crate::verify::FailureField::Output)
-            }) =>
-        {
-            "output_mismatch".into()
-        }
+        "fail" if failure == Some(FailureField::Output) => "output_mismatch".into(),
+        "fail" if failure == Some(FailureField::HostParity) => "host_parity_mismatch".into(),
+        "fail" if failure == Some(FailureField::Execution) => "inconsistent_execution".into(),
         "fail"
             if check.is_some_and(|c| {
                 c.contract == crate::verify::ErrorContract::DirectReturn && !c.passed()
@@ -1897,6 +1906,12 @@ fn build_errno_edge_triage_steps(
     )];
 
     match failure_kind {
+        "inconsistent_execution" => steps.push(
+            "Re-run this case. The saved verdict conflicts with its execution evidence.".into(),
+        ),
+        "host_parity_mismatch" => steps.push(
+            "Compare the host and implementation results for the same input and mode.".into(),
+        ),
         "unsupported_function" => steps.push(format!(
             "Add '{}' to frankenlibc_conformance::execute_fixture_case or narrow the fixture until the harness can execute it deterministically.",
             case.function
@@ -2781,7 +2796,7 @@ mod tests {
   "summary":{"total_cases":4,"passed":1,"failed":1,"errors":2,"pass_rate_percent":25.0},
   "symbol_matrix":[],
   "cases":[
-    {"trace_id":"edge-bind-strict","family":"socket_ops","symbol":"bind","mode":"strict","case_name":"error_bind_invalid_fd [strict]","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"-1","host_output":"-1","errno_check":{"expected":9,"observation":{"provider":"frankenlibc_abi","channel":"errno","return_value":-1,"errno_before":0,"errno_after":22},"verdict":"mismatch"},"host_parity":false,"note":null,"status":"fail","passed":false,"error":null,"diff_offset":0},
+    {"trace_id":"edge-bind-strict","family":"socket_ops","symbol":"bind","mode":"strict","case_name":"error_bind_invalid_fd [strict]","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"-1","host_output":"-1","errno_check":{"expected":9,"observation":{"provider":"frankenlibc_abi","channel":"errno","thread_id":17,"return_value":-1,"errno_before":0,"errno_after":22},"verdict":"mismatch"},"host_parity":false,"note":null,"status":"fail","passed":false,"error":null,"diff_offset":0},
     {"trace_id":"edge-bind-hardened","family":"socket_ops","symbol":"bind","mode":"hardened","case_name":"error_bind_invalid_fd [hardened]","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"","host_output":null,"host_parity":null,"note":null,"status":"error","passed":false,"error":"missing sockaddr field for bind","diff_offset":null},
     {"trace_id":"edge-bind-boundary","family":"socket_ops","symbol":"bind","mode":"strict","case_name":"boundary_bind_zero_length","spec_section":"POSIX","input_hex":"","expected_output":"0","actual_output":"0","host_output":"0","host_parity":true,"note":null,"status":"pass","passed":true,"error":null,"diff_offset":null},
     {"trace_id":"edge-pthread","family":"pthread_cond","symbol":"pthread_cond_init","mode":"strict","case_name":"error_pthread_cond_init_invalid_attr","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"","host_output":null,"host_parity":null,"note":null,"status":"error","passed":false,"error":"unsupported function: pthread_cond_init","diff_offset":null}
@@ -2883,6 +2898,50 @@ mod tests {
             .unwrap()
         };
         assert_eq!(report(&matrix).summary.covered_edge_cases, 1);
+        for (field, kind) in [
+            ("output", "output_mismatch"),
+            ("host", "host_parity_mismatch"),
+            ("failure", "inconsistent_execution"),
+            ("error", "inconsistent_execution"),
+            ("verdict", "inconsistent_execution"),
+            ("both", "output_mismatch"),
+        ] {
+            use crate::verify::{ErrorVerdict, FailureField};
+            let mut changed = matrix.clone();
+            let row = &mut changed.cases[0];
+            let expected_field = match field {
+                "output" | "both" => {
+                    row.actual_output = "wrong".into();
+                    if field == "both" {
+                        row.errno_check = None;
+                        row.first_failing_field = Some(FailureField::Errno);
+                    }
+                    FailureField::Output
+                }
+                "host" => {
+                    row.host_parity = Some(false);
+                    FailureField::HostParity
+                }
+                _ => {
+                    match field {
+                        "failure" => row.first_failing_field = Some(FailureField::Output),
+                        "error" => row.error = Some("failed to execute".into()),
+                        _ => row.errno_check.as_mut().unwrap().verdict = ErrorVerdict::Mismatch,
+                    }
+                    FailureField::Execution
+                }
+            };
+            let result = report(&changed);
+            assert_eq!(result.summary.covered_edge_cases, 0, "{field}");
+            let strict = result
+                .rows
+                .iter()
+                .find(|r| r.runtime_mode == "strict")
+                .unwrap();
+            assert_eq!(strict.first_failing_field, Some(expected_field), "{field}");
+            assert_eq!(strict.failure_kind, kind, "{field}");
+            assert_eq!(strict.status, "fail");
+        }
         let mut check = matrix.cases[0].errno_check.take().unwrap();
         let legacy = report(&matrix);
         assert_eq!(legacy.summary.covered_edge_cases, 0);
@@ -2905,6 +2964,34 @@ mod tests {
         assert!(stale.rows.iter().any(|r| {
             r.failure_kind == "fixture_contract_mismatch" && r.actual_errno.is_none()
         }));
+    }
+
+    #[test]
+    fn errno_edges_include_zero_direct_returns_without_an_edge_in_the_name() {
+        use crate::conformance_matrix::{MatrixMode, build_conformance_matrix};
+        let mut set = FixtureSet::from_json(include_str!(
+            "../../../tests/conformance/fixtures/pthread_cond.json"
+        ))
+        .unwrap();
+        set.cases.retain(|c| c.name == "wait_basic");
+        assert_eq!(set.cases.len(), 1);
+        assert_eq!(set.cases[0].expected_errno, 0);
+        let fixtures = [set];
+        let mut matrix = build_conformance_matrix(&fixtures, MatrixMode::Both, "direct");
+        assert_eq!(matrix.cases.len(), 2);
+        assert!(matrix.all_passed());
+        let changed = &mut matrix.cases[0];
+        changed.errno_check = None;
+        let report = ErrnoEdgeCaseReport::from_inputs(
+            r#"{"symbols":[]}"#,
+            &fixtures,
+            &serde_json::to_string(&matrix).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report.summary.total_edge_cases, 2);
+        assert_eq!(report.summary.covered_edge_cases, 1);
+        assert_eq!(report.rows[0].failure_kind, "direct_error_unavailable");
+        assert_eq!(report.rows[1].failure_kind, "covered");
     }
 
     #[test]

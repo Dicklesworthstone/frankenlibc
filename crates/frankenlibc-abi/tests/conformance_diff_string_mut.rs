@@ -651,6 +651,33 @@ fn diff_strerror_cases() {
 }
 
 #[test]
+fn strerror_r_null_and_insufficient_storage_are_distinct() {
+    use frankenlibc_abi::errno_abi;
+    let mut buf = [0x55 as c_char; 2];
+    // SAFETY: only the candidate receives null. Its documented check precedes
+    // all writes. The other calls use at most one byte of this live buffer.
+    unsafe {
+        let slot = errno_abi::__errno_location();
+        let saved = slot.read_volatile();
+        slot.write_volatile(123);
+        for len in [0, 1, usize::MAX] {
+            let rc = fl_stdlib::__xpg_strerror_r(2, std::ptr::null_mut(), len);
+            assert_eq!(rc, libc::EINVAL);
+            assert_eq!(slot.read_volatile(), 123);
+        }
+        let rc = fl_stdlib::__xpg_strerror_r(2, buf.as_mut_ptr(), 0);
+        assert_eq!(rc, libc::ERANGE);
+        assert_eq!(buf, [0x55, 0x55]);
+        assert_eq!(slot.read_volatile(), 123);
+        let rc = fl_stdlib::__xpg_strerror_r(2, buf.as_mut_ptr(), 1);
+        assert_eq!(rc, libc::ERANGE);
+        assert_eq!(buf, [0, 0x55]);
+        assert_eq!(slot.read_volatile(), 123);
+        slot.write_volatile(saved);
+    }
+}
+
+#[test]
 fn diff_strerror_r_cases() {
     let mut divs = Vec::new();
     let codes: &[c_int] = &[0, libc::EINVAL, libc::ENOENT, libc::EACCES, 99999, -1];

@@ -475,6 +475,9 @@ pub enum ErrorProvider {
 pub struct ErrorObservation {
     pub provider: ErrorProvider,
     pub channel: ErrorChannel,
+    /// Linux TID of the thread that performed the measured operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<i32>,
     pub return_value: Option<i64>,
     pub errno_before: Option<i32>,
     pub errno_after: Option<i32>,
@@ -503,11 +506,25 @@ thread_local! {
     static ERROR_CAPTURE: Cell<Capture> = const { Cell::new(Capture::Inactive) };
 }
 
-struct CaptureScope(Capture);
+struct CaptureScope {
+    outer: Capture,
+    errno: i32,
+}
+
+impl CaptureScope {
+    fn enter() -> Self {
+        Self {
+            errno: read_abi_errno(),
+            outer: ERROR_CAPTURE.replace(Capture::Pending),
+        }
+    }
+}
 
 impl Drop for CaptureScope {
     fn drop(&mut self) {
-        ERROR_CAPTURE.set(self.0);
+        ERROR_CAPTURE.set(self.outer);
+        // SAFETY: the capture never leaves the thread whose slot we saved.
+        unsafe { frankenlibc_abi::errno_abi::set_abi_errno(self.errno) };
     }
 }
 
@@ -524,6 +541,11 @@ fn read_abi_errno() -> i32 {
     unsafe { frankenlibc_abi::errno_abi::__errno_location().read_volatile() }
 }
 
+fn observation_tid() -> i32 {
+    // SAFETY: gettid takes no arguments and returns the calling thread's ID.
+    unsafe { libc::gettid() }
+}
+
 fn reset_abi_errno() {
     // SAFETY: set only the calling thread's slot before the operation under test.
     unsafe { frankenlibc_abi::errno_abi::set_abi_errno(0) };
@@ -533,6 +555,7 @@ fn observe_abi_return(rc: i64, failed: bool, before: Option<i32>) -> i32 {
     let errno = read_abi_errno();
     record_error(ErrorObservation {
         provider: ErrorProvider::FrankenlibcAbi,
+        thread_id: Some(observation_tid()),
         channel: if failed {
             ErrorChannel::Errno
         } else {
@@ -546,13 +569,18 @@ fn observe_abi_return(rc: i64, failed: bool, before: Option<i32>) -> i32 {
 }
 
 fn record_direct_error(rc: i32, provider: ErrorProvider) {
-    record_error(ErrorObservation {
+    record_error(direct_observation(rc, provider));
+}
+
+fn direct_observation(rc: i32, provider: ErrorProvider) -> ErrorObservation {
+    ErrorObservation {
         provider,
+        thread_id: Some(observation_tid()),
         channel: ErrorChannel::DirectReturn,
         return_value: Some(i64::from(rc)),
         errno_before: None,
         errno_after: None,
-    });
+    }
 }
 
 /// Execute without using any expected result to manufacture an observation.
@@ -561,7 +589,7 @@ pub fn execute_observed_fixture_case(
     inputs: &serde_json::Value,
     mode: &str,
 ) -> Result<ObservedExecution, String> {
-    let _scope = CaptureScope(ERROR_CAPTURE.replace(Capture::Pending));
+    let _scope = CaptureScope::enter();
     let run = execute_fixture_case(function, inputs, mode)?;
     let observation = match ERROR_CAPTURE.get() {
         Capture::Recorded(value) => Some(value),
@@ -1326,25 +1354,26 @@ pub fn execute_fixture_case(
         | "pthread_condattr_getclock"
         | "pthread_condattr_getpshared" => execute_pthread_sync_wave05_case(function, inputs, mode),
         // pthread mutexes
-        "pthread_mutex_init" => execute_pthread_mutex_init_case(inputs, mode),
-        "pthread_mutex_destroy" => execute_pthread_mutex_destroy_case(inputs, mode),
-        "pthread_mutex_lock" => execute_pthread_mutex_lock_case(inputs, mode),
-        "pthread_mutex_trylock" => execute_pthread_mutex_trylock_case(inputs, mode),
-        "pthread_mutex_unlock" => execute_pthread_mutex_unlock_case(inputs, mode),
-        "__pthread_mutex_init" if is_pthread_sync_wave01_inputs(inputs) => {
+        "__pthread_mutex_init" | "__pthread_mutex_destroy" | "__pthread_mutex_lock"
+            if is_pthread_sync_wave01_inputs(inputs) =>
+        {
             execute_pthread_sync_wave01_case(function, inputs, mode)
         }
-        "__pthread_mutex_init" => execute_pthread_mutex_init_case(inputs, mode),
-        "__pthread_mutex_destroy" if is_pthread_sync_wave01_inputs(inputs) => {
-            execute_pthread_sync_wave01_case(function, inputs, mode)
+        "pthread_mutex_init" | "__pthread_mutex_init" => {
+            execute_pthread_mutex_init_case(function, inputs, mode)
         }
-        "__pthread_mutex_destroy" => execute_pthread_mutex_destroy_case(inputs, mode),
-        "__pthread_mutex_lock" if is_pthread_sync_wave01_inputs(inputs) => {
-            execute_pthread_sync_wave01_case(function, inputs, mode)
+        "pthread_mutex_destroy" | "__pthread_mutex_destroy" => {
+            execute_pthread_mutex_destroy_case(function, inputs, mode)
         }
-        "__pthread_mutex_lock" => execute_pthread_mutex_lock_case(inputs, mode),
-        "__pthread_mutex_trylock" => execute_pthread_mutex_trylock_case(inputs, mode),
-        "__pthread_mutex_unlock" => execute_pthread_mutex_unlock_case(inputs, mode),
+        "pthread_mutex_lock" | "__pthread_mutex_lock" => {
+            execute_pthread_mutex_lock_case(function, inputs, mode)
+        }
+        "pthread_mutex_trylock" | "__pthread_mutex_trylock" => {
+            execute_pthread_mutex_trylock_case(function, inputs, mode)
+        }
+        "pthread_mutex_unlock" | "__pthread_mutex_unlock" => {
+            execute_pthread_mutex_unlock_case(function, inputs, mode)
+        }
         // pthread condvars
         "pthread_cond_init" => execute_pthread_cond_init_case(inputs, mode),
         "pthread_cond_destroy" => execute_pthread_cond_destroy_case(inputs, mode),
@@ -3017,42 +3046,65 @@ fn rpc_legacy_network_errno_class(errno: i32) -> &'static str {
 }
 
 fn capture_short_stderr(emit: impl FnOnce()) -> Result<String, String> {
+    use std::io::{Read, Seek};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
     static REDIRECT: Mutex<()> = Mutex::new(());
-    let _guard = REDIRECT.lock().map_err(|_| "stderr capture poisoned")?;
-    // SAFETY: the helper creates a private pipe, temporarily redirects STDERR_FILENO,
-    // restores it before reading, and closes every owned fd on each local error path.
-    unsafe {
-        let mut pipefd = [0 as c_int; 2];
-        if libc::pipe(pipefd.as_mut_ptr()) != 0 {
-            return Err(String::from("failed to create stderr capture pipe"));
-        }
-        let saved_stderr = libc::dup(libc::STDERR_FILENO);
-        if saved_stderr < 0 {
-            libc::close(pipefd[0]);
-            libc::close(pipefd[1]);
-            return Err(String::from("failed to dup stderr"));
-        }
-        if libc::dup2(pipefd[1], libc::STDERR_FILENO) < 0 {
-            libc::close(saved_stderr);
-            libc::close(pipefd[0]);
-            libc::close(pipefd[1]);
-            return Err(String::from("failed to redirect stderr"));
-        }
-
-        emit();
-
-        let _ = libc::dup2(saved_stderr, libc::STDERR_FILENO);
-        let _ = libc::close(saved_stderr);
-        let _ = libc::close(pipefd[1]);
-
-        let mut buf = [0u8; 256];
-        let nread = libc::read(pipefd[0], buf.as_mut_ptr().cast(), buf.len());
-        let _ = libc::close(pipefd[0]);
-        if nread < 0 {
-            return Err(String::from("failed to read stderr capture pipe"));
-        }
-        Ok(String::from_utf8_lossy(&buf[..nread as usize]).into_owned())
+    let guard = REDIRECT.lock().map_err(|_| "stderr capture poisoned")?;
+    // Check fd 2 before creating anything that could reuse a closed stderr.
+    // SAFETY: these commands only query or duplicate the descriptor.
+    let flags = unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
     }
+    // SAFETY: the new descriptor, if any, is exclusively owned by this scope.
+    let saved = unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
+    if saved < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: successful F_DUPFD_CLOEXEC returned a fresh, open descriptor.
+    let saved = unsafe { OwnedFd::from_raw_fd(saved) };
+    // A seekable capture cannot deadlock on pipe capacity or an inherited writer.
+    // SAFETY: the name is NUL terminated and the descriptor is private.
+    let fd = unsafe { libc::memfd_create(c"fixture-stderr".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: the memfd is valid and ownership transfers to this file.
+    let mut capture = unsafe { std::fs::File::from_raw_fd(fd) };
+    let redirect = |from, flags| loop {
+        // SAFETY: the source remains live and the redirect lock protects fd 2.
+        if unsafe { libc::dup3(from, libc::STDERR_FILENO, flags) } >= 0 {
+            break Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            break Err(error.to_string());
+        }
+    };
+    redirect(fd, libc::O_CLOEXEC)?;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(emit));
+    let restore_flags = if flags & libc::FD_CLOEXEC == 0 {
+        0
+    } else {
+        libc::O_CLOEXEC
+    };
+    let restored = redirect(saved.as_raw_fd(), restore_flags);
+    drop(guard);
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+    restored?;
+    capture.rewind().map_err(|e| e.to_string())?;
+    let mut body = String::new();
+    capture
+        .take(4097)
+        .read_to_string(&mut body)
+        .map_err(|e| e.to_string())?;
+    if body.len() > 4096 {
+        return Err("unexpectedly long stderr diagnostic".into());
+    }
+    Ok(body)
 }
 
 fn rpc_legacy_network_stderr_class(captured: &str) -> &'static str {
@@ -4133,7 +4185,8 @@ pub fn run_diagnostic_child(function: &str, inputs: &serde_json::Value) -> Resul
         // SAFETY: this child owns its thread-local errno slot.
         unsafe { frankenlibc_abi::errno_abi::set_abi_errno(preset) };
         let before = read_abi_errno();
-        out.write_all(&before.to_le_bytes())
+        out.write_all(&observation_tid().to_le_bytes())
+            .and_then(|()| out.write_all(&before.to_le_bytes()))
             .and_then(|()| out.flush())
             .map_err(|e| e.to_string())?;
         if read_abi_errno() != before {
@@ -4186,7 +4239,7 @@ fn execute_err_ops_case(
             .output()
             .map_err(|e| e.to_string())?;
         exit_status = child.status.code().ok_or("diagnostic child signalled")?;
-        let expected_bytes = if exits { 4 } else { 8 };
+        let expected_bytes = if exits { 8 } else { 12 };
         if child.stdout.len() != expected_bytes || (!exits && exit_status != 0) {
             return Err(format!("invalid diagnostic evidence: {}", child.status));
         }
@@ -4200,6 +4253,7 @@ fn execute_err_ops_case(
         record_error(ErrorObservation {
             provider: ErrorProvider::FrankenlibcAbi,
             channel: ErrorChannel::Input,
+            thread_id: words.next(),
             return_value: None,
             errno_before: words.next(),
             errno_after: words.next(),
@@ -15220,7 +15274,7 @@ fn run_impl_math1(func: &str, x: f64) -> f64 {
             };
             observe_abi_return(
                 value.to_bits() as i64,
-                value.is_nan() && !x.is_nan(),
+                (value.is_nan() && !x.is_nan()) || (matches!(func, "log" | "log10") && x == 0.0),
                 Some(0),
             );
             value
@@ -15265,7 +15319,11 @@ fn run_impl_math2(func: &str, a: f64, b: f64) -> f64 {
             };
             observe_abi_return(
                 value.to_bits() as i64,
-                value.is_nan() && !a.is_nan() && !b.is_nan(),
+                (value.is_nan() && !a.is_nan() && !b.is_nan())
+                    || (func == "pow"
+                        && a.is_finite()
+                        && b.is_finite()
+                        && (value.is_infinite() || (value == 0.0 && a != 0.0))),
                 Some(0),
             );
             value
@@ -15283,6 +15341,12 @@ fn format_math_result(v: f64) -> String {
     }
 }
 
+fn math_outputs_agree(host: f64, actual: f64) -> bool {
+    // Subtracting two equal infinities yields NaN. Compare them directly
+    // before applying the existing finite tolerance.
+    host == actual || (host.is_nan() && actual.is_nan()) || (host - actual).abs() < 1e-12
+}
+
 fn execute_math1_case(
     func: &str,
     inputs: &serde_json::Value,
@@ -15297,11 +15361,7 @@ fn execute_math1_case(
     let host_val = run_host_math1(func, x);
     let host_output = format_math_result(host_val);
 
-    let host_parity = if host_val.is_nan() && impl_val.is_nan() {
-        true
-    } else {
-        (host_val - impl_val).abs() < 1e-12
-    };
+    let host_parity = math_outputs_agree(host_val, impl_val);
 
     Ok(DifferentialExecution {
         host_output,
@@ -15331,11 +15391,7 @@ fn execute_math2_case(
     let host_val = run_host_math2(func, a, b);
     let host_output = format_math_result(host_val);
 
-    let host_parity = if host_val.is_nan() && impl_val.is_nan() {
-        true
-    } else {
-        (host_val - impl_val).abs() < 1e-12
-    };
+    let host_parity = math_outputs_agree(host_val, impl_val);
 
     Ok(DifferentialExecution {
         host_output,
@@ -15579,7 +15635,7 @@ fn execute_math_lib_version_case(
 fn observe_finite_alias(x: f64, value: f64) {
     observe_abi_return(
         value.to_bits() as i64,
-        x.is_finite() && value.is_nan(),
+        x.is_finite() && !value.is_finite(),
         Some(0),
     );
 }
@@ -17428,8 +17484,10 @@ unsafe extern "C" fn pthread_sleep_thread(arg: *mut c_void) -> *mut c_void {
     arg
 }
 
-fn create_managed_pthread(sleep_ms: usize) -> Result<libc::pthread_t, String> {
+fn start_managed_pthread(sleep_ms: usize) -> (c_int, libc::pthread_t) {
     let mut thread = 0;
+    // SAFETY: the output slot lives through create. The entry treats its
+    // argument as an integer, and a handle is consumed only on success.
     let rc = unsafe {
         frankenlibc_abi::pthread_abi::pthread_create(
             &mut thread as *mut libc::pthread_t,
@@ -17438,6 +17496,11 @@ fn create_managed_pthread(sleep_ms: usize) -> Result<libc::pthread_t, String> {
             sleep_ms as *mut c_void,
         )
     };
+    (rc, thread)
+}
+
+fn create_managed_pthread(sleep_ms: usize) -> Result<libc::pthread_t, String> {
+    let (rc, thread) = start_managed_pthread(sleep_ms);
     if rc == 0 {
         Ok(thread)
     } else {
@@ -17672,6 +17735,7 @@ fn pthread_sync_wave01_actual(function: &str) -> Result<String, String> {
             let mutex = alloc_pthread_mutex_ptr();
             init_pthread_mutex_for_case(mutex)?;
             let rc = unsafe { frankenlibc_abi::pthread_abi::__pthread_mutex_destroy(mutex) };
+            record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
             unsafe { free_pthread_mutex_ptr(mutex) };
             Ok(format!("MUTEX_DESTROY_RC_{}", format_pthread_status(rc)))
         }
@@ -17681,6 +17745,7 @@ fn pthread_sync_wave01_actual(function: &str) -> Result<String, String> {
             let rc = unsafe {
                 frankenlibc_abi::pthread_abi::__pthread_mutex_init(mutex, std::ptr::null())
             };
+            record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
             unsafe {
                 if rc == 0 {
                     let _ = frankenlibc_abi::pthread_abi::pthread_mutex_destroy(mutex);
@@ -17694,6 +17759,7 @@ fn pthread_sync_wave01_actual(function: &str) -> Result<String, String> {
             let mutex = alloc_pthread_mutex_ptr();
             init_pthread_mutex_for_case(mutex)?;
             let lock_rc = unsafe { frankenlibc_abi::pthread_abi::__pthread_mutex_lock(mutex) };
+            record_direct_error(lock_rc, ErrorProvider::FrankenlibcAbi);
             let unlock_rc = if lock_rc == 0 {
                 unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex) }
             } else {
@@ -19052,23 +19118,28 @@ fn classify_pthread_unwind_next_abort() -> Result<String, String> {
 }
 
 fn execute_pthread_mutex_init_case(
+    function: &str,
     inputs: &serde_json::Value,
     mode: &str,
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     reset_pthread_cond_case_state();
 
+    let init = if function == "__pthread_mutex_init" {
+        frankenlibc_abi::pthread_abi::__pthread_mutex_init
+    } else {
+        frankenlibc_abi::pthread_abi::pthread_mutex_init
+    };
     if parse_optional_string(inputs, "mutex")?.as_deref() == Some("NULL") {
-        let rc = unsafe {
-            frankenlibc_abi::pthread_abi::pthread_mutex_init(std::ptr::null_mut(), std::ptr::null())
-        };
-        return Ok(non_host_execution(format_pthread_status(rc)));
+        // SAFETY: both native entrypoints reject null before accessing the mutex.
+        let rc = unsafe { init(std::ptr::null_mut(), std::ptr::null()) };
+        return Ok(non_host_execution(observed_pthread_status(rc)));
     }
 
     let mutex = alloc_pthread_mutex_ptr();
-    let init_rc =
-        unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_init(mutex, std::ptr::null()) };
-    let impl_output = format_pthread_status(init_rc);
+    // SAFETY: this case owns the storage and requests default attributes.
+    let init_rc = unsafe { init(mutex, std::ptr::null()) };
+    let impl_output = observed_pthread_status(init_rc);
 
     unsafe {
         if init_rc == 0 {
@@ -19081,22 +19152,29 @@ fn execute_pthread_mutex_init_case(
 }
 
 fn execute_pthread_mutex_destroy_case(
+    function: &str,
     inputs: &serde_json::Value,
     mode: &str,
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     reset_pthread_cond_case_state();
 
+    let destroy = if function == "__pthread_mutex_destroy" {
+        frankenlibc_abi::pthread_abi::__pthread_mutex_destroy
+    } else {
+        frankenlibc_abi::pthread_abi::pthread_mutex_destroy
+    };
     if parse_optional_string(inputs, "mutex")?.as_deref() == Some("NULL") {
-        let rc =
-            unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_destroy(std::ptr::null_mut()) };
-        return Ok(non_host_execution(format_pthread_status(rc)));
+        // SAFETY: both native entrypoints reject null before accessing the mutex.
+        let rc = unsafe { destroy(std::ptr::null_mut()) };
+        return Ok(non_host_execution(observed_pthread_status(rc)));
     }
 
     let mutex = alloc_pthread_mutex_ptr();
     init_pthread_mutex_for_case(mutex)?;
-    let destroy_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_destroy(mutex) };
-    let impl_output = format_pthread_status(destroy_rc);
+    // SAFETY: this case owns the initialized, unlocked mutex.
+    let destroy_rc = unsafe { destroy(mutex) };
+    let impl_output = observed_pthread_status(destroy_rc);
 
     unsafe { free_pthread_mutex_ptr(mutex) };
 
@@ -19104,15 +19182,22 @@ fn execute_pthread_mutex_destroy_case(
 }
 
 fn execute_pthread_mutex_lock_case(
+    function: &str,
     inputs: &serde_json::Value,
     mode: &str,
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     reset_pthread_cond_case_state();
 
+    let lock = if function == "__pthread_mutex_lock" {
+        frankenlibc_abi::pthread_abi::__pthread_mutex_lock
+    } else {
+        frankenlibc_abi::pthread_abi::pthread_mutex_lock
+    };
     if parse_optional_string(inputs, "mutex")?.as_deref() == Some("NULL") {
-        let rc = unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_lock(std::ptr::null_mut()) };
-        return Ok(non_host_execution(format_pthread_status(rc)));
+        // SAFETY: both native entrypoints reject null before accessing the mutex.
+        let rc = unsafe { lock(std::ptr::null_mut()) };
+        return Ok(non_host_execution(observed_pthread_status(rc)));
     }
 
     let thread_count = inputs
@@ -19123,6 +19208,11 @@ fn execute_pthread_mutex_lock_case(
         .get("iterations")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(1);
+    let expected = thread_count
+        .checked_mul(iterations)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n != 0)
+        .ok_or("mutex lock count must be nonzero and fit the success counter")?;
 
     let mutex = alloc_pthread_mutex_ptr();
     init_pthread_mutex_for_case(mutex)?;
@@ -19133,14 +19223,16 @@ fn execute_pthread_mutex_lock_case(
         for _ in 0..thread_count {
             let mutex_addr = mutex as usize;
             let successes = std::sync::Arc::clone(&successes);
-            workers.push(std::thread::spawn(move || -> Result<(), String> {
+            workers.push(std::thread::spawn(move || {
                 let mutex = mutex_addr as *mut libc::pthread_mutex_t;
+                let mut last_lock = None;
                 for _ in 0..iterations {
-                    let lock_rc =
-                        unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_lock(mutex) };
+                    // SAFETY: all workers share this initialized mutex until join.
+                    let lock_rc = unsafe { lock(mutex) };
                     if lock_rc != 0 {
                         return Err(format!("lock={}", format_pthread_status(lock_rc)));
                     }
+                    last_lock = Some(lock_rc);
                     let unlock_rc =
                         unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex) };
                     if unlock_rc != 0 {
@@ -19148,22 +19240,24 @@ fn execute_pthread_mutex_lock_case(
                     }
                     successes.fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(())
+                Ok(last_lock.map(|rc| direct_observation(rc, ErrorProvider::FrankenlibcAbi)))
             }));
         }
 
         let mut errors = Vec::new();
+        let mut last = None;
         for worker in workers {
             match worker.join() {
-                Ok(Ok(())) => {}
+                Ok(Ok(observation)) => last = observation,
                 Ok(Err(err)) => errors.push(err),
                 Err(_) => errors.push(String::from("thread_panicked")),
             }
         }
 
-        if errors.is_empty()
-            && u64::from(successes.load(Ordering::Relaxed)) == thread_count * iterations
-        {
+        if errors.is_empty() && successes.load(Ordering::Relaxed) == expected {
+            if let Some(observation) = last {
+                record_error(observation);
+            }
             String::from("0")
         } else {
             format!(
@@ -19173,12 +19267,21 @@ fn execute_pthread_mutex_lock_case(
             )
         }
     } else {
-        let lock_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_lock(mutex) };
-        let unlock_rc = if lock_rc == 0 {
-            unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex) }
-        } else {
-            0
-        };
+        let mut lock_rc = 0;
+        let mut unlock_rc = 0;
+        for _ in 0..iterations {
+            // SAFETY: the sole worker owns the initialized mutex until teardown.
+            lock_rc = unsafe { lock(mutex) };
+            if lock_rc != 0 {
+                break;
+            }
+            // SAFETY: only release the lock acquired by this thread.
+            unlock_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex) };
+            if unlock_rc != 0 {
+                break;
+            }
+        }
+        record_direct_error(lock_rc, ErrorProvider::FrankenlibcAbi);
         if lock_rc == 0 && unlock_rc == 0 {
             String::from("0")
         } else {
@@ -19199,29 +19302,35 @@ fn execute_pthread_mutex_lock_case(
 }
 
 fn execute_pthread_mutex_trylock_case(
+    function: &str,
     inputs: &serde_json::Value,
     mode: &str,
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     reset_pthread_cond_case_state();
 
-    if parse_optional_string(inputs, "mutex")?.as_deref() == Some("NULL") {
-        let rc =
-            unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_trylock(std::ptr::null_mut()) };
-        return Ok(non_host_execution(format_pthread_status(rc)));
+    let trylock = if function == "__pthread_mutex_trylock" {
+        frankenlibc_abi::pthread_abi::__pthread_mutex_trylock
+    } else {
+        frankenlibc_abi::pthread_abi::pthread_mutex_trylock
+    };
+    let state = parse_optional_string(inputs, "mutex")?
+        .unwrap_or_else(|| String::from("initialized_unlocked"));
+    if state == "NULL" {
+        // SAFETY: both native entrypoints reject null before accessing the mutex.
+        let rc = unsafe { trylock(std::ptr::null_mut()) };
+        return Ok(non_host_execution(observed_pthread_status(rc)));
     }
 
     let mutex = alloc_pthread_mutex_ptr();
     init_pthread_mutex_for_case(mutex)?;
-    let state = parse_optional_string(inputs, "mutex")?
-        .unwrap_or_else(|| String::from("initialized_unlocked"));
-
     let impl_output = if state == "initialized_locked" {
         let lock_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_lock(mutex) };
         if lock_rc != 0 {
             format!("lock={}", format_pthread_status(lock_rc))
         } else {
-            let trylock_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_trylock(mutex) };
+            // SAFETY: this case owns the initialized mutex and its current lock.
+            let trylock_rc = unsafe { trylock(mutex) };
             record_direct_error(trylock_rc, ErrorProvider::FrankenlibcAbi);
             let unlock_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex) };
             if trylock_rc == libc::EBUSY && unlock_rc == 0 {
@@ -19235,7 +19344,8 @@ fn execute_pthread_mutex_trylock_case(
             }
         }
     } else {
-        let trylock_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_trylock(mutex) };
+        // SAFETY: the initialized mutex remains live through cleanup.
+        let trylock_rc = unsafe { trylock(mutex) };
         record_direct_error(trylock_rc, ErrorProvider::FrankenlibcAbi);
         let unlock_rc = if trylock_rc == 0 {
             unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex) }
@@ -19262,23 +19372,32 @@ fn execute_pthread_mutex_trylock_case(
 }
 
 fn execute_pthread_mutex_unlock_case(
+    function: &str,
     inputs: &serde_json::Value,
     mode: &str,
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     reset_pthread_cond_case_state();
 
+    let unlock = if function == "__pthread_mutex_unlock" {
+        frankenlibc_abi::pthread_abi::__pthread_mutex_unlock
+    } else {
+        frankenlibc_abi::pthread_abi::pthread_mutex_unlock
+    };
     if parse_optional_string(inputs, "mutex")?.as_deref() == Some("NULL") {
-        let rc =
-            unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_unlock(std::ptr::null_mut()) };
-        return Ok(non_host_execution(format_pthread_status(rc)));
+        // SAFETY: native dispatch validates null before accessing the mutex.
+        let rc = unsafe { unlock(std::ptr::null_mut()) };
+        return Ok(non_host_execution(observed_pthread_status(rc)));
     }
 
     let mutex = alloc_pthread_mutex_ptr();
     init_pthread_mutex_for_case(mutex)?;
     let lock_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_lock(mutex) };
     let unlock_rc = if lock_rc == 0 {
-        unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex) }
+        // SAFETY: this thread locked the live mutex just above.
+        let rc = unsafe { unlock(mutex) };
+        record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
+        rc
     } else {
         0
     };
@@ -19755,6 +19874,21 @@ fn execute_pthread_cond_wait_case(
         let predicate_clone = std::sync::Arc::clone(&predicate);
         let cond_addr = cond as usize;
         let mutex_addr = mutex as usize;
+        // Lock before launching the notifier. Even a descheduled waiter must
+        // execute the wait, and a failed lock must leave no worker using the
+        // objects after cleanup.
+        // SAFETY: both objects are initialized and still private to this thread.
+        let lock_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_lock(mutex) };
+        if lock_rc != 0 {
+            // SAFETY: no worker has been launched and no lock was acquired.
+            unsafe {
+                frankenlibc_abi::pthread_abi::pthread_cond_destroy(cond);
+                frankenlibc_abi::pthread_abi::pthread_mutex_destroy(mutex);
+                free_pthread_cond_ptr(cond);
+                free_pthread_mutex_ptr(mutex);
+            }
+            return Err(format!("predicate lock failed: {lock_rc}"));
+        }
         // Publish the predicate and signal while HOLDING the mutex (bd-j05zw5).
         // Doing it unlocked let the store+signal land after the waiter had read
         // the predicate as 0 but before it parked; POSIX discards a signal with
@@ -19788,45 +19922,35 @@ fn execute_pthread_cond_wait_case(
             (first, second)
         });
 
-        let output = unsafe {
-            let lock_rc = frankenlibc_abi::pthread_abi::pthread_mutex_lock(mutex);
-            if lock_rc != 0 {
-                format!("lock_failed:{}", format_pthread_status(lock_rc))
-            } else {
-                let mut last_wait = None;
-                while predicate.load(Ordering::Acquire) == 0 {
-                    let wait_rc = frankenlibc_abi::pthread_abi::pthread_cond_wait(cond, mutex);
-                    last_wait = Some(wait_rc);
-                    if wait_rc != 0 {
-                        break;
-                    }
-                }
-                if let Some(rc) = last_wait {
-                    record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
-                }
-                let wait_rc = last_wait.unwrap_or_default();
-                let unlock_rc = frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex);
-                let (first_signal_rc, second_signal_rc) = notifier
-                    .join()
-                    .map_err(|_| String::from("predicate notifier thread panicked"))?;
-                if wait_rc == 0
-                    && unlock_rc == 0
-                    && first_signal_rc == 0
-                    && second_signal_rc == 0
-                    && predicate.load(Ordering::Acquire) == 1
-                {
-                    String::from("predicate_satisfied")
-                } else {
-                    format!(
-                        "wait={};unlock={};signal1={};signal2={};predicate={}",
-                        format_pthread_status(wait_rc),
-                        format_pthread_status(unlock_rc),
-                        format_pthread_status(first_signal_rc),
-                        format_pthread_status(second_signal_rc),
-                        predicate.load(Ordering::Acquire)
-                    )
-                }
+        let wait_rc = loop {
+            // SAFETY: we hold the mutex on entry and regain it after each wait.
+            let rc = unsafe { frankenlibc_abi::pthread_abi::pthread_cond_wait(cond, mutex) };
+            if rc != 0 || predicate.load(Ordering::Acquire) != 0 {
+                break rc;
             }
+        };
+        record_direct_error(wait_rc, ErrorProvider::FrankenlibcAbi);
+        // SAFETY: unlock before joining the notifier, which also takes this lock.
+        let unlock_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex) };
+        let (first_signal_rc, second_signal_rc) = notifier
+            .join()
+            .map_err(|_| String::from("predicate notifier thread panicked"))?;
+        let output = if wait_rc == 0
+            && unlock_rc == 0
+            && first_signal_rc == 0
+            && second_signal_rc == 0
+            && predicate.load(Ordering::Acquire) == 1
+        {
+            String::from("predicate_satisfied")
+        } else {
+            format!(
+                "wait={};unlock={};signal1={};signal2={};predicate={}",
+                format_pthread_status(wait_rc),
+                format_pthread_status(unlock_rc),
+                format_pthread_status(first_signal_rc),
+                format_pthread_status(second_signal_rc),
+                predicate.load(Ordering::Acquire)
+            )
         };
 
         unsafe {
@@ -25504,20 +25628,21 @@ fn execute_pthread_create_case(
         .map_err(|_| String::from("pthread_create arg out of range"))?
         .unwrap_or(0);
 
-    let mut threads = Vec::with_capacity(count);
+    if count == 0 {
+        return Err("pthread_create requires at least one thread".into());
+    }
+    let mut threads = Vec::new();
+    let mut last_create = None;
     for _ in 0..count {
-        match create_managed_pthread(sleep_ms) {
-            Ok(thread) => threads.push(thread),
-            Err(err) => {
-                for thread in threads {
-                    let _ = join_managed_pthread(thread);
-                }
-                return Err(err);
-            }
+        let (rc, thread) = start_managed_pthread(sleep_ms);
+        last_create = Some(rc);
+        if rc != 0 {
+            break;
         }
+        threads.push(thread);
     }
 
-    let mut impl_output = String::from("0");
+    let mut impl_output = observed_pthread_status(last_create.ok_or("no pthread_create call")?);
     for thread in threads {
         let rc =
             unsafe { frankenlibc_abi::pthread_abi::pthread_join(thread, std::ptr::null_mut()) };
@@ -32887,12 +33012,63 @@ fn startup_has_invalid_context(inputs: &serde_json::Value) -> bool {
         || startup_input_starts_with(inputs, "auxv", "unterminated")
 }
 
+// Phase zero publishes process-wide invariants. Hold this lock through the
+// corresponding snapshot so two fixture runners cannot exchange evidence.
+static STARTUP_FIXTURE: Mutex<()> = Mutex::new(());
+
+fn run_startup_vectors(main_present: bool, secure: Option<usize>) -> c_int {
+    unsafe extern "C" fn fixture_main(
+        argc: c_int,
+        argv: *mut *mut c_char,
+        envp: *mut *mut c_char,
+    ) -> c_int {
+        if argc == 1 && !argv.is_null() && envp == argv.wrapping_add(2) {
+            73
+        } else {
+            1
+        }
+    }
+
+    // Phase zero may retain the program name. Its bytes have static lifetime.
+    let mut vectors = [
+        c"fixture".as_ptr().cast_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    ];
+    let mut auxv = match secure {
+        Some(value) => [libc::AT_SECURE as usize, value, 0, 0],
+        None => [0; 4],
+    };
+    reset_abi_errno();
+    // SAFETY: argv, envp and auxv are terminated and live through main.
+    // The dedicated entry never delegates or exits the calling process.
+    unsafe {
+        frankenlibc_abi::startup_abi::__frankenlibc_startup_phase0(
+            main_present.then_some(fixture_main),
+            1,
+            vectors.as_mut_ptr(),
+            None,
+            None,
+            None,
+            auxv.as_mut_ptr().cast(),
+        )
+    }
+}
+
 fn execute_startup_phase0_case(
     inputs: &serde_json::Value,
     mode: &str,
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
+    let _guard = STARTUP_FIXTURE
+        .lock()
+        .map_err(|_| "startup fixture poisoned")?;
     let output = if startup_input_is(inputs, "main", "null") {
+        let rc = run_startup_vectors(false, None);
+        observe_abi_return(i64::from(rc), rc < 0, Some(0));
+        if rc != -1 {
+            return Err(format!("phase zero accepted a missing main: {rc}"));
+        }
         "DENY_MISSING_MAIN_NO_FALLBACK"
     } else if startup_has_invalid_context(inputs) {
         use frankenlibc_abi::startup_helpers::MAX_STARTUP_SCAN;
@@ -32941,9 +33117,19 @@ fn execute_startup_phase0_case(
         if rc == -1 {
             "DENY_INVALID_STARTUP_CONTEXT"
         } else {
-            "PHASE0_COMPLETE"
+            return Err(format!("phase zero accepted malformed vectors: {rc}"));
         }
     } else {
+        if inputs != &serde_json::json!({}) {
+            return Err("unsupported phase-zero vectors".into());
+        }
+        let rc = run_startup_vectors(true, None);
+        observe_abi_return(i64::from(rc), rc < 0, Some(0));
+        if rc != 73 {
+            return Err(format!(
+                "phase zero did not return the main callback result: {rc}"
+            ));
+        }
         "PHASE0_COMPLETE"
     };
     Ok(non_host_execution(output.to_string()))
@@ -32954,12 +33140,54 @@ fn execute_startup_snapshot_case(
     mode: &str,
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
-    let output = match startup_input_token(inputs, "auxv") {
-        Some("at_secure_zero_then_null") => "SNAPSHOT_VALID_SECURE0",
-        Some("at_secure_one_then_null") => "SNAPSHOT_VALID_SECURE1",
-        _ => "SNAPSHOT_VALID",
+    use frankenlibc_abi::startup_abi::{__frankenlibc_startup_snapshot, StartupInvariantSnapshot};
+    let _guard = STARTUP_FIXTURE
+        .lock()
+        .map_err(|_| "startup fixture poisoned")?;
+    let secure = match startup_input_token(inputs, "auxv") {
+        Some("at_secure_zero_then_null") => Some(0),
+        Some("at_secure_one_then_null") => Some(1),
+        None if inputs == &serde_json::json!({}) => None,
+        _ => return Err("unsupported startup snapshot vectors".into()),
     };
-    Ok(non_host_execution(output.to_string()))
+    if secure.is_some() && (inputs["argc"] != 1 || inputs["argv"] != "valid_ptr") {
+        return Err("unsupported startup snapshot arguments".into());
+    }
+    if run_startup_vectors(true, secure) != 73 {
+        return Err("snapshot setup did not invoke main with the supplied vectors".into());
+    }
+    let mut snapshot = StartupInvariantSnapshot {
+        argc: usize::MAX,
+        argv_count: usize::MAX,
+        env_count: usize::MAX,
+        auxv_count: usize::MAX,
+        secure_mode: -1,
+    };
+    reset_abi_errno();
+    // SAFETY: the snapshot output is aligned, initialized and writable.
+    let rc = unsafe { __frankenlibc_startup_snapshot(&mut snapshot) };
+    observe_abi_return(i64::from(rc), rc < 0, Some(0));
+    if rc != 0
+        || snapshot.argc != 1
+        || snapshot.argv_count != 1
+        || snapshot.env_count != 0
+        || snapshot.auxv_count != usize::from(secure.is_some())
+        || snapshot.secure_mode != secure.unwrap_or_default() as c_int
+    {
+        return Err(format!(
+            "startup snapshot rc={rc} argc={} argv={} env={} auxv={} secure={}",
+            snapshot.argc,
+            snapshot.argv_count,
+            snapshot.env_count,
+            snapshot.auxv_count,
+            snapshot.secure_mode
+        ));
+    }
+    Ok(non_host_execution(if secure.is_some() {
+        format!("SNAPSHOT_VALID_SECURE{}", snapshot.secure_mode)
+    } else {
+        "SNAPSHOT_VALID".into()
+    }))
 }
 
 fn execute_libc_start_main_case(
@@ -32967,6 +33195,9 @@ fn execute_libc_start_main_case(
     mode: &str,
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
+    let _guard = STARTUP_FIXTURE
+        .lock()
+        .map_err(|_| "startup fixture poisoned")?;
     let output = if startup_input_is(inputs, "main", "null") {
         use frankenlibc_abi::startup_abi::{
             __libc_start_main, StartupFailureReason, StartupPolicyDecision,
@@ -33430,6 +33661,7 @@ fn execute_errno_location_case(
         record_error(ErrorObservation {
             provider: ErrorProvider::FrankenlibcAbi,
             channel: ErrorChannel::Errno,
+            thread_id: Some(observation_tid()),
             return_value: None,
             errno_before: Some(value),
             errno_after: Some(actual),
@@ -33441,12 +33673,13 @@ fn execute_errno_location_case(
         .unwrap_or(false)
     {
         // Earlier fixtures may have used this runner thread's slot.
-        let actual = std::thread::spawn(read_abi_errno)
+        let (actual, tid) = std::thread::spawn(|| (read_abi_errno(), observation_tid()))
             .join()
             .map_err(|_| "failed to read the new thread's errno")?;
         record_error(ErrorObservation {
             provider: ErrorProvider::FrankenlibcAbi,
             channel: ErrorChannel::Errno,
+            thread_id: Some(tid),
             return_value: None,
             errno_before: None,
             errno_after: Some(actual),
@@ -33527,6 +33760,7 @@ fn execute_errno_preservation_case(
     record_error(ErrorObservation {
         provider: ErrorProvider::FrankenlibcAbi,
         channel: ErrorChannel::Preserved,
+        thread_id: Some(observation_tid()),
         return_value: Some(len as i64),
         errno_before: Some(preset_errno),
         errno_after: Some(actual),
@@ -33564,22 +33798,23 @@ fn execute_strerror_r_case(
     // These fixtures specify the XSI integer-returning interface.
     let errnum = parse_i32(inputs, "errnum")?;
     let null = inputs.get("buf").is_some_and(serde_json::Value::is_null);
-    let len = if null {
+    let len = if null && inputs.get("buflen").is_none() {
         0
     } else {
         parse_usize(inputs, "buflen")?
     };
     let mut buf = Vec::<u8>::new();
-    buf.try_reserve_exact(len).map_err(|e| e.to_string())?;
-    buf.resize(len, 0);
     let ptr = if null {
         std::ptr::null_mut()
     } else {
+        buf.try_reserve_exact(len).map_err(|e| e.to_string())?;
+        // A missing terminator must not be hidden by a zero-filled buffer.
+        buf.resize(len, 0xff);
         buf.as_mut_ptr().cast()
     };
     // SAFETY: the native implementation checks null and zero length before
     // accessing the buffer. Otherwise the supplied slice is fully writable.
-    let rc = unsafe { frankenlibc_abi::stdlib_abi::__xpg_strerror_r(errnum, ptr, buf.len()) };
+    let rc = unsafe { frankenlibc_abi::stdlib_abi::__xpg_strerror_r(errnum, ptr, len) };
     record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
     let output = if null {
         rc.to_string()
@@ -33633,12 +33868,14 @@ fn execute_perror_case(
         let before = read_abi_errno();
         // SAFETY: the prefix lives across the call and is never mutated.
         unsafe { frankenlibc_abi::stdio_abi::perror(ptr) };
+        let after = read_abi_errno();
         record_error(ErrorObservation {
             provider: ErrorProvider::FrankenlibcAbi,
             channel: ErrorChannel::Input,
+            thread_id: Some(observation_tid()),
             return_value: None,
             errno_before: Some(before),
-            errno_after: Some(read_abi_errno()),
+            errno_after: Some(after),
         });
     })?;
     let body = captured
@@ -33676,6 +33913,38 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         false
+    }
+
+    #[test]
+    fn stderr_capture_does_not_truncate_or_keep_the_previous_writer() {
+        let body = "a".repeat(513);
+        let captured = capture_short_stderr(|| {
+            // SAFETY: the live buffer covers the exact byte count passed to write.
+            let n = unsafe { libc::write(2, body.as_ptr().cast(), body.len()) };
+            assert_eq!(n, body.len() as isize);
+        })
+        .unwrap();
+        assert_eq!(captured, body);
+        assert_eq!(capture_short_stderr(|| {}).unwrap(), "");
+    }
+
+    #[test]
+    fn math_poles_and_range_errors_keep_errno_and_signed_infinity() {
+        assert!(!math_outputs_agree(f64::INFINITY, f64::NEG_INFINITY));
+        for (function, inputs, output) in [
+            ("log", serde_json::json!({"x": 0.0}), "-inf"),
+            ("log10", serde_json::json!({"x": -0.0}), "-inf"),
+            ("pow", serde_json::json!({"x": 0.0, "y": -1.0}), "inf"),
+            ("pow", serde_json::json!({"x": 2.0, "y": 1024.0}), "inf"),
+            ("pow", serde_json::json!({"x": 2.0, "y": -1080.0}), "0.0"),
+        ] {
+            let result = execute_observed_fixture_case(function, &inputs, "strict").unwrap();
+            assert_eq!(result.run.impl_output, output, "{function} {inputs}");
+            assert_eq!(result.run.observed_host_parity(), Some(true));
+            let observation = result.observation.unwrap();
+            assert_eq!(observation.channel, ErrorChannel::Errno);
+            assert_eq!(observation.errno_after, Some(libc::ERANGE));
+        }
     }
 
     #[test]
@@ -33722,12 +33991,15 @@ mod tests {
         assert_eq!(preserved.observation.unwrap().errno_after, Some(42));
         assert_eq!(observed.errno_after, Some(libc::EBADF));
 
-        let _scope = CaptureScope(ERROR_CAPTURE.replace(Capture::Pending));
+        let _scope = CaptureScope::enter();
         // SAFETY: this test changes its own thread's ABI slot.
         unsafe { frankenlibc_abi::errno_abi::set_abi_errno(libc::EINVAL) };
         observe_abi_return(-1, true, Some(0));
         reset_abi_errno();
         let nested = call("isatty", serde_json::json!({"fd": -1}));
+        assert_eq!(read_abi_errno(), 0);
+        assert!(execute_observed_fixture_case("isatty", &serde_json::json!({}), "strict").is_err());
+        assert_eq!(read_abi_errno(), 0);
         assert_eq!(nested.observation, Some(observed));
         let Capture::Recorded(outer) = ERROR_CAPTURE.get() else {
             panic!("nested call lost the outer observation");
@@ -34807,15 +35079,28 @@ mod tests {
                 vec![case.mode.as_str()]
             };
             for mode in modes {
-                let result = execute_fixture_case(&case.function, &case.inputs, mode)
+                let result = execute_observed_fixture_case(&case.function, &case.inputs, mode)
                     .unwrap_or_else(|err| {
                         panic!(
                             "fixture case {} ({mode}) failed to execute: {err}",
                             case.name
                         )
                     });
+                if matches!(
+                    case.function.as_str(),
+                    "__frankenlibc_startup_phase0" | "__frankenlibc_startup_snapshot"
+                ) {
+                    let obs = result.observation.unwrap();
+                    let expected = match case.expected_output.as_str() {
+                        "PHASE0_COMPLETE" => 73,
+                        "DENY_INVALID_STARTUP_CONTEXT" => -1,
+                        _ => 0,
+                    };
+                    assert_eq!(obs.return_value, Some(expected), "{}", case.name);
+                    assert_eq!(obs.thread_id, Some(observation_tid()));
+                }
                 assert_eq!(
-                    result.impl_output, case.expected_output,
+                    result.run.impl_output, case.expected_output,
                     "fixture expected_output mismatch for {} ({mode})",
                     case.name
                 );
@@ -36448,6 +36733,40 @@ mod tests {
     }
 
     #[test]
+    fn internal_mutex_aliases_capture_caller_and_worker_errors() {
+        for symbol in [
+            "__pthread_mutex_init",
+            "__pthread_mutex_destroy",
+            "__pthread_mutex_lock",
+            "__pthread_mutex_trylock",
+            "__pthread_mutex_unlock",
+        ] {
+            let input = serde_json::json!({"mutex": "NULL"});
+            let result = execute_observed_fixture_case(symbol, &input, "hardened").unwrap();
+            let obs = result.observation.unwrap();
+            assert_eq!(obs.channel, ErrorChannel::DirectReturn);
+            assert_eq!(obs.return_value, Some(i64::from(libc::EINVAL)), "{symbol}");
+            assert_eq!(obs.thread_id, Some(observation_tid()));
+        }
+        let run = |threads: u64, iterations: u64| {
+            execute_observed_fixture_case(
+                "__pthread_mutex_lock",
+                &serde_json::json!({"threads": threads, "iterations": iterations}),
+                "strict",
+            )
+        };
+        assert!(run(1, 0).is_err());
+        assert!(run(0, 1).is_err());
+        assert!(run(2, u64::MAX).is_err());
+        for n in [1, 2] {
+            let result = run(n, 3).unwrap();
+            let obs = result.observation.unwrap();
+            assert_eq!(obs.return_value, Some(0));
+            assert_eq!(obs.thread_id.unwrap() == observation_tid(), n == 1);
+        }
+    }
+
+    #[test]
     fn pthread_mutex_fixture_cases_match_execute_fixture_case() {
         #[derive(Deserialize)]
         struct FixtureCaseLite {
@@ -36475,21 +36794,29 @@ mod tests {
             };
 
             for mode in modes {
-                let result = execute_fixture_case(&case.function, &case.inputs, mode)
+                let result = execute_observed_fixture_case(&case.function, &case.inputs, mode)
                     .unwrap_or_else(|err| {
                         panic!(
                             "fixture case {} ({mode}) failed to execute: {err}",
                             case.name
                         )
                     });
+                let obs = result.observation.unwrap();
+                assert_eq!(obs.channel, ErrorChannel::DirectReturn);
+                assert_eq!(obs.provider, ErrorProvider::FrankenlibcAbi);
+                let worker = case.inputs["threads"].as_u64().unwrap_or(1) > 1;
+                assert_eq!(obs.thread_id.unwrap() != observation_tid(), worker);
+                let busy = case.inputs["mutex"] == "initialized_locked";
+                let expected = if busy { libc::EBUSY } else { 0 };
+                assert_eq!(obs.return_value, Some(i64::from(expected)));
                 assert_eq!(
-                    result.impl_output, case.expected_output,
+                    result.run.impl_output, case.expected_output,
                     "fixture expected_output mismatch for {} ({mode})",
                     case.name
                 );
                 if *mode == "strict" {
                     assert!(
-                        result.host_parity,
+                        result.run.host_parity,
                         "strict host parity mismatch for {}",
                         case.name
                     );

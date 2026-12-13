@@ -18,7 +18,7 @@ TRACE_ID="bd-2tq.5-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 
 # The Rust fixture executor maps long double to f64. Only a C consumer of
 # the shipped x86-64 library exercises these x87 exports. Pin the glibc
-# compatibility versions: public acosh/atanh are different reference calls.
+# compatibility versions: public math functions are different reference calls.
 if [[ ${1:-} == --probe-finite ]]; then
     [[ $# == 2 ]] || { echo "usage: $0 --probe-finite PRELOAD_SO" >&2; exit 2; }
     candidate=$(realpath "$2")
@@ -30,38 +30,64 @@ if [[ ${1:-} == --probe-finite ]]; then
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fenv.h>
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <sys/stat.h>
 
 _Static_assert(LDBL_MANT_DIG == 64, "x87 long double required");
+_Static_assert(FE_INVALID == 1 && FE_DIVBYZERO == 4, "x86 exception layout required");
+
+/* libc interposition can also redirect the fenv functions. Read both x86
+   status registers directly and keep precision, rounding and masks intact. */
+static void clear_flags(void) {
+    unsigned mxcsr;
+    __asm__ volatile ("fnclex\n\tstmxcsr %0" : "=m"(mxcsr) : : "memory");
+    mxcsr &= ~0x3fu;
+    __asm__ volatile ("ldmxcsr %0" : : "m"(mxcsr) : "memory");
+}
+
+static int read_flags(void) {
+    unsigned short x87;
+    unsigned mxcsr;
+    __asm__ volatile ("fnstsw %0\n\tstmxcsr %1" : "=m"(x87), "=m"(mxcsr) : : "memory");
+    return (x87 | mxcsr) & (FE_INVALID | FE_DIVBYZERO);
+}
+
+static int supplied_by(void *fn, const struct stat *wanted) {
+    Dl_info info;
+    struct stat got;
+    return fn && dladdr(fn, &info) && info.dli_fname && !stat(info.dli_fname, &got)
+           && got.st_dev == wanted->st_dev && got.st_ino == wanted->st_ino;
+}
 
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) return 2;
-    int host = argc == 3;
+    int host = argc == 2;
     void *lib = host ? dlopen(argv[1], RTLD_NOW | RTLD_LOCAL) : RTLD_DEFAULT;
     struct stat wanted;
-    if ((host && !lib) || stat(argv[1], &wanted)) return 3;
+    if ((host && !lib) || stat(argv[argc - 1], &wanted)) return 3;
     const char *names[] = {"__acosh_finite", "__atanh_finite",
-                           "__acoshl_finite", "__atanhl_finite"};
+                           "__acos_finite", "__asin_finite",
+                           "__acoshl_finite", "__atanhl_finite",
+                           "__acosl_finite", "__asinl_finite"};
     const double values[] = {-2, -1, 0, 0.5, 1, 2};
     for (size_t i = 0; i < sizeof(names)/sizeof(*names); ++i) {
         void *fn = host ? dlvsym(lib, names[i], "GLIBC_2.15") : dlsym(lib, names[i]);
-        Dl_info info;
-        struct stat got;
-        if (!fn || !dladdr(fn, &info) || !info.dli_fname || stat(info.dli_fname, &got)
-            || got.st_dev != wanted.st_dev || got.st_ino != wanted.st_ino) return 4;
+        if (!supplied_by(fn, &wanted)) return 4;
         for (size_t j = 0; j < sizeof(values)/sizeof(*values); ++j) {
             double x = values[j];
             for (int initial = 0; initial <= 123; initial += 123) {
+                clear_flags();
                 errno = initial;
-                long double value = i < 2 ? ((double (*)(double))fn)(x)
+                long double value = i < 4 ? ((double (*)(double))fn)(x)
                                           : ((long double (*)(long double))fn)(x);
                 int observed = errno;
+                int raised = read_flags();
                 const char *kind = isnan(value) ? "nan" : isinf(value)
                                    ? (signbit(value) ? "-inf" : "+inf") : "finite";
-                printf("%s %a %d %d %s\n", names[i], x, initial, observed, kind);
+                printf("%s %a %d %d %s %d\n", names[i], x, initial, observed, kind, raised);
             }
         }
     }
@@ -71,16 +97,16 @@ C
     cc -std=c11 -O2 -Wall -Wextra -Werror "$run/probe.c" -ldl -o "$run/probe"
     host=$(realpath "$(cc -print-file-name=libm.so.6)")
     sha256sum "$host" "$candidate" "$run/probe.c" "$run/probe" > "$run/inputs.sha256"
-    env -u LD_PRELOAD -u FRANKENLIBC_MODE "$run/probe" "$host" host > "$run/host"
-    [[ $(wc -l < "$run/host") == 48 ]] || exit 1
+    env -u LD_PRELOAD -u FRANKENLIBC_MODE "$run/probe" "$host" > "$run/host"
+    [[ $(wc -l < "$run/host") == 96 ]] || exit 1
     failed=0
     for mode in strict hardened; do
         env LD_PRELOAD="$candidate" FRANKENLIBC_MODE="$mode" \
-            "$run/probe" "$candidate" > "$run/$mode"
+            "$run/probe" "$host" "$candidate" > "$run/$mode"
         diff -u "$run/host" "$run/$mode" || failed=1
     done
     if (( failed )); then exit 1; fi
-    echo "PASS 48 finite alias result classes and errno values per mode"
+    echo "PASS 96 finite alias result classes, errno values and domain/pole flags per mode"
     exit 0
 fi
 
@@ -174,6 +200,7 @@ with (run / "evidence.jsonl").open("x") as log:
         obs = check["observation"]
         checks = {
             "provider": obs["provider"] == "frankenlibc_abi" and obs["channel"] == "errno",
+            "thread": obs["thread_id"] > 0,
             "output": raw == control == b"0 9\n" and obs["return_value"] == 0 and row["actual_output"] == "0",
             "errno": obs["errno_before"] == -1 and obs["errno_after"] == check["expected"] == 9,
             "matrix": row["passed"] and check["verdict"] == "matched",

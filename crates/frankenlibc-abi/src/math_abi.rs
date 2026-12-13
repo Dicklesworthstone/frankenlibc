@@ -3330,11 +3330,17 @@ pub(crate) mod x87_math_entry {
         pow10l h_pow10 = |x| exp10f128(x);
         gammal h_gamma = |x| lgammaf128(x);
         significandl h_significand = |x| significand(x);
-        __acosl_finite h_acos_finite = |x| acosf128(x);
-        // The GLIBC_2.15 x87 finite entries preserve errno on domain errors
-        // and poles. Use the same kernels without the public f128 errno policy.
+        // GLIBC_2.15 x87 finite entries raise the usual floating-point
+        // exceptions but leave errno alone, including at the atanh poles.
+        __acosl_finite h_acos_finite = |x| {
+            super::report_inverse_trig_f128_errors(x, false);
+            super::acos_f128(x)
+        };
         __acoshl_finite h_acosh_finite = |x| super::acoshl_f128(x);
-        __asinl_finite h_asin_finite = |x| asinf128(x);
+        __asinl_finite h_asin_finite = |x| {
+            super::report_inverse_trig_f128_errors(x, false);
+            super::asin_f128(x)
+        };
         __atanhl_finite h_atanh_finite = |x| super::atanhl_f128(x);
         __coshl_finite h_cosh_finite = |x| coshf128(x);
         __expl_finite h_exp_finite = |x| expf128(x);
@@ -11523,7 +11529,7 @@ pub unsafe extern "C" fn acosf64x(x: f64) -> f64 {
 }
 
 #[inline]
-fn report_inverse_trig_f128_errors(x: f128) {
+fn report_inverse_trig_f128_errors(x: f128, report_errno: bool) {
     // Classify bits so quiet NaNs leave errno and exception flags alone.
     // Binary128 software arithmetic quiets signaling NaNs without raising the
     // hardware flag, so use the existing observable invalid operation here.
@@ -11531,7 +11537,7 @@ fn report_inverse_trig_f128_errors(x: f128) {
     let infinity = 0x7fff_u128 << 112;
     let domain_error = magnitude > (0x3fff_u128 << 112) && magnitude <= infinity;
     let signaling_nan = magnitude > infinity && magnitude & (1_u128 << 111) == 0;
-    if domain_error {
+    if domain_error && report_errno {
         set_domain_errno();
     }
     if domain_error || signaling_nan {
@@ -11541,7 +11547,7 @@ fn report_inverse_trig_f128_errors(x: f128) {
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn acosf128(x: f128) -> f128 {
-    report_inverse_trig_f128_errors(x);
+    report_inverse_trig_f128_errors(x, true);
     acos_f128(x)
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -11592,7 +11598,7 @@ pub unsafe extern "C" fn asinf64x(x: f64) -> f64 {
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn asinf128(x: f128) -> f128 {
-    report_inverse_trig_f128_errors(x);
+    report_inverse_trig_f128_errors(x, true);
     asin_f128(x)
 }
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -15259,11 +15265,14 @@ fn atanhl_f128(x: f128) -> f128 {
     let absx = f128::from_bits(xb & !(1u128 << 127));
     if ix >= 0x3fff_0000 {
         if absx == 1.0 {
+            // Software f128 division need not set the hardware exception flag.
+            raise_divbyzero_fp();
             return x / 0.0; // atanh(±1) = ±inf
         }
         if x.is_nan() {
             return (x - x) / (x - x);
         }
+        raise_invalid_fp();
         return f128::from_bits((0xffff_u128 << 112) | (1u128 << 111)); // |x|>1 NaN
     }
     if ix < 0x3fc6_0000 {
@@ -15292,6 +15301,7 @@ fn acoshl_f128(x: f128) -> f128 {
         if x.is_nan() {
             (x - x) / (x - x)
         } else {
+            raise_invalid_fp();
             f128::from_bits((0xffff_u128 << 112) | (1u128 << 111))
         }
     } else if hx >= 0x4035_0000_0000_0000 {

@@ -40150,7 +40150,7 @@
           "Strict and hardened round trips accept 22. Expecting errno 33 fails both runner paths even with output 22.",
           "The output-only and combined mutations identify output first and preserve the independent errno verdict.",
           "The diagnostic children capture errno before exit and reject formats that require variadic arguments.",
-          "The x86-64 double and x87 finite hyperbolic aliases match the GLIBC_2.15 reference on result class and errno for 48 cases per mode.",
+          "The x86-64 double and x87 finite inverse trig and hyperbolic aliases match the GLIBC_2.15 reference on result class, errno, FE_INVALID and FE_DIVBYZERO for 96 cases per mode.",
           "The host and both preload providers return zero with EBADF for isatty(-1). The adapter and report must agree."
         ],
         "artifact_paths": [

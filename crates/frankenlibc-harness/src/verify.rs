@@ -77,7 +77,17 @@ impl ErrnoCheck {
                 | "pthread_timedjoin_np"
                 | "pthread_clockjoin_np"
                 | "pthread_getattr_np"
+                | "pthread_create"
+                | "pthread_mutex_init"
+                | "pthread_mutex_destroy"
+                | "pthread_mutex_lock"
                 | "pthread_mutex_trylock"
+                | "pthread_mutex_unlock"
+                | "__pthread_mutex_init"
+                | "__pthread_mutex_destroy"
+                | "__pthread_mutex_lock"
+                | "__pthread_mutex_trylock"
+                | "__pthread_mutex_unlock"
                 | "pthread_join"
                 | "pthread_detach"
                 | "pthread_key_create"
@@ -108,6 +118,8 @@ impl ErrnoCheck {
             ErrorContract::Unspecified
         };
         let verdict = match (contract, observation) {
+            (ErrorContract::Unspecified, _) => ErrorVerdict::Unspecified,
+            (_, Some(obs)) if obs.thread_id.is_none_or(|tid| tid <= 0) => ErrorVerdict::Unavailable,
             (ErrorContract::Input, Some(obs))
                 if obs.provider == ErrorProvider::FrankenlibcAbi
                     && obs.channel == ErrorChannel::Input
@@ -152,10 +164,13 @@ impl ErrnoCheck {
                     "isatty" if obs.errno_before != Some(-1) || obs.return_value != Some(0) => {
                         ErrorVerdict::Unavailable
                     }
+                    "__errno_location" | "isatty" => compare_error(obs.errno_after, expected),
+                    _ if obs.errno_before != Some(0) || obs.return_value.is_none() => {
+                        ErrorVerdict::Unavailable
+                    }
                     _ => compare_error(obs.errno_after, expected),
                 }
             }
-            (ErrorContract::Unspecified, _) => ErrorVerdict::Unspecified,
             _ => ErrorVerdict::Unavailable,
         };
         Self {
@@ -527,6 +542,7 @@ mod tests {
         };
         let mut obs = ErrorObservation {
             channel: ErrorChannel::Errno,
+            thread_id: None,
             provider: ErrorProvider::FrankenlibcAbi,
             return_value: Some(0),
             errno_before: Some(0),
@@ -534,6 +550,10 @@ mod tests {
         };
         let check = |case: &FixtureCase, obs| ErrnoCheck::evaluate(case, obs).verdict;
         assert_eq!(check(&case, None), ErrorVerdict::Unavailable);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);
+        obs.thread_id = Some(0);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);
+        obs.thread_id = Some(17);
         assert_eq!(check(&case, Some(obs)), ErrorVerdict::Mismatch);
         obs.errno_before = Some(5);
         assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);

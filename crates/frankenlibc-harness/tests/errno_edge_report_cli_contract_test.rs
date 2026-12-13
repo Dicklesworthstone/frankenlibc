@@ -153,6 +153,7 @@ fn diagnostics_measure_input_and_exit_in_disposable_children() -> TestResult {
             let obs = &check["observation"];
             assert_eq!(check["verdict"], "matched", "{row}");
             assert_eq!(obs["channel"], "input");
+            assert!(obs["thread_id"].as_i64().is_some_and(|tid| tid > 0));
             assert_eq!(obs["errno_before"], check["expected"]);
             let exits = matches!(row["symbol"].as_str(), Some("err" | "verr"));
             assert_eq!(obs["errno_after"].is_null(), exits);
@@ -268,6 +269,7 @@ fn return_and_errno_mutations_reach_both_runners_and_edge_report() -> TestResult
                     let obs = &row["errno_check"]["observation"];
                     assert_eq!(row["first_failing_field"].as_str(), first);
                     assert_eq!(obs["provider"], "frankenlibc_abi");
+                    assert!(obs["thread_id"].as_i64().is_some_and(|tid| tid > 0));
                     assert_eq!(obs["errno_after"], 22);
                     assert_eq!(
                         row["errno_check"]["verdict"],

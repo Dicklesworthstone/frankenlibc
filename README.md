@@ -4043,7 +4043,7 @@ Selected project health snapshot:
 | Classified ABI surface | 4,744 symbols; 4,480 native/direct-syscall rows (94.4%), 264 host-backed wrapper rows (5.6%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
 | Tracked Rust files in `crates/` | 2,954 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 302,766 lines |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 302,781 lines |
 | `crates/frankenlibc-membrane/src/` | 114 Rust files, 94,499 lines |
 | `crates/frankenlibc-core/src/` | 209 Rust files, 1,193,871 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
