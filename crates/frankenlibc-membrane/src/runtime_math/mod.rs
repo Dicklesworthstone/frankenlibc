@@ -360,6 +360,7 @@ use self::dispersion_index::{DispersionIndexMonitor, DispersionState};
 use self::dobrushin_contraction::{DobrushinContractionMonitor, DobrushinState};
 use self::doob_decomposition::{DoobDecompositionMonitor, DoobState};
 use self::entropy_rate::{EntropyRateMonitor, EntropyRateState};
+use self::eprocess::ExactFirstCrossingFamilyBank;
 use self::eprocess::{AnytimeEProcessMonitor, SequentialState};
 use self::equivariant::{EquivariantState, EquivariantTransportController};
 use self::evidence::DecisionCardV1;
@@ -1226,7 +1227,8 @@ pub struct RuntimeMathKernel {
     spectral: Mutex<SpectralMonitor>,
     rough_path: Mutex<RoughPathMonitor>,
     persistence: Mutex<PersistenceDetector>,
-    anytime: Mutex<AnytimeEProcessMonitor>,
+    anytime: AnytimeEProcessMonitor,
+    exact_first_crossing: ExactFirstCrossingFamilyBank,
     cvar: Mutex<DroCvarController>,
     bridge: Mutex<SchrodingerBridgeController>,
     large_dev: Mutex<LargeDeviationsMonitor>,
@@ -1658,7 +1660,8 @@ impl RuntimeMathKernel {
             spectral: Mutex::new(SpectralMonitor::new()),
             rough_path: Mutex::new(RoughPathMonitor::new()),
             persistence: Mutex::new(PersistenceDetector::new()),
-            anytime: Mutex::new(AnytimeEProcessMonitor::new()),
+            anytime: AnytimeEProcessMonitor::new(),
+            exact_first_crossing: ExactFirstCrossingFamilyBank::new_default(),
             cvar: Mutex::new(DroCvarController::new()),
             bridge: Mutex::new(SchrodingerBridgeController::new()),
             large_dev: Mutex::new(LargeDeviationsMonitor::new()),
@@ -3806,22 +3809,21 @@ impl RuntimeMathKernel {
             }
         }
 
-        // Feed anytime-valid sequential detector and cache state for hot path.
+        // Feed lock-free anytime-valid sequential telemetry AND the separate exact
+        // integer-capital first-crossing lane (zero mutexes, zero heap allocations).
         if ProbePlan::includes_mask(probe_mask, Probe::Anytime) {
-            let state_code = {
-                let mon = self.anytime.lock();
-                mon.observe(family, adverse);
-                let state = mon.state(family);
-                anytime_anomaly = Some(matches!(
-                    state,
-                    SequentialState::Warning | SequentialState::Alarm
-                ));
-                match state {
-                    SequentialState::Calibrating => 0u8,
-                    SequentialState::Normal => 1u8,
-                    SequentialState::Warning => 2u8,
-                    SequentialState::Alarm => 3u8,
-                }
+            self.anytime.observe(family, adverse);
+            let _ = self.exact_first_crossing.observe(family, adverse);
+            let state = self.anytime.state(family);
+            anytime_anomaly = Some(matches!(
+                state,
+                SequentialState::Warning | SequentialState::Alarm
+            ));
+            let state_code = match state {
+                SequentialState::Calibrating => 0u8,
+                SequentialState::Normal => 1u8,
+                SequentialState::Warning => 2u8,
+                SequentialState::Alarm => 3u8,
             };
             self.cached_anytime_state[usize::from(family as u8)]
                 .store(state_code, Ordering::Relaxed);
@@ -5895,6 +5897,38 @@ impl RuntimeMathKernel {
         self.cohomology.set_section_hash(shard, hash);
     }
 
+    /// Lock-free reference to the bounded operational e-process telemetry monitor.
+    #[must_use]
+    pub fn anytime_monitor(&self) -> &AnytimeEProcessMonitor {
+        &self.anytime
+    }
+
+    /// Lock-free reference to the formally verified exact integer-capital first-crossing bank.
+    #[must_use]
+    pub fn exact_first_crossing_bank(&self) -> &ExactFirstCrossingFamilyBank {
+        &self.exact_first_crossing
+    }
+
+    /// Current cached probe bitmask selected by `OptimalDesignController`.
+    #[must_use]
+    pub fn cached_probe_mask(&self) -> u32 {
+        self.cached_probe_mask.load(Ordering::Relaxed) as u32
+    }
+
+    /// Uniform cascade subsampling stride (`1`-in-`CASCADE_STRIDE`) for optional observers.
+    #[must_use]
+    pub const fn cascade_stride() -> u32 {
+        CASCADE_STRIDE
+    }
+
+    /// Read-only snapshot of the alpha-investing controller summary.
+    #[must_use]
+    pub fn alpha_investing_summary(
+        &self,
+    ) -> crate::runtime_math::alpha_investing::AlphaInvestingSummary {
+        self.alpha_investing.lock().summary()
+    }
+
     /// Point-in-time pressure sensor snapshot used by overload controllers.
     #[must_use]
     pub fn pressure_snapshot(&self) -> crate::pressure_sensor::PressureSnapshot {
@@ -5913,10 +5947,8 @@ impl RuntimeMathKernel {
         let pd_summary = pd.last_summary();
         let pd_anomaly_count = pd.anomaly_count();
         drop(pd);
-        let anytime = self.anytime.lock();
-        let anytime_max_e_value = anytime.max_e_value();
-        let anytime_alarmed_families = anytime.alarmed_family_count();
-        drop(anytime);
+        let anytime_max_e_value = self.anytime.max_e_value();
+        let anytime_alarmed_families = self.anytime.alarmed_family_count();
         let cvar = self.cvar.lock();
         let cvar_max_robust_ns = cvar.max_family_robust_cvar_ns();
         let cvar_alarmed_families = cvar.alarmed_family_count(mode);

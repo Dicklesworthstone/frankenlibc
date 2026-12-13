@@ -48,12 +48,19 @@
       }
     ],
     "mathematical_properties": {
-      "anytime_validity": "E-process is a non-negative supermartingale under H0; valid at any stopping time.",
-      "type_i_control": "P(e-value >= 1/alpha at any stopping time | H0) <= alpha.",
-      "likelihood_ratio": "log(e) += log(q1/p0) on adverse, log((1-q1)/(1-p0)) on clean.",
+      "anytime_validity": "Bounded operational telemetry lane: reflects at log_e_floor=-20.0 (99 clean steps under p0=0.02, q1=0.20), where conditional mean ratio is ~1.18 > 1.0, so this reflected-floor lane is NOT formally supermartingale-certified; formal first-crossing control is provided separately by exact_first_crossing_policy.",
+      "type_i_control": "Formal P(first_crossing | H0) <= alpha_i holds ONLY on the separate absorbing-zero ExactFirstCrossingStream lane (see exact_first_crossing_policy), not on the reflected-floor telemetry lane.",
+      "likelihood_ratio": "log(e) += log(q1/p0) on adverse, log((1-q1)/(1-p0)) on clean (clamped to [log_e_floor, log_e_cap]).",
       "fixed_point_scale": 1000000,
       "log_e_floor": -20.0,
-      "log_e_cap": 50.0
+      "log_e_cap": 50.0,
+      "lane_classification": "bounded_operational_telemetry",
+      "formal_supermartingale_certified": false,
+      "reflected_floor_counterexample": {
+        "clean_steps_to_floor": 99,
+        "conditional_mean_ratio_at_floor": 1.18,
+        "violates_local_supermartingale": true
+      }
     },
     "api_families_monitored": 20,
     "api_family_list": [
@@ -78,6 +85,24 @@
       "VirtualMemory",
       "Poll"
     ]
+  },
+  "exact_first_crossing_policy": {
+    "description": "Separate lock-free exact integer-capital first-crossing supermartingale lane (bd-reality-202609-lx578q.80). Controls family-wise first-crossing probability via pre-specified union-bound budgets without unbudgeted resets and without claiming mFDR.",
+    "implementation": "crates/frankenlibc-membrane/src/runtime_math/eprocess.rs",
+    "null_assumption": "P(adverse_t | F_{t-1}) <= 1/50 (0.02) under declared sampling regime",
+    "initial_capital": 1000,
+    "state_cap": 1000000,
+    "states_exhaustively_verified": 1000001,
+    "transition_clean": "floor(40 * K / 49) with K=0 absorbing",
+    "transition_adverse": "min(cap, 10 * K) with K=0 absorbing",
+    "exact_inequality": "49 * floor(40 * K / 49) + min(cap, 10 * K) <= 50 * K for all K in 0..=1_000_000",
+    "global_alpha_budget": { "numerator": 1, "denominator": 20 },
+    "per_family_alpha_budget": { "numerator": 1, "denominator": 400 },
+    "per_family_threshold": 400000,
+    "threshold_reachable": true,
+    "unbudgeted_reset_revokes_certification": true,
+    "settles_mfdr": false,
+    "po_04_status": "deferred_outstanding"
   },
   "alpha_investing_policy": {
     "description": "Alpha-Investing FDR controller (Foster & Stine 2008). Controls compound false discovery rate across the monitor ensemble by maintaining a wealth budget that governs alarm acceptance aggressiveness.",
@@ -130,15 +155,25 @@
       { "state": "Depleted", "description": "Wealth <= 10 milli; all alarms suppressed." }
     ],
     "fdr_guarantee": {
-      "description": "Under the null, expected number of false discoveries <= W(0)/reward = 50.",
+      "description": "Design wealth-to-reward ratio W(0)/reward = 50 (historical accounting ratio). Runtime mFDR = E[V]/E[R+1] requires explicit E > 1/alpha(t) testing and verified ground-truth adverse outcomes (reward-only-on-true-discovery); legacy severity-only acceptance_rate (rejections/tests) cannot certify mFDR.",
       "formula": "E[false_discoveries] <= initial_wealth_milli / reward_milli",
       "bound": 50,
-      "note": "mFDR (modified false discovery rate) controlled anytime."
+      "note": "Severity-only cadence lane is operational telemetry with strict ABC-3/ABC-4 enforcement; mFDR certification requires evidence-checked test_alarm_with_evidence + observed adverse outcomes. PO-04 remains deferred/outstanding.",
+      "po_04_status": "deferred_outstanding",
+      "legacy_defects_witnessed_and_fixed": {
+        "abc3_74_onset_legacy_wealth": 19,
+        "abc3_74_onset_legacy_spend": 1,
+        "abc4_83_onset_legacy_wealth": 10,
+        "abc4_83_onset_legacy_bounced_wealth": 19,
+        "revised_internal_unit": "micro (1000 micro = 1 milli)",
+        "revised_abc3_strict": true,
+        "revised_abc4_strict_suppress_at_or_below_10_milli": true
+      }
     },
     "alarm_acceptance_logic": {
-      "strong_evidence": "severity >= 3 AND evidence > 1/alpha(t) → accept, deduct spend, add reward.",
-      "weak_evidence": "severity < 3 → reject, deduct spend only.",
-      "depleted": "All alarms suppressed regardless of evidence."
+      "strong_evidence": "severity >= 3 AND evidence > 1/alpha(t) on evidence-checked lane (reward only on confirmed observed_adverse == Some(true)); severity-only cadence lane is uncertified advisory telemetry.",
+      "weak_evidence": "severity < 3 OR evidence <= 1/alpha(t) → reject, deduct exact spend <= 5% of current wealth only.",
+      "depleted": "All alarms strictly suppressed when wealth <= 10 milli (ABC-4)."
     },
     "base_controllers_tracked": 25
   },
@@ -161,25 +196,25 @@
         "id": "ABC-3",
         "name": "Spend fraction bound",
         "invariant": "alpha(t) <= W(t-1) * spend_fraction.",
-        "enforcement": "Computed per-step; cannot exceed fraction of current wealth."
+        "enforcement": "Exact integer micro-milli floor(wealth_micro * 50 / 1000); strictly <= 5% even below 20 milli (fixes legacy MIN_SPEND_MILLI=1 overspend)."
       },
       {
         "id": "ABC-4",
         "name": "Conservative on exhaustion",
         "invariant": "When W(t) <= depleted_threshold, suppress all alarms.",
-        "enforcement": "State machine transitions to Depleted; no false alarms possible."
+        "enforcement": "Enforced directly inside test_alarm and test_alarm_with_evidence at wealth_micro <= 10_000 (10 milli); zero acceptances once depleted."
       },
       {
         "id": "ABC-5",
         "name": "Anytime validity",
-        "invariant": "FDR guarantee holds at any stopping time, not just predetermined sample sizes.",
-        "enforcement": "E-process supermartingale property + alpha-investing sequential control."
+        "invariant": "First-crossing Type-I guarantee holds at any stopping time ONLY on the absorbing-zero ExactFirstCrossingStream lane under P(adverse_t|F_{t-1})<=1/50 and fixed union-bound budgets; reflected-floor telemetry is uncertified.",
+        "enforcement": "Exhaustively verified integer transition 49*floor(40K/49) + min(cap,10K) <= 50K over 0..=1_000_000; unbudgeted resets revoke certification."
       },
       {
         "id": "ABC-6",
         "name": "Lock-free hot path",
-        "invariant": "No locks in observe() path; all updates via atomic operations.",
-        "enforcement": "AtomicU64/AtomicI64 with Relaxed ordering; CAS loops for conflict resolution."
+        "invariant": "No locks in Probe::Anytime / eprocess observe() or exact first-crossing path; all updates via atomic operations.",
+        "enforcement": "RuntimeMathKernel holds AnytimeEProcessMonitor and ExactFirstCrossingFamilyBank directly without Mutex wrappers; CAS loops on AtomicI64/AtomicU64."
       }
     ]
   },

@@ -228,10 +228,10 @@
     ]
   },
   "dashboard": {
-    "total_critique_beads": 281,
-    "total_entries": 281,
+    "total_critique_beads": 283,
+    "total_entries": 283,
     "by_coverage_status": {
-      "complete": 207,
+      "complete": 209,
       "partial": 13,
       "missing": 61
     },
@@ -243,8 +243,8 @@
         "missing": 16
       },
       "P1": {
-        "total": 156,
-        "complete": 133,
+        "total": 158,
+        "complete": 135,
         "partial": 6,
         "missing": 17
       },
@@ -263,20 +263,20 @@
     },
     "by_obligation_type": {
       "unit_tests": {
-        "required": 280,
-        "complete": 216,
+        "required": 282,
+        "complete": 218,
         "partial": 3,
         "missing": 61
       },
       "e2e_scripts": {
-        "required": 141,
-        "complete": 105,
+        "required": 143,
+        "complete": 107,
         "partial": 4,
         "missing": 32
       },
       "structured_logs": {
-        "required": 165,
-        "complete": 100,
+        "required": 167,
+        "complete": 102,
         "partial": 4,
         "missing": 61
       },
@@ -293,8 +293,8 @@
         "missing": 24
       },
       "golden_artifacts": {
-        "required": 143,
-        "complete": 79,
+        "required": 145,
+        "complete": 81,
         "partial": 2,
         "missing": 62
       }
@@ -331,8 +331,8 @@
         "missing": 8
       },
       "math": {
-        "total": 25,
-        "complete": 18,
+        "total": 27,
+        "complete": 20,
         "partial": 1,
         "missing": 6
       },
@@ -41303,6 +41303,211 @@
           "bd-reality-202609-lx578q.46"
         ],
         "notes": "8/8 --cve-only checks PASS (all 3 relocated CVE bundles + 3 S24 tamper controls + 2 soak negative controls). Full closure strictly requires completed >=86,400s soak."
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.80",
+      "title": "[RC] Reconcile sequential monitor guarantees with the actual alarm and wealth transitions",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "reality-check-20261212",
+        "math",
+        "monitoring"
+      ],
+      "dependencies": [
+        "bd-reality-202609-lx578q"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "exact integer supermartingale, legacy witnesses, ABC-3/ABC-4, mFDR separation, lock-free wiring"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "check_anytime_valid_monitor.sh with 1,000,001-state proof and 8 negative controls"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "JSONL per-case verification log with trace_id, issue_id, artifact hashes, before/after admitted sets"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": true,
+          "scope": "anytime_valid_monitor_spec.json"
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test -p frankenlibc-membrane --lib -- eprocess alpha_investing --nocapture; cargo test -p frankenlibc-harness --test anytime_valid_monitor_test -- --nocapture"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "scripts/check_anytime_valid_monitor.sh"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "target/conformance/anytime_valid_monitor_verification.log.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "complete",
+          "artifacts": "tests/conformance/anytime_valid_monitor_spec.json"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 4,
+        "complete": 4,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.80",
+        "stream": "math",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test -p frankenlibc-membrane --lib -- eprocess alpha_investing --nocapture",
+          "cargo test -p frankenlibc-harness --test anytime_valid_monitor_test -- --nocapture"
+        ],
+        "e2e_cmds": [
+          "scripts/check_anytime_valid_monitor.sh"
+        ],
+        "expected_assertions": [
+          "ExactFirstCrossingStream verifies 49*floor(40K/49)+min(cap,10K)<=50K for all 1,000,001 states 0..=1_000_000",
+          "Reflected-floor telemetry honestly marked formal_supermartingale_certified=false with 99-clean ~1.18>1.0 witness",
+          "AlphaInvestingController enforces micro-unit ABC-3 (<=5%) and ABC-4 (suppress at <=10 milli), E>1/alpha evidence check, reward-only-on-true-adverse, and separates acceptance_rate from mFDR",
+          "RuntimeMathKernel removes Probe::Anytime Mutex and preserves PO-04 as deferred"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-membrane/src/runtime_math/eprocess.rs",
+          "crates/frankenlibc-membrane/src/runtime_math/alpha_investing.rs",
+          "crates/frankenlibc-membrane/src/runtime_math/mod.rs",
+          "tests/conformance/anytime_valid_monitor_spec.json",
+          "scripts/check_anytime_valid_monitor.sh"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Verified 38/38 membrane unit tests, 12/12 harness integration tests, and 8/8 check_anytime_valid_monitor.sh checks (1,000,001 states, 8 negative controls, PO-04 deferred)."
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.81",
+      "title": "[RC tests] Exercise actual fixed-point monitor transitions and disprove unsupported alarm guarantees",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "reality-check-20261212",
+        "math",
+        "monitoring"
+      ],
+      "dependencies": [
+        "bd-reality-202609-lx578q",
+        "bd-reality-202609-lx578q.80"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "exact integer supermartingale, legacy witnesses, ABC-3/ABC-4, mFDR separation, lock-free wiring"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "check_anytime_valid_monitor.sh with 1,000,001-state proof and 8 negative controls"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "JSONL per-case verification log with trace_id, issue_id, artifact hashes, before/after admitted sets"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": true,
+          "scope": "anytime_valid_monitor_spec.json"
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test -p frankenlibc-membrane --lib -- eprocess alpha_investing --nocapture; cargo test -p frankenlibc-harness --test anytime_valid_monitor_test -- --nocapture"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "scripts/check_anytime_valid_monitor.sh"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "target/conformance/anytime_valid_monitor_verification.log.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "complete",
+          "artifacts": "tests/conformance/anytime_valid_monitor_spec.json"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 4,
+        "complete": 4,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.81",
+        "stream": "math",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test -p frankenlibc-membrane --lib -- eprocess alpha_investing --nocapture",
+          "cargo test -p frankenlibc-harness --test anytime_valid_monitor_test -- --nocapture"
+        ],
+        "e2e_cmds": [
+          "scripts/check_anytime_valid_monitor.sh"
+        ],
+        "expected_assertions": [
+          "Finite witnesses of 99-clean reflected floor (~1.18>1.0), 74-onset W=19 ABC-3 spend=1>0.95, 83-onset W=10 ABC-4 bounce->19, and 1/100 acceptance_rate vs mFDR",
+          "Partial windows, simultaneous onsets, zero wealth, sub-20 spend exactness, enabled-vs-disabled observers, forward/reversed order, and lost-cadence divergence",
+          "All 8 negative controls rejected fail-closed and logged in target/conformance/anytime_valid_monitor_verification.log.jsonl with before/after admitted sets"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/anytime_valid_monitor_test.rs",
+          "scripts/check_anytime_valid_monitor.sh",
+          "tests/conformance/anytime_valid_monitor_spec.json",
+          "target/conformance/anytime_valid_monitor_verification.log.jsonl"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Verified 38/38 membrane unit tests, 12/12 harness integration tests, and 14 structured JSONL verification records in check_anytime_valid_monitor.sh."
       }
     }
   ],
