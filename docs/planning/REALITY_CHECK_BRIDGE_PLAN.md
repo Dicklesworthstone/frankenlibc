@@ -131,6 +131,49 @@ checks across the same 3,350 rows. It lacks 199 direct returns and 553
 errno observations, has 28 stale contracts and six host disagreements,
 and omits two current identities. The historical gate stays open.
 
+**December 13 byte ctype and fixture audit (VR.55, VR.72, VR.74, VR.84).**
+Before `c9aa9ddb2`, the classifier symbols reduced glibc's bit masks to
+truth values. A C caller saw 1 from `isalpha('A')` where the header gave
+1,024 on x86-64. Comparing only truth values hid 1,832 raw mismatches
+per mode across 22 symbols. Release `0ce54a4d3c25cf4f…` matched all
+14,392 host calls per mode on native x86-64, Nehalem and qemu64. The
+probe covered EOF and every byte, ordinary and explicit C-locale calls,
+and starting errno values 0 and 123. This checks byte ctype in the C
+locale. It does not qualify other locales or a standalone replacement.
+
+The fixture executor now calls the ABI for byte ctype and checks the raw
+return against a versioned glibc symbol before formatting a truth value.
+The 74 ctype rows join 280 C23 bit-operation rows with replayable provider
+and operand checks. Of 3,475 executions, 909 comparisons still need that
+review and 2,212 have no host comparison. The live run checked all 357
+nonzero error expectations and 483 zero-valued ones. The other 2,635
+have no enforced error assertion. The historical matrix lacks all 74 new
+observations, bringing its failures to 862 across 3,350 edges. No earlier
+failure gained coverage.
+
+The inventory gate could report success after its generator failed.
+The retained snapshot counted 892 of 2,822 symbols (31.6%). A fresh
+scan counts 1,066 of 4,480 symbols labeled Implemented or RawSyscall
+(23.8%) across 132 files and 2,880 input cases. These counts measure
+fixture presence. They do not establish execution or conformance.
+
+With two copies of `ctype_ops.json`, both verification and the matrix
+reported 148 passes for 74 distinct executions. Across 12 command
+configurations, the previous harness accepted 34 of 36 inputs with
+duplicate or overlapping identities. At `5d359d5d5` all 36 were rejected
+before publication. All 36 valid controls passed, including disjoint
+strict and hardened files. The full isolated run preserved all 3,475
+identities and all 3,350 live report edges. Verification now separates
+replayed, unverified and unavailable comparisons by family and mode.
+
+The isolated runner at `5d359d5d5` timed out on a valid 32 KiB `memcpy`
+fixture. The parent waited for exit while the child waited for pipe space.
+At `6ea54499f`, both isolated commands returned the complete result within
+the same 1,200 ms deadline. Both recorded an execution failure at 1 ms.
+The tests also cover 1 MiB on each pipe, blocked stdin and an early exit.
+The inventory gate at `932124ac8` requires a new report on every run.
+It rejected twelve invalid corpora without giving partial coverage credit.
+
 **Healing replay (VR.51).** The old gate accepted an earlier report
 when the harness was replaced with a successful no-op. Each probe now
 echoes a fresh run ID. The gate checks the default, GLIBC_2.2.5 and
