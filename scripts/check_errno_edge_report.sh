@@ -110,6 +110,74 @@ C
     exit 0
 fi
 
+# Check the GNU C-locale strerror profile independently of the fixture
+# executor. Only the candidate gets the native NULL/NULL dlinfo request.
+if [[ ${1:-} == --probe-errors ]]; then
+    [[ $# == 2 ]] || { echo "usage: $0 --probe-errors PRELOAD_SO" >&2; exit 2; }
+    candidate=$(realpath "$2")
+    [[ -r "$candidate" ]] || exit 2
+    mkdir -p "$ROOT/target/conformance"
+    run=$(mktemp -d "$ROOT/target/conformance/errno-errors.XXXXXXXX")
+    echo "Evidence in $run"
+    cat > "$run/probe.c" <<'C'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <sys/stat.h>
+
+static void *resolve(const char *name, const struct stat *wanted) {
+    void *fn = dlsym(RTLD_DEFAULT, name);
+    Dl_info info;
+    struct stat got;
+    if (!fn || !dladdr(fn, &info) || !info.dli_fname || stat(info.dli_fname, &got)
+        || got.st_dev != wanted->st_dev || got.st_ino != wanted->st_ino) return NULL;
+    return fn;
+}
+
+int main(int argc, char **argv) {
+    struct stat wanted, host;
+    if ((argc != 2 && argc != 3) || stat(argv[1], &host)
+        || stat(argv[argc - 1], &wanted)) return 2;
+    char *(*message)(int) = resolve("strerror", &wanted);
+    if (!message) return 3;
+    const int codes[] = {22, 2, 13, 17, 38, 110, 0, 9999, -1};
+    for (size_t i = 0; i < sizeof(codes) / sizeof(*codes); ++i) {
+        for (int initial = 0; initial <= 123; initial += 123) {
+            errno = initial;
+            const char *text = message(codes[i]);
+            int after = errno;
+            if (!text || after != initial) return 4;
+            printf("%d %d %d %s\n", codes[i], initial, after, text);
+        }
+    }
+    if (argc == 3) {
+        if (host.st_dev == wanted.st_dev && host.st_ino == wanted.st_ino) return 5;
+        int (*query)(void *, int, void *) = resolve("dlinfo", &wanted);
+        if (!query || !resolve("__frankenlibc_is_runtime_ready", &wanted)) return 6;
+        errno = 123;
+        int rc = query(NULL, 0, NULL);
+        int after = errno;
+        fprintf(stderr, "native dlinfo rc=%d errno=%d\n", rc, after);
+        if (rc != -1 || after != EINVAL) return 7;
+    }
+    return 0;
+}
+C
+    cc -std=c11 -O2 -Wall -Wextra -Werror "$run/probe.c" -ldl -o "$run/probe"
+    host=$(realpath "$(cc -print-file-name=libc.so.6)")
+    sha256sum "$host" "$candidate" "$run/probe.c" "$run/probe" > "$run/inputs.sha256"
+    env -u LD_PRELOAD -u FRANKENLIBC_MODE LC_ALL=C "$run/probe" "$host" > "$run/host"
+    [[ $(wc -l < "$run/host") == 18 ]] || exit 1
+    for mode in strict hardened; do
+        env LD_PRELOAD="$candidate" FRANKENLIBC_MODE="$mode" LC_ALL=C \
+            "$run/probe" "$host" "$candidate" > "$run/$mode" 2> "$run/$mode.native"
+        diff -u "$run/host" "$run/$mode"
+    done
+    echo "PASS 18 strerror messages and errno values plus native dlinfo per mode"
+    exit 0
+fi
+
 # Compare the same defined EBADF case across an independent C consumer,
 # the fixture executor and the edge report. Keep each run's raw outputs.
 if [[ ${1:-} == --probe-isatty ]]; then

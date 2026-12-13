@@ -551,6 +551,48 @@ fn reset_abi_errno() {
     unsafe { frankenlibc_abi::errno_abi::set_abi_errno(0) };
 }
 
+/// GNU strerror and these finite entry points preserve the caller's slot
+/// in the tested C-locale profile, even for an unknown message or a NaN.
+/// The long-double fixtures exercise only the local f64 mapping.
+#[must_use]
+pub fn preserves_errno(function: &str) -> bool {
+    matches!(
+        function,
+        "errno_preservation"
+            | "strerror"
+            | "__acos_finite"
+            | "__asin_finite"
+            | "__acosl_finite"
+            | "__asinl_finite"
+            | "__acoshl_finite"
+            | "__atanhl_finite"
+    )
+}
+
+fn begin_preservation(inputs: &serde_json::Value) -> Result<i32, String> {
+    let preset = if inputs.get("preset_errno").is_some() {
+        parse_i32(inputs, "preset_errno")?
+    } else {
+        0
+    };
+    // SAFETY: this is the calling thread's errno slot, saved by CaptureScope.
+    unsafe { frankenlibc_abi::errno_abi::set_abi_errno(preset) };
+    Ok(read_abi_errno())
+}
+
+fn observe_preservation(rc: i64, before: i32) -> i32 {
+    let after = read_abi_errno();
+    record_error(ErrorObservation {
+        provider: ErrorProvider::FrankenlibcAbi,
+        channel: ErrorChannel::Preserved,
+        thread_id: Some(observation_tid()),
+        return_value: Some(rc),
+        errno_before: Some(before),
+        errno_after: Some(after),
+    });
+    after
+}
+
 fn observe_abi_return(rc: i64, failed: bool, before: Option<i32>) -> i32 {
     let errno = read_abi_errno();
     record_error(ErrorObservation {
@@ -15647,9 +15689,17 @@ fn execute_math_finite_alias_f64_case(
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     let x = parse_f64(inputs, "x")?;
-    reset_abi_errno();
-    let value = run_impl_math_finite_alias_f64(func, x)?;
-    observe_finite_alias(x, value);
+    let value = if preserves_errno(func) {
+        let before = begin_preservation(inputs)?;
+        let value = run_impl_math_finite_alias_f64(func, x)?;
+        observe_preservation(value.to_bits() as i64, before);
+        value
+    } else {
+        reset_abi_errno();
+        let value = run_impl_math_finite_alias_f64(func, x)?;
+        observe_finite_alias(x, value);
+        value
+    };
     let impl_output = classify_math_finite_alias_f64(value);
     let host_output = classify_math_finite_alias_f64(run_host_math_finite_alias_f64(func, x)?);
 
@@ -15686,11 +15736,13 @@ fn execute_math_finite_alias_mapped_f64_case(
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     let x = parse_f64(inputs, "x")?;
-    reset_abi_errno();
+    let before = preserves_errno(func)
+        .then(|| begin_preservation(inputs))
+        .transpose()?;
     let value = run_impl_math_finite_alias_mapped_f64(func, x)?;
     // Measure the local f64 mapping only. No host long-double comparison.
-    if func == "__acoshl_finite" {
-        observe_finite_alias(x, value);
+    if let Some(before) = before {
+        observe_preservation(value.to_bits() as i64, before);
     }
     let impl_output = classify_math_finite_alias_f64(value);
     let note = if func.contains("f128") {
@@ -15794,7 +15846,9 @@ fn math_finite_special_wave03_classes(
         }
         "__asinl_finite" | "__atanhf128_finite" | "__atanhl_finite" => {
             let x = parse_f64(inputs, "x")?;
-            reset_abi_errno();
+            let before = preserves_errno(func)
+                .then(|| begin_preservation(inputs))
+                .transpose()?;
             // SAFETY: mapped long-double/f128 finite aliases take the fixture
             // value by value and are covered as FrankenLibC f64 mappings.
             let value = unsafe {
@@ -15807,8 +15861,8 @@ fn math_finite_special_wave03_classes(
                     _ => unreachable!(),
                 }
             };
-            if func == "__atanhl_finite" {
-                observe_finite_alias(x, value);
+            if let Some(before) = before {
+                observe_preservation(value.to_bits() as i64, before);
             }
             let actual = classify_math_finite_alias_f64(value);
             let note = if func.contains("f128") {
@@ -33751,7 +33805,6 @@ fn execute_errno_preservation_case(
     mode: &str,
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
-    let preset_errno = parse_i32(inputs, "preset_errno")?;
     let successful_call = parse_string(inputs, "successful_call")?;
     if successful_call != "strlen" {
         return Err(format!(
@@ -33759,20 +33812,13 @@ fn execute_errno_preservation_case(
         ));
     }
 
-    // SAFETY: the slot belongs to this thread and the literal is NUL terminated.
-    let len = unsafe {
-        frankenlibc_abi::errno_abi::set_abi_errno(preset_errno);
-        frankenlibc_abi::string_abi::strlen(c"errno-preservation".as_ptr())
-    };
-    let actual = read_abi_errno();
-    record_error(ErrorObservation {
-        provider: ErrorProvider::FrankenlibcAbi,
-        channel: ErrorChannel::Preserved,
-        thread_id: Some(observation_tid()),
-        return_value: Some(len as i64),
-        errno_before: Some(preset_errno),
-        errno_after: Some(actual),
-    });
+    if inputs.get("preset_errno").is_none() {
+        return Err("missing integer field 'preset_errno'".into());
+    }
+    let before = begin_preservation(inputs)?;
+    // SAFETY: the literal is NUL terminated and valid for the entire call.
+    let len = unsafe { frankenlibc_abi::string_abi::strlen(c"errno-preservation".as_ptr()) };
+    let actual = observe_preservation(len as i64, before);
     Ok(non_host_execution(actual.to_string()))
 }
 
@@ -33782,11 +33828,10 @@ fn execute_strerror_case(
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     let errnum = parse_i32(inputs, "errnum")?;
-    let unknown = frankenlibc_abi::string_abi::strerrordesc_np(errnum).is_null();
-    reset_abi_errno();
+    let before = begin_preservation(inputs)?;
     // SAFETY: strerror accepts every integer and returns a thread-local C string.
     let ptr = unsafe { frankenlibc_abi::string_abi::strerror(errnum) };
-    observe_abi_return(ptr as i64, unknown, Some(0));
+    observe_preservation(ptr as i64, before);
     if ptr.is_null() {
         return Err("strerror returned null".into());
     }

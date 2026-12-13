@@ -244,14 +244,16 @@ fn io_internal_ops_has_spec_references() -> Result<(), String> {
 #[test]
 fn io_internal_ops_error_codes_valid() -> Result<(), String> {
     let fixture = load_fixture("io_internal_ops")?;
-    // Internal I/O functions may set ENOSYS for unimplemented features
     for case in &fixture.cases {
-        assert!(
-            case.expected_errno == 0 || case.expected_errno == 38,
-            "Case {} has unexpected errno {} (expected 0 or ENOSYS)",
-            case.name,
-            case.expected_errno
-        );
+        if case.function == "dlinfo" {
+            assert_eq!(case.inputs["handle"], "NULL");
+            assert_eq!(case.inputs["info"], "NULL");
+            assert_eq!(case.inputs["request"], 0);
+            assert_eq!(case.expected_output.as_deref(), Some("-1"));
+            assert_eq!(case.expected_errno, 22, "native null-info EINVAL");
+        } else {
+            assert_eq!(case.expected_errno, 0, "{}", case.name);
+        }
     }
 
     Ok(())

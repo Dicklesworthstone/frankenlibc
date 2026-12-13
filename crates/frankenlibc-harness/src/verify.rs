@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use frankenlibc_fixture_exec::{ErrorChannel, ErrorObservation, ErrorProvider};
+use frankenlibc_fixture_exec::{ErrorChannel, ErrorObservation, ErrorProvider, preserves_errno};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +62,7 @@ impl ErrnoCheck {
                 case.inputs.get("set_value").is_some() || case.inputs["check_value"] == true
             }
             "isatty" => case.inputs["fd"].as_i64().is_some_and(|fd| fd < 0),
+            "dlinfo" => case.inputs["handle"] == "NULL" && case.inputs["info"] == "NULL",
             _ => false,
         };
         let direct = matches!(
@@ -113,7 +114,7 @@ impl ErrnoCheck {
             "err" | "verr" | "warn" | "vwarn" => Some("errno"),
             _ => None,
         };
-        let contract = if case.function == "errno_preservation" {
+        let contract = if preserves_errno(&case.function) {
             ErrorContract::Preserved
         } else if input_key.is_some() {
             ErrorContract::Input
@@ -151,8 +152,16 @@ impl ErrnoCheck {
                 if obs.provider == ErrorProvider::FrankenlibcAbi
                     && obs.channel == ErrorChannel::Preserved =>
             {
-                let preset = case.inputs["preset_errno"].as_i64();
-                if obs.errno_before.is_none() || obs.errno_before.map(i64::from) != preset {
+                let preset = match case.inputs.get("preset_errno") {
+                    Some(value) => value.as_i64(),
+                    None if case.function == "errno_preservation" => None,
+                    None => Some(0),
+                };
+                if obs.return_value.is_none()
+                    || (case.function == "strerror" && obs.return_value == Some(0))
+                    || obs.errno_before.is_none()
+                    || obs.errno_before.map(i64::from) != preset
+                {
                     ErrorVerdict::Unavailable
                 } else if obs.errno_before != Some(expected) {
                     ErrorVerdict::Mismatch
@@ -171,6 +180,9 @@ impl ErrnoCheck {
                         ErrorVerdict::Unavailable
                     }
                     "isatty" if obs.errno_before != Some(-1) || obs.return_value != Some(0) => {
+                        ErrorVerdict::Unavailable
+                    }
+                    "dlinfo" if requires_slot && obs.return_value != Some(-1) => {
                         ErrorVerdict::Unavailable
                     }
                     "__errno_location" | "isatty" => compare_error(obs.errno_after, expected),
@@ -536,6 +548,58 @@ impl VerificationSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preservation_requires_the_preset_and_a_live_result_even_for_zero() {
+        let mut case = FixtureCase {
+            name: "unknown".into(),
+            function: "strerror".into(),
+            spec_section: "GNU".into(),
+            inputs: serde_json::json!({"errnum": -1}),
+            expected_output: "Unknown error -1".into(),
+            expected_errno: 0,
+            mode: "both".into(),
+            note: None,
+        };
+        let mut obs = ErrorObservation {
+            channel: ErrorChannel::Preserved,
+            thread_id: Some(23),
+            provider: ErrorProvider::FrankenlibcAbi,
+            return_value: Some(1),
+            errno_before: Some(0),
+            errno_after: Some(0),
+        };
+        let check = |case: &FixtureCase, obs| ErrnoCheck::evaluate(case, obs).verdict;
+        assert_eq!(check(&case, None), ErrorVerdict::Unavailable);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Matched);
+        for value in [None, Some(0)] {
+            let missing = ErrorObservation {
+                return_value: value,
+                ..obs
+            };
+            assert_eq!(check(&case, Some(missing)), ErrorVerdict::Unavailable);
+        }
+        case.inputs["preset_errno"] = 123.into();
+        case.expected_errno = 123;
+        for name in [
+            "strerror",
+            "__acos_finite",
+            "__asin_finite",
+            "__acoshl_finite",
+            "__atanhl_finite",
+        ] {
+            case.function = name.into();
+            obs.errno_before = Some(0);
+            assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);
+            obs.errno_before = Some(123);
+            obs.errno_after = Some(0);
+            assert_eq!(check(&case, Some(obs)), ErrorVerdict::Mismatch);
+            obs.errno_after = None;
+            assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);
+            obs.errno_after = Some(123);
+            assert_eq!(check(&case, Some(obs)), ErrorVerdict::Matched);
+        }
+    }
 
     #[test]
     fn error_channels_do_not_substitute_for_each_other() {

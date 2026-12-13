@@ -279,6 +279,14 @@ fn errno_ops_error_codes_valid() -> Result<(), String> {
     ];
 
     for case in &fixture.cases {
+        if case.function == "strerror" {
+            let unknown = matches!(case.inputs["errnum"].as_i64(), Some(-1 | 9999));
+            if unknown {
+                assert_eq!(case.inputs["preset_errno"], 123, "{}", case.name);
+            }
+            assert_eq!(case.expected_errno, if unknown { 123 } else { 0 });
+            continue;
+        }
         assert!(
             valid_errno_values.contains(&case.expected_errno),
             "Case {} has unexpected errno value: {} (expected one of {:?})",

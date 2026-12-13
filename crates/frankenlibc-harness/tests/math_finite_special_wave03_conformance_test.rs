@@ -293,7 +293,14 @@ fn math_finite_special_wave03_logs_expected_classes_without_ambient_leaks() -> R
 
         if expected == "DOMAIN_NAN" {
             saw_domain = true;
-            assert_eq!(case.expected_errno, 33, "domain class must carry EDOM");
+            match case.function.as_str() {
+                "__atanh_finite" => assert_eq!(case.expected_errno, 33, "atanh sets EDOM"),
+                "__atanhl_finite" => {
+                    assert_eq!(case.inputs["preset_errno"], 123, "{}", case.name);
+                    assert_eq!(case.expected_errno, 123, "{}", case.name);
+                }
+                other => panic!("missing domain errno contract for {other}"),
+            }
         } else {
             assert_eq!(
                 case.expected_errno, 0,
