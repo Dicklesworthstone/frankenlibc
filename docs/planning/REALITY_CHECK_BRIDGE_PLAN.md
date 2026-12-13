@@ -174,6 +174,28 @@ The tests also cover 1 MiB on each pipe, blocked stdin and an early exit.
 The inventory gate at `932124ac8` requires a new report on every run.
 It rejected twelve invalid corpora without giving partial coverage credit.
 
+**POSIX execution evidence (VR.76).** The earlier report credited 74
+of 79 obligations mapped to C programs when it had only Rust results.
+For example, the Rust `asprintf_literal` case supplied evidence for
+`fixture_stdio_printf`. Read `coverage_state` as related symbol support.
+`requirement_state` requires all the specific cases in `test_outcomes`
+to pass. To include a C run, pass both `--c-fixture-results` (the suite's
+`results.json`) and `--c-fixture-library` (the actual preload library) to
+`posix-obligation-report` or `traceability` from the repository root.
+Keep the run directory intact for verification.
+
+At `89220064e`, seven fixture binaries imported all 78 required
+fixture and symbol pairs, covering 75 distinct names. Compiling the
+earlier sources at `77c3cea01` with the same check exposed 23 missing
+imports across six programs. The math fixture alone had lost all seven
+math calls. The stdio round trip now exercises both `fscanf@GLIBC_2.2.5`
+and the header-selected `__isoc23_fscanf@GLIBC_2.38` on this host.
+Release `0ce54a4d3c25cf4f…` passed 28 cases each on native x86-64,
+Nehalem and qemu64. All 12 absent or wrong provider controls for stdio,
+printf and math failed as expected. The report lists imports and
+candidate exports separately. A passing program can still use indirect
+calls, and the two symbol tables alone cannot identify their providers.
+
 **Allocator stress (VR.86 and VR.87).** At `77c3cea01`, the native
 runner checked [30 fresh processes](../../tests/conformance/closure_receipts/bd-reality-202609-lx578q.87/allocator.jsonl)
 against release `0ce54a4d3c25cf4f…`.

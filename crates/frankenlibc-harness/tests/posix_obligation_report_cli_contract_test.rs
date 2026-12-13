@@ -1,9 +1,11 @@
 //! Conformance gate for the harness binary `posix-obligation-report` subcommand.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 type TestResult<T = ()> = Result<T, String>;
 
@@ -231,6 +233,23 @@ fn cli_writes_report_with_required_obligation_and_gap_rows() -> TestResult {
     require(output_path.exists(), "report output must exist")?;
 
     let report = load_json(&output_path)?;
+    let root = workspace_root()?;
+    for input in [
+        "support_matrix.json",
+        "tests/conformance/fixtures/allocator.json",
+        "tests/conformance/c_fixture_spec.json",
+        "tests/conformance/conformance_matrix.v1.json",
+    ] {
+        let bytes = std::fs::read(root.join(input)).map_err(|e| format!("read {input}: {e}"))?;
+        let mut expected = String::with_capacity(64);
+        for byte in Sha256::digest(bytes).iter() {
+            write!(expected, "{byte:02x}").map_err(|e| e.to_string())?;
+        }
+        require(
+            report["input_sha256"][input] == expected,
+            format!("missing or incorrect input digest for {input}"),
+        )?;
+    }
     require(
         json_string(&report, "schema_version")? == "v1",
         "schema_version",

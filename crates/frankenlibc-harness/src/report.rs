@@ -492,18 +492,19 @@ impl PosixConformanceReport {
                     conformance_matrix_path.display()
                 )
             })?;
-        let fixture_sets = load_fixture_sets_from_dir(fixture_dir)?;
-        let mut report = Self::from_inputs(
-            &support_matrix_json,
-            &fixture_sets,
-            &conformance_matrix_json,
-        )?;
-        report.input_sha256 = input_digests(
+        let mut inputs = input_digests(
             support_matrix_path,
             &support_matrix_json,
             conformance_matrix_path,
             &conformance_matrix_json,
         );
+        let fixture_sets = load_fixture_sets_from_dir(fixture_dir, &mut inputs)?;
+        let mut report = Self::from_inputs(
+            &support_matrix_json,
+            &fixture_sets,
+            &conformance_matrix_json,
+        )?;
+        report.input_sha256 = inputs;
         Ok(report)
     }
 
@@ -969,6 +970,8 @@ struct CFixturePack {
     #[serde(default)]
     tests: usize,
     #[serde(default)]
+    require_direct_imports: bool,
+    #[serde(default)]
     description: String,
     #[serde(default)]
     covered_symbols: Vec<String>,
@@ -993,6 +996,10 @@ pub struct CFixtureExecution {
     pub source_sha256: String,
     pub binary_sha256: String,
     pub preload_sha256: String,
+    /// Keep imports (possibly versioned) distinct from exports. Neither
+    /// table alone is evidence of a call or its resolved implementation.
+    pub imports: Vec<String>,
+    pub candidate_exports: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1028,7 +1035,7 @@ struct CRunCase {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::conformance_matrix::hex_encode(&Sha256::digest(bytes))
 }
 
 fn input_digests(
@@ -1055,6 +1062,38 @@ fn checked_bytes(path: &Path, digest: &str) -> Result<Vec<u8>, String> {
         return Err(format!("digest mismatch for {}", path.display()));
     }
     Ok(bytes)
+}
+
+fn elf_functions(path: &Path, imports: bool) -> Result<BTreeSet<String>, String> {
+    let output = std::process::Command::new("readelf")
+        .env("LC_ALL", "C")
+        .args(["--wide", "--dyn-syms", "--"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("readelf {}: {e}", path.display()))?;
+    let mut names = BTreeSet::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        if let [
+            _,
+            _,
+            _,
+            "FUNC" | "IFUNC",
+            "GLOBAL" | "WEAK",
+            "DEFAULT",
+            index,
+            name,
+            ..,
+        ] = fields.as_slice()
+            && (*index == "UND") == imports
+        {
+            names.insert((*name).to_owned());
+        }
+    }
+    if !output.status.success() || names.is_empty() {
+        return Err(format!("unreadable dynamic symbols in {}", path.display()));
+    }
+    Ok(names)
 }
 
 /// Verify the local runner's files against the caller's spec and library.
@@ -1088,6 +1127,7 @@ fn verified_c_cases(
         return Err("wrong C fixture library".into());
     }
     checked_bytes(library, &run.lib_sha256)?;
+    let exports = elf_functions(library, false)?;
     checked_bytes(Path::new("scripts/c_fixture_suite.sh"), &run.runner_sha256)?;
     checked_bytes(
         Path::new("tests/integration/allocator_provider.h"),
@@ -1152,7 +1192,8 @@ fn verified_c_cases(
         }
         let dir = root.join(mode).join(name);
         checked_bytes(Path::new(&fixture.source), &case.source_sha256)?;
-        checked_bytes(&root.join("bin").join(name), &case.binary_sha256)?;
+        let binary = root.join("bin").join(name);
+        checked_bytes(&binary, &case.binary_sha256)?;
         let stdout = checked_bytes(&dir.join("stdout.txt"), &case.stdout_sha256)?;
         let stderr = checked_bytes(&dir.join("stderr.txt"), &case.stderr_sha256)?;
         let preview = |v: &[u8]| {
@@ -1222,12 +1263,36 @@ fn verified_c_cases(
         if !exited {
             return Err(format!("missing C runtime summary for {name} {mode}"));
         }
+        let mapped = |symbols: &BTreeSet<String>| {
+            symbols
+                .iter()
+                .filter(|s| {
+                    let base = s.split('@').next().unwrap_or_default();
+                    fixture.covered_symbols.iter().any(|name| name == base)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         let evidence = CFixtureExecution {
             trace_id: case.trace_id.clone(),
             source_sha256: case.source_sha256.clone(),
             binary_sha256: case.binary_sha256.clone(),
             preload_sha256: run.lib_sha256.clone(),
+            imports: mapped(&elf_functions(&binary, true)?),
+            candidate_exports: mapped(&exports),
         };
+        if fixture.require_direct_imports {
+            for symbol in &fixture.covered_symbols {
+                for names in [&evidence.imports, &evidence.candidate_exports] {
+                    if !names
+                        .iter()
+                        .any(|s| s.split('@').next() == Some(symbol.as_str()))
+                    {
+                        return Err(format!("missing binding for {symbol} in {name}"));
+                    }
+                }
+            }
+        }
         let test_id = format!("c_fixture::{name}::{mode}");
         if verified.insert(test_id, evidence).is_some() {
             return Err(format!("duplicate C execution {name} {mode}"));
@@ -1277,7 +1342,8 @@ impl PosixObligationMatrixReport {
                 c_fixture_spec_path.display()
             )
         })?;
-        let fixture_catalog = load_fixture_catalog_from_dir(fixture_dir)?;
+        let mut inputs = BTreeMap::new();
+        let fixture_catalog = load_fixture_catalog_from_dir(fixture_dir, &mut inputs)?;
         let mut report = Self::from_fixture_catalog_inputs(
             &support_matrix_json,
             &fixture_catalog,
@@ -1286,6 +1352,7 @@ impl PosixObligationMatrixReport {
             Some((conformance_matrix_path, c_fixture_spec_path)),
             c_run,
         )?;
+        report.input_sha256.extend(inputs);
         report.input_sha256.insert(
             stable_artifact_source_path(support_matrix_path),
             sha256(support_matrix_json.as_bytes()),
@@ -1914,19 +1981,20 @@ impl ErrnoEdgeCaseReport {
                     conformance_matrix_path.display()
                 )
             })?;
-        let fixture_catalog = load_fixture_catalog_from_dir(fixture_dir)?;
+        let mut inputs = input_digests(
+            support_matrix_path,
+            &support_matrix_json,
+            conformance_matrix_path,
+            &conformance_matrix_json,
+        );
+        let fixture_catalog = load_fixture_catalog_from_dir(fixture_dir, &mut inputs)?;
         let mut report = Self::from_fixture_catalog_inputs(
             &support_matrix_json,
             &fixture_catalog,
             &conformance_matrix_json,
             &stable_artifact_source_path(conformance_matrix_path),
         )?;
-        report.input_sha256 = input_digests(
-            support_matrix_path,
-            &support_matrix_json,
-            conformance_matrix_path,
-            &conformance_matrix_json,
-        );
+        report.input_sha256 = inputs;
         Ok(report)
     }
 
@@ -2651,9 +2719,15 @@ fn stable_artifact_source_path(path: &Path) -> String {
     path.to_string_lossy().to_string()
 }
 
-fn load_fixture_catalog_from_dir(fixture_dir: &Path) -> Result<Vec<FixtureCatalogEntry>, String> {
+fn load_fixture_catalog_from_dir(
+    fixture_dir: &Path,
+    inputs: &mut BTreeMap<String, String>,
+) -> Result<Vec<FixtureCatalogEntry>, String> {
     let mut entries = Vec::new();
-    for (path, set) in FixtureSet::from_directory(fixture_dir)? {
+    let sets = FixtureSet::from_directory_with_source(fixture_dir, |path, bytes| {
+        inputs.insert(stable_artifact_source_path(path), sha256(bytes));
+    })?;
+    for (path, set) in sets {
         entries.push(FixtureCatalogEntry {
             source: stable_artifact_source_path(&path),
             set,
@@ -2663,8 +2737,11 @@ fn load_fixture_catalog_from_dir(fixture_dir: &Path) -> Result<Vec<FixtureCatalo
     Ok(entries)
 }
 
-fn load_fixture_sets_from_dir(fixture_dir: &Path) -> Result<Vec<FixtureSet>, String> {
-    let entries = load_fixture_catalog_from_dir(fixture_dir)?;
+fn load_fixture_sets_from_dir(
+    fixture_dir: &Path,
+    inputs: &mut BTreeMap<String, String>,
+) -> Result<Vec<FixtureSet>, String> {
+    let entries = load_fixture_catalog_from_dir(fixture_dir, inputs)?;
     let mut sets = Vec::with_capacity(entries.len());
     for entry in entries {
         sets.push(entry.set);
@@ -3320,7 +3397,7 @@ mod tests {
         assert!(!super::is_posix_ref("_POSIX_C_SOURCE"));
         assert!(!super::is_posix_ref("nonposix"));
         let report = PosixObligationMatrixReport::from_inputs(
-            r#"{"symbols":[]}"#,
+            &sample_matrix("", 0),
             &[],
             &serde_json::to_string(&crate::conformance_matrix::build_conformance_matrix(
                 &[],
@@ -3350,9 +3427,13 @@ mod tests {
         let fixtures = [set];
         let original = build_conformance_matrix(&fixtures, MatrixMode::Strict, "identity");
         assert_eq!(original.cases.len(), 1);
+        let support = sample_matrix(
+            r#"{"symbol":"malloc","status":"Implemented","module":"malloc_abi"}"#,
+            1,
+        );
         let report = |matrix: &ConformanceMatrixReport| {
             PosixObligationMatrixReport::from_inputs(
-                r#"{"symbols":[{"symbol":"malloc","status":"Implemented","module":"malloc_abi"}]}"#,
+                &support,
                 &fixtures,
                 &serde_json::to_string(matrix).unwrap(),
                 r#"{"fixtures":[]}"#,

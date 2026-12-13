@@ -150,6 +150,15 @@ impl FixtureSet {
     pub fn from_directory(
         dir: &std::path::Path,
     ) -> Result<Vec<(std::path::PathBuf, Self)>, String> {
+        Self::from_directory_with_source(dir, |_, _| {})
+    }
+
+    /// Let reports hash the exact input bytes before JSON decoding and mode
+    /// normalization. A second read could observe a different fixture revision.
+    pub(crate) fn from_directory_with_source(
+        dir: &std::path::Path,
+        mut record: impl FnMut(&std::path::Path, &[u8]),
+    ) -> Result<Vec<(std::path::PathBuf, Self)>, String> {
         let mut paths = Vec::new();
         for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
             let path = entry
@@ -174,7 +183,15 @@ impl FixtureSet {
                 ));
                 continue;
             }
-            match Self::from_file(&path) {
+            let content = match std::fs::read_to_string(&path) {
+                Ok(content) => content,
+                Err(err) => {
+                    errors.push(format!("{}: {err}", path.display()));
+                    continue;
+                }
+            };
+            record(&path, content.as_bytes());
+            match Self::from_json(&content) {
                 Ok(mut set) => {
                     if set.cases.is_empty() {
                         errors.push(format!("{}: empty fixture set", path.display()));
