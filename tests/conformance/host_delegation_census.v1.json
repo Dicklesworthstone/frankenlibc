@@ -2575,7 +2575,7 @@
     "abi_source_dir": "crates/frankenlibc-abi/src",
     "function_identity": "<module>::<function>@<one-based-start-line>",
     "source_file_count": 142,
-    "source_tree_sha256": "70c3b1c654db3511e90e60b7c0540ed831757837fc76f71431d4438dfd1af9cb",
+    "source_tree_sha256": "3d8f2019e67dc67d580cc645b84db53c4bc6c2f4903958741c76634bb5fcebeb",
     "version": 28
   },
   "module_census": [
@@ -2804,7 +2804,7 @@
         "support_matrix_path": "support_matrix.json",
         "support_matrix_profile_symbol_count": 4721,
         "support_matrix_row_count": 4744,
-        "support_matrix_sha256": "10a0ef6b5e16adb326212026fd930126b1eb1125ce47c3abac69271708a9fa66",
+        "support_matrix_sha256": "a18548ffd0ef4323b7fe9c1c02298f5ac199d5cccf89502b32ff6cc5876f5bde",
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
@@ -19433,7 +19433,7 @@
         "support_matrix_path": "support_matrix.json",
         "support_matrix_profile_symbol_count": 4723,
         "support_matrix_row_count": 4744,
-        "support_matrix_sha256": "10a0ef6b5e16adb326212026fd930126b1eb1125ce47c3abac69271708a9fa66",
+        "support_matrix_sha256": "a18548ffd0ef4323b7fe9c1c02298f5ac199d5cccf89502b32ff6cc5876f5bde",
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
@@ -19644,7 +19644,7 @@
         "support_matrix_path": "support_matrix.json",
         "support_matrix_profile_symbol_count": 4741,
         "support_matrix_row_count": 4744,
-        "support_matrix_sha256": "10a0ef6b5e16adb326212026fd930126b1eb1125ce47c3abac69271708a9fa66",
+        "support_matrix_sha256": "a18548ffd0ef4323b7fe9c1c02298f5ac199d5cccf89502b32ff6cc5876f5bde",
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
@@ -19857,7 +19857,7 @@
         "support_matrix_path": "support_matrix.json",
         "support_matrix_profile_symbol_count": 4743,
         "support_matrix_row_count": 4744,
-        "support_matrix_sha256": "10a0ef6b5e16adb326212026fd930126b1eb1125ce47c3abac69271708a9fa66",
+        "support_matrix_sha256": "a18548ffd0ef4323b7fe9c1c02298f5ac199d5cccf89502b32ff6cc5876f5bde",
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
@@ -19974,7 +19974,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/ctype_abi.rs",
-      "sha256": "ea19e75b5431cc334d3883782d1286a14a4f661d4f3cc952ba668e9e98d09482"
+      "sha256": "9e05a1461d76b3ec1adf2e50483a365974ffab99571f39403cb0959abf55aa19"
     },
     {
       "path": "crates/frankenlibc-abi/src/dirent_abi.rs",
