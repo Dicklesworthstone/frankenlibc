@@ -228,10 +228,10 @@
     ]
   },
   "dashboard": {
-    "total_critique_beads": 274,
-    "total_entries": 274,
+    "total_critique_beads": 275,
+    "total_entries": 275,
     "by_coverage_status": {
-      "complete": 206,
+      "complete": 207,
       "partial": 7,
       "missing": 61
     },
@@ -243,8 +243,8 @@
         "missing": 16
       },
       "P1": {
-        "total": 153,
-        "complete": 132,
+        "total": 154,
+        "complete": 133,
         "partial": 4,
         "missing": 17
       },
@@ -263,20 +263,20 @@
     },
     "by_obligation_type": {
       "unit_tests": {
-        "required": 273,
-        "complete": 210,
+        "required": 274,
+        "complete": 211,
         "partial": 2,
         "missing": 61
       },
       "e2e_scripts": {
-        "required": 134,
-        "complete": 100,
+        "required": 135,
+        "complete": 101,
         "partial": 2,
         "missing": 32
       },
       "structured_logs": {
-        "required": 158,
-        "complete": 95,
+        "required": 159,
+        "complete": 96,
         "partial": 2,
         "missing": 61
       },
@@ -307,8 +307,8 @@
         "missing": 0
       },
       "conformance": {
-        "total": 6,
-        "complete": 4,
+        "total": 7,
+        "complete": 5,
         "partial": 2,
         "missing": 0
       },
@@ -39949,7 +39949,7 @@
       "priority": 1,
       "labels": ["reality-check-20261212"],
       "assignee": "GentleJaguar",
-      "status": "in_progress",
+      "status": "closed",
       "obligations": {
         "unit_tests": {
           "required": true,
@@ -39967,10 +39967,34 @@
         "conformance_fixtures": {"required": false, "scope": ""},
         "golden_artifacts": {"required": false, "scope": ""}
       },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.87/receipt.json"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.87/isa.jsonl"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.87/allocator.jsonl"
+        },
+        "perf_evidence": {"status": "not_required"},
+        "conformance_fixtures": {"status": "not_required"},
+        "golden_artifacts": {"status": "not_required"}
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 3,
+        "complete": 3,
+        "partial": 0,
+        "missing": 0
+      },
       "row": {
         "bead_id": "bd-reality-202609-lx578q.87",
         "stream": "conformance",
-        "status": "partial",
+        "status": "complete",
         "unit_cmds": [
           "cargo test --no-fail-fast -p frankenlibc-harness --test malloc_mt_and_calloc_gate_test -- malloc_stress_"
         ],
@@ -39996,7 +40020,7 @@
           "tests/conformance/closure_receipts/bd-reality-202609-lx578q.87/receipt.json"
         ],
         "perf_proof_refs": [],
-        "close_blockers": ["missing_unit"],
+        "close_blockers": [],
         "notes": "The compiled gate exercises the C fixture and an empty shared object. Separate runs retain actual bytes and predictions for native perturbations, deliberate faults and emulated CPUs.",
         "result_receipts": [
           "tests/conformance/closure_receipts/bd-reality-202609-lx578q.87/receipt.json"

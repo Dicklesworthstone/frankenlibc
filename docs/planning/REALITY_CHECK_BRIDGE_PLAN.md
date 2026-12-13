@@ -174,6 +174,25 @@ The tests also cover 1 MiB on each pipe, blocked stdin and an early exit.
 The inventory gate at `932124ac8` requires a new report on every run.
 It rejected twelve invalid corpora without giving partial coverage credit.
 
+**Allocator stress (VR.86 and VR.87).** At `77c3cea01`, the native
+runner checked [30 fresh processes](../../tests/conformance/closure_receipts/bd-reality-202609-lx578q.87/allocator.jsonl)
+against release `0ce54a4d3c25cf4f…`.
+Three checked the basic fixture. The other 27 ran the stress fixture on
+the host and in both candidate modes, three times each with
+`MALLOC_PERTURB_` unset, 85 and 170. Independent replay predicted 998
+growths and two equal-size reallocations. All 27 matched the three-test
+checksum `7534576072275484270`. The same release passed all 28 C cases
+on each of [native x86-64, Nehalem and qemu64](../../tests/conformance/closure_receipts/bd-reality-202609-lx578q.87/isa.jsonl).
+
+The old gate accepted a preload of `libm.so.6` that left glibc handling
+allocations. Checking each binding rejected all 20 substituted runs and
+kept all ten host controls. A wrong checksum, two tests reporting success,
+a corrupt byte at offset 104 and the old unassigned extension filled with
+`0x55` each failed [all 27 stress trials and both C suite modes](../../tests/conformance/closure_receipts/bd-reality-202609-lx578q.87/controls.jsonl). The ISA
+gate also rejected an empty CPU list, a two-case subset and six identical
+I/O failures. These runs check integrity. They supply no timing evidence
+for VR.36 or VR.37.
+
 **Healing replay (VR.51).** The old gate accepted an earlier report
 when the harness was replaced with a successful no-op. Each probe now
 echoes a fresh run ID. The gate checks the default, GLIBC_2.2.5 and

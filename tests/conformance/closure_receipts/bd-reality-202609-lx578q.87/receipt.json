@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.87",
+  "contract": {
+    "behavior": "Verify all moved bytes, independent signatures, deterministic faults and rejection of host fallback in strict and hardened modes.",
+    "acceptance_sha256": "ccb63eeace12db146f497a13c81bef64a8a8d62b9e2a7a163ee2a222815c1740",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "tests/integration/fixture_malloc.c",
+      "tests/integration/fixture_malloc_stress.c",
+      "tests/integration/allocator_provider.h",
+      "scripts/c_fixture_suite.sh",
+      "scripts/check_allocator_e2e.sh",
+      "scripts/check_baseline_isa.sh",
+      "scripts/check_allocator_e2e_completion_contract.sh",
+      "tests/conformance/allocator_e2e_conformance_completion_contract.v1.json",
+      "tests/conformance/c_fixture_spec.json"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs"
+    ],
+    "source": {
+      "commit": "77c3cea017238d4e763546408633f48ed4f31e06",
+      "files": {
+        "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs": "3b86ec33a44926f76c2a38b01f9955a66238fce25fefa60b2e6f43ccce23282c",
+        "scripts/c_fixture_suite.sh": "218fd8160baec82f72d68d850d8f0db5417ecbe72113cca75932d67311ce75b1",
+        "scripts/check_allocator_e2e.sh": "11914f09a2429684b41605afd6e7663eb1af854667191738f46505bfabf0224c",
+        "scripts/check_baseline_isa.sh": "356705e4fd21256ea2dfdb9a4a7af53ccdcebaecd5718829ce0a0fa8eb0368d7",
+        "scripts/check_allocator_e2e_completion_contract.sh": "8e715b1b1d7066b4cbbf82486892d44504e04ffab985429fc25aa105cc8b7567",
+        "tests/conformance/allocator_e2e_conformance_completion_contract.v1.json": "ba78baaa7e1f6c2ae9e7cfc1e34c21447d1936bf8661642d42f03965e69a92c3",
+        "tests/conformance/c_fixture_spec.json": "0143d533f69309b3067ae96e98f3b671b683e63947c30dfebc23fde217d3ee5e",
+        "tests/integration/fixture_malloc.c": "2f0be3c246a189794598fb5f6fe2616152da179a378e6b02b93d54ceb731237e",
+        "tests/integration/fixture_malloc_stress.c": "d9142be8ddd8a82cef010ea3a057707c2e309e65491705d5e36bd81c22304f0f",
+        "tests/integration/allocator_provider.h": "a504a96687640f29717a5418660923d487f4599dd80b68ec186762ae3938a591"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": []
+    },
+    "not_before": "2026-12-13T16:20:04Z",
+    "gate": {
+      "command": [
+        "target/closure_bins/gentle-stress-87-77c3cea01",
+        "malloc_stress_"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "strip=symbols",
+        "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+        "-o",
+        "target/closure_bins/gentle-stress-87-77c3cea01"
+      ],
+      "artifacts": [
+        "target/closure_bins/gentle-stress-87-77c3cea01"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "malloc_stress_checks_relocated_prefix_before_defining_growth",
+        "malloc_stress_rejects_host_fallback_in_both_candidate_modes"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "rustc",
+      "--edition=2024",
+      "--test",
+      "-C",
+      "debuginfo=0",
+      "-C",
+      "strip=symbols",
+      "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+      "-o",
+      "target/closure_bins/gentle-stress-87-77c3cea01"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-13T16:30:08.050654+00:00",
+    "finished_at": "2026-12-13T16:30:08.315652+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "target/closure_bins/gentle-stress-87-77c3cea01",
+      "malloc_stress_"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-13T16:30:08.317506+00:00",
+    "finished_at": "2026-12-13T16:30:23.311654+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "91d5d174051522e93ec9a1053bd87f12af43329266112c8a0b6908f91f552086",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 2
+  },
+  "artifacts": {
+    "target/closure_bins/gentle-stress-87-77c3cea01": "21f5d1c61021eee30328a5035cc6a987759df38c159b28733ee9f7ecc34ce45e"
+  },
+  "artifact_files": {
+    "target/closure_bins/gentle-stress-87-77c3cea01": "artifact-0"
+  },
+  "source_files": {
+    "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs": "3b86ec33a44926f76c2a38b01f9955a66238fce25fefa60b2e6f43ccce23282c",
+    "scripts/c_fixture_suite.sh": "218fd8160baec82f72d68d850d8f0db5417ecbe72113cca75932d67311ce75b1",
+    "scripts/check_allocator_e2e.sh": "11914f09a2429684b41605afd6e7663eb1af854667191738f46505bfabf0224c",
+    "scripts/check_baseline_isa.sh": "356705e4fd21256ea2dfdb9a4a7af53ccdcebaecd5718829ce0a0fa8eb0368d7",
+    "scripts/check_allocator_e2e_completion_contract.sh": "8e715b1b1d7066b4cbbf82486892d44504e04ffab985429fc25aa105cc8b7567",
+    "tests/conformance/allocator_e2e_conformance_completion_contract.v1.json": "ba78baaa7e1f6c2ae9e7cfc1e34c21447d1936bf8661642d42f03965e69a92c3",
+    "tests/conformance/c_fixture_spec.json": "0143d533f69309b3067ae96e98f3b671b683e63947c30dfebc23fde217d3ee5e",
+    "tests/integration/fixture_malloc.c": "2f0be3c246a189794598fb5f6fe2616152da179a378e6b02b93d54ceb731237e",
+    "tests/integration/fixture_malloc_stress.c": "d9142be8ddd8a82cef010ea3a057707c2e309e65491705d5e36bd81c22304f0f",
+    "tests/integration/allocator_provider.h": "a504a96687640f29717a5418660923d487f4599dd80b68ec186762ae3938a591"
+  },
+  "executable_sha256": "21f5d1c61021eee30328a5035cc6a987759df38c159b28733ee9f7ecc34ce45e"
+}
