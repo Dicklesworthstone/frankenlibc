@@ -264,8 +264,9 @@ pub struct HealingOracleCaseRow {
     pub input_kind: String,
     pub observation: Option<HealingObservation>,
     pub command: Vec<String>,
-    /// Wall time including process launch, loader and timeout supervisor.
-    #[serde(default)]
+    /// Log-only wall time including process launch, loader and supervisor.
+    /// Keep nondeterministic timing out of the replayable report body.
+    #[serde(skip)]
     pub subprocess_ns: u64,
     pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]

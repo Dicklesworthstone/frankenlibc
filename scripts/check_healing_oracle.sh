@@ -286,8 +286,8 @@ for trace, row in current_cases.items():
                row.get("case_id"), library]
     if row.get("command") != command or type(row.get("exit_code")) is not int or row["exit_code"] != 0:
         evidence_errors.append(f"{trace}: invalid probe invocation")
-    if (type(row.get("subprocess_ns")) is not int or row["subprocess_ns"] <= 0 or
-        event.get("latency_ns") != row["subprocess_ns"] or detail.get("latency_measured") is not True or
+    if (type(event.get("latency_ns")) is not int or event["latency_ns"] <= 0 or
+        detail.get("latency_measured") is not True or
         detail.get("latency_scope") != "probe_subprocess" or
         type(detail.get("counter_delta")) is not int or detail["counter_delta"] != int(hardened)):
         evidence_errors.append(f"{trace}: invalid subprocess duration or counter delta")

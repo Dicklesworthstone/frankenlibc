@@ -233,7 +233,7 @@ fn gate_script_passes_and_emits_artifacts() {
         assert!(ids.insert(record["evidence_id"].as_str().unwrap()));
         assert_eq!(record["hashes"], report["hashes"]);
         assert!(record["latency_ns"].as_u64().unwrap() > 0);
-        assert_eq!(record["latency_ns"], row["subprocess_ns"]);
+        assert!(row.get("subprocess_ns").is_none());
         assert_eq!(record["details"]["exit_code"], 0);
         assert_eq!(
             record["details"]["counter_delta"],
