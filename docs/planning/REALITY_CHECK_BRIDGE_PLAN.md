@@ -6,9 +6,429 @@
 > **Third pass:** 2026-11-08 at commit `a71d465dab4a1588e6e0162f418c215ecd9c9301`.
 > **Fourth pass:** 2026-11-11 at commit `fffd52ad2` (fresh release `libfrankenlibc_abi.so` build + live gate/smoke/RLIMIT probes + adversarial ABI/membrane/core/closure audit).
 > **Fifth pass:** 2026-11-25 at commit `a981c3c1a` (`324` commits past `fffd52ad2`; `112` beads closed since 2026-11-11; diagnosed `52.6x` `SYS_gettid` storm and materialized `25` `[RC-202611]` beads).
-> **Current reality check & revision (sixth pass):** 2026-12-10 at commit `0a607188f` (`360` commits past `a981c3c1a` spanning Waves 31–43; all `25` `[RC-202611]` beads + `VR.1` closed Nov 25–26, then `~300` Wave 31–43 commits landed with `0` bead updates; full 26-gate empirical sweep + live ELF/`dynsym`/GOT/`RLIMIT_DATA`/same-invocation `sort`/`python3`/`owned-tls-cache` benchmarks + deep code audits of `WrapsHostLibc`/stubs/TSM/runtime-math/proofs/standalone/AArch64/harness + 3 ambition rounds + 5 plan-space refinement passes).
+> **Sixth pass:** 2026-12-10 at commit `0a607188f` (`360` commits past `a981c3c1a` spanning Waves 31–43; all `25` `[RC-202611]` beads + `VR.1` closed Nov 25–26, then `~300` Wave 31–43 commits landed with `0` bead updates; full 26-gate empirical sweep + live ELF/`dynsym`/GOT/`RLIMIT_DATA`/same-invocation `sort`/`python3`/`owned-tls-cache` benchmarks + deep code audits of `WrapsHostLibc`/stubs/TSM/runtime-math/proofs/standalone/AArch64/harness + 3 ambition rounds + 5 plan-space refinement passes).
+> **Seventh pass, current assessment:** 2026-12-12 ET at `2e7f46a32eadb5ba0d7e6277bcdee7546b47669e` (+26 since December 10). All references to HEAD in earlier passes mean their respective audit commits.
 > **Security qualification planning:** 2026-11-08 (`32986af21`), executed 2026-11-11 (`VR.15` / `libarchive-confined-archive-worker-v1`), closed 2026-11-12 as honestly `not_qualified` (`14/15` pass, `S15=false`: 95% CI upper `2.1116x > 2.0x`); re-qualification and 2nd-codebase expansion tracked in the 2026-11-25 bridge plan below.
 > **Scope:** Close the remaining gap between FrankenLibC's vision (`README.md`, `AGENTS.md`, `PROPOSED_ARCHITECTURE.md`, `PLAN_TO_PORT_GLIBC_TO_RUST.md`, `FEATURE_PARITY.md`, `DEPLOYMENT.md`) and executed reality at HEAD across all replacement levels (`L0` → `L1` → `L2` → `L3`).
+
+---
+
+## Current assessment — 2026-12-12
+
+**Keep the deployment boundary at experimental per-process interposition.**
+The December 11 interposer ran all 17 selected workloads in both modes with
+host-equivalent output. The replacement loader can already run a shell and a
+SQLite transaction under specific library layouts. A fresh L1 qualification
+is blocked. A general system replacement and L3 distribution remain unproven.
+
+The last smoke artifact predates this source tree by 11 commits, including
+loader, TLS, unwind and ABI changes. The suite disk preflight
+(`sbh check --need 20G`) returned critical pressure. No new build, Rust suite, package install,
+fuzz campaign or 24-hour soak ran in this pass. Live results below apply to the
+identified binaries. Source checks and tracked declarations are separate.
+`VR` means `bd-reality-202609-lx578q` throughout this assessment.
+
+### What works, what fails and what blocks promotion
+
+1. **What works now?** Ordinary preload calls and some substantial standalone
+   programs execute. The cross-architecture smoke rejects an incorrect provider.
+   The proof verifier detects its six supplied mutants. Each result has a limited
+   scope, detailed below.
+2. **What fails?** A release check says PASS while its own report says fail.
+   Four healing cases stop at symbol lookup. Verification reports fourteen
+   fixture mismatches and can skip a malformed file with only a warning. Several
+   ABI and configuration inventories disagree with the source.
+3. **What blocks progress?** Fix evidence integrity first. Rebuild the same
+   source for each supported profile, retain the provider and complete case
+   list, then address observed behavior, latency and independent process
+   ownership. A receipt for an earlier binary cannot certify a later one.
+4. **Would completing the original queue finish the project?** No. At entry
+   the 7,654 JSONL records comprised 7,622 closed, 14 open, nine in progress,
+   five blocked and four tombstones. The open work addresses real bottlenecks
+   in performance, proofs, standalone services, ARM and soak. The semantic
+   milestone in VR.42–43 stops at 85%. Even at a fixed denominator of 4,744,
+   4,033 classified rows would leave 711 unresolved. A classification alone
+   says nothing about which implementation ran.
+5. **What lacked explicit acceptance criteria?** The release check's exit
+   agreement, compatibility-only healing lookup, input completeness, profile
+   export reconciliation, final semantic coverage, reproducible seeds,
+   independent decision replay and interactive tooling all needed specific
+   tests. The work table below distinguishes new coverage from existing owners.
+
+### Vision checklist
+
+The status applies to the specific promise in each row. WORKING requires a
+live successful execution within the stated scope. UNPROVEN leaves the question
+open. The historical security program and dated audits below retain their
+original scope.
+
+| # | Promise and source | Status | Deciding observation |
+|---|---|---|---|
+| 1 | Run valid programs in both preload modes, DEPLOYMENT §Supported Deployment Model | WORKING for selected x86-64 binary | 34/34 comparisons match exit, stdout and stderr. Interposer still needs libc, libgcc_s and ld-linux. |
+| 2 | Reproduce an L1 decision, README §Replacement-Level Promotion Gates | REGRESSED | December smoke and November L1 run IDs disagree. The shell reports zero failures. |
+| 3 | Cover the exported ABI and versions, FEATURE_PARITY §Current Reality | PARTIAL | The matrix describes a union. Profile-only exports, data objects and helper functions need reconciliation. |
+| 4 | Full POSIX and GNU behavior, AGENTS §Non-Negotiable Goals | PARTIAL | 2,494 full and 2,250 unknown semantic labels. Only 1,205 matrix rows link to fixtures. |
+| 5 | NIS wire semantics, README line 3586 | STUB for 31 helpers | Rust AST search found 31 `xdr_stub!` calls. `unistd_abi.rs:12372` returns false unconditionally. The matrix describes that behavior for `xdr_domainname` under Implemented. |
+| 6 | All fourteen healing scenarios in both modes, README L1 | REGRESSED at probe | 24/28 pass. Four fail before injection. Historical October report used different bytes. |
+| 7 | Fixture-based conformance and traceability, AGENTS §Testing & Conformance Workflow | PARTIAL | 3,461/3,475 pass in the isolated harness. A malformed input beside a valid fixture still yields exit 0 after a warning. |
+| 8 | Path-specific TSM, allocation integrity, quarantine and per-thread cache, AGENTS lines 506–610 | PARTIAL | Arena, generations and owned cache paths exist. Strict, bootstrap and signal paths differ. No stale-pointer identity after address reuse. The healing suite tests a subset. |
+| 9 | Deterministic decisions and replay, README lines 2224–31, 2968, 3357–67 | UNPROVEN | Static row validation and card comparison do not demonstrate replay from inputs in a second process. |
+| 10 | Compact, causal runtime policy and formal guarantees, PROPOSED_ARCHITECTURE §3 | PARTIAL | Four of 24 obligations discharged in the binder. Finite checks and six rejected mutants succeeded. The other twenty remain deferred. |
+| 11 | Strict <20 ns, hardened <200 ns and workload limits, AGENTS §Performance Targets and README L3 | PARTIAL | Small calls can fit the absolute budgets. Recorded startup outliers and live hardened/strict ratios still exceed 2×. |
+| 12 | Bounded benefit in real applications, security program below | UNPROVEN for this revision | Previous workload-specific bundles do not cover the new binaries. Retain the four-arm comparison, revocation test and negative outcomes. |
+| 13 | Own startup, allocator, threads, TLS, unwind and FILE, README L2 | PARTIAL | Real standalone programs run. Strict preload still allows allocator fallback. C++ unwinding, cancellation, foreign streams and complete lifecycle coverage need separate tests. |
+| 14 | Native locale, resolver, NSS and codec coverage, README L2 | PARTIAL | Localhost and one iconv conversion worked under preload. Native backend, fork, plugin and codec closure remain open. |
+| 15 | Load unmodified programs without host glibc, README L2 | PARTIAL | dash and GNU tools work. SQLite depends on libm selection. System echo and cat still fail. |
+| 16 | x86-64 baseline and AArch64 parity, README L3 | PARTIAL | Both QEMU AArch64 modes passed 48 checks. This covers preload only. No new baseline ISA or standalone ARM run. |
+| 17 | Installed package and 24-hour stability, README L3 | UNPROVEN | Freshness checks reject the available standalone candidate. No qualifying package or soak result here. |
+| 18 | Bounded unsafe surfaces, AGENTS §Unsafe Code Policy | PARTIAL | Harness forbids unsafe, core and membrane deny it by default. The 425 core exemptions reconcile when the combined lint attribute at `math/mod.rs:58` is included. This count cannot verify each invariant. |
+| 19 | Companion tooling and interactive triage, PROPOSED_ARCHITECTURE §5 | PARTIAL | Real ftui deltas and Lab replay paths exist. Static dashboards leave the interactive parity, timing and repair workflow unverified. |
+| 20 | Directed fuzz coverage, README lines 2247 and 2327 | PARTIAL | 66 targets and 66 populated local corpus directories. Only 39 targets have a same-name tracked corpus. |
+| 21 | Auditable release and closure, README §Test Type Glossary and AGENTS §Work-Graph Discipline | PARTIAL | Ledger and closure checks pass within their scope. The historical closure discrepancy below survives both. |
+
+### Evidence and reproduction
+
+#### Release integrity comes first
+
+At both `d4bd189c0` (cited by VR.34 and VR.35) and the audit revision,
+`tests/conformance/replacement_levels.json` uses `20261126T060600Z-a981c3c1`
+for `hardened_smoke_battery`. The smoke summary uses `20261211T232700Z-rc34`.
+The script and those two inputs are unchanged between the revisions. The
+retained December 11 18:51 ET `replacement_levels_l1_gate.report.json` records
+failure. The 18:52 `rc26_hygiene_ci_gate.log.jsonl` records a pass for that
+gate. The following replay reproduced the discrepancy with new output paths.
+
+```bash
+out=$(mktemp -d "$PWD/target/reality-check.XXXXXXXX")
+FLC_REPLACEMENT_LEVELS_REPORT_PATH="$out/levels.json" \
+FLC_REPLACEMENT_LEVELS_LOG_PATH="$out/levels.jsonl" bash scripts/check_replacement_levels.sh
+jq '[.status,.objective_gate_status,.summary.script_failure_count,.script_checks[-1]]' "$out/levels.json"
+python3 scripts/claim_reconciliation.py
+```
+
+The script exits 0 and prints PASS. The report says `fail`, objective `pass`,
+one of eight checks failed. Reconciliation exits 1 with
+`replacement_level_smoke_evidence_stale`. The comparison at lines 942–973
+works. The exception handler at 1379 only records an error before any other
+check exists. The writer at 1408–1529 computes status without returning it to
+the shell's failure count. **VR.34 and VR.35 reopened for this discrepancy.**
+Preserve the other executed results. At audit entry `check_closure_gate.sh`
+reported POST_PASS=144, POST_FAIL=0 and `check_evidence_ledger.sh` verified
+21 entries. Neither success settles the L1 consistency question.
+
+The correction must keep every previously failing input red and additionally
+reject skipped checks, late exceptions and mismatches. Compare the sets of
+accepted and rejected cases before and after the change. A coherent declaration
+that a level is blocked can be valid metadata. Promotion must still fail.
+
+#### Artifact identities and scope
+
+| Executed file | SHA-256 | Scope |
+|---|---|---|
+| `target/release/libfrankenlibc_abi.so` | `b0240ce6168b4f979f63a66daeb8fe17f82d685e14f2a8eb9b6db3e41f469600` | Matches December 11 summary at `4dc2b366b` |
+| `/data/tmp/cargo-target/debug/harness` | `a320455765c760b2aad44a14afeb81823f43cbc19a63a7f8b657083323b24cdb` | Retained runner, no fresh build identity |
+| `target/standalone_rc5/ld-frankenlibc.so` | `425e56378e03c0c3edcb733202afaff28977eccadbd4d433e89db9d1e34db81b` | Experimental loader |
+| `target/standalone_rc5/libfrankenlibc_replace.so` | `1d1a5a1aff4dfaaa72f929c51b84bd56ec7432cc82aafa0e7223d84dbc8c671f` | No matching provenance sidecar |
+| `target/aarch64-unknown-linux-gnu/release/libfrankenlibc_abi.so` | `2980cc31ac9c3e3d5f703d57ffc7a3f4d22502327f23e52b62bed7142e0d26c6` | QEMU user-mode preload only |
+
+These are local artifacts, with no expectation that a checkout contains them.
+For independent qualification build the relevant profiles once on a healthy
+RCH worker, record source and binary identities and rerun the actual probes.
+The snippets below share the fresh output directory above.
+
+#### The healing and fixture failures have different causes
+
+```bash
+run="$PWD/target/ld_preload_smoke/20261211T232700Z-rc34"
+so="$PWD/target/release/libfrankenlibc_abi.so"
+h=/data/tmp/cargo-target/debug/harness
+FRANKENLIBC_HEALING_OUT_DIR="$out/healing" FRANKENLIBC_HARNESS_BIN="$h" \
+FRANKENLIBC_HEALING_LIBRARY="$so" FRANKENLIBC_HEALING_PROBE="$run/allocation-integrity/fixture_malloc" \
+  bash scripts/check_healing_oracle.sh --verify-only
+"$h" verify --fixture tests/conformance/fixtures --report "$out/fixtures.md" --isolate
+mkdir "$out/mixed"
+ln -s "$PWD/tests/conformance/fixtures/ctype_ops.json" "$out/mixed/good.json"
+ln -s "$PWD/README.md" "$out/mixed/bad.json"
+"$h" verify --fixture "$out/mixed" --report "$out/mixed.md" --isolate
+```
+
+* **Healing** returned 1. Twelve strict valid controls and twelve hardened
+  injections passed. Both `double-free-cfree` and `foreign-free-cfree` in each
+  mode stopped at provider lookup. The other retained `target/conformance/healing_probe`
+  reproduced this. `fixture_malloc.c:26–33` uses unversioned lookup.
+  `dlfcn_memory.rs:790–795` and `dlfcn_native_memory_test.rs:2602–2618` preserve
+  version-only lookup. On this x86-64 host, default lookup and GLIBC_2.34
+  failed. GLIBC_2.2.5 resolved to the expected host or candidate via
+  `dlvsym` and `dladdr`. Fix the probe. No repair outcome was observed for
+  these cases. README line 1056 also omits required `--library` and `--probe`
+  arguments and exits 2.
+* **Isolated fixtures** returned 1. All seven discrepancies repeat in both
+  modes. The adapter in `crates/frankenlibc_conformance/src/lib.rs` calls Rust
+  ABI functions directly. This run cannot establish a deployed ABI regression.
+
+| Adapter and fixture | Observed | Independent discriminator |
+|---|---|---|
+| Lines 24092–97, `stdio_libio_wave01.json` | `_IO_seekoff` and `_IO_seekpos` returned 6 instead of 2 and 3 | After writing abcdef, host glibc 2.43 and both preload modes returned 6 with mode 0 and 2/3 with mode 3. `stdio_abi.rs:23991–24023` treats zero as a position query. Preserve both tests. |
+| Line 22931, `unistd_process_filesystem_wave07.json` | `encrypt` changed the block expected to remain unchanged | `unistd_abi.rs:10318` invokes DES. Check independent known answers and inverse behavior before changing any expectation. |
+| Line 30629 and siblings, `wchar_locale_encoding_wave01.json` | Four C23 wide integer conversions using a null locale returned 0 and consumed 0 | A valid C locale yielded 77 and consumed 3 for `__isoc23_wcstol_l("+77z")` on host and both preload modes. Test all four widths separately from candidate-only invalid-handle policy. |
+
+* **Mixed directory** printed a skip for bad JSON and passed 74/74 with exit
+  0. `crates/frankenlibc-harness/src/bin/harness.rs:1711–1735` drops directory
+  errors and skips parse failures. Count inputs before parsing and require
+  agreement of expected, parsed, rejected and executed sets. No fixture or
+  golden was changed by this assessment.
+
+#### Source classification, exports and proofs
+
+* The December 11 matrix has 4,071 Implemented, 409 RawSyscall, 264
+  WrapsHostLibc and zero explicit Stub or GlibcCallThrough. The 94.4% figure
+  measures label membership. Of the 4,744 names, 3,539 lack a fixture link.
+  The status counts, semantic labels and executed tests have different
+  denominators. A search for `todo!()` misses every macro-generated XDR stub.
+* `readelf -W --dyn-syms` on the matched interposer gives 4,808 defined
+  GLOBAL/WEAK entries excluding ABS, 4,775 base names after stripping versions.
+  Intersection with the matrix is 4,721. Investigate 23 matrix-only names
+  including standalone unwind and 54 ELF-only names. The latter comprise
+  50 `_thread_db_*` objects and four helper names, `wcsstr_fused`,
+  `x2y2m1_f128`, `fd_decimal_into` and `spawn_valid_fd`. Inspect the release
+  attributes at `wchar_abi.rs:2321`, `math_abi.rs:18525`, `stdio_abi.rs:19823`
+  and `process_abi.rs:2142`. Preserve the version/default bit, kind, binding
+  and target for the actual comparison.
+* Since that binary, `version_scripts/libc.map` gained `__eqtf2`, `__getf2`,
+  `__letf2`, `__udivmodti4`, `__udivti3` and `__unordtf2`. Check the
+  unsuffixed POSIX spawn chdir/fchdir actions too. `audit_abi_exports.py`
+  and `generate_host_delegation_census.py --check` passed their source checks
+  (40 symbols and 54 call sites in the census). The support maintenance
+  generator rejected stale ABI provenance, semantic inventory reported ten
+  errors including nine line markers, and runtime environment inventory drifted.
+* `scripts/gentoo/proof_binder_validator.py --dry-run` accepted all 24
+  metadata records. `docs/proofs/mechanized/verify_core_proofs.py` executed 1,017,312 assertions
+  and rejected 6/6 supplied mutants for PO-09 and PO-22 through PO-24.
+  This supports the bounded models. Independent solver execution, memory-model
+  exploration and Rust binding still need VR.40–41. Keep the 20 deferred rows
+  visible until their specific obligations run. All 20 point to
+  `bd-e4phe.2`, which records an explicit owner deferral. Preserve that
+  decision. The ten-of-24 milestone in VR.40–41 would still leave up to
+  14 unresolved. Track the residual set separately under VR.70–71.
+
+#### Workload and timing results
+
+The retained `$run/abi_compat_report.json` contains 366 cases. There are 179
+strict and 183 hardened passes, no failures or xfails and four optional skips
+(redis-cli and nginx in each mode). The check flags matter more than the count.
+
+| Mode | Parity required | Startup timing required | Recorded startup ratios over 2× host |
+|---|---:|---:|---:|
+| Strict | 177 | 177 | 0 |
+| Hardened | 175 | 0 | 14 |
+
+The tracked summary says startup latency was enforced in both modes. Raw rows
+contradict that sentence. `scripts/ld_preload_smoke.sh:36–42` defaults to
+strict timing. Separate deployed overhead budgets remain mandatory. The
+largest hardened ratios were signal reentry during allocation (52.414×),
+page-boundary memchr (6.083×) and fork from a threaded parent (4.562×).
+Signal reentry took 2.006 s against 38.277 ms. Check timeout behavior as well
+as CPU cost before attributing the difference to the allocator.
+
+For the fresh preload comparison each arm ran echo, ls, Python with SQLite
+and math, getent localhost, iconv, and the retained fixtures for static mutex,
+robust pthread, stable qsort, guarded setjmp, long double, iconv flags, libm
+special values, GNU regex, C++ runtime, malloc, small stacks and argp. All
+exited 0 with matching output. This observes program behavior. It cannot
+identify every symbol provider in those programs.
+
+For the separate microbenchmark, rotate host glibc 2.43, strict and hardened
+within one invocation on CPU 0. Use the provider-checked
+`$run/deployed-overhead/fixture_membrane_access` with provider `host` or
+`$so` and arguments `benchmark OP 16 200000`. Discard one warm-up per arm.
+The entries are medians of seven batch means in ns/call.
+
+| Operation | Host | Strict | Hardened | Hardened / strict |
+|---|---:|---:|---:|---:|
+| strlen stack | 2.22 | 3.91 | 13.47 | 3.45× |
+| strlen heap | 2.66 | 4.58 | 20.29 | 4.43× |
+| memcmp stack | 2.53 | 4.13 | 21.48 | 5.21× |
+| memcmp heap | 2.37 | 3.85 | 17.13 | 4.44× |
+
+These are complete call times for 16-byte inputs. They neither isolate the
+validator nor estimate p99. All four median ratios exceed the README L3
+2× target on this sample. For qualification, retain each paired trial,
+compare like workloads and providers, rotate order, distinguish startup from
+steady state and apply the existing noise, regression and replication gates.
+No performance win is banked.
+
+#### Standalone execution changes the diagnosis
+
+The retained loader and replacement each have zero DT_NEEDED entries.
+The dependencies of the **program** still determine what enters its process.
+The following diagnostic uses only private symlinks in a fresh directory.
+
+```bash
+pair="$PWD/target/standalone_rc5"
+mkdir "$out/libc" "$out/libm"
+ln -s "$pair/libfrankenlibc_replace.so" "$out/libc/libc.so.6"
+ln -s "$pair/libfrankenlibc_replace.so" "$out/libm/libm.so.6"
+for mode in strict hardened; do
+  env -i LC_ALL=C FRANKENLIBC_MODE="$mode" "$pair/ld-frankenlibc.so" \
+    --library-path "$out/libc" /usr/bin/dash -c \
+    'printf "%s\n" "$((40+2))"; while read line; do printf "%s\n" "$line"; done < /proc/self/maps'
+  env -i LC_ALL=C FRANKENLIBC_MODE="$mode" "$pair/ld-frankenlibc.so" \
+    --library-path "$out/libm:$out/libc" /usr/bin/sqlite3 :memory: \
+    'create table t(x); begin; insert into t values(3),(2),(1); commit;
+     select count(*),sum(x),min(x),max(x),sqrt(16) from t; pragma integrity_check;'
+done
+```
+
+| Library search | Observed in both modes without LD_PRELOAD |
+|---|---|
+| Replacement libc only | dash printed 42. Its only mapped shared libraries were the replacement and loader. GNU echo, cat, head, wc, sort and sum matched the host on small inputs. |
+| Same layout with SQLite or system echo/cat | Exit 127, unresolved `_rtld_global_ro`. The loader's list includes system libm, which imports that GLIBC_PRIVATE name. |
+| Replacement also selected for libm | SQLite exited 0 with `3\|6\|1\|3\|4.0` and `ok`. A separate sample of the live process waiting for SQL showed readline, tinfo, zlib and SQLite libraries, with no system libc, libm or ld-linux mapping. |
+| Same two aliases with system echo/cat | Exit 1. Both rejected a mismatch between the utility and the executable name of the explicitly invoked loader. Preserve that check. |
+
+This narrows the next experiment to dependency selection, versioned math
+exports and the installed interpreter path. The alias is a diagnostic only.
+Inspect providers after dynamic loads and during teardown too. A single
+mapping snapshot cannot rule out transient dependencies. Running
+`check_soak_artifact_freshness.sh` with this replacement returned
+`artifact_provenance_missing` and `stale_artifact`. No soak credit.
+
+The retained `distribution_packaging_contract.report.json` is a pass at
+`a981c3c1a`. Its installed-prefix assertions inspect file, nm and readelf.
+`dpkg-deb --contents` shows the replacement library and README.Debian.
+The installed ELF in that isolated root hashes to
+`68e85ac2f53d7ea0eb5e6fa61cade3356d8207ad06fcc7c545c627b0953e81dd`.
+The package lacks the December loader. No matching system package was
+registered on this machine and the configured origin advertised no tags.
+There is no basis here for calling the experimental pair a shipped release.
+
+For ARM, the retained `target/conformance/aarch64-smoke/20261126T151016Z-612554/smoke`
+ran under `qemu-aarch64 -L /usr/aarch64-linux-gnu` with guest LD_PRELOAD,
+FRANKENLIBC_EXPECT_LIBRARY and FRANKENLIBC_MODE set. Each mode passed 48
+checks with 26 providers and fortify level 3. Removing guest preload while
+retaining the expected library failed on malloc with exit 3 in each mode.
+Keep TCG evidence separate from hardware ordering guarantees.
+
+#### Repeatability and tooling
+
+* `harness regime-matrix` with scratch `--golden-dir` and `--ablation-output`
+  reproduced six 512-step JSON files and the 70-module report byte for byte
+  twice. Supplying the preexisting smoke snapshot also reproduces the checksum
+  manifest. In `kernel_snapshot.rs:624–690` four grouped arms run for each
+  regime and mode. The table labels 14 drivers and 56 advisory modules.
+  Group differences cannot establish 70 independent causal effects.
+* In the benign core arm both modes escalated 21/512 times and de-escalated.
+  The full observer arm escalated 505/512 strict and 512/512 hardened,
+  including 384 hardened repair decisions. Observe actual effects separately.
+  `check_runtime_evidence_replay_gate.sh` passed four records and five
+  negatives. `runtime_math/evidence.rs:2004` compares supplied cards, records
+  and expectations. A fresh process must compute a result without seeing the
+  expected answers to demonstrate the stronger replay promise.
+* The CLI inventory script passed 268 tracked gates. Comparing `harness --help`
+  against `subcommand_name` in 68 manifests revealed a set mismatch despite
+  68 visible commands excluding help. `regime-matrix` lacks a matching
+  manifest and `conformance-matrix-case` is internal. Keep
+  `diff.rs`, `asupersync_lab_replay.rs` and the noninteractive exports in
+  `observability_dashboard.rs` when adding interactive inspection.
+  The retained binary's `tooling-contract` enabled both companions.
+  `check_tooling_dependency_boundary.sh --validate-only` passed seven
+  feature-path checks and reported zero runtime dependency leaks.
+* `check_fuzz_corpus_quality.sh` passed with local inputs (66/66 directories,
+  93 warnings). Against the same revision's tracked target sources, corpora
+  and manifest alone it failed (39/66 directories, 131 warnings, 54 errors).
+  Each of 27 absent corpora triggered both missing-directory and minimum-count
+  errors. Both runs reported 22 readable seed sets and 19 parser signals.
+  A filename alone cannot demonstrate that the parser reaches a branch.
+
+```bash
+mkdir "$out/tracked"
+git archive 2e7f46a32 -- crates/frankenlibc-fuzz/fuzz_targets crates/frankenlibc-fuzz/corpus \
+  tests/conformance/fuzz_corpus_quality.v1.json | tar -xk -C "$out/tracked"
+bash scripts/check_fuzz_corpus_quality.sh --report "$out/local.json"
+bash scripts/check_fuzz_corpus_quality.sh --repo-root "$out/tracked" \
+  --manifest "$out/tracked/tests/conformance/fuzz_corpus_quality.v1.json" --report "$out/tracked.json"
+```
+
+### Execution plan and ownership
+
+The five deliverables in `PLAN_TO_PORT_GLIBC_TO_RUST.md` require a dual-mode
+ABI, explicit safety and policy boundaries, behavioral coverage, reproducible
+tooling and a release dossier. `PROPOSED_ARCHITECTURE.md` §3.6 allows bounded
+interposition claims and requires full-family closure for promoted replacement
+surfaces. Use that distinction to keep individual results useful while the
+larger project remains incomplete.
+
+**Start with VR.34.** Reconcile the actual smoke inputs, then propagate the
+decision through VR.48 → VR.35 → VR.49. In parallel start the independently
+ready export, healing and fixture work. VR.34 and VR.35 are reopened.
+VR.48–71 are 24 new issues, each implementation paired with an independent
+test task. Existing owners retain the ongoing runtime work. The sizes below
+describe scope, not delivery dates. S is a localized correction, M spans a
+tool and its consumers, L crosses subsystems and XL requires multiple
+families, platforms or sustained qualification.
+
+| Priority / size | Goals | Work and test owners under VR | Required result and control |
+|---|---|---|---|
+| P0 / M | 2, 21 | .34 → .48 → .35 → .49 | Repair the mixed evidence and propagate late failures. A matching run goes green. Same totals with an older run ID, a partial report or a shell/JSON disagreement must fail. |
+| P1 / S | 6 | .50 → .51 | Correct versioned lookup and README invocation. Prove 28/28 exact case IDs, provider, action and effect. Wrong version or absent preload must fail at lookup. |
+| P1 / L | 3, 18 | .52 → .53 | Join source, maps, ELF, versioned consumers and env metadata per build. Reject visibility, default-version, data-object and ABI drift. Review unsafe exemptions structurally, including combined lint attributes. |
+| P1 / M | 7 | .54 → .55 | Reject lost inputs, independently adjudicate the seven contracts, then run all modes. A corrupt sibling, duplicate ID or timed-out child cannot produce a complete result. |
+| P1 / L | 9, 10 | .56 → .57 | Replay held-out traces in a fresh process. Mutate recorded answers together and require recomputation to expose the first divergence. |
+| P1 / XL | 4, 5 | .42 → .43, then .58 → .59 after .53 and .55 | Keep the 85% milestone. Derive remaining work from required spec obligations and versioned exports. Require per-mode behavior and reject constant returns, host substitution and lost requirements at fixed totals. |
+| P2 / M | 20 | .60 → .61 | Supply compact reproducible directed inputs for every target. Run tracked-only inventory, parser and bounded fuzz execution. Reject local-only seeds and empty callbacks. |
+| P2 / M | 6, 19 | .62 → .63 with .51 | Compare parser, help, contract and real examples. Fail a same-count command swap. Check empty and pre-seeded regime output directories. |
+| P3 / M | 19 | .64 → .65 | Add interactive parity, cost and repair drill-down in the optional harness UI. Drive the terminal and compare displayed evidence to raw records. Preserve machine output. |
+| P1 / XL | 8, 12, 18 | .52 → .66 → .67 with .51 | Account for every sensitive path, including early exits, signal, fork and native threads. Require independent observables for each protection and detect deliberately missing validation. |
+| P1 / L | 1, 2, 21 | .49 + .53 + .55 + .63 → .68 → .69 | Bind admission to one source and the actual profile-specific providers. Independently recompute eligibility and reject mixed builds, truncated runs and zero matched tests. |
+| P2 / L | 9, 10 | .40 → .41 → .70 → .71 | Verify executed solver and concurrency witnesses, then reconcile every residual obligation. Missing tools, weakened hypotheses and broader claims must be detected. |
+| P1 / XL | 1, 11 | .36 → .37 and `bd-2g7oyh` | Profile signal reentry, fork, strings, malloc and stream workloads. Require both-mode enforcement, paired incumbent trials and explicit losses. Missing hardware counters remain blocked under `bd-counted-instruments-blocked-ql5i1h`. |
+| P1 / XL | 13–15 | .6, .6.1–3, .6.16 → .6.17 | Start at `tools/ld_frankenlibc/src/main_image.rs` and native runtime boundaries. Require CRT/TLS order, C++ exceptions, cancellation, FILE lifecycle, codec and resolver parity, actual installed consumers and dependency traces. Fail wrong providers. |
+| P1 / XL | 16 | .6.18 → .6.19 | Execute owned unwind, TLSDESC, context switching, setjmp and vector calls in the required ARM families. Retain the wrong-provider control and x86 baseline ISA checks. |
+| P2 / XL | 12, 17 | .46 → .47, `bd-38x82.4` | Preserve the bounded four-arm application protocol below. Verify three relocated bundles, revocation and an uninterrupted 86,400-second run with workload, memory, descriptor and thread accounting. Reject shortened evidence. |
+
+### Promotion and stopping rules
+
+1. **Freeze the expected sets before running.** Key results by obligation,
+   artifact, provider, mode, version and case ID. Count missing, duplicated,
+   unexpected, failed and explicitly excluded entries separately. Coverage
+   is the intersection with independently declared requirements. Removing a
+   requirement or adding a duplicate pass cannot improve it.
+2. **Keep the oracle independent.** For valid inputs compare return, errno,
+   bytes and side effects with a real reference. Use known answers or a
+   declared candidate-only policy for inputs outside the reference contract.
+   Replay consumes the initial state, external observations and ordering.
+   Keep expected outputs out of the replay process. Record gaps in sampling
+   or ordering as unobservable. A finite history cannot establish a universal
+   theorem.
+3. **Make timing decisions on paired samples.** Keep profile, CPU, call size,
+   incumbent, environment and measurement unit fixed per comparison. Use
+   paired log ratios for multiplicative changes and retain absolute costs
+   separately. Report uncertainty, worst slices and the original gate
+   thresholds. A batch median cannot establish a tail bound. A repeated-look
+   alarm needs a justified false-alarm model under the actual stopping rule.
+4. **Require a reproducible handoff.** Each test owner records the exact
+   command, source, toolchain, profile, artifact hashes, trace ID, case,
+   expected and actual outcome, exit, duration and first failing field.
+   Preserve structured JSONL, a compiled run with a nonzero pass count, independent
+   negative controls and the verification-matrix receipt. Use local /dsr and
+   RCH under the current repository policy. VR.14 remains a blocked historical
+   runner request outside this path.
+5. **Keep the decision scoped.** VR.9 consumes .41, .43, .57, .67 and .69
+   alongside its existing workload, package and soak gates. Publish the L1
+   decision independently of L2 and L3. Full parity, clean corpus, interactive
+   tooling and proof claims additionally require their own .59, .61, .65 and
+   .71 evidence. No level is promoted by this planning pass.
+
+### Tracker verification
+
+The exported graph contains 7,678 records, with 40 open, nine in progress,
+five blocked, four tombstones and 7,620 closed. The database and JSONL counts
+agree. `br --no-db ready` returned VR.34, .36, .50, .52, .54, .56, .60,
+.62 and .64. The top three `bv` picks are .34, .52 and .50. The new issues
+without prerequisites are intentional starting points. Each has a parent
+and a downstream test. The active graph and the graph including archived
+records both returned zero cycles from `br dep cycles`. The large-graph cycle
+calculation in `bv` was skipped, so its empty cycle array adds no evidence.
 
 ---
 
@@ -650,7 +1070,7 @@ is labeled accordingly. Files and prior evidence are retained throughout.
 
 ---
 
-## Current assessment — 2026-12-10
+## Historical assessment — 2026-12-10
 
 **Verdict: FrankenLibC has achieved extraordinary, real engineering breakthroughs since November 25 (`360` commits across Waves 31–43; all `25` `[RC-202611]` beads + `VR.1` closed Nov 25–26): the `52.6x` `SYS_gettid` storm is genuinely eliminated on default interpose `.so` (`25,820 → 157` calls; hardened `/usr/bin/sort 100k` dropped from `12.72x` → `2.026x` glibc, strict `1.265x`), BOTH real upstream C codebase 4-arm confined CVE bundles (`libarchive` `S15 = 1.3023x`, `zlib` `S15 = 1.3482x`) verify as `S22 = profile_accepted_bounded`, `frankenlibc-core/src/malloc/` converged with zero-host `AllocationArena`, `CLONE_SETTLS` TCB/DTV + freestanding `66 KiB` `tools/ld_frankenlibc` + `tools/crt/start.S` landed, `support_matrix.json` covers `4,744/4,744` symbols with `0` standalone host dependencies (`0 DT_NEEDED`, `0 GLIBC` UNDs on `libfrankenlibc_standalone_replace_w42.so`), and receipt-backed `full_semantics` jumped from `0` → `2,494 / 4,744 (52.57%)`. YET live empirical probing and deep code auditing at `HEAD = 0a607188f` exposed SEVEN brutal, unvarnished reality gaps that the `99.79%` closed tracker (`7,614` closed, `16` active, `0` ready-to-work, `bv top_picks = []`) completely hides: (1) `--features owned-tls-cache` — MANDATORY for standalone `libfrankenlibc_replace.so` — is a literal no-op stub (`tls_cache.rs:1810-1839`) returning `CachedRemaining::MISS` on every call, collapsing live Wave 42 hardened `/usr/bin/sort 100k` by `369.3x` (`8,782.13 ms` vs `23.78 ms` glibc; `144.1x` slower than default hardened!) and `python3` by `10.60x`; (2) `15` canonical repo/CI/clippy/fmt gates FAIL right now at `HEAD` (including ALL `26` Nov 25–26 bead closures failing `check_closure_gate.sh` with `missing_execution_contract`, `5` stale `evidence_ledger.jsonl` hashes, `6` new unexecuted `FEATURE_PARITY.md` claims, `39` unformatted `.rs` files, `3+21+7` `clippy -D warnings` errors, `322` `audit_abi_exports.py` & `8` `derive_host_dependency.py` CI failures, and `360`-commit-stale `ld_preload_smoke_summary`/WS-8/AArch64/CVE receipts); (3) ZERO real-world binaries (`coreutils`, `bash`, `sqlite3`, `python3`, C++ apps) have ever booted standalone without host glibc (`ld-frankenlibc` lacks `/etc/ld.so.cache`, SIGSEGVs on direct invoke, `dlopen` rejects `DF_STATIC_TLS`, `libmvec` has 0 AVX/AVX2/AVX-512); (4) AArch64 is a QEMU-TCG bring-up with 100%-stubbed `owned_unwind_abi` (`abort()`), `ENOSYS` `ucontext`, rejected `R_AARCH64_TLSDESC`, glibc-incompatible `setjmp`, `0` NEON kernels, and `0/135` conformance fixtures; (5) ALL `420` deployed `MembraneAction::Deny` branches are mathematically unreachable (`load_policy_table()` has `0` non-test callers), `0/433` ABI callsites check `FullValidate`/`decision.profile`, and `56` advisory controllers push `runtime_math/decide` to `266.8 ns` strict / `463.6 ns` hardened (`13x–31x` over `<20 ns` budget) while inflating benign steady-state risk to `75%` hardened repair; (6) ZERO external formal provers (`z3`/`cvc5`/`herd7`/`kani`/`coq`/`lean`) run (`verify_core_proofs.py` paren-checks `.smt2` and `build.rs:1682-1722` hardcodes `herd7_result` strings by `Ordering::*` token name!); and (7) hardened macro cliffs (`57.96x` `malloc_signal_reentry`, `6.97x` `memchr_page_boundary`, `5.22x` `fork_multithreaded_parent`), `141` trivial/no-op/`ENOSYS` + `63` macro-stub exports hidden under `Stub=0`/`Implemented`, and shallow `asupersync`/`ftui` wiring (`diff.rs:20` discards `ftui_harness::diff_text`!) remain unaddressed with `0` ready beads.**
 
@@ -1673,7 +2093,7 @@ and two explicitly filtered filesystem-cleanup tests remain disclosed. This
 repairs the tested valid input spans; it does not establish universal pointer
 safety, broader locale/extended-wchar behavior or performance qualification.
 
-## Current assessment — 2026-10-30
+## Historical assessment — 2026-10-30
 
 **Verdict: FrankenLibC is a substantial experimental L0 interposer. It does not
 yet deliver the full POSIX/GNU, standalone, safety and performance vision.**
@@ -2831,7 +3251,7 @@ plan document and preserves the incremental work from both assessments.
 
 # FrankenLibC — Reality-Check Bridge Plan
 
-## Current assessment — 2026-09-08
+## Historical assessment — 2026-09-08
 
 Audited source: `e8d0b444d640895d6bf830355527551a74879503`, initially clean worktree.
 This section supersedes the May assessment below as a statement of current state;
