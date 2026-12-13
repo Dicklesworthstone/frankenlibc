@@ -1397,13 +1397,13 @@ enum Command {
     /// probed via `detect_asupersync_available` with default process
     /// env, optionally overridden by `--override-var`.
     ReplayClassify {
-        /// Input JSONL path: exactly one line carrying a ReplayRecord
+        /// Input JSONL path (up to 16 MiB): exactly one nonblank line carrying a ReplayRecord
         /// object (schema_version, trace_class, virtual_time_seed,
         /// schedule_decisions[], replay_inputs[], expected_outputs[],
         /// artifact_refs[], source_commit).
         #[arg(long)]
         input: PathBuf,
-        /// Observed-outputs JSONL path: one line `{"observed_outputs":[...]}`.
+        /// Observed-outputs JSONL path (up to 16 MiB): one nonblank line `{"observed_outputs":[...]}`.
         #[arg(long)]
         observed: PathBuf,
         /// Override `FRANKENLIBC_ASUPERSYNC_AVAILABLE` for the
@@ -1717,22 +1717,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             allow_failures,
         } => {
             eprintln!("Verifying against fixtures in {}", fixture.display());
-            let mut fixture_sets = Vec::new();
-            let mut fixture_paths: Vec<PathBuf> = std::fs::read_dir(&fixture)?
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("json"))
-                .collect();
-            fixture_paths.sort();
-
-            for path in fixture_paths {
-                match frankenlibc_harness::FixtureSet::from_file(&path) {
-                    Ok(set) => fixture_sets.push(set),
-                    Err(err) => eprintln!("Skipping {}: {}", path.display(), err),
-                }
-            }
-            if fixture_sets.is_empty() {
-                return Err(format!("No fixture JSON files found in {}", fixture.display()).into());
-            }
+            let fixture_sets = load_fixture_sets(&fixture)?;
 
             #[cfg(feature = "asupersync-tooling")]
             let (mut results, suite) = {
@@ -2714,9 +2699,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fail_on_mismatch,
         } => {
             let fixture_sets = load_fixture_sets(&fixture)?;
-            if fixture_sets.is_empty() {
-                return Err(format!("No fixture JSON files found in {}", fixture.display()).into());
-            }
             let previous_matrix = load_previous_matrix_if_present(&output);
 
             let mode = frankenlibc_harness::conformance_matrix::MatrixMode::from_str_loose(&mode)
@@ -5009,15 +4991,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 DetectionEnv, ReplayOutcome, ReplayRecord, classify_outcome,
                 detect_asupersync_available, validate_replay,
             };
-            let record_body = std::fs::read_to_string(&input)
-                .map_err(|e| format!("read --input {}: {e}", input.display()))?;
-            let record_line = record_body
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .ok_or_else(|| "--input contained zero ReplayRecord rows".to_string())?;
-            let v: serde_json::Value =
-                serde_json::from_str(record_line).map_err(|e| format!("--input not JSON: {e}"))?;
+            let v = read_replay_row(&input, "--input")?;
             let required_string = |k: &str| -> Result<String, String> {
                 v.get(k)
                     .and_then(serde_json::Value::as_str)
@@ -5053,15 +5027,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             validate_replay(&record).map_err(|e| format!("validate_replay: {e}"))?;
 
-            let observed_body = std::fs::read_to_string(&observed)
-                .map_err(|e| format!("read --observed {}: {e}", observed.display()))?;
-            let observed_line = observed_body
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .ok_or_else(|| "--observed contained zero rows".to_string())?;
-            let ov: serde_json::Value = serde_json::from_str(observed_line)
-                .map_err(|e| format!("--observed not JSON: {e}"))?;
+            let ov = read_replay_row(&observed, "--observed")?;
             let observed_outputs: Vec<String> = ov
                 .get("observed_outputs")
                 .and_then(serde_json::Value::as_array)
@@ -5392,7 +5358,8 @@ fn verify_result_from_case_execution(
     match execution {
         CaseExecution::Completed(run) => {
             let mut notes = Vec::new();
-            if exec_mode.eq_ignore_ascii_case("strict") && !run.host_parity {
+            let host_parity = run.observed_host_parity();
+            if exec_mode.eq_ignore_ascii_case("strict") && host_parity == Some(false) {
                 notes.push(format!(
                     "strict host parity mismatch: host={}, impl={}",
                     frankenlibc_harness::verify::report_note_output(&run.host_output),
@@ -5447,8 +5414,8 @@ fn verify_result_from_case_execution(
                     &run.impl_output,
                     match_kind,
                 ),
-                host_output: Some(report_host_output),
-                host_parity: Some(run.host_parity),
+                host_output: host_parity.map(|_| report_host_output),
+                host_parity,
                 diff,
             }
         }
@@ -6318,24 +6285,45 @@ fn parse_seed(raw: &str) -> Result<u64, Box<dyn std::error::Error>> {
     Ok(seed)
 }
 
+fn read_replay_row(path: &Path, flag: &str) -> Result<serde_json::Value, String> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let mut body = String::new();
+    let n = std::fs::File::open(path)
+        .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut body))
+        .map_err(|e| format!("read {flag} {}: {e}", path.display()))?;
+    if n as u64 > LIMIT {
+        return Err(format!("{flag} exceeds the 16 MiB replay input limit"));
+    }
+    let mut rows = body
+        .lines()
+        .enumerate()
+        .filter(|(_, s)| !s.trim().is_empty());
+    let (line, value) = rows
+        .next()
+        .ok_or_else(|| format!("{flag} contained zero rows"))?;
+    if let Some((extra, _)) = rows.next() {
+        return Err(format!(
+            "{flag} expected one row, found another at line {}",
+            extra + 1
+        ));
+    }
+    serde_json::from_str(value).map_err(|e| {
+        format!(
+            "{flag} invalid JSON at line {}, column {}",
+            line + 1,
+            e.column()
+        )
+    })
+}
+
 fn load_fixture_sets(
     dir: &std::path::Path,
 ) -> Result<Vec<frankenlibc_harness::FixtureSet>, Box<dyn std::error::Error>> {
-    let mut fixture_sets = Vec::new();
-    let mut fixture_paths: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("json"))
-        .collect();
-    fixture_paths.sort();
-
-    for path in fixture_paths {
-        match frankenlibc_harness::FixtureSet::from_file(&path) {
-            Ok(set) => fixture_sets.push(set),
-            Err(err) => eprintln!("Skipping {}: {}", path.display(), err),
-        }
+    let entries = frankenlibc_harness::FixtureSet::from_directory(dir)?;
+    if entries.is_empty() {
+        return Err(format!("No fixture JSON files found in {}", dir.display()).into());
     }
-
-    Ok(fixture_sets)
+    Ok(entries.into_iter().map(|(_, set)| set).collect())
 }
 
 #[cfg(test)]

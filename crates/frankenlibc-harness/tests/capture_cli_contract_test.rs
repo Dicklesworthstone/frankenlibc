@@ -259,7 +259,7 @@ fn manifest_policy_pins_required_invariants() -> TestResult {
         "must_create_output_directory",
         "must_sort_input_json_paths",
         "must_filter_by_family_or_file_stem",
-        "must_skip_malformed_fixture_json",
+        "must_reject_malformed_fixture_json_before_capture",
         "must_refresh_strict_cases_from_host_output",
         "must_refresh_mode_both_cases_from_host_output",
         "must_preserve_hardened_only_expected_output",
@@ -284,6 +284,7 @@ fn manifest_underlying_lib_functions_are_pinned() -> TestResult {
         "frankenlibc_harness::capture::capture_family_fixtures",
         "frankenlibc_harness::capture::capture_timestamp_utc",
         "frankenlibc_harness::capture::detect_capture_host",
+        "frankenlibc_harness::FixtureSet::from_directory",
         "frankenlibc_harness::FixtureSet::from_file",
         "frankenlibc_harness::FixtureSet::to_json",
         "frankenlibc_fixture_exec::execute_fixture_case",
@@ -320,14 +321,38 @@ fn harness_source_registers_capture_subcommand() -> TestResult {
 }
 
 #[test]
+fn cli_rejects_bad_templates_before_filtering_or_publishing() -> TestResult {
+    let bin = find_harness_binary()?;
+    let dir = unique_tmp_dir("malformed")?;
+    let templates = dir.join("templates");
+    write_capture_template(&templates)?;
+    write_unmatched_template(&templates)?;
+    std::fs::write(templates.join("bad.json"), "{not valid json")
+        .map_err(|e| format!("write malformed template: {e}"))?;
+    for family in ["all", "string"] {
+        let dest = dir.join(family);
+        let out = run_capture(&bin, &templates, &dest, family)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        require(!out.status.success(), "incomplete capture must fail")?;
+        require(
+            stderr.contains("bad.json") && stderr.contains("2 parsed, 1 rejected"),
+            format!("missing template diagnostic: {stderr}"),
+        )?;
+        require(
+            !dest.join("string_alpha.json").exists() && !dest.join("math_cos.json").exists(),
+            "capture wrote a partial set",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_refreshes_strict_and_both_cases_while_preserving_hardened_only() -> TestResult {
     let bin = find_harness_binary()?;
     let dir = unique_tmp_dir("refresh")?;
     let template_dir = dir.join("templates");
     write_capture_template(&template_dir)?;
     write_unmatched_template(&template_dir)?;
-    std::fs::write(template_dir.join("bad.json"), "{not valid json")
-        .map_err(|e| format!("write malformed template: {e}"))?;
     let output_dir = dir.join("nested").join("captured");
 
     let out = run_capture(&bin, &template_dir, &output_dir, "string")?;

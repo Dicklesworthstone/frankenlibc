@@ -195,6 +195,17 @@ pub struct VerificationResult {
     pub diff: Option<String>,
 }
 
+impl VerificationResult {
+    /// Old reports can have a comparison bit next to a non-observation marker.
+    #[must_use]
+    pub fn observed_host_parity(&self) -> Option<bool> {
+        use frankenlibc_fixture_exec::HostReference;
+        let output = self.host_output.as_deref()?;
+        self.host_parity
+            .filter(|_| HostReference::from_output(output) == HostReference::Compared)
+    }
+}
+
 /// Aggregate verification summary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerificationSummary {
@@ -249,7 +260,7 @@ impl VerificationSummary {
         let families_with_oracle: BTreeSet<&str> = self
             .results
             .iter()
-            .filter(|row| row.host_parity.is_some())
+            .filter(|row| row.observed_host_parity().is_some())
             .map(|row| row.family.as_str())
             .collect();
         all_families
@@ -464,6 +475,25 @@ mod tests {
         assert_eq!(deserialized.passed, 1);
         assert_eq!(deserialized.failed, 1);
         assert_eq!(deserialized.results.len(), 2);
+    }
+
+    #[test]
+    fn non_observations_cannot_certify_or_fail_host_parity() {
+        let mut row = make_result("strlen", true);
+        for marker in ["SKIP", "UB", "UNSUPPORTED_HOST_ORACLE"] {
+            row.host_output = Some(marker.into());
+            for bit in [true, false] {
+                row.host_parity = Some(bit);
+                assert_eq!(row.observed_host_parity(), None);
+                let summary = VerificationSummary::from_results(vec![row.clone()]);
+                assert_eq!(
+                    summary.families_without_host_parity_oracle(),
+                    vec![row.family.clone()]
+                );
+            }
+        }
+        row.host_output = Some("defined".into());
+        assert_eq!(row.observed_host_parity(), Some(false));
     }
 
     #[test]

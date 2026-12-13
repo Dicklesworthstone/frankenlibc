@@ -73,31 +73,16 @@ pub fn capture_family_fixtures(
 ) -> Result<Vec<CapturedFixtureSet>, String> {
     let metadata = detect_capture_metadata()?;
     let mut captured = Vec::new();
-    let mut entries = std::fs::read_dir(template_dir)
-        .map_err(|err| format!("failed reading {}: {err}", template_dir.display()))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-        .collect::<Vec<_>>();
-    entries.sort();
-
-    for path in entries {
-        let Some(file_name) = path
+    for (path, fixture_set) in FixtureSet::from_directory(template_dir)? {
+        let file_name = path
             .file_name()
             .and_then(|value| value.to_str())
-            .map(str::to_string)
-        else {
-            continue;
-        };
+            .ok_or_else(|| format!("invalid fixture filename: {}", path.display()))?
+            .to_owned();
         let file_stem = path
             .file_stem()
             .and_then(|value| value.to_str())
             .unwrap_or_default();
-
-        let fixture_set = match FixtureSet::from_file(&path) {
-            Ok(fixture_set) => fixture_set,
-            Err(_) => continue,
-        };
 
         if !matches_family_filter(&fixture_set.family, file_stem, family_filter) {
             continue;
@@ -270,7 +255,7 @@ fn recapture_fixture_set(
         }
 
         match execute_fixture_case(&case.function, &case.inputs, "strict") {
-            Ok(run) if run.host_output != "SKIP" => {
+            Ok(run) if run.observed_host_parity().is_some() => {
                 case.expected_output = run.host_output;
                 stats.refreshed_cases += 1;
             }

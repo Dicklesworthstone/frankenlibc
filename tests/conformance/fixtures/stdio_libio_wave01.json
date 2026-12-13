@@ -64,9 +64,9 @@
       "spec_section": "GNU libc _IO_seekoff SEEK_SET stream position contract",
       "inputs": {
         "symbol": "_IO_seekoff",
-        "scenario": "controlled_tmpfile_seek_set_without_fd_or_path_capture",
+        "scenario": "query_position_then_seek_set",
         "expected": "SEEKOFF_POS_2",
-        "oracle_source": "FrankenLibC controlled tmpfile replay",
+        "oracle_source": "glibc mode 0 retains position 6 and mode 3 seeks to 2",
         "ambient_state_policy": "forbid_ambient_stream_fd_path_address_stdout_stdin_or_uncontrolled_input_capture"
       },
       "expected_output": "symbol=_IO_seekoff;mode=strict;expected=SEEKOFF_POS_2;actual=SEEKOFF_POS_2;failure_signature=none",
@@ -79,9 +79,9 @@
       "spec_section": "GNU libc _IO_seekoff SEEK_SET stream position contract",
       "inputs": {
         "symbol": "_IO_seekoff",
-        "scenario": "controlled_tmpfile_seek_set_without_fd_or_path_capture",
+        "scenario": "query_position_then_seek_set",
         "expected": "SEEKOFF_POS_2",
-        "oracle_source": "FrankenLibC controlled tmpfile replay",
+        "oracle_source": "glibc mode 0 retains position 6 and mode 3 seeks to 2",
         "ambient_state_policy": "forbid_ambient_stream_fd_path_address_stdout_stdin_or_uncontrolled_input_capture"
       },
       "expected_output": "symbol=_IO_seekoff;mode=hardened;expected=SEEKOFF_POS_2;actual=SEEKOFF_POS_2;failure_signature=none",
@@ -94,9 +94,9 @@
       "spec_section": "GNU libc _IO_seekpos absolute stream position contract",
       "inputs": {
         "symbol": "_IO_seekpos",
-        "scenario": "controlled_tmpfile_seekpos_without_fd_or_path_capture",
+        "scenario": "query_position_then_seekpos",
         "expected": "SEEKPOS_POS_3",
-        "oracle_source": "FrankenLibC controlled tmpfile replay",
+        "oracle_source": "glibc mode 0 retains position 6 and mode 3 seeks to 3",
         "ambient_state_policy": "forbid_ambient_stream_fd_path_address_stdout_stdin_or_uncontrolled_input_capture"
       },
       "expected_output": "symbol=_IO_seekpos;mode=strict;expected=SEEKPOS_POS_3;actual=SEEKPOS_POS_3;failure_signature=none",
@@ -109,9 +109,9 @@
       "spec_section": "GNU libc _IO_seekpos absolute stream position contract",
       "inputs": {
         "symbol": "_IO_seekpos",
-        "scenario": "controlled_tmpfile_seekpos_without_fd_or_path_capture",
+        "scenario": "query_position_then_seekpos",
         "expected": "SEEKPOS_POS_3",
-        "oracle_source": "FrankenLibC controlled tmpfile replay",
+        "oracle_source": "glibc mode 0 retains position 6 and mode 3 seeks to 3",
         "ambient_state_policy": "forbid_ambient_stream_fd_path_address_stdout_stdin_or_uncontrolled_input_capture"
       },
       "expected_output": "symbol=_IO_seekpos;mode=hardened;expected=SEEKPOS_POS_3;actual=SEEKPOS_POS_3;failure_signature=none",

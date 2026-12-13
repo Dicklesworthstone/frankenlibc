@@ -11,6 +11,7 @@
   "optional_flags": ["--report", "--timestamp"],
   "io_pattern": "fixture_directory_to_markdown_json_and_suite_conformance_report",
   "underlying_lib_functions": [
+    "frankenlibc_harness::FixtureSet::from_directory",
     "frankenlibc_harness::FixtureSet::from_file",
     "frankenlibc_harness::asupersync_orchestrator::run_fixture_verification",
     "frankenlibc_harness::TestRunner::run",
@@ -40,7 +41,7 @@
   },
   "policy": {
     "must_sort_fixture_json_paths": true,
-    "must_skip_malformed_fixture_json_with_diagnostic": true,
+    "must_reject_malformed_fixture_json_with_diagnostic": true,
     "must_reject_empty_or_fully_invalid_fixture_directory": true,
     "must_run_mode_both_cases_under_strict_and_hardened": true,
     "must_preserve_caller_timestamp": true,

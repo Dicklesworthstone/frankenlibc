@@ -235,7 +235,8 @@ fn execute_case_with_evidence(
     match execution {
         Ok(run) => {
             let mut notes = Vec::new();
-            if exec_mode.eq_ignore_ascii_case("strict") && !run.host_parity {
+            let host_parity = run.observed_host_parity();
+            if exec_mode.eq_ignore_ascii_case("strict") && host_parity == Some(false) {
                 notes.push(format!(
                     "strict host parity mismatch: host={}, impl={}",
                     report_note_output(&run.host_output),
@@ -273,9 +274,10 @@ fn execute_case_with_evidence(
             checkpoints.push(Checkpoint::new(
                 "execution",
                 json!({
-                    "host_output": &report_host_output,
+                    "host_output": host_parity.map(|_| &report_host_output),
+                    "host_reference": frankenlibc_fixture_exec::HostReference::from_output(&run.host_output),
                     "impl_output": &report_impl_output,
-                    "host_parity": run.host_parity,
+                    "host_parity": host_parity,
                     "note": &run.note,
                     "notes": notes,
                     "diff": &diff_out,
@@ -293,8 +295,8 @@ fn execute_case_with_evidence(
 
             CaseEvidence {
                 actual: report_impl_output,
-                host_output: Some(report_host_output),
-                host_parity: Some(run.host_parity),
+                host_output: host_parity.map(|_| report_host_output),
+                host_parity,
                 diff: diff_out,
                 passed: match_kind.is_some(),
                 checkpoints,

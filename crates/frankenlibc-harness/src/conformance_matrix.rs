@@ -278,12 +278,12 @@ fn run_case_from_execution(
         CaseExecution::Completed(run) => {
             let match_kind = expected_output_match(&case.expected_output, &run.impl_output);
             let output_matches = match_kind.is_some();
-            let host_oracle_defined = !host_oracle_is_undefined(&run.host_output);
-            let host_matches = run.host_parity || !host_oracle_defined;
+            let host_parity = run.observed_host_parity();
+            let host_matches = host_parity != Some(false);
             let passed = output_matches && host_matches;
             let diff_offset = if !output_matches {
                 first_diff_offset(&case.expected_output, &run.impl_output)
-            } else if !host_matches && host_oracle_defined {
+            } else if !host_matches {
                 first_diff_offset(&run.host_output, &run.impl_output)
             } else {
                 None
@@ -303,7 +303,7 @@ fn run_case_from_execution(
                 expected_output: case.expected_output.clone(),
                 actual_output: run.impl_output.clone(),
                 host_output: Some(run.host_output),
-                host_parity: Some(run.host_parity),
+                host_parity,
                 note,
                 status: if passed {
                     "pass".to_string()
@@ -411,11 +411,6 @@ fn mode_matches(active_mode: &str, case_mode: &str) -> bool {
     case == active || case == "both"
 }
 
-fn host_oracle_is_undefined(host_output: &str) -> bool {
-    let value = host_output.trim();
-    value.eq_ignore_ascii_case("UB") || value.eq_ignore_ascii_case("UNSUPPORTED_HOST_ORACLE")
-}
-
 fn row_counts_as_error(row: &ConformanceCaseRow) -> bool {
     matches!(row.status.as_str(), "error" | "timeout" | "crash")
 }
@@ -436,7 +431,7 @@ fn deterministic_generated_at_utc(fixture_sets: &[FixtureSet]) -> String {
     )
 }
 
-fn hex_encode(buf: &[u8]) -> String {
+pub(crate) fn hex_encode(buf: &[u8]) -> String {
     let mut out = String::with_capacity(buf.len() * 2);
     for byte in buf {
         use std::fmt::Write as _;
@@ -755,7 +750,7 @@ mod tests {
 
     #[test]
     fn matrix_does_not_require_parity_for_undefined_host_oracle() -> TestResult {
-        for host_output in ["UB", "ub", " UB\n"] {
+        for host_output in ["UB", "ub", " UB\n", "SKIP", "UNSUPPORTED_HOST_ORACLE"] {
             let fixture = FixtureSet::from_json(
                 r#"{
                     "version":"v1",
@@ -775,7 +770,7 @@ mod tests {
                     CaseExecution::Completed(DifferentialExecution {
                         host_output: host_output.to_string(),
                         impl_output: "1".to_string(),
-                        host_parity: false,
+                        host_parity: host_output == "SKIP",
                         note: None,
                     })
                 },
@@ -788,7 +783,7 @@ mod tests {
             assert_eq!(row.status, "pass");
             assert!(row.passed);
             assert_eq!(row.host_output.as_deref(), Some(host_output));
-            assert_eq!(row.host_parity, Some(false));
+            assert_eq!(row.host_parity, None);
         }
         Ok(())
     }

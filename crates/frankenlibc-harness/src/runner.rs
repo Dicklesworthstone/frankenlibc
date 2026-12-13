@@ -88,7 +88,8 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
     match execution {
         Ok(run) => {
             let mut notes = Vec::new();
-            if active_mode.eq_ignore_ascii_case("strict") && !run.host_parity {
+            let host_parity = run.observed_host_parity();
+            if active_mode.eq_ignore_ascii_case("strict") && host_parity == Some(false) {
                 notes.push(format!(
                     "strict host parity mismatch: host={}, impl={}",
                     report_note_output(&run.host_output),
@@ -120,8 +121,8 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
 
             RunnerCaseEvidence {
                 actual: report_actual_output(&case.expected_output, &run.impl_output, match_kind),
-                host_output: Some(report_host_output),
-                host_parity: Some(run.host_parity),
+                host_output: host_parity.map(|_| report_host_output),
+                host_parity,
                 diff: diff_out,
                 passed: match_kind.is_some(),
             }

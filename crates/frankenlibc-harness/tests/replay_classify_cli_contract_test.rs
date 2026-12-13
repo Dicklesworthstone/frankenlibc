@@ -179,6 +179,10 @@ fn manifest_policy_pins_required_invariants() -> TestResult {
         .ok_or_else(|| "missing policy".to_string())?;
     for (field, message) in [
         (
+            "must_require_one_nonblank_record_per_input",
+            "both streams must contain exactly one nonblank row",
+        ),
+        (
             "must_emit_exactly_one_jsonl_record",
             "must_emit_exactly_one_jsonl_record must be true",
         ),
@@ -249,6 +253,61 @@ fn run_cli(
         cmd.arg("--override-var").arg(v);
     }
     cmd.output().map_err(|e| format!("spawn: {e}"))
+}
+
+#[test]
+fn cli_validates_both_entire_streams_before_classification() -> TestResult {
+    let bin = find_harness_binary()?;
+    let record = well_formed_record();
+    let matching = serde_json::json!({"observed_outputs": expected_outputs(&record)?});
+    let conflict = serde_json::json!({"observed_outputs": ["other"]});
+    let input = unique_tmp("input_cardinality")?;
+    let observed = unique_tmp("observed_cardinality")?;
+    let output = unique_tmp("cardinality_result")?;
+    for (flag, path, valid) in [
+        ("--input", &input, &record),
+        ("--observed", &observed, &matching),
+    ] {
+        write_jsonl_value(&input, &record)?;
+        write_jsonl_value(&observed, &matching)?;
+        for invalid in [
+            String::from(" \n\t"),
+            String::from("{"),
+            format!("{valid}\n{valid}"),
+            format!("{valid}\n\n{conflict}"),
+            format!("{conflict}\n{valid}"),
+            format!("{valid}\n{{"),
+        ] {
+            write_file(path, &invalid)?;
+            for available in ["0", "1"] {
+                let result = run_cli(&bin, &input, &observed, &output, Some(available))?;
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                require(
+                    !result.status.success(),
+                    format!("{flag} accepted bad stream"),
+                )?;
+                require(stderr.contains(flag), format!("unnamed stream: {stderr}"))?;
+                require(!output.exists(), "invalid input published an outcome")?;
+            }
+        }
+        for bytes in [vec![0xff], vec![b' '; 16 * 1024 * 1024 + 1]] {
+            std::fs::write(path, bytes).map_err(|e| format!("write {path:?}: {e}"))?;
+            let result = run_cli(&bin, &input, &observed, &output, Some("1"))?;
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            require(!result.status.success(), "accepted invalid file")?;
+            require(stderr.contains(flag), format!("unnamed stream: {stderr}"))?;
+            require(!output.exists(), "invalid file published an outcome")?;
+        }
+    }
+    write_file(&input, &format!("\n{record}\r\n"))?;
+    write_file(&observed, &format!("{matching}\n \n"))?;
+    let result = run_cli(&bin, &input, &observed, &output, Some("1"))?;
+    require(result.status.success(), "rejected valid single-row inputs")?;
+    let row = read_single_jsonl_record(&output)?;
+    require(
+        json_string(&row, "outcome")? == "pass",
+        "wrong classification",
+    )
 }
 
 #[test]

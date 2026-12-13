@@ -259,7 +259,7 @@ fn manifest_policy_pins_required_invariants() -> TestResult {
     let policy = m.get("policy").ok_or("missing policy")?;
     for key in [
         "must_sort_fixture_json_paths",
-        "must_skip_malformed_fixture_json_with_diagnostic",
+        "must_reject_malformed_fixture_json_with_diagnostic",
         "must_reject_empty_or_fully_invalid_fixture_directory",
         "must_run_mode_both_cases_under_strict_and_hardened",
         "must_preserve_caller_timestamp",
@@ -280,6 +280,7 @@ fn manifest_underlying_lib_functions_are_pinned() -> TestResult {
     let m = load_json(&manifest_path(&root))?;
     let functions = json_array(&m, "underlying_lib_functions")?;
     for expected in [
+        "frankenlibc_harness::FixtureSet::from_directory",
         "frankenlibc_harness::FixtureSet::from_file",
         "frankenlibc_harness::asupersync_orchestrator::run_fixture_verification",
         "frankenlibc_harness::TestRunner::run",
@@ -305,8 +306,8 @@ fn harness_source_registers_verify_subcommand() -> TestResult {
         "harness.rs must register Command::Verify match arm",
     )?;
     require(
-        src.contains("FixtureSet::from_file"),
-        "verify arm must load fixture JSON via FixtureSet::from_file",
+        src.contains("FixtureSet::from_directory"),
+        "verify must use the shared directory validator",
     )?;
     require(
         src.contains("run_fixture_verification"),
@@ -399,36 +400,42 @@ fn cli_empty_fixture_dir_fails_closed() -> TestResult {
 }
 
 #[test]
-fn cli_malformed_fixture_is_skipped_but_valid_fixture_still_runs() -> TestResult {
+fn cli_malformed_sibling_cannot_earn_a_passing_report() -> TestResult {
     let bin = find_harness_binary()?;
     let dir = unique_tmp_dir("malformed")?;
     let fixture_dir = dir.join("fixtures");
     write_fixture_set(&fixture_dir, "1")?;
-    let bad_path = fixture_dir.join("bad.json");
-    std::fs::write(&bad_path, "{not valid json")
-        .map_err(|e| format!("write malformed fixture: {e}"))?;
     let report_dir = dir.join("reports");
     std::fs::create_dir_all(&report_dir).map_err(|e| format!("mkdir report dir: {e}"))?;
+    let control = report_dir.join("control.md");
+    let good = run_verify(&bin, &fixture_dir, Some(&control))?;
+    require(good.status.success(), "valid sibling alone must pass")?;
+    validate_success_report(&load_json(&control.with_extension("json"))?)?;
+    std::fs::write(fixture_dir.join("bad.json"), "{not valid json")
+        .map_err(|e| format!("write malformed fixture: {e}"))?;
     let report = report_dir.join("verify.current.md");
 
-    let out = run_verify(&bin, &fixture_dir, Some(&report))?;
-    if !out.status.success() {
-        return Err(format!(
-            "verify command with one malformed fixture failed: status={:?} stderr={}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        ));
+    for flags in [vec![], vec!["--isolate", "--allow-failures"]] {
+        let out = Command::new(&bin)
+            .args(["verify", "--fixture"])
+            .arg(&fixture_dir)
+            .arg("--report")
+            .arg(&report)
+            .args(flags)
+            .output()
+            .map_err(|e| format!("verify: {e}"))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        require(!out.status.success(), "mixed input must fail")?;
+        require(
+            stderr.contains("1 parsed, 1 rejected") && stderr.contains("bad.json"),
+            format!("missing rejected input diagnostic: {stderr}"),
+        )?;
+        require(
+            !report.exists() && !report.with_extension("json").exists(),
+            "partial verification must not publish a passing report",
+        )?;
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    require(
-        stderr.contains("Skipping"),
-        "stderr must report skipped malformed fixture",
-    )?;
-    require(
-        stderr.contains("bad.json"),
-        "stderr must name malformed fixture path",
-    )?;
-    validate_success_report(&load_json(&report.with_extension("json"))?)
+    Ok(())
 }
 
 #[test]

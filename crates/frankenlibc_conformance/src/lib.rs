@@ -445,10 +445,47 @@ pub struct DifferentialExecution {
     pub host_output: String,
     /// Output produced by the Rust implementation under selected mode.
     pub impl_output: String,
-    /// Whether host and implementation matched when both were defined.
+    /// Executor comparison bit. Consult observed_host_parity before reporting
+    /// it, since a local contract can also succeed without a host invocation.
     pub host_parity: bool,
     /// Optional annotation for expected divergences (for hardened mode).
     pub note: Option<String>,
+}
+
+/// Reference availability in the fixture executor's wire protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostReference {
+    Compared,
+    CandidateOnly,
+    Undefined,
+    Unsupported,
+}
+
+impl HostReference {
+    /// Decode the reserved non-observation markers in existing fixture runs.
+    #[must_use]
+    pub fn from_output(output: &str) -> Self {
+        let value = output.trim();
+        if value.eq_ignore_ascii_case("SKIP") {
+            Self::CandidateOnly
+        } else if value.eq_ignore_ascii_case("UB") {
+            Self::Undefined
+        } else if value.eq_ignore_ascii_case("UNSUPPORTED_HOST_ORACLE") {
+            Self::Unsupported
+        } else {
+            Self::Compared
+        }
+    }
+}
+
+impl DifferentialExecution {
+    /// Both agreement and disagreement require a defined comparison.
+    #[must_use]
+    pub fn observed_host_parity(&self) -> Option<bool> {
+        (HostReference::from_output(&self.host_output) == HostReference::Compared)
+            .then_some(self.host_parity)
+    }
 }
 
 #[repr(C)]
@@ -1711,14 +1748,11 @@ fn execute_rpc_legacy_network_case(
         return Ok(execution);
     }
 
-    Ok(DifferentialExecution {
-        host_output: impl_output.clone(),
-        impl_output,
-        host_parity: true,
-        note: Some(String::from(
-            "Sun RPC fixture uses FrankenLibC's deterministic native RPC contract; ambient host RPC state is intentionally not consulted",
-        )),
-    })
+    let mut execution = non_host_execution(impl_output);
+    execution.note = Some(String::from(
+        "Sun RPC fixture uses FrankenLibC's deterministic native RPC contract; ambient host RPC state is intentionally not consulted",
+    ));
+    Ok(execution)
 }
 
 fn execute_glibc_internal_bootstrap_wave01_case(
@@ -21462,8 +21496,7 @@ fn execute_unistd_process_filesystem_case(
         "dngettext" => dngettext_fixture_actual()?,
         "eaccess" => eaccess_fixture_actual()?,
         "euidaccess" => euidaccess_fixture_actual()?,
-        "encrypt" => encrypt_fixture_actual()?,
-        "encrypt_r" => encrypt_r_fixture_actual()?,
+        "encrypt" | "encrypt_r" => encrypt_fixture_actual(function)?,
         "endaliasent" => endaliasent_fixture_actual()?,
         "endfsent" => endfsent_fixture_actual()?,
         "endhostent" => endhostent_fixture_actual()?,
@@ -22921,37 +22954,70 @@ fn euidaccess_fixture_actual() -> Result<String, String> {
     }
 }
 
-fn encrypt_fixture_actual() -> Result<String, String> {
-    let mut block = [0 as c_char; 64];
-    let before = block;
-    // SAFETY: The fixture passes a live fixed-size DES bit block and records
-    // only whether the current ABI no-op contract leaves it unchanged.
-    unsafe { frankenlibc_abi::unistd_abi::encrypt(block.as_mut_ptr(), 0) };
-    if block == before {
-        Ok(String::from("ENCRYPT_NOOP_BLOCK_UNCHANGED"))
-    } else {
-        Ok(String::from("ENCRYPT_BLOCK_CHANGED"))
-    }
-}
+fn encrypt_fixture_actual(function: &str) -> Result<String, String> {
+    use frankenlibc_abi::unistd_abi::{encrypt, encrypt_r, setkey, setkey_r};
 
-fn encrypt_r_fixture_actual() -> Result<String, String> {
-    let mut block = [0 as c_char; 64];
-    let before = block;
-    let mut data = [0_u8; 384];
-    // SAFETY: The fixture-owned block and scratch area remain valid for the
-    // duration of the call; no raw encrypted block contents are recorded.
-    unsafe {
-        frankenlibc_abi::unistd_abi::encrypt_r(
-            block.as_mut_ptr(),
-            0,
-            data.as_mut_ptr().cast::<c_void>(),
-        )
-    };
-    if block == before {
-        Ok(String::from("ENCRYPT_R_NOOP_BLOCK_UNCHANGED"))
-    } else {
-        Ok(String::from("ENCRYPT_R_BLOCK_CHANGED"))
+    fn bits(word: u64) -> [c_char; 64] {
+        std::array::from_fn(|i| ((word >> (63 - i)) & 1) as c_char)
     }
+
+    // Independent DES-ECB known answers (no padding). Compare all 64 bytes
+    // before checking the inverse so two matching no-ops cannot pass.
+    let reentrant = function == "encrypt_r";
+    let (key, plain, cipher) = if reentrant {
+        (
+            0x1334_5779_9bbc_dff1,
+            0x0123_4567_89ab_cdef,
+            0x85e8_1354_0f0a_b405,
+        )
+    } else {
+        (0, 0, 0x8ca6_4de9_c1b1_23a7)
+    };
+    // The full libxcrypt crypt_data includes private state past byte 2048.
+    // Its 384-byte output field alone is not a valid workspace.
+    let mut data = [0_u8; 32768];
+    let ctx = data.as_mut_ptr().cast::<c_void>();
+    let mut block = bits(0);
+    if reentrant {
+        poll_event_loop_reset_errno();
+        // SAFETY: Both arrays are live, distinct and fully initialized. The
+        // candidate rejects a zeroed but as yet unkeyed crypt_data.
+        unsafe { encrypt_r(block.as_mut_ptr(), 0, ctx) };
+        if block != bits(0) || poll_event_loop_errno() != libc::EINVAL {
+            return Err("encrypt_r did not reject an unkeyed context intact".into());
+        }
+    }
+    block = bits(plain);
+    poll_event_loop_reset_errno();
+    // SAFETY: Key and block each hold 64 individual bits. The exclusive
+    // crypt_data remains live across key setup and both transformations.
+    unsafe {
+        if reentrant {
+            setkey_r(bits(key).as_ptr(), ctx);
+            encrypt_r(block.as_mut_ptr(), 0, ctx);
+        } else {
+            setkey(bits(key).as_ptr());
+            encrypt(block.as_mut_ptr(), 0);
+        }
+    }
+    if block != bits(cipher) || poll_event_loop_errno() != 0 {
+        return Err(format!("{function} DES known-answer mismatch"));
+    }
+    // SAFETY: The validated ciphertext and keyed context remain live.
+    unsafe {
+        if reentrant {
+            encrypt_r(block.as_mut_ptr(), 1, ctx);
+        } else {
+            encrypt(block.as_mut_ptr(), 1);
+        }
+    }
+    if block != bits(plain) || poll_event_loop_errno() != 0 {
+        return Err(format!("{function} DES inverse mismatch"));
+    }
+    Ok(format!(
+        "{}_DES_KAT_AND_INVERSE",
+        function.to_ascii_uppercase()
+    ))
 }
 
 fn endaliasent_fixture_actual() -> Result<String, String> {
@@ -24087,13 +24153,35 @@ fn stdio_libio_symbol_actual(function: &str, inputs: &serde_json::Value) -> Resu
         }
         "_IO_seekoff" => stdio_libio_tmpfile(|stream| {
             write_controlled_stream_bytes(stream, b"abcdef")?;
-            let pos =
+            // SAFETY: The fixture owns the live stream. Mode zero queries
+            // position. The input/output mask (3) requests an actual seek.
+            let query =
                 unsafe { frankenlibc_abi::stdio_abi::_IO_seekoff(stream, 2, libc::SEEK_SET, 0) };
+            if query != 6 || unsafe { frankenlibc_abi::stdio_abi::ftello(stream) } != 6 {
+                return Err(format!("_IO_seekoff mode 0 after six bytes: {query}"));
+            }
+            // SAFETY: Same live, seekable tmpfile and a valid absolute offset.
+            let pos =
+                unsafe { frankenlibc_abi::stdio_abi::_IO_seekoff(stream, 2, libc::SEEK_SET, 3) };
+            // SAFETY: Observe the position before closing the live stream.
+            if unsafe { frankenlibc_abi::stdio_abi::ftello(stream) } != pos {
+                return Err("_IO_seekoff returned a position without moving".into());
+            }
             Ok(format!("SEEKOFF_POS_{pos}"))
         }),
         "_IO_seekpos" => stdio_libio_tmpfile(|stream| {
             write_controlled_stream_bytes(stream, b"abcdef")?;
-            let pos = unsafe { frankenlibc_abi::stdio_abi::_IO_seekpos(stream, 3, 0) };
+            // SAFETY: Both calls use the live fixture-owned seekable stream.
+            let query = unsafe { frankenlibc_abi::stdio_abi::_IO_seekpos(stream, 3, 0) };
+            if query != 6 || unsafe { frankenlibc_abi::stdio_abi::ftello(stream) } != 6 {
+                return Err(format!("_IO_seekpos mode 0 after six bytes: {query}"));
+            }
+            // SAFETY: The absolute position is in the six-byte stream.
+            let pos = unsafe { frankenlibc_abi::stdio_abi::_IO_seekpos(stream, 3, 3) };
+            // SAFETY: The stream remains open until the callback returns.
+            if unsafe { frankenlibc_abi::stdio_abi::ftello(stream) } != pos {
+                return Err("_IO_seekpos returned a position without moving".into());
+            }
             Ok(format!("SEEKPOS_POS_{pos}"))
         }),
         "_IO_sgetn" => stdio_libio_tmpfile(|stream| {
@@ -30474,13 +30562,17 @@ fn wchar_locale_encoding_wave01_actual(
         ("__isoc23_wcstol", "wide_long_auto_base_hex_consumed_prefix") => {
             Ok(wchar_locale_wcstol_actual())
         }
-        ("__isoc23_wcstol_l", "wide_long_locale_null_handle_ignored") => {
-            Ok(wchar_locale_wcstol_l_actual())
-        }
+        ("__isoc23_wcstol_l", "wide_long_null_then_c_locale") => wide_integer_locale_actual(
+            "WCSTOL_L",
+            "+77z",
+            frankenlibc_abi::isoc_abi::__isoc23_wcstol_l,
+        ),
         ("__isoc23_wcstoll", "wide_longlong_negative_decimal") => Ok(wchar_locale_wcstoll_actual()),
-        ("__isoc23_wcstoll_l", "wide_longlong_locale_null_handle_ignored") => {
-            Ok(wchar_locale_wcstoll_l_actual())
-        }
+        ("__isoc23_wcstoll_l", "wide_longlong_null_then_c_locale") => wide_integer_locale_actual(
+            "WCSTOLL_L",
+            "-64z",
+            frankenlibc_abi::isoc_abi::__isoc23_wcstoll_l,
+        ),
         ("__isoc23_wcstoul", "wide_ulong_negative_wraps_to_max") => {
             Ok(wchar_locale_wcstoul_actual())
         }
@@ -30612,21 +30704,53 @@ fn wchar_locale_wcstol_actual() -> String {
     format!("WCSTOL_VALUE_{value}_CONSUMED_{consumed}")
 }
 
-fn wchar_locale_wcstol_l_actual() -> String {
-    let wide = wchar_locale_wide_ascii("+77z");
-    let mut end: *mut libc::wchar_t = std::ptr::null_mut();
-    // SAFETY: `wide` is NUL-terminated, `end` is writable, and the null locale
-    // handle is the explicit locale-safe fixture input class.
-    let value = unsafe {
-        frankenlibc_abi::isoc_abi::__isoc23_wcstol_l(
-            wide.as_ptr(),
-            &mut end,
-            10,
+fn wide_integer_locale_actual<T: Default + Eq + std::fmt::Display>(
+    label: &str,
+    text: &str,
+    convert: unsafe extern "C" fn(*const i32, *mut *mut i32, c_int, *mut c_void) -> T,
+) -> Result<String, String> {
+    let wide = wchar_locale_wide_ascii(text);
+    let mut end = std::ptr::null_mut();
+    poll_event_loop_reset_errno();
+    // SAFETY: Only the candidate's explicit invalid-handle policy is tested
+    // here. All four entrypoints reject null before accessing locale state.
+    // The string is terminated and the output pointer is writable.
+    let rejected = unsafe { convert(wide.as_ptr(), &mut end, 10, std::ptr::null_mut()) };
+    if rejected != T::default()
+        || !std::ptr::eq(end, wide.as_ptr())
+        || poll_event_loop_errno() != libc::EINVAL
+    {
+        return Err(format!(
+            "{label} null locale must return zero, consume nothing and set EINVAL"
+        ));
+    }
+    // SAFETY: A static C name and null base request a fresh candidate-owned
+    // handle, released by the same implementation after the conversion.
+    let locale = unsafe {
+        frankenlibc_abi::locale_abi::newlocale(
+            libc::LC_ALL_MASK,
+            c"C".as_ptr(),
             std::ptr::null_mut(),
         )
     };
-    let consumed = wchar_locale_consumed(wide.as_ptr(), end).unwrap_or(usize::MAX);
-    format!("WCSTOL_L_VALUE_{value}_CONSUMED_{consumed}")
+    if locale.is_null() {
+        return Err(format!("{label} could not create the C locale"));
+    }
+    end = std::ptr::null_mut();
+    poll_event_loop_reset_errno();
+    // SAFETY: Both the locale and NUL-terminated input remain live throughout.
+    let value = unsafe { convert(wide.as_ptr(), &mut end, 10, locale) };
+    let err = poll_event_loop_errno();
+    // SAFETY: This fixture owns the handle and has no further users of it.
+    unsafe { frankenlibc_abi::locale_abi::freelocale(locale) };
+    if err != 0 {
+        return Err(format!("{label} C locale unexpectedly set errno {err}"));
+    }
+    let consumed = wide
+        .iter()
+        .position(|ch| std::ptr::eq(ch, end))
+        .ok_or_else(|| format!("{label} cursor outside the input"))?;
+    Ok(format!("{label}_VALUE_{value}_CONSUMED_{consumed}"))
 }
 
 fn wchar_locale_wcstoll_actual() -> String {
@@ -30636,23 +30760,6 @@ fn wchar_locale_wcstoll_actual() -> String {
     let value = unsafe { frankenlibc_abi::isoc_abi::__isoc23_wcstoll(wide.as_ptr(), &mut end, 10) };
     let consumed = wchar_locale_consumed(wide.as_ptr(), end).unwrap_or(usize::MAX);
     format!("WCSTOLL_VALUE_{value}_CONSUMED_{consumed}")
-}
-
-fn wchar_locale_wcstoll_l_actual() -> String {
-    let wide = wchar_locale_wide_ascii("-64z");
-    let mut end: *mut libc::wchar_t = std::ptr::null_mut();
-    // SAFETY: `wide` is NUL-terminated, `end` is writable, and the null locale
-    // handle is the explicit locale-safe fixture input class.
-    let value = unsafe {
-        frankenlibc_abi::isoc_abi::__isoc23_wcstoll_l(
-            wide.as_ptr(),
-            &mut end,
-            10,
-            std::ptr::null_mut(),
-        )
-    };
-    let consumed = wchar_locale_consumed(wide.as_ptr(), end).unwrap_or(usize::MAX);
-    format!("WCSTOLL_L_VALUE_{value}_CONSUMED_{consumed}")
 }
 
 fn wchar_locale_wcstoul_actual() -> String {
@@ -30693,15 +30800,19 @@ fn wchar_locale_encoding_wave02_actual(
 ) -> Result<String, String> {
     let scenario = parse_string(inputs, "scenario")?;
     match (function, scenario.as_str()) {
-        ("__isoc23_wcstoul_l", "wide_ulong_locale_null_handle_positive_prefix") => {
-            Ok(wchar_locale_wcstoul_l_actual())
-        }
+        ("__isoc23_wcstoul_l", "wide_ulong_null_then_c_locale") => wide_integer_locale_actual(
+            "WCSTOUL_L",
+            "  +123q",
+            frankenlibc_abi::isoc_abi::__isoc23_wcstoul_l,
+        ),
         ("__isoc23_wcstoull", "wide_ulonglong_auto_base_hex_prefix") => {
             Ok(wchar_locale_wcstoull_actual())
         }
-        ("__isoc23_wcstoull_l", "wide_ulonglong_locale_null_handle_decimal") => {
-            Ok(wchar_locale_wcstoull_l_actual())
-        }
+        ("__isoc23_wcstoull_l", "wide_ulonglong_null_then_c_locale") => wide_integer_locale_actual(
+            "WCSTOULL_L",
+            "512q",
+            frankenlibc_abi::isoc_abi::__isoc23_wcstoull_l,
+        ),
         ("__isoc23_wcstoumax", "wide_uintmax_auto_base_octal_prefix") => {
             Ok(wchar_locale_wcstoumax_actual())
         }
@@ -30735,23 +30846,6 @@ fn wchar_locale_encoding_wave02_actual(
     }
 }
 
-fn wchar_locale_wcstoul_l_actual() -> String {
-    let wide = wchar_locale_wide_ascii("  +123q");
-    let mut end: *mut libc::wchar_t = std::ptr::null_mut();
-    // SAFETY: `wide` is NUL-terminated, `end` is writable, and the null locale
-    // handle is the explicit locale-safe fixture input class.
-    let value = unsafe {
-        frankenlibc_abi::isoc_abi::__isoc23_wcstoul_l(
-            wide.as_ptr(),
-            &mut end,
-            10,
-            std::ptr::null_mut(),
-        )
-    };
-    let consumed = wchar_locale_consumed(wide.as_ptr(), end).unwrap_or(usize::MAX);
-    format!("WCSTOUL_L_VALUE_{value}_CONSUMED_{consumed}")
-}
-
 fn wchar_locale_wcstoull_actual() -> String {
     let wide = wchar_locale_wide_ascii("0Xffz");
     let mut end: *mut libc::wchar_t = std::ptr::null_mut();
@@ -30759,23 +30853,6 @@ fn wchar_locale_wcstoull_actual() -> String {
     let value = unsafe { frankenlibc_abi::isoc_abi::__isoc23_wcstoull(wide.as_ptr(), &mut end, 0) };
     let consumed = wchar_locale_consumed(wide.as_ptr(), end).unwrap_or(usize::MAX);
     format!("WCSTOULL_VALUE_{value}_CONSUMED_{consumed}")
-}
-
-fn wchar_locale_wcstoull_l_actual() -> String {
-    let wide = wchar_locale_wide_ascii("512q");
-    let mut end: *mut libc::wchar_t = std::ptr::null_mut();
-    // SAFETY: `wide` is NUL-terminated, `end` is writable, and the null locale
-    // handle is the explicit locale-safe fixture input class.
-    let value = unsafe {
-        frankenlibc_abi::isoc_abi::__isoc23_wcstoull_l(
-            wide.as_ptr(),
-            &mut end,
-            10,
-            std::ptr::null_mut(),
-        )
-    };
-    let consumed = wchar_locale_consumed(wide.as_ptr(), end).unwrap_or(usize::MAX);
-    format!("WCSTOULL_L_VALUE_{value}_CONSUMED_{consumed}")
 }
 
 fn wchar_locale_wcstoumax_actual() -> String {
@@ -32934,6 +33011,43 @@ fn execute_perror_case(
 mod tests {
     use super::*;
     const HARD_PARTS_TEST_SEED: u64 = 0x1FF3_C0DE_A11A_2026;
+
+    #[test]
+    fn seek_des_and_explicit_locale_fixtures_exercise_both_modes() {
+        let symbols = [
+            "_IO_seekoff",
+            "_IO_seekpos",
+            "encrypt",
+            "encrypt_r",
+            "__isoc23_wcstol_l",
+            "__isoc23_wcstoll_l",
+            "__isoc23_wcstoul_l",
+            "__isoc23_wcstoull_l",
+        ];
+        let mut observed = std::collections::BTreeSet::new();
+        for raw in [
+            include_str!("../../../tests/conformance/fixtures/stdio_libio_wave01.json"),
+            include_str!(
+                "../../../tests/conformance/fixtures/unistd_process_filesystem_wave07.json"
+            ),
+            include_str!("../../../tests/conformance/fixtures/wchar_locale_encoding_wave01.json"),
+            include_str!("../../../tests/conformance/fixtures/wchar_locale_encoding_wave02.json"),
+        ] {
+            let set: serde_json::Value = serde_json::from_str(raw).unwrap();
+            for case in set["cases"].as_array().unwrap() {
+                let symbol = case["function"].as_str().unwrap();
+                if !symbols.contains(&symbol) {
+                    continue;
+                }
+                let mode = case["mode"].as_str().unwrap();
+                assert!(matches!(mode, "strict" | "hardened"));
+                assert!(observed.insert((symbol.to_owned(), mode.to_owned())));
+                let run = execute_fixture_case(symbol, &case["inputs"], mode).unwrap();
+                assert_eq!(run.impl_output, case["expected_output"], "{symbol} {mode}");
+            }
+        }
+        assert_eq!(observed.len(), symbols.len() * 2);
+    }
 
     #[test]
     fn render_printf_buffer_preserves_interior_nul_as_json_bytes() {
@@ -35456,11 +35570,8 @@ mod tests {
                 "fixture expected_output mismatch for {} ({})",
                 case.name, case.mode
             );
-            assert!(
-                result.host_parity,
-                "fixture case {} ({}) lost host parity: host={} impl={}",
-                case.name, case.mode, result.host_output, result.impl_output
-            );
+            assert_eq!(result.host_output, "SKIP");
+            assert_eq!(result.observed_host_parity(), None);
         }
     }
 
@@ -35498,11 +35609,8 @@ mod tests {
                 "fixture expected_output mismatch for {} ({})",
                 case.name, case.mode
             );
-            assert!(
-                result.host_parity,
-                "fixture case {} ({}) lost host parity: host={} impl={}",
-                case.name, case.mode, result.host_output, result.impl_output
-            );
+            assert_eq!(result.host_output, "SKIP");
+            assert_eq!(result.observed_host_parity(), None);
         }
     }
 

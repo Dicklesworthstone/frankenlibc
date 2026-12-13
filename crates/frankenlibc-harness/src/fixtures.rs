@@ -144,6 +144,40 @@ impl FixtureSet {
         let set = Self::from_json(&content)?;
         Ok(set)
     }
+
+    /// Validate the entire input before any consumer filters, runs or publishes it.
+    /// An unreadable template has no known family and cannot be filtered out safely.
+    pub fn from_directory(
+        dir: &std::path::Path,
+    ) -> Result<Vec<(std::path::PathBuf, Self)>, String> {
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+            let path = entry
+                .map_err(|e| format!("entry in {}: {e}", dir.display()))?
+                .path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        let mut sets = Vec::with_capacity(paths.len());
+        let mut errors = Vec::new();
+        for path in paths {
+            match Self::from_file(&path) {
+                Ok(set) => sets.push((path, set)),
+                Err(err) => errors.push(format!("{}: {err}", path.display())),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(format!(
+                "incomplete fixture input ({} parsed, {} rejected): {}",
+                sets.len(),
+                errors.len(),
+                errors.join("; ")
+            ));
+        }
+        Ok(sets)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
