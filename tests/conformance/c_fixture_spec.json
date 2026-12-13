@@ -56,6 +56,7 @@
     },
     {
       "id": "fixture_string",
+      "require_direct_imports": true,
       "source": "tests/integration/fixture_string.c",
       "description": "String/memory operations: memcpy, memmove, memset, strlen, strcmp, plus strlen's allocator-tracked bound and page-boundary safety under LD_PRELOAD (bd-k3skh6), and the span/tokenizer scans over 5..64-byte sets whose SSE4.2/AVX2 kernels a baseline x86-64 build must select at run time (bd-rc0923-epic-eeuy4f.13).",
       "covered_symbols": [
@@ -154,6 +155,7 @@
     },
     {
       "id": "fixture_stdio_printf",
+      "require_direct_imports": true,
       "source": "tests/integration/fixture_stdio_printf.c",
       "description": "Stdio phase-2 printf-family operations: snprintf/sprintf/fprintf/printf/dprintf/asprintf plus stable va_list variants (vsnprintf/vsprintf/vdprintf/vasprintf).",
       "covered_symbols": [
@@ -191,6 +193,7 @@
     },
     {
       "id": "fixture_pthread",
+      "require_direct_imports": true,
       "source": "tests/integration/fixture_pthread.c",
       "description": "Threading: pthread mutex common + adversarial paths (destroy-while-locked, unlock-without-lock), pthread_create/join, pthread_self/equal.",
       "covered_symbols": [
@@ -227,6 +230,7 @@
     },
     {
       "id": "fixture_ctype",
+      "require_direct_imports": true,
       "source": "tests/integration/fixture_ctype.c",
       "description": "Character classification and case-mapping semantics for critical uncovered ctype APIs.",
       "covered_symbols": [
@@ -262,13 +266,14 @@
     },
     {
       "id": "fixture_math",
+      "require_direct_imports": true,
       "source": "tests/integration/fixture_math.c",
       "description": "Floating-point trig/exp-log/rounding semantics for critical uncovered math APIs.",
       "covered_symbols": ["sin", "cos", "exp", "log", "floor", "ceil", "fmod"],
       "covered_modules": ["math_abi"],
       "tests": 3,
       "compile_flags": ["-O2", "-Wall", "-Wextra"],
-      "link_flags": ["-lm"],
+      "link_flags": ["-lm", "-ldl"],
       "spec_traceability": {
         "posix": ["POSIX.1-2017 <math.h>: sin/cos/exp/log/floor/ceil/fmod contracts"],
         "c11": ["ISO C11 §7.12 Mathematics <math.h> function semantics"],

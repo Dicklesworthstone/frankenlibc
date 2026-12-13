@@ -124,8 +124,10 @@ static int test_mutex_contention(void) {
 }
 
 static int test_pthread_self_equal(void) {
-    pthread_t self = pthread_self();
-    if (!pthread_equal(self, self)) {
+    pthread_t (*volatile get_self)(void) = pthread_self;
+    int (*volatile equal)(pthread_t, pthread_t) = pthread_equal;
+    pthread_t self = get_self();
+    if (!equal(self, get_self())) {
         fprintf(stderr, "FAIL: pthread_equal(self, self)\n"); return 1;
     }
     return 0;

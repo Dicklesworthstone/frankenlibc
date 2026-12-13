@@ -10,11 +10,17 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+/* Force ABI calls even for small constant-length copies and comparisons. */
+static void *(*volatile direct_copy)(void *, const void *, size_t) = memcpy;
+static void *(*volatile direct_move)(void *, const void *, size_t) = memmove;
+static int (*volatile direct_compare)(const void *, const void *, size_t) = memcmp;
+
 static int test_memcpy(void) {
     char src[32] = "frankenlibc memcpy test";
     char dst[32] = {0};
-    memcpy(dst, src, sizeof(src));
-    if (memcmp(dst, src, sizeof(src)) != 0) {
+    if (direct_copy(dst, src, sizeof src) != dst ||
+        direct_compare(dst, src, sizeof src) != 0 ||
+        direct_compare(dst, "grankenlibc", 1) >= 0) {
         fprintf(stderr, "FAIL: memcpy content mismatch\n"); return 1;
     }
     return 0;
@@ -23,8 +29,7 @@ static int test_memcpy(void) {
 static int test_memmove_nonoverlap(void) {
     char src[16] = "non-overlap!!!!";
     char dst[16] = {0};
-    memmove(dst, src, 16);
-    if (memcmp(dst, src, 16) != 0) {
+    if (direct_move(dst, src, 16) != dst || direct_compare(dst, src, 16) != 0) {
         fprintf(stderr, "FAIL: memmove non-overlapping\n"); return 1;
     }
     return 0;
@@ -33,8 +38,8 @@ static int test_memmove_nonoverlap(void) {
 static int test_memmove_overlap_forward(void) {
     char buf[32] = "ABCDEFGHIJKLMNOP";
     /* Move bytes 0..8 to bytes 4..12 (overlapping forward) */
-    memmove(buf + 4, buf, 8);
-    if (memcmp(buf + 4, "ABCDEFGH", 8) != 0) {
+    if (direct_move(buf + 4, buf, 8) != buf + 4 ||
+        direct_compare(buf + 4, "ABCDEFGH", 8) != 0) {
         fprintf(stderr, "FAIL: memmove overlap forward\n"); return 1;
     }
     return 0;
@@ -43,8 +48,8 @@ static int test_memmove_overlap_forward(void) {
 static int test_memmove_overlap_backward(void) {
     char buf[32] = "ABCDEFGHIJKLMNOP";
     /* Move bytes 4..12 to bytes 0..8 (overlapping backward) */
-    memmove(buf, buf + 4, 8);
-    if (memcmp(buf, "EFGHIJKL", 8) != 0) {
+    if (direct_move(buf, buf + 4, 8) != buf ||
+        direct_compare(buf, "EFGHIJKL", 8) != 0) {
         fprintf(stderr, "FAIL: memmove overlap backward\n"); return 1;
     }
     return 0;

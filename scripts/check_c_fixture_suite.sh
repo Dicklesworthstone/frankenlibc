@@ -122,6 +122,17 @@ for fixture in spec["fixtures"]:
     if result.returncode:
         print(f"FAIL: {source.stem} does not compile", file=sys.stderr)
         failed = True
+        continue
+    if fixture.get("require_direct_imports"):
+        symbols = subprocess.check_output(
+            ["readelf", "--wide", "--dyn-syms", "--", output], text=True)
+        imports = {fields[7].partition("@")[0] for line in symbols.splitlines()
+                   if len(fields := line.split()) >= 8 and fields[6] == "UND"
+                   and fields[3] in ("FUNC", "IFUNC")}
+        missing = sorted(set(fixture["covered_symbols"]) - imports)
+        if missing:
+            print(f"FAIL: {source.stem} missing direct imports: {missing}", file=sys.stderr)
+            failed = True
 sys.exit(int(failed))
 PY
     then

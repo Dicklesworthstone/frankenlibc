@@ -35,8 +35,10 @@ static void cleanup_temp_path(const char *path) {
     if (preserve == NULL || strcmp(preserve, "1") != 0) unlink(path);
 }
 
-static int make_temp_path(char path[72]) {
-    strcpy(path, "/tmp/frankenlibc_fixture_stdio_printf_XXXXXX");
+static int make_temp_path(char path[static 72]) {
+    static const char pattern[] = "/tmp/frankenlibc_fixture_stdio_printf_XXXXXX";
+    _Static_assert(sizeof pattern <= 72, "fixture path exceeds caller buffer");
+    memcpy(path, pattern, sizeof pattern);
     int fd = mkstemp(path);
     if (fd < 0) {
         fprintf(stderr, "FAIL: mkstemp: %s\n", strerror(errno));
@@ -63,10 +65,23 @@ static int read_file_exact(const char *path, char *buf, size_t cap) {
     return (int)n;
 }
 
+/* The system headers may turn a normal call into __*_chk. Keep that run,
+ * then repeat each contract through its actual public ABI relocation. The
+ * volatile pointer prevents the compiler from folding that call back into
+ * a builtin. Only the single-threaded default entrypoint sets the pointers. */
+#define PRINTF_CONTRACTS(X) \
+    X(snprintf) X(sprintf) X(fprintf) X(printf) X(dprintf) X(asprintf) \
+    X(vsnprintf) X(vsprintf) X(vdprintf) X(vasprintf)
+#define DECLARE_BINDING(name) static __typeof__(&name) volatile direct_##name;
+PRINTF_CONTRACTS(DECLARE_BINDING)
+#undef DECLARE_BINDING
+#define CONTRACT_CALL(name, ...) \
+    (direct_##name ? direct_##name(__VA_ARGS__) : name(__VA_ARGS__))
+
 static int call_vsnprintf(char *buf, size_t size, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    int rc = vsnprintf(buf, size, fmt, ap);
+    int rc = CONTRACT_CALL(vsnprintf, buf, size, fmt, ap);
     va_end(ap);
     return rc;
 }
@@ -74,7 +89,7 @@ static int call_vsnprintf(char *buf, size_t size, const char *fmt, ...) {
 static int call_vsprintf(char *buf, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    int rc = vsprintf(buf, fmt, ap);
+    int rc = CONTRACT_CALL(vsprintf, buf, fmt, ap);
     va_end(ap);
     return rc;
 }
@@ -82,7 +97,7 @@ static int call_vsprintf(char *buf, const char *fmt, ...) {
 static int call_vdprintf(int fd, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    int rc = vdprintf(fd, fmt, ap);
+    int rc = CONTRACT_CALL(vdprintf, fd, fmt, ap);
     va_end(ap);
     return rc;
 }
@@ -90,7 +105,7 @@ static int call_vdprintf(int fd, const char *fmt, ...) {
 static int call_vasprintf(char **out, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    int rc = vasprintf(out, fmt, ap);
+    int rc = CONTRACT_CALL(vasprintf, out, fmt, ap);
     va_end(ap);
     return rc;
 }
@@ -113,7 +128,7 @@ static int call_vswprintf(wchar_t *buf, size_t size, const wchar_t *fmt, ...) {
 
 static int test_snprintf_contracts(void) {
     char buf[5] = {0};
-    int rc = snprintf(buf, sizeof(buf), "abcdef");
+    int rc = CONTRACT_CALL(snprintf, buf, sizeof(buf), "abcdef");
     if (rc != 6) {
         fprintf(stderr, "FAIL: snprintf length expected 6 got %d\n", rc);
         return 1;
@@ -123,7 +138,7 @@ static int test_snprintf_contracts(void) {
         return 1;
     }
 
-    rc = snprintf(NULL, 0, "xyz=%d", 9);
+    rc = CONTRACT_CALL(snprintf, NULL, 0, "xyz=%d", 9);
     if (rc != 5) {
         fprintf(stderr, "FAIL: snprintf(NULL,0,...) expected 5 got %d\n", rc);
         return 1;
@@ -133,7 +148,7 @@ static int test_snprintf_contracts(void) {
 
 static int test_sprintf_contracts(void) {
     char buf[64] = {0};
-    int rc = sprintf(buf, "x=%d %s", 17, "ok");
+    int rc = CONTRACT_CALL(sprintf, buf, "x=%d %s", 17, "ok");
     if (rc != 7) {
         fprintf(stderr, "FAIL: sprintf length expected 7 got %d\n", rc);
         return 1;
@@ -192,7 +207,7 @@ static int test_fprintf_contracts(void) {
         return 1;
     }
 
-    int rc = fprintf(fp, "v=%u:%c", 42u, 'Z');
+    int rc = CONTRACT_CALL(fprintf, fp, "v=%u:%c", 42u, 'Z');
     if (rc != 6) {
         fprintf(stderr, "FAIL: fprintf length expected 6 got %d\n", rc);
         fclose(fp);
@@ -251,7 +266,7 @@ static int test_printf_redirect_contracts(void) {
     }
     close(out_fd);
 
-    int rc = printf("p=%d", 91);
+    int rc = CONTRACT_CALL(printf, "p=%d", 91);
     if (rc != 4) {
         fprintf(stderr, "FAIL: printf length expected 4 got %d\n", rc);
         dup2(saved_stdout, STDOUT_FILENO);
@@ -297,7 +312,7 @@ static int test_dprintf_contracts(void) {
         return 1;
     }
 
-    int rc = dprintf(fd, "dprintf-%u", 77u);
+    int rc = CONTRACT_CALL(dprintf, fd, "dprintf-%u", 77u);
     if (rc != 10) {
         fprintf(stderr, "FAIL: dprintf length expected 10 got %d\n", rc);
         close(fd);
@@ -360,7 +375,7 @@ static int test_vdprintf_contracts(void) {
 
 static int test_asprintf_contracts(void) {
     char *out = NULL;
-    int rc = asprintf(&out, "asprintf-%d:%s", 55, "ok");
+    int rc = CONTRACT_CALL(asprintf, &out, "asprintf-%d:%s", 55, "ok");
     if (rc != 14) {
         fprintf(stderr, "FAIL: asprintf length expected 14 got %d\n", rc);
         free(out);
@@ -2176,6 +2191,21 @@ static int gnu_registration_concurrent(void) {
     return 0;
 }
 
+static int printf_contracts(void) {
+    int fails = 0;
+    fails += test_snprintf_contracts();
+    fails += test_sprintf_contracts();
+    fails += test_vsnprintf_contracts();
+    fails += test_vsprintf_contracts();
+    fails += test_fprintf_contracts();
+    fails += test_printf_redirect_contracts();
+    fails += test_dprintf_contracts();
+    fails += test_vdprintf_contracts();
+    fails += test_asprintf_contracts();
+    fails += test_vasprintf_contracts();
+    return fails;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--many-printf-args") == 0) {
         int rc = many_printf_arguments();
@@ -2212,23 +2242,20 @@ int main(int argc, char **argv) {
         int rc = gnu_double_rounding();
         return rc ? rc : gnu_rounding_threads(1);
     }
-    const char *providers[] = {"snprintf", "sprintf", "fprintf", "printf", "dprintf",
-                               "asprintf", "vsnprintf", "vsprintf", "vdprintf", "vasprintf"};
-    for (size_t i = 0; i < sizeof(providers) / sizeof(*providers); i++) {
-        if (check_gnu_provider(providers[i])) return 2;
+#define CHECK_BINDING(name) \
+    if (check_gnu_provider(#name)) return 2; \
+    if (dlsym(RTLD_DEFAULT, #name) != (void *)&name) { \
+        fprintf(stderr, "FAIL: unexpected relocation for %s\n", #name); \
+        return 2; \
     }
-    int fails = 0;
-    fails += test_snprintf_contracts();
-    fails += test_sprintf_contracts();
-    fails += test_vsnprintf_contracts();
-    fails += test_vsprintf_contracts();
-    fails += test_fprintf_contracts();
-    fails += test_printf_redirect_contracts();
-    fails += test_dprintf_contracts();
-    fails += test_vdprintf_contracts();
-    fails += test_asprintf_contracts();
-    fails += test_vasprintf_contracts();
+    PRINTF_CONTRACTS(CHECK_BINDING)
+#undef CHECK_BINDING
+    int fails = printf_contracts();
     fails += many_printf_arguments();
+#define USE_BINDING(name) direct_##name = &name;
+    PRINTF_CONTRACTS(USE_BINDING)
+#undef USE_BINDING
+    fails += printf_contracts();
 
     if (fails) {
         fprintf(stderr, "fixture_stdio_printf: %d FAILED\n", fails);

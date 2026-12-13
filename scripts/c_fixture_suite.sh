@@ -243,7 +243,7 @@ for src in "${matched_sources[@]}"; do
   elif [[ "${name}" == fixture_malloc || "${name}" == fixture_stdio ]]; then
     ldflags="-ldl"
   elif [[ "${name}" == "fixture_math" ]]; then
-    ldflags="-lm"
+    ldflags="-lm -ldl"
   elif [[ "${name}" == "fixture_stdio_printf" ]]; then
     ldflags="-lm -pthread -ldl"
   fi
@@ -540,7 +540,7 @@ run_fixture() {
   if [[ "${name}" == fixture_malloc || "${name}" == fixture_malloc_stress ]]; then
     fixture_env=("FRANKENLIBC_ALLOCATOR_PROVIDER=${LIB_PATH}"
                  "FRANKENLIBC_ALLOCATOR_RECORD=${case_dir}/provider.tsv")
-  elif [[ "${name}" == fixture_stdio_printf ]]; then
+  elif [[ "${name}" == fixture_stdio_printf || "${name}" == fixture_math ]]; then
     fixture_env=("FRANKENLIBC_TEST_LIBRARY=${LIB_PATH}")
   fi
   if [[ "${name}" == "fixture_hardened_first_heal" ]]; then
