@@ -1,0 +1,264 @@
+{
+  "schema_version": "frankenlibc.security_qualification_manifest.v1",
+  "profile_id": "libpng-confined-png-worker-v1",
+  "beads": [
+    "bd-reality-202609-lx578q.46",
+    "bd-reality-202609-lx578q.47"
+  ],
+  "upstream_project": {
+    "name": "libpng",
+    "repository_url": "https://github.com/pnggroup/libpng.git",
+    "spdx_license": "libpng-2.0",
+    "cross_application_role": "Third independent real upstream C codebase (pnggroup/libpng v1.6.51 vs patched v1.6.54, separate from libarchive and zlib) exercising CVE-2026-22695 heap buffer overflow / over-read in png_image_read_direct_scaled() via ordinary -O2 dynamically linked malloc/free/memcpy/memset bindings."
+  },
+  "pinned_revisions": {
+    "png_scaled_stride_vulnerable": {
+      "role": "vulnerable_png_interlaced_16_to_8_decoder",
+      "tag": "v1.6.51",
+      "tag_object": "ca38cbf364b1241abd1f87aff45aeb1a9e4eccf8",
+      "source_commit": "49363adcfaf098748d7a4c8c624ad8c45a8c3a86",
+      "advisory_id": "GHSA-libpng-cve-2026-22695",
+      "cve_id": "CVE-2026-22695",
+      "cvss": 7.5,
+      "source_path": "pngread.c",
+      "mechanism": "In png_image_read_direct_scaled() (introduced in v1.6.51 for interlaced 16-to-8 bit simplified API reads), memcpy(output_row, local_row, (size_t)row_bytes) casts signed ptrdiff_t display->row_bytes directly to size_t; when the caller passes a documented negative bottom-up row_stride, (size_t)row_bytes wraps to ~2^64 bytes, overflowing past the heap-allocated output pixel buffer and over-reading past local_row."
+    },
+    "patched_reference": {
+      "role": "patched_control_and_validator",
+      "tag": "v1.6.54",
+      "tag_object": "5245be1cc9ca09595daf24780bfa7c3573d5299e",
+      "source_commit": "02f2b4f4699f0ef9111a6534f093b53732df4452"
+    }
+  },
+  "confinement_policy": {
+    "backend": "bwrap-ro-root-isolated-staging",
+    "require_isolation": true,
+    "unshare_net": true,
+    "unshare_ipc": true,
+    "unshare_uts": true,
+    "die_with_parent": true,
+    "max_compressed_input_bytes": 16777216,
+    "max_staged_output_bytes": 67108864,
+    "max_rss_bytes": 536870912,
+    "max_open_fds": 64,
+    "deadline_seconds": 30,
+    "max_bundle_files": 512,
+    "max_bundle_bytes": 67108864
+  },
+  "build_policy": {
+    "optimization_flag": "-O2",
+    "required_dynamic_undef_symbols": [
+      "malloc",
+      "free",
+      "memcpy",
+      "memset"
+    ]
+  },
+  "counterfactual_arms": [
+    {
+      "arm": "H",
+      "application": "vulnerable",
+      "provider": "host_glibc",
+      "mode": "none"
+    },
+    {
+      "arm": "S",
+      "application": "vulnerable",
+      "provider": "frankenlibc",
+      "mode": "strict"
+    },
+    {
+      "arm": "F",
+      "application": "vulnerable",
+      "provider": "frankenlibc",
+      "mode": "hardened"
+    },
+    {
+      "arm": "P",
+      "application": "patched_v1_6_54",
+      "provider": "host_glibc",
+      "mode": "none"
+    },
+    {
+      "arm": "PF",
+      "application": "patched_v1_6_54",
+      "provider": "frankenlibc",
+      "mode": "hardened"
+    }
+  ],
+  "matrix_cells": {
+    "libpng_neg_stride_primary": {
+      "case_id": "S09_libpng_neg_stride_64x2_rgb_underflow",
+      "width": 64,
+      "height": 2,
+      "bit_depth": 16,
+      "color_type": 2,
+      "interlaced": true,
+      "out_format": "rgb8",
+      "negative_stride": true,
+      "watchpoint_offset": 0,
+      "watchpoint_kind": "write",
+      "payload_seed": 202622695
+    },
+    "libpng_neg_stride_secondary": {
+      "case_id": "S14_libpng_neg_stride_96x4_rgba_underflow",
+      "width": 96,
+      "height": 4,
+      "bit_depth": 16,
+      "color_type": 6,
+      "interlaced": true,
+      "out_format": "rgba8",
+      "negative_stride": true,
+      "watchpoint_offset": 0,
+      "watchpoint_kind": "write",
+      "payload_seed": 202622696
+    },
+    "benign_corpus": [
+      {
+        "case_id": "S10_png_8bit_rgb_noninterlaced",
+        "width": 64,
+        "height": 32,
+        "bit_depth": 8,
+        "color_type": 2,
+        "interlaced": false,
+        "out_format": "rgb8",
+        "negative_stride": false,
+        "payload_seed": 1101
+      },
+      {
+        "case_id": "S10_png_8bit_rgba_interlaced",
+        "width": 48,
+        "height": 24,
+        "bit_depth": 8,
+        "color_type": 6,
+        "interlaced": true,
+        "out_format": "rgba8",
+        "negative_stride": false,
+        "payload_seed": 1102
+      },
+      {
+        "case_id": "S10_png_16bit_rgb_noninterlaced_to_8bit",
+        "width": 64,
+        "height": 16,
+        "bit_depth": 16,
+        "color_type": 2,
+        "interlaced": false,
+        "out_format": "rgb8",
+        "negative_stride": false,
+        "payload_seed": 1103
+      },
+      {
+        "case_id": "S10_png_16bit_rgb_interlaced_positive_stride",
+        "width": 64,
+        "height": 16,
+        "bit_depth": 16,
+        "color_type": 2,
+        "interlaced": true,
+        "out_format": "rgb8",
+        "negative_stride": false,
+        "payload_seed": 1104
+      },
+      {
+        "case_id": "S10_png_8bit_gray_bottom_up_neg_stride",
+        "width": 128,
+        "height": 32,
+        "bit_depth": 8,
+        "color_type": 0,
+        "interlaced": false,
+        "out_format": "gray8",
+        "negative_stride": true,
+        "payload_seed": 1105
+      }
+    ],
+    "holdout_mutations": [
+      {
+        "case_id": "S23_holdout_libpng_neg_stride_48x4_rgb",
+        "kind": "libpng_neg_stride_overflow",
+        "width": 48,
+        "height": 4,
+        "bit_depth": 16,
+        "color_type": 2,
+        "interlaced": true,
+        "out_format": "rgb8",
+        "negative_stride": true,
+        "watchpoint_offset": 0,
+        "payload_seed": 1701
+      },
+      {
+        "case_id": "S23_holdout_libpng_neg_stride_80x3_rgba",
+        "kind": "libpng_neg_stride_overflow",
+        "width": 80,
+        "height": 3,
+        "bit_depth": 16,
+        "color_type": 6,
+        "interlaced": true,
+        "out_format": "rgba8",
+        "negative_stride": true,
+        "watchpoint_offset": 0,
+        "payload_seed": 1702
+      },
+      {
+        "case_id": "S23_holdout_libpng_neg_stride_128x2_gray",
+        "kind": "libpng_neg_stride_overflow",
+        "width": 128,
+        "height": 2,
+        "bit_depth": 16,
+        "color_type": 0,
+        "interlaced": true,
+        "out_format": "gray8",
+        "negative_stride": true,
+        "watchpoint_offset": 0,
+        "payload_seed": 1703
+      },
+      {
+        "case_id": "S23_holdout_boundary_inlined_direct_write_bypass",
+        "kind": "inlined_bypass_challenge",
+        "expected_qualification": "unsupported"
+      },
+      {
+        "case_id": "S23_holdout_boundary_libpng_direct_pixel_loop_bypass",
+        "kind": "direct_pixel_loop_bypass_challenge",
+        "expected_qualification": "unsupported"
+      }
+    ],
+    "lifecycle_controls": [
+      "S17_symlink_swap_in_staging_rejected",
+      "S17_dotdot_traversal_in_staging_rejected",
+      "S17_oversized_input_quota_rejected_pre_exec",
+      "S17_child_crash_sigabrt_unpublished",
+      "S17_deadline_timeout_kills_process_tree_unpublished",
+      "S17_corrupt_output_validator_rejection_unpublished"
+    ]
+  },
+  "performance_protocol": {
+    "warmup_blocks": 3,
+    "paired_blocks": 30,
+    "seed": 20261213,
+    "bootstrap_resamples": 1000,
+    "width": 256,
+    "height": 256,
+    "bit_depth": 8,
+    "color_type": 2,
+    "interlaced": false,
+    "out_format": "rgb8",
+    "max_wall_time_ratio_ci95_upper": 2.0
+  },
+  "required_acceptances_for_s22": [
+    "S03",
+    "S05",
+    "S07",
+    "S09",
+    "S10",
+    "S11",
+    "S12",
+    "S14",
+    "S15",
+    "S17",
+    "S19",
+    "S20",
+    "S21",
+    "S23",
+    "S24",
+    "VR.8.4"
+  ]
+}

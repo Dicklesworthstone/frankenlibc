@@ -22,7 +22,8 @@
       "detail": {
         "admitted": false,
         "candidate_input_bytes": 16778240,
-        "max_compressed_input_bytes": 16777216
+        "max_compressed_input_bytes": 16777216,
+        "reason": "compressed_input_quota_exceeded"
       },
       "passed": true
     },
@@ -43,7 +44,7 @@
       "detail": {
         "signal": 9,
         "timed_out": true,
-        "wall_ms": 503.586
+        "wall_ms": 503.12
       },
       "passed": true
     },

@@ -1,0 +1,64 @@
+{
+  "candidate_libc": {
+    "filename": "libfrankenlibc_abi.so",
+    "role": "release_candidate_libc",
+    "sha256": "90d75c96ac4e86a4e46b367f04d5195cebfc09909a41f21b25cc60488e5cc178",
+    "size_bytes": 19169720
+  },
+  "confinement_policy": {
+    "backend": "bwrap-ro-root-isolated-staging",
+    "deadline_seconds": 30,
+    "die_with_parent": true,
+    "max_bundle_bytes": 67108864,
+    "max_bundle_files": 512,
+    "max_compressed_input_bytes": 16777216,
+    "max_open_fds": 64,
+    "max_rss_bytes": 536870912,
+    "max_staged_output_bytes": 67108864,
+    "require_isolation": true,
+    "unshare_ipc": true,
+    "unshare_net": true,
+    "unshare_uts": true
+  },
+  "diagnostic_helpers": {
+    "hw_watchpoint_tracer_sha256": "b7f2b270ab27bb91baf24e5d974a17502cd25a8a74cffac17a11561198883380",
+    "libpng_worker_sha256": "c995c40b0bae9ce2c53677fc04625d7b458c791d4d91a96c899657a526c7236f",
+    "libwatch_alloc_notify_sha256": "3fa9595a06a3629d917ed40692bf68950cabb476d8ba6d21f5ab6130e753f514"
+  },
+  "environment_stratum": {
+    "arch": "x86_64",
+    "c_compiler": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+    "host_libc": "ldd (Ubuntu GLIBC 2.43-2ubuntu2.8) 2.43",
+    "kernel": "7.0.0-30-generic"
+  },
+  "manifest_sha256": "42f988d5162ce94398c99bbc31ed8783d9cd545de833877d2dc227e3f769c489",
+  "source_commit": "5c24d4699b4f61833925882104eab11ce15f618f",
+  "upstream_builds": {
+    "patched_reference": {
+      "dynamic_undef_verified": [
+        "free",
+        "malloc",
+        "memcpy",
+        "memset"
+      ],
+      "filename": "libpng16.so.16.54.0",
+      "sha256": "6022d0cf910487abe83f9e71003e2f24e9757c5b22d41aa7f392a61037735980",
+      "size_bytes": 1059960,
+      "source_commit": "02f2b4f4699f0ef9111a6534f093b53732df4452",
+      "tag": "v1.6.54"
+    },
+    "png_scaled_stride_vulnerable": {
+      "dynamic_undef_verified": [
+        "free",
+        "malloc",
+        "memcpy",
+        "memset"
+      ],
+      "filename": "libpng16.so.16.51.0",
+      "sha256": "256dbcbdabc312b36cb92eccfb0f83ab02d65a86322f0a303bce9dd4b25c85fe",
+      "size_bytes": 1025976,
+      "source_commit": "49363adcfaf098748d7a4c8c624ad8c45a8c3a86",
+      "tag": "v1.6.51"
+    }
+  }
+}

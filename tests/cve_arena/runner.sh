@@ -1214,6 +1214,8 @@ main() {
         qual_proj="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("upstream_project",{}).get("name",""))' "${OPT_QUALIFICATION_MANIFEST}" 2>/dev/null || true)"
         if [[ "${qual_proj}" == "zlib" ]]; then
             qual_script="${SCRIPT_DIR}/zlib_qualification.py"
+        elif [[ "${qual_proj}" == "libpng" ]]; then
+            qual_script="${SCRIPT_DIR}/libpng_qualification.py"
         fi
         local -a qual_cmd=(
             python3 "${qual_script}" run

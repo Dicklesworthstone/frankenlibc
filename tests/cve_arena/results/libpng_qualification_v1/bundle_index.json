@@ -1,0 +1,66 @@
+{
+  "files": [
+    {
+      "rel_path": "REPORT.md",
+      "sha256": "91ed859804e398aa2f32e896f2f4cbda8b74589fb13cf70f85fbdddf4c117ac5",
+      "size_bytes": 5279
+    },
+    {
+      "rel_path": "artifact_identities.json",
+      "sha256": "49ac81e59ce4d2f4775aab06a2957d1c7787e38bf86efa4592f7fe4304953735",
+      "size_bytes": 2171
+    },
+    {
+      "rel_path": "benign_s10.json",
+      "sha256": "8d1e9cdbf74d0e449726ef9b64fb2ee88a5b1e1495ac781d45f60123a83715da",
+      "size_bytes": 10594
+    },
+    {
+      "rel_path": "holdout_s23.json",
+      "sha256": "048bde415c453cd34971140e5b1334abe495cbfb84699f8207d47898549171cc",
+      "size_bytes": 36586
+    },
+    {
+      "rel_path": "libpng_s09_primary.json",
+      "sha256": "69e7bf75d649af5e181e850076b0203f1e063bd256ec2d9ea5f8db3a7d72a612",
+      "size_bytes": 10162
+    },
+    {
+      "rel_path": "libpng_s11_corrupt.json",
+      "sha256": "9770cd171e61a95ab1b25c1bdc39e282d2adae6f76aa089b50cbd26d46341f44",
+      "size_bytes": 218
+    },
+    {
+      "rel_path": "libpng_s14_secondary.json",
+      "sha256": "ffb09a89ff3cf83f310430386337a6a7d7e0e5c7660dcc70386c233a4f01f1ee",
+      "size_bytes": 10165
+    },
+    {
+      "rel_path": "lifecycle_s17.json",
+      "sha256": "af5461b0d6ac06976343d1e90377591f489de7e9125efe12e269697c1f6bd807",
+      "size_bytes": 1594
+    },
+    {
+      "rel_path": "observations.jsonl",
+      "sha256": "a4d9b220022df8f8336cb56463ccab098fc5fc0ca51fbb87a1c2074c2d829dd3",
+      "size_bytes": 39684
+    },
+    {
+      "rel_path": "performance_s15.json",
+      "sha256": "2999b26ed046865df43fb27dd9d166f87b59db48c22a5d42bf567e0ebefdd5f7",
+      "size_bytes": 20192
+    },
+    {
+      "rel_path": "qualification_manifest.v1.json",
+      "sha256": "42f988d5162ce94398c99bbc31ed8783d9cd545de833877d2dc227e3f769c489",
+      "size_bytes": 7670
+    },
+    {
+      "rel_path": "s22_disposition.json",
+      "sha256": "26f4995ddc267f7df86c96d9e34345c0decdfc15254e0f63cf318700d72c62b6",
+      "size_bytes": 1370
+    }
+  ],
+  "profile_id": "libpng-confined-png-worker-v1",
+  "schema_version": "frankenlibc.security_qualification_bundle.v1"
+}

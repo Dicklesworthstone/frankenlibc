@@ -2890,7 +2890,11 @@ def run_qualification(args: argparse.Namespace) -> int:
 
     glibc_ver = subprocess.check_output(["ldd", "--version"], text=True).splitlines()[0].strip()
     cc_ver = subprocess.check_output(["cc", "--version"], text=True).splitlines()[0].strip()
+    source_commit = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=pathlib.Path(__file__).resolve().parents[2], text=True
+    ).strip()
     artifact_identities = {
+        "source_commit": source_commit,
         "manifest_sha256": manifest_sha,
         "candidate_libc": candidate_meta,
         "upstream_builds": {

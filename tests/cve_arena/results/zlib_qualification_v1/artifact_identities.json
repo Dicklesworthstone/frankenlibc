@@ -2,8 +2,8 @@
   "candidate_libc": {
     "filename": "libfrankenlibc_abi.so",
     "role": "release_candidate_libc",
-    "sha256": "8a891ecbbbb24ca94b3ad231aa54b3e527d557d0175da3dc15bea0cbe2029ad1",
-    "size_bytes": 18066160
+    "sha256": "90d75c96ac4e86a4e46b367f04d5195cebfc09909a41f21b25cc60488e5cc178",
+    "size_bytes": 19169720
   },
   "diagnostic_helpers": {
     "hw_watchpoint_tracer_sha256": "b7f2b270ab27bb91baf24e5d974a17502cd25a8a74cffac17a11561198883380",
@@ -13,10 +13,11 @@
   "environment_stratum": {
     "arch": "x86_64",
     "c_compiler": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
-    "host_libc": "ldd (Ubuntu GLIBC 2.43-2ubuntu2.7) 2.43",
+    "host_libc": "ldd (Ubuntu GLIBC 2.43-2ubuntu2.8) 2.43",
     "kernel": "7.0.0-30-generic"
   },
   "manifest_sha256": "916d26d4b14cef632a1b9d98d2a0388ecd0e8ff5245143a1e0cf20e580ae2d23",
+  "source_commit": "5c24d4699b4f61833925882104eab11ce15f618f",
   "upstream_builds": {
     "gzip_extra_vulnerable": {
       "dynamic_undef_verified": [

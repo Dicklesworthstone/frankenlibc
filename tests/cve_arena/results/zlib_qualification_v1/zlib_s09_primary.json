@@ -24,15 +24,15 @@
       },
       "input_sha256": "7ed7eed3f8d894464402971dc00d84dbec1f484ad45b5908ebe709a3bf529de8",
       "metrics": {
-        "cpu_ms": 8.104,
+        "cpu_ms": 8.46,
         "extra_fnv1a64": "d20055e6b44527bd",
         "extra_len": 1024,
         "out_bytes": 512,
         "payload_fnv1a64": "8f9ce119b3d85e1e",
         "rc": 0,
-        "ru_maxrss_kb": 10364,
-        "vm_data_kb": 5688,
-        "vm_hwm_kb": 10428,
+        "ru_maxrss_kb": 10356,
+        "vm_data_kb": 4460,
+        "vm_hwm_kb": 10380,
         "zret": 1
       },
       "mode": "hardened",
@@ -61,7 +61,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 12.17
+        "wall_ms": 12.6
       }
     },
     "H": {
@@ -110,7 +110,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 101.936
+        "wall_ms": 114.924
       }
     },
     "P": {
@@ -135,15 +135,15 @@
       },
       "input_sha256": "7ed7eed3f8d894464402971dc00d84dbec1f484ad45b5908ebe709a3bf529de8",
       "metrics": {
-        "cpu_ms": 5.569,
+        "cpu_ms": 5.248,
         "extra_fnv1a64": "d20055e6b44527bd",
         "extra_len": 1024,
         "out_bytes": 512,
         "payload_fnv1a64": "8f9ce119b3d85e1e",
         "rc": 0,
-        "ru_maxrss_kb": 1824,
+        "ru_maxrss_kb": 1932,
         "vm_data_kb": 228,
-        "vm_hwm_kb": 1948,
+        "vm_hwm_kb": 1932,
         "zret": 1
       },
       "mode": "none",
@@ -172,7 +172,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 9.033
+        "wall_ms": 8.351
       }
     },
     "PF": {
@@ -199,15 +199,15 @@
       },
       "input_sha256": "7ed7eed3f8d894464402971dc00d84dbec1f484ad45b5908ebe709a3bf529de8",
       "metrics": {
-        "cpu_ms": 9.015,
+        "cpu_ms": 8.007,
         "extra_fnv1a64": "d20055e6b44527bd",
         "extra_len": 1024,
         "out_bytes": 512,
         "payload_fnv1a64": "8f9ce119b3d85e1e",
         "rc": 0,
-        "ru_maxrss_kb": 10208,
-        "vm_data_kb": 4724,
-        "vm_hwm_kb": 10328,
+        "ru_maxrss_kb": 10100,
+        "vm_data_kb": 3384,
+        "vm_hwm_kb": 10208,
         "zret": 1
       },
       "mode": "hardened",
@@ -236,7 +236,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 12.626
+        "wall_ms": 13.456
       }
     },
     "S": {
@@ -265,7 +265,7 @@
       "oracle": {
         "armed_count": 1,
         "disarmed_count": 0,
-        "first_fault_rip": "0x7caa71266b66",
+        "first_fault_rip": "0x71aaf12c60e6",
         "hit_count": 1,
         "raw_exit_code": 139,
         "raw_term_signal": 11,
@@ -285,7 +285,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 117.987
+        "wall_ms": 107.454
       }
     }
   },

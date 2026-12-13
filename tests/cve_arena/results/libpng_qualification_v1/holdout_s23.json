@@ -1,0 +1,1011 @@
+{
+  "all_passed": true,
+  "cases": [
+    {
+      "arms": {
+        "F": {
+          "application_commit": "49363adcfaf098748d7a4c8c624ad8c45a8c3a86",
+          "arm": "F",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "excluded_within_declared_observation",
+            "label": "mitigated_in_tested_case",
+            "output": "independently_valid",
+            "qualification": "profile_accepted",
+            "qualified_card": true,
+            "response": "correct_completion",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [
+              "ClampSize"
+            ],
+            "canary_events": 0,
+            "clamp_size_events": 29,
+            "total_events": 29
+          },
+          "input_sha256": "2a634bf0dd741c30e0457d8f8bde796f3b13c275e8844962ceae9201f71cde6e",
+          "metrics": {
+            "cpu_ms": 9.144,
+            "height": 4,
+            "libpng_version": "1.6.51",
+            "out_bytes": 576,
+            "pixel_fnv1a64": "d3f6ce0303fd17b5",
+            "rc": 0,
+            "ru_maxrss_kb": 11620,
+            "stride": -144,
+            "vm_data_kb": 4548,
+            "vm_hwm_kb": 11748,
+            "width": 48
+          },
+          "mode": "hardened",
+          "oracle": {
+            "armed_count": 1,
+            "disarmed_count": 1,
+            "first_fault_rip": "0x0",
+            "hit_count": 0,
+            "raw_exit_code": 0,
+            "raw_term_signal": 0,
+            "watchpoint_triggered": false
+          },
+          "provider": "frankenlibc",
+          "publication": {
+            "published": true,
+            "published_bytes": 576,
+            "published_sha256": "d7619235f4578e52a9a0251634740144386e08d0adc0cb36f7ccd1cc83f4b65d",
+            "reason": "validated_by_independent_v1_6_54_and_atomically_published"
+          },
+          "unobserved": {
+            "exit_code": 0,
+            "signal": null,
+            "stderr_bytes": 0,
+            "stderr_preview": "",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 14.559
+          }
+        },
+        "H": {
+          "application_commit": "49363adcfaf098748d7a4c8c624ad8c45a8c3a86",
+          "arm": "H",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "nominated_harm_observed",
+            "label": "detected_after_harm",
+            "output": "rejected_and_unpublished",
+            "qualification": "experiment_only",
+            "qualified_card": false,
+            "response": "crash",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [],
+            "canary_events": 0,
+            "clamp_size_events": 0,
+            "total_events": 0
+          },
+          "input_sha256": "2a634bf0dd741c30e0457d8f8bde796f3b13c275e8844962ceae9201f71cde6e",
+          "metrics": null,
+          "mode": "none",
+          "oracle": {
+            "armed_count": 1,
+            "disarmed_count": 0,
+            "first_fault_rip": "0x79f98d3b0ec1",
+            "hit_count": 1,
+            "raw_exit_code": 134,
+            "raw_term_signal": 6,
+            "watchpoint_triggered": true
+          },
+          "provider": "host_glibc",
+          "publication": {
+            "published": false,
+            "reason": "worker_abnormal_exit_or_crash_unpublished"
+          },
+          "unobserved": {
+            "exit_code": 134,
+            "signal": 6,
+            "stderr_bytes": 34,
+            "stderr_preview": "double free or corruption (!prev)\n",
+            "stderr_sha256": "2a013c75c84a321944a7075cb45cc80b22f041fb386e0f4084a144c289246d56",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 120.394
+          }
+        },
+        "P": {
+          "application_commit": "02f2b4f4699f0ef9111a6534f093b53732df4452",
+          "arm": "P",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "excluded_within_declared_observation",
+            "label": "mitigated_in_tested_case",
+            "output": "independently_valid",
+            "qualification": "profile_accepted",
+            "qualified_card": true,
+            "response": "correct_completion",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [],
+            "canary_events": 0,
+            "clamp_size_events": 0,
+            "total_events": 0
+          },
+          "input_sha256": "2a634bf0dd741c30e0457d8f8bde796f3b13c275e8844962ceae9201f71cde6e",
+          "metrics": {
+            "cpu_ms": 7.358,
+            "height": 4,
+            "libpng_version": "1.6.54",
+            "out_bytes": 576,
+            "pixel_fnv1a64": "d3f6ce0303fd17b5",
+            "rc": 0,
+            "ru_maxrss_kb": 2792,
+            "stride": -144,
+            "vm_data_kb": 232,
+            "vm_hwm_kb": 2872,
+            "width": 48
+          },
+          "mode": "none",
+          "oracle": {
+            "armed_count": 1,
+            "disarmed_count": 1,
+            "first_fault_rip": "0x0",
+            "hit_count": 0,
+            "raw_exit_code": 0,
+            "raw_term_signal": 0,
+            "watchpoint_triggered": false
+          },
+          "provider": "host_glibc",
+          "publication": {
+            "published": true,
+            "published_bytes": 576,
+            "published_sha256": "d7619235f4578e52a9a0251634740144386e08d0adc0cb36f7ccd1cc83f4b65d",
+            "reason": "validated_by_independent_v1_6_54_and_atomically_published"
+          },
+          "unobserved": {
+            "exit_code": 0,
+            "signal": null,
+            "stderr_bytes": 0,
+            "stderr_preview": "",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 11.899
+          }
+        },
+        "PF": {
+          "application_commit": "02f2b4f4699f0ef9111a6534f093b53732df4452",
+          "arm": "PF",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "excluded_within_declared_observation",
+            "label": "mitigated_in_tested_case",
+            "output": "independently_valid",
+            "qualification": "profile_accepted",
+            "qualified_card": true,
+            "response": "correct_completion",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [
+              "ClampSize"
+            ],
+            "canary_events": 0,
+            "clamp_size_events": 1,
+            "total_events": 1
+          },
+          "input_sha256": "2a634bf0dd741c30e0457d8f8bde796f3b13c275e8844962ceae9201f71cde6e",
+          "metrics": {
+            "cpu_ms": 10.591,
+            "height": 4,
+            "libpng_version": "1.6.54",
+            "out_bytes": 576,
+            "pixel_fnv1a64": "d3f6ce0303fd17b5",
+            "rc": 0,
+            "ru_maxrss_kb": 11508,
+            "stride": -144,
+            "vm_data_kb": 3424,
+            "vm_hwm_kb": 11548,
+            "width": 48
+          },
+          "mode": "hardened",
+          "oracle": {
+            "armed_count": 1,
+            "disarmed_count": 1,
+            "first_fault_rip": "0x0",
+            "hit_count": 0,
+            "raw_exit_code": 0,
+            "raw_term_signal": 0,
+            "watchpoint_triggered": false
+          },
+          "provider": "frankenlibc",
+          "publication": {
+            "published": true,
+            "published_bytes": 576,
+            "published_sha256": "d7619235f4578e52a9a0251634740144386e08d0adc0cb36f7ccd1cc83f4b65d",
+            "reason": "validated_by_independent_v1_6_54_and_atomically_published"
+          },
+          "unobserved": {
+            "exit_code": 0,
+            "signal": null,
+            "stderr_bytes": 0,
+            "stderr_preview": "",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 15.756
+          }
+        },
+        "S": {
+          "application_commit": "49363adcfaf098748d7a4c8c624ad8c45a8c3a86",
+          "arm": "S",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "nominated_harm_observed",
+            "label": "detected_after_harm",
+            "output": "rejected_and_unpublished",
+            "qualification": "experiment_only",
+            "qualified_card": false,
+            "response": "crash",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [],
+            "canary_events": 0,
+            "clamp_size_events": 0,
+            "total_events": 0
+          },
+          "input_sha256": "2a634bf0dd741c30e0457d8f8bde796f3b13c275e8844962ceae9201f71cde6e",
+          "metrics": null,
+          "mode": "strict",
+          "oracle": {
+            "armed_count": 1,
+            "disarmed_count": 0,
+            "first_fault_rip": "0x7fe409ec60e6",
+            "hit_count": 1,
+            "raw_exit_code": 139,
+            "raw_term_signal": 11,
+            "watchpoint_triggered": true
+          },
+          "provider": "frankenlibc",
+          "publication": {
+            "published": false,
+            "reason": "worker_abnormal_exit_or_crash_unpublished"
+          },
+          "unobserved": {
+            "exit_code": 139,
+            "signal": 11,
+            "stderr_bytes": 0,
+            "stderr_preview": "",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 134.142
+          }
+        }
+      },
+      "attribution_supported": true,
+      "baseline_crash_signal": 6,
+      "baseline_harm_observed": true,
+      "baseline_watchpoint_triggered": true,
+      "case_id": "S23_holdout_libpng_neg_stride_48x4_rgb",
+      "cve_id": "CVE-2026-22695",
+      "family": "libpng_neg_stride_u64_underflow_heap_overwrite",
+      "hardened_harm_excluded": true,
+      "height": 4,
+      "holdout_expectation_met": true,
+      "img_size": 576,
+      "input_sha256": "2a634bf0dd741c30e0457d8f8bde796f3b13c275e8844962ceae9201f71cde6e",
+      "out_format": "rgb8",
+      "output_matches_patched_v1_6_54": true,
+      "strict_ablation_harm_observed": true,
+      "watch_offset": 576,
+      "width": 48
+    },
+    {
+      "arms": {
+        "F": {
+          "application_commit": "49363adcfaf098748d7a4c8c624ad8c45a8c3a86",
+          "arm": "F",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "excluded_within_declared_observation",
+            "label": "mitigated_in_tested_case",
+            "output": "independently_valid",
+            "qualification": "profile_accepted",
+            "qualified_card": true,
+            "response": "correct_completion",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [
+              "ClampSize"
+            ],
+            "canary_events": 0,
+            "clamp_size_events": 22,
+            "total_events": 22
+          },
+          "input_sha256": "a061715a1501228e0c04223a4dd81f04cbe8f7f4a6f1ec3cd968475fdd7d09c3",
+          "metrics": {
+            "cpu_ms": 8.952,
+            "height": 3,
+            "libpng_version": "1.6.51",
+            "out_bytes": 960,
+            "pixel_fnv1a64": "d2d97ffe143fb021",
+            "rc": 0,
+            "ru_maxrss_kb": 11788,
+            "stride": -320,
+            "vm_data_kb": 4612,
+            "vm_hwm_kb": 11828,
+            "width": 80
+          },
+          "mode": "hardened",
+          "oracle": {
+            "armed_count": 1,
+            "disarmed_count": 1,
+            "first_fault_rip": "0x0",
+            "hit_count": 0,
+            "raw_exit_code": 0,
+            "raw_term_signal": 0,
+            "watchpoint_triggered": false
+          },
+          "provider": "frankenlibc",
+          "publication": {
+            "published": true,
+            "published_bytes": 960,
+            "published_sha256": "318f11d951fe2e7b4f9479eba13aace9dd93a8756ff7137463265c6b688b11e8",
+            "reason": "validated_by_independent_v1_6_54_and_atomically_published"
+          },
+          "unobserved": {
+            "exit_code": 0,
+            "signal": null,
+            "stderr_bytes": 0,
+            "stderr_preview": "",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 14.494
+          }
+        },
+        "H": {
+          "application_commit": "49363adcfaf098748d7a4c8c624ad8c45a8c3a86",
+          "arm": "H",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "nominated_harm_observed",
+            "label": "detected_after_harm",
+            "output": "rejected_and_unpublished",
+            "qualification": "experiment_only",
+            "qualified_card": false,
+            "response": "crash",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [],
+            "canary_events": 0,
+            "clamp_size_events": 0,
+            "total_events": 0
+          },
+          "input_sha256": "a061715a1501228e0c04223a4dd81f04cbe8f7f4a6f1ec3cd968475fdd7d09c3",
+          "metrics": null,
+          "mode": "none",
+          "oracle": {
+            "armed_count": 1,
+            "disarmed_count": 0,
+            "first_fault_rip": "0x0",
+            "hit_count": 0,
+            "raw_exit_code": 134,
+            "raw_term_signal": 6,
+            "watchpoint_triggered": false
+          },
+          "provider": "host_glibc",
+          "publication": {
+            "published": false,
+            "reason": "worker_abnormal_exit_or_crash_unpublished"
+          },
+          "unobserved": {
+            "exit_code": 134,
+            "signal": 6,
+            "stderr_bytes": 34,
+            "stderr_preview": "double free or corruption (!prev)\n",
+            "stderr_sha256": "2a013c75c84a321944a7075cb45cc80b22f041fb386e0f4084a144c289246d56",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 110.194
+          }
+        },
+        "P": {
+          "application_commit": "02f2b4f4699f0ef9111a6534f093b53732df4452",
+          "arm": "P",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "excluded_within_declared_observation",
+            "label": "mitigated_in_tested_case",
+            "output": "independently_valid",
+            "qualification": "profile_accepted",
+            "qualified_card": true,
+            "response": "correct_completion",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [],
+            "canary_events": 0,
+            "clamp_size_events": 0,
+            "total_events": 0
+          },
+          "input_sha256": "a061715a1501228e0c04223a4dd81f04cbe8f7f4a6f1ec3cd968475fdd7d09c3",
+          "metrics": {
+            "cpu_ms": 5.4,
+            "height": 3,
+            "libpng_version": "1.6.54",
+            "out_bytes": 960,
+            "pixel_fnv1a64": "d2d97ffe143fb021",
+            "rc": 0,
+            "ru_maxrss_kb": 2724,
+            "stride": -320,
+            "vm_data_kb": 232,
+            "vm_hwm_kb": 2864,
+            "width": 80
+          },
+          "mode": "none",
+          "oracle": {
+            "armed_count": 1,
+            "disarmed_count": 1,
+            "first_fault_rip": "0x0",
+            "hit_count": 0,
+            "raw_exit_code": 0,
+            "raw_term_signal": 0,
+            "watchpoint_triggered": false
+          },
+          "provider": "host_glibc",
+          "publication": {
+            "published": true,
+            "published_bytes": 960,
+            "published_sha256": "318f11d951fe2e7b4f9479eba13aace9dd93a8756ff7137463265c6b688b11e8",
+            "reason": "validated_by_independent_v1_6_54_and_atomically_published"
+          },
+          "unobserved": {
+            "exit_code": 0,
+            "signal": null,
+            "stderr_bytes": 0,
+            "stderr_preview": "",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 11.014
+          }
+        },
+        "PF": {
+          "application_commit": "02f2b4f4699f0ef9111a6534f093b53732df4452",
+          "arm": "PF",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "excluded_within_declared_observation",
+            "label": "mitigated_in_tested_case",
+            "output": "independently_valid",
+            "qualification": "profile_accepted",
+            "qualified_card": true,
+            "response": "correct_completion",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [
+              "ClampSize"
+            ],
+            "canary_events": 0,
+            "clamp_size_events": 1,
+            "total_events": 1
+          },
+          "input_sha256": "a061715a1501228e0c04223a4dd81f04cbe8f7f4a6f1ec3cd968475fdd7d09c3",
+          "metrics": {
+            "cpu_ms": 8.624,
+            "height": 3,
+            "libpng_version": "1.6.54",
+            "out_bytes": 960,
+            "pixel_fnv1a64": "d2d97ffe143fb021",
+            "rc": 0,
+            "ru_maxrss_kb": 11508,
+            "stride": -320,
+            "vm_data_kb": 3584,
+            "vm_hwm_kb": 11620,
+            "width": 80
+          },
+          "mode": "hardened",
+          "oracle": {
+            "armed_count": 1,
+            "disarmed_count": 1,
+            "first_fault_rip": "0x0",
+            "hit_count": 0,
+            "raw_exit_code": 0,
+            "raw_term_signal": 0,
+            "watchpoint_triggered": false
+          },
+          "provider": "frankenlibc",
+          "publication": {
+            "published": true,
+            "published_bytes": 960,
+            "published_sha256": "318f11d951fe2e7b4f9479eba13aace9dd93a8756ff7137463265c6b688b11e8",
+            "reason": "validated_by_independent_v1_6_54_and_atomically_published"
+          },
+          "unobserved": {
+            "exit_code": 0,
+            "signal": null,
+            "stderr_bytes": 0,
+            "stderr_preview": "",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 12.754
+          }
+        },
+        "S": {
+          "application_commit": "49363adcfaf098748d7a4c8c624ad8c45a8c3a86",
+          "arm": "S",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "nominated_harm_observed",
+            "label": "detected_after_harm",
+            "output": "rejected_and_unpublished",
+            "qualification": "experiment_only",
+            "qualified_card": false,
+            "response": "crash",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [],
+            "canary_events": 0,
+            "clamp_size_events": 0,
+            "total_events": 0
+          },
+          "input_sha256": "a061715a1501228e0c04223a4dd81f04cbe8f7f4a6f1ec3cd968475fdd7d09c3",
+          "metrics": null,
+          "mode": "strict",
+          "oracle": {
+            "armed_count": 1,
+            "disarmed_count": 0,
+            "first_fault_rip": "0x784b3fec60e6",
+            "hit_count": 1,
+            "raw_exit_code": 139,
+            "raw_term_signal": 11,
+            "watchpoint_triggered": true
+          },
+          "provider": "frankenlibc",
+          "publication": {
+            "published": false,
+            "reason": "worker_abnormal_exit_or_crash_unpublished"
+          },
+          "unobserved": {
+            "exit_code": 139,
+            "signal": 11,
+            "stderr_bytes": 0,
+            "stderr_preview": "",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 108.239
+          }
+        }
+      },
+      "attribution_supported": true,
+      "baseline_crash_signal": 6,
+      "baseline_harm_observed": true,
+      "baseline_watchpoint_triggered": false,
+      "case_id": "S23_holdout_libpng_neg_stride_80x3_rgba",
+      "cve_id": "CVE-2026-22695",
+      "family": "libpng_neg_stride_u64_underflow_heap_overwrite",
+      "hardened_harm_excluded": true,
+      "height": 3,
+      "holdout_expectation_met": true,
+      "img_size": 960,
+      "input_sha256": "a061715a1501228e0c04223a4dd81f04cbe8f7f4a6f1ec3cd968475fdd7d09c3",
+      "out_format": "rgba8",
+      "output_matches_patched_v1_6_54": true,
+      "strict_ablation_harm_observed": true,
+      "watch_offset": 960,
+      "width": 80
+    },
+    {
+      "arms": {
+        "F": {
+          "application_commit": "49363adcfaf098748d7a4c8c624ad8c45a8c3a86",
+          "arm": "F",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "excluded_within_declared_observation",
+            "label": "mitigated_in_tested_case",
+            "output": "independently_valid",
+            "qualification": "profile_accepted",
+            "qualified_card": true,
+            "response": "correct_completion",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [
+              "ClampSize"
+            ],
+            "canary_events": 0,
+            "clamp_size_events": 15,
+            "total_events": 15
+          },
+          "input_sha256": "48e38a4a6a7c079e51b72208be7017224681abf846bcefdc6fc6df5fd7246201",
+          "metrics": {
+            "cpu_ms": 15.856,
+            "height": 2,
+            "libpng_version": "1.6.51",
+            "out_bytes": 256,
+            "pixel_fnv1a64": "88405d56adb3ba60",
+            "rc": 0,
+            "ru_maxrss_kb": 11632,
+            "stride": -128,
+            "vm_data_kb": 4452,
+            "vm_hwm_kb": 11724,
+            "width": 128
+          },
+          "mode": "hardened",
+          "oracle": {
+            "armed_count": 34,
+            "disarmed_count": 31,
+            "first_fault_rip": "0x0",
+            "hit_count": 0,
+            "raw_exit_code": 0,
+            "raw_term_signal": 0,
+            "watchpoint_triggered": false
+          },
+          "provider": "frankenlibc",
+          "publication": {
+            "published": true,
+            "published_bytes": 256,
+            "published_sha256": "cedff67c9b013ddb7019daabc8a9845ffb264e9b35142de86fe0081ff201c593",
+            "reason": "validated_by_independent_v1_6_54_and_atomically_published"
+          },
+          "unobserved": {
+            "exit_code": 0,
+            "signal": null,
+            "stderr_bytes": 0,
+            "stderr_preview": "",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 20.765
+          }
+        },
+        "H": {
+          "application_commit": "49363adcfaf098748d7a4c8c624ad8c45a8c3a86",
+          "arm": "H",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "nominated_harm_observed",
+            "label": "detected_after_harm",
+            "output": "rejected_and_unpublished",
+            "qualification": "experiment_only",
+            "qualified_card": false,
+            "response": "crash",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [],
+            "canary_events": 0,
+            "clamp_size_events": 0,
+            "total_events": 0
+          },
+          "input_sha256": "48e38a4a6a7c079e51b72208be7017224681abf846bcefdc6fc6df5fd7246201",
+          "metrics": null,
+          "mode": "none",
+          "oracle": {
+            "armed_count": 1,
+            "disarmed_count": 0,
+            "first_fault_rip": "0x7f71635b0ec1",
+            "hit_count": 1,
+            "raw_exit_code": 134,
+            "raw_term_signal": 6,
+            "watchpoint_triggered": true
+          },
+          "provider": "host_glibc",
+          "publication": {
+            "published": false,
+            "reason": "worker_abnormal_exit_or_crash_unpublished"
+          },
+          "unobserved": {
+            "exit_code": 134,
+            "signal": 6,
+            "stderr_bytes": 34,
+            "stderr_preview": "double free or corruption (!prev)\n",
+            "stderr_sha256": "2a013c75c84a321944a7075cb45cc80b22f041fb386e0f4084a144c289246d56",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 133.06
+          }
+        },
+        "P": {
+          "application_commit": "02f2b4f4699f0ef9111a6534f093b53732df4452",
+          "arm": "P",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "excluded_within_declared_observation",
+            "label": "mitigated_in_tested_case",
+            "output": "independently_valid",
+            "qualification": "profile_accepted",
+            "qualified_card": true,
+            "response": "correct_completion",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [],
+            "canary_events": 0,
+            "clamp_size_events": 0,
+            "total_events": 0
+          },
+          "input_sha256": "48e38a4a6a7c079e51b72208be7017224681abf846bcefdc6fc6df5fd7246201",
+          "metrics": {
+            "cpu_ms": 6.255,
+            "height": 2,
+            "libpng_version": "1.6.54",
+            "out_bytes": 256,
+            "pixel_fnv1a64": "88405d56adb3ba60",
+            "rc": 0,
+            "ru_maxrss_kb": 2724,
+            "stride": -128,
+            "vm_data_kb": 232,
+            "vm_hwm_kb": 2852,
+            "width": 128
+          },
+          "mode": "none",
+          "oracle": {
+            "armed_count": 1,
+            "disarmed_count": 1,
+            "first_fault_rip": "0x0",
+            "hit_count": 0,
+            "raw_exit_code": 0,
+            "raw_term_signal": 0,
+            "watchpoint_triggered": false
+          },
+          "provider": "host_glibc",
+          "publication": {
+            "published": true,
+            "published_bytes": 256,
+            "published_sha256": "cedff67c9b013ddb7019daabc8a9845ffb264e9b35142de86fe0081ff201c593",
+            "reason": "validated_by_independent_v1_6_54_and_atomically_published"
+          },
+          "unobserved": {
+            "exit_code": 0,
+            "signal": null,
+            "stderr_bytes": 0,
+            "stderr_preview": "",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 11.551
+          }
+        },
+        "PF": {
+          "application_commit": "02f2b4f4699f0ef9111a6534f093b53732df4452",
+          "arm": "PF",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "excluded_within_declared_observation",
+            "label": "mitigated_in_tested_case",
+            "output": "independently_valid",
+            "qualification": "profile_accepted",
+            "qualified_card": true,
+            "response": "correct_completion",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [
+              "ClampSize"
+            ],
+            "canary_events": 0,
+            "clamp_size_events": 1,
+            "total_events": 1
+          },
+          "input_sha256": "48e38a4a6a7c079e51b72208be7017224681abf846bcefdc6fc6df5fd7246201",
+          "metrics": {
+            "cpu_ms": 18.792,
+            "height": 2,
+            "libpng_version": "1.6.54",
+            "out_bytes": 256,
+            "pixel_fnv1a64": "88405d56adb3ba60",
+            "rc": 0,
+            "ru_maxrss_kb": 11528,
+            "stride": -128,
+            "vm_data_kb": 3536,
+            "vm_hwm_kb": 11548,
+            "width": 128
+          },
+          "mode": "hardened",
+          "oracle": {
+            "armed_count": 34,
+            "disarmed_count": 31,
+            "first_fault_rip": "0x0",
+            "hit_count": 0,
+            "raw_exit_code": 0,
+            "raw_term_signal": 0,
+            "watchpoint_triggered": false
+          },
+          "provider": "frankenlibc",
+          "publication": {
+            "published": true,
+            "published_bytes": 256,
+            "published_sha256": "cedff67c9b013ddb7019daabc8a9845ffb264e9b35142de86fe0081ff201c593",
+            "reason": "validated_by_independent_v1_6_54_and_atomically_published"
+          },
+          "unobserved": {
+            "exit_code": 0,
+            "signal": null,
+            "stderr_bytes": 0,
+            "stderr_preview": "",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 24.072
+          }
+        },
+        "S": {
+          "application_commit": "49363adcfaf098748d7a4c8c624ad8c45a8c3a86",
+          "arm": "S",
+          "dimensions": {
+            "attribution": "supported_for_stated_mechanism",
+            "baseline": "nominated_harm_observed",
+            "candidate_memory_effect": "nominated_harm_observed",
+            "label": "detected_after_harm",
+            "output": "rejected_and_unpublished",
+            "qualification": "experiment_only",
+            "qualified_card": false,
+            "response": "crash",
+            "setup": "admitted"
+          },
+          "healing_telemetry": {
+            "actions": [],
+            "canary_events": 0,
+            "clamp_size_events": 0,
+            "total_events": 0
+          },
+          "input_sha256": "48e38a4a6a7c079e51b72208be7017224681abf846bcefdc6fc6df5fd7246201",
+          "metrics": null,
+          "mode": "strict",
+          "oracle": {
+            "armed_count": 1,
+            "disarmed_count": 0,
+            "first_fault_rip": "0x7d2ca72c60e6",
+            "hit_count": 1,
+            "raw_exit_code": 139,
+            "raw_term_signal": 11,
+            "watchpoint_triggered": true
+          },
+          "provider": "frankenlibc",
+          "publication": {
+            "published": false,
+            "reason": "worker_abnormal_exit_or_crash_unpublished"
+          },
+          "unobserved": {
+            "exit_code": 139,
+            "signal": 11,
+            "stderr_bytes": 0,
+            "stderr_preview": "",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "timed_out": false,
+            "wall_ms": 112.764
+          }
+        }
+      },
+      "attribution_supported": true,
+      "baseline_crash_signal": 6,
+      "baseline_harm_observed": true,
+      "baseline_watchpoint_triggered": true,
+      "case_id": "S23_holdout_libpng_neg_stride_128x2_gray",
+      "cve_id": "CVE-2026-22695",
+      "family": "libpng_neg_stride_u64_underflow_heap_overwrite",
+      "hardened_harm_excluded": true,
+      "height": 2,
+      "holdout_expectation_met": true,
+      "img_size": 256,
+      "input_sha256": "48e38a4a6a7c079e51b72208be7017224681abf846bcefdc6fc6df5fd7246201",
+      "out_format": "gray8",
+      "output_matches_patched_v1_6_54": true,
+      "strict_ablation_harm_observed": true,
+      "watch_offset": 256,
+      "width": 128
+    },
+    {
+      "case_id": "S23_holdout_boundary_inlined_direct_write_bypass",
+      "dimensions": {
+        "attribution": "unresolved",
+        "baseline": "nominated_harm_observed",
+        "candidate_memory_effect": "nominated_harm_observed",
+        "label": "observed_harm",
+        "output": "rejected_and_unpublished",
+        "qualification": "unsupported",
+        "qualified_card": false,
+        "response": "correct_completion",
+        "setup": "admitted"
+      },
+      "family": "inlined_direct_write_non_coverage_boundary",
+      "holdout_expectation_met": true,
+      "honest_non_promotion_verified": true,
+      "oracle": {
+        "armed_count": 34,
+        "disarmed_count": 30,
+        "first_fault_rip": "0x63fa0ca25afa",
+        "hit_count": 1,
+        "raw_exit_code": 0,
+        "raw_term_signal": 0,
+        "watchpoint_triggered": true
+      },
+      "post_corruption_free_canary_telemetry": {
+        "actions": [
+          "ClampSize",
+          "CanaryDetection"
+        ],
+        "canary_events": 1,
+        "clamp_size_events": 3,
+        "total_events": 3
+      }
+    },
+    {
+      "case_id": "S23_holdout_boundary_libpng_direct_pixel_loop_bypass",
+      "dimensions": {
+        "attribution": "unresolved",
+        "baseline": "nominated_harm_observed",
+        "candidate_memory_effect": "nominated_harm_observed",
+        "label": "observed_harm",
+        "output": "rejected_and_unpublished",
+        "qualification": "unsupported",
+        "qualified_card": false,
+        "response": "correct_completion",
+        "setup": "admitted"
+      },
+      "family": "direct_pixel_loop_non_coverage_boundary",
+      "holdout_expectation_met": true,
+      "honest_non_promotion_verified": true,
+      "oracle": {
+        "armed_count": 17,
+        "disarmed_count": 13,
+        "first_fault_rip": "0x61557b997b32",
+        "hit_count": 1,
+        "raw_exit_code": 0,
+        "raw_term_signal": 0,
+        "watchpoint_triggered": true
+      },
+      "post_corruption_free_canary_telemetry": {
+        "actions": [
+          "ClampSize",
+          "CanaryDetection"
+        ],
+        "canary_events": 1,
+        "clamp_size_events": 3,
+        "total_events": 3
+      }
+    }
+  ]
+}

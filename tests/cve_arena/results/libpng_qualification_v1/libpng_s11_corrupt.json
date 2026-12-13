@@ -1,0 +1,9 @@
+{
+  "case_id": "S11_libpng_corrupt_png_rejected_unpublished",
+  "exit_code": 20,
+  "publication": {
+    "published": false,
+    "reason": "corrupt_png_decode_error_pre_validation"
+  },
+  "unpublished_enforced": true
+}

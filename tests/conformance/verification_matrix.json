@@ -228,11 +228,11 @@
     ]
   },
   "dashboard": {
-    "total_critique_beads": 279,
-    "total_entries": 279,
+    "total_critique_beads": 281,
+    "total_entries": 281,
     "by_coverage_status": {
       "complete": 207,
-      "partial": 11,
+      "partial": 13,
       "missing": 61
     },
     "by_priority": {
@@ -249,9 +249,9 @@
         "missing": 17
       },
       "P2": {
-        "total": 69,
+        "total": 71,
         "complete": 38,
-        "partial": 3,
+        "partial": 5,
         "missing": 28
       },
       "P3": {
@@ -263,26 +263,26 @@
     },
     "by_obligation_type": {
       "unit_tests": {
-        "required": 278,
-        "complete": 215,
-        "partial": 2,
+        "required": 280,
+        "complete": 216,
+        "partial": 3,
         "missing": 61
       },
       "e2e_scripts": {
-        "required": 139,
+        "required": 141,
         "complete": 105,
-        "partial": 2,
+        "partial": 4,
         "missing": 32
       },
       "structured_logs": {
-        "required": 163,
+        "required": 165,
         "complete": 100,
-        "partial": 2,
+        "partial": 4,
         "missing": 61
       },
       "perf_evidence": {
-        "required": 33,
-        "complete": 18,
+        "required": 34,
+        "complete": 19,
         "partial": 0,
         "missing": 15
       },
@@ -293,9 +293,9 @@
         "missing": 24
       },
       "golden_artifacts": {
-        "required": 141,
+        "required": 143,
         "complete": 79,
-        "partial": 0,
+        "partial": 2,
         "missing": 62
       }
     },
@@ -325,9 +325,9 @@
         "missing": 15
       },
       "e2e": {
-        "total": 100,
+        "total": 102,
         "complete": 89,
-        "partial": 3,
+        "partial": 5,
         "missing": 8
       },
       "math": {
@@ -41091,6 +41091,218 @@
           "bd-reality-202609-lx578q.6.18"
         ],
         "notes": "Verified under qemu-aarch64 (capture + verify): 27/27 records, 709 passed, 0 failed, 26 fixture families, 0 host maps, 0 libgcc_s hits. Closure awaits .6.18."
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.46",
+      "title": "[RC-202612] Refresh libarchive/zlib 4-arm CVE bundles at fresh HEAD, qualify 3rd real upstream C codebase & execute L3 24-hour multi-workload soak",
+      "priority": 2,
+      "labels": [
+        "L3",
+        "reality-check-202612",
+        "security",
+        "soak"
+      ],
+      "status": "in_progress",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "4-arm (H, S, F, P/PF) DR0 watchpoint + independent patched oracle qualification harnesses for libarchive, zlib, and libpng (CVE-2026-22695), plus ws8_soak_test and soak_freshness_test."
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "Execute tests/cve_arena/runner.sh for all 3 codebases at fresh HEAD, verify via scripts/check_rc26_cve_and_24h_soak.sh, and execute 24-hour (>=86,400s) soak via scripts/run_ws8_soak.sh."
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "Per-bundle observations.jsonl + target/conformance/rc26_cve_and_24h_soak_verification.log.jsonl + ws8_soak.log.jsonl."
+        },
+        "perf_evidence": {
+          "required": true,
+          "scope": "30-block paired S15 CI95 upper <= 2.0x across libarchive (1.5007x), zlib (1.3894x), and libpng (1.4317x)."
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": true,
+          "scope": "Fresh-HEAD tests/cve_arena/results/{libarchive,zlib,libpng}_qualification_v1/ bundles and completed 24-hour soak report."
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "tests/cve_arena/libarchive_qualification.py; tests/cve_arena/zlib_qualification.py; tests/cve_arena/libpng_qualification.py"
+        },
+        "e2e_scripts": {
+          "status": "partial",
+          "artifacts": "tests/cve_arena/runner.sh; scripts/check_rc26_cve_and_24h_soak.sh; scripts/run_ws8_soak.sh"
+        },
+        "structured_logs": {
+          "status": "partial",
+          "artifacts": "target/conformance/rc26_cve_and_24h_soak_verification.log.jsonl; tests/cve_arena/results/libpng_qualification_v1/observations.jsonl"
+        },
+        "perf_evidence": {
+          "status": "complete",
+          "artifacts": "tests/cve_arena/results/libarchive_qualification_v1/performance_s15.json; tests/cve_arena/results/zlib_qualification_v1/performance_s15.json; tests/cve_arena/results/libpng_qualification_v1/performance_s15.json"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "partial",
+          "artifacts": "tests/cve_arena/results/libarchive_qualification_v1/bundle_index.json; tests/cve_arena/results/zlib_qualification_v1/bundle_index.json; tests/cve_arena/results/libpng_qualification_v1/bundle_index.json"
+        }
+      },
+      "coverage_summary": {
+        "overall": "partial",
+        "required": 5,
+        "complete": 2,
+        "partial": 3,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.46",
+        "stream": "e2e",
+        "status": "partial",
+        "unit_cmds": [
+          "bash tests/cve_arena/report.sh --qualification tests/cve_arena/results/libarchive_qualification_v1 --verify",
+          "bash tests/cve_arena/report.sh --qualification tests/cve_arena/results/zlib_qualification_v1 --verify",
+          "bash tests/cve_arena/report.sh --qualification tests/cve_arena/results/libpng_qualification_v1 --verify"
+        ],
+        "e2e_cmds": [
+          "bash scripts/check_rc26_cve_and_24h_soak.sh",
+          "bash scripts/run_ws8_soak.sh --poll"
+        ],
+        "expected_assertions": [
+          "All 3 independent upstream C codebases (libarchive, zlib, libpng CVE-2026-22695) reach verified profile_accepted_bounded at fresh HEAD libfrankenlibc_abi.so with 0 machine-local paths and S15 CI95 upper <= 2.0x",
+          "24-hour (>=86,400s) multi-workload soak completes with 0 crashes, 0 divergences, and current standalone libfrankenlibc_replace.so"
+        ],
+        "artifact_paths": [
+          "tests/cve_arena/libpng_qualification_manifest.v1.json",
+          "tests/cve_arena/libpng_qualification.py",
+          "tests/cve_arena/results/libarchive_qualification_v1/bundle_index.json",
+          "tests/cve_arena/results/zlib_qualification_v1/bundle_index.json",
+          "tests/cve_arena/results/libpng_qualification_v1/bundle_index.json",
+          "scripts/check_rc26_cve_and_24h_soak.sh",
+          "target/conformance/rc26_cve_and_24h_soak_verification.log.jsonl"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "perf_proof_refs": [
+          "tests/cve_arena/results/libarchive_qualification_v1/performance_s15.json",
+          "tests/cve_arena/results/zlib_qualification_v1/performance_s15.json",
+          "tests/cve_arena/results/libpng_qualification_v1/performance_s15.json"
+        ],
+        "close_blockers": [
+          "24h_soak_execution_86400s",
+          "bd-reality-202609-lx578q.35",
+          "bd-reality-202609-lx578q.37",
+          "bd-reality-202609-lx578q.6.17"
+        ],
+        "notes": "All 3 fresh-HEAD 4-arm CVE bundles (libarchive CI95<=1.5007x, zlib CI95<=1.3894x, libpng CVE-2026-22695 CI95<=1.4317x) regenerated and clean-room verified on libfrankenlibc_abi.so sha256=90d75c96ac4e86a4 (commit 5c24d4699). 24-hour (86,400s) soak execution and upstream blockers remain before closure."
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.47",
+      "title": "[RC-202612 tests] Clean-room verify 3 fresh-HEAD 4-arm CVE bundles (with S24 revocation control) & completed 24-hour interpose+standalone soak",
+      "priority": 2,
+      "labels": [
+        "L3",
+        "reality-check-202612",
+        "security",
+        "soak",
+        "tests"
+      ],
+      "status": "in_progress",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Clean-room relocated verification of libarchive, zlib, and libpng CVE bundles + S24 1-byte tamper revocation + ws8_soak_test & soak_freshness_test."
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "Execute scripts/check_rc26_cve_and_24h_soak.sh enforcing relocated 3-bundle verification, S24 revocation, >=86,400s soak integrity, and synthetic short-duration/divergence negative controls."
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "Emit target/conformance/rc26_cve_and_24h_soak_verification.log.jsonl with trace_id, bead_id, source_commit, artifact_sha256, bundle_id, s15_ci95_upper, s22_disposition, soak_duration_s, crashes, divergences, negative_control, status."
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": true,
+          "scope": "Verified 3 CVE bundles and target/conformance/rc26_cve_and_24h_soak_verification.log.jsonl."
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "partial",
+          "artifacts": "scripts/check_rc26_cve_and_24h_soak.sh"
+        },
+        "e2e_scripts": {
+          "status": "partial",
+          "artifacts": "scripts/check_rc26_cve_and_24h_soak.sh"
+        },
+        "structured_logs": {
+          "status": "partial",
+          "artifacts": "target/conformance/rc26_cve_and_24h_soak_verification.log.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "partial",
+          "artifacts": "target/conformance/rc26_cve_and_24h_soak_verification.log.jsonl"
+        }
+      },
+      "coverage_summary": {
+        "overall": "partial",
+        "required": 4,
+        "complete": 0,
+        "partial": 4,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.47",
+        "stream": "e2e",
+        "status": "partial",
+        "unit_cmds": [
+          "bash scripts/check_rc26_cve_and_24h_soak.sh --cve-only"
+        ],
+        "e2e_cmds": [
+          "bash scripts/check_rc26_cve_and_24h_soak.sh"
+        ],
+        "expected_assertions": [
+          "Clean-room relocated verification passes for libarchive, zlib, and libpng with 0 machine-local paths and matching fresh HEAD libfrankenlibc_abi.so SHA-256",
+          "S24 1-byte candidate hash tamper fails closed (revoked) on all 3 bundles",
+          "Synthetic 60s truncated duration and synthetic 1-line divergence fail closed",
+          "Real completed >=86,400s soak passes with 0 crashes and 0 divergences"
+        ],
+        "artifact_paths": [
+          "scripts/check_rc26_cve_and_24h_soak.sh",
+          "target/conformance/rc26_cve_and_24h_soak_verification.log.jsonl"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [
+          "24h_soak_execution_86400s",
+          "bd-reality-202609-lx578q.46"
+        ],
+        "notes": "8/8 --cve-only checks PASS (all 3 relocated CVE bundles + 3 S24 tamper controls + 2 soak negative controls). Full closure strictly requires completed >=86,400s soak."
       }
     }
   ],

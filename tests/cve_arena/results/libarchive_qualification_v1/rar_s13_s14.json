@@ -26,7 +26,7 @@
       "mode": "hardened",
       "oracle": {
         "armed_count": 2,
-        "disarmed_count": 1,
+        "disarmed_count": 2,
         "first_fault_rip": "0x0",
         "hit_count": 0,
         "raw_exit_code": 134,
@@ -55,7 +55,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 12.021
+        "wall_ms": 12.748
       }
     },
     "H": {
@@ -83,7 +83,7 @@
       "oracle": {
         "armed_count": 2,
         "disarmed_count": 1,
-        "first_fault_rip": "0x7648f05b0b5d",
+        "first_fault_rip": "0x74dbc05b0cdd",
         "hit_count": 1,
         "raw_exit_code": 12,
         "raw_term_signal": 0,
@@ -111,7 +111,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 10.071
+        "wall_ms": 8.688
       }
     },
     "P": {
@@ -167,7 +167,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 19.228
+        "wall_ms": 8.976
       }
     },
     "PF": {
@@ -176,11 +176,11 @@
       "dimensions": {
         "attribution": "supported_for_stated_mechanism",
         "baseline": "nominated_harm_observed",
-        "candidate_memory_effect": "excluded_within_declared_observation",
-        "label": "safe_rejection_in_tested_case",
+        "candidate_memory_effect": "nominated_harm_observed",
+        "label": "observed_harm",
         "output": "rejected_and_unpublished",
-        "qualification": "profile_accepted",
-        "qualified_card": true,
+        "qualification": "experiment_only",
+        "qualified_card": false,
         "response": "controlled_rejection",
         "setup": "admitted"
       },
@@ -196,12 +196,12 @@
       "mode": "hardened",
       "oracle": {
         "armed_count": 2,
-        "disarmed_count": 2,
-        "first_fault_rip": "0x0",
-        "hit_count": 0,
-        "raw_exit_code": 12,
-        "raw_term_signal": 0,
-        "watchpoint_triggered": false
+        "disarmed_count": 0,
+        "first_fault_rip": "0x733c59fc8262",
+        "hit_count": 1,
+        "raw_exit_code": 134,
+        "raw_term_signal": 6,
+        "watchpoint_triggered": true
       },
       "provider": "frankenlibc",
       "publication": {
@@ -225,7 +225,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 23.739
+        "wall_ms": 12.024
       }
     },
     "S": {
@@ -255,7 +255,7 @@
       "oracle": {
         "armed_count": 2,
         "disarmed_count": 1,
-        "first_fault_rip": "0x741c8bc603b7",
+        "first_fault_rip": "0x7c6a394c6067",
         "hit_count": 1,
         "raw_exit_code": 12,
         "raw_term_signal": 0,
@@ -283,7 +283,7 @@
         "stdout_bytes": 0,
         "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "timed_out": false,
-        "wall_ms": 11.284
+        "wall_ms": 10.256
       }
     }
   },

@@ -78,6 +78,8 @@ if [[ "${1:-}" == "--qualification" || "${1:-}" == --qualification=* ]]; then
         QUAL_PROFILE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("profile_id",""))' "${QUAL_BUNDLE}/bundle_index.json" 2>/dev/null || true)"
         if [[ "${QUAL_PROFILE}" == zlib-* ]]; then
             QUAL_SCRIPT="${ROOT}/tests/cve_arena/zlib_qualification.py"
+        elif [[ "${QUAL_PROFILE}" == libpng-* ]]; then
+            QUAL_SCRIPT="${ROOT}/tests/cve_arena/libpng_qualification.py"
         fi
     fi
     if [[ "${QUAL_DEMO}" == "true" ]]; then

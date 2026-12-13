@@ -2,38 +2,38 @@
   "files": [
     {
       "rel_path": "REPORT.md",
-      "sha256": "46be432463528135818a869955e04c5b3c95855e7004d19d3ad59a72948ac869",
-      "size_bytes": 5484
+      "sha256": "a816a36a2bd0635da947b784ee38575bab2409b99e9bfc3eb64afadbbfe423e6",
+      "size_bytes": 5483
     },
     {
       "rel_path": "artifact_identities.json",
-      "sha256": "7b14e9053fbe59c2ca687d16e85d18d05cbedcc16b042860fadb5cbdcffb6bb0",
-      "size_bytes": 1679
+      "sha256": "edc2490359f51ec2a295cdf54b5d030727cdd1b67b78ff4fbdde9273c4bcd2aa",
+      "size_bytes": 1742
     },
     {
       "rel_path": "benign_s10.json",
-      "sha256": "cb9ea73a37728dc6dc1990dbd2d3a23bebac20d7a1ebbe155ff4811ac2068c93",
-      "size_bytes": 10644
+      "sha256": "a53083e31549d7fc23be85fad5c4847e1562386dbf95cf5e151445c337c2a794",
+      "size_bytes": 10650
     },
     {
       "rel_path": "holdout_s23.json",
-      "sha256": "11f6ed01be139bfbc79eb2c352d30cb698310b2ae9a99debb5223e337d23f174",
-      "size_bytes": 46661
+      "sha256": "42d22805b10cb9d667e38452fb1ec922f2da95249bd6816f965974fc25af9c5c",
+      "size_bytes": 46670
     },
     {
       "rel_path": "lifecycle_s17.json",
-      "sha256": "1f71ef42d13800836de4b32276fc21af10549700358dc134a9d7bd0902f84f11",
-      "size_bytes": 1541
+      "sha256": "7ae661de352b2c6ad13ea75b8fb30fa99a5d93682b4580fa290b0ff31f36f45b",
+      "size_bytes": 1593
     },
     {
       "rel_path": "observations.jsonl",
-      "sha256": "e3c789ae380bbe0bda0270db017f391b5c3327a0190957d88841f6e2b3dd1dc0",
-      "size_bytes": 46188
+      "sha256": "5bec854cd13983106458d5e2a51a52c8da6bfc864f7cc9a7b6f50f64f54444b5",
+      "size_bytes": 46195
     },
     {
       "rel_path": "performance_s15.json",
-      "sha256": "f081054f77c2890a0a5443fb508433e7f3f394340c8d179230b245e40b7c53cc",
-      "size_bytes": 16444
+      "sha256": "cd641d460efba78b1f3fb6a37fcce37df51cc88aec25e9fa4ab1c98d4957622f",
+      "size_bytes": 20133
     },
     {
       "rel_path": "qualification_manifest.v1.json",
@@ -47,8 +47,8 @@
     },
     {
       "rel_path": "zlib_s09_primary.json",
-      "sha256": "956fe1c19720ba79b964d1ed43bd63663e61ad340a0a38f6f07ac946a23b030d",
-      "size_bytes": 10091
+      "sha256": "71fe93642360bf9d0b40c098ffbc106e4ada8cb3a403eae964f0115ef14270a6",
+      "size_bytes": 10089
     },
     {
       "rel_path": "zlib_s11_corrupt.json",
@@ -57,7 +57,7 @@
     },
     {
       "rel_path": "zlib_s14_secondary.json",
-      "sha256": "400dab9239f1b41126b762f53ccfb0f2bb618f9f41c9a03ef9a65a27b30271d2",
+      "sha256": "ad6724e1f855107916fef22211330c777ca8db6f211e06567abbbf0a8f2af881",
       "size_bytes": 10108
     }
   ],
