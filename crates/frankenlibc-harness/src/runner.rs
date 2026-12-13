@@ -6,7 +6,7 @@ use crate::verify::{
     report_note_output,
 };
 use crate::{FixtureCase, diff};
-use frankenlibc_fixture_exec::execute_fixture_case;
+use frankenlibc_fixture_exec::execute_observed_fixture_case;
 
 /// Runs a fixture set and collects verification results.
 pub struct TestRunner {
@@ -34,20 +34,10 @@ impl TestRunner {
             .filter(|case| mode_matches(&self.mode, &case.mode))
             .map(|case| {
                 let evidence = execute_case(case, &self.mode);
-                let case_name = if case.mode.eq_ignore_ascii_case("both") {
-                    format!("{} [{}]", case.name, self.mode)
-                } else {
-                    case.name.clone()
-                };
-                let trace_id = format!(
-                    "{campaign}::{family}::{symbol}::{mode}::{case_name}",
-                    campaign = self.campaign.as_str(),
-                    family = fixture_set.family.as_str(),
-                    symbol = case.function.as_str(),
-                    mode = self.mode.as_str(),
-                    case_name = case.name.as_str()
-                );
+                let case_name = case.display_name(&self.mode);
+                let trace_id = case.trace_id(&self.campaign, &fixture_set.family, &self.mode);
                 VerificationResult {
+                    inputs: case.inputs.clone(),
                     trace_id,
                     campaign: self.campaign.clone(),
                     family: fixture_set.family.clone(),
@@ -58,7 +48,10 @@ impl TestRunner {
                     passed: evidence.passed,
                     expected: case.expected_output.clone(),
                     actual: evidence.actual,
+                    errno_check: evidence.errno_check,
+                    first_failing_field: evidence.first_failing_field,
                     host_output: evidence.host_output,
+                    host_observation: evidence.host_observation,
                     host_parity: evidence.host_parity,
                     diff: evidence.diff,
                 }
@@ -76,7 +69,10 @@ fn mode_matches(active_mode: &str, case_mode: &str) -> bool {
 #[derive(Debug)]
 struct RunnerCaseEvidence {
     actual: String,
+    errno_check: Option<crate::verify::ErrnoCheck>,
+    first_failing_field: Option<crate::verify::FailureField>,
     host_output: Option<String>,
+    host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
     host_parity: Option<bool>,
     diff: Option<String>,
     passed: bool,
@@ -84,13 +80,16 @@ struct RunnerCaseEvidence {
 
 fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
     // Fixture cases with mode=both should execute under the runner's active mode.
-    let execution = execute_fixture_case(&case.function, &case.inputs, active_mode);
+    let execution = execute_observed_fixture_case(&case.function, &case.inputs, active_mode);
     match execution {
-        Ok(run) => {
+        Ok(observed) => {
+            let check = crate::verify::ErrnoCheck::evaluate(case, observed.observation);
+            let run = observed.run;
             let mut notes = Vec::new();
-            if active_mode.eq_ignore_ascii_case("strict") && !run.host_parity {
+            let host_parity = run.observed_host_parity();
+            if host_parity == Some(false) {
                 notes.push(format!(
-                    "strict host parity mismatch: host={}, impl={}",
+                    "{active_mode} host parity mismatch: host={}, impl={}",
                     report_note_output(&run.host_output),
                     report_note_output(&run.impl_output)
                 ));
@@ -106,6 +105,7 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
             }
             let host_match_kind = expected_output_match(&case.expected_output, &run.host_output);
             let report_host_output = report_actual_output(
+                &case.function,
                 &case.expected_output,
                 &report_note_output(&run.host_output),
                 host_match_kind,
@@ -118,12 +118,22 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
                 diff_out = Some(notes.join("\n"));
             }
 
+            let first_failing_field =
+                check.first_failure(match_kind.is_some(), host_parity != Some(false));
             RunnerCaseEvidence {
-                actual: report_actual_output(&case.expected_output, &run.impl_output, match_kind),
-                host_output: Some(report_host_output),
-                host_parity: Some(run.host_parity),
-                diff: diff_out,
-                passed: match_kind.is_some(),
+                actual: report_actual_output(
+                    &case.function,
+                    &case.expected_output,
+                    &run.impl_output,
+                    match_kind,
+                ),
+                host_output: host_parity.map(|_| report_host_output),
+                host_observation: observed.host_observation,
+                host_parity,
+                errno_check: Some(check),
+                first_failing_field,
+                diff: check.with_diagnostic(diff_out),
+                passed: first_failing_field.is_none(),
             }
         }
         Err(err) => {
@@ -131,7 +141,10 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
             let diff_out = Some(diff::render_diff(&case.expected_output, &actual));
             RunnerCaseEvidence {
                 actual,
+                errno_check: None,
+                first_failing_field: Some(crate::verify::FailureField::Execution),
                 host_output: None,
+                host_observation: None,
                 host_parity: None,
                 diff: diff_out,
                 passed: false,
@@ -144,6 +157,33 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
 mod tests {
     use super::*;
     use crate::FixtureSet;
+
+    #[test]
+    fn pattern_matches_keep_scalar_outputs_replayable() {
+        let fixture = FixtureSet::from_json(
+            r#"{
+                "version":"v1",
+                "family":"ctype",
+                "captured_at":"2026-02-09T00:00:00Z",
+                "cases":[
+                    {"name":"alpha","function":"isalpha","spec_section":"C","inputs":{"c":65},"expected_output":"^1$","expected_errno":0,"mode":"both"}
+                ]
+            }"#,
+        )
+        .expect("valid ctype fixture");
+
+        for mode in ["strict", "hardened"] {
+            let mut rows = TestRunner::new("pattern", mode).run(&fixture);
+            assert_eq!(rows.len(), 1);
+            let row = &mut rows[0];
+            assert!(row.passed);
+            assert_eq!(row.actual, "1");
+            assert_eq!(row.host_output.as_deref(), Some("1"));
+            assert_eq!(row.observed_host_parity(), Some(true));
+            row.inputs["c"] = 66.into();
+            assert_eq!(row.observed_host_parity(), None);
+        }
+    }
 
     #[test]
     fn strict_runner_executes_matching_cases() {

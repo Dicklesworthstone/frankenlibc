@@ -1324,8 +1324,8 @@ fn accounts_enumeration_cross_thread_matches_glibc() {
     const TEST: &str = "accounts_enumeration_cross_thread_matches_glibc";
     if std::env::var_os(CHILD_ENV).is_some() {
         assert_ne!(
-            libc::getpwent as usize,
-            frankenlibc_abi::pwd_abi::getpwent as usize,
+            libc::getpwent as *const (),
+            frankenlibc_abi::pwd_abi::getpwent as *const (),
             "GNU must be an independent provider"
         );
         let host = std::env::var("FLTEST_ACCOUNT_PROVIDER").unwrap() == "host";

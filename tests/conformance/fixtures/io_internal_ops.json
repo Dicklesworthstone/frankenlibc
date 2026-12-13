@@ -277,14 +277,14 @@
       "mode": "both"
     },
     {
-      "name": "dlinfo_returns_enosys",
+      "name": "dlinfo_null_info_einval",
       "function": "dlinfo",
-      "spec_section": "GNU extension dlinfo(3)",
+      "spec_section": "GNU dlinfo(3), FrankenLibC null-info policy",
       "inputs": { "handle": "NULL", "request": 0, "info": "NULL" },
       "expected_output": "-1",
-      "expected_errno": 38,
+      "expected_errno": 22,
       "mode": "both",
-      "notes": "ENOSYS=38, linker metadata not maintained"
+      "notes": "Native self-handle routing rejects a null output pointer before request dispatch. Never invoke the host loader with these inputs."
     }
   ]
 }

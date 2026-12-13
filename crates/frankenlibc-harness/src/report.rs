@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::conformance_matrix::{ConformanceCaseRow, ConformanceMatrixReport};
+use crate::conformance_matrix::{ConformanceCaseRow, ConformanceMatrixReport, FixtureCounts};
 use crate::verify::{VerificationResult, VerificationSummary};
 use crate::{FixtureCase, FixtureSet};
 
@@ -18,6 +18,9 @@ pub struct ConformanceReport {
     pub mode: String,
     /// Timestamp (UTC).
     pub timestamp: String,
+    /// Fixture inputs and executions, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_counts: Option<FixtureCounts>,
     /// Verification summary.
     pub summary: VerificationSummary,
 }
@@ -30,16 +33,38 @@ impl ConformanceReport {
         out.push_str(&format!("# {}\n\n", self.title));
         out.push_str(&format!("- Mode: {}\n", self.mode));
         out.push_str(&format!("- Timestamp: {}\n", self.timestamp));
+        if let Some(counts) = self.fixture_counts {
+            out.push_str(&counts.to_markdown());
+        }
         out.push_str(&format!("- Total: {}\n", self.summary.total));
         out.push_str(&format!("- Passed: {}\n", self.summary.passed));
         out.push_str(&format!("- Failed: {}\n\n", self.summary.failed));
 
+        out.push_str("## Host comparisons\n\n");
+        out.push_str("A library and version identify a replayed reference. Unverified comparisons lack that provider check. Missing comparisons do not affect fixture-only results.\n\n");
+        out.push_str("| Family | Mode | Provider | Agreed | Differed | Missing | Agreement |\n");
+        out.push_str("|--------|------|----------|-------:|---------:|--------:|----------:|\n");
+        for group in aggregate_host_parity_by_family(&self.summary.results) {
+            let rate = group
+                .parity_pct
+                .map_or_else(|| "n/a".to_string(), |p| format!("{p:.2}%"));
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {rate} |\n",
+                group.family,
+                group.mode,
+                group.provider,
+                group.parity_true,
+                group.parity_false,
+                group.parity_missing,
+            ));
+        }
+        out.push_str("\n## Fixture results\n\n");
         out.push_str("| Trace | Family | Symbol | Mode | Case | Spec | Host Parity | Status |\n");
         out.push_str("|-------|--------|--------|------|------|------|-------------|--------|\n");
         for r in &self.summary.results {
             let status = if r.passed { "PASS" } else { "FAIL" };
             let host_parity = r
-                .host_parity
+                .observed_host_parity()
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "n/a".to_string());
             out.push_str(&format!(
@@ -425,6 +450,8 @@ pub struct PosixConformanceSummary {
 /// Machine-readable report for bd-18qq.7 POSIX conformance campaign.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PosixConformanceReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_counts: Option<FixtureCounts>,
     pub schema_version: String,
     pub bead: String,
     pub generated_at_utc: String,
@@ -643,6 +670,7 @@ impl PosixConformanceReport {
             .fold(0u64, |acc, row| acc.saturating_add(row.execution.total));
 
         Ok(Self {
+            fixture_counts: matrix.counts_for(fixture_sets),
             schema_version: "v1".to_string(),
             bead: "bd-18qq.7".to_string(),
             generated_at_utc,
@@ -717,6 +745,8 @@ pub struct PosixObligationGapRow {
 /// Machine-readable report for bd-2tq.4 POSIX obligation mapping.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PosixObligationMatrixReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_counts: Option<FixtureCounts>,
     pub schema_version: String,
     pub bead: String,
     pub generated_at_utc: String,
@@ -756,6 +786,10 @@ pub struct ErrnoEdgeCaseRow {
     pub host_output: Option<String>,
     pub expected_errno: i32,
     pub actual_errno: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errno_check: Option<crate::verify::ErrnoCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_failing_field: Option<crate::verify::FailureField>,
     pub status: String,
     pub failure_kind: String,
     pub diff_ref: String,
@@ -766,6 +800,8 @@ pub struct ErrnoEdgeCaseRow {
 /// Machine-readable report for bd-2tq.5 errno + edge-case conformance expansion.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ErrnoEdgeCaseReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_counts: Option<FixtureCounts>,
     pub schema_version: String,
     pub bead: String,
     pub generated_at_utc: String,
@@ -778,6 +814,10 @@ pub struct ErrnoEdgeCaseReport {
 pub struct FamilyHostParitySummary {
     /// Fixture family name.
     pub family: String,
+    /// Strict and hardened outcomes are distinct executions.
+    pub mode: String,
+    /// Replayed library and symbol version, or the reason they are absent.
+    pub provider: String,
     /// Total cases with host_parity data.
     pub total_with_parity: u64,
     /// Cases where our impl matched host glibc.
@@ -786,21 +826,42 @@ pub struct FamilyHostParitySummary {
     pub parity_false: u64,
     /// Cases missing host_parity (unsupported functions).
     pub parity_missing: u64,
-    /// Parity percentage (parity_true / total_with_parity * 100).
-    pub parity_pct: f64,
+    /// Percentage among defined comparisons, absent when there were none.
+    pub parity_pct: Option<f64>,
 }
 
-/// Aggregate host-parity statistics by family from verification results.
+/// Separate replayed references from older comparisons and absent oracles.
+/// The fixture loader rejects duplicate traces. Re-read reports can also
+/// contain duplicates, so give an ambiguous trace no comparison credit.
 pub fn aggregate_host_parity_by_family(
     results: &[VerificationResult],
 ) -> Vec<FamilyHostParitySummary> {
-    use std::collections::BTreeMap;
-
-    let mut by_family: BTreeMap<String, (u64, u64, u64, u64)> = BTreeMap::new();
-
+    let mut unique = BTreeMap::new();
     for r in results {
-        let entry = by_family.entry(r.family.clone()).or_insert((0, 0, 0, 0));
-        match r.host_parity {
+        unique
+            .entry(r.trace_id.as_str())
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(r));
+    }
+
+    let mut groups = BTreeMap::new();
+    for (trace_id, row) in unique {
+        let (family, mode, provider, parity) = match row {
+            Some(r) if !trace_id.trim().is_empty() => {
+                let parity = r.observed_host_parity();
+                let provider = match (parity, &r.host_observation) {
+                    (Some(_), Some(call)) => format!("{} {}", call.library, call.symbol_version),
+                    (Some(_), None) => "Unverified".into(),
+                    (None, _) => "Unavailable".into(),
+                };
+                (r.family.as_str(), r.mode.as_str(), provider, parity)
+            }
+            _ => ("n/a", "n/a", "Ambiguous trace".into(), None),
+        };
+        let entry = groups
+            .entry((family, mode, provider))
+            .or_insert((0, 0, 0, 0));
+        match parity {
             Some(true) => {
                 entry.0 += 1;
                 entry.1 += 1;
@@ -815,17 +876,15 @@ pub fn aggregate_host_parity_by_family(
         }
     }
 
-    by_family
+    groups
         .into_iter()
         .map(
-            |(family, (total, parity_true, parity_false, parity_missing))| {
-                let parity_pct = if total > 0 {
-                    (parity_true as f64 / total as f64) * 100.0
-                } else {
-                    0.0
-                };
+            |((family, mode, provider), (total, parity_true, parity_false, parity_missing))| {
+                let parity_pct = (total > 0).then(|| (parity_true as f64 / total as f64) * 100.0);
                 FamilyHostParitySummary {
-                    family,
+                    family: family.to_owned(),
+                    mode: mode.to_owned(),
+                    provider,
                     total_with_parity: total,
                     parity_true,
                     parity_false,
@@ -1361,6 +1420,7 @@ impl PosixObligationMatrixReport {
         .unwrap_or(0);
 
         Ok(Self {
+            fixture_counts: matrix.counts_for(fixture_catalog.iter().map(|entry| &entry.set)),
             schema_version: "v1".to_string(),
             bead: "bd-2tq.4".to_string(),
             generated_at_utc,
@@ -1415,6 +1475,7 @@ impl ErrnoEdgeCaseReport {
             &support_matrix_json,
             &fixture_catalog,
             &conformance_matrix_json,
+            &stable_artifact_source_path(conformance_matrix_path),
         )
     }
 
@@ -1427,7 +1488,7 @@ impl ErrnoEdgeCaseReport {
         let fixture_catalog = fixture_sets
             .iter()
             .map(|set| FixtureCatalogEntry {
-                source: format!("tests/conformance/fixtures/{}.json", set.family),
+                source: format!("in-memory fixture family {}", set.family),
                 set: set.clone(),
             })
             .collect::<Vec<_>>();
@@ -1435,6 +1496,7 @@ impl ErrnoEdgeCaseReport {
             support_matrix_json,
             &fixture_catalog,
             conformance_matrix_json,
+            "in-memory conformance matrix",
         )
     }
 
@@ -1442,6 +1504,7 @@ impl ErrnoEdgeCaseReport {
         support_matrix_json: &str,
         fixture_catalog: &[FixtureCatalogEntry],
         conformance_matrix_json: &str,
+        matrix_source: &str,
     ) -> Result<Self, String> {
         let support_value: serde_json::Value = serde_json::from_str(support_matrix_json)
             .map_err(|err| format!("invalid support matrix JSON: {err}"))?;
@@ -1479,143 +1542,171 @@ impl ErrnoEdgeCaseReport {
         let matrix: ConformanceMatrixReport = serde_json::from_str(conformance_matrix_json)
             .map_err(|err| format!("invalid conformance matrix JSON: {err}"))?;
         let mut matrix_rows = BTreeMap::new();
+        let mut trace_ids = BTreeSet::new();
         for row in &matrix.cases {
-            matrix_rows.insert(
-                (
-                    row.symbol.clone(),
-                    row.case_name.clone(),
-                    row.mode.to_ascii_lowercase(),
-                ),
-                row.clone(),
+            if row.trace_id.is_empty() || !trace_ids.insert(&row.trace_id) {
+                return Err(format!(
+                    "missing or duplicate matrix trace: {}",
+                    row.trace_id
+                ));
+            }
+            let key = (
+                row.family.as_str(),
+                row.symbol.as_str(),
+                row.case_name.as_str(),
+                row.mode.to_ascii_lowercase(),
             );
+            if let Some(other) = matrix_rows.insert(key, row) {
+                return Err(format!(
+                    "ambiguous matrix execution: {} and {}",
+                    other.trace_id, row.trace_id
+                ));
+            }
         }
 
+        // Resolve once. Counts, priority and the displayed result must refer to
+        // the same execution even when two families reuse a function and name.
         let mut symbol_failure_counts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut edges = Vec::new();
+        let mut seen = BTreeSet::new();
         for entry in fixture_catalog {
             for case in &entry.set.cases {
                 if !is_errno_or_edge_case(case) {
                     continue;
                 }
+                let bytes = serde_json::to_vec(&case.inputs).map_err(|e| e.to_string())?;
+                let input_hex = crate::conformance_matrix::hex_encode(&bytes);
                 for mode in expand_modes(&case.mode) {
-                    let case_name = expected_conformance_case_name(case, &mode);
-                    let status = matrix_rows
-                        .get(&(case.function.clone(), case_name, mode.clone()))
-                        .map(|row| row.status.as_str())
-                        .unwrap_or("missing_execution");
-                    if status != "pass" {
+                    let case_name = case.display_name(&mode);
+                    let family = entry.set.family.as_str();
+                    let symbol = case.function.as_str();
+                    if !seen.insert((family, symbol, case_name.clone(), mode.clone())) {
+                        return Err(format!(
+                            "duplicate fixture: {family} {symbol} {case_name} {mode}"
+                        ));
+                    }
+                    let row = matrix_rows
+                        .get(&(family, symbol, case_name.as_str(), mode.clone()))
+                        .copied();
+                    // A historical matrix may predate a changed fixture. Keep
+                    // the rejected trace for triage without reusing its output.
+                    let stale = row.is_some_and(|r| {
+                        matrix.campaign.trim().is_empty()
+                            || r.trace_id != case.trace_id(&matrix.campaign, family, &mode)
+                            || r.input_hex != input_hex
+                            || r.expected_output != case.expected_output
+                            || r.errno_check
+                                .is_some_and(|check| check.expected != case.expected_errno)
+                    });
+                    let check = row.filter(|_| !stale).map(|r| {
+                        crate::verify::ErrnoCheck::evaluate(
+                            case,
+                            r.errno_check.and_then(|check| check.observation),
+                        )
+                    });
+                    let failure = row
+                        .zip(check)
+                        .and_then(|(r, check)| errno_edge_failure(case, r, check));
+                    if stale || row.is_none() || failure.is_some() {
                         *symbol_failure_counts
                             .entry(case.function.clone())
                             .or_insert(0) += 1;
                     }
+                    edges.push((entry, case, case_name, mode, row, stale, check, failure));
                 }
             }
         }
 
         let mut rows = Vec::new();
-        for entry in fixture_catalog {
-            for case in &entry.set.cases {
-                if !is_errno_or_edge_case(case) {
-                    continue;
-                }
-
-                let support_meta = tracked_symbols.get(&case.function);
-                let symbol_family = if !entry.set.family.trim().is_empty() {
-                    entry.set.family.clone()
-                } else {
-                    support_meta
-                        .map(|meta| meta.family.clone())
-                        .unwrap_or_else(|| "unknown".to_string())
-                };
-                let owner = support_meta
-                    .map(|meta| meta.module.clone())
-                    .unwrap_or_else(|| "unknown".to_string());
-                let support_status = support_meta
-                    .map(|meta| meta.status.clone())
-                    .unwrap_or_else(|| "Untracked".to_string());
-                let edge_class = classify_errno_edge_class(case).to_string();
-
-                for mode in expand_modes(&case.mode) {
-                    let case_name = expected_conformance_case_name(case, &mode);
-                    let matrix_row =
-                        matrix_rows.get(&(case.function.clone(), case_name.clone(), mode.clone()));
-                    let status = matrix_row
-                        .map(|row| row.status.clone())
-                        .unwrap_or_else(|| "missing_execution".to_string());
-                    let actual_output = matrix_row.map(|row| row.actual_output.clone());
-                    let host_output = matrix_row.and_then(|row| row.host_output.clone());
-                    let actual_errno = matrix_row.and_then(|row| {
-                        parse_errno_value(&row.actual_output)
-                            .or_else(|| row.error.as_deref().and_then(parse_errno_value))
-                    });
-                    let failure_kind = classify_errno_edge_failure_kind(
-                        case.expected_errno,
-                        &status,
-                        matrix_row,
-                        actual_errno,
-                    );
-                    let diff_ref = matrix_row
-                        .map(|row| format!("conformance_matrix::trace_id::{}", row.trace_id))
-                        .unwrap_or_else(|| {
-                            format!(
-                                "conformance_matrix::missing::{}::{}::{}",
-                                case.function, case_name, mode
-                            )
-                        });
-                    let priority_score = symbol_failure_counts
-                        .get(&case.function)
-                        .copied()
-                        .unwrap_or(0)
-                        .saturating_mul(100)
-                        .saturating_add(errno_edge_status_weight(&status))
-                        .saturating_add(if case.expected_errno != 0 { 20 } else { 0 })
-                        .saturating_add(match edge_class.as_str() {
-                            "error_condition" => 10,
-                            "boundary" => 5,
-                            _ => 0,
-                        })
-                        .saturating_add(match support_status.as_str() {
-                            "RawSyscall" => 10,
-                            "WrapsHostLibc" => 5,
-                            "GlibcCallThrough" => 5,
-                            _ => 0,
-                        });
-
-                    rows.push(ErrnoEdgeCaseRow {
-                        priority_score,
-                        trace_id: matrix_row
-                            .map(|row| row.trace_id.clone())
-                            .unwrap_or_else(|| {
-                                format!("missing::{}::{}::{}", case.function, mode, case.name)
-                            }),
-                        symbol: case.function.clone(),
-                        symbol_family: symbol_family.clone(),
-                        owner: owner.clone(),
-                        support_status: support_status.clone(),
-                        runtime_mode: mode.clone(),
-                        case_id: case_name.clone(),
-                        spec_section: case.spec_section.clone(),
-                        edge_class: edge_class.clone(),
-                        expected_output: case.expected_output.clone(),
-                        actual_output,
-                        host_output,
-                        expected_errno: case.expected_errno,
-                        actual_errno,
-                        status: status.clone(),
-                        failure_kind: failure_kind.clone(),
-                        diff_ref: diff_ref.clone(),
-                        artifact_refs: vec![
-                            entry.source.clone(),
-                            String::from("tests/conformance/conformance_matrix.v1.json"),
-                        ],
-                        triage_steps: build_errno_edge_triage_steps(
-                            case,
-                            &failure_kind,
-                            &diff_ref,
-                            matrix_row,
-                        ),
-                    });
-                }
+        for (entry, case, case_name, mode, candidate, stale, check, failure) in edges {
+            let matrix_row = candidate.filter(|_| !stale);
+            let support_meta = tracked_symbols.get(&case.function);
+            let symbol_family = if !entry.set.family.trim().is_empty() {
+                entry.set.family.clone()
+            } else {
+                support_meta
+                    .map(|meta| meta.family.clone())
+                    .unwrap_or_else(|| "unknown".to_string())
+            };
+            let owner = support_meta
+                .map(|meta| meta.module.clone())
+                .unwrap_or_else(|| "unknown".to_string());
+            let support_status = support_meta
+                .map(|meta| meta.status.clone())
+                .unwrap_or_else(|| "Untracked".to_string());
+            let edge_class = classify_errno_edge_class(case).to_string();
+            let mut status = matrix_row
+                .map(|row| row.status.clone())
+                .unwrap_or_else(|| "missing_execution".to_string());
+            let actual_output = matrix_row.map(|row| row.actual_output.clone());
+            let host_output = matrix_row.and_then(|row| row.host_output.clone());
+            let actual_errno = check.and_then(crate::verify::ErrnoCheck::observed_errno);
+            if status == "pass" && failure.is_some() {
+                status = "fail".to_string();
             }
+            let failure_kind = if stale {
+                "fixture_contract_mismatch".to_string()
+            } else {
+                classify_errno_edge_failure_kind(&status, matrix_row, check, failure)
+            };
+            let diff_ref = candidate
+                .map(|row| format!("conformance_matrix::trace_id::{}", row.trace_id))
+                .unwrap_or_else(|| {
+                    format!(
+                        "conformance_matrix::missing::{}::{}::{}::{}",
+                        entry.set.family, case.function, case_name, mode
+                    )
+                });
+            let priority_score = symbol_failure_counts
+                .get(&case.function)
+                .copied()
+                .unwrap_or(0)
+                .saturating_mul(100)
+                .saturating_add(errno_edge_status_weight(&status))
+                .saturating_add(if case.expected_errno != 0 { 20 } else { 0 })
+                .saturating_add(match edge_class.as_str() {
+                    "error_condition" => 10,
+                    "boundary" => 5,
+                    _ => 0,
+                })
+                .saturating_add(match support_status.as_str() {
+                    "RawSyscall" => 10,
+                    "WrapsHostLibc" | "GlibcCallThrough" => 5,
+                    _ => 0,
+                });
+            let triage_steps =
+                build_errno_edge_triage_steps(case, &failure_kind, &diff_ref, matrix_row);
+            rows.push(ErrnoEdgeCaseRow {
+                priority_score,
+                trace_id: matrix_row
+                    .map(|row| row.trace_id.clone())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "missing::{}::{}::{}::{}",
+                            entry.set.family, case.function, mode, case.name
+                        )
+                    }),
+                symbol: case.function.clone(),
+                symbol_family,
+                owner,
+                support_status,
+                runtime_mode: mode,
+                case_id: case_name,
+                spec_section: case.spec_section.clone(),
+                edge_class,
+                expected_output: case.expected_output.clone(),
+                actual_output,
+                host_output,
+                expected_errno: case.expected_errno,
+                actual_errno,
+                errno_check: check,
+                first_failing_field: failure,
+                status,
+                failure_kind,
+                diff_ref,
+                artifact_refs: vec![entry.source.clone(), matrix_source.to_string()],
+                triage_steps,
+            });
         }
 
         rows.sort_by(|a, b| {
@@ -1624,6 +1715,7 @@ impl ErrnoEdgeCaseReport {
                 .then_with(|| a.symbol.cmp(&b.symbol))
                 .then_with(|| a.case_id.cmp(&b.case_id))
                 .then_with(|| a.runtime_mode.cmp(&b.runtime_mode))
+                .then_with(|| a.symbol_family.cmp(&b.symbol_family))
         });
 
         let tracked_symbols_count = u64::try_from(tracked_symbols.len())
@@ -1658,6 +1750,7 @@ impl ErrnoEdgeCaseReport {
         .unwrap_or(0);
 
         Ok(Self {
+            fixture_counts: matrix.counts_for(fixture_catalog.iter().map(|entry| &entry.set)),
             schema_version: "v1".to_string(),
             bead: "bd-2tq.5".to_string(),
             generated_at_utc,
@@ -1740,7 +1833,8 @@ fn obligation_ref_slug(spec_ref: &str) -> String {
 }
 
 fn is_errno_or_edge_case(case: &FixtureCase) -> bool {
-    case.expected_errno != 0 || !matches!(classify_posix_case(case), PosixCaseClass::Normal)
+    !crate::verify::ErrnoCheck::evaluate(case, None).passed()
+        || !matches!(classify_posix_case(case), PosixCaseClass::Normal)
 }
 
 fn classify_errno_edge_class(case: &FixtureCase) -> &'static str {
@@ -1756,68 +1850,6 @@ fn classify_errno_edge_class(case: &FixtureCase) -> &'static str {
     }
 }
 
-fn expected_conformance_case_name(case: &FixtureCase, mode: &str) -> String {
-    if case.mode.eq_ignore_ascii_case("both") {
-        format!("{} [{}]", case.name, mode)
-    } else {
-        case.name.clone()
-    }
-}
-
-fn parse_errno_value(raw: &str) -> Option<i32> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(value) = trimmed.parse::<i32>()
-        && value >= 0
-    {
-        return Some(value);
-    }
-
-    [
-        ("EPERM", 1),
-        ("ENOENT", 2),
-        ("ESRCH", 3),
-        ("EINTR", 4),
-        ("EIO", 5),
-        ("EBADF", 9),
-        ("EAGAIN", 11),
-        ("ENOMEM", 12),
-        ("EACCES", 13),
-        ("EFAULT", 14),
-        ("EBUSY", 16),
-        ("EINVAL", 22),
-        ("ENFILE", 23),
-        ("EMFILE", 24),
-        ("ENOTTY", 25),
-        ("EPIPE", 32),
-        ("ERANGE", 34),
-        ("EDEADLK", 35),
-        ("ENOSYS", 38),
-        ("ENOTSOCK", 88),
-        ("EDESTADDRREQ", 89),
-        ("EMSGSIZE", 90),
-        ("EPROTOTYPE", 91),
-        ("ENOPROTOOPT", 92),
-        ("EPROTONOSUPPORT", 93),
-        ("EAFNOSUPPORT", 97),
-        ("EADDRINUSE", 98),
-        ("EADDRNOTAVAIL", 99),
-        ("ENETDOWN", 100),
-        ("ENETUNREACH", 101),
-        ("ECONNABORTED", 103),
-        ("ECONNRESET", 104),
-        ("ENOBUFS", 105),
-        ("EISCONN", 106),
-        ("ENOTCONN", 107),
-        ("ETIMEDOUT", 110),
-        ("ECONNREFUSED", 111),
-    ]
-    .iter()
-    .find_map(|(name, value)| trimmed.contains(name).then_some(*value))
-}
-
 fn errno_edge_status_weight(status: &str) -> u64 {
     match status {
         "error" => 80,
@@ -1828,12 +1860,62 @@ fn errno_edge_status_weight(status: &str) -> u64 {
     }
 }
 
+// Replay the matrix comparison once. Never promote a rejected execution or
+// let a stale pass flag overrule the evidence used for counts and triage.
+fn errno_edge_failure(
+    case: &FixtureCase,
+    row: &ConformanceCaseRow,
+    check: crate::verify::ErrnoCheck,
+) -> Option<crate::verify::FailureField> {
+    use crate::verify::{FailureField, expected_output_match};
+
+    if row.error.is_some() || !matches!(row.status.as_str(), "pass" | "fail") {
+        return Some(FailureField::Execution);
+    }
+    let output_matches = expected_output_match(&case.expected_output, &row.actual_output).is_some();
+    check
+        .first_failure(output_matches, row.host_parity != Some(false))
+        .or_else(|| {
+            (!row.passed
+                || row.status != "pass"
+                || row.first_failing_field.is_some()
+                || !host_observation_consistent(case, row, check)
+                || row.errno_check.is_some_and(|stored| stored != check))
+            .then_some(FailureField::Execution)
+        })
+}
+
+fn host_observation_consistent(
+    case: &FixtureCase,
+    row: &ConformanceCaseRow,
+    check: crate::verify::ErrnoCheck,
+) -> bool {
+    use frankenlibc_fixture_exec::HostObservation;
+    if !HostObservation::required_for(&case.function) {
+        return row.host_observation.is_none();
+    }
+    let Some(host_output) = row.host_output.as_deref() else {
+        return false;
+    };
+    HostObservation::replay(
+        &case.function,
+        &row.mode,
+        &case.inputs,
+        row.host_observation.as_deref(),
+        check.observation,
+        &row.actual_output,
+        host_output,
+    )
+    .is_ok_and(|verified| verified == row.host_parity)
+}
+
 fn classify_errno_edge_failure_kind(
-    expected_errno: i32,
     status: &str,
     matrix_row: Option<&ConformanceCaseRow>,
-    actual_errno: Option<i32>,
+    check: Option<crate::verify::ErrnoCheck>,
+    failure: Option<crate::verify::FailureField>,
 ) -> String {
+    use crate::verify::FailureField;
     match status {
         "pass" => String::from("covered"),
         "missing_execution" => String::from("missing_execution"),
@@ -1854,13 +1936,25 @@ fn classify_errno_edge_failure_kind(
                 String::from("execution_error")
             }
         }
-        "fail" => {
-            if expected_errno != 0 && actual_errno != Some(expected_errno) {
-                String::from("errno_mismatch")
+        "fail" if failure == Some(FailureField::Output) => "output_mismatch".into(),
+        "fail" if failure == Some(FailureField::HostParity) => "host_parity_mismatch".into(),
+        "fail" if failure == Some(FailureField::Execution) => "inconsistent_execution".into(),
+        "fail"
+            if check.is_some_and(|c| {
+                c.contract == crate::verify::ErrorContract::DirectReturn && !c.passed()
+            }) =>
+        {
+            if check.is_some_and(|c| c.verdict == crate::verify::ErrorVerdict::Unavailable) {
+                "direct_error_unavailable".into()
             } else {
-                String::from("output_mismatch")
+                "direct_error_mismatch".into()
             }
         }
+        "fail" => match check.map(|c| c.verdict) {
+            Some(crate::verify::ErrorVerdict::Unavailable) => "errno_unavailable".into(),
+            Some(crate::verify::ErrorVerdict::Mismatch) => "errno_mismatch".into(),
+            _ => "output_mismatch".into(),
+        },
         _ => String::from("unknown"),
     }
 }
@@ -1877,6 +1971,12 @@ fn build_errno_edge_triage_steps(
     )];
 
     match failure_kind {
+        "inconsistent_execution" => steps.push(
+            "Re-run this case. The saved verdict conflicts with its execution evidence.".into(),
+        ),
+        "host_parity_mismatch" => steps.push(
+            "Compare the host and implementation results for the same input and mode.".into(),
+        ),
         "unsupported_function" => steps.push(format!(
             "Add '{}' to frankenlibc_conformance::execute_fixture_case or narrow the fixture until the harness can execute it deterministically.",
             case.function
@@ -1885,8 +1985,16 @@ fn build_errno_edge_triage_steps(
             "Align the fixture input schema for '{}' with the executor decoder before rerunning the differential case.",
             case.function
         )),
+        "direct_error_mismatch" | "direct_error_unavailable" => steps.push(format!(
+            "Compare the direct return code from '{}' with the expected error {}.",
+            case.function, case.expected_errno
+        )),
         "errno_mismatch" => steps.push(format!(
-            "Check errno propagation/reset behavior for '{}' and verify the failing path preserves errno {}.",
+            "Check where '{}' sets or preserves errno {} and inspect the captured value before cleanup.",
+            case.function, case.expected_errno
+        )),
+        "errno_unavailable" => steps.push(format!(
+            "Capture the error channel for '{}' at the call site before checking errno {}.",
             case.function, case.expected_errno
         )),
         "output_mismatch" => steps.push(format!(
@@ -2080,33 +2188,12 @@ fn stable_artifact_source_path(path: &Path) -> String {
 }
 
 fn load_fixture_catalog_from_dir(fixture_dir: &Path) -> Result<Vec<FixtureCatalogEntry>, String> {
-    let mut fixture_paths: Vec<_> = std::fs::read_dir(fixture_dir)
-        .map_err(|err| {
-            format!(
-                "failed reading fixture dir '{}': {err}",
-                fixture_dir.display()
-            )
-        })?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-        .collect();
-    fixture_paths.sort();
-
     let mut entries = Vec::new();
-    for path in fixture_paths {
-        if let Ok(set) = FixtureSet::from_file(&path) {
-            entries.push(FixtureCatalogEntry {
-                source: stable_artifact_source_path(&path),
-                set,
-            });
-        }
-    }
-
-    if entries.is_empty() {
-        return Err(format!(
-            "no fixture sets could be parsed from '{}'",
-            fixture_dir.display()
-        ));
+    for (path, set) in FixtureSet::from_directory(fixture_dir)? {
+        entries.push(FixtureCatalogEntry {
+            source: stable_artifact_source_path(&path),
+            set,
+        });
     }
 
     Ok(entries)
@@ -2129,6 +2216,7 @@ mod tests {
         PosixObligationMatrixReport, RealityCounts, RealityReport, aggregate_host_parity_by_family,
     };
     use crate::FixtureSet;
+    use crate::conformance_matrix::ConformanceMatrixReport;
 
     fn sample_matrix(symbol_rows: &str, total_exported: u64) -> String {
         format!(
@@ -2746,7 +2834,7 @@ mod tests {
     }
 
     #[test]
-    fn errno_edge_case_report_prioritizes_failures_and_parses_errno() {
+    fn errno_edge_case_report_prioritizes_failures_and_checks_typed_errno() {
         let support_matrix = r#"{
   "generated_at_utc":"2026-03-01T00:00:00Z",
   "total_exported":3,
@@ -2766,17 +2854,28 @@ mod tests {
   "summary":{"total_cases":4,"passed":1,"failed":1,"errors":2,"pass_rate_percent":25.0},
   "symbol_matrix":[],
   "cases":[
-    {"trace_id":"edge-bind-strict","family":"socket_ops","symbol":"bind","mode":"strict","case_name":"error_bind_invalid_fd [strict]","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"-1 EINVAL","host_output":"-1 EBADF","host_parity":false,"note":null,"status":"fail","passed":false,"error":null,"diff_offset":0},
-    {"trace_id":"edge-bind-hardened","family":"socket_ops","symbol":"bind","mode":"hardened","case_name":"error_bind_invalid_fd [hardened]","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"","host_output":null,"host_parity":null,"note":null,"status":"error","passed":false,"error":"missing sockaddr field for bind","diff_offset":null},
-    {"trace_id":"edge-bind-boundary","family":"socket_ops","symbol":"bind","mode":"strict","case_name":"boundary_bind_zero_length","spec_section":"POSIX","input_hex":"","expected_output":"0","actual_output":"0","host_output":"0","host_parity":true,"note":null,"status":"pass","passed":true,"error":null,"diff_offset":null},
-    {"trace_id":"edge-pthread","family":"pthread_cond","symbol":"pthread_cond_init","mode":"strict","case_name":"error_pthread_cond_init_invalid_attr","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"","host_output":null,"host_parity":null,"note":null,"status":"error","passed":false,"error":"unsupported function: pthread_cond_init","diff_offset":null}
+    {"trace_id":"errno-edge::socket_ops::bind::strict::error_bind_invalid_fd","family":"socket_ops","symbol":"bind","mode":"strict","case_name":"error_bind_invalid_fd [strict]","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"-1","host_output":"-1","errno_check":{"expected":9,"observation":{"provider":"frankenlibc_abi","channel":"errno","thread_id":17,"return_value":-1,"errno_before":0,"errno_after":22},"verdict":"mismatch"},"host_parity":false,"note":null,"status":"fail","passed":false,"error":null,"diff_offset":0},
+    {"trace_id":"errno-edge::socket_ops::bind::hardened::error_bind_invalid_fd","family":"socket_ops","symbol":"bind","mode":"hardened","case_name":"error_bind_invalid_fd [hardened]","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"","host_output":null,"host_parity":null,"note":null,"status":"error","passed":false,"error":"missing sockaddr field for bind","diff_offset":null},
+    {"trace_id":"errno-edge::socket_ops::bind::strict::boundary_bind_zero_length","family":"socket_ops","symbol":"bind","mode":"strict","case_name":"boundary_bind_zero_length","spec_section":"POSIX","input_hex":"","expected_output":"0","actual_output":"0","host_output":"0","host_parity":true,"note":null,"status":"pass","passed":true,"error":null,"diff_offset":null},
+    {"trace_id":"errno-edge::pthread_cond::pthread_cond_init::strict::error_pthread_cond_init_invalid_attr","family":"pthread_cond","symbol":"pthread_cond_init","mode":"strict","case_name":"error_pthread_cond_init_invalid_attr","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"","host_output":null,"host_parity":null,"note":null,"status":"error","passed":false,"error":"unsupported function: pthread_cond_init","diff_offset":null}
   ]
 }"#;
 
+        let fixtures = sample_errno_edge_fixture_sets();
+        let mut matrix: ConformanceMatrixReport = serde_json::from_str(conformance_matrix).unwrap();
+        for (row, case) in matrix.cases.iter_mut().zip([
+            &fixtures[0].cases[0],
+            &fixtures[0].cases[0],
+            &fixtures[0].cases[1],
+            &fixtures[1].cases[0],
+        ]) {
+            row.input_hex =
+                crate::conformance_matrix::hex_encode(&serde_json::to_vec(&case.inputs).unwrap());
+        }
         let report = ErrnoEdgeCaseReport::from_inputs(
             support_matrix,
-            &sample_errno_edge_fixture_sets(),
-            conformance_matrix,
+            &fixtures,
+            &serde_json::to_string(&matrix).unwrap(),
         )
         .expect("errno edge report should build");
 
@@ -2791,18 +2890,23 @@ mod tests {
         assert_eq!(report.summary.missing_execution_cases, 0);
         assert_eq!(report.summary.symbols_with_failures, 2);
 
-        assert_eq!(report.rows[0].trace_id, "edge-bind-hardened");
+        assert_eq!(
+            report.rows[0].trace_id,
+            "errno-edge::socket_ops::bind::hardened::error_bind_invalid_fd"
+        );
         assert_eq!(report.rows[0].failure_kind, "input_schema_mismatch");
 
         let bind_strict = report
             .rows
             .iter()
-            .find(|row| row.trace_id == "edge-bind-strict")
+            .find(|row| {
+                row.trace_id == "errno-edge::socket_ops::bind::strict::error_bind_invalid_fd"
+            })
             .expect("bind strict row");
         assert_eq!(bind_strict.actual_errno, Some(22));
         assert_eq!(bind_strict.failure_kind, "errno_mismatch");
         assert_eq!(bind_strict.case_id, "error_bind_invalid_fd [strict]");
-        assert!(bind_strict.diff_ref.contains("edge-bind-strict"));
+        assert!(bind_strict.diff_ref.contains(&bind_strict.trace_id));
         assert!(
             bind_strict
                 .triage_steps
@@ -2812,15 +2916,15 @@ mod tests {
         assert_eq!(
             bind_strict.artifact_refs,
             vec![
-                "tests/conformance/fixtures/socket_ops.json".to_string(),
-                "tests/conformance/conformance_matrix.v1.json".to_string(),
+                "in-memory fixture family socket_ops".to_string(),
+                "in-memory conformance matrix".to_string(),
             ]
         );
 
         let pthread_row = report
             .rows
             .iter()
-            .find(|row| row.trace_id == "edge-pthread")
+            .find(|row| row.symbol == "pthread_cond_init")
             .expect("pthread row");
         assert_eq!(pthread_row.support_status, "RawSyscall");
         assert_eq!(pthread_row.failure_kind, "unsupported_function");
@@ -2829,11 +2933,262 @@ mod tests {
         let boundary_row = report
             .rows
             .iter()
-            .find(|row| row.trace_id == "edge-bind-boundary")
+            .find(|row| row.case_id == "boundary_bind_zero_length")
             .expect("boundary row");
         assert_eq!(boundary_row.edge_class, "boundary");
         assert_eq!(boundary_row.status, "pass");
         assert_eq!(boundary_row.failure_kind, "covered");
+    }
+
+    #[test]
+    fn stdbit_edges_bind_provider_input_and_unsigned_return_to_the_same_call() {
+        use crate::conformance_matrix::{MatrixMode, build_conformance_matrix};
+        let mut set = FixtureSet::from_json(include_str!(
+            "../../../tests/conformance/fixtures/stdbit_ops.json"
+        ))
+        .unwrap();
+        set.cases.retain(|c| c.name == "stdc_bit_ceil_uc_sparse");
+        let fixtures = [set];
+        let matrix = build_conformance_matrix(&fixtures, MatrixMode::Both, "stdbit");
+        assert_eq!(matrix.cases.len(), 2);
+        let report = |m: &ConformanceMatrixReport| {
+            ErrnoEdgeCaseReport::from_inputs(
+                r#"{"symbols":[]}"#,
+                &fixtures,
+                &serde_json::to_string(m).unwrap(),
+            )
+            .unwrap()
+        };
+        let baseline = report(&matrix);
+        assert_eq!(baseline.summary.covered_edge_cases, 2);
+        assert_eq!(baseline.summary.failing_edge_cases, 0);
+        for field in ["provider", "input", "return", "missing", "output", "skip"] {
+            let mut changed = matrix.clone();
+            let row = &mut changed.cases[0];
+            let host = row.host_observation.as_mut().unwrap();
+            match field {
+                "provider" => host.library = "libfrankenlibc_abi.so".into(),
+                "input" => host.input -= 1, // Still rounds up to 128.
+                "return" => {
+                    let check = row.errno_check.as_mut().unwrap();
+                    check.observation.as_mut().unwrap().return_value = Some(0);
+                }
+                "missing" => row.host_observation = None,
+                "skip" => {
+                    row.host_observation = None;
+                    row.host_parity = None;
+                    row.host_output = Some("UNSUPPORTED_HOST_ORACLE".into());
+                }
+                "output" => row.host_output = Some("7".into()),
+                _ => unreachable!(),
+            }
+            let rejected = report(&changed);
+            assert_eq!(rejected.summary.covered_edge_cases, 1, "{field}");
+            assert_eq!(rejected.summary.failing_edge_cases, 1, "{field}");
+            assert_eq!(rejected.rows[0].failure_kind, "inconsistent_execution");
+            assert_eq!(rejected.rows[0].trace_id, matrix.cases[0].trace_id);
+            assert_eq!(rejected.rows[1].trace_id, matrix.cases[1].trace_id);
+        }
+    }
+
+    #[test]
+    fn errno_edges_reject_missing_and_stale_observations_even_on_pass_rows() {
+        use crate::conformance_matrix::{MatrixMode, build_conformance_matrix};
+        let mut set = FixtureSet::from_json(include_str!(
+            "../../../tests/conformance/fixtures/errno_ops.json"
+        ))
+        .unwrap();
+        set.cases.retain(|c| c.name == "errno_set_read_roundtrip");
+        let fixtures = [set];
+        let mut matrix = build_conformance_matrix(&fixtures, MatrixMode::Strict, "errno");
+        assert_eq!(matrix.cases.len(), 1);
+        assert!(matrix.cases[0].passed);
+        let report = |m: &ConformanceMatrixReport| {
+            ErrnoEdgeCaseReport::from_inputs(
+                r#"{"symbols":[]}"#,
+                &fixtures,
+                &serde_json::to_string(m).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(report(&matrix).summary.covered_edge_cases, 1);
+        for (field, kind) in [
+            ("output", "output_mismatch"),
+            ("host", "host_parity_mismatch"),
+            ("failure", "inconsistent_execution"),
+            ("error", "inconsistent_execution"),
+            ("verdict", "inconsistent_execution"),
+            ("both", "output_mismatch"),
+        ] {
+            use crate::verify::{ErrorVerdict, FailureField};
+            let mut changed = matrix.clone();
+            let row = &mut changed.cases[0];
+            let expected_field = match field {
+                "output" | "both" => {
+                    row.actual_output = "wrong".into();
+                    if field == "both" {
+                        row.errno_check = None;
+                        row.first_failing_field = Some(FailureField::Errno);
+                    }
+                    FailureField::Output
+                }
+                "host" => {
+                    row.host_parity = Some(false);
+                    FailureField::HostParity
+                }
+                _ => {
+                    match field {
+                        "failure" => row.first_failing_field = Some(FailureField::Output),
+                        "error" => row.error = Some("failed to execute".into()),
+                        _ => row.errno_check.as_mut().unwrap().verdict = ErrorVerdict::Mismatch,
+                    }
+                    FailureField::Execution
+                }
+            };
+            let result = report(&changed);
+            assert_eq!(result.summary.covered_edge_cases, 0, "{field}");
+            let strict = result
+                .rows
+                .iter()
+                .find(|r| r.runtime_mode == "strict")
+                .unwrap();
+            assert_eq!(strict.first_failing_field, Some(expected_field), "{field}");
+            assert_eq!(strict.failure_kind, kind, "{field}");
+            assert_eq!(strict.status, "fail");
+        }
+        let mut check = matrix.cases[0].errno_check.take().unwrap();
+        let legacy = report(&matrix);
+        assert_eq!(legacy.summary.covered_edge_cases, 0);
+        assert!(legacy.rows.iter().any(|r| {
+            r.failure_kind == "errno_unavailable" && r.actual_errno.is_none() && r.status == "fail"
+        }));
+        check.observation.as_mut().unwrap().errno_after = Some(33);
+        matrix.cases[0].errno_check = Some(check);
+        let conflict = report(&matrix);
+        assert_eq!(conflict.summary.covered_edge_cases, 0);
+        assert!(
+            conflict
+                .rows
+                .iter()
+                .any(|r| r.failure_kind == "errno_mismatch")
+        );
+        check.expected = 33;
+        matrix.cases[0].errno_check = Some(check);
+        let stale = report(&matrix);
+        assert!(stale.rows.iter().any(|r| {
+            r.failure_kind == "fixture_contract_mismatch" && r.actual_errno.is_none()
+        }));
+    }
+
+    #[test]
+    fn errno_edges_include_zero_direct_returns_without_an_edge_in_the_name() {
+        use crate::conformance_matrix::{MatrixMode, build_conformance_matrix};
+        let mut set = FixtureSet::from_json(include_str!(
+            "../../../tests/conformance/fixtures/pthread_cond.json"
+        ))
+        .unwrap();
+        set.cases.retain(|c| c.name == "wait_basic");
+        assert_eq!(set.cases.len(), 1);
+        assert_eq!(set.cases[0].expected_errno, 0);
+        let fixtures = [set];
+        let mut matrix = build_conformance_matrix(&fixtures, MatrixMode::Both, "direct");
+        assert_eq!(matrix.cases.len(), 2);
+        assert!(matrix.all_passed());
+        let changed = &mut matrix.cases[0];
+        changed.errno_check = None;
+        let report = ErrnoEdgeCaseReport::from_inputs(
+            r#"{"symbols":[]}"#,
+            &fixtures,
+            &serde_json::to_string(&matrix).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report.summary.total_edge_cases, 2);
+        assert_eq!(report.summary.covered_edge_cases, 1);
+        assert_eq!(report.rows[0].failure_kind, "direct_error_unavailable");
+        assert_eq!(report.rows[1].failure_kind, "covered");
+    }
+
+    #[test]
+    fn errno_edges_keep_distinct_atoi_executions_and_reject_stale_inputs() {
+        use crate::conformance_matrix::{MatrixMode, build_conformance_matrix};
+        let fixtures = [
+            include_str!("../../../tests/conformance/fixtures/stdlib_conversion.json"),
+            include_str!("../../../tests/conformance/fixtures/stdlib_numeric.json"),
+        ]
+        .map(|json| {
+            let mut set = FixtureSet::from_json(json).unwrap();
+            set.cases.retain(|case| case.name == "atoi_whitespace");
+            assert_eq!(set.cases.len(), 1);
+            set
+        });
+        let mut matrix = build_conformance_matrix(&fixtures, MatrixMode::Strict, "errno-identity");
+        let report = |m: &ConformanceMatrixReport| {
+            ErrnoEdgeCaseReport::from_inputs(
+                r#"{"symbols":[]}"#,
+                &fixtures,
+                &serde_json::to_string(m).unwrap(),
+            )
+        };
+        let original = report(&matrix).unwrap();
+        assert_eq!(original.rows.len(), 2);
+        assert_eq!(original.rows[0].actual_output.as_deref(), Some("123"));
+        assert_eq!(original.rows[1].actual_output.as_deref(), Some("99"));
+        assert_ne!(original.rows[0].trace_id, original.rows[1].trace_id);
+        matrix.cases.reverse();
+        assert_eq!(report(&matrix).unwrap().to_json(), original.to_json());
+
+        for scenario in ["swapped", "campaign", "empty"] {
+            let mut other = matrix.clone();
+            if scenario == "swapped" {
+                let (left, right) = other.cases.split_at_mut(1);
+                std::mem::swap(&mut left[0].trace_id, &mut right[0].trace_id);
+            } else if scenario == "empty" {
+                other.campaign.clear();
+            } else {
+                other.campaign.push_str("-other");
+            }
+            let rejected = report(&other).unwrap();
+            assert_eq!(rejected.summary.failing_edge_cases, 2, "{scenario}");
+            for row in &rejected.rows {
+                assert_eq!(row.failure_kind, "fixture_contract_mismatch");
+                assert!(row.actual_output.is_none() && row.actual_errno.is_none());
+                let raw = other
+                    .cases
+                    .iter()
+                    .find(|r| r.family == row.symbol_family)
+                    .unwrap();
+                assert!(row.diff_ref.contains(&raw.trace_id));
+            }
+        }
+
+        matrix.cases.retain(|row| row.family == fixtures[1].family);
+        let missing = report(&matrix).unwrap();
+        assert_eq!(missing.summary.missing_execution_cases, 1);
+        assert_eq!(missing.rows[0].symbol_family, fixtures[0].family);
+        assert_eq!(missing.rows[0].status, "missing_execution");
+        assert_eq!(missing.rows[1].actual_output.as_deref(), Some("99"));
+
+        matrix.cases.push(matrix.cases[0].clone());
+        assert!(
+            report(&matrix)
+                .unwrap_err()
+                .contains("duplicate matrix trace")
+        );
+        matrix.cases[1].trace_id.push_str("::another");
+        assert!(report(&matrix).unwrap_err().contains("ambiguous matrix"));
+        matrix.cases.pop();
+        matrix.cases[0].input_hex.push_str("00");
+        let stale = report(&matrix).unwrap();
+        assert_eq!(stale.summary.covered_edge_cases, 0);
+        assert_eq!(stale.summary.missing_execution_cases, 2);
+        let rejected = stale
+            .rows
+            .iter()
+            .find(|r| r.symbol_family == fixtures[1].family)
+            .unwrap();
+        assert_eq!(rejected.failure_kind, "fixture_contract_mismatch");
+        assert!(rejected.diff_ref.contains(&matrix.cases[0].trace_id));
+        assert!(rejected.actual_output.is_none());
     }
 
     #[test]
@@ -2842,7 +3197,9 @@ mod tests {
 
         let results = vec![
             VerificationResult {
+                inputs: serde_json::Value::Null,
                 trace_id: "t1".into(),
+                host_observation: None,
                 campaign: "fixture-verify".into(),
                 family: "string".into(),
                 symbol: "strlen".into(),
@@ -2854,10 +3211,14 @@ mod tests {
                 actual: "3".into(),
                 host_output: Some("3".into()),
                 host_parity: Some(true),
+                errno_check: None,
+                first_failing_field: None,
                 diff: None,
             },
             VerificationResult {
+                inputs: serde_json::Value::Null,
                 trace_id: "t2".into(),
+                host_observation: None,
                 campaign: "fixture-verify".into(),
                 family: "string".into(),
                 symbol: "strlen".into(),
@@ -2869,10 +3230,14 @@ mod tests {
                 actual: "-1".into(),
                 host_output: Some("-1".into()),
                 host_parity: Some(false),
+                errno_check: None,
+                first_failing_field: None,
                 diff: None,
             },
             VerificationResult {
+                inputs: serde_json::Value::Null,
                 trace_id: "t3".into(),
+                host_observation: None,
                 campaign: "fixture-verify".into(),
                 family: "math".into(),
                 symbol: "sin".into(),
@@ -2884,10 +3249,14 @@ mod tests {
                 actual: "0.0".into(),
                 host_output: Some("0.0".into()),
                 host_parity: Some(true),
+                errno_check: None,
+                first_failing_field: None,
                 diff: None,
             },
             VerificationResult {
+                inputs: serde_json::Value::Null,
                 trace_id: "t4".into(),
+                host_observation: None,
                 campaign: "fixture-verify".into(),
                 family: "pthread".into(),
                 symbol: "pthread_create".into(),
@@ -2899,6 +3268,8 @@ mod tests {
                 actual: "unsupported".into(),
                 host_output: None,
                 host_parity: None,
+                errno_check: None,
+                first_failing_field: None,
                 diff: None,
             },
         ];
@@ -2912,17 +3283,41 @@ mod tests {
         assert_eq!(string_family.parity_true, 1);
         assert_eq!(string_family.parity_false, 1);
         assert_eq!(string_family.parity_missing, 0);
-        assert!((string_family.parity_pct - 50.0).abs() < 0.1);
+        assert_eq!(string_family.parity_pct, Some(50.0));
 
         let math_family = summaries.iter().find(|s| s.family == "math").unwrap();
         assert_eq!(math_family.total_with_parity, 1);
         assert_eq!(math_family.parity_true, 1);
         assert_eq!(math_family.parity_false, 0);
-        assert!((math_family.parity_pct - 100.0).abs() < 0.1);
+        assert_eq!(math_family.parity_pct, Some(100.0));
 
         let pthread_family = summaries.iter().find(|s| s.family == "pthread").unwrap();
         assert_eq!(pthread_family.total_with_parity, 0);
         assert_eq!(pthread_family.parity_missing, 1);
-        assert_eq!(pthread_family.parity_pct, 0.0);
+        assert_eq!(pthread_family.parity_pct, None);
+
+        assert_eq!(string_family.provider, "Unverified");
+        assert_eq!(pthread_family.provider, "Unavailable");
+        let mut hardened = results[0].clone();
+        hardened.mode = "hardened".into();
+        hardened.trace_id = "t5".into();
+        let mut mixed = results.clone();
+        mixed.push(hardened);
+        mixed.push(results[0].clone());
+        let groups = aggregate_host_parity_by_family(&mixed);
+        assert_eq!(groups.len(), 5);
+        assert!(
+            groups
+                .iter()
+                .any(|g| g.mode == "hardened" && g.parity_true == 1)
+        );
+        assert!(
+            groups.iter().any(|g| {
+                g.family == "string" && g.mode == "strict" && g.parity_pct == Some(0.0)
+            })
+        );
+        assert!(groups.iter().any(|g| {
+            g.provider == "Ambiguous trace" && g.parity_missing == 1 && g.parity_pct.is_none()
+        }));
     }
 }

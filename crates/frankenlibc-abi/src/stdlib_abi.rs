@@ -7382,7 +7382,12 @@ pub unsafe extern "C" fn __cxa_at_quick_exit(
 /// `__xpg_strerror_r` — XSI-compliant strerror_r (returns int, not char*).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __xpg_strerror_r(errnum: c_int, buf: *mut c_char, buflen: usize) -> c_int {
-    if buf.is_null() || buflen == 0 {
+    // The FrankenLibC null-buffer contract takes precedence over capacity.
+    // XSI errors are returned directly without setting the caller's errno.
+    if buf.is_null() {
+        return libc::EINVAL;
+    }
+    if buflen == 0 {
         return libc::ERANGE;
     }
     let buflen =

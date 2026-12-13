@@ -1374,8 +1374,11 @@ pub unsafe extern "C" fn __libc_start_main(
     let return_to_caller = startup_return_to_caller_for_tests();
     let publish_environment = !return_to_caller;
 
-    if use_owned_startup() {
-        if publish_environment && !ubp_av.is_null() && argc >= 0 {
+    // Missing main is a hard denial even if host startup was requested.
+    // Use the ordinary phase-0 rejection path to record the decision before
+    // publishing globals or passing a null entry point to a host loader.
+    if main.is_none() || use_owned_startup() {
+        if main.is_some() && publish_environment && !ubp_av.is_null() && argc >= 0 {
             let normalized_argc = normalize_argc(argc);
             if unsafe { count_c_string_vector(ubp_av, normalized_argc + 1) }
                 == Some(normalized_argc)
@@ -1405,6 +1408,9 @@ pub unsafe extern "C" fn __libc_start_main(
             return finish_libc_start_main_success(main_rc, return_to_caller);
         }
 
+        if main.is_none() {
+            return -1;
+        }
         let phase0 = startup_policy_snapshot_for_tests();
         #[cfg(not(feature = "standalone"))]
         if startup_failure_allows_host_fallback(phase0.failure_reason)

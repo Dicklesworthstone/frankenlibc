@@ -121,6 +121,272 @@ fn run_errno_edge_report_cli(bin: &Path, output: &Path) -> TestResult<std::proce
 }
 
 #[test]
+fn diagnostics_measure_input_and_exit_in_disposable_children() -> TestResult {
+    let root = workspace_root()?;
+    let bin = find_harness_binary()?;
+    let dir = unique_tmp_dir("diagnostic")?;
+    let fixture = dir.join("fixtures");
+    std::fs::create_dir(&fixture).map_err(|e| e.to_string())?;
+    let mut set = load_json(&root.join("tests/conformance/fixtures/err_ops.json"))?;
+    let cases = set["cases"].as_array_mut().ok_or("missing diagnostics")?;
+    cases.retain(|case| case["inputs"]["errno"].is_number());
+    assert_eq!(cases.len(), 4);
+    std::fs::write(fixture.join("err.json"), set.to_string()).map_err(|e| e.to_string())?;
+    let matrix = dir.join("matrix.json");
+    for isolated in [false, true] {
+        let mut cmd = Command::new(&bin);
+        cmd.args(["conformance-matrix", "--fail-on-mismatch", "--fixture"])
+            .arg(&fixture)
+            .arg("--output")
+            .arg(&matrix)
+            .arg("--log")
+            .arg(dir.join("trace.jsonl"));
+        if isolated {
+            cmd.arg("--isolate");
+        }
+        let result = cmd.output().map_err(|e| e.to_string())?;
+        let report = load_json(&matrix)?;
+        let rows = json_array(&report, "cases")?;
+        assert_eq!(rows.len(), 8);
+        for row in rows {
+            let check = &row["errno_check"];
+            let obs = &check["observation"];
+            assert_eq!(check["verdict"], "matched", "{row}");
+            assert_eq!(obs["channel"], "input");
+            assert!(obs["thread_id"].as_i64().is_some_and(|tid| tid > 0));
+            assert_eq!(obs["errno_before"], check["expected"]);
+            let exits = matches!(row["symbol"].as_str(), Some("err" | "verr"));
+            assert_eq!(obs["errno_after"].is_null(), exits);
+            assert_eq!(row["passed"], true, "{row}");
+        }
+        assert!(result.status.success(), "{result:?}");
+    }
+    // A user-supplied format must never cause a variadic argument fetch.
+    let invalid = Command::new(&bin)
+        .args(["errno-diagnostic", "warn", r#"{"format":"%s","errno":2}"#])
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(!invalid.status.success() && invalid.stdout.is_empty());
+    Ok(())
+}
+
+fn run_contract(
+    bin: &Path,
+    run: &Path,
+    fixture: &Path,
+    command: &str,
+    isolate: bool,
+    expect_mismatch: bool,
+) -> TestResult<Value> {
+    let matrix = run.join("matrix.json");
+    let edges = run.join("edges.json");
+    let mut cmd = Command::new(bin);
+    cmd.arg(command).arg("--fixture").arg(fixture);
+    match command {
+        "verify" => cmd.arg("--report").arg(run.join("verify.md")),
+        "conformance-matrix" => cmd
+            .arg("--output")
+            .arg(&matrix)
+            .arg("--log")
+            .arg(run.join("trace.jsonl"))
+            .arg("--fail-on-mismatch"),
+        "errno-edge-report" => cmd
+            .arg("--support-matrix")
+            .arg(workspace_root()?.join("support_matrix.json"))
+            .arg("--conformance-matrix")
+            .arg(&matrix)
+            .arg("--output")
+            .arg(&edges),
+        _ => unreachable!(),
+    };
+    let edge = command == "errno-edge-report";
+    if isolate && !edge {
+        cmd.arg("--isolate");
+    }
+    let result = cmd.output().map_err(|e| format!("{cmd:?}: {e}"))?;
+    assert_eq!(
+        result.status.code(),
+        Some(i32::from(!edge && expect_mismatch)),
+        "{cmd:?}: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(match command {
+        "verify" => load_json(&run.join("verify.json"))?["summary"]["results"].take(),
+        "conformance-matrix" => load_json(&matrix)?["cases"].take(),
+        _ => load_json(&edges)?["rows"].take(),
+    })
+}
+
+#[test]
+fn return_and_errno_mutations_reach_both_runners_and_edge_report() -> TestResult {
+    let root = workspace_root()?;
+    let bin = find_harness_binary()?;
+    let source = load_json(&root.join("tests/conformance/fixtures/errno_ops.json"))?;
+    let roundtrip = source["cases"]
+        .as_array()
+        .and_then(|cases| {
+            cases
+                .iter()
+                .find(|c| c["name"] == "errno_set_read_roundtrip")
+        })
+        .ok_or("missing errno roundtrip control")?;
+    assert_eq!(roundtrip["inputs"]["set_value"], 22);
+    for (name, output, errno, first) in [
+        ("valid", "22", 22, None),
+        ("errno", "22", 33, Some("errno")),
+        ("output", "33", 22, Some("output")),
+        ("both", "33", 33, Some("output")),
+    ] {
+        let dir = unique_tmp_dir(name)?;
+        let fixture = dir.join("fixtures");
+        std::fs::create_dir(&fixture).map_err(|e| e.to_string())?;
+        let mut set = source.clone();
+        set["cases"] = serde_json::json!([roundtrip]);
+        set["cases"][0]["expected_output"] = output.into();
+        set["cases"][0]["expected_errno"] = errno.into();
+        std::fs::write(fixture.join("roundtrip.json"), set.to_string())
+            .map_err(|e| e.to_string())?;
+        for isolate in [false, true] {
+            let run = dir.join(if isolate { "isolated" } else { "direct" });
+            std::fs::create_dir(&run).map_err(|e| e.to_string())?;
+            for command in ["verify", "conformance-matrix", "errno-edge-report"] {
+                let edge = command == "errno-edge-report";
+                let rows = run_contract(&bin, &run, &fixture, command, isolate, first.is_some())?;
+                let rows = rows.as_array().ok_or("expected report rows")?;
+                assert_eq!(rows.len(), 2, "{command}");
+                #[cfg(target_os = "linux")]
+                if isolate && Path::new("/proc/self/exe").is_file() {
+                    for entry in std::fs::read_dir(&run).map_err(|e| e.to_string())? {
+                        let path = entry.map_err(|e| e.to_string())?.path();
+                        assert_ne!(path.extension().and_then(|e| e.to_str()), Some("bin"));
+                    }
+                }
+                if command == "conformance-matrix" {
+                    let trace = std::fs::read_to_string(run.join("trace.jsonl"))
+                        .map_err(|e| e.to_string())?;
+                    let mut count = 0;
+                    for line in trace.lines() {
+                        let event: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+                        if event["event"] == "conformance.fixture_execution" {
+                            assert_eq!(event["errno"], 22);
+                            assert_eq!(event["details"]["first_failing_field"].as_str(), first);
+                            count += 1;
+                        }
+                    }
+                    assert_eq!(count, 2);
+                }
+                for mode in ["strict", "hardened"] {
+                    let field = if edge { "runtime_mode" } else { "mode" };
+                    let row = rows.iter().find(|r| r[field] == mode).ok_or("lost mode")?;
+                    assert_eq!(row["errno_check"]["expected"], errno);
+                    let obs = &row["errno_check"]["observation"];
+                    assert_eq!(row["first_failing_field"].as_str(), first);
+                    assert_eq!(obs["provider"], "frankenlibc_abi");
+                    assert!(obs["thread_id"].as_i64().is_some_and(|tid| tid > 0));
+                    assert_eq!(obs["errno_after"], 22);
+                    assert_eq!(
+                        row["errno_check"]["verdict"],
+                        if errno == 22 { "matched" } else { "mismatch" }
+                    );
+                    if edge {
+                        assert_eq!(row["status"], if first.is_none() { "pass" } else { "fail" });
+                        assert_eq!(row["failure_kind"] == "covered", first.is_none());
+                        assert_eq!(row["actual_errno"], 22);
+                    } else {
+                        assert_eq!(row["passed"], first.is_none());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn former_errno_expectations_fail_with_identical_outputs() -> TestResult {
+    let bin = find_harness_binary()?;
+    let source = workspace_root()?.join("tests/conformance/fixtures");
+    for stale in [false, true] {
+        let dir = unique_tmp_dir("preservation")?;
+        let fixture = dir.join("fixtures");
+        std::fs::create_dir(&fixture).map_err(|e| e.to_string())?;
+        for file in [
+            "errno_ops.json",
+            "io_internal_ops.json",
+            "math_finite_special_wave02.json",
+            "math_finite_special_wave03.json",
+        ] {
+            let mut set = load_json(&source.join(file))?;
+            let cases = set["cases"].as_array_mut().ok_or("missing cases")?;
+            cases.retain_mut(|case| {
+                let old = match case["function"].as_str().unwrap_or_default() {
+                    "strerror" if matches!(case["inputs"]["errnum"].as_i64(), Some(-1 | 9999)) => {
+                        22
+                    }
+                    "dlinfo" => 38,
+                    "__acos_finite" | "__asin_finite" | "__acoshl_finite" | "__atanhl_finite" => 33,
+                    _ => return false,
+                };
+                if stale {
+                    case["expected_errno"] = old.into();
+                }
+                true
+            });
+            std::fs::write(fixture.join(file), set.to_string()).map_err(|e| e.to_string())?;
+        }
+        for isolate in [false, true] {
+            let run = dir.join(if isolate { "isolated" } else { "direct" });
+            std::fs::create_dir(&run).map_err(|e| e.to_string())?;
+            for command in ["verify", "conformance-matrix", "errno-edge-report"] {
+                let rows = run_contract(&bin, &run, &fixture, command, isolate, stale)?;
+                let rows = rows.as_array().ok_or("missing result rows")?;
+                assert_eq!(rows.len(), 14, "{command}");
+                let edge = command == "errno-edge-report";
+                let mut seen = std::collections::BTreeSet::new();
+                for row in rows {
+                    let name = json_string(row, if edge { "case_id" } else { "case_name" })?;
+                    let mode = json_string(row, if edge { "runtime_mode" } else { "mode" })?;
+                    assert!(seen.insert((name, mode)));
+                    let native = row["symbol"] == "dlinfo";
+                    let check = &row["errno_check"];
+                    let obs = &check["observation"];
+                    assert_eq!(
+                        check["contract"],
+                        if native { "exact" } else { "preserved" }
+                    );
+                    assert_eq!(obs["provider"], "frankenlibc_abi");
+                    assert_eq!(obs["errno_before"], if native { 0 } else { 123 });
+                    assert_eq!(obs["errno_after"], if native { 22 } else { 123 });
+                    assert_eq!(check["verdict"], if stale { "mismatch" } else { "matched" });
+                    assert_eq!(
+                        row["first_failing_field"].as_str(),
+                        stale.then_some("errno")
+                    );
+                    if command == "verify" {
+                        assert_eq!(json_string(row, "expected")?, json_string(row, "actual")?);
+                    } else {
+                        assert_eq!(row["expected_output"], row["actual_output"]);
+                    }
+                    if edge {
+                        assert_eq!(
+                            row["failure_kind"],
+                            if stale { "errno_mismatch" } else { "covered" }
+                        );
+                        assert_eq!(row["actual_errno"], obs["errno_after"]);
+                    } else {
+                        assert_eq!(row["passed"], !stale);
+                    }
+                }
+                for mode in ["strict", "hardened"] {
+                    assert_eq!(seen.iter().filter(|(_, m)| *m == mode).count(), 7);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn manifest_anchors_to_errno_edge_report_subcommand() -> TestResult {
     let root = workspace_root()?;
     let m = load_json(&manifest_path(&root))?;

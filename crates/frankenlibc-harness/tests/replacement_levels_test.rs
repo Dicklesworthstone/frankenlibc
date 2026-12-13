@@ -1073,9 +1073,15 @@ fn l1_objective_gate_consumes_current_crt_startup_tls_matrix() {
         Some(smoke["summary"]["xfails"].as_u64().unwrap_or(0)),
         "replacement_levels.json should consume the smoke tracked-known-failure count"
     );
-    // The obligation passes exactly when both modes are green with no failure
-    // counters and no tracked known failure (a tracked failure still blocks).
-    let smoke_green = smoke["summary"]["overall_failed"].as_bool() == Some(false)
+    for field in ["enforce_perf_modes", "source_report_sha256", "lib_sha256"] {
+        assert_eq!(smoke_obligation["actual"][field], smoke[field]);
+    }
+    let both = serde_json::json!(["strict", "hardened"]);
+    assert_eq!(smoke_obligation["expected"]["enforce_perf_modes"], both);
+    let timed = smoke["enforce_perf_modes"] == both
+        || smoke["enforce_perf_modes"] == serde_json::json!(["hardened", "strict"]);
+    let smoke_green = timed
+        && smoke["summary"]["overall_failed"].as_bool() == Some(false)
         && smoke["modes"]["strict"]["status"].as_str() == Some("green")
         && smoke["modes"]["hardened"]["status"].as_str() == Some("green")
         && smoke["summary"]["perf_failures"].as_u64() == Some(0)
@@ -1327,6 +1333,233 @@ fn gate_script_rejects_stale_l1_crt_startup_tls_source_commit() {
         stdout.contains("source_commit must be 'current' or match current git HEAD"),
         "stale source_commit failure should be reported in stdout:\n{stdout}"
     );
+}
+
+#[test]
+fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+
+    fn sha256(bytes: &[u8]) -> String {
+        let mut hex = String::with_capacity(64);
+        for byte in Sha256::digest(bytes) {
+            write!(hex, "{byte:02x}").unwrap();
+        }
+        hex
+    }
+
+    let root = workspace_root();
+    for scenario in [
+        "consistent",
+        "blocked",
+        "swapped",
+        "missing",
+        "malformed",
+        "report_swap",
+        "library_swap",
+        "strict_only",
+        "timing_disabled",
+        "ratio_forged",
+        "duplicate",
+        "partial",
+        "substitution",
+        "altered_scope",
+        "retagged",
+    ] {
+        let dir = unique_temp_path("replacement-levels-isolated", "");
+        let data = dir.join("tests/conformance");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir(dir.join("scripts")).unwrap();
+        for path in [
+            "scripts/check_replacement_levels.sh",
+            "support_matrix.json",
+            "README.md",
+            "tests/conformance/l1_crt_startup_tls_proof_matrix.v1.json",
+        ] {
+            std::fs::copy(root.join(path), dir.join(path)).unwrap();
+        }
+        let mut levels = load_levels();
+        let mut smoke = load_smoke_summary();
+        smoke["run_id"] = "isolated-run".into();
+        smoke["enforce_perf_modes"] = serde_json::json!(["strict", "hardened"]);
+        // This synthetic input exercises the validator only. It cannot certify
+        // the production corpus or substitute for an executed smoke run.
+        let subject = b"isolated test subject";
+        std::fs::write(dir.join("subject"), subject).unwrap();
+        smoke["lib_path"] = "subject".into();
+        smoke["lib_sha256"] = sha256(subject).into();
+        smoke["source_report_path"] = "raw.json".into();
+        smoke["summary"]["skips"] = 0.into();
+        let scope = &levels["levels"][1]["objective_gate"]["obligations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "hardened_smoke_battery")
+            .unwrap()["required_startup_cases"];
+        let mut cases = Vec::new();
+        for (mode, count) in [("hardened", 175), ("strict", 177)] {
+            let start = cases.len();
+            let mut probes = vec!["canary_case_intact", "errno_fenv_transparency"];
+            if mode == "hardened" {
+                probes.extend([
+                    "canary_case_corrupt_legacy_fold",
+                    "canary_case_corrupt_symmetric_pair",
+                    "canary_case_corrupt_header",
+                    "canary_case_corrupt_after_warm_tls_write",
+                    "canary_case_corrupt_header_after_warm_tls",
+                    "canary_case_fork_preserves_canary_exec_reseeds",
+                ]);
+            }
+            let names = scope["both"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain(scope[mode].as_array().unwrap());
+            assert_eq!(names.clone().count(), count);
+            for name in names.take(if scenario == "partial" { 2 } else { count }) {
+                cases.push(serde_json::json!({
+                    "mode":mode, "case":name, "status":"pass",
+                    "signature_guard_triggered":false, "parity_required":true,
+                    "parity_pass":true, "perf_required":true, "perf_pass":true,
+                    "baseline_rc":0, "preload_rc":0, "stdout_match":true, "stderr_match":true,
+                    "baseline_latency_ns":100, "preload_latency_ns":150, "latency_ratio_ppm":1500000,
+                    "valgrind_pass":true
+                }));
+            }
+            for probe in probes {
+                cases.push(serde_json::json!({
+                    "mode":mode, "case":probe, "status":"pass", "preload_rc":0,
+                    "signature_guard_triggered":false, "valgrind_pass":true
+                }));
+            }
+            smoke["modes"][mode]["total_cases"] = (cases.len() - start).into();
+            smoke["modes"][mode]["passes"] = (cases.len() - start).into();
+            smoke["modes"][mode]["skips"] = 0.into();
+        }
+        smoke["summary"]["total_cases"] = cases.len().into();
+        smoke["summary"]["passes"] = cases.len().into();
+        let mut raw = serde_json::json!({
+            "run_id":"isolated-run", "lib_path":"subject", "perf_ratio_max_ppm":2000000,
+            "summary":smoke["summary"], "stress_iters":smoke["stress_iters"],
+            "timeout_seconds":smoke["timeout_seconds"],
+            "enforce_perf_modes":["strict","hardened"], "enforce_parity_modes":["strict","hardened"],
+            "cases":cases
+        });
+        match scenario {
+            "strict_only" => raw["enforce_perf_modes"] = serde_json::json!(["strict"]),
+            "timing_disabled" => raw["cases"][1]["perf_required"] = false.into(),
+            "ratio_forged" => raw["cases"][1]["preload_latency_ns"] = 300.into(),
+            "duplicate" => raw["cases"][1]["case"] = raw["cases"][0]["case"].clone(),
+            "substitution" => raw["cases"][0]["case"] = "unknown_replacement".into(),
+            "library_swap" => std::fs::write(dir.join("subject"), b"other subject").unwrap(),
+            _ => {}
+        }
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        smoke["source_report_sha256"] = sha256(&bytes).into();
+        std::fs::write(dir.join("raw.json"), bytes).unwrap();
+        if scenario == "report_swap" {
+            std::fs::write(dir.join("raw.json"), b"{}").unwrap();
+        }
+        let gate = &mut levels["levels"][1]["objective_gate"];
+        gate["status"] = "pass".into();
+        let obligations = gate["obligations"].as_array_mut().unwrap();
+        let battery = obligations
+            .iter_mut()
+            .find(|row| row["id"] == "hardened_smoke_battery")
+            .unwrap();
+        battery["outcome"] = "pass".into();
+        for field in [
+            "run_id",
+            "enforce_perf_modes",
+            "source_report_sha256",
+            "lib_sha256",
+        ] {
+            battery["actual"][field] = smoke[field].clone();
+        }
+        match scenario {
+            "altered_scope" => battery["required_startup_cases"]["both"][0] = "unknown".into(),
+            "retagged" => battery["actual"]["source_report_sha256"] = "0".repeat(64).into(),
+            "blocked" => {
+                smoke["summary"]["xfails"] = 1.into();
+                battery["actual"]["xfails"] = 1.into();
+                battery["outcome"] = "blocked".into();
+                gate["status"] = "blocked".into();
+            }
+            "swapped" => smoke["run_id"] = "other-run".into(),
+            "missing" => obligations.retain(|row| row["id"] != "perf_budget_alignment"),
+            "malformed" => {
+                let crt = obligations
+                    .iter_mut()
+                    .find(|row| row["id"] == "crt_startup_tls_proof_matrix")
+                    .unwrap();
+                crt["actual"]["blocked_row_count"] = "invalid".into();
+            }
+            _ => {}
+        }
+        for (file, value) in [
+            ("replacement_levels.json", levels),
+            ("ld_preload_smoke_summary.v1.json", smoke),
+        ] {
+            std::fs::write(data.join(file), value.to_string()).unwrap();
+        }
+        let report_path = dir.join("report.json");
+        let log_path = dir.join("log.jsonl");
+        let output = Command::new("bash")
+            .arg(dir.join("scripts/check_replacement_levels.sh"))
+            .env("FLC_REPLACEMENT_LEVELS_REPORT_PATH", &report_path)
+            .env("FLC_REPLACEMENT_LEVELS_LOG_PATH", &log_path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let valid = matches!(scenario, "consistent" | "blocked");
+        assert_eq!(output.status.success(), valid, "{scenario}: {text}");
+        let outcome = if valid { "PASS" } else { "FAILED" };
+        assert!(
+            text.trim_end()
+                .ends_with(&format!("check_replacement_levels: {outcome}"))
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(report_path).unwrap()).unwrap();
+        assert_eq!(report["status"], if valid { "pass" } else { "fail" });
+        if scenario == "blocked" {
+            assert_eq!(report["objective_gate_status"], "blocked");
+        } else if valid {
+            assert_eq!(report["objective_gate_status"], "pass");
+        } else {
+            assert_eq!(report["objective_gate_status"], "fail");
+        }
+        let checks = report["script_checks"].as_array().unwrap();
+        let log = std::fs::read_to_string(log_path).unwrap();
+        let rows: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|row: &serde_json::Value| row["source"] == "script_check")
+            .collect();
+        assert_eq!(checks.len(), rows.len());
+        assert_eq!(checks.iter().all(|c| c["outcome"] == "pass"), valid);
+        for (check, row) in checks.iter().zip(rows) {
+            assert_eq!(check["id"], row["obligation_id"]);
+            assert_eq!(check["outcome"], row["outcome"]);
+        }
+        if scenario == "malformed" {
+            assert!(text.contains("validation_error") && text.contains("check_coverage"));
+        }
+        let rejection = match scenario {
+            "report_swap" => "source report SHA-256 mismatch",
+            "library_swap" => "library SHA-256 mismatch",
+            "strict_only" => "enforce_perf_modes",
+            "timing_disabled" | "ratio_forged" => "paired smoke measurements at hardened/",
+            "duplicate" => "duplicate smoke case",
+            "partial" => "incomplete startup coverage",
+            "substitution" => {
+                "incomplete startup coverage for hardened: missing 1, first aa_features_abi_unknown_option"
+            }
+            "altered_scope" => "hardened_smoke_battery.required_startup_cases changed",
+            "retagged" => "hardened_smoke_battery.actual.source_report_sha256",
+            _ => continue,
+        };
+        assert!(text.contains(rejection), "{scenario}: {text}");
+    }
 }
 
 #[test]

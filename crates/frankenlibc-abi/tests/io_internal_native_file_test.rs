@@ -411,7 +411,7 @@ fn wide_file_bridge_overflow_defers_characters_until_weof() {
         let fd = stdio_abi::fileno(stream);
         let wide = &*(_IO_wfile_jumps_get().cast::<_IO_jump_t>());
 
-        for (index, character) in [b'A', b'B'].into_iter().enumerate() {
+        for (index, character) in b"AB".iter().copied().enumerate() {
             assert_eq!(
                 (wide.__overflow)(stream, c_int::from(character)),
                 c_int::from(character)
@@ -452,7 +452,7 @@ fn wide_file_bridge_seekoff_distinguishes_tell_from_seek() {
         assert!(glibc_internal_abi::fwide(stream, 1) > 0);
         let fd = stdio_abi::fileno(stream);
         let wide = &*(_IO_wfile_jumps_get().cast::<_IO_jump_t>());
-        for character in [b'A', b'B', b'C'] {
+        for &character in b"ABC" {
             assert_eq!(
                 wchar_abi::fputwc(u32::from(character), stream),
                 u32::from(character)

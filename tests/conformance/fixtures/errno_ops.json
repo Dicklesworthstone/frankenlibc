@@ -129,21 +129,21 @@
       "name": "strerror_unknown_positive",
       "function": "strerror",
       "spec_section": "POSIX.1-2017 strerror",
-      "inputs": { "errnum": 9999 },
+      "inputs": { "errnum": 9999, "preset_errno": 123 },
       "expected_output": "Unknown error 9999",
-      "expected_errno": 22,
+      "expected_errno": 123,
       "mode": "both",
-      "notes": "Unknown positive error returns formatted message, may set errno to EINVAL"
+      "notes": "GNU C-locale strerror preserves the caller's errno for unknown numbers."
     },
     {
       "name": "strerror_negative",
       "function": "strerror",
       "spec_section": "POSIX.1-2017 strerror",
-      "inputs": { "errnum": -1 },
+      "inputs": { "errnum": -1, "preset_errno": 123 },
       "expected_output": "Unknown error -1",
-      "expected_errno": 22,
+      "expected_errno": 123,
       "mode": "both",
-      "notes": "Negative error number returns formatted message, may set errno to EINVAL"
+      "notes": "GNU C-locale strerror preserves the caller's errno for negative numbers."
     },
     {
       "name": "strerror_r_success",

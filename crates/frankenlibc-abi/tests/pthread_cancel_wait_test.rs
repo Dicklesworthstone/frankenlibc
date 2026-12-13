@@ -4,6 +4,10 @@
 //! `pthread_abi` is excluded from library unit tests, so filtering its nested
 //! tests with `--lib` would silently execute no tests.
 
+// Keep the real signal handler, guard and stack-pointer capture together
+// in the ABI crate. This target only imports the complete operation.
+use frankenlibc_abi::pthread_abi::pinned_socket_fallback;
+
 mod malloc_abi {
     pub(crate) fn known_remaining(address: usize) -> Option<usize> {
         frankenlibc_abi::malloc_abi::malloc_known_remaining_for_tests(

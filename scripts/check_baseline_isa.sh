@@ -20,12 +20,10 @@
 # that such a build refuses to start on a pre-AVX2 CPU with its message and
 # exit 127, and runs on an AVX2 one.
 #
-# Consumer: the `release-builds` job in .github/workflows/ci.yml, after it
-# builds the release artifact.
-#
 # Env: LIB (default target/release/libfrankenlibc_abi.so), QEMU (default
 # qemu-x86_64; must be statically linked), QEMU_CPUS (default "Nehalem qemu64",
 # x86-64-v2 without AVX, and plain x86-64), V3_LIB (optional), TIMEOUT_SECONDS.
+# Set KEEP_ISA_ARTIFACTS=1 to retain the disassembly and fixture logs.
 #
 # Exit codes: 0 pass, 1 check failed, 2 setup error.
 set -euo pipefail
@@ -36,6 +34,11 @@ QEMU="${QEMU:-qemu-x86_64}"
 QEMU_CPUS="${QEMU_CPUS-Nehalem qemu64}"
 V3_LIB="${V3_LIB:-}"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-300}"
+read -r -a cpu_models <<< "${QEMU_CPUS}"
+if (( ! ${#cpu_models[@]} )); then
+  echo "check_baseline_isa: no CPU models selected" >&2
+  exit 2
+fi
 
 for tool in objdump readelf python3 "${QEMU}"; do
   if ! command -v "${tool}" >/dev/null 2>&1; then
@@ -62,7 +65,11 @@ echo "sha256=$(sha256sum "${LIB}" | cut -d' ' -f1)"
 echo ""
 
 work="$(mktemp -d)"
-trap 'rm -rf "${work}"' EXIT
+if [[ "${KEEP_ISA_ARTIFACTS:-0}" == 1 ]]; then
+  echo "artifacts=${work}"
+else
+  trap 'rm -rf "${work}"' EXIT
+fi
 
 echo "--- Check 1: non-baseline instructions only in dispatch-guarded functions ---"
 objdump -d -C -M intel --no-show-raw-insn "${LIB}" > "${work}/lib.dis"
@@ -221,8 +228,12 @@ printf 'pear\napple\nfig\n' > "${corpus_dir}/sort.in"
 # the path of its results.json.
 run_fixture_suite() {
   local label="$1" runner="$2" log="${corpus_dir}/fixtures-$1.log"
-  FRANKENLIBC_LIB="${LIB}" FIXTURE_RUNNER="${runner}" TIMEOUT_SECONDS="${TIMEOUT_SECONDS}" \
-    bash "${ROOT}/scripts/c_fixture_suite.sh" > "${log}" 2>&1 || true
+  if ! FRANKENLIBC_LIB="${LIB}" FIXTURE_RUNNER="${runner}" TIMEOUT_SECONDS="${TIMEOUT_SECONDS}" \
+      bash "${ROOT}/scripts/c_fixture_suite.sh" > "${log}" 2>&1; then
+    echo "check_baseline_isa: c_fixture_suite.sh (${label}) failed" >&2
+    tail -n 20 "${log}" >&2
+    exit 1
+  fi
   local run_dir
   run_dir="$(sed -n 's/^run_dir=//p' "${log}")"
   if [[ -z "${run_dir}" || ! -f "${run_dir}/results.json" ]]; then
@@ -234,39 +245,45 @@ run_fixture_suite() {
 }
 
 # An emulated CPU must change no fixture outcome. Each fixture/mode exit code,
-# stdout, and stderr are compared with a native run of the same suite against
-# the same library: a fixture that already fails natively is listed, not hidden,
-# and fails this gate if the emulated CPU changes its exit code or output.
+# stdout, and stderr are compared with a successful native run of the same
+# suite against the same library. Both runs must cover the entire spec.
 native_results="$(run_fixture_suite native "")"
-for cpu in ${QEMU_CPUS}; do
+for cpu in "${cpu_models[@]}"; do
   echo "[cpu=${cpu}] C fixture suite vs native"
   cpu_results="$(run_fixture_suite "${cpu}" "${QEMU} -cpu ${cpu}")"
-  if python3 - "${native_results}" "${cpu_results}" "${cpu}" <<'PY'
+  if python3 - "${native_results}" "${cpu_results}" "${cpu}" "${ROOT}/tests/conformance/c_fixture_spec.json" "${LIB}" <<'PY'
 import json
 from pathlib import Path
-import re
 import sys
 
-def normalize_output(name, mode, stream, text):
-    if name == "fixture_malloc_stress" and mode == "hardened" and stream == "stdout":
-        return re.sub(r"checksum=\d+", "checksum=<nondet>", text)
-    return text
+spec = json.loads(Path(sys.argv[4]).read_text())
+expected = {(f["id"], mode) for f in spec["fixtures"] for mode in ("strict", "hardened")}
+stress = "fixture_malloc_stress"
 
 def outcomes(path):
     p = Path(path)
     run_dir = p.parent
     report = json.loads(p.read_text(encoding="utf-8"))
+    if report["lib_path"] != sys.argv[5] or report["fails"] or report["passes"] != len(expected):
+        raise SystemExit(f"{path}: wrong library or incomplete passing suite")
     out = {}
     for f in report["fixtures"]:
         name, mode = f["name"], f["mode"]
+        if (name, mode) in out or f["exit_code"] != 0 or f["pass"] is not True:
+            raise SystemExit(f"{path}: duplicate or failed fixture {name} {mode}")
         case_dir = run_dir / mode / name
-        stdout = (case_dir / "stdout.txt").read_text(encoding="utf-8", errors="replace") if (case_dir / "stdout.txt").exists() else ""
-        stderr = (case_dir / "stderr.txt").read_text(encoding="utf-8", errors="replace") if (case_dir / "stderr.txt").exists() else ""
         out[(name, mode)] = (
             f["exit_code"],
-            normalize_output(name, mode, "stdout", stdout),
-            normalize_output(name, mode, "stderr", stderr),
+            (case_dir / "stdout.txt").read_bytes(),
+            (case_dir / "stderr.txt").read_bytes(),
         )
+    if out.keys() != expected or report["total"] != len(expected):
+        raise SystemExit(f"{path}: fixture set differs from spec: {sorted(out.keys() ^ expected)}")
+    # Equal native and emulated failures do not establish realloc integrity.
+    for mode in ("strict", "hardened"):
+        want = b"fixture_malloc_stress: PASS (3 tests) checksum=7534576072275484270\n"
+        if out.get((stress, mode)) != (0, want, b""):
+            raise SystemExit(f"{path}: missing or failed {stress} {mode}: {out.get((stress, mode))!r}")
     return out
 
 native, emulated, cpu = outcomes(sys.argv[1]), outcomes(sys.argv[2]), sys.argv[3]
@@ -286,8 +303,6 @@ for key in sorted(native.keys() | emulated.keys()):
             if want[2] != got[2]:
                 stream_diff.append("stderr")
             print(f"  CHANGED {key[0]} mode={key[1]}: rc={got_rc} {', '.join(stream_diff)} differs on cpu={cpu}")
-    elif want[0] != 0:
-        print(f"  note: {key[0]} mode={key[1]} rc={want[0]} natively too (identical output)")
 print(f"  runs={len(emulated)} unchanged={len(emulated) - changed} changed={changed}")
 sys.exit(1 if changed else 0)
 PY

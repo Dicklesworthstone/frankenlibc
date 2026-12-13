@@ -51,6 +51,8 @@
   "valid_outcomes": ["pass", "code_failure", "tool_failure"],
   "policy": {
     "must_emit_exactly_one_jsonl_record": true,
+    "must_require_one_nonblank_record_per_input": true,
+    "max_bytes_per_input": 16777216,
     "fail_closed_when_input_record_missing_required_field": true,
     "fail_closed_when_observed_missing_observed_outputs": true,
     "outcome_must_be_one_of_enum": true,

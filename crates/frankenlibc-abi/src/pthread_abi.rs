@@ -5883,6 +5883,12 @@ pub(crate) unsafe fn pthread_join_for_caller(
     retval: *mut *mut c_void,
     caller: usize,
 ) -> c_int {
+    // Neither provider issues a null handle. Reject this malformed argument
+    // before host dispatch can interpret it as a thread descriptor. Unknown
+    // nonzero native handles still go through the registry (ESRCH).
+    if thread == 0 {
+        return libc::EINVAL;
+    }
     let policy = match threading_policy_gate(
         retval as usize,
         std::mem::size_of::<*mut c_void>(),
@@ -5923,6 +5929,10 @@ pub(crate) unsafe fn pthread_join_for_caller(
 /// POSIX `pthread_detach`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn pthread_detach(thread: libc::pthread_t) -> c_int {
+    // Use the same null-handle contract as pthread_join, including aliases.
+    if thread == 0 {
+        return libc::EINVAL;
+    }
     #[cfg(not(feature = "standalone"))]
     if !force_native_threading_enabled()
         && !is_managed_thread_handle(thread)
@@ -10543,6 +10553,38 @@ fn current_window_stack_pointer() -> usize {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         0
+    }
+}
+
+/// Run a pinned socket's raw fallback in the native cancellation window.
+/// Keep the window machinery in the production ABI even when an integration
+/// target compiles the poll adapters separately. No C symbol is exported.
+///
+/// # Safety
+/// The caller must own the pin, restore its entry signal mask before this
+/// call, and release the pin before delivering cancellation. The operation
+/// must perform only the original blocking syscall with valid arguments.
+#[doc(hidden)]
+#[inline(never)]
+pub unsafe fn pinned_socket_fallback(
+    cancel: CancellationWait,
+    operation: impl FnOnce() -> Result<isize, c_int>,
+) -> Result<Option<isize>, c_int> {
+    // A permitted requester may install the process-wide handler even if
+    // this worker's sandbox denies local disposition setup.
+    let _ = crate::signal_abi::ensure_native_sigcancel_installed();
+    let mut window = NativeCancelWindowGuard::enter(cancel.tid());
+    if cancel.pending() {
+        return Ok(None);
+    }
+    window.arm(cancel.address(), current_window_stack_pointer());
+    let result = operation();
+    let interrupted = window.finish();
+    // A completed syscall remains committed when a request races its return.
+    if interrupted && cancel.pending() {
+        Ok(None)
+    } else {
+        result.map(Some)
     }
 }
 

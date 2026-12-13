@@ -31,13 +31,11 @@ def load_json_file(path):
         return json.load(f)
 
 
-REQUIRED_CASE_FIELDS = ["name", "function", "inputs", "mode"]
+REQUIRED_CASE_FIELDS = ["name", "function", "spec_section", "mode"]
 EXPECTED_CONTRACT_FIELDS = {
-    "expected_output",
     "expected_output_bytes",
     "expected_output_pattern",
     "expected_return",
-    "expected_values",
     "expected_n_value",
 }
 VALID_MODES = {"strict", "hardened", "both"}
@@ -45,39 +43,71 @@ MIN_CASES_THRESHOLD = 10
 MIN_COVERAGE_PCT = 5.0
 
 
-def validate_fixture_file(fixture_path):
+def validate_fixture_file(fixture_path, traces, labels):
     """Validate a single fixture file and return (cases_by_symbol, issues)."""
     issues = []
     cases_by_symbol = defaultdict(int)
 
+    if not fixture_path.is_file():
+        return {}, ["Expected a regular fixture file"]
     try:
         data = load_json_file(fixture_path)
-    except (json.JSONDecodeError, OSError) as e:
+    except (ValueError, OSError) as e:
         return {}, [f"Failed to load: {e}"]
 
-    if "version" not in data and "schema_version" not in data:
-        issues.append("Missing 'version' field")
+    if not isinstance(data, dict):
+        return {}, ["Expected a fixture object"]
+    family = data.get("family")
+    if not isinstance(family, str) or not family.strip():
+        return {}, ["Missing or invalid family"]
+    if not isinstance(data.get("captured_at"), str):
+        issues.append("Missing or invalid captured_at")
+    if not isinstance(data.get("version"), str) and (
+        "cases" in data or not isinstance(data.get("schema_version"), str)
+    ):
+        issues.append("Missing or invalid version")
+
+    def record(name, function, mode):
+        # Match the harness trace and the separate mode-qualified report key.
+        modes = ("strict", "hardened") if mode == "both" else (mode,)
+        for active in modes:
+            trace = f"{family}::{function}::{active}::{name}"
+            display = f"{name} [{active}]" if mode == "both" else name
+            label = (family, function, active, display)
+            first = traces.get(trace) or labels.get(label)
+            if first is not None:
+                issues.append(f"Duplicate fixture identity {trace} (first in {first})")
+            else:
+                traces[trace] = labels[label] = fixture_path.name
+        cases_by_symbol[function] += 1
+
     if "cases" in data:
         cases = data.get("cases", [])
-        if not isinstance(cases, list):
-            issues.append("'cases' is not an array")
+        if not isinstance(cases, list) or not cases:
+            issues.append("Expected a non-empty cases array")
             return {}, issues
 
         for i, case in enumerate(cases):
-            for field in REQUIRED_CASE_FIELDS:
-                if field not in case:
-                    issues.append(f"Case {i}: missing required field '{field}'")
-
-            if not any(field in case for field in EXPECTED_CONTRACT_FIELDS):
+            if not isinstance(case, dict) or "inputs" not in case:
+                issues.append(f"Case {i}: expected a case object with inputs")
+                continue
+            if not all(isinstance(case.get(k), str) for k in REQUIRED_CASE_FIELDS):
+                issues.append(f"Case {i}: missing or invalid name, function, spec_section or mode")
+                continue
+            if "expected_output" not in case and not any(
+                case.get(field) is not None for field in EXPECTED_CONTRACT_FIELDS
+            ):
                 issues.append(f"Case {i}: missing output/return expectation field")
-
-            mode = case.get("mode", "")
-            if mode and mode not in VALID_MODES:
+                continue
+            errno = case.get("expected_errno", 0)
+            if type(errno) is not int or not -(2**31) <= errno < 2**31:
+                issues.append(f"Case {i}: invalid expected_errno")
+                continue
+            mode = case["mode"].strip().lower()
+            if mode not in VALID_MODES:
                 issues.append(f"Case {i}: invalid mode '{mode}'")
-
-            fn = case.get("function", "")
-            if fn:
-                cases_by_symbol[fn] += 1
+                continue
+            record(case["name"], case["function"], mode)
     elif "program_scenarios" in data or "unsupported_scenarios" in data:
         program_scenarios = data.get("program_scenarios", [])
         unsupported_scenarios = data.get("unsupported_scenarios", [])
@@ -87,13 +117,13 @@ def validate_fixture_file(fixture_path):
         if not isinstance(unsupported_scenarios, list):
             issues.append("'unsupported_scenarios' is not an array")
             return {}, issues
-        family = data.get("family", "")
-        for scenario in program_scenarios:
-            if family:
-                cases_by_symbol[family] += 1
-        for scenario in unsupported_scenarios:
-            if family:
-                cases_by_symbol[family] += 1
+        if not program_scenarios and not unsupported_scenarios:
+            issues.append("Empty scenario set")
+        for scenario in program_scenarios + unsupported_scenarios:
+            if not isinstance(scenario, dict) or not isinstance(scenario.get("scenario_id"), str):
+                issues.append("Missing or invalid scenario_id")
+                continue
+            record(scenario["scenario_id"], family, "both")
     else:
         issues.append("Missing 'cases' array")
         return {}, issues
@@ -137,14 +167,15 @@ def main():
         sys.exit(1)
 
     # Scan all fixture files
-    fixture_files = sorted(fixtures_dir.glob("*.json"))
+    fixture_files = sorted(p for p in fixtures_dir.iterdir() if p.suffix == ".json")
 
     global_cases_by_symbol = defaultdict(int)
+    traces, labels = {}, {}
     fixture_summaries = []
     total_issues = 0
 
     for fp in fixture_files:
-        cases_by_sym, issues = validate_fixture_file(fp)
+        cases_by_sym, issues = validate_fixture_file(fp, traces, labels)
         total_cases = sum(cases_by_sym.values())
         total_issues += len(issues)
 
@@ -159,6 +190,10 @@ def main():
             "valid": len(issues) == 0,
             "issues": issues,
         })
+
+    # Keep per-file diagnostics but grant no coverage to a partial input.
+    if total_issues:
+        global_cases_by_symbol.clear()
 
     # Load support matrix
     implemented, all_symbols = load_support_matrix(root)

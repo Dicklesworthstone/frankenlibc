@@ -3182,31 +3182,27 @@ fn wave36_glibc243_math_termios_compat_stdbit_and_globals_resolve() {
             }
 
             // 6. Data globals layout/content verification (_nl_default_dirname, _res_hconf, sys_sigabbrev).
+            use frankenlibc_abi::glibc_internal_abi::{
+                __rcmd_errstr, _nl_default_dirname, _res_hconf, sys_sigabbrev,
+            };
+            fn object_size<T>(_: *const T) -> usize {
+                std::mem::size_of::<T>()
+            }
+            assert_eq!(object_size(&raw const _nl_default_dirname), 18);
+            // SAFETY: this isolated case has no writers to the initialized globals.
+            let dirname = unsafe { std::ptr::read(&raw const _nl_default_dirname) };
+            assert_eq!(&dirname, b"/usr/share/locale\0");
+            assert_eq!(object_size(&raw const _res_hconf), 72);
             assert_eq!(
-                std::mem::size_of_val(unsafe {
-                    &*(&raw const frankenlibc_abi::glibc_internal_abi::_nl_default_dirname)
-                }),
-                18
-            );
-            assert_eq!(
-                unsafe { &*(&raw const frankenlibc_abi::glibc_internal_abi::_nl_default_dirname) },
-                b"/usr/share/locale\0"
-            );
-            assert_eq!(
-                std::mem::size_of_val(unsafe {
-                    &*(&raw const frankenlibc_abi::glibc_internal_abi::_res_hconf)
-                }),
-                72
-            );
-            assert_eq!(
-                std::mem::size_of_val(unsafe {
-                    &*(&raw const frankenlibc_abi::glibc_internal_abi::sys_sigabbrev)
-                }),
+                object_size(&raw const sys_sigabbrev),
                 65 * std::mem::size_of::<*const libc::c_char>()
             );
+            // SAFETY: the initialized table is stable here and slot 29 points
+            // to a process-lifetime NUL-terminated string.
             unsafe {
-                let tbl = &*(&raw const frankenlibc_abi::glibc_internal_abi::sys_sigabbrev);
+                let tbl = std::ptr::read(&raw const sys_sigabbrev);
                 assert!(tbl[0].is_null());
+                assert!(!tbl[29].is_null());
                 assert_eq!(CStr::from_ptr(tbl[29]).to_bytes(), b"POLL");
                 assert!(tbl[32].is_null());
                 assert!(tbl[64].is_null());
@@ -3381,9 +3377,7 @@ fn wave36_glibc243_math_termios_compat_stdbit_and_globals_resolve() {
 
                     // `__rcmd_errstr` is an 8-byte STT_OBJECT pointer global.
                     assert_eq!(
-                        std::mem::size_of_val(
-                            &*(&raw const frankenlibc_abi::glibc_internal_abi::__rcmd_errstr)
-                        ),
+                        object_size(&raw const __rcmd_errstr),
                         std::mem::size_of::<*const libc::c_char>()
                     );
 

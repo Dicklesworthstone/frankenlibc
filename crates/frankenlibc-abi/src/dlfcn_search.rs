@@ -951,6 +951,16 @@ mod tests {
             no_default: true,
             ..SearchPaths::default()
         };
+        // SERINFO reports each base directory once, without the per-CPU
+        // variants that the actual lookup probes under that directory.
+        assert_eq!(
+            paths.search_directories(&inherited, &context),
+            [
+                (PathBuf::from("/rpath"), 0x04),
+                (PathBuf::from("/ancestor"), 0x04),
+                (PathBuf::from("/environment"), 0x02),
+            ]
+        );
         let candidates = paths
             .candidates(b"libx.so", Path::new("/origin"), &inherited, &context)
             .unwrap();
@@ -969,6 +979,13 @@ mod tests {
             Path::new("/environment/glibc-hwcaps/x86-64-v2/libx.so")
         );
         paths.runpath = Some(vec!["/runpath".into()]);
+        assert_eq!(
+            paths.search_directories(&inherited, &context),
+            [
+                (PathBuf::from("/environment"), 0x02),
+                (PathBuf::from("/runpath"), 0x04),
+            ]
+        );
         let candidates = paths
             .candidates(b"libx.so", Path::new("/origin"), &inherited, &context)
             .unwrap();

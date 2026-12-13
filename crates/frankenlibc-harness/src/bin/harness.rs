@@ -7,7 +7,9 @@ use std::process::Command as ProcCommand;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use frankenlibc_harness::conformance_matrix::{CaseExecution, ConformanceMatrixReport};
+use frankenlibc_harness::conformance_matrix::{
+    CaseExecution, ConformanceMatrixReport, FixtureCounts, MatrixMode,
+};
 use frankenlibc_harness::healing_oracle::HealingOracleReport;
 use frankenlibc_harness::shadow_run::{ProcessShadowExecutor, ShadowRunConfig, ShadowRunManifest};
 use frankenlibc_harness::structured_log::{LogEmitter, LogEntry, LogLevel, Outcome, StreamKind};
@@ -676,6 +678,9 @@ enum Command {
         #[arg(long)]
         fail_on_mismatch: bool,
     },
+    /// Dedicated process for diagnostics that write to stderr or exit.
+    #[command(hide = true)]
+    ErrnoDiagnostic { function: String, inputs: String },
     /// Internal subprocess entrypoint for isolated conformance-matrix case execution.
     #[command(hide = true)]
     ConformanceMatrixCase {
@@ -1397,13 +1402,13 @@ enum Command {
     /// probed via `detect_asupersync_available` with default process
     /// env, optionally overridden by `--override-var`.
     ReplayClassify {
-        /// Input JSONL path: exactly one line carrying a ReplayRecord
+        /// Input JSONL path (up to 16 MiB): exactly one nonblank line carrying a ReplayRecord
         /// object (schema_version, trace_class, virtual_time_seed,
         /// schedule_decisions[], replay_inputs[], expected_outputs[],
         /// artifact_refs[], source_commit).
         #[arg(long)]
         input: PathBuf,
-        /// Observed-outputs JSONL path: one line `{"observed_outputs":[...]}`.
+        /// Observed-outputs JSONL path (up to 16 MiB): one nonblank line `{"observed_outputs":[...]}`.
         #[arg(long)]
         observed: PathBuf,
         /// Override `FRANKENLIBC_ASUPERSYNC_AVAILABLE` for the
@@ -1659,8 +1664,15 @@ fn parse_check_ordering(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    frankenlibc_fixture_exec::enable_diagnostic_child();
 
     match cli.command {
+        Command::ErrnoDiagnostic { function, inputs } => {
+            frankenlibc_fixture_exec::run_diagnostic_child(
+                &function,
+                &serde_json::from_str(&inputs)?,
+            )?;
+        }
         Command::Capture {
             input,
             output,
@@ -1678,8 +1690,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut refreshed_total = 0usize;
             let mut skipped_total = 0usize;
             let mut warning_total = 0usize;
+            let mut failed_total = 0usize;
+            let selected_sets = captured.artifacts.len();
 
-            for artifact in captured {
+            for artifact in captured.artifacts {
                 let path = output.join(&artifact.file_name);
                 let body = artifact
                     .fixture_set
@@ -1689,6 +1703,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 refreshed_total += artifact.stats.refreshed_cases;
                 skipped_total += artifact.stats.skipped_cases;
+                failed_total += artifact.stats.failed_cases;
                 warning_total += artifact.stats.warnings.len();
 
                 eprintln!(
@@ -1707,6 +1722,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Capture complete: refreshed_cases={}, skipped_cases={}, warnings={}",
                 refreshed_total, skipped_total, warning_total
             );
+            let executed = refreshed_total + skipped_total;
+            eprintln!(
+                "Capture inputs: {} input, {} parsed, 0 rejected, sets selected={selected_sets}, {} cases, {} filtered, {executed} executed, {failed_total} failed",
+                captured.input_sets,
+                captured.input_sets,
+                captured.input_cases,
+                captured.input_cases - executed
+            );
         }
         Command::Verify {
             fixture,
@@ -1717,22 +1740,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             allow_failures,
         } => {
             eprintln!("Verifying against fixtures in {}", fixture.display());
-            let mut fixture_sets = Vec::new();
-            let mut fixture_paths: Vec<PathBuf> = std::fs::read_dir(&fixture)?
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("json"))
-                .collect();
-            fixture_paths.sort();
-
-            for path in fixture_paths {
-                match frankenlibc_harness::FixtureSet::from_file(&path) {
-                    Ok(set) => fixture_sets.push(set),
-                    Err(err) => eprintln!("Skipping {}: {}", path.display(), err),
-                }
-            }
-            if fixture_sets.is_empty() {
-                return Err(format!("No fixture JSON files found in {}", fixture.display()).into());
-            }
+            let fixture_sets = load_fixture_sets(&fixture)?;
 
             #[cfg(feature = "asupersync-tooling")]
             let (mut results, suite) = {
@@ -1805,7 +1813,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
 
             let summary = frankenlibc_harness::verify::VerificationSummary::from_results(results);
+            let counts = FixtureCounts::from_inputs(
+                &fixture_sets,
+                MatrixMode::Both,
+                summary.total,
+                summary.failed,
+                allow_failures,
+            )?;
+            counts.check_execution()?;
             let report_doc = frankenlibc_harness::ConformanceReport {
+                fixture_counts: Some(counts),
                 title: String::from("frankenlibc Conformance Report"),
                 mode: String::from("strict+hardened"),
                 timestamp: timestamp
@@ -1826,8 +1843,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 #[cfg(feature = "asupersync-tooling")]
                 {
+                    #[derive(Serialize)]
+                    struct SuiteReport<T> {
+                        #[serde(flatten)]
+                        suite: T,
+                        fixture_counts: FixtureCounts,
+                    }
                     let suite_path = report_path.with_extension("suite.json");
-                    asupersync_conformance::write_json_report(&suite, &suite_path)?;
+                    let suite_report = SuiteReport {
+                        suite,
+                        fixture_counts: counts,
+                    };
+                    asupersync_conformance::write_json_report(&suite_report, &suite_path)?;
                     eprintln!("Wrote suite report to {}", suite_path.display());
                 }
             }
@@ -2714,9 +2741,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fail_on_mismatch,
         } => {
             let fixture_sets = load_fixture_sets(&fixture)?;
-            if fixture_sets.is_empty() {
-                return Err(format!("No fixture JSON files found in {}", fixture.display()).into());
-            }
             let previous_matrix = load_previous_matrix_if_present(&output);
 
             let mode = frankenlibc_harness::conformance_matrix::MatrixMode::from_str_loose(&mode)
@@ -2724,7 +2748,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 format!("Unsupported mode '{mode}', expected strict|hardened|both")
             })?;
 
-            let matrix = if isolate {
+            let mut matrix = if isolate {
                 let exe = stable_conformance_case_runner(&std::env::current_exe()?, &output)?;
                 let timeout = Duration::from_millis(case_timeout_ms.max(1));
                 frankenlibc_harness::conformance_matrix::build_conformance_matrix_with_executor(
@@ -2751,6 +2775,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &campaign,
                 )
             };
+            let counts = FixtureCounts::from_inputs(
+                &fixture_sets,
+                mode,
+                matrix.cases.len(),
+                matrix.cases.iter().filter(|row| !row.passed).count(),
+                !fail_on_mismatch,
+            )?;
+            counts.check_execution()?;
+            matrix.fixture_counts = Some(counts);
             let body = serde_json::to_string_pretty(&matrix)?;
 
             if let Some(parent) = output.parent() {
@@ -2804,12 +2837,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let startup_frankenlibc_mode = std::env::var("FRANKENLIBC_MODE").ok();
-            let envelope =
-                match frankenlibc_fixture_exec::execute_fixture_case(&function, &inputs, &mode) {
-                    Ok(run) => MatrixCaseEnvelope::ok(run),
-                    Err(err) => MatrixCaseEnvelope::error(err),
-                }
-                .with_startup_mode_evidence(&mode, startup_frankenlibc_mode);
+            let envelope = match frankenlibc_fixture_exec::execute_observed_fixture_case(
+                &function, &inputs, &mode,
+            ) {
+                Ok(run) => MatrixCaseEnvelope::ok(run),
+                Err(err) => MatrixCaseEnvelope::error(err),
+            }
+            .with_startup_mode_evidence(&mode, startup_frankenlibc_mode);
             let payload = serde_json::to_vec(&envelope)?;
             std::io::stdout().write_all(&payload)?;
             std::io::stdout().flush()?;
@@ -5009,15 +5043,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 DetectionEnv, ReplayOutcome, ReplayRecord, classify_outcome,
                 detect_asupersync_available, validate_replay,
             };
-            let record_body = std::fs::read_to_string(&input)
-                .map_err(|e| format!("read --input {}: {e}", input.display()))?;
-            let record_line = record_body
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .ok_or_else(|| "--input contained zero ReplayRecord rows".to_string())?;
-            let v: serde_json::Value =
-                serde_json::from_str(record_line).map_err(|e| format!("--input not JSON: {e}"))?;
+            let v = read_replay_row(&input, "--input")?;
             let required_string = |k: &str| -> Result<String, String> {
                 v.get(k)
                     .and_then(serde_json::Value::as_str)
@@ -5053,15 +5079,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             validate_replay(&record).map_err(|e| format!("validate_replay: {e}"))?;
 
-            let observed_body = std::fs::read_to_string(&observed)
-                .map_err(|e| format!("read --observed {}: {e}", observed.display()))?;
-            let observed_line = observed_body
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .ok_or_else(|| "--observed contained zero rows".to_string())?;
-            let ov: serde_json::Value = serde_json::from_str(observed_line)
-                .map_err(|e| format!("--observed not JSON: {e}"))?;
+            let ov = read_replay_row(&observed, "--observed")?;
             let observed_outputs: Vec<String> = ov
                 .get("observed_outputs")
                 .and_then(serde_json::Value::as_array)
@@ -5200,7 +5218,7 @@ struct KernelRegressionCliConfig {
 struct MatrixCaseEnvelope {
     kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    run: Option<frankenlibc_fixture_exec::DifferentialExecution>,
+    run: Option<frankenlibc_fixture_exec::ObservedExecution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5212,7 +5230,7 @@ struct MatrixCaseEnvelope {
 }
 
 impl MatrixCaseEnvelope {
-    fn ok(run: frankenlibc_fixture_exec::DifferentialExecution) -> Self {
+    fn ok(run: frankenlibc_fixture_exec::ObservedExecution) -> Self {
         Self {
             kind: "ok".to_string(),
             run: Some(run),
@@ -5376,25 +5394,19 @@ fn verify_result_from_case_execution(
     exec_mode: &str,
     execution: CaseExecution,
 ) -> frankenlibc_harness::verify::VerificationResult {
-    let display_case_name = if case.mode.eq_ignore_ascii_case("both") {
-        format!("{} [{}]", case.name, exec_mode)
-    } else {
-        case.name.clone()
-    };
-    let trace_id = format!(
-        "{campaign}::{family}::{symbol}::{mode}::{case_name}",
-        family = set.family,
-        symbol = case.function,
-        mode = exec_mode,
-        case_name = case.name
-    );
+    let display_case_name = case.display_name(exec_mode);
+    let trace_id = case.trace_id(campaign, &set.family, exec_mode);
 
-    match execution {
-        CaseExecution::Completed(run) => {
+    match execution.checked(case, exec_mode) {
+        CaseExecution::Completed(observed) => {
+            let check =
+                frankenlibc_harness::verify::ErrnoCheck::evaluate(case, observed.observation);
+            let run = observed.run;
             let mut notes = Vec::new();
-            if exec_mode.eq_ignore_ascii_case("strict") && !run.host_parity {
+            let host_parity = run.observed_host_parity();
+            if host_parity == Some(false) {
                 notes.push(format!(
-                    "strict host parity mismatch: host={}, impl={}",
+                    "{exec_mode} host parity mismatch: host={}, impl={}",
                     frankenlibc_harness::verify::report_note_output(&run.host_output),
                     frankenlibc_harness::verify::report_note_output(&run.impl_output)
                 ));
@@ -5416,6 +5428,7 @@ fn verify_result_from_case_execution(
                 &run.host_output,
             );
             let report_host_output = frankenlibc_harness::verify::report_actual_output(
+                &case.function,
                 &case.expected_output,
                 &frankenlibc_harness::verify::report_note_output(&run.host_output),
                 host_match_kind,
@@ -5432,7 +5445,10 @@ fn verify_result_from_case_execution(
                 Some(notes.join("\n"))
             };
 
+            let first_failing_field =
+                check.first_failure(match_kind.is_some(), host_parity != Some(false));
             frankenlibc_harness::verify::VerificationResult {
+                inputs: case.inputs.clone(),
                 trace_id,
                 campaign: campaign.to_string(),
                 family: set.family.clone(),
@@ -5440,16 +5456,20 @@ fn verify_result_from_case_execution(
                 mode: exec_mode.to_string(),
                 case_name: display_case_name,
                 spec_section: case.spec_section.clone(),
-                passed: match_kind.is_some(),
+                passed: first_failing_field.is_none(),
+                errno_check: Some(check),
+                first_failing_field,
                 expected: case.expected_output.clone(),
                 actual: frankenlibc_harness::verify::report_actual_output(
+                    &case.function,
                     &case.expected_output,
                     &run.impl_output,
                     match_kind,
                 ),
-                host_output: Some(report_host_output),
-                host_parity: Some(run.host_parity),
-                diff,
+                host_output: host_parity.map(|_| report_host_output),
+                host_observation: observed.host_observation,
+                host_parity,
+                diff: check.with_diagnostic(diff),
             }
         }
         CaseExecution::Error(err) => verify_synthetic_failure(
@@ -5492,7 +5512,10 @@ fn verify_synthetic_failure(
     actual: String,
 ) -> frankenlibc_harness::verify::VerificationResult {
     frankenlibc_harness::verify::VerificationResult {
+        inputs: case.inputs.clone(),
         trace_id,
+        errno_check: None,
+        first_failing_field: Some(frankenlibc_harness::verify::FailureField::Execution),
         campaign: campaign.to_string(),
         family: set.family.clone(),
         symbol: case.function.clone(),
@@ -5503,6 +5526,7 @@ fn verify_synthetic_failure(
         expected: case.expected_output.clone(),
         actual: actual.clone(),
         host_output: None,
+        host_observation: None,
         host_parity: None,
         diff: Some(frankenlibc_harness::diff::render_diff(
             &case.expected_output,
@@ -5517,40 +5541,24 @@ fn stable_conformance_case_runner(
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let runner_dir = output.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(runner_dir)?;
+    // At exec time the child still has the parent's executable image. Linux
+    // keeps that inode alive even when cargo replaces the path mid-suite.
+    // Keep the procfs path unresolved: canonicalizing reintroduces the race.
+    #[cfg(target_os = "linux")]
+    if Path::new("/proc/self/exe").is_file() {
+        return Ok(PathBuf::from("/proc/self/exe"));
+    }
+
     let runner = runner_dir.join(format!(
         "conformance-matrix-case-runner-{}.bin",
         std::process::id()
     ));
-    match std::fs::copy(current_exe, &runner) {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(target_os = "linux")]
-            {
-                let proc_exe = Path::new("/proc/self/exe");
-                std::fs::copy(proc_exe, &runner).map_err(|proc_err| {
-                    format!(
-                        "copy current executable from {} failed: {err}; /proc/self/exe fallback failed: {proc_err}",
-                        current_exe.display()
-                    )
-                })?;
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                return Err(format!(
-                    "copy current executable from {} failed: {err}",
-                    current_exe.display()
-                )
-                .into());
-            }
-        }
-        Err(err) => {
-            return Err(format!(
-                "copy current executable from {} failed: {err}",
-                current_exe.display()
-            )
-            .into());
-        }
-    }
+    std::fs::copy(current_exe, &runner).map_err(|err| {
+        format!(
+            "copy current executable from {} failed: {err}",
+            current_exe.display()
+        )
+    })?;
 
     #[cfg(unix)]
     {
@@ -5564,14 +5572,102 @@ fn stable_conformance_case_runner(
     Ok(runner)
 }
 
+/// Drain both output pipes while feeding stdin. Any of the three can fill
+/// before the child exits. Keep the parent free to enforce the case deadline.
+fn collect_case_output(
+    mut child: std::process::Child,
+    payload: Vec<u8>,
+    timeout: Duration,
+) -> Result<std::process::Output, MatrixCaseSubprocessError> {
+    use MatrixCaseSubprocessError::{Error, Timeout};
+
+    fn drain(mut pipe: impl Read) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn finish<T>(
+        thread: std::thread::JoinHandle<std::io::Result<T>>,
+        pipe: &str,
+    ) -> Result<T, MatrixCaseSubprocessError> {
+        thread
+            .join()
+            .map_err(|_| Error(format!("{pipe} thread panicked")))?
+            .map_err(|e| Error(format!("{pipe} failed: {e}")))
+    }
+
+    let start = Instant::now();
+    let result = (|| {
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error("missing stdin".into()))?;
+        let out = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error("missing stdout".into()))?;
+        let err = child
+            .stderr
+            .take()
+            .ok_or_else(|| Error("missing stderr".into()))?;
+        let spawn_error = |e| Error(format!("start case I/O thread: {e}"));
+        let reader = std::thread::Builder::new()
+            .spawn(move || drain(out))
+            .map_err(spawn_error)?;
+        let diagnostics = std::thread::Builder::new()
+            .spawn(move || drain(err))
+            .map_err(spawn_error)?;
+        let writer = std::thread::Builder::new()
+            .spawn(move || input.write_all(&payload))
+            .map_err(spawn_error)?;
+
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| Error(format!("try_wait: {e}")))?
+                && reader.is_finished()
+                && diagnostics.is_finished()
+                && writer.is_finished()
+            {
+                break status;
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(Timeout(format!("case exceeded {}ms", timeout.as_millis())));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        };
+        // A crash before reading stdin also closes the pipe. Preserve the
+        // actual exit status and diagnostics in preference to EPIPE.
+        let sent = finish(writer, "stdin");
+        if status.success() {
+            sent?;
+        }
+        Ok(std::process::Output {
+            status,
+            stdout: finish(reader, "stdout")?,
+            stderr: finish(diagnostics, "stderr")?,
+        })
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
 fn run_conformance_case_subprocess(
     exe: &std::path::Path,
     function: &str,
     inputs: &serde_json::Value,
     mode: &str,
     timeout: Duration,
-) -> Result<frankenlibc_fixture_exec::DifferentialExecution, MatrixCaseSubprocessError> {
-    let mut child = ProcCommand::new(exe)
+) -> Result<frankenlibc_fixture_exec::ObservedExecution, MatrixCaseSubprocessError> {
+    let payload = serde_json::to_vec(inputs).map_err(|err| {
+        MatrixCaseSubprocessError::Error(format!("serialize inputs failed: {err}"))
+    })?;
+    let child = ProcCommand::new(exe)
         .arg("conformance-matrix-case")
         .arg("--function")
         .arg(function)
@@ -5584,49 +5680,11 @@ fn run_conformance_case_subprocess(
         .spawn()
         .map_err(|err| MatrixCaseSubprocessError::Error(format!("spawn failed: {err}")))?;
 
-    let payload = serde_json::to_vec(inputs).map_err(|err| {
-        MatrixCaseSubprocessError::Error(format!("serialize inputs failed: {err}"))
-    })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&payload).map_err(|err| {
-            MatrixCaseSubprocessError::Error(format!("stdin write failed: {err}"))
-        })?;
-    }
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(MatrixCaseSubprocessError::Timeout(format!(
-                        "case exceeded {}ms",
-                        timeout.as_millis()
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(err) => {
-                return Err(MatrixCaseSubprocessError::Error(format!(
-                    "try_wait failed: {err}"
-                )));
-            }
-        }
-    };
-
-    let mut stdout = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        out.read_to_end(&mut stdout).map_err(|err| {
-            MatrixCaseSubprocessError::Error(format!("stdout read failed: {err}"))
-        })?;
-    }
-    let mut stderr = Vec::new();
-    if let Some(mut err) = child.stderr.take() {
-        err.read_to_end(&mut stderr)
-            .map_err(|e| MatrixCaseSubprocessError::Error(format!("stderr read failed: {e}")))?;
-    }
+    let std::process::Output {
+        status,
+        stdout,
+        stderr,
+    } = collect_case_output(child, payload, timeout)?;
     let stderr_text = String::from_utf8_lossy(&stderr).trim().to_string();
 
     if !status.success() {
@@ -5981,75 +6039,57 @@ fn emit_conformance_matrix_logs(
                 .push(sample);
         }
 
+        let case_log = |level, event: &'static str| {
+            let mut entry = LogEntry::new(case.trace_id.clone(), level, event)
+                .with_stream(StreamKind::Conformance)
+                .with_gate(CONFORMANCE_LOG_GATE)
+                .with_mode(case.mode.clone())
+                .with_api(case.family.clone(), case.symbol.clone())
+                .with_outcome(case_outcome(case))
+                .with_latency_ns(latency_ns)
+                .with_healing_action("none")
+                .with_artifacts(artifact_refs.clone());
+            entry.errno = case
+                .errno_check
+                .and_then(frankenlibc_harness::verify::ErrnoCheck::observed_errno);
+            entry
+        };
         emitter.emit_entry(
-            LogEntry::new(
-                case.trace_id.clone(),
-                LogLevel::Trace,
-                "conformance.fixture_execution",
-            )
-            .with_stream(StreamKind::Conformance)
-            .with_gate(CONFORMANCE_LOG_GATE)
-            .with_mode(case.mode.clone())
-            .with_api(case.family.clone(), case.symbol.clone())
-            .with_outcome(case_outcome(case))
-            .with_errno(0)
-            .with_latency_ns(latency_ns)
-            .with_duration_ms(duration_ms)
-            .with_healing_action("none")
-            .with_artifacts(artifact_refs.clone())
-            .with_details(serde_json::json!({
-                "case_name": case.case_name,
-                "spec_section": case.spec_section,
-                "status": case.status,
-                "diff_offset": case.diff_offset,
-                "decision_path": "conformance->fixture_execution"
-            })),
+            case_log(LogLevel::Trace, "conformance.fixture_execution")
+                .with_duration_ms(duration_ms)
+                .with_details(serde_json::json!({
+                    "case_name": case.case_name,
+                    "spec_section": case.spec_section,
+                    "status": case.status,
+                    "errno_check": case.errno_check,
+                    "first_failing_field": case.first_failing_field,
+                    "diff_offset": case.diff_offset,
+                    "decision_path": "conformance->fixture_execution"
+                })),
         )?;
 
         emitter.emit_entry(
-            LogEntry::new(
-                case.trace_id.clone(),
-                LogLevel::Debug,
-                "conformance.shadow_run_divergence",
-            )
-            .with_stream(StreamKind::Conformance)
-            .with_gate(CONFORMANCE_LOG_GATE)
-            .with_mode(case.mode.clone())
-            .with_api(case.family.clone(), case.symbol.clone())
-            .with_outcome(case_outcome(case))
-            .with_errno(0)
-            .with_latency_ns(latency_ns)
-            .with_healing_action("none")
-            .with_artifacts(artifact_refs.clone())
-            .with_details(serde_json::json!({
-                "host_output": case.host_output,
-                "actual_output": case.actual_output,
-                "expected_output": case.expected_output,
-                "host_parity": case.host_parity,
-                "note": case.note,
-                "decision_path": "conformance->shadow_compare"
-            })),
+            case_log(LogLevel::Debug, "conformance.shadow_run_divergence").with_details(
+                serde_json::json!({
+                    "host_output": case.host_output,
+                    "errno_check": case.errno_check,
+                    "first_failing_field": case.first_failing_field,
+                    "actual_output": case.actual_output,
+                    "expected_output": case.expected_output,
+                    "host_observation": case.host_observation,
+                    "host_parity": case.host_parity,
+                    "note": case.note,
+                    "decision_path": "conformance->shadow_compare"
+                }),
+            ),
         )?;
 
         if duration_ms.saturating_mul(100)
             >= perf_budget_ms.saturating_mul(CONFORMANCE_WARN_BUDGET_PERCENT)
         {
             emitter.emit_entry(
-                LogEntry::new(
-                    case.trace_id.clone(),
-                    LogLevel::Warn,
-                    "conformance.performance_budget_near_violation",
-                )
-                .with_stream(StreamKind::Conformance)
-                .with_gate(CONFORMANCE_LOG_GATE)
-                .with_mode(case.mode.clone())
-                .with_api(case.family.clone(), case.symbol.clone())
-                .with_outcome(case_outcome(case))
-                .with_errno(0)
-                .with_latency_ns(latency_ns)
+                case_log(LogLevel::Warn, "conformance.performance_budget_near_violation")
                 .with_duration_ms(duration_ms)
-                .with_healing_action("none")
-                .with_artifacts(artifact_refs.clone())
                 .with_details(serde_json::json!({
                     "duration_ms": duration_ms,
                     "budget_ms": perf_budget_ms,
@@ -6062,27 +6102,16 @@ fn emit_conformance_matrix_logs(
 
         if prior.get(&case.trace_id).copied().unwrap_or(false) && !case.passed {
             emitter.emit_entry(
-                LogEntry::new(
-                    case.trace_id.clone(),
-                    LogLevel::Error,
-                    "conformance.regression_detected",
-                )
-                .with_stream(StreamKind::Conformance)
-                .with_gate(CONFORMANCE_LOG_GATE)
-                .with_mode(case.mode.clone())
-                .with_api(case.family.clone(), case.symbol.clone())
-                .with_outcome(Outcome::Fail)
-                .with_errno(0)
-                .with_latency_ns(latency_ns)
-                .with_healing_action("none")
-                .with_artifacts(artifact_refs.clone())
-                .with_details(serde_json::json!({
-                    "previous_status": "pass",
-                    "current_status": case.status,
-                    "current_passed": case.passed,
-                    "diff_offset": case.diff_offset,
-                    "decision_path": "conformance->regression_detector"
-                })),
+                case_log(LogLevel::Error, "conformance.regression_detected")
+                    .with_outcome(Outcome::Fail)
+                    .with_details(serde_json::json!({
+                        "previous_status": "pass",
+                        "current_status": case.status,
+                        "current_passed": case.passed,
+                        "first_failing_field": case.first_failing_field,
+                        "diff_offset": case.diff_offset,
+                        "decision_path": "conformance->regression_detector"
+                    })),
             )?;
         }
     }
@@ -6243,7 +6272,7 @@ fn emit_healing_oracle_logs(
                 .with_api(row.api_family.clone(), row.symbol.clone())
                 .with_outcome(outcome)
                 .with_errno(row.observation.as_ref().map_or(0, |raw| raw.errno))
-                .with_latency_ns(0)
+                .with_latency_ns(row.subprocess_ns)
                 .with_healing_action(row.observed_action.clone())
                 .with_artifacts(artifact_refs.clone())
                 .with_details(serde_json::json!({
@@ -6264,7 +6293,10 @@ fn emit_healing_oracle_logs(
                     "note": row.note,
                     "library_sha256": report.library_sha256,
                     "probe_sha256": report.probe_sha256,
-                    "latency_measured": false,
+                    "latency_measured": true,
+                    "latency_scope": "probe_subprocess",
+                    "counter_delta": row.observation.as_ref().and_then(|raw|
+                        raw.counter_after.checked_sub(raw.counter_before)),
                     "decision_path": "healing_oracle->case_result"
                 })),
         )?;
@@ -6318,24 +6350,42 @@ fn parse_seed(raw: &str) -> Result<u64, Box<dyn std::error::Error>> {
     Ok(seed)
 }
 
+fn read_replay_row(path: &Path, flag: &str) -> Result<serde_json::Value, String> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let mut body = String::new();
+    let n = std::fs::File::open(path)
+        .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut body))
+        .map_err(|e| format!("read {flag} {}: {e}", path.display()))?;
+    if n as u64 > LIMIT {
+        return Err(format!("{flag} exceeds the 16 MiB replay input limit"));
+    }
+    let mut rows = body
+        .lines()
+        .enumerate()
+        .filter(|(_, s)| !s.trim().is_empty());
+    let (line, value) = rows
+        .next()
+        .ok_or_else(|| format!("{flag} contained zero rows"))?;
+    if let Some((extra, _)) = rows.next() {
+        return Err(format!(
+            "{flag} expected one row, found another at line {}",
+            extra + 1
+        ));
+    }
+    serde_json::from_str(value).map_err(|e| {
+        format!(
+            "{flag} invalid JSON at line {}, column {}",
+            line + 1,
+            e.column()
+        )
+    })
+}
+
 fn load_fixture_sets(
     dir: &std::path::Path,
 ) -> Result<Vec<frankenlibc_harness::FixtureSet>, Box<dyn std::error::Error>> {
-    let mut fixture_sets = Vec::new();
-    let mut fixture_paths: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("json"))
-        .collect();
-    fixture_paths.sort();
-
-    for path in fixture_paths {
-        match frankenlibc_harness::FixtureSet::from_file(&path) {
-            Ok(set) => fixture_sets.push(set),
-            Err(err) => eprintln!("Skipping {}: {}", path.display(), err),
-        }
-    }
-
-    Ok(fixture_sets)
+    let entries = frankenlibc_harness::FixtureSet::from_directory(dir)?;
+    Ok(entries.into_iter().map(|(_, set)| set).collect())
 }
 
 #[cfg(test)]
@@ -6344,6 +6394,79 @@ mod tests {
     use frankenlibc_harness::conformance_matrix::{
         ConformanceCaseRow, ConformanceMatrixSummary, SymbolMatrixRow,
     };
+
+    fn case_child(script: &str) -> std::process::Child {
+        ProcCommand::new("python3")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn case I/O probe")
+    }
+
+    #[test]
+    fn case_io_drains_both_outputs_before_input_is_consumed() {
+        let child = case_child(
+            "import sys
+sys.stderr.buffer.write(b'e' * 1048576)
+sys.stdout.buffer.write(b'o' * 1048576)
+sys.stdout.buffer.write(sys.stdin.buffer.read())",
+        );
+        let input = vec![b'i'; 1 << 20];
+        let output = collect_case_output(child, input.clone(), Duration::from_secs(10)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stderr, vec![b'e'; 1 << 20]);
+        assert_eq!(&output.stdout[..1 << 20], vec![b'o'; 1 << 20]);
+        assert_eq!(&output.stdout[1 << 20..], input);
+    }
+
+    #[test]
+    fn case_io_deadline_covers_blocked_stdin_and_preserves_early_exit() {
+        let child = case_child("import time; time.sleep(10)");
+        let result = collect_case_output(child, vec![0; 1 << 20], Duration::from_millis(100));
+        assert!(matches!(result, Err(MatrixCaseSubprocessError::Timeout(_))));
+
+        let child = case_child("import sys; sys.stderr.write('early exit'); sys.exit(23)");
+        let output = collect_case_output(child, vec![0; 1 << 20], Duration::from_secs(10)).unwrap();
+        assert_eq!(output.status.code(), Some(23));
+        assert_eq!(output.stderr, b"early exit");
+    }
+
+    #[test]
+    fn replay_reader_accepts_only_one_complete_utf8_record()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!(
+            "replay-reader-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let row = serde_json::json!({"observed_outputs": ["a"]});
+        for valid in [
+            row.to_string(),
+            format!("{row}\n"),
+            format!(" \n\t{row}\r\n\t"),
+        ] {
+            std::fs::write(&path, valid)?;
+            assert_eq!(read_replay_row(&path, "--observed")?, row);
+        }
+        for invalid in [
+            Vec::new(),
+            b" \n\t".to_vec(),
+            b"{".to_vec(),
+            format!("{row}\n{row}").into_bytes(),
+            format!("{row}\n{{}}").into_bytes(),
+            format!("{row}\n{{").into_bytes(),
+            [row.to_string().as_bytes(), b"\n\xff"].concat(),
+        ] {
+            std::fs::write(&path, invalid)?;
+            let err = read_replay_row(&path, "--observed").expect_err("invalid record");
+            assert!(err.contains("--observed"), "{err}");
+        }
+        Ok(())
+    }
 
     fn parse_cli_on_expanded_stack<const N: usize>(args: [&'static str; N]) -> Cli {
         // The derived clap graph is large enough to overflow the test harness
@@ -6371,9 +6494,12 @@ mod tests {
             case_name: "case-1".to_string(),
             spec_section: "POSIX".to_string(),
             input_hex: "00".to_string(),
+            errno_check: None,
+            first_failing_field: None,
             expected_output: "1".to_string(),
             actual_output: if passed { "1" } else { "2" }.to_string(),
             host_output: Some("1".to_string()),
+            host_observation: None,
             host_parity: Some(passed),
             note: None,
             status: status.to_string(),
@@ -6392,6 +6518,7 @@ mod tests {
             campaign: "test_campaign".to_string(),
             mode: "strict".to_string(),
             total_fixture_sets: 1,
+            fixture_counts: None,
             summary: ConformanceMatrixSummary {
                 total_cases: u64::try_from(cases.len()).unwrap_or(u64::MAX),
                 passed: u64::try_from(cases.iter().filter(|case| case.passed).count())

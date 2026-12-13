@@ -1726,7 +1726,10 @@ def parse_generated_macro_functions(path: Path, text: str) -> list[FunctionInfo]
             continue
 
         if path.name == "math_abi.rs" and macro_name in math_bulk_macros:
-            for offset, statement in split_top_level_with_offsets(body, ";"):
+            # Keep source offsets and literals. A comment before an export
+            # must neither become part of its name nor hide the declaration.
+            declarations = rust_strip_comments_only(body)
+            for offset, statement in split_top_level_with_offsets(declarations, ";"):
                 if not statement:
                     continue
                 line_no = text.count("\n", 0, body_start + offset) + 1
@@ -5973,6 +5976,33 @@ pub extern "C" fn reaches_reexported_libc() -> i32 { native::forwarded_helper() 
     require(len(private) == 12 and "validated_call(" in body_of(private["getpwent_r"])
             and "get(Db::Passwd" in body_of(private["getpwent_r"]),
             "NSS callback declaration lost its underlying provider calls")
+
+    math_path = root / "crates/frankenlibc-abi/src/math_abi.rs"
+    commented = r'''unary_one! {
+        first h_first = |x| pure(x);
+        // fake h_fake = |x| ignored(x);
+        /* braces } /* nested ; */ */ second h_second = |x| {
+            host_call(x, "/* literal */")
+        };
+        // final comment
+    }'''
+    generated = {
+        fn.name: fn for fn in parse_generated_macro_functions(math_path, commented)
+    }
+    require(
+        set(generated) == {"first", "h_first", "second", "h_second"}
+        and generated["second"].start_line == 4
+        and generated["second"].is_exported_abi
+        and "h_second();" in generated["second"].signature
+        and 'host_call(x, "/* literal */")' in generated["h_second"].signature,
+        "comments in unary_one lost an export, source location or dependency",
+    )
+    try:
+        parse_generated_macro_functions(math_path, commented.replace("second h_second", "second"))
+    except ValueError:
+        pass
+    else:
+        require(False, "comment followed by malformed math declaration accepted")
 
     # Macro expansion models must match the actual rpc_abi.rs invocation
     # syntax. A prior census stopped at xdr_i32_prim!(xdr_int, c_int).

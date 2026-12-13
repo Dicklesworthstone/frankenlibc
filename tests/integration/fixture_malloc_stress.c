@@ -2,12 +2,14 @@
  * Covers concurrent alloc/free pressure + fragmentation wave behavior.
  * Exit 0 = PASS, nonzero = FAIL with diagnostics to stderr.
  */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "allocator_provider.h"
 
 #define STRESS_THREADS 4
 #define STRESS_ITERS 5000
@@ -61,6 +63,16 @@ static void *worker_alloc_free(void *argp) {
                 arg->failure_code = 140 + arg->worker_id;
                 return NULL;
             }
+            size_t kept = size < new_size ? size : new_size;
+            for (size_t j = 0; j < kept; j++) {
+                if (q[j] != pattern) {
+                    fprintf(stderr, "FAIL: worker=%d realloc i=%d j=%zu old=%zu new=%zu\n",
+                            arg->worker_id, i, j, size, new_size);
+                    free(q);
+                    arg->failure_code = 150 + arg->worker_id;
+                    return NULL;
+                }
+            }
             p = q;
             size = new_size;
             pattern ^= 0x5AU;
@@ -82,29 +94,36 @@ static void *worker_alloc_free(void *argp) {
 static int test_concurrent_alloc_free(void) {
     pthread_t threads[STRESS_THREADS];
     worker_arg_t args[STRESS_THREADS];
+    int started = 0;
+    int failed = 0;
 
     for (int i = 0; i < STRESS_THREADS; i++) {
         args[i].seed = 0xA5A55A5AF00DBAA0ULL ^ (uint64_t)(i + 1) * 0xD1B54A32D192ED03ULL;
         args[i].worker_id = i;
         args[i].failure_code = 0;
-        if (pthread_create(&threads[i], NULL, worker_alloc_free, &args[i]) != 0) {
-            fprintf(stderr, "FAIL: pthread_create worker=%d errno=%d\n", i, errno);
-            return 1;
+        int rc = pthread_create(&threads[i], NULL, worker_alloc_free, &args[i]);
+        if (rc != 0) {
+            fprintf(stderr, "FAIL: pthread_create worker=%d error=%d\n", i, rc);
+            failed = 1;
+            break;
         }
+        started++;
     }
 
-    for (int i = 0; i < STRESS_THREADS; i++) {
-        if (pthread_join(threads[i], NULL) != 0) {
-            fprintf(stderr, "FAIL: pthread_join worker=%d errno=%d\n", i, errno);
-            return 1;
+    /* No worker can outlive its stack-backed argument on a failure path. */
+    for (int i = 0; i < started; i++) {
+        int rc = pthread_join(threads[i], NULL);
+        if (rc != 0) {
+            fprintf(stderr, "FAIL: pthread_join worker=%d error=%d\n", i, rc);
+            exit(EXIT_FAILURE);
         }
         if (args[i].failure_code != 0) {
             fprintf(stderr, "FAIL: worker=%d failure_code=%d\n", i, args[i].failure_code);
-            return 1;
+            failed = 1;
         }
     }
 
-    return 0;
+    return failed;
 }
 
 static int test_fragmentation_wave(uint64_t *out_checksum) {
@@ -142,10 +161,12 @@ static int test_fragmentation_wave(uint64_t *out_checksum) {
             fprintf(stderr, "FAIL: fragmentation realloc i=%d new_size=%zu\n", i, new_size);
             return 1;
         }
-        if (q[0] != expected) {
-            free(q);
-            fprintf(stderr, "FAIL: fragmentation realloc prefix mismatch i=%d\n", i);
-            return 1;
+        for (size_t j = 0; j < sizes[i]; j++) {
+            if (q[j] != expected) {
+                free(q);
+                fprintf(stderr, "FAIL: fragmentation realloc prefix mismatch i=%d j=%zu\n", i, j);
+                return 1;
+            }
         }
         memset(q, (unsigned char)(expected ^ 0xA5U), new_size);
         ptrs[i] = q;
@@ -196,8 +217,7 @@ static int test_conformance_signature(uint64_t *out_checksum) {
             return 1;
         }
 
-        size_t probe = size < 8 ? size : 8;
-        for (size_t j = 0; j < probe; j++) {
+        for (size_t j = 0; j < size; j++) {
             if (p[j] != 0) {
                 free(p);
                 fprintf(stderr, "FAIL: conformance calloc not zeroed i=%d j=%zu\n", i, j);
@@ -217,6 +237,19 @@ static int test_conformance_signature(uint64_t *out_checksum) {
                 fprintf(stderr, "FAIL: conformance realloc i=%d new_size=%zu\n", i, new_size);
                 return 1;
             }
+            /* realloc preserves the prefix only. Check it before writing
+             * anything, then define the extension before hashing the tail. */
+            for (size_t j = 0; j < size; j++) {
+                if (q[j] != (unsigned char)((i + (int)j) & 0xFF)) {
+                    fprintf(stderr, "FAIL: conformance realloc prefix i=%d j=%zu old=%zu new=%zu\n",
+                            i, j, size, new_size);
+                    free(q);
+                    return 1;
+                }
+            }
+            for (size_t j = size; j < new_size; j++) {
+                q[j] = (unsigned char)((i + (int)j) & 0xFF);
+            }
             p = q;
             size = new_size;
         }
@@ -231,6 +264,7 @@ static int test_conformance_signature(uint64_t *out_checksum) {
 }
 
 int main(void) {
+    if (!allocator_provider_ok()) return 2;
     int fails = 0;
     uint64_t checksum = 0;
 

@@ -138,6 +138,41 @@ fn rd() -> c_int {
 }
 
 #[test]
+fn finite_hyperbolic_domain_poles_and_unchanged_success() {
+    // Recorded via dlvsym(libm, name, "GLIBC_2.15") on x86-64 glibc 2.43.
+    // The x87 exports use a different calling convention and are probed in C.
+    for (name, f, x, error) in [
+        ("acosh", fa::__acosh_finite as Unary64, -2.0, EDOM),
+        ("acosh", fa::__acosh_finite, 0.5, EDOM),
+        ("acosh", fa::__acosh_finite, 1.0, 0),
+        ("acosh", fa::__acosh_finite, 2.0, 0),
+        ("atanh", fa::__atanh_finite, -2.0, EDOM),
+        ("atanh", fa::__atanh_finite, 2.0, EDOM),
+        ("atanh", fa::__atanh_finite, -1.0, ERANGE),
+        ("atanh", fa::__atanh_finite, 1.0, ERANGE),
+        ("atanh", fa::__atanh_finite, 0.0, 0),
+        ("atanh", fa::__atanh_finite, 0.5, 0),
+    ] {
+        for initial in [0, 123] {
+            // SAFETY: finite scalar arguments and this thread's errno slot.
+            let (result, observed) = unsafe {
+                errno_abi::set_abi_errno(initial);
+                let result = f(x);
+                (result, rd())
+            };
+            let expected = if error == 0 { initial } else { error };
+            assert_eq!(observed, expected, "__{name}_finite({x})");
+            match error {
+                EDOM => assert!(result.is_nan()),
+                ERANGE => assert_eq!(result, f64::INFINITY.copysign(x)),
+                _ => assert!(result.is_finite()),
+            }
+        }
+    }
+    clr();
+}
+
+#[test]
 fn infinite_domain_errors_set_errno_in_both_widths() {
     let mut checked = 0;
     for (label, double, float, _, positive_infinity_valid) in DOMAIN_FAMILIES {

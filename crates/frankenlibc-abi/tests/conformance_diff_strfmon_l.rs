@@ -847,9 +847,19 @@ ssize_t monetary_call(void *function, int explicit_locale, char *buffer,
                 close,
                 // SAFETY: each non-null symbol has the exact corresponding
                 // signature declared in C_BRIDGE, and handle remains open.
-                call: unsafe { std::mem::transmute(resolve(c"monetary_call")) },
-                round_mode: unsafe { std::mem::transmute(resolve(c"monetary_round_mode")) },
-                mantissa_bits: unsafe { std::mem::transmute(resolve(c"monetary_mantissa_bits")) },
+                call: unsafe {
+                    std::mem::transmute::<*mut c_void, Call>(resolve(c"monetary_call"))
+                },
+                // SAFETY: monetary_round_mode has the C prototype int(int).
+                round_mode: unsafe {
+                    std::mem::transmute::<*mut c_void, RoundMode>(resolve(c"monetary_round_mode"))
+                },
+                // SAFETY: monetary_mantissa_bits has the C prototype int(void).
+                mantissa_bits: unsafe {
+                    std::mem::transmute::<*mut c_void, MantissaBits>(resolve(
+                        c"monetary_mantissa_bits",
+                    ))
+                },
             }
         }
 

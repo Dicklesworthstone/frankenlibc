@@ -1,0 +1,14 @@
+
+running 9 tests
+test manifest_underlying_lib_functions_are_pinned ... ok
+test harness_source_registers_verify_subcommand ... ok
+test manifest_policy_pins_required_invariants ... ok
+test manifest_anchors_to_verify_subcommand ... ok
+test cli_empty_fixture_dir_fails_closed ... ok
+test cli_mismatched_fixture_fails_after_writing_failure_report ... ok
+test cli_writes_markdown_json_and_suite_reports_for_passing_fixtures ... ok
+test cli_malformed_sibling_cannot_earn_a_passing_report ... ok
+test cli_rejects_empty_sets_and_marks_diagnostic_runs ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+

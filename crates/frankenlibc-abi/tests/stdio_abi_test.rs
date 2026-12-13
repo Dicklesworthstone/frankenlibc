@@ -1440,6 +1440,8 @@ fn setvbuf_readonly_fmemopen_keeps_caller_prefetch_extent_after_mode_change() {
         assert_eq!(storage[0], b'Z');
         assert_eq!(fclose(stream), 0);
     }
+    // Closing a read-only stream must leave the caller's edit intact.
+    assert_eq!(&source, b"0ABCDEFGHZJKL");
 }
 
 #[test]
@@ -2063,7 +2065,7 @@ fn hardened_fwrite_admits_tracked_source_before_dispatch() {
 fn fwrite_rejects_unrepresentable_spans_before_reading() {
     let stream = unsafe { tmpfile() };
     assert!(!stream.is_null());
-    let source = [b'x'];
+    let source = *b"x";
     for (pointer, size, count) in [
         (source.as_ptr().cast::<c_void>(), usize::MAX, 2),
         (source.as_ptr().cast::<c_void>(), 1, isize::MAX as usize + 1),
@@ -2132,7 +2134,11 @@ fn fread_admits_tracked_destination_before_dispatch() {
         ("fread_unlocked", fread_unlocked),
         ("_IO_fread", _IO_fread),
     ];
-    assert_ne!(libc::fread as usize, fread as usize, "distinct GNU oracle");
+    assert_ne!(
+        libc::fread as *const (),
+        fread as *const (),
+        "distinct GNU oracle"
+    );
     let policy = frankenlibc_membrane::heal::global_healing_policy();
     let destination = unsafe { frankenlibc_abi::malloc_abi::malloc(13).cast::<u8>() };
     assert!(!destination.is_null());

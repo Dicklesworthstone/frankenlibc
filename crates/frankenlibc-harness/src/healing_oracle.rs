@@ -264,6 +264,10 @@ pub struct HealingOracleCaseRow {
     pub input_kind: String,
     pub observation: Option<HealingObservation>,
     pub command: Vec<String>,
+    /// Log-only wall time including process launch, loader and supervisor.
+    /// Keep nondeterministic timing out of the replayable report body.
+    #[serde(skip)]
+    pub subprocess_ns: u64,
     pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -274,6 +278,10 @@ pub struct HealingOracleCaseRow {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealingObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfree_version: Option<String>,
     pub case_id: String,
     pub mode: String,
     pub action: u32,
@@ -368,6 +376,7 @@ pub fn build_healing_oracle_report(
     };
     let library_sha256 = digest(&library)?;
     let probe_sha256 = digest(&probe)?;
+    let run_id = std::env::var("FRANKENLIBC_HEALING_RUN_ID").ok();
     let mut rows = Vec::new();
     for &active_mode in mode.active_modes() {
         for case in suite.cases() {
@@ -387,15 +396,23 @@ pub fn build_healing_oracle_report(
                 case.id.clone(),
                 library.display().to_string(),
             ];
+            let started = std::time::Instant::now();
             let (observation, exit_code, mut note) = observe_probe(&command);
+            let subprocess_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             let (behavior_ok, counter_ok, detected) = observation
                 .as_ref()
-                .map(|raw| evaluate_observation(case, active_mode, raw))
+                .map(|raw| {
+                    if let Some(reason) = observation_error(case, raw, run_id.as_deref()) {
+                        note = Some(reason.into());
+                        return (false, false, false);
+                    }
+                    evaluate_observation(case, active_mode, raw)
+                })
                 .unwrap_or((false, false, false));
             let passed = behavior_ok && counter_ok;
             let observed_name = if detected {
                 expected_name.clone()
-            } else if observation.is_some() {
+            } else if observation.is_some() && note.is_none() {
                 "None".to_string()
             } else {
                 "Unobserved".to_string()
@@ -437,6 +454,7 @@ pub fn build_healing_oracle_report(
                 .to_string(),
                 observation,
                 command,
+                subprocess_ns,
                 exit_code,
                 note,
             });
@@ -500,11 +518,16 @@ fn observe_probe(command: &[String]) -> (Option<HealingObservation>, Option<i32>
         Ok(output) => {
             let code = output.status.code();
             if !output.status.success() {
+                let stage = if code == Some(3) {
+                    "provider lookup failed"
+                } else {
+                    "probe execution failed"
+                };
                 return (
                     None,
                     code,
                     Some(format!(
-                        "probe {}: stdout={} stderr={}",
+                        "{stage}: {}: stdout={} stderr={}",
                         output.status,
                         String::from_utf8_lossy(&output.stdout),
                         String::from_utf8_lossy(&output.stderr)
@@ -530,6 +553,26 @@ fn observe_probe(command: &[String]) -> (Option<HealingObservation>, Option<i32>
             Some(format!("could not execute probe: {error}")),
         ),
     }
+}
+
+fn observation_error(
+    case: &HealingOracleCase,
+    raw: &HealingObservation,
+    run_id: Option<&str>,
+) -> Option<&'static str> {
+    if raw.run_id.as_deref() != run_id {
+        return Some("observation from a different healing run");
+    }
+    let expected_version = match (case.symbol.as_str(), std::env::consts::ARCH) {
+        ("cfree", "x86_64") => Some("GLIBC_2.2.5"),
+        ("cfree", "aarch64") => Some("GLIBC_2.17"),
+        ("cfree", _) => return Some("unsupported cfree version on this architecture"),
+        _ => None,
+    };
+    if raw.cfree_version.as_deref() != expected_version {
+        return Some("provider lookup failed: missing or incorrect cfree version");
+    }
+    None
 }
 
 fn expected_action_for_mode(case: &HealingOracleCase, mode: &str) -> HealingAction {
@@ -672,6 +715,8 @@ mod tests {
     // These are parser/evaluator unit fixtures, never deployed ABI evidence.
     fn copy_observation() -> HealingObservation {
         HealingObservation {
+            run_id: None,
+            cfree_version: None,
             case_id: "bounds-exceeded-memcpy".to_string(),
             mode: "hardened".to_string(),
             action: 1,
@@ -861,6 +906,52 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn cfree_lookup_and_run_identity_precede_repair_checks() {
+        let suite = HealingOracleSuite::canonical();
+        let case = suite
+            .cases()
+            .iter()
+            .find(|c| c.id == "double-free-cfree")
+            .unwrap();
+        let mut raw = copy_observation();
+        raw.case_id = case.id.clone();
+        raw.action = 3;
+        raw.run_id = Some("old".into());
+        assert_eq!(
+            observation_error(case, &raw, Some("new")),
+            Some("observation from a different healing run")
+        );
+        raw.run_id = Some("new".into());
+        for version in [None, Some("GLIBC_0.0")] {
+            raw.cfree_version = version.map(str::to_string);
+            assert!(
+                observation_error(case, &raw, Some("new"))
+                    .unwrap()
+                    .contains("provider lookup")
+            );
+        }
+        raw.cfree_version = Some("GLIBC_2.2.5".into());
+        assert_eq!(observation_error(case, &raw, Some("new")), None);
+        raw.counter_after = raw.counter_before;
+        assert!(!evaluate_observation(case, "hardened", &raw).1);
+    }
+
+    #[test]
+    fn probe_lookup_failure_is_distinct_from_truncated_output() {
+        for (command, code, message) in [
+            (vec!["/bin/sh", "-c", "exit 3"], 3, "provider lookup failed"),
+            (vec!["printf", "{"], 0, "invalid observation"),
+        ] {
+            let args: Vec<_> = command.into_iter().map(str::to_string).collect();
+            let (raw, exit, note) = observe_probe(&args);
+            assert!(raw.is_none());
+            assert_eq!(exit, Some(code));
+            assert!(note.unwrap().contains(message));
+        }
     }
 
     #[test]

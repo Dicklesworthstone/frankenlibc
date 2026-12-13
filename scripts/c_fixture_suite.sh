@@ -14,7 +14,7 @@ shopt -s nullglob
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FIXTURE_DIR="${ROOT}/tests/integration"
 OUT_ROOT="${ROOT}/target/c_fixture_suite"
-RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 RUN_DIR="${OUT_ROOT}/${RUN_ID}"
 BIN_DIR="${RUN_DIR}/bin"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-30}"
@@ -60,7 +60,8 @@ for candidate in "${LIB_CANDIDATES[@]}"; do
   fi
 done
 
-mkdir -p "${RUN_DIR}" "${BIN_DIR}"
+mkdir -p "${OUT_ROOT}"
+mkdir "${RUN_DIR}" "${BIN_DIR}"
 : > "${TRACE_FILE}"
 
 now_iso_utc() {
@@ -231,12 +232,16 @@ for src in "${matched_sources[@]}"; do
   if [[ "${src}" == *.cpp ]]; then
     compiler=c++
     ldflags="-pthread"
+  elif [[ "${name}" == fixture_malloc_stress ]]; then
+    ldflags="-pthread -ldl"
   elif [[ "${name}" == fixture_pthread* ]]; then
     ldflags="-pthread"
+  elif [[ "${name}" == fixture_malloc || "${name}" == fixture_stdio ]]; then
+    ldflags="-ldl"
   elif [[ "${name}" == "fixture_math" ]]; then
     ldflags="-lm"
   elif [[ "${name}" == "fixture_stdio_printf" ]]; then
-    ldflags="-lm -pthread"
+    ldflags="-lm -pthread -ldl"
   fi
   if [[ "${name}" == "fixture_hardened_first_heal" ]]; then
     cflags+=" -fno-builtin-strlen"
@@ -280,7 +285,8 @@ validate_runtime_log() {
   local fixture_name="$2"
   local mode="$3"
 
-  python3 - "${ROOT}" "${log_path}" "${fixture_name}" "${mode}" <<'PY'
+  python3 - "${ROOT}" "${log_path}" "${fixture_name}" "${mode}" "${SPEC}" <<'PY'
+import json
 import pathlib
 import re
 import sys
@@ -289,6 +295,23 @@ root = pathlib.Path(sys.argv[1])
 log_path = pathlib.Path(sys.argv[2])
 fixture_name = sys.argv[3]
 mode = sys.argv[4]
+spec = json.loads(pathlib.Path(sys.argv[5]).read_text(encoding="utf-8"))
+for fixture in spec["fixtures"]:
+    if fixture["id"] != fixture_name:
+        continue
+    expected = fixture.get("mode_expectations", {}).get(mode, {})
+    stdout = log_path.with_name("stdout.txt").read_bytes()
+    if "expected_stdout" in expected and stdout != expected["expected_stdout"].encode():
+        raise SystemExit(f"{fixture_name} {mode} stdout mismatch: "
+                         f"expected {expected['expected_stdout']!r}, got {stdout!r}")
+    marker = expected.get("expected_stdout_contains")
+    if marker and marker.encode() not in stdout:
+        raise SystemExit(f"{fixture_name} {mode} stdout missing {marker!r}")
+    count = re.search(rb"^" + re.escape(fixture_name.encode()) + rb": PASS \((\d+) tests\)", stdout, re.M)
+    if count and int(count[1]) != fixture["tests"]:
+        raise SystemExit(f"{fixture_name} {mode} reported {int(count[1])} tests, "
+                         f"spec declares {fixture['tests']}")
+    break
 sys.path.insert(0, str(root / "scripts/gentoo"))
 
 from log_parser import LogParser  # noqa: E402
@@ -508,6 +531,11 @@ run_fixture() {
   local case_dir="${RUN_DIR}/${mode}/${name}"
   local runtime_log="${case_dir}/runtime.jsonl"
   local preload="${LIB_PATH}"
+  local allocator_env=()
+  if [[ "${name}" == fixture_malloc || "${name}" == fixture_malloc_stress ]]; then
+    allocator_env=("FRANKENLIBC_ALLOCATOR_PROVIDER=${LIB_PATH}"
+                   "FRANKENLIBC_ALLOCATOR_RECORD=${case_dir}/provider.tsv")
+  fi
   if [[ "${name}" == "fixture_hardened_first_heal" ]]; then
     preload="${LIB_PATH}:${BIN_DIR}/${name}_fork_signal_injector.so"
   fi
@@ -522,11 +550,16 @@ run_fixture() {
   set +e
   timeout "${TIMEOUT_SECONDS}" \
     env FRANKENLIBC_MODE="${mode}" FRANKENLIBC_LOG="${runtime_log}" \
-      LD_PRELOAD="${preload}" "${RUNNER_ARGV[@]}" "${bin}" \
+      LD_PRELOAD="${preload}" "${allocator_env[@]}" "${RUNNER_ARGV[@]}" "${bin}" \
     > "${case_dir}/stdout.txt" 2> "${case_dir}/stderr.txt"
   local rc=$?
   set -e
 
+  if [[ "${rc}" -eq 0 && ${#allocator_env[@]} -gt 0 ]] &&
+      ! cmp -s "${case_dir}/provider.tsv" <(printf '%s\t%s\n' "${mode}" "${LIB_PATH}"); then
+    echo "Missing or mismatched allocator binding for ${mode} ${LIB_PATH}" >> "${case_dir}/runtime_log_validation.txt"
+    rc=86
+  fi
   if [[ "${rc}" -eq 0 ]]; then
     set +e
     validate_runtime_log "${runtime_log}" "${name}" "${mode}" \

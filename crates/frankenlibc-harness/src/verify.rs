@@ -2,8 +2,278 @@
 
 use std::collections::BTreeSet;
 
+use frankenlibc_fixture_exec::{ErrorChannel, ErrorObservation, ErrorProvider, preserves_errno};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+use crate::FixtureCase;
+
+/// A fixture error expectation is distinct from its output contract. A
+/// direct pthread error is a return value, never a read of thread-local errno.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorVerdict {
+    Matched,
+    Mismatch,
+    Unavailable,
+    Unspecified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureField {
+    Output,
+    Errno,
+    DirectError,
+    HostParity,
+    Execution,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorContract {
+    Exact,
+    Input,
+    Preserved,
+    DirectReturn,
+    Unspecified,
+    #[default]
+    Unreviewed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrnoCheck {
+    pub expected: i32,
+    #[serde(default)]
+    pub contract: ErrorContract,
+    pub observation: Option<ErrorObservation>,
+    pub verdict: ErrorVerdict,
+}
+
+impl ErrnoCheck {
+    /// The adapter identifies the channel at the point of observation. A
+    /// legacy nonzero expectation with no adapter remains an outstanding
+    /// obligation. A legacy zero alone does not require errno to be cleared.
+    #[must_use]
+    pub fn evaluate(case: &FixtureCase, observation: Option<ErrorObservation>) -> Self {
+        let expected = case.expected_errno;
+        let requires_slot = match case.function.as_str() {
+            "__errno_location" => {
+                case.inputs.get("set_value").is_some() || case.inputs["check_value"] == true
+            }
+            "isatty" => case.inputs["fd"].as_i64().is_some_and(|fd| fd < 0),
+            "dlinfo" => case.inputs["handle"] == "NULL" && case.inputs["info"] == "NULL",
+            _ => false,
+        };
+        let direct = matches!(
+            case.function.as_str(),
+            "pthread_cond_init"
+                | "pthread_cond_destroy"
+                | "pthread_cond_signal"
+                | "pthread_cond_broadcast"
+                | "pthread_cond_wait"
+                | "pthread_cond_timedwait"
+                | "pthread_cond_clockwait"
+                | "pthread_tryjoin_np"
+                | "pthread_timedjoin_np"
+                | "pthread_clockjoin_np"
+                | "pthread_getattr_np"
+                | "pthread_create"
+                | "pthread_mutex_init"
+                | "pthread_mutex_destroy"
+                | "pthread_mutex_lock"
+                | "pthread_mutex_trylock"
+                | "pthread_mutex_unlock"
+                | "__pthread_mutex_init"
+                | "__pthread_mutex_destroy"
+                | "__pthread_mutex_lock"
+                | "__pthread_mutex_trylock"
+                | "__pthread_mutex_unlock"
+                | "pthread_join"
+                | "pthread_detach"
+                | "pthread_key_create"
+                | "pthread_key_delete"
+                | "pthread_setspecific"
+                | "fgetgrent_r"
+                | "fgetpwent_r"
+                | "fgetspent_r"
+                | "posix_spawn"
+                | "posix_spawn_file_actions_init"
+                | "posix_spawn_file_actions_destroy"
+                | "posix_spawn_file_actions_addchdir_np"
+                | "posix_spawn_file_actions_addclose"
+                | "posix_spawn_file_actions_adddup2"
+                | "posix_spawn_file_actions_addfchdir_np"
+                | "posix_spawn_file_actions_addopen"
+                | "posix_spawnattr_init"
+                | "posix_spawnattr_destroy"
+                | "strerror_r"
+        );
+        let input_key = match case.function.as_str() {
+            "perror" => Some("errno_preset"),
+            "err" | "verr" | "warn" | "vwarn" => Some("errno"),
+            _ => None,
+        };
+        let contract = if preserves_errno(&case.function) {
+            ErrorContract::Preserved
+        } else if input_key.is_some() {
+            ErrorContract::Input
+        } else if direct {
+            ErrorContract::DirectReturn
+        } else if requires_slot || observation.is_some_and(|o| o.channel == ErrorChannel::Errno) {
+            ErrorContract::Exact
+        } else if expected != 0 {
+            ErrorContract::Unreviewed
+        } else {
+            ErrorContract::Unspecified
+        };
+        let verdict = match (contract, observation) {
+            (ErrorContract::Unspecified, _) => ErrorVerdict::Unspecified,
+            (_, Some(obs)) if obs.thread_id.is_none_or(|tid| tid <= 0) => ErrorVerdict::Unavailable,
+            (ErrorContract::Input, Some(obs))
+                if obs.provider == ErrorProvider::FrankenlibcAbi
+                    && obs.channel == ErrorChannel::Input
+                    && obs.errno_before.map(i64::from)
+                        == input_key.and_then(|key| case.inputs[key].as_i64()) =>
+            {
+                compare_error(obs.errno_before, expected)
+            }
+            (ErrorContract::DirectReturn, Some(obs))
+                if obs.channel == ErrorChannel::DirectReturn
+                    && (obs.provider == ErrorProvider::FrankenlibcAbi
+                        || matches!(
+                            case.function.as_str(),
+                            "pthread_key_create" | "pthread_key_delete" | "pthread_setspecific"
+                        )) =>
+            {
+                compare_error(obs.return_value, i64::from(expected))
+            }
+            (ErrorContract::Preserved, Some(obs))
+                if obs.provider == ErrorProvider::FrankenlibcAbi
+                    && obs.channel == ErrorChannel::Preserved =>
+            {
+                let preset = match case.inputs.get("preset_errno") {
+                    Some(value) => value.as_i64(),
+                    None if case.function == "errno_preservation" => None,
+                    None => Some(0),
+                };
+                if obs.return_value.is_none()
+                    || (case.function == "strerror" && obs.return_value == Some(0))
+                    || obs.errno_before.is_none()
+                    || obs.errno_before.map(i64::from) != preset
+                {
+                    ErrorVerdict::Unavailable
+                } else if obs.errno_before != Some(expected) {
+                    ErrorVerdict::Mismatch
+                } else {
+                    compare_error(obs.errno_after, expected)
+                }
+            }
+            (ErrorContract::Exact, Some(obs))
+                if obs.provider == ErrorProvider::FrankenlibcAbi
+                    && obs.channel == ErrorChannel::Errno =>
+            {
+                match case.function.as_str() {
+                    "__errno_location"
+                        if case.inputs["set_value"].as_i64() != obs.errno_before.map(i64::from) =>
+                    {
+                        ErrorVerdict::Unavailable
+                    }
+                    "isatty" if obs.errno_before != Some(-1) || obs.return_value != Some(0) => {
+                        ErrorVerdict::Unavailable
+                    }
+                    "dlinfo" if requires_slot && obs.return_value != Some(-1) => {
+                        ErrorVerdict::Unavailable
+                    }
+                    "__errno_location" | "isatty" => compare_error(obs.errno_after, expected),
+                    _ if obs.errno_before != Some(0) || obs.return_value.is_none() => {
+                        ErrorVerdict::Unavailable
+                    }
+                    _ => compare_error(obs.errno_after, expected),
+                }
+            }
+            _ => ErrorVerdict::Unavailable,
+        };
+        Self {
+            expected,
+            contract,
+            observation,
+            verdict,
+        }
+    }
+
+    #[must_use]
+    pub fn observed_errno(self) -> Option<i32> {
+        let obs = self.observation?;
+        if self.contract == ErrorContract::Input {
+            obs.errno_before
+        } else {
+            obs.errno_after
+        }
+    }
+
+    #[must_use]
+    pub fn first_failure(self, output_matches: bool, host_matches: bool) -> Option<FailureField> {
+        if !output_matches {
+            Some(FailureField::Output)
+        } else if !self.passed() {
+            Some(if self.contract == ErrorContract::DirectReturn {
+                FailureField::DirectError
+            } else {
+                FailureField::Errno
+            })
+        } else if !host_matches {
+            Some(FailureField::HostParity)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn passed(self) -> bool {
+        matches!(
+            self.verdict,
+            ErrorVerdict::Matched | ErrorVerdict::Unspecified
+        )
+    }
+
+    /// Keep a return mismatch first, then include any independent error mismatch.
+    #[must_use]
+    pub fn with_diagnostic(self, diff: Option<String>) -> Option<String> {
+        match (diff, self.failure()) {
+            (Some(output), Some(error)) => Some(format!("{output}\n{error}")),
+            (output, error) => output.or(error),
+        }
+    }
+
+    #[must_use]
+    pub fn failure(self) -> Option<String> {
+        if self.passed() {
+            return None;
+        }
+        let (field, actual) = match self.contract {
+            ErrorContract::DirectReturn => (
+                "direct_error",
+                self.observation.and_then(|obs| obs.return_value),
+            ),
+            _ => ("errno", self.observed_errno().map(i64::from)),
+        };
+        Some(format!(
+            "{field} {:?}: expected {}, observed {}",
+            self.verdict,
+            self.expected,
+            actual.map_or_else(|| "unavailable".to_string(), |v| v.to_string())
+        ))
+    }
+}
+
+fn compare_error<T: Eq>(actual: Option<T>, expected: T) -> ErrorVerdict {
+    match actual {
+        Some(value) if value == expected => ErrorVerdict::Matched,
+        Some(_) => ErrorVerdict::Mismatch,
+        None => ErrorVerdict::Unavailable,
+    }
+}
 
 /// How an actual output satisfied a fixture expected-output contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,14 +312,21 @@ pub const fn expected_output_match_note(kind: ExpectedOutputMatch) -> Option<&'s
 }
 
 /// Canonical actual value for deterministic verification reports.
+/// Scalar replay needs the decimal result even when a pattern accepted it.
+/// These calls cannot return a process-specific pointer or identifier.
 #[must_use]
 pub fn report_actual_output(
+    function: &str,
     expected: &str,
     actual: &str,
     kind: Option<ExpectedOutputMatch>,
 ) -> String {
     match kind {
-        Some(ExpectedOutputMatch::Pattern) => format!("PATTERN_MATCH:{expected}"),
+        Some(ExpectedOutputMatch::Pattern)
+            if !frankenlibc_fixture_exec::HostObservation::required_for(function) =>
+        {
+            format!("PATTERN_MATCH:{expected}")
+        }
         _ => actual.to_string(),
     }
 }
@@ -177,6 +454,10 @@ pub struct VerificationResult {
     pub mode: String,
     /// Name of the test case.
     pub case_name: String,
+    /// Original operands copied from the fixture before invoking the executor.
+    /// Older reports lack this binding and cannot certify a scalar comparison.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub inputs: serde_json::Value,
     /// POSIX/C spec section reference.
     pub spec_section: String,
     /// Whether the case passed.
@@ -185,14 +466,49 @@ pub struct VerificationResult {
     pub expected: String,
     /// Actual output from our implementation.
     pub actual: String,
+    /// Absent for older reports and executions that did not return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errno_check: Option<ErrnoCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_failing_field: Option<FailureField>,
     /// Host-glibc oracle output when the fixture executor reached the host path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_output: Option<String>,
+    /// Checked versioned reference for scalar ctype and stdbit rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
     /// Whether our implementation matched the host-glibc oracle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_parity: Option<bool>,
     /// Diff if the case failed.
     pub diff: Option<String>,
+}
+
+impl VerificationResult {
+    /// Old reports can have a comparison bit next to a non-observation marker.
+    #[must_use]
+    pub fn observed_host_parity(&self) -> Option<bool> {
+        use frankenlibc_fixture_exec::{HostObservation, HostReference};
+        let output = self.host_output.as_deref()?;
+        if HostObservation::required_for(&self.symbol) {
+            let verified = HostObservation::replay(
+                &self.symbol,
+                &self.mode,
+                &self.inputs,
+                self.host_observation.as_deref(),
+                self.errno_check?.observation,
+                &self.actual,
+                output,
+            )
+            .ok()??;
+            return self.host_parity.filter(|&bit| bit == verified);
+        }
+        if self.host_observation.is_some() {
+            return None;
+        }
+        self.host_parity
+            .filter(|_| HostReference::from_output(output) == HostReference::Compared)
+    }
 }
 
 /// Aggregate verification summary.
@@ -223,10 +539,10 @@ impl VerificationSummary {
         }
     }
 
-    /// Returns true if all cases passed.
+    /// Returns true if at least one case ran and every case passed.
     #[must_use]
     pub fn all_passed(&self) -> bool {
-        self.failed == 0
+        self.total > 0 && self.passed == self.total && self.failed == 0
     }
 
     /// Returns results for a specific symbol.
@@ -249,7 +565,7 @@ impl VerificationSummary {
         let families_with_oracle: BTreeSet<&str> = self
             .results
             .iter()
-            .filter(|row| row.host_parity.is_some())
+            .filter(|row| row.observed_host_parity().is_some())
             .map(|row| row.family.as_str())
             .collect();
         all_families
@@ -263,8 +579,132 @@ impl VerificationSummary {
 mod tests {
     use super::*;
 
+    #[test]
+    fn preservation_requires_the_preset_and_a_live_result_even_for_zero() {
+        let mut case = FixtureCase {
+            name: "unknown".into(),
+            function: "strerror".into(),
+            spec_section: "GNU".into(),
+            inputs: serde_json::json!({"errnum": -1}),
+            expected_output: "Unknown error -1".into(),
+            expected_errno: 0,
+            mode: "both".into(),
+            note: None,
+        };
+        let mut obs = ErrorObservation {
+            channel: ErrorChannel::Preserved,
+            thread_id: Some(23),
+            provider: ErrorProvider::FrankenlibcAbi,
+            return_value: Some(1),
+            errno_before: Some(0),
+            errno_after: Some(0),
+        };
+        let check = |case: &FixtureCase, obs| ErrnoCheck::evaluate(case, obs).verdict;
+        assert_eq!(check(&case, None), ErrorVerdict::Unavailable);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Matched);
+        for value in [None, Some(0)] {
+            let missing = ErrorObservation {
+                return_value: value,
+                ..obs
+            };
+            assert_eq!(check(&case, Some(missing)), ErrorVerdict::Unavailable);
+        }
+        case.inputs["preset_errno"] = 123.into();
+        case.expected_errno = 123;
+        for name in [
+            "strerror",
+            "__acos_finite",
+            "__asin_finite",
+            "__acoshl_finite",
+            "__atanhl_finite",
+        ] {
+            case.function = name.into();
+            obs.errno_before = Some(0);
+            assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);
+            obs.errno_before = Some(123);
+            obs.errno_after = Some(0);
+            assert_eq!(check(&case, Some(obs)), ErrorVerdict::Mismatch);
+            obs.errno_after = None;
+            assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);
+            obs.errno_after = Some(123);
+            assert_eq!(check(&case, Some(obs)), ErrorVerdict::Matched);
+        }
+    }
+
+    #[test]
+    fn error_channels_do_not_substitute_for_each_other() {
+        let mut case = FixtureCase {
+            name: "test".into(),
+            function: "__errno_location".into(),
+            spec_section: "POSIX".into(),
+            inputs: serde_json::json!({"set_value": 0}),
+            expected_output: "0".into(),
+            expected_errno: 0,
+            mode: "both".into(),
+            note: None,
+        };
+        let mut obs = ErrorObservation {
+            channel: ErrorChannel::Errno,
+            thread_id: None,
+            provider: ErrorProvider::FrankenlibcAbi,
+            return_value: Some(0),
+            errno_before: Some(0),
+            errno_after: Some(9),
+        };
+        let check = |case: &FixtureCase, obs| ErrnoCheck::evaluate(case, obs).verdict;
+        assert_eq!(check(&case, None), ErrorVerdict::Unavailable);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);
+        obs.thread_id = Some(0);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);
+        obs.thread_id = Some(17);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Mismatch);
+        obs.errno_before = Some(5);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);
+        case.function = "perror".into();
+        case.inputs = serde_json::json!({"errno_preset": 5});
+        case.expected_errno = 5;
+        obs.channel = ErrorChannel::Input;
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Matched);
+        assert_eq!(
+            ErrnoCheck::evaluate(&case, Some(obs)).observed_errno(),
+            Some(5)
+        );
+        case.expected_errno = 0;
+        case.function = "strlen".into();
+        obs.channel = ErrorChannel::Unspecified;
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unspecified);
+        case.function = "errno_preservation".into();
+        case.inputs = serde_json::json!({"preset_errno": 9});
+        case.expected_errno = 9;
+        obs.channel = ErrorChannel::Preserved;
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);
+        obs.errno_before = Some(9);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Matched);
+        obs.errno_after = Some(0);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Mismatch);
+        case.function = "pthread_join".into();
+        obs.channel = ErrorChannel::Errno;
+        obs.errno_after = Some(9);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);
+        obs.channel = ErrorChannel::DirectReturn;
+        let result = ErrnoCheck::evaluate(&case, Some(obs));
+        assert_eq!(result.verdict, ErrorVerdict::Mismatch);
+        assert_eq!(
+            result.first_failure(true, true),
+            Some(FailureField::DirectError)
+        );
+        assert_eq!(
+            result.first_failure(false, true),
+            Some(FailureField::Output)
+        );
+        obs.return_value = Some(9);
+        obs.errno_after = None;
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Matched);
+    }
+
     fn make_result(symbol: &str, passed: bool) -> VerificationResult {
         VerificationResult {
+            inputs: serde_json::Value::Null,
             trace_id: format!("test::{}::strict::case1", symbol),
             campaign: "test".into(),
             family: "string/ops".into(),
@@ -275,7 +715,10 @@ mod tests {
             passed,
             expected: "ok".into(),
             actual: if passed { "ok".into() } else { "fail".into() },
+            errno_check: None,
+            first_failing_field: None,
             host_output: Some("ok".into()),
+            host_observation: None,
             host_parity: Some(passed),
             diff: if passed {
                 None
@@ -291,7 +734,7 @@ mod tests {
         assert_eq!(s.total, 0);
         assert_eq!(s.passed, 0);
         assert_eq!(s.failed, 0);
-        assert!(s.all_passed());
+        assert!(!s.all_passed());
     }
 
     #[test]
@@ -442,7 +885,7 @@ mod tests {
     fn report_actual_output_scrubs_pattern_matches() {
         let kind = expected_output_match("^0x[0-9a-f]+$", "0x1234abcd");
         assert_eq!(
-            report_actual_output("^0x[0-9a-f]+$", "0x1234abcd", kind),
+            report_actual_output("sprintf", "^0x[0-9a-f]+$", "0x1234abcd", kind),
             "PATTERN_MATCH:^0x[0-9a-f]+$"
         );
     }
@@ -464,6 +907,25 @@ mod tests {
         assert_eq!(deserialized.passed, 1);
         assert_eq!(deserialized.failed, 1);
         assert_eq!(deserialized.results.len(), 2);
+    }
+
+    #[test]
+    fn non_observations_cannot_certify_or_fail_host_parity() {
+        let mut row = make_result("strlen", true);
+        for marker in ["SKIP", "UB", "UNSUPPORTED_HOST_ORACLE"] {
+            row.host_output = Some(marker.into());
+            for bit in [true, false] {
+                row.host_parity = Some(bit);
+                assert_eq!(row.observed_host_parity(), None);
+                let summary = VerificationSummary::from_results(vec![row.clone()]);
+                assert_eq!(
+                    summary.families_without_host_parity_oracle(),
+                    vec![row.family.clone()]
+                );
+            }
+        }
+        row.host_output = Some("defined".into());
+        assert_eq!(row.observed_host_parity(), Some(false));
     }
 
     #[test]

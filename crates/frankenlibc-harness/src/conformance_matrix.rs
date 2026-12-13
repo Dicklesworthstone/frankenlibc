@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::verify::{ExpectedOutputMatch, expected_output_match};
 use crate::{FixtureCase, FixtureSet};
-use frankenlibc_fixture_exec::{DifferentialExecution, execute_fixture_case};
+use frankenlibc_fixture_exec::{ObservedExecution, execute_observed_fixture_case};
 
 /// Runtime mode selection for matrix generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,12 +42,100 @@ impl MatrixMode {
         }
     }
 
-    fn active_modes(self) -> &'static [&'static str] {
+    pub(crate) fn active_modes(self) -> &'static [&'static str] {
         match self {
             Self::Strict => &["strict"],
             Self::Hardened => &["hardened"],
             Self::Both => &["strict", "hardened"],
         }
+    }
+}
+
+/// Counts for the entire input, before symbol or edge reporting filters.
+/// Each "both" case represents two executions. Only a mode filter may skip one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixtureCounts {
+    pub input_sets: usize,
+    pub parsed_sets: usize,
+    pub rejected_sets: usize,
+    pub input_cases: usize,
+    pub selected: usize,
+    pub skipped: usize,
+    pub executed: usize,
+    pub failed: usize,
+    pub diagnostic_only: bool,
+}
+
+impl FixtureCounts {
+    /// Count expected work from the input, separately from the result rows.
+    /// The directory reader rejects the entire run on even one unparsed set.
+    pub fn from_inputs<'a>(
+        sets: impl IntoIterator<Item = &'a FixtureSet>,
+        mode: MatrixMode,
+        executed: usize,
+        failed: usize,
+        diagnostic_only: bool,
+    ) -> Result<Self, String> {
+        let mut input_sets = 0;
+        let mut input_cases = 0;
+        let mut selected = 0;
+        let mut skipped = 0;
+        for set in sets {
+            input_sets += 1;
+            input_cases += set.cases.len();
+            for case in &set.cases {
+                // Expand from the declared mode, independently of the executor's
+                // filter. Directory inputs have already passed mode validation.
+                let declared = MatrixMode::from_str_loose(&case.mode).ok_or_else(|| {
+                    format!("invalid fixture mode {:?} in {}", case.mode, case.name)
+                })?;
+                for active in declared.active_modes() {
+                    if mode.active_modes().contains(active) {
+                        selected += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            input_sets,
+            parsed_sets: input_sets,
+            rejected_sets: 0,
+            input_cases,
+            selected,
+            skipped,
+            executed,
+            failed,
+            diagnostic_only,
+        })
+    }
+
+    /// Diagnostic flags may tolerate mismatches, never missing executions.
+    pub fn check_execution(&self) -> Result<(), String> {
+        if self.selected == 0 || self.executed != self.selected {
+            return Err(format!(
+                "incomplete fixture execution ({} selected, {} executed, {} skipped)",
+                self.selected, self.executed, self.skipped
+            ));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn to_markdown(&self) -> String {
+        format!(
+            "- Fixture sets: {} input, {} parsed, {} rejected\n- Fixture cases: {} before mode expansion\n- Executions: {} selected, {} skipped, {} executed, {} failed\n- Diagnostic only: {}\n",
+            self.input_sets,
+            self.parsed_sets,
+            self.rejected_sets,
+            self.input_cases,
+            self.selected,
+            self.skipped,
+            self.executed,
+            self.failed,
+            self.diagnostic_only
+        )
     }
 }
 
@@ -63,7 +151,13 @@ pub struct ConformanceCaseRow {
     pub input_hex: String,
     pub expected_output: String,
     pub actual_output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errno_check: Option<crate::verify::ErrnoCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_failing_field: Option<crate::verify::FailureField>,
     pub host_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
     pub host_parity: Option<bool>,
     pub note: Option<String>,
     pub status: String,
@@ -105,6 +199,8 @@ pub struct ConformanceMatrixReport {
     pub campaign: String,
     pub mode: String,
     pub total_fixture_sets: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_counts: Option<FixtureCounts>,
     pub summary: ConformanceMatrixSummary,
     pub symbol_matrix: Vec<SymbolMatrixRow>,
     pub cases: Vec<ConformanceCaseRow>,
@@ -113,17 +209,52 @@ pub struct ConformanceMatrixReport {
 /// Execution outcome used by matrix builders.
 #[derive(Debug, Clone)]
 pub enum CaseExecution {
-    Completed(DifferentialExecution),
+    Completed(ObservedExecution),
     Error(String),
     Timeout(String),
     Crash(String),
 }
 
+impl CaseExecution {
+    /// Validate external or custom executor evidence before assigning a verdict.
+    #[must_use]
+    pub fn checked(self, case: &crate::FixtureCase, mode: &str) -> Self {
+        if let Self::Completed(observed) = &self
+            && let Err(error) =
+                observed.validate_host_observation(&case.function, &case.inputs, mode)
+        {
+            return Self::Error(error);
+        }
+        self
+    }
+}
+
 impl ConformanceMatrixReport {
-    /// Returns true when no failures/errors are present.
+    /// Recompute from the supplied inputs and rows, including for historical
+    /// matrices with no counters or a stale summary. This does not prove identity.
+    pub fn counts_for<'a>(
+        &self,
+        sets: impl IntoIterator<Item = &'a FixtureSet>,
+    ) -> Option<FixtureCounts> {
+        FixtureCounts::from_inputs(
+            sets,
+            MatrixMode::from_str_loose(&self.mode)?,
+            self.cases.len(),
+            self.cases.iter().filter(|row| !row.passed).count(),
+            self.fixture_counts
+                .is_none_or(|counts| counts.diagnostic_only),
+        )
+        .ok()
+    }
+
+    /// Requires a nonempty run with no failures or errors.
     #[must_use]
     pub const fn all_passed(&self) -> bool {
-        self.summary.failed == 0 && self.summary.errors == 0
+        !self.cases.is_empty()
+            && self.summary.total_cases > 0
+            && self.summary.passed == self.summary.total_cases
+            && self.summary.failed == 0
+            && self.summary.errors == 0
     }
 }
 
@@ -138,7 +269,11 @@ pub fn build_conformance_matrix(
         fixture_sets,
         mode,
         campaign,
-        |function, inputs, active_mode| match execute_fixture_case(function, inputs, active_mode) {
+        |function, inputs, active_mode| match execute_observed_fixture_case(
+            function,
+            inputs,
+            active_mode,
+        ) {
             Ok(run) => CaseExecution::Completed(run),
             Err(err) => CaseExecution::Error(err),
         },
@@ -235,6 +370,7 @@ where
         campaign: campaign.to_string(),
         mode: mode.as_str().to_string(),
         total_fixture_sets: fixture_sets.len(),
+        fixture_counts: None,
         summary: ConformanceMatrixSummary {
             total_cases,
             passed,
@@ -247,6 +383,26 @@ where
     }
 }
 
+impl FixtureCase {
+    /// Use the original fixture name in the trace, before adding a mode label.
+    #[must_use]
+    pub fn trace_id(&self, campaign: &str, family: &str, mode: &str) -> String {
+        format!(
+            "{campaign}::{family}::{}::{mode}::{}",
+            self.function, self.name
+        )
+    }
+
+    #[must_use]
+    pub fn display_name(&self, mode: &str) -> String {
+        if self.mode.trim().eq_ignore_ascii_case("both") {
+            format!("{} [{mode}]", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
 fn run_case_from_execution(
     fixture_set: &FixtureSet,
     case: &FixtureCase,
@@ -255,40 +411,34 @@ fn run_case_from_execution(
     execution: CaseExecution,
     duration_ms: u64,
 ) -> ConformanceCaseRow {
-    let case_name = if case.mode.trim().eq_ignore_ascii_case("both") {
-        format!("{} [{}]", case.name, active_mode)
-    } else {
-        case.name.clone()
-    };
-
-    let trace_id = format!(
-        "{campaign}::{family}::{symbol}::{mode}::{case_name}",
-        campaign = campaign,
-        family = fixture_set.family,
-        symbol = case.function,
-        mode = active_mode,
-        case_name = case.name
-    );
+    let case_name = case.display_name(active_mode);
+    let trace_id = case.trace_id(campaign, &fixture_set.family, active_mode);
 
     let input_hex = serde_json::to_vec(&case.inputs)
         .map(|buf| hex_encode(&buf))
         .unwrap_or_else(|_| String::new());
 
-    match execution {
-        CaseExecution::Completed(run) => {
+    match execution.checked(case, active_mode) {
+        CaseExecution::Completed(observed) => {
+            let check = crate::verify::ErrnoCheck::evaluate(case, observed.observation);
+            let run = observed.run;
             let match_kind = expected_output_match(&case.expected_output, &run.impl_output);
             let output_matches = match_kind.is_some();
-            let host_oracle_defined = !host_oracle_is_undefined(&run.host_output);
-            let host_matches = run.host_parity || !host_oracle_defined;
-            let passed = output_matches && host_matches;
+            let host_parity = run.observed_host_parity();
+            let host_matches = host_parity != Some(false);
+            let first_failing_field = check.first_failure(output_matches, host_matches);
+            let passed = first_failing_field.is_none();
             let diff_offset = if !output_matches {
                 first_diff_offset(&case.expected_output, &run.impl_output)
-            } else if !host_matches && host_oracle_defined {
+            } else if !host_matches {
                 first_diff_offset(&run.host_output, &run.impl_output)
             } else {
                 None
             };
             let mut note = append_match_notes(run.note, match_kind);
+            if let Some(message) = check.failure() {
+                append_note(&mut note, &message);
+            }
             if !host_matches {
                 append_note(&mut note, "host_parity=false");
             }
@@ -302,8 +452,11 @@ fn run_case_from_execution(
                 input_hex,
                 expected_output: case.expected_output.clone(),
                 actual_output: run.impl_output.clone(),
+                errno_check: Some(check),
+                first_failing_field,
                 host_output: Some(run.host_output),
-                host_parity: Some(run.host_parity),
+                host_observation: observed.host_observation,
+                host_parity,
                 note,
                 status: if passed {
                     "pass".to_string()
@@ -382,7 +535,10 @@ fn build_error_row(
         input_hex,
         expected_output: case.expected_output.clone(),
         actual_output,
+        errno_check: None,
+        first_failing_field: Some(crate::verify::FailureField::Execution),
         host_output: None,
+        host_observation: None,
         host_parity: None,
         note,
         status: status.to_string(),
@@ -411,11 +567,6 @@ fn mode_matches(active_mode: &str, case_mode: &str) -> bool {
     case == active || case == "both"
 }
 
-fn host_oracle_is_undefined(host_output: &str) -> bool {
-    let value = host_output.trim();
-    value.eq_ignore_ascii_case("UB") || value.eq_ignore_ascii_case("UNSUPPORTED_HOST_ORACLE")
-}
-
 fn row_counts_as_error(row: &ConformanceCaseRow) -> bool {
     matches!(row.status.as_str(), "error" | "timeout" | "crash")
 }
@@ -436,7 +587,7 @@ fn deterministic_generated_at_utc(fixture_sets: &[FixtureSet]) -> String {
     )
 }
 
-fn hex_encode(buf: &[u8]) -> String {
+pub(crate) fn hex_encode(buf: &[u8]) -> String {
     let mut out = String::with_capacity(buf.len() * 2);
     for byte in buf {
         use std::fmt::Write as _;
@@ -486,6 +637,15 @@ fn append_note(note: &mut Option<String>, suffix: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use frankenlibc_fixture_exec::DifferentialExecution;
+
+    fn unobserved(run: DifferentialExecution) -> CaseExecution {
+        CaseExecution::Completed(ObservedExecution {
+            run,
+            observation: None,
+            host_observation: None,
+        })
+    }
     use crate::fixtures::FixtureSet;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -510,13 +670,23 @@ mod tests {
             }"#,
         )?;
 
-        let report = build_conformance_matrix(&[fixture], MatrixMode::Strict, "unit");
+        let fixtures = [fixture];
+        let mut report = build_conformance_matrix(&fixtures, MatrixMode::Strict, "unit");
         assert_eq!(report.schema_version, "v1");
         assert_eq!(report.mode, "strict");
         assert_eq!(report.summary.total_cases, 1);
         assert_eq!(report.cases.len(), 1);
         assert_eq!(report.cases[0].symbol, "strlen");
         assert!(report.cases[0].duration_ms.is_some());
+        let counts = report.counts_for(&fixtures).ok_or("missing counts")?;
+        counts.check_execution()?;
+        report.cases.clear();
+        assert!(!report.all_passed());
+        let missing = report.counts_for(&fixtures).ok_or("missing counts")?;
+        assert_eq!((missing.selected, missing.executed), (1, 0));
+        assert!(missing.check_execution().is_err());
+        let empty = build_conformance_matrix(&fixtures, MatrixMode::Hardened, "empty");
+        assert!(!empty.all_passed());
         Ok(())
     }
 
@@ -539,7 +709,7 @@ mod tests {
             "unit",
             |_, _, active_mode| {
                 assert_eq!(active_mode, "strict");
-                CaseExecution::Completed(DifferentialExecution {
+                unobserved(DifferentialExecution {
                     host_output: "1".to_string(),
                     impl_output: "1".to_string(),
                     host_parity: true,
@@ -575,7 +745,7 @@ mod tests {
             MatrixMode::Both,
             "unit",
             |_, _, _| {
-                CaseExecution::Completed(DifferentialExecution {
+                unobserved(DifferentialExecution {
                     host_output: "1".to_string(),
                     impl_output: "1".to_string(),
                     host_parity: true,
@@ -726,7 +896,7 @@ mod tests {
             MatrixMode::Strict,
             "unit",
             |_, _, _| {
-                CaseExecution::Completed(DifferentialExecution {
+                unobserved(DifferentialExecution {
                     host_output: "2".to_string(),
                     impl_output: "1".to_string(),
                     host_parity: false,
@@ -755,7 +925,7 @@ mod tests {
 
     #[test]
     fn matrix_does_not_require_parity_for_undefined_host_oracle() -> TestResult {
-        for host_output in ["UB", "ub", " UB\n"] {
+        for host_output in ["UB", "ub", " UB\n", "SKIP", "UNSUPPORTED_HOST_ORACLE"] {
             let fixture = FixtureSet::from_json(
                 r#"{
                     "version":"v1",
@@ -772,10 +942,10 @@ mod tests {
                 MatrixMode::Hardened,
                 "unit",
                 |_, _, _| {
-                    CaseExecution::Completed(DifferentialExecution {
+                    unobserved(DifferentialExecution {
                         host_output: host_output.to_string(),
                         impl_output: "1".to_string(),
-                        host_parity: false,
+                        host_parity: host_output == "SKIP",
                         note: None,
                     })
                 },
@@ -788,7 +958,7 @@ mod tests {
             assert_eq!(row.status, "pass");
             assert!(row.passed);
             assert_eq!(row.host_output.as_deref(), Some(host_output));
-            assert_eq!(row.host_parity, Some(false));
+            assert_eq!(row.host_parity, None);
         }
         Ok(())
     }

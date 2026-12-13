@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # check_replacement_guard.sh — CI gate for bd-130
 #
-# Enforces the replacement profile guard: no glibc call-through permitted
-# outside the interpose allowlist. In replacement mode (L2/L3), ALL modules
-# must be free of host glibc function calls.
+# Check the direct-call allowlist and independently trace reachable host
+# dependencies through helpers under each applicable release configuration.
+# The direct-call fixture counts have a narrower scope than the profile graph.
 #
 # Modes:
 #   interpose  — allowlisted modules may call through (default)
@@ -28,6 +28,11 @@ REPORT_PATH="${FRANKENLIBC_REPLACEMENT_GUARD_REPORT:-${OUT_DIR}/replacement_guar
 FIXTURE_PACK="${ROOT}/tests/conformance/replacement_zero_unapproved_fixtures.v1.json"
 
 failures=0
+
+case "$MODE" in
+    interpose|replacement) ;;
+    *) echo "Invalid replacement guard mode: $MODE" >&2; exit 2 ;;
+esac
 
 echo "=== Replacement Profile Guard (bd-130) ==="
 echo "mode=${MODE}"
@@ -66,12 +71,13 @@ echo ""
 # ---------------------------------------------------------------------------
 echo "--- Check 2: Call-through scan (mode=${MODE}) ---"
 
-scan_result=$(python3 -c "
-import json, re, os
+scan_result=$(python3 -B -c "
+import json, re, os, sys
+from pathlib import Path
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
-abi_src = '${ABI_SRC}'
+abi_src = sys.argv[1]
 profile_path = '${PROFILE_DEF}'
 support_path = '${SUPPORT_MATRIX}'
 mode = '${MODE}'
@@ -212,7 +218,9 @@ for fname in sorted(os.listdir(abi_src)):
                 'source': 'host_pthread',
                 'context': stripped[:120],
             })
-        if mode == 'replacement' and not in_non_standalone_cfg and 'fn resolve_host_symbol_' not in stripped:
+        # An unconditional lookup can run in either mode. The profile graph
+        # below also sees the conditional lookups and calls through helpers.
+        if not in_non_standalone_cfg and 'fn resolve_host_symbol_' not in stripped:
             for m in host_resolve_raw_re.finditer(line):
                 arg_text = m.group(1)
                 sym_match = re.search(r'\"([A-Za-z0-9_]+)\"', arg_text)
@@ -358,11 +366,70 @@ with open(log_path, 'w', encoding='utf-8') as f:
         f.write(json.dumps(event, separators=(',', ':')))
         f.write('\n')
 
+# Keep the direct scan above, including the independent source-fixture checks.
+# Recompute the graph instead of trusting a count in a checked-in file. A
+# source fixture lacks a crate root and cannot certify a release profile.
+root_path = Path(root)
+src = Path(abi_src).resolve()
+profile_results = {}
+profile_errors = []
+if src != root_path / 'crates/frankenlibc-abi/src':
+    print('PROFILE Source fixture only. No release profiles checked.')
+    if not any(src.glob('*_abi.rs')):
+        profile_errors.append('source fixture has no ABI modules')
+else:
+    sys.path.insert(0, str(root_path / 'scripts'))
+    import generate_host_delegation_census as census
+
+    reference = json.loads(
+        (root_path / 'tests/conformance/host_delegation_census.v1.json').read_text()
+    )['profile_census']
+    targets = [census.PROFILE_INTERPOSE] if mode == 'interpose' else [
+        census.PROFILE_STANDALONE_REPLACE, census.PROFILE_STANDALONE_REPLACE_AARCH64,
+    ]
+    configs = {cfg.name: cfg for cfg in census.CFG_PROFILES}
+    sources = sorted(src.rglob('*.rs'))
+    for name in targets:
+        graph = census.build_profile_census(root_path, src, sources, configs[name])
+        sites = graph['terminal_host_callsites']
+        summary = graph['summary']
+        if graph != reference.get(name):
+            profile_errors.append(f'{name}: host dependency census differs from live source')
+        for blocker in graph['admission_blockers']:
+            if mode == 'interpose' and blocker['code'] == 'reachable_host_dependencies':
+                continue
+            profile_errors.append(f'{name}: {blocker}')
+        # A lookup is evidence of a host dependency even when the invoked
+        # symbol differs from the exported symbol. Do not treat these as
+        # direct libc:: calls or silently add their modules to the allowlist.
+        outside = [
+            site['evidence'] for site in sites
+            if Path(site['path']).stem.endswith('_abi')
+            and Path(site['path']).stem not in allowlist
+        ]
+        raw = sum(s['delegation_kind'].startswith('resolve_host_symbol_raw_') for s in sites)
+        profile_results[name] = {
+            'summary': summary,
+            'raw_resolver_sites': raw,
+            'terminal_host_callsites': sites,
+            'abi_sites_outside_direct_allowlist': outside,
+        }
+        exports = summary['exported_symbol_with_host_dependency_count']
+        print(f'PROFILE {name}: host-dependent exports={exports}, terminal host sites={len(sites)}, raw resolver sites={raw}')
+        for evidence in outside:
+            print(f'PROFILE Review host dependency outside direct-call allowlist: {evidence}')
+for reason in profile_errors:
+    print(f'PROFILE FAIL: {reason}')
+print(f'PROFILE_ERRORS={len(profile_errors)}')
+
 report = {
     'schema_version': 'v1',
     'bead': 'bd-h5x.3',
-    'ok': len(violations) == 0,
+    'ok': not (violations or mutex_violations or profile_errors),
     'mode': mode,
+    'scope': 'release_profiles' if profile_results else 'source_fixture',
+    'profile_dependencies': profile_results,
+    'profile_errors': profile_errors,
     'total_call_throughs': total_ct,
     'modules_with_call_throughs': len(module_counts),
     'violations': len(violations),
@@ -413,19 +480,21 @@ for mod, count in sorted(module_counts.items()):
     allowed = 'ALLOWED' if (mode == 'interpose' and mod in allowlist) else 'FORBIDDEN'
     print(f'  MODULE: {mod} calls={count} [{allowed}]')
 
+def source_prefix(call):
+    return {'libc': 'libc::', 'host_pthread': 'host_pthread::',
+            'host_resolve_raw': 'host_resolve::'}[call['source']]
+
 if violations:
     print('')
     print('VIOLATION DETAILS:')
     for v in violations:
-        source_prefix = 'libc::' if v['source'] == 'libc' else 'host_pthread::'
-        print(f\"  {v['module']}.rs:{v['line']} {source_prefix}{v['function']}() -- {v['context']}\")
+        print(f\"  {v['module']}.rs:{v['line']} {source_prefix(v)}{v['function']}() -- {v['context']}\")
 if mutex_violations:
     print('')
     print('MUTEX VIOLATION DETAILS:')
     for v in mutex_violations:
-        source_prefix = 'libc::' if v['source'] == 'libc' else 'host_pthread::'
-        print(f\"  {v['module']}.rs:{v['line']} {source_prefix}{v['function']}() -- {v['context']}\")
-")
+        print(f\"  {v['module']}.rs:{v['line']} {source_prefix(v)}{v['function']}() -- {v['context']}\")
+" "${ABI_SRC}")
 
 total_ct=$(echo "${scan_result}" | grep '^TOTAL_CALL_THROUGHS=' | cut -d= -f2)
 violation_count=$(echo "${scan_result}" | grep '^VIOLATIONS=' | cut -d= -f2)
@@ -435,7 +504,12 @@ log_path_rel=$(echo "${scan_result}" | grep '^LOG_PATH=' | cut -d= -f2)
 report_path_rel=$(echo "${scan_result}" | grep '^REPORT_PATH=' | cut -d= -f2)
 non_threading_top=$(echo "${scan_result}" | grep '^NON_THREADING_TOP=' | cut -d= -f2)
 
-echo "Total call-throughs found: ${total_ct} across ${modules_ct} modules"
+echo "Direct scan: ${total_ct} call-throughs across ${modules_ct} modules"
+echo "${scan_result}" | grep '^PROFILE '
+profile_error_count=$(echo "${scan_result}" | grep '^PROFILE_ERRORS=' | cut -d= -f2)
+if [[ "${profile_error_count}" -gt 0 ]]; then
+    failures=$((failures + 1))
+fi
 module_lines=$(echo "${scan_result}" | grep '  MODULE:' || true)
 if [[ -n "${module_lines}" ]]; then
     echo "${module_lines}"
@@ -697,7 +771,8 @@ echo ""
 # ---------------------------------------------------------------------------
 echo "=== Summary ==="
 echo "Mode: ${MODE}"
-echo "Total call-throughs: ${total_ct}"
+echo "Direct scan call-throughs: ${total_ct}"
+echo "Profile errors: ${profile_error_count}"
 echo "Violations: ${violation_count}"
 echo "Failures: ${failures}"
 echo "Structured logs: ${log_path_rel}"

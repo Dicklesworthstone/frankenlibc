@@ -2,9 +2,34 @@
  * Exit 0 = PASS, nonzero = FAIL with diagnostics.
  */
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 
 static int test_classification(void) {
+#ifdef __GLIBC__
+    /* A volatile pointer forces a symbol call alongside the header macro.
+     * The macro returns the actual bit, including values larger than 255. */
+    int (*volatile symbols[])(int) = {
+        isalpha, isdigit, isalnum, isspace, isupper, islower,
+        isprint, ispunct, isxdigit, isblank, iscntrl, isgraph
+    };
+    for (int c = EOF; c <= 255; ++c) {
+        const int from_header[] = {
+            isalpha(c), isdigit(c), isalnum(c), isspace(c), isupper(c), islower(c),
+            isprint(c), ispunct(c), isxdigit(c), isblank(c), iscntrl(c), isgraph(c)
+        };
+        for (size_t i = 0; i < sizeof symbols / sizeof symbols[0]; ++i) {
+            errno = 123;
+            int raw = symbols[i](c);
+            int saved = errno;
+            if (raw != from_header[i] || saved != 123) {
+                fprintf(stderr, "FAIL: classifier %zu(%d) returned %d, header %d, errno %d\n",
+                        i, c, raw, from_header[i], saved);
+                return 1;
+            }
+        }
+    }
+#endif
     if (!isalpha('A')) {
         fprintf(stderr, "FAIL: isalpha('A')\n");
         return 1;
@@ -33,6 +58,12 @@ static int test_classification(void) {
 }
 
 static int test_case_map(void) {
+    int (*volatile lower)(int) = tolower;
+    int (*volatile upper)(int) = toupper;
+    if (lower(EOF) != EOF || upper(EOF) != EOF) {
+        fprintf(stderr, "FAIL: case conversion changed EOF\n");
+        return 1;
+    }
     if (tolower('Q') != 'q') {
         fprintf(stderr, "FAIL: tolower('Q')\n");
         return 1;

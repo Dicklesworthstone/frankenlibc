@@ -505,7 +505,7 @@ pub fn run_shadow_manifest_with_executor<E: ShadowCommandExecutor>(
     let report = ShadowRunReport {
         schema_version: SHADOW_RUN_SCHEMA_VERSION.to_string(),
         bead: config.bead_id.clone(),
-        generated_at_utc: now_utc(),
+        generated_at_utc: crate::structured_log::now_utc(),
         manifest_id: manifest.manifest_id.clone(),
         reference: config.reference_label.clone(),
         summary: ShadowRunSummary {
@@ -1724,24 +1724,6 @@ fn format_timeout(duration: Duration) -> String {
     } else {
         format!("{:.3}s", millis as f64 / 1000.0)
     }
-}
-
-fn now_utc() -> String {
-    let duration = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = duration.as_secs();
-    let millis = duration.subsec_millis();
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        1970 + secs / 31_557_600,
-        (secs % 31_557_600) / 2_629_800 + 1,
-        (secs % 2_629_800) / 86_400 + 1,
-        (secs % 86_400) / 3_600,
-        (secs % 3_600) / 60,
-        secs % 60,
-        millis,
-    )
 }
 
 fn strip_known_extension(path: &Path) -> PathBuf {

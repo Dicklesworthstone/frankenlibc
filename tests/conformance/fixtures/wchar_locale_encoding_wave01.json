@@ -271,11 +271,11 @@
     {
       "name": "__isoc23_wcstol_l_null_locale_strict",
       "function": "__isoc23_wcstol_l",
-      "spec_section": "C23 wcstol_l keeps C-locale numeric parsing stable with null locale handle",
+      "spec_section": "C23 wcstol_l C locale conversion after candidate null-handle rejection",
       "inputs": {
         "symbol": "__isoc23_wcstol_l",
-        "scenario": "wide_long_locale_null_handle_ignored",
-        "oracle_source": "FrankenLibC isoc_abi::__isoc23_wcstol_l null-locale classified replay",
+        "scenario": "wide_long_null_then_c_locale",
+        "oracle_source": "Candidate null handle returns 0, unchanged cursor, EINVAL. glibc C locale parses +77z",
         "expected": "WCSTOL_L_VALUE_77_CONSUMED_3",
         "ambient_state_policy": "forbid_raw_locale_pointer_wide_buffer_file_path_fd_stdout_stderr_pid_or_wall_clock_capture"
       },
@@ -286,11 +286,11 @@
     {
       "name": "__isoc23_wcstol_l_null_locale_hardened",
       "function": "__isoc23_wcstol_l",
-      "spec_section": "C23 wcstol_l keeps C-locale numeric parsing stable with null locale handle",
+      "spec_section": "C23 wcstol_l C locale conversion after candidate null-handle rejection",
       "inputs": {
         "symbol": "__isoc23_wcstol_l",
-        "scenario": "wide_long_locale_null_handle_ignored",
-        "oracle_source": "FrankenLibC isoc_abi::__isoc23_wcstol_l null-locale classified replay",
+        "scenario": "wide_long_null_then_c_locale",
+        "oracle_source": "Candidate null handle returns 0, unchanged cursor, EINVAL. glibc C locale parses +77z",
         "expected": "WCSTOL_L_VALUE_77_CONSUMED_3",
         "ambient_state_policy": "forbid_raw_locale_pointer_wide_buffer_file_path_fd_stdout_stderr_pid_or_wall_clock_capture"
       },
@@ -331,11 +331,11 @@
     {
       "name": "__isoc23_wcstoll_l_null_locale_strict",
       "function": "__isoc23_wcstoll_l",
-      "spec_section": "C23 wcstoll_l keeps signed wide parsing stable with null locale handle",
+      "spec_section": "C23 wcstoll_l C locale conversion after candidate null-handle rejection",
       "inputs": {
         "symbol": "__isoc23_wcstoll_l",
-        "scenario": "wide_longlong_locale_null_handle_ignored",
-        "oracle_source": "FrankenLibC isoc_abi::__isoc23_wcstoll_l null-locale classified replay",
+        "scenario": "wide_longlong_null_then_c_locale",
+        "oracle_source": "Candidate null handle returns 0, unchanged cursor, EINVAL. glibc C locale parses -64z",
         "expected": "WCSTOLL_L_VALUE_-64_CONSUMED_3",
         "ambient_state_policy": "forbid_raw_locale_pointer_wide_buffer_file_path_fd_stdout_stderr_pid_or_wall_clock_capture"
       },
@@ -346,11 +346,11 @@
     {
       "name": "__isoc23_wcstoll_l_null_locale_hardened",
       "function": "__isoc23_wcstoll_l",
-      "spec_section": "C23 wcstoll_l keeps signed wide parsing stable with null locale handle",
+      "spec_section": "C23 wcstoll_l C locale conversion after candidate null-handle rejection",
       "inputs": {
         "symbol": "__isoc23_wcstoll_l",
-        "scenario": "wide_longlong_locale_null_handle_ignored",
-        "oracle_source": "FrankenLibC isoc_abi::__isoc23_wcstoll_l null-locale classified replay",
+        "scenario": "wide_longlong_null_then_c_locale",
+        "oracle_source": "Candidate null handle returns 0, unchanged cursor, EINVAL. glibc C locale parses -64z",
         "expected": "WCSTOLL_L_VALUE_-64_CONSUMED_3",
         "ambient_state_policy": "forbid_raw_locale_pointer_wide_buffer_file_path_fd_stdout_stderr_pid_or_wall_clock_capture"
       },

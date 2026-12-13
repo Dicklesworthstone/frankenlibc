@@ -33,6 +33,8 @@ pub struct TraceabilityEntry {
 /// Traceability matrix builder.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TraceabilityMatrix {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixture_counts: Option<crate::conformance_matrix::FixtureCounts>,
     entries: Vec<TraceabilityEntry>,
 }
 
@@ -52,7 +54,10 @@ impl TraceabilityMatrix {
     /// Build a traceability matrix from the machine-readable obligation report.
     #[must_use]
     pub fn from_posix_obligation_report(report: &PosixObligationMatrixReport) -> Self {
-        let mut matrix = Self::default();
+        let mut matrix = Self {
+            fixture_counts: report.fixture_counts,
+            entries: Vec::new(),
+        };
         for row in &report.obligations {
             if row.test_refs.is_empty() {
                 continue;
@@ -106,6 +111,10 @@ impl TraceabilityMatrix {
     #[must_use]
     pub fn to_markdown(&self) -> String {
         let mut out = String::from("# Traceability Matrix\n\n");
+        if let Some(counts) = self.fixture_counts {
+            out.push_str(&counts.to_markdown());
+            out.push('\n');
+        }
         out.push_str("| Test | Symbol | Spec | Coverage | Category |\n");
         out.push_str("|------|--------|------|----------|----------|\n");
         for e in &self.entries {

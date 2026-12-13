@@ -1,0 +1,149 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.50",
+  "contract": {
+    "behavior": "Run the actual healing gate against a compiled C probe and release ABI and verify all strict and hardened actions.",
+    "acceptance_sha256": "60636a65391f5f48be06870fb19f329575e477bb1d77b2bcadea7f5d7a182b82",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "Cargo.toml",
+      "Cargo.lock",
+      "rust-toolchain.toml",
+      ".cargo/config.toml",
+      "crates/frankenlibc-harness/Cargo.toml",
+      "crates/frankenlibc-harness/src/bin/harness.rs",
+      "crates/frankenlibc-harness/src/healing_oracle.rs",
+      "scripts/check_healing_oracle.sh",
+      "tests/integration/fixture_malloc.c",
+      "tests/conformance/healing_oracle_report.v1.json"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/healing_oracle_test.rs"
+    ],
+    "source": {
+      "commit": "21ad0ecf920ffb72bac8f340407265947eb4b134",
+      "files": {
+        "Cargo.toml": "ca068fdfa8a572d5e5e090ac7f126eca0846f3cfd937fe61b64020e4f38fef4a",
+        "Cargo.lock": "7947ccb5ad11051788711c52e5c09ea2974fceba37a56e666639992ecd59147c",
+        "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf",
+        ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+        "crates/frankenlibc-harness/Cargo.toml": "ddde7323e84ec1ed4eedb07fcb52f51adc50975feb45be24ccbc9e76f536cf78",
+        "crates/frankenlibc-harness/src/bin/harness.rs": "a5e71400666c0174e5cc9eafe76ac16b33257b1991d16a5243a41a07c3f4c45a",
+        "crates/frankenlibc-harness/src/healing_oracle.rs": "c0f0a21599554fde3e76a9213d5144b4f935ecc925707d93d45cf56bde7e9802",
+        "scripts/check_healing_oracle.sh": "6ce267a9d296aa366b5bcf541066aab88e609ed518043453e4ae8de71d536eb6",
+        "tests/integration/fixture_malloc.c": "6a08f81f208d460da4dbbe879924fece957a01938ee96759a1fc14791c706e35",
+        "tests/conformance/healing_oracle_report.v1.json": "cf88bf4398ce1b040a1ec29956b85111e5f5697c2ca3a8036b9c5f448670bc29",
+        "crates/frankenlibc-harness/tests/healing_oracle_test.rs": "7de3a323fbc8e47042bd810577887f7b271d5a33821ae34330956dcb71e37aaa"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": [
+        "default"
+      ]
+    },
+    "not_before": "2026-12-13T03:47:41Z",
+    "gate": {
+      "command": [
+        "/data/tmp/frankenlibc-gentle-50/debug/build/frankenlibc-harness/7340858e94b31e97/out/healing_oracle_test-7340858e94b31e97"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "cargo",
+        "test",
+        "-Zchecksum-freshness",
+        "--locked",
+        "--config",
+        "build.fingerprint=\"content\"",
+        "--config",
+        "profile.test.package.frankenlibc-harness.strip=\"symbols\"",
+        "--target-dir",
+        "/data/tmp/frankenlibc-gentle-50",
+        "-p",
+        "frankenlibc-harness",
+        "--test",
+        "healing_oracle_test",
+        "--no-run",
+        "--no-fail-fast",
+        "--message-format=json"
+      ],
+      "artifacts": [
+        "/data/tmp/frankenlibc-gentle-50/debug/build/frankenlibc-harness/7340858e94b31e97/out/healing_oracle_test-7340858e94b31e97"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "gate_script_passes_and_emits_artifacts",
+        "strict_and_hardened_rows_cover_all_conditions"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "cargo",
+      "test",
+      "-Zchecksum-freshness",
+      "--locked",
+      "--config",
+      "build.fingerprint=\"content\"",
+      "--config",
+      "profile.test.package.frankenlibc-harness.strip=\"symbols\"",
+      "--target-dir",
+      "/data/tmp/frankenlibc-gentle-50",
+      "-p",
+      "frankenlibc-harness",
+      "--test",
+      "healing_oracle_test",
+      "--no-run",
+      "--no-fail-fast",
+      "--message-format=json"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-13T03:52:51.187979+00:00",
+    "finished_at": "2026-12-13T03:52:51.767873+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "da4b580eaef7b6579d09663ac05592b15f35c61bc73d6a3f8f52ad32714a07da",
+    "stderr_sha256": "5e4cc6a3068ac2f47b5290c29f75e0703bdf7996e0d133e2930e5aef0619b143",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "/data/tmp/frankenlibc-gentle-50/debug/build/frankenlibc-harness/7340858e94b31e97/out/healing_oracle_test-7340858e94b31e97"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-13T03:52:51.771073+00:00",
+    "finished_at": "2026-12-13T03:52:54.120820+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "3ac969fcc32d2c4844d1f7daa3bcb6a0d138c1ec37408f66862be10f7e5ac0b1",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 4
+  },
+  "artifacts": {
+    "/data/tmp/frankenlibc-gentle-50/debug/build/frankenlibc-harness/7340858e94b31e97/out/healing_oracle_test-7340858e94b31e97": "7567a32227d79b977e26e03c1ed9c611215b169cb14a185d9cd9bce429311fd6"
+  },
+  "artifact_files": {
+    "/data/tmp/frankenlibc-gentle-50/debug/build/frankenlibc-harness/7340858e94b31e97/out/healing_oracle_test-7340858e94b31e97": "artifact-0"
+  },
+  "source_files": {
+    "Cargo.toml": "ca068fdfa8a572d5e5e090ac7f126eca0846f3cfd937fe61b64020e4f38fef4a",
+    "Cargo.lock": "7947ccb5ad11051788711c52e5c09ea2974fceba37a56e666639992ecd59147c",
+    "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf",
+    ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+    "crates/frankenlibc-harness/Cargo.toml": "ddde7323e84ec1ed4eedb07fcb52f51adc50975feb45be24ccbc9e76f536cf78",
+    "crates/frankenlibc-harness/src/bin/harness.rs": "a5e71400666c0174e5cc9eafe76ac16b33257b1991d16a5243a41a07c3f4c45a",
+    "crates/frankenlibc-harness/src/healing_oracle.rs": "c0f0a21599554fde3e76a9213d5144b4f935ecc925707d93d45cf56bde7e9802",
+    "scripts/check_healing_oracle.sh": "6ce267a9d296aa366b5bcf541066aab88e609ed518043453e4ae8de71d536eb6",
+    "tests/integration/fixture_malloc.c": "6a08f81f208d460da4dbbe879924fece957a01938ee96759a1fc14791c706e35",
+    "tests/conformance/healing_oracle_report.v1.json": "cf88bf4398ce1b040a1ec29956b85111e5f5697c2ca3a8036b9c5f448670bc29",
+    "crates/frankenlibc-harness/tests/healing_oracle_test.rs": "7de3a323fbc8e47042bd810577887f7b271d5a33821ae34330956dcb71e37aaa"
+  },
+  "executable_sha256": "7567a32227d79b977e26e03c1ed9c611215b169cb14a185d9cd9bce429311fd6"
+}

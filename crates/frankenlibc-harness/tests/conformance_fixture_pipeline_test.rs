@@ -16,11 +16,25 @@ fn repo_root() -> Result<PathBuf, String> {
         .to_path_buf())
 }
 
-fn load_json(path: &Path) -> Result<Value, String> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    serde_json::from_str(&content)
-        .map_err(|err| format!("invalid JSON in {}: {err}", path.display()))
+// A filtered test must still check a fresh report. Sharing stdout avoids
+// racing readers against a test that truncates the tracked snapshot.
+fn pipeline_report() -> Result<&'static Value, String> {
+    static REPORT: std::sync::OnceLock<Result<Value, String>> = std::sync::OnceLock::new();
+    REPORT
+        .get_or_init(|| {
+            let root = repo_root()?;
+            let output = Command::new("python3")
+                .arg("scripts/generate_conformance_fixture_pipeline.py")
+                .current_dir(root)
+                .output()
+                .map_err(|err| format!("fixture pipeline generator: {err}"))?;
+            if !output.status.success() {
+                return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+            }
+            serde_json::from_slice(&output.stdout).map_err(|err| format!("pipeline report: {err}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn json_u64(value: &Value, name: &str) -> Result<u64, String> {
@@ -51,32 +65,25 @@ fn json_array<'a>(value: &'a Value, name: &str) -> Result<&'a Vec<Value>, String
 
 #[test]
 fn pipeline_report_generates_successfully() -> Result<(), String> {
-    let root = repo_root()?;
-    let report_path = root.join("tests/conformance/fixture_pipeline.v1.json");
-    let script_arg = root
-        .join("scripts/generate_conformance_fixture_pipeline.py")
-        .to_string_lossy()
-        .into_owned();
-    let report_arg = report_path.to_string_lossy().into_owned();
-    let output = Command::new("python3")
-        .args([script_arg.as_str(), "-o", report_arg.as_str()])
-        .current_dir(&root)
-        .output()
-        .map_err(|err| format!("failed to execute fixture pipeline generator: {err}"))?;
-    assert!(
-        output.status.success(),
-        "Fixture pipeline generator failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(report_path.exists());
+    let data = pipeline_report()?;
+    let dir = repo_root()?.join("tests/conformance/fixtures");
+    let inputs = frankenlibc_harness::FixtureSet::from_directory(&dir)?;
+    let rows = json_array(&data["fixture_files"], "fixture_files")?;
+    assert!(!inputs.is_empty());
+    assert_eq!(rows.len(), inputs.len());
+    for ((path, set), row) in inputs.iter().zip(rows) {
+        assert_eq!(
+            row["file"].as_str(),
+            path.file_name().and_then(|n| n.to_str())
+        );
+        assert_eq!(row["total_cases"], set.cases.len(), "{}", path.display());
+    }
     Ok(())
 }
 
 #[test]
 fn pipeline_report_schema_complete() -> Result<(), String> {
-    let root = repo_root()?;
-    let report_path = root.join("tests/conformance/fixture_pipeline.v1.json");
-    let data = load_json(&report_path)?;
+    let data = pipeline_report()?;
 
     assert_eq!(data["schema_version"].as_str(), Some("v1"));
     assert_eq!(data["bead"].as_str(), Some("bd-2hh.1"));
@@ -100,9 +107,7 @@ fn pipeline_report_schema_complete() -> Result<(), String> {
 
 #[test]
 fn pipeline_fixtures_have_valid_format() -> Result<(), String> {
-    let root = repo_root()?;
-    let report_path = root.join("tests/conformance/fixture_pipeline.v1.json");
-    let data = load_json(&report_path)?;
+    let data = pipeline_report()?;
 
     let format_issues = json_u64(
         &data["summary"]["fixture_format_issues"],
@@ -121,9 +126,7 @@ fn pipeline_fixtures_have_valid_format() -> Result<(), String> {
 
 #[test]
 fn pipeline_sufficient_coverage() -> Result<(), String> {
-    let root = repo_root()?;
-    let report_path = root.join("tests/conformance/fixture_pipeline.v1.json");
-    let data = load_json(&report_path)?;
+    let data = pipeline_report()?;
 
     let coverage = json_f64(&data["summary"]["coverage_pct"], "summary.coverage_pct")?;
     let min_coverage = json_f64(
@@ -139,9 +142,7 @@ fn pipeline_sufficient_coverage() -> Result<(), String> {
 
 #[test]
 fn pipeline_sufficient_cases() -> Result<(), String> {
-    let root = repo_root()?;
-    let report_path = root.join("tests/conformance/fixture_pipeline.v1.json");
-    let data = load_json(&report_path)?;
+    let data = pipeline_report()?;
 
     let total = json_u64(
         &data["summary"]["total_fixture_cases"],
@@ -153,9 +154,7 @@ fn pipeline_sufficient_cases() -> Result<(), String> {
 
 #[test]
 fn pipeline_multiple_modules_covered() -> Result<(), String> {
-    let root = repo_root()?;
-    let report_path = root.join("tests/conformance/fixture_pipeline.v1.json");
-    let data = load_json(&report_path)?;
+    let data = pipeline_report()?;
 
     let modules = json_array(&data["module_summary"], "module_summary")?;
     let mut covered = 0;

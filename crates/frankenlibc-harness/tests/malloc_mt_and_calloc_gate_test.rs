@@ -34,6 +34,211 @@ fn malloc_mt_and_calloc_hot_path_contracts_are_wired() {
 }
 
 #[test]
+fn malloc_stress_checks_relocated_prefix_before_defining_growth() {
+    let root = workspace_root();
+    let scratch = std::env::temp_dir().join(format!(
+        "fl_stress_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&scratch).unwrap();
+    let driver = scratch.join("stress.c");
+    let exe = scratch.join("stress");
+    // Exercise the real signature routine. Only its allocations are intercepted,
+    // so the concurrent and fragmentation cases also run unmodified.
+    fs::write(
+        &driver,
+        r#"#define main stress_main
+#include "fixture_malloc_stress.c"
+#undef main
+
+void *__real_calloc(size_t, size_t);
+void *__real_realloc(void *, size_t);
+static int treatment;
+static size_t old;
+static unsigned moved, same, single, plus_one, plus_max;
+
+void *__wrap_calloc(size_t n, size_t size) {
+    void *p = __real_calloc(n, size);
+    if (treatment && p) {
+        old = n * size;
+        if (treatment == 5) ((unsigned char *)p)[0] = 1;
+    }
+    return p;
+}
+
+void *__wrap_realloc(void *p, size_t n) {
+    if (!treatment) return __real_realloc(p, n);
+    if (treatment == 4) { errno = ENOMEM; return NULL; }
+    if (!p || !old || n < old) abort();
+    unsigned char *q = malloc(n);
+    if (!q) return NULL;
+    // Allocate before freeing to guarantee movement. Define every new byte
+    // even if the fixture regresses to hashing its uninitialized extension.
+    memcpy(q, p, old);
+    memset(q + old, treatment == 1 ? 0x55 : 0xaa, n - old);
+    free(p);
+    moved++;
+    same += n == old;
+    single += old == 1;
+    plus_one += n - old == 1;
+    plus_max += n - old == 255;
+    if (treatment == 3 && old > 2) q[old / 2] ^= 1;
+    return q;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 1) return stress_main();
+    treatment = atoi(argv[1]);
+    uint64_t signature = 0;
+    if (test_conformance_signature(&signature)) return 1;
+    printf("%llu %u %u %u %u %u\n", (unsigned long long)signature,
+           moved, same, single, plus_one, plus_max);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let build = Command::new("cc")
+        .args(["-O2", "-Wall", "-Wextra", "-Werror", "-pthread", "-I"])
+        .arg(root.join("tests/integration"))
+        .args(["-Wl,--wrap=calloc", "-Wl,--wrap=realloc"])
+        .arg(driver)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    // Expected values follow the independent replay in check_allocator_e2e.sh.
+    for (arg, code, stdout, stderr) in [
+        (
+            None,
+            0,
+            "fixture_malloc_stress: PASS (3 tests) checksum=7534576072275484270\n",
+            "",
+        ),
+        (Some("1"), 0, "7159155149163931987 1000 2 1 3 1\n", ""),
+        (Some("2"), 0, "7159155149163931987 1000 2 1 3 1\n", ""),
+        (
+            Some("3"),
+            1,
+            "",
+            "FAIL: conformance realloc prefix i=0 j=104 old=209 new=341\n",
+        ),
+        (
+            Some("4"),
+            1,
+            "",
+            "FAIL: conformance realloc i=0 new_size=341\n",
+        ),
+        (
+            Some("5"),
+            1,
+            "",
+            "FAIL: conformance calloc not zeroed i=0 j=0\n",
+        ),
+    ] {
+        let out = Command::new("timeout")
+            .arg("30")
+            .arg(&exe)
+            .args(arg)
+            .env_remove("LD_PRELOAD")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{arg:?}: {out:?}");
+        assert_eq!(out.stdout, stdout.as_bytes(), "{arg:?}: {out:?}");
+        assert_eq!(out.stderr, stderr.as_bytes(), "{arg:?}: {out:?}");
+    }
+}
+
+#[test]
+fn malloc_signal_provider_mismatch_invalidates_every_ratio() {
+    let root = workspace_root();
+    let scratch = std::env::temp_dir().join(format!(
+        "fl_malloc_signal_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&scratch).unwrap();
+    // Load a real DSO with no allocator. All host controls must still run,
+    // and no failing candidate may reach a host allocation signal handler.
+    let empty = scratch.join("empty.so");
+    let build = Command::new("cc")
+        .args(["-shared", "-fPIC", "-x", "c", "/dev/null", "-o"])
+        .arg(&empty)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let check = |lib: &Path, run: &str, expected: i32| {
+        let output = Command::new("bash")
+            .arg(root.join("scripts/ld_preload_smoke.sh"))
+            .arg("--allocator-work-only")
+            .env("FRANKENLIBC_SMOKE_LIB_PATH", lib)
+            .env("FRANKENLIBC_SMOKE_OUT_ROOT", &scratch)
+            .env("FRANKENLIBC_SMOKE_RUN_ID", run)
+            .env_remove("LD_PRELOAD")
+            .env_remove("LD_AUDIT")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{run}: {output:?}");
+        let report = scratch.join(run).join("malloc-signal.json");
+        let audit = Command::new("python3")
+            .arg("-I")
+            .arg("-c")
+            .arg(
+                r#"import json, sys
+with open(sys.argv[1]) as f:
+    report = json.load(f)
+live = sys.argv[2] == "live"
+common, stress, observed = (report[k] for k in ("common_work", "candidate_stress", "call_observations"))
+assert [len(common), len(stress), len(observed)] == [18, 6, 8]
+assert report["passed"] is live
+assert len(report["errors"]) == (0 if live else 24)
+assert {r["arm"] for r in common} == {"no-timer", "count"}
+assert {(r["arm"], r["mode"]) for r in stress} == {("reentry", "strict"), ("reentry", "hardened")}
+rows = common + stress + observed
+host = [r for r in rows if r["mode"] == "host"]
+assert len(host) == 8 and all(r["exit_code"] == 0 and r["worker_count"] == 8 for r in host)
+assert all(r["arm"] != "reentry" and all(w["handler_allocations"] == 0 for w in r["workers"]) for r in host)
+assert not any(r["ratio_eligible"] for r in stress + observed)
+ratios = report["candidate_over_host_wall_time"]
+if live:
+    assert all(r["ratio_eligible"] for r in common)
+    assert set(ratios) == {"no-timer", "count"}
+    for r in observed:
+        n = sum(w["handler_allocations"] for w in r["workers"])
+        assert (n > 0) == (r["arm"] == "reentry")
+        assert r["observed_calls"]["small_regular_bytes_frees"] == [9+n, 1000124, 200022662, 1000133+n]
+else:
+    assert not ratios and not any(r["ratio_eligible"] for r in rows)
+    for r in rows:
+        if r["mode"] != "host":
+            assert r["exit_code"] == 2 and "allocation provider or arm mismatch" in r["stderr"]
+print(sys.argv[2], "rows", len(rows), "errors", len(report["errors"]), "scored", sum(r["ratio_eligible"] for r in rows))
+"#,
+            )
+            .arg(report)
+            .arg(run)
+            .output()
+            .unwrap();
+        assert!(audit.status.success(), "{run}: {audit:?}");
+        print!("{}", String::from_utf8_lossy(&audit.stdout));
+    };
+    check(&empty, "wrong-provider", 1);
+    // As in the fork/calloc test below, an explicitly supplied release ABI
+    // requires the live run. A host-only run proves rejection only.
+    if let Some(lib) = std::env::var_os("FRANKENLIBC_MALLOC_TEST_LIB") {
+        check(Path::new(&lib), "live", 0);
+    }
+}
+
+#[test]
 fn malloc_mt_fork_and_calloc_live_preload_gate_passes() {
     let root = workspace_root();
     let explicit_lib = std::env::var_os("FRANKENLIBC_MALLOC_TEST_LIB").map(PathBuf::from);

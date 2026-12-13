@@ -300,16 +300,15 @@ def _recompute_dashboard(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
         bump_bucket(by_stream, stream, overall)
 
         cov = e.get("coverage", {})
-        if isinstance(cov, dict):
-            for ot in OBLIGATION_TYPES:
-                st = str(cov.get(ot, {}).get("status", "missing"))
-                if st == "not_required":
-                    continue
-                by_obligation[ot]["required"] += 1
-                if st in ("complete", "partial", "missing"):
-                    by_obligation[ot][st] += 1
-                else:
-                    by_obligation[ot]["missing"] += 1
+        for ot in OBLIGATION_TYPES:
+            # Optional evidence can exist. A coverage label also cannot waive
+            # an explicit requirement. Only legacy rows need the status fallback.
+            required = e.get("obligations", {}).get(ot, {}).get("required")
+            st = cov.get(ot, {}).get("status", "missing")
+            if required is False or (required is None and st == "not_required"):
+                continue
+            by_obligation[ot]["required"] += 1
+            by_obligation[ot][st if st in ("complete", "partial") else "missing"] += 1
 
     # Ensure stable ordering by priority key
     def prio_key(k: str) -> Tuple[int, str]:

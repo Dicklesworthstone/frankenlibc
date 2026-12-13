@@ -123,6 +123,7 @@ SMOKE_SUMMARY_CLAIM_RE = re.compile(
 )
 
 COUNT_TOKEN = r"(\d[\d,]*)"
+SUPPORT_STATUSES = ("Implemented", "RawSyscall", "WrapsHostLibc", "GlibcCallThrough", "Stub")
 
 
 def parse_count_token(token):
@@ -252,7 +253,7 @@ def extract_md_counts(text, label):
     counts = {}
     # Pattern: | `Implemented` | 118 | or | `Implemented`: 118 |
     # Also matches: - `Implemented`: 118
-    for status in ("Implemented", "RawSyscall", "GlibcCallThrough", "Stub"):
+    for status in SUPPORT_STATUSES:
         # Table row: | `Status` | NNN |
         m = re.search(
             rf"[`\"]?{status}[`\"]?\s*[|:]\s*\*{{0,2}}{COUNT_TOKEN}\*{{0,2}}",
@@ -279,9 +280,19 @@ def check_count_consistency(findings, matrix_counts, reality, replacement, fp_co
     """Cross-check aggregate counts across all sources."""
     # Ground truth from support_matrix
     gt = matrix_counts
+    unclassified = gt["total"] - sum(gt.get(status, 0) for status in SUPPORT_STATUSES)
+    if unclassified:
+        findings.append({
+            "severity": "error",
+            "category": "count_mismatch",
+            "source": "support_matrix.json",
+            "field": "status",
+            "message": f"{unclassified} symbols lack a recognized support status",
+        })
     sources = {
         "support_matrix.json": gt,
         "reality_report.v1.json": reality.get("counts", {}) if reality else {},
+        "replacement_levels.json": replacement.get("current_assessment", {}) if replacement else {},
         "FEATURE_PARITY.md": fp_counts,
         "README.md": readme_counts,
     }
@@ -290,8 +301,10 @@ def check_count_consistency(findings, matrix_counts, reality, replacement, fp_co
     key_map = {
         "implemented": "Implemented",
         "raw_syscall": "RawSyscall",
+        "wraps_host_libc": "WrapsHostLibc",
         "glibc_call_through": "GlibcCallThrough",
         "stub": "Stub",
+        "total_symbols": "total",
     }
 
     for source_name, counts in sources.items():
@@ -310,10 +323,11 @@ def check_count_consistency(findings, matrix_counts, reality, replacement, fp_co
             norm_key = key_map.get(k, k)
             normalized[norm_key] = v
 
-        for status in ("Implemented", "RawSyscall", "GlibcCallThrough", "Stub"):
-            gt_val = gt.get(status)
+        for status in SUPPORT_STATUSES:
+            gt_val = gt.get(status, 0)
             src_val = normalized.get(status)
-            if gt_val is not None and src_val is not None and gt_val != src_val:
+            required = source_name in ("reality_report.v1.json", "replacement_levels.json")
+            if gt_val != src_val and (required or src_val is not None):
                 findings.append({
                     "severity": "error",
                     "category": "count_mismatch",
@@ -356,6 +370,27 @@ def check_replacement_levels(findings, matrix_counts, replacement):
         return
 
     gt = matrix_counts
+    total = gt["total"]
+    host_count = gt.get("WrapsHostLibc", 0) + gt.get("GlibcCallThrough", 0)
+    host_pct = round(host_count / total * 100) if total else 0
+    for level_obj in replacement.get("levels", []):
+        if level_obj.get("level") != "L1":
+            continue
+        gate = level_obj.get("objective_gate", {})
+        for obligation in gate.get("obligations", []):
+            if obligation.get("id") != "callthrough_pct_within_l1_bound":
+                continue
+            reported = obligation.get("actual", {}).get("callthrough_pct")
+            if reported != host_pct:
+                findings.append({
+                    "severity": "error",
+                    "category": "replacement_level_stale",
+                    "source": "replacement_levels.json (level L1)",
+                    "field": "callthrough_pct",
+                    "expected": host_pct,
+                    "actual": reported,
+                    "message": f"L1 must count all {host_count} host-backed symbols ({host_pct}%)",
+                })
     for level_obj in replacement.get("levels", []):
         level = level_obj.get("level", "?")
         cs = level_obj.get("current_state", {})
@@ -416,25 +451,19 @@ def check_replacement_levels(findings, matrix_counts, replacement):
 
         # Check callthrough_pct
         ct_pct = cs.get("callthrough_pct", 0)
-        actual_ct_pct = round(gt.get("GlibcCallThrough", 0) / gt_total * 100) if gt_total else 0
-        if abs(ct_pct - actual_ct_pct) > 2:
+        if ct_pct != host_pct:
             findings.append({
                 "severity": "error",
                 "category": "replacement_level_stale",
                 "source": f"replacement_levels.json (level {level})",
                 "field": "callthrough_pct",
-                "expected": actual_ct_pct,
+                "expected": host_pct,
                 "actual": ct_pct,
                 "message": (
                     f"Level {level} current_state.callthrough_pct={ct_pct}% but "
-                    f"support_matrix says {gt.get('GlibcCallThrough', 0)}/{gt_total} ({actual_ct_pct}%)"
+                    f"support_matrix says {host_count}/{gt_total} ({host_pct}%)"
                 ),
             })
-
-        # Check callthrough_modules list against actual modules with call-through symbols
-        if "callthrough_modules" in cs:
-            # We'll verify this in the module check below
-            _ = cs["callthrough_modules"]
 
 
 def lookup_replacement_module(text, module_statuses):
@@ -459,6 +488,22 @@ def check_replacement_level_text_consistency(findings, replacement, matrix):
         module_statuses[module][status] += 1
 
     total_stub = sum(counter.get("Stub", 0) for counter in module_statuses.values())
+    host_modules = sorted(
+        name for name, counts in module_statuses.items()
+        if counts["WrapsHostLibc"] or counts["GlibcCallThrough"]
+    )
+    for level in replacement.get("levels", []):
+        state = level.get("current_state", {})
+        if "callthrough_modules" in state and sorted(state["callthrough_modules"]) != host_modules:
+            findings.append({
+                "severity": "error",
+                "category": "replacement_level_stale",
+                "source": f"replacement_levels.json (level {level.get('level')})",
+                "field": "callthrough_modules",
+                "expected": host_modules,
+                "actual": state["callthrough_modules"],
+                "message": "Host-backed module inventory disagrees with support_matrix.json",
+            })
     total_callthrough = sum(
         counter.get("GlibcCallThrough", 0) for counter in module_statuses.values()
     )
@@ -596,6 +641,9 @@ def check_replacement_level_smoke_obligations(findings, replacement, smoke_summa
     modes = smoke_summary.get("modes", {})
     current = {
         "run_id": smoke_summary.get("run_id"),
+        "enforce_perf_modes": smoke_summary.get("enforce_perf_modes"),
+        "source_report_sha256": smoke_summary.get("source_report_sha256"),
+        "lib_sha256": smoke_summary.get("lib_sha256"),
         "overall_failed": summary.get("overall_failed"),
         "strict_status": modes.get("strict", {}).get("status"),
         "hardened_status": modes.get("hardened", {}).get("status"),
@@ -624,8 +672,18 @@ def check_replacement_level_smoke_obligations(findings, replacement, smoke_summa
                 ),
             })
 
+    if expected.get("enforce_perf_modes") != ["strict", "hardened"]:
+        findings.append({
+            "severity": "error",
+            "category": "replacement_level_smoke_evidence_stale",
+            "source": source,
+            "field": "expected.enforce_perf_modes",
+            "message": "L1 smoke must enforce startup timing in strict and hardened modes.",
+        })
     expected_outcome = "pass"
     for field, expected_value in expected.items():
+        if field == "enforce_perf_modes" and current[field] == ["hardened", "strict"]:
+            continue
         if current.get(field) != expected_value:
             expected_outcome = "blocked"
             break
@@ -684,7 +742,7 @@ def check_module_taxonomy(findings, matrix):
     fp_text = FEATURE_PARITY.read_text() if FEATURE_PARITY.exists() else ""
 
     taxonomy_claims = {}
-    for status in ("Implemented", "RawSyscall", "GlibcCallThrough", "Stub"):
+    for status in SUPPORT_STATUSES:
         pattern = rf"`{status}`\s*\|\s*`([^`]+)`"
         m = re.search(pattern, fp_text)
         if m:
@@ -818,6 +876,7 @@ def check_readme_claims(findings, readme_text, matrix_counts):
 
     # Check individual counts in README
     for status, key in [("implemented", "Implemented"), ("raw_syscall", "RawSyscall"),
+                         ("wraps_host_libc", "WrapsHostLibc"),
                          ("glibc_call_through", "GlibcCallThrough"), ("stub", "Stub")]:
         m = re.search(rf"{status}=(\d+)", readme_text)
         if m:
@@ -837,7 +896,7 @@ def check_readme_claims(findings, readme_text, matrix_counts):
     # Check percentage claims
     m_share = re.findall(r"\|\s*`?(\w+)`?\s*\|\s*(\d+)\s*\|\s*(\d+)%", readme_text)
     for status_name, count_str, pct_str in m_share:
-        if status_name in ("Implemented", "RawSyscall", "GlibcCallThrough", "Stub"):
+        if status_name in SUPPORT_STATUSES:
             actual = matrix_counts.get(status_name, 0)
             claimed = int(count_str)
             if claimed != actual:
@@ -1152,10 +1211,7 @@ def main():
             "source": "support_matrix.json",
             "generated_at": matrix.get("generated_at_utc", "unknown"),
             "total": matrix_counts["total"],
-            "Implemented": matrix_counts.get("Implemented", 0),
-            "RawSyscall": matrix_counts.get("RawSyscall", 0),
-            "GlibcCallThrough": matrix_counts.get("GlibcCallThrough", 0),
-            "Stub": matrix_counts.get("Stub", 0),
+            **{status: matrix_counts[status] for status in SUPPORT_STATUSES},
         },
         "summary": {
             "critical": critical,

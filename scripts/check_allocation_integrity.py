@@ -242,8 +242,18 @@ def run(args: argparse.Namespace) -> int:
 
     control = execute([str(binary), "--canary-case", "intact", str(library)],
                       dict(env, FRANKENLIBC_MODE="strict"), output / "wrong-provider", args.timeout)
-    provider_control = (control["returncode"] == 2
-                        and "wrong/missing provider" in control["stderr"])
+    # The unpreloaded probe must resolve malloc and reject the actual host
+    # provider. A missing symbol or a failure to inspect the file proves less.
+    prefix = "healing probe: wrong provider for malloc (got "
+    suffix = f", expected {library})\n"
+    diagnostic = control["stderr"]
+    actual = Path(diagnostic.removeprefix(prefix).removesuffix(suffix))
+    provider_control = (control["returncode"] == 2 and not control["stdout"]
+                        and diagnostic.startswith(prefix) and diagnostic.endswith(suffix)
+                        and actual.is_absolute() and actual.is_file()
+                        and not actual.samefile(library))
+    if not provider_control:
+        print(f"allocation_integrity wrong-provider control failed: {diagnostic!r}", file=sys.stderr)
     cases = [("strict", "intact", False)]
     cases.extend(("hardened", case_id, False) for case_id in CASE_IDS)
     cases.extend(("hardened", case_id, True) for case_id in (

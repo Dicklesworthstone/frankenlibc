@@ -600,7 +600,10 @@ fn netgroup_oracle() -> (ParseNetgroup, Errno) {
     let library = unsafe { dlopen(c"libc.so.6".as_ptr(), 2) };
     assert!(!library.is_null());
     let pointer = unsafe { symbol(library, c"_nss_netgroup_parseline") };
-    assert_ne!(native::_nss_netgroup_parseline as usize, pointer as usize);
+    assert_ne!(
+        native::_nss_netgroup_parseline as *const c_void,
+        pointer.cast_const()
+    );
     unsafe {
         (
             std::mem::transmute::<*mut c_void, ParseNetgroup>(pointer),

@@ -2547,7 +2547,41 @@ fn swing2_large_alloc_path_attribution() {
 fn segment_mapping_failed_sidecar_batch_keeps_unused_padding_inaccessible() {
     const CHILD: &str = "FRANKENLIBC_SIDECAR_LIMIT_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        frankenlibc_abi::malloc_abi::segment_mapping_tests::failed_sidecar_batch_keeps_unused_padding_inaccessible();
+        // Allow three small sidecars but less than the speculative 16 MiB
+        // batch. Keep process-wide limit changes in this dedicated child.
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let data_kib: libc::rlim_t = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmData:"))
+            .and_then(|line| line.split_whitespace().next())
+            .expect("VmData in /proc/self/status")
+            .parse()
+            .unwrap();
+        let mut original = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: original is writable and has the native rlimit layout.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_DATA, &mut original) },
+            0
+        );
+        let allowance = data_kib.checked_mul(1024).unwrap() + 2 * 1024 * 1024;
+        assert!(allowance <= original.rlim_max);
+        let limited = libc::rlimit {
+            rlim_cur: allowance,
+            rlim_max: original.rlim_max,
+        };
+        // SAFETY: both limits are initialized. Only this child's soft limit changes.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_DATA, &limited) }, 0);
+        let result = std::panic::catch_unwind(
+            frankenlibc_abi::malloc_abi::segment_mapping_tests::failed_sidecar_batch_keeps_unused_padding_inaccessible,
+        );
+        // SAFETY: restore the same child's saved limits even if a check panicked.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_DATA, &original) }, 0);
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
         return;
     }
 

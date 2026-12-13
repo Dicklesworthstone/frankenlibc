@@ -144,6 +144,112 @@ impl FixtureSet {
         let set = Self::from_json(&content)?;
         Ok(set)
     }
+
+    /// Validate the entire input before any consumer filters, runs or publishes it.
+    /// An unreadable template has no known family and cannot be filtered out safely.
+    pub fn from_directory(
+        dir: &std::path::Path,
+    ) -> Result<Vec<(std::path::PathBuf, Self)>, String> {
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+            let path = entry
+                .map_err(|e| format!("entry in {}: {e}", dir.display()))?
+                .path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        if paths.is_empty() {
+            return Err(format!("No fixture JSON files found in {}", dir.display()));
+        }
+        let mut sets = Vec::with_capacity(paths.len());
+        let mut errors = Vec::new();
+        for path in paths {
+            // Opening a FIFO can hang every consumer before a case timeout starts.
+            if !path.is_file() {
+                errors.push(format!(
+                    "{}: expected a regular fixture file",
+                    path.display()
+                ));
+                continue;
+            }
+            match Self::from_file(&path) {
+                Ok(mut set) => {
+                    if set.cases.is_empty() {
+                        errors.push(format!("{}: empty fixture set", path.display()));
+                        continue;
+                    }
+                    // Normalize before *any* consumer expands or filters the modes.
+                    // Otherwise verify can run " BOTH " once while the matrix runs it twice.
+                    let mut valid = true;
+                    for case in &mut set.cases {
+                        if let Some(mode) =
+                            crate::conformance_matrix::MatrixMode::from_str_loose(&case.mode)
+                        {
+                            case.mode = mode.as_str().to_owned();
+                        } else {
+                            errors.push(format!(
+                                "{}: invalid fixture mode {:?} in {}",
+                                path.display(),
+                                case.mode,
+                                case.name
+                            ));
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid {
+                        sets.push((path, set));
+                    }
+                }
+                Err(err) => errors.push(format!("{}: {err}", path.display())),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(format!(
+                "incomplete fixture input ({} input, {} parsed, {} rejected, 0 executed): {}",
+                sets.len() + errors.len(),
+                sets.len(),
+                errors.len(),
+                errors.join("; ")
+            ));
+        }
+        validate_case_ids(&sets)?;
+        Ok(sets)
+    }
+}
+
+/// Identity must be unique before filtering. The trace uses the original
+/// name, while report joins also use the displayed name with a mode suffix.
+fn validate_case_ids(sets: &[(std::path::PathBuf, FixtureSet)]) -> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    let mut traces = BTreeMap::new();
+    let mut labels = BTreeMap::new();
+    for (path, set) in sets {
+        for (index, case) in set.cases.iter().enumerate() {
+            let modes = crate::conformance_matrix::MatrixMode::from_str_loose(&case.mode)
+                .ok_or_else(|| format!("invalid fixture mode in {}", path.display()))?;
+            for mode in modes.active_modes() {
+                let trace = case.trace_id("fixture", &set.family, mode);
+                let label = (&set.family, &case.function, mode, case.display_name(mode));
+                let origin = (path, index + 1);
+                if let Some((first, number)) = traces
+                    .insert(trace.clone(), origin)
+                    .or_else(|| labels.insert(label, origin))
+                {
+                    return Err(format!(
+                        "duplicate fixture identity {trace} in {} case {number} and {} case {}, 0 executed",
+                        first.display(),
+                        path.display(),
+                        index + 1
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -362,6 +468,38 @@ fn trim_float_decimal_zeros(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_ids_cover_overlapping_modes_and_display_names() {
+        let strict = FixtureSet::from_json(
+            r#"{
+                "version":"v1", "family":"ctype", "captured_at":"2026-02-09T00:00:00Z",
+                "cases":[{"name":"ascii","function":"isalpha","spec_section":"C",
+                    "inputs":{"c":65},"expected_output":"1","mode":"strict"}]
+            }"#,
+        )
+        .expect("valid fixture");
+        let pair = |second: FixtureSet| {
+            validate_case_ids(&[("a.json".into(), strict.clone()), ("b.json".into(), second)])
+        };
+        let mut other = strict.clone();
+        other.cases[0].mode = "hardened".into();
+        assert!(pair(other.clone()).is_ok());
+        other.cases[0].mode = "both".into();
+        other.cases[0].inputs["c"] = 66.into();
+        let err = pair(other.clone()).unwrap_err();
+        assert!(err.contains("isalpha::strict::ascii"), "{err}");
+        assert!(err.contains("a.json") && err.contains("b.json"), "{err}");
+
+        let mut labeled = strict.clone();
+        labeled.cases[0].name = "ascii [strict]".into();
+        other.cases.push(labeled.cases[0].clone());
+        let err = validate_case_ids(&[("same.json".into(), other)]).unwrap_err();
+        assert!(err.contains("case 1") && err.contains("case 2"), "{err}");
+        labeled.cases[0].name = "ascii".into();
+        labeled.family = "other".into();
+        assert!(pair(labeled).is_ok());
+    }
 
     #[test]
     fn fixture_case_parses_non_string_expected_output() {

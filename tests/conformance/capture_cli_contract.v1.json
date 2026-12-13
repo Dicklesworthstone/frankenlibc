@@ -14,6 +14,7 @@
     "frankenlibc_harness::capture::capture_family_fixtures",
     "frankenlibc_harness::capture::capture_timestamp_utc",
     "frankenlibc_harness::capture::detect_capture_host",
+    "frankenlibc_harness::FixtureSet::from_directory",
     "frankenlibc_harness::FixtureSet::from_file",
     "frankenlibc_harness::FixtureSet::to_json",
     "frankenlibc_fixture_exec::execute_fixture_case"
@@ -38,7 +39,7 @@
     "must_create_output_directory": true,
     "must_sort_input_json_paths": true,
     "must_filter_by_family_or_file_stem": true,
-    "must_skip_malformed_fixture_json": true,
+    "must_reject_malformed_fixture_json_before_capture": true,
     "must_refresh_strict_cases_from_host_output": true,
     "must_refresh_mode_both_cases_from_host_output": true,
     "must_preserve_hardened_only_expected_output": true,

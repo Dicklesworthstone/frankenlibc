@@ -260,13 +260,14 @@
       "spec_section": "long-double atanh finite alias, covered as FrankenLibC f64-mapped compatibility",
       "inputs": {
         "x": 2.0,
+        "preset_errno": 123,
         "expected": "DOMAIN_NAN",
         "ambient_state_policy": "forbid_fenv_errno_host_long_double_or_f128_overclaim"
       },
       "expected_output": "symbol=__atanhl_finite;mode=strict;expected=DOMAIN_NAN;actual=DOMAIN_NAN;failure_signature=none",
-      "expected_errno": 33,
+      "expected_errno": 123,
       "mode": "strict",
-      "note": "No host long-double ABI claim; this fixture covers the documented f64 mapping."
+      "note": "The f64 mapping preserves errno on this domain NaN. No host long-double ABI claim."
     },
     {
       "name": "atanhl_finite_mapped_domain_hardened",
@@ -274,13 +275,14 @@
       "spec_section": "long-double atanh finite alias, covered as FrankenLibC f64-mapped compatibility",
       "inputs": {
         "x": 2.0,
+        "preset_errno": 123,
         "expected": "DOMAIN_NAN",
         "ambient_state_policy": "forbid_fenv_errno_host_long_double_or_f128_overclaim"
       },
       "expected_output": "symbol=__atanhl_finite;mode=hardened;expected=DOMAIN_NAN;actual=DOMAIN_NAN;failure_signature=none",
-      "expected_errno": 33,
+      "expected_errno": 123,
       "mode": "hardened",
-      "note": "No host long-double ABI claim; this fixture covers the documented f64 mapping."
+      "note": "The f64 mapping preserves errno on this domain NaN. No host long-double ABI claim."
     },
     {
       "name": "clog10_positive_real_strict",

@@ -132,7 +132,7 @@ fn initial_thread_exit_drains_cpp_tls_before_keys_and_join_publication() {
         let mut public = 0;
         let mut private = tls::InternalTlsKey::default();
         let initialized = unsafe {
-            startup_abi::register_tls_dtor_for_tests(record, 1usize as *mut c_void) == 0
+            startup_abi::register_tls_dtor_for_tests(record, std::ptr::dangling_mut()) == 0
                 && startup_abi::register_tls_dtor_for_tests(append_destructor, std::ptr::null_mut())
                     == 0
                 && host_register(record, 6usize as *mut c_void, std::ptr::null_mut()) == 0
@@ -758,6 +758,33 @@ fn pthread_create_join_roundtrip_uses_default_host_routing() {
 fn pthread_create_join_parallel_batch_uses_default_host_routing() {
     let _guard = lock_only();
     run_create_join_parallel_batch(8);
+}
+
+#[test]
+fn pthread_join_and_detach_reject_null_before_dispatch() {
+    use frankenlibc_abi::pthread_abi::{__pthread_detach, __pthread_join};
+
+    fn check_rejection() {
+        let sentinel = std::ptr::dangling_mut::<u8>().cast::<c_void>();
+        let mut retval = sentinel;
+        // SAFETY: zero is rejected before thread lookup. The output slot is
+        // writable and the sentinel is compared only, never dereferenced.
+        unsafe {
+            assert_eq!(pthread_join(0, &mut retval), libc::EINVAL);
+            assert_eq!(retval, sentinel);
+            assert_eq!(__pthread_join(0, &mut retval), libc::EINVAL);
+            assert_eq!(retval, sentinel);
+            assert_eq!(pthread_detach(0), libc::EINVAL);
+            assert_eq!(__pthread_detach(0), libc::EINVAL);
+        }
+    }
+
+    {
+        let _guard = lock_only();
+        check_rejection();
+    }
+    let _guard = lock_and_force_native();
+    check_rejection();
 }
 
 #[test]

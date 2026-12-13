@@ -1,4 +1,11 @@
-"""Compare kernel-launched, libc-free PIE initialization under GNU and the candidate loader."""
+"""Compare libc-free PIE initialization under GNU and the candidate loader.
+
+The capacity case loads 520 real DSOs, including a few static TLS modules, in a
+dependency chain. It verifies every constructor, function call, destructor and
+debugger-list entry in kernel and direct invocation, with duplicate preloads.
+An optional --baseline loader must reject the old fixed object capacity.
+"""
+import argparse
 import os
 import re
 import shlex
@@ -8,8 +15,65 @@ import tempfile
 from pathlib import Path
 
 
+def capacity(build, root, source, system, candidate, baseline):
+    count = 520
+    print(f"Building {count} distinct dependency-chain DSOs", flush=True)
+    for index in reversed(range(count)):
+        needed = [f"-lcapacity-{index + 1}"] if index + 1 < count else []
+        build("-shared", "-fPIC", "-ffreestanding", "-O1", "-ftls-model=initial-exec",
+              f"-DGRAPH_COUNT={count}", f"-DGRAPH_INDEX={index}",
+              f"-DGRAPH_NEXT={index + 1}", str(source), "-L.", *needed,
+              "-Wl,-rpath,$ORIGIN", f"-Wl,-soname,libcapacity-{index}.so",
+              "-o", f"libcapacity-{index}.so")
+
+    # A repeated name and another path to the same inode must share the loaded
+    # object even after either discovery vector has grown several times.
+    aliases = root / "aliases"
+    aliases.mkdir()
+    alias = aliases / "libcapacity-300.so"
+    os.link(root / alias.name, alias)
+    preload = f"{alias}:{root / alias.name}:{root / 'libcapacity-0.so'}"
+    cases = 0
+    for label, loader in [("GNU", system), ("candidate", candidate)]:
+        build("-fPIE", "-pie", "-ffreestanding", "-O1", f"-DGRAPH_COUNT={count}",
+              str(source), "-L.", "-lcapacity-0", "-Wl,-rpath,$ORIGIN",
+              "-Wl,-rpath-link,.", "-Wl,-E", "-Wl,--dynamic-linker," + str(loader),
+              "-o", "capacity-program")
+        program = root / "capacity-program"
+        dynamic = subprocess.check_output(["readelf", "-dW", program], text=True)
+        assert re.findall(r"\(NEEDED\).*?\[([^]]+)\]", dynamic) == ["libcapacity-0.so"], dynamic
+        for direct in (False, True):
+            command = [str(loader), str(program), "x"] if direct else [str(program), "x"]
+            for duplicate in (False, True):
+                env = {"MARKER": "yes", "LD_LIBRARY_PATH": str(root)}
+                if duplicate:
+                    env["LD_PRELOAD"] = preload
+                result = subprocess.run(command, cwd=root, env=env, capture_output=True,
+                                        timeout=20, check=False)
+                context = (label, "direct" if direct else "kernel", duplicate)
+                assert result.returncode == 0 and result.stdout == b"capacity:PASS\n" and not result.stderr, (
+                    context, result.returncode, result.stdout, result.stderr)
+                cases += 1
+                print(f"{label}: capacity {count}: {context[1]} duplicate_preload={duplicate}: PASS",
+                      flush=True)
+    if baseline:
+        result = subprocess.run([str(baseline), str(program), "x"], cwd=root,
+                                env={"MARKER": "yes", "LD_LIBRARY_PATH": str(root)},
+                                capture_output=True, timeout=20, check=False)
+        assert result.returncode > 0 and not result.stdout and (
+            b"too many startup shared objects" in result.stderr), (
+                "baseline capacity rejection", result.returncode, result.stdout, result.stderr)
+        print(f"baseline: capacity {count}: clean rejection observed", flush=True)
+    print(f"capacity: {cases} passed (GNU 4, candidate 4)", flush=True)
+
+
 def main():
-    candidate = Path(sys.argv[1]).resolve(strict=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("candidate", type=Path)
+    parser.add_argument("--baseline", type=Path)
+    args = parser.parse_args()
+    candidate = args.candidate.resolve(strict=True)
+    baseline = args.baseline.resolve(strict=True) if args.baseline else None
     headers = subprocess.check_output(["readelf", "-lW", sys.executable], text=True)
     system = re.search(r"Requesting program interpreter: ([^\]]+)", headers).group(1)
     source = Path(__file__).with_suffix(".c").resolve()
@@ -52,6 +116,7 @@ def main():
                     assert result.stdout == expected, (
                         str(loader), label, arg, result.stdout, expected, result.stderr)
                     print(f"{loader}: {label}: {result.stdout.decode()}")
+        capacity(build, Path(tmp), source, system, candidate, baseline)
 
 
 if __name__ == "__main__":

@@ -177,7 +177,15 @@ fn manifest_policy_pins_required_invariants() -> TestResult {
     let policy = m
         .get("policy")
         .ok_or_else(|| "missing policy".to_string())?;
+    require(
+        policy["max_bytes_per_input"] == 16 * 1024 * 1024,
+        "unexpected replay stream limit",
+    )?;
     for (field, message) in [
+        (
+            "must_require_one_nonblank_record_per_input",
+            "both streams must contain exactly one nonblank row",
+        ),
         (
             "must_emit_exactly_one_jsonl_record",
             "must_emit_exactly_one_jsonl_record must be true",
@@ -249,6 +257,112 @@ fn run_cli(
         cmd.arg("--override-var").arg(v);
     }
     cmd.output().map_err(|e| format!("spawn: {e}"))
+}
+
+#[test]
+fn cli_validates_both_entire_streams_before_classification() -> TestResult {
+    let bin = find_harness_binary()?;
+    let record = well_formed_record();
+    let matching = serde_json::json!({"observed_outputs": expected_outputs(&record)?});
+    let conflict = serde_json::json!({"observed_outputs": ["other"]});
+    let input = unique_tmp("input_cardinality")?;
+    let observed = unique_tmp("observed_cardinality")?;
+    let output = unique_tmp("cardinality_result")?;
+    for (flag, path, valid) in [
+        ("--input", &input, &record),
+        ("--observed", &observed, &matching),
+    ] {
+        write_jsonl_value(&input, &record)?;
+        write_jsonl_value(&observed, &matching)?;
+        for invalid in [
+            String::from(" \n\t"),
+            String::from("{"),
+            format!("{valid}\n{valid}"),
+            format!("{valid}\n\n{conflict}"),
+            format!("{conflict}\n{valid}"),
+            format!("{valid}\n{{"),
+        ] {
+            write_file(path, &invalid)?;
+            for available in ["0", "1"] {
+                let result = run_cli(&bin, &input, &observed, &output, Some(available))?;
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                require(
+                    !result.status.success(),
+                    format!("{flag} accepted bad stream"),
+                )?;
+                require(stderr.contains(flag), format!("unnamed stream: {stderr}"))?;
+                require(!output.exists(), "invalid input published an outcome")?;
+            }
+        }
+        for bytes in [vec![0xff], vec![b' '; 16 * 1024 * 1024 + 1]] {
+            std::fs::write(path, bytes).map_err(|e| format!("write {path:?}: {e}"))?;
+            let result = run_cli(&bin, &input, &observed, &output, Some("1"))?;
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            require(!result.status.success(), "accepted invalid file")?;
+            require(stderr.contains(flag), format!("unnamed stream: {stderr}"))?;
+            require(!output.exists(), "invalid file published an outcome")?;
+        }
+    }
+    write_file(&input, &format!("\n{record}\r\n"))?;
+    write_file(&observed, &format!("{matching}\n \n"))?;
+    let result = run_cli(&bin, &input, &observed, &output, Some("1"))?;
+    require(result.status.success(), "rejected valid single-row inputs")?;
+    let row = read_single_jsonl_record(&output)?;
+    require(
+        json_string(&row, "outcome")? == "pass",
+        "wrong classification",
+    )
+}
+
+#[test]
+fn cli_rejects_mixed_rows_even_when_a_previous_pass_exists() -> TestResult {
+    let bin = find_harness_binary()?;
+    let input = unique_tmp("prior_input")?;
+    let observed = unique_tmp("prior_observed")?;
+    let output = unique_tmp("prior_result")?;
+    let record = well_formed_record();
+    let matching = serde_json::json!({"observed_outputs": expected_outputs(&record)?});
+    let mut other_record = record.clone();
+    // Both records must pass validation in isolation, including artifact_refs.
+    other_record["expected_outputs"] = serde_json::json!([record["artifact_refs"][2]]);
+    let conflict = serde_json::json!({"observed_outputs": ["other"]});
+    write_jsonl_value(&input, &record)?;
+    write_jsonl_value(&observed, &matching)?;
+    let first = run_cli(&bin, &input, &observed, &output, Some("1"))?;
+    require(first.status.success(), "initial run failed")?;
+    let prior = read_single_jsonl_record(&output)?;
+    require(prior["outcome"] == "pass", "expected initial pass")?;
+    for (flag, path, good, other) in [
+        ("--input", &input, &record, &other_record),
+        ("--observed", &observed, &matching, &conflict),
+    ] {
+        for bytes in [
+            format!("{good}\n{other}"),
+            format!("{other}\n{good}"),
+            format!("{good}\n{{"),
+        ] {
+            write_file(path, &bytes)?;
+            for available in ["0", "1"] {
+                let result = run_cli(&bin, &input, &observed, &output, Some(available))?;
+                let err = String::from_utf8_lossy(&result.stderr);
+                require(!result.status.success(), "previous pass hid invalid rows")?;
+                require(err.contains(flag), format!("unnamed stream: {err}"))?;
+                require(!err.contains("wrote 1"), "published stale result")?;
+                require(
+                    read_single_jsonl_record(&output)? == prior,
+                    "changed prior result",
+                )?;
+            }
+        }
+        write_jsonl_value(path, good)?;
+    }
+    write_jsonl_value(&observed, &conflict)?;
+    let next = run_cli(&bin, &input, &observed, &output, Some("1"))?;
+    require(next.status.success(), "valid reclassification failed")?;
+    require(
+        read_single_jsonl_record(&output)?["outcome"] == "code_failure",
+        "old pass survived valid reclassification",
+    )
 }
 
 #[test]

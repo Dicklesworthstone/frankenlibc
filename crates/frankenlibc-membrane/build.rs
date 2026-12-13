@@ -1418,7 +1418,7 @@ mod memory_model_inventory_tests {
                 let error = verify_atomic_sites(source, &observed)
                     .expect_err("unreviewed ordering changes or weakenings must fail closed");
                 assert!(
-                    error.starts_with(&format!("BarrierMap")) && error.contains(path),
+                    error.starts_with("BarrierMap") && error.contains(path),
                     "gate must identify the changed source: {error}"
                 );
             }

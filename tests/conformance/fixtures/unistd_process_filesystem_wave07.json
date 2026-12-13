@@ -2,8 +2,8 @@
   "version": "v1",
   "family": "unistd/process-filesystem",
   "captured_at": "2026-05-13T11:55:00Z",
-  "description": "Deterministic strict/hardened fixture evidence for the fcq-unistd-process-filesystem wave-07 gettext plural passthrough, effective-access null-path class, DES encrypt no-op class, and database iterator end/reset symbols. Outputs classify plural routing, null-path return class, DES no-op stability, and iterator reset success without recording raw locale catalog files, host paths, usernames, uids, file descriptors, process-global resolver database contents, encrypted raw blocks, timestamps, or mutable NSS state.",
-  "spec_reference": "GNU dngettext plural passthrough behavior, GNU eaccess effective-access null-path failure class, libcrypt encrypt/encrypt_r obsolete DES no-op compatibility, and POSIX/GNU end*ent iterator-reset contracts for alias, fstab, hosts, mount, networks, netgroup, protocols, and RPC database cursors.",
+  "description": "Strict and hardened checks for gettext plural routing, effective-access null paths, DES known answers and inverse operations, and iterator resets. The historical encrypt_noop and encrypt_r_noop case IDs are retained for trace continuity. No raw encrypted blocks or ambient process data are recorded.",
+  "spec_reference": "GNU dngettext and eaccess, libcrypt encrypt and encrypt_r with 64 byte-sized bits, and POSIX/GNU end*ent iterator-reset contracts.",
   "campaign": {
     "bead": "bd-5tx3r",
     "campaign_id": "fcq-unistd-process-filesystem",
@@ -91,60 +91,60 @@
     {
       "name": "encrypt_noop_strict",
       "function": "encrypt",
-      "spec_section": "libcrypt encrypt obsolete DES no-op compatibility",
+      "spec_section": "libcrypt encrypt zero-key DES known answer and inverse",
       "inputs": {
         "symbol": "encrypt",
-        "scenario": "zero_block_noop_without_raw_block_capture",
-        "expected": "ENCRYPT_NOOP_BLOCK_UNCHANGED",
-        "oracle_source": "FrankenLibC encrypt no-op class",
+        "scenario": "zero_key_zero_block_des_and_inverse",
+        "expected": "ENCRYPT_DES_KAT_AND_INVERSE",
+        "oracle_source": "OpenSSL DES-ECB, zero key and plaintext, no padding",
         "ambient_state_policy": "forbid_locale_catalog_path_user_fd_database_encrypted_block_time_or_mutable_nss_capture"
       },
-      "expected_output": "symbol=encrypt;mode=strict;expected=ENCRYPT_NOOP_BLOCK_UNCHANGED;actual=ENCRYPT_NOOP_BLOCK_UNCHANGED;failure_signature=none",
+      "expected_output": "symbol=encrypt;mode=strict;expected=ENCRYPT_DES_KAT_AND_INVERSE;actual=ENCRYPT_DES_KAT_AND_INVERSE;failure_signature=none",
       "expected_errno": 0,
       "mode": "strict"
     },
     {
       "name": "encrypt_noop_hardened",
       "function": "encrypt",
-      "spec_section": "libcrypt encrypt obsolete DES no-op compatibility",
+      "spec_section": "libcrypt encrypt zero-key DES known answer and inverse",
       "inputs": {
         "symbol": "encrypt",
-        "scenario": "zero_block_noop_without_raw_block_capture",
-        "expected": "ENCRYPT_NOOP_BLOCK_UNCHANGED",
-        "oracle_source": "FrankenLibC encrypt no-op class",
+        "scenario": "zero_key_zero_block_des_and_inverse",
+        "expected": "ENCRYPT_DES_KAT_AND_INVERSE",
+        "oracle_source": "OpenSSL DES-ECB, zero key and plaintext, no padding",
         "ambient_state_policy": "forbid_locale_catalog_path_user_fd_database_encrypted_block_time_or_mutable_nss_capture"
       },
-      "expected_output": "symbol=encrypt;mode=hardened;expected=ENCRYPT_NOOP_BLOCK_UNCHANGED;actual=ENCRYPT_NOOP_BLOCK_UNCHANGED;failure_signature=none",
+      "expected_output": "symbol=encrypt;mode=hardened;expected=ENCRYPT_DES_KAT_AND_INVERSE;actual=ENCRYPT_DES_KAT_AND_INVERSE;failure_signature=none",
       "expected_errno": 0,
       "mode": "hardened"
     },
     {
       "name": "encrypt_r_noop_strict",
       "function": "encrypt_r",
-      "spec_section": "libcrypt encrypt_r obsolete DES no-op compatibility",
+      "spec_section": "libcrypt encrypt_r rejects unkeyed state, then checks DES and its inverse",
       "inputs": {
         "symbol": "encrypt_r",
-        "scenario": "zero_block_reentrant_noop_without_raw_block_capture",
-        "expected": "ENCRYPT_R_NOOP_BLOCK_UNCHANGED",
-        "oracle_source": "FrankenLibC encrypt_r no-op class",
+        "scenario": "unkeyed_rejection_then_reentrant_des_and_inverse",
+        "expected": "ENCRYPT_R_DES_KAT_AND_INVERSE",
+        "oracle_source": "Candidate EINVAL policy and OpenSSL DES-ECB known answer without padding",
         "ambient_state_policy": "forbid_locale_catalog_path_user_fd_database_encrypted_block_time_or_mutable_nss_capture"
       },
-      "expected_output": "symbol=encrypt_r;mode=strict;expected=ENCRYPT_R_NOOP_BLOCK_UNCHANGED;actual=ENCRYPT_R_NOOP_BLOCK_UNCHANGED;failure_signature=none",
+      "expected_output": "symbol=encrypt_r;mode=strict;expected=ENCRYPT_R_DES_KAT_AND_INVERSE;actual=ENCRYPT_R_DES_KAT_AND_INVERSE;failure_signature=none",
       "expected_errno": 0,
       "mode": "strict"
     },
     {
       "name": "encrypt_r_noop_hardened",
       "function": "encrypt_r",
-      "spec_section": "libcrypt encrypt_r obsolete DES no-op compatibility",
+      "spec_section": "libcrypt encrypt_r rejects unkeyed state, then checks DES and its inverse",
       "inputs": {
         "symbol": "encrypt_r",
-        "scenario": "zero_block_reentrant_noop_without_raw_block_capture",
-        "expected": "ENCRYPT_R_NOOP_BLOCK_UNCHANGED",
-        "oracle_source": "FrankenLibC encrypt_r no-op class",
+        "scenario": "unkeyed_rejection_then_reentrant_des_and_inverse",
+        "expected": "ENCRYPT_R_DES_KAT_AND_INVERSE",
+        "oracle_source": "Candidate EINVAL policy and OpenSSL DES-ECB known answer without padding",
         "ambient_state_policy": "forbid_locale_catalog_path_user_fd_database_encrypted_block_time_or_mutable_nss_capture"
       },
-      "expected_output": "symbol=encrypt_r;mode=hardened;expected=ENCRYPT_R_NOOP_BLOCK_UNCHANGED;actual=ENCRYPT_R_NOOP_BLOCK_UNCHANGED;failure_signature=none",
+      "expected_output": "symbol=encrypt_r;mode=hardened;expected=ENCRYPT_R_DES_KAT_AND_INVERSE;actual=ENCRYPT_R_DES_KAT_AND_INVERSE;failure_signature=none",
       "expected_errno": 0,
       "mode": "hardened"
     },

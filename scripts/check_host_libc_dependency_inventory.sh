@@ -24,16 +24,22 @@ mkdir -p "${OUT_DIR}" "$(dirname "${REPORT_PATH}")" "$(dirname "${LOG_PATH}")"
 
 export ROOT CONTRACT REPORT_PATH LOG_PATH RELEASE_ARTIFACT REQUIRE_RELEASE_ARTIFACT ENFORCE_RELEASE_STALENESS
 
-python3 - <<'PY'
+python3 -B - <<'PY'
 import json
 import os
 import re
 import subprocess
+import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
 root = Path(os.environ["ROOT"])
+sys.path.insert(0, str(root / "scripts"))
+from generate_host_delegation_census import (
+    attribute_spans, cfg_target_end, only_trivia, rust_code_mask, skip_trivia,
+)
+
 contract_path = Path(os.environ["CONTRACT"])
 report_path = Path(os.environ["REPORT_PATH"])
 log_path = Path(os.environ["LOG_PATH"])
@@ -401,11 +407,39 @@ def scan_artifact_configuration() -> None:
         )
 
 
+def test_only_spans(text: str) -> list[tuple[int, int]]:
+    """Only explicit Rust test items. Uncertain scopes stay in the direct scan."""
+    mask = rust_code_mask(text)
+    attrs = attribute_spans(text, mask)
+    result = []
+    for index, (start, end) in enumerate(attrs):
+        attr = mask[start:end].strip()
+        if attr not in {"#[cfg(test)]", "#[test]"}:
+            continue
+        # A following attribute can belong to the same item. Never jump
+        # across code to a separate declaration, even on the same line.
+        index += 1
+        while index < len(attrs) and only_trivia(mask, end, attrs[index][0]):
+            end = attrs[index][1]
+            index += 1
+        target = skip_trivia(mask, end)
+        if attr == "#[test]" and not mask.startswith("fn ", target):
+            continue
+        if not mask.startswith(("fn ", "mod ", "let ", "unsafe ", "{"), target):
+            continue
+        limit = cfg_target_end(mask, target)
+        if limit is not None:
+            result.append((target, limit))
+    return result
+
+
 scan_artifact_configuration()
 
 for path in sorted(abi_src.rglob("*.rs")):
     text = path.read_text(encoding="utf-8")
-    lines = text.splitlines()
+    lines = text.splitlines(keepends=True)
+    test_spans = test_only_spans(text) if direct_libc_re.search(text) else []
+    offset = 0
     brace_depth = 0
     pending_fn = None
     current_fn = None
@@ -460,6 +494,20 @@ for path in sorted(abi_src.rglob("*.rs")):
             for match in direct_libc_re.finditer(line):
                 symbol = match.group(1)
                 if symbol == "syscall":
+                    continue
+                position = offset + match.start()
+                if any(start <= position < end for start, end in test_spans):
+                    add_event(
+                        category="test_host_oracle_reference",
+                        path=path,
+                        line=lineno,
+                        symbol=symbol,
+                        context=stripped[:160],
+                        oracle_kind="rust_test_libc_call",
+                        expected="host comparison confined to a Rust test",
+                        actual="direct libc call in a test-only source span",
+                        extra={"current_function": current_fn},
+                    )
                     continue
                 add_event(
                     category="direct_libc_call",
@@ -522,6 +570,7 @@ for path in sorted(abi_src.rglob("*.rs")):
         if current_fn is not None and new_depth <= current_fn_base_depth:
             current_fn = None
         brace_depth = new_depth
+        offset += len(line)
 
 scan_source_surface(
     iter_surface_files(surface_build_scripts, (".rs",)),

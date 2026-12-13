@@ -362,6 +362,30 @@ def run_command(command: list[str], signature: str, timeout: int = 180, env: dic
 def validate_guard_report(mode: str, report: dict[str, Any], expected: dict[str, Any]) -> None:
     if report.get("schema_version") != "v1" or report.get("mode") != mode:
         add_error("replacement_guard_outcome_drift", f"{mode} report has wrong schema/mode")
+    signature = "replacement_guard_outcome_drift"
+    if report.get("scope") != "release_profiles" or report.get("profile_errors") != []:
+        add_error(signature, f"{mode} requires successful release profile checks")
+    graphs = as_object(report.get("profile_dependencies"), "profile_dependencies", signature)
+    names = {"interpose-release-linux-x86_64"} if mode == "interpose" else {
+        "standalone-replace-release-linux-x86_64", "standalone-replace-release-linux-aarch64",
+    }
+    if set(graphs) != names:
+        add_error(signature, f"{mode} missing or unexpected release profiles")
+    census = load_json(ROOT / "tests/conformance/host_delegation_census.v1.json", "host census", signature)
+    profiles = as_object(as_object(census, "host census", signature).get("profile_census"), "profiles", signature)
+    for name in sorted(names):
+        graph = as_object(graphs.get(name), name, signature)
+        reference = as_object(profiles.get(name), name, signature)
+        sites = as_array(reference.get("terminal_host_callsites"), name, signature)
+        raw_count = sum(
+            isinstance(site, dict) and str(site.get("delegation_kind")).startswith("resolve_host_symbol_raw_")
+            for site in sites
+        )
+        if (graph.get("summary") != reference.get("summary")
+                or graph.get("terminal_host_callsites") != sites
+                or graph.get("raw_resolver_sites") != raw_count
+                or (mode == "replacement" and sites)):
+            add_error(signature, f"{name} incomplete or inconsistent host dependency evidence")
     if bool(report.get("ok")) != bool(expected.get("expected_ok")):
         add_error("replacement_guard_outcome_drift", f"{mode} ok expected {expected.get('expected_ok')!r} got {report.get('ok')!r}")
     if report.get("total_call_throughs") != expected.get("total_call_throughs"):
@@ -473,7 +497,9 @@ def validate_harness_and_completion_tests(contract: dict[str, Any], completion: 
         | {
             "structured log row missing",
             "replacement guard script failed",
-            "standalone build result must match replacement guard result",
+            "standalone build result must match replacement guard + census admission outcome",
+            "let expected_cargo_passes = guard_passes && blockers.is_empty();",
+            "assert_eq!(\n        cargo_passes,\n        expected_cargo_passes,",
         },
         "missing_unit_binding",
     )

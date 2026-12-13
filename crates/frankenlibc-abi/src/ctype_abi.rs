@@ -1,8 +1,7 @@
 //! ABI layer for `<ctype.h>` character classification and conversion.
 //!
-//! Pure compute — no pointers, no syscalls, no healing needed.
-//! Each function masks the input to u8, delegates to `frankenlibc_core::ctype`,
-//! and feeds the membrane kernel for online control telemetry.
+//! The functions and C macros share locale-specific tables. Preserve EOF
+//! and the raw classification bits returned by glibc's function symbols.
 
 use std::ffi::{c_int, c_void};
 
@@ -159,6 +158,18 @@ pub(crate) static CTYPE_B_TABLE: [u16; 384] = build_ctype_b_table();
 pub(crate) static CTYPE32_B_TABLE: [u32; 384] = build_ctype32_b_table();
 pub(crate) static TOUPPER_TABLE: [i32; 384] = build_toupper_table();
 pub(crate) static TOLOWER_TABLE: [i32; 384] = build_tolower_table();
+
+#[test]
+fn wide_ctype_masks_are_network_order_and_exclude_non_ascii() {
+    // _ISwupper, _ISwdigit, _ISwspace, and _ISwblank in the wide ABI.
+    for (byte, bit) in [(b'A', 0), (b'9', 3), (b'\n', 5), (b'\t', 8)] {
+        let mask = u32::from_be(CTYPE32_B_TABLE[128 + usize::from(byte)]);
+        assert_ne!(mask & (1 << bit), 0);
+    }
+    assert_eq!(u32::from_be(CTYPE32_B_TABLE[128 + 32]), 0x160);
+    assert!(CTYPE32_B_TABLE[..128].iter().all(|&mask| mask == 0));
+    assert!(CTYPE32_B_TABLE[256..].iter().all(|&mask| mask == 0));
+}
 
 /// Return a pointer to the ctype B table at offset 128 (for legacy `__ctype_b`).
 /// SAFETY: caller must not write through the returned pointer.
@@ -370,7 +381,7 @@ fn classify_in(c: c_int, mask: u16, table: &[u16; 384]) -> c_int {
         runtime_policy::observe(ApiFamily::Ctype, decision.profile, 3, false);
     }
     let flags = table[(c + 128) as usize];
-    c_int::from((flags & mask) != 0)
+    c_int::from(flags & mask)
 }
 
 /// glibc's `c >= -128 && c < 256 ? table[c] : c`.

@@ -1172,34 +1172,6 @@ impl Drop for PinnedSocket {
     }
 }
 
-/// Keep native cancellation active when a pinned socket needs its raw syscall.
-/// Returning Unsupported would release the pin and allow fd reuse to redirect
-/// the operation; a direct raw call would bypass the public cancel window.
-/// The caller restores its entry signal mask before entering. Return Cancel
-/// to the outer ABI only after the adapter has released its owned resources.
-/// A completed syscall remains committed when a request races its return.
-#[inline(never)]
-fn pinned_fallback(
-    cancel: CancellationWait,
-    operation: impl FnOnce() -> Result<isize, c_int>,
-) -> Result<Option<isize>, c_int> {
-    // A permitted requester may install the process-wide handler even if
-    // this worker's sandbox denies local disposition setup.
-    let _ = crate::signal_abi::ensure_native_sigcancel_installed();
-    let mut window = super::NativeCancelWindowGuard::enter(cancel.tid());
-    if cancel.pending() {
-        return Ok(None);
-    }
-    window.arm(cancel.address(), super::current_window_stack_pointer());
-    let result = operation();
-    let interrupted = window.finish();
-    if interrupted && cancel.pending() {
-        Ok(None)
-    } else {
-        result.map(Some)
-    }
-}
-
 pub(super) enum ReceiveResult {
     Ready(isize),
     Cancel,
@@ -1823,7 +1795,9 @@ unsafe fn wait_send_operation(
             restored?;
             // No bytes were accepted. Preserve the captured socket even when
             // a changed contract or denied adapter requires the raw operation.
-            pinned_fallback(cancel, || unsafe { original.blocking() })
+            // SAFETY: the pin outlives this call, the mask is restored and
+            // the original send's buffers remain valid until we return.
+            unsafe { super::pinned_socket_fallback(cancel, || original.blocking()) }
                 .map(|result| result.map_or(SendResult::Cancel, SendResult::Ready))
         }
         other => restored.and(other),
@@ -2044,7 +2018,9 @@ unsafe fn wait_receive_operation(
             restored?;
             // Keep ownership until the original syscall completes. Returning
             // Unsupported here would drop the pin and re-resolve the public fd.
-            pinned_fallback(cancel, || unsafe { operation.blocking() })
+            // SAFETY: the mask is restored and the pin and original receive
+            // buffers remain live across this single syscall.
+            unsafe { super::pinned_socket_fallback(cancel, || operation.blocking()) }
                 .map(|result| result.map_or(ReceiveResult::Cancel, ReceiveResult::Ready))
         }
         other => restored.and(other),

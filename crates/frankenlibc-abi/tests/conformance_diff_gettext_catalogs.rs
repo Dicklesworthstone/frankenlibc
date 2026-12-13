@@ -90,8 +90,8 @@ fn format_catalog(big: bool) -> Vec<u8> {
     };
     let mut image = vec![0; 124];
     let mut store = |offset: usize, words: &[u32]| {
-        for (dst, value) in image[offset..].chunks_exact_mut(4).zip(words) {
-            dst.copy_from_slice(&word(*value));
+        for (dst, value) in image[offset..].as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *dst = word(*value);
         }
     };
     store(0, &[0x9504_12de, 1, 1, 48, 56, 7, 64, 2, 92, 2, 108, 116]);

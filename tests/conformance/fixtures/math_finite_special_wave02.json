@@ -58,12 +58,13 @@
       "spec_section": "C11 7.12.4.1 acos finite-alias domain bucket",
       "inputs": {
         "x": 2.0,
+        "preset_errno": 123,
         "ambient_state_policy": "forbid_fenv_errno_host_long_double_or_f128_overclaim"
       },
       "expected_output": "DOMAIN_NAN",
-      "expected_errno": 33,
+      "expected_errno": 123,
       "mode": "strict",
-      "note": "Domain bucket: finite input outside [-1, 1]."
+      "note": "The finite alias preserves errno on this domain NaN."
     },
     {
       "name": "acos_finite_domain_hardened",
@@ -71,12 +72,13 @@
       "spec_section": "C11 7.12.4.1 acos finite-alias domain bucket",
       "inputs": {
         "x": 2.0,
+        "preset_errno": 123,
         "ambient_state_policy": "forbid_fenv_errno_host_long_double_or_f128_overclaim"
       },
       "expected_output": "DOMAIN_NAN",
-      "expected_errno": 33,
+      "expected_errno": 123,
       "mode": "hardened",
-      "note": "Domain bucket: finite input outside [-1, 1]."
+      "note": "The finite alias preserves errno on this domain NaN."
     },
     {
       "name": "acosf128_finite_mapped_positive_strict",
@@ -210,12 +212,13 @@
       "spec_section": "long-double acosh finite alias, covered as FrankenLibC f64-mapped compatibility",
       "inputs": {
         "x": 0.5,
+        "preset_errno": 123,
         "ambient_state_policy": "forbid_fenv_errno_host_long_double_or_f128_overclaim"
       },
       "expected_output": "DOMAIN_NAN",
-      "expected_errno": 33,
+      "expected_errno": 123,
       "mode": "strict",
-      "note": "No host long-double ABI claim; this fixture covers the documented f64 mapping."
+      "note": "The f64 mapping preserves errno on this domain NaN. No host long-double ABI claim."
     },
     {
       "name": "acoshl_finite_mapped_domain_hardened",
@@ -223,12 +226,13 @@
       "spec_section": "long-double acosh finite alias, covered as FrankenLibC f64-mapped compatibility",
       "inputs": {
         "x": 0.5,
+        "preset_errno": 123,
         "ambient_state_policy": "forbid_fenv_errno_host_long_double_or_f128_overclaim"
       },
       "expected_output": "DOMAIN_NAN",
-      "expected_errno": 33,
+      "expected_errno": 123,
       "mode": "hardened",
-      "note": "No host long-double ABI claim; this fixture covers the documented f64 mapping."
+      "note": "The f64 mapping preserves errno on this domain NaN. No host long-double ABI claim."
     },
     {
       "name": "acosl_finite_mapped_positive_strict",
@@ -262,12 +266,13 @@
       "spec_section": "C11 7.12.4.2 asin finite-alias domain bucket",
       "inputs": {
         "x": 2.0,
+        "preset_errno": 123,
         "ambient_state_policy": "forbid_fenv_errno_host_long_double_or_f128_overclaim"
       },
       "expected_output": "DOMAIN_NAN",
-      "expected_errno": 33,
+      "expected_errno": 123,
       "mode": "strict",
-      "note": "Domain bucket: finite input outside [-1, 1]."
+      "note": "The finite alias preserves errno on this domain NaN."
     },
     {
       "name": "asin_finite_domain_hardened",
@@ -275,12 +280,13 @@
       "spec_section": "C11 7.12.4.2 asin finite-alias domain bucket",
       "inputs": {
         "x": 2.0,
+        "preset_errno": 123,
         "ambient_state_policy": "forbid_fenv_errno_host_long_double_or_f128_overclaim"
       },
       "expected_output": "DOMAIN_NAN",
-      "expected_errno": 33,
+      "expected_errno": 123,
       "mode": "hardened",
-      "note": "Domain bucket: finite input outside [-1, 1]."
+      "note": "The finite alias preserves errno on this domain NaN."
     },
     {
       "name": "asinf128_finite_mapped_negative_strict",

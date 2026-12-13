@@ -1,8 +1,8 @@
 {
   "schema_version": "v1",
   "bead": "bd-bp8fl.1.1",
-  "source_commit": "4dc2b366b2a59e873dd8c136c01a7d53a7e5b327",
-  "generated_at_utc": "2026-12-11T22:55:17Z",
+  "source_commit": "c9aa9ddb2451ac47cd8714d92c80aab6cea27e73",
+  "generated_at_utc": "2026-12-13T09:44:51Z",
   "purpose": "Inventory every declared export as an explicit semantic unknown, with representative source-observed limitations retained as obligations. Inventory completeness is not semantic review, runtime execution, dynamic-symbol availability or replacement readiness.",
   "source_artifacts": {
     "seed_overlay": "tests/conformance/support_semantic_overlay.v1.json",
@@ -58,7 +58,7 @@
       ],
       "module": "frankenlibc-abi::pthread_abi",
       "source_path": "crates/frankenlibc-abi/src/pthread_abi.rs",
-      "source_line": 14543,
+      "source_line": 14593,
       "line_marker": "pub unsafe extern \"C-unwind\" fn __pthread_register_cancel(",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "proof_gap",
@@ -140,7 +140,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 1856,
+      "source_line": 1892,
       "line_marker": "__nss_configure_lookup: process-local source selection",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "limited_bootstrap",
@@ -171,7 +171,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 4210,
+      "source_line": 4246,
       "line_marker": "native file overflow bridge",
       "support_matrix_status": "WrapsHostLibc",
       "semantic_class": "limited_bootstrap",
@@ -198,7 +198,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 6415,
+      "source_line": 6451,
       "line_marker": "bdflush: deprecated Linux syscall",
       "support_matrix_status": "WrapsHostLibc",
       "semantic_class": "unsupported_platform_contract",
@@ -306,7 +306,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 5684,
+      "source_line": 5720,
       "line_marker": "pub unsafe extern \"C\" fn __fentry__()",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "proof_gap",
@@ -336,7 +336,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 10629,
+      "source_line": 10665,
       "line_marker": "__gconv_open",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "limited_bootstrap",
@@ -416,7 +416,7 @@
       ],
       "module": "frankenlibc-abi::unistd_abi",
       "source_path": "crates/frankenlibc-abi/src/unistd_abi.rs",
-      "source_line": 36063,
+      "source_line": 36195,
       "line_marker": "/// GNU asynchronous name/service resolution using the native resolver.",
       "support_matrix_status": "Implemented",
       "semantic_class": "proof_gap",
@@ -496,7 +496,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 7972,
+      "source_line": 8008,
       "line_marker": "// rcmd/rcmd_af: rsh remote command",
       "support_matrix_status": "WrapsHostLibc",
       "semantic_class": "deterministic_fallback",
@@ -518,7 +518,7 @@
       ],
       "module": "frankenlibc-abi::glibc_internal_abi",
       "source_path": "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-      "source_line": 4269,
+      "source_line": 4305,
       "line_marker": "pub unsafe extern \"C-unwind\" fn __printf_fp(",
       "support_matrix_status": "Implemented",
       "semantic_class": "limited_bootstrap",
@@ -686,12 +686,12 @@
         }
       }
     },
-    "source_tree_sha256": "3fd92a0a888a80dcd441da0d67a27bc06bc6cae55862010329ac3fb46b039f2c",
-    "version_script_sha256": "f80f6efae268989fc1642a59ba4fdd90232890686bf8c1404f761bff0a2e1cb2",
+    "source_tree_sha256": "3d8f2019e67dc67d580cc645b84db53c4bc6c2f4903958741c76634bb5fcebeb",
+    "version_script_sha256": "25db58d9641de62797793c58efc40bf9175128498aee1e744f5af57611d200d3",
     "support_rows_sha256": "969d3f418e87998242ff8022be170160060c377bc47bca5754d2b017a3b147aa",
-    "contract_rows_sha256": "8d6fbbce9e0d2ee81e0605e9ec75de253b02fb586a76896651808e70ef004e5a",
+    "contract_rows_sha256": "960e217c1ed10df6db0ecd5580d152f6abff89192ebf3c53134353a162a07cde",
     "summary": {
-      "declared_symbol_count": 4744,
+      "declared_symbol_count": 4750,
       "raw_source_symbol_count": 4744,
       "profile_source_symbol_counts": {
         "interpose-release-linux-x86_64": 4721,
@@ -705,12 +705,12 @@
         "standalone-replace-release-linux-x86_64": 4635,
         "standalone-replace-release-linux-aarch64": 4632
       },
-      "version_script_symbol_count": 4285,
+      "version_script_symbol_count": 4291,
       "support_symbol_count": 4744,
-      "group_count": 193,
-      "unknown_semantics_count": 2250,
+      "group_count": 195,
+      "unknown_semantics_count": 2256,
       "full_semantics_count": 2494,
-      "unqualified_configuration_count": 0
+      "unqualified_configuration_count": 6
     },
     "groups": [
       {
@@ -7423,6 +7423,25 @@
         "next_action": "Review each named symbol against its ISO C/POSIX/GNU contract and existing family differential cases in both modes; record measured behavior gaps in bd-reality-202609-lx578q.7."
       },
       {
+        "id": "unknown-64d6aa8acb65e3b2",
+        "profiles": [],
+        "function_profiles": [],
+        "declaration_kinds": [],
+        "source_modules": [],
+        "version_nodes": [
+          "GCC_3.0"
+        ],
+        "support_status": "not_listed",
+        "contract_ids": [],
+        "semantic_status": "unknown",
+        "backend_review": "unreviewed",
+        "symbols": [
+          "__udivmodti4",
+          "__udivti3"
+        ],
+        "next_action": "Resolve the data/assembly/inactive-module or target/feature declaration before claiming a provider; then review behavior under bd-reality-202609-lx578q.7."
+      },
+      {
         "id": "unknown-64da02e57d581c17",
         "profiles": [
           "interpose-release-linux-x86_64",
@@ -9851,6 +9870,27 @@
           "__clock_settime"
         ],
         "next_action": "Review each named symbol against its ISO C/POSIX/GNU contract and existing family differential cases in both modes; record measured behavior gaps in bd-reality-202609-lx578q.7."
+      },
+      {
+        "id": "unknown-c3b920b3d560aee7",
+        "profiles": [],
+        "function_profiles": [],
+        "declaration_kinds": [],
+        "source_modules": [],
+        "version_nodes": [
+          "GCC_4.3.0"
+        ],
+        "support_status": "not_listed",
+        "contract_ids": [],
+        "semantic_status": "unknown",
+        "backend_review": "unreviewed",
+        "symbols": [
+          "__eqtf2",
+          "__getf2",
+          "__letf2",
+          "__unordtf2"
+        ],
+        "next_action": "Resolve the data/assembly/inactive-module or target/feature declaration before claiming a provider; then review behavior under bd-reality-202609-lx578q.7."
       },
       {
         "id": "unknown-c6e8bcebd4b50bb7",

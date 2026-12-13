@@ -259,7 +259,7 @@ fn manifest_policy_pins_required_invariants() -> TestResult {
     let policy = m.get("policy").ok_or("missing policy")?;
     for key in [
         "must_sort_fixture_json_paths",
-        "must_skip_malformed_fixture_json_with_diagnostic",
+        "must_reject_malformed_fixture_json_with_diagnostic",
         "must_reject_empty_or_fully_invalid_fixture_directory",
         "must_run_mode_both_cases_under_strict_and_hardened",
         "must_preserve_caller_timestamp",
@@ -280,6 +280,7 @@ fn manifest_underlying_lib_functions_are_pinned() -> TestResult {
     let m = load_json(&manifest_path(&root))?;
     let functions = json_array(&m, "underlying_lib_functions")?;
     for expected in [
+        "frankenlibc_harness::FixtureSet::from_directory",
         "frankenlibc_harness::FixtureSet::from_file",
         "frankenlibc_harness::asupersync_orchestrator::run_fixture_verification",
         "frankenlibc_harness::TestRunner::run",
@@ -305,8 +306,8 @@ fn harness_source_registers_verify_subcommand() -> TestResult {
         "harness.rs must register Command::Verify match arm",
     )?;
     require(
-        src.contains("FixtureSet::from_file"),
-        "verify arm must load fixture JSON via FixtureSet::from_file",
+        src.contains("FixtureSet::from_directory"),
+        "verify must use the shared directory validator",
     )?;
     require(
         src.contains("run_fixture_verification"),
@@ -367,10 +368,20 @@ fn cli_writes_markdown_json_and_suite_reports_for_passing_fixtures() -> TestResu
 
     let json_report = load_json(&report.with_extension("json"))?;
     validate_success_report(&json_report)?;
+    let counts = &json_report["fixture_counts"];
+    require(
+        *counts
+            == serde_json::json!({
+                "input_sets": 1, "parsed_sets": 1, "rejected_sets": 0, "input_cases": 1,
+                "selected": 2, "skipped": 0, "executed": 2, "failed": 0, "diagnostic_only": false
+            }),
+        format!("unexpected fixture counts {counts}"),
+    )?;
 
     #[cfg(feature = "asupersync-tooling")]
     {
         let suite = load_json(&report.with_extension("suite.json"))?;
+        require(suite["fixture_counts"] == *counts, "suite counts mismatch")?;
         require(
             json_u64(&suite, "total")? == 2,
             "suite report must include both mode executions",
@@ -399,36 +410,135 @@ fn cli_empty_fixture_dir_fails_closed() -> TestResult {
 }
 
 #[test]
-fn cli_malformed_fixture_is_skipped_but_valid_fixture_still_runs() -> TestResult {
+fn cli_rejects_empty_sets_and_marks_diagnostic_runs() -> TestResult {
+    let bin = find_harness_binary()?;
+    let dir = unique_tmp_dir("counts")?;
+    let fixture = load_json(&write_fixture_set(&dir.join("control"), "99")?)?;
+    for (kind, diagnostic) in [
+        ("empty", Some("empty fixture set")),
+        ("typo", Some("invalid fixture mode")),
+        (" BOTH ", None),
+    ] {
+        let mut input = fixture.clone();
+        if kind == "empty" {
+            input["cases"] = serde_json::json!([]);
+        } else {
+            input["cases"][0]["mode"] = Value::from(kind);
+        }
+        let fixtures = dir.join(kind);
+        std::fs::create_dir(&fixtures).map_err(|e| e.to_string())?;
+        std::fs::write(fixtures.join("case.json"), input.to_string()).map_err(|e| e.to_string())?;
+        let report = dir.join(format!("{kind}.md"));
+        let run = Command::new(&bin)
+            .args(["verify", "--allow-failures", "--fixture"])
+            .arg(&fixtures)
+            .arg("--report")
+            .arg(&report)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if let Some(message) = diagnostic {
+            require(
+                !run.status.success() && String::from_utf8_lossy(&run.stderr).contains(message),
+                format!("expected {message}, got {run:?}"),
+            )?;
+            require(!report.exists(), "invalid inputs published a report")?;
+        } else {
+            require(run.status.success(), "diagnostic run should finish")?;
+            let json = load_json(&report.with_extension("json"))?;
+            let counts = &json["fixture_counts"];
+            require(
+                counts["diagnostic_only"] == true
+                    && counts["executed"] == 2
+                    && counts["failed"] == 2,
+                format!("diagnostic lost failures {counts}"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_malformed_sibling_cannot_earn_a_passing_report() -> TestResult {
     let bin = find_harness_binary()?;
     let dir = unique_tmp_dir("malformed")?;
     let fixture_dir = dir.join("fixtures");
     write_fixture_set(&fixture_dir, "1")?;
-    let bad_path = fixture_dir.join("bad.json");
-    std::fs::write(&bad_path, "{not valid json")
-        .map_err(|e| format!("write malformed fixture: {e}"))?;
     let report_dir = dir.join("reports");
     std::fs::create_dir_all(&report_dir).map_err(|e| format!("mkdir report dir: {e}"))?;
+    let control = report_dir.join("control.md");
+    let good = run_verify(&bin, &fixture_dir, Some(&control))?;
+    require(good.status.success(), "valid sibling alone must pass")?;
+    validate_success_report(&load_json(&control.with_extension("json"))?)?;
+    std::fs::write(fixture_dir.join("bad.json"), "{not valid json")
+        .map_err(|e| format!("write malformed fixture: {e}"))?;
     let report = report_dir.join("verify.current.md");
 
-    let out = run_verify(&bin, &fixture_dir, Some(&report))?;
-    if !out.status.success() {
-        return Err(format!(
-            "verify command with one malformed fixture failed: status={:?} stderr={}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        ));
+    for flags in [vec![], vec!["--isolate", "--allow-failures"]] {
+        let out = Command::new(&bin)
+            .args(["verify", "--fixture"])
+            .arg(&fixture_dir)
+            .arg("--report")
+            .arg(&report)
+            .args(flags)
+            .output()
+            .map_err(|e| format!("verify: {e}"))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        require(!out.status.success(), "mixed input must fail")?;
+        require(
+            stderr.contains("1 parsed, 1 rejected") && stderr.contains("bad.json"),
+            format!("missing rejected input diagnostic: {stderr}"),
+        )?;
+        require(
+            !report.exists() && !report.with_extension("json").exists(),
+            "partial verification must not publish a passing report",
+        )?;
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    require(
-        stderr.contains("Skipping"),
-        "stderr must report skipped malformed fixture",
-    )?;
-    require(
-        stderr.contains("bad.json"),
-        "stderr must name malformed fixture path",
-    )?;
-    validate_success_report(&load_json(&report.with_extension("json"))?)
+    Ok(())
+}
+
+#[test]
+fn cli_duplicate_cases_fail_before_execution_or_publication() -> TestResult {
+    let bin = find_harness_binary()?;
+    let dir = unique_tmp_dir("duplicate")?;
+    let fixtures = dir.join("fixtures");
+    let source = write_fixture_set(&fixtures, "1")?;
+    let mut second = load_json(&source)?;
+    second["cases"][0]["mode"] = " STRICT ".into();
+    std::fs::write(fixtures.join("alias.json"), second.to_string())
+        .map_err(|e| format!("write duplicate: {e}"))?;
+
+    for (command, flags) in [
+        ("verify", &["--isolate", "--allow-failures"][..]),
+        ("conformance-matrix", &["--fail-on-mismatch"][..]),
+    ] {
+        let report = dir.join(format!("{command}.md"));
+        let json = report.with_extension("json");
+        let log = report.with_extension("jsonl");
+        let mut cmd = Command::new(&bin);
+        cmd.arg(command).arg("--fixture").arg(&fixtures).args(flags);
+        if command == "verify" {
+            cmd.arg("--report").arg(&report);
+        } else {
+            cmd.arg("--output").arg(&json).arg("--log").arg(&log);
+        }
+        let out = cmd.output().map_err(|e| format!("{command}: {e}"))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        require(!out.status.success(), "duplicate traces must fail")?;
+        for expected in [
+            "duplicate fixture identity",
+            "strlen::strict::strlen_one_byte",
+            "alias.json",
+            "string_strlen.json",
+            "0 executed",
+        ] {
+            require(stderr.contains(expected), format!("{command}: {stderr}"))?;
+        }
+        require(
+            !report.exists() && !json.exists() && !log.exists(),
+            "duplicate traces must not publish results",
+        )?;
+    }
+    Ok(())
 }
 
 #[test]

@@ -42,6 +42,8 @@ pub struct CaptureStats {
     pub refreshed_cases: usize,
     /// Number of strict/both cases skipped due to unsupported host capture.
     pub skipped_cases: usize,
+    /// Skipped cases where execution itself failed.
+    pub failed_cases: usize,
     /// Human-readable capture warnings.
     pub warnings: Vec<String>,
 }
@@ -57,6 +59,14 @@ pub struct CapturedFixtureSet {
     pub stats: CaptureStats,
 }
 
+/// Input totals before family selection, and the artifacts selected for refresh.
+#[derive(Debug)]
+pub struct CaptureRun {
+    pub input_sets: usize,
+    pub input_cases: usize,
+    pub artifacts: Vec<CapturedFixtureSet>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CaptureMetadata {
     captured_at: String,
@@ -70,34 +80,22 @@ struct CaptureMetadata {
 pub fn capture_family_fixtures(
     template_dir: &Path,
     family_filter: &str,
-) -> Result<Vec<CapturedFixtureSet>, String> {
+) -> Result<CaptureRun, String> {
     let metadata = detect_capture_metadata()?;
     let mut captured = Vec::new();
-    let mut entries = std::fs::read_dir(template_dir)
-        .map_err(|err| format!("failed reading {}: {err}", template_dir.display()))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-        .collect::<Vec<_>>();
-    entries.sort();
-
-    for path in entries {
-        let Some(file_name) = path
+    let inputs = FixtureSet::from_directory(template_dir)?;
+    let input_sets = inputs.len();
+    let input_cases = inputs.iter().map(|(_, set)| set.cases.len()).sum();
+    for (path, fixture_set) in inputs {
+        let file_name = path
             .file_name()
             .and_then(|value| value.to_str())
-            .map(str::to_string)
-        else {
-            continue;
-        };
+            .ok_or_else(|| format!("invalid fixture filename: {}", path.display()))?
+            .to_owned();
         let file_stem = path
             .file_stem()
             .and_then(|value| value.to_str())
             .unwrap_or_default();
-
-        let fixture_set = match FixtureSet::from_file(&path) {
-            Ok(fixture_set) => fixture_set,
-            Err(_) => continue,
-        };
 
         if !matches_family_filter(&fixture_set.family, file_stem, family_filter) {
             continue;
@@ -118,7 +116,11 @@ pub fn capture_family_fixtures(
         ));
     }
 
-    Ok(captured)
+    Ok(CaptureRun {
+        input_sets,
+        input_cases,
+        artifacts: captured,
+    })
 }
 
 fn detect_capture_metadata() -> Result<CaptureMetadata, String> {
@@ -270,7 +272,7 @@ fn recapture_fixture_set(
         }
 
         match execute_fixture_case(&case.function, &case.inputs, "strict") {
-            Ok(run) if run.host_output != "SKIP" => {
+            Ok(run) if run.observed_host_parity().is_some() => {
                 case.expected_output = run.host_output;
                 stats.refreshed_cases += 1;
             }
@@ -283,6 +285,7 @@ fn recapture_fixture_set(
             }
             Err(err) => {
                 stats.skipped_cases += 1;
+                stats.failed_cases += 1;
                 stats.warnings.push(format!(
                     "{}:{} capture error: {}",
                     source.family, case.name, err
