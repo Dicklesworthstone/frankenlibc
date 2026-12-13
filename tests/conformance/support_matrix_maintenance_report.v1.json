@@ -1,11 +1,11 @@
 {
   "schema_version": "v1",
   "bead": "bd-3g4p",
-  "generated_at": "2026-12-13T09:45:55Z",
-  "source_commit": "c9aa9ddb2451ac47cd8714d92c80aab6cea27e73",
-  "source_generated_at_utc": "2026-12-13T09:44:51Z",
-  "newest_abi_commit": "c9aa9ddb2451ac47cd8714d92c80aab6cea27e73",
-  "newest_abi_commit_time": "2026-12-13T04:44:51-05:00",
+  "generated_at": "2026-12-13T22:22:35Z",
+  "source_commit": "653c84fc17f4f20458f48abc96afc8ea3fddde52",
+  "source_generated_at_utc": "2026-12-13T21:22:47Z",
+  "newest_abi_commit": "2782a991ce5d1f1b8926e858822974e6b53902ec",
+  "newest_abi_commit_time": "2026-12-13T14:44:06-05:00",
   "summary": {
     "total_symbols": 4744,
     "status_validated": 4744,
@@ -20,20 +20,20 @@
   "coverage_dashboard": {
     "total_symbols": 4744,
     "status_counts": {
-      "Implemented": 4071,
+      "Implemented": 4073,
       "RawSyscall": 409,
-      "WrapsHostLibc": 264,
+      "WrapsHostLibc": 262,
       "GlibcCallThrough": 0,
       "Stub": 0
     },
     "status_share_pct": {
-      "Implemented": 85.8,
+      "Implemented": 85.9,
       "RawSyscall": 8.6,
-      "WrapsHostLibc": 5.6,
+      "WrapsHostLibc": 5.5,
       "GlibcCallThrough": 0.0,
       "Stub": 0.0
     },
-    "native_coverage_pct": 94.4
+    "native_coverage_pct": 94.5
   },
   "trend": {
     "baseline_report_path": "/data/projects/frankenlibc/tests/conformance/support_matrix_maintenance_report.v1.json",
@@ -73,7 +73,7 @@
       "Stub": 0,
       "WrapsHostLibc": 0
     },
-    "native_coverage_pct_delta": 0.04,
+    "native_coverage_pct_delta": -0.02,
     "reclassified_symbol_count": 0,
     "new_symbol_count": 0,
     "removed_symbol_count": 0,
@@ -126,10 +126,10 @@
       "stub_generator_macros": [],
       "host_census": {
         "path": "/data/projects/frankenlibc/tests/conformance/host_delegation_census.v1.json",
-        "artifact_sha256": "fe6639d68166b8895d1adad5da7f0ed3312af1a1f601bdf3eeb4fcd04a1c3840",
+        "artifact_sha256": "b6e378fbc3124c0f3316a60a15dcea77b9d4b4b4cf389333af274422263107e5",
         "schema_version": "host_delegation_census.v1",
         "detector_version": 28,
-        "source_tree_sha256": "3d8f2019e67dc67d580cc645b84db53c4bc6c2f4903958741c76634bb5fcebeb"
+        "source_tree_sha256": "b68d7567259a8e080b6a027e439835bcf5e4acd24f8bb87ddce839e606351f4a"
       }
     },
     "summary": {
@@ -12825,10 +12825,10 @@
       {
         "symbol": "_authenticate",
         "module": "rpc_abi",
-        "current_status": "WrapsHostLibc",
+        "current_status": "Implemented",
         "evidence_state": "none",
         "derived_status": null,
-        "recommended_status": "WrapsHostLibc",
+        "recommended_status": "Implemented",
         "promotion_suppressed": false,
         "downgrade_mismatch": false,
         "provenance": {}
@@ -17353,10 +17353,10 @@
       {
         "symbol": "callrpc",
         "module": "rpc_abi",
-        "current_status": "WrapsHostLibc",
+        "current_status": "Implemented",
         "evidence_state": "none",
         "derived_status": null,
-        "recommended_status": "WrapsHostLibc",
+        "recommended_status": "Implemented",
         "promotion_suppressed": false,
         "downgrade_mismatch": false,
         "provenance": {}
@@ -20903,7 +20903,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2255",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2258",
             "host_symbols": [
               "dl_iterate_phdr"
             ],
@@ -20912,8 +20912,8 @@
             ],
             "callsite_count": 2,
             "callsite_ids": [
-              "dlfcn_abi:dl_iterate_phdr:2255:001",
-              "dlfcn_abi:dl_iterate_phdr:2255:002"
+              "dlfcn_abi:dl_iterate_phdr:2258:001",
+              "dlfcn_abi:dl_iterate_phdr:2258:002"
             ]
           }
         }
@@ -20929,7 +20929,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:6298",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:6301",
             "host_symbols": [
               "dladdr"
             ],
@@ -20938,7 +20938,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "dlfcn_abi:dladdr:6298:001"
+              "dlfcn_abi:dladdr:6301:001"
             ]
           }
         }
@@ -20979,7 +20979,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2037",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2040",
             "host_symbols": [
               "dlclose"
             ],
@@ -20988,8 +20988,8 @@
             ],
             "callsite_count": 2,
             "callsite_ids": [
-              "dlfcn_abi:dlclose:2037:001",
-              "dlfcn_abi:dlclose:2037:002"
+              "dlfcn_abi:dlclose:2040:001",
+              "dlfcn_abi:dlclose:2040:002"
             ]
           }
         }
@@ -21052,7 +21052,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1050",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1053",
             "host_symbols": [
               "dlopen"
             ],
@@ -21061,7 +21061,7 @@
             ],
             "callsite_count": 1,
             "callsite_ids": [
-              "dlfcn_abi:dlopen:1050:001"
+              "dlfcn_abi:dlopen:1053:001"
             ]
           }
         }
@@ -21077,7 +21077,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1387",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1390",
             "host_symbols": [
               "dlsym"
             ],
@@ -21087,12 +21087,12 @@
             ],
             "callsite_count": 6,
             "callsite_ids": [
-              "dlfcn_abi:dlsym:1387:001",
-              "dlfcn_abi:dlsym:1387:002",
-              "dlfcn_abi:dlsym:1387:003",
-              "dlfcn_abi:dlsym:1387:004",
-              "dlfcn_abi:dlsym:1387:005",
-              "dlfcn_abi:dlsym:1387:006"
+              "dlfcn_abi:dlsym:1390:001",
+              "dlfcn_abi:dlsym:1390:002",
+              "dlfcn_abi:dlsym:1390:003",
+              "dlfcn_abi:dlsym:1390:004",
+              "dlfcn_abi:dlsym:1390:005",
+              "dlfcn_abi:dlsym:1390:006"
             ]
           }
         }
@@ -21108,7 +21108,7 @@
         "downgrade_mismatch": false,
         "provenance": {
           "host_census": {
-            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1727",
+            "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1730",
             "host_symbols": [
               "dlvsym"
             ],
@@ -21118,10 +21118,10 @@
             ],
             "callsite_count": 4,
             "callsite_ids": [
-              "dlfcn_abi:dlvsym:1727:001",
-              "dlfcn_abi:dlvsym:1727:002",
-              "dlfcn_abi:dlvsym:1727:003",
-              "dlfcn_abi:dlvsym:1727:004"
+              "dlfcn_abi:dlvsym:1730:001",
+              "dlfcn_abi:dlvsym:1730:002",
+              "dlfcn_abi:dlvsym:1730:003",
+              "dlfcn_abi:dlvsym:1730:004"
             ]
           }
         }
@@ -53576,16 +53576,16 @@
   },
   "status_distribution": {
     "Implemented": {
-      "count": 4071,
-      "fixture_linked": 909
+      "count": 4073,
+      "fixture_linked": 911
     },
     "RawSyscall": {
       "count": 409,
       "fixture_linked": 157
     },
     "WrapsHostLibc": {
-      "count": 264,
-      "fixture_linked": 139
+      "count": 262,
+      "fixture_linked": 137
     }
   },
   "module_coverage": {
@@ -54948,7 +54948,7 @@
     "__ynf_finite": "Implemented",
     "__ynl_finite": "Implemented",
     "__yp_check": "Implemented",
-    "_authenticate": "WrapsHostLibc",
+    "_authenticate": "Implemented",
     "_dl_find_object": "WrapsHostLibc",
     "_dl_mcount_wrapper": "Implemented",
     "_dl_mcount_wrapper_check": "Implemented",
@@ -55352,7 +55352,7 @@
     "cacosl": "Implemented",
     "call_once": "Implemented",
     "calloc": "WrapsHostLibc",
-    "callrpc": "WrapsHostLibc",
+    "callrpc": "Implemented",
     "canonicalize": "Implemented",
     "canonicalize_file_name": "Implemented",
     "canonicalizef": "Implemented",

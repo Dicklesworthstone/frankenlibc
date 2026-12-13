@@ -29,8 +29,24 @@ FN_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 EXPORT_FN_RE = re.compile(
     r'\bpub\s+unsafe\s+extern\s+"C"\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\('
 )
+ANY_EXPORT_FN_RE = re.compile(
+    r'\bpub\s+(?:unsafe\s+)?extern\s+"C(?:-unwind)?"\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\('
+)
+MACRO_STUB_RE = re.compile(
+    r'^\s*([A-Za-z_][A-Za-z0-9_]*_stub)!\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)'
+)
 MSG_RE = re.compile(r"(?:todo|unimplemented|panic)!\s*\(\s*\"([^\"]*)\"")
 COMMENT_DECLARED_STUB_RE = re.compile(r"\bStub(?:bed)?\b")
+
+# Audited constant/no-op exports whose trivial body IS the exact upstream/POSIX/RFC specification.
+SPEC_EXACT_CONSTANT_EXPORTS: dict[str, str] = {
+    "xdr_void": "RFC 4506 / glibc xdr_void(void) unconditionally returns TRUE (1).",
+    "__libc_current_sigrtmin": "Linux/glibc NPTL reserves signals 32..33, so SIGRTMIN is exact constant 34.",
+    "__libc_current_sigrtmax": "Linux/glibc SIGRTMAX is exact constant 64.",
+    "arc4random_addrandom": "OpenBSD/glibc deprecated no-op; CSPRNG self-seeds from kernel getrandom.",
+    "arc4random_stir": "OpenBSD/glibc deprecated no-op; CSPRNG self-seeds from kernel getrandom.",
+    "__libc_alloc_buffer_create_failure": "glibc alloc_buffer failure sentinel constructor returning {null, null}.",
+}
 
 STATUS_ORDER = [
     "Implemented",
@@ -338,6 +354,248 @@ def scan_exported_comment_stubs(
     return rows
 
 
+def _strip_rust_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+def _classify_trivial_export_body(raw_body: str) -> tuple[str | None, str]:
+    """Classify an extern \"C\" function body if it is a trivial stub/no-op/constant."""
+    body = _strip_rust_comments(raw_body).strip()
+    norm = re.sub(r"\s+", " ", body).strip()
+    # Strip purely-discarding `let _ = ident;` / `let _ = (a, b);` prefixes (never function calls)
+    stripped = norm
+    while True:
+        nxt = re.sub(
+            r"^(?:let\s+_\s*=\s*(?:[A-Za-z_][A-Za-z0-9_]*|\(\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*\s*,?\s*\))\s*;\s*)",
+            "",
+            stripped,
+        ).strip()
+        if nxt == stripped:
+            break
+        stripped = nxt
+
+    if stripped in ("", "()", ";"):
+        return "void_noop", norm[:120]
+
+    const_expr = (
+        r"(?:return\s+)?(?:"
+        r"-?\d+|true|false|0\.0|1\.0|"
+        r"(?:core::|std::)?ptr::null(?:_mut)?\(\)|"
+        r'b"\\0"\.as_ptr\(\)\s*(?:as\s+\*const\s+c_char|\.cast\(\))|'
+        r"[A-Z][A-Z0-9_]+"
+        r")\s*;?"
+    )
+    if re.fullmatch(const_expr, stripped):
+        return "constant_return", norm[:120]
+
+    errno_const = (
+        r"(?:unsafe\s*\{\s*)?"
+        r"(?:(?:crate::)?errno_abi::)?set_abi_errno\(\s*libc::(?:ENOSYS|ENOTSUP|EOPNOTSUPP|EPERM|EAFNOSUPPORT|EINVAL)\s*\)\s*;?\s*"
+        r"(?:\}\s*;?\s*)?"
+        + const_expr
+    )
+    if re.fullmatch(errno_const, stripped):
+        return "errno_constant_stub", norm[:120]
+
+    return None, norm[:120]
+
+
+def _extract_attr_block(text: str, fn_start: int) -> str:
+    """Collect contiguous attribute/comment lines immediately preceding fn_start."""
+    prefix = text[:fn_start]
+    lines = prefix.splitlines()
+    attrs: list[str] = []
+    for line in reversed(lines):
+        s = line.strip()
+        if not s or s.startswith("//"):
+            continue
+        if s.startswith("#[") or s.endswith("]") or s.endswith(","):
+            attrs.append(s)
+            continue
+        break
+    attrs.reverse()
+    return " ".join(attrs)
+
+
+def _attr_is_debug_or_test_only(attrs: str) -> bool:
+    compact = re.sub(r"\s+", "", attrs)
+    return (
+        "#[cfg(test)]" in compact
+        or "#[cfg(debug_assertions)]" in compact
+        or "#[cfg(all(debug_assertions," in compact
+        or ",debug_assertions))]" in compact
+    )
+
+
+def _load_semantic_contract_patterns(
+    semantic_inventory_path: Path | None,
+) -> list[tuple[re.Pattern[str], str, str]]:
+    if semantic_inventory_path is None or not semantic_inventory_path.is_file():
+        return []
+    doc = _load_json(semantic_inventory_path)
+    patterns: list[tuple[re.Pattern[str], str, str]] = []
+    for entry in doc.get("entries", []):
+        if not isinstance(entry, dict):
+            continue
+        cid = str(entry.get("id", ""))
+        sclass = str(entry.get("semantic_class", ""))
+        for pat in entry.get("symbols", []):
+            if isinstance(pat, str) and pat:
+                rx = re.compile("^" + re.escape(pat).replace(r"\*", ".*") + "$")
+                patterns.append((rx, cid, sclass))
+    return patterns
+
+
+def scan_hidden_ast_macro_stubs(
+    workspace_root: Path,
+    scan_roots: list[Path],
+    support_symbols: dict[str, dict[str, Any]],
+    semantic_inventory_path: Path | None = None,
+) -> dict[str, Any]:
+    """Detect macro-generated stubs and trivial constant/no-op/ENOSYS ABI exports."""
+    contract_patterns = _load_semantic_contract_patterns(semantic_inventory_path)
+
+    def match_contract(sym: str) -> tuple[str | None, str | None]:
+        for rx, cid, sclass in contract_patterns:
+            if rx.match(sym):
+                return cid, sclass
+        return None, None
+
+    non_trivial_active_syms: set[str] = set()
+    raw_candidates: list[dict[str, Any]] = []
+
+    for scan_root in sorted(scan_roots, key=lambda p: p.as_posix()):
+        for path in sorted(scan_root.rglob("*.rs")):
+            path_str = path.as_posix()
+            if "/tests/" in path_str or "crates/frankenlibc-abi/src/" not in path_str:
+                continue
+            full_text = path.read_text(encoding="utf-8")
+            test_idx = full_text.find("\n#[cfg(test)]")
+            text = full_text[:test_idx] if test_idx != -1 else full_text
+            rel_path = path.relative_to(workspace_root).as_posix()
+
+            # 1. Macro-generated stubs (e.g. xdr_stub!, nss_files_*_stub!)
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                mm = MACRO_STUB_RE.match(line)
+                if not mm:
+                    continue
+                macro_name, sym = mm.group(1), mm.group(2)
+                raw_candidates.append(
+                    {
+                        "symbol": sym,
+                        "kind": "macro_stub",
+                        "macro_name": macro_name,
+                        "body_excerpt": line.strip()[:120],
+                        "path": rel_path,
+                        "line": line_no,
+                    }
+                )
+
+            # 2. Exported extern "C" / "C-unwind" functions with trivial bodies
+            for m in ANY_EXPORT_FN_RE.finditer(text):
+                sym = m.group(1)
+                attrs = _extract_attr_block(text, m.start())
+                if _attr_is_debug_or_test_only(attrs):
+                    continue
+                brace = text.find("{", m.end())
+                if brace == -1 or ";" in text[m.start() : brace]:
+                    continue
+                depth = 0
+                end = brace
+                for i in range(brace, len(text)):
+                    ch = text[i]
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            end = i
+                            break
+                if depth != 0:
+                    continue
+                kind, excerpt = _classify_trivial_export_body(text[brace + 1 : end])
+                if kind is None:
+                    non_trivial_active_syms.add(sym)
+                else:
+                    line_no = text[: m.start()].count("\n") + 1
+                    raw_candidates.append(
+                        {
+                            "symbol": sym,
+                            "kind": kind,
+                            "macro_name": None,
+                            "body_excerpt": excerpt,
+                            "path": rel_path,
+                            "line": line_no,
+                        }
+                    )
+
+    entries: list[dict[str, Any]] = []
+    spec_exact_excluded: list[dict[str, Any]] = []
+    for cand in raw_candidates:
+        sym = cand["symbol"]
+        # Ignore architecture-fallback stubs when an active non-trivial implementation exists.
+        if sym in non_trivial_active_syms:
+            continue
+        if sym in SPEC_EXACT_CONSTANT_EXPORTS:
+            spec_exact_excluded.append(
+                {
+                    "symbol": sym,
+                    "kind": cand["kind"],
+                    "path": cand["path"],
+                    "line": cand["line"],
+                    "spec_rationale": SPEC_EXACT_CONSTANT_EXPORTS[sym],
+                }
+            )
+            continue
+        support = support_symbols.get(sym)
+        support_status = support.get("status") if support else None
+        contract_id, semantic_class = match_contract(sym)
+        has_contract = contract_id is not None
+        undocumented_impl = support_status == "Implemented" and not has_contract
+        entries.append(
+            {
+                "symbol": sym,
+                "kind": cand["kind"],
+                "macro_name": cand["macro_name"],
+                "family": classify_comment_stub_family(sym),
+                "path": cand["path"],
+                "line": cand["line"],
+                "body_excerpt": cand["body_excerpt"],
+                "in_support_matrix": support is not None,
+                "support_status": support_status,
+                "support_module": support.get("module") if support else None,
+                "has_semantic_contract": has_contract,
+                "semantic_contract_id": contract_id,
+                "semantic_class": semantic_class,
+                "undocumented_implemented": undocumented_impl,
+            }
+        )
+
+    entries.sort(key=lambda r: (r["kind"], r["path"], r["line"], r["symbol"]))
+    spec_exact_excluded.sort(key=lambda r: (r["symbol"], r["path"], r["line"]))
+    by_kind = Counter(r["kind"] for r in entries)
+    by_family = Counter(r["family"] for r in entries)
+    undoc_syms = sorted({r["symbol"] for r in entries if r["undocumented_implemented"]})
+    return {
+        "purpose": (
+            "AST/brace + macro-invocation scan surfacing every macro-generated stub "
+            "(*_stub!) and trivial void-no-op / constant-return / ENOSYS-constant ABI export "
+            "so no stub can hide behind support_matrix Implemented with Stub=0."
+        ),
+        "occurrence_count": len(entries),
+        "unique_symbol_count": len({r["symbol"] for r in entries}),
+        "by_kind": dict(sorted(by_kind.items())),
+        "by_family": dict(sorted(by_family.items())),
+        "documented_contract_count": sum(1 for r in entries if r["has_semantic_contract"]),
+        "undocumented_implemented_count": len(undoc_syms),
+        "undocumented_implemented_symbols": undoc_syms,
+        "spec_exact_constant_exclusions": spec_exact_excluded,
+        "entries": entries,
+    }
+
+
 def risk_tier(score: int) -> str:
     if score >= 120:
         return "critical"
@@ -629,6 +887,7 @@ def build_payload(
     support_matrix_path: Path,
     replacement_profile_path: Path,
     scan_roots: list[Path],
+    semantic_inventory_path: Path | None = None,
 ) -> dict[str, Any]:
     workspace_root = support_matrix_path.resolve().parent
     matrix = _load_json(support_matrix_path)
@@ -644,6 +903,9 @@ def build_payload(
     source_rows = scan_source_debt(workspace_root, scan_roots, support_symbols)
     comment_stub_rows = scan_exported_comment_stubs(
         workspace_root, scan_roots, support_symbols
+    )
+    hidden_ast_macro_surface = scan_hidden_ast_macro_stubs(
+        workspace_root, scan_roots, support_symbols, semantic_inventory_path
     )
     risk_rows = build_risk_ranking(source_rows, replacement_view)
 
@@ -725,6 +987,7 @@ def build_payload(
             "by_family": dict(sorted(comment_stub_by_family.items())),
             "entries": comment_stub_rows,
         },
+        "exported_hidden_ast_macro_stub_surface": hidden_ast_macro_surface,
         "risk_policy": {
             "family_weights": FAMILY_WEIGHTS,
             "status_weights": {
@@ -765,6 +1028,15 @@ def build_payload(
             "exported_comment_declared_stub_symbols": [
                 row["symbol"] for row in comment_stub_rows
             ],
+            "exported_hidden_ast_macro_stub_count": hidden_ast_macro_surface[
+                "unique_symbol_count"
+            ],
+            "undocumented_implemented_hidden_stub_count": hidden_ast_macro_surface[
+                "undocumented_implemented_count"
+            ],
+            "undocumented_implemented_hidden_stub_symbols": hidden_ast_macro_surface[
+                "undocumented_implemented_symbols"
+            ],
             "ambiguity_resolved": True,
             "notes": [
                 "Exported status and source debt are reported in separate sections to avoid blind spots.",
@@ -793,6 +1065,12 @@ def build_payload(
             ),
             "nonzero_matrix_delta_count": len(matrix_deltas),
             "exported_comment_declared_stub_count": len(comment_stub_rows),
+            "exported_hidden_ast_macro_stub_count": hidden_ast_macro_surface[
+                "unique_symbol_count"
+            ],
+            "undocumented_implemented_hidden_stub_count": hidden_ast_macro_surface[
+                "undocumented_implemented_count"
+            ],
         },
     }
     return payload
@@ -826,6 +1104,17 @@ def main() -> int:
         help="Additional scan root(s). Defaults to core and abi source roots.",
     )
     parser.add_argument(
+        "--semantic-inventory",
+        type=Path,
+        default=Path("tests/conformance/semantic_contract_inventory.v1.json"),
+        help="Path to semantic_contract_inventory.v1.json",
+    )
+    parser.add_argument(
+        "--fail-on-undocumented-stubs",
+        action="store_true",
+        help="Exit non-zero if any macro/constant/no-op stub labeled Implemented lacks a semantic contract entry",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="Check mode: fail if output differs from generated payload",
@@ -835,6 +1124,11 @@ def main() -> int:
     support_matrix_path = args.support_matrix.resolve()
     workspace_root = support_matrix_path.parent
     replacement_profile_path = (workspace_root / args.replacement_profile).resolve()
+    semantic_inventory_path = (
+        args.semantic_inventory.resolve()
+        if args.semantic_inventory.is_absolute()
+        else (workspace_root / args.semantic_inventory).resolve()
+    )
 
     if args.scan_roots:
         scan_roots = [(workspace_root / Path(root)).resolve() for root in args.scan_roots]
@@ -852,7 +1146,21 @@ def main() -> int:
         print(f"FAIL: missing replacement profile {replacement_profile_path}")
         return 1
 
-    payload = build_payload(support_matrix_path, replacement_profile_path, scan_roots)
+    payload = build_payload(
+        support_matrix_path,
+        replacement_profile_path,
+        scan_roots,
+        semantic_inventory_path if semantic_inventory_path.exists() else None,
+    )
+
+    undoc_count = payload["reconciliation"]["undocumented_implemented_hidden_stub_count"]
+    if args.fail_on_undocumented_stubs and undoc_count > 0:
+        undoc_syms = payload["reconciliation"]["undocumented_implemented_hidden_stub_symbols"]
+        print(
+            f"FAIL: {undoc_count} macro/constant/no-op stub(s) labeled Implemented without semantic contract entries: "
+            + ", ".join(undoc_syms[:25])
+        )
+        return 1
 
     if args.check:
         if not args.output.exists():

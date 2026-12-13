@@ -65,6 +65,27 @@
 #include <wchar.h>
 #include <wctype.h>
 
+static const char *flc_tmp_base(void) {
+    const char *d = getenv("FLC_WAVE_TMP");
+    return (d && d[0]) ? d : "/tmp";
+}
+
+static FILE *flc_tmpfile(void) {
+    const char *d = getenv("FLC_WAVE_TMP");
+    if (d && d[0]) {
+        char pat[512];
+        snprintf(pat, sizeof(pat), "%s/flc_w1_tf_XXXXXX", d);
+        int fd = mkstemp(pat);
+        if (fd >= 0) {
+            unlink(pat);
+            FILE *fp = fdopen(fd, "w+");
+            if (fp) return fp;
+            close(fd);
+        }
+    }
+    return tmpfile();
+}
+
 static const char *prov_of(const char *sym) {
     void *p = dlsym(RTLD_DEFAULT, sym);
     if (!p) {
@@ -333,19 +354,19 @@ static void test_stdlib(void) {
 
     /* mkostemp / mkstemps / mkostemps */
     {
-        char t1[] = "/tmp/flc_ost_XXXXXX";
+        char t1[512]; snprintf(t1, sizeof(t1), "%s/flc_ost_XXXXXX", flc_tmp_base());
         int fd1 = mkostemp(t1, O_CLOEXEC);
         int ok1 = (fd1 >= 0);
         if (fd1 >= 0) { close(fd1); unlink(t1); }
         report("mkostemp", "%d", ok1);
 
-        char t2[] = "/tmp/flc_st_XXXXXX.dat";
+        char t2[512]; snprintf(t2, sizeof(t2), "%s/flc_st_XXXXXX.dat", flc_tmp_base());
         int fd2 = mkstemps(t2, 4);
         int ok2 = (fd2 >= 0 && strcmp(t2 + strlen(t2) - 4, ".dat") == 0);
         if (fd2 >= 0) { close(fd2); unlink(t2); }
         report("mkstemps", "%d", ok2);
 
-        char t3[] = "/tmp/flc_osts_XXXXXX.tmp";
+        char t3[512]; snprintf(t3, sizeof(t3), "%s/flc_osts_XXXXXX.tmp", flc_tmp_base());
         int fd3 = mkostemps(t3, 4, O_CLOEXEC);
         int ok3 = (fd3 >= 0 && strcmp(t3 + strlen(t3) - 4, ".tmp") == 0);
         if (fd3 >= 0) { close(fd3); unlink(t3); }
@@ -536,7 +557,7 @@ static void test_wchar(void) {
     size_t nwl = wcsftime_l(wt, 64, L"%Y/%m/%d", &tmv, loc);
     report("wcsftime_l", "%zu,%ls", nwl, wt);
 
-    char mt[] = "/tmp/flc_mkst_XXXXXX";
+    char mt[512]; snprintf(mt, sizeof(mt), "%s/flc_mkst_XXXXXX", flc_tmp_base());
     int mfd = mkstemp(mt);
     int mok = (mfd >= 0);
     if (mfd >= 0) { close(mfd); unlink(mt); }
@@ -571,7 +592,7 @@ static void test_wchar(void) {
 
     /* Wide fscanf / __isoc23_*wscanf / __isoc99_*wscanf */
     {
-        FILE *fp = tmpfile();
+        FILE *fp = flc_tmpfile();
         fputws(L"42 99\n", fp);
         rewind(fp);
         int a=0, b=0;
@@ -729,7 +750,7 @@ static void test_stdio_and_io_internal(void) {
     /* fputwc_unlocked / fgetwc_unlocked / fputws_unlocked / fgetws_unlocked */
     {
         setlocale(LC_CTYPE, "C.UTF-8");
-        FILE *fp = tmpfile();
+        FILE *fp = flc_tmpfile();
         wint_t w1 = fputwc_unlocked(L'Q', fp);
         int w2 = fputws_unlocked(L"rst", fp);
         rewind(fp);
@@ -746,7 +767,7 @@ static void test_stdio_and_io_internal(void) {
     /* __isoc23_fscanf / __isoc23_vfscanf */
     {
         void *p;
-        FILE *fp = tmpfile();
+        FILE *fp = flc_tmpfile();
         fputs("0b1010 77\n", fp);
         if ((p = sym_ptr("__isoc23_fscanf"))) {
             rewind(fp); int a=0, b=0;
@@ -764,7 +785,7 @@ static void test_stdio_and_io_internal(void) {
     /* io_internal_abi: _IO_* family */
     {
         void *p;
-        const char *path = "/tmp/flc_io_internal_diff.txt";
+        char path[512]; snprintf(path, sizeof(path), "%s/flc_io_internal_diff.txt", flc_tmp_base());
         FILE *(*io_fopen)(const char*, const char*) = sym_ptr("_IO_fopen");
         int (*io_fclose)(FILE*) = sym_ptr("_IO_fclose");
         size_t (*io_fwrite)(const void*, size_t, size_t, FILE*) = sym_ptr("_IO_fwrite");
@@ -915,11 +936,11 @@ static void test_unistd(void) {
 
     /* mkdtemp, open64, pread64, pwrite64, lseek64, truncate64, mmap64, sendfile64, ftw, nftw */
     {
-        char dtmpl[] = "/tmp/flc_mkd_XXXXXX";
+        char dtmpl[512]; snprintf(dtmpl, sizeof(dtmpl), "%s/flc_mkd_XXXXXX", flc_tmp_base());
         char *dir = mkdtemp(dtmpl);
         report("mkdtemp", "%d", dir != NULL);
         if (dir) {
-            char f1[128], f2[128];
+            char f1[600], f2[600];
             snprintf(f1, sizeof(f1), "%s/a.bin", dir);
             snprintf(f2, sizeof(f2), "%s/b.bin", dir);
             int fd = open64(f1, O_RDWR | O_CREAT | O_TRUNC, 0600);
@@ -955,7 +976,7 @@ static void test_unistd(void) {
 
     /* getwc / putwc / getwc_unlocked / putwc_unlocked */
     {
-        FILE *fp = tmpfile();
+        FILE *fp = flc_tmpfile();
         wint_t p1 = putwc(L'M', fp);
         wint_t p2 = putwc_unlocked(L'N', fp);
         rewind(fp);
@@ -1088,8 +1109,8 @@ static void test_glibc_internal(void) {
 
     /* __open/__open64/__read/__write/__lseek/__dup2/__fcntl/__pread64/__pwrite64/__libc_pread/__libc_pwrite/__poll/__select/__nanosleep/__gettimeofday/__getpagesize/__getauxval/__sysconf/__getpgid/__setpgid/__statfs */
     {
-        char tp[64];
-        snprintf(tp, sizeof(tp), "/tmp/flc_gli_io_%d.tmp", (int)getpid());
+        char tp[512];
+        snprintf(tp, sizeof(tp), "%s/flc_gli_io_%d.tmp", flc_tmp_base(), (int)getpid());
         int (*fn_open)(const char*, int, mode_t) = sym_ptr("__open");
         int (*fn_open64)(const char*, int, mode_t) = sym_ptr("__open64");
         ssize_t (*fn_write)(int, const void*, size_t) = sym_ptr("__write");
@@ -1147,7 +1168,7 @@ static void test_glibc_internal(void) {
         if ((p = sym_ptr("__secure_getenv"))) { const char *v = ((const char*(*)(const char*))p)("PATH"); report("__secure_getenv", "%d", v != NULL); }
         if ((p = sym_ptr("__newlocale"))) { locale_t l = ((locale_t(*)(int,const char*,locale_t))p)(LC_ALL_MASK, "C", (locale_t)0); report("__newlocale", "%d", l != (locale_t)0); if (l) freelocale(l); }
         if ((p = sym_ptr("__fseeko64")) && sym_ptr("__ftello64")) {
-            FILE *fp = tmpfile(); fputs("abcdef", fp);
+            FILE *fp = flc_tmpfile(); fputs("abcdef", fp);
             int rs = ((int(*)(FILE*,off64_t,int))p)(fp, 3, SEEK_SET);
             off64_t pos = ((off64_t(*)(FILE*))sym_ptr("__ftello64"))(fp);
             report("__fseeko64", "%d", rs);
@@ -1155,7 +1176,7 @@ static void test_glibc_internal(void) {
             fclose(fp);
         }
         if ((p = sym_ptr("__getdelim"))) {
-            FILE *fp = tmpfile(); fputs("alpha:beta", fp); rewind(fp);
+            FILE *fp = flc_tmpfile(); fputs("alpha:beta", fp); rewind(fp);
             char *line = NULL; size_t cap = 0;
             ssize_t n = ((ssize_t(*)(char**,size_t*,int,FILE*))p)(&line, &cap, ':', fp);
             report("__getdelim", "%zd,%s", n, line ? line : "");
@@ -1166,7 +1187,7 @@ static void test_glibc_internal(void) {
             report("__vsnprintf", "%d,%s", r, b);
         }
         if ((p = sym_ptr("__vfscanf"))) {
-            FILE *fp = tmpfile(); fputs("123 456", fp); rewind(fp);
+            FILE *fp = flc_tmpfile(); fputs("123 456", fp); rewind(fp);
             int a=0, b=0; int r = call_vfscanf3(p, fp, "%d %d", &a, &b);
             report("__vfscanf", "%d,%d,%d", r, a, b);
             fclose(fp);
@@ -1233,10 +1254,10 @@ static void test_glibc_internal(void) {
             report("__wmempcpy_chk", "%ld,%ls", (long)(e - d), d);
         }
         /* mkstemp64 / mkostemp64 / mkstemps64 / mkostemps64 */
-        if ((p = sym_ptr("mkstemp64"))) { char t[]="/tmp/flc_64a_XXXXXX"; int fd=((int(*)(char*))p)(t); report("mkstemp64","%d",fd>=0); if(fd>=0){close(fd);unlink(t);} }
-        if ((p = sym_ptr("mkostemp64"))) { char t[]="/tmp/flc_64b_XXXXXX"; int fd=((int(*)(char*,int))p)(t,O_CLOEXEC); report("mkostemp64","%d",fd>=0); if(fd>=0){close(fd);unlink(t);} }
-        if ((p = sym_ptr("mkstemps64"))) { char t[]="/tmp/flc_64c_XXXXXX.x"; int fd=((int(*)(char*,int))p)(t,2); report("mkstemps64","%d",fd>=0); if(fd>=0){close(fd);unlink(t);} }
-        if ((p = sym_ptr("mkostemps64"))) { char t[]="/tmp/flc_64d_XXXXXX.x"; int fd=((int(*)(char*,int,int))p)(t,2,O_CLOEXEC); report("mkostemps64","%d",fd>=0); if(fd>=0){close(fd);unlink(t);} }
+        if ((p = sym_ptr("mkstemp64"))) { char t[512]; snprintf(t,sizeof(t),"%s/flc_64a_XXXXXX",flc_tmp_base()); int fd=((int(*)(char*))p)(t); report("mkstemp64","%d",fd>=0); if(fd>=0){close(fd);unlink(t);} }
+        if ((p = sym_ptr("mkostemp64"))) { char t[512]; snprintf(t,sizeof(t),"%s/flc_64b_XXXXXX",flc_tmp_base()); int fd=((int(*)(char*,int))p)(t,O_CLOEXEC); report("mkostemp64","%d",fd>=0); if(fd>=0){close(fd);unlink(t);} }
+        if ((p = sym_ptr("mkstemps64"))) { char t[512]; snprintf(t,sizeof(t),"%s/flc_64c_XXXXXX.x",flc_tmp_base()); int fd=((int(*)(char*,int))p)(t,2); report("mkstemps64","%d",fd>=0); if(fd>=0){close(fd);unlink(t);} }
+        if ((p = sym_ptr("mkostemps64"))) { char t[512]; snprintf(t,sizeof(t),"%s/flc_64d_XXXXXX.x",flc_tmp_base()); int fd=((int(*)(char*,int,int))p)(t,2,O_CLOEXEC); report("mkostemps64","%d",fd>=0); if(fd>=0){close(fd);unlink(t);} }
 
         /* __ns_name_* / ns_name_* / res_mkquery / __res_mkquery */
         {
@@ -1324,14 +1345,14 @@ static void test_glibc_internal(void) {
                 }
             }
             if ((p = sym_ptr("putpwent"))) {
-                FILE *fp = tmpfile();
+                FILE *fp = flc_tmpfile();
                 struct passwd pw = {"u", "x", 1000, 1000, "g", "/h", "/bin/sh"};
                 int r = ((int(*)(const struct passwd*,FILE*))p)(&pw, fp);
                 rewind(fp); char b[64] = {0}; fgets(b, sizeof(b), fp); fclose(fp);
                 report("putpwent", "%d,%s", r, b);
             }
             if ((p = sym_ptr("putgrent"))) {
-                FILE *fp = tmpfile();
+                FILE *fp = flc_tmpfile();
                 char *mems[] = {"a", "b", NULL};
                 struct group gr = {"grp", "x", 100, mems};
                 int r = ((int(*)(const struct group*,FILE*))p)(&gr, fp);
@@ -1547,7 +1568,7 @@ static void test_remaining_modules(void) {
         int sd = sigdelset(&ss, SIGUSR1);
         report("sigdelset", "%d,%d", sd, sigismember(&ss, SIGUSR1));
 
-        FILE *mfp = tmpfile();
+        FILE *mfp = flc_tmpfile();
         int mi = malloc_info(0, mfp);
         long mlen = ftell(mfp);
         fclose(mfp);

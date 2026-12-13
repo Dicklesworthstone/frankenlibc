@@ -38,6 +38,27 @@
 #include <unistd.h>
 #include <wchar.h>
 
+static const char *flc_tmp_base(void) {
+    const char *d = getenv("FLC_WAVE_TMP");
+    return (d && d[0]) ? d : "/tmp";
+}
+
+static FILE *flc_tmpfile(void) {
+    const char *d = getenv("FLC_WAVE_TMP");
+    if (d && d[0]) {
+        char pat[512];
+        snprintf(pat, sizeof(pat), "%s/flc_w2_tf_XXXXXX", d);
+        int fd = mkstemp(pat);
+        if (fd >= 0) {
+            unlink(pat);
+            FILE *fp = fdopen(fd, "w+");
+            if (fp) return fp;
+            close(fd);
+        }
+    }
+    return tmpfile();
+}
+
 static void *sym_ptr(const char *sym) {
     void *p = dlsym(RTLD_DEFAULT, sym);
     if (!p) {
@@ -135,7 +156,7 @@ static void test_io_internal_wave2(void) {
     /* Direct _IO_file_* / _IO_default_* / _IO_wfile_* / _IO_wdefault_* on real tmpfile */
     void *p;
     {
-        FILE *fp = tmpfile();
+        FILE *fp = flc_tmpfile();
         if (fp) {
             if ((p = sym_ptr("_IO_file_xsputn"))) {
                 size_t n = ((size_t(*)(FILE*,const void*,size_t))p)(fp, "ABCDEF", 6);
@@ -219,7 +240,7 @@ static void test_io_internal_wave2(void) {
     /* Wide _IO_wfile_* / _IO_wdefault_* */
     {
         setlocale(LC_CTYPE, "C.UTF-8");
-        FILE *fp = tmpfile();
+        FILE *fp = flc_tmpfile();
         if (fp) {
             fwide(fp, 1);
             if ((p = sym_ptr("_IO_wfile_xsputn"))) {
@@ -727,7 +748,7 @@ static void test_glibc_internal_wave2(void) {
         }
         /* preadv64v2 / pwritev64v2 */
         {
-            char tp[] = "/tmp/flc_pv2_XXXXXX";
+            char tp[512]; snprintf(tp, sizeof(tp), "%s/flc_pv2_XXXXXX", flc_tmp_base());
             int fd = mkstemp(tp);
             if (fd >= 0) {
                 struct iovec wi = { "hello", 5 };
@@ -868,10 +889,10 @@ static void test_wave2b(void) {
     void *p;
     /* 1. Remaining io_internal_abi (_IO_file_fopen, _IO_file_open, _IO_file_attach, _IO_file_close, _IO_file_close_it, _IO_proc_open, _IO_proc_close) */
     {
-        FILE *fp = tmpfile();
+        FILE *fp = flc_tmpfile();
         if (fp) {
             if ((p = sym_ptr("_IO_file_close_it"))) {
-                FILE *fp2 = tmpfile();
+                FILE *fp2 = flc_tmpfile();
                 int r = ((int(*)(FILE*))p)(fp2);
                 report("_IO_file_close_it", "%d", r);
             }
@@ -883,19 +904,19 @@ static void test_wave2b(void) {
         /* _IO_file_fopen / _IO_file_open / _IO_file_attach / _IO_proc_open / _IO_proc_close on freshly initialized FILEs (via _IO_fopen / popen) */
         if ((p = sym_ptr("_IO_file_fopen"))) {
             /* Safe null/invalid-path error parity check */
-            FILE *fp2 = tmpfile();
+            FILE *fp2 = flc_tmpfile();
             void *r = ((void*(*)(FILE*,const char*,const char*,int))p)(fp2, "/nonexistent_flc_dir_99/file", "r", 1);
             report("_IO_file_fopen", "%d", r == NULL);
             fclose(fp2);
         }
         if ((p = sym_ptr("_IO_file_open"))) {
-            FILE *fp2 = tmpfile();
+            FILE *fp2 = flc_tmpfile();
             void *r = ((void*(*)(FILE*,const char*,int,int,int,int))p)(fp2, "/nonexistent_flc_dir_99/file", O_RDONLY, 0600, 0, 1);
             report("_IO_file_open", "%d", r == NULL);
             fclose(fp2);
         }
         if ((p = sym_ptr("_IO_file_attach"))) {
-            FILE *fp2 = tmpfile();
+            FILE *fp2 = flc_tmpfile();
             /* Already-open FILE returns NULL in glibc & fl */
             void *r = ((void*(*)(FILE*,int))p)(fp2, -1);
             report("_IO_file_attach", "%d", r == NULL);
@@ -907,7 +928,7 @@ static void test_wave2b(void) {
                 int cr = ((int(*)(FILE*))sym_ptr("_IO_proc_close"))(pf);
                 report("_IO_proc_close", "%d", cr == 0);
             }
-            FILE *fp2 = tmpfile();
+            FILE *fp2 = flc_tmpfile();
             void *r = ((void*(*)(FILE*,const char*,const char*))p)(fp2, "true", "x");
             report("_IO_proc_open", "%d", r == NULL);
             fclose(fp2);
@@ -1081,13 +1102,13 @@ static void test_wave2b(void) {
         }
         if ((p = sym_ptr("__file_change_detection_for_fp"))) {
             unsigned char buf[64]; memset(buf, 0, sizeof(buf));
-            FILE *fp = tmpfile();
+            FILE *fp = flc_tmpfile();
             int r = ((int(*)(void*,FILE*))p)(buf, fp);
             fclose(fp);
             report("__file_change_detection_for_fp", "%d", r != 0);
         }
         if ((p = sym_ptr("__xmknod"))) {
-            char tp[] = "/tmp/flc_xmknod_XXXXXX";
+            char tp[512]; snprintf(tp, sizeof(tp), "%s/flc_xmknod_XXXXXX", flc_tmp_base());
             int fd = mkstemp(tp); if (fd >= 0) { close(fd); unlink(tp); }
             dev_t dev = 0;
             int r = ((int(*)(int,const char*,mode_t,dev_t*))p)(0, tp, S_IFIFO | 0600, &dev);
@@ -1095,7 +1116,7 @@ static void test_wave2b(void) {
             report("__xmknod", "%d", r);
         }
         if ((p = sym_ptr("__xmknodat"))) {
-            char tp[] = "/tmp/flc_xmknodat_XXXXXX";
+            char tp[512]; snprintf(tp, sizeof(tp), "%s/flc_xmknodat_XXXXXX", flc_tmp_base());
             int fd = mkstemp(tp); if (fd >= 0) { close(fd); unlink(tp); }
             dev_t dev = 0;
             int r = ((int(*)(int,int,const char*,mode_t,dev_t*))p)(0, AT_FDCWD, tp, S_IFIFO | 0600, &dev);
@@ -1103,7 +1124,7 @@ static void test_wave2b(void) {
             report("__xmknodat", "%d", r);
         }
         if ((p = sym_ptr("llseek"))) {
-            char tp[] = "/tmp/flc_llseek_XXXXXX";
+            char tp[512]; snprintf(tp, sizeof(tp), "%s/flc_llseek_XXXXXX", flc_tmp_base());
             int fd = mkstemp(tp);
             if (fd >= 0) {
                 ssize_t w = write(fd, "abcdef", 6); (void)w;

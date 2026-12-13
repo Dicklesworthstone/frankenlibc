@@ -48,6 +48,10 @@
     {
       "id": "exhaustive_export_surface",
       "description": "Every declared source/map/support name is present once in an exact-profile explicit-unknown group; omissions, stale inputs and semantic promotions fail."
+    },
+    {
+      "id": "hidden_stub_ast_macro_coverage",
+      "description": "Every macro-generated stub (*_stub!) and trivial constant/no-op/ENOSYS ABI export labeled Implemented must be registered in semantic_contract_inventory.v1.json."
     }
   ],
   "contract_terms": [
@@ -165,8 +169,8 @@
     ]
   },
   "expected_current_summary": {
-    "tracked_inventory_entries": 19,
-    "semantic_parity_blocker_count": 19,
+    "tracked_inventory_entries": 26,
+    "semantic_parity_blocker_count": 26,
     "untracked_contract_annotation_count": 0,
     "allowed_false_positive_count": 0,
     "support_matrix_stub_count": 0,

@@ -228,11 +228,11 @@
     ]
   },
   "dashboard": {
-    "total_critique_beads": 275,
-    "total_entries": 275,
+    "total_critique_beads": 279,
+    "total_entries": 279,
     "by_coverage_status": {
       "complete": 207,
-      "partial": 7,
+      "partial": 11,
       "missing": 61
     },
     "by_priority": {
@@ -243,15 +243,15 @@
         "missing": 16
       },
       "P1": {
-        "total": 154,
+        "total": 156,
         "complete": 133,
-        "partial": 4,
+        "partial": 6,
         "missing": 17
       },
       "P2": {
-        "total": 67,
+        "total": 69,
         "complete": 38,
-        "partial": 1,
+        "partial": 3,
         "missing": 28
       },
       "P3": {
@@ -263,20 +263,20 @@
     },
     "by_obligation_type": {
       "unit_tests": {
-        "required": 274,
-        "complete": 211,
+        "required": 278,
+        "complete": 215,
         "partial": 2,
         "missing": 61
       },
       "e2e_scripts": {
-        "required": 135,
-        "complete": 101,
+        "required": 139,
+        "complete": 105,
         "partial": 2,
         "missing": 32
       },
       "structured_logs": {
-        "required": 159,
-        "complete": 96,
+        "required": 163,
+        "complete": 100,
         "partial": 2,
         "missing": 61
       },
@@ -287,14 +287,14 @@
         "missing": 15
       },
       "conformance_fixtures": {
-        "required": 54,
-        "complete": 30,
+        "required": 56,
+        "complete": 32,
         "partial": 0,
         "missing": 24
       },
       "golden_artifacts": {
-        "required": 137,
-        "complete": 75,
+        "required": 141,
+        "complete": 79,
         "partial": 0,
         "missing": 62
       }
@@ -307,9 +307,9 @@
         "missing": 0
       },
       "conformance": {
-        "total": 7,
+        "total": 9,
         "complete": 5,
-        "partial": 2,
+        "partial": 4,
         "missing": 0
       },
       "core": {
@@ -325,9 +325,9 @@
         "missing": 15
       },
       "e2e": {
-        "total": 98,
+        "total": 100,
         "complete": 89,
-        "partial": 1,
+        "partial": 3,
         "missing": 8
       },
       "math": {
@@ -39106,26 +39106,67 @@
       "bead_id": "bd-reality-202609-lx578q.51",
       "title": "[RC tests] Exercise cfree lookup and repair as separate healing-oracle stages",
       "priority": 1,
-      "labels": ["reality-check-20261212"],
+      "labels": [
+        "reality-check-20261212"
+      ],
       "assignee": "GentleJaguar",
       "status": "closed",
       "obligations": {
-        "unit_tests": {"required": true, "scope": "Exercise resolver and protocol errors, process termination and independent action validation."},
-        "e2e_scripts": {"required": true, "scope": "Check the live provider and all case and mode pairs through both entry points."},
-        "structured_logs": {"required": true, "scope": "Record lookup, artifact hashes, child status, elapsed time and counter changes."},
-        "perf_evidence": {"required": false, "scope": ""},
-        "conformance_fixtures": {"required": false, "scope": ""},
-        "golden_artifacts": {"required": false, "scope": ""}
+        "unit_tests": {
+          "required": true,
+          "scope": "Exercise resolver and protocol errors, process termination and independent action validation."
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "Check the live provider and all case and mode pairs through both entry points."
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "Record lookup, artifact hashes, child status, elapsed time and counter changes."
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
       },
       "coverage": {
-        "unit_tests": {"status": "complete", "artifacts": "crates/frankenlibc-harness/src/healing_oracle.rs"},
-        "e2e_scripts": {"status": "complete", "artifacts": "scripts/check_healing_oracle.sh"},
-        "structured_logs": {"status": "complete", "artifacts": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.51/healing_oracle_gate.log.jsonl"},
-        "perf_evidence": {"status": "not_required"},
-        "conformance_fixtures": {"status": "not_required"},
-        "golden_artifacts": {"status": "not_required"}
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-harness/src/healing_oracle.rs"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "scripts/check_healing_oracle.sh"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.51/healing_oracle_gate.log.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
       },
-      "coverage_summary": {"overall": "complete", "required": 3, "complete": 3, "partial": 0, "missing": 0},
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 3,
+        "complete": 3,
+        "partial": 0,
+        "missing": 0
+      },
       "row": {
         "bead_id": "bd-reality-202609-lx578q.51",
         "stream": "safety",
@@ -39153,11 +39194,15 @@
           "tests/conformance/closure_receipts/bd-reality-202609-lx578q.51/independent.jsonl",
           "tests/conformance/closure_receipts/bd-reality-202609-lx578q.51/negative.jsonl"
         ],
-        "log_schema_refs": ["tests/conformance/closure_evidence_schema.json"],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
         "perf_proof_refs": [],
         "close_blockers": [],
         "notes": "The receipt records the compiled test that runs the live gate. The supplemental logs retain the two independent runs and the failing controls. Durations include the timeout supervisor and loader.",
-        "result_receipts": ["tests/conformance/closure_receipts/bd-reality-202609-lx578q.51/receipt.json"],
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.51/receipt.json"
+        ],
         "closure_evidence": {
           "behavior": "Check version-only cfree against host and both preload providers, verify 28 live effects and reject replay of a prior passing run.",
           "acceptance_sha256": "6a2674ed28a986d19ac447b99c8120a5a06940054140620128de26e859cf4e34",
@@ -39947,7 +39992,9 @@
       "bead_id": "bd-reality-202609-lx578q.87",
       "title": "[RC tests] Verify defined realloc contents with a separate generator and perturbation matrix",
       "priority": 1,
-      "labels": ["reality-check-20261212"],
+      "labels": [
+        "reality-check-20261212"
+      ],
       "assignee": "GentleJaguar",
       "status": "closed",
       "obligations": {
@@ -39963,9 +40010,18 @@
           "required": true,
           "scope": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.87/allocator.jsonl"
         },
-        "perf_evidence": {"required": false, "scope": ""},
-        "conformance_fixtures": {"required": false, "scope": ""},
-        "golden_artifacts": {"required": false, "scope": ""}
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
       },
       "coverage": {
         "unit_tests": {
@@ -39980,9 +40036,15 @@
           "status": "complete",
           "artifacts": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.87/allocator.jsonl"
         },
-        "perf_evidence": {"status": "not_required"},
-        "conformance_fixtures": {"status": "not_required"},
-        "golden_artifacts": {"status": "not_required"}
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
       },
       "coverage_summary": {
         "overall": "complete",
@@ -40007,7 +40069,9 @@
         "expected_assertions": [
           "Verify all moved bytes, independent signatures, deterministic faults and rejection of host fallback in strict and hardened modes."
         ],
-        "log_schema_refs": ["tests/conformance/closure_evidence_schema.json"],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
         "artifact_paths": [
           "tests/integration/fixture_malloc_stress.c",
           "tests/integration/allocator_provider.h",
@@ -40071,13 +40135,24 @@
               "target/closure_bins/gentle-stress-87-77c3cea01",
               "malloc_stress_"
             ],
-            "environment": {"FRANKENLIBC_MODE": "strict"},
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
             "build_command": [
-              "rustc", "--edition=2024", "--test", "-C", "debuginfo=0", "-C", "strip=symbols",
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
               "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
-              "-o", "target/closure_bins/gentle-stress-87-77c3cea01"
+              "-o",
+              "target/closure_bins/gentle-stress-87-77c3cea01"
             ],
-            "artifacts": ["target/closure_bins/gentle-stress-87-77c3cea01"],
+            "artifacts": [
+              "target/closure_bins/gentle-stress-87-77c3cea01"
+            ],
             "result_format": "libtest",
             "required_tests": [
               "malloc_stress_checks_relocated_prefix_before_defining_growth",
@@ -40397,7 +40472,9 @@
       "bead_id": "bd-reality-202609-lx578q.75",
       "title": "[RC tests] Catch the errno-only mutant across direct, isolated and report paths",
       "priority": 0,
-      "labels": ["reality-check-20261212"],
+      "labels": [
+        "reality-check-20261212"
+      ],
       "status": "open",
       "obligations": {
         "unit_tests": {
@@ -40412,17 +40489,41 @@
           "required": true,
           "scope": "Retain the per-case evidence, commands and identities for the admitted build."
         },
-        "perf_evidence": {"required": false, "scope": ""},
-        "conformance_fixtures": {"required": false, "scope": ""},
-        "golden_artifacts": {"required": false, "scope": ""}
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
       },
       "coverage": {
-        "unit_tests": {"status": "partial", "artifacts": "crates/frankenlibc-harness/src/verify.rs"},
-        "e2e_scripts": {"status": "partial", "artifacts": "scripts/check_errno_edge_report.sh"},
-        "structured_logs": {"status": "partial", "artifacts": "target/conformance/errno-isatty.*/evidence.jsonl"},
-        "perf_evidence": {"status": "not_required"},
-        "conformance_fixtures": {"status": "not_required"},
-        "golden_artifacts": {"status": "not_required"}
+        "unit_tests": {
+          "status": "partial",
+          "artifacts": "crates/frankenlibc-harness/src/verify.rs"
+        },
+        "e2e_scripts": {
+          "status": "partial",
+          "artifacts": "scripts/check_errno_edge_report.sh"
+        },
+        "structured_logs": {
+          "status": "partial",
+          "artifacts": "target/conformance/errno-isatty.*/evidence.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
       },
       "coverage_summary": {
         "overall": "partial",
@@ -40460,9 +40561,14 @@
           "crates/frankenlibc-harness/tests/errno_edge_report_cli_contract_test.rs",
           "scripts/check_errno_edge_report.sh"
         ],
-        "log_schema_refs": ["tests/conformance/closure_evidence_schema.json"],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
         "perf_proof_refs": [],
-        "close_blockers": ["missing_execution_contract", "bd-reality-202609-lx578q.74"],
+        "close_blockers": [
+          "missing_execution_contract",
+          "bd-reality-202609-lx578q.74"
+        ],
         "notes": "The live probe writes raw C output, matrix traces and evidence.jsonl in a distinct run directory. The historical matrix cannot establish errno coverage."
       }
     },
@@ -40470,7 +40576,9 @@
       "bead_id": "bd-reality-202609-lx578q.55",
       "title": "[RC tests] Reject partial fixture directories and cross-check tell, DES and locale results independently",
       "priority": 1,
-      "labels": ["reality-check-20261212"],
+      "labels": [
+        "reality-check-20261212"
+      ],
       "status": "in_progress",
       "obligations": {
         "unit_tests": {
@@ -40485,19 +40593,49 @@
           "required": true,
           "scope": "Retain the input hashes, command, mode, trace, library, expected and actual results, exit and duration."
         },
-        "perf_evidence": {"required": false, "scope": ""},
-        "conformance_fixtures": {"required": false, "scope": ""},
-        "golden_artifacts": {"required": false, "scope": ""}
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
       },
       "coverage": {
-        "unit_tests": {"status": "partial", "artifacts": "crates/frankenlibc-harness/src/fixtures.rs"},
-        "e2e_scripts": {"status": "partial", "artifacts": "scripts/check_conformance_fixture_pipeline.sh"},
-        "structured_logs": {"status": "partial", "artifacts": "target/gentle-ctype.*/run*/consumers.*/controls.jsonl"},
-        "perf_evidence": {"status": "not_required"},
-        "conformance_fixtures": {"status": "not_required"},
-        "golden_artifacts": {"status": "not_required"}
+        "unit_tests": {
+          "status": "partial",
+          "artifacts": "crates/frankenlibc-harness/src/fixtures.rs"
+        },
+        "e2e_scripts": {
+          "status": "partial",
+          "artifacts": "scripts/check_conformance_fixture_pipeline.sh"
+        },
+        "structured_logs": {
+          "status": "partial",
+          "artifacts": "target/gentle-ctype.*/run*/consumers.*/controls.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
       },
-      "coverage_summary": {"overall": "partial", "required": 3, "complete": 0, "partial": 3, "missing": 0},
+      "coverage_summary": {
+        "overall": "partial",
+        "required": 3,
+        "complete": 0,
+        "partial": 3,
+        "missing": 0
+      },
       "row": {
         "bead_id": "bd-reality-202609-lx578q.55",
         "stream": "conformance",
@@ -40527,10 +40665,432 @@
           "scripts/check_conformance_fixture_pipeline.sh",
           "scripts/generate_conformance_fixture_pipeline.py"
         ],
-        "log_schema_refs": ["tests/conformance/closure_evidence_schema.json"],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
         "perf_proof_refs": [],
-        "close_blockers": ["missing_execution_contract"],
+        "close_blockers": [
+          "missing_execution_contract"
+        ],
         "notes": "Input completeness alone cannot certify the independent reference calls or failure handling for killed children."
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.42",
+      "title": "[RC-202612] Burn down 2,250 unknown_semantics (>=85% full_semantics), surface 204 hidden constant/no-op/macro stubs, close NSS/argp/dlinfo blockers & fix __tls_get_addr",
+      "priority": 2,
+      "labels": [
+        "conformance",
+        "reality-check-202612",
+        "semantics",
+        "stubs"
+      ],
+      "status": "in_progress",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Strict+hardened differential and metamorphic oracle suites across promoted families plus closed NSS/argp/dlinfo/_IO_* blockers."
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "Upgrade stub-debt AST/macro scanner, semantic contract inventory/join/drift gates, support_matrix maintenance, and host dependency derivation."
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "Commit-pinned promotion receipts and structured semantic parity burndown JSONL log."
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": true,
+          "scope": "Updated semantic_contract_inventory.v1.json (>=85% full_semantics), stub_todo_debt_census.v1.json (0 undocumented hidden stubs), and support_matrix.json."
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "tests/integration/diff_burndown_*.c; scripts/run_live_differential_promotion.py"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "scripts/check_semantic_parity_burndown.sh; scripts/check_semantic_contract_inventory.sh; scripts/check_semantic_contract_drift.sh; scripts/check_support_matrix_maintenance.sh"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "target/conformance/semantic_parity_burndown_verification.log.jsonl; tests/conformance/semantic_promotion_receipts.v1.json"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "complete",
+          "artifacts": "tests/conformance/semantic_contract_inventory.v1.json; tests/conformance/stub_todo_debt_census.v1.json; support_matrix.json"
+        }
+      },
+      "coverage_summary": {
+        "overall": "partial",
+        "required": 4,
+        "complete": 4,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.42",
+        "stream": "conformance",
+        "status": "partial",
+        "unit_cmds": [
+          "python3 scripts/run_live_differential_promotion.py --skip-run --output tests/conformance/semantic_promotion_receipts.v1.json"
+        ],
+        "e2e_cmds": [
+          "bash scripts/check_semantic_parity_burndown.sh",
+          "bash scripts/check_semantic_contract_inventory.sh",
+          "bash scripts/check_semantic_contract_drift.sh",
+          "bash scripts/check_support_matrix_maintenance.sh --strict",
+          "python3 scripts/derive_host_dependency.py --check"
+        ],
+        "expected_assertions": [
+          "semantic_contract_inventory.v1.json reaches >= 4033/4744 (>=85%) receipt-backed full_semantics (observed 4053/4744 = 85.43%, 4053/4750 = 85.33%)",
+          "0 undocumented hidden AST/macro stubs classified Implemented",
+          "support_matrix_maintenance --strict passes with 0 violations and derive_host_dependency --check passes with 0 Implemented direct-host calls"
+        ],
+        "artifact_paths": [
+          "tests/conformance/semantic_contract_inventory.v1.json",
+          "tests/conformance/semantic_promotion_receipts.v1.json",
+          "tests/conformance/stub_todo_debt_census.v1.json",
+          "tests/conformance/host_delegation_census.v1.json",
+          "support_matrix.json",
+          "target/conformance/semantic_parity_burndown_verification.log.jsonl"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [
+          "bd-reality-202609-lx578q.34"
+        ],
+        "notes": "4053/4744 (85.43%) full_semantics verified across strict+hardened live glibc differential waves; 61/61 burndown gate checks PASS. Closure awaits sibling dependency bd-reality-202609-lx578q.34."
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.43",
+      "title": "[RC-202612 tests] Strict+hardened differential & metamorphic promotion gate (>=85% full_semantics) & anti-hidden-stub AST/macro negative controls",
+      "priority": 2,
+      "labels": [
+        "conformance",
+        "reality-check-202612",
+        "semantics",
+        "tests"
+      ],
+      "status": "in_progress",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Execute live strict+hardened differential & metamorphic suites with dladdr provider checks across promoted families and closed blockers."
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "Execute check_semantic_parity_burndown.sh covering all 61 checks: 4 arithmetic boundaries (3994/4000/4032 fail, 4033 pass), 8 anti-tautology & hidden-stub negative controls, and all 6 consistency gates."
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "Emit target/conformance/semantic_parity_burndown_verification.log.jsonl with trace_id, bead_id, source_commit, family, symbols_promoted, full_semantics_total, unknown_remaining, hidden_stubs_detected, negative_control, status."
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": true,
+          "scope": "Retained semantic_promotion_receipts.v1.json and semantic_parity_burndown_verification.log.jsonl."
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "tests/integration/diff_burndown_*.c; scripts/run_live_differential_promotion.py"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "scripts/check_semantic_parity_burndown.sh"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "target/conformance/semantic_parity_burndown_verification.log.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "complete",
+          "artifacts": "tests/conformance/semantic_promotion_receipts.v1.json"
+        }
+      },
+      "coverage_summary": {
+        "overall": "partial",
+        "required": 4,
+        "complete": 4,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.43",
+        "stream": "conformance",
+        "status": "partial",
+        "unit_cmds": [
+          "bash scripts/check_semantic_parity_burndown.sh"
+        ],
+        "e2e_cmds": [
+          "bash scripts/check_semantic_parity_burndown.sh",
+          "bash scripts/check_stub_todo_debt_census.sh",
+          "bash scripts/check_semantic_contract_drift.sh",
+          "bash scripts/check_support_matrix_maintenance.sh --strict",
+          "python3 scripts/derive_host_dependency.py --check"
+        ],
+        "expected_assertions": [
+          "check_semantic_parity_burndown.sh passes 61/61 checks (0 failures)",
+          "Arithmetic boundaries 3994, 4000, 4032 fail closed and 4033 passes with verified receipts",
+          "All 8 negative controls (swap_case, duplicate_result, erase_denominator, drop_mode, copy_host_value, errno_only_mutant, failed_nonzero, __fake_stub/xdr_fake hidden-stub injection) fail closed cleanly"
+        ],
+        "artifact_paths": [
+          "scripts/check_semantic_parity_burndown.sh",
+          "tests/conformance/semantic_promotion_receipts.v1.json",
+          "target/conformance/semantic_parity_burndown_verification.log.jsonl"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [
+          "bd-reality-202609-lx578q.42",
+          "bd-reality-202609-lx578q.73",
+          "bd-reality-202609-lx578q.75",
+          "bd-reality-202609-lx578q.85"
+        ],
+        "notes": "61/61 burndown gate checks PASS on HEAD (full_semantics_total=4053/4744 = 85.43%, hidden_stubs_detected=0). Closure awaits sibling verification dependencies .73, .75, .85 and .42."
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.6.18",
+      "title": "[RC-202612] Implement AArch64 runtime parity: owned DWARF unwinder, R_AARCH64_TLSDESC, ucontext, glibc-ABI setjmp, NEON kernels & AdvSIMD libmvec",
+      "priority": 1,
+      "labels": [
+        "aarch64",
+        "reality-check-202612",
+        "standalone",
+        "unwind"
+      ],
+      "status": "in_progress",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "AArch64 owned DWARF CFI/DW_CFA_AARCH64_NEGATE_RA_STATE, libgcc u128/f128 soft-fp, memchr page-bounded short-segment scan, and ELF relocation unit tests."
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "Cross-compile and link AArch64 interpose + standalone replacement .so with native AdvSIMD/NEON and execute full parity gate under qemu-aarch64."
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "Emit target/conformance/aarch64_full_parity_verification.log.jsonl with explicit qemu_aarch64_tcg and weak_memory_hardware_verified=false tags."
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": true,
+          "scope": "Capture and verify >=25 AArch64 conformance fixture families under tests/conformance/fixtures/aarch64/."
+        },
+        "golden_artifacts": {
+          "required": true,
+          "scope": "Retained tests/conformance/fixtures/aarch64/*.json and scripts/check_aarch64_full_parity.sh."
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-abi/src/owned_unwind_abi.rs; crates/frankenlibc-abi/src/string_abi.rs; crates/frankenlibc-core/src/elf/relocation.rs"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "scripts/check_aarch64_full_parity.sh; scripts/check_aarch64_crosscompile.sh"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "target/conformance/aarch64_full_parity_verification.log.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "complete",
+          "artifacts": "tests/conformance/fixtures/aarch64/index.json"
+        },
+        "golden_artifacts": {
+          "status": "complete",
+          "artifacts": "tests/conformance/fixtures/aarch64/index.json; scripts/check_aarch64_full_parity.sh"
+        }
+      },
+      "coverage_summary": {
+        "overall": "partial",
+        "required": 5,
+        "complete": 5,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.6.18",
+        "stream": "e2e",
+        "status": "partial",
+        "unit_cmds": [
+          "cargo test -p frankenlibc-abi --lib --features owned-unwind-stub -- owned_libgcc_u128_and_f128_helpers_match_ieee754 validate_cfi_program_accepts_aarch64_negate_ra_state memchr_within_page_short_covers_every_offset_0_to_31 --nocapture"
+        ],
+        "e2e_cmds": [
+          "bash scripts/check_aarch64_full_parity.sh"
+        ],
+        "expected_assertions": [
+          "AArch64 standalone libfrankenlibc_replace.so links with 0 DT_NEEDED and 0 missing symbols against unmodified AArch64 libstdc++.so.6",
+          "C++20 cross-DSO throw/catch + rethrow + d8 + pthread_cancel RAII unwind pass 8/8 strict and hardened with host_maps=0 and libgcc_hits=0",
+          "dlopen R_AARCH64_TLSDESC + R_AARCH64_TLS_TPREL across 8 threads + invalid reloc negative control pass 28/28 in preload and standalone",
+          "ucontext, glibc-ABI setjmp, AdvSIMD libmvec (_ZGVn*) + Vector PCS q8..q23 + NEON strings, 26 conformance families, and 8 curated fixtures pass 709/709 (0 failures)"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-abi/src/owned_unwind_abi.rs",
+          "crates/frankenlibc-abi/src/string_abi.rs",
+          "crates/frankenlibc-abi/src/stdio_abi.rs",
+          "crates/frankenlibc-abi/build.rs",
+          "crates/frankenlibc-core/src/elf/header.rs",
+          "crates/frankenlibc-core/src/elf/loader.rs",
+          "crates/frankenlibc-core/src/elf/relocation.rs",
+          "scripts/check_aarch64_crosscompile.sh",
+          "scripts/check_aarch64_full_parity.sh",
+          "tests/conformance/fixtures/aarch64/index.json",
+          "target/conformance/aarch64_full_parity_verification.log.jsonl"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [
+          "bd-reality-202609-lx578q.6.16"
+        ],
+        "notes": "Full AArch64 runtime parity verified via scripts/check_aarch64_full_parity.sh: 27/27 records, 709 passed, 0 failed, 26 fixture families, env=qemu_aarch64_tcg, weak_memory_hardware_verified=false. Closure awaits parent-dependency bd-reality-202609-lx578q.6.16."
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.6.19",
+      "title": "[RC-202612 tests] Verify AArch64 C++ exceptions, TLSDESC dlopen, ucontext, glibc-ABI setjmp, NEON/libmvec & >=25 conformance families under QEMU",
+      "priority": 1,
+      "labels": [
+        "aarch64",
+        "reality-check-202612",
+        "standalone",
+        "tests"
+      ],
+      "status": "in_progress",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Verify AArch64 DWARF CFI DW_CFA_AARCH64_NEGATE_RA_STATE, u128/f128 soft-fp, and page-bounded memchr unit tests."
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "Execute scripts/check_aarch64_full_parity.sh verifying all 8 AArch64 subsystems, 26 conformance families, 8 curated fixtures, and negative controls (missing preload exit 3, invalid TLS reloc fail closed)."
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "Emit target/conformance/aarch64_full_parity_verification.log.jsonl with trace_id, bead_id, source_commit, arch, execution_environment=qemu_aarch64_tcg, weak_memory_hardware_verified=false, so_sha256, subsystem, mode, passed, failed, host_mappings_count, status."
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": true,
+          "scope": "26 AArch64 conformance fixture JSON files under tests/conformance/fixtures/aarch64/ verified across glibc, preload strict/hardened, and standalone."
+        },
+        "golden_artifacts": {
+          "required": true,
+          "scope": "tests/conformance/fixtures/aarch64/index.json and target/conformance/aarch64_full_parity_verification.log.jsonl."
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "crates/frankenlibc-abi/src/owned_unwind_abi.rs; crates/frankenlibc-abi/src/string_abi.rs"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "scripts/check_aarch64_full_parity.sh"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "target/conformance/aarch64_full_parity_verification.log.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "complete",
+          "artifacts": "tests/conformance/fixtures/aarch64/index.json"
+        },
+        "golden_artifacts": {
+          "status": "complete",
+          "artifacts": "tests/conformance/fixtures/aarch64/index.json"
+        }
+      },
+      "coverage_summary": {
+        "overall": "partial",
+        "required": 5,
+        "complete": 5,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.6.19",
+        "stream": "e2e",
+        "status": "partial",
+        "unit_cmds": [
+          "bash scripts/check_aarch64_full_parity.sh"
+        ],
+        "e2e_cmds": [
+          "bash scripts/check_aarch64_full_parity.sh"
+        ],
+        "expected_assertions": [
+          "check_aarch64_full_parity.sh exits 0 in both --capture-fixtures and verify-only modes with 27/27 records, 709 passed, 0 failed, 26 fixture families",
+          "All standalone runs enforce host_mappings_count == 0 and C++20 unwind enforces libgcc_hits == 0",
+          "Negative controls (missing preload exit 3, mutated invalid TLS reloc code 1023 fail-closed) pass",
+          "Provenance explicitly records execution_environment=qemu_aarch64_tcg and weak_memory_hardware_verified=false"
+        ],
+        "artifact_paths": [
+          "scripts/check_aarch64_full_parity.sh",
+          "tests/conformance/fixtures/aarch64/index.json",
+          "target/conformance/aarch64_full_parity_verification.log.jsonl"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [
+          "bd-reality-202609-lx578q.6.18"
+        ],
+        "notes": "Verified under qemu-aarch64 (capture + verify): 27/27 records, 709 passed, 0 failed, 26 fixture families, 0 host maps, 0 libgcc_s hits. Closure awaits .6.18."
       }
     }
   ],

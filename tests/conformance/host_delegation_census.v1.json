@@ -156,99 +156,99 @@
       "text": "let lookup = crate::host_resolve::resolve_host_symbol_raw(if version.is_some() {"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1430",
-      "line": 1430,
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1433",
+      "line": 1433,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "text": "unsafe { host_dlsym(host_handle, symbol) }.unwrap_or(std::ptr::null_mut());"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1483",
-      "line": 1483,
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1486",
+      "line": 1486,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "text": "// host_dlsym(symbol)/CStr::from_ptr(symbol) \u2014 both unbounded reads of"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1512",
-      "line": 1512,
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1515",
+      "line": 1515,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "text": "unsafe { host_dlsym(host_handle, symbol) }.unwrap_or(std::ptr::null_mut());"
-    },
-    {
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1570",
-      "line": 1570,
-      "module": "dlfcn_abi",
-      "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
-      "text": "if let Some(addr) = crate::host_resolve::resolve_host_symbol_raw(\"dlsym\") {"
-    },
-    {
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1572",
-      "line": 1572,
-      "module": "dlfcn_abi",
-      "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
-      "text": "let host_dlsym: DlsymFn = unsafe { core::mem::transmute(addr) }; // ubs:ignore \u2014 host symbol ABI resolved, pointer cast is deliberate"
     },
     {
       "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1573",
       "line": 1573,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
+      "text": "if let Some(addr) = crate::host_resolve::resolve_host_symbol_raw(\"dlsym\") {"
+    },
+    {
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1575",
+      "line": 1575,
+      "module": "dlfcn_abi",
+      "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
+      "text": "let host_dlsym: DlsymFn = unsafe { core::mem::transmute(addr) }; // ubs:ignore \u2014 host symbol ABI resolved, pointer cast is deliberate"
+    },
+    {
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1576",
+      "line": 1576,
+      "module": "dlfcn_abi",
+      "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "text": "let raw_sym = unsafe { host_dlsym(handle, symbol) };"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1788",
-      "line": 1788,
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1791",
+      "line": 1791,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "text": "let raw_host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1902",
-      "line": 1902,
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1905",
+      "line": 1905,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "text": "let raw_host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1994",
-      "line": 1994,
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1997",
+      "line": 1997,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "text": "unsafe { host_dlvsym(handle, symbol, version) }.unwrap_or(std::ptr::null_mut());"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2115",
-      "line": 2115,
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2118",
+      "line": 2118,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "text": "if let Some(addr) = crate::host_resolve::resolve_host_symbol_raw(\"dlclose\") {"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2181",
-      "line": 2181,
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2184",
+      "line": 2184,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "text": "if let Some(addr) = crate::host_resolve::resolve_host_symbol_raw(\"dlclose\") {"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2276",
-      "line": 2276,
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2279",
+      "line": 2279,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "text": "let host_addr = crate::host_resolve::host_dl_iterate_phdr_cached().or_else(|| {"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2278",
-      "line": 2278,
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2281",
+      "line": 2281,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "text": "crate::host_resolve::host_dl_iterate_phdr_cached()"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:6319",
-      "line": 6319,
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:6322",
+      "line": 6322,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "text": "if let Some(host_addr) = crate::host_resolve::host_dladdr_cached() {"
@@ -275,8 +275,8 @@
       "text": "let lookup = crate::host_resolve::resolve_host_symbol_raw(if version.is_some() {"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_native.rs:1864",
-      "line": 1864,
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_native.rs:1867",
+      "line": 1867,
       "module": "dlfcn_native",
       "path": "crates/frankenlibc-abi/src/dlfcn_native.rs",
       "text": "match unsafe { super::host_dlsym(libc::RTLD_DEFAULT, name.as_ptr()) } {"
@@ -1552,294 +1552,294 @@
   "callsite_census": [
     {
       "delegation_kind": "cached_host_loader_symbol",
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2276",
-      "exported_function_id": "dlfcn_abi::dl_iterate_phdr@2255",
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2279",
+      "exported_function_id": "dlfcn_abi::dl_iterate_phdr@2258",
       "exported_symbol": "dl_iterate_phdr",
       "expression": "let host_addr = crate::host_resolve::host_dl_iterate_phdr_cached().or_else(|| {",
       "helper_function": "dl_iterate_phdr",
-      "helper_function_id": "dlfcn_abi::dl_iterate_phdr@2255",
+      "helper_function_id": "dlfcn_abi::dl_iterate_phdr@2258",
       "host_symbol": "dl_iterate_phdr",
-      "id": "dlfcn_abi:dl_iterate_phdr:2255:001",
-      "line": 2276,
+      "id": "dlfcn_abi:dl_iterate_phdr:2258:001",
+      "line": 2279,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "reachability_hops": 0,
       "reachability_path": [
-        "dlfcn_abi::dl_iterate_phdr@2255"
+        "dlfcn_abi::dl_iterate_phdr@2258"
       ]
     },
     {
       "delegation_kind": "cached_host_loader_symbol",
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2278",
-      "exported_function_id": "dlfcn_abi::dl_iterate_phdr@2255",
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2281",
+      "exported_function_id": "dlfcn_abi::dl_iterate_phdr@2258",
       "exported_symbol": "dl_iterate_phdr",
       "expression": "crate::host_resolve::host_dl_iterate_phdr_cached()",
       "helper_function": "dl_iterate_phdr",
-      "helper_function_id": "dlfcn_abi::dl_iterate_phdr@2255",
+      "helper_function_id": "dlfcn_abi::dl_iterate_phdr@2258",
       "host_symbol": "dl_iterate_phdr",
-      "id": "dlfcn_abi:dl_iterate_phdr:2255:002",
-      "line": 2278,
+      "id": "dlfcn_abi:dl_iterate_phdr:2258:002",
+      "line": 2281,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "reachability_hops": 0,
       "reachability_path": [
-        "dlfcn_abi::dl_iterate_phdr@2255"
+        "dlfcn_abi::dl_iterate_phdr@2258"
       ]
     },
     {
       "delegation_kind": "cached_host_loader_symbol",
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:6319",
-      "exported_function_id": "dlfcn_abi::dladdr@6298",
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:6322",
+      "exported_function_id": "dlfcn_abi::dladdr@6301",
       "exported_symbol": "dladdr",
       "expression": "if let Some(host_addr) = crate::host_resolve::host_dladdr_cached() {",
       "helper_function": "dladdr",
-      "helper_function_id": "dlfcn_abi::dladdr@6298",
+      "helper_function_id": "dlfcn_abi::dladdr@6301",
       "host_symbol": "dladdr",
-      "id": "dlfcn_abi:dladdr:6298:001",
-      "line": 6319,
+      "id": "dlfcn_abi:dladdr:6301:001",
+      "line": 6322,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "reachability_hops": 0,
       "reachability_path": [
-        "dlfcn_abi::dladdr@6298"
+        "dlfcn_abi::dladdr@6301"
       ]
     },
     {
       "delegation_kind": "resolve_host_symbol_raw_literal",
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2115",
-      "exported_function_id": "dlfcn_abi::dlclose@2037",
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2118",
+      "exported_function_id": "dlfcn_abi::dlclose@2040",
       "exported_symbol": "dlclose",
       "expression": "if let Some(addr) = crate::host_resolve::resolve_host_symbol_raw(\"dlclose\") {",
       "helper_function": "dlclose",
-      "helper_function_id": "dlfcn_abi::dlclose@2037",
+      "helper_function_id": "dlfcn_abi::dlclose@2040",
       "host_symbol": "dlclose",
-      "id": "dlfcn_abi:dlclose:2037:001",
-      "line": 2115,
+      "id": "dlfcn_abi:dlclose:2040:001",
+      "line": 2118,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "reachability_hops": 0,
       "reachability_path": [
-        "dlfcn_abi::dlclose@2037"
+        "dlfcn_abi::dlclose@2040"
       ]
     },
     {
       "delegation_kind": "resolve_host_symbol_raw_literal",
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2181",
-      "exported_function_id": "dlfcn_abi::dlclose@2037",
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2184",
+      "exported_function_id": "dlfcn_abi::dlclose@2040",
       "exported_symbol": "dlclose",
       "expression": "if let Some(addr) = crate::host_resolve::resolve_host_symbol_raw(\"dlclose\") {",
       "helper_function": "dlclose",
-      "helper_function_id": "dlfcn_abi::dlclose@2037",
+      "helper_function_id": "dlfcn_abi::dlclose@2040",
       "host_symbol": "dlclose",
-      "id": "dlfcn_abi:dlclose:2037:002",
-      "line": 2181,
+      "id": "dlfcn_abi:dlclose:2040:002",
+      "line": 2184,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "reachability_hops": 0,
       "reachability_path": [
-        "dlfcn_abi::dlclose@2037"
+        "dlfcn_abi::dlclose@2040"
       ]
     },
     {
       "delegation_kind": "resolve_host_symbol_raw_literal",
       "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:78",
-      "exported_function_id": "dlfcn_abi::dlopen@1050",
+      "exported_function_id": "dlfcn_abi::dlopen@1053",
       "exported_symbol": "dlopen",
       "expression": "let Some(addr) = crate::host_resolve::resolve_host_symbol_raw(\"dlopen\") else {",
       "helper_function": "host_dlopen_with_error",
       "helper_function_id": "dlfcn_abi::host_dlopen_with_error@76",
       "host_symbol": "dlopen",
-      "id": "dlfcn_abi:dlopen:1050:001",
+      "id": "dlfcn_abi:dlopen:1053:001",
       "line": 78,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "reachability_hops": 3,
       "reachability_path": [
-        "dlfcn_abi::dlopen@1050",
-        "dlfcn_abi::dlopen_interpose@1197",
+        "dlfcn_abi::dlopen@1053",
+        "dlfcn_abi::dlopen_interpose@1200",
         "dlfcn_abi::dlopen_pathname@145",
         "dlfcn_abi::host_dlopen_with_error@76"
       ]
     },
     {
       "delegation_kind": "host_dlsym_helper",
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1430",
-      "exported_function_id": "dlfcn_abi::dlsym@1387",
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1433",
+      "exported_function_id": "dlfcn_abi::dlsym@1390",
       "exported_symbol": "dlsym",
       "expression": "unsafe { host_dlsym(host_handle, symbol) }.unwrap_or(std::ptr::null_mut());",
       "helper_function": "dlsym",
-      "helper_function_id": "dlfcn_abi::dlsym@1387",
+      "helper_function_id": "dlfcn_abi::dlsym@1390",
       "host_symbol": "dlsym",
-      "id": "dlfcn_abi:dlsym:1387:001",
-      "line": 1430,
+      "id": "dlfcn_abi:dlsym:1390:001",
+      "line": 1433,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "reachability_hops": 0,
       "reachability_path": [
-        "dlfcn_abi::dlsym@1387"
+        "dlfcn_abi::dlsym@1390"
       ]
     },
     {
       "delegation_kind": "host_dlsym_helper",
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1512",
-      "exported_function_id": "dlfcn_abi::dlsym@1387",
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1515",
+      "exported_function_id": "dlfcn_abi::dlsym@1390",
       "exported_symbol": "dlsym",
       "expression": "unsafe { host_dlsym(host_handle, symbol) }.unwrap_or(std::ptr::null_mut());",
       "helper_function": "dlsym",
-      "helper_function_id": "dlfcn_abi::dlsym@1387",
+      "helper_function_id": "dlfcn_abi::dlsym@1390",
       "host_symbol": "dlsym",
-      "id": "dlfcn_abi:dlsym:1387:002",
-      "line": 1512,
+      "id": "dlfcn_abi:dlsym:1390:002",
+      "line": 1515,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "reachability_hops": 0,
       "reachability_path": [
-        "dlfcn_abi::dlsym@1387"
+        "dlfcn_abi::dlsym@1390"
       ]
     },
     {
       "delegation_kind": "resolve_host_symbol_raw_literal",
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1570",
-      "exported_function_id": "dlfcn_abi::dlsym@1387",
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1573",
+      "exported_function_id": "dlfcn_abi::dlsym@1390",
       "exported_symbol": "dlsym",
       "expression": "if let Some(addr) = crate::host_resolve::resolve_host_symbol_raw(\"dlsym\") {",
       "helper_function": "dlsym",
-      "helper_function_id": "dlfcn_abi::dlsym@1387",
+      "helper_function_id": "dlfcn_abi::dlsym@1390",
       "host_symbol": "dlsym",
-      "id": "dlfcn_abi:dlsym:1387:003",
-      "line": 1570,
-      "module": "dlfcn_abi",
-      "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
-      "reachability_hops": 0,
-      "reachability_path": [
-        "dlfcn_abi::dlsym@1387"
-      ]
-    },
-    {
-      "delegation_kind": "host_dlsym_helper",
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1572",
-      "exported_function_id": "dlfcn_abi::dlsym@1387",
-      "exported_symbol": "dlsym",
-      "expression": "let host_dlsym: DlsymFn = unsafe { core::mem::transmute(addr) };",
-      "helper_function": "dlsym",
-      "helper_function_id": "dlfcn_abi::dlsym@1387",
-      "host_symbol": "dlsym",
-      "id": "dlfcn_abi:dlsym:1387:004",
-      "line": 1572,
-      "module": "dlfcn_abi",
-      "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
-      "reachability_hops": 0,
-      "reachability_path": [
-        "dlfcn_abi::dlsym@1387"
-      ]
-    },
-    {
-      "delegation_kind": "host_dlsym_helper",
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1573",
-      "exported_function_id": "dlfcn_abi::dlsym@1387",
-      "exported_symbol": "dlsym",
-      "expression": "let raw_sym = unsafe { host_dlsym(handle, symbol) };",
-      "helper_function": "dlsym",
-      "helper_function_id": "dlfcn_abi::dlsym@1387",
-      "host_symbol": "dlsym",
-      "id": "dlfcn_abi:dlsym:1387:005",
+      "id": "dlfcn_abi:dlsym:1390:003",
       "line": 1573,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "reachability_hops": 0,
       "reachability_path": [
-        "dlfcn_abi::dlsym@1387"
+        "dlfcn_abi::dlsym@1390"
+      ]
+    },
+    {
+      "delegation_kind": "host_dlsym_helper",
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1575",
+      "exported_function_id": "dlfcn_abi::dlsym@1390",
+      "exported_symbol": "dlsym",
+      "expression": "let host_dlsym: DlsymFn = unsafe { core::mem::transmute(addr) };",
+      "helper_function": "dlsym",
+      "helper_function_id": "dlfcn_abi::dlsym@1390",
+      "host_symbol": "dlsym",
+      "id": "dlfcn_abi:dlsym:1390:004",
+      "line": 1575,
+      "module": "dlfcn_abi",
+      "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
+      "reachability_hops": 0,
+      "reachability_path": [
+        "dlfcn_abi::dlsym@1390"
+      ]
+    },
+    {
+      "delegation_kind": "host_dlsym_helper",
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1576",
+      "exported_function_id": "dlfcn_abi::dlsym@1390",
+      "exported_symbol": "dlsym",
+      "expression": "let raw_sym = unsafe { host_dlsym(handle, symbol) };",
+      "helper_function": "dlsym",
+      "helper_function_id": "dlfcn_abi::dlsym@1390",
+      "host_symbol": "dlsym",
+      "id": "dlfcn_abi:dlsym:1390:005",
+      "line": 1576,
+      "module": "dlfcn_abi",
+      "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
+      "reachability_hops": 0,
+      "reachability_path": [
+        "dlfcn_abi::dlsym@1390"
       ]
     },
     {
       "delegation_kind": "resolve_host_symbol_raw_literal",
       "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:790",
-      "exported_function_id": "dlfcn_abi::dlsym@1387",
+      "exported_function_id": "dlfcn_abi::dlsym@1390",
       "exported_symbol": "dlsym",
       "expression": "let addr = crate::host_resolve::resolve_host_symbol_raw(\"dlsym\")?;",
       "helper_function": "host_dlsym",
       "helper_function_id": "dlfcn_abi::host_dlsym@788",
       "host_symbol": "dlsym",
-      "id": "dlfcn_abi:dlsym:1387:006",
+      "id": "dlfcn_abi:dlsym:1390:006",
       "line": 790,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "reachability_hops": 1,
       "reachability_path": [
-        "dlfcn_abi::dlsym@1387",
+        "dlfcn_abi::dlsym@1390",
         "dlfcn_abi::host_dlsym@788"
       ]
     },
     {
       "delegation_kind": "host_dlvsym_helper",
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1788",
-      "exported_function_id": "dlfcn_abi::dlvsym@1727",
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1791",
+      "exported_function_id": "dlfcn_abi::dlvsym@1730",
       "exported_symbol": "dlvsym",
       "expression": "let raw_host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }",
       "helper_function": "dlvsym",
-      "helper_function_id": "dlfcn_abi::dlvsym@1727",
+      "helper_function_id": "dlfcn_abi::dlvsym@1730",
       "host_symbol": "dlvsym",
-      "id": "dlfcn_abi:dlvsym:1727:001",
-      "line": 1788,
+      "id": "dlfcn_abi:dlvsym:1730:001",
+      "line": 1791,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "reachability_hops": 0,
       "reachability_path": [
-        "dlfcn_abi::dlvsym@1727"
+        "dlfcn_abi::dlvsym@1730"
       ]
     },
     {
       "delegation_kind": "host_dlvsym_helper",
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1902",
-      "exported_function_id": "dlfcn_abi::dlvsym@1727",
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1905",
+      "exported_function_id": "dlfcn_abi::dlvsym@1730",
       "exported_symbol": "dlvsym",
       "expression": "let raw_host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }",
       "helper_function": "dlvsym",
-      "helper_function_id": "dlfcn_abi::dlvsym@1727",
+      "helper_function_id": "dlfcn_abi::dlvsym@1730",
       "host_symbol": "dlvsym",
-      "id": "dlfcn_abi:dlvsym:1727:002",
-      "line": 1902,
+      "id": "dlfcn_abi:dlvsym:1730:002",
+      "line": 1905,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "reachability_hops": 0,
       "reachability_path": [
-        "dlfcn_abi::dlvsym@1727"
+        "dlfcn_abi::dlvsym@1730"
       ]
     },
     {
       "delegation_kind": "host_dlvsym_helper",
-      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1994",
-      "exported_function_id": "dlfcn_abi::dlvsym@1727",
+      "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1997",
+      "exported_function_id": "dlfcn_abi::dlvsym@1730",
       "exported_symbol": "dlvsym",
       "expression": "unsafe { host_dlvsym(handle, symbol, version) }.unwrap_or(std::ptr::null_mut());",
       "helper_function": "dlvsym",
-      "helper_function_id": "dlfcn_abi::dlvsym@1727",
+      "helper_function_id": "dlfcn_abi::dlvsym@1730",
       "host_symbol": "dlvsym",
-      "id": "dlfcn_abi:dlvsym:1727:003",
-      "line": 1994,
+      "id": "dlfcn_abi:dlvsym:1730:003",
+      "line": 1997,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "reachability_hops": 0,
       "reachability_path": [
-        "dlfcn_abi::dlvsym@1727"
+        "dlfcn_abi::dlvsym@1730"
       ]
     },
     {
       "delegation_kind": "resolve_host_symbol_raw_literal",
       "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:832",
-      "exported_function_id": "dlfcn_abi::dlvsym@1727",
+      "exported_function_id": "dlfcn_abi::dlvsym@1730",
       "exported_symbol": "dlvsym",
       "expression": "let addr = crate::host_resolve::resolve_host_symbol_raw(\"dlvsym\")?;",
       "helper_function": "host_dlvsym",
       "helper_function_id": "dlfcn_abi::host_dlvsym@826",
       "host_symbol": "dlvsym",
-      "id": "dlfcn_abi:dlvsym:1727:004",
+      "id": "dlfcn_abi:dlvsym:1730:004",
       "line": 832,
       "module": "dlfcn_abi",
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
       "reachability_hops": 1,
       "reachability_path": [
-        "dlfcn_abi::dlvsym@1727",
+        "dlfcn_abi::dlvsym@1730",
         "dlfcn_abi::host_dlvsym@826"
       ]
     },
@@ -1980,7 +1980,7 @@
       "reachability_hops": 2,
       "reachability_path": [
         "glibc_internal_abi::dlmopen@6727",
-        "dlfcn_abi::open_namespace@1097",
+        "dlfcn_abi::open_namespace@1100",
         "dlfcn_abi::host_dlmopen_with_error@120"
       ]
     },
@@ -2575,7 +2575,7 @@
     "abi_source_dir": "crates/frankenlibc-abi/src",
     "function_identity": "<module>::<function>@<one-based-start-line>",
     "source_file_count": 142,
-    "source_tree_sha256": "3ffc1da056dc4694c02dcbca00af72123f088118bbe0fa8f9c61a5a469aaf20e",
+    "source_tree_sha256": "b68d7567259a8e080b6a027e439835bcf5e4acd24f8bb87ddce839e606351f4a",
     "version": 28
   },
   "module_census": [
@@ -2804,7 +2804,7 @@
         "support_matrix_path": "support_matrix.json",
         "support_matrix_profile_symbol_count": 4721,
         "support_matrix_row_count": 4744,
-        "support_matrix_sha256": "a18548ffd0ef4323b7fe9c1c02298f5ac199d5cccf89502b32ff6cc5876f5bde",
+        "support_matrix_sha256": "341b62d23b9f15f62c2f3814b35e909554c6c3bf293a55df0938758b77a91129",
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
@@ -18070,7 +18070,7 @@
         "ynf32x": 5,
         "ynf64": 5
       },
-      "resolved_call_edge_count": 24477,
+      "resolved_call_edge_count": 24480,
       "summary": {
         "exported_function_count": 4614,
         "exported_symbol_with_host_dependency_count": 1717,
@@ -18200,119 +18200,119 @@
         },
         {
           "delegation_kind": "host_dlsym_helper",
-          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1430",
+          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1433",
           "expression": "unsafe { host_dlsym(host_handle, symbol) }.unwrap_or(std::ptr::null_mut());",
-          "function_id": "dlfcn_abi::dlsym@1387",
+          "function_id": "dlfcn_abi::dlsym@1390",
           "host_symbol": "dlsym",
-          "line": 1430,
+          "line": 1433,
           "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
         },
         {
           "delegation_kind": "host_dlsym_helper",
-          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1512",
+          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1515",
           "expression": "unsafe { host_dlsym(host_handle, symbol) }.unwrap_or(std::ptr::null_mut());",
-          "function_id": "dlfcn_abi::dlsym@1387",
+          "function_id": "dlfcn_abi::dlsym@1390",
           "host_symbol": "dlsym",
-          "line": 1512,
+          "line": 1515,
           "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
         },
         {
           "delegation_kind": "resolve_host_symbol_raw_literal",
-          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1570",
-          "expression": "if let Some(addr) = crate::host_resolve::resolve_host_symbol_raw(\"dlsym\") {",
-          "function_id": "dlfcn_abi::dlsym@1387",
-          "host_symbol": "dlsym",
-          "line": 1570,
-          "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
-        },
-        {
-          "delegation_kind": "host_dlsym_helper",
-          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1572",
-          "expression": "let host_dlsym: DlsymFn = unsafe { core::mem::transmute(addr) };",
-          "function_id": "dlfcn_abi::dlsym@1387",
-          "host_symbol": "dlsym",
-          "line": 1572,
-          "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
-        },
-        {
-          "delegation_kind": "host_dlsym_helper",
           "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1573",
-          "expression": "let raw_sym = unsafe { host_dlsym(handle, symbol) };",
-          "function_id": "dlfcn_abi::dlsym@1387",
+          "expression": "if let Some(addr) = crate::host_resolve::resolve_host_symbol_raw(\"dlsym\") {",
+          "function_id": "dlfcn_abi::dlsym@1390",
           "host_symbol": "dlsym",
           "line": 1573,
           "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
         },
         {
-          "delegation_kind": "host_dlvsym_helper",
-          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1788",
-          "expression": "let raw_host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }",
-          "function_id": "dlfcn_abi::dlvsym@1727",
-          "host_symbol": "dlvsym",
-          "line": 1788,
+          "delegation_kind": "host_dlsym_helper",
+          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1575",
+          "expression": "let host_dlsym: DlsymFn = unsafe { core::mem::transmute(addr) };",
+          "function_id": "dlfcn_abi::dlsym@1390",
+          "host_symbol": "dlsym",
+          "line": 1575,
+          "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
+        },
+        {
+          "delegation_kind": "host_dlsym_helper",
+          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1576",
+          "expression": "let raw_sym = unsafe { host_dlsym(handle, symbol) };",
+          "function_id": "dlfcn_abi::dlsym@1390",
+          "host_symbol": "dlsym",
+          "line": 1576,
           "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
         },
         {
           "delegation_kind": "host_dlvsym_helper",
-          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1902",
+          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1791",
           "expression": "let raw_host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }",
-          "function_id": "dlfcn_abi::dlvsym@1727",
+          "function_id": "dlfcn_abi::dlvsym@1730",
           "host_symbol": "dlvsym",
-          "line": 1902,
+          "line": 1791,
           "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
         },
         {
           "delegation_kind": "host_dlvsym_helper",
-          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1994",
+          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1905",
+          "expression": "let raw_host_sym = unsafe { host_dlvsym(host_handle, symbol, version) }",
+          "function_id": "dlfcn_abi::dlvsym@1730",
+          "host_symbol": "dlvsym",
+          "line": 1905,
+          "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
+        },
+        {
+          "delegation_kind": "host_dlvsym_helper",
+          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1997",
           "expression": "unsafe { host_dlvsym(handle, symbol, version) }.unwrap_or(std::ptr::null_mut());",
-          "function_id": "dlfcn_abi::dlvsym@1727",
+          "function_id": "dlfcn_abi::dlvsym@1730",
           "host_symbol": "dlvsym",
-          "line": 1994,
+          "line": 1997,
           "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
         },
         {
           "delegation_kind": "resolve_host_symbol_raw_literal",
-          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2115",
+          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2118",
           "expression": "if let Some(addr) = crate::host_resolve::resolve_host_symbol_raw(\"dlclose\") {",
-          "function_id": "dlfcn_abi::dlclose@2037",
+          "function_id": "dlfcn_abi::dlclose@2040",
           "host_symbol": "dlclose",
-          "line": 2115,
+          "line": 2118,
           "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
         },
         {
           "delegation_kind": "resolve_host_symbol_raw_literal",
-          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2181",
+          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2184",
           "expression": "if let Some(addr) = crate::host_resolve::resolve_host_symbol_raw(\"dlclose\") {",
-          "function_id": "dlfcn_abi::dlclose@2037",
+          "function_id": "dlfcn_abi::dlclose@2040",
           "host_symbol": "dlclose",
-          "line": 2181,
+          "line": 2184,
           "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
         },
         {
           "delegation_kind": "cached_host_loader_symbol",
-          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2276",
+          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2279",
           "expression": "let host_addr = crate::host_resolve::host_dl_iterate_phdr_cached().or_else(|| {",
-          "function_id": "dlfcn_abi::dl_iterate_phdr@2255",
+          "function_id": "dlfcn_abi::dl_iterate_phdr@2258",
           "host_symbol": "dl_iterate_phdr",
-          "line": 2276,
+          "line": 2279,
           "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
         },
         {
           "delegation_kind": "cached_host_loader_symbol",
-          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2278",
+          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2281",
           "expression": "crate::host_resolve::host_dl_iterate_phdr_cached()",
-          "function_id": "dlfcn_abi::dl_iterate_phdr@2255",
+          "function_id": "dlfcn_abi::dl_iterate_phdr@2258",
           "host_symbol": "dl_iterate_phdr",
-          "line": 2278,
+          "line": 2281,
           "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
         },
         {
           "delegation_kind": "cached_host_loader_symbol",
-          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:6319",
+          "evidence": "crates/frankenlibc-abi/src/dlfcn_abi.rs:6322",
           "expression": "if let Some(host_addr) = crate::host_resolve::host_dladdr_cached() {",
-          "function_id": "dlfcn_abi::dladdr@6298",
+          "function_id": "dlfcn_abi::dladdr@6301",
           "host_symbol": "dladdr",
-          "line": 6319,
+          "line": 6322,
           "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs"
         },
         {
@@ -18326,11 +18326,11 @@
         },
         {
           "delegation_kind": "host_dlsym_helper",
-          "evidence": "crates/frankenlibc-abi/src/dlfcn_native.rs:1864",
+          "evidence": "crates/frankenlibc-abi/src/dlfcn_native.rs:1867",
           "expression": "match unsafe { super::host_dlsym(libc::RTLD_DEFAULT, name.as_ptr()) } {",
-          "function_id": "dlfcn_native::imports_resolve_in_host_scope@1849",
+          "function_id": "dlfcn_native::imports_resolve_in_host_scope@1852",
           "host_symbol": "dlsym",
-          "line": 1864,
+          "line": 1867,
           "path": "crates/frankenlibc-abi/src/dlfcn_native.rs"
         },
         {
@@ -19433,7 +19433,7 @@
         "support_matrix_path": "support_matrix.json",
         "support_matrix_profile_symbol_count": 4723,
         "support_matrix_row_count": 4744,
-        "support_matrix_sha256": "a18548ffd0ef4323b7fe9c1c02298f5ac199d5cccf89502b32ff6cc5876f5bde",
+        "support_matrix_sha256": "341b62d23b9f15f62c2f3814b35e909554c6c3bf293a55df0938758b77a91129",
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
@@ -19471,7 +19471,7 @@
         }
       },
       "reachable_terminal_counts_by_symbol": {},
-      "resolved_call_edge_count": 24104,
+      "resolved_call_edge_count": 24107,
       "summary": {
         "exported_function_count": 4615,
         "exported_symbol_with_host_dependency_count": 0,
@@ -19644,11 +19644,11 @@
         "support_matrix_path": "support_matrix.json",
         "support_matrix_profile_symbol_count": 4741,
         "support_matrix_row_count": 4744,
-        "support_matrix_sha256": "a18548ffd0ef4323b7fe9c1c02298f5ac199d5cccf89502b32ff6cc5876f5bde",
+        "support_matrix_sha256": "341b62d23b9f15f62c2f3814b35e909554c6c3bf293a55df0938758b77a91129",
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
-      "function_count": 10484,
+      "function_count": 10522,
       "host_dependencies_by_symbol": {},
       "profile": {
         "features": [
@@ -19683,7 +19683,7 @@
         }
       },
       "reachable_terminal_counts_by_symbol": {},
-      "resolved_call_edge_count": 23345,
+      "resolved_call_edge_count": 23389,
       "summary": {
         "exported_function_count": 4632,
         "exported_symbol_with_host_dependency_count": 0,
@@ -19857,11 +19857,11 @@
         "support_matrix_path": "support_matrix.json",
         "support_matrix_profile_symbol_count": 4743,
         "support_matrix_row_count": 4744,
-        "support_matrix_sha256": "a18548ffd0ef4323b7fe9c1c02298f5ac199d5cccf89502b32ff6cc5876f5bde",
+        "support_matrix_sha256": "341b62d23b9f15f62c2f3814b35e909554c6c3bf293a55df0938758b77a91129",
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
-      "function_count": 11160,
+      "function_count": 11169,
       "host_dependencies_by_symbol": {},
       "profile": {
         "features": [
@@ -19897,7 +19897,7 @@
         }
       },
       "reachable_terminal_counts_by_symbol": {},
-      "resolved_call_edge_count": 24020,
+      "resolved_call_edge_count": 24033,
       "summary": {
         "exported_function_count": 4635,
         "exported_symbol_with_host_dependency_count": 0,
@@ -19982,7 +19982,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/dlfcn_abi.rs",
-      "sha256": "41d6c72d7f0172af1fb85663988a95dde0d77f417c78a7a42d2eeda7a15edb80"
+      "sha256": "7f9d21a606c6289f43457de180d2d9d9001148673ee6b6b05a0a04db2befe58f"
     },
     {
       "path": "crates/frankenlibc-abi/src/dlfcn_binding.rs",
@@ -20066,7 +20066,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/dlfcn_math.rs",
-      "sha256": "197aa58cd46381eb542bbb3dc3c3e81a8b81f8682020b76214e47ed362de403a"
+      "sha256": "55caaafdb9b59f764e6ea1b6f6334147915e09909148b7475931a410c5b1158b"
     },
     {
       "path": "crates/frankenlibc-abi/src/dlfcn_memory.rs",
@@ -20074,7 +20074,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/dlfcn_native.rs",
-      "sha256": "d3723e76db9c33b8e82f946326c24c6b01b7e955508bacc89c4e68a7fd1b2afa"
+      "sha256": "d9819db28e30e36ad024addb21fb7fcb7308cf263328d2c83b7824882cd1a892"
     },
     {
       "path": "crates/frankenlibc-abi/src/dlfcn_netdb.rs",
@@ -20130,7 +20130,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/dlfcn_tls.rs",
-      "sha256": "8eaa99dfb86d8a387aae3e4493877ead1a9c74b9314792c0a30402cf200f1c78"
+      "sha256": "0ab50537721159b89fbf172ac6f875d906c1047954a8ace349f1dba4cef2b768"
     },
     {
       "path": "crates/frankenlibc-abi/src/dlfcn_unique.rs",
@@ -20182,7 +20182,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/fortify_abi.rs",
-      "sha256": "edaa1c033be5116f7f8171ba784d643fba0d31c5a4943c1c461715139be5fb66"
+      "sha256": "605ca6fb823ffba313d7377443a234095ff4ad777f1fb8f940a71cac39ac2f7f"
     },
     {
       "path": "crates/frankenlibc-abi/src/fromfp_abi.rs",
@@ -20310,7 +20310,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/owned_unwind_abi.rs",
-      "sha256": "87d01d853a71d184209fd30a9d9b700dce5abe6d833c36fe85fb6c4f39e2ff65"
+      "sha256": "c3293cb36c852479bf1fd62f72930f37a4b644a8c5659021b9df9e8fca78b3d6"
     },
     {
       "path": "crates/frankenlibc-abi/src/poll_abi.rs",
@@ -20326,7 +20326,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/pthread_abi.rs",
-      "sha256": "aaab50c8c4398ed709815af433f8bdf598017948de8933c1082baa5ad1bf45ac"
+      "sha256": "e6d476973a435dcca39b1f4c8cd5d303ace5d7f8f13024cae48917be25fe8004"
     },
     {
       "path": "crates/frankenlibc-abi/src/pthread_cancel_poll.rs",
@@ -20438,7 +20438,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/setjmp_abi.rs",
-      "sha256": "963341a17f2aa1de0dbff9e29bf2ef040bd983801dd4381adc183578e2d28c0b"
+      "sha256": "4fb757da278bdc1d2ced5b77c76bb7c4480b9b6979aa8b2c003de7090070623a"
     },
     {
       "path": "crates/frankenlibc-abi/src/signal_abi.rs",
@@ -20482,7 +20482,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/stdio_abi.rs",
-      "sha256": "f688f0e9e76173cc12febd9346941adb75bfc50b1c5fa299686dbeb1d48358e1"
+      "sha256": "d82baa40c644cf0e12669583948b4db8e8413c3fba87c018eba44d1e88386d3b"
     },
     {
       "path": "crates/frankenlibc-abi/src/stdlib_abi.rs",
@@ -20490,7 +20490,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/string_abi.rs",
-      "sha256": "4b9cc50fd5eb89b2b88663a2a82101106502b2cdfc9e29ae22da6e7862b969f2"
+      "sha256": "01ccc14e0840da0ea95bb58cffd4282369ed6bcae4f93bb5866fc8c21211d637"
     },
     {
       "path": "crates/frankenlibc-abi/src/termios_abi.rs",
@@ -20506,7 +20506,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
-      "sha256": "b6f3d752fd14be8fdff1a848b39808aced42c51434c66ed0e18224213db8b124"
+      "sha256": "33d251021fdc537f6df19d928669f4526dcd52b6e9ef599a87cc0271023d06e8"
     },
     {
       "path": "crates/frankenlibc-abi/src/util.rs",
@@ -20523,7 +20523,7 @@
   ],
   "summary": {
     "broader_source_reference_count": 221,
-    "exported_symbol_count": 5032,
+    "exported_symbol_count": 5041,
     "exported_symbol_with_unknown_call_edge_count": 0,
     "host_delegating_symbol_count": 40,
     "host_delegation_callsite_count": 54,
@@ -20536,109 +20536,109 @@
     {
       "callsite_count": 2,
       "callsite_ids": [
-        "dlfcn_abi:dl_iterate_phdr:2255:001",
-        "dlfcn_abi:dl_iterate_phdr:2255:002"
+        "dlfcn_abi:dl_iterate_phdr:2258:001",
+        "dlfcn_abi:dl_iterate_phdr:2258:002"
       ],
       "delegation_kinds": [
         "cached_host_loader_symbol"
       ],
-      "function_id": "dlfcn_abi::dl_iterate_phdr@2255",
+      "function_id": "dlfcn_abi::dl_iterate_phdr@2258",
       "host_symbols": [
         "dl_iterate_phdr"
       ],
       "module": "dlfcn_abi",
-      "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2255",
+      "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2258",
       "symbol": "dl_iterate_phdr"
     },
     {
       "callsite_count": 1,
       "callsite_ids": [
-        "dlfcn_abi:dladdr:6298:001"
+        "dlfcn_abi:dladdr:6301:001"
       ],
       "delegation_kinds": [
         "cached_host_loader_symbol"
       ],
-      "function_id": "dlfcn_abi::dladdr@6298",
+      "function_id": "dlfcn_abi::dladdr@6301",
       "host_symbols": [
         "dladdr"
       ],
       "module": "dlfcn_abi",
-      "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:6298",
+      "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:6301",
       "symbol": "dladdr"
     },
     {
       "callsite_count": 2,
       "callsite_ids": [
-        "dlfcn_abi:dlclose:2037:001",
-        "dlfcn_abi:dlclose:2037:002"
+        "dlfcn_abi:dlclose:2040:001",
+        "dlfcn_abi:dlclose:2040:002"
       ],
       "delegation_kinds": [
         "resolve_host_symbol_raw_literal"
       ],
-      "function_id": "dlfcn_abi::dlclose@2037",
+      "function_id": "dlfcn_abi::dlclose@2040",
       "host_symbols": [
         "dlclose"
       ],
       "module": "dlfcn_abi",
-      "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2037",
+      "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:2040",
       "symbol": "dlclose"
     },
     {
       "callsite_count": 1,
       "callsite_ids": [
-        "dlfcn_abi:dlopen:1050:001"
+        "dlfcn_abi:dlopen:1053:001"
       ],
       "delegation_kinds": [
         "resolve_host_symbol_raw_literal"
       ],
-      "function_id": "dlfcn_abi::dlopen@1050",
+      "function_id": "dlfcn_abi::dlopen@1053",
       "host_symbols": [
         "dlopen"
       ],
       "module": "dlfcn_abi",
-      "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1050",
+      "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1053",
       "symbol": "dlopen"
     },
     {
       "callsite_count": 6,
       "callsite_ids": [
-        "dlfcn_abi:dlsym:1387:001",
-        "dlfcn_abi:dlsym:1387:002",
-        "dlfcn_abi:dlsym:1387:003",
-        "dlfcn_abi:dlsym:1387:004",
-        "dlfcn_abi:dlsym:1387:005",
-        "dlfcn_abi:dlsym:1387:006"
+        "dlfcn_abi:dlsym:1390:001",
+        "dlfcn_abi:dlsym:1390:002",
+        "dlfcn_abi:dlsym:1390:003",
+        "dlfcn_abi:dlsym:1390:004",
+        "dlfcn_abi:dlsym:1390:005",
+        "dlfcn_abi:dlsym:1390:006"
       ],
       "delegation_kinds": [
         "host_dlsym_helper",
         "resolve_host_symbol_raw_literal"
       ],
-      "function_id": "dlfcn_abi::dlsym@1387",
+      "function_id": "dlfcn_abi::dlsym@1390",
       "host_symbols": [
         "dlsym"
       ],
       "module": "dlfcn_abi",
-      "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1387",
+      "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1390",
       "symbol": "dlsym"
     },
     {
       "callsite_count": 4,
       "callsite_ids": [
-        "dlfcn_abi:dlvsym:1727:001",
-        "dlfcn_abi:dlvsym:1727:002",
-        "dlfcn_abi:dlvsym:1727:003",
-        "dlfcn_abi:dlvsym:1727:004"
+        "dlfcn_abi:dlvsym:1730:001",
+        "dlfcn_abi:dlvsym:1730:002",
+        "dlfcn_abi:dlvsym:1730:003",
+        "dlfcn_abi:dlvsym:1730:004"
       ],
       "delegation_kinds": [
         "host_dlvsym_helper",
         "resolve_host_symbol_raw_literal"
       ],
-      "function_id": "dlfcn_abi::dlvsym@1727",
+      "function_id": "dlfcn_abi::dlvsym@1730",
       "host_symbols": [
         "dlvsym"
       ],
       "module": "dlfcn_abi",
-      "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1727",
+      "source": "crates/frankenlibc-abi/src/dlfcn_abi.rs:1730",
       "symbol": "dlvsym"
     },
     {

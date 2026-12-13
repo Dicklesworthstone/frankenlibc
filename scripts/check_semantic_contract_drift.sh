@@ -7,7 +7,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARTIFACT="${FLC_SEMANTIC_DRIFT_ARTIFACT:-${ROOT}/tests/conformance/semantic_contract_drift_scan.v1.json}"
-OUT_DIR="${ROOT}/target/conformance"
+OUT_DIR="${FLC_SEMANTIC_DRIFT_OUT_DIR:-${ROOT}/target/conformance}"
 REPORT="${OUT_DIR}/semantic_contract_drift_scan.report.json"
 LOG="${OUT_DIR}/semantic_contract_drift_scan.log.jsonl"
 
@@ -894,6 +894,153 @@ if not debug_only_violations and _synthetic_probe == _expected_synthetic:
 else:
     checks["release_abi_export_presence"] = "fail"
 
+# Anti-hidden-stub AST/macro gate (bd-reality-202609-lx578q.42 / .43):
+# Detect macro-generated stubs (*_stub!) and trivial constant/no-op/ENOSYS
+# extern "C" exports, failing closed if any Implemented symbol lacks an
+# explicit semantic_contract_inventory.v1.json entry.
+hidden_stub_violations = 0
+hidden_stub_detected_total = 0
+try:
+    stub_spec = importlib.util.spec_from_file_location(
+        "stub_todo_debt_census", root / "scripts" / "generate_stub_todo_debt_census.py"
+    )
+    stub_mod = importlib.util.module_from_spec(stub_spec)
+    sys.modules[stub_spec.name] = stub_mod
+    stub_spec.loader.exec_module(stub_mod)
+
+    # Synthetic negative-control self-test: injected constant/no-op/ENOSYS/macro stubs MUST be caught.
+    _syn_checks = [
+        ("constant_return", stub_mod._classify_trivial_export_body(" -1 ")[0]),
+        ("void_noop", stub_mod._classify_trivial_export_body(" let _ = x; ")[0]),
+        ("errno_constant_stub", stub_mod._classify_trivial_export_body(" unsafe { set_abi_errno(libc::ENOSYS) }; -1 ")[0]),
+        (None, stub_mod._classify_trivial_export_body(" let _ = unsafe { arena_large_cache_purge() }; 1 ")[0]),
+        ("xdr_fake", (stub_mod.MACRO_STUB_RE.match("xdr_stub!(xdr_fake);") or [None, None, None])[2]),
+    ]
+    if any(exp != got for exp, got in _syn_checks):
+        hidden_stub_violations += 1
+        fail(
+            "hidden_stub_ast_macro_coverage",
+            f"hidden-stub AST/macro detector self-test failed: {_syn_checks}",
+            expected_contract="detect constant_return, void_noop, errno_constant_stub, macro_stub and ignore side-effect calls",
+            actual_contract=str(_syn_checks),
+            failure_signature="broken_hidden_stub_detector",
+        )
+
+    hidden_override = os.environ.get("FLC_SEMANTIC_DRIFT_HIDDEN_STUB_ROOT", "").strip()
+    if hidden_override:
+        scan_dir = resolve_path(hidden_override)
+        # Scan temporary override root directly using the same AST/macro rules.
+        override_support = {
+            str(r.get("symbol", "")): r
+            for r in (support.get("symbols", []) if isinstance(support, dict) else [])
+            if isinstance(r, dict) and r.get("symbol")
+        }
+        override_patterns = stub_mod._load_semantic_contract_patterns(inventory_path)
+        for rs_file in sorted(scan_dir.rglob("*.rs")):
+            ft = read_text(rs_file, "hidden stub override scan")
+            ti = ft.find("\n#[cfg(test)]")
+            ft = ft[:ti] if ti != -1 else ft
+            for ln_no, ln in enumerate(ft.splitlines(), start=1):
+                mm = stub_mod.MACRO_STUB_RE.match(ln)
+                if mm:
+                    sym = mm.group(2)
+                    hidden_stub_detected_total += 1
+                    st = (override_support.get(sym) or {}).get("status", "Implemented")
+                    covered = any(rx.match(sym) for rx, _, _ in override_patterns)
+                    if st == "Implemented" and not covered:
+                        hidden_stub_violations += 1
+                        fail(
+                            "hidden_stub_ast_macro_coverage",
+                            f"undocumented macro stub {sym} ({mm.group(1)}!) at {rs_file}:{ln_no}",
+                            symbol=sym,
+                            file_path=f"{rs_file}:{ln_no}",
+                            expected_contract="explicit semantic_contract_inventory.v1.json entry",
+                            actual_contract=f"macro_stub:{mm.group(1)}",
+                            failure_signature="undocumented_hidden_stub_implemented",
+                        )
+            for m_fn in stub_mod.ANY_EXPORT_FN_RE.finditer(ft):
+                sym = m_fn.group(1)
+                if stub_mod._attr_is_debug_or_test_only(stub_mod._extract_attr_block(ft, m_fn.start())):
+                    continue
+                br = ft.find("{", m_fn.end())
+                if br == -1 or ";" in ft[m_fn.start() : br]:
+                    continue
+                dp = 0
+                en = br
+                for idx_c in range(br, len(ft)):
+                    if ft[idx_c] == "{":
+                        dp += 1
+                    elif ft[idx_c] == "}":
+                        dp -= 1
+                        if dp == 0:
+                            en = idx_c
+                            break
+                kind, excerpt = stub_mod._classify_trivial_export_body(ft[br + 1 : en])
+                if kind and sym not in stub_mod.SPEC_EXACT_CONSTANT_EXPORTS:
+                    hidden_stub_detected_total += 1
+                    st = (override_support.get(sym) or {}).get("status", "Implemented")
+                    covered = any(rx.match(sym) for rx, _, _ in override_patterns)
+                    if st == "Implemented" and not covered:
+                        hidden_stub_violations += 1
+                        ln_no = ft[: m_fn.start()].count("\n") + 1
+                        fail(
+                            "hidden_stub_ast_macro_coverage",
+                            f"undocumented {kind} stub {sym} at {rs_file}:{ln_no}: {excerpt}",
+                            symbol=sym,
+                            file_path=f"{rs_file}:{ln_no}",
+                            expected_contract="explicit semantic_contract_inventory.v1.json entry",
+                            actual_contract=f"{kind}:{excerpt}",
+                            failure_signature="undocumented_hidden_stub_implemented",
+                        )
+    else:
+        hs_abi_root = Path(os.environ["FLC_SEMANTIC_DRIFT_ABI_SRC"]) if os.environ.get("FLC_SEMANTIC_DRIFT_ABI_SRC") else (root / "crates" / "frankenlibc-abi" / "src")
+        hs_sm_path = Path(os.environ["FLC_SEMANTIC_DRIFT_SUPPORT_MATRIX"]) if os.environ.get("FLC_SEMANTIC_DRIFT_SUPPORT_MATRIX") else None
+        hs_sup = json.loads(hs_sm_path.read_text(encoding="utf-8")) if hs_sm_path else support
+        sup_by_sym = {
+            str(r.get("symbol", "")): r
+            for r in (hs_sup.get("symbols", []) if isinstance(hs_sup, dict) else [])
+            if isinstance(r, dict) and r.get("symbol")
+        }
+        hs_res = stub_mod.scan_hidden_ast_macro_stubs(
+            hs_abi_root.parent if os.environ.get("FLC_SEMANTIC_DRIFT_ABI_SRC") else root,
+            [hs_abi_root],
+            sup_by_sym,
+            inventory_path,
+        )
+        hidden_stub_detected_total = int(hs_res["unique_symbol_count"])
+        for row in hs_res["entries"]:
+            if row["undocumented_implemented"]:
+                hidden_stub_violations += 1
+                if hidden_stub_violations <= 15:
+                    fail(
+                        "hidden_stub_ast_macro_coverage",
+                        f"undocumented {row['kind']} stub {row['symbol']} labeled Implemented at {row['path']}:{row['line']}",
+                        symbol=row["symbol"],
+                        file_path=f"{row['path']}:{row['line']}",
+                        expected_contract="explicit semantic_contract_inventory.v1.json entry",
+                        actual_contract=f"{row['kind']}:{row['body_excerpt']}",
+                        failure_signature="undocumented_hidden_stub_implemented",
+                    )
+except Exception as exc:
+    hidden_stub_violations += 1
+    fail(
+        "hidden_stub_ast_macro_coverage",
+        f"hidden-stub AST/macro scanner error: {exc}",
+        expected_contract="zero undocumented macro/constant/no-op stubs",
+        actual_contract=str(exc),
+        failure_signature="hidden_stub_scanner_error",
+    )
+
+if hidden_stub_violations == 0:
+    checks["hidden_stub_ast_macro_coverage"] = "pass"
+    event(
+        "hidden_stub_ast_macro_coverage",
+        expected_contract="zero undocumented macro/constant/no-op/ENOSYS stubs labeled Implemented",
+        actual_contract=f"verified {hidden_stub_detected_total} hidden stubs, 0 undocumented Implemented stubs (negative self-test verified)",
+    )
+else:
+    checks["hidden_stub_ast_macro_coverage"] = "fail"
+
 overlay_policy = overlay.get("coverage_policy", {}) if isinstance(overlay, dict) else {}
 snapshot_stubs = overlay.get("support_matrix_snapshot", {}).get("status_counts", {}).get("Stub") if isinstance(overlay, dict) else None
 if (
@@ -1036,6 +1183,8 @@ summary = {
     "untracked_contract_annotation_count": len(newly_found_drift),
     "allowed_false_positive_count": len(allowed_drift),
     "support_matrix_stub_count": support_stub_count,
+    "hidden_ast_macro_stub_count": hidden_stub_detected_total,
+    "undocumented_hidden_stub_violations": hidden_stub_violations,
     "export_surface_summary": surface.get("summary", {}) if "surface" in globals() else {},
     "docs_with_semantic_overlay_reference": sum(
         1 for text in [readme_text, feature_text] if "support_semantic_overlay.v1.json" in text

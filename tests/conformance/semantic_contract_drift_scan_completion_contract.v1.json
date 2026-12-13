@@ -33,7 +33,7 @@
       "scripts/check_semantic_contract_drift.sh:9",
       "scripts/check_semantic_contract_drift.sh:164",
       "scripts/check_semantic_contract_drift.sh:183",
-      "scripts/check_semantic_contract_drift.sh:235",
+      "scripts/check_semantic_contract_drift.sh:236",
       "scripts/check_semantic_contract_drift.sh:363",
       "scripts/check_semantic_contract_drift.sh:429",
       "scripts/check_semantic_contract_drift.sh:453",
@@ -54,7 +54,7 @@
       "required_summary_values": {
         "untracked_contract_annotation_count": 0,
         "allowed_false_positive_count": 0,
-        "support_matrix_stub_count": 18,
+        "support_matrix_stub_count": 0,
         "docs_with_semantic_overlay_reference": 2
       },
       "required_checks": [
@@ -89,11 +89,11 @@
     "supporting_symbol_join_policy": {
       "minimum_resolved_symbol_join_rows": 88,
       "required_summary_values": {
-        "inventory_entry_count": 19,
-        "semantic_parity_blocker_count": 19,
+        "inventory_entry_count": 26,
+        "semantic_parity_blocker_count": 26,
         "source_missing_exact_symbol_count": 0,
-        "support_matrix_missing_exact_symbol_count": 6,
-        "version_script_missing_exact_symbol_count": 2
+        "support_matrix_missing_exact_symbol_count": 0,
+        "version_script_missing_exact_symbol_count": 90
       },
       "required_checks": [
         "artifact_shape",

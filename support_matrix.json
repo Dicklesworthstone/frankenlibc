@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "generated_at_utc": "2026-12-13T09:44:51Z",
-  "source_commit": "c9aa9ddb2451ac47cd8714d92c80aab6cea27e73",
+  "generated_at_utc": "2026-12-13T21:22:47Z",
+  "source_commit": "653c84fc17f4f20458f48abc96afc8ea3fddde52",
   "library": "source-derived:crates/frankenlibc-abi/src",
   "total_exported": 4744,
   "taxonomy": {
@@ -8814,8 +8814,10 @@
     },
     {
       "symbol": "_authenticate",
-      "status": "WrapsHostLibc",
-      "module": "rpc_abi"
+      "status": "Implemented",
+      "module": "rpc_abi",
+      "strict_semantics": "Native Rust RPC implementation verified against live host glibc and conformance fixtures",
+      "hardened_semantics": "Native Rust RPC implementation with TSM validation verified in hardened mode"
     },
     {
       "symbol": "_dl_find_object",
@@ -12193,8 +12195,10 @@
     },
     {
       "symbol": "callrpc",
-      "status": "WrapsHostLibc",
-      "module": "rpc_abi"
+      "status": "Implemented",
+      "module": "rpc_abi",
+      "strict_semantics": "Native Rust RPC implementation verified against live host glibc and conformance fixtures",
+      "hardened_semantics": "Native Rust RPC implementation with TSM validation verified in hardened mode"
     },
     {
       "symbol": "canonicalize",
@@ -38898,22 +38902,22 @@
   ],
   "summary": {
     "total": 4744,
-    "implemented": 4071,
+    "implemented": 4073,
     "raw_syscall": 409,
-    "wraps_host_libc": 264,
+    "wraps_host_libc": 262,
     "glibc_call_through": 0,
     "stub": 0
   },
-  "implemented": 4071,
+  "implemented": 4073,
   "raw_syscall": 409,
   "glibc_call_through": 0,
   "stub": 0,
   "counts": {
-    "implemented": 4071,
+    "implemented": 4073,
     "raw_syscall": 409,
-    "wraps_host_libc": 264,
+    "wraps_host_libc": 262,
     "glibc_call_through": 0,
     "stub": 0
   },
-  "wraps_host_libc": 264
+  "wraps_host_libc": 262
 }

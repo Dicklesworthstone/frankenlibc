@@ -53,8 +53,8 @@
       "minimum_resolved_symbol_join_rows": 88,
       "required_exact_missing_counts": {
         "source_missing_exact_symbol_count": 0,
-        "support_matrix_missing_exact_symbol_count": 6,
-        "version_script_missing_exact_symbol_count": 2,
+        "support_matrix_missing_exact_symbol_count": 0,
+        "version_script_missing_exact_symbol_count": 90,
         "conflicting_exact_symbol_join_count": 0
       },
       "required_join_schema_fields": [

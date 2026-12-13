@@ -38,7 +38,9 @@ done
   python3 "scripts/generate_stub_todo_debt_census.py" \
     --support-matrix "support_matrix.json" \
     --replacement-profile "tests/conformance/replacement_profile.json" \
+    --semantic-inventory "tests/conformance/semantic_contract_inventory.v1.json" \
     --output "tests/conformance/stub_todo_debt_census.v1.json" \
+    --fail-on-undocumented-stubs \
     --check
 )
 
@@ -66,6 +68,7 @@ exported = artifact.get("exported_taxonomy_view", {})
 replacement_view = artifact.get("replacement_claim_view", {})
 source_debt = artifact.get("critical_source_debt", {})
 comment_stub_surface = artifact.get("exported_comment_stub_surface", {})
+hidden_stub_surface = artifact.get("exported_hidden_ast_macro_stub_surface", {})
 risk_rows = artifact.get("risk_ranked_debt", [])
 recon = artifact.get("reconciliation", {})
 summary = artifact.get("summary", {})
@@ -76,6 +79,8 @@ if not isinstance(source_debt, dict):
     raise SystemExit("FAIL: critical_source_debt must be object")
 if not isinstance(comment_stub_surface, dict):
     raise SystemExit("FAIL: exported_comment_stub_surface must be object")
+if not isinstance(hidden_stub_surface, dict):
+    raise SystemExit("FAIL: exported_hidden_ast_macro_stub_surface must be object")
 if not isinstance(replacement_view, dict):
     raise SystemExit("FAIL: replacement_claim_view must be object")
 if not isinstance(risk_rows, list):
@@ -232,6 +237,35 @@ for row in comment_stub_entries:
     if not str(row.get("return_contract_hint", "")):
         raise SystemExit(f"FAIL: missing return contract hint for {symbol}")
 
+hidden_entries = hidden_stub_surface.get("entries", [])
+if not isinstance(hidden_entries, list):
+    raise SystemExit("FAIL: exported_hidden_ast_macro_stub_surface.entries must be array")
+if int(hidden_stub_surface.get("occurrence_count", -1)) != len(hidden_entries):
+    raise SystemExit("FAIL: exported_hidden_ast_macro_stub_surface.occurrence_count mismatch")
+hidden_syms = sorted({str(row.get("symbol", "")) for row in hidden_entries})
+if int(hidden_stub_surface.get("unique_symbol_count", -1)) != len(hidden_syms):
+    raise SystemExit("FAIL: exported_hidden_ast_macro_stub_surface.unique_symbol_count mismatch")
+required_hidden_stub_reps = {
+    "xdr_cback_data",
+    "_nss_hesiod_getpwnam_r",
+    "_nss_systemd_getpwent_r",
+    "__nss_database_lookup",
+    "nis_lookup",
+    "_IO_default_finish",
+    "ruserok",
+}
+missing_hidden_reps = sorted(required_hidden_stub_reps - set(hidden_syms))
+if missing_hidden_reps:
+    raise SystemExit(
+        "FAIL: exported_hidden_ast_macro_stub_surface missing representative stubs: "
+        + ", ".join(missing_hidden_reps)
+    )
+if int(hidden_stub_surface.get("undocumented_implemented_count", -1)) != 0:
+    raise SystemExit(
+        "FAIL: undocumented macro/constant/no-op stubs labeled Implemented: "
+        + ", ".join(hidden_stub_surface.get("undocumented_implemented_symbols", [])[:20])
+    )
+
 risk_symbols = sorted({str(row.get("symbol", "")) for row in risk_rows})
 expected_risk_symbols = sorted(
     set(unique_symbols)
@@ -307,6 +341,10 @@ if int(summary.get("interpose_unapproved_callthrough_count", -1)) != len(expecte
     raise SystemExit("FAIL: summary.interpose_unapproved_callthrough_count mismatch")
 if int(summary.get("exported_comment_declared_stub_count", -1)) != len(comment_stub_entries):
     raise SystemExit("FAIL: summary.exported_comment_declared_stub_count mismatch")
+if int(summary.get("exported_hidden_ast_macro_stub_count", -1)) != len(hidden_syms):
+    raise SystemExit("FAIL: summary.exported_hidden_ast_macro_stub_count mismatch")
+if int(summary.get("undocumented_implemented_hidden_stub_count", -1)) != 0:
+    raise SystemExit("FAIL: summary.undocumented_implemented_hidden_stub_count must be 0")
 
 report = {
     "schema_version": "v1",
@@ -316,6 +354,7 @@ report = {
         "exported_taxonomy_consistent": "pass",
         "replacement_claim_alignment": "pass",
         "source_debt_consistent": "pass",
+        "hidden_ast_macro_stub_coverage": "pass",
         "risk_ranking_consistent": "pass",
         "reconciliation_consistent": "pass",
     },
@@ -327,6 +366,8 @@ report = {
         "critical_exported_shadow_todo_count": len(exported_symbols),
         "matrix_delta_count": len(recon.get("matrix_summary_deltas", [])),
         "exported_comment_declared_stub_count": len(comment_stub_entries),
+        "exported_hidden_ast_macro_stub_count": len(hidden_syms),
+        "undocumented_implemented_hidden_stub_count": 0,
     },
 }
 report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

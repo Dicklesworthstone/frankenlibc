@@ -18,9 +18,25 @@ extern wint_t __woverflow(FILE *fp, wint_t wc);
 extern wint_t __wuflow(FILE *fp);
 extern wint_t __wunderflow(FILE *fp);
 
+static FILE *open_unlinked_tmpfile(void) {
+    const char *dir = getenv("FLC_WAVE_TMP");
+    if (dir && dir[0]) {
+        char pat[512];
+        snprintf(pat, sizeof(pat), "%s/flc_libio_tmp_XXXXXX", dir);
+        int fd = mkstemp(pat);
+        if (fd >= 0) {
+            unlink(pat);
+            FILE *fp = fdopen(fd, "w+");
+            if (fp) return fp;
+            close(fd);
+        }
+    }
+    return tmpfile();
+}
+
 static void test_narrow_tmpfile(void) {
     printf("=== NARROW TMPFILE ===\n");
-    FILE *fp = tmpfile();
+    FILE *fp = open_unlinked_tmpfile();
     if (!fp) {
         printf("tmpfile failed\n");
         return;
@@ -90,7 +106,7 @@ static void test_narrow_direction_errors(void) {
 static void test_wide_tmpfile(void) {
     printf("=== WIDE TMPFILE ===\n");
     setlocale(LC_CTYPE, "C.UTF-8");
-    FILE *fp = tmpfile();
+    FILE *fp = open_unlinked_tmpfile();
     if (!fp) {
         printf("tmpfile failed\n");
         return;

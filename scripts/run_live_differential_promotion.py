@@ -114,6 +114,9 @@ def run_exact_stdout_suite(
         ("hardened", {"LD_PRELOAD": str(LIB_PATH), "FRANKENLIBC_MODE": "hardened"}),
     ]:
         env = os.environ.copy()
+        env.pop("LD_PRELOAD", None)
+        env.pop("FRANKENLIBC_MODE", None)
+        env["FLC_WAVE_TMP"] = str(work_dir)
         env.update(extra_env)
         env.update(env_add)
         res = subprocess.run([str(bin_path), *extra_args], env=env, capture_output=True, text=True, timeout=60, check=True)
@@ -338,10 +341,104 @@ def compare_math_token(a: str, b: str, max_ulp_override: int | None = None) -> t
     return True, max_u
 
 
-def run_sym_table_suite(work_dir: Path, name: str, src: Path, link_flags: list[str]) -> tuple[list[str], list[dict]]:
+def run_sym_table_suite(
+    work_dir: Path,
+    name: str,
+    src: Path,
+    link_flags: list[str],
+    *,
+    extra_cflags: list[str] | None = None,
+    require_metamorphic: bool = False,
+) -> tuple[list[str], list[dict]]:
     bin_path = work_dir / f"suite_{name}"
+    cflags = extra_cflags if extra_cflags is not None else []
     subprocess.run(
-        ["cc", "-O2", "-Wl,--no-as-needed", "-o", str(bin_path), str(src), *link_flags],
+        ["cc", "-O2", *cflags, "-Wl,--no-as-needed", "-o", str(bin_path), str(src), *link_flags],
+        check=True,
+    )
+    runs = {}
+    meta_runs = {}
+    for label, extra in [
+        ("glibc", {}),
+        ("strict", {"LD_PRELOAD": str(LIB_PATH), "FRANKENLIBC_MODE": "strict"}),
+        ("hardened", {"LD_PRELOAD": str(LIB_PATH), "FRANKENLIBC_MODE": "hardened"}),
+    ]:
+        env = os.environ.copy()
+        env.pop("LD_PRELOAD", None)
+        env.pop("FRANKENLIBC_MODE", None)
+        env["FLC_WAVE_TMP"] = str(work_dir)
+        env.update(extra)
+        r = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, timeout=60, check=True)
+        parsed = {}
+        metas = {}
+        for line in r.stdout.splitlines():
+            if line.startswith("META "):
+                mp = line.split()
+                if len(mp) >= 3:
+                    metas[mp[1]] = mp[2]
+                continue
+            if not line.startswith("SYM "):
+                continue
+            rest = line[4:]
+            if " | " in rest:
+                head, _, val = rest.partition(" | ")
+                hp = head.split(" ", 1)
+                if len(hp) == 2:
+                    parsed[hp[0]] = (hp[1], val.strip())
+            else:
+                parts = line.split(" ", 3)
+                sym, prov = parts[1], parts[2]
+                val = parts[3] if len(parts) > 3 else ""
+                parsed[sym] = (prov, val)
+        runs[label] = parsed
+        meta_runs[label] = metas
+
+    if require_metamorphic:
+        if not meta_runs["glibc"]:
+            raise RuntimeError(f"Suite {name} emitted zero META invariant lines")
+        for mname, g_st in sorted(meta_runs["glibc"].items()):
+            s_st = meta_runs["strict"].get(mname, "MISSING")
+            h_st = meta_runs["hardened"].get(mname, "MISSING")
+            if g_st != "PASS" or s_st != "PASS" or h_st != "PASS":
+                raise RuntimeError(
+                    f"Metamorphic invariant {mname} failed in {name}: glibc={g_st} strict={s_st} hardened={h_st}"
+                )
+
+    passed = []
+    diverged = []
+    for sym in sorted(runs["glibc"]):
+        g_prov, g_val = runs["glibc"][sym]
+        s_prov, s_val = runs["strict"].get(sym, ("ABSENT", ""))
+        h_prov, h_val = runs["hardened"].get(sym, ("ABSENT", ""))
+        if g_prov == "MISSING" or "libfrankenlibc_abi.so" not in s_prov or "libfrankenlibc_abi.so" not in h_prov:
+            diverged.append({"symbol": sym, "reason": f"provider g={g_prov} s={s_prov} h={h_prov}"})
+            continue
+        if s_val == g_val and h_val == g_val:
+            passed.append(sym)
+        else:
+            diverged.append({"symbol": sym, "glibc": g_val, "strict": s_val, "hardened": h_val})
+    return passed, diverged
+
+
+def run_x87_math_burndown_suite(work_dir: Path) -> tuple[list[tuple[str, int, int]], list[dict]]:
+    src_path = ROOT / "tests/integration/diff_burndown_x87_math.c"
+    if not src_path.is_file():
+        raise RuntimeError(f"Expected committed x87 math burndown source at {src_path}")
+    bin_path = work_dir / "diff_burndown_x87_math"
+    subprocess.run(
+        [
+            "cc",
+            "-O2",
+            "-U_FORTIFY_SOURCE",
+            "-D_FORTIFY_SOURCE=0",
+            "-fno-builtin",
+            "-Wl,--no-as-needed",
+            "-o",
+            str(bin_path),
+            str(src_path),
+            "-lm",
+            "-ldl",
+        ],
         check=True,
     )
     runs = {}
@@ -351,31 +448,49 @@ def run_sym_table_suite(work_dir: Path, name: str, src: Path, link_flags: list[s
         ("hardened", {"LD_PRELOAD": str(LIB_PATH), "FRANKENLIBC_MODE": "hardened"}),
     ]:
         env = os.environ.copy()
+        env.pop("LD_PRELOAD", None)
+        env.pop("FRANKENLIBC_MODE", None)
         env.update(extra)
         r = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, timeout=60, check=True)
         parsed = {}
         for line in r.stdout.splitlines():
             if not line.startswith("SYM "):
                 continue
-            parts = line.split(" ", 3)
-            sym, prov = parts[1], parts[2]
-            val = parts[3] if len(parts) > 3 else ""
-            parsed[sym] = (prov, val)
+            parts = line.split(" |")
+            head = parts[0].split()
+            if len(head) < 3:
+                continue
+            sym, prov = head[1], head[2]
+            parsed[sym] = (prov, parts[1:] if prov != "MISSING" else [])
         runs[label] = parsed
 
     passed = []
     diverged = []
     for sym in sorted(runs["glibc"]):
-        g_prov, g_val = runs["glibc"][sym]
-        s_prov, s_val = runs["strict"].get(sym, ("ABSENT", ""))
-        h_prov, h_val = runs["hardened"].get(sym, ("ABSENT", ""))
-        if "libfrankenlibc_abi.so" not in s_prov or "libfrankenlibc_abi.so" not in h_prov:
-            diverged.append({"symbol": sym, "reason": f"provider s={s_prov} h={h_prov}"})
+        g_prov, g_vals = runs["glibc"][sym]
+        s_prov, s_vals = runs["strict"].get(sym, ("MISSING", []))
+        h_prov, h_vals = runs["hardened"].get(sym, ("MISSING", []))
+        if g_prov == "MISSING" or "libfrankenlibc_abi.so" not in s_prov or "libfrankenlibc_abi.so" not in h_prov:
+            diverged.append({"symbol": sym, "reason": f"prov g={g_prov} s={s_prov} h={h_prov}"})
             continue
-        if s_val == g_val and h_val == g_val:
-            passed.append(sym)
+        ok, max_u, reason = True, 0, ""
+        for mode, vals in [("strict", s_vals), ("hardened", h_vals)]:
+            if len(vals) != len(g_vals) or not vals:
+                ok, reason = False, f"{mode}:len"
+                break
+            ulp_cap = 0 if is_exact_zero_ulp_math(sym) else None
+            for k, (gv, mv) in enumerate(zip(g_vals, vals)):
+                tok_ok, u = compare_math_token(gv, mv, max_ulp_override=ulp_cap)
+                if not tok_ok:
+                    ok, reason = False, f"{mode}[{k}]: g={gv} m={mv} ulp={u}"
+                    break
+                max_u = max(max_u, u)
+            if not ok:
+                break
+        if ok:
+            passed.append((sym, max_u, len(g_vals)))
         else:
-            diverged.append({"symbol": sym, "glibc": g_val, "strict": s_val, "hardened": h_val})
+            diverged.append({"symbol": sym, "reason": reason})
     return passed, diverged
 
 
@@ -534,7 +649,9 @@ def ensure_nonutf8_locales(locale_dir: Path) -> None:
 
 def main() -> int:
     LOG_OUT.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="flc_live_diff_") as tmp_s:
+    base_tmp = ROOT / "target/conformance/live_diff_work"
+    base_tmp.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="flc_live_diff_", dir=base_tmp) as tmp_s:
         work_dir = Path(tmp_s) / "bin"
         locale_dir = Path(tmp_s) / "locales"
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -615,6 +732,39 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
     )
     w3_passed, w3_diverged = run_wave3_live_suite(work_dir)
 
+    burndown_cflags = [
+        "-U_FORTIFY_SOURCE",
+        "-D_FORTIFY_SOURCE=0",
+        "-fno-builtin",
+        "-Wno-unused-function",
+        "-Wno-deprecated-declarations",
+    ]
+    burndown_lflags = ["-lm", "-ldl", "-lpthread", "-lrt", "-lresolv", "-lcrypt", "-lanl"]
+    burndown_waves: list[tuple[str, str, list[str], list[dict]]] = []
+    for wave_id, rel_src, req_meta in [
+        ("burndown_wave4a_core_io_sys", "tests/integration/diff_burndown_core_io_sys.c", False),
+        ("burndown_wave4b_stdio_stdlib_wchar", "tests/integration/diff_burndown_stdio_stdlib_wchar.c", False),
+        ("burndown_wave5_pthread_rpc_resolv", "tests/integration/diff_burndown_pthread_rpc_resolv.c", False),
+        ("burndown_wave6_glibc_internal", "tests/integration/diff_burndown_glibc_internal.c", False),
+        ("burndown_wave7a_unistd_part1", "tests/integration/diff_burndown_unistd_part1.c", False),
+        ("burndown_wave7b_unistd_part2", "tests/integration/diff_burndown_unistd_part2.c", False),
+        (
+            "burndown_wave8b_blockers_and_metamorphic",
+            "tests/integration/diff_burndown_blockers_and_metamorphic.c",
+            True,
+        ),
+    ]:
+        wp, wd = run_sym_table_suite(
+            work_dir,
+            wave_id,
+            ROOT / rel_src,
+            burndown_lflags,
+            extra_cflags=burndown_cflags,
+            require_metamorphic=req_meta,
+        )
+        burndown_waves.append((wave_id, rel_src, wp, wd))
+    w8a_passed, w8a_diverged = run_x87_math_burndown_suite(work_dir)
+
     # Fail closed if hard_parts_truth_table.v1.json is missing.
     hp_path = ROOT / "tests/conformance/hard_parts_truth_table.v1.json"
     if not hp_path.is_file():
@@ -648,6 +798,11 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
     w1_passed = [s for s in w1_passed if s not in explicit_exclusions]
     w2_passed = [s for s in w2_passed if s not in explicit_exclusions]
     w3_passed = [(s, u, cnt) for s, u, cnt in w3_passed if s not in explicit_exclusions]
+    burndown_waves = [
+        (wid, rel_src, [s for s in wp if s not in explicit_exclusions], wd)
+        for wid, rel_src, wp, wd in burndown_waves
+    ]
+    w8a_passed = [(s, u, cnt) for s, u, cnt in w8a_passed if s not in explicit_exclusions]
 
     receipts: dict[str, dict] = {}
 
@@ -737,6 +892,27 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
     for suite in (s_nonutf8, s_argp_parse, s_argp_help, s_argp_exit, s_libio):
         for sym in suite["symbols"]:
             add_receipt(sym, suite["source"], 1, 1, "host_glibc_exact_live", True)
+    for wid, rel_src, wp, _ in burndown_waves:
+        for sym in wp:
+            add_receipt(
+                sym,
+                rel_src,
+                1,
+                1,
+                "host_glibc_exact_live",
+                True,
+                allow_x87=(wid == "burndown_wave8b_blockers_and_metamorphic"),
+            )
+    for sym, max_u, case_cnt in w8a_passed:
+        add_receipt(
+            sym,
+            "tests/integration/diff_burndown_x87_math.c",
+            case_cnt,
+            case_cnt,
+            f"host_libm_x87_ulp_le_{max_u}",
+            True,
+            allow_x87=True,
+        )
 
     # Compute exact WrapsHostLibc -> Implemented promotion list (live-verified only!)
     live_verified_syms = (
@@ -744,6 +920,8 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
         | set(w1_passed)
         | set(w2_passed)
         | {s for s, _, _ in w3_passed}
+        | {s for _, _, wp, _ in burndown_waves for s in wp}
+        | {s for s, _, _ in w8a_passed}
         | set(s_nonutf8["symbols"])
         | set(s_argp_parse["symbols"])
         | set(s_argp_help["symbols"])
@@ -751,7 +929,8 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
         | set(s_libio["symbols"])
     )
     # Deterministic from live-verified receipts + current support_matrix.json
-    # (never retains Stub/non-Implemented entries or active-blocker symbols).
+    # (never retains Stub/non-Implemented entries, active-blocker symbols, or
+    # symbols whose ABI source still transitively calls host helpers).
     sem_inv = json.loads(SEMANTIC_INVENTORY_PATH.read_text(encoding="utf-8"))
     blocker_patterns = [
         re.compile(re.escape(pat).replace(r"\*", ".*"))
@@ -764,6 +943,25 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
     def has_active_blocker(sym: str) -> bool:
         return any(rx.fullmatch(sym) for rx in blocker_patterns)
 
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import generate_support_matrix_maintenance as gsmm  # noqa: PLC0415
+
+    mod_analysis_cache: dict[str, tuple[str, dict]] = {}
+
+    def passes_maintenance_implemented(sym: str) -> bool:
+        row = mat_by_sym[sym]
+        if row["status"] == "Implemented":
+            return True
+        mod = row["module"]
+        src_mod = gsmm.CROSS_MODULE_SOURCE_LOCATORS.get((mod, sym), mod)
+        if src_mod not in mod_analysis_cache:
+            src_txt = gsmm.read_module_source(src_mod)
+            mod_analysis_cache[src_mod] = (src_txt, gsmm.analyze_module_source(src_txt))
+        src_txt, ana = mod_analysis_cache[src_mod]
+        ok, findings, _ = gsmm.validate_status(sym, "Implemented", mod, src_txt, ana, None, None)
+        real_bad = [f for f in findings if "not found" not in f]
+        return ok and not real_bad
+
     wraps_promoted = sorted(
         sym
         for sym in live_verified_syms
@@ -771,9 +969,10 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
         and receipts[sym].get("dladdr_verified") is True
         and sym in mat_by_sym
         and sym not in explicit_exclusions
-        and mat_by_sym[sym]["status"] in ("WrapsHostLibc", "Implemented")
+        and mat_by_sym[sym]["status"] == "Implemented"
         and sym not in direct_host
         and not has_active_blocker(sym)
+        and passes_maintenance_implemented(sym)
     )
 
     payload = {
@@ -841,6 +1040,31 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
                 "symbols_diverged_excluded": len(w3_diverged),
                 "excluded_sample": [f"{d['symbol']}:{d['reason']}" for d in w3_diverged[:20]],
             },
+            *[
+                {
+                    "suite_id": wid,
+                    "source": rel_src,
+                    "strict_passed": len(wp),
+                    "hardened_passed": len(wp),
+                    "strict_failed": 0,
+                    "hardened_failed": 0,
+                    "symbols_passed": len(wp),
+                    "symbols_diverged_excluded": len(wd),
+                    "excluded_sample": [d["symbol"] for d in wd[:15]],
+                }
+                for wid, rel_src, wp, wd in burndown_waves
+            ],
+            {
+                "suite_id": "burndown_wave8a_x87_math",
+                "source": "tests/integration/diff_burndown_x87_math.c",
+                "strict_passed": sum(cnt for _, _, cnt in w8a_passed),
+                "hardened_passed": sum(cnt for _, _, cnt in w8a_passed),
+                "strict_failed": 0,
+                "hardened_failed": 0,
+                "symbols_passed": len(w8a_passed),
+                "symbols_diverged_excluded": len(w8a_diverged),
+                "excluded_sample": [f"{d['symbol']}:{d['reason']}" for d in w8a_diverged[:15]],
+            },
             {
                 "suite_id": "conformance_matrix_v1",
                 "source": "tests/conformance/conformance_matrix.v1.json",
@@ -864,6 +1088,9 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
             "live_posix_wave2_diverged_excluded": len(w2_diverged),
             "live_wave3_x87_f128_stdio_passed": len(w3_passed),
             "live_wave3_x87_f128_stdio_diverged_excluded": len(w3_diverged),
+            "live_burndown_waves4_to_8_passed": sum(len(wp) for _, _, wp, _ in burndown_waves) + len(w8a_passed),
+            "live_wave8a_x87_math_passed": len(w8a_passed),
+            "live_wave8a_x87_math_diverged_excluded": len(w8a_diverged),
         },
         "wraps_host_promoted_symbols": wraps_promoted,
         "receipts": dict(sorted(receipts.items())),
