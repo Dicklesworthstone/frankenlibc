@@ -166,15 +166,16 @@ fn verify_smt_if_solver_available(proof_path: &Path) {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let status = stdout
+    let statuses: Vec<&str> = stdout
         .lines()
-        .find(|line| !line.trim().is_empty())
         .map(str::trim)
-        .unwrap_or("");
+        .filter(|line| !line.is_empty())
+        .collect();
 
-    if status != "sat" {
+    if statuses.len() < 4 || statuses.iter().any(|&s| s != "unsat") {
         panic!(
-            "SMT solver `{solver}` returned `{status}` for {}; expected `sat`",
+            "SMT solver `{solver}` returned {:?} for {}; expected >= 4 `unsat` verdicts (unsat-of-negation proofs)",
+            statuses,
             proof_path.display()
         );
     }

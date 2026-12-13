@@ -11,6 +11,7 @@ default = ["runtime-math-production"]
 runtime-math-production = []
 runtime-math-research = ["runtime-math-production"]
 owned-tls-cache = []
+loom = []
 
 [dependencies]
 blake3 = { workspace = true }
@@ -23,6 +24,7 @@ libm = "0.2.16"
 
 [dev-dependencies]
 proptest = "1.11.0"
+loom = "0.7.2"
 libc = { workspace = true }
 asupersync-conformance = { workspace = true }
 ftui-harness = { workspace = true }

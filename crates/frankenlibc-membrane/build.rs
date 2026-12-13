@@ -1682,6 +1682,9 @@ fn infer_atomic_operation(lines: &[&str], line_idx: usize) -> &'static str {
 fn ordering_memory_model_profile(
     ordering: &str,
 ) -> (&'static str, &'static str, &'static str, &'static str) {
+    // Honest static classification: build.rs only scans Rust `Ordering::*`
+    // tokens and never executes `herd7` or `loom`. Never emit a hardcoded
+    // `"verified_*"` claim here (bd-reality-202609-lx578q.40).
     match ordering {
         "Relaxed" => (
             "none",
@@ -1692,26 +1695,26 @@ fn ordering_memory_model_profile(
         "Acquire" => (
             "acquire",
             "Load-acquire ordering is satisfied without explicit mfence",
-            "Requires load-acquire semantics (ldar or equivalent); verified by MP_RelAcq & Seqlock_WaitFree",
-            "verified_axiomatic_tso_armv8_litmus:MP_RelAcq",
+            "Requires load-acquire semantics (ldar or equivalent); see executed loom/SMT witness artifacts",
+            "static_ordering_token_inventory_only",
         ),
         "Release" => (
             "release",
             "Store-release ordering is satisfied without explicit mfence",
-            "Requires store-release semantics (stlr or equivalent); verified by MP_RelAcq & Seqlock_WaitFree",
-            "verified_axiomatic_tso_armv8_litmus:MP_RelAcq",
+            "Requires store-release semantics (stlr or equivalent); see executed loom/SMT witness artifacts",
+            "static_ordering_token_inventory_only",
         ),
         "AcqRel" => (
             "acq_rel",
             "RMW operations preserve acquire+release ordering on TSO",
-            "Requires acquire+release RMW semantics (ldaxr/stlxr / casal); verified by CAS_Publish_AcqRel",
-            "verified_axiomatic_tso_armv8_litmus:CAS_Publish_AcqRel",
+            "Requires acquire+release RMW semantics (ldaxr/stlxr / casal); see executed loom/SMT witness artifacts",
+            "static_ordering_token_inventory_only",
         ),
         "SeqCst" => (
             "seq_cst",
             "Sequential consistency is mapped to globally ordered atomic operations",
-            "Requires globally ordered seq-cst semantics (stlr+dmb ish+ldar); verified by SB_Dekker_SeqCst",
-            "verified_axiomatic_tso_armv8_litmus:SB_Dekker_SeqCst",
+            "Requires globally ordered seq-cst semantics (stlr+dmb ish+ldar); see executed loom/SMT witness artifacts",
+            "static_ordering_token_inventory_only",
         ),
         _ => (
             "unknown",

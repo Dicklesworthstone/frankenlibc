@@ -179,10 +179,13 @@ mod memory_model_audit_tests {
         let all_sites_honestly_classified = sites.iter().all(|site| {
             let ord = site["ordering"].as_str().unwrap_or("");
             let res = site["herd7_result"].as_str().unwrap_or("");
+            if res.starts_with("verified_") {
+                return false;
+            }
             if ord == "Relaxed" {
                 res == "relaxed_coherence_only_site_pinned"
             } else {
-                res.starts_with("verified_axiomatic_tso_armv8_litmus:")
+                res == "static_ordering_token_inventory_only"
             }
         });
 
@@ -207,7 +210,7 @@ mod memory_model_audit_tests {
         );
         assert!(
             all_sites_honestly_classified,
-            "strong orderings must bind to verified TSO+ARMv8 litmus families and Relaxed sites must be explicitly labeled relaxed_coherence_only_site_pinned"
+            "build.rs static ordering inventory must never claim hardcoded verified_* results; strong sites must be labeled static_ordering_token_inventory_only and Relaxed sites relaxed_coherence_only_site_pinned"
         );
     }
 }
