@@ -160,6 +160,18 @@ pub(crate) static CTYPE32_B_TABLE: [u32; 384] = build_ctype32_b_table();
 pub(crate) static TOUPPER_TABLE: [i32; 384] = build_toupper_table();
 pub(crate) static TOLOWER_TABLE: [i32; 384] = build_tolower_table();
 
+#[test]
+fn wide_ctype_masks_are_network_order_and_exclude_non_ascii() {
+    // _ISwupper, _ISwdigit, _ISwspace, and _ISwblank in the wide ABI.
+    for (byte, bit) in [(b'A', 0), (b'9', 3), (b'\n', 5), (b'\t', 8)] {
+        let mask = u32::from_be(CTYPE32_B_TABLE[128 + usize::from(byte)]);
+        assert_ne!(mask & (1 << bit), 0);
+    }
+    assert_eq!(u32::from_be(CTYPE32_B_TABLE[128 + 32]), 0x160);
+    assert!(CTYPE32_B_TABLE[..128].iter().all(|&mask| mask == 0));
+    assert!(CTYPE32_B_TABLE[256..].iter().all(|&mask| mask == 0));
+}
+
 /// Return a pointer to the ctype B table at offset 128 (for legacy `__ctype_b`).
 /// SAFETY: caller must not write through the returned pointer.
 #[allow(dead_code)] // called from glibc_internal_abi (cfg(not(test)))

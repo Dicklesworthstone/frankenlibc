@@ -132,7 +132,7 @@ fn initial_thread_exit_drains_cpp_tls_before_keys_and_join_publication() {
         let mut public = 0;
         let mut private = tls::InternalTlsKey::default();
         let initialized = unsafe {
-            startup_abi::register_tls_dtor_for_tests(record, 1usize as *mut c_void) == 0
+            startup_abi::register_tls_dtor_for_tests(record, std::ptr::dangling_mut()) == 0
                 && startup_abi::register_tls_dtor_for_tests(append_destructor, std::ptr::null_mut())
                     == 0
                 && host_register(record, 6usize as *mut c_void, std::ptr::null_mut()) == 0

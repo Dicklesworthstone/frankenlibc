@@ -321,6 +321,7 @@ unsafe fn call_static_linker_init(
 /// owned interpreter, not a phase-0 fixture.
 /// Its program headers describe the still-mapped main executable. The caller
 /// invokes this once, only when no legacy csu init callback was supplied.
+#[cfg(not(test))] // Only startup_abi receives the real initial vector.
 pub(crate) unsafe fn call_executable_init(
     auxv: &[(usize, usize)],
     argc: c_int,
@@ -671,6 +672,16 @@ mod executable_init_tests {
                 p_align: 0x1000,
             },
         ]
+    }
+
+    #[test]
+    fn interpreter_load_bias_uses_relocated_phdr_without_underflow() {
+        let mut headers = owned_headers();
+        headers[0].p_type = libc::PT_PHDR;
+        headers[0].p_vaddr = 0x40;
+        assert_eq!(executable_load_bias(0x700040, &headers, None), Ok(0x700000));
+        assert_eq!(executable_load_bias(0x40, &headers, None), Ok(0));
+        assert_eq!(executable_load_bias(0x38, &headers, None), Err(()));
     }
 
     #[test]

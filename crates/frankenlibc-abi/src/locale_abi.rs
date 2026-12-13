@@ -3696,6 +3696,23 @@ mod tests {
     use super::*;
     use std::ffi::CStr;
 
+    #[test]
+    fn builtin_locales_keep_time_and_response_fallbacks() {
+        for charset in [Charset::Ascii, Charset::Utf8] {
+            with_locale(locale_handle_for(charset), || {
+                assert_eq!(named_response_patterns(), None);
+                assert!(named_time_locale().is_none());
+                if let Some(parse) = time_parse_locale() {
+                    panic!(
+                        "unexpected named time data in builtin locale: day={:?}, byte table={}",
+                        parse.time.day[0],
+                        parse.ctype.is_some()
+                    );
+                }
+            });
+        }
+    }
+
     /// A process that has not called `setlocale` is in the `"C"` locale.
     ///
     /// This asserted `C.UTF-8`, which is what fl used to report before

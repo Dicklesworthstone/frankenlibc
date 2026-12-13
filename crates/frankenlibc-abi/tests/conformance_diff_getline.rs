@@ -209,7 +209,7 @@ fn line_input_keeps_exact_capacity_on_eof() {
     for native in [false, true] {
         for memory in [false, true] {
             for len in [0usize, 1] {
-                let mut data = [b'X'];
+                let mut data = *b"X";
                 unsafe {
                     let stream = if memory {
                         if native {
@@ -1014,7 +1014,7 @@ fn getline_allocation_failure_is_a_stream_error() {
     );
     assert_eq!(saved_errno, libc::ENOMEM, "{case}: allocation errno");
     assert!(!line.is_null(), "{case}: retain the last allocation");
-    assert!(capacity >= 16 * 1024 + 1, "{case}: retain caller capacity");
+    assert!(capacity > 16 * 1024, "{case}: retain caller capacity");
     // Each provider accepted the prefix before its later failed growth.
     assert_eq!(
         unsafe { *line.cast::<u8>() },
