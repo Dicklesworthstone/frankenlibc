@@ -24,16 +24,54 @@
  * oracle. Compile with -fno-builtin, and resolve every operation from the exact
  * library rather than accidentally measuring the host or a compiler intrinsic. */
 static void *probe_symbol(const char *symbol, const char *library) {
-    void *address = dlsym(RTLD_DEFAULT, symbol);
+    /* cfree is a compatibility symbol with no default version. Match the
+     * baseline used by dlfcn_memory without redirecting the call to free. */
+    const char *version = NULL;
+    if (!strcmp(symbol, "cfree")) {
+#if defined(__aarch64__)
+        version = "GLIBC_2.17";
+#elif defined(__x86_64__)
+        version = "GLIBC_2.2.5";
+#else
+        fprintf(stderr, "healing probe: unknown cfree ABI version on this target\n");
+        return NULL;
+#endif
+    }
+    void *address = version ? dlvsym(RTLD_DEFAULT, symbol, version)
+                            : dlsym(RTLD_DEFAULT, symbol);
+    if (!address) {
+        fprintf(stderr, "healing probe: missing symbol %s@%s\n",
+                symbol, version ? version : "default");
+        return NULL;
+    }
     Dl_info info;
     char actual[PATH_MAX], expected[PATH_MAX];
-    if (!address || !dladdr(address, &info) || !info.dli_fname ||
-        !realpath(info.dli_fname, actual) || !realpath(library, expected) ||
-        strcmp(actual, expected) != 0) {
-        fprintf(stderr, "healing probe: wrong/missing provider for %s\n", symbol);
+    if (!dladdr(address, &info) || !info.dli_fname ||
+        !realpath(info.dli_fname, actual) || !realpath(library, expected)) {
+        fprintf(stderr, "healing probe: cannot verify provider for %s\n", symbol);
+        return NULL;
+    }
+    if (strcmp(actual, expected) != 0) {
+        fprintf(stderr, "healing probe: wrong provider for %s (got %s, expected %s)\n",
+                symbol, actual, expected);
         return NULL;
     }
     return address;
+}
+
+/* Test the loader contract separately from the four allocator cases. */
+static int check_cfree_lookup(const char *library) {
+    if (dlsym(RTLD_DEFAULT, "cfree")) {
+        fprintf(stderr, "healing probe: unexpected default cfree export\n");
+        return 1;
+    }
+    if (dlvsym(RTLD_DEFAULT, "cfree", "GLIBC_0.0")) {
+        fprintf(stderr, "healing probe: invalid cfree version resolved\n");
+        return 1;
+    }
+    if (!probe_symbol("cfree", library)) return 2;
+    printf("cfree: compatibility lookup verified in %s\n", library);
+    return 0;
 }
 
 static int healing_probe(const char *id, const char *library) {
@@ -974,6 +1012,9 @@ static int errno_fenv_probe(const char *id, const char *library) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--check-cfree-lookup")) {
+        return check_cfree_lookup(argv[2]);
+    }
     if (argc == 3 && !strcmp(argv[1], "--print-canary-hex")) {
         return print_canary_hex(argv[2]);
     }

@@ -49,13 +49,13 @@ cc -O0 -fno-builtin -Wall -Wextra tests/integration/fixture_malloc.c -ldl -o "${
 export FRANKENLIBC_HEALING_LIBRARY="${BUILD_DIR}/release/libfrankenlibc_abi.so"
 export FRANKENLIBC_HEALING_PROBE="${OUT_DIR}/healing_probe"
 export FRANKENLIBC_HARNESS_BIN="${BUILD_DIR}/debug/harness"
-cargo test -p frankenlibc-harness --lib healing_oracle --target-dir "${BUILD_DIR}" \
+cargo test --keep-going -p frankenlibc-harness --lib healing_oracle --target-dir "${BUILD_DIR}" \
   2>&1 | tee "${OUT_DIR}/healing_unit_tests.log"
 rg -q 'test result: ok\. [1-9][0-9]* passed;' "${OUT_DIR}/healing_unit_tests.log"
-cargo test -p frankenlibc-harness --test verify_membrane_cli_contract_test --target-dir "${BUILD_DIR}" \
+cargo test --keep-going -p frankenlibc-harness --test verify_membrane_cli_contract_test --target-dir "${BUILD_DIR}" \
   2>&1 | tee "${OUT_DIR}/healing_cli_tests.log"
 rg -q 'test result: ok\. [1-9][0-9]* passed;' "${OUT_DIR}/healing_cli_tests.log"
-cargo test -p frankenlibc-harness --test healing_oracle_test --target-dir "${BUILD_DIR}" \
+cargo test --keep-going -p frankenlibc-harness --test healing_oracle_test --target-dir "${BUILD_DIR}" \
   2>&1 | tee "${OUT_DIR}/healing_integration_tests.log"
 rg -q 'test result: ok\. [1-9][0-9]* passed;' "${OUT_DIR}/healing_integration_tests.log"
 fi
@@ -65,6 +65,14 @@ fi
 : "${FRANKENLIBC_HARNESS_BIN:?explicit harness binary required}"
 : "${FRANKENLIBC_HEALING_LIBRARY:?explicit release ABI library required}"
 : "${FRANKENLIBC_HEALING_PROBE:?explicit compiled C probe required}"
+
+# A compatibility-only lookup must reach the requested file. Exercise the
+# loader separately so a failure here cannot be mistaken for a failed repair.
+for mode in strict hardened; do
+  timeout --signal=KILL 10s env -u LD_AUDIT LD_PRELOAD="${FRANKENLIBC_HEALING_LIBRARY}" \
+    FRANKENLIBC_MODE="${mode}" "${FRANKENLIBC_HEALING_PROBE}" \
+    --check-cfree-lookup "${FRANKENLIBC_HEALING_LIBRARY}"
+done
 
 RUN_CMD=("${FRANKENLIBC_HARNESS_BIN}" verify-membrane
   --library "${FRANKENLIBC_HEALING_LIBRARY}"

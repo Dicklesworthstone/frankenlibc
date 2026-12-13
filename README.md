@@ -101,9 +101,11 @@ FRANKENLIBC_MODE=hardened \
 LD_PRELOAD="$PWD/target/release/libfrankenlibc_abi.so" /bin/echo hardened
 
 # 5. Verify hardened-mode repair behavior end-to-end
+cc -O0 -fno-builtin -Wall -Wextra tests/integration/fixture_malloc.c -ldl -o target/healing_probe
 cargo run -p frankenlibc-harness --bin harness -- verify-membrane \
-  --mode both \
-  --output /tmp/healing_oracle.json
+  --library "$PWD/target/release/libfrankenlibc_abi.so" --probe "$PWD/target/healing_probe" \
+  --mode both --fail-on-mismatch \
+  --output target/healing_oracle.json --log target/healing_oracle.jsonl
 
 # 6. Run the curated preload smoke battery (real binaries, both modes)
 TIMEOUT_SECONDS=10 bash scripts/ld_preload_smoke.sh
@@ -1053,7 +1055,7 @@ directory must be empty so a new run cannot overwrite earlier evidence. Set
 | C fixture suite | `bash scripts/check_c_fixture_suite.sh` | Integration-fixture validation |
 | Reality report | `cargo run -p frankenlibc-harness --bin harness -- reality-report --support-matrix support_matrix.json --output /tmp/reality.json` | Machine-readable current-state summary |
 | Fixture verification | `cargo run -p frankenlibc-harness --bin harness -- verify --fixture tests/conformance/fixtures --report /tmp/conformance.md` | Replays fixture packs |
-| Membrane verification | `cargo run -p frankenlibc-harness --bin harness -- verify-membrane --mode both --output /tmp/healing.json` | Runs strict/hardened healing oracle |
+| Membrane verification | `bash scripts/check_healing_oracle.sh` | Builds the library and probe on RCH and checks both modes. For local artifacts see [Quick Example](#quick-example). |
 | Benchmarking | `cargo bench -p frankenlibc-bench` | Benchmarks library hot paths |
 | Fuzzing (target) | `cargo +nightly fuzz run <target>` | Runs a `cargo-fuzz` target |
 | aarch64 cross-compile gate | `bash scripts/check_aarch64_crosscompile.sh` | Rust frontend validation |
@@ -1195,14 +1197,17 @@ The repository has 69 `*_cli_contract.v1.json` manifests under `tests/conformanc
 
 ### Healing Oracle Test Matrix
 
-`verify-membrane` exercises seven categories of unsafe behavior in both strict and hardened modes:
+`verify-membrane` runs each of 14 cases in an isolated process per mode.
+Strict mode uses valid controls. Hardened mode injects the conditions below.
+The probe checks each symbol's provider, including the compatibility version
+of `cfree` (`GLIBC_2.2.5` on x86-64 and `GLIBC_2.17` on AArch64).
 
 | Condition | Trigger | Expected healing action |
 |---|---|---|
 | `NullPointer` | Null dereference through libc | `ReturnSafeDefault` |
-| `UseAfterFree` | Read/write after free | `ReturnSafeDefault` |
+| `UseAfterFree` | Free or reallocate a quarantined allocation | `IgnoreDoubleFree` or `ReallocAsMalloc` |
 | `DoubleFree` | Free the same pointer twice | `IgnoreDoubleFree` |
-| `BufferOverflow` | Write past allocation boundary | `TruncateWithNull` (e.g. requested=64, truncated=63) |
+| `BufferOverflow` | Copy into an undersized string buffer | `TruncateWithNull` for `strcpy`, `ClampSize` for `strncpy` |
 | `ForeignFree` | Free a pointer not from our allocator | `IgnoreForeignFree` |
 | `BoundsExceeded` | Size argument exceeds allocation | `ClampSize` (e.g. requested=4096, clamped=1024) |
 | `ReallocFreed` | Realloc a freed pointer | `ReallocAsMalloc` (e.g. size=256) |

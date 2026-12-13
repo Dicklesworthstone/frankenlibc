@@ -231,12 +231,14 @@ for src in "${matched_sources[@]}"; do
   if [[ "${src}" == *.cpp ]]; then
     compiler=c++
     ldflags="-pthread"
-  elif [[ "${name}" == fixture_pthread* ]]; then
+  elif [[ "${name}" == fixture_pthread* || "${name}" == fixture_malloc_stress ]]; then
     ldflags="-pthread"
+  elif [[ "${name}" == fixture_malloc || "${name}" == fixture_stdio ]]; then
+    ldflags="-ldl"
   elif [[ "${name}" == "fixture_math" ]]; then
     ldflags="-lm"
   elif [[ "${name}" == "fixture_stdio_printf" ]]; then
-    ldflags="-lm -pthread"
+    ldflags="-lm -pthread -ldl"
   fi
   if [[ "${name}" == "fixture_hardened_first_heal" ]]; then
     cflags+=" -fno-builtin-strlen"
@@ -280,7 +282,8 @@ validate_runtime_log() {
   local fixture_name="$2"
   local mode="$3"
 
-  python3 - "${ROOT}" "${log_path}" "${fixture_name}" "${mode}" <<'PY'
+  python3 - "${ROOT}" "${log_path}" "${fixture_name}" "${mode}" "${SPEC}" <<'PY'
+import json
 import pathlib
 import re
 import sys
@@ -289,6 +292,23 @@ root = pathlib.Path(sys.argv[1])
 log_path = pathlib.Path(sys.argv[2])
 fixture_name = sys.argv[3]
 mode = sys.argv[4]
+spec = json.loads(pathlib.Path(sys.argv[5]).read_text(encoding="utf-8"))
+for fixture in spec["fixtures"]:
+    if fixture["id"] != fixture_name:
+        continue
+    expected = fixture.get("mode_expectations", {}).get(mode, {})
+    stdout = log_path.with_name("stdout.txt").read_bytes()
+    if "expected_stdout" in expected and stdout != expected["expected_stdout"].encode():
+        raise SystemExit(f"{fixture_name} {mode} stdout mismatch: "
+                         f"expected {expected['expected_stdout']!r}, got {stdout!r}")
+    marker = expected.get("expected_stdout_contains")
+    if marker and marker.encode() not in stdout:
+        raise SystemExit(f"{fixture_name} {mode} stdout missing {marker!r}")
+    count = re.search(rb"^" + re.escape(fixture_name.encode()) + rb": PASS \((\d+) tests\)", stdout, re.M)
+    if count and int(count[1]) != fixture["tests"]:
+        raise SystemExit(f"{fixture_name} {mode} reported {int(count[1])} tests, "
+                         f"spec declares {fixture['tests']}")
+    break
 sys.path.insert(0, str(root / "scripts/gentoo"))
 
 from log_parser import LogParser  # noqa: E402

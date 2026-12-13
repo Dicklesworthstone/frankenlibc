@@ -11,7 +11,7 @@
       "covered_modules": ["malloc_abi", "string_abi"],
       "tests": 6,
       "compile_flags": ["-O2", "-Wall", "-Wextra"],
-      "link_flags": []
+      "link_flags": ["-ldl"]
     },
     {
       "id": "fixture_malloc_stress",
@@ -42,10 +42,15 @@
         ]
       },
       "mode_expectations": {
-        "strict": { "expected_exit": 0, "expected_stdout_contains": "fixture_malloc_stress: PASS" },
+        "strict": {
+          "expected_exit": 0,
+          "expected_stdout_contains": "fixture_malloc_stress: PASS",
+          "expected_stdout": "fixture_malloc_stress: PASS (3 tests) checksum=7534576072275484270\n"
+        },
         "hardened": {
           "expected_exit": 0,
-          "expected_stdout_contains": "fixture_malloc_stress: PASS"
+          "expected_stdout_contains": "fixture_malloc_stress: PASS",
+          "expected_stdout": "fixture_malloc_stress: PASS (3 tests) checksum=7534576072275484270\n"
         }
       }
     },
@@ -128,7 +133,7 @@
         "fscanf"
       ],
       "covered_modules": ["stdio_abi", "wchar_abi"],
-      "tests": 13,
+      "tests": 14,
       "compile_flags": ["-O2", "-Wall", "-Wextra"],
       "link_flags": ["-ldl"],
       "spec_traceability": {
@@ -164,9 +169,9 @@
         "vasprintf"
       ],
       "covered_modules": ["stdio_abi"],
-      "tests": 10,
+      "tests": 11,
       "compile_flags": ["-O2", "-Wall", "-Wextra"],
-      "link_flags": [],
+      "link_flags": ["-lm", "-pthread", "-ldl"],
       "spec_traceability": {
         "posix": [
           "POSIX.1-2017 stdio formatted I/O contracts for snprintf/sprintf/fprintf/printf/dprintf and va_list variants vsnprintf/vsprintf/vdprintf with return-length semantics"
@@ -326,7 +331,7 @@
         "freeaddrinfo"
       ],
       "covered_modules": ["pwd_abi", "grp_abi", "resolv_abi"],
-      "tests": 8,
+      "tests": 9,
       "compile_flags": ["-O2", "-Wall", "-Wextra"],
       "link_flags": [],
       "spec_traceability": {
@@ -404,8 +409,8 @@
   },
   "coverage_summary": {
     "total_fixtures": 14,
-    "total_tests": 82,
-    "covered_symbols": 99,
+    "total_tests": 88,
+    "covered_symbols": 109,
     "covered_modules": [
       "malloc_abi",
       "string_abi",
@@ -419,7 +424,10 @@
       "startup_abi",
       "pwd_abi",
       "grp_abi",
-      "resolv_abi"
+      "resolv_abi",
+      "wchar_abi",
+      "locale_abi",
+      "glibc_internal_abi"
     ],
     "required_by_acceptance": [
       "malloc",
@@ -490,9 +498,9 @@
   },
   "summary": {
     "total_fixtures": 14,
-    "total_tests": 82,
-    "modules_covered": 15,
-    "symbols_covered": 99,
+    "total_tests": 88,
+    "modules_covered": 16,
+    "symbols_covered": 109,
     "execution_modes": 2
   }
 }

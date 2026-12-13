@@ -103,44 +103,31 @@ fi
 
 # Try to compile if cc is available
 if command -v cc >/dev/null 2>&1; then
-    compile_fails=0
     tmpdir=$(mktemp -d)
-    mapfile -t fixture_sources < <(python3 - "${ROOT}" "${SPEC}" <<'PY'
+    if python3 - "${ROOT}" "${SPEC}" "${tmpdir}" <<'PY'
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 root = Path(sys.argv[1])
 spec = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-for fixture in spec.get("fixtures", []):
-    source = fixture.get("source")
-    if isinstance(source, str) and source:
-        print(root / source)
+failed = False
+for fixture in spec["fixtures"]:
+    source = root / fixture["source"]
+    compiler = "c++" if source.suffix == ".cpp" else "cc"
+    output = Path(sys.argv[3]) / source.stem
+    result = subprocess.run([compiler, *fixture["compile_flags"], source,
+                             "-o", output, *fixture["link_flags"]])
+    if result.returncode:
+        print(f"FAIL: {source.stem} does not compile", file=sys.stderr)
+        failed = True
+sys.exit(int(failed))
 PY
-    )
-    for src in "${fixture_sources[@]}"; do
-        name="$(basename "${src}" .c)"
-        name="${name%.cpp}"
-        flags=""
-        compiler=cc
-        if [[ "${src}" == *.cpp ]]; then
-            compiler=c++
-            flags="-pthread"
-        elif [[ "${name}" == fixture_pthread* ]]; then
-            flags="-pthread"
-        elif [[ "${name}" == "fixture_math" ]]; then
-            flags="-lm"
-        fi
-        if ! "${compiler}" -O2 -Wall -Wextra "${src}" -o "${tmpdir}/${name}" ${flags} 2>/dev/null; then
-            echo "FAIL: ${name} does not compile"
-            compile_fails=$((compile_fails + 1))
-        fi
-    done
-
-    if [[ "${compile_fails}" -gt 0 ]]; then
-        failures=$((failures + 1))
-    else
+    then
         echo "PASS: All fixtures compile successfully"
+    else
+        failures=$((failures + 1))
     fi
 else
     echo "SKIP: cc not found, cannot verify compilation"
@@ -269,6 +256,10 @@ if cs.get('total_fixtures', 0) != total_fixtures:
     errors.append(f'coverage_summary.total_fixtures mismatch')
 if cs.get('total_tests', 0) != total_tests:
     errors.append(f'coverage_summary.total_tests mismatch')
+if cs.get('covered_symbols') != len(all_symbols):
+    errors.append('coverage_summary.covered_symbols mismatch')
+if sorted(cs.get('covered_modules', [])) != sorted(all_modules):
+    errors.append('coverage_summary.covered_modules mismatch')
 
 print(f'SUMMARY_ERRORS={len(errors)}')
 print(f'Fixtures: {total_fixtures} | Tests: {total_tests} | Symbols: {len(all_symbols)} | Modules: {len(all_modules)}')

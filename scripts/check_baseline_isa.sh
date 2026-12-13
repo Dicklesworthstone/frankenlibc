@@ -20,12 +20,10 @@
 # that such a build refuses to start on a pre-AVX2 CPU with its message and
 # exit 127, and runs on an AVX2 one.
 #
-# Consumer: the `release-builds` job in .github/workflows/ci.yml, after it
-# builds the release artifact.
-#
 # Env: LIB (default target/release/libfrankenlibc_abi.so), QEMU (default
 # qemu-x86_64; must be statically linked), QEMU_CPUS (default "Nehalem qemu64",
 # x86-64-v2 without AVX, and plain x86-64), V3_LIB (optional), TIMEOUT_SECONDS.
+# Set KEEP_ISA_ARTIFACTS=1 to retain the disassembly and fixture logs.
 #
 # Exit codes: 0 pass, 1 check failed, 2 setup error.
 set -euo pipefail
@@ -62,7 +60,11 @@ echo "sha256=$(sha256sum "${LIB}" | cut -d' ' -f1)"
 echo ""
 
 work="$(mktemp -d)"
-trap 'rm -rf "${work}"' EXIT
+if [[ "${KEEP_ISA_ARTIFACTS:-0}" == 1 ]]; then
+  echo "artifacts=${work}"
+else
+  trap 'rm -rf "${work}"' EXIT
+fi
 
 echo "--- Check 1: non-baseline instructions only in dispatch-guarded functions ---"
 objdump -d -C -M intel --no-show-raw-insn "${LIB}" > "${work}/lib.dis"
@@ -244,13 +246,7 @@ for cpu in ${QEMU_CPUS}; do
   if python3 - "${native_results}" "${cpu_results}" "${cpu}" <<'PY'
 import json
 from pathlib import Path
-import re
 import sys
-
-def normalize_output(name, mode, stream, text):
-    if name == "fixture_malloc_stress" and mode == "hardened" and stream == "stdout":
-        return re.sub(r"checksum=\d+", "checksum=<nondet>", text)
-    return text
 
 def outcomes(path):
     p = Path(path)
@@ -260,12 +256,10 @@ def outcomes(path):
     for f in report["fixtures"]:
         name, mode = f["name"], f["mode"]
         case_dir = run_dir / mode / name
-        stdout = (case_dir / "stdout.txt").read_text(encoding="utf-8", errors="replace") if (case_dir / "stdout.txt").exists() else ""
-        stderr = (case_dir / "stderr.txt").read_text(encoding="utf-8", errors="replace") if (case_dir / "stderr.txt").exists() else ""
         out[(name, mode)] = (
             f["exit_code"],
-            normalize_output(name, mode, "stdout", stdout),
-            normalize_output(name, mode, "stderr", stderr),
+            (case_dir / "stdout.txt").read_bytes(),
+            (case_dir / "stderr.txt").read_bytes(),
         )
     return out
 

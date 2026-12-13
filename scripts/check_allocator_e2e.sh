@@ -64,7 +64,7 @@ compile_fixture() {
   local src="${ROOT}/tests/integration/${name}.c"
   local bin="${BIN_DIR}/${name}"
   local cflags="-O2 -Wall -Wextra"
-  local ldflags=""
+  local ldflags="-ldl"
   if [[ "${name}" == *"stress" ]]; then
     ldflags="-pthread"
   fi
@@ -122,19 +122,45 @@ REPORT_PATH_ARG="${REPORT_PATH}" \
 python3 - <<'PY'
 import json
 import os
-import re
 from pathlib import Path
 
 run_dir = Path(os.environ["RUN_DIR_ARG"])
 report_path = Path(os.environ["REPORT_PATH_ARG"])
 fixtures = ["fixture_malloc", "fixture_malloc_stress"]
 
-CHECKSUM_PATTERN = re.compile(r"checksum=\d+")
+def stress_signature():
+    # Compute the expected byte stream without consulting any allocator.
+    # The xorshift state excludes the output multiplier.
+    mask = (1 << 64) - 1
+    state = 0xC0FFEE1234567890
+
+    def draw():
+        nonlocal state
+        state ^= state >> 12
+        state ^= (state << 25) & mask
+        state ^= state >> 27
+        return (state * 0x2545F4914F6CDD1D) & mask
+
+    def mix(acc, value):
+        return acc ^ ((value + 0x9E3779B97F4A7C15 + (acc << 6) + (acc >> 2)) & mask)
+
+    fragmentation = 0
+    for i in range(2048):
+        first = i if i % 2 else i ^ 0xA5
+        last = 3 * i if i % 2 else first
+        fragmentation = mix(mix(fragmentation, first & 255), last & 255)
+    signature = 0
+    for i in range(3000):
+        last_index = draw() % 512
+        if i % 3 == 0:
+            last_index += draw() % 256
+        signature = mix(mix(signature, i & 255), (i + last_index) & 255)
+    return mix(mix(0, fragmentation), signature)
 
 def load_case(fixture: str, mode: str) -> dict:
     base = run_dir / fixture / mode
     exit_code = int((base / "exit_code").read_text().strip())
-    stdout = (base / "stdout.txt").read_text(errors="replace")
+    stdout = (base / "stdout.txt").read_bytes()
     stderr = (base / "stderr.txt").read_text(errors="replace")
     return {
         "fixture": fixture,
@@ -145,11 +171,6 @@ def load_case(fixture: str, mode: str) -> dict:
     }
 
 
-def normalize_stdout(value: str) -> str:
-    # Stress fixtures may include allocator-dependent checksum bytes derived from
-    # uninitialized realloc growth tails; normalize that dynamic suffix.
-    return CHECKSUM_PATTERN.sub("checksum=<dynamic>", value.strip())
-
 overall_ok = True
 rows = []
 for fixture in fixtures:
@@ -159,14 +180,20 @@ for fixture in fixtures:
 
     strict_match = (
         strict["exit_code"] == host["exit_code"]
-        and normalize_stdout(strict["stdout"]) == normalize_stdout(host["stdout"])
+        and strict["stdout"] == host["stdout"]
     )
     hardened_match = (
         hardened["exit_code"] == host["exit_code"]
-        and normalize_stdout(hardened["stdout"]) == normalize_stdout(host["stdout"])
+        and hardened["stdout"] == host["stdout"]
     )
 
     fixture_ok = host["exit_code"] == 0 and strict_match and hardened_match
+    if fixture == "fixture_malloc_stress":
+        expected = f"fixture_malloc_stress: PASS (3 tests) checksum={stress_signature()}\n".encode()
+        for case in (host, strict, hardened):
+            if case["stdout"] != expected:
+                print(f"[FAIL] {fixture} {case['mode']} expected {expected!r}, got {case['stdout']!r}")
+                fixture_ok = False
     overall_ok = overall_ok and fixture_ok
 
     rows.append(
