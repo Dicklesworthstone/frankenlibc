@@ -5100,6 +5100,7 @@ impl CfiEvaluationState {
         // On x86_64, RIP is not a GPR and requires an explicit recovery rule.
         // On AArch64, x30 (LR) defaults to SameValue so leaf/pre-spill frames
         // recover their caller directly from x30.
+        #[allow(unused_mut)]
         let mut register_rules = [CfiRegisterRule::SameValue; MAX_TRACKED_DWARF_REGISTERS];
         #[cfg(not(target_arch = "aarch64"))]
         {

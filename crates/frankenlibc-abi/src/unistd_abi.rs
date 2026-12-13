@@ -32496,7 +32496,8 @@ mod ucontext_layout_aarch64 {
     pub const PC: usize = MCONTEXT + 264; // offsetof(mcontext_t, pc) == 264
     pub const PSTATE: usize = MCONTEXT + 272; // offsetof(mcontext_t, pstate) == 272
     pub const RESERVED: usize = MCONTEXT + 288; // offsetof(mcontext_t, __reserved) == 288
-    pub const FPSIMD_MAGIC: u32 = 0x4650_8001;
+    pub const FPSIMD_MAGIC_LO: u32 = 0x8001; // low 16 bits of FPSIMD_MAGIC (0x4650_8001)
+    pub const FPSIMD_MAGIC_HI: u32 = 0x4650; // high 16 bits of FPSIMD_MAGIC (0x4650_8001)
     pub const FPSIMD_SIZE: u32 = 528;
     pub const FPSIMD_VREGS_Q8_OFFSET: usize = 16 + 8 * 16; // 0x90
 
@@ -32534,8 +32535,8 @@ pub unsafe extern "C" fn getcontext(_ucp: *mut libc::ucontext_t) -> c_int {
         "str xzr, [x0, #{pstate_off}]",
         // Populate FPSIMD_MAGIC extension record in uc_mcontext.__reserved.
         "add x2, x0, #{reserved}",
-        "mov w3, #0x8001",
-        "movk w3, #0x4650, lsl #16",
+        "mov w3, #{fpsimd_lo}",
+        "movk w3, #{fpsimd_hi}, lsl #16",
         "str w3, [x2, #0]",
         "mov w3, #{fpsimd_size}",
         "str w3, [x2, #4]",
@@ -32581,6 +32582,8 @@ pub unsafe extern "C" fn getcontext(_ucp: *mut libc::ucontext_t) -> c_int {
         pc_off = const ucontext_layout_aarch64::PC,
         pstate_off = const ucontext_layout_aarch64::PSTATE,
         reserved = const ucontext_layout_aarch64::RESERVED,
+        fpsimd_lo = const ucontext_layout_aarch64::FPSIMD_MAGIC_LO,
+        fpsimd_hi = const ucontext_layout_aarch64::FPSIMD_MAGIC_HI,
         fpsimd_size = const ucontext_layout_aarch64::FPSIMD_SIZE,
         q8_off = const ucontext_layout_aarch64::FPSIMD_VREGS_Q8_OFFSET,
         sigmask = const ucontext_layout_aarch64::SIGMASK,
@@ -32600,8 +32603,8 @@ unsafe extern "C" fn ucontext_restore_aarch64() -> ! {
         // Restore FPSIMD state if FPSIMD_MAGIC record is present in __reserved.
         "add x2, x9, #{reserved}",
         "ldr w3, [x2, #0]",
-        "mov w4, #0x8001",
-        "movk w4, #0x4650, lsl #16",
+        "mov w4, #{fpsimd_lo}",
+        "movk w4, #{fpsimd_hi}, lsl #16",
         "cmp w3, w4",
         "b.ne 1f",
         "ldr w4, [x2, #8]",
@@ -32630,6 +32633,8 @@ unsafe extern "C" fn ucontext_restore_aarch64() -> ! {
         "ldp x6, x7, [x9, #{r6}]",
         "br x16",
         reserved = const ucontext_layout_aarch64::RESERVED,
+        fpsimd_lo = const ucontext_layout_aarch64::FPSIMD_MAGIC_LO,
+        fpsimd_hi = const ucontext_layout_aarch64::FPSIMD_MAGIC_HI,
         q8_off = const ucontext_layout_aarch64::FPSIMD_VREGS_Q8_OFFSET,
         r0 = const ucontext_layout_aarch64::reg(0),
         r2 = const ucontext_layout_aarch64::reg(2),
@@ -32773,8 +32778,8 @@ pub unsafe extern "C" fn swapcontext(
         "str x30, [x0, #{pc_off}]",
         "str xzr, [x0, #{pstate_off}]",
         "add x2, x0, #{reserved}",
-        "mov w3, #0x8001",
-        "movk w3, #0x4650, lsl #16",
+        "mov w3, #{fpsimd_lo}",
+        "movk w3, #{fpsimd_hi}, lsl #16",
         "str w3, [x2, #0]",
         "mov w3, #{fpsimd_size}",
         "str w3, [x2, #4]",
@@ -32818,6 +32823,8 @@ pub unsafe extern "C" fn swapcontext(
         pc_off = const ucontext_layout_aarch64::PC,
         pstate_off = const ucontext_layout_aarch64::PSTATE,
         reserved = const ucontext_layout_aarch64::RESERVED,
+        fpsimd_lo = const ucontext_layout_aarch64::FPSIMD_MAGIC_LO,
+        fpsimd_hi = const ucontext_layout_aarch64::FPSIMD_MAGIC_HI,
         fpsimd_size = const ucontext_layout_aarch64::FPSIMD_SIZE,
         q8_off = const ucontext_layout_aarch64::FPSIMD_VREGS_Q8_OFFSET,
         sigmask = const ucontext_layout_aarch64::SIGMASK,

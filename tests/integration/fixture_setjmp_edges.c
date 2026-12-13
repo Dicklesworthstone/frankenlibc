@@ -175,20 +175,34 @@ static int test_sigsetjmp_restores_signal_mask(void) {
 }
 
 #if defined(__aarch64__)
-/* FrankenLibC aarch64 jmp_buf: x29 @ byte 80 (word 10), x30 @ byte 88
- * (word 11), sp @ byte 96 (word 12). Each is stored as value ^ guard, where
- * guard is FrankenLibC's own per-process __frankenlibc_pointer_guard (seeded
- * from AT_RANDOM). The test recovers it from the one slot whose plaintext it
- * knows (sp), so it needs no symbol lookup.
+/* glibc-compatible AArch64 jmp_buf: x29 @ byte 80 (word 10, plaintext),
+ * x30 @ byte 88 (word 11, x30 ^ guard), reserved @ byte 96 (word 12, 0),
+ * sp @ byte 104 (word 13, sp ^ guard), where guard matches glibc's
+ * AT_RANDOM[8..16] pointer guard (__frankenlibc_pointer_guard). The test
+ * recovers the guard from sp (w[13] ^ real_sp) and verifies x30 demangles
+ * into this function and w[12] is 0.
  */
 static int __attribute__((noinline)) test_aarch64_saved_pointers_are_mangled(void) {
     jmp_buf env;
     uint64_t real_sp;
-    __asm__ volatile("mov %0, sp" : "=r"(real_sp));
+    uint64_t real_fp;
+    __asm__ volatile("mov %0, sp\n\tmov %1, x29" : "=r"(real_sp), "=r"(real_fp));
     if (setjmp(env) == 0) {
         const uint64_t *w = (const uint64_t *)env;
-        uint64_t raw_sp = w[12];
+        uint64_t raw_fp = w[10];
         uint64_t raw_pc = w[11];
+        uint64_t reserved = w[12];
+        uint64_t raw_sp = w[13];
+        if (raw_fp != real_fp) {
+            fprintf(stderr, "FAIL: aarch64 saved x29 (0x%llx) != plaintext fp (0x%llx)\n",
+                    (unsigned long long)raw_fp, (unsigned long long)real_fp);
+            return 1;
+        }
+        if (reserved != 0) {
+            fprintf(stderr, "FAIL: aarch64 reserved slot w[12] != 0 (0x%llx)\n",
+                    (unsigned long long)reserved);
+            return 1;
+        }
         /* eor-only mangling means the guard is recoverable from the one word
          * whose plaintext we know (the stack pointer we just read). */
         uint64_t guard = raw_sp ^ real_sp;
