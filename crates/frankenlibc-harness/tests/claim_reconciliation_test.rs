@@ -106,6 +106,50 @@ fn claim_reconciliation_gate_passes() {
         canonical, report,
         "canonical claim_reconciliation_report.v1.json is stale"
     );
+    let support: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(repo_root.join("support_matrix.json")).unwrap())
+            .unwrap();
+    let symbols = support["symbols"].as_array().unwrap();
+    for status in [
+        "Implemented",
+        "RawSyscall",
+        "WrapsHostLibc",
+        "GlibcCallThrough",
+        "Stub",
+    ] {
+        let count = symbols.iter().filter(|row| row["status"] == status).count();
+        assert_eq!(report["ground_truth"][status], count, "{status}");
+    }
+}
+
+#[test]
+fn claim_reconciliation_rejects_missing_host_wrappers() {
+    let root = workspace_root();
+    let mut levels: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join("tests/conformance/replacement_levels.json")).unwrap(),
+    )
+    .unwrap();
+    levels["current_assessment"]["wraps_host_libc"] = 0.into();
+    levels["levels"][0]["current_state"]["callthrough_modules"] = serde_json::json!([]);
+    let path = unique_temp_path("omitted-host-wrappers.json");
+    std::fs::write(&path, levels.to_string()).unwrap();
+    let output = Command::new("python3")
+        .arg(root.join("scripts/claim_reconciliation.py"))
+        .env("FLC_CLAIM_RECON_REPLACEMENT_LEVELS", path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    for field in ["WrapsHostLibc", "callthrough_modules"] {
+        assert!(
+            report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|finding| finding["field"] == field),
+            "{report}"
+        );
+    }
 }
 
 #[test]
@@ -297,17 +341,17 @@ fn claim_reconciliation_detects_readme_smoke_overclaim_and_routes_replacement_ow
     let readme_src = repo_root.join("README.md");
     let mutated_readme_path = unique_temp_path("claim-reconciliation-readme-smoke.md");
 
-    let mutated_readme = std::fs::read_to_string(&readme_src)
-        .expect("README.md should exist")
-        .replace(
-            "The committed curated preload snapshot has 348 pass / 0 fail / 4 optional skips across strict and hardened modes, plus 0 xfail. Those numbers describe run `20261111T134243Z-2744068` at source commit `44a61541…`. The artifact establishes that the cases recorded in that run passed under its library; it does not establish broad production readiness (`tests/conformance/ld_preload_smoke_summary.v1.json`).",
-            "The latest broad preload smoke run is **fully green** and both strict and hardened modes pass all workloads.",
-        );
-    assert_ne!(
-        mutated_readme,
-        std::fs::read_to_string(&readme_src).expect("README.md should still be readable"),
-        "README smoke overclaim mutation fixture must replace the current curated smoke sentence"
+    let readme = std::fs::read_to_string(&readme_src).expect("README.md should exist");
+    let snapshot = readme
+        .lines()
+        .find(|line| line.starts_with("| Historical `LD_PRELOAD` snapshot |"))
+        .expect("README.md must include the historical smoke snapshot");
+    let mutated_readme = readme.replacen(
+        snapshot,
+        "| Historical `LD_PRELOAD` snapshot | The latest broad preload smoke run is **fully green** and both strict and hardened modes pass all workloads. |",
+        1,
     );
+    assert!(readme != mutated_readme, "smoke overclaim was not injected");
     std::fs::write(&mutated_readme_path, mutated_readme)
         .expect("failed to write mutated README smoke overclaim");
 
@@ -374,15 +418,14 @@ fn claim_reconciliation_detects_readme_smoke_summary_drift_and_routes_owner() {
     let readme_src = repo_root.join("README.md");
     let mutated_readme_path = unique_temp_path("claim-reconciliation-readme-smoke-summary.md");
 
-    let canonical = "Canonical checked smoke artifact: `tests/conformance/ld_preload_smoke_summary.v1.json` (run `20261111T134243Z-2744068`, checked November 11, 2026) reports 348 passes / 0 fails / 4 skips overall, with strict 175/0/2 and hardened 173/0/2 across the curated preload smoke battery.";
     let stale = "Canonical checked smoke artifact: `tests/conformance/ld_preload_smoke_summary.v1.json` (run `20260404T011731Z`, checked April 4, 2026) reports 58 passes / 0 fails / 6 skips overall, with strict 29/0/3 and hardened 29/0/3 across the curated preload smoke battery.";
     let readme = std::fs::read_to_string(&readme_src).expect("README.md should exist");
-    assert!(
-        readme.contains(canonical),
-        "README.md must contain the canonical checked smoke summary line"
-    );
-
-    let mutated_readme = readme.replace(canonical, stale);
+    let canonical = readme
+        .lines()
+        .find(|line| line.starts_with("Canonical checked smoke artifact: "))
+        .expect("README.md must contain the canonical checked smoke summary line");
+    assert_ne!(canonical, stale, "smoke drift control already present");
+    let mutated_readme = readme.replacen(canonical, stale, 1);
     std::fs::write(&mutated_readme_path, mutated_readme)
         .expect("failed to write mutated README smoke summary");
 

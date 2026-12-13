@@ -706,6 +706,7 @@ L1_CRT_MATRIX="${L1_CRT_MATRIX}" \
 DEFAULT_REPORT_PATH="${DEFAULT_REPORT_PATH}" \
 DEFAULT_LOG_PATH="${DEFAULT_LOG_PATH}" \
 python3 <<'PY'
+import hashlib
 import json
 import os
 import re
@@ -902,6 +903,107 @@ def find_obligation(objective_gate: dict, obligation_id: str) -> dict:
     return {}
 
 
+def validate_paired_smoke(smoke: dict, required_cases: dict) -> list[str]:
+    """A promotion needs measured startup results in each mode."""
+    failures = []
+    try:
+        raw_path = (root / smoke["source_report_path"]).resolve()
+        lib_path = (root / smoke["lib_path"]).resolve()
+        if not all(path.is_relative_to(root) and path.is_file() for path in (raw_path, lib_path)):
+            return ["missing local smoke source report or release library"]
+        raw = raw_path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != smoke.get("source_report_sha256"):
+            return ["smoke source report SHA-256 mismatch"]
+        report = json.loads(raw)
+        if (root / report["lib_path"]).resolve() != lib_path:
+            return ["smoke library path mismatch"]
+        if hashlib.sha256(lib_path.read_bytes()).hexdigest() != smoke.get("lib_sha256"):
+            return ["smoke library SHA-256 mismatch"]
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        return [f"invalid smoke source evidence: {exc}"]
+    if not smoke.get("run_id") or report.get("run_id") != smoke["run_id"]:
+        failures.append("smoke source report run_id mismatch")
+    for key in ("stress_iters", "timeout_seconds"):
+        if report.get(key) != smoke.get(key):
+            failures.append(f"smoke source report {key} mismatch")
+    for key in ("total_cases", "passes", "skips", "fails", "xfails", "signature_guard_failures",
+                "perf_failures", "valgrind_failures", "overall_failed"):
+        expected = smoke["summary"][key]
+        if report["summary"].get(key) != expected:
+            failures.append(f"smoke source report summary.{key} mismatch")
+    for key in ("enforce_perf_modes", "enforce_parity_modes"):
+        if sorted(report.get(key, [])) != ["hardened", "strict"]:
+            failures.append(f"smoke {key} must cover strict and hardened")
+    limit = report.get("perf_ratio_max_ppm")
+    if type(limit) is not int or not 0 < limit <= 2_000_000:
+        return failures + ["smoke startup latency limit missing or above 2x"]
+
+    # These are the preload-only probes in ld_preload_smoke.sh. They have
+    # no baseline. Deployed overhead is a separate measurement as well.
+    probes = {"canary_case_intact", "errno_fenv_transparency"}
+    hardened_probes = {
+        "canary_case_corrupt_legacy_fold", "canary_case_corrupt_symmetric_pair",
+        "canary_case_corrupt_header", "canary_case_corrupt_after_warm_tls_write",
+        "canary_case_corrupt_header_after_warm_tls",
+        "canary_case_fork_preserves_canary_exec_reseeds",
+    }
+    counts = Counter()
+    invalid = set()
+    timed = {"strict": set(), "hardened": set()}
+    seen = set()
+    for case in report["cases"]:
+        mode, name, status = case["mode"], case["case"], case["status"]
+        if mode not in ("strict", "hardened") or not name or (mode, name) in seen:
+            return failures + [f"unexpected or duplicate smoke case {mode}/{name}"]
+        seen.add((mode, name))
+        counts[mode, status] += 1
+        if status == "skip" and name in {"nginx_version", "redis_cli_version"}:
+            continue
+        if (status != "pass" or case.get("signature_guard_triggered") is not False
+                or case.get("preload_rc") != 0 or case.get("valgrind_pass") is not True):
+            failures.append(f"smoke {mode}/{name} did not pass cleanly")
+            continue
+        if name in probes or (mode == "hardened" and name in hardened_probes):
+            continue
+        baseline = case.get("baseline_latency_ns")
+        preload = case.get("preload_latency_ns")
+        if (not all(case.get(k) is True for k in (
+                "parity_required", "parity_pass", "stdout_match", "stderr_match",
+                "perf_required", "perf_pass"))
+                or case.get("baseline_rc") != 0
+                or type(baseline) is not int or baseline <= 0
+                or type(preload) is not int or preload <= 0
+                or case.get("latency_ratio_ppm") != preload * 1_000_000 // baseline
+                or case["latency_ratio_ppm"] > limit):
+            if mode not in invalid:
+                failures.append(f"missing or contradictory paired smoke measurements at {mode}/{name}")
+            invalid.add(mode)
+        else:
+            timed[mode].add(name)
+    # Additional workloads may run, but cannot take the place of missing ones.
+    for mode, measured in timed.items():
+        expected = smoke["modes"][mode]
+        missing = sorted((set(required_cases["both"]) | set(required_cases[mode])) - measured)
+        if not measured:
+            failures.append(f"zero measured startup comparisons for {mode}")
+        elif missing:
+            failures.append(f"incomplete startup coverage for {mode}: missing {len(missing)}, first {missing[0]}")
+        for probe in probes | (hardened_probes if mode == "hardened" else set()):
+            if (mode, probe) not in seen:
+                failures.append(f"missing preload probe {mode}/{probe}")
+        if (counts[mode, "pass"] != expected.get("passes")
+                or counts[mode, "skip"] != expected.get("skips")
+                or counts[mode, "pass"] + counts[mode, "skip"] != expected.get("total_cases")):
+            failures.append(f"smoke source case totals disagree for {mode}")
+    for field, value in [("total_cases", len(seen)), ("passes", sum(
+            counts[m, "pass"] for m in ("strict", "hardened"))),
+            ("skips", sum(counts[m, "skip"] for m in ("strict", "hardened"))),
+            ("fails", 0), ("xfails", 0), ("valgrind_failures", 0)]:
+        if smoke["summary"][field] != value:
+            failures.append(f"smoke case totals disagree for {field}")
+    return failures
+
+
 def validate_l1_objective_gate_consistency(
     levels: dict,
     objective_gate: dict,
@@ -959,6 +1061,9 @@ def validate_l1_objective_gate_consistency(
     modes = smoke_summary.get("modes", {}) if isinstance(smoke_summary, dict) else {}
     smoke_actual = {
         "run_id": smoke_summary.get("run_id") if isinstance(smoke_summary, dict) else None,
+        "enforce_perf_modes": smoke_summary.get("enforce_perf_modes"),
+        "source_report_sha256": smoke_summary.get("source_report_sha256"),
+        "lib_sha256": smoke_summary.get("lib_sha256"),
         "overall_failed": summary.get("overall_failed"),
         "strict_status": modes.get("strict", {}).get("status"),
         "hardened_status": modes.get("hardened", {}).get("status"),
@@ -974,15 +1079,42 @@ def validate_l1_objective_gate_consistency(
     else:
         expected = smoke_obligation.get("expected", {})
         actual = smoke_obligation.get("actual", {})
+        required_smoke = {
+            "enforce_perf_modes": ["strict", "hardened"],
+            "overall_failed": False, "strict_status": "green", "hardened_status": "green",
+            "perf_failures": 0, "signature_guard_failures": 0, "xfails": 0,
+        }
+        if expected != required_smoke:
+            failures.append("hardened_smoke_battery.expected must retain all green L1 criteria")
+        # Both December 11 and 13 raw reports have these same 174 shared
+        # comparisons plus three strict-only and one hardened-only case.
+        # Changing the obligation alongside a partial report must not pass.
+        required_cases = smoke_obligation.get("required_startup_cases")
+        encoded = json.dumps(required_cases, sort_keys=True, separators=(",", ":")).encode()
+        scope_verified = hashlib.sha256(encoded).hexdigest() == (
+            "066cff61debb95cfd238592a62c615c743fa904176b23c525351a7beea1ba845"
+        )
+        if not scope_verified:
+            failures.append("hardened_smoke_battery.required_startup_cases changed")
+        for field in ("source_report_sha256", "lib_sha256"):
+            if not re.fullmatch(r"[a-f0-9]{64}", smoke_actual[field] or ""):
+                failures.append(f"invalid smoke {field}")
+        if not smoke_actual["run_id"] or smoke_actual["enforce_perf_modes"] not in (
+                [], ["strict"], ["hardened"], ["strict", "hardened"], ["hardened", "strict"]):
+            failures.append("invalid smoke run_id or enforce_perf_modes")
         for field, expected_value in smoke_actual.items():
             if actual.get(field) != expected_value:
                 failures.append(
                     f"hardened_smoke_battery.actual.{field} must match ld_preload_smoke_summary"
                 )
-        for field, expected_value in expected.items():
+        for field, expected_value in required_smoke.items():
+            if field == "enforce_perf_modes" and smoke_actual[field] == ["hardened", "strict"]:
+                continue
             if smoke_actual.get(field) != expected_value:
                 smoke_expected_outcome = "blocked"
                 break
+        if smoke_expected_outcome == "pass" and scope_verified:
+            failures.extend(validate_paired_smoke(smoke_summary, required_cases))
         if smoke_obligation.get("outcome") != smoke_expected_outcome:
             failures.append(
                 "hardened_smoke_battery.outcome must be blocked exactly when the current smoke artifact misses the green L1 criteria"
@@ -1448,8 +1580,12 @@ report = {
     "generated_at": generated_at,
     "status": "pass" if script_failure_count == 0 else "fail",
     "current_level": (levels or {}).get("current_level"),
-    "objective_gate_status": objective_gate.get("status"),
-    "objective_gate_status_reason": objective_gate.get("status_reason"),
+    "declared_objective_gate_status": objective_gate.get("status"),
+    "objective_gate_status": "fail" if script_failure_count else objective_gate.get("status"),
+    "objective_gate_status_reason": (
+        "Replacement level validation failed. See script_checks."
+        if script_failure_count else objective_gate.get("status_reason")
+    ),
     "required_log_fields": required_log_fields,
     "report_artifact_path": rel(report_path),
     "log_artifact_path": rel(log_path),

@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "bead": "bd-2bu",
-  "generated_at_utc": "2026-12-07T03:48:00Z",
-  "source_commit": "8aad58af8881a4742fc292f036129ead59421626",
+  "generated_at_utc": "2026-12-13T08:38:30Z",
+  "source_commit": "9f1fa20439d0c662b2631755c6b8fa5a236a9ab1",
   "description": "Replacement maturity model for frankenlibc. Defines four levels from LD_PRELOAD interposition to full standalone replacement, with measurable gate criteria for each level transition.",
   "levels": [
     {
@@ -23,15 +23,16 @@
       "current_state": {
         "implemented_pct": 86,
         "raw_syscall_pct": 9,
-        "callthrough_pct": 0,
-        "wraps_host_libc_pct": 5,
+        "callthrough_pct": 6,
+        "wraps_host_libc_pct": 6,
         "glibc_callthrough_pct": 0,
-        "native_pct": 95,
+        "native_pct": 94,
         "stub_pct": 0,
         "callthrough_modules": [
           "dlfcn_abi",
           "glibc_internal_abi",
           "grp_abi",
+          "io_internal_abi",
           "malloc_abi",
           "process_abi",
           "pthread_abi",
@@ -71,8 +72,8 @@
       },
       "objective_gate": {
         "bead": "bd-gtf.4",
-        "status": "pass",
-        "status_reason": "All 8 L1 objective obligations pass (0 Stub, 86% Implemented, 5% explicit WrapsHostLibc interpose, 11/11 L1 CRT/startup/TLS proof rows satisfied, claim reconciliation 0 errors, perf budgets aligned, and curated preload smoke run 20261126T060600Z-a981c3c1 passing 360/360 executed cases across strict and hardened modes with 0 fails, 0 perf_failures, 0 signature_guard_failures, 0 xfails, and deployed_overhead passed).",
+        "status": "blocked",
+        "status_reason": "Run 20261211T232700Z-rc34 enforced startup timing on 177 strict cases and zero hardened cases. L1 qualification requires both modes to meet the 2× limit. The separate deployed overhead measurement cannot establish startup latency.",
         "required_log_fields": [
           "trace_id",
           "level",
@@ -106,7 +107,7 @@
               "max_callthrough_pct": 35
             },
             "actual": {
-              "callthrough_pct": 5
+              "callthrough_pct": 6
             },
             "outcome": "pass"
           },
@@ -124,9 +125,60 @@
           },
           {
             "id": "hardened_smoke_battery",
-            "description": "The checked curated preload smoke battery must be green in both strict and hardened modes with no perf or signature-guard failures before this objective gate can pass.",
+            "description": "Both modes must pass the curated preload battery with output parity and startup timing enforced, zero performance or signature failures and zero tracked failures.",
             "artifact_ref": "tests/conformance/ld_preload_smoke_summary.v1.json",
+            "required_startup_cases": {
+              "both": [
+                "aa_features_abi_unknown_option", "app_malloc_spawns_thread", "app_sbrk_malloc", "arg_passthrough",
+                "argp_gencat_help", "argp_help_layout", "argp_localedef_help", "argp_protocol",
+                "awk_fields", "busybox_help", "catopen_nlspath_search", "coreutils_cat_hosts",
+                "coreutils_echo", "coreutils_env", "coreutils_gnulib_misc", "coreutils_ls_fixture",
+                "coreutils_sort_fixture", "coreutils_wc_fixture", "curl_file_localhost", "custom_malloc_init",
+                "cxx_callback_unwind", "cxx_callback_unwind_printf", "cxx_cancel_forced_unwind", "cxx_runtime",
+                "date_locale_en_us", "date_tz_new_york", "dlclose_tls_slot_free", "dlopen_ctor_threads",
+                "environ_semantics", "exit_sequence", "fcntl64_args", "file_buffer_window",
+                "find_sorted", "flockfile_threads", "fork_multithreaded_parent", "fpurge_freopen",
+                "gencat_create_merge", "getcwd_deep", "getent_ahosts_localhost", "getent_ahostsv4_hostname",
+                "getent_help", "getent_hosts_localhost", "getent_hosts_reverse_loopback", "getent_initgroups",
+                "getent_passwd_root", "getent_services_ssh", "getent_usage_error", "getopt_long_diagnostics",
+                "gettext_catalogs_en_us", "gettext_dpkg_help_en_us", "gettext_output_charset", "git_diff",
+                "git_log_stat", "git_status", "glob_reset", "gnu_regex_api",
+                "gnulib_regressions", "grep_recursive", "gzip_roundtrip", "hardened_first_heal_no_deadlock",
+                "iconv_flags", "iconv_prog_list", "iconv_prog_omit_invalid", "iconv_prog_translit",
+                "iconv_usage", "integration_link_test", "langinfo_time_mbrtowc_null", "libm_f32_sample",
+                "libm_special_values", "locale_decimal_comma", "locale_l_variants", "localtime_tz_1",
+                "localtime_tz_2", "localtime_tz_3", "localtime_tz_4", "localtime_tz_5",
+                "localtime_tz_6", "localtime_tz_7", "localtime_tz_8", "localtime_tz_transition_sweep",
+                "long_double_math", "ls_locale_en_us", "ls_long_tz_sydney", "lseek_sparse",
+                "main_negative_return", "make_tiny", "malloc_enomem", "malloc_signal_reentry",
+                "memchr_page_boundary", "node_eval", "perl_regex", "pthread_cancel",
+                "pthread_key_destructors", "pthread_main_handle", "pthread_mutex_destroyed", "pthread_pshared_ipc",
+                "pthread_robust_pshared_pi", "python3_c_extensions", "python3_print", "python3_subprocess",
+                "python_faulthandler_c_stack", "python_thread_refcounts", "qsort_stable", "random_multibyte",
+                "realpath_fd_links", "regex_search_context", "regex_utf8", "remove_dir_ftell_ebadf",
+                "rlimit_as_first", "rlimit_data_10mb_fixture", "rlimit_data_10mb_shell_tools", "rwlock_writer_preference",
+                "scanf_m_allocation", "sed_global_word_anchor", "sed_substitute", "sem_timedwait_wake",
+                "setjmp_guard", "signal_backtrace", "signal_handler_realloc", "signal_waits",
+                "small_stack_threads", "socket_families", "sort_locale_en_us", "spawn_concurrent_fork",
+                "sqlite_memory_select", "ssh_canonicalize_localhost", "static_mutex_kinds", "stdio_closed_std_read_errors",
+                "stdio_file_layout_error", "stdio_file_layout_fdopen", "stdio_file_layout_fmemopen", "stdio_file_layout_fopen",
+                "stdio_file_layout_fopencookie", "stdio_file_layout_freopen", "stdio_file_layout_open_memstream", "stdio_file_layout_popen",
+                "stdio_file_layout_reuse", "stdio_file_layout_tmpfile", "stdio_flush_points", "stdio_offsets_close_flags",
+                "stdio_positions", "stdio_read_window", "stress_echo_1", "stress_echo_2",
+                "stress_echo_3", "stress_echo_4", "stress_echo_5", "stress_link_1",
+                "stress_link_2", "stress_link_3", "stress_link_4", "stress_link_5",
+                "stress_python_1", "stress_python_2", "stress_python_3", "stress_python_4",
+                "stress_python_5", "stress_sort_1", "stress_sort_2", "stress_sort_3",
+                "stress_sort_4", "stress_sort_5", "strftime_locale_c_utf8", "strftime_locale_en_us",
+                "tar_gzip_roundtrip", "tar_xz_roundtrip", "thread_key_dtor_teardown", "thread_stack_bounds",
+                "time_zone_globals", "vm_advice", "wcscoll_locale_en_us", "wide_ctype_C",
+                "wide_ctype_C_UTF_8", "wide_ctype_en_US_UTF_8"
+              ],
+              "strict": ["rustc_version_static_jemalloc", "strict_malloc_misuse_aborts", "strict_string_overflow_parity"],
+              "hardened": ["hardened_uaf_heal"]
+            },
             "expected": {
+              "enforce_perf_modes": ["strict", "hardened"],
               "overall_failed": false,
               "strict_status": "green",
               "hardened_status": "green",
@@ -135,7 +187,10 @@
               "xfails": 0
             },
             "actual": {
-              "run_id": "20261126T060600Z-a981c3c1",
+              "run_id": "20261211T232700Z-rc34",
+              "enforce_perf_modes": ["strict"],
+              "source_report_sha256": "dcef00727ac92780b7f9f6a3d303a84e90c2f7546c2f73091d19d670906987db",
+              "lib_sha256": "b0240ce6168b4f979f63a66daeb8fe17f82d685e14f2a8eb9b6db3e41f469600",
               "overall_failed": false,
               "strict_status": "green",
               "hardened_status": "green",
@@ -143,7 +198,7 @@
               "signature_guard_failures": 0,
               "xfails": 0
             },
-            "outcome": "pass"
+            "outcome": "blocked"
           },
           {
             "id": "claim_reconciliation_clean",
