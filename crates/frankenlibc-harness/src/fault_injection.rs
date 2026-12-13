@@ -421,7 +421,7 @@ pub fn run_manifest<E: FaultExecutor>(
         schema_version: FAULT_INJECTION_SCHEMA_VERSION.to_string(),
         bead: config.bead_id.clone(),
         manifest_id: manifest.manifest_id.clone(),
-        generated_at_utc: now_utc(),
+        generated_at_utc: crate::structured_log::now_utc(),
         scenario_filter: scenario_filter.map(str::to_string),
         summary,
         artifact_refs: artifact_refs.clone(),
@@ -765,24 +765,6 @@ fn write_json_pretty<T: Serialize>(path: &Path, value: &T) -> Result<(), FaultIn
 fn sha256_path(path: &Path) -> Result<String, FaultInjectionError> {
     let bytes = fs::read(path)?;
     Ok(hex_digest(&Sha256::digest(&bytes)))
-}
-
-fn now_utc() -> String {
-    let duration = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = duration.as_secs();
-    let millis = duration.subsec_millis();
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        1970 + secs / 31_557_600,
-        (secs % 31_557_600) / 2_629_800 + 1,
-        (secs % 2_629_800) / 86_400 + 1,
-        (secs % 86_400) / 3_600,
-        (secs % 3_600) / 60,
-        secs % 60,
-        millis,
-    )
 }
 
 fn hex_digest(bytes: &[u8]) -> String {

@@ -1197,29 +1197,38 @@ pub fn validate_log_file(path: &Path) -> Result<(usize, Vec<LogValidationError>)
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn now_utc() -> String {
-    // Use a simple format without external chrono dependency
+pub(crate) fn now_utc() -> String {
     let duration = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    let secs = duration.as_secs();
-    let millis = duration.subsec_millis();
-    // Approximate UTC formatting (good enough for structured logs)
+    utc_millis(duration)
+}
+
+fn utc_millis(duration: std::time::Duration) -> String {
+    let seconds = crate::capture::format_utc_from_unix_seconds(duration.as_secs());
     format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        1970 + secs / 31_557_600,            // approximate year
-        (secs % 31_557_600) / 2_629_800 + 1, // approximate month
-        (secs % 2_629_800) / 86400 + 1,      // approximate day
-        (secs % 86400) / 3600,
-        (secs % 3600) / 60,
-        secs % 60,
-        millis,
+        "{}.{:03}Z",
+        seconds.trim_end_matches('Z'),
+        duration.subsec_millis()
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_timestamps_follow_calendar_boundaries() {
+        for (sec, ms, expected) in [
+            (0, 0, "1970-01-01T00:00:00.000Z"),
+            (1_709_251_199, 999, "2024-02-29T23:59:59.999Z"),
+            (1_709_251_200, 1, "2024-03-01T00:00:00.001Z"),
+            (1_797_142_901, 803, "2026-12-13T06:21:41.803Z"),
+        ] {
+            let elapsed = std::time::Duration::new(sec, ms * 1_000_000);
+            assert_eq!(utc_millis(elapsed), expected);
+        }
+    }
 
     #[test]
     fn log_entry_serializes_required_fields() {
