@@ -1041,7 +1041,11 @@ an independent replay in every run. Timer runs must receive signals, and
 each candidate reentry signal must complete its allocation and integrity check.
 
 `malloc-signal.json` separates the six candidate stress runs from the 18
-common runs. Only common runs produce ratios against live glibc. Use the
+common runs. Eight additional runs link the same optimized object with
+allocation counters. Each must observe 1,000,124 worker allocations totaling
+200,022,662 bytes, nine small warmups, one small allocation per reported
+handler allocation and a matching number of frees. The instrumented runs
+never contribute timing samples. Only common runs produce ratios against live glibc. Use the
 no-timer samples for equal work. Counting runs can receive different numbers
 of signals. The range shows the spread of three paired samples. A wrong
 provider, timeout or failed check blocks all ratios and fails the suite.
@@ -1326,7 +1330,23 @@ Each case collects baseline + preload stdout/stderr, a metadata bundle (mode, ex
 - Loader: `dlfcn_ops`, `elf_loader`, `backtrace_ops`
 - Membrane-specific: `membrane_mode_split`, `pressure_sensing`
 
-These fixtures are the ground truth for differential verification: FrankenLibC's output for the same inputs must match glibc's behavior where conformance is claimed.
+Each fixture supplies an expected result. A fixture pass establishes that result
+for the tested path. A claim of host parity also requires an independent,
+defined glibc observation. Missing, skipped and undefined host comparisons
+appear as `null` in the parity field.
+
+The harness validates every JSON file before selecting a family or mode.
+An unreadable file, empty set, unknown mode or empty execution selection
+fails verification. In the JSON reports, `fixture_counts.input_cases` counts
+case definitions. A `both` case contributes two executions. For example, a
+strict-only matrix selects one and counts the hardened execution as skipped.
+The `failed` count includes execution errors. The counts cover the full input
+before the POSIX, errno and traceability reports apply their own filters.
+
+For a failing exit on mismatches, use `verify` without `--allow-failures`
+or pass `--fail-on-mismatch` to `conformance-matrix`. The other invocations
+mark the report `diagnostic_only` and preserve failed rows. Neither flag
+allows an incomplete input directory.
 
 The `conformance_diff_swscanf` wide-I/O tests require GNU `C.UTF-8` and ISO-8859-1 `fr_FR` locale data. For private fixtures, set `FRANKENLIBC_TEST_LOCALE_PATH` to an existing absolute directory containing the compiled `fr_FR/` locale, accessible to the test runner. The parent passes this explicit path to its isolated children while continuing to clear inherited `LOCPATH`; a missing directory or required locale fails the tests. This supports private `localedef --no-archive` output without changing the system locale archive.
 
