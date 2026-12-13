@@ -17,7 +17,9 @@
 
 **Keep the deployment boundary at experimental per-process interposition.**
 The implementation follow-up below supersedes the earlier fixture, healing
-and smoke counts. The assessment tables retain the original audit baseline.
+and smoke counts. The promise table reflects the new results for L1,
+healing and fixture execution. The dated audits retain their original
+measurements.
 
 **Implementation follow-up, December 12 ET.** The RCH release library
 `36e409b7276c0c07…` passed the 28 healing cases. Harness `b51ffb8ec43ce88d…`
@@ -104,6 +106,31 @@ comparisons. It recorded 348 passes, four skips and 14 hardened timing
 failures, including signal reentry during allocation at 31.31× host
 time. The 2× limit still applies.
 
+**December 13 follow-up (VR.72, VR.74, VR.75, VR.84).** Harness
+`48282dedbbca64c6…` paired with the same release library checked all
+3,475 executions in isolated verification and again in the matrix.
+Both passed all 3,475. Reviewing the unknown-error, null-info and
+finite-alias contracts resolved 14 mismatches without losing a pass.
+Of the outputs, only two printed pointer addresses varied. All 357
+nonzero expectations and 409 zero-valued expectations were checked.
+The remaining 2,709 have no enforced error assertion.
+
+The 280 C23 bit-operation cases now compare 70 symbols against the
+versioned `GLIBC_2.39` provider. Direct and isolated runs agree.
+This leaves 2,212 executions without a host reference. Of the 1,263
+with a comparison, 280 have the new provider and input checks. The
+other 983 still need independent review.
+
+The live matrix yielded 3,350 covered edge rows. Reversing it preserved
+every result. Swapping the two `atoi_whitespace` traces invalidated
+exactly two rows. Removing one execution left one gap. Each substitution
+of a bit operation's provider, symbol version, input or observed result
+invalidated exactly one row. A false claim that the provider was
+unavailable also lost one row. The historical matrix still fails 788
+checks across the same 3,350 rows. It lacks 199 direct returns and 553
+errno observations, has 28 stale contracts and six host disagreements,
+and omits two current identities. The historical gate stays open.
+
 **Healing replay (VR.51).** The old gate accepted an earlier report
 when the harness was replaced with a successful no-op. Each probe now
 echoes a fresh run ID. The gate checks the default, GLIBC_2.2.5 and
@@ -136,11 +163,32 @@ direct-call allowlist. Both standalone replacement graphs have zero
 reachable host sites. A source graph cannot establish which providers a
 running binary actually used.
 
-VR.34 remains open. The inventory kept all 21 direct libc references,
-including 17 in Rust tests. One is allowed and three are still blocked in
-the debug build of `segment_mapping.rs`. The current evidence ledger
-verifies 24 entries. All 149 post-cutoff closure receipts passed. The
-separate historical completion-artifact check still fails.
+At that revision the inventory kept all 21 direct libc references,
+including 17 in Rust tests. One was allowed and three were blocked in
+the debug build of `segment_mapping.rs`. The evidence ledger verified
+24 entries. All 149 post-cutoff closure receipts passed. The separate
+historical completion-artifact check failed.
+
+**December 13 follow-up (VR.34).** Moving the resource-limit calls into
+the isolated allocator test removed three blocked dependencies from the
+debug library. The inventory now reports one allowed reference and zero
+blocked ones. The math macro scan preserves declarations after comments.
+All four host dependency graphs retain the prior export classifications.
+
+The replacement check now agrees with the December 11 snapshot. The
+declared level remains L1. Fresh qualification is **blocked** because
+the snapshot enforced startup timing on 177 strict cases and zero hardened
+cases. The December 13 run measured both modes and failed on 14 hardened
+cases. Both runs exercised the same 174 shared workloads, three specific
+to strict mode and one specific to hardened mode. A count alone let an
+unrelated case replace a required one. The gate now checks each workload
+by name and mode against the raw report and recalculates its timing ratio.
+Of 19 isolated controls, the complete example passed, the explicit blocker
+remained blocked and all 17 invalid examples failed.
+
+Claim reconciliation counts all 264 host-backed symbols in 16
+modules. Its zero errors establish consistency of the reported counts.
+Promotion still requires the performance gate and all other obligations.
 
 **Original assessment.**
 The December 11 interposer ran all 17 selected workloads in both modes with
@@ -200,12 +248,12 @@ original scope.
 | # | Promise and source | Status | Deciding observation |
 |---|---|---|---|
 | 1 | Run valid programs in both preload modes, DEPLOYMENT §Supported Deployment Model | WORKING for selected x86-64 binary | 34/34 comparisons match exit, stdout and stderr. Interposer still needs libc, libgcc_s and ld-linux. |
-| 2 | Reproduce an L1 decision, README §Replacement-Level Promotion Gates | REGRESSED | December smoke and November L1 run IDs disagree. The shell reports zero failures. |
+| 2 | Reproduce an L1 decision, README §Replacement-Level Promotion Gates | BLOCKED | The check and summary agree. The checked run omitted hardened timings. A paired run exceeded the limit in 14 cases. |
 | 3 | Cover the exported ABI and versions, FEATURE_PARITY §Current Reality | PARTIAL | The matrix describes a union. Profile-only exports, data objects and helper functions need reconciliation. |
 | 4 | Full POSIX and GNU behavior, AGENTS §Non-Negotiable Goals | PARTIAL | 2,494 full and 2,250 unknown semantic labels. Only 1,205 matrix rows link to fixtures. |
 | 5 | NIS wire semantics, README line 3586 | STUB for 31 helpers | Rust AST search found 31 `xdr_stub!` calls. `unistd_abi.rs:12372` returns false unconditionally. The matrix describes that behavior for `xdr_domainname` under Implemented. |
-| 6 | All fourteen healing scenarios in both modes, README L1 | REGRESSED at probe | 24/28 pass. Four fail before injection. Historical October report used different bytes. |
-| 7 | Fixture-based conformance and traceability, AGENTS §Testing & Conformance Workflow | PARTIAL | 3,461/3,475 pass their current checks. At most 983 rows may have independent host comparisons. An omitted case, a malformed sibling and an incorrect errno can each escape detection. |
+| 6 | All fourteen healing scenarios in both modes, README L1 | WORKING for selected x86-64 binary | 28/28 pass, including four `cfree` rows. All 12 negative controls rejected. |
+| 7 | Fixture-based conformance and traceability, AGENTS §Testing & Conformance Workflow | PARTIAL | 3,475/3,475 pass current checks. At most 1,263 have host comparisons. The historical matrix lacks evidence required by the current verifier. |
 | 8 | Path-specific TSM, allocation integrity, quarantine and per-thread cache, AGENTS lines 506–610 | PARTIAL | Arena, generations and owned cache paths exist. Strict, bootstrap and signal paths differ. No stale-pointer identity after address reuse. The healing suite tests a subset. |
 | 9 | Deterministic decisions and replay, README lines 2224–31, 2968, 3357–67 | UNPROVEN | Static row validation and card comparison do not demonstrate replay from inputs in a second process. |
 | 10 | Compact, causal runtime policy and formal guarantees, PROPOSED_ARCHITECTURE §3 | PARTIAL | Four of 24 obligations discharged in the binder. Finite checks and six rejected mutants succeeded. The other twenty remain deferred. |
