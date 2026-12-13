@@ -1314,7 +1314,7 @@ fn buffered_wide_capacity_and_positions_match_glibc() {
                     let position = output.tell();
                     // SAFETY: the same provider errno cell remains live.
                     let error = unsafe { *wide_write_errno(host) };
-                    let observed = output.observe(vec![position as i64], error);
+                    let observed = output.observe(vec![position], error);
                     assert_eq!(position, expected);
                     assert_eq!(observed.errno, 0);
                     assert_eq!(observed.error, Some(false));
@@ -1379,7 +1379,7 @@ fn buffered_wide_capacity_and_positions_match_glibc() {
             let position = output.tell();
             // SAFETY: the same thread-local provider errno cell remains live.
             let error = unsafe { *wide_write_errno(host) };
-            let observed = output.observe(vec![position as i64], error);
+            let observed = output.observe(vec![position], error);
             assert_eq!(position, 8);
             assert_eq!(cursor(), 8);
             assert_eq!(observed.errno, 0);

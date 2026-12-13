@@ -1399,7 +1399,8 @@ mod wordexp_storage {
     fn poisoned(offs: usize) -> WordexpBuf {
         WordexpBuf {
             we_wordc: 17,
-            we_wordv: 1usize as *mut *mut c_char,
+            // Keep the address-1 sentinel deliberately misaligned for a pointer vector.
+            we_wordv: std::ptr::dangling_mut::<u8>().cast(),
             we_offs: offs,
         }
     }

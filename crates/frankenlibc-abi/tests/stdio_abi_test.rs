@@ -2065,7 +2065,7 @@ fn hardened_fwrite_admits_tracked_source_before_dispatch() {
 fn fwrite_rejects_unrepresentable_spans_before_reading() {
     let stream = unsafe { tmpfile() };
     assert!(!stream.is_null());
-    let source = [b'x'];
+    let source = *b"x";
     for (pointer, size, count) in [
         (source.as_ptr().cast::<c_void>(), usize::MAX, 2),
         (source.as_ptr().cast::<c_void>(), 1, isize::MAX as usize + 1),

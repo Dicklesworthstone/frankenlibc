@@ -8745,6 +8745,11 @@ fn wave38_obstack_default_16b_align_geometric_growth_and_oom_handler() {
     );
 }
 
+// Infer the exported object's type without creating a reference to a mutable static.
+fn elf_object_size<T>(_: *const T) -> usize {
+    std::mem::size_of::<T>()
+}
+
 #[test]
 fn wave38_elf_object_types_and_sizes_match_glibc() {
     use frankenlibc_abi::glibc_internal_abi::{
@@ -8788,11 +8793,11 @@ fn wave38_elf_object_types_and_sizes_match_glibc() {
         assert_eq!(std::ptr::read(&raw const sys_nerr), 135);
         assert_eq!(std::ptr::read(&raw const _sys_nerr), 135);
         assert_eq!(
-            std::mem::size_of_val(&*(&raw const sys_errlist)),
+            elf_object_size(&raw const sys_errlist),
             135 * std::mem::size_of::<*const c_char>()
         );
         assert_eq!(
-            std::mem::size_of_val(&*(&raw const _sys_errlist)),
+            elf_object_size(&raw const _sys_errlist),
             135 * std::mem::size_of::<*const c_char>()
         );
         let e0 = std::ptr::read((&raw const sys_errlist).cast::<*const c_char>());
@@ -8805,9 +8810,9 @@ fn wave38_elf_object_types_and_sizes_match_glibc() {
 
         // __fpu_control is 2 bytes on x86_64, 4 bytes on aarch64.
         #[cfg(not(target_arch = "aarch64"))]
-        assert_eq!(std::mem::size_of_val(&*(&raw const __fpu_control)), 2);
+        assert_eq!(elf_object_size(&raw const __fpu_control), 2);
         #[cfg(target_arch = "aarch64")]
-        assert_eq!(std::mem::size_of_val(&*(&raw const __fpu_control)), 4);
+        assert_eq!(elf_object_size(&raw const __fpu_control), 4);
 
         // __nptl_version is 5 bytes ("2.43\0").
         assert_eq!(&__nptl_version, b"2.43\0");
@@ -8878,7 +8883,7 @@ fn wave40_pthread_keys_size_and_lll_lock_wait_contended_protocol() {
 
     // Match glibc's `PTHREAD_KEYS_MAX (1024) * sizeof(struct pthread_key_struct)` = 16,384 bytes on LP64.
     assert_eq!(
-        std::mem::size_of_val(unsafe { &*(&raw const __pthread_keys) }),
+        elf_object_size(&raw const __pthread_keys),
         1024 * 2 * std::mem::size_of::<usize>()
     );
 
