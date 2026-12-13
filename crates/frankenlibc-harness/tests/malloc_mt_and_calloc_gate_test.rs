@@ -155,6 +155,90 @@ int main(int argc, char **argv) {
 }
 
 #[test]
+fn malloc_signal_provider_mismatch_invalidates_every_ratio() {
+    let root = workspace_root();
+    let scratch = std::env::temp_dir().join(format!(
+        "fl_malloc_signal_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&scratch).unwrap();
+    // Load a real DSO with no allocator. All host controls must still run,
+    // and no failing candidate may reach a host allocation signal handler.
+    let empty = scratch.join("empty.so");
+    let build = Command::new("cc")
+        .args(["-shared", "-fPIC", "-x", "c", "/dev/null", "-o"])
+        .arg(&empty)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let check = |lib: &Path, run: &str, expected: i32| {
+        let output = Command::new("bash")
+            .arg(root.join("scripts/ld_preload_smoke.sh"))
+            .arg("--allocator-work-only")
+            .env("FRANKENLIBC_SMOKE_LIB_PATH", lib)
+            .env("FRANKENLIBC_SMOKE_OUT_ROOT", &scratch)
+            .env("FRANKENLIBC_SMOKE_RUN_ID", run)
+            .env_remove("LD_PRELOAD")
+            .env_remove("LD_AUDIT")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{run}: {output:?}");
+        let report = scratch.join(run).join("malloc-signal.json");
+        let audit = Command::new("python3")
+            .arg("-I")
+            .arg("-c")
+            .arg(
+                r#"import json, sys
+with open(sys.argv[1]) as f:
+    report = json.load(f)
+live = sys.argv[2] == "live"
+common, stress, observed = (report[k] for k in ("common_work", "candidate_stress", "call_observations"))
+assert [len(common), len(stress), len(observed)] == [18, 6, 8]
+assert report["passed"] is live
+assert len(report["errors"]) == (0 if live else 24)
+assert {r["arm"] for r in common} == {"no-timer", "count"}
+assert {(r["arm"], r["mode"]) for r in stress} == {("reentry", "strict"), ("reentry", "hardened")}
+rows = common + stress + observed
+host = [r for r in rows if r["mode"] == "host"]
+assert len(host) == 8 and all(r["exit_code"] == 0 and r["worker_count"] == 8 for r in host)
+assert all(r["arm"] != "reentry" and all(w["handler_allocations"] == 0 for w in r["workers"]) for r in host)
+assert not any(r["ratio_eligible"] for r in stress + observed)
+ratios = report["candidate_over_host_wall_time"]
+if live:
+    assert all(r["ratio_eligible"] for r in common)
+    assert set(ratios) == {"no-timer", "count"}
+    for r in observed:
+        n = sum(w["handler_allocations"] for w in r["workers"])
+        assert (n > 0) == (r["arm"] == "reentry")
+        assert r["observed_calls"]["small_regular_bytes_frees"] == [9+n, 1000124, 200022662, 1000133+n]
+else:
+    assert not ratios and not any(r["ratio_eligible"] for r in rows)
+    for r in rows:
+        if r["mode"] != "host":
+            assert r["exit_code"] == 2 and "allocation provider or arm mismatch" in r["stderr"]
+print(sys.argv[2], "rows", len(rows), "errors", len(report["errors"]), "scored", sum(r["ratio_eligible"] for r in rows))
+"#,
+            )
+            .arg(report)
+            .arg(run)
+            .output()
+            .unwrap();
+        assert!(audit.status.success(), "{run}: {audit:?}");
+        print!("{}", String::from_utf8_lossy(&audit.stdout));
+    };
+    check(&empty, "wrong-provider", 1);
+    // As in the fork/calloc test below, an explicitly supplied release ABI
+    // requires the live run. A host-only run proves rejection only.
+    if let Some(lib) = std::env::var_os("FRANKENLIBC_MALLOC_TEST_LIB") {
+        check(Path::new(&lib), "live", 0);
+    }
+}
+
+#[test]
 fn malloc_mt_fork_and_calloc_live_preload_gate_passes() {
     let root = workspace_root();
     let explicit_lib = std::env::var_os("FRANKENLIBC_MALLOC_TEST_LIB").map(PathBuf::from);
