@@ -5428,6 +5428,7 @@ fn verify_result_from_case_execution(
                 &run.host_output,
             );
             let report_host_output = frankenlibc_harness::verify::report_actual_output(
+                &case.function,
                 &case.expected_output,
                 &frankenlibc_harness::verify::report_note_output(&run.host_output),
                 host_match_kind,
@@ -5460,6 +5461,7 @@ fn verify_result_from_case_execution(
                 first_failing_field,
                 expected: case.expected_output.clone(),
                 actual: frankenlibc_harness::verify::report_actual_output(
+                    &case.function,
                     &case.expected_output,
                     &run.impl_output,
                     match_kind,
@@ -6333,9 +6335,6 @@ fn load_fixture_sets(
     dir: &std::path::Path,
 ) -> Result<Vec<frankenlibc_harness::FixtureSet>, Box<dyn std::error::Error>> {
     let entries = frankenlibc_harness::FixtureSet::from_directory(dir)?;
-    if entries.is_empty() {
-        return Err(format!("No fixture JSON files found in {}", dir.display()).into());
-    }
     Ok(entries.into_iter().map(|(_, set)| set).collect())
 }
 

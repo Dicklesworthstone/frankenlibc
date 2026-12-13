@@ -251,11 +251,13 @@ fn execute_case_with_evidence(
             }
             let host_match_kind = expected_output_match(&case.expected_output, &run.host_output);
             let report_host_output = report_actual_output(
+                &case.function,
                 &case.expected_output,
                 &report_note_output(&run.host_output),
                 host_match_kind,
             );
             let report_impl_output = report_actual_output(
+                &case.function,
                 &case.expected_output,
                 &report_note_output(&run.impl_output),
                 match_kind,

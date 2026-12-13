@@ -497,6 +497,51 @@ fn cli_malformed_sibling_cannot_earn_a_passing_report() -> TestResult {
 }
 
 #[test]
+fn cli_duplicate_cases_fail_before_execution_or_publication() -> TestResult {
+    let bin = find_harness_binary()?;
+    let dir = unique_tmp_dir("duplicate")?;
+    let fixtures = dir.join("fixtures");
+    let source = write_fixture_set(&fixtures, "1")?;
+    let mut second = load_json(&source)?;
+    second["cases"][0]["mode"] = " STRICT ".into();
+    std::fs::write(fixtures.join("alias.json"), second.to_string())
+        .map_err(|e| format!("write duplicate: {e}"))?;
+
+    for (command, flags) in [
+        ("verify", &["--isolate", "--allow-failures"][..]),
+        ("conformance-matrix", &["--fail-on-mismatch"][..]),
+    ] {
+        let report = dir.join(format!("{command}.md"));
+        let json = report.with_extension("json");
+        let log = report.with_extension("jsonl");
+        let mut cmd = Command::new(&bin);
+        cmd.arg(command).arg("--fixture").arg(&fixtures).args(flags);
+        if command == "verify" {
+            cmd.arg("--report").arg(&report);
+        } else {
+            cmd.arg("--output").arg(&json).arg("--log").arg(&log);
+        }
+        let out = cmd.output().map_err(|e| format!("{command}: {e}"))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        require(!out.status.success(), "duplicate traces must fail")?;
+        for expected in [
+            "duplicate fixture identity",
+            "strlen::strict::strlen_one_byte",
+            "alias.json",
+            "string_strlen.json",
+            "0 executed",
+        ] {
+            require(stderr.contains(expected), format!("{command}: {stderr}"))?;
+        }
+        require(
+            !report.exists() && !json.exists() && !log.exists(),
+            "duplicate traces must not publish results",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_mismatched_fixture_fails_after_writing_failure_report() -> TestResult {
     let bin = find_harness_binary()?;
     let dir = unique_tmp_dir("fail")?;

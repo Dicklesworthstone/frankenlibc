@@ -312,14 +312,21 @@ pub const fn expected_output_match_note(kind: ExpectedOutputMatch) -> Option<&'s
 }
 
 /// Canonical actual value for deterministic verification reports.
+/// Scalar replay needs the decimal result even when a pattern accepted it.
+/// These calls cannot return a process-specific pointer or identifier.
 #[must_use]
 pub fn report_actual_output(
+    function: &str,
     expected: &str,
     actual: &str,
     kind: Option<ExpectedOutputMatch>,
 ) -> String {
     match kind {
-        Some(ExpectedOutputMatch::Pattern) => format!("PATTERN_MATCH:{expected}"),
+        Some(ExpectedOutputMatch::Pattern)
+            if !frankenlibc_fixture_exec::HostObservation::required_for(function) =>
+        {
+            format!("PATTERN_MATCH:{expected}")
+        }
         _ => actual.to_string(),
     }
 }
@@ -878,7 +885,7 @@ mod tests {
     fn report_actual_output_scrubs_pattern_matches() {
         let kind = expected_output_match("^0x[0-9a-f]+$", "0x1234abcd");
         assert_eq!(
-            report_actual_output("^0x[0-9a-f]+$", "0x1234abcd", kind),
+            report_actual_output("sprintf", "^0x[0-9a-f]+$", "0x1234abcd", kind),
             "PATTERN_MATCH:^0x[0-9a-f]+$"
         );
     }

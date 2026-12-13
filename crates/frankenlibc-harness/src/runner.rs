@@ -105,6 +105,7 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
             }
             let host_match_kind = expected_output_match(&case.expected_output, &run.host_output);
             let report_host_output = report_actual_output(
+                &case.function,
                 &case.expected_output,
                 &report_note_output(&run.host_output),
                 host_match_kind,
@@ -120,7 +121,12 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
             let first_failing_field =
                 check.first_failure(match_kind.is_some(), host_parity != Some(false));
             RunnerCaseEvidence {
-                actual: report_actual_output(&case.expected_output, &run.impl_output, match_kind),
+                actual: report_actual_output(
+                    &case.function,
+                    &case.expected_output,
+                    &run.impl_output,
+                    match_kind,
+                ),
                 host_output: host_parity.map(|_| report_host_output),
                 host_observation: observed.host_observation,
                 host_parity,
@@ -151,6 +157,33 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
 mod tests {
     use super::*;
     use crate::FixtureSet;
+
+    #[test]
+    fn pattern_matches_keep_scalar_outputs_replayable() {
+        let fixture = FixtureSet::from_json(
+            r#"{
+                "version":"v1",
+                "family":"ctype",
+                "captured_at":"2026-02-09T00:00:00Z",
+                "cases":[
+                    {"name":"alpha","function":"isalpha","spec_section":"C","inputs":{"c":65},"expected_output":"^1$","expected_errno":0,"mode":"both"}
+                ]
+            }"#,
+        )
+        .expect("valid ctype fixture");
+
+        for mode in ["strict", "hardened"] {
+            let mut rows = TestRunner::new("pattern", mode).run(&fixture);
+            assert_eq!(rows.len(), 1);
+            let row = &mut rows[0];
+            assert!(row.passed);
+            assert_eq!(row.actual, "1");
+            assert_eq!(row.host_output.as_deref(), Some("1"));
+            assert_eq!(row.observed_host_parity(), Some(true));
+            row.inputs["c"] = 66.into();
+            assert_eq!(row.observed_host_parity(), None);
+        }
+    }
 
     #[test]
     fn strict_runner_executes_matching_cases() {

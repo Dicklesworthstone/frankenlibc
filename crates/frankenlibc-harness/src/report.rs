@@ -40,6 +40,25 @@ impl ConformanceReport {
         out.push_str(&format!("- Passed: {}\n", self.summary.passed));
         out.push_str(&format!("- Failed: {}\n\n", self.summary.failed));
 
+        out.push_str("## Host comparisons\n\n");
+        out.push_str("A library and version identify a replayed reference. Unverified comparisons lack that provider check. Missing comparisons do not affect fixture-only results.\n\n");
+        out.push_str("| Family | Mode | Provider | Agreed | Differed | Missing | Agreement |\n");
+        out.push_str("|--------|------|----------|-------:|---------:|--------:|----------:|\n");
+        for group in aggregate_host_parity_by_family(&self.summary.results) {
+            let rate = group
+                .parity_pct
+                .map_or_else(|| "n/a".to_string(), |p| format!("{p:.2}%"));
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {rate} |\n",
+                group.family,
+                group.mode,
+                group.provider,
+                group.parity_true,
+                group.parity_false,
+                group.parity_missing,
+            ));
+        }
+        out.push_str("\n## Fixture results\n\n");
         out.push_str("| Trace | Family | Symbol | Mode | Case | Spec | Host Parity | Status |\n");
         out.push_str("|-------|--------|--------|------|------|------|-------------|--------|\n");
         for r in &self.summary.results {
@@ -795,6 +814,10 @@ pub struct ErrnoEdgeCaseReport {
 pub struct FamilyHostParitySummary {
     /// Fixture family name.
     pub family: String,
+    /// Strict and hardened outcomes are distinct executions.
+    pub mode: String,
+    /// Replayed library and symbol version, or the reason they are absent.
+    pub provider: String,
     /// Total cases with host_parity data.
     pub total_with_parity: u64,
     /// Cases where our impl matched host glibc.
@@ -807,17 +830,38 @@ pub struct FamilyHostParitySummary {
     pub parity_pct: Option<f64>,
 }
 
-/// Aggregate host-parity statistics by family from verification results.
+/// Separate replayed references from older comparisons and absent oracles.
+/// The fixture loader rejects duplicate traces. Re-read reports can also
+/// contain duplicates, so give an ambiguous trace no comparison credit.
 pub fn aggregate_host_parity_by_family(
     results: &[VerificationResult],
 ) -> Vec<FamilyHostParitySummary> {
-    use std::collections::BTreeMap;
-
-    let mut by_family: BTreeMap<String, (u64, u64, u64, u64)> = BTreeMap::new();
-
+    let mut unique = BTreeMap::new();
     for r in results {
-        let entry = by_family.entry(r.family.clone()).or_insert((0, 0, 0, 0));
-        match r.observed_host_parity() {
+        unique
+            .entry(r.trace_id.as_str())
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(r));
+    }
+
+    let mut groups = BTreeMap::new();
+    for (trace_id, row) in unique {
+        let (family, mode, provider, parity) = match row {
+            Some(r) if !trace_id.trim().is_empty() => {
+                let parity = r.observed_host_parity();
+                let provider = match (parity, &r.host_observation) {
+                    (Some(_), Some(call)) => format!("{} {}", call.library, call.symbol_version),
+                    (Some(_), None) => "Unverified".into(),
+                    (None, _) => "Unavailable".into(),
+                };
+                (r.family.as_str(), r.mode.as_str(), provider, parity)
+            }
+            _ => ("n/a", "n/a", "Ambiguous trace".into(), None),
+        };
+        let entry = groups
+            .entry((family, mode, provider))
+            .or_insert((0, 0, 0, 0));
+        match parity {
             Some(true) => {
                 entry.0 += 1;
                 entry.1 += 1;
@@ -832,13 +876,15 @@ pub fn aggregate_host_parity_by_family(
         }
     }
 
-    by_family
+    groups
         .into_iter()
         .map(
-            |(family, (total, parity_true, parity_false, parity_missing))| {
+            |((family, mode, provider), (total, parity_true, parity_false, parity_missing))| {
                 let parity_pct = (total > 0).then(|| (parity_true as f64 / total as f64) * 100.0);
                 FamilyHostParitySummary {
-                    family,
+                    family: family.to_owned(),
+                    mode: mode.to_owned(),
+                    provider,
                     total_with_parity: total,
                     parity_true,
                     parity_false,
@@ -2150,13 +2196,6 @@ fn load_fixture_catalog_from_dir(fixture_dir: &Path) -> Result<Vec<FixtureCatalo
         });
     }
 
-    if entries.is_empty() {
-        return Err(format!(
-            "no fixture sets could be parsed from '{}'",
-            fixture_dir.display()
-        ));
-    }
-
     Ok(entries)
 }
 
@@ -3256,5 +3295,29 @@ mod tests {
         assert_eq!(pthread_family.total_with_parity, 0);
         assert_eq!(pthread_family.parity_missing, 1);
         assert_eq!(pthread_family.parity_pct, None);
+
+        assert_eq!(string_family.provider, "Unverified");
+        assert_eq!(pthread_family.provider, "Unavailable");
+        let mut hardened = results[0].clone();
+        hardened.mode = "hardened".into();
+        hardened.trace_id = "t5".into();
+        let mut mixed = results.clone();
+        mixed.push(hardened);
+        mixed.push(results[0].clone());
+        let groups = aggregate_host_parity_by_family(&mixed);
+        assert_eq!(groups.len(), 5);
+        assert!(
+            groups
+                .iter()
+                .any(|g| g.mode == "hardened" && g.parity_true == 1)
+        );
+        assert!(
+            groups.iter().any(|g| {
+                g.family == "string" && g.mode == "strict" && g.parity_pct == Some(0.0)
+            })
+        );
+        assert!(groups.iter().any(|g| {
+            g.provider == "Ambiguous trace" && g.parity_missing == 1 && g.parity_pct.is_none()
+        }));
     }
 }

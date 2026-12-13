@@ -42,7 +42,7 @@ impl MatrixMode {
         }
     }
 
-    fn active_modes(self) -> &'static [&'static str] {
+    pub(crate) fn active_modes(self) -> &'static [&'static str] {
         match self {
             Self::Strict => &["strict"],
             Self::Hardened => &["hardened"],
