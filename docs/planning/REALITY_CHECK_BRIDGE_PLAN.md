@@ -34,6 +34,33 @@ mode. Keep VR.36 open. The raw report SHA-256 starts with `c334bf6146c0a41a`.
 The separately checked historical L1 report still refers to a different
 run. The replacement check now exits unsuccessfully on that disagreement.
 
+**What the source checks establish.** At `450996d92` the support check
+validated all 4,744 classifications, with 1,205 linked to a fixture and 303
+warnings. Six additional GCC declarations have no qualified configuration
+in the semantic inventory. They bring the declared total to 4,750 and the
+unknown count to 2,256. No classifications changed.
+
+The replacement guard now checks each requested profile against a fresh
+source graph. The three interpose figures below count different things.
+
+| Scope | Observation |
+|---|---|
+| Direct scan of ABI modules | Zero matches under the direct-call rules |
+| Same-symbol delegation census | 40 exported names and 54 call sites |
+| x86-64 interpose graph, including helpers | 1,717 exports can reach 132 terminal host sites, including 58 raw resolver lookups |
+
+Two of these lookups calibrate the resolver through `dlopen` and `dlsym`
+at `resolv_abi.rs:8097,8100`. The guard flags them for review outside the
+direct-call allowlist. Both standalone replacement graphs have zero
+reachable host sites. A source graph cannot establish which providers a
+running binary actually used.
+
+VR.34 remains open. The inventory kept all 21 direct libc references,
+including 17 in Rust tests. One is allowed and three are still blocked in
+the debug build of `segment_mapping.rs`. The current evidence ledger
+verifies 24 entries. All 149 post-cutoff closure receipts passed. The
+separate historical completion-artifact check still fails.
+
 **Original assessment.**
 The December 11 interposer ran all 17 selected workloads in both modes with
 host-equivalent output. The replacement loader can already run a shell and a
