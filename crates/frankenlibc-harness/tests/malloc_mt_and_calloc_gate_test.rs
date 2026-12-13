@@ -57,9 +57,28 @@ fn malloc_stress_checks_relocated_prefix_before_defining_growth() {
 
 void *__real_calloc(size_t, size_t);
 void *__real_realloc(void *, size_t);
+void __real_free(void *);
 static int treatment;
 static size_t old;
-static unsigned moved, same, single, plus_one, plus_max;
+static unsigned moved, same, single, plus_one, plus_max, checked;
+static unsigned char *pending;
+static size_t pending_size;
+
+/* A tail-only checksum could miss an omitted write inside the extension.
+ * Check every moved byte before the fixture releases the allocation. */
+void __wrap_free(void *p) {
+    if (p && p == pending) {
+        for (size_t j = 0; j < pending_size; j++) {
+            if (pending[j] != (unsigned char)(3 * checked + j)) {
+                fprintf(stderr, "moved bytes differ i=%u j=%zu\n", 3 * checked, j);
+                exit(73);
+            }
+        }
+        checked++;
+        pending = NULL;
+    }
+    __real_free(p);
+}
 
 void *__wrap_calloc(size_t n, size_t size) {
     void *p = __real_calloc(n, size);
@@ -87,14 +106,36 @@ void *__wrap_realloc(void *p, size_t n) {
     plus_one += n - old == 1;
     plus_max += n - old == 255;
     if (treatment == 3 && old > 2) q[old / 2] ^= 1;
+    if (treatment == 1 || treatment == 2 || treatment == 6) {
+        pending = q;
+        pending_size = n;
+    }
     return q;
 }
 
 int main(int argc, char **argv) {
     if (argc == 1) return stress_main();
     treatment = atoi(argv[1]);
+    if (treatment == 6) {
+        /* Deliberately omit the extension assignment on a 1 -> 2 move.
+         * The wrapper has already filled the second byte with 0xaa. */
+        void *p = calloc(1, 1);
+        if (!p) return 2;
+        void *q = realloc(p, 2);
+        if (!q) return 2;
+        free(q);
+        return 0;
+    }
+    if (treatment == 7) {
+        uint64_t fragmentation = 0;
+        treatment = 0;
+        if (test_fragmentation_wave(&fragmentation)) return 1;
+        printf("%llu\n", (unsigned long long)fragmentation);
+        return 0;
+    }
     uint64_t signature = 0;
     if (test_conformance_signature(&signature)) return 1;
+    if (pending || checked != 1000) return 3;
     printf("%llu %u %u %u %u %u\n", (unsigned long long)signature,
            moved, same, single, plus_one, plus_max);
     return 0;
@@ -103,10 +144,19 @@ int main(int argc, char **argv) {
     )
     .unwrap();
     let build = Command::new("cc")
-        .args(["-O2", "-Wall", "-Wextra", "-Werror", "-pthread", "-I"])
+        .args([
+            "-O2",
+            "-fno-builtin",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pthread",
+            "-I",
+        ])
         .arg(root.join("tests/integration"))
-        .args(["-Wl,--wrap=calloc", "-Wl,--wrap=realloc"])
+        .args(["-Wl,--wrap=calloc", "-Wl,--wrap=realloc", "-Wl,--wrap=free"])
         .arg(driver)
+        .arg("-ldl")
         .arg("-o")
         .arg(&exe)
         .output()
@@ -140,18 +190,63 @@ int main(int argc, char **argv) {
             "",
             "FAIL: conformance calloc not zeroed i=0 j=0\n",
         ),
+        (Some("6"), 73, "", "moved bytes differ i=0 j=1\n"),
+        (Some("7"), 0, "8620323416484677949\n", ""),
     ] {
         let out = Command::new("timeout")
             .arg("30")
             .arg(&exe)
             .args(arg)
             .env_remove("LD_PRELOAD")
+            .env_remove("FRANKENLIBC_ALLOCATOR_PROVIDER")
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(code), "{arg:?}: {out:?}");
         assert_eq!(out.stdout, stdout.as_bytes(), "{arg:?}: {out:?}");
         assert_eq!(out.stderr, stderr.as_bytes(), "{arg:?}: {out:?}");
     }
+}
+
+#[test]
+fn malloc_stress_rejects_host_fallback_in_both_candidate_modes() {
+    let root = workspace_root();
+    let scratch = std::env::temp_dir().join(format!(
+        "fl_stress_provider_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&scratch).unwrap();
+    let empty = scratch.join("empty.so");
+    let build = Command::new("cc")
+        .args(["-shared", "-fPIC", "-x", "c", "/dev/null", "-o"])
+        .arg(&empty)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let output = Command::new("bash")
+        .arg(root.join("scripts/check_allocator_e2e.sh"))
+        .env("FRANKENLIBC_LIB", &empty)
+        .env_remove("LD_PRELOAD")
+        .env_remove("LD_AUDIT")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let log = String::from_utf8(output.stdout).unwrap();
+    let failures: Vec<_> = log.lines().filter(|s| s.starts_with("[FAIL] ")).collect();
+    for mode in ["strict", "hardened"] {
+        for (fixture, count) in [("fixture_malloc", 1), ("fixture_malloc_stress", 9)] {
+            let prefix = format!("/{fixture}/{mode}/");
+            let failed = failures
+                .iter()
+                .filter(|s| s.contains(&prefix) && s.contains("provider or mode mismatch"));
+            assert_eq!(failed.count(), count, "{log}");
+        }
+    }
+    assert!(!log.contains("/host/"), "{log}");
+    assert!(!log.contains("allocator_e2e: PASS"), "{log}");
 }
 
 #[test]
