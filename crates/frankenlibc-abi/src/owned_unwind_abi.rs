@@ -1449,8 +1449,11 @@ pub unsafe extern "C-unwind" fn _Unwind_Resume(_exception: *mut UnwindException)
     std::process::abort()
 }
 
+// A forced stop may itself unwind (e.g. native pthread_exit). The assembly
+// capture stubs have CFI, so keep the public C-unwind contract through the
+// Rust bridges too. A nounwind bridge installs a terminate pad here.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __frankenlibc_owned_resume_from_cursor(
+unsafe extern "C-unwind" fn __frankenlibc_owned_resume_from_cursor(
     exception: *mut UnwindException,
     capture: &CapturedUnwindCursor,
 ) -> ! {
@@ -1478,7 +1481,7 @@ pub unsafe extern "C-unwind" fn _Unwind_Resume_or_Rethrow(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __frankenlibc_owned_rethrow_from_cursor(
+unsafe extern "C-unwind" fn __frankenlibc_owned_rethrow_from_cursor(
     exception: *mut UnwindException,
     capture: &CapturedUnwindCursor,
 ) -> UnwindReasonCode {
@@ -1501,7 +1504,7 @@ pub unsafe extern "C-unwind" fn _Unwind_ForcedUnwind(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __frankenlibc_owned_forced_from_cursor(
+unsafe extern "C-unwind" fn __frankenlibc_owned_forced_from_cursor(
     exception: *mut UnwindException,
     stop: Option<UnwindStopFn>,
     argument: *mut c_void,

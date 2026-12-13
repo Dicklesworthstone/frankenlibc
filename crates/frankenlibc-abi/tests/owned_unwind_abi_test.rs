@@ -1348,16 +1348,29 @@ fn rsp_cfa_landing_pad_install_allows_arbitrary_rbp() {
 
 #[test]
 fn forced_unwind_executes_rust_drop_frames_until_stop_boundary() {
+    check_forced_stop(false);
+}
+
+#[test]
+fn pthread_exit_from_first_forced_stop_unwinds_both_drop_frames() {
+    check_forced_stop(true);
+}
+
+fn check_forced_stop(exit_on_first_stop: bool) {
+    use frankenlibc_abi::pthread_abi;
+    use std::cell::{Cell, RefCell};
+
     struct ForcedStopState {
         boundary_sp: usize,
-        stop_calls: usize,
-        events: Vec<u32>,
+        stop_calls: Cell<usize>,
+        exit_on_first_stop: bool,
+        events: RefCell<Vec<u32>>,
     }
 
-    struct DropRecorder(*mut Vec<u32>, u32);
-    impl Drop for DropRecorder {
+    struct DropRecorder<'a>(&'a RefCell<Vec<u32>>, u32);
+    impl Drop for DropRecorder<'_> {
         fn drop(&mut self) {
-            unsafe { (*self.0).push(self.1) };
+            self.0.borrow_mut().push(self.1);
         }
     }
 
@@ -1374,34 +1387,35 @@ fn forced_unwind_executes_rust_drop_frames_until_stop_boundary() {
         assert_eq!(version, 1);
         assert_ne!(actions & 8, 0, "_UA_FORCE_UNWIND must be set");
         assert_ne!(actions & 2, 0, "_UA_CLEANUP_PHASE must be set");
-        let state = unsafe { &mut *(arg.cast::<ForcedStopState>()) };
-        state.stop_calls += 1;
+        // SAFETY: arg points into the live WorkerBox until this worker joins.
+        let state = unsafe { &*arg.cast::<ForcedStopState>() };
+        state.stop_calls.set(state.stop_calls.get() + 1);
+        // SAFETY: this callback receives the owned walker's live context.
         let cfa = unsafe { _Unwind_GetCFA(ctx) };
-        if (actions & 16) != 0 || cfa > state.boundary_sp {
-            // Reached our caller boundary; exit the worker thread cleanly.
-            state.events.push(999);
-            unsafe { libc::pthread_exit(std::ptr::null_mut()) };
+        if state.exit_on_first_stop || (actions & 16) != 0 || cfa > state.boundary_sp {
+            state.events.borrow_mut().push(999);
+            // SAFETY: this is a native worker. Exit starts another forced
+            // unwind, so its context and the personality's accessors must
+            // both belong to the owned unwinder. Return a token to the joiner.
+            unsafe { pthread_abi::pthread_exit(arg) };
         }
         URC_NO_REASON
     }
 
     #[inline(never)]
-    unsafe extern "C-unwind" fn inner_frame(
-        exc: *mut UnwindException,
-        state: *mut ForcedStopState,
-    ) {
-        let _g2 = DropRecorder(unsafe { &raw mut (*state).events }, 20);
+    unsafe extern "C-unwind" fn inner_frame(exc: *mut UnwindException, state: &ForcedStopState) {
+        let _g2 = DropRecorder(&state.events, 20);
         std::hint::black_box(&_g2);
-        let _ = unsafe { _Unwind_ForcedUnwind(exc, Some(stop_at_boundary), state.cast()) };
+        let arg = std::ptr::from_ref(state).cast_mut().cast();
+        // SAFETY: the callback borrows only the supplied worker state.
+        let _ = unsafe { _Unwind_ForcedUnwind(exc, Some(stop_at_boundary), arg) };
     }
 
     #[inline(never)]
-    unsafe extern "C-unwind" fn outer_frame(
-        exc: *mut UnwindException,
-        state: *mut ForcedStopState,
-    ) {
-        let _g1 = DropRecorder(unsafe { &raw mut (*state).events }, 10);
+    unsafe extern "C-unwind" fn outer_frame(exc: *mut UnwindException, state: &ForcedStopState) {
+        let _g1 = DropRecorder(&state.events, 10);
         std::hint::black_box(&_g1);
+        // SAFETY: pass the same live exception and state through both frames.
         unsafe { inner_frame(exc, state) };
     }
 
@@ -1411,12 +1425,17 @@ fn forced_unwind_executes_rust_drop_frames_until_stop_boundary() {
     }
 
     #[inline(never)]
-    extern "C" fn thread_entry(arg: *mut c_void) -> *mut c_void {
+    unsafe extern "C-unwind" fn thread_entry(arg: *mut c_void) -> *mut c_void {
+        if frankenlibc_core::pthread::thread::current_thread_handle().is_none() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the creator gives this worker exclusive access until join.
         let wb = unsafe { &mut *(arg.cast::<WorkerBox>()) };
         let anchor = 0usize;
         std::hint::black_box(&anchor);
         wb.state.boundary_sp = (&raw const anchor) as usize;
-        unsafe { outer_frame(&raw mut wb.exc, &raw mut wb.state) };
+        // SAFETY: the worker's exception and callback state outlive the walk.
+        unsafe { outer_frame(&raw mut wb.exc, &wb.state) };
         std::ptr::null_mut()
     }
 
@@ -1429,25 +1448,66 @@ fn forced_unwind_executes_rust_drop_frames_until_stop_boundary() {
         },
         state: ForcedStopState {
             boundary_sp: 0,
-            stop_calls: 0,
-            events: Vec::new(),
+            stop_calls: Cell::new(0),
+            exit_on_first_stop,
+            events: RefCell::new(Vec::with_capacity(3)),
         },
     });
+    struct RestoreBackend(bool);
+    impl Drop for RestoreBackend {
+        fn drop(&mut self) {
+            pthread_abi::pthread_threading_restore_for_tests(self.0);
+        }
+    }
+
+    // glibc's pthread_exit would start libgcc_s with an incompatible opaque
+    // context in this executable, which exports the owned _Unwind_* accessors.
+    let _restore = RestoreBackend(pthread_abi::pthread_threading_swap_force_native_for_tests());
+    type Entry = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type UnwindEntry = unsafe extern "C-unwind" fn(*mut c_void) -> *mut c_void;
+    // SAFETY: pthread_create transports the C function pointer. The native
+    // thread trampoline restores C-unwind before invoking the start routine.
+    let entry = unsafe { std::mem::transmute::<UnwindEntry, Entry>(thread_entry) };
+    let token = (&raw mut wb.state).cast::<c_void>();
     let mut tid: libc::pthread_t = 0;
+    // Both tests can be the first native creator. While one initializes the
+    // hardened policy kernel, prepare_native_thread_runtime returns EAGAIN
+    // to the other. Serialize creation only, leaving both walks independent.
+    static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let creating = CREATE.lock().expect("native creator panicked");
+    // SAFETY: tid is writable and the worker box stays put until joined.
     let rc = unsafe {
-        libc::pthread_create(
+        pthread_abi::pthread_create(
             &mut tid,
             std::ptr::null(),
-            thread_entry,
+            Some(entry),
             (&raw mut *wb).cast::<c_void>(),
         )
     };
+    drop(creating);
     assert_eq!(rc, 0);
-    assert_eq!(unsafe { libc::pthread_join(tid, std::ptr::null_mut()) }, 0);
-    assert!(wb.state.stop_calls >= 2);
+    let mut result = std::ptr::null_mut();
+    // SAFETY: this is the unique joiner for a successfully created worker.
+    let joined = unsafe { pthread_abi::pthread_join(tid, &mut result) };
+    if joined != 0 {
+        // A failed join leaves the worker's lifetime unknown.
+        std::mem::forget(wb);
+        panic!("native pthread_join failed with {joined}");
+    }
     assert_eq!(
-        wb.state.events,
-        vec![20, 10, 999],
-        "forced unwind must drop inner then outer RAII guards in LIFO order before boundary stop"
+        result, token,
+        "native stop callback must exit via pthread_exit"
     );
+    let events = wb.state.events.into_inner();
+    if exit_on_first_stop {
+        assert_eq!(wb.state.stop_calls.get(), 1);
+        assert_eq!(events, [999, 20, 10]);
+    } else {
+        assert!(wb.state.stop_calls.get() >= 2);
+        assert_eq!(
+            events,
+            [20, 10, 999],
+            "forced unwind must drop inner then outer RAII guards in LIFO order before boundary stop"
+        );
+    }
 }
