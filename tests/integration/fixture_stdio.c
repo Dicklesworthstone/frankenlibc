@@ -536,6 +536,10 @@ static int test_fread_fwrite_zero_size_contract(void) {
     return 0;
 }
 
+/* glibc's headers redirect fscanf to an ISO entry point. Exercise the
+ * original ABI on the same bytes as well as that header-selected call. */
+extern int abi_fscanf(FILE *, const char *, ...) __asm__("fscanf");
+
 static int test_fprintf_fscanf_fseek_roundtrip(void) {
     char path[64];
     if (make_temp_path(path) != 0) {
@@ -580,6 +584,17 @@ static int test_fprintf_fscanf_fseek_roundtrip(void) {
             name,
             count
         );
+        fclose(fp);
+        unlink(path);
+        return 1;
+    }
+
+    name[0] = '\0';
+    count = 0;
+    if (fseek(fp, 0, SEEK_SET) != 0 ||
+        abi_fscanf(fp, "name=%15s count=%d", name, &count) != 2 ||
+        strcmp(name, "beta") != 0 || count != 42) {
+        fprintf(stderr, "FAIL: baseline fscanf formatted roundtrip\n");
         fclose(fp);
         unlink(path);
         return 1;
@@ -3561,6 +3576,12 @@ int main(int argc, char **argv) {
         if (argc == 3 && check_stdio_providers(argv[2], symbols,
                                               sizeof(symbols) / sizeof(symbols[0]))) return 2;
         return test_fd_write_errors();
+    }
+    const char *expected = getenv("FRANKENLIBC_TEST_LIBRARY");
+    if (expected) {
+        const char *symbols[] = {"fscanf", "tmpfile", "fgetwc", "fputwc"};
+        if (check_stdio_providers(expected, symbols, sizeof(symbols) / sizeof(symbols[0])) ||
+            (void *)abi_fscanf != dlsym(RTLD_DEFAULT, "fscanf")) return 2;
     }
     int fails = test_filebuf_finish();
     fails += test_fopen_fileno_setvbuf_setbuf();

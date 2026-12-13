@@ -201,9 +201,15 @@ static int healing_probe(const char *id, const char *library) {
 static int test_malloc_free(void) {
     char *p = malloc(128);
     if (!p) { fprintf(stderr, "FAIL: malloc(128) returned NULL\n"); return 1; }
-    memset(p, 'X', 128);
-    if (p[0] != 'X' || p[127] != 'X') {
-        fprintf(stderr, "FAIL: memset after malloc\n"); free(p); return 1;
+    /* Keep a real call even when the compiler can prove the fill and free cancel. */
+    void *(*volatile fill)(void *, int, size_t) = memset;
+    if (fill(p, 'X', 128) != p) {
+        fprintf(stderr, "FAIL: memset return after malloc\n"); free(p); return 1;
+    }
+    for (size_t i = 0; i < 128; ++i) {
+        if (p[i] != 'X') {
+            fprintf(stderr, "FAIL: memset after malloc at %zu\n", i); free(p); return 1;
+        }
     }
     free(p);
     return 0;

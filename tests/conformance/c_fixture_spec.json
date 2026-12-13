@@ -5,6 +5,7 @@
   "fixtures": [
     {
       "id": "fixture_malloc",
+      "require_direct_imports": true,
       "source": "tests/integration/fixture_malloc.c",
       "description": "Heap allocation: malloc, free, calloc, realloc.",
       "covered_symbols": ["malloc", "free", "calloc", "realloc", "memset"],
@@ -108,6 +109,7 @@
     },
     {
       "id": "fixture_stdio",
+      "require_direct_imports": true,
       "source": "tests/integration/fixture_stdio.c",
       "description": "Stdio stream lifecycle, EOF across update-stream writes, GNU by-value fopencookie ABI, partial-read EINTR reporting, and cookie scanf unread-suffix preservation.",
       "covered_symbols": [

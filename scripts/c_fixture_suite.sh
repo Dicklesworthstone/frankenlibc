@@ -540,7 +540,7 @@ run_fixture() {
   if [[ "${name}" == fixture_malloc || "${name}" == fixture_malloc_stress ]]; then
     fixture_env=("FRANKENLIBC_ALLOCATOR_PROVIDER=${LIB_PATH}"
                  "FRANKENLIBC_ALLOCATOR_RECORD=${case_dir}/provider.tsv")
-  elif [[ "${name}" == fixture_stdio_printf || "${name}" == fixture_math ]]; then
+  elif [[ "${name}" == fixture_stdio || "${name}" == fixture_stdio_printf || "${name}" == fixture_math ]]; then
     fixture_env=("FRANKENLIBC_TEST_LIBRARY=${LIB_PATH}")
   fi
   if [[ "${name}" == "fixture_hardened_first_heal" ]]; then
