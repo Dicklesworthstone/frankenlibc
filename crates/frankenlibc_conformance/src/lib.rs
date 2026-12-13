@@ -493,51 +493,93 @@ pub struct ObservedExecution {
     pub host_observation: Option<Box<HostObservation>>,
 }
 
-/// A versioned GNU stdbit call. Keep the unsigned input and result intact
-/// across the subprocess boundary, including the high bit of unsigned long.
+/// A versioned scalar libc call. The wire values must carry both signed
+/// EOF (-1) and the entire unsigned long long domain without rounding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostObservation {
     pub library: String,
     pub symbol_version: String,
     pub symbol: String,
     pub mode: String,
-    pub input: u64,
-    pub result: u64,
+    pub input: i128,
+    pub result: i128,
 }
 
 impl HostObservation {
-    /// Repeat a defined reference call and compare its full identity. The
-    /// library path is evidence only and is never passed to the loader.
     #[must_use]
-    pub fn matches_stdbit(recorded: Option<&Self>, function: &str, input: u64, mode: &str) -> bool {
-        matches!(host_stdbit(function, input, mode), Ok(call) if call.as_deref() == recorded)
+    pub fn required_for(function: &str) -> bool {
+        function.starts_with("stdc_") || ctype_entry(function).is_some()
+    }
+
+    /// Repeat the pure host call from the independently recorded fixture input.
+    /// Neither a library path nor a symbol version from a report is loaded.
+    pub fn replay(
+        function: &str,
+        mode: &str,
+        inputs: &serde_json::Value,
+        recorded: Option<&Self>,
+        candidate: Option<ErrorObservation>,
+        impl_output: &str,
+        host_output: &str,
+    ) -> Result<Option<bool>, String> {
+        ensure_supported_mode(mode)?;
+        let invalid = || format!("invalid scalar observation for {function}");
+        let raw = candidate
+            .filter(|obs| {
+                obs.provider == ErrorProvider::FrankenlibcAbi
+                    && obs.channel == ErrorChannel::Preserved
+                    && obs.thread_id.is_some_and(|tid| tid > 0)
+            })
+            .and_then(|obs| obs.return_value)
+            .ok_or_else(invalid)?;
+        let (reference, actual) = if function.starts_with("stdc_") {
+            let value = parse_u64(inputs, "value")?;
+            (host_stdbit(function, value, mode)?, i128::from(raw as u64))
+        } else {
+            let c = parse_i32(inputs, "c")?;
+            (Some(host_ctype(function, c, mode)?), i128::from(raw))
+        };
+        if reference.as_deref() != recorded || scalar_output(function, actual) != impl_output {
+            return Err(invalid());
+        }
+        match reference {
+            Some(call) if scalar_output(function, call.result) == host_output => {
+                Ok(Some(call.result == actual))
+            }
+            None if host_output == "UNSUPPORTED_HOST_ORACLE" => Ok(None),
+            _ => Err(invalid()),
+        }
     }
 }
 
 impl ObservedExecution {
-    /// For stdbit the receiving process can repeat the pure reference call.
-    /// Do not trust a child's copied result, mode or comparison bit.
+    /// Validate the child's result before accepting its comparison bit.
     pub fn validate_host_observation(
         &self,
         function: &str,
         inputs: &serde_json::Value,
         mode: &str,
     ) -> Result<(), String> {
-        if !function.starts_with("stdc_") {
+        if !HostObservation::required_for(function) {
             return if self.host_observation.is_none() {
                 Ok(())
             } else {
                 Err(format!("unexpected host observation for {function}"))
             };
         }
-        let value = parse_u64(inputs, "value")?;
-        let host = self.host_observation.as_deref();
-        let output = host.map(|call| call.result.to_string());
-        if !HostObservation::matches_stdbit(host, function, value, mode)
-            || self.run.host_output != output.as_deref().unwrap_or("UNSUPPORTED_HOST_ORACLE")
-            || self.run.host_parity != (output.as_ref() == Some(&self.run.impl_output))
+        let parity = HostObservation::replay(
+            function,
+            mode,
+            inputs,
+            self.host_observation.as_deref(),
+            self.observation,
+            &self.run.impl_output,
+            &self.run.host_output,
+        )?;
+        if self.run.observed_host_parity() != parity
+            || self.run.host_parity != parity.unwrap_or(false)
         {
-            return Err(format!("invalid stdbit host observation for {function}"));
+            return Err(format!("invalid host comparison for {function}"));
         }
         Ok(())
     }
@@ -603,12 +645,12 @@ fn reset_abi_errno() {
     unsafe { frankenlibc_abi::errno_abi::set_abi_errno(0) };
 }
 
-/// GNU strerror, stdbit and these finite entry points preserve the caller's
+/// GNU strerror, ctype, stdbit and these finite entry points preserve the caller's
 /// slot in our profile, even for an unknown message or a domain NaN.
 /// The long-double fixtures exercise only the local f64 mapping.
 #[must_use]
 pub fn preserves_errno(function: &str) -> bool {
-    function.starts_with("stdc_")
+    HostObservation::required_for(function)
         || matches!(
             function,
             "errno_preservation"
@@ -1335,17 +1377,9 @@ fn execute_with_reference(
         | "printf_size"
         | "printf_size_info" => execute_gnu_printf_extension_case(function, inputs, mode),
         // ctype
-        "isalpha" => execute_ctype_classify_case("isalpha", inputs, mode),
-        "isdigit" => execute_ctype_classify_case("isdigit", inputs, mode),
-        "isalnum" => execute_ctype_classify_case("isalnum", inputs, mode),
-        "isupper" => execute_ctype_classify_case("isupper", inputs, mode),
-        "islower" => execute_ctype_classify_case("islower", inputs, mode),
-        "isspace" => execute_ctype_classify_case("isspace", inputs, mode),
-        "isprint" => execute_ctype_classify_case("isprint", inputs, mode),
-        "ispunct" => execute_ctype_classify_case("ispunct", inputs, mode),
-        "isxdigit" => execute_ctype_classify_case("isxdigit", inputs, mode),
-        "tolower" => execute_ctype_convert_case("tolower", inputs, mode),
-        "toupper" => execute_ctype_convert_case("toupper", inputs, mode),
+        name if ctype_entry(name).is_some() => {
+            execute_ctype_case(name, inputs, mode, host_observation)
+        }
         // math
         "sin" => execute_math1_case("sin", inputs, mode),
         "cos" => execute_math1_case("cos", inputs, mode),
@@ -3354,8 +3388,28 @@ fn host_stdbit(
     }
     // C23 (N3220 §7.18.16) specifies zero when the next power of two
     // cannot be represented. Keep those inputs in the host comparison.
-    let symbol = CString::new(function).map_err(|e| e.to_string())?;
     let version = c"GLIBC_2.39";
+    let Some((address, library)) = versioned_libc_symbol(function, version)? else {
+        return Ok(None);
+    };
+    // SAFETY: the operation and suffix come from the same GLIBC_2.39
+    // symbol whose address was checked against the loaded libc above.
+    let result = unsafe { invoke_stdbit(operation, suffix, address, input)? };
+    Ok(Some(Box::new(HostObservation {
+        library,
+        symbol_version: version.to_string_lossy().into_owned(),
+        symbol: function.to_string(),
+        mode: mode.to_string(),
+        input: i128::from(input),
+        result: i128::from(result),
+    })))
+}
+
+fn versioned_libc_symbol(
+    function: &str,
+    version: &CStr,
+) -> Result<Option<(*mut c_void, String)>, String> {
+    let symbol = CString::new(function).map_err(|e| e.to_string())?;
     // SAFETY: both strings are terminated. The default process scope keeps
     // the provider loaded for the entire call. Reject interposed providers
     // before converting the address to a callable pointer.
@@ -3377,7 +3431,7 @@ fn host_stdbit(
         if libc::dladdr(address, &mut info) == 0
             || libc::dladdr(libc::gnu_get_libc_version as *const c_void, &mut anchor) == 0
         {
-            return Err(format!("cannot identify stdbit provider for {function}"));
+            return Err(format!("cannot identify libc provider for {function}"));
         }
         if info.dli_fbase.is_null()
             || info.dli_fbase != anchor.dli_fbase
@@ -3385,15 +3439,26 @@ fn host_stdbit(
             || info.dli_sname.is_null()
             || CStr::from_ptr(info.dli_sname) != symbol.as_c_str()
         {
-            return Err(format!("unexpected stdbit provider for {function}"));
+            return Err(format!("unexpected libc provider for {function}"));
         }
         CStr::from_ptr(info.dli_fname)
             .to_string_lossy()
             .into_owned()
     };
     if !std::path::Path::new(&library).ends_with("libc.so.6") {
-        return Err(format!("unexpected stdbit library: {library}"));
+        return Err(format!("unexpected libc library: {library}"));
     }
+    Ok(Some((address, library)))
+}
+
+/// # Safety
+/// `address` must resolve to glibc's stdc_<operation>_<suffix> symbol.
+unsafe fn invoke_stdbit(
+    operation: &str,
+    suffix: &str,
+    address: *mut c_void,
+    input: u64,
+) -> Result<u64, String> {
     macro_rules! invoke {
         ($arg:ty, $ret:ty) => {{
             // SAFETY: the two matches below enumerate the exact GNU stdbit.h
@@ -3421,7 +3486,7 @@ fn host_stdbit(
                 | "bit_width" => {
                     invoke!($arg, c_uint)
                 }
-                _ => return Err(format!("invalid stdbit operation: {function}")),
+                _ => return Err(format!("invalid stdbit operation: {operation}")),
             }
         };
     }
@@ -3433,14 +3498,7 @@ fn host_stdbit(
         "ull" => dispatch!(libc::c_ulonglong),
         _ => unreachable!(),
     };
-    Ok(Some(Box::new(HostObservation {
-        library,
-        symbol_version: version.to_string_lossy().into_owned(),
-        symbol: function.to_string(),
-        mode: mode.to_string(),
-        input,
-        result,
-    })))
+    Ok(result)
 }
 
 fn execute_stdbit_case(
@@ -3559,7 +3617,7 @@ fn execute_stdbit_case(
     Ok(DifferentialExecution {
         host_output: host.map_or_else(|| "UNSUPPORTED_HOST_ORACLE".into(), |v| v.to_string()),
         impl_output: impl_output.to_string(),
-        host_parity: host == Some(impl_output),
+        host_parity: host == Some(i128::from(impl_output)),
         note: host
             .is_none()
             .then(|| format!("no defined GLIBC_2.39 reference for {function}")),
@@ -15333,102 +15391,93 @@ fn execute_iconv_case(
 // ctype executors
 // ---------------------------------------------------------------------------
 
-fn run_host_ctype_classify(func: &str, c: c_int) -> c_int {
-    // SAFETY: c is in valid range for ctype (0..=255 or EOF).
-    unsafe {
-        match func {
-            "isalpha" => libc::isalpha(c),
-            "isdigit" => libc::isdigit(c),
-            "isalnum" => libc::isalnum(c),
-            "isupper" => libc::isupper(c),
-            "islower" => libc::islower(c),
-            "isspace" => libc::isspace(c),
-            "isprint" => libc::isprint(c),
-            "ispunct" => libc::ispunct(c),
-            "isxdigit" => libc::isxdigit(c),
-            _ => 0,
-        }
-    }
-}
+type CtypeEntry = unsafe extern "C" fn(c_int) -> c_int;
 
-fn run_impl_ctype_classify(func: &str, c: u8) -> bool {
-    match func {
-        "isalpha" => frankenlibc_core::ctype::is_alpha(c),
-        "isdigit" => frankenlibc_core::ctype::is_digit(c),
-        "isalnum" => frankenlibc_core::ctype::is_alnum(c),
-        "isupper" => frankenlibc_core::ctype::is_upper(c),
-        "islower" => frankenlibc_core::ctype::is_lower(c),
-        "isspace" => frankenlibc_core::ctype::is_space(c),
-        "isprint" => frankenlibc_core::ctype::is_print(c),
-        "ispunct" => frankenlibc_core::ctype::is_punct(c),
-        "isxdigit" => frankenlibc_core::ctype::is_xdigit(c),
-        _ => false,
-    }
-}
-
-fn execute_ctype_classify_case(
-    func: &str,
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    ensure_supported_mode(mode)?;
-    let c = parse_i32(inputs, "c")?;
-
-    let impl_result = run_impl_ctype_classify(func, c as u8);
-    let impl_output = if impl_result {
-        String::from("1")
-    } else {
-        String::from("0")
-    };
-
-    let host_result = run_host_ctype_classify(func, c as c_int);
-    let host_output = if host_result != 0 {
-        String::from("1")
-    } else {
-        String::from("0")
-    };
-    let host_parity = host_output == impl_output;
-
-    Ok(DifferentialExecution {
-        host_output,
-        impl_output,
-        host_parity,
-        note: None,
+fn ctype_entry(function: &str) -> Option<CtypeEntry> {
+    use frankenlibc_abi::ctype_abi as abi;
+    Some(match function {
+        "isalpha" => abi::isalpha,
+        "isdigit" => abi::isdigit,
+        "isalnum" => abi::isalnum,
+        "isupper" => abi::isupper,
+        "islower" => abi::islower,
+        "isspace" => abi::isspace,
+        "isprint" => abi::isprint,
+        "ispunct" => abi::ispunct,
+        "isxdigit" => abi::isxdigit,
+        "isblank" => abi::isblank,
+        "iscntrl" => abi::iscntrl,
+        "isgraph" => abi::isgraph,
+        "tolower" => abi::tolower,
+        "toupper" => abi::toupper,
+        _ => return None,
     })
 }
 
-fn execute_ctype_convert_case(
-    func: &str,
+fn scalar_output(function: &str, value: i128) -> String {
+    // The existing classifier fixtures ask for truth values. Compare
+    // glibc's exact mask independently, before displaying the result.
+    if function.starts_with("is") && ctype_entry(function).is_some() {
+        u8::from(value != 0).to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+fn host_ctype(function: &str, c: c_int, mode: &str) -> Result<Box<HostObservation>, String> {
+    if ctype_entry(function).is_none() || !(c == libc::EOF || u8::try_from(c).is_ok()) {
+        return Err(format!("invalid byte or EOF for {function}: {c}"));
+    }
+    let version = if cfg!(target_arch = "aarch64") {
+        c"GLIBC_2.17"
+    } else {
+        c"GLIBC_2.2.5"
+    };
+    let (address, library) = versioned_libc_symbol(function, version)?
+        .ok_or_else(|| format!("missing versioned ctype provider for {function}"))?;
+    // SAFETY: ctype_entry restricts the symbol to the int(int) functions,
+    // the provider is verified above, and c is EOF or an unsigned char.
+    let raw = unsafe { std::mem::transmute::<*mut c_void, CtypeEntry>(address)(c) };
+    Ok(Box::new(HostObservation {
+        library,
+        symbol_version: version.to_string_lossy().into_owned(),
+        symbol: function.to_string(),
+        mode: mode.to_string(),
+        input: i128::from(c),
+        result: i128::from(raw),
+    }))
+}
+
+fn execute_ctype_case(
+    function: &str,
     inputs: &serde_json::Value,
     mode: &str,
+    host_observation: &mut Option<Box<HostObservation>>,
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     let c = parse_i32(inputs, "c")?;
-
-    let impl_result = match func {
-        "tolower" => frankenlibc_core::ctype::to_lower(c as u8) as i32,
-        "toupper" => frankenlibc_core::ctype::to_upper(c as u8) as i32,
-        _ => return Err(format!("unsupported ctype convert: {func}")),
-    };
-    let impl_output = impl_result.to_string();
-
-    // SAFETY: c is in valid range for ctype.
-    let host_result = unsafe {
-        match func {
-            "tolower" => libc::tolower(c as c_int),
-            "toupper" => libc::toupper(c as c_int),
-            _ => c as c_int,
-        }
-    };
-    let host_output = host_result.to_string();
-    let host_parity = host_output == impl_output;
-
-    Ok(DifferentialExecution {
-        host_output,
-        impl_output,
+    let implementation =
+        ctype_entry(function).ok_or_else(|| format!("unknown ctype: {function}"))?;
+    let host = host_ctype(function, c, mode)?;
+    let before = begin_preservation(inputs)?;
+    // SAFETY: host_ctype already checked that c is a byte or EOF.
+    let raw = unsafe { implementation(c) };
+    observe_preservation(i64::from(raw), before);
+    let result = i128::from(raw);
+    let host_parity = host.result == result;
+    let run = DifferentialExecution {
+        host_output: scalar_output(function, host.result),
+        impl_output: scalar_output(function, result),
         host_parity,
-        note: None,
-    })
+        note: (!host_parity).then(|| {
+            format!(
+                "raw {function}({c}) mismatch: glibc={}, implementation={raw}",
+                host.result
+            )
+        }),
+    };
+    *host_observation = Some(host);
+    Ok(run)
 }
 
 // ---------------------------------------------------------------------------

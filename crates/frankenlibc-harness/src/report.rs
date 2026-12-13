@@ -1844,32 +1844,23 @@ fn host_observation_consistent(
     row: &ConformanceCaseRow,
     check: crate::verify::ErrnoCheck,
 ) -> bool {
-    if !case.function.starts_with("stdc_") {
+    use frankenlibc_fixture_exec::HostObservation;
+    if !HostObservation::required_for(&case.function) {
         return row.host_observation.is_none();
     }
-    let Some(value) = case.inputs["value"].as_u64() else {
+    let Some(host_output) = row.host_output.as_deref() else {
         return false;
     };
-    let Some(raw) = check.observation.and_then(|obs| obs.return_value) else {
-        return false;
-    };
-    if (raw as u64).to_string() != row.actual_output
-        || !frankenlibc_fixture_exec::HostObservation::matches_stdbit(
-            row.host_observation.as_deref(),
-            &case.function,
-            value,
-            &row.mode,
-        )
-    {
-        return false;
-    }
-    match (&row.host_observation, row.host_parity) {
-        (Some(call), Some(true)) => {
-            call.result == raw as u64 && row.host_output.as_ref() == Some(&row.actual_output)
-        }
-        (None, None) => row.host_output.as_deref() == Some("UNSUPPORTED_HOST_ORACLE"),
-        _ => false,
-    }
+    HostObservation::replay(
+        &case.function,
+        &row.mode,
+        &case.inputs,
+        row.host_observation.as_deref(),
+        check.observation,
+        &row.actual_output,
+        host_output,
+    )
+    .is_ok_and(|verified| verified == row.host_parity)
 }
 
 fn classify_errno_edge_failure_kind(
@@ -3167,6 +3158,7 @@ mod tests {
 
         let results = vec![
             VerificationResult {
+                inputs: serde_json::Value::Null,
                 trace_id: "t1".into(),
                 host_observation: None,
                 campaign: "fixture-verify".into(),
@@ -3185,6 +3177,7 @@ mod tests {
                 diff: None,
             },
             VerificationResult {
+                inputs: serde_json::Value::Null,
                 trace_id: "t2".into(),
                 host_observation: None,
                 campaign: "fixture-verify".into(),
@@ -3203,6 +3196,7 @@ mod tests {
                 diff: None,
             },
             VerificationResult {
+                inputs: serde_json::Value::Null,
                 trace_id: "t3".into(),
                 host_observation: None,
                 campaign: "fixture-verify".into(),
@@ -3221,6 +3215,7 @@ mod tests {
                 diff: None,
             },
             VerificationResult {
+                inputs: serde_json::Value::Null,
                 trace_id: "t4".into(),
                 host_observation: None,
                 campaign: "fixture-verify".into(),

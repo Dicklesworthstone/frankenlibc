@@ -37,6 +37,7 @@ impl TestRunner {
                 let case_name = case.display_name(&self.mode);
                 let trace_id = case.trace_id(&self.campaign, &fixture_set.family, &self.mode);
                 VerificationResult {
+                    inputs: case.inputs.clone(),
                     trace_id,
                     campaign: self.campaign.clone(),
                     family: fixture_set.family.clone(),

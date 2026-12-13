@@ -447,6 +447,10 @@ pub struct VerificationResult {
     pub mode: String,
     /// Name of the test case.
     pub case_name: String,
+    /// Original operands copied from the fixture before invoking the executor.
+    /// Older reports lack this binding and cannot certify a scalar comparison.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub inputs: serde_json::Value,
     /// POSIX/C spec section reference.
     pub spec_section: String,
     /// Whether the case passed.
@@ -463,7 +467,7 @@ pub struct VerificationResult {
     /// Host-glibc oracle output when the fixture executor reached the host path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_output: Option<String>,
-    /// Checked versioned reference for stdbit rows.
+    /// Checked versioned reference for scalar ctype and stdbit rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
     /// Whether our implementation matched the host-glibc oracle.
@@ -477,21 +481,22 @@ impl VerificationResult {
     /// Old reports can have a comparison bit next to a non-observation marker.
     #[must_use]
     pub fn observed_host_parity(&self) -> Option<bool> {
-        use frankenlibc_fixture_exec::HostReference;
+        use frankenlibc_fixture_exec::{HostObservation, HostReference};
         let output = self.host_output.as_deref()?;
-        if self.symbol.starts_with("stdc_") {
-            let call = self.host_observation.as_ref()?;
-            if !frankenlibc_fixture_exec::HostObservation::matches_stdbit(
-                Some(call),
+        if HostObservation::required_for(&self.symbol) {
+            let verified = HostObservation::replay(
                 &self.symbol,
-                call.input,
                 &self.mode,
-            ) || call.result.to_string() != output
-                || self.host_parity != Some(output == self.actual)
-            {
-                return None;
-            }
-        } else if self.host_observation.is_some() {
+                &self.inputs,
+                self.host_observation.as_deref(),
+                self.errno_check?.observation,
+                &self.actual,
+                output,
+            )
+            .ok()??;
+            return self.host_parity.filter(|&bit| bit == verified);
+        }
+        if self.host_observation.is_some() {
             return None;
         }
         self.host_parity
@@ -692,6 +697,7 @@ mod tests {
 
     fn make_result(symbol: &str, passed: bool) -> VerificationResult {
         VerificationResult {
+            inputs: serde_json::Value::Null,
             trace_id: format!("test::{}::strict::case1", symbol),
             campaign: "test".into(),
             family: "string/ops".into(),

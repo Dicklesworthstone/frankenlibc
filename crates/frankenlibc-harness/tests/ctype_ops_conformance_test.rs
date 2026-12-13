@@ -3,7 +3,7 @@
 //! Validates POSIX/C11 character classification and conversion functions.
 //! Run: cargo test -p frankenlibc-harness --test ctype_ops_conformance_test
 
-use frankenlibc_fixture_exec::execute_fixture_case;
+use frankenlibc_fixture_exec::{ErrorChannel, ObservedExecution, execute_observed_fixture_case};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -61,15 +61,9 @@ struct FixtureCase {
 struct MatrixCaseEnvelope {
     kind: String,
     #[serde(default)]
-    run: Option<DifferentialExecution>,
+    run: Option<ObservedExecution>,
     #[serde(default)]
     error: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DifferentialExecution {
-    impl_output: String,
-    host_parity: bool,
 }
 
 fn load_fixture(name: &str) -> Result<FixtureFile, String> {
@@ -84,7 +78,7 @@ fn execute_case_via_harness(
     function: &str,
     inputs: &serde_json::Value,
     mode: &str,
-) -> Result<DifferentialExecution, String> {
+) -> Result<ObservedExecution, String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
         .arg("conformance-matrix-case")
         .arg("--function")
@@ -478,6 +472,32 @@ fn ctype_ops_covers_boundary_values() -> Result<(), String> {
     Ok(())
 }
 
+fn check_ctype_result(
+    result: &ObservedExecution,
+    case: &FixtureCase,
+    mode: &str,
+    expected: &str,
+) -> Result<(), String> {
+    result.validate_host_observation(&case.function, &case.inputs, mode)?;
+    let host = result
+        .host_observation
+        .as_ref()
+        .ok_or("missing ctype host")?;
+    let raw = result.observation.ok_or("missing ctype ABI result")?;
+    assert!(Path::new(&host.library).ends_with("libc.so.6"));
+    assert_eq!(host.input, i128::from(case.inputs["c"].as_i64().unwrap()));
+    assert_eq!(host.mode, mode);
+    assert_eq!(host.symbol, case.function);
+    assert_eq!(raw.channel, ErrorChannel::Preserved);
+    assert_eq!(raw.errno_before, Some(case.expected_errno));
+    assert_eq!(raw.errno_after, raw.errno_before);
+    assert_eq!(raw.return_value.map(i128::from), Some(host.result));
+    assert_eq!(result.run.impl_output, expected, "{} ({mode})", case.name);
+    assert_eq!(result.run.host_output, expected, "{} ({mode})", case.name);
+    assert_eq!(result.run.observed_host_parity(), Some(true));
+    Ok(())
+}
+
 #[test]
 fn ctype_ops_fixture_executes_via_isolated_harness() -> Result<(), String> {
     let fixture = load_fixture("ctype_ops")?;
@@ -501,16 +521,7 @@ fn ctype_ops_fixture_executes_via_isolated_harness() -> Result<(), String> {
                         case.name
                     )
                 })?;
-            assert_eq!(
-                result.impl_output, expected_output,
-                "fixture expected_output mismatch for {} ({mode})",
-                case.name
-            );
-            assert!(
-                result.host_parity,
-                "executor reported parity failure for {} ({mode})",
-                case.name
-            );
+            check_ctype_result(&result, &case, mode, expected_output)?;
         }
     }
 
@@ -533,25 +544,77 @@ fn ctype_ops_fixture_cases_match_execute_fixture_case() -> Result<(), String> {
         };
 
         for mode in modes {
-            let result =
-                execute_fixture_case(&case.function, &case.inputs, mode).map_err(|err| {
+            let result = execute_observed_fixture_case(&case.function, &case.inputs, mode)
+                .map_err(|err| {
                     format!(
                         "fixture case {} ({mode}) failed to execute: {err}",
                         case.name
                     )
                 })?;
-            assert_eq!(
-                result.impl_output, expected_output,
-                "fixture expected_output mismatch for {} ({mode})",
-                case.name
-            );
-            assert!(
-                result.host_parity,
-                "executor reported parity failure for {} ({mode})",
-                case.name
-            );
+            check_ctype_result(&result, case, mode, expected_output)?;
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn ctype_preserves_eof_and_errno_and_rejects_non_byte_inputs() -> Result<(), String> {
+    for mode in ["strict", "hardened"] {
+        for (symbol, c, expected) in [
+            ("tolower", -1, -1),
+            ("toupper", -1, -1),
+            ("tolower", 255, 255),
+            ("isalpha", -1, 0),
+            ("isblank", 9, 1),
+            ("iscntrl", 0, 1),
+            ("isgraph", 33, 1),
+        ] {
+            let inputs = serde_json::json!({"c": c, "preset_errno": 123});
+            for result in [
+                execute_observed_fixture_case(symbol, &inputs, mode)?,
+                execute_case_via_harness(symbol, &inputs, mode)?,
+            ] {
+                result.validate_host_observation(symbol, &inputs, mode)?;
+                assert_eq!(result.run.impl_output, expected.to_string());
+                assert_eq!(result.run.observed_host_parity(), Some(true));
+                let raw = result.observation.ok_or("missing ctype errno")?;
+                assert_eq!((raw.errno_before, raw.errno_after), (Some(123), Some(123)));
+            }
+        }
+        for c in [i32::MIN, -2, 256, i32::MAX] {
+            let inputs = serde_json::json!({"c": c});
+            for symbol in ["toupper", "isalpha"] {
+                let error = execute_observed_fixture_case(symbol, &inputs, mode).unwrap_err();
+                assert!(error.contains("invalid byte or EOF"), "{error}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ctype_replay_checks_raw_masks_even_when_truth_values_agree() -> Result<(), String> {
+    let inputs = serde_json::json!({"c": 65});
+    let mut result = execute_observed_fixture_case("isalpha", &inputs, "strict")?;
+    let validate =
+        |r: &ObservedExecution| r.validate_host_observation("isalpha", &inputs, "strict");
+    validate(&result)?;
+    assert_eq!(result.run.host_output, "1");
+    assert_eq!(result.run.impl_output, "1");
+    let host = result.host_observation.as_ref().unwrap();
+    assert_eq!(host.result, i128::from(u16::from_be(1 << 2)));
+    assert!(
+        result
+            .validate_host_observation("isalpha", &serde_json::json!({"c": 66}), "strict")
+            .is_err()
+    );
+    result.observation.as_mut().unwrap().return_value = Some(1);
+    assert!(validate(&result).is_err());
+    result.run.host_parity = false;
+    validate(&result)?;
+    result.host_observation.as_mut().unwrap().result = 1;
+    result.run.host_parity = true;
+    assert!(validate(&result).is_err());
     Ok(())
 }

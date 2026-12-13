@@ -281,7 +281,10 @@ fn check_observation(
     assert_eq!(host.mode, mode);
     assert_eq!(host.symbol_version, "GLIBC_2.39");
     assert!(Path::new(&host.library).ends_with("libc.so.6"));
-    assert_eq!(host.input, case.inputs["value"]);
+    assert_eq!(
+        host.input,
+        i128::from(case.inputs["value"].as_u64().unwrap())
+    );
     assert_eq!(host.result.to_string(), expected);
     assert_eq!(result.run.host_output, expected);
     assert_eq!(result.run.observed_host_parity(), Some(true));
@@ -289,7 +292,10 @@ fn check_observation(
     assert_eq!(obs.channel, ErrorChannel::Preserved);
     assert_eq!(obs.errno_before, Some(0));
     assert_eq!(obs.errno_after, Some(0));
-    assert_eq!(obs.return_value.map(|v| v as u64), Some(host.result));
+    assert_eq!(
+        obs.return_value.map(|v| i128::from(v as u64)),
+        Some(host.result)
+    );
     Ok(())
 }
 
@@ -311,6 +317,8 @@ fn host_replay_rejects_a_copied_result_and_wrong_provider() -> Result<(), String
     result.host_observation = Some(original);
     result.run.impl_output = "7".into();
     result.run.host_parity = false;
+    assert!(validate(&result).is_err(), "raw return contradicts output");
+    result.observation.as_mut().unwrap().return_value = Some(7);
     validate(&result)?;
     assert_eq!(result.run.observed_host_parity(), Some(false));
     result.run.host_output.clone_from(&result.run.impl_output);

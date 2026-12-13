@@ -123,6 +123,7 @@ fn run_one_case(
     let duration_ms = start.elapsed().as_millis() as u64;
 
     let verification = VerificationResult {
+        inputs: case.inputs.clone(),
         trace_id: trace_id.clone(),
         campaign: campaign.to_string(),
         family: set.family.clone(),

@@ -5447,6 +5447,7 @@ fn verify_result_from_case_execution(
             let first_failing_field =
                 check.first_failure(match_kind.is_some(), host_parity != Some(false));
             frankenlibc_harness::verify::VerificationResult {
+                inputs: case.inputs.clone(),
                 trace_id,
                 campaign: campaign.to_string(),
                 family: set.family.clone(),
@@ -5509,6 +5510,7 @@ fn verify_synthetic_failure(
     actual: String,
 ) -> frankenlibc_harness::verify::VerificationResult {
     frankenlibc_harness::verify::VerificationResult {
+        inputs: case.inputs.clone(),
         trace_id,
         errno_check: None,
         first_failing_field: Some(frankenlibc_harness::verify::FailureField::Execution),
