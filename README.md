@@ -717,7 +717,7 @@ Failure produces a typed error (`UninitializedContext`, `ForeignContext`, `Corru
 
 ## Process Startup
 
-`__libc_start_main` runs before `main()` and is a high-value validation target. The implementation in `crates/frankenlibc-abi/src/startup_abi.rs` (2,203 lines at this snapshot) uses a multi-checkpoint envelope:
+`__libc_start_main` runs before `main()` and is a high-value validation target. The implementation in `crates/frankenlibc-abi/src/startup_abi.rs` (2,209 lines at this snapshot) rejects a missing main function even when host delegation is requested. Its startup checks run in the following order.
 
 ```
 1. membrane gate           — runtime_policy::decide(ApiFamily::Process)
@@ -1203,6 +1203,14 @@ C caller
 ## Harness CLI Reference
 
 `cargo run -p frankenlibc-harness --bin harness -- --help` lists **68 public commands** in the default build, excluding the built-in `help` command. The `Command` enum in `crates/frankenlibc-harness/src/bin/harness.rs` defines the parser. The table covers common verification tasks.
+
+Use `--isolate` for full `verify` and `conformance-matrix` runs. Earlier
+fixtures can change stream orientation or initialize the process environment.
+The JSON results separate output comparisons from `errno_check` and identify
+the first failure. A required error observation can fail an otherwise matching
+case. An `unspecified` verdict makes no claim about errno. Supply the matrix
+from the same run to `errno-edge-report`. Historical matrices without typed
+observations cannot establish error behavior.
 
 | Subcommand | Purpose | Key output |
 |---|---|---|
@@ -4035,7 +4043,7 @@ Selected project health snapshot:
 | Classified ABI surface | 4,744 symbols; 4,480 native/direct-syscall rows (94.4%), 264 host-backed wrapper rows (5.6%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
 | Tracked Rust files in `crates/` | 2,954 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 302,724 lines |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 302,766 lines |
 | `crates/frankenlibc-membrane/src/` | 114 Rust files, 94,499 lines |
 | `crates/frankenlibc-core/src/` | 209 Rust files, 1,193,871 lines including generated codec tables |
 | Runtime math controllers | 72 modules |

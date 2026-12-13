@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use asupersync_conformance::logging::{ConformanceTestLogger, with_test_logger};
 use asupersync_conformance::{Checkpoint, SuiteResult, SuiteTestResult, TestCategory, TestResult};
-use frankenlibc_fixture_exec::execute_fixture_case;
+use frankenlibc_fixture_exec::execute_observed_fixture_case;
 use serde_json::json;
 
 use crate::diff;
@@ -145,6 +145,8 @@ fn run_one_case(
         passed: evidence.passed,
         expected: case.expected_output.clone(),
         actual: evidence.actual.clone(),
+        errno_check: evidence.errno_check,
+        first_failing_field: evidence.first_failing_field,
         host_output: evidence.host_output.clone(),
         host_parity: evidence.host_parity,
         diff: evidence.diff.clone(),
@@ -177,6 +179,8 @@ fn run_one_case(
 #[derive(Debug)]
 struct CaseEvidence {
     actual: String,
+    errno_check: Option<crate::verify::ErrnoCheck>,
+    first_failing_field: Option<crate::verify::FailureField>,
     host_output: Option<String>,
     host_parity: Option<bool>,
     diff: Option<String>,
@@ -231,9 +235,11 @@ fn execute_case_with_evidence(
         }),
     ));
 
-    let execution = execute_fixture_case(&case.function, &case.inputs, exec_mode);
+    let execution = execute_observed_fixture_case(&case.function, &case.inputs, exec_mode);
     match execution {
-        Ok(run) => {
+        Ok(observed) => {
+            let check = crate::verify::ErrnoCheck::evaluate(case, observed.observation);
+            let run = observed.run;
             let mut notes = Vec::new();
             let host_parity = run.observed_host_parity();
             if exec_mode.eq_ignore_ascii_case("strict") && host_parity == Some(false) {
@@ -271,9 +277,11 @@ fn execute_case_with_evidence(
                 diff_out = Some(notes.join("\n"));
             }
 
+            let diff_out = check.with_diagnostic(diff_out);
             checkpoints.push(Checkpoint::new(
                 "execution",
                 json!({
+                    "errno_check": check,
                     "host_output": host_parity.map(|_| &report_host_output),
                     "host_reference": frankenlibc_fixture_exec::HostReference::from_output(&run.host_output),
                     "impl_output": &report_impl_output,
@@ -295,10 +303,12 @@ fn execute_case_with_evidence(
 
             CaseEvidence {
                 actual: report_impl_output,
+                errno_check: Some(check),
+                first_failing_field: check.first_failure(match_kind.is_some(), true),
                 host_output: host_parity.map(|_| report_host_output),
                 host_parity,
                 diff: diff_out,
-                passed: match_kind.is_some(),
+                passed: match_kind.is_some() && check.passed(),
                 checkpoints,
             }
         }
@@ -325,6 +335,8 @@ fn execute_case_with_evidence(
 
             CaseEvidence {
                 actual,
+                errno_check: None,
+                first_failing_field: Some(crate::verify::FailureField::Execution),
                 host_output: None,
                 host_parity: None,
                 diff: diff_out,

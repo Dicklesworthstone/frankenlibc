@@ -1022,6 +1022,41 @@ fn libc_start_main_phase0_missing_main_does_not_fallback() {
 }
 
 #[test]
+fn libc_start_main_rejects_missing_main_even_when_delegation_is_requested() {
+    let _guard = acquire_test_lock();
+    reset_test_counters();
+    // argv[0], argv terminator, envp terminator and AT_NULL pair.
+    let mut stack = [ptr::null_mut(); 5];
+    stack[0] = c"test".as_ptr().cast_mut();
+    let (rc, errno) = with_host_delegate_override(|| {
+        with_startup_delegate_env(true, || {
+            with_startup_phase0_env(false, || {
+                // SAFETY: the terminated stack remains live, the delegate is
+                // intercepted and the null main must be rejected before use.
+                unsafe {
+                    *__errno_location() = 0;
+                    let rc = __libc_start_main(
+                        None,
+                        1,
+                        stack.as_mut_ptr(),
+                        None,
+                        None,
+                        None,
+                        ptr::null_mut(),
+                    );
+                    (rc, abi_errno())
+                }
+            })
+        })
+    });
+    assert_eq!((rc, errno), (-1, libc::EINVAL));
+    assert_eq!(HOST_DELEGATE_CALLS.load(Ordering::Relaxed), 0);
+    let policy = startup_policy_snapshot_for_tests();
+    assert_eq!(policy.decision, StartupPolicyDecision::Deny);
+    assert_eq!(policy.failure_reason, StartupFailureReason::MissingMain);
+}
+
+#[test]
 fn startup_capability_lattice_detects_use_before_env_resolution() {
     let _guard = acquire_test_lock();
     let prefix = [

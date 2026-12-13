@@ -2,8 +2,242 @@
 
 use std::collections::BTreeSet;
 
+use frankenlibc_fixture_exec::{ErrorChannel, ErrorObservation, ErrorProvider};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+use crate::FixtureCase;
+
+/// A fixture error expectation is distinct from its output contract. A
+/// direct pthread error is a return value, never a read of thread-local errno.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorVerdict {
+    Matched,
+    Mismatch,
+    Unavailable,
+    Unspecified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureField {
+    Output,
+    Errno,
+    DirectError,
+    HostParity,
+    Execution,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorContract {
+    Exact,
+    Input,
+    Preserved,
+    DirectReturn,
+    Unspecified,
+    #[default]
+    Unreviewed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrnoCheck {
+    pub expected: i32,
+    #[serde(default)]
+    pub contract: ErrorContract,
+    pub observation: Option<ErrorObservation>,
+    pub verdict: ErrorVerdict,
+}
+
+impl ErrnoCheck {
+    /// The adapter identifies the channel at the point of observation. A
+    /// legacy nonzero expectation with no adapter remains an outstanding
+    /// obligation. A legacy zero alone does not require errno to be cleared.
+    #[must_use]
+    pub fn evaluate(case: &FixtureCase, observation: Option<ErrorObservation>) -> Self {
+        let expected = case.expected_errno;
+        let requires_slot = match case.function.as_str() {
+            "__errno_location" => {
+                case.inputs.get("set_value").is_some() || case.inputs["check_value"] == true
+            }
+            "isatty" => case.inputs["fd"].as_i64().is_some_and(|fd| fd < 0),
+            _ => false,
+        };
+        let direct = matches!(
+            case.function.as_str(),
+            "pthread_cond_init"
+                | "pthread_cond_destroy"
+                | "pthread_cond_signal"
+                | "pthread_cond_broadcast"
+                | "pthread_cond_wait"
+                | "pthread_cond_timedwait"
+                | "pthread_cond_clockwait"
+                | "pthread_tryjoin_np"
+                | "pthread_timedjoin_np"
+                | "pthread_clockjoin_np"
+                | "pthread_getattr_np"
+                | "pthread_mutex_trylock"
+                | "pthread_join"
+                | "pthread_detach"
+                | "pthread_key_create"
+                | "pthread_key_delete"
+                | "pthread_setspecific"
+                | "fgetgrent_r"
+                | "fgetpwent_r"
+                | "fgetspent_r"
+                | "posix_spawn"
+                | "strerror_r"
+        );
+        let input_key = match case.function.as_str() {
+            "perror" => Some("errno_preset"),
+            "err" | "verr" | "warn" | "vwarn" => Some("errno"),
+            _ => None,
+        };
+        let contract = if case.function == "errno_preservation" {
+            ErrorContract::Preserved
+        } else if input_key.is_some() {
+            ErrorContract::Input
+        } else if direct {
+            ErrorContract::DirectReturn
+        } else if requires_slot || observation.is_some_and(|o| o.channel == ErrorChannel::Errno) {
+            ErrorContract::Exact
+        } else if expected != 0 {
+            ErrorContract::Unreviewed
+        } else {
+            ErrorContract::Unspecified
+        };
+        let verdict = match (contract, observation) {
+            (ErrorContract::Input, Some(obs))
+                if obs.provider == ErrorProvider::FrankenlibcAbi
+                    && obs.channel == ErrorChannel::Input
+                    && obs.errno_before.map(i64::from)
+                        == input_key.and_then(|key| case.inputs[key].as_i64()) =>
+            {
+                compare_error(obs.errno_before, expected)
+            }
+            (ErrorContract::DirectReturn, Some(obs))
+                if obs.channel == ErrorChannel::DirectReturn
+                    && (obs.provider == ErrorProvider::FrankenlibcAbi
+                        || matches!(
+                            case.function.as_str(),
+                            "pthread_key_create" | "pthread_key_delete" | "pthread_setspecific"
+                        )) =>
+            {
+                compare_error(obs.return_value, i64::from(expected))
+            }
+            (ErrorContract::Preserved, Some(obs))
+                if obs.provider == ErrorProvider::FrankenlibcAbi
+                    && obs.channel == ErrorChannel::Preserved =>
+            {
+                let preset = case.inputs["preset_errno"].as_i64();
+                if obs.errno_before.is_none() || obs.errno_before.map(i64::from) != preset {
+                    ErrorVerdict::Unavailable
+                } else if obs.errno_before != Some(expected) {
+                    ErrorVerdict::Mismatch
+                } else {
+                    compare_error(obs.errno_after, expected)
+                }
+            }
+            (ErrorContract::Exact, Some(obs))
+                if obs.provider == ErrorProvider::FrankenlibcAbi
+                    && obs.channel == ErrorChannel::Errno =>
+            {
+                match case.function.as_str() {
+                    "__errno_location"
+                        if case.inputs["set_value"].as_i64() != obs.errno_before.map(i64::from) =>
+                    {
+                        ErrorVerdict::Unavailable
+                    }
+                    "isatty" if obs.errno_before != Some(-1) || obs.return_value != Some(0) => {
+                        ErrorVerdict::Unavailable
+                    }
+                    _ => compare_error(obs.errno_after, expected),
+                }
+            }
+            (ErrorContract::Unspecified, _) => ErrorVerdict::Unspecified,
+            _ => ErrorVerdict::Unavailable,
+        };
+        Self {
+            expected,
+            contract,
+            observation,
+            verdict,
+        }
+    }
+
+    #[must_use]
+    pub fn observed_errno(self) -> Option<i32> {
+        let obs = self.observation?;
+        if self.contract == ErrorContract::Input {
+            obs.errno_before
+        } else {
+            obs.errno_after
+        }
+    }
+
+    #[must_use]
+    pub fn first_failure(self, output_matches: bool, host_matches: bool) -> Option<FailureField> {
+        if !output_matches {
+            Some(FailureField::Output)
+        } else if !self.passed() {
+            Some(if self.contract == ErrorContract::DirectReturn {
+                FailureField::DirectError
+            } else {
+                FailureField::Errno
+            })
+        } else if !host_matches {
+            Some(FailureField::HostParity)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn passed(self) -> bool {
+        matches!(
+            self.verdict,
+            ErrorVerdict::Matched | ErrorVerdict::Unspecified
+        )
+    }
+
+    /// Keep a return mismatch first, then include any independent error mismatch.
+    #[must_use]
+    pub fn with_diagnostic(self, diff: Option<String>) -> Option<String> {
+        match (diff, self.failure()) {
+            (Some(output), Some(error)) => Some(format!("{output}\n{error}")),
+            (output, error) => output.or(error),
+        }
+    }
+
+    #[must_use]
+    pub fn failure(self) -> Option<String> {
+        if self.passed() {
+            return None;
+        }
+        let (field, actual) = match self.contract {
+            ErrorContract::DirectReturn => (
+                "direct_error",
+                self.observation.and_then(|obs| obs.return_value),
+            ),
+            _ => ("errno", self.observed_errno().map(i64::from)),
+        };
+        Some(format!(
+            "{field} {:?}: expected {}, observed {}",
+            self.verdict,
+            self.expected,
+            actual.map_or_else(|| "unavailable".to_string(), |v| v.to_string())
+        ))
+    }
+}
+
+fn compare_error<T: Eq>(actual: Option<T>, expected: T) -> ErrorVerdict {
+    match actual {
+        Some(value) if value == expected => ErrorVerdict::Matched,
+        Some(_) => ErrorVerdict::Mismatch,
+        None => ErrorVerdict::Unavailable,
+    }
+}
 
 /// How an actual output satisfied a fixture expected-output contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +419,11 @@ pub struct VerificationResult {
     pub expected: String,
     /// Actual output from our implementation.
     pub actual: String,
+    /// Absent for older reports and executions that did not return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errno_check: Option<ErrnoCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_failing_field: Option<FailureField>,
     /// Host-glibc oracle output when the fixture executor reached the host path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_output: Option<String>,
@@ -274,6 +513,72 @@ impl VerificationSummary {
 mod tests {
     use super::*;
 
+    #[test]
+    fn error_channels_do_not_substitute_for_each_other() {
+        let mut case = FixtureCase {
+            name: "test".into(),
+            function: "__errno_location".into(),
+            spec_section: "POSIX".into(),
+            inputs: serde_json::json!({"set_value": 0}),
+            expected_output: "0".into(),
+            expected_errno: 0,
+            mode: "both".into(),
+            note: None,
+        };
+        let mut obs = ErrorObservation {
+            channel: ErrorChannel::Errno,
+            provider: ErrorProvider::FrankenlibcAbi,
+            return_value: Some(0),
+            errno_before: Some(0),
+            errno_after: Some(9),
+        };
+        let check = |case: &FixtureCase, obs| ErrnoCheck::evaluate(case, obs).verdict;
+        assert_eq!(check(&case, None), ErrorVerdict::Unavailable);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Mismatch);
+        obs.errno_before = Some(5);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);
+        case.function = "perror".into();
+        case.inputs = serde_json::json!({"errno_preset": 5});
+        case.expected_errno = 5;
+        obs.channel = ErrorChannel::Input;
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Matched);
+        assert_eq!(
+            ErrnoCheck::evaluate(&case, Some(obs)).observed_errno(),
+            Some(5)
+        );
+        case.expected_errno = 0;
+        case.function = "strlen".into();
+        obs.channel = ErrorChannel::Unspecified;
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unspecified);
+        case.function = "errno_preservation".into();
+        case.inputs = serde_json::json!({"preset_errno": 9});
+        case.expected_errno = 9;
+        obs.channel = ErrorChannel::Preserved;
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);
+        obs.errno_before = Some(9);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Matched);
+        obs.errno_after = Some(0);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Mismatch);
+        case.function = "pthread_join".into();
+        obs.channel = ErrorChannel::Errno;
+        obs.errno_after = Some(9);
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Unavailable);
+        obs.channel = ErrorChannel::DirectReturn;
+        let result = ErrnoCheck::evaluate(&case, Some(obs));
+        assert_eq!(result.verdict, ErrorVerdict::Mismatch);
+        assert_eq!(
+            result.first_failure(true, true),
+            Some(FailureField::DirectError)
+        );
+        assert_eq!(
+            result.first_failure(false, true),
+            Some(FailureField::Output)
+        );
+        obs.return_value = Some(9);
+        obs.errno_after = None;
+        assert_eq!(check(&case, Some(obs)), ErrorVerdict::Matched);
+    }
+
     fn make_result(symbol: &str, passed: bool) -> VerificationResult {
         VerificationResult {
             trace_id: format!("test::{}::strict::case1", symbol),
@@ -286,6 +591,8 @@ mod tests {
             passed,
             expected: "ok".into(),
             actual: if passed { "ok".into() } else { "fail".into() },
+            errno_check: None,
+            first_failing_field: None,
             host_output: Some("ok".into()),
             host_parity: Some(passed),
             diff: if passed {

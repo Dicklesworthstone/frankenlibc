@@ -767,6 +767,10 @@ pub struct ErrnoEdgeCaseRow {
     pub host_output: Option<String>,
     pub expected_errno: i32,
     pub actual_errno: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errno_check: Option<crate::verify::ErrnoCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_failing_field: Option<crate::verify::FailureField>,
     pub status: String,
     pub failure_kind: String,
     pub diff_ref: String,
@@ -1541,20 +1545,32 @@ impl ErrnoEdgeCaseReport {
                     // A historical matrix may predate a changed fixture. Keep
                     // the rejected trace for triage without reusing its output.
                     let stale = row.is_some_and(|r| {
-                        r.input_hex != input_hex || r.expected_output != case.expected_output
+                        r.input_hex != input_hex
+                            || r.expected_output != case.expected_output
+                            || r.errno_check
+                                .is_some_and(|check| check.expected != case.expected_errno)
                     });
-                    if stale || row.is_none_or(|r| r.status != "pass") {
+                    let check = row.filter(|_| !stale).map(|r| {
+                        crate::verify::ErrnoCheck::evaluate(
+                            case,
+                            r.errno_check.and_then(|check| check.observation),
+                        )
+                    });
+                    if stale
+                        || row.is_none_or(|r| !r.passed || r.status != "pass")
+                        || check.is_some_and(|c| !c.passed())
+                    {
                         *symbol_failure_counts
                             .entry(case.function.clone())
                             .or_insert(0) += 1;
                     }
-                    edges.push((entry, case, case_name, mode, row, stale));
+                    edges.push((entry, case, case_name, mode, row, stale, check));
                 }
             }
         }
 
         let mut rows = Vec::new();
-        for (entry, case, case_name, mode, candidate, stale) in edges {
+        for (entry, case, case_name, mode, candidate, stale, check) in edges {
             let matrix_row = candidate.filter(|_| !stale);
             let support_meta = tracked_symbols.get(&case.function);
             let symbol_family = if !entry.set.family.trim().is_empty() {
@@ -1571,24 +1587,22 @@ impl ErrnoEdgeCaseReport {
                 .map(|meta| meta.status.clone())
                 .unwrap_or_else(|| "Untracked".to_string());
             let edge_class = classify_errno_edge_class(case).to_string();
-            let status = matrix_row
+            let mut status = matrix_row
                 .map(|row| row.status.clone())
                 .unwrap_or_else(|| "missing_execution".to_string());
             let actual_output = matrix_row.map(|row| row.actual_output.clone());
             let host_output = matrix_row.and_then(|row| row.host_output.clone());
-            let actual_errno = matrix_row.and_then(|row| {
-                parse_errno_value(&row.actual_output)
-                    .or_else(|| row.error.as_deref().and_then(parse_errno_value))
-            });
+            let actual_errno = check.and_then(crate::verify::ErrnoCheck::observed_errno);
+            if status == "pass"
+                && (check.is_some_and(|check| !check.passed())
+                    || matrix_row.is_some_and(|row| !row.passed))
+            {
+                status = "fail".to_string();
+            }
             let failure_kind = if stale {
                 "fixture_contract_mismatch".to_string()
             } else {
-                classify_errno_edge_failure_kind(
-                    case.expected_errno,
-                    &status,
-                    matrix_row,
-                    actual_errno,
-                )
+                classify_errno_edge_failure_kind(&status, matrix_row, check)
             };
             let diff_ref = candidate
                 .map(|row| format!("conformance_matrix::trace_id::{}", row.trace_id))
@@ -1640,6 +1654,19 @@ impl ErrnoEdgeCaseReport {
                 host_output,
                 expected_errno: case.expected_errno,
                 actual_errno,
+                errno_check: check,
+                first_failing_field: matrix_row.and_then(|row| {
+                    row.first_failing_field.or_else(|| {
+                        check?.first_failure(
+                            crate::verify::expected_output_match(
+                                &case.expected_output,
+                                &row.actual_output,
+                            )
+                            .is_some(),
+                            row.host_parity != Some(false),
+                        )
+                    })
+                }),
                 status,
                 failure_kind,
                 diff_ref,
@@ -1796,60 +1823,6 @@ fn expected_conformance_case_name(case: &FixtureCase, mode: &str) -> String {
     }
 }
 
-fn parse_errno_value(raw: &str) -> Option<i32> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(value) = trimmed.parse::<i32>()
-        && value >= 0
-    {
-        return Some(value);
-    }
-
-    [
-        ("EPERM", 1),
-        ("ENOENT", 2),
-        ("ESRCH", 3),
-        ("EINTR", 4),
-        ("EIO", 5),
-        ("EBADF", 9),
-        ("EAGAIN", 11),
-        ("ENOMEM", 12),
-        ("EACCES", 13),
-        ("EFAULT", 14),
-        ("EBUSY", 16),
-        ("EINVAL", 22),
-        ("ENFILE", 23),
-        ("EMFILE", 24),
-        ("ENOTTY", 25),
-        ("EPIPE", 32),
-        ("ERANGE", 34),
-        ("EDEADLK", 35),
-        ("ENOSYS", 38),
-        ("ENOTSOCK", 88),
-        ("EDESTADDRREQ", 89),
-        ("EMSGSIZE", 90),
-        ("EPROTOTYPE", 91),
-        ("ENOPROTOOPT", 92),
-        ("EPROTONOSUPPORT", 93),
-        ("EAFNOSUPPORT", 97),
-        ("EADDRINUSE", 98),
-        ("EADDRNOTAVAIL", 99),
-        ("ENETDOWN", 100),
-        ("ENETUNREACH", 101),
-        ("ECONNABORTED", 103),
-        ("ECONNRESET", 104),
-        ("ENOBUFS", 105),
-        ("EISCONN", 106),
-        ("ENOTCONN", 107),
-        ("ETIMEDOUT", 110),
-        ("ECONNREFUSED", 111),
-    ]
-    .iter()
-    .find_map(|(name, value)| trimmed.contains(name).then_some(*value))
-}
-
 fn errno_edge_status_weight(status: &str) -> u64 {
     match status {
         "error" => 80,
@@ -1861,10 +1834,9 @@ fn errno_edge_status_weight(status: &str) -> u64 {
 }
 
 fn classify_errno_edge_failure_kind(
-    expected_errno: i32,
     status: &str,
     matrix_row: Option<&ConformanceCaseRow>,
-    actual_errno: Option<i32>,
+    check: Option<crate::verify::ErrnoCheck>,
 ) -> String {
     match status {
         "pass" => String::from("covered"),
@@ -1886,13 +1858,29 @@ fn classify_errno_edge_failure_kind(
                 String::from("execution_error")
             }
         }
-        "fail" => {
-            if expected_errno != 0 && actual_errno != Some(expected_errno) {
-                String::from("errno_mismatch")
+        "fail"
+            if matrix_row.is_some_and(|row| {
+                row.first_failing_field == Some(crate::verify::FailureField::Output)
+            }) =>
+        {
+            "output_mismatch".into()
+        }
+        "fail"
+            if check.is_some_and(|c| {
+                c.contract == crate::verify::ErrorContract::DirectReturn && !c.passed()
+            }) =>
+        {
+            if check.is_some_and(|c| c.verdict == crate::verify::ErrorVerdict::Unavailable) {
+                "direct_error_unavailable".into()
             } else {
-                String::from("output_mismatch")
+                "direct_error_mismatch".into()
             }
         }
+        "fail" => match check.map(|c| c.verdict) {
+            Some(crate::verify::ErrorVerdict::Unavailable) => "errno_unavailable".into(),
+            Some(crate::verify::ErrorVerdict::Mismatch) => "errno_mismatch".into(),
+            _ => "output_mismatch".into(),
+        },
         _ => String::from("unknown"),
     }
 }
@@ -1917,8 +1905,16 @@ fn build_errno_edge_triage_steps(
             "Align the fixture input schema for '{}' with the executor decoder before rerunning the differential case.",
             case.function
         )),
+        "direct_error_mismatch" | "direct_error_unavailable" => steps.push(format!(
+            "Compare the direct return code from '{}' with the expected error {}.",
+            case.function, case.expected_errno
+        )),
         "errno_mismatch" => steps.push(format!(
-            "Check errno propagation/reset behavior for '{}' and verify the failing path preserves errno {}.",
+            "Check where '{}' sets or preserves errno {} and inspect the captured value before cleanup.",
+            case.function, case.expected_errno
+        )),
+        "errno_unavailable" => steps.push(format!(
+            "Capture the error channel for '{}' at the call site before checking errno {}.",
             case.function, case.expected_errno
         )),
         "output_mismatch" => steps.push(format!(
@@ -2765,7 +2761,7 @@ mod tests {
     }
 
     #[test]
-    fn errno_edge_case_report_prioritizes_failures_and_parses_errno() {
+    fn errno_edge_case_report_prioritizes_failures_and_checks_typed_errno() {
         let support_matrix = r#"{
   "generated_at_utc":"2026-03-01T00:00:00Z",
   "total_exported":3,
@@ -2785,7 +2781,7 @@ mod tests {
   "summary":{"total_cases":4,"passed":1,"failed":1,"errors":2,"pass_rate_percent":25.0},
   "symbol_matrix":[],
   "cases":[
-    {"trace_id":"edge-bind-strict","family":"socket_ops","symbol":"bind","mode":"strict","case_name":"error_bind_invalid_fd [strict]","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"-1 EINVAL","host_output":"-1 EBADF","host_parity":false,"note":null,"status":"fail","passed":false,"error":null,"diff_offset":0},
+    {"trace_id":"edge-bind-strict","family":"socket_ops","symbol":"bind","mode":"strict","case_name":"error_bind_invalid_fd [strict]","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"-1","host_output":"-1","errno_check":{"expected":9,"observation":{"provider":"frankenlibc_abi","channel":"errno","return_value":-1,"errno_before":0,"errno_after":22},"verdict":"mismatch"},"host_parity":false,"note":null,"status":"fail","passed":false,"error":null,"diff_offset":0},
     {"trace_id":"edge-bind-hardened","family":"socket_ops","symbol":"bind","mode":"hardened","case_name":"error_bind_invalid_fd [hardened]","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"","host_output":null,"host_parity":null,"note":null,"status":"error","passed":false,"error":"missing sockaddr field for bind","diff_offset":null},
     {"trace_id":"edge-bind-boundary","family":"socket_ops","symbol":"bind","mode":"strict","case_name":"boundary_bind_zero_length","spec_section":"POSIX","input_hex":"","expected_output":"0","actual_output":"0","host_output":"0","host_parity":true,"note":null,"status":"pass","passed":true,"error":null,"diff_offset":null},
     {"trace_id":"edge-pthread","family":"pthread_cond","symbol":"pthread_cond_init","mode":"strict","case_name":"error_pthread_cond_init_invalid_attr","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"","host_output":null,"host_parity":null,"note":null,"status":"error","passed":false,"error":"unsupported function: pthread_cond_init","diff_offset":null}
@@ -2867,6 +2863,51 @@ mod tests {
     }
 
     #[test]
+    fn errno_edges_reject_missing_and_stale_observations_even_on_pass_rows() {
+        use crate::conformance_matrix::{MatrixMode, build_conformance_matrix};
+        let mut set = FixtureSet::from_json(include_str!(
+            "../../../tests/conformance/fixtures/errno_ops.json"
+        ))
+        .unwrap();
+        set.cases.retain(|c| c.name == "errno_set_read_roundtrip");
+        let fixtures = [set];
+        let mut matrix = build_conformance_matrix(&fixtures, MatrixMode::Strict, "errno");
+        assert_eq!(matrix.cases.len(), 1);
+        assert!(matrix.cases[0].passed);
+        let report = |m: &ConformanceMatrixReport| {
+            ErrnoEdgeCaseReport::from_inputs(
+                r#"{"symbols":[]}"#,
+                &fixtures,
+                &serde_json::to_string(m).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(report(&matrix).summary.covered_edge_cases, 1);
+        let mut check = matrix.cases[0].errno_check.take().unwrap();
+        let legacy = report(&matrix);
+        assert_eq!(legacy.summary.covered_edge_cases, 0);
+        assert!(legacy.rows.iter().any(|r| {
+            r.failure_kind == "errno_unavailable" && r.actual_errno.is_none() && r.status == "fail"
+        }));
+        check.observation.as_mut().unwrap().errno_after = Some(33);
+        matrix.cases[0].errno_check = Some(check);
+        let conflict = report(&matrix);
+        assert_eq!(conflict.summary.covered_edge_cases, 0);
+        assert!(
+            conflict
+                .rows
+                .iter()
+                .any(|r| r.failure_kind == "errno_mismatch")
+        );
+        check.expected = 33;
+        matrix.cases[0].errno_check = Some(check);
+        let stale = report(&matrix);
+        assert!(stale.rows.iter().any(|r| {
+            r.failure_kind == "fixture_contract_mismatch" && r.actual_errno.is_none()
+        }));
+    }
+
+    #[test]
     fn errno_edges_keep_distinct_atoi_executions_and_reject_stale_inputs() {
         use crate::conformance_matrix::{MatrixMode, build_conformance_matrix};
         let fixtures = [
@@ -2943,6 +2984,8 @@ mod tests {
                 actual: "3".into(),
                 host_output: Some("3".into()),
                 host_parity: Some(true),
+                errno_check: None,
+                first_failing_field: None,
                 diff: None,
             },
             VerificationResult {
@@ -2958,6 +3001,8 @@ mod tests {
                 actual: "-1".into(),
                 host_output: Some("-1".into()),
                 host_parity: Some(false),
+                errno_check: None,
+                first_failing_field: None,
                 diff: None,
             },
             VerificationResult {
@@ -2973,6 +3018,8 @@ mod tests {
                 actual: "0.0".into(),
                 host_output: Some("0.0".into()),
                 host_parity: Some(true),
+                errno_check: None,
+                first_failing_field: None,
                 diff: None,
             },
             VerificationResult {
@@ -2988,6 +3035,8 @@ mod tests {
                 actual: "unsupported".into(),
                 host_output: None,
                 host_parity: None,
+                errno_check: None,
+                first_failing_field: None,
                 diff: None,
             },
         ];

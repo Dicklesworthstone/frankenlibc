@@ -452,6 +452,127 @@ pub struct DifferentialExecution {
     pub note: Option<String>,
 }
 
+/// Which value the adapter is entitled to compare with the fixture's error field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorChannel {
+    Errno,
+    Input,
+    Preserved,
+    DirectReturn,
+    Unspecified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorProvider {
+    FrankenlibcAbi,
+    RustCore,
+}
+
+/// Taken at the call site, before formatting the result or cleaning up handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorObservation {
+    pub provider: ErrorProvider,
+    pub channel: ErrorChannel,
+    pub return_value: Option<i64>,
+    pub errno_before: Option<i32>,
+    pub errno_after: Option<i32>,
+}
+
+/// The wire shape preserves the original output fields for fixture consumers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedExecution {
+    #[serde(flatten)]
+    pub run: DifferentialExecution,
+    pub observation: Option<ErrorObservation>,
+}
+
+// Several fixture families share low-level formatters. Keep their observation
+// local to a single execution, including on nested calls or unwinding. Reading
+// ambient errno after the executor returns would observe arbitrary cleanup.
+#[derive(Clone, Copy)]
+enum Capture {
+    Inactive,
+    Pending,
+    Recorded(ErrorObservation),
+    Ambiguous,
+}
+
+thread_local! {
+    static ERROR_CAPTURE: Cell<Capture> = const { Cell::new(Capture::Inactive) };
+}
+
+struct CaptureScope(Capture);
+
+impl Drop for CaptureScope {
+    fn drop(&mut self) {
+        ERROR_CAPTURE.set(self.0);
+    }
+}
+
+fn record_error(value: ErrorObservation) {
+    ERROR_CAPTURE.set(match ERROR_CAPTURE.get() {
+        Capture::Inactive => Capture::Inactive,
+        Capture::Pending => Capture::Recorded(value),
+        Capture::Recorded(_) | Capture::Ambiguous => Capture::Ambiguous,
+    });
+}
+
+fn read_abi_errno() -> i32 {
+    // SAFETY: the ABI accessor returns this thread's writable errno slot.
+    unsafe { frankenlibc_abi::errno_abi::__errno_location().read_volatile() }
+}
+
+fn reset_abi_errno() {
+    // SAFETY: set only the calling thread's slot before the operation under test.
+    unsafe { frankenlibc_abi::errno_abi::set_abi_errno(0) };
+}
+
+fn observe_abi_return(rc: i64, failed: bool, before: Option<i32>) -> i32 {
+    let errno = read_abi_errno();
+    record_error(ErrorObservation {
+        provider: ErrorProvider::FrankenlibcAbi,
+        channel: if failed {
+            ErrorChannel::Errno
+        } else {
+            ErrorChannel::Unspecified
+        },
+        return_value: Some(rc),
+        errno_before: before,
+        errno_after: Some(errno),
+    });
+    errno
+}
+
+fn record_direct_error(rc: i32, provider: ErrorProvider) {
+    record_error(ErrorObservation {
+        provider,
+        channel: ErrorChannel::DirectReturn,
+        return_value: Some(i64::from(rc)),
+        errno_before: None,
+        errno_after: None,
+    });
+}
+
+/// Execute without using any expected result to manufacture an observation.
+pub fn execute_observed_fixture_case(
+    function: &str,
+    inputs: &serde_json::Value,
+    mode: &str,
+) -> Result<ObservedExecution, String> {
+    let _scope = CaptureScope(ERROR_CAPTURE.replace(Capture::Pending));
+    let run = execute_fixture_case(function, inputs, mode)?;
+    let observation = match ERROR_CAPTURE.get() {
+        Capture::Recorded(value) => Some(value),
+        Capture::Pending => None,
+        Capture::Ambiguous | Capture::Inactive => {
+            return Err(format!("ambiguous error observations for {function}"));
+        }
+    };
+    Ok(ObservedExecution { run, observation })
+}
+
 /// Reference availability in the fixture executor's wire protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1503,13 +1624,9 @@ pub fn execute_fixture_case(
             execute_system_regime_degradation_active_case(inputs, mode)
         }
         // sysv ipc ops
-        "msgget" => execute_msgget_case(mode),
-        "semget" => execute_semget_case(mode),
-        "semctl" => execute_semctl_case(mode),
-        "semop" => execute_semop_case(mode),
-        "shmget" => execute_shmget_case(mode),
-        "shmat" => execute_shmat_case(mode),
-        "shmdt" => execute_shmdt_case(mode),
+        "msgget" | "semget" | "semctl" | "semop" | "shmget" | "shmat" | "shmdt" => {
+            execute_sysv_ipc_case(function, inputs, mode)
+        }
         // startup ops
         "__frankenlibc_startup_phase0" => execute_startup_phase0_case(inputs, mode),
         "__frankenlibc_startup_snapshot" => execute_startup_snapshot_case(inputs, mode),
@@ -1888,7 +2005,7 @@ fn glibc_internal_compat_wave02_actual(function: &str) -> Result<String, String>
             glibc_internal_compat_reset_errno();
             let rc =
                 unsafe { frankenlibc_abi::glibc_internal_abi::__adjtimex(std::ptr::null_mut()) };
-            let errno = glibc_internal_compat_errno_class(glibc_internal_compat_errno());
+            let errno = internal_error_class(rc);
             Ok(format!("ADJTIMEX_NULL_RC_{rc}_ERRNO_{errno}"))
         }
         "__after_morecore_hook" => {
@@ -1905,7 +2022,7 @@ fn glibc_internal_compat_wave02_actual(function: &str) -> Result<String, String>
         "__arch_prctl" => {
             glibc_internal_compat_reset_errno();
             let rc = unsafe { frankenlibc_abi::glibc_internal_abi::__arch_prctl(0, 0) };
-            let errno = glibc_internal_compat_errno_class(glibc_internal_compat_errno());
+            let errno = internal_error_class(rc);
             Ok(format!("ARCH_PRCTL_INVALID_CODE_RC_{rc}_ERRNO_{errno}"))
         }
         "__asprintf" => {
@@ -1990,7 +2107,7 @@ fn glibc_internal_compat_wave02_actual(function: &str) -> Result<String, String>
         "__bsd_getpgrp" => {
             glibc_internal_compat_reset_errno();
             let rc = unsafe { frankenlibc_abi::glibc_internal_abi::__bsd_getpgrp(-1) };
-            let errno = glibc_internal_compat_errno_class(glibc_internal_compat_errno());
+            let errno = internal_error_class(rc);
             Ok(format!("BSD_GETPGRP_INVALID_PID_RC_{rc}_ERRNO_{errno}"))
         }
         other => Err(format!(
@@ -2048,7 +2165,7 @@ fn glibc_internal_compat_wave03_actual(function: &str) -> Result<String, String>
                     (&mut ts as *mut libc::timespec).cast::<c_void>(),
                 )
             };
-            let errno = glibc_internal_compat_errno_class(glibc_internal_compat_errno());
+            let errno = internal_error_class(rc);
             let ts_state = if ts.tv_sec == 0 && ts.tv_nsec == 0 {
                 "TS_ZERO"
             } else {
@@ -2060,7 +2177,6 @@ fn glibc_internal_compat_wave03_actual(function: &str) -> Result<String, String>
         }
         "__clone" => {
             glibc_internal_compat_reset_errno();
-            glibc_internal_compat_reset_host_errno();
             let rc = unsafe {
                 frankenlibc_abi::glibc_internal_abi::__clone(
                     None,
@@ -2069,19 +2185,19 @@ fn glibc_internal_compat_wave03_actual(function: &str) -> Result<String, String>
                     std::ptr::null_mut(),
                 )
             };
-            let errno = glibc_internal_compat_errno_class(glibc_internal_compat_host_errno());
+            let errno = internal_error_class(rc);
             Ok(format!("CLONE_NULL_FN_STACK_RC_{rc}_ERRNO_{errno}"))
         }
         "__close" => {
             glibc_internal_compat_reset_errno();
             let rc = unsafe { frankenlibc_abi::glibc_internal_abi::__close(-1) };
-            let errno = glibc_internal_compat_errno_class(glibc_internal_compat_errno());
+            let errno = internal_error_class(rc);
             Ok(format!("CLOSE_INVALID_FD_RC_{rc}_ERRNO_{errno}"))
         }
         "__close_nocancel" => {
             glibc_internal_compat_reset_errno();
             let rc = unsafe { frankenlibc_abi::glibc_internal_abi::__close_nocancel(-1) };
-            let errno = glibc_internal_compat_errno_class(glibc_internal_compat_errno());
+            let errno = internal_error_class(rc);
             Ok(format!("CLOSE_NOCANCEL_INVALID_FD_RC_{rc}_ERRNO_{errno}"))
         }
         "__close_nocancel_nostatus" => {
@@ -2107,7 +2223,7 @@ fn glibc_internal_compat_wave03_actual(function: &str) -> Result<String, String>
             glibc_internal_compat_reset_errno();
             let rc =
                 unsafe { frankenlibc_abi::glibc_internal_abi::__connect(-1, std::ptr::null(), 0) };
-            let errno = glibc_internal_compat_errno_class(glibc_internal_compat_errno());
+            let errno = internal_error_class(rc);
             Ok(format!("CONNECT_INVALID_FD_RC_{rc}_ERRNO_{errno}"))
         }
         "__copy_grp" => {
@@ -2159,16 +2275,12 @@ fn glibc_internal_compat_reset_errno() {
     unsafe { frankenlibc_abi::errno_abi::set_abi_errno(0) };
 }
 
-fn glibc_internal_compat_reset_host_errno() {
-    unsafe { *libc::__errno_location() = 0 };
-}
-
 fn glibc_internal_compat_errno() -> i32 {
     unsafe { *frankenlibc_abi::errno_abi::__errno_location() }
 }
 
-fn glibc_internal_compat_host_errno() -> i32 {
-    unsafe { *libc::__errno_location() }
+fn internal_error_class(rc: c_int) -> &'static str {
+    glibc_internal_compat_errno_class(observe_abi_return(i64::from(rc), rc < 0, Some(0)))
 }
 
 fn glibc_internal_compat_errno_class(errno: i32) -> &'static str {
@@ -2369,7 +2481,8 @@ fn rpc_legacy_network_actual(function: &str) -> Result<String, String> {
             rpc_legacy_network_reset_errno();
             // SAFETY: invalid fd -1 avoids any real privileged port binding attempt.
             let rc = unsafe { frankenlibc_abi::rpc_abi::bindresvport(-1, core::ptr::null_mut()) };
-            let errno = rpc_legacy_network_errno_class(rpc_legacy_network_errno());
+            let errno =
+                rpc_legacy_network_errno_class(observe_abi_return(i64::from(rc), rc < 0, Some(0)));
             Ok(format!("BINDRESVPORT_INVALID_FD_RC_{rc}_ERRNO_{errno}"))
         }
         "callrpc" => {
@@ -2442,7 +2555,7 @@ fn rpc_legacy_network_actual(function: &str) -> Result<String, String> {
         "clnt_pcreateerror" => {
             rpc_legacy_network_reset_thread_errors();
             let prefix = CString::new("franken").map_err(|err| err.to_string())?;
-            let captured = rpc_legacy_network_capture_stderr(|| {
+            let captured = capture_short_stderr(|| {
                 // SAFETY: prefix is a valid C string; stderr is captured through local fds.
                 unsafe { frankenlibc_abi::rpc_abi::clnt_pcreateerror(prefix.as_ptr()) }
             })?;
@@ -2452,7 +2565,7 @@ fn rpc_legacy_network_actual(function: &str) -> Result<String, String> {
             ))
         }
         "clnt_perrno" => {
-            let captured = rpc_legacy_network_capture_stderr(|| {
+            let captured = capture_short_stderr(|| {
                 // SAFETY: enum value 0 exercises the deterministic RPC_SUCCESS path.
                 unsafe { frankenlibc_abi::rpc_abi::clnt_perrno(0) }
             })?;
@@ -2463,7 +2576,7 @@ fn rpc_legacy_network_actual(function: &str) -> Result<String, String> {
         }
         "clnt_perror" => {
             let prefix = CString::new("franken").map_err(|err| err.to_string())?;
-            let captured = rpc_legacy_network_capture_stderr(|| {
+            let captured = capture_short_stderr(|| {
                 // SAFETY: null client pointer and valid prefix select the no-output safe path.
                 unsafe {
                     frankenlibc_abi::rpc_abi::clnt_perror(core::ptr::null_mut(), prefix.as_ptr())
@@ -2892,11 +3005,6 @@ fn rpc_legacy_network_reset_errno() {
     unsafe { frankenlibc_abi::errno_abi::set_abi_errno(0) };
 }
 
-fn rpc_legacy_network_errno() -> i32 {
-    // SAFETY: __errno_location returns FrankenLibC's process-local ABI errno pointer.
-    unsafe { *frankenlibc_abi::errno_abi::__errno_location() }
-}
-
 fn rpc_legacy_network_errno_class(errno: i32) -> &'static str {
     match errno {
         0 => "NONE",
@@ -2908,7 +3016,9 @@ fn rpc_legacy_network_errno_class(errno: i32) -> &'static str {
     }
 }
 
-fn rpc_legacy_network_capture_stderr(emit: impl FnOnce()) -> Result<String, String> {
+fn capture_short_stderr(emit: impl FnOnce()) -> Result<String, String> {
+    static REDIRECT: Mutex<()> = Mutex::new(());
+    let _guard = REDIRECT.lock().map_err(|_| "stderr capture poisoned")?;
     // SAFETY: the helper creates a private pipe, temporarily redirects STDERR_FILENO,
     // restores it before reading, and closes every owned fd on each local error path.
     unsafe {
@@ -3993,6 +4103,59 @@ fn json_fixture_output(value: serde_json::Value) -> Result<String, String> {
     serde_json::to_string(&value).map_err(|err| err.to_string())
 }
 
+static DIAGNOSTIC_CHILD: OnceLock<()> = OnceLock::new();
+
+/// Only the harness binary implements the private child command. In particular
+/// never re-execute an arbitrary embedding application or its test runner.
+pub fn enable_diagnostic_child() {
+    DIAGNOSTIC_CHILD.get_or_init(|| ());
+}
+
+/// Run one literal err.h diagnostic in a disposable process. The fatal calls
+/// perform exit_group, so send the observed input slot before entering them.
+pub fn run_diagnostic_child(function: &str, inputs: &serde_json::Value) -> Result<(), String> {
+    use frankenlibc_abi::err_abi;
+    use std::io::Write;
+
+    let format = parse_string(inputs, "format")?;
+    if format.contains('%') || format.len() > 128 {
+        return Err("diagnostic requires a short literal format".into());
+    }
+    let fmt = CString::new(format).map_err(|e| e.to_string())?;
+    let preset = parse_i32(inputs, "errno")?;
+    let eval = if matches!(function, "err" | "verr") {
+        parse_i32(inputs, "eval")?
+    } else {
+        0
+    };
+    with_printf_va_list(&[], |ap| {
+        let mut out = std::io::stdout().lock();
+        // SAFETY: this child owns its thread-local errno slot.
+        unsafe { frankenlibc_abi::errno_abi::set_abi_errno(preset) };
+        let before = read_abi_errno();
+        out.write_all(&before.to_le_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string())?;
+        if read_abi_errno() != before {
+            return Err("diagnostic input changed before call".into());
+        }
+        // SAFETY: the live NUL-terminated literal cannot consume arguments.
+        // The va_list is valid for this closure. Fatal calls exit only here.
+        unsafe {
+            match function {
+                "warn" => err_abi::warn(fmt.as_ptr()),
+                "vwarn" => err_abi::vwarn(fmt.as_ptr(), ap),
+                "err" => err_abi::err(eval, fmt.as_ptr()),
+                "verr" => err_abi::verr(eval, fmt.as_ptr(), ap),
+                _ => return Err("unsupported diagnostic".into()),
+            }
+        }
+        let after = read_abi_errno();
+        out.write_all(&after.to_le_bytes())
+            .map_err(|e| e.to_string())
+    })
+}
+
 fn execute_err_ops_case(
     function: &str,
     inputs: &serde_json::Value,
@@ -4012,7 +4175,41 @@ fn execute_err_ops_case(
         "verr" | "verrc" | "verrx" | "vwarn" | "vwarnc" | "vwarnx"
     );
 
-    let stderr_body = if with_errno {
+    let mut exit_status = if exits { parse_i32(inputs, "eval")? } else { 0 };
+    let stderr_body = if with_errno && !explicit_code && DIAGNOSTIC_CHILD.get().is_some() {
+        use std::os::unix::process::CommandExt;
+
+        let child = std::process::Command::new("/proc/self/exe")
+            .arg0("fixture")
+            .args(["errno-diagnostic", function, &inputs.to_string()])
+            .env("FRANKENLIBC_MODE", mode)
+            .output()
+            .map_err(|e| e.to_string())?;
+        exit_status = child.status.code().ok_or("diagnostic child signalled")?;
+        let expected_bytes = if exits { 4 } else { 8 };
+        if child.stdout.len() != expected_bytes || (!exits && exit_status != 0) {
+            return Err(format!("invalid diagnostic evidence: {}", child.status));
+        }
+        let mut words = child
+            .stdout
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(i32::from_le_bytes);
+        record_error(ErrorObservation {
+            provider: ErrorProvider::FrankenlibcAbi,
+            channel: ErrorChannel::Input,
+            return_value: None,
+            errno_before: words.next(),
+            errno_after: words.next(),
+        });
+        String::from_utf8(child.stderr)
+            .map_err(|e| e.to_string())?
+            .strip_prefix("fixture: ")
+            .ok_or("missing diagnostic process name")?
+            .to_owned()
+    } else if with_errno {
         let errnum = if explicit_code {
             parse_i32(inputs, "code")?
         } else {
@@ -4032,10 +4229,7 @@ fn execute_err_ops_case(
     }
     output.insert(String::from("exits"), serde_json::json!(exits));
     if exits {
-        output.insert(
-            String::from("exit_status"),
-            serde_json::json!(parse_i32(inputs, "eval")?),
-        );
+        output.insert(String::from("exit_status"), serde_json::json!(exit_status));
     }
     output.insert(String::from("stderr_body"), serde_json::json!(stderr_body));
     if va_list {
@@ -6801,9 +6995,11 @@ fn execute_fopen_case(
         CString::new(filename).map_err(|_| String::from("filename contains interior NUL"))?;
     let mode_c = CString::new(open_mode).map_err(|_| String::from("mode contains interior NUL"))?;
 
+    reset_abi_errno();
     let impl_stream =
         unsafe { frankenlibc_abi::stdio_abi::fopen(filename_c.as_ptr(), mode_c.as_ptr()) };
     let impl_opened = !impl_stream.is_null();
+    observe_abi_return(impl_stream as i64, !impl_opened, Some(0));
     if impl_opened {
         let _ = unsafe { frankenlibc_abi::stdio_abi::fclose(impl_stream) };
     }
@@ -14527,7 +14723,17 @@ fn execute_strtol_case(
     }
 
     let has_nul = s.contains(&0);
-    let (impl_val, _len) = frankenlibc_core::stdlib::strtol(&s[..s.len().saturating_sub(1)], base);
+    let impl_val = if has_nul {
+        reset_abi_errno();
+        // SAFETY: the input contains a terminator and endptr is optional.
+        let value = unsafe {
+            frankenlibc_abi::stdlib_abi::strtol(s.as_ptr().cast(), std::ptr::null_mut(), base)
+        };
+        observe_abi_return(value, value == i64::MIN || value == i64::MAX, Some(0));
+        value
+    } else {
+        frankenlibc_core::stdlib::strtol(&s[..s.len().saturating_sub(1)], base).0
+    };
     let impl_output = impl_val.to_string();
 
     if strict && !has_nul {
@@ -14746,29 +14952,45 @@ fn run_host_iconv_case(
     }
 }
 
-fn run_impl_iconv_case(tocode: &str, fromcode: &str, input: &[u8], out_len: usize) -> String {
-    let Some(mut cd) = frankenlibc_core::iconv::iconv_open(tocode.as_bytes(), fromcode.as_bytes())
-    else {
-        return format_iconv_open_error(frankenlibc_core::iconv::ICONV_EINVAL);
-    };
-
+fn run_impl_iconv_case(
+    tocode: &str,
+    fromcode: &str,
+    input: &mut [u8],
+    out_len: usize,
+) -> Result<String, String> {
+    use frankenlibc_abi::iconv_abi as abi;
+    let to = CString::new(tocode).map_err(|e| e.to_string())?;
+    let from = CString::new(fromcode).map_err(|e| e.to_string())?;
     let mut output = vec![0u8; out_len];
-    let rendered = match frankenlibc_core::iconv::iconv(&mut cd, Some(input), &mut output) {
-        Ok(result) => {
-            let in_left = input.len().saturating_sub(result.in_consumed);
-            let out_left = out_len.saturating_sub(result.out_written);
-            output.truncate(result.out_written);
-            format_iconv_success(result.non_reversible, in_left, out_left, &output)
-        }
-        Err(err) => {
-            let in_left = input.len().saturating_sub(err.in_consumed);
-            let out_left = out_len.saturating_sub(err.out_written);
-            output.truncate(err.out_written);
-            format_iconv_error(err.code, in_left, out_left, &output)
-        }
-    };
-    let _ = frankenlibc_core::iconv::iconv_close(cd);
-    rendered
+    let mut src = input.as_mut_ptr().cast();
+    let mut dst = output.as_mut_ptr().cast();
+    let mut in_left = input.len();
+    let mut out_left = out_len;
+    reset_abi_errno();
+    // SAFETY: the two encoding names are live, NUL-terminated strings.
+    let cd = unsafe { abi::iconv_open(to.as_ptr(), from.as_ptr()) };
+    if cd as usize == usize::MAX {
+        let errno = observe_abi_return(cd as i64, true, Some(0));
+        return Ok(format_iconv_open_error(errno));
+    }
+    reset_abi_errno();
+    // SAFETY: the descriptor belongs to this provider and the two disjoint
+    // buffers and their pointer/length pairs remain live throughout.
+    let rc = unsafe { abi::iconv(cd, &mut src, &mut in_left, &mut dst, &mut out_left) };
+    let errno = observe_abi_return(rc as i64, rc == usize::MAX, Some(0));
+    // SAFETY: close exactly the descriptor returned by the successful open.
+    if unsafe { abi::iconv_close(cd) } != 0 {
+        return Err("failed to close fixture iconv descriptor".into());
+    }
+    if in_left > input.len() || out_left > out_len {
+        return Err("iconv increased a remaining byte count".into());
+    }
+    output.truncate(out_len - out_left);
+    Ok(if rc == usize::MAX {
+        format_iconv_error(errno, in_left, out_left, &output)
+    } else {
+        format_iconv_success(rc, in_left, out_left, &output)
+    })
 }
 
 fn execute_iconv_case(
@@ -14786,17 +15008,17 @@ fn execute_iconv_case(
     let input = parse_u8_vec_any(inputs, &["input", "inbuf", "src"])?;
     let out_len = parse_usize_any(inputs, &["out_len", "dst_len", "outbytesleft"])?;
 
-    // Fixture execution uses core iconv directly, so mirror the ABI's
-    // hardened-only admission rule here instead of letting this conformance
-    // path accidentally exercise a decoder the deployed ABI refuses.
+    // A direct runner in a strict process cannot exercise hardened admission.
+    // Keep its model output but withhold errno until an isolated run measures it.
     let impl_output = if hardened
+        && frankenlibc_abi::conformance_testing::current_mode_debug() != "hardened"
         && frankenlibc_abi::iconv_abi::hardened_iconv_open_denied(
             tocode.as_bytes(),
             fromcode.as_bytes(),
         ) {
         format_iconv_open_error(frankenlibc_core::iconv::ICONV_EINVAL)
     } else {
-        run_impl_iconv_case(&tocode, &fromcode, &input, out_len)
+        run_impl_iconv_case(&tocode, &fromcode, &mut input.clone(), out_len)?
     };
 
     if strict {
@@ -14984,12 +15206,27 @@ fn run_impl_math1(func: &str, x: f64) -> f64 {
         "sin" => frankenlibc_core::math::sin(x),
         "cos" => frankenlibc_core::math::cos(x),
         "tan" => frankenlibc_core::math::tan(x),
-        "asin" => frankenlibc_core::math::asin(x),
-        "acos" => frankenlibc_core::math::acos(x),
+        "asin" | "acos" | "log" | "log10" => {
+            reset_abi_errno();
+            // SAFETY: each function accepts a single double by value, including
+            // out-of-domain values. Preserve the exact result bits before formatting.
+            let value = unsafe {
+                match func {
+                    "asin" => frankenlibc_abi::math_abi::asin(x),
+                    "acos" => frankenlibc_abi::math_abi::acos(x),
+                    "log" => frankenlibc_abi::math_abi::log(x),
+                    _ => frankenlibc_abi::math_abi::log10(x),
+                }
+            };
+            observe_abi_return(
+                value.to_bits() as i64,
+                value.is_nan() && !x.is_nan(),
+                Some(0),
+            );
+            value
+        }
         "atan" => frankenlibc_core::math::atan(x),
         "exp" => frankenlibc_core::math::exp(x),
-        "log" => frankenlibc_core::math::log(x),
-        "log10" => frankenlibc_core::math::log10(x),
         "fabs" => frankenlibc_core::math::fabs(x),
         "ceil" => frankenlibc_core::math::ceil(x),
         "floor" => frankenlibc_core::math::floor(x),
@@ -15016,8 +15253,23 @@ fn run_host_math2(func: &str, a: f64, b: f64) -> f64 {
 fn run_impl_math2(func: &str, a: f64, b: f64) -> f64 {
     match func {
         "atan2" => frankenlibc_core::math::atan2(a, b),
-        "pow" => frankenlibc_core::math::pow(a, b),
-        "fmod" => frankenlibc_core::math::fmod(a, b),
+        "pow" | "fmod" => {
+            reset_abi_errno();
+            // SAFETY: both ABI calls take only doubles by value.
+            let value = unsafe {
+                if func == "pow" {
+                    frankenlibc_abi::math_abi::pow(a, b)
+                } else {
+                    frankenlibc_abi::math_abi::fmod(a, b)
+                }
+            };
+            observe_abi_return(
+                value.to_bits() as i64,
+                value.is_nan() && !a.is_nan() && !b.is_nan(),
+                Some(0),
+            );
+            value
+        }
         _ => f64::NAN,
     }
 }
@@ -15324,6 +15576,14 @@ fn execute_math_lib_version_case(
     })
 }
 
+fn observe_finite_alias(x: f64, value: f64) {
+    observe_abi_return(
+        value.to_bits() as i64,
+        x.is_finite() && value.is_nan(),
+        Some(0),
+    );
+}
+
 fn execute_math_finite_alias_f64_case(
     func: &str,
     inputs: &serde_json::Value,
@@ -15331,7 +15591,10 @@ fn execute_math_finite_alias_f64_case(
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     let x = parse_f64(inputs, "x")?;
-    let impl_output = classify_math_finite_alias_f64(run_impl_math_finite_alias_f64(func, x)?);
+    reset_abi_errno();
+    let value = run_impl_math_finite_alias_f64(func, x)?;
+    observe_finite_alias(x, value);
+    let impl_output = classify_math_finite_alias_f64(value);
     let host_output = classify_math_finite_alias_f64(run_host_math_finite_alias_f64(func, x)?);
 
     Ok(DifferentialExecution {
@@ -15367,8 +15630,13 @@ fn execute_math_finite_alias_mapped_f64_case(
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     let x = parse_f64(inputs, "x")?;
-    let impl_output =
-        classify_math_finite_alias_f64(run_impl_math_finite_alias_mapped_f64(func, x)?);
+    reset_abi_errno();
+    let value = run_impl_math_finite_alias_mapped_f64(func, x)?;
+    // Measure the local f64 mapping only. No host long-double comparison.
+    if func == "__acoshl_finite" {
+        observe_finite_alias(x, value);
+    }
+    let impl_output = classify_math_finite_alias_f64(value);
     let note = if func.contains("f128") {
         "f128 finite alias is fixture-covered as FrankenLibC's documented f64 mapping"
     } else {
@@ -15429,10 +15697,11 @@ fn math_finite_special_wave03_classes(
     match func {
         "__atanh_finite" => {
             let x = parse_f64(inputs, "x")?;
+            reset_abi_errno();
             // SAFETY: finite alias and libm atanh take the fixture value by value.
-            let actual = classify_math_finite_alias_f64(unsafe {
-                frankenlibc_abi::math_abi::__atanh_finite(x)
-            });
+            let value = unsafe { frankenlibc_abi::math_abi::__atanh_finite(x) };
+            observe_finite_alias(x, value);
+            let actual = classify_math_finite_alias_f64(value);
             // SAFETY: host libm atanh takes the fixture value by value.
             let host_actual = classify_math_finite_alias_f64(unsafe { atanh(x) });
             Ok((actual, Some(host_actual), None))
@@ -15469,9 +15738,10 @@ fn math_finite_special_wave03_classes(
         }
         "__asinl_finite" | "__atanhf128_finite" | "__atanhl_finite" => {
             let x = parse_f64(inputs, "x")?;
+            reset_abi_errno();
             // SAFETY: mapped long-double/f128 finite aliases take the fixture
             // value by value and are covered as FrankenLibC f64 mappings.
-            let actual = classify_math_finite_alias_f64(unsafe {
+            let value = unsafe {
                 match func {
                     "__asinl_finite" => frankenlibc_abi::math_abi::__asinl_finite(x),
                     "__atanhf128_finite" => {
@@ -15480,7 +15750,11 @@ fn math_finite_special_wave03_classes(
                     "__atanhl_finite" => frankenlibc_abi::math_abi::__atanhl_finite(x),
                     _ => unreachable!(),
                 }
-            });
+            };
+            if func == "__atanhl_finite" {
+                observe_finite_alias(x, value);
+            }
+            let actual = classify_math_finite_alias_f64(value);
             let note = if func.contains("f128") {
                 "f128 finite alias is fixture-covered as FrankenLibC's documented f64 mapping"
             } else {
@@ -16324,7 +16598,22 @@ fn execute_dlinfo_case(
     ensure_supported_mode(mode)?;
     let handle_kind = parse_string(inputs, "handle")?;
     if handle_kind == "NULL" {
-        return Ok(non_host_execution(String::from("-1")));
+        if inputs["info"] != "NULL" {
+            return Err("null dlinfo handle requires the null-info fixture".into());
+        }
+        let request = parse_i32(inputs, "request")?;
+        reset_abi_errno();
+        // SAFETY: the native null-handle path rejects null info before
+        // dispatch. No invalid argument is passed to the host loader.
+        let rc = unsafe {
+            frankenlibc_abi::glibc_internal_abi::dlinfo(
+                std::ptr::null_mut(),
+                request,
+                std::ptr::null_mut(),
+            )
+        };
+        observe_abi_return(i64::from(rc), rc < 0, Some(0));
+        return Ok(non_host_execution(rc.to_string()));
     }
 
     let request = parse_dlinfo_request(inputs)?;
@@ -16405,17 +16694,25 @@ fn execute_iconv_open_case(
     let tocode = parse_string(inputs, "tocode")?;
     let fromcode = parse_string(inputs, "fromcode")?;
 
-    // Implementation
-    let impl_result = frankenlibc_core::iconv::iconv_open(tocode.as_bytes(), fromcode.as_bytes());
-    let impl_output = if impl_result.is_some() {
+    let to_cstr = CString::new(tocode.as_bytes()).map_err(|e| format!("CString: {e}"))?;
+    let from_cstr = CString::new(fromcode.as_bytes()).map_err(|e| format!("CString: {e}"))?;
+    reset_abi_errno();
+    // SAFETY: both names are NUL-terminated and live throughout the call.
+    let cd =
+        unsafe { frankenlibc_abi::iconv_abi::iconv_open(to_cstr.as_ptr(), from_cstr.as_ptr()) };
+    let opened = cd as usize != usize::MAX;
+    observe_abi_return(cd as i64, !opened, Some(0));
+    let impl_output = if opened {
+        // SAFETY: only close descriptors returned by this ABI.
+        if unsafe { frankenlibc_abi::iconv_abi::iconv_close(cd) } != 0 {
+            return Err("failed to close fixture iconv descriptor".into());
+        }
         String::from("VALID_DESCRIPTOR")
     } else {
         String::from("INVALID")
     };
 
     // Host
-    let to_cstr = CString::new(tocode.as_bytes()).map_err(|e| format!("CString: {e}"))?;
-    let from_cstr = CString::new(fromcode.as_bytes()).map_err(|e| format!("CString: {e}"))?;
     let host_cd = unsafe { libc::iconv_open(to_cstr.as_ptr(), from_cstr.as_ptr()) };
     let host_valid = host_cd as isize != -1;
     let host_output = if host_valid {
@@ -16509,16 +16806,24 @@ fn execute_setlocale_case(
     let category = parse_i32(inputs, "category")?;
     let locale = parse_optional_string(inputs, "locale")?;
 
-    let impl_output = if !frankenlibc_core::locale::valid_category(category) {
+    let name = locale
+        .as_deref()
+        .map(CString::new)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let name_ptr = name.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+    reset_abi_errno();
+    // SAFETY: a null pointer requests the current locale. Otherwise the
+    // name is NUL-terminated and remains alive throughout the call.
+    let ptr = unsafe { frankenlibc_abi::locale_abi::setlocale(category, name_ptr) };
+    observe_abi_return(ptr as i64, ptr.is_null(), Some(0));
+    let impl_output = if ptr.is_null() {
         String::from("NULL")
-    } else if let Some(name) = locale.as_deref() {
-        if frankenlibc_core::locale::is_c_locale(name.as_bytes()) {
-            String::from("C")
-        } else {
-            String::from("NULL")
-        }
     } else {
-        String::from("C")
+        // SAFETY: copy the locale name before another setlocale call.
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
     };
 
     if strict {
@@ -18917,6 +19222,7 @@ fn execute_pthread_mutex_trylock_case(
             format!("lock={}", format_pthread_status(lock_rc))
         } else {
             let trylock_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_trylock(mutex) };
+            record_direct_error(trylock_rc, ErrorProvider::FrankenlibcAbi);
             let unlock_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex) };
             if trylock_rc == libc::EBUSY && unlock_rc == 0 {
                 String::from("EBUSY")
@@ -18930,6 +19236,7 @@ fn execute_pthread_mutex_trylock_case(
         }
     } else {
         let trylock_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_trylock(mutex) };
+        record_direct_error(trylock_rc, ErrorProvider::FrankenlibcAbi);
         let unlock_rc = if trylock_rc == 0 {
             unsafe { frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex) }
         } else {
@@ -18996,7 +19303,7 @@ fn execute_pthread_mutex_unlock_case(
 fn init_pthread_cond_for_case(
     cond: *mut libc::pthread_cond_t,
     attr_clock: Option<c_int>,
-) -> Result<(), String> {
+) -> Result<c_int, String> {
     let mut attr: libc::pthread_condattr_t = unsafe { std::mem::zeroed() };
     let attr_ptr = if let Some(clock_id) = attr_clock {
         let init_rc = unsafe {
@@ -19041,7 +19348,7 @@ fn init_pthread_cond_for_case(
         };
     }
     if rc == 0 {
-        Ok(())
+        Ok(rc)
     } else {
         Err(format!(
             "pthread_cond_init failed: {}",
@@ -19145,6 +19452,11 @@ fn spawn_cond_timedwaiter(
     })
 }
 
+fn observed_pthread_status(rc: i32) -> String {
+    record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
+    format_pthread_status(rc)
+}
+
 fn execute_pthread_cond_init_case(
     inputs: &serde_json::Value,
     mode: &str,
@@ -19156,7 +19468,7 @@ fn execute_pthread_cond_init_case(
         let rc = unsafe {
             frankenlibc_abi::pthread_abi::pthread_cond_init(std::ptr::null_mut(), std::ptr::null())
         };
-        return Ok(non_host_execution(format_pthread_status(rc)));
+        return Ok(non_host_execution(observed_pthread_status(rc)));
     }
 
     let cond = alloc_pthread_cond_ptr();
@@ -19174,11 +19486,7 @@ fn execute_pthread_cond_init_case(
         } else {
             let reinit_rc =
                 unsafe { frankenlibc_abi::pthread_abi::pthread_cond_init(cond, std::ptr::null()) };
-            if reinit_rc == 0 {
-                String::from("0")
-            } else {
-                format_pthread_status(reinit_rc)
-            }
+            observed_pthread_status(reinit_rc)
         }
     } else {
         let rc = if matches!(
@@ -19186,11 +19494,11 @@ fn execute_pthread_cond_init_case(
             Some("NULL")
         ) || attr_clock.is_some()
         {
-            init_pthread_cond_for_case(cond, attr_clock).map(|_| 0)?
+            init_pthread_cond_for_case(cond, attr_clock)?
         } else {
-            init_pthread_cond_for_case(cond, None).map(|_| 0)?
+            init_pthread_cond_for_case(cond, None)?
         };
-        format_pthread_status(rc)
+        observed_pthread_status(rc)
     };
 
     unsafe {
@@ -19211,7 +19519,7 @@ fn execute_pthread_cond_destroy_case(
     if parse_optional_string(inputs, "cond")?.as_deref() == Some("NULL") {
         let rc =
             unsafe { frankenlibc_abi::pthread_abi::pthread_cond_destroy(std::ptr::null_mut()) };
-        return Ok(non_host_execution(format_pthread_status(rc)));
+        return Ok(non_host_execution(observed_pthread_status(rc)));
     }
 
     let state = parse_optional_string(inputs, "state")?;
@@ -19248,6 +19556,7 @@ fn execute_pthread_cond_destroy_case(
             free_pthread_mutex_ptr(mutex);
         }
 
+        record_direct_error(destroy_rc, ErrorProvider::FrankenlibcAbi);
         if destroy_rc == libc::EBUSY {
             String::from("EBUSY")
         } else {
@@ -19264,7 +19573,7 @@ fn execute_pthread_cond_destroy_case(
         init_pthread_cond_for_case(cond, None)?;
         let destroy_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_cond_destroy(cond) };
         unsafe { free_pthread_cond_ptr(cond) };
-        format_pthread_status(destroy_rc)
+        observed_pthread_status(destroy_rc)
     };
 
     Ok(non_host_execution(impl_output))
@@ -19279,7 +19588,7 @@ fn execute_pthread_cond_signal_case(
 
     let cond_alias = parse_string_any(inputs, &["condvar", "cond"])?;
     let impl_output = if cond_alias == "NULL" {
-        format_pthread_status(unsafe {
+        observed_pthread_status(unsafe {
             frankenlibc_abi::pthread_abi::pthread_cond_signal(std::ptr::null_mut())
         })
     } else if cond_alias == "has_one_waiter" {
@@ -19302,6 +19611,7 @@ fn execute_pthread_cond_signal_case(
         std::thread::sleep(std::time::Duration::from_millis(25));
 
         let signal_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_cond_signal(cond) };
+        record_direct_error(signal_rc, ErrorProvider::FrankenlibcAbi);
         let waiter_rc = waiter
             .join()
             .map_err(|_| String::from("signal waiter thread panicked"))??;
@@ -19326,6 +19636,7 @@ fn execute_pthread_cond_signal_case(
         let cond = alloc_pthread_cond_ptr();
         init_pthread_cond_for_case(cond, None)?;
         let signal_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_cond_signal(cond) };
+        record_direct_error(signal_rc, ErrorProvider::FrankenlibcAbi);
         unsafe {
             let _ = frankenlibc_abi::pthread_abi::pthread_cond_destroy(cond);
             free_pthread_cond_ptr(cond);
@@ -19345,7 +19656,7 @@ fn execute_pthread_cond_broadcast_case(
 
     let cond_alias = parse_string_any(inputs, &["condvar", "cond"])?;
     let impl_output = if cond_alias == "NULL" {
-        format_pthread_status(unsafe {
+        observed_pthread_status(unsafe {
             frankenlibc_abi::pthread_abi::pthread_cond_broadcast(std::ptr::null_mut())
         })
     } else if cond_alias == "has_multiple_waiters" {
@@ -19379,6 +19690,7 @@ fn execute_pthread_cond_broadcast_case(
         std::thread::sleep(std::time::Duration::from_millis(25));
 
         let broadcast_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_cond_broadcast(cond) };
+        record_direct_error(broadcast_rc, ErrorProvider::FrankenlibcAbi);
         let waiter_1_rc = waiter_1
             .join()
             .map_err(|_| String::from("first broadcast waiter thread panicked"))??;
@@ -19407,6 +19719,7 @@ fn execute_pthread_cond_broadcast_case(
         let cond = alloc_pthread_cond_ptr();
         init_pthread_cond_for_case(cond, None)?;
         let broadcast_rc = unsafe { frankenlibc_abi::pthread_abi::pthread_cond_broadcast(cond) };
+        record_direct_error(broadcast_rc, ErrorProvider::FrankenlibcAbi);
         unsafe {
             let _ = frankenlibc_abi::pthread_abi::pthread_cond_destroy(cond);
             free_pthread_cond_ptr(cond);
@@ -19480,13 +19793,18 @@ fn execute_pthread_cond_wait_case(
             if lock_rc != 0 {
                 format!("lock_failed:{}", format_pthread_status(lock_rc))
             } else {
-                let mut wait_rc = 0;
+                let mut last_wait = None;
                 while predicate.load(Ordering::Acquire) == 0 {
-                    wait_rc = frankenlibc_abi::pthread_abi::pthread_cond_wait(cond, mutex);
+                    let wait_rc = frankenlibc_abi::pthread_abi::pthread_cond_wait(cond, mutex);
+                    last_wait = Some(wait_rc);
                     if wait_rc != 0 {
                         break;
                     }
                 }
+                if let Some(rc) = last_wait {
+                    record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
+                }
+                let wait_rc = last_wait.unwrap_or_default();
                 let unlock_rc = frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex);
                 let (first_signal_rc, second_signal_rc) = notifier
                     .join()
@@ -19574,6 +19892,7 @@ fn execute_pthread_cond_wait_case(
                 format!("lock_failed:{}", format_pthread_status(lock_rc))
             } else {
                 let wait_rc = frankenlibc_abi::pthread_abi::pthread_cond_wait(cond, mutex_b);
+                record_direct_error(wait_rc, ErrorProvider::FrankenlibcAbi);
                 cond_woke.store(true, std::sync::atomic::Ordering::Release);
                 let unlock_rc = frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex_b);
                 let notify_rc = notifier
@@ -19623,6 +19942,9 @@ fn execute_pthread_cond_wait_case(
             } else {
                 0
             };
+            if lock_rc == 0 {
+                record_direct_error(wait_rc, ErrorProvider::FrankenlibcAbi);
+            }
             if lock_rc == 0 && wait_rc == libc::EINVAL && unlock_rc == 0 {
                 String::from("EINVAL")
             } else {
@@ -19642,7 +19964,7 @@ fn execute_pthread_cond_wait_case(
     } else if mutex_alias == "NULL" {
         let cond = alloc_pthread_cond_ptr();
         init_pthread_cond_for_case(cond, None)?;
-        let output = format_pthread_status(unsafe {
+        let output = observed_pthread_status(unsafe {
             frankenlibc_abi::pthread_abi::pthread_cond_wait(cond, std::ptr::null_mut())
         });
         unsafe {
@@ -19665,6 +19987,7 @@ fn execute_pthread_cond_wait_case(
                 format!("lock_failed:{}", format_pthread_status(lock_rc))
             } else {
                 let wait_rc = frankenlibc_abi::pthread_abi::pthread_cond_wait(cond, mutex);
+                record_direct_error(wait_rc, ErrorProvider::FrankenlibcAbi);
                 cond_woke.store(true, std::sync::atomic::Ordering::Release);
                 let notify_rc = notifier
                     .join()
@@ -19758,6 +20081,9 @@ fn execute_pthread_cond_timedwait_case(
             } else {
                 0
             };
+            if lock_rc == 0 {
+                record_direct_error(wait_rc, ErrorProvider::FrankenlibcAbi);
+            }
             if lock_rc == 0 && wait_rc == libc::EINVAL && unlock_rc == 0 {
                 String::from("EINVAL")
             } else {
@@ -19778,7 +20104,7 @@ fn execute_pthread_cond_timedwait_case(
         let cond = alloc_pthread_cond_ptr();
         init_pthread_cond_for_case(cond, attr_clock)?;
         let abstime = clock_abstime_after(clock_id, 25)?;
-        let output = format_pthread_status(unsafe {
+        let output = observed_pthread_status(unsafe {
             frankenlibc_abi::pthread_abi::pthread_cond_timedwait(
                 cond,
                 std::ptr::null_mut(),
@@ -19841,6 +20167,7 @@ fn execute_pthread_cond_timedwait_case(
                     0
                 };
                 let unlock_rc = frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex);
+                record_direct_error(wait_rc, ErrorProvider::FrankenlibcAbi);
                 if wait_rc == 0 && unlock_rc == 0 && notify_rc == 0 {
                     String::from("0")
                 } else if wait_rc != 0 && notify_rc == 0 && unlock_rc == 0 {
@@ -19903,6 +20230,9 @@ fn execute_pthread_cond_clockwait_case(
             } else {
                 0
             };
+            if lock_rc == 0 {
+                record_direct_error(wait_rc, ErrorProvider::FrankenlibcAbi);
+            }
             if lock_rc == 0 && wait_rc == libc::EINVAL && unlock_rc == 0 {
                 String::from("EINVAL")
             } else {
@@ -19923,7 +20253,7 @@ fn execute_pthread_cond_clockwait_case(
         let cond = alloc_pthread_cond_ptr();
         init_pthread_cond_for_case(cond, None)?;
         let abstime = build_timespec_from_fixture(inputs, clock_id, 200)?;
-        let output = format_pthread_status(unsafe {
+        let output = observed_pthread_status(unsafe {
             frankenlibc_abi::pthread_abi::pthread_cond_clockwait(
                 cond,
                 std::ptr::null_mut(),
@@ -19956,7 +20286,7 @@ fn execute_pthread_cond_clockwait_case(
                     );
                     let unlock_rc = frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex);
                     if unlock_rc == 0 {
-                        format_pthread_status(wait_rc)
+                        observed_pthread_status(wait_rc)
                     } else {
                         format!(
                             "wait={};unlock={}",
@@ -19995,6 +20325,7 @@ fn execute_pthread_cond_clockwait_case(
                         0
                     };
                     let unlock_rc = frankenlibc_abi::pthread_abi::pthread_mutex_unlock(mutex);
+                    record_direct_error(wait_rc, ErrorProvider::FrankenlibcAbi);
                     if wait_rc == 0 && notify_rc == 0 && unlock_rc == 0 {
                         String::from("0")
                     } else if notify_rc == 0 && unlock_rc == 0 {
@@ -20049,7 +20380,7 @@ fn execute_pthread_timedjoin_np_case(
                     abstime_ptr,
                 )
             };
-            format_pthread_status(rc)
+            observed_pthread_status(rc)
         }
         "invalid_handle" => {
             let thread = create_managed_pthread(0)?;
@@ -20062,7 +20393,7 @@ fn execute_pthread_timedjoin_np_case(
                     &ts as *const libc::timespec,
                 )
             };
-            format_pthread_status(rc)
+            observed_pthread_status(rc)
         }
         "detached" => {
             let thread = create_managed_pthread(150)?;
@@ -20076,7 +20407,7 @@ fn execute_pthread_timedjoin_np_case(
                 )
             };
             wait_for_detached_pthread_exit(thread)?;
-            format_pthread_status(rc)
+            observed_pthread_status(rc)
         }
         "running" | "running_long" => {
             let sleep_ms = if thread_alias == "running_long" {
@@ -20102,7 +20433,7 @@ fn execute_pthread_timedjoin_np_case(
             if rc != 0 {
                 join_managed_pthread(thread)?;
             }
-            format_pthread_status(rc)
+            observed_pthread_status(rc)
         }
         other => return Err(format!("unsupported timedjoin thread alias: {other}")),
     };
@@ -20121,7 +20452,7 @@ fn execute_pthread_tryjoin_np_case(
     let impl_output = match thread_alias.as_str() {
         "self" => {
             let self_id = unsafe { frankenlibc_abi::pthread_abi::pthread_self() };
-            format_pthread_status(unsafe {
+            observed_pthread_status(unsafe {
                 frankenlibc_abi::pthread_abi::pthread_tryjoin_np(self_id, std::ptr::null_mut())
             })
         }
@@ -20132,11 +20463,8 @@ fn execute_pthread_tryjoin_np_case(
                 let rc = unsafe {
                     frankenlibc_abi::pthread_abi::pthread_tryjoin_np(thread, std::ptr::null_mut())
                 };
-                if rc == 0 {
-                    break String::from("0");
-                }
                 if rc != libc::EBUSY || std::time::Instant::now() >= deadline {
-                    break format_pthread_status(rc);
+                    break observed_pthread_status(rc);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -20147,7 +20475,7 @@ fn execute_pthread_tryjoin_np_case(
                 frankenlibc_abi::pthread_abi::pthread_tryjoin_np(thread, std::ptr::null_mut())
             };
             join_managed_pthread(thread)?;
-            format_pthread_status(rc)
+            observed_pthread_status(rc)
         }
         "detached" => {
             let thread = create_managed_pthread(150)?;
@@ -20156,12 +20484,12 @@ fn execute_pthread_tryjoin_np_case(
                 frankenlibc_abi::pthread_abi::pthread_tryjoin_np(thread, std::ptr::null_mut())
             };
             wait_for_detached_pthread_exit(thread)?;
-            format_pthread_status(rc)
+            observed_pthread_status(rc)
         }
         "invalid_handle" => {
             let thread = create_managed_pthread(0)?;
             join_managed_pthread(thread)?;
-            format_pthread_status(unsafe {
+            observed_pthread_status(unsafe {
                 frankenlibc_abi::pthread_abi::pthread_tryjoin_np(thread, std::ptr::null_mut())
             })
         }
@@ -20191,7 +20519,7 @@ fn execute_pthread_clockjoin_np_case(
                 abstime_storage = build_timespec_from_fixture(inputs, clock_id, 500)?;
                 &abstime_storage as *const libc::timespec
             };
-            format_pthread_status(unsafe {
+            observed_pthread_status(unsafe {
                 frankenlibc_abi::pthread_abi::pthread_clockjoin_np(
                     self_id,
                     std::ptr::null_mut(),
@@ -20225,7 +20553,7 @@ fn execute_pthread_clockjoin_np_case(
             if rc != 0 {
                 join_managed_pthread(thread)?;
             }
-            format_pthread_status(rc)
+            observed_pthread_status(rc)
         }
         "detached" => {
             let thread = create_managed_pthread(150)?;
@@ -20240,7 +20568,7 @@ fn execute_pthread_clockjoin_np_case(
                 )
             };
             wait_for_detached_pthread_exit(thread)?;
-            format_pthread_status(rc)
+            observed_pthread_status(rc)
         }
         other => return Err(format!("unsupported clockjoin thread alias: {other}")),
     };
@@ -20263,7 +20591,7 @@ fn execute_pthread_getattr_np_case(
         let rc = unsafe {
             frankenlibc_abi::pthread_abi::pthread_getattr_np(self_id, std::ptr::null_mut())
         };
-        return Ok(non_host_execution(format_pthread_status(rc)));
+        return Ok(non_host_execution(observed_pthread_status(rc)));
     }
 
     let mut attr: libc::pthread_attr_t = unsafe { std::mem::zeroed() };
@@ -20276,6 +20604,7 @@ fn execute_pthread_getattr_np_case(
                     &mut attr as *mut libc::pthread_attr_t,
                 )
             };
+            record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
             if rc != 0 {
                 format_pthread_status(rc)
             } else if check.as_deref() == Some("stack") {
@@ -20310,6 +20639,7 @@ fn execute_pthread_getattr_np_case(
                     &mut attr as *mut libc::pthread_attr_t,
                 )
             };
+            record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
             join_managed_pthread(thread)?;
             format_pthread_status(rc)
         }
@@ -20322,6 +20652,7 @@ fn execute_pthread_getattr_np_case(
                     &mut attr as *mut libc::pthread_attr_t,
                 )
             };
+            record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
             let output = if rc != 0 {
                 format_pthread_status(rc)
             } else if check.as_deref() == Some("detach_state") {
@@ -20488,6 +20819,7 @@ fn execute_pthread_key_create_case(
         let _ = frankenlibc_core::pthread::pthread_key_delete(key);
     }
 
+    record_direct_error(rc, ErrorProvider::RustCore);
     Ok(DifferentialExecution {
         host_output: String::from("SKIP"),
         impl_output: format_pthread_status(rc),
@@ -20535,6 +20867,7 @@ fn execute_pthread_key_delete_case(
         }
     };
 
+    record_direct_error(rc, ErrorProvider::RustCore);
     Ok(DifferentialExecution {
         host_output: String::from("SKIP"),
         impl_output: format_pthread_status(rc),
@@ -20606,6 +20939,7 @@ fn execute_pthread_setspecific_case(
         }
     };
 
+    record_direct_error(rc, ErrorProvider::RustCore);
     Ok(DifferentialExecution {
         host_output: String::from("SKIP"),
         impl_output: format_pthread_status(rc),
@@ -21095,10 +21429,10 @@ fn execute_waitpid_case(
         unsafe { frankenlibc_abi::errno_abi::set_abi_errno(0) };
         let rc =
             unsafe { frankenlibc_abi::process_abi::waitpid(requested_pid, &mut status, options) };
+        let errno = observe_abi_return(i64::from(rc), rc < 0, Some(0));
         if rc == 0 {
             return Ok(non_host_execution("0".to_string()));
         }
-        let errno = unsafe { *frankenlibc_abi::errno_abi::__errno_location() };
         let output = if rc < 0 && errno == libc::ECHILD {
             "ECHILD".to_string()
         } else {
@@ -21188,13 +21522,12 @@ fn execute_isatty_case(
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     let fd = parse_i32(inputs, "fd")?;
+    // SAFETY: the sentinel is private to the calling thread.
+    unsafe { frankenlibc_abi::errno_abi::set_abi_errno(-1) };
     let result = unsafe { frankenlibc_abi::unistd_abi::isatty(fd) };
-    let impl_output = if result == 0 || result == 1 {
-        if fd < 0 {
-            "0".to_string()
-        } else {
-            "0_OR_1".to_string()
-        }
+    observe_abi_return(i64::from(result), result == 0 && fd < 0, Some(-1));
+    let impl_output = if fd >= 0 && matches!(result, 0 | 1) {
+        "0_OR_1".to_string()
     } else {
         format!("{result}")
     };
@@ -21209,7 +21542,9 @@ fn execute_access_case(
     let path = parse_string(inputs, "path")?;
     let amode = parse_i32(inputs, "mode")?;
     let path_c = std::ffi::CString::new(path).map_err(|_| "path contains NUL")?;
+    poll_event_loop_reset_errno();
     let result = unsafe { frankenlibc_abi::unistd_abi::access(path_c.as_ptr(), amode) };
+    observe_abi_return(i64::from(result), result < 0, Some(0));
     Ok(non_host_execution(format!("{result}")))
 }
 
@@ -21279,11 +21614,15 @@ fn execute_close_case(
             return Err(format!("unsupported dynamic fd fixture: {fd_name}"));
         }
         let fd = open_dev_null_fd("close")?;
+        poll_event_loop_reset_errno();
         let result = unsafe { frankenlibc_abi::unistd_abi::close(fd) };
+        observe_abi_return(i64::from(result), result < 0, Some(0));
         return Ok(non_host_execution(format!("{result}")));
     }
     let fd = parse_i32(inputs, "fd")?;
+    poll_event_loop_reset_errno();
     let result = unsafe { frankenlibc_abi::unistd_abi::close(fd) };
+    observe_abi_return(i64::from(result), result < 0, Some(0));
     Ok(non_host_execution(format!("{result}")))
 }
 
@@ -22944,14 +23283,7 @@ fn euidaccess_fixture_actual() -> Result<String, String> {
     // SAFETY: A null path exercises the deterministic effective-access failure
     // class and cannot inspect host filesystem state.
     let rc = unsafe { frankenlibc_abi::unistd_abi::euidaccess(std::ptr::null(), libc::F_OK) };
-    if rc == 0 {
-        Ok(String::from("EUIDACCESS_NULL_RC_0"))
-    } else {
-        Ok(format!(
-            "EUIDACCESS_NULL_ERROR_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
-        ))
-    }
+    Ok(invalid_fd_error_result("EUIDACCESS_NULL", rc))
 }
 
 fn encrypt_fixture_actual(function: &str) -> Result<String, String> {
@@ -23109,10 +23441,7 @@ fn epoll_pwait2_fixture_actual(inputs: &serde_json::Value) -> Result<String, Str
     if rc >= 0 {
         Ok(format!("EPOLL_PWAIT2_RC_{rc}"))
     } else {
-        Ok(format!(
-            "EPOLL_PWAIT2_ERROR_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
-        ))
+        Ok(format!("EPOLL_PWAIT2_ERROR_{}", poll_failure_class(rc)))
     }
 }
 
@@ -23337,13 +23666,11 @@ fn exec_null_envp() -> [*const c_char; 1] {
 }
 
 fn exec_error_result(prefix: &str, rc: c_int) -> String {
+    let errno = observe_abi_return(i64::from(rc), rc != 0, Some(0));
     if rc == 0 {
         format!("{prefix}_RC_0")
     } else {
-        format!(
-            "{prefix}_ERROR_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
-        )
+        format!("{prefix}_ERROR_{}", poll_event_loop_errno_class(errno))
     }
 }
 
@@ -23420,14 +23747,7 @@ fn faccessat_fixture_actual() -> Result<String, String> {
             libc::AT_EACCESS,
         )
     };
-    if rc == 0 {
-        Ok(String::from("FACCESSAT_NULL_RC_0"))
-    } else {
-        Ok(format!(
-            "FACCESSAT_NULL_ERROR_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
-        ))
-    }
+    Ok(invalid_fd_error_result("FACCESSAT_NULL", rc))
 }
 
 fn fallocate_fixture_actual(function: &str) -> Result<String, String> {
@@ -23439,25 +23759,19 @@ fn fallocate_fixture_actual(function: &str) -> Result<String, String> {
             _ => unreachable!("validated fallocate function"),
         }
     };
-    if rc == 0 {
-        Ok(format!("{}_INVALID_FD_RC_0", function.to_ascii_uppercase()))
-    } else {
-        Ok(format!(
-            "{}_INVALID_FD_ERROR_{}",
-            function.to_ascii_uppercase(),
-            poll_event_loop_errno_class(poll_event_loop_errno())
-        ))
-    }
+    let prefix = match function {
+        "fallocate" => "FALLOCATE_INVALID_FD",
+        _ => "FALLOCATE64_INVALID_FD",
+    };
+    Ok(invalid_fd_error_result(prefix, rc))
 }
 
 fn invalid_fd_error_result(prefix: &str, rc: c_int) -> String {
+    let errno = observe_abi_return(i64::from(rc), rc != 0, Some(0));
     if rc == 0 {
         format!("{prefix}_RC_0")
     } else {
-        format!(
-            "{prefix}_ERROR_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
-        )
+        format!("{prefix}_ERROR_{}", poll_event_loop_errno_class(errno))
     }
 }
 
@@ -23514,7 +23828,7 @@ fn fcntl64_fixture_actual() -> Result<String, String> {
 fn fcrypt_fixture_actual() -> Result<String, String> {
     poll_event_loop_reset_errno();
     let ptr = unsafe { frankenlibc_abi::unistd_abi::fcrypt(std::ptr::null(), std::ptr::null()) };
-    let errno_class = poll_event_loop_errno_class(poll_event_loop_errno());
+    let errno_class = poll_event_loop_errno_class(observe_abi_return(ptr as i64, true, Some(0)));
     // The failure TOKEN and the errno are both part of the contract. Recording only
     // null-ness would accept a non-NULL return that forgot to set errno, or one that
     // returned a plausible-looking hash instead of the "*0" failure token -- either of
@@ -23574,6 +23888,7 @@ fn fgetgrent_r_fixture_actual() -> Result<String, String> {
             &mut result,
         )
     };
+    record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
     if result.is_null() {
         Ok(format!("FGETGRENT_R_NULL_STREAM_RC_{rc}_RESULT_NULL"))
     } else {
@@ -23601,6 +23916,7 @@ fn fgetpwent_r_fixture_actual() -> Result<String, String> {
             &mut result,
         )
     };
+    record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
     if result.is_null() {
         Ok(format!("FGETPWENT_R_NULL_STREAM_RC_{rc}_RESULT_NULL"))
     } else {
@@ -23628,6 +23944,7 @@ fn fgetspent_r_fixture_actual() -> Result<String, String> {
             &mut result,
         )
     };
+    record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
     if result.is_null() {
         Ok(format!("FGETSPENT_R_NULL_STREAM_RC_{rc}_RESULT_NULL"))
     } else {
@@ -23636,13 +23953,11 @@ fn fgetspent_r_fixture_actual() -> Result<String, String> {
 }
 
 fn invalid_isize_error_result(prefix: &str, rc: isize) -> String {
+    let errno = observe_abi_return(rc as i64, rc < 0, Some(0));
     if rc >= 0 {
         format!("{prefix}_RC_{rc}")
     } else {
-        format!(
-            "{prefix}_ERROR_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
-        )
+        format!("{prefix}_ERROR_{}", poll_event_loop_errno_class(errno))
     }
 }
 
@@ -23703,7 +24018,7 @@ fn forkpty_fixture_actual() -> Result<String, String> {
     if rc < 0 {
         Ok(format!(
             "FORKPTY_NULL_MASTER_ERROR_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
+            poll_failure_class(rc)
         ))
     } else {
         Ok(String::from(
@@ -23720,7 +24035,7 @@ fn fpathconf_fixture_actual() -> Result<String, String> {
     } else {
         Ok(format!(
             "FPATHCONF_INVALID_FD_ERROR_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
+            poll_event_loop_errno_class(observe_abi_return(rc, true, Some(0)))
         ))
     }
 }
@@ -23927,7 +24242,7 @@ fn fts64_children_fixture_actual() -> Result<String, String> {
     if ptr.is_null() {
         Ok(format!(
             "FTS64_CHILDREN_NULL_STREAM_PTR_NULL_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
+            poll_failure_class(0)
         ))
     } else {
         Ok(String::from(
@@ -23950,7 +24265,7 @@ fn fts64_open_fixture_actual() -> Result<String, String> {
     if ptr.is_null() {
         Ok(format!(
             "FTS64_OPEN_NULL_ARGV_PTR_NULL_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
+            poll_failure_class(0)
         ))
     } else {
         Ok(String::from("FTS64_OPEN_NULL_ARGV_UNEXPECTED_NONNULL"))
@@ -23963,7 +24278,7 @@ fn fts64_read_fixture_actual() -> Result<String, String> {
     if ptr.is_null() {
         Ok(format!(
             "FTS64_READ_NULL_STREAM_PTR_NULL_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
+            poll_failure_class(0)
         ))
     } else {
         Ok(String::from("FTS64_READ_NULL_STREAM_UNEXPECTED_NONNULL"))
@@ -23984,7 +24299,7 @@ fn fts_children_fixture_actual() -> Result<String, String> {
     if ptr.is_null() {
         Ok(format!(
             "FTS_CHILDREN_NULL_STREAM_PTR_NULL_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
+            poll_failure_class(0)
         ))
     } else {
         Ok(String::from("FTS_CHILDREN_NULL_STREAM_UNEXPECTED_NONNULL"))
@@ -24998,7 +25313,7 @@ fn stdio_libio_symbol_actual(function: &str, inputs: &serde_json::Value) -> Resu
         "remove" => {
             stdio_libio_reset_errno();
             let rc = unsafe { frankenlibc_abi::stdio_abi::remove(std::ptr::null()) };
-            let errno = stdio_libio_errno_class(stdio_libio_errno());
+            let errno = stdio_libio_errno_class(observe_abi_return(i64::from(rc), rc < 0, Some(0)));
             Ok(format!("REMOVE_NULL_RC_{rc}_ERRNO_{errno}"))
         }
         "rewind" => stdio_libio_tmpfile(|stream| {
@@ -25033,10 +25348,6 @@ fn stdio_libio_symbol_actual(function: &str, inputs: &serde_json::Value) -> Resu
 
 fn stdio_libio_reset_errno() {
     unsafe { frankenlibc_abi::errno_abi::set_abi_errno(0) };
-}
-
-fn stdio_libio_errno() -> i32 {
-    unsafe { *frankenlibc_abi::errno_abi::__errno_location() }
 }
 
 fn stdio_libio_errno_class(errno: i32) -> &'static str {
@@ -25227,14 +25538,17 @@ fn execute_pthread_join_case(
     let thread_str = inputs.get("thread").and_then(|v| v.as_str()).unwrap_or("");
 
     if thread_str == "null" {
-        return Ok(non_host_execution("EINVAL".to_string()));
+        // SAFETY: the native guard bypasses host dispatch. The native registry
+        // rejects an unknown handle before dereferencing it.
+        let rc = unsafe { frankenlibc_abi::pthread_abi::pthread_join(0, std::ptr::null_mut()) };
+        return Ok(non_host_execution(observed_pthread_status(rc)));
     }
 
     if thread_str == "self" {
         let self_tid = unsafe { frankenlibc_abi::pthread_abi::pthread_self() };
         let result =
             unsafe { frankenlibc_abi::pthread_abi::pthread_join(self_tid, std::ptr::null_mut()) };
-        return Ok(non_host_execution(format_pthread_status(result)));
+        return Ok(non_host_execution(observed_pthread_status(result)));
     }
 
     if thread_str == "valid_handle" {
@@ -25248,6 +25562,7 @@ fn execute_pthread_join_case(
         let thread = create_managed_pthread(expected_retval)?;
         let mut retval = std::ptr::null_mut();
         let rc = unsafe { frankenlibc_abi::pthread_abi::pthread_join(thread, &mut retval) };
+        record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
         if rc != 0 {
             return Ok(non_host_execution(format_pthread_status(rc)));
         }
@@ -25272,12 +25587,16 @@ fn execute_pthread_detach_case(
     let thread_str = inputs.get("thread").and_then(|v| v.as_str()).unwrap_or("");
 
     if thread_str == "null" {
-        return Ok(non_host_execution("EINVAL".to_string()));
+        // SAFETY: native-only dispatch checks the registry before dereferencing
+        // the handle. No invalid handle is passed to the host.
+        let rc = unsafe { frankenlibc_abi::pthread_abi::pthread_detach(0) };
+        return Ok(non_host_execution(observed_pthread_status(rc)));
     }
 
     if thread_str == "valid_running_handle" {
         let thread = create_managed_pthread(150)?;
         let rc = unsafe { frankenlibc_abi::pthread_abi::pthread_detach(thread) };
+        record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
         if rc != 0 {
             let _ = join_managed_pthread(thread);
             return Ok(non_host_execution(format_pthread_status(rc)));
@@ -25290,6 +25609,7 @@ fn execute_pthread_detach_case(
         let thread = create_managed_pthread(0)?;
         std::thread::sleep(std::time::Duration::from_millis(20));
         let rc = unsafe { frankenlibc_abi::pthread_abi::pthread_detach(thread) };
+        record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
         if rc != 0 {
             let _ = join_managed_pthread(thread);
         }
@@ -25311,7 +25631,9 @@ fn execute_socket_case(
     let domain = parse_i32(inputs, "domain")?;
     let sock_type = parse_i32(inputs, "type")?;
     let protocol = parse_i32(inputs, "protocol").unwrap_or(0);
+    socket_network_reset_errno();
     let fd = unsafe { frankenlibc_abi::socket_abi::socket(domain, sock_type, protocol) };
+    observe_abi_return(i64::from(fd), fd < 0, Some(0));
     let impl_output = if fd >= 0 {
         unsafe { frankenlibc_abi::unistd_abi::close(fd) };
         "FD_POSITIVE".to_string()
@@ -25327,7 +25649,9 @@ fn execute_bind_case(
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     let sockfd = parse_i32(inputs, "sockfd")?;
+    socket_network_reset_errno();
     let result = unsafe { frankenlibc_abi::socket_abi::bind(sockfd, std::ptr::null(), 0) };
+    observe_abi_return(i64::from(result), result < 0, Some(0));
     Ok(non_host_execution(format!("{result}")))
 }
 
@@ -25338,7 +25662,9 @@ fn execute_listen_case(
     ensure_supported_mode(mode)?;
     let sockfd = parse_i32(inputs, "sockfd")?;
     let backlog = parse_i32(inputs, "backlog").unwrap_or(5);
+    socket_network_reset_errno();
     let result = unsafe { frankenlibc_abi::socket_abi::listen(sockfd, backlog) };
+    observe_abi_return(i64::from(result), result < 0, Some(0));
     Ok(non_host_execution(format!("{result}")))
 }
 
@@ -25349,7 +25675,9 @@ fn execute_shutdown_case(
     ensure_supported_mode(mode)?;
     let sockfd = parse_i32(inputs, "sockfd")?;
     let how = parse_i32(inputs, "how").unwrap_or(2);
+    socket_network_reset_errno();
     let result = unsafe { frankenlibc_abi::socket_abi::shutdown(sockfd, how) };
+    observe_abi_return(i64::from(result), result < 0, Some(0));
     Ok(non_host_execution(format!("{result}")))
 }
 
@@ -25361,6 +25689,7 @@ fn execute_getsockname_case(
     let sockfd = parse_i32(inputs, "sockfd")?;
     let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut addrlen: u32 = std::mem::size_of::<libc::sockaddr_storage>() as u32;
+    socket_network_reset_errno();
     let result = unsafe {
         frankenlibc_abi::socket_abi::getsockname(
             sockfd,
@@ -25368,6 +25697,7 @@ fn execute_getsockname_case(
             &mut addrlen,
         )
     };
+    observe_abi_return(i64::from(result), result < 0, Some(0));
     Ok(non_host_execution(format!("{result}")))
 }
 
@@ -25416,6 +25746,7 @@ fn execute_send_case(
 
     if inputs.get("sockfd").is_some() {
         let sockfd = parse_i32(inputs, "sockfd")?;
+        socket_network_reset_errno();
         let result = unsafe {
             frankenlibc_abi::socket_abi::send(
                 sockfd,
@@ -25424,6 +25755,7 @@ fn execute_send_case(
                 flags,
             )
         };
+        observe_abi_return(result as i64, result < 0, Some(0));
         return Ok(non_host_execution(format!("{result}")));
     }
 
@@ -25458,6 +25790,7 @@ fn execute_recv_case(
     if inputs.get("sockfd").is_some() {
         let sockfd = parse_i32(inputs, "sockfd")?;
         let mut buf = vec![0u8; payload.len().max(1)];
+        socket_network_reset_errno();
         let result = unsafe {
             frankenlibc_abi::socket_abi::recv(
                 sockfd,
@@ -25466,6 +25799,7 @@ fn execute_recv_case(
                 flags,
             )
         };
+        observe_abi_return(result as i64, result < 0, Some(0));
         return Ok(non_host_execution(format!("{result}")));
     }
 
@@ -25615,25 +25949,21 @@ fn socket_network_errno_class(errno: i32) -> &'static str {
 }
 
 fn socket_network_error_class(prefix: &str, rc: isize) -> String {
+    let errno = observe_abi_return(rc as i64, rc < 0, Some(0));
     if rc >= 0 {
         format!("{prefix}_RC_{rc}")
     } else {
-        format!(
-            "{prefix}_ERROR_{}",
-            socket_network_errno_class(socket_network_errno())
-        )
+        format!("{prefix}_ERROR_{}", socket_network_errno_class(errno))
     }
 }
 
 fn socket_network_fd_class(prefix: &str, fd: c_int) -> String {
+    let errno = observe_abi_return(i64::from(fd), fd < 0, Some(0));
     if fd >= 0 {
         close_socket_fd(fd);
         format!("{prefix}_FD_CREATED")
     } else {
-        format!(
-            "{prefix}_ERROR_{}",
-            socket_network_errno_class(socket_network_errno())
-        )
+        format!("{prefix}_ERROR_{}", socket_network_errno_class(errno))
     }
 }
 
@@ -25810,7 +26140,9 @@ fn execute_tcgetattr_case(
         frankenlibc_abi::errno_abi::set_abi_errno(0);
     }
     let result = unsafe { frankenlibc_abi::termios_abi::tcgetattr(fd, &mut termios) };
-    let impl_errno = unsafe { *frankenlibc_abi::errno_abi::__errno_location() };
+    // The stdin fixture permits a non-terminal. Only the invalid descriptor
+    // fixture requires a specific error.
+    let impl_errno = observe_abi_return(i64::from(result), fd < 0 && result < 0, Some(0));
     let impl_output = if result == 0 || (result == -1 && impl_errno == libc::ENOTTY) {
         "0_OR_ENOTTY".to_string()
     } else {
@@ -26162,7 +26494,9 @@ fn execute_clock_gettime_case(
     ensure_supported_mode(mode)?;
     let clk_id = parse_i32(inputs, "clk_id")?;
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    reset_abi_errno();
     let result = unsafe { frankenlibc_abi::time_abi::clock_gettime(clk_id, &mut ts) };
+    observe_abi_return(i64::from(result), result < 0, Some(0));
     Ok(non_host_execution(format!("{result}")))
 }
 
@@ -27364,7 +27698,9 @@ fn execute_opendir_case(
     ensure_supported_mode(mode)?;
     let name = parse_string(inputs, "name")?;
     let name_c = std::ffi::CString::new(name).map_err(|_| "name contains NUL")?;
+    reset_abi_errno();
     let dirp = unsafe { frankenlibc_abi::dirent_abi::opendir(name_c.as_ptr()) };
+    observe_abi_return(dirp as i64, dirp.is_null(), Some(0));
     let impl_output = if dirp.is_null() {
         "NULL".to_string()
     } else {
@@ -27780,6 +28116,10 @@ fn poll_event_loop_errno() -> i32 {
     unsafe { *frankenlibc_abi::errno_abi::__errno_location() }
 }
 
+fn poll_failure_class(rc: c_int) -> &'static str {
+    poll_event_loop_errno_class(observe_abi_return(i64::from(rc), true, Some(0)))
+}
+
 fn poll_event_loop_errno_class(errno: i32) -> &'static str {
     match errno {
         libc::EBADF => "EBADF",
@@ -27843,10 +28183,7 @@ fn poll_event_loop_epoll_ctl_actual(inputs: &serde_json::Value) -> Result<String
     if rc == 0 {
         Ok(String::from("EPOLL_CTL_RC_0"))
     } else {
-        Ok(format!(
-            "EPOLL_CTL_ERROR_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
-        ))
+        Ok(format!("EPOLL_CTL_ERROR_{}", poll_failure_class(rc)))
     }
 }
 
@@ -27860,10 +28197,7 @@ fn poll_event_loop_epoll_wait_actual(inputs: &serde_json::Value) -> Result<Strin
     if rc >= 0 {
         Ok(format!("EPOLL_WAIT_RC_{rc}"))
     } else {
-        Ok(format!(
-            "EPOLL_WAIT_ERROR_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
-        ))
+        Ok(format!("EPOLL_WAIT_ERROR_{}", poll_failure_class(rc)))
     }
 }
 
@@ -27885,10 +28219,7 @@ fn poll_event_loop_epoll_pwait_actual(inputs: &serde_json::Value) -> Result<Stri
     if rc >= 0 {
         Ok(format!("EPOLL_PWAIT_RC_{rc}"))
     } else {
-        Ok(format!(
-            "EPOLL_PWAIT_ERROR_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
-        ))
+        Ok(format!("EPOLL_PWAIT_ERROR_{}", poll_failure_class(rc)))
     }
 }
 
@@ -27969,10 +28300,7 @@ fn poll_event_loop_prctl_actual(inputs: &serde_json::Value) -> Result<String, St
     if rc >= 0 {
         Ok(format!("PRCTL_RC_{rc}"))
     } else {
-        Ok(format!(
-            "PRCTL_ERROR_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
-        ))
+        Ok(format!("PRCTL_ERROR_{}", poll_failure_class(rc)))
     }
 }
 
@@ -28014,10 +28342,7 @@ fn poll_event_loop_timerfd_gettime_actual(inputs: &serde_json::Value) -> Result<
     if rc == 0 {
         Ok(String::from("TIMERFD_GETTIME_RC_0"))
     } else {
-        Ok(format!(
-            "TIMERFD_GETTIME_ERROR_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
-        ))
+        Ok(format!("TIMERFD_GETTIME_ERROR_{}", poll_failure_class(rc)))
     }
 }
 
@@ -28096,10 +28421,7 @@ fn poll_event_loop_timerfd_settime_actual(inputs: &serde_json::Value) -> Result<
         frankenlibc_abi::poll_abi::timerfd_settime(fd, set_flags, &new_value, old_value_ptr)
     };
     if rc != 0 {
-        let result = format!(
-            "TIMERFD_SETTIME_ERROR_{}",
-            poll_event_loop_errno_class(poll_event_loop_errno())
-        );
+        let result = format!("TIMERFD_SETTIME_ERROR_{}", poll_failure_class(rc));
         if owned_fd {
             poll_event_loop_close_fd(fd);
         }
@@ -28206,7 +28528,7 @@ fn execute_signal_case(
             impl_record_sigusr1 as *const () as libc::sighandler_t,
         )
     };
-    let impl_errno = unsafe { *frankenlibc_abi::errno_abi::__errno_location() };
+    let impl_errno = observe_abi_return(impl_prev as i64, impl_prev == libc::SIG_ERR, Some(0));
     let impl_output = if impl_prev == libc::SIG_ERR {
         format!("SIG_ERR:{impl_errno}")
     } else {
@@ -28257,7 +28579,7 @@ fn execute_ssignal_case(
             impl_record_sigusr1 as *const () as libc::sighandler_t,
         )
     };
-    let impl_errno = unsafe { *frankenlibc_abi::errno_abi::__errno_location() };
+    let impl_errno = observe_abi_return(impl_prev as i64, impl_prev == libc::SIG_ERR, Some(0));
     let impl_output = if impl_prev == libc::SIG_ERR {
         format!("SIG_ERR:{impl_errno}")
     } else {
@@ -28309,7 +28631,11 @@ fn execute_gsignal_case(
                     impl_record_sigusr1 as *const () as libc::sighandler_t,
                 )
             };
-            let impl_errno = unsafe { *frankenlibc_abi::errno_abi::__errno_location() };
+            let impl_errno = observe_abi_return(
+                impl_previous as i64,
+                impl_previous == libc::SIG_ERR,
+                Some(0),
+            );
             let impl_output = if impl_previous == libc::SIG_ERR {
                 format!("SIG_ERR:{impl_errno}")
             } else {
@@ -28360,7 +28686,7 @@ fn execute_gsignal_case(
         }
     }
     let impl_rc = unsafe { frankenlibc_abi::unistd_abi::gsignal(sig) };
-    let impl_errno = unsafe { *frankenlibc_abi::errno_abi::__errno_location() };
+    let impl_errno = observe_abi_return(i64::from(impl_rc), impl_rc != 0, Some(0));
     let impl_hit = IMPL_SIGNAL_HIT.load(Ordering::SeqCst);
     let impl_output = format!("{impl_rc}:{impl_hit}:{impl_errno}");
     reset_impl_signal_handler(sig);
@@ -28394,6 +28720,7 @@ fn execute_kill_case(
         frankenlibc_abi::errno_abi::set_abi_errno(0);
     }
     let impl_rc = unsafe { frankenlibc_abi::signal_abi::kill(pid, sig) };
+    observe_abi_return(i64::from(impl_rc), impl_rc < 0, Some(0));
     let impl_output = impl_rc.to_string();
 
     if strict {
@@ -28506,7 +28833,9 @@ fn execute_sigaddset_case(
     let signum = parse_i32(inputs, "signum")?;
     let mut impl_set: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe { frankenlibc_abi::signal_abi::sigemptyset(&mut impl_set) };
+    poll_event_loop_reset_errno();
     let impl_rc = unsafe { frankenlibc_abi::signal_abi::sigaddset(&mut impl_set, signum) };
+    observe_abi_return(i64::from(impl_rc), impl_rc < 0, Some(0));
     let impl_output = impl_rc.to_string();
 
     if strict {
@@ -28542,7 +28871,9 @@ fn execute_sigdelset_case(
     let signum = parse_i32(inputs, "signum")?;
     let mut impl_set: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe { frankenlibc_abi::signal_abi::sigfillset(&mut impl_set) };
+    poll_event_loop_reset_errno();
     let impl_rc = unsafe { frankenlibc_abi::signal_abi::sigdelset(&mut impl_set, signum) };
+    observe_abi_return(i64::from(impl_rc), impl_rc < 0, Some(0));
     let impl_output = impl_rc.to_string();
 
     if strict {
@@ -28584,7 +28915,9 @@ fn execute_sigismember_case(
     } else {
         unsafe { frankenlibc_abi::signal_abi::sigemptyset(&mut impl_set) };
     }
+    poll_event_loop_reset_errno();
     let impl_rc = unsafe { frankenlibc_abi::signal_abi::sigismember(&impl_set, signum) };
+    observe_abi_return(i64::from(impl_rc), impl_rc < 0, Some(0));
     let impl_output = impl_rc.to_string();
 
     if strict {
@@ -28798,6 +29131,9 @@ fn posix_spawn_outcome(
             )
         }
     };
+    if use_frankenlibc {
+        record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
+    }
     if rc != 0 {
         return format!("RC_{rc}");
     }
@@ -32281,7 +32617,9 @@ fn execute_getrlimit_case(
     ensure_supported_mode(mode)?;
     let resource = parse_i32(inputs, "resource")?;
     let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
+    reset_abi_errno();
     let result = unsafe { frankenlibc_abi::resource_abi::getrlimit(resource, &mut rlim) };
+    observe_abi_return(i64::from(result), result < 0, Some(0));
     Ok(non_host_execution(format!("{result}")))
 }
 
@@ -32366,46 +32704,169 @@ fn execute_system_regime_degradation_active_case(
     Ok(non_host_execution(active.to_string()))
 }
 
-fn execute_msgget_case(mode: &str) -> Result<DifferentialExecution, String> {
+/// Each invocation owns its kernel objects. Invalid fixture handles can never
+/// select another process's queue, semaphore, segment or address.
+fn execute_sysv_ipc_case(
+    function: &str,
+    inputs: &serde_json::Value,
+    mode: &str,
+) -> Result<DifferentialExecution, String> {
+    use frankenlibc_abi::unistd_abi as abi;
     ensure_supported_mode(mode)?;
-    // Would create kernel message queue resource - stub
-    Ok(non_host_execution("valid_msqid".to_string()))
-}
-
-fn execute_semget_case(mode: &str) -> Result<DifferentialExecution, String> {
-    ensure_supported_mode(mode)?;
-    // Would create kernel semaphore set - stub
-    Ok(non_host_execution("valid_semid".to_string()))
-}
-
-fn execute_semctl_case(mode: &str) -> Result<DifferentialExecution, String> {
-    ensure_supported_mode(mode)?;
-    // Semaphore control operation - stub
-    Ok(non_host_execution("0".to_string()))
-}
-
-fn execute_semop_case(mode: &str) -> Result<DifferentialExecution, String> {
-    ensure_supported_mode(mode)?;
-    // Semaphore operation - stub EAGAIN for IPC_NOWAIT on zero sem
-    Ok(non_host_execution("-1".to_string()))
-}
-
-fn execute_shmget_case(mode: &str) -> Result<DifferentialExecution, String> {
-    ensure_supported_mode(mode)?;
-    // Would create shared memory segment - stub
-    Ok(non_host_execution("valid_shmid".to_string()))
-}
-
-fn execute_shmat_case(mode: &str) -> Result<DifferentialExecution, String> {
-    ensure_supported_mode(mode)?;
-    // Would attach shared memory - stub
-    Ok(non_host_execution("valid_ptr".to_string()))
-}
-
-fn execute_shmdt_case(mode: &str) -> Result<DifferentialExecution, String> {
-    ensure_supported_mode(mode)?;
-    // Detach shared memory - stub
-    Ok(non_host_execution("0".to_string()))
+    let private = |flag: &str| inputs["key"] == "IPC_PRIVATE" && inputs[flag] == "IPC_CREAT|0600";
+    let flags = libc::IPC_CREAT | 0o600;
+    let cleanup = |rc: c_int| {
+        if rc < 0 {
+            Err(format!(
+                "{function} cleanup failed: {}",
+                std::io::Error::last_os_error()
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let invalid = || format!("unsupported private IPC inputs for {function}");
+    match function {
+        "msgget" if private("msgflg") => {
+            reset_abi_errno();
+            // SAFETY: IPC_PRIVATE always creates a fresh queue for this case.
+            let id = unsafe { abi::msgget(libc::IPC_PRIVATE, flags) };
+            observe_abi_return(i64::from(id), id < 0, Some(0));
+            if id < 0 {
+                return Ok(non_host_execution(id.to_string()));
+            }
+            // SAFETY: this case owns the queue. IPC_RMID ignores the buffer.
+            cleanup(unsafe { libc::msgctl(id, libc::IPC_RMID, std::ptr::null_mut()) })?;
+            Ok(non_host_execution("valid_msqid".into()))
+        }
+        "semget" | "semctl" | "semop" => {
+            // Validate before allocating. Never let a malformed fixture block.
+            let mut op = libc::sembuf {
+                sem_num: 0,
+                sem_op: -1,
+                sem_flg: libc::IPC_NOWAIT as i16,
+            };
+            let value = match function {
+                "semget" if private("semflg") && inputs["nsems"] == 1 => 0,
+                "semctl"
+                    if inputs["semid"] == "valid_semid"
+                        && inputs["semnum"] == 0
+                        && inputs["cmd"] == "SETVAL" =>
+                {
+                    parse_i32(inputs, "val")?
+                }
+                "semop"
+                    if inputs["semid"] == "valid_semid"
+                        && inputs["nsops"] == 1
+                        && inputs["sops"].as_array().is_some_and(|ops| ops.len() == 1)
+                        && inputs["sops"][0]["sem_num"] == 0
+                        && inputs["sops"][0]["sem_flg"] == "IPC_NOWAIT" =>
+                {
+                    op.sem_op = i16::try_from(parse_i32(&inputs["sops"][0], "sem_op")?)
+                        .map_err(|_| invalid())?;
+                    0
+                }
+                _ => return Err(invalid()),
+            };
+            reset_abi_errno();
+            // SAFETY: Linux initializes this private one-element set to zero.
+            let id = unsafe { abi::semget(libc::IPC_PRIVATE, 1, flags) };
+            if function == "semget" {
+                observe_abi_return(i64::from(id), id < 0, Some(0));
+            }
+            if id < 0 {
+                return Err(format!("semget failed with errno {}", read_abi_errno()));
+            }
+            reset_abi_errno();
+            // SAFETY: the set is live. SETVAL consumes a single unsigned
+            // long in this ABI. semop receives exactly one writable sembuf.
+            let rc = unsafe {
+                match function {
+                    "semctl" => abi::semctl(id, 0, libc::SETVAL, value as libc::c_ulong),
+                    "semop" => abi::semop(id, (&raw mut op).cast(), 1),
+                    _ => id,
+                }
+            };
+            if function != "semget" {
+                observe_abi_return(i64::from(rc), rc < 0, Some(0));
+            }
+            // SAFETY: GETVAL and IPC_RMID use no fourth argument. Check the
+            // actual kernel value independently before releasing our set.
+            let actual = unsafe { libc::semctl(id, 0, libc::GETVAL) };
+            // SAFETY: only the private set allocated above is removed.
+            cleanup(unsafe { libc::semctl(id, 0, libc::IPC_RMID) })?;
+            let expected = match function {
+                "semctl" if rc == 0 => value,
+                "semop" if rc == 0 => i32::from(op.sem_op),
+                _ => 0,
+            };
+            if actual < 0 || actual != expected {
+                return Err(format!("{function} unexpected semaphore value {actual}"));
+            }
+            Ok(non_host_execution(if function == "semget" {
+                "valid_semid".into()
+            } else {
+                rc.to_string()
+            }))
+        }
+        "shmget" | "shmat" | "shmdt" => {
+            let size = match function {
+                "shmget" if private("shmflg") => parse_usize(inputs, "size")?,
+                "shmat"
+                    if inputs["shmid"] == "valid_shmid"
+                        && inputs["shmaddr"] == "NULL"
+                        && inputs["shmflg"] == 0 =>
+                {
+                    4096
+                }
+                "shmdt" if inputs["shmaddr"] == "attached_ptr" => 4096,
+                _ => return Err(invalid()),
+            };
+            reset_abi_errno();
+            // SAFETY: allocate an unshared, owner-only segment for this call.
+            let id = unsafe { abi::shmget(libc::IPC_PRIVATE, size, flags) };
+            if function == "shmget" {
+                observe_abi_return(i64::from(id), id < 0, Some(0));
+            }
+            if id < 0 {
+                return Err(format!("shmget failed with errno {}", read_abi_errno()));
+            }
+            let result = if function == "shmget" {
+                Ok("valid_shmid".into())
+            } else {
+                reset_abi_errno();
+                // SAFETY: the kernel chooses the address of our live segment.
+                let addr = unsafe { abi::shmat(id, std::ptr::null(), 0) };
+                if function == "shmat" {
+                    observe_abi_return(addr as i64, addr == libc::MAP_FAILED, Some(0));
+                }
+                if addr == libc::MAP_FAILED {
+                    Err(format!("shmat failed with errno {}", read_abi_errno()))
+                } else {
+                    reset_abi_errno();
+                    // SAFETY: use only the successful attachment from this call.
+                    let rc = unsafe { abi::shmdt(addr) };
+                    if function == "shmdt" {
+                        observe_abi_return(i64::from(rc), rc < 0, Some(0));
+                    }
+                    if rc < 0 {
+                        let error = read_abi_errno();
+                        // SAFETY: release our attachment after a failed candidate detach.
+                        unsafe { libc::shmdt(addr) };
+                        Err(format!("shmdt failed with errno {error}"))
+                    } else if function == "shmat" {
+                        Ok("valid_ptr".into())
+                    } else {
+                        Ok(rc.to_string())
+                    }
+                }
+            };
+            // SAFETY: IPC_RMID ignores the buffer and acts on our private ID.
+            cleanup(unsafe { libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut()) })?;
+            result.map(non_host_execution)
+        }
+        _ => Err(invalid()),
+    }
 }
 
 fn startup_input_token<'a>(inputs: &'a serde_json::Value, key: &str) -> Option<&'a str> {
@@ -32434,7 +32895,54 @@ fn execute_startup_phase0_case(
     let output = if startup_input_is(inputs, "main", "null") {
         "DENY_MISSING_MAIN_NO_FALLBACK"
     } else if startup_has_invalid_context(inputs) {
-        "DENY_INVALID_STARTUP_CONTEXT"
+        use frankenlibc_abi::startup_helpers::MAX_STARTUP_SCAN;
+        if parse_i32(inputs, "argc")? != 1 {
+            return Err("unsupported startup vector length".into());
+        }
+        unsafe extern "C" fn unexpected_main(
+            _: c_int,
+            _: *mut *mut c_char,
+            _: *mut *mut c_char,
+        ) -> c_int {
+            1
+        }
+        // Include guard terminators just beyond the bounded scan windows.
+        let arg = c"fixture".as_ptr().cast_mut();
+        let mut vectors = vec![arg, std::ptr::null_mut(), std::ptr::null_mut()];
+        let mut auxv = vec![0usize; 2];
+        if startup_input_is(inputs, "argv", "unterminated_ptrs_max_scan") {
+            vectors = vec![arg; MAX_STARTUP_SCAN];
+            vectors.extend([std::ptr::null_mut(), std::ptr::null_mut()]);
+        } else if startup_input_is(inputs, "envp", "unterminated_ptrs_max_scan") {
+            vectors.truncate(2);
+            vectors.resize(MAX_STARTUP_SCAN + 2, c"K=v".as_ptr().cast_mut());
+            vectors.push(std::ptr::null_mut());
+        } else if startup_input_is(inputs, "auxv", "unterminated_pairs_max_scan") {
+            auxv = [1usize, 0].repeat(MAX_STARTUP_SCAN);
+            auxv.extend([0, 0]);
+        } else {
+            return Err("unsupported startup vector".into());
+        }
+        reset_abi_errno();
+        // SAFETY: the phase-zero test entry never delegates to host startup.
+        // All vector slots in its scan windows are initialized and readable.
+        let rc = unsafe {
+            frankenlibc_abi::startup_abi::__frankenlibc_startup_phase0(
+                Some(unexpected_main),
+                1,
+                vectors.as_mut_ptr(),
+                None,
+                None,
+                None,
+                auxv.as_mut_ptr().cast(),
+            )
+        };
+        observe_abi_return(i64::from(rc), rc < 0, Some(0));
+        if rc == -1 {
+            "DENY_INVALID_STARTUP_CONTEXT"
+        } else {
+            "PHASE0_COMPLETE"
+        }
     } else {
         "PHASE0_COMPLETE"
     };
@@ -32460,6 +32968,37 @@ fn execute_libc_start_main_case(
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     let output = if startup_input_is(inputs, "main", "null") {
+        use frankenlibc_abi::startup_abi::{
+            __libc_start_main, StartupFailureReason, StartupPolicyDecision,
+            startup_policy_snapshot_for_tests,
+        };
+        if parse_i32(inputs, "argc")? != 1 || !startup_input_is(inputs, "argv", "valid_ptr") {
+            return Err("unsupported missing-main vector".into());
+        }
+        let mut stack = [std::ptr::null_mut(); 5];
+        stack[0] = c"fixture".as_ptr().cast_mut();
+        reset_abi_errno();
+        // SAFETY: argv, envp and the AT_NULL pair are contiguous and terminated.
+        // A missing main is rejected before the host delegate can be reached.
+        let rc = unsafe {
+            __libc_start_main(
+                None,
+                1,
+                stack.as_mut_ptr(),
+                None,
+                None,
+                None,
+                std::ptr::null_mut(),
+            )
+        };
+        observe_abi_return(i64::from(rc), rc < 0, Some(0));
+        let policy = startup_policy_snapshot_for_tests();
+        if rc != -1
+            || policy.decision != StartupPolicyDecision::Deny
+            || policy.failure_reason != StartupFailureReason::MissingMain
+        {
+            return Err(format!("unexpected missing-main outcome: {rc}, {policy:?}"));
+        }
         "DENY_MISSING_MAIN_NO_FALLBACK"
     } else if startup_input_is(inputs, "startup_delegate_env", "1") {
         "FALLBACK_HOST_DELEGATE"
@@ -32498,10 +33037,7 @@ fn execute_mmap_case(
         flags
     };
 
-    if length == 0 {
-        return Ok(non_host_execution("MAP_FAILED".to_string()));
-    }
-
+    reset_abi_errno();
     let ptr = unsafe {
         frankenlibc_abi::mmap_abi::mmap(
             std::ptr::null_mut(),
@@ -32512,6 +33048,7 @@ fn execute_mmap_case(
             offset,
         )
     };
+    observe_abi_return(ptr as i64, ptr == libc::MAP_FAILED, Some(0));
     let result = if ptr == libc::MAP_FAILED {
         "MAP_FAILED"
     } else {
@@ -32854,25 +33391,67 @@ fn execute_errno_location_case(
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
 
+    // SAFETY: this is the calling thread's ABI slot. It never crosses threads.
+    let slot = unsafe { frankenlibc_abi::errno_abi::__errno_location() };
+    if slot.is_null() {
+        return Err("null ABI errno slot".into());
+    }
     let output = if inputs
         .get("thread_isolation_test")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
     {
+        let barrier = std::sync::Barrier::new(2);
+        let isolated = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                // SAFETY: write only this worker's own errno.
+                unsafe { frankenlibc_abi::errno_abi::set_abi_errno(71) };
+                barrier.wait();
+                read_abi_errno()
+            });
+            // SAFETY: the parent retains its own slot for the whole scope.
+            unsafe { slot.write_volatile(39) };
+            barrier.wait();
+            let parent = read_abi_errno();
+            worker.join().is_ok_and(|value| value == 71) && parent == 39
+        });
+        if !isolated {
+            return Err("ABI errno did not remain thread-local".into());
+        }
         "ISOLATED".to_string()
     } else if let Some(value) = inputs
         .get("set_value")
         .and_then(serde_json::Value::as_i64)
         .and_then(|value| i32::try_from(value).ok())
     {
-        frankenlibc_core::errno::set_errno(value);
-        frankenlibc_core::errno::get_errno().to_string()
+        // SAFETY: the non-null pointer belongs to this thread.
+        unsafe { slot.write_volatile(value) };
+        let actual = read_abi_errno();
+        record_error(ErrorObservation {
+            provider: ErrorProvider::FrankenlibcAbi,
+            channel: ErrorChannel::Errno,
+            return_value: None,
+            errno_before: Some(value),
+            errno_after: Some(actual),
+        });
+        actual.to_string()
     } else if inputs
         .get("check_value")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
     {
-        "0".to_string()
+        // Earlier fixtures may have used this runner thread's slot.
+        let actual = std::thread::spawn(read_abi_errno)
+            .join()
+            .map_err(|_| "failed to read the new thread's errno")?;
+        record_error(ErrorObservation {
+            provider: ErrorProvider::FrankenlibcAbi,
+            channel: ErrorChannel::Errno,
+            return_value: None,
+            errno_before: None,
+            errno_after: Some(actual),
+        });
+        actual.to_string()
     } else {
         "NON_NULL_PTR".to_string()
     };
@@ -32939,11 +33518,20 @@ fn execute_errno_preservation_case(
         ));
     }
 
-    frankenlibc_core::errno::set_errno(preset_errno);
-    let _ = frankenlibc_core::string::strlen(b"errno-preservation\0");
-    Ok(non_host_execution(
-        frankenlibc_core::errno::get_errno().to_string(),
-    ))
+    // SAFETY: the slot belongs to this thread and the literal is NUL terminated.
+    let len = unsafe {
+        frankenlibc_abi::errno_abi::set_abi_errno(preset_errno);
+        frankenlibc_abi::string_abi::strlen(c"errno-preservation".as_ptr())
+    };
+    let actual = read_abi_errno();
+    record_error(ErrorObservation {
+        provider: ErrorProvider::FrankenlibcAbi,
+        channel: ErrorChannel::Preserved,
+        return_value: Some(len as i64),
+        errno_before: Some(preset_errno),
+        errno_after: Some(actual),
+    });
+    Ok(non_host_execution(actual.to_string()))
 }
 
 fn execute_strerror_case(
@@ -32951,9 +33539,20 @@ fn execute_strerror_case(
     mode: &str,
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
-    Ok(non_host_execution(errno_message(parse_i32(
-        inputs, "errnum",
-    )?)))
+    let errnum = parse_i32(inputs, "errnum")?;
+    let unknown = frankenlibc_abi::string_abi::strerrordesc_np(errnum).is_null();
+    reset_abi_errno();
+    // SAFETY: strerror accepts every integer and returns a thread-local C string.
+    let ptr = unsafe { frankenlibc_abi::string_abi::strerror(errnum) };
+    observe_abi_return(ptr as i64, unknown, Some(0));
+    if ptr.is_null() {
+        return Err("strerror returned null".into());
+    }
+    // SAFETY: consume the NUL-terminated result before the next strerror call.
+    let message = unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    Ok(non_host_execution(message))
 }
 
 fn execute_strerror_r_case(
@@ -32962,18 +33561,37 @@ fn execute_strerror_r_case(
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
 
-    if inputs.get("buf").is_some_and(serde_json::Value::is_null) {
-        return Ok(non_host_execution(
-            frankenlibc_core::errno::EINVAL.to_string(),
-        ));
-    }
-
-    let message = errno_message(parse_i32(inputs, "errnum")?);
-    let buflen = parse_usize(inputs, "buflen")?;
-    let output = if buflen == 0 || message.len() + 1 > buflen {
-        "TRUNCATED_OR_ERANGE".to_string()
+    // These fixtures specify the XSI integer-returning interface.
+    let errnum = parse_i32(inputs, "errnum")?;
+    let null = inputs.get("buf").is_some_and(serde_json::Value::is_null);
+    let len = if null {
+        0
     } else {
-        message
+        parse_usize(inputs, "buflen")?
+    };
+    let mut buf = Vec::<u8>::new();
+    buf.try_reserve_exact(len).map_err(|e| e.to_string())?;
+    buf.resize(len, 0);
+    let ptr = if null {
+        std::ptr::null_mut()
+    } else {
+        buf.as_mut_ptr().cast()
+    };
+    // SAFETY: the native implementation checks null and zero length before
+    // accessing the buffer. Otherwise the supplied slice is fully writable.
+    let rc = unsafe { frankenlibc_abi::stdlib_abi::__xpg_strerror_r(errnum, ptr, buf.len()) };
+    record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
+    let output = if null {
+        rc.to_string()
+    } else if rc == libc::ERANGE {
+        "TRUNCATED_OR_ERANGE".into()
+    } else if rc != 0 {
+        rc.to_string()
+    } else {
+        CStr::from_bytes_until_nul(&buf)
+            .map_err(|_| "unterminated strerror_r result")?
+            .to_string_lossy()
+            .into_owned()
     };
 
     Ok(non_host_execution(output))
@@ -32998,19 +33616,126 @@ fn execute_perror_case(
     mode: &str,
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
-    let message = errno_message(parse_i32(inputs, "errno_preset")?);
-    let prefix = inputs.get("s").and_then(serde_json::Value::as_str);
-    let output = match prefix {
-        Some(prefix) if !prefix.is_empty() => format!("{prefix}: {message}"),
-        _ => message,
-    };
-    Ok(non_host_execution(output))
+    let preset = parse_i32(inputs, "errno_preset")?;
+    let prefix = inputs
+        .get("s")
+        .and_then(serde_json::Value::as_str)
+        .map(CString::new)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    if prefix.as_ref().is_some_and(|s| s.as_bytes().len() > 128) {
+        return Err("prefix too long for short stderr capture".into());
+    }
+    let ptr = prefix.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+    let captured = capture_short_stderr(|| {
+        // SAFETY: the prefix is null or a live C string. errno is thread-local.
+        unsafe { frankenlibc_abi::errno_abi::set_abi_errno(preset) };
+        let before = read_abi_errno();
+        // SAFETY: the prefix lives across the call and is never mutated.
+        unsafe { frankenlibc_abi::stdio_abi::perror(ptr) };
+        record_error(ErrorObservation {
+            provider: ErrorProvider::FrankenlibcAbi,
+            channel: ErrorChannel::Input,
+            return_value: None,
+            errno_before: Some(before),
+            errno_after: Some(read_abi_errno()),
+        });
+    })?;
+    let body = captured
+        .strip_suffix('\n')
+        .ok_or("perror missing newline")?;
+    Ok(non_host_execution(body.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     const HARD_PARTS_TEST_SEED: u64 = 0x1FF3_C0DE_A11A_2026;
+
+    // dup2 changes fd 0 but cannot undo byte orientation of an existing
+    // FILE. Likewise, restoring TZ cannot unpublish an initialized environ.
+    // Run the two modes of each startup-sensitive case in a pristine copy
+    // of the same test, leaving all assertions (including stdin payload)
+    // in the path that actually executes the fixture.
+    fn fresh_process_partition() -> bool {
+        const CHILD: &str = "FRANKENLIBC_FIXTURE_COLD_TEST";
+        let current = std::thread::current();
+        let name = current.name().expect("named libtest thread");
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(CHILD, name)
+            .output()
+            .expect("launch isolated fixture test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{name} fresh process failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    #[test]
+    fn sysv_ipc_semop_uses_real_private_state() {
+        let mut inputs = serde_json::json!({
+            "semid": "valid_semid", "nsops": 1,
+            "sops": [{"sem_num": 0, "sem_op": -1, "sem_flg": "IPC_NOWAIT"}]
+        });
+        for (delta, rc, errno) in [(-1, -1, libc::EAGAIN), (2, 0, 0), (0, 0, 0)] {
+            inputs["sops"][0]["sem_op"] = delta.into();
+            let result = execute_observed_fixture_case("semop", &inputs, "strict").unwrap();
+            let observed = result.observation.unwrap();
+            assert_eq!(observed.provider, ErrorProvider::FrankenlibcAbi);
+            assert_eq!(observed.return_value, Some(rc));
+            assert_eq!(observed.errno_after, Some(errno));
+            assert_eq!(result.run.impl_output, rc.to_string());
+        }
+        inputs["sops"][0]["sem_flg"] = "0".into();
+        assert!(execute_observed_fixture_case("semop", &inputs, "strict").is_err());
+        inputs["semid"] = 0.into();
+        assert!(execute_observed_fixture_case("semop", &inputs, "strict").is_err());
+    }
+
+    #[test]
+    fn errno_observations_are_per_execution_and_precede_cleanup() {
+        let call =
+            |function, inputs| execute_observed_fixture_case(function, &inputs, "strict").unwrap();
+        let bad_fd = call("isatty", serde_json::json!({"fd": -1}));
+        let observed = bad_fd.observation.unwrap();
+        assert_eq!(observed.return_value, Some(0));
+        assert_eq!(observed.errno_before, Some(-1));
+        assert_eq!(observed.errno_after, Some(libc::EBADF));
+        let no_slot = call("__errno_location", serde_json::json!({}));
+        assert_eq!(no_slot.observation, None);
+        let threads = call(
+            "__errno_location",
+            serde_json::json!({"thread_isolation_test": true}),
+        );
+        assert_eq!(threads.run.impl_output, "ISOLATED");
+        let preserved = call(
+            "errno_preservation",
+            serde_json::json!({"preset_errno": 42, "successful_call": "strlen"}),
+        );
+        assert_eq!(preserved.observation.unwrap().errno_after, Some(42));
+        assert_eq!(observed.errno_after, Some(libc::EBADF));
+
+        let _scope = CaptureScope(ERROR_CAPTURE.replace(Capture::Pending));
+        // SAFETY: this test changes its own thread's ABI slot.
+        unsafe { frankenlibc_abi::errno_abi::set_abi_errno(libc::EINVAL) };
+        observe_abi_return(-1, true, Some(0));
+        reset_abi_errno();
+        let nested = call("isatty", serde_json::json!({"fd": -1}));
+        assert_eq!(nested.observation, Some(observed));
+        let Capture::Recorded(outer) = ERROR_CAPTURE.get() else {
+            panic!("nested call lost the outer observation");
+        };
+        assert_eq!(outer.errno_after, Some(libc::EINVAL));
+        observe_abi_return(-1, true, None);
+        assert!(matches!(ERROR_CAPTURE.get(), Capture::Ambiguous));
+    }
 
     #[test]
     fn seek_des_and_explicit_locale_fixtures_exercise_both_modes() {
@@ -33517,6 +34242,7 @@ mod tests {
     /// below fail for such an arm; neither can be satisfied by accident.
     #[test]
     fn empty_stdin_arms_ignore_the_callers_stdin() {
+        let wide = fresh_process_partition();
         #[derive(Deserialize)]
         struct FixtureCaseLite {
             name: String,
@@ -33567,7 +34293,9 @@ mod tests {
             let fixture: FixtureSetLite = serde_json::from_str(raw)
                 .unwrap_or_else(|err| panic!("{set_name} fixture should parse: {err}"));
             for case in fixture.cases {
-                if !STDIN_ARMS.contains(&case.function.as_str()) {
+                if !STDIN_ARMS.contains(&case.function.as_str())
+                    || (case.function == "__isoc99_wscanf") != wide
+                {
                     continue;
                 }
                 let (result, leftover) = run_with_stdin_from_bytes(PAYLOAD, || {
@@ -33603,8 +34331,8 @@ mod tests {
         // one; assert the scope it actually swept.
         assert_eq!(
             covered.len(),
-            16,
-            "expected 16 stdin-reading fixture cases, swept {}: {covered:?}",
+            if wide { 2 } else { 14 },
+            "expected 16 stdin-reading fixture cases across both processes, swept {} here: {covered:?}",
             covered.len()
         );
     }
@@ -33641,6 +34369,7 @@ mod tests {
 
     #[test]
     fn stdio_libio_wave02_fixture_cases_execute() {
+        let wide = fresh_process_partition();
         #[derive(Deserialize)]
         struct WaveCase {
             name: String,
@@ -33665,6 +34394,9 @@ mod tests {
 
         let mut executed = 0usize;
         for case in fixture.cases {
+            if (case.function == "__isoc99_wscanf") != wide {
+                continue;
+            }
             let expected = case
                 .inputs
                 .get("expected")
@@ -33703,7 +34435,7 @@ mod tests {
             executed += 1;
         }
         assert!(
-            executed >= 24,
+            if wide { executed == 2 } else { executed >= 24 },
             "only {executed} wave02 cases executed; the file shrank or cases were skipped"
         );
     }
@@ -35287,6 +36019,7 @@ mod tests {
 
     #[test]
     fn time_clock_wave01_fixture_cases_match_execute_fixture_case() {
+        let cold = fresh_process_partition();
         #[derive(Deserialize)]
         struct FixtureCaseLite {
             name: String,
@@ -35305,7 +36038,12 @@ mod tests {
         let fixture: FixtureSetLite =
             serde_json::from_str(raw).expect("time/clock wave01 fixture should parse");
 
+        let mut executed = 0;
         for case in fixture.cases {
+            if (case.function == "environ") != cold {
+                continue;
+            }
+            executed += 1;
             let result = execute_fixture_case(&case.function, &case.inputs, &case.mode)
                 .unwrap_or_else(|err| {
                     panic!(
@@ -35324,6 +36062,7 @@ mod tests {
                 case.name, case.mode, result.host_output, result.impl_output
             );
         }
+        assert_eq!(executed, if cold { 2 } else { 22 });
     }
 
     #[test]

@@ -761,6 +761,33 @@ fn pthread_create_join_parallel_batch_uses_default_host_routing() {
 }
 
 #[test]
+fn pthread_join_and_detach_reject_null_before_dispatch() {
+    use frankenlibc_abi::pthread_abi::{__pthread_detach, __pthread_join};
+
+    fn check_rejection() {
+        let sentinel = std::ptr::dangling_mut::<u8>().cast::<c_void>();
+        let mut retval = sentinel;
+        // SAFETY: zero is rejected before thread lookup. The output slot is
+        // writable and the sentinel is compared only, never dereferenced.
+        unsafe {
+            assert_eq!(pthread_join(0, &mut retval), libc::EINVAL);
+            assert_eq!(retval, sentinel);
+            assert_eq!(__pthread_join(0, &mut retval), libc::EINVAL);
+            assert_eq!(retval, sentinel);
+            assert_eq!(pthread_detach(0), libc::EINVAL);
+            assert_eq!(__pthread_detach(0), libc::EINVAL);
+        }
+    }
+
+    {
+        let _guard = lock_only();
+        check_rejection();
+    }
+    let _guard = lock_and_force_native();
+    check_rejection();
+}
+
+#[test]
 fn pthread_join_and_detach_unknown_thread_are_esrch() {
     let _guard = lock_and_force_native();
 

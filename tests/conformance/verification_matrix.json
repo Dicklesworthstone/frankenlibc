@@ -40092,6 +40092,79 @@
           }
         }
       }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.75",
+      "title": "[RC tests] Catch the errno-only mutant across direct, isolated and report paths",
+      "priority": 0,
+      "labels": ["reality-check-20261212"],
+      "status": "open",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Exercise independent output, direct errors, slot preservation, missing evidence and cleanup."
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "Run the four mutation controls in both modes and compare an independent C consumer against both preload providers."
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "Retain the per-case evidence, commands and identities for the admitted build."
+        },
+        "perf_evidence": {"required": false, "scope": ""},
+        "conformance_fixtures": {"required": false, "scope": ""},
+        "golden_artifacts": {"required": false, "scope": ""}
+      },
+      "coverage": {
+        "unit_tests": {"status": "partial", "artifacts": "crates/frankenlibc-harness/src/verify.rs"},
+        "e2e_scripts": {"status": "partial", "artifacts": "scripts/check_errno_edge_report.sh"},
+        "structured_logs": {"status": "partial", "artifacts": "target/conformance/errno-isatty.*/evidence.jsonl"},
+        "perf_evidence": {"status": "not_required"},
+        "conformance_fixtures": {"status": "not_required"},
+        "golden_artifacts": {"status": "not_required"}
+      },
+      "coverage_summary": {
+        "overall": "partial",
+        "required": 3,
+        "complete": 0,
+        "partial": 3,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.75",
+        "stream": "conformance",
+        "status": "partial",
+        "unit_cmds": [
+          "cargo test --no-fail-fast -p frankenlibc-fixture-exec --lib -- errno_observations errno_ops_fixture_cases",
+          "cargo test --no-fail-fast -p frankenlibc-abi --test conformance_math_errno --test startup_abi_contract_test -- --test-threads=1",
+          "cargo test --no-fail-fast -p frankenlibc-abi --test pthread_thread_lifecycle_test pthread_join_and_detach_ -- --test-threads=1",
+          "cargo test --no-fail-fast -p frankenlibc-harness --lib -- verify::tests report::tests"
+        ],
+        "e2e_cmds": [
+          "cargo test --no-fail-fast -p frankenlibc-harness --test errno_edge_report_cli_contract_test",
+          "bash scripts/check_errno_edge_report.sh --probe-finite target/release/libfrankenlibc_abi.so",
+          "bash scripts/check_errno_edge_report.sh --probe-isatty target/debug/harness target/release/libfrankenlibc_abi.so"
+        ],
+        "expected_assertions": [
+          "Strict and hardened round trips accept 22. Expecting errno 33 fails both runner paths even with output 22.",
+          "The output-only and combined mutations identify output first and preserve the independent errno verdict.",
+          "The diagnostic children capture errno before exit and reject formats that require variadic arguments.",
+          "The x86-64 double and x87 finite hyperbolic aliases match the GLIBC_2.15 reference on result class and errno for 48 cases per mode.",
+          "The host and both preload providers return zero with EBADF for isatty(-1). The adapter and report must agree."
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc_conformance/src/lib.rs",
+          "crates/frankenlibc-harness/src/verify.rs",
+          "crates/frankenlibc-harness/src/report.rs",
+          "crates/frankenlibc-harness/tests/errno_edge_report_cli_contract_test.rs",
+          "scripts/check_errno_edge_report.sh"
+        ],
+        "log_schema_refs": ["tests/conformance/closure_evidence_schema.json"],
+        "perf_proof_refs": [],
+        "close_blockers": ["missing_execution_contract", "bd-reality-202609-lx578q.74"],
+        "notes": "The live probe writes raw C output, matrix traces and evidence.jsonl in a distinct run directory. The historical matrix cannot establish errno coverage."
+      }
     }
   ],
   "result_receipts": {

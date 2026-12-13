@@ -678,6 +678,9 @@ enum Command {
         #[arg(long)]
         fail_on_mismatch: bool,
     },
+    /// Dedicated process for diagnostics that write to stderr or exit.
+    #[command(hide = true)]
+    ErrnoDiagnostic { function: String, inputs: String },
     /// Internal subprocess entrypoint for isolated conformance-matrix case execution.
     #[command(hide = true)]
     ConformanceMatrixCase {
@@ -1661,8 +1664,15 @@ fn parse_check_ordering(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    frankenlibc_fixture_exec::enable_diagnostic_child();
 
     match cli.command {
+        Command::ErrnoDiagnostic { function, inputs } => {
+            frankenlibc_fixture_exec::run_diagnostic_child(
+                &function,
+                &serde_json::from_str(&inputs)?,
+            )?;
+        }
         Command::Capture {
             input,
             output,
@@ -2827,12 +2837,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let startup_frankenlibc_mode = std::env::var("FRANKENLIBC_MODE").ok();
-            let envelope =
-                match frankenlibc_fixture_exec::execute_fixture_case(&function, &inputs, &mode) {
-                    Ok(run) => MatrixCaseEnvelope::ok(run),
-                    Err(err) => MatrixCaseEnvelope::error(err),
-                }
-                .with_startup_mode_evidence(&mode, startup_frankenlibc_mode);
+            let envelope = match frankenlibc_fixture_exec::execute_observed_fixture_case(
+                &function, &inputs, &mode,
+            ) {
+                Ok(run) => MatrixCaseEnvelope::ok(run),
+                Err(err) => MatrixCaseEnvelope::error(err),
+            }
+            .with_startup_mode_evidence(&mode, startup_frankenlibc_mode);
             let payload = serde_json::to_vec(&envelope)?;
             std::io::stdout().write_all(&payload)?;
             std::io::stdout().flush()?;
@@ -5207,7 +5218,7 @@ struct KernelRegressionCliConfig {
 struct MatrixCaseEnvelope {
     kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    run: Option<frankenlibc_fixture_exec::DifferentialExecution>,
+    run: Option<frankenlibc_fixture_exec::ObservedExecution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5219,7 +5230,7 @@ struct MatrixCaseEnvelope {
 }
 
 impl MatrixCaseEnvelope {
-    fn ok(run: frankenlibc_fixture_exec::DifferentialExecution) -> Self {
+    fn ok(run: frankenlibc_fixture_exec::ObservedExecution) -> Self {
         Self {
             kind: "ok".to_string(),
             run: Some(run),
@@ -5397,7 +5408,10 @@ fn verify_result_from_case_execution(
     );
 
     match execution {
-        CaseExecution::Completed(run) => {
+        CaseExecution::Completed(observed) => {
+            let check =
+                frankenlibc_harness::verify::ErrnoCheck::evaluate(case, observed.observation);
+            let run = observed.run;
             let mut notes = Vec::new();
             let host_parity = run.observed_host_parity();
             if exec_mode.eq_ignore_ascii_case("strict") && host_parity == Some(false) {
@@ -5448,7 +5462,9 @@ fn verify_result_from_case_execution(
                 mode: exec_mode.to_string(),
                 case_name: display_case_name,
                 spec_section: case.spec_section.clone(),
-                passed: match_kind.is_some(),
+                passed: match_kind.is_some() && check.passed(),
+                errno_check: Some(check),
+                first_failing_field: check.first_failure(match_kind.is_some(), true),
                 expected: case.expected_output.clone(),
                 actual: frankenlibc_harness::verify::report_actual_output(
                     &case.expected_output,
@@ -5457,7 +5473,7 @@ fn verify_result_from_case_execution(
                 ),
                 host_output: host_parity.map(|_| report_host_output),
                 host_parity,
-                diff,
+                diff: check.with_diagnostic(diff),
             }
         }
         CaseExecution::Error(err) => verify_synthetic_failure(
@@ -5501,6 +5517,8 @@ fn verify_synthetic_failure(
 ) -> frankenlibc_harness::verify::VerificationResult {
     frankenlibc_harness::verify::VerificationResult {
         trace_id,
+        errno_check: None,
+        first_failing_field: Some(frankenlibc_harness::verify::FailureField::Execution),
         campaign: campaign.to_string(),
         family: set.family.clone(),
         symbol: case.function.clone(),
@@ -5525,40 +5543,24 @@ fn stable_conformance_case_runner(
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let runner_dir = output.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(runner_dir)?;
+    // At exec time the child still has the parent's executable image. Linux
+    // keeps that inode alive even when cargo replaces the path mid-suite.
+    // Keep the procfs path unresolved: canonicalizing reintroduces the race.
+    #[cfg(target_os = "linux")]
+    if Path::new("/proc/self/exe").is_file() {
+        return Ok(PathBuf::from("/proc/self/exe"));
+    }
+
     let runner = runner_dir.join(format!(
         "conformance-matrix-case-runner-{}.bin",
         std::process::id()
     ));
-    match std::fs::copy(current_exe, &runner) {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(target_os = "linux")]
-            {
-                let proc_exe = Path::new("/proc/self/exe");
-                std::fs::copy(proc_exe, &runner).map_err(|proc_err| {
-                    format!(
-                        "copy current executable from {} failed: {err}; /proc/self/exe fallback failed: {proc_err}",
-                        current_exe.display()
-                    )
-                })?;
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                return Err(format!(
-                    "copy current executable from {} failed: {err}",
-                    current_exe.display()
-                )
-                .into());
-            }
-        }
-        Err(err) => {
-            return Err(format!(
-                "copy current executable from {} failed: {err}",
-                current_exe.display()
-            )
-            .into());
-        }
-    }
+    std::fs::copy(current_exe, &runner).map_err(|err| {
+        format!(
+            "copy current executable from {} failed: {err}",
+            current_exe.display()
+        )
+    })?;
 
     #[cfg(unix)]
     {
@@ -5578,7 +5580,7 @@ fn run_conformance_case_subprocess(
     inputs: &serde_json::Value,
     mode: &str,
     timeout: Duration,
-) -> Result<frankenlibc_fixture_exec::DifferentialExecution, MatrixCaseSubprocessError> {
+) -> Result<frankenlibc_fixture_exec::ObservedExecution, MatrixCaseSubprocessError> {
     let mut child = ProcCommand::new(exe)
         .arg("conformance-matrix-case")
         .arg("--function")
@@ -5989,75 +5991,56 @@ fn emit_conformance_matrix_logs(
                 .push(sample);
         }
 
+        let case_log = |level, event: &'static str| {
+            let mut entry = LogEntry::new(case.trace_id.clone(), level, event)
+                .with_stream(StreamKind::Conformance)
+                .with_gate(CONFORMANCE_LOG_GATE)
+                .with_mode(case.mode.clone())
+                .with_api(case.family.clone(), case.symbol.clone())
+                .with_outcome(case_outcome(case))
+                .with_latency_ns(latency_ns)
+                .with_healing_action("none")
+                .with_artifacts(artifact_refs.clone());
+            entry.errno = case
+                .errno_check
+                .and_then(frankenlibc_harness::verify::ErrnoCheck::observed_errno);
+            entry
+        };
         emitter.emit_entry(
-            LogEntry::new(
-                case.trace_id.clone(),
-                LogLevel::Trace,
-                "conformance.fixture_execution",
-            )
-            .with_stream(StreamKind::Conformance)
-            .with_gate(CONFORMANCE_LOG_GATE)
-            .with_mode(case.mode.clone())
-            .with_api(case.family.clone(), case.symbol.clone())
-            .with_outcome(case_outcome(case))
-            .with_errno(0)
-            .with_latency_ns(latency_ns)
-            .with_duration_ms(duration_ms)
-            .with_healing_action("none")
-            .with_artifacts(artifact_refs.clone())
-            .with_details(serde_json::json!({
-                "case_name": case.case_name,
-                "spec_section": case.spec_section,
-                "status": case.status,
-                "diff_offset": case.diff_offset,
-                "decision_path": "conformance->fixture_execution"
-            })),
+            case_log(LogLevel::Trace, "conformance.fixture_execution")
+                .with_duration_ms(duration_ms)
+                .with_details(serde_json::json!({
+                    "case_name": case.case_name,
+                    "spec_section": case.spec_section,
+                    "status": case.status,
+                    "errno_check": case.errno_check,
+                    "first_failing_field": case.first_failing_field,
+                    "diff_offset": case.diff_offset,
+                    "decision_path": "conformance->fixture_execution"
+                })),
         )?;
 
         emitter.emit_entry(
-            LogEntry::new(
-                case.trace_id.clone(),
-                LogLevel::Debug,
-                "conformance.shadow_run_divergence",
-            )
-            .with_stream(StreamKind::Conformance)
-            .with_gate(CONFORMANCE_LOG_GATE)
-            .with_mode(case.mode.clone())
-            .with_api(case.family.clone(), case.symbol.clone())
-            .with_outcome(case_outcome(case))
-            .with_errno(0)
-            .with_latency_ns(latency_ns)
-            .with_healing_action("none")
-            .with_artifacts(artifact_refs.clone())
-            .with_details(serde_json::json!({
-                "host_output": case.host_output,
-                "actual_output": case.actual_output,
-                "expected_output": case.expected_output,
-                "host_parity": case.host_parity,
-                "note": case.note,
-                "decision_path": "conformance->shadow_compare"
-            })),
+            case_log(LogLevel::Debug, "conformance.shadow_run_divergence").with_details(
+                serde_json::json!({
+                    "host_output": case.host_output,
+                    "errno_check": case.errno_check,
+                    "first_failing_field": case.first_failing_field,
+                    "actual_output": case.actual_output,
+                    "expected_output": case.expected_output,
+                    "host_parity": case.host_parity,
+                    "note": case.note,
+                    "decision_path": "conformance->shadow_compare"
+                }),
+            ),
         )?;
 
         if duration_ms.saturating_mul(100)
             >= perf_budget_ms.saturating_mul(CONFORMANCE_WARN_BUDGET_PERCENT)
         {
             emitter.emit_entry(
-                LogEntry::new(
-                    case.trace_id.clone(),
-                    LogLevel::Warn,
-                    "conformance.performance_budget_near_violation",
-                )
-                .with_stream(StreamKind::Conformance)
-                .with_gate(CONFORMANCE_LOG_GATE)
-                .with_mode(case.mode.clone())
-                .with_api(case.family.clone(), case.symbol.clone())
-                .with_outcome(case_outcome(case))
-                .with_errno(0)
-                .with_latency_ns(latency_ns)
+                case_log(LogLevel::Warn, "conformance.performance_budget_near_violation")
                 .with_duration_ms(duration_ms)
-                .with_healing_action("none")
-                .with_artifacts(artifact_refs.clone())
                 .with_details(serde_json::json!({
                     "duration_ms": duration_ms,
                     "budget_ms": perf_budget_ms,
@@ -6070,27 +6053,16 @@ fn emit_conformance_matrix_logs(
 
         if prior.get(&case.trace_id).copied().unwrap_or(false) && !case.passed {
             emitter.emit_entry(
-                LogEntry::new(
-                    case.trace_id.clone(),
-                    LogLevel::Error,
-                    "conformance.regression_detected",
-                )
-                .with_stream(StreamKind::Conformance)
-                .with_gate(CONFORMANCE_LOG_GATE)
-                .with_mode(case.mode.clone())
-                .with_api(case.family.clone(), case.symbol.clone())
-                .with_outcome(Outcome::Fail)
-                .with_errno(0)
-                .with_latency_ns(latency_ns)
-                .with_healing_action("none")
-                .with_artifacts(artifact_refs.clone())
-                .with_details(serde_json::json!({
-                    "previous_status": "pass",
-                    "current_status": case.status,
-                    "current_passed": case.passed,
-                    "diff_offset": case.diff_offset,
-                    "decision_path": "conformance->regression_detector"
-                })),
+                case_log(LogLevel::Error, "conformance.regression_detected")
+                    .with_outcome(Outcome::Fail)
+                    .with_details(serde_json::json!({
+                        "previous_status": "pass",
+                        "current_status": case.status,
+                        "current_passed": case.passed,
+                        "first_failing_field": case.first_failing_field,
+                        "diff_offset": case.diff_offset,
+                        "decision_path": "conformance->regression_detector"
+                    })),
             )?;
         }
     }
@@ -6435,6 +6407,8 @@ mod tests {
             case_name: "case-1".to_string(),
             spec_section: "POSIX".to_string(),
             input_hex: "00".to_string(),
+            errno_check: None,
+            first_failing_field: None,
             expected_output: "1".to_string(),
             actual_output: if passed { "1" } else { "2" }.to_string(),
             host_output: Some("1".to_string()),

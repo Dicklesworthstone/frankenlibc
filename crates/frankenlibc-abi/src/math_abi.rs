@@ -876,15 +876,26 @@ pub unsafe extern "C" fn asinh(x: f64) -> f64 {
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn acosh(x: f64) -> f64 {
     let out = unary_entry(x, 7, frankenlibc_core::math::acosh);
+    report_acosh_errors(x);
+    out
+}
+
+#[inline]
+fn report_acosh_errors(x: f64) {
     if !x.is_nan() && x < 1.0 {
         set_domain_errno();
     }
-    out
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn atanh(x: f64) -> f64 {
     let out = unary_entry(x, 7, frankenlibc_core::math::atanh);
+    report_atanh_errors(x);
+    out
+}
+
+#[inline]
+fn report_atanh_errors(x: f64) {
     if !x.is_nan() {
         if x.abs() > 1.0 {
             set_domain_errno();
@@ -892,7 +903,6 @@ pub unsafe extern "C" fn atanh(x: f64) -> f64 {
             set_range_errno();
         }
     }
-    out
 }
 
 #[cold]
@@ -3321,9 +3331,11 @@ pub(crate) mod x87_math_entry {
         gammal h_gamma = |x| lgammaf128(x);
         significandl h_significand = |x| significand(x);
         __acosl_finite h_acos_finite = |x| acosf128(x);
-        __acoshl_finite h_acosh_finite = |x| acoshf128(x);
+        // The GLIBC_2.15 x87 finite entries preserve errno on domain errors
+        // and poles. Use the same kernels without the public f128 errno policy.
+        __acoshl_finite h_acosh_finite = |x| super::acoshl_f128(x);
         __asinl_finite h_asin_finite = |x| asinf128(x);
-        __atanhl_finite h_atanh_finite = |x| atanhf128(x);
+        __atanhl_finite h_atanh_finite = |x| super::atanhl_f128(x);
         __coshl_finite h_cosh_finite = |x| coshf128(x);
         __expl_finite h_exp_finite = |x| expf128(x);
         __exp2l_finite h_exp2_finite = |x| exp2f128(x);
@@ -19568,10 +19580,24 @@ macro_rules! finite_binary_f32 {
 }
 
 // Unary f64 (double) _finite aliases
+// The double-precision GLIBC_2.15 hyperbolic entries report domain and
+// pole errors even on finite input. Retain the direct calculation here.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn __acosh_finite(x: f64) -> f64 {
+    let out = frankenlibc_core::math::acosh(x);
+    report_acosh_errors(x);
+    out
+}
+
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn __atanh_finite(x: f64) -> f64 {
+    let out = frankenlibc_core::math::atanh(x);
+    report_atanh_errors(x);
+    out
+}
+
 finite_unary_f64!(__acos_finite, frankenlibc_core::math::acos);
-finite_unary_f64!(__acosh_finite, frankenlibc_core::math::acosh);
 finite_unary_f64!(__asin_finite, frankenlibc_core::math::asin);
-finite_unary_f64!(__atanh_finite, frankenlibc_core::math::atanh);
 finite_unary_f64!(__cosh_finite, frankenlibc_core::math::cosh);
 finite_unary_f64!(__exp_finite, frankenlibc_core::math::exp);
 finite_unary_f64!(__exp2_finite, frankenlibc_core::math::exp2);
