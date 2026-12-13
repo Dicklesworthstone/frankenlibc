@@ -39786,6 +39786,312 @@
           }
         }
       }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.82",
+      "title": "[RC] Isolate signal reentry stress from equal-work allocator comparisons",
+      "priority": 1,
+      "labels": [
+        "reality-check-20261212"
+      ],
+      "assignee": "GentleJaguar",
+      "status": "closed",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "cargo test --no-fail-fast -p frankenlibc-harness --test malloc_mt_and_calloc_gate_test malloc_signal_provider_mismatch_invalidates_every_ratio"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "bash scripts/ld_preload_smoke.sh --allocator-work-only"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.82/receipt.json"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test --no-fail-fast -p frankenlibc-harness --test malloc_mt_and_calloc_gate_test malloc_signal_provider_mismatch_invalidates_every_ratio"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "bash scripts/ld_preload_smoke.sh --allocator-work-only"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.82/receipt.json"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 3,
+        "complete": 3,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.82",
+        "stream": "perf",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test --no-fail-fast -p frankenlibc-harness --test malloc_mt_and_calloc_gate_test malloc_signal_provider_mismatch_invalidates_every_ratio"
+        ],
+        "e2e_cmds": [
+          "bash scripts/ld_preload_smoke.sh --allocator-work-only"
+        ],
+        "expected_assertions": [
+          "Check 18 paired common runs, six candidate-only reentry runs and eight untimed observers in a live release comparison."
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "artifact_paths": [
+          "scripts/ld_preload_smoke.sh",
+          "tests/integration/fixture_malloc_signal_reentry.c",
+          "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.82/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Only the 18 common runs can be scored. The test received FRANKENLIBC_MALLOC_TEST_LIB with release SHA-256 36e409b7276c0c0719177b1ff2ec004ffb65e664afb42493b177a8fc17b1ca7e. Require the live 32-row output. The remote worker used TIMEOUT_SECONDS=75 per arm. The local run used the default of 10 seconds. The startup budget remains open.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.82/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Check 18 paired common runs, six candidate-only reentry runs and eight untimed observers in a live release comparison.",
+          "acceptance_sha256": "03ceda1d36c52523ef8c149c101202c45973bc468411225032f1b11214349959",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/ld_preload_smoke.sh",
+            "tests/integration/fixture_malloc_signal_reentry.c"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs"
+          ],
+          "source": {
+            "commit": "95ec7211366f09fa51d31190fba6eb24cbf78b07",
+            "files": {
+              "scripts/ld_preload_smoke.sh": "a25958c5953815349e9b871a91d9cc0f23b9fcc499bbe5bdb8dd0f6a478dffa8",
+              "tests/integration/fixture_malloc_signal_reentry.c": "fa5003f3cf76f09da64c6c3aa6605b828e5bec41440754a81b834db6bbddf240",
+              "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs": "1c6f70e00c9c6e4bd6569ced7f3bc47b67ceb93184e120fd106677b046041430"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-13T03:53:41Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/gentle-signal-95ec72113",
+              "--exact",
+              "malloc_signal_provider_mismatch_invalidates_every_ratio",
+              "--show-output"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+              "-o",
+              "target/closure_bins/gentle-signal-95ec72113"
+            ],
+            "artifacts": [
+              "target/closure_bins/gentle-signal-95ec72113"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "malloc_signal_provider_mismatch_invalidates_every_ratio"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.83",
+      "title": "[RC tests] Reject unequal work and lost signal stress before scoring allocator performance",
+      "priority": 1,
+      "labels": [
+        "reality-check-20261212"
+      ],
+      "assignee": "GentleJaguar",
+      "status": "closed",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "cargo test --no-fail-fast -p frankenlibc-harness --test malloc_mt_and_calloc_gate_test malloc_signal_provider_mismatch_invalidates_every_ratio"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "bash scripts/ld_preload_smoke.sh --allocator-work-only"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.83/receipt.json"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test --no-fail-fast -p frankenlibc-harness --test malloc_mt_and_calloc_gate_test malloc_signal_provider_mismatch_invalidates_every_ratio"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "bash scripts/ld_preload_smoke.sh --allocator-work-only"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.83/receipt.json"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 3,
+        "complete": 3,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.83",
+        "stream": "perf",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test --no-fail-fast -p frankenlibc-harness --test malloc_mt_and_calloc_gate_test malloc_signal_provider_mismatch_invalidates_every_ratio"
+        ],
+        "e2e_cmds": [
+          "bash scripts/ld_preload_smoke.sh --allocator-work-only"
+        ],
+        "expected_assertions": [
+          "Require eight successful host controls and 24 provider mismatches with no ratios on wrong-library substitution, then validate actual handler allocations on the release artifact."
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "artifact_paths": [
+          "scripts/ld_preload_smoke.sh",
+          "tests/integration/fixture_malloc_signal_reentry.c",
+          "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.83/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "The stored test checks provider substitution and the live run with FRANKENLIBC_MALLOC_TEST_LIB set to release SHA-256 36e409b7276c0c0719177b1ff2ec004ffb65e664afb42493b177a8fc17b1ca7e. Require the live 32-row output. The remote worker used TIMEOUT_SECONDS=75 per arm. The local run used the default of 10 seconds. Separate altered builds and timeout controls are documented in the issue.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.83/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Require eight successful host controls and 24 provider mismatches with no ratios on wrong-library substitution, then validate actual handler allocations on the release artifact.",
+          "acceptance_sha256": "4366d0c24dba209a6d654e3b07b665453961d3d3587fbd63aa11c2ba3a1ce15f",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "scripts/ld_preload_smoke.sh",
+            "tests/integration/fixture_malloc_signal_reentry.c"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs"
+          ],
+          "source": {
+            "commit": "95ec7211366f09fa51d31190fba6eb24cbf78b07",
+            "files": {
+              "scripts/ld_preload_smoke.sh": "a25958c5953815349e9b871a91d9cc0f23b9fcc499bbe5bdb8dd0f6a478dffa8",
+              "tests/integration/fixture_malloc_signal_reentry.c": "fa5003f3cf76f09da64c6c3aa6605b828e5bec41440754a81b834db6bbddf240",
+              "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs": "1c6f70e00c9c6e4bd6569ced7f3bc47b67ceb93184e120fd106677b046041430"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-13T03:53:41Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/gentle-signal-95ec72113",
+              "--exact",
+              "malloc_signal_provider_mismatch_invalidates_every_ratio",
+              "--show-output"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+              "-o",
+              "target/closure_bins/gentle-signal-95ec72113"
+            ],
+            "artifacts": [
+              "target/closure_bins/gentle-signal-95ec72113"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "malloc_signal_provider_mismatch_invalidates_every_ratio"
+            ]
+          }
+        }
+      }
     }
   ],
   "result_receipts": {
@@ -39811,6 +40117,8 @@
     "bd-reality-202609-lx578q.54": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.54/receipt.json",
     "bd-reality-202609-lx578q.78": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.78/receipt.json",
     "bd-reality-202609-lx578q.79": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.79/receipt.json",
-    "bd-reality-202609-lx578q.86": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.86/receipt.json"
+    "bd-reality-202609-lx578q.86": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.86/receipt.json",
+    "bd-reality-202609-lx578q.82": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.82/receipt.json",
+    "bd-reality-202609-lx578q.83": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.83/receipt.json"
   }
 }

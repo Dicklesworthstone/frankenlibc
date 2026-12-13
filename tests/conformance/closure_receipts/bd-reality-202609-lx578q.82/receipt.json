@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.82",
+  "contract": {
+    "behavior": "Check 18 paired common runs, six candidate-only reentry runs and eight untimed observers in a live release comparison.",
+    "acceptance_sha256": "03ceda1d36c52523ef8c149c101202c45973bc468411225032f1b11214349959",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "scripts/ld_preload_smoke.sh",
+      "tests/integration/fixture_malloc_signal_reentry.c"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs"
+    ],
+    "source": {
+      "commit": "95ec7211366f09fa51d31190fba6eb24cbf78b07",
+      "files": {
+        "scripts/ld_preload_smoke.sh": "a25958c5953815349e9b871a91d9cc0f23b9fcc499bbe5bdb8dd0f6a478dffa8",
+        "tests/integration/fixture_malloc_signal_reentry.c": "fa5003f3cf76f09da64c6c3aa6605b828e5bec41440754a81b834db6bbddf240",
+        "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs": "1c6f70e00c9c6e4bd6569ced7f3bc47b67ceb93184e120fd106677b046041430"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": []
+    },
+    "not_before": "2026-12-13T03:53:41Z",
+    "gate": {
+      "command": [
+        "target/closure_bins/gentle-signal-95ec72113",
+        "--exact",
+        "malloc_signal_provider_mismatch_invalidates_every_ratio",
+        "--show-output"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "strip=symbols",
+        "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+        "-o",
+        "target/closure_bins/gentle-signal-95ec72113"
+      ],
+      "artifacts": [
+        "target/closure_bins/gentle-signal-95ec72113"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "malloc_signal_provider_mismatch_invalidates_every_ratio"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "rustc",
+      "--edition=2024",
+      "--test",
+      "-C",
+      "debuginfo=0",
+      "-C",
+      "strip=symbols",
+      "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+      "-o",
+      "target/closure_bins/gentle-signal-95ec72113"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-13T03:55:04.419708+00:00",
+    "finished_at": "2026-12-13T03:55:04.939401+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "target/closure_bins/gentle-signal-95ec72113",
+      "--exact",
+      "malloc_signal_provider_mismatch_invalidates_every_ratio",
+      "--show-output"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-13T03:55:04.941911+00:00",
+    "finished_at": "2026-12-13T03:55:53.338679+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "e29cabab764ab55d61b9949385de09c3fdc354ac5495a8543baef1dd9c40b905",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 1
+  },
+  "artifacts": {
+    "target/closure_bins/gentle-signal-95ec72113": "bf001cca2d4f7f9180758e6adfc8da437a8dee6c70f64f1e14bcd251aa00b70a"
+  },
+  "artifact_files": {
+    "target/closure_bins/gentle-signal-95ec72113": "artifact-0"
+  },
+  "source_files": {
+    "scripts/ld_preload_smoke.sh": "a25958c5953815349e9b871a91d9cc0f23b9fcc499bbe5bdb8dd0f6a478dffa8",
+    "tests/integration/fixture_malloc_signal_reentry.c": "fa5003f3cf76f09da64c6c3aa6605b828e5bec41440754a81b834db6bbddf240",
+    "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs": "1c6f70e00c9c6e4bd6569ced7f3bc47b67ceb93184e120fd106677b046041430"
+  },
+  "executable_sha256": "bf001cca2d4f7f9180758e6adfc8da437a8dee6c70f64f1e14bcd251aa00b70a"
+}
