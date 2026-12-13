@@ -5572,6 +5572,91 @@ fn stable_conformance_case_runner(
     Ok(runner)
 }
 
+/// Drain both output pipes while feeding stdin. Any of the three can fill
+/// before the child exits. Keep the parent free to enforce the case deadline.
+fn collect_case_output(
+    mut child: std::process::Child,
+    payload: Vec<u8>,
+    timeout: Duration,
+) -> Result<std::process::Output, MatrixCaseSubprocessError> {
+    use MatrixCaseSubprocessError::{Error, Timeout};
+
+    fn drain(mut pipe: impl Read) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn finish<T>(
+        thread: std::thread::JoinHandle<std::io::Result<T>>,
+        pipe: &str,
+    ) -> Result<T, MatrixCaseSubprocessError> {
+        thread
+            .join()
+            .map_err(|_| Error(format!("{pipe} thread panicked")))?
+            .map_err(|e| Error(format!("{pipe} failed: {e}")))
+    }
+
+    let start = Instant::now();
+    let result = (|| {
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error("missing stdin".into()))?;
+        let out = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error("missing stdout".into()))?;
+        let err = child
+            .stderr
+            .take()
+            .ok_or_else(|| Error("missing stderr".into()))?;
+        let spawn_error = |e| Error(format!("start case I/O thread: {e}"));
+        let reader = std::thread::Builder::new()
+            .spawn(move || drain(out))
+            .map_err(spawn_error)?;
+        let diagnostics = std::thread::Builder::new()
+            .spawn(move || drain(err))
+            .map_err(spawn_error)?;
+        let writer = std::thread::Builder::new()
+            .spawn(move || input.write_all(&payload))
+            .map_err(spawn_error)?;
+
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| Error(format!("try_wait: {e}")))?
+                && reader.is_finished()
+                && diagnostics.is_finished()
+                && writer.is_finished()
+            {
+                break status;
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(Timeout(format!("case exceeded {}ms", timeout.as_millis())));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        };
+        // A crash before reading stdin also closes the pipe. Preserve the
+        // actual exit status and diagnostics in preference to EPIPE.
+        let sent = finish(writer, "stdin");
+        if status.success() {
+            sent?;
+        }
+        Ok(std::process::Output {
+            status,
+            stdout: finish(reader, "stdout")?,
+            stderr: finish(diagnostics, "stderr")?,
+        })
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
 fn run_conformance_case_subprocess(
     exe: &std::path::Path,
     function: &str,
@@ -5579,7 +5664,10 @@ fn run_conformance_case_subprocess(
     mode: &str,
     timeout: Duration,
 ) -> Result<frankenlibc_fixture_exec::ObservedExecution, MatrixCaseSubprocessError> {
-    let mut child = ProcCommand::new(exe)
+    let payload = serde_json::to_vec(inputs).map_err(|err| {
+        MatrixCaseSubprocessError::Error(format!("serialize inputs failed: {err}"))
+    })?;
+    let child = ProcCommand::new(exe)
         .arg("conformance-matrix-case")
         .arg("--function")
         .arg(function)
@@ -5592,49 +5680,11 @@ fn run_conformance_case_subprocess(
         .spawn()
         .map_err(|err| MatrixCaseSubprocessError::Error(format!("spawn failed: {err}")))?;
 
-    let payload = serde_json::to_vec(inputs).map_err(|err| {
-        MatrixCaseSubprocessError::Error(format!("serialize inputs failed: {err}"))
-    })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&payload).map_err(|err| {
-            MatrixCaseSubprocessError::Error(format!("stdin write failed: {err}"))
-        })?;
-    }
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(MatrixCaseSubprocessError::Timeout(format!(
-                        "case exceeded {}ms",
-                        timeout.as_millis()
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(err) => {
-                return Err(MatrixCaseSubprocessError::Error(format!(
-                    "try_wait failed: {err}"
-                )));
-            }
-        }
-    };
-
-    let mut stdout = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        out.read_to_end(&mut stdout).map_err(|err| {
-            MatrixCaseSubprocessError::Error(format!("stdout read failed: {err}"))
-        })?;
-    }
-    let mut stderr = Vec::new();
-    if let Some(mut err) = child.stderr.take() {
-        err.read_to_end(&mut stderr)
-            .map_err(|e| MatrixCaseSubprocessError::Error(format!("stderr read failed: {e}")))?;
-    }
+    let std::process::Output {
+        status,
+        stdout,
+        stderr,
+    } = collect_case_output(child, payload, timeout)?;
     let stderr_text = String::from_utf8_lossy(&stderr).trim().to_string();
 
     if !status.success() {
@@ -6344,6 +6394,44 @@ mod tests {
     use frankenlibc_harness::conformance_matrix::{
         ConformanceCaseRow, ConformanceMatrixSummary, SymbolMatrixRow,
     };
+
+    fn case_child(script: &str) -> std::process::Child {
+        ProcCommand::new("python3")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn case I/O probe")
+    }
+
+    #[test]
+    fn case_io_drains_both_outputs_before_input_is_consumed() {
+        let child = case_child(
+            "import sys
+sys.stderr.buffer.write(b'e' * 1048576)
+sys.stdout.buffer.write(b'o' * 1048576)
+sys.stdout.buffer.write(sys.stdin.buffer.read())",
+        );
+        let input = vec![b'i'; 1 << 20];
+        let output = collect_case_output(child, input.clone(), Duration::from_secs(10)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stderr, vec![b'e'; 1 << 20]);
+        assert_eq!(&output.stdout[..1 << 20], vec![b'o'; 1 << 20]);
+        assert_eq!(&output.stdout[1 << 20..], input);
+    }
+
+    #[test]
+    fn case_io_deadline_covers_blocked_stdin_and_preserves_early_exit() {
+        let child = case_child("import time; time.sleep(10)");
+        let result = collect_case_output(child, vec![0; 1 << 20], Duration::from_millis(100));
+        assert!(matches!(result, Err(MatrixCaseSubprocessError::Timeout(_))));
+
+        let child = case_child("import sys; sys.stderr.write('early exit'); sys.exit(23)");
+        let output = collect_case_output(child, vec![0; 1 << 20], Duration::from_secs(10)).unwrap();
+        assert_eq!(output.status.code(), Some(23));
+        assert_eq!(output.stderr, b"early exit");
+    }
 
     #[test]
     fn replay_reader_accepts_only_one_complete_utf8_record()
