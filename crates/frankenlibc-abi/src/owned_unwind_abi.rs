@@ -2587,15 +2587,14 @@ fn unwind_caller_with_metadata(
         return Err(OwnedUnwindDecodeError::MalformedRecord);
     }
     caller.registers[ARCH_DWARF_SP] = cfa;
-    let mut caller_ip = caller.registers[ARCH_DWARF_RA];
+    caller.ip = caller.registers[ARCH_DWARF_RA];
     #[cfg(target_arch = "aarch64")]
-    if state.ra_signed && caller_ip != 0 {
+    if state.ra_signed && caller.ip != 0 {
         // SAFETY: `strip_aarch64_pac_lr` executes `hint #7` (`xpaclri`) on `x30`,
         // stripping PAC bits on ARMv8.3-PAuth and acting as a NOP on ARMv8.0-A.
-        caller_ip = unsafe { strip_aarch64_pac_lr(caller_ip) };
-        caller.registers[AARCH64_DWARF_X30] = caller_ip;
+        caller.ip = unsafe { strip_aarch64_pac_lr(caller.ip) };
+        caller.registers[AARCH64_DWARF_X30] = caller.ip;
     }
-    caller.ip = caller_ip;
     caller.ip_before_instruction = fde.signal_frame;
     if !fde.signal_frame && cfa == cursor.stack_pointer() && caller.ip == cursor.ip {
         return Err(OwnedUnwindDecodeError::MalformedRecord);
