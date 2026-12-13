@@ -1,0 +1,18 @@
+{
+  "version": "v1",
+  "family": "pthread_mutex",
+  "arch": "aarch64",
+  "execution_environment": "qemu_aarch64_tcg",
+  "weak_memory_hardware_verified": false,
+  "captured_at": "2026-12-13T22:19:53Z",
+  "captured_from": "aarch64-linux-gnu host glibc via qemu-aarch64",
+  "cases": [
+    {
+      "name": "mutex_lock_trylock_unlock",
+      "function": "pthread_mutex_lock/trylock/unlock",
+      "expected_output": "1",
+      "expected_errno": 0,
+      "mode": "both"
+    }
+  ]
+}

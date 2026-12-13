@@ -1,0 +1,18 @@
+{
+  "version": "v1",
+  "family": "libmvec_advsimd",
+  "arch": "aarch64",
+  "execution_environment": "qemu_aarch64_tcg",
+  "weak_memory_hardware_verified": false,
+  "captured_at": "2026-12-13T22:19:53Z",
+  "captured_from": "aarch64-linux-gnu host glibc via qemu-aarch64",
+  "cases": [
+    {
+      "name": "libmvec_symbol_resolution",
+      "function": "dlopen/dlsym(_ZGVnN2v_sin,_ZGVnN4v_expf)",
+      "expected_output": "1,1",
+      "expected_errno": 0,
+      "mode": "both"
+    }
+  ]
+}

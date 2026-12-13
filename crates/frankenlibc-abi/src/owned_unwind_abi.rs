@@ -1702,6 +1702,14 @@ extern "C" fn owned_udivti3(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> U128A
 }
 
 #[cfg(any(test, feature = "owned-unwind-stub"))]
+extern "C" fn owned_umodti3(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> U128AbiPair {
+    let a = U128AbiPair { lo: a_lo, hi: a_hi }.into_u128();
+    let b = U128AbiPair { lo: b_lo, hi: b_hi }.into_u128();
+    let (_, r) = u128_divmod_no_builtin(a, b);
+    U128AbiPair::from_u128(r)
+}
+
+#[cfg(any(test, feature = "owned-unwind-stub"))]
 unsafe extern "C" fn owned_udivmodti4(
     a_lo: u64,
     a_hi: u64,
@@ -1787,6 +1795,338 @@ fn f128_bits_unordtf2(a: u128, b: u128) -> c_int {
     } else {
         0
     }
+}
+
+/// Exact 128x128 -> 256-bit unsigned product using only 64x64->128 widening
+/// multiplies (no compiler-rt/libgcc helper calls).
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+#[inline]
+fn u128_widening_mul(a: u128, b: u128) -> (u128, u128) {
+    let a_lo = a as u64 as u128;
+    let a_hi = (a >> 64) as u64 as u128;
+    let b_lo = b as u64 as u128;
+    let b_hi = (b >> 64) as u64 as u128;
+
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+
+    let mid1 = (ll >> 64) + (lh as u64 as u128) + (hl as u64 as u128);
+    let lo = (ll & u64::MAX as u128) | ((mid1 as u64 as u128) << 64);
+    let hi = hh + (lh >> 64) + (hl >> 64) + (mid1 >> 64);
+    (hi, lo)
+}
+
+/// Normalize, round to nearest-even (RNE), and pack an IEEE-754 binary128 value
+/// whose significand has its normal implicit 1 bit at bit 115 (bits 2/1/0 are
+/// guard/round/sticky) and biased exponent `exp` (bias 16383).
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+#[inline]
+fn f128_pack_round_rne(sign: u128, mut exp: i32, mut sig: u128) -> u128 {
+    const FRAC_MASK: u128 = (1u128 << 112) - 1;
+    const INF_BITS: u128 = 0x7fffu128 << 112;
+    const NORM_BIT: u128 = 1u128 << 115;
+
+    if sig == 0 {
+        return sign;
+    }
+    while sig >= (NORM_BIT << 1) {
+        sig = (sig >> 1) | (sig & 1);
+        exp += 1;
+    }
+    if sig < NORM_BIT {
+        let lz = (sig.leading_zeros() as i32) - 12;
+        sig <<= lz as u32;
+        exp -= lz;
+    }
+
+    if exp <= 0 {
+        let shift = (1 - exp) as u32;
+        if shift >= 120 {
+            sig = u128::from(sig != 0);
+        } else {
+            let lost = sig & ((1u128 << shift) - 1);
+            sig = (sig >> shift) | u128::from(lost != 0);
+        }
+        exp = 0;
+    }
+
+    let grs = (sig & 0x7) as u8;
+    let mut mant = sig >> 3;
+    if grs > 4 || (grs == 4 && (mant & 1) != 0) {
+        mant += 1;
+        if exp == 0 {
+            if mant == (1u128 << 112) {
+                exp = 1;
+                mant = 0;
+            }
+        } else if mant == (1u128 << 113) {
+            mant >>= 1;
+            exp += 1;
+        }
+    }
+
+    if exp >= 0x7fff {
+        return sign | INF_BITS;
+    }
+    if exp == 0 {
+        sign | (mant & FRAC_MASK)
+    } else {
+        sign | ((exp as u128) << 112) | (mant & FRAC_MASK)
+    }
+}
+
+/// Pure-integer IEEE-754 binary128 addition (`__addtf3`, RNE).
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+fn f128_bits_addtf3(a: u128, b: u128) -> u128 {
+    const SIGN_BIT: u128 = 1u128 << 127;
+    const FRAC_MASK: u128 = (1u128 << 112) - 1;
+    const IMPLICIT_BIT: u128 = 1u128 << 112;
+    const QNAN_BIT: u128 = 1u128 << 111;
+    const QNAN_BITS: u128 = (0x7fffu128 << 112) | QNAN_BIT;
+
+    let mut sign_a = a & SIGN_BIT;
+    let exp_a = ((a >> 112) & 0x7fff) as i32;
+    let frac_a = a & FRAC_MASK;
+
+    let mut sign_b = b & SIGN_BIT;
+    let exp_b = ((b >> 112) & 0x7fff) as i32;
+    let frac_b = b & FRAC_MASK;
+
+    if exp_a == 0x7fff && frac_a != 0 {
+        return a | QNAN_BIT;
+    }
+    if exp_b == 0x7fff && frac_b != 0 {
+        return b | QNAN_BIT;
+    }
+    if exp_a == 0x7fff && exp_b == 0x7fff {
+        return if sign_a != sign_b { QNAN_BITS } else { a };
+    }
+    if exp_a == 0x7fff {
+        return a;
+    }
+    if exp_b == 0x7fff {
+        return b;
+    }
+
+    let a_zero = exp_a == 0 && frac_a == 0;
+    let b_zero = exp_b == 0 && frac_b == 0;
+    if a_zero && b_zero {
+        return a & b;
+    }
+    if a_zero {
+        return b;
+    }
+    if b_zero {
+        return a;
+    }
+
+    let (mut ea, mut sa) = if exp_a == 0 {
+        (1, frac_a << 3)
+    } else {
+        (exp_a, (IMPLICIT_BIT | frac_a) << 3)
+    };
+    let (mut eb, mut sb) = if exp_b == 0 {
+        (1, frac_b << 3)
+    } else {
+        (exp_b, (IMPLICIT_BIT | frac_b) << 3)
+    };
+
+    if (ea, sa) < (eb, sb) {
+        core::mem::swap(&mut sign_a, &mut sign_b);
+        core::mem::swap(&mut ea, &mut eb);
+        core::mem::swap(&mut sa, &mut sb);
+    }
+
+    let diff = (ea - eb) as u32;
+    if diff >= 120 {
+        sb = u128::from(sb != 0);
+    } else if diff > 0 {
+        let lost = sb & ((1u128 << diff) - 1);
+        sb = (sb >> diff) | u128::from(lost != 0);
+    }
+
+    if sign_a == sign_b {
+        f128_pack_round_rne(sign_a, ea, sa + sb)
+    } else if sa == sb {
+        0
+    } else {
+        f128_pack_round_rne(sign_a, ea, sa - sb)
+    }
+}
+
+/// Pure-integer IEEE-754 binary128 subtraction (`__subtf3`, RNE).
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+#[inline]
+fn f128_bits_subtf3(a: u128, b: u128) -> u128 {
+    if f128_bits_is_nan(a) {
+        return a | (1u128 << 111);
+    }
+    if f128_bits_is_nan(b) {
+        return b | (1u128 << 111);
+    }
+    f128_bits_addtf3(a, b ^ (1u128 << 127))
+}
+
+/// Pure-integer IEEE-754 binary128 multiplication (`__multf3`, RNE).
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+fn f128_bits_multf3(a: u128, b: u128) -> u128 {
+    const SIGN_BIT: u128 = 1u128 << 127;
+    const FRAC_MASK: u128 = (1u128 << 112) - 1;
+    const IMPLICIT_BIT: u128 = 1u128 << 112;
+    const INF_BITS: u128 = 0x7fffu128 << 112;
+    const QNAN_BIT: u128 = 1u128 << 111;
+    const QNAN_BITS: u128 = INF_BITS | QNAN_BIT;
+
+    let sign = (a ^ b) & SIGN_BIT;
+    let exp_a = ((a >> 112) & 0x7fff) as i32;
+    let frac_a = a & FRAC_MASK;
+    let exp_b = ((b >> 112) & 0x7fff) as i32;
+    let frac_b = b & FRAC_MASK;
+
+    if exp_a == 0x7fff && frac_a != 0 {
+        return a | QNAN_BIT;
+    }
+    if exp_b == 0x7fff && frac_b != 0 {
+        return b | QNAN_BIT;
+    }
+
+    let a_inf = exp_a == 0x7fff;
+    let b_inf = exp_b == 0x7fff;
+    let a_zero = exp_a == 0 && frac_a == 0;
+    let b_zero = exp_b == 0 && frac_b == 0;
+    if (a_inf && b_zero) || (b_inf && a_zero) {
+        return QNAN_BITS;
+    }
+    if a_inf || b_inf {
+        return sign | INF_BITS;
+    }
+    if a_zero || b_zero {
+        return sign;
+    }
+
+    let (ea, sa) = if exp_a == 0 {
+        let lz = (frac_a.leading_zeros() as i32) - 15;
+        (1 - lz, frac_a << (lz as u32))
+    } else {
+        (exp_a, IMPLICIT_BIT | frac_a)
+    };
+    let (eb, sb) = if exp_b == 0 {
+        let lz = (frac_b.leading_zeros() as i32) - 15;
+        (1 - lz, frac_b << (lz as u32))
+    } else {
+        (exp_b, IMPLICIT_BIT | frac_b)
+    };
+
+    let (hi, lo) = u128_widening_mul(sa, sb);
+    let sticky = u128::from((lo & ((1u128 << 109) - 1)) != 0);
+    let sig = (hi << 19) | (lo >> 109) | sticky;
+    f128_pack_round_rne(sign, ea + eb - 16383, sig)
+}
+
+/// Pure-integer IEEE-754 binary128 division (`__divtf3`, RNE).
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+fn f128_bits_divtf3(a: u128, b: u128) -> u128 {
+    const SIGN_BIT: u128 = 1u128 << 127;
+    const FRAC_MASK: u128 = (1u128 << 112) - 1;
+    const IMPLICIT_BIT: u128 = 1u128 << 112;
+    const INF_BITS: u128 = 0x7fffu128 << 112;
+    const QNAN_BIT: u128 = 1u128 << 111;
+    const QNAN_BITS: u128 = INF_BITS | QNAN_BIT;
+
+    let sign = (a ^ b) & SIGN_BIT;
+    let exp_a = ((a >> 112) & 0x7fff) as i32;
+    let frac_a = a & FRAC_MASK;
+    let exp_b = ((b >> 112) & 0x7fff) as i32;
+    let frac_b = b & FRAC_MASK;
+
+    if exp_a == 0x7fff && frac_a != 0 {
+        return a | QNAN_BIT;
+    }
+    if exp_b == 0x7fff && frac_b != 0 {
+        return b | QNAN_BIT;
+    }
+
+    let a_inf = exp_a == 0x7fff;
+    let b_inf = exp_b == 0x7fff;
+    let a_zero = exp_a == 0 && frac_a == 0;
+    let b_zero = exp_b == 0 && frac_b == 0;
+    if (a_inf && b_inf) || (a_zero && b_zero) {
+        return QNAN_BITS;
+    }
+    if a_inf || b_zero {
+        return sign | INF_BITS;
+    }
+    if a_zero || b_inf {
+        return sign;
+    }
+
+    let (ea, mut sa) = if exp_a == 0 {
+        let lz = (frac_a.leading_zeros() as i32) - 15;
+        (1 - lz, frac_a << (lz as u32))
+    } else {
+        (exp_a, IMPLICIT_BIT | frac_a)
+    };
+    let (eb, sb) = if exp_b == 0 {
+        let lz = (frac_b.leading_zeros() as i32) - 15;
+        (1 - lz, frac_b << (lz as u32))
+    } else {
+        (exp_b, IMPLICIT_BIT | frac_b)
+    };
+
+    let mut exp = ea - eb + 16383;
+    if sa < sb {
+        sa <<= 1;
+        exp -= 1;
+    }
+    let mut rem = sa - sb;
+    let mut quot = 1u128;
+    for _ in 0..114 {
+        rem <<= 1;
+        quot <<= 1;
+        if rem >= sb {
+            rem -= sb;
+            quot |= 1;
+        }
+    }
+    let sig = (quot << 1) | u128::from(rem != 0);
+    f128_pack_round_rne(sign, exp, sig)
+}
+
+/// Pure-integer IEEE-754 binary128 -> u64 truncation toward zero (`__fixunstfdi`).
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+#[inline]
+fn f128_bits_fixunstfdi(a: u128) -> u64 {
+    const FRAC_MASK: u128 = (1u128 << 112) - 1;
+    const IMPLICIT_BIT: u128 = 1u128 << 112;
+    if (a >> 127) != 0 {
+        return 0;
+    }
+    let exp = ((a >> 112) & 0x7fff) as i32;
+    if exp < 16383 {
+        return 0;
+    }
+    let unbiased = exp - 16383;
+    if unbiased >= 64 {
+        return u64::MAX;
+    }
+    let sig = IMPLICIT_BIT | (a & FRAC_MASK);
+    (sig >> (112 - unbiased)) as u64
+}
+
+/// Pure-integer u64 -> IEEE-754 binary128 exact conversion (`__floatunditf`).
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+#[inline]
+fn f128_bits_floatunditf(x: u64) -> u128 {
+    const FRAC_MASK: u128 = (1u128 << 112) - 1;
+    if x == 0 {
+        return 0;
+    }
+    let msb = 63 - x.leading_zeros();
+    let exp = (16383 + msb) as u128;
+    let sig = (x as u128) << (112 - msb);
+    (exp << 112) | (sig & FRAC_MASK)
 }
 
 #[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
@@ -1876,6 +2216,78 @@ extern "C" fn owned_unordtf2(
     )
 }
 
+#[cfg(all(target_arch = "aarch64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_addtf3(
+    a: core::arch::aarch64::uint8x16_t,
+    b: core::arch::aarch64::uint8x16_t,
+) -> core::arch::aarch64::uint8x16_t {
+    unsafe {
+        core::mem::transmute::<u128, core::arch::aarch64::uint8x16_t>(f128_bits_addtf3(
+            core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(a),
+            core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(b),
+        ))
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_subtf3(
+    a: core::arch::aarch64::uint8x16_t,
+    b: core::arch::aarch64::uint8x16_t,
+) -> core::arch::aarch64::uint8x16_t {
+    unsafe {
+        core::mem::transmute::<u128, core::arch::aarch64::uint8x16_t>(f128_bits_subtf3(
+            core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(a),
+            core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(b),
+        ))
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_multf3(
+    a: core::arch::aarch64::uint8x16_t,
+    b: core::arch::aarch64::uint8x16_t,
+) -> core::arch::aarch64::uint8x16_t {
+    unsafe {
+        core::mem::transmute::<u128, core::arch::aarch64::uint8x16_t>(f128_bits_multf3(
+            core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(a),
+            core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(b),
+        ))
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_divtf3(
+    a: core::arch::aarch64::uint8x16_t,
+    b: core::arch::aarch64::uint8x16_t,
+) -> core::arch::aarch64::uint8x16_t {
+    unsafe {
+        core::mem::transmute::<u128, core::arch::aarch64::uint8x16_t>(f128_bits_divtf3(
+            core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(a),
+            core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(b),
+        ))
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_fixunstfdi(a: core::arch::aarch64::uint8x16_t) -> u64 {
+    f128_bits_fixunstfdi(unsafe {
+        core::mem::transmute::<core::arch::aarch64::uint8x16_t, u128>(a)
+    })
+}
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_floatunditf(x: u64) -> core::arch::aarch64::uint8x16_t {
+    unsafe {
+        core::mem::transmute::<u128, core::arch::aarch64::uint8x16_t>(f128_bits_floatunditf(x))
+    }
+}
+
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -1930,41 +2342,103 @@ core::arch::global_asm!(
     feature = "owned-unwind-stub"
 ))]
 core::arch::global_asm!(
+    // Use single-`@` explicit version bindings so `rust-lld` keeps these
+    // `GCC_*` libgcc exports GLOBAL DEFAULT in `.dynsym` instead of merging
+    // visibility with `compiler_builtins`'s unversioned `STV_HIDDEN` copies.
+    // Both `ld-frankenlibc` and GNU `ld.so` resolve unmodified `libstdc++.so.6`
+    // versioned references (`@GCC_3.0`, `@GCC_4.2.0`, `@GCC_4.5.0`) identically.
     ".globl __fl_owned_udivti3",
     ".type __fl_owned_udivti3, @function",
     "__fl_owned_udivti3:",
     "    b {udivti3}",
-    ".symver __fl_owned_udivti3, __udivti3@@GCC_3.0, remove",
+    ".symver __fl_owned_udivti3, __udivti3@GCC_3.0, remove",
+    ".globl __fl_owned_umodti3",
+    ".type __fl_owned_umodti3, @function",
+    "__fl_owned_umodti3:",
+    "    b {umodti3}",
+    ".symver __fl_owned_umodti3, __umodti3@GCC_3.0, remove",
     ".globl __fl_owned_udivmodti4",
     ".type __fl_owned_udivmodti4, @function",
     "__fl_owned_udivmodti4:",
     "    b {udivmodti4}",
-    ".symver __fl_owned_udivmodti4, __udivmodti4@@GCC_3.0, remove",
+    ".symver __fl_owned_udivmodti4, __udivmodti4@GCC_3.0, remove",
     ".globl __fl_owned_eqtf2",
     ".type __fl_owned_eqtf2, @function",
     "__fl_owned_eqtf2:",
     "    b {eqtf2}",
-    ".symver __fl_owned_eqtf2, __eqtf2@@GCC_4.3.0, remove",
+    ".symver __fl_owned_eqtf2, __eqtf2@GCC_3.0, remove",
+    ".globl __fl_owned_netf2",
+    ".type __fl_owned_netf2, @function",
+    "__fl_owned_netf2:",
+    "    b {eqtf2}",
+    ".symver __fl_owned_netf2, __netf2@GCC_3.0, remove",
     ".globl __fl_owned_getf2",
     ".type __fl_owned_getf2, @function",
     "__fl_owned_getf2:",
     "    b {getf2}",
-    ".symver __fl_owned_getf2, __getf2@@GCC_4.3.0, remove",
+    ".symver __fl_owned_getf2, __getf2@GCC_3.0, remove",
+    ".globl __fl_owned_gttf2",
+    ".type __fl_owned_gttf2, @function",
+    "__fl_owned_gttf2:",
+    "    b {getf2}",
+    ".symver __fl_owned_gttf2, __gttf2@GCC_3.0, remove",
     ".globl __fl_owned_letf2",
     ".type __fl_owned_letf2, @function",
     "__fl_owned_letf2:",
     "    b {letf2}",
-    ".symver __fl_owned_letf2, __letf2@@GCC_4.3.0, remove",
+    ".symver __fl_owned_letf2, __letf2@GCC_3.0, remove",
+    ".globl __fl_owned_lttf2",
+    ".type __fl_owned_lttf2, @function",
+    "__fl_owned_lttf2:",
+    "    b {letf2}",
+    ".symver __fl_owned_lttf2, __lttf2@GCC_3.0, remove",
+    ".globl __fl_owned_addtf3",
+    ".type __fl_owned_addtf3, @function",
+    "__fl_owned_addtf3:",
+    "    b {addtf3}",
+    ".symver __fl_owned_addtf3, __addtf3@GCC_3.0, remove",
+    ".globl __fl_owned_subtf3",
+    ".type __fl_owned_subtf3, @function",
+    "__fl_owned_subtf3:",
+    "    b {subtf3}",
+    ".symver __fl_owned_subtf3, __subtf3@GCC_3.0, remove",
+    ".globl __fl_owned_multf3",
+    ".type __fl_owned_multf3, @function",
+    "__fl_owned_multf3:",
+    "    b {multf3}",
+    ".symver __fl_owned_multf3, __multf3@GCC_3.0, remove",
+    ".globl __fl_owned_divtf3",
+    ".type __fl_owned_divtf3, @function",
+    "__fl_owned_divtf3:",
+    "    b {divtf3}",
+    ".symver __fl_owned_divtf3, __divtf3@GCC_3.0, remove",
+    ".globl __fl_owned_fixunstfdi",
+    ".type __fl_owned_fixunstfdi, @function",
+    "__fl_owned_fixunstfdi:",
+    "    b {fixunstfdi}",
+    ".symver __fl_owned_fixunstfdi, __fixunstfdi@GCC_3.0, remove",
+    ".globl __fl_owned_floatunditf",
+    ".type __fl_owned_floatunditf, @function",
+    "__fl_owned_floatunditf:",
+    "    b {floatunditf}",
+    ".symver __fl_owned_floatunditf, __floatunditf@GCC_4.2.0, remove",
     ".globl __fl_owned_unordtf2",
     ".type __fl_owned_unordtf2, @function",
     "__fl_owned_unordtf2:",
     "    b {unordtf2}",
-    ".symver __fl_owned_unordtf2, __unordtf2@@GCC_4.3.0, remove",
+    ".symver __fl_owned_unordtf2, __unordtf2@GCC_4.5.0, remove",
     udivti3 = sym owned_udivti3,
+    umodti3 = sym owned_umodti3,
     udivmodti4 = sym owned_udivmodti4,
     eqtf2 = sym owned_eqtf2,
     getf2 = sym owned_getf2,
     letf2 = sym owned_letf2,
+    addtf3 = sym owned_addtf3,
+    subtf3 = sym owned_subtf3,
+    multf3 = sym owned_multf3,
+    divtf3 = sym owned_divtf3,
+    fixunstfdi = sym owned_fixunstfdi,
+    floatunditf = sym owned_floatunditf,
     unordtf2 = sym owned_unordtf2,
 );
 
@@ -3236,24 +3710,50 @@ fn owned_phase1_search(
     // SAFETY: the raise entry rejected a null exception pointer.
     let exception_class = unsafe { (*exception).exception_class };
     for frame_index in 0..MAX_UNWIND_FRAMES {
-        let Some((fde, state)) = owned_frame_state(cursor).map_err(|_| ())? else {
+        let Some((fde, state)) = (match owned_frame_state(cursor) {
+            Ok(frame) => frame,
+            Err(error) => {
+                trace_owned_unwind(format_args!(
+                    "phase1 decode {error:?} frame={frame_index} ip={:#x} sp={:#x}",
+                    cursor.ip,
+                    cursor.stack_pointer()
+                ));
+                return Err(());
+            }
+        }) else {
             return Ok(None);
         };
         if let Some(personality) = fde.personality {
             let mut context = cursor.context(frame_index, Some(fde));
-            match call_personality(
+            let code = call_personality(
                 personality,
                 UA_SEARCH_PHASE,
                 exception_class,
                 exception,
                 &mut context,
-            ) {
+            );
+            trace_owned_unwind(format_args!(
+                "phase1 frame={frame_index} ip={:#x} sp={:#x} personality={personality:#x} code={code}",
+                cursor.ip,
+                cursor.stack_pointer()
+            ));
+            match code {
                 URC_HANDLER_FOUND => return Ok(Some(cursor.stack_pointer())),
                 URC_CONTINUE_UNWIND => {}
                 _ => return Err(()),
             }
         }
-        cursor = unwind_caller(cursor, fde, state, &mut bounds).map_err(|_| ())?;
+        cursor = match unwind_caller(cursor, fde, state, &mut bounds) {
+            Ok(next) => next,
+            Err(error) => {
+                trace_owned_unwind(format_args!(
+                    "phase1 step {error:?} frame={frame_index} ip={:#x} sp={:#x}",
+                    cursor.ip,
+                    cursor.stack_pointer()
+                ));
+                return Err(());
+            }
+        };
     }
     Err(())
 }
@@ -4144,6 +4644,8 @@ fn parse_cie_record_with_bases(
                 // GNU as .cfi_signal_frame emits a marker with no payload.
                 // Recognize it while scanning other FDEs in the same object.
                 b'S' => signal_frame = true,
+                // AArch64 ARMv8.3-PAuth B-key signing marker (no augmentation payload).
+                b'B' => {}
                 other => return Err(OwnedUnwindDecodeError::UnsupportedAugmentation(other)),
             }
         }
@@ -5157,7 +5659,7 @@ fn validate_cfi_program(
             0x06 | 0x07 | 0x08 | 0x0d | 0x0e | 0x2e => {
                 cursor = decode_uleb128(input, cursor)?.1;
             }
-            0x0a | 0x0b => {}
+            0x0a | 0x0b | DW_CFA_AARCH64_NEGATE_RA_STATE => {}
             0x0c | 0x14 | 0x2f => {
                 cursor = decode_uleb128(input, cursor)?.1;
                 cursor = decode_uleb128(input, cursor)?.1;
@@ -5587,6 +6089,7 @@ mod tests {
             assert_eq!(q2.into_u128(), n / d);
             assert_eq!(rem.into_u128(), n % d);
             assert_eq!(owned_udivti3(a.lo, a.hi, b.lo, b.hi).into_u128(), n / d);
+            assert_eq!(owned_umodti3(a.lo, a.hi, b.lo, b.hi).into_u128(), n % d);
         }
 
         // IEEE-754 binary128: +0.0, -0.0, +1.0 (0x3fff << 112), -1.0, +2.0 (0x4000 << 112), +Inf, -Inf, qNaN
@@ -5595,9 +6098,14 @@ mod tests {
         let pone = 0x3fffu128 << 112;
         let none = (1u128 << 127) | pone;
         let ptwo = 0x4000u128 << 112;
+        let pthree = ptwo | (1u128 << 111);
+        let phalf = 0x3ffeu128 << 112;
         let pinf = 0x7fffu128 << 112;
         let ninf = (1u128 << 127) | pinf;
         let qnan = (0x7fffu128 << 112) | (1u128 << 111);
+        let min_sub = 1u128;
+        let max_sub = (1u128 << 112) - 1;
+        let min_norm = 1u128 << 112;
 
         assert_eq!(f128_bits_eqtf2(pzero, nzero), 0);
         assert_eq!(f128_bits_letf2(pzero, nzero), 0);
@@ -5617,5 +6125,81 @@ mod tests {
         assert_ne!(f128_bits_eqtf2(qnan, qnan), 0);
         assert!(f128_bits_letf2(qnan, pone) > 0);
         assert!(f128_bits_getf2(qnan, pone) < 0);
+
+        // Exact u64 <-> binary128 conversions
+        for &v in &[0u64, 1, 2, 3, 42, (1u64 << 53) + 1, u64::MAX - 1, u64::MAX] {
+            let bits = f128_bits_floatunditf(v);
+            assert_eq!(f128_bits_fixunstfdi(bits), v);
+            assert_eq!(bits, (v as f128).to_bits());
+        }
+        assert_eq!(f128_bits_fixunstfdi(none), 0);
+        assert_eq!(f128_bits_fixunstfdi(phalf), 0);
+        assert_eq!(f128_bits_fixunstfdi(pinf), u64::MAX);
+
+        // Pure-integer binary128 add/sub/mul/div vs Rust native f128 (bit-exact)
+        let samples: &[u128] = &[
+            pzero,
+            nzero,
+            pone,
+            none,
+            ptwo,
+            pthree,
+            phalf,
+            min_sub,
+            max_sub,
+            min_norm,
+            pinf,
+            ninf,
+            f128_bits_floatunditf(10_000_000_000_000_000_007),
+            (0x3fffu128 << 112) | 1,
+            ((0x3fffu128 - 113) << 112),
+            ((0x3fffu128 - 114) << 112),
+            ((0x3fffu128 - 114) << 112) | 1,
+            (0x7ffeu128 << 112) | ((1u128 << 112) - 1),
+        ];
+        for &a in samples {
+            for &b in samples {
+                let fa = f128::from_bits(a);
+                let fb = f128::from_bits(b);
+                let check = |got: u128, exp: f128, op: &str| {
+                    if exp.is_nan() {
+                        assert!(f128_bits_is_nan(got), "{op}({a:#x}, {b:#x}) expected NaN");
+                    } else {
+                        assert_eq!(
+                            got,
+                            exp.to_bits(),
+                            "{op}({a:#x}, {b:#x}) mismatch: got {got:#x} expected {:#x}",
+                            exp.to_bits()
+                        );
+                    }
+                };
+                check(f128_bits_addtf3(a, b), fa + fb, "add");
+                check(f128_bits_subtf3(a, b), fa - fb, "sub");
+                check(f128_bits_multf3(a, b), fa * fb, "mul");
+                check(f128_bits_divtf3(a, b), fa / fb, "div");
+            }
+        }
+        assert!(f128_bits_is_nan(f128_bits_addtf3(qnan, pone)));
+        assert!(f128_bits_is_nan(f128_bits_subtf3(pone, qnan)));
+        assert!(f128_bits_is_nan(f128_bits_multf3(pinf, pzero)));
+        assert!(f128_bits_is_nan(f128_bits_divtf3(pzero, pzero)));
+    }
+
+    #[test]
+    fn validate_cfi_program_accepts_aarch64_negate_ra_state() {
+        // Matches __cxa_throw FDE prologue emitted by AArch64 GCC -mbranch-protection=standard
+        let cfi = [
+            DW_CFA_ADVANCE_LOC | 1,
+            DW_CFA_AARCH64_NEGATE_RA_STATE,
+            DW_CFA_ADVANCE_LOC | 1,
+            DW_CFA_DEF_CFA_OFFSET,
+            64,
+            DW_CFA_OFFSET | 29,
+            8,
+            DW_CFA_OFFSET | 30,
+            7,
+            DW_CFA_NOP,
+        ];
+        assert_eq!(validate_cfi_program(&cfi, 0, cfi.len()), Ok(()));
     }
 }

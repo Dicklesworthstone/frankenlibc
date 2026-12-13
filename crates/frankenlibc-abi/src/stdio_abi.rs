@@ -13565,28 +13565,42 @@ pub(crate) unsafe fn render_segments(
                         // `has_long_double()` routes every format carrying one
                         // to it; the register extractors' unreachable X87 arms
                         // store a null, which lands on the fallback below.
-                        let mut ld = [0u8; 10];
-                        // `vprintf_read_x87` only ever returns a non-null,
-                        // 16-byte-aligned address, because that is what the ABI
-                        // guarantees about the slot. Testing it costs one AND on
-                        // a path taken only by `%Lf`, and it is what keeps a
-                        // drift in the routing invariant — three of the four
-                        // register extractors key their float arm on the
-                        // CONVERSION alone and cannot see `L` — from
-                        // dereferencing eight bytes of SSE save area.
-                        if raw != 0 && raw % 16 == 0 {
-                            // SAFETY: the address came from the caller's own
-                            // overflow area, whose frame outlives this call, and
-                            // ten of the slot's sixteen bytes are the value.
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    raw as *const u8,
-                                    ld.as_mut_ptr(),
-                                    10,
-                                )
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            let bits = if raw != 0 && raw % 16 == 0 {
+                                // SAFETY: `vprintf_read_x87_aarch64` returns the 16-byte-aligned
+                                // address of the caller's IEEE binary128 `long double` slot.
+                                unsafe { core::ptr::read_unaligned(raw as *const u128) }
+                            } else {
+                                0u128
                             };
+                            let _ = resolved_spec.render_binary128_arg(bits, &mut buf);
                         }
-                        let _ = resolved_spec.render_long_double_arg(&ld, &mut buf);
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            let mut ld = [0u8; 10];
+                            // `vprintf_read_x87` only ever returns a non-null,
+                            // 16-byte-aligned address, because that is what the ABI
+                            // guarantees about the slot. Testing it costs one AND on
+                            // a path taken only by `%Lf`, and it is what keeps a
+                            // drift in the routing invariant — three of the four
+                            // register extractors key their float arm on the
+                            // CONVERSION alone and cannot see `L` — from
+                            // dereferencing eight bytes of SSE save area.
+                            if raw != 0 && raw % 16 == 0 {
+                                // SAFETY: the address came from the caller's own
+                                // overflow area, whose frame outlives this call, and
+                                // ten of the slot's sixteen bytes are the value.
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        raw as *const u8,
+                                        ld.as_mut_ptr(),
+                                        10,
+                                    )
+                                };
+                            }
+                            let _ = resolved_spec.render_long_double_arg(&ld, &mut buf);
+                        }
                     } else {
                         let _ = resolved_spec.render_value_arg(raw, &mut buf);
                     }

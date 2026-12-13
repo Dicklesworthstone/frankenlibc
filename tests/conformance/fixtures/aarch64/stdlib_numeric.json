@@ -1,0 +1,18 @@
+{
+  "version": "v1",
+  "family": "stdlib_numeric",
+  "arch": "aarch64",
+  "execution_environment": "qemu_aarch64_tcg",
+  "weak_memory_hardware_verified": false,
+  "captured_at": "2026-12-13T22:19:53Z",
+  "captured_from": "aarch64-linux-gnu host glibc via qemu-aarch64",
+  "cases": [
+    {
+      "name": "abs_div_llabs",
+      "function": "abs/div/llabs",
+      "expected_output": "123,-3,-2,9000000000",
+      "expected_errno": 0,
+      "mode": "both"
+    }
+  ]
+}

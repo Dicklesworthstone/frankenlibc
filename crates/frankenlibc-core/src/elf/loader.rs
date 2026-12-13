@@ -905,7 +905,7 @@ impl ElfLoader {
     pub fn parse(&self, data: &[u8]) -> ElfResult<LoadedObject> {
         // Parse header
         let header = Elf64Header::parse(data)?;
-        header.validate_for_x86_64()?;
+        header.validate_for_native()?;
 
         // Parse program headers
         let program_headers =

@@ -2114,33 +2114,43 @@ mod neon_kernels {
         }
     }
 
-    /// Bounds-exact NEON `memchr` (never reads past `ptr + n`).
+    /// Page-safe 16-byte aligned NEON `memchr` (Austin Group 454: never crosses
+    /// a page boundary past the first match or past `ptr + n`).
     #[inline]
     pub(super) unsafe fn memchr_neon(ptr: *const u8, needle: u8, n: usize) -> Option<usize> {
-        let v_needle = unsafe { vdupq_n_u8(needle) };
-        let mut off = 0usize;
-        while off + 16 <= n {
-            let v = unsafe { vld1q_u8(ptr.add(off)) };
-            let m = unsafe { neon_nibble_mask(vceqq_u8(v, v_needle)) };
-            if m != 0 {
-                return Some(off + (m.trailing_zeros() / 4) as usize);
-            }
-            off += 16;
-        }
-        if off < n && n >= 16 {
-            let tail_off = n - 16;
-            let v = unsafe { vld1q_u8(ptr.add(tail_off)) };
-            let m = unsafe { neon_nibble_mask(vceqq_u8(v, v_needle)) };
-            if m != 0 {
-                return Some(tail_off + (m.trailing_zeros() / 4) as usize);
-            }
+        if n == 0 {
             return None;
         }
-        while off < n {
-            if unsafe { *ptr.add(off) } == needle {
-                return Some(off);
+        let v_needle = unsafe { vdupq_n_u8(needle) };
+        let addr = ptr as usize;
+        let misalign = addr & 15;
+        let mut cur = (addr & !15) as *const u8;
+        // SAFETY: aligned 16-byte load containing `ptr` cannot cross a page boundary.
+        let first_vec = unsafe { vld1q_u8(cur) };
+        let mut mask = unsafe { neon_nibble_mask(vceqq_u8(first_vec, v_needle)) };
+        mask >>= misalign * 4;
+        if mask != 0 {
+            let idx = (mask.trailing_zeros() / 4) as usize;
+            return (idx < n).then_some(idx);
+        }
+        let first_avail = 16 - misalign;
+        if n <= first_avail {
+            return None;
+        }
+        let mut scanned = first_avail;
+        cur = unsafe { cur.add(16) };
+        while scanned < n {
+            // SAFETY: `scanned < n` and no match existed in `[0, scanned)`, so
+            // `cur` lies on a page that POSIX guarantees readable; aligned 16B
+            // load never crosses a page boundary.
+            let v = unsafe { vld1q_u8(cur) };
+            let m = unsafe { neon_nibble_mask(vceqq_u8(v, v_needle)) };
+            if m != 0 {
+                let idx = scanned + (m.trailing_zeros() / 4) as usize;
+                return (idx < n).then_some(idx);
             }
-            off += 1;
+            scanned += 16;
+            cur = unsafe { cur.add(16) };
         }
         None
     }
@@ -6344,19 +6354,24 @@ unsafe fn memchr_within_page_short(p: *const u8, needle: u8, seg: usize) -> Opti
         const ONES: u64 = 0x0101_0101_0101_0101;
         const HIGHS: u64 = 0x8080_8080_8080_8080;
         let splat = ONES.wrapping_mul(needle as u64);
-        // SAFETY: `[0, 8)` and `[seg - 8, seg)` lie within `[0, seg)`.
+        let mut pos = 0usize;
+        // SAFETY: Every `[pos, pos + 8)` and the trailing overlapping window
+        // `[seg - 8, seg)` lie within `[0, seg)` on a single mapped page.
         unsafe {
-            let x0 = u64::from_le(std::ptr::read_unaligned(p.cast::<u64>())) ^ splat;
-            let mask0 = x0.wrapping_sub(ONES) & !x0 & HIGHS;
-            if mask0 != 0 {
-                return Some((mask0.trailing_zeros() / 8) as usize);
+            while pos + 8 <= seg {
+                let x = u64::from_le(std::ptr::read_unaligned(p.add(pos).cast::<u64>())) ^ splat;
+                let mask = x.wrapping_sub(ONES) & !x & HIGHS;
+                if mask != 0 {
+                    return Some(pos + (mask.trailing_zeros() / 8) as usize);
+                }
+                pos += 8;
             }
-            if seg > 8 {
+            if pos < seg {
                 let off = seg - 8;
-                let x1 = u64::from_le(std::ptr::read_unaligned(p.add(off).cast::<u64>())) ^ splat;
-                let mask1 = x1.wrapping_sub(ONES) & !x1 & HIGHS;
-                if mask1 != 0 {
-                    return Some(off + (mask1.trailing_zeros() / 8) as usize);
+                let x = u64::from_le(std::ptr::read_unaligned(p.add(off).cast::<u64>())) ^ splat;
+                let mask = x.wrapping_sub(ONES) & !x & HIGHS;
+                if mask != 0 {
+                    return Some(off + (mask.trailing_zeros() / 8) as usize);
                 }
             }
         }
@@ -17607,4 +17622,29 @@ pub fn strlen_gate_old_for_bench() -> bool {
 #[inline(never)]
 pub fn strlen_gate_new_for_bench() -> bool {
     runtime_policy::bootstrap_passthrough_active() || runtime_policy::strict_passthrough_active()
+}
+
+#[cfg(test)]
+mod memchr_short_tests {
+    use super::memchr_within_page_short;
+
+    #[test]
+    fn memchr_within_page_short_covers_every_offset_0_to_31() {
+        for seg in 0usize..32 {
+            let mut buf = [b'A'; 32];
+            assert_eq!(
+                unsafe { memchr_within_page_short(buf.as_ptr(), b'U', seg) },
+                None
+            );
+            for pos in 0..seg {
+                buf.fill(b'A');
+                buf[pos] = b'U';
+                assert_eq!(
+                    unsafe { memchr_within_page_short(buf.as_ptr(), b'U', seg) },
+                    Some(pos),
+                    "missed needle at pos={pos} for seg={seg}"
+                );
+            }
+        }
+    }
 }

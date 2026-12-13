@@ -1,0 +1,18 @@
+{
+  "version": "v1",
+  "family": "stdlib_sort",
+  "arch": "aarch64",
+  "execution_environment": "qemu_aarch64_tcg",
+  "weak_memory_hardware_verified": false,
+  "captured_at": "2026-12-13T22:19:53Z",
+  "captured_from": "aarch64-linux-gnu host glibc via qemu-aarch64",
+  "cases": [
+    {
+      "name": "qsort_bsearch",
+      "function": "qsort/bsearch",
+      "expected_output": "-5,99,17,3",
+      "expected_errno": 0,
+      "mode": "both"
+    }
+  ]
+}

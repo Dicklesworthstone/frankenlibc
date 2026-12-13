@@ -92,7 +92,8 @@ run_standalone_link() {
   run_cargo env CARGO_PROFILE_RELEASE_PANIC=immediate-abort \
     cargo build -Z build-std=std,panic_abort --release --target "${TARGET}" -p frankenlibc-abi --lib \
     --features standalone,owned-unwind-stub,owned-tls-cache \
-    --config 'target.aarch64-unknown-linux-gnu.linker="aarch64-linux-gnu-gcc"'
+    --config 'target.aarch64-unknown-linux-gnu.linker="aarch64-linux-gnu-gcc"' \
+    --config 'target.aarch64-unknown-linux-gnu.rustflags=["-Z","threads=4","-Cllvm-args=-enable-tlsdesc","-Z","unstable-options","-C","linker-features=+lld"]'
 }
 
 if [[ "${RUN_MODE}" == "rch" ]] && ! command -v rch >/dev/null 2>&1; then

@@ -1,0 +1,18 @@
+{
+  "version": "v1",
+  "family": "stdbit",
+  "arch": "aarch64",
+  "execution_environment": "qemu_aarch64_tcg",
+  "weak_memory_hardware_verified": false,
+  "captured_at": "2026-12-13T22:19:53Z",
+  "captured_from": "aarch64-linux-gnu host glibc via qemu-aarch64",
+  "cases": [
+    {
+      "name": "stdbit_u32_ops",
+      "function": "clz/ctz/popcount",
+      "expected_output": "11,12,5",
+      "expected_errno": 0,
+      "mode": "both"
+    }
+  ]
+}

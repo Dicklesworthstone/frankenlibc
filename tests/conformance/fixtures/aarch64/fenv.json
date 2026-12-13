@@ -1,0 +1,18 @@
+{
+  "version": "v1",
+  "family": "fenv",
+  "arch": "aarch64",
+  "execution_environment": "qemu_aarch64_tcg",
+  "weak_memory_hardware_verified": false,
+  "captured_at": "2026-12-13T22:19:53Z",
+  "captured_from": "aarch64-linux-gnu host glibc via qemu-aarch64",
+  "cases": [
+    {
+      "name": "fenv_rounding_control",
+      "function": "fegetround/fesetround/feclearexcept",
+      "expected_output": "1,1,1",
+      "expected_errno": 0,
+      "mode": "both"
+    }
+  ]
+}

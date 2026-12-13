@@ -1,0 +1,25 @@
+{
+  "version": "v1",
+  "family": "string",
+  "arch": "aarch64",
+  "execution_environment": "qemu_aarch64_tcg",
+  "weak_memory_hardware_verified": false,
+  "captured_at": "2026-12-13T22:19:53Z",
+  "captured_from": "aarch64-linux-gnu host glibc via qemu-aarch64",
+  "cases": [
+    {
+      "name": "string_len_cmp",
+      "function": "strlen/strcmp/strncmp",
+      "expected_output": "19,1,0",
+      "expected_errno": 0,
+      "mode": "both"
+    },
+    {
+      "name": "string_chr_strstr",
+      "function": "strchr/strstr",
+      "expected_output": "11,14",
+      "expected_errno": 0,
+      "mode": "both"
+    }
+  ]
+}

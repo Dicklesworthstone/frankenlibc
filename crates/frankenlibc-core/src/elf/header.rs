@@ -337,9 +337,29 @@ impl Elf64Header {
         matches!(self.e_machine, ElfMachine::X86_64)
     }
 
+    /// Check if this header matches the compiled target architecture (x86_64 or aarch64).
+    pub fn is_native_machine(&self) -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            matches!(self.e_machine, ElfMachine::Aarch64)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            matches!(self.e_machine, ElfMachine::X86_64)
+        }
+    }
+
     /// Validate that this header is suitable for loading on x86_64 Linux.
     pub fn validate_for_x86_64(&self) -> ElfResult<()> {
         if !self.is_x86_64() {
+            return Err(ElfError::UnsupportedMachine(self.e_machine.to_u16()));
+        }
+        Ok(())
+    }
+
+    /// Validate that this header matches the native Linux target architecture.
+    pub fn validate_for_native(&self) -> ElfResult<()> {
+        if !self.is_native_machine() {
             return Err(ElfError::UnsupportedMachine(self.e_machine.to_u16()));
         }
         Ok(())

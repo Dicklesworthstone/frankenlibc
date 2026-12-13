@@ -1,0 +1,25 @@
+{
+  "version": "v1",
+  "family": "ctype",
+  "arch": "aarch64",
+  "execution_environment": "qemu_aarch64_tcg",
+  "weak_memory_hardware_verified": false,
+  "captured_at": "2026-12-13T22:19:53Z",
+  "captured_from": "aarch64-linux-gnu host glibc via qemu-aarch64",
+  "cases": [
+    {
+      "name": "ctype_ascii_core",
+      "function": "isalpha/isdigit/isspace/toupper",
+      "expected_output": "1,1,1,Z",
+      "expected_errno": 0,
+      "mode": "both"
+    },
+    {
+      "name": "ctype_hex_punct_lower",
+      "function": "isxdigit/ispunct/tolower",
+      "expected_output": "1,1,m",
+      "expected_errno": 0,
+      "mode": "both"
+    }
+  ]
+}

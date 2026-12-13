@@ -89,33 +89,57 @@ pub enum RelocationType {
 
 impl From<u32> for RelocationType {
     fn from(value: u32) -> Self {
-        match value {
-            0 => Self::None,
-            1 => Self::R64,
-            2 => Self::Pc32,
-            3 => Self::Got32,
-            4 => Self::Plt32,
-            5 => Self::Copy,
-            6 => Self::GlobDat,
-            7 => Self::JumpSlot,
-            8 => Self::Relative,
-            9 => Self::Gotpcrel,
-            10 => Self::R32,
-            11 => Self::R32S,
-            12 => Self::R16,
-            13 => Self::Pc16,
-            14 => Self::R8,
-            15 => Self::Pc8,
-            16 => Self::DtpMod64,
-            17 => Self::DtpOff64,
-            18 => Self::TpOff64,
-            19 => Self::TlsGd,
-            20 => Self::TlsLd,
-            24 => Self::Pc64,
-            32 => Self::Size32,
-            33 => Self::Size64,
-            37 => Self::IRelative,
-            other => Self::Unknown(other),
+        #[cfg(target_arch = "aarch64")]
+        {
+            match value {
+                0 => Self::None,         // R_AARCH64_NONE
+                257 => Self::R64,        // R_AARCH64_ABS64
+                258 => Self::R32,        // R_AARCH64_ABS32
+                259 => Self::R16,        // R_AARCH64_ABS16
+                260 => Self::Pc64,       // R_AARCH64_PREL64
+                261 => Self::Pc32,       // R_AARCH64_PREL32
+                262 => Self::Pc16,       // R_AARCH64_PREL16
+                1024 => Self::Copy,      // R_AARCH64_COPY
+                1025 => Self::GlobDat,   // R_AARCH64_GLOB_DAT
+                1026 => Self::JumpSlot,  // R_AARCH64_JUMP_SLOT
+                1027 => Self::Relative,  // R_AARCH64_RELATIVE
+                1028 => Self::DtpMod64,  // R_AARCH64_TLS_DTPMOD
+                1029 => Self::DtpOff64,  // R_AARCH64_TLS_DTPREL
+                1030 => Self::TpOff64,   // R_AARCH64_TLS_TPREL
+                1032 => Self::IRelative, // R_AARCH64_IRELATIVE
+                other => Self::Unknown(other),
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            match value {
+                0 => Self::None,
+                1 => Self::R64,
+                2 => Self::Pc32,
+                3 => Self::Got32,
+                4 => Self::Plt32,
+                5 => Self::Copy,
+                6 => Self::GlobDat,
+                7 => Self::JumpSlot,
+                8 => Self::Relative,
+                9 => Self::Gotpcrel,
+                10 => Self::R32,
+                11 => Self::R32S,
+                12 => Self::R16,
+                13 => Self::Pc16,
+                14 => Self::R8,
+                15 => Self::Pc8,
+                16 => Self::DtpMod64,
+                17 => Self::DtpOff64,
+                18 => Self::TpOff64,
+                19 => Self::TlsGd,
+                20 => Self::TlsLd,
+                24 => Self::Pc64,
+                32 => Self::Size32,
+                33 => Self::Size64,
+                37 => Self::IRelative,
+                other => Self::Unknown(other),
+            }
         }
     }
 }
@@ -123,33 +147,67 @@ impl From<u32> for RelocationType {
 impl RelocationType {
     /// Convert to the raw u32 value.
     pub fn to_u32(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::R64 => 1,
-            Self::Pc32 => 2,
-            Self::Got32 => 3,
-            Self::Plt32 => 4,
-            Self::Copy => 5,
-            Self::GlobDat => 6,
-            Self::JumpSlot => 7,
-            Self::Relative => 8,
-            Self::Gotpcrel => 9,
-            Self::R32 => 10,
-            Self::R32S => 11,
-            Self::R16 => 12,
-            Self::Pc16 => 13,
-            Self::R8 => 14,
-            Self::Pc8 => 15,
-            Self::DtpMod64 => 16,
-            Self::DtpOff64 => 17,
-            Self::TpOff64 => 18,
-            Self::TlsGd => 19,
-            Self::TlsLd => 20,
-            Self::Pc64 => 24,
-            Self::Size32 => 32,
-            Self::Size64 => 33,
-            Self::IRelative => 37,
-            Self::Unknown(v) => v,
+        #[cfg(target_arch = "aarch64")]
+        {
+            match self {
+                Self::None => 0,
+                Self::R64 => 257,
+                Self::R32 => 258,
+                Self::R16 => 259,
+                Self::Pc64 => 260,
+                Self::Pc32 => 261,
+                Self::Pc16 => 262,
+                Self::Copy => 1024,
+                Self::GlobDat => 1025,
+                Self::JumpSlot => 1026,
+                Self::Relative => 1027,
+                Self::DtpMod64 => 1028,
+                Self::DtpOff64 => 1029,
+                Self::TpOff64 => 1030,
+                Self::IRelative => 1032,
+                Self::Got32 => 3,
+                Self::Plt32 => 4,
+                Self::Gotpcrel => 9,
+                Self::R32S => 11,
+                Self::R8 => 14,
+                Self::Pc8 => 15,
+                Self::TlsGd => 19,
+                Self::TlsLd => 20,
+                Self::Size32 => 32,
+                Self::Size64 => 33,
+                Self::Unknown(v) => v,
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            match self {
+                Self::None => 0,
+                Self::R64 => 1,
+                Self::Pc32 => 2,
+                Self::Got32 => 3,
+                Self::Plt32 => 4,
+                Self::Copy => 5,
+                Self::GlobDat => 6,
+                Self::JumpSlot => 7,
+                Self::Relative => 8,
+                Self::Gotpcrel => 9,
+                Self::R32 => 10,
+                Self::R32S => 11,
+                Self::R16 => 12,
+                Self::Pc16 => 13,
+                Self::R8 => 14,
+                Self::Pc8 => 15,
+                Self::DtpMod64 => 16,
+                Self::DtpOff64 => 17,
+                Self::TpOff64 => 18,
+                Self::TlsGd => 19,
+                Self::TlsLd => 20,
+                Self::Pc64 => 24,
+                Self::Size32 => 32,
+                Self::Size64 => 33,
+                Self::IRelative => 37,
+                Self::Unknown(v) => v,
+            }
         }
     }
 
@@ -343,11 +401,23 @@ pub fn compute_relocation(
             Ok((value, 4))
         }
 
-        // S (GOT entry)
-        RelocationType::GlobDat => Ok((s, 8)),
+        // S (GOT entry on x86_64; S + A on AArch64)
+        RelocationType::GlobDat => {
+            if cfg!(target_arch = "aarch64") {
+                Ok((s.wrapping_add(a as u64), 8))
+            } else {
+                Ok((s, 8))
+            }
+        }
 
-        // S (PLT entry)
-        RelocationType::JumpSlot => Ok((s, 8)),
+        // S (PLT entry on x86_64; S + A on AArch64)
+        RelocationType::JumpSlot => {
+            if cfg!(target_arch = "aarch64") {
+                Ok((s.wrapping_add(a as u64), 8))
+            } else {
+                Ok((s, 8))
+            }
+        }
 
         // B + A (base-relative)
         RelocationType::Relative => {

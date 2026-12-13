@@ -1,0 +1,18 @@
+{
+  "version": "v1",
+  "family": "memory",
+  "arch": "aarch64",
+  "execution_environment": "qemu_aarch64_tcg",
+  "weak_memory_hardware_verified": false,
+  "captured_at": "2026-12-13T22:19:53Z",
+  "captured_from": "aarch64-linux-gnu host glibc via qemu-aarch64",
+  "cases": [
+    {
+      "name": "memory_set_cpy_move_chr_cmp",
+      "function": "memset/memcpy/memmove/memchr/memcmp",
+      "expected_output": "0,1,63",
+      "expected_errno": 0,
+      "mode": "both"
+    }
+  ]
+}

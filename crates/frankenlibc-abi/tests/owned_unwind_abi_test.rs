@@ -1511,3 +1511,21 @@ fn check_forced_stop(exit_on_first_stop: bool) {
         );
     }
 }
+
+#[test]
+fn validate_cfi_program_accepts_aarch64_negate_ra_state_opcode() {
+    // Matches AArch64 __cxa_throw FDE prologue emitted under -mbranch-protection=standard
+    let cfi = [
+        0x41, // DW_CFA_advance_loc 1
+        0x2d, // DW_CFA_AARCH64_negate_ra_state
+        0x41, // DW_CFA_advance_loc 1
+        0x0e,
+        64, // DW_CFA_def_cfa_offset 64
+        0x80 | 29,
+        8, // DW_CFA_offset x29, 8
+        0x80 | 30,
+        7,    // DW_CFA_offset x30, 7
+        0x00, // DW_CFA_nop
+    ];
+    assert_eq!(owned_validate_cfi_program_for_tests(&cfi), Ok(()));
+}

@@ -1,0 +1,18 @@
+{
+  "version": "v1",
+  "family": "inet",
+  "arch": "aarch64",
+  "execution_environment": "qemu_aarch64_tcg",
+  "weak_memory_hardware_verified": false,
+  "captured_at": "2026-12-13T22:19:53Z",
+  "captured_from": "aarch64-linux-gnu host glibc via qemu-aarch64",
+  "cases": [
+    {
+      "name": "inet_pton_ntop_htonl",
+      "function": "inet_pton/inet_ntop/htonl/ntohl",
+      "expected_output": "1|192.0.2.42|305419896",
+      "expected_errno": 0,
+      "mode": "both"
+    }
+  ]
+}

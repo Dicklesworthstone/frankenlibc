@@ -1122,7 +1122,71 @@ fn main() {
         && owned_unwind_enabled
         && std::path::Path::new(&version_script).exists()
     {
-        println!("cargo:rustc-cdylib-link-arg=-Wl,--version-script={version_script}");
+        let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+        if target_arch == "aarch64" {
+            let base_map = fs::read_to_string(&version_script)
+                .unwrap_or_else(|err| panic!("failed to read {version_script}: {err}"));
+            let gcc3_old = "        __udivmodti4;\n};";
+            let gcc3_new = concat!(
+                "        __udivmodti4;\n",
+                "        __umodti3;\n",
+                "        __eqtf2;\n",
+                "        __netf2;\n",
+                "        __getf2;\n",
+                "        __gttf2;\n",
+                "        __letf2;\n",
+                "        __lttf2;\n",
+                "        __addtf3;\n",
+                "        __subtf3;\n",
+                "        __multf3;\n",
+                "        __divtf3;\n",
+                "        __fixunstfdi;\n",
+                "};"
+            );
+            let gcc42_old = "        _Unwind_GetIPInfo;\n} GCC_4.0.0;";
+            let gcc42_new = "        _Unwind_GetIPInfo;\n        __floatunditf;\n} GCC_4.0.0;";
+            let gcc43_old = concat!(
+                "GCC_4.3.0 {\n",
+                "    global:\n",
+                "        __eqtf2;\n",
+                "        __getf2;\n",
+                "        __letf2;\n",
+                "        __unordtf2;\n",
+                "} GCC_4.2.0;\n\n",
+                "GCC_4.7.0 {\n",
+                "} GCC_4.3.0;"
+            );
+            let gcc43_new = concat!(
+                "GCC_4.3.0 {\n",
+                "} GCC_4.2.0;\n\n",
+                "GCC_4.5.0 {\n",
+                "    global:\n",
+                "        __unordtf2;\n",
+                "} GCC_4.3.0;\n\n",
+                "GCC_4.7.0 {\n",
+                "} GCC_4.5.0;"
+            );
+            assert!(
+                base_map.contains(gcc3_old)
+                    && base_map.contains(gcc42_old)
+                    && base_map.contains(gcc43_old),
+                "libc.map GCC_* version anchors changed; update AArch64 version map transform in build.rs"
+            );
+            let aarch64_map = base_map
+                .replacen(gcc3_old, gcc3_new, 1)
+                .replacen(gcc42_old, gcc42_new, 1)
+                .replacen(gcc43_old, gcc43_new, 1);
+            let aarch64_map_path = Path::new(&out_dir).join("libc_aarch64.map");
+            fs::write(&aarch64_map_path, aarch64_map).unwrap_or_else(|err| {
+                panic!("failed to write {}: {err}", aarch64_map_path.display())
+            });
+            println!(
+                "cargo:rustc-cdylib-link-arg=-Wl,--version-script={}",
+                aarch64_map_path.display()
+            );
+        } else {
+            println!("cargo:rustc-cdylib-link-arg=-Wl,--version-script={version_script}");
+        }
     }
 
     // Bind the library's references to its own functions locally, as glibc

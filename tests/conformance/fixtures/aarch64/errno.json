@@ -1,0 +1,18 @@
+{
+  "version": "v1",
+  "family": "errno",
+  "arch": "aarch64",
+  "execution_environment": "qemu_aarch64_tcg",
+  "weak_memory_hardware_verified": false,
+  "captured_at": "2026-12-13T22:19:53Z",
+  "captured_from": "aarch64-linux-gnu host glibc via qemu-aarch64",
+  "cases": [
+    {
+      "name": "read_ebadf_errno",
+      "function": "read/__errno_location",
+      "expected_output": "-1|1",
+      "expected_errno": 9,
+      "mode": "both"
+    }
+  ]
+}
