@@ -5394,29 +5394,19 @@ fn verify_result_from_case_execution(
     exec_mode: &str,
     execution: CaseExecution,
 ) -> frankenlibc_harness::verify::VerificationResult {
-    let display_case_name = if case.mode.eq_ignore_ascii_case("both") {
-        format!("{} [{}]", case.name, exec_mode)
-    } else {
-        case.name.clone()
-    };
-    let trace_id = format!(
-        "{campaign}::{family}::{symbol}::{mode}::{case_name}",
-        family = set.family,
-        symbol = case.function,
-        mode = exec_mode,
-        case_name = case.name
-    );
+    let display_case_name = case.display_name(exec_mode);
+    let trace_id = case.trace_id(campaign, &set.family, exec_mode);
 
-    match execution {
+    match execution.checked(case, exec_mode) {
         CaseExecution::Completed(observed) => {
             let check =
                 frankenlibc_harness::verify::ErrnoCheck::evaluate(case, observed.observation);
             let run = observed.run;
             let mut notes = Vec::new();
             let host_parity = run.observed_host_parity();
-            if exec_mode.eq_ignore_ascii_case("strict") && host_parity == Some(false) {
+            if host_parity == Some(false) {
                 notes.push(format!(
-                    "strict host parity mismatch: host={}, impl={}",
+                    "{exec_mode} host parity mismatch: host={}, impl={}",
                     frankenlibc_harness::verify::report_note_output(&run.host_output),
                     frankenlibc_harness::verify::report_note_output(&run.impl_output)
                 ));
@@ -5454,6 +5444,8 @@ fn verify_result_from_case_execution(
                 Some(notes.join("\n"))
             };
 
+            let first_failing_field =
+                check.first_failure(match_kind.is_some(), host_parity != Some(false));
             frankenlibc_harness::verify::VerificationResult {
                 trace_id,
                 campaign: campaign.to_string(),
@@ -5462,9 +5454,9 @@ fn verify_result_from_case_execution(
                 mode: exec_mode.to_string(),
                 case_name: display_case_name,
                 spec_section: case.spec_section.clone(),
-                passed: match_kind.is_some() && check.passed(),
+                passed: first_failing_field.is_none(),
                 errno_check: Some(check),
-                first_failing_field: check.first_failure(match_kind.is_some(), true),
+                first_failing_field,
                 expected: case.expected_output.clone(),
                 actual: frankenlibc_harness::verify::report_actual_output(
                     &case.expected_output,
@@ -5472,6 +5464,7 @@ fn verify_result_from_case_execution(
                     match_kind,
                 ),
                 host_output: host_parity.map(|_| report_host_output),
+                host_observation: observed.host_observation,
                 host_parity,
                 diff: check.with_diagnostic(diff),
             }
@@ -5529,6 +5522,7 @@ fn verify_synthetic_failure(
         expected: case.expected_output.clone(),
         actual: actual.clone(),
         host_output: None,
+        host_observation: None,
         host_parity: None,
         diff: Some(frankenlibc_harness::diff::render_diff(
             &case.expected_output,
@@ -6028,6 +6022,7 @@ fn emit_conformance_matrix_logs(
                     "first_failing_field": case.first_failing_field,
                     "actual_output": case.actual_output,
                     "expected_output": case.expected_output,
+                    "host_observation": case.host_observation,
                     "host_parity": case.host_parity,
                     "note": case.note,
                     "decision_path": "conformance->shadow_compare"
@@ -6415,6 +6410,7 @@ mod tests {
             expected_output: "1".to_string(),
             actual_output: if passed { "1" } else { "2" }.to_string(),
             host_output: Some("1".to_string()),
+            host_observation: None,
             host_parity: Some(passed),
             note: None,
             status: status.to_string(),

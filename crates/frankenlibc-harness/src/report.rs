@@ -1531,7 +1531,7 @@ impl ErrnoEdgeCaseReport {
                 let bytes = serde_json::to_vec(&case.inputs).map_err(|e| e.to_string())?;
                 let input_hex = crate::conformance_matrix::hex_encode(&bytes);
                 for mode in expand_modes(&case.mode) {
-                    let case_name = expected_conformance_case_name(case, &mode);
+                    let case_name = case.display_name(&mode);
                     let family = entry.set.family.as_str();
                     let symbol = case.function.as_str();
                     if !seen.insert((family, symbol, case_name.clone(), mode.clone())) {
@@ -1545,7 +1545,9 @@ impl ErrnoEdgeCaseReport {
                     // A historical matrix may predate a changed fixture. Keep
                     // the rejected trace for triage without reusing its output.
                     let stale = row.is_some_and(|r| {
-                        r.input_hex != input_hex
+                        matrix.campaign.trim().is_empty()
+                            || r.trace_id != case.trace_id(&matrix.campaign, family, &mode)
+                            || r.input_hex != input_hex
                             || r.expected_output != case.expected_output
                             || r.errno_check
                                 .is_some_and(|check| check.expected != case.expected_errno)
@@ -1802,14 +1804,6 @@ fn classify_errno_edge_class(case: &FixtureCase) -> &'static str {
     }
 }
 
-fn expected_conformance_case_name(case: &FixtureCase, mode: &str) -> String {
-    if case.mode.eq_ignore_ascii_case("both") {
-        format!("{} [{}]", case.name, mode)
-    } else {
-        case.name.clone()
-    }
-}
-
 fn errno_edge_status_weight(status: &str) -> u64 {
     match status {
         "error" => 80,
@@ -1839,9 +1833,43 @@ fn errno_edge_failure(
             (!row.passed
                 || row.status != "pass"
                 || row.first_failing_field.is_some()
+                || !host_observation_consistent(case, row, check)
                 || row.errno_check.is_some_and(|stored| stored != check))
             .then_some(FailureField::Execution)
         })
+}
+
+fn host_observation_consistent(
+    case: &FixtureCase,
+    row: &ConformanceCaseRow,
+    check: crate::verify::ErrnoCheck,
+) -> bool {
+    if !case.function.starts_with("stdc_") {
+        return row.host_observation.is_none();
+    }
+    let Some(value) = case.inputs["value"].as_u64() else {
+        return false;
+    };
+    let Some(raw) = check.observation.and_then(|obs| obs.return_value) else {
+        return false;
+    };
+    if (raw as u64).to_string() != row.actual_output
+        || !frankenlibc_fixture_exec::HostObservation::matches_stdbit(
+            row.host_observation.as_deref(),
+            &case.function,
+            value,
+            &row.mode,
+        )
+    {
+        return false;
+    }
+    match (&row.host_observation, row.host_parity) {
+        (Some(call), Some(true)) => {
+            call.result == raw as u64 && row.host_output.as_ref() == Some(&row.actual_output)
+        }
+        (None, None) => row.host_output.as_deref() == Some("UNSUPPORTED_HOST_ORACLE"),
+        _ => false,
+    }
 }
 
 fn classify_errno_edge_failure_kind(
@@ -2796,10 +2824,10 @@ mod tests {
   "summary":{"total_cases":4,"passed":1,"failed":1,"errors":2,"pass_rate_percent":25.0},
   "symbol_matrix":[],
   "cases":[
-    {"trace_id":"edge-bind-strict","family":"socket_ops","symbol":"bind","mode":"strict","case_name":"error_bind_invalid_fd [strict]","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"-1","host_output":"-1","errno_check":{"expected":9,"observation":{"provider":"frankenlibc_abi","channel":"errno","thread_id":17,"return_value":-1,"errno_before":0,"errno_after":22},"verdict":"mismatch"},"host_parity":false,"note":null,"status":"fail","passed":false,"error":null,"diff_offset":0},
-    {"trace_id":"edge-bind-hardened","family":"socket_ops","symbol":"bind","mode":"hardened","case_name":"error_bind_invalid_fd [hardened]","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"","host_output":null,"host_parity":null,"note":null,"status":"error","passed":false,"error":"missing sockaddr field for bind","diff_offset":null},
-    {"trace_id":"edge-bind-boundary","family":"socket_ops","symbol":"bind","mode":"strict","case_name":"boundary_bind_zero_length","spec_section":"POSIX","input_hex":"","expected_output":"0","actual_output":"0","host_output":"0","host_parity":true,"note":null,"status":"pass","passed":true,"error":null,"diff_offset":null},
-    {"trace_id":"edge-pthread","family":"pthread_cond","symbol":"pthread_cond_init","mode":"strict","case_name":"error_pthread_cond_init_invalid_attr","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"","host_output":null,"host_parity":null,"note":null,"status":"error","passed":false,"error":"unsupported function: pthread_cond_init","diff_offset":null}
+    {"trace_id":"errno-edge::socket_ops::bind::strict::error_bind_invalid_fd","family":"socket_ops","symbol":"bind","mode":"strict","case_name":"error_bind_invalid_fd [strict]","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"-1","host_output":"-1","errno_check":{"expected":9,"observation":{"provider":"frankenlibc_abi","channel":"errno","thread_id":17,"return_value":-1,"errno_before":0,"errno_after":22},"verdict":"mismatch"},"host_parity":false,"note":null,"status":"fail","passed":false,"error":null,"diff_offset":0},
+    {"trace_id":"errno-edge::socket_ops::bind::hardened::error_bind_invalid_fd","family":"socket_ops","symbol":"bind","mode":"hardened","case_name":"error_bind_invalid_fd [hardened]","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"","host_output":null,"host_parity":null,"note":null,"status":"error","passed":false,"error":"missing sockaddr field for bind","diff_offset":null},
+    {"trace_id":"errno-edge::socket_ops::bind::strict::boundary_bind_zero_length","family":"socket_ops","symbol":"bind","mode":"strict","case_name":"boundary_bind_zero_length","spec_section":"POSIX","input_hex":"","expected_output":"0","actual_output":"0","host_output":"0","host_parity":true,"note":null,"status":"pass","passed":true,"error":null,"diff_offset":null},
+    {"trace_id":"errno-edge::pthread_cond::pthread_cond_init::strict::error_pthread_cond_init_invalid_attr","family":"pthread_cond","symbol":"pthread_cond_init","mode":"strict","case_name":"error_pthread_cond_init_invalid_attr","spec_section":"POSIX","input_hex":"","expected_output":"-1","actual_output":"","host_output":null,"host_parity":null,"note":null,"status":"error","passed":false,"error":"unsupported function: pthread_cond_init","diff_offset":null}
   ]
 }"#;
 
@@ -2832,18 +2860,23 @@ mod tests {
         assert_eq!(report.summary.missing_execution_cases, 0);
         assert_eq!(report.summary.symbols_with_failures, 2);
 
-        assert_eq!(report.rows[0].trace_id, "edge-bind-hardened");
+        assert_eq!(
+            report.rows[0].trace_id,
+            "errno-edge::socket_ops::bind::hardened::error_bind_invalid_fd"
+        );
         assert_eq!(report.rows[0].failure_kind, "input_schema_mismatch");
 
         let bind_strict = report
             .rows
             .iter()
-            .find(|row| row.trace_id == "edge-bind-strict")
+            .find(|row| {
+                row.trace_id == "errno-edge::socket_ops::bind::strict::error_bind_invalid_fd"
+            })
             .expect("bind strict row");
         assert_eq!(bind_strict.actual_errno, Some(22));
         assert_eq!(bind_strict.failure_kind, "errno_mismatch");
         assert_eq!(bind_strict.case_id, "error_bind_invalid_fd [strict]");
-        assert!(bind_strict.diff_ref.contains("edge-bind-strict"));
+        assert!(bind_strict.diff_ref.contains(&bind_strict.trace_id));
         assert!(
             bind_strict
                 .triage_steps
@@ -2861,7 +2894,7 @@ mod tests {
         let pthread_row = report
             .rows
             .iter()
-            .find(|row| row.trace_id == "edge-pthread")
+            .find(|row| row.symbol == "pthread_cond_init")
             .expect("pthread row");
         assert_eq!(pthread_row.support_status, "RawSyscall");
         assert_eq!(pthread_row.failure_kind, "unsupported_function");
@@ -2870,11 +2903,62 @@ mod tests {
         let boundary_row = report
             .rows
             .iter()
-            .find(|row| row.trace_id == "edge-bind-boundary")
+            .find(|row| row.case_id == "boundary_bind_zero_length")
             .expect("boundary row");
         assert_eq!(boundary_row.edge_class, "boundary");
         assert_eq!(boundary_row.status, "pass");
         assert_eq!(boundary_row.failure_kind, "covered");
+    }
+
+    #[test]
+    fn stdbit_edges_bind_provider_input_and_unsigned_return_to_the_same_call() {
+        use crate::conformance_matrix::{MatrixMode, build_conformance_matrix};
+        let mut set = FixtureSet::from_json(include_str!(
+            "../../../tests/conformance/fixtures/stdbit_ops.json"
+        ))
+        .unwrap();
+        set.cases.retain(|c| c.name == "stdc_bit_ceil_uc_sparse");
+        let fixtures = [set];
+        let matrix = build_conformance_matrix(&fixtures, MatrixMode::Both, "stdbit");
+        assert_eq!(matrix.cases.len(), 2);
+        let report = |m: &ConformanceMatrixReport| {
+            ErrnoEdgeCaseReport::from_inputs(
+                r#"{"symbols":[]}"#,
+                &fixtures,
+                &serde_json::to_string(m).unwrap(),
+            )
+            .unwrap()
+        };
+        let baseline = report(&matrix);
+        assert_eq!(baseline.summary.covered_edge_cases, 2);
+        assert_eq!(baseline.summary.failing_edge_cases, 0);
+        for field in ["provider", "input", "return", "missing", "output", "skip"] {
+            let mut changed = matrix.clone();
+            let row = &mut changed.cases[0];
+            let host = row.host_observation.as_mut().unwrap();
+            match field {
+                "provider" => host.library = "libfrankenlibc_abi.so".into(),
+                "input" => host.input -= 1, // Still rounds up to 128.
+                "return" => {
+                    let check = row.errno_check.as_mut().unwrap();
+                    check.observation.as_mut().unwrap().return_value = Some(0);
+                }
+                "missing" => row.host_observation = None,
+                "skip" => {
+                    row.host_observation = None;
+                    row.host_parity = None;
+                    row.host_output = Some("UNSUPPORTED_HOST_ORACLE".into());
+                }
+                "output" => row.host_output = Some("7".into()),
+                _ => unreachable!(),
+            }
+            let rejected = report(&changed);
+            assert_eq!(rejected.summary.covered_edge_cases, 1, "{field}");
+            assert_eq!(rejected.summary.failing_edge_cases, 1, "{field}");
+            assert_eq!(rejected.rows[0].failure_kind, "inconsistent_execution");
+            assert_eq!(rejected.rows[0].trace_id, matrix.cases[0].trace_id);
+            assert_eq!(rejected.rows[1].trace_id, matrix.cases[1].trace_id);
+        }
     }
 
     #[test]
@@ -3023,6 +3107,30 @@ mod tests {
         matrix.cases.reverse();
         assert_eq!(report(&matrix).unwrap().to_json(), original.to_json());
 
+        for scenario in ["swapped", "campaign", "empty"] {
+            let mut other = matrix.clone();
+            if scenario == "swapped" {
+                let (left, right) = other.cases.split_at_mut(1);
+                std::mem::swap(&mut left[0].trace_id, &mut right[0].trace_id);
+            } else if scenario == "empty" {
+                other.campaign.clear();
+            } else {
+                other.campaign.push_str("-other");
+            }
+            let rejected = report(&other).unwrap();
+            assert_eq!(rejected.summary.failing_edge_cases, 2, "{scenario}");
+            for row in &rejected.rows {
+                assert_eq!(row.failure_kind, "fixture_contract_mismatch");
+                assert!(row.actual_output.is_none() && row.actual_errno.is_none());
+                let raw = other
+                    .cases
+                    .iter()
+                    .find(|r| r.family == row.symbol_family)
+                    .unwrap();
+                assert!(row.diff_ref.contains(&raw.trace_id));
+            }
+        }
+
         matrix.cases.retain(|row| row.family == fixtures[1].family);
         let missing = report(&matrix).unwrap();
         assert_eq!(missing.summary.missing_execution_cases, 1);
@@ -3060,6 +3168,7 @@ mod tests {
         let results = vec![
             VerificationResult {
                 trace_id: "t1".into(),
+                host_observation: None,
                 campaign: "fixture-verify".into(),
                 family: "string".into(),
                 symbol: "strlen".into(),
@@ -3077,6 +3186,7 @@ mod tests {
             },
             VerificationResult {
                 trace_id: "t2".into(),
+                host_observation: None,
                 campaign: "fixture-verify".into(),
                 family: "string".into(),
                 symbol: "strlen".into(),
@@ -3094,6 +3204,7 @@ mod tests {
             },
             VerificationResult {
                 trace_id: "t3".into(),
+                host_observation: None,
                 campaign: "fixture-verify".into(),
                 family: "math".into(),
                 symbol: "sin".into(),
@@ -3111,6 +3222,7 @@ mod tests {
             },
             VerificationResult {
                 trace_id: "t4".into(),
+                host_observation: None,
                 campaign: "fixture-verify".into(),
                 family: "pthread".into(),
                 symbol: "pthread_create".into(),

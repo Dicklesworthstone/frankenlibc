@@ -3,7 +3,7 @@
 //! Validates executable fixture coverage for representative unsigned integer bit operations.
 //! Run: cargo test -p frankenlibc-harness --test stdbit_ops_conformance_test
 
-use frankenlibc_fixture_exec::execute_fixture_case;
+use frankenlibc_fixture_exec::{ErrorChannel, ObservedExecution, execute_observed_fixture_case};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -47,15 +47,9 @@ struct FixtureCase {
 struct MatrixCaseEnvelope {
     kind: String,
     #[serde(default)]
-    run: Option<DifferentialExecution>,
+    run: Option<ObservedExecution>,
     #[serde(default)]
     error: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DifferentialExecution {
-    impl_output: String,
-    host_parity: bool,
 }
 
 fn load_fixture() -> Result<FixtureFile, String> {
@@ -70,13 +64,14 @@ fn execute_case_via_harness(
     function: &str,
     inputs: &serde_json::Value,
     mode: &str,
-) -> Result<DifferentialExecution, String> {
+) -> Result<ObservedExecution, String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
         .arg("conformance-matrix-case")
         .arg("--function")
         .arg(function)
         .arg("--mode")
         .arg(mode)
+        .env("FRANKENLIBC_MODE", mode)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -220,23 +215,19 @@ fn stdbit_ops_fixture_cases_match_execute_fixture_case() -> Result<(), String> {
         };
 
         for mode in modes {
-            let result =
-                execute_fixture_case(&case.function, &case.inputs, mode).map_err(|err| {
+            let result = execute_observed_fixture_case(&case.function, &case.inputs, mode)
+                .map_err(|err| {
                     format!(
                         "fixture case {} ({mode}) failed to execute: {err}",
                         case.name
                     )
                 })?;
             assert_eq!(
-                result.impl_output, expected_output,
+                result.run.impl_output, expected_output,
                 "fixture expected_output mismatch for {} ({mode})",
                 case.name
             );
-            assert!(
-                result.host_parity,
-                "stdbit fixture should be internally parity-classified for {} ({mode})",
-                case.name
-            );
+            check_observation(&result, case, mode, expected_output)?;
         }
     }
 
@@ -267,17 +258,86 @@ fn stdbit_ops_fixture_cases_match_harness_matrix_execution() -> Result<(), Strin
                     )
                 })?;
             assert_eq!(
-                result.impl_output, expected_output,
+                result.run.impl_output, expected_output,
                 "fixture expected_output mismatch through harness matrix for {} ({mode})",
                 case.name
             );
-            assert!(
-                result.host_parity,
-                "stdbit fixture should be parity-classified through harness matrix for {} ({mode})",
-                case.name
-            );
+            check_observation(&result, case, mode, expected_output)?;
         }
     }
 
+    Ok(())
+}
+
+fn check_observation(
+    result: &ObservedExecution,
+    case: &FixtureCase,
+    mode: &str,
+    expected: &str,
+) -> Result<(), String> {
+    result.validate_host_observation(&case.function, &case.inputs, mode)?;
+    let host = result.host_observation.as_ref().ok_or("no stdbit host")?;
+    assert_eq!(host.symbol, case.function);
+    assert_eq!(host.mode, mode);
+    assert_eq!(host.symbol_version, "GLIBC_2.39");
+    assert!(Path::new(&host.library).ends_with("libc.so.6"));
+    assert_eq!(host.input, case.inputs["value"]);
+    assert_eq!(host.result.to_string(), expected);
+    assert_eq!(result.run.host_output, expected);
+    assert_eq!(result.run.observed_host_parity(), Some(true));
+    let obs = result.observation.ok_or("no stdbit errno capture")?;
+    assert_eq!(obs.channel, ErrorChannel::Preserved);
+    assert_eq!(obs.errno_before, Some(0));
+    assert_eq!(obs.errno_after, Some(0));
+    assert_eq!(obs.return_value.map(|v| v as u64), Some(host.result));
+    Ok(())
+}
+
+#[test]
+fn host_replay_rejects_a_copied_result_and_wrong_provider() -> Result<(), String> {
+    let function = "stdc_bit_floor_ull";
+    let inputs = serde_json::json!({"value": u64::MAX, "preset_errno": 123});
+    let mut result = execute_observed_fixture_case(function, &inputs, "strict")?;
+    let validate = |r: &ObservedExecution| r.validate_host_observation(function, &inputs, "strict");
+    validate(&result)?;
+    assert_eq!(result.run.host_output, (1_u64 << 63).to_string());
+    assert_eq!(result.observation.unwrap().errno_after, Some(123));
+    let original = result.host_observation.take().ok_or("missing host")?;
+    assert!(validate(&result).is_err());
+    let mut foreign = original.clone();
+    foreign.library = "libfrankenlibc_abi.so".into();
+    result.host_observation = Some(foreign);
+    assert!(validate(&result).is_err());
+    result.host_observation = Some(original);
+    result.run.impl_output = "7".into();
+    result.run.host_parity = false;
+    validate(&result)?;
+    assert_eq!(result.run.observed_host_parity(), Some(false));
+    result.run.host_output.clone_from(&result.run.impl_output);
+    result.run.host_parity = true;
+    result.host_observation.as_mut().unwrap().result = 7;
+    assert!(validate(&result).is_err());
+    Ok(())
+}
+
+#[test]
+fn bit_ceil_checks_the_last_power_and_overflow_against_glibc() -> Result<(), String> {
+    for (suffix, width) in [("uc", 8), ("us", 16), ("ui", 32), ("ul", 64), ("ull", 64)] {
+        let function = format!("stdc_bit_ceil_{suffix}");
+        let limit = 1_u64 << (width - 1);
+        for value in [limit, limit + 1] {
+            let inputs = serde_json::json!({"value": value});
+            let observed = execute_observed_fixture_case(&function, &inputs, "strict")?;
+            observed.validate_host_observation(&function, &inputs, "strict")?;
+            let expected = if value == limit { limit } else { 0 };
+            assert_eq!(observed.run.impl_output, expected.to_string());
+            assert_eq!(observed.run.host_output, expected.to_string());
+            assert_eq!(observed.run.observed_host_parity(), Some(true));
+        }
+        if width < 64 {
+            let invalid = serde_json::json!({"value": 1_u64 << width});
+            assert!(execute_observed_fixture_case(&function, &invalid, "strict").is_err());
+        }
+    }
     Ok(())
 }

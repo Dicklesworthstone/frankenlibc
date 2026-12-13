@@ -489,6 +489,58 @@ pub struct ObservedExecution {
     #[serde(flatten)]
     pub run: DifferentialExecution,
     pub observation: Option<ErrorObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_observation: Option<Box<HostObservation>>,
+}
+
+/// A versioned GNU stdbit call. Keep the unsigned input and result intact
+/// across the subprocess boundary, including the high bit of unsigned long.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostObservation {
+    pub library: String,
+    pub symbol_version: String,
+    pub symbol: String,
+    pub mode: String,
+    pub input: u64,
+    pub result: u64,
+}
+
+impl HostObservation {
+    /// Repeat a defined reference call and compare its full identity. The
+    /// library path is evidence only and is never passed to the loader.
+    #[must_use]
+    pub fn matches_stdbit(recorded: Option<&Self>, function: &str, input: u64, mode: &str) -> bool {
+        matches!(host_stdbit(function, input, mode), Ok(call) if call.as_deref() == recorded)
+    }
+}
+
+impl ObservedExecution {
+    /// For stdbit the receiving process can repeat the pure reference call.
+    /// Do not trust a child's copied result, mode or comparison bit.
+    pub fn validate_host_observation(
+        &self,
+        function: &str,
+        inputs: &serde_json::Value,
+        mode: &str,
+    ) -> Result<(), String> {
+        if !function.starts_with("stdc_") {
+            return if self.host_observation.is_none() {
+                Ok(())
+            } else {
+                Err(format!("unexpected host observation for {function}"))
+            };
+        }
+        let value = parse_u64(inputs, "value")?;
+        let host = self.host_observation.as_deref();
+        let output = host.map(|call| call.result.to_string());
+        if !HostObservation::matches_stdbit(host, function, value, mode)
+            || self.run.host_output != output.as_deref().unwrap_or("UNSUPPORTED_HOST_ORACLE")
+            || self.run.host_parity != (output.as_ref() == Some(&self.run.impl_output))
+        {
+            return Err(format!("invalid stdbit host observation for {function}"));
+        }
+        Ok(())
+    }
 }
 
 // Several fixture families share low-level formatters. Keep their observation
@@ -551,22 +603,23 @@ fn reset_abi_errno() {
     unsafe { frankenlibc_abi::errno_abi::set_abi_errno(0) };
 }
 
-/// GNU strerror and these finite entry points preserve the caller's slot
-/// in the tested C-locale profile, even for an unknown message or a NaN.
+/// GNU strerror, stdbit and these finite entry points preserve the caller's
+/// slot in our profile, even for an unknown message or a domain NaN.
 /// The long-double fixtures exercise only the local f64 mapping.
 #[must_use]
 pub fn preserves_errno(function: &str) -> bool {
-    matches!(
-        function,
-        "errno_preservation"
-            | "strerror"
-            | "__acos_finite"
-            | "__asin_finite"
-            | "__acosl_finite"
-            | "__asinl_finite"
-            | "__acoshl_finite"
-            | "__atanhl_finite"
-    )
+    function.starts_with("stdc_")
+        || matches!(
+            function,
+            "errno_preservation"
+                | "strerror"
+                | "__acos_finite"
+                | "__asin_finite"
+                | "__acosl_finite"
+                | "__asinl_finite"
+                | "__acoshl_finite"
+                | "__atanhl_finite"
+        )
 }
 
 fn begin_preservation(inputs: &serde_json::Value) -> Result<i32, String> {
@@ -632,7 +685,8 @@ pub fn execute_observed_fixture_case(
     mode: &str,
 ) -> Result<ObservedExecution, String> {
     let _scope = CaptureScope::enter();
-    let run = execute_fixture_case(function, inputs, mode)?;
+    let mut host_observation = None;
+    let run = execute_with_reference(function, inputs, mode, &mut host_observation)?;
     let observation = match ERROR_CAPTURE.get() {
         Capture::Recorded(value) => Some(value),
         Capture::Pending => None,
@@ -640,7 +694,11 @@ pub fn execute_observed_fixture_case(
             return Err(format!("ambiguous error observations for {function}"));
         }
     };
-    Ok(ObservedExecution { run, observation })
+    Ok(ObservedExecution {
+        run,
+        observation,
+        host_observation,
+    })
 }
 
 /// Reference availability in the fixture executor's wire protocol.
@@ -729,6 +787,15 @@ pub fn execute_fixture_case(
     function: &str,
     inputs: &serde_json::Value,
     mode: &str,
+) -> Result<DifferentialExecution, String> {
+    execute_with_reference(function, inputs, mode, &mut None)
+}
+
+fn execute_with_reference(
+    function: &str,
+    inputs: &serde_json::Value,
+    mode: &str,
+    host_observation: &mut Option<Box<HostObservation>>,
 ) -> Result<DifferentialExecution, String> {
     // pthread keys are process-wide.  The TLS-key fixture arms reset and then
     // exercise that shared table, so they must not overlap another such arm.
@@ -892,7 +959,9 @@ pub fn execute_fixture_case(
         "strtol" => execute_strtol_case(inputs, mode),
         "strtoul" => execute_strtoul_case(inputs, mode),
         "getbsize" => execute_getbsize_case(inputs, mode),
-        name if name.starts_with("stdc_") => execute_stdbit_case(name, inputs, mode),
+        name if name.starts_with("stdc_") => {
+            execute_stdbit_case(name, inputs, mode, host_observation)
+        }
         "dlopen" => execute_dlopen_case(inputs, mode),
         "dlsym" => execute_dlsym_case(inputs, mode),
         "dlvsym" => execute_dlvsym_case(inputs, mode),
@@ -3263,15 +3332,128 @@ fn parity_execution(host_output: String, impl_output: String) -> DifferentialExe
     }
 }
 
+fn host_stdbit(
+    function: &str,
+    input: u64,
+    mode: &str,
+) -> Result<Option<Box<HostObservation>>, String> {
+    let (operation, suffix) = function
+        .strip_prefix("stdc_")
+        .and_then(|name| name.rsplit_once('_'))
+        .ok_or_else(|| format!("invalid stdbit symbol: {function}"))?;
+    let width = match suffix {
+        "uc" => u8::BITS,
+        "us" => u16::BITS,
+        "ui" => u32::BITS,
+        "ul" => libc::c_ulong::BITS,
+        "ull" => libc::c_ulonglong::BITS,
+        _ => return Err(format!("invalid stdbit type: {function}")),
+    };
+    if input > (u64::MAX >> (64 - width)) {
+        return Err(format!("out-of-range stdbit input for {function}"));
+    }
+    // C23 (N3220 §7.18.16) specifies zero when the next power of two
+    // cannot be represented. Keep those inputs in the host comparison.
+    let symbol = CString::new(function).map_err(|e| e.to_string())?;
+    let version = c"GLIBC_2.39";
+    // SAFETY: both strings are terminated. The default process scope keeps
+    // the provider loaded for the entire call. Reject interposed providers
+    // before converting the address to a callable pointer.
+    let address = unsafe { libc::dlvsym(libc::RTLD_DEFAULT, symbol.as_ptr(), version.as_ptr()) };
+    if address.is_null() {
+        return Ok(None);
+    }
+    let blank = || libc::Dl_info {
+        dli_fname: std::ptr::null(),
+        dli_fbase: std::ptr::null_mut(),
+        dli_sname: std::ptr::null(),
+        dli_saddr: std::ptr::null_mut(),
+    };
+    let mut info = blank();
+    let mut anchor = blank();
+    // SAFETY: dladdr initializes each output on success. Its string pointers
+    // belong to the loaded object and are copied before leaving this scope.
+    let library = unsafe {
+        if libc::dladdr(address, &mut info) == 0
+            || libc::dladdr(libc::gnu_get_libc_version as *const c_void, &mut anchor) == 0
+        {
+            return Err(format!("cannot identify stdbit provider for {function}"));
+        }
+        if info.dli_fbase.is_null()
+            || info.dli_fbase != anchor.dli_fbase
+            || info.dli_fname.is_null()
+            || info.dli_sname.is_null()
+            || CStr::from_ptr(info.dli_sname) != symbol.as_c_str()
+        {
+            return Err(format!("unexpected stdbit provider for {function}"));
+        }
+        CStr::from_ptr(info.dli_fname)
+            .to_string_lossy()
+            .into_owned()
+    };
+    if !std::path::Path::new(&library).ends_with("libc.so.6") {
+        return Err(format!("unexpected stdbit library: {library}"));
+    }
+    macro_rules! invoke {
+        ($arg:ty, $ret:ty) => {{
+            // SAFETY: the two matches below enumerate the exact GNU stdbit.h
+            // signatures. Both the symbol and ELF version were checked above.
+            let call =
+                unsafe { std::mem::transmute::<*mut c_void, extern "C" fn($arg) -> $ret>(address) };
+            u64::from(call(input as $arg))
+        }};
+    }
+    macro_rules! dispatch {
+        ($arg:ty) => {
+            match operation {
+                "bit_floor" | "bit_ceil" => invoke!($arg, $arg),
+                "has_single_bit" => invoke!($arg, bool),
+                "leading_zeros"
+                | "leading_ones"
+                | "trailing_zeros"
+                | "trailing_ones"
+                | "first_leading_zero"
+                | "first_leading_one"
+                | "first_trailing_zero"
+                | "first_trailing_one"
+                | "count_ones"
+                | "count_zeros"
+                | "bit_width" => {
+                    invoke!($arg, c_uint)
+                }
+                _ => return Err(format!("invalid stdbit operation: {function}")),
+            }
+        };
+    }
+    let result = match suffix {
+        "uc" => dispatch!(libc::c_uchar),
+        "us" => dispatch!(libc::c_ushort),
+        "ui" => dispatch!(c_uint),
+        "ul" => dispatch!(libc::c_ulong),
+        "ull" => dispatch!(libc::c_ulonglong),
+        _ => unreachable!(),
+    };
+    Ok(Some(Box::new(HostObservation {
+        library,
+        symbol_version: version.to_string_lossy().into_owned(),
+        symbol: function.to_string(),
+        mode: mode.to_string(),
+        input,
+        result,
+    })))
+}
+
 fn execute_stdbit_case(
     function: &str,
     inputs: &serde_json::Value,
     mode: &str,
+    host_observation: &mut Option<Box<HostObservation>>,
 ) -> Result<DifferentialExecution, String> {
     use frankenlibc_abi::stdbit_abi;
 
     ensure_supported_mode(mode)?;
     let value = parse_u64(inputs, "value")?;
+    let before = begin_preservation(inputs)?;
     let impl_output = match function {
         "stdc_leading_zeros_uc" => u64::from(stdbit_abi::stdc_leading_zeros_uc(to_u8(value)?)),
         "stdc_leading_zeros_us" => u64::from(stdbit_abi::stdc_leading_zeros_us(to_u16(value)?)),
@@ -3371,8 +3553,17 @@ fn execute_stdbit_case(
         "stdc_bit_ceil_ull" => stdbit_abi::stdc_bit_ceil_ull(value),
         other => return Err(format!("unsupported stdbit function: {other}")),
     };
-
-    Ok(non_host_execution(impl_output.to_string()))
+    observe_preservation(impl_output as i64, before);
+    *host_observation = host_stdbit(function, value, mode)?;
+    let host = host_observation.as_ref().map(|call| call.result);
+    Ok(DifferentialExecution {
+        host_output: host.map_or_else(|| "UNSUPPORTED_HOST_ORACLE".into(), |v| v.to_string()),
+        impl_output: impl_output.to_string(),
+        host_parity: host == Some(impl_output),
+        note: host
+            .is_none()
+            .then(|| format!("no defined GLIBC_2.39 reference for {function}")),
+    })
 }
 
 fn bool_to_u64(value: bool) -> u64 {

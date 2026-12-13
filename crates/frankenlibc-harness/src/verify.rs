@@ -463,6 +463,9 @@ pub struct VerificationResult {
     /// Host-glibc oracle output when the fixture executor reached the host path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_output: Option<String>,
+    /// Checked versioned reference for stdbit rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
     /// Whether our implementation matched the host-glibc oracle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_parity: Option<bool>,
@@ -476,6 +479,21 @@ impl VerificationResult {
     pub fn observed_host_parity(&self) -> Option<bool> {
         use frankenlibc_fixture_exec::HostReference;
         let output = self.host_output.as_deref()?;
+        if self.symbol.starts_with("stdc_") {
+            let call = self.host_observation.as_ref()?;
+            if !frankenlibc_fixture_exec::HostObservation::matches_stdbit(
+                Some(call),
+                &self.symbol,
+                call.input,
+                &self.mode,
+            ) || call.result.to_string() != output
+                || self.host_parity != Some(output == self.actual)
+            {
+                return None;
+            }
+        } else if self.host_observation.is_some() {
+            return None;
+        }
         self.host_parity
             .filter(|_| HostReference::from_output(output) == HostReference::Compared)
     }
@@ -687,6 +705,7 @@ mod tests {
             errno_check: None,
             first_failing_field: None,
             host_output: Some("ok".into()),
+            host_observation: None,
             host_parity: Some(passed),
             diff: if passed {
                 None

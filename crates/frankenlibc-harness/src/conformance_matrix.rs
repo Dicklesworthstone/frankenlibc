@@ -156,6 +156,8 @@ pub struct ConformanceCaseRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_failing_field: Option<crate::verify::FailureField>,
     pub host_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
     pub host_parity: Option<bool>,
     pub note: Option<String>,
     pub status: String,
@@ -211,6 +213,20 @@ pub enum CaseExecution {
     Error(String),
     Timeout(String),
     Crash(String),
+}
+
+impl CaseExecution {
+    /// Validate external or custom executor evidence before assigning a verdict.
+    #[must_use]
+    pub fn checked(self, case: &crate::FixtureCase, mode: &str) -> Self {
+        if let Self::Completed(observed) = &self
+            && let Err(error) =
+                observed.validate_host_observation(&case.function, &case.inputs, mode)
+        {
+            return Self::Error(error);
+        }
+        self
+    }
 }
 
 impl ConformanceMatrixReport {
@@ -367,6 +383,26 @@ where
     }
 }
 
+impl FixtureCase {
+    /// Use the original fixture name in the trace, before adding a mode label.
+    #[must_use]
+    pub fn trace_id(&self, campaign: &str, family: &str, mode: &str) -> String {
+        format!(
+            "{campaign}::{family}::{}::{mode}::{}",
+            self.function, self.name
+        )
+    }
+
+    #[must_use]
+    pub fn display_name(&self, mode: &str) -> String {
+        if self.mode.trim().eq_ignore_ascii_case("both") {
+            format!("{} [{mode}]", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
 fn run_case_from_execution(
     fixture_set: &FixtureSet,
     case: &FixtureCase,
@@ -375,26 +411,14 @@ fn run_case_from_execution(
     execution: CaseExecution,
     duration_ms: u64,
 ) -> ConformanceCaseRow {
-    let case_name = if case.mode.trim().eq_ignore_ascii_case("both") {
-        format!("{} [{}]", case.name, active_mode)
-    } else {
-        case.name.clone()
-    };
-
-    let trace_id = format!(
-        "{campaign}::{family}::{symbol}::{mode}::{case_name}",
-        campaign = campaign,
-        family = fixture_set.family,
-        symbol = case.function,
-        mode = active_mode,
-        case_name = case.name
-    );
+    let case_name = case.display_name(active_mode);
+    let trace_id = case.trace_id(campaign, &fixture_set.family, active_mode);
 
     let input_hex = serde_json::to_vec(&case.inputs)
         .map(|buf| hex_encode(&buf))
         .unwrap_or_else(|_| String::new());
 
-    match execution {
+    match execution.checked(case, active_mode) {
         CaseExecution::Completed(observed) => {
             let check = crate::verify::ErrnoCheck::evaluate(case, observed.observation);
             let run = observed.run;
@@ -431,6 +455,7 @@ fn run_case_from_execution(
                 errno_check: Some(check),
                 first_failing_field,
                 host_output: Some(run.host_output),
+                host_observation: observed.host_observation,
                 host_parity,
                 note,
                 status: if passed {
@@ -513,6 +538,7 @@ fn build_error_row(
         errno_check: None,
         first_failing_field: Some(crate::verify::FailureField::Execution),
         host_output: None,
+        host_observation: None,
         host_parity: None,
         note,
         status: status.to_string(),
@@ -617,6 +643,7 @@ mod tests {
         CaseExecution::Completed(ObservedExecution {
             run,
             observation: None,
+            host_observation: None,
         })
     }
     use crate::fixtures::FixtureSet;

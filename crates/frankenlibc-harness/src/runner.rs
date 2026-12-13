@@ -34,19 +34,8 @@ impl TestRunner {
             .filter(|case| mode_matches(&self.mode, &case.mode))
             .map(|case| {
                 let evidence = execute_case(case, &self.mode);
-                let case_name = if case.mode.eq_ignore_ascii_case("both") {
-                    format!("{} [{}]", case.name, self.mode)
-                } else {
-                    case.name.clone()
-                };
-                let trace_id = format!(
-                    "{campaign}::{family}::{symbol}::{mode}::{case_name}",
-                    campaign = self.campaign.as_str(),
-                    family = fixture_set.family.as_str(),
-                    symbol = case.function.as_str(),
-                    mode = self.mode.as_str(),
-                    case_name = case.name.as_str()
-                );
+                let case_name = case.display_name(&self.mode);
+                let trace_id = case.trace_id(&self.campaign, &fixture_set.family, &self.mode);
                 VerificationResult {
                     trace_id,
                     campaign: self.campaign.clone(),
@@ -61,6 +50,7 @@ impl TestRunner {
                     errno_check: evidence.errno_check,
                     first_failing_field: evidence.first_failing_field,
                     host_output: evidence.host_output,
+                    host_observation: evidence.host_observation,
                     host_parity: evidence.host_parity,
                     diff: evidence.diff,
                 }
@@ -81,6 +71,7 @@ struct RunnerCaseEvidence {
     errno_check: Option<crate::verify::ErrnoCheck>,
     first_failing_field: Option<crate::verify::FailureField>,
     host_output: Option<String>,
+    host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
     host_parity: Option<bool>,
     diff: Option<String>,
     passed: bool,
@@ -95,9 +86,9 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
             let run = observed.run;
             let mut notes = Vec::new();
             let host_parity = run.observed_host_parity();
-            if active_mode.eq_ignore_ascii_case("strict") && host_parity == Some(false) {
+            if host_parity == Some(false) {
                 notes.push(format!(
-                    "strict host parity mismatch: host={}, impl={}",
+                    "{active_mode} host parity mismatch: host={}, impl={}",
                     report_note_output(&run.host_output),
                     report_note_output(&run.impl_output)
                 ));
@@ -125,14 +116,17 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
                 diff_out = Some(notes.join("\n"));
             }
 
+            let first_failing_field =
+                check.first_failure(match_kind.is_some(), host_parity != Some(false));
             RunnerCaseEvidence {
                 actual: report_actual_output(&case.expected_output, &run.impl_output, match_kind),
                 host_output: host_parity.map(|_| report_host_output),
+                host_observation: observed.host_observation,
                 host_parity,
                 errno_check: Some(check),
-                first_failing_field: check.first_failure(match_kind.is_some(), true),
+                first_failing_field,
                 diff: check.with_diagnostic(diff_out),
-                passed: match_kind.is_some() && check.passed(),
+                passed: first_failing_field.is_none(),
             }
         }
         Err(err) => {
@@ -143,6 +137,7 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
                 errno_check: None,
                 first_failing_field: Some(crate::verify::FailureField::Execution),
                 host_output: None,
+                host_observation: None,
                 host_parity: None,
                 diff: diff_out,
                 passed: false,
