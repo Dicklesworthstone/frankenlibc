@@ -400,6 +400,13 @@ pub unsafe extern "C" fn fork() -> libc::pid_t {
 
     let pid = clone_for_fork(host_fork);
     if pid == Ok(0) {
+        // Re-key ValidationExecutionGuard from parent_tid to child_tid FIRST
+        // (raw gettid + atomics only) before any child adoption step can hit
+        // a compiler-emitted memset/memcpy into validating string_abi while
+        // _pipeline_guard still holds PageOracle/Arena write locks.
+        if let Some(ref mut g) = _pipeline_guard {
+            g.adopt_in_fork_child();
+        }
         policy_tls_guard.adopt_and_unlock_in_fork_child();
         // SAFETY: freshly forked single-threaded child before dropping malloc_guard.
         unsafe { malloc_guard.adopt_in_fork_child() };
@@ -440,9 +447,6 @@ pub unsafe extern "C" fn fork() -> libc::pid_t {
     // a new TID, so ownership must be handed to it first or the drop is a
     // silent no-op and the lock stays held forever (bd-rc0923-epic-eeuy4f.5).
     if pid == 0 {
-        if let Some(ref mut g) = _pipeline_guard {
-            g.adopt_in_fork_child();
-        }
         // SAFETY: freshly forked single-threaded child with signals blocked.
         unsafe { _native_tls_heap_guard.adopt_in_fork_child() };
         // SAFETY: freshly forked child (single thread); updates both lock and

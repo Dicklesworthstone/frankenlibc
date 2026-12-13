@@ -5689,6 +5689,12 @@ pub unsafe extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
 
     let pid = crate::process_abi::clone_for_fork(host_fork);
     if pid == Ok(0) {
+        // Re-key ValidationExecutionGuard to child_tid first (atomics only) so
+        // compiler-emitted memset/memcpy in malloc_guard adoption cannot reenter
+        // PageOracle::query while _pipeline_guard holds its write lock.
+        if let Some(ref mut g) = _pipeline_guard {
+            g.adopt_in_fork_child();
+        }
         policy_tls_guard.adopt_and_unlock_in_fork_child();
         // SAFETY: freshly forked single-threaded child before dropping malloc_guard.
         unsafe { malloc_guard.adopt_in_fork_child() };
@@ -5718,9 +5724,6 @@ pub unsafe extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
     };
 
     if pid == 0 {
-        if let Some(ref mut g) = _pipeline_guard {
-            g.adopt_in_fork_child();
-        }
         // SAFETY: freshly forked single-threaded child with signals blocked.
         unsafe { _native_tls_heap_guard.adopt_in_fork_child() };
         // SAFETY: freshly forked child (single thread); updates both lock and
@@ -9766,6 +9769,12 @@ pub unsafe extern "C" fn forkpty(
 
     let pid = crate::process_abi::clone_for_fork(host_fork);
     if pid == Ok(0) {
+        // Re-key ValidationExecutionGuard to child_tid first (atomics only) so
+        // compiler-emitted memset/memcpy in malloc_guard adoption cannot reenter
+        // PageOracle::query while _pipeline_guard holds its write lock.
+        if let Some(ref mut g) = _pipeline_guard {
+            g.adopt_in_fork_child();
+        }
         policy_tls_guard.adopt_and_unlock_in_fork_child();
         // SAFETY: freshly forked single-threaded child before dropping malloc_guard.
         unsafe { malloc_guard.adopt_in_fork_child() };
@@ -9797,9 +9806,6 @@ pub unsafe extern "C" fn forkpty(
     };
 
     if pid == 0 {
-        if let Some(ref mut g) = _pipeline_guard {
-            g.adopt_in_fork_child();
-        }
         // SAFETY: freshly forked single-threaded child with signals blocked.
         unsafe { _native_tls_heap_guard.adopt_in_fork_child() };
         // SAFETY: freshly forked child (single thread); updates both lock and
