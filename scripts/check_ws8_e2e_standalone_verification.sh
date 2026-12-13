@@ -10,15 +10,21 @@ LOG="${WS8_E2E_LOG:-${OUT_DIR}/ws8_e2e_standalone_verification.log.jsonl}"
 MODE="${1:---check}"
 
 if [[ "${MODE}" == "--help" || "${MODE}" == "-h" ]]; then
-    echo "Usage: $0 [--build|--check|--json|--preflight|--help]"
+    echo "Usage: $0 [--build|--check|--json|--preflight|--real-workloads|--help]"
     echo "Requires explicit WS8_E2E_X86_ARTIFACT, WS8_E2E_AARCH64_ARTIFACT and matching .ws8-build.json receipts."
     echo "WS8_E2E_X86_PROBE / WS8_E2E_AARCH64_PROBE select provider-aware fixture_malloc executables."
+    echo "WS8_E2E_X86_INTERPRETER / WS8_E2E_AARCH64_INTERPRETER / WS8_E2E_INTERPRETER select ld-frankenlibc.so for -nostdlib standalone linking."
     echo "WS8_E2E_PACKAGE selects the Debian package to extract and execute."
     echo "WS8_E2E_PACKAGE_PROBE supplies a prebuilt, source-bound installed-artifact probe outside --build."
     echo "WS8_E2E_QEMU_SYSROOT is required when executing a non-native architecture."
     echo "--preflight never builds or promotes; --check/--json execute probes and RCH companion tests."
     echo "--build builds the native standalone library/probe on RCH and writes source-bound receipts after success."
+    echo "--real-workloads runs the full real-world standalone workload E2E suite (sqlite3, CLI, C++20/dlopen, .deb install, negative controls)."
     exit 0
+fi
+if [[ "${MODE}" == "--real-workloads" ]]; then
+    shift || true
+    exec bash "${ROOT}/scripts/check_ws8_real_workloads_e2e.sh" "$@"
 fi
 if [[ "${MODE}" == "--build" ]]; then
     export RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=1800
@@ -316,8 +322,32 @@ def package_result() -> dict[str, Any]:
 
 
 def compile_provider_probe(artifact: pathlib.Path, probe: pathlib.Path, arch: str) -> dict[str, Any]:
-    command = ["cc", "-O0", "-fno-builtin", "-Wall", "-Wextra", "tests/integration/fixture_malloc.c",
-               "-Wl,--no-as-needed", str(artifact), "-Wl,-rpath," + str(artifact.parent), "-ldl", "-o", str(probe)]
+    prefix = "WS8_E2E_X86" if arch == "x86_64" else "WS8_E2E_AARCH64"
+    interpreter = os.environ.get(prefix + "_INTERPRETER") or os.environ.get("WS8_E2E_INTERPRETER")
+    if not interpreter:
+        sibling = artifact.parent / "ld-frankenlibc.so"
+        if sibling.is_file():
+            interpreter = str(sibling)
+    if interpreter and pathlib.Path(interpreter).is_file():
+        command = [
+            "python3",
+            str(ROOT / "scripts/link_standalone.py"),
+            "--interpreter",
+            str(pathlib.Path(interpreter).resolve()),
+            "--libc",
+            str(artifact.resolve()),
+            "-o",
+            str(probe),
+            "--",
+            "tests/integration/fixture_malloc.c",
+            "-O0",
+            "-fno-builtin",
+            "-Wall",
+            "-Wextra",
+        ]
+    else:
+        command = ["cc", "-O0", "-fno-builtin", "-Wall", "-Wextra", "tests/integration/fixture_malloc.c",
+                   "-Wl,--no-as-needed", str(artifact), "-Wl,-rpath," + str(artifact.parent), "-ldl", "-o", str(probe)]
     compilation = run_cmd(command, timeout=120)
     if compilation["exit_code"] != 0 or compilation.get("timed_out"):
         return {"status": "fail", "reason": "probe_compilation_failed", "execution": compilation}

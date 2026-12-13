@@ -381,7 +381,22 @@ def main() -> int:
 
         payload_artifact = payload_dir / source_artifact.name
         shutil.copy2(source_artifact, payload_artifact)
-        installed_size = max(1, (payload_artifact.stat().st_size + 1023) // 1024)
+        loader_env = os.environ.get("FRANKENLIBC_DISTRIBUTION_LOADER", "").strip()
+        source_loader: Path | None = None
+        if loader_env:
+            cand_loader = Path(loader_env)
+            if not cand_loader.is_absolute():
+                cand_loader = root / cand_loader
+            if not cand_loader.is_file() or cand_loader.stat().st_size <= 0:
+                errors.append(f"missing_source_loader: {loader_env}")
+            else:
+                source_loader = cand_loader
+                shutil.copy2(source_loader, payload_dir / "ld-frankenlibc.so")
+                os.chmod(payload_dir / "ld-frankenlibc.so", 0o755)
+        installed_bytes = payload_artifact.stat().st_size + (
+            (payload_dir / "ld-frankenlibc.so").stat().st_size if source_loader is not None else 0
+        )
+        installed_size = max(1, (installed_bytes + 1023) // 1024)
         write_control_file(debian_dir / "control", package, version, arch, installed_size)
         (doc_dir / "README.Debian").write_text(
             "\n".join(
@@ -559,6 +574,121 @@ def main() -> int:
                         "undefined_glibc_symbols": undefined_host,
                     },
                 )
+
+                if not errors and source_loader is not None:
+                    installed_loader = installed_artifact.parent / "ld-frankenlibc.so"
+                    exec_ok = False
+                    exec_detail: dict[str, Any] = {"installed_loader": rel(installed_loader)}
+                    if not installed_loader.is_file():
+                        errors.append("installed_execution_failed: ld-frankenlibc.so missing from installed prefix")
+                    else:
+                        probe_src = work_dir / "deb_exec_probe.c"
+                        probe_bin = work_dir / "deb_exec_probe"
+                        probe_src.write_text(
+                            "#include <stdio.h>\n"
+                            "#include <stdlib.h>\n"
+                            "#include <string.h>\n"
+                            "int main(void) {\n"
+                            "    char *p = (char *)malloc(256);\n"
+                            "    if (!p) return 10;\n"
+                            "    snprintf(p, 256, \"deb-standalone-ok:%d\", 42);\n"
+                            "    if (strcmp(p, \"deb-standalone-ok:42\") != 0) return 11;\n"
+                            "    free(p);\n"
+                            "    FILE *f = fopen(\"/proc/self/maps\", \"r\");\n"
+                            "    if (!f) return 12;\n"
+                            "    char line[512];\n"
+                            "    while (fgets(line, sizeof(line), f)) fputs(line, stdout);\n"
+                            "    fclose(f);\n"
+                            "    return 0;\n"
+                            "}\n",
+                            encoding="utf-8",
+                        )
+                        link_res = run(
+                            [
+                                "python3",
+                                str(root / "scripts/link_standalone.py"),
+                                "--interpreter",
+                                str(installed_loader),
+                                "--libc",
+                                str(installed_artifact),
+                                "-o",
+                                str(probe_bin),
+                                "--",
+                                str(probe_src),
+                                "-O2",
+                            ],
+                            timeout=60,
+                        )
+                        exec_detail["link"] = {
+                            "exit_code": link_res["exit_code"],
+                            "stderr": link_res["stderr"][:500],
+                        }
+                        if link_res["exit_code"] != 0:
+                            errors.append("installed_execution_failed: link_standalone failed")
+                        else:
+                            mode_results = {}
+                            all_modes_ok = True
+                            host_re = re.compile(
+                                r"^(?:libc[.-]|libpthread[.-]|libdl[.-]|libm[.-]|librt[.-]|libgcc_s[.-]|ld-linux|ld-musl)"
+                            )
+                            for fl_mode in ("strict", "hardened"):
+                                cmd_env = os.environ.copy()
+                                cmd_env.pop("LD_PRELOAD", None)
+                                cmd_env.pop("LD_AUDIT", None)
+                                cmd_env["FRANKENLIBC_MODE"] = fl_mode
+                                proc = subprocess.run(
+                                    [str(probe_bin)],
+                                    cwd=str(work_dir),
+                                    env=cmd_env,
+                                    text=True,
+                                    capture_output=True,
+                                    timeout=30,
+                                    check=False,
+                                )
+                                host_hits = sorted(
+                                    {
+                                        fields[5]
+                                        for line in proc.stdout.splitlines()
+                                        for fields in [line.split(maxsplit=5)]
+                                        if len(fields) == 6
+                                        and fields[5].startswith("/")
+                                        and host_re.match(Path(fields[5]).name)
+                                    }
+                                )
+                                has_loader = str(installed_loader.resolve()) in proc.stdout
+                                has_libc = str(installed_artifact.resolve()) in proc.stdout
+                                mode_ok = (
+                                    proc.returncode == 0
+                                    and not host_hits
+                                    and has_loader
+                                    and has_libc
+                                )
+                                mode_results[fl_mode] = {
+                                    "exit_code": proc.returncode,
+                                    "host_mappings": host_hits,
+                                    "installed_loader_mapped": has_loader,
+                                    "installed_libc_mapped": has_libc,
+                                    "status": "pass" if mode_ok else "fail",
+                                }
+                                if not mode_ok:
+                                    all_modes_ok = False
+                            exec_detail["modes"] = mode_results
+                            exec_ok = all_modes_ok
+                            if not all_modes_ok:
+                                errors.append("installed_execution_failed: standalone execution from .deb prefix failed")
+                    checks["installed_prefix_execution"] = exec_detail
+                    emit(
+                        events,
+                        event="distribution_packaging_prefix_execution",
+                        status="pass" if exec_ok else "fail",
+                        claim_status=claim_status,
+                        package_path=package_path,
+                        install_root=install_root,
+                        artifact_path=installed_artifact,
+                        artifact_refs=artifact_refs + [rel(package_path), rel(installed_artifact), rel(installed_loader)],
+                        failure_signature="none" if exec_ok else "installed_execution_failed",
+                        extra=exec_detail,
+                    )
 
     status = "pass" if not errors else "fail"
     claim_status = "distribution_package_passed" if status == "pass" else "claim_blocked"
