@@ -83,6 +83,12 @@ enum Command {
         /// Integration C fixture specification path.
         #[arg(long, default_value = "tests/conformance/c_fixture_spec.json")]
         c_fixture_spec: PathBuf,
+        /// Successful c_fixture_suite.sh results.json to verify against its artifacts.
+        #[arg(long, requires = "c_fixture_library")]
+        c_fixture_results: Option<PathBuf>,
+        /// Expected library used by the C fixtures.
+        #[arg(long, requires = "c_fixture_results")]
+        c_fixture_library: Option<PathBuf>,
         /// Output markdown path.
         #[arg(long)]
         output_md: PathBuf,
@@ -131,6 +137,12 @@ enum Command {
         /// Integration C fixture specification path.
         #[arg(long, default_value = "tests/conformance/c_fixture_spec.json")]
         c_fixture_spec: PathBuf,
+        /// Successful c_fixture_suite.sh results.json to verify against its artifacts.
+        #[arg(long, requires = "c_fixture_library")]
+        c_fixture_results: Option<PathBuf>,
+        /// Expected library used by the C fixtures.
+        #[arg(long, requires = "c_fixture_results")]
+        c_fixture_library: Option<PathBuf>,
         /// Output JSON report path.
         #[arg(
             long,
@@ -1868,6 +1880,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fixture,
             conformance_matrix,
             c_fixture_spec,
+            c_fixture_results,
+            c_fixture_library,
             output_md,
             output_json,
         } => {
@@ -1876,6 +1890,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &fixture,
                 &conformance_matrix,
                 &c_fixture_spec,
+                c_fixture_results
+                    .as_deref()
+                    .zip(c_fixture_library.as_deref()),
             )
             .map_err(|err| format!("failed generating POSIX obligation report: {err}"))?;
             let matrix =
@@ -1943,6 +1960,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fixture,
             conformance_matrix,
             c_fixture_spec,
+            c_fixture_results,
+            c_fixture_library,
             output,
         } => {
             let report = frankenlibc_harness::report::PosixObligationMatrixReport::from_paths(
@@ -1950,6 +1969,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &fixture,
                 &conformance_matrix,
                 &c_fixture_spec,
+                c_fixture_results
+                    .as_deref()
+                    .zip(c_fixture_library.as_deref()),
             )
             .map_err(|err| format!("failed generating POSIX obligation report: {err}"))?;
 

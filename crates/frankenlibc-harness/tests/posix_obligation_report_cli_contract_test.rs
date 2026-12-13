@@ -256,6 +256,23 @@ fn cli_writes_report_with_required_obligation_and_gap_rows() -> TestResult {
 
     let obligations = json_array(&report, "obligations")?;
     require(
+        summary["obligations_with_verified_c_fixtures"] == 0,
+        "default invocation supplied no C runner results",
+    )?;
+    let c_printf = obligations
+        .iter()
+        .find(|row| {
+            row["symbol"] == "asprintf"
+                && row["test_outcomes"]["c_fixture::fixture_stdio_printf::strict"].is_string()
+        })
+        .ok_or("missing asprintf C fixture mapping")?;
+    require(
+        c_printf["requirement_state"] == "mapped_without_execution"
+            && c_printf["test_outcomes"]["c_fixture::fixture_stdio_printf::strict"]
+                == "mapped_without_execution",
+        "Rust asprintf execution cannot stand in for the named C fixture",
+    )?;
+    require(
         !obligations.is_empty(),
         "canonical inputs must produce obligations",
     )?;

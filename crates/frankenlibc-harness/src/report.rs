@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::conformance_matrix::{ConformanceCaseRow, ConformanceMatrixReport, FixtureCounts};
 use crate::verify::{VerificationResult, VerificationSummary};
@@ -456,6 +457,8 @@ pub struct PosixConformanceReport {
     pub bead: String,
     pub generated_at_utc: String,
     pub summary: PosixConformanceSummary,
+    #[serde(default)]
+    pub input_sha256: BTreeMap<String, String>,
     pub symbols: Vec<PosixSymbolCoverageRow>,
 }
 
@@ -490,11 +493,18 @@ impl PosixConformanceReport {
                 )
             })?;
         let fixture_sets = load_fixture_sets_from_dir(fixture_dir)?;
-        Self::from_inputs(
+        let mut report = Self::from_inputs(
             &support_matrix_json,
             &fixture_sets,
             &conformance_matrix_json,
-        )
+        )?;
+        report.input_sha256 = input_digests(
+            support_matrix_path,
+            &support_matrix_json,
+            conformance_matrix_path,
+            &conformance_matrix_json,
+        );
+        Ok(report)
     }
 
     /// Build report from parsed fixture sets and raw JSON blobs.
@@ -673,6 +683,7 @@ impl PosixConformanceReport {
             fixture_counts: matrix.counts_for(fixture_sets),
             schema_version: "v1".to_string(),
             bead: "bd-18qq.7".to_string(),
+            input_sha256: BTreeMap::new(),
             generated_at_utc,
             summary: PosixConformanceSummary {
                 total_exported,
@@ -703,6 +714,13 @@ pub struct PosixObligationSummary {
     pub tracked_symbols: u64,
     pub total_obligations: u64,
     pub covered_obligations: u64,
+    /// Same-symbol support may include executions of unrelated test packs.
+    #[serde(default)]
+    pub obligations_with_symbol_support: u64,
+    #[serde(default)]
+    pub obligations_requiring_c_fixtures: u64,
+    #[serde(default)]
+    pub obligations_with_verified_c_fixtures: u64,
     pub mapped_without_execution: u64,
     pub obligations_with_execution_failures: u64,
     pub error_condition_obligations: u64,
@@ -722,7 +740,13 @@ pub struct PosixObligationRow {
     pub symbol_family: String,
     pub owner: String,
     pub support_status: String,
+    /// Aggregate support for this symbol, including related Rust cases.
     pub coverage_state: String,
+    /// All of the specifically mapped tests must execute to earn coverage.
+    #[serde(default)]
+    pub requirement_state: String,
+    #[serde(default)]
+    pub test_outcomes: BTreeMap<String, String>,
     pub obligation_kinds: Vec<String>,
     pub modes: Vec<String>,
     pub test_refs: Vec<String>,
@@ -751,6 +775,14 @@ pub struct PosixObligationMatrixReport {
     pub bead: String,
     pub generated_at_utc: String,
     pub summary: PosixObligationSummary,
+    #[serde(default)]
+    pub input_sha256: BTreeMap<String, String>,
+    /// Named program executions. A mapping to a program does not establish
+    /// the provider or symbol version of every call made by that program.
+    #[serde(default)]
+    pub c_executions: BTreeMap<String, CFixtureExecution>,
+    #[serde(default)]
+    pub excluded_symbols: BTreeMap<String, String>,
     pub obligations: Vec<PosixObligationRow>,
     pub gaps: Vec<PosixObligationGapRow>,
 }
@@ -806,6 +838,8 @@ pub struct ErrnoEdgeCaseReport {
     pub bead: String,
     pub generated_at_utc: String,
     pub summary: ErrnoEdgeCaseSummary,
+    #[serde(default)]
+    pub input_sha256: BTreeMap<String, String>,
     pub rows: Vec<ErrnoEdgeCaseRow>,
 }
 
@@ -917,6 +951,7 @@ struct PosixObligationAggregate {
     obligation_kinds: BTreeSet<String>,
     modes: BTreeSet<String>,
     test_refs: BTreeSet<String>,
+    test_outcomes: BTreeMap<String, String>,
     artifact_refs: BTreeSet<String>,
     execution: PosixExecutionCounts,
 }
@@ -931,6 +966,8 @@ struct CFixtureSpec {
 struct CFixturePack {
     id: String,
     source: String,
+    #[serde(default)]
+    tests: usize,
     #[serde(default)]
     description: String,
     #[serde(default)]
@@ -949,6 +986,269 @@ struct CFixtureTraceability {
     posix: Vec<String>,
 }
 
+/// Identifies an executed fixture and the library preloaded for that process.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CFixtureExecution {
+    pub trace_id: String,
+    pub source_sha256: String,
+    pub binary_sha256: String,
+    pub preload_sha256: String,
+}
+
+#[derive(Deserialize)]
+struct CRun {
+    run_id: String,
+    bead_id: String,
+    lib_path: String,
+    lib_sha256: String,
+    spec_sha256: String,
+    runner_sha256: String,
+    allocator_header_sha256: String,
+    total: usize,
+    passes: usize,
+    fails: usize,
+    fixtures: Vec<CRunCase>,
+}
+
+#[derive(Deserialize)]
+struct CRunCase {
+    name: String,
+    mode: String,
+    trace_id: String,
+    duration_ns: u64,
+    source_sha256: String,
+    binary_sha256: String,
+    stdout_sha256: String,
+    stderr_sha256: String,
+    runtime_sha256: String,
+    exit_code: i32,
+    pass: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn input_digests(
+    support_path: &Path,
+    support: &str,
+    matrix_path: &Path,
+    matrix: &str,
+) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (
+            stable_artifact_source_path(support_path),
+            sha256(support.as_bytes()),
+        ),
+        (
+            stable_artifact_source_path(matrix_path),
+            sha256(matrix.as_bytes()),
+        ),
+    ])
+}
+
+fn checked_bytes(path: &Path, digest: &str) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if sha256(&bytes) != digest {
+        return Err(format!("digest mismatch for {}", path.display()));
+    }
+    Ok(bytes)
+}
+
+/// Verify the local runner's files against the caller's spec and library.
+/// A successful pack establishes pack execution, not per-symbol call counts.
+fn verified_c_cases(
+    results: &Path,
+    library: &Path,
+    spec_json: &str,
+    inputs: &mut BTreeMap<String, String>,
+) -> Result<BTreeMap<String, CFixtureExecution>, String> {
+    let bytes = std::fs::read(results).map_err(|e| e.to_string())?;
+    let run: CRun = serde_json::from_slice(&bytes).map_err(|e| format!("C results: {e}"))?;
+    let root = results.parent().ok_or("missing C run directory")?;
+    if run.run_id.is_empty()
+        || run.bead_id.is_empty()
+        || root.file_name().and_then(|v| v.to_str()) != Some(run.run_id.as_str())
+        || run.spec_sha256 != sha256(spec_json.as_bytes())
+        || run.total == 0
+        || run.total != run.fixtures.len()
+        || run.passes != run.total
+        || run.fails != 0
+    {
+        return Err("wrong run, stale spec or incomplete C fixture results".into());
+    }
+    let expected = library.canonicalize().map_err(|e| e.to_string())?;
+    if Path::new(&run.lib_path)
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        != expected
+    {
+        return Err("wrong C fixture library".into());
+    }
+    checked_bytes(library, &run.lib_sha256)?;
+    checked_bytes(Path::new("scripts/c_fixture_suite.sh"), &run.runner_sha256)?;
+    checked_bytes(
+        Path::new("tests/integration/allocator_provider.h"),
+        &run.allocator_header_sha256,
+    )?;
+    let spec: CFixtureSpec = serde_json::from_str(spec_json).map_err(|e| e.to_string())?;
+    let trace_path = root.join("trace.jsonl");
+    let trace = std::fs::read_to_string(&trace_path).map_err(|e| e.to_string())?;
+    let mut traces = BTreeMap::new();
+    let mut summaries = 0;
+    for (index, line) in trace.lines().enumerate() {
+        let event: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+        let id = format!("{}::{}::{:03}", run.bead_id, run.run_id, index + 1);
+        if event["run_id"] != run.run_id
+            || event["bead_id"] != run.bead_id
+            || event["trace_id"] != id
+            || event["outcome"] != "pass"
+            || event["errno"] != 0
+        {
+            return Err("failed or mismatched C fixture trace".into());
+        }
+        match event["event"].as_str() {
+            Some("fixture_result") if index < run.total => {
+                traces.insert(id, event);
+            }
+            Some("run_summary")
+                if index == run.total
+                    && event["mode"] == "strict+hardened"
+                    && event["symbol"] == "c_fixture_suite" =>
+            {
+                summaries += 1;
+            }
+            _ => return Err("unknown C fixture trace event".into()),
+        }
+    }
+    if summaries != 1 || traces.len() != run.total {
+        return Err("incomplete C fixture trace".into());
+    }
+    let mut verified = BTreeMap::new();
+    for case in &run.fixtures {
+        let name = &case.name;
+        let mode = &case.mode;
+        let fixture = spec
+            .fixtures
+            .iter()
+            .find(|f| f.id == *name)
+            .ok_or("unknown C fixture")?;
+        let event = traces
+            .remove(&case.trace_id)
+            .ok_or("missing C fixture trace")?;
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !matches!(mode.as_str(), "strict" | "hardened")
+            || event["symbol"] != *name
+            || event["mode"] != *mode
+            || event["latency_ns"] != case.duration_ns
+            || case.duration_ns == 0
+            || !case.pass
+            || case.exit_code != 0
+        {
+            return Err(format!("invalid C execution {name} {mode}"));
+        }
+        let dir = root.join(mode).join(name);
+        checked_bytes(Path::new(&fixture.source), &case.source_sha256)?;
+        checked_bytes(&root.join("bin").join(name), &case.binary_sha256)?;
+        let stdout = checked_bytes(&dir.join("stdout.txt"), &case.stdout_sha256)?;
+        let stderr = checked_bytes(&dir.join("stderr.txt"), &case.stderr_sha256)?;
+        let preview = |v: &[u8]| {
+            String::from_utf8_lossy(v)
+                .trim()
+                .chars()
+                .take(500)
+                .collect::<String>()
+        };
+        if preview(&stdout) != case.stdout
+            || preview(&stderr) != case.stderr
+            || std::fs::read(dir.join("exit_code")).map_err(|e| e.to_string())? != b"0\n"
+            || !std::fs::read(dir.join("runtime_log_validation.txt"))
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        {
+            return Err(format!(
+                "C result disagrees with artifacts for {name} {mode}"
+            ));
+        }
+        if matches!(name.as_str(), "fixture_malloc" | "fixture_malloc_stress")
+            && std::fs::read_to_string(dir.join("provider.tsv")).map_err(|e| e.to_string())?
+                != format!("{mode}\t{}\n", run.lib_path)
+        {
+            return Err(format!("wrong allocator binding for {name} {mode}"));
+        }
+        let actual = String::from_utf8_lossy(&stdout);
+        let pass = format!("{name}: PASS ({} tests)", fixture.tests);
+        let count_matches = if fixture.source.ends_with(".cpp") {
+            actual.lines().filter(|s| s.starts_with("ok: ")).count() == fixture.tests
+        } else {
+            actual.lines().any(|line| {
+                line == pass
+                    || line
+                        .strip_prefix(&pass)
+                        .is_some_and(|s| s.starts_with(" checksum="))
+            })
+        };
+        if fixture.tests == 0 || !count_matches {
+            return Err(format!("missing C test count for {name} {mode}"));
+        }
+        if let Some(contract) = fixture.mode_expectations.get(mode)
+            && (contract["expected_exit"] != 0
+                || contract["expected_stdout"]
+                    .as_str()
+                    .is_some_and(|s| s.as_bytes() != stdout)
+                || contract["expected_stdout_contains"]
+                    .as_str()
+                    .is_none_or(|s| s.is_empty() || !actual.contains(s)))
+        {
+            return Err(format!("C output violates spec for {name} {mode}"));
+        }
+        let runtime = checked_bytes(&dir.join("runtime.jsonl"), &case.runtime_sha256)?;
+        let mut exited = false;
+        for line in std::str::from_utf8(&runtime)
+            .map_err(|e| e.to_string())?
+            .lines()
+        {
+            let row: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+            if row["event"] == "exit_summary" {
+                if row["runtime_mode"] != *mode {
+                    return Err(format!("wrong C runtime mode for {name}"));
+                }
+                exited = true;
+            }
+        }
+        if !exited {
+            return Err(format!("missing C runtime summary for {name} {mode}"));
+        }
+        let evidence = CFixtureExecution {
+            trace_id: case.trace_id.clone(),
+            source_sha256: case.source_sha256.clone(),
+            binary_sha256: case.binary_sha256.clone(),
+            preload_sha256: run.lib_sha256.clone(),
+        };
+        let test_id = format!("c_fixture::{name}::{mode}");
+        if verified.insert(test_id, evidence).is_some() {
+            return Err(format!("duplicate C execution {name} {mode}"));
+        }
+    }
+    for case in &run.fixtures {
+        for mode in ["strict", "hardened"] {
+            if !verified.contains_key(&format!("c_fixture::{}::{mode}", case.name)) {
+                return Err(format!("missing {mode} execution of {}", case.name));
+            }
+        }
+    }
+    inputs.insert(stable_artifact_source_path(results), sha256(&bytes));
+    inputs.insert(
+        stable_artifact_source_path(&trace_path),
+        sha256(trace.as_bytes()),
+    );
+    inputs.insert(stable_artifact_source_path(library), run.lib_sha256);
+    Ok(verified)
+}
+
 impl PosixObligationMatrixReport {
     /// Build report from on-disk support matrix + fixture directory + conformance matrix + C fixture spec.
     pub fn from_paths(
@@ -956,6 +1256,7 @@ impl PosixObligationMatrixReport {
         fixture_dir: &Path,
         conformance_matrix_path: &Path,
         c_fixture_spec_path: &Path,
+        c_run: Option<(&Path, &Path)>,
     ) -> Result<Self, String> {
         let support_matrix_json = std::fs::read_to_string(support_matrix_path).map_err(|err| {
             format!(
@@ -977,12 +1278,19 @@ impl PosixObligationMatrixReport {
             )
         })?;
         let fixture_catalog = load_fixture_catalog_from_dir(fixture_dir)?;
-        Self::from_fixture_catalog_inputs(
+        let mut report = Self::from_fixture_catalog_inputs(
             &support_matrix_json,
             &fixture_catalog,
             &conformance_matrix_json,
             &c_fixture_spec_json,
-        )
+            Some((conformance_matrix_path, c_fixture_spec_path)),
+            c_run,
+        )?;
+        report.input_sha256.insert(
+            stable_artifact_source_path(support_matrix_path),
+            sha256(support_matrix_json.as_bytes()),
+        );
+        Ok(report)
     }
 
     /// Build report from parsed fixture sets and raw JSON blobs.
@@ -1004,6 +1312,8 @@ impl PosixObligationMatrixReport {
             &fixture_catalog,
             conformance_matrix_json,
             c_fixture_spec_json,
+            None,
+            None,
         )
     }
 
@@ -1012,7 +1322,30 @@ impl PosixObligationMatrixReport {
         fixture_catalog: &[FixtureCatalogEntry],
         conformance_matrix_json: &str,
         c_fixture_spec_json: &str,
+        paths: Option<(&Path, &Path)>,
+        c_run: Option<(&Path, &Path)>,
     ) -> Result<Self, String> {
+        let (matrix_source, c_source) = paths.map_or_else(
+            || ("in-memory matrix".to_owned(), "in-memory C spec".to_owned()),
+            |(matrix, spec)| {
+                (
+                    stable_artifact_source_path(matrix),
+                    stable_artifact_source_path(spec),
+                )
+            },
+        );
+        let mut input_sha256 = BTreeMap::from([
+            (
+                matrix_source.clone(),
+                sha256(conformance_matrix_json.as_bytes()),
+            ),
+            (c_source.clone(), sha256(c_fixture_spec_json.as_bytes())),
+        ]);
+        let verified = if let Some((results, library)) = c_run {
+            verified_c_cases(results, library, c_fixture_spec_json, &mut input_sha256)?
+        } else {
+            BTreeMap::new()
+        };
         let support_value: serde_json::Value = serde_json::from_str(support_matrix_json)
             .map_err(|err| format!("invalid support matrix JSON: {err}"))?;
         let generated_at_utc = support_value["generated_at_utc"]
@@ -1027,6 +1360,7 @@ impl PosixObligationMatrixReport {
             .ok_or("missing symbols[] in support matrix")?;
 
         let mut tracked_symbols = BTreeMap::new();
+        let mut excluded_symbols = BTreeMap::new();
         for symbol_row in support_symbols {
             let symbol = symbol_row["symbol"]
                 .as_str()
@@ -1035,6 +1369,7 @@ impl PosixObligationMatrixReport {
                 .as_str()
                 .ok_or("support matrix symbol row missing status")?;
             if !status_tracks_posix_obligations(status) {
+                excluded_symbols.insert(symbol.to_owned(), format!("support status {status}"));
                 continue;
             }
 
@@ -1050,13 +1385,27 @@ impl PosixObligationMatrixReport {
         }
 
         let mut obligations: BTreeMap<(String, String), PosixObligationAggregate> = BTreeMap::new();
-        let mut matrix_case_lookup: BTreeMap<(String, String, String), (String, String)> =
-            BTreeMap::new();
+        let mut matrix_case_lookup = BTreeMap::new();
+        let matrix: ConformanceMatrixReport = serde_json::from_str(conformance_matrix_json)
+            .map_err(|err| format!("invalid conformance matrix JSON: {err}"))?;
+        let mut by_trace = BTreeMap::new();
+        let mut identities = BTreeSet::new();
+        for row in &matrix.cases {
+            if row.trace_id.is_empty()
+                || by_trace.insert(&row.trace_id, row).is_some()
+                || !identities.insert((&row.family, &row.symbol, &row.case_name, &row.mode))
+            {
+                return Err(format!("missing or ambiguous execution: {}", row.trace_id));
+            }
+        }
 
         for entry in fixture_catalog {
             for case in &entry.set.cases {
                 let posix_ref = normalize_obligation_ref(&case.spec_section);
                 if !is_posix_ref(&posix_ref) {
+                    if posix_ref.to_ascii_lowercase().contains("posix") {
+                        excluded_symbols.insert(case.function.clone(), posix_ref);
+                    }
                     continue;
                 }
 
@@ -1094,17 +1443,62 @@ impl PosixObligationMatrixReport {
                     ],
                     case.expected_errno,
                 ));
+                let input = crate::conformance_matrix::hex_encode(
+                    &serde_json::to_vec(&case.inputs).map_err(|e| e.to_string())?,
+                );
                 for mode in expand_modes(&case.mode) {
                     aggregate.modes.insert(mode.clone());
                     let test_ref =
                         format!("fixture::{}::{}::{}", entry.set.family, case.name, mode);
+                    let trace = case.trace_id(&matrix.campaign, &entry.set.family, &mode);
+                    let execution = by_trace.get(&trace).filter(|row| {
+                        !matrix.campaign.trim().is_empty()
+                            && row.family == entry.set.family
+                            && row.symbol == symbol
+                            && row.mode == mode
+                            && row.case_name == case.display_name(&mode)
+                            && row.spec_section == case.spec_section
+                            && row.input_hex == input
+                            && row.expected_output == case.expected_output
+                            && row
+                                .errno_check
+                                .is_none_or(|check| check.expected == case.expected_errno)
+                    });
+                    let outcome = match execution {
+                        Some(row) => {
+                            let check = crate::verify::ErrnoCheck::evaluate(
+                                case,
+                                row.errno_check.and_then(|c| c.observation),
+                            );
+                            if execution_failure(case, row, check).is_none() {
+                                "covered"
+                            } else {
+                                "execution_failures"
+                            }
+                        }
+                        None => "mapped_without_execution",
+                    };
+                    if aggregate
+                        .test_outcomes
+                        .insert(test_ref.clone(), outcome.into())
+                        .is_some()
+                    {
+                        return Err(format!("duplicate mapped case: {test_ref}"));
+                    }
                     aggregate.test_refs.insert(test_ref);
+                    aggregate.artifact_refs.insert(matrix_source.clone());
                     matrix_case_lookup.insert(
-                        (symbol.clone(), case.name.clone(), mode.clone()),
+                        (
+                            &entry.set.family,
+                            symbol.clone(),
+                            case.name.clone(),
+                            mode.clone(),
+                        ),
                         key.clone(),
                     );
                     matrix_case_lookup.insert(
                         (
+                            &entry.set.family,
                             symbol.clone(),
                             format!("{} [{}]", case.name, mode),
                             mode.clone(),
@@ -1118,11 +1512,17 @@ impl PosixObligationMatrixReport {
 
         let c_fixture_spec: CFixtureSpec = serde_json::from_str(c_fixture_spec_json)
             .map_err(|err| format!("invalid C fixture spec JSON: {err}"))?;
+        let mut fixture_ids = BTreeSet::new();
         for fixture in &c_fixture_spec.fixtures {
+            if fixture.id.is_empty() || !fixture_ids.insert(&fixture.id) {
+                return Err(format!("empty or duplicate C fixture: {}", fixture.id));
+            }
             for posix_ref_raw in &fixture.spec_traceability.posix {
                 let posix_ref = normalize_obligation_ref(posix_ref_raw);
-                if !is_posix_ref(&posix_ref) {
-                    continue;
+                // This field explicitly selects the standard. A section
+                // number or header reference need not repeat its name.
+                if posix_ref.is_empty() {
+                    return Err(format!("empty POSIX mapping in {}", fixture.id));
                 }
 
                 for symbol in &fixture.covered_symbols {
@@ -1171,20 +1571,33 @@ impl PosixObligationMatrixReport {
                         }
                     }
                     aggregate.artifact_refs.insert(fixture.source.clone());
-                    aggregate
-                        .artifact_refs
-                        .insert(String::from("tests/conformance/c_fixture_spec.json"));
+                    aggregate.artifact_refs.insert(c_source.clone());
                 }
             }
         }
 
-        let matrix: ConformanceMatrixReport = serde_json::from_str(conformance_matrix_json)
-            .map_err(|err| format!("invalid conformance matrix JSON: {err}"))?;
         let mut c_fixture_obligations_by_symbol_mode: BTreeMap<
             (String, String),
             Vec<(String, String)>,
         > = BTreeMap::new();
-        for (obligation_key, aggregate) in &obligations {
+        for (obligation_key, aggregate) in &mut obligations {
+            for test in aggregate
+                .test_refs
+                .iter()
+                .filter(|s| s.starts_with("c_fixture::"))
+            {
+                let state = if verified.contains_key(test) {
+                    if let Some((results, _)) = c_run {
+                        aggregate
+                            .artifact_refs
+                            .insert(stable_artifact_source_path(results));
+                    }
+                    "covered"
+                } else {
+                    "mapped_without_execution"
+                };
+                aggregate.test_outcomes.insert(test.clone(), state.into());
+            }
             if !aggregate
                 .test_refs
                 .iter()
@@ -1202,6 +1615,7 @@ impl PosixObligationMatrixReport {
         }
         for case in &matrix.cases {
             let lookup_key = (
+                &case.family,
                 case.symbol.clone(),
                 case.case_name.clone(),
                 case.mode.to_ascii_lowercase(),
@@ -1224,9 +1638,7 @@ impl PosixObligationMatrixReport {
                                 "conformance_matrix::{}::{}::{}",
                                 case.symbol, case.case_name, case.mode
                             ));
-                            aggregate.artifact_refs.insert(String::from(
-                                "tests/conformance/conformance_matrix.v1.json",
-                            ));
+                            aggregate.artifact_refs.insert(matrix_source.clone());
                         }
                     }
                 }
@@ -1244,9 +1656,7 @@ impl PosixObligationMatrixReport {
                         "conformance_matrix::{}::{}::{}",
                         case.symbol, case.case_name, case.mode
                     ));
-                    aggregate
-                        .artifact_refs
-                        .insert(String::from("tests/conformance/conformance_matrix.v1.json"));
+                    aggregate.artifact_refs.insert(matrix_source.clone());
                 }
             }
         }
@@ -1262,6 +1672,8 @@ impl PosixObligationMatrixReport {
                 support_status: aggregate.support_status,
                 coverage_state: classify_obligation_coverage_state(&aggregate.execution)
                     .to_string(),
+                requirement_state: requirement_state(&aggregate.test_outcomes).to_owned(),
+                test_outcomes: aggregate.test_outcomes,
                 obligation_kinds: aggregate.obligation_kinds.into_iter().collect(),
                 modes: aggregate.modes.into_iter().collect(),
                 test_refs: aggregate.test_refs.into_iter().collect(),
@@ -1288,6 +1700,12 @@ impl PosixObligationMatrixReport {
             } else {
                 if symbol_rows.iter().all(|row| row.execution.total == 0) {
                     gap_reasons.push(String::from("missing_execution_evidence"));
+                }
+                if symbol_rows
+                    .iter()
+                    .any(|row| row.requirement_state == "mapped_without_execution")
+                {
+                    gap_reasons.push("missing_exact_execution".to_owned());
                 }
                 if symbol_rows.iter().all(|row| {
                     !row.obligation_kinds
@@ -1338,21 +1756,21 @@ impl PosixObligationMatrixReport {
         let covered_obligations = u64::try_from(
             obligation_rows
                 .iter()
-                .filter(|row| row.coverage_state == "covered")
+                .filter(|row| row.requirement_state == "covered")
                 .count(),
         )
         .unwrap_or(0);
         let mapped_without_execution = u64::try_from(
             obligation_rows
                 .iter()
-                .filter(|row| row.coverage_state == "mapped_without_execution")
+                .filter(|row| row.requirement_state == "mapped_without_execution")
                 .count(),
         )
         .unwrap_or(0);
         let obligations_with_execution_failures = u64::try_from(
             obligation_rows
                 .iter()
-                .filter(|row| row.coverage_state == "execution_failures")
+                .filter(|row| row.requirement_state == "execution_failures")
                 .count(),
         )
         .unwrap_or(0);
@@ -1429,6 +1847,29 @@ impl PosixObligationMatrixReport {
                 tracked_symbols: tracked_symbols_count,
                 total_obligations,
                 covered_obligations,
+                obligations_with_symbol_support: obligation_rows
+                    .iter()
+                    .filter(|row| row.coverage_state == "covered")
+                    .count() as u64,
+                obligations_requiring_c_fixtures: obligation_rows
+                    .iter()
+                    .filter(|row| {
+                        row.test_outcomes
+                            .keys()
+                            .any(|s| s.starts_with("c_fixture::"))
+                    })
+                    .count() as u64,
+                obligations_with_verified_c_fixtures: obligation_rows
+                    .iter()
+                    .filter(|row| {
+                        let mut cases = row
+                            .test_outcomes
+                            .keys()
+                            .filter(|s| s.starts_with("c_fixture::"))
+                            .peekable();
+                        cases.peek().is_some() && cases.all(|s| verified.contains_key(s))
+                    })
+                    .count() as u64,
                 mapped_without_execution,
                 obligations_with_execution_failures,
                 error_condition_obligations,
@@ -1439,6 +1880,9 @@ impl PosixObligationMatrixReport {
                 symbols_missing_async_concurrency,
             },
             obligations: obligation_rows,
+            input_sha256,
+            c_executions: verified,
+            excluded_symbols,
             gaps,
         })
     }
@@ -1471,12 +1915,19 @@ impl ErrnoEdgeCaseReport {
                 )
             })?;
         let fixture_catalog = load_fixture_catalog_from_dir(fixture_dir)?;
-        Self::from_fixture_catalog_inputs(
+        let mut report = Self::from_fixture_catalog_inputs(
             &support_matrix_json,
             &fixture_catalog,
             &conformance_matrix_json,
             &stable_artifact_source_path(conformance_matrix_path),
-        )
+        )?;
+        report.input_sha256 = input_digests(
+            support_matrix_path,
+            &support_matrix_json,
+            conformance_matrix_path,
+            &conformance_matrix_json,
+        );
+        Ok(report)
     }
 
     /// Build report from parsed fixture sets and raw JSON blobs.
@@ -1606,7 +2057,7 @@ impl ErrnoEdgeCaseReport {
                     });
                     let failure = row
                         .zip(check)
-                        .and_then(|(r, check)| errno_edge_failure(case, r, check));
+                        .and_then(|(r, check)| execution_failure(case, r, check));
                     if stale || row.is_none() || failure.is_some() {
                         *symbol_failure_counts
                             .entry(case.function.clone())
@@ -1753,6 +2204,7 @@ impl ErrnoEdgeCaseReport {
             fixture_counts: matrix.counts_for(fixture_catalog.iter().map(|entry| &entry.set)),
             schema_version: "v1".to_string(),
             bead: "bd-2tq.5".to_string(),
+            input_sha256: BTreeMap::new(),
             generated_at_utc,
             summary: ErrnoEdgeCaseSummary {
                 tracked_symbols: tracked_symbols_count,
@@ -1772,6 +2224,16 @@ impl ErrnoEdgeCaseReport {
     #[must_use]
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+    }
+}
+
+fn requirement_state(outcomes: &BTreeMap<String, String>) -> &'static str {
+    if outcomes.values().any(|v| v == "execution_failures") {
+        "execution_failures"
+    } else if outcomes.is_empty() || outcomes.values().any(|v| v != "covered") {
+        "mapped_without_execution"
+    } else {
+        "covered"
     }
 }
 
@@ -1813,7 +2275,9 @@ fn normalize_obligation_ref(raw: &str) -> String {
 }
 
 fn is_posix_ref(spec_ref: &str) -> bool {
-    spec_ref.to_ascii_lowercase().contains("posix")
+    spec_ref
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|token| token.eq_ignore_ascii_case("posix"))
 }
 
 fn obligation_ref_slug(spec_ref: &str) -> String {
@@ -1862,7 +2326,7 @@ fn errno_edge_status_weight(status: &str) -> u64 {
 
 // Replay the matrix comparison once. Never promote a rejected execution or
 // let a stale pass flag overrule the evidence used for counts and triage.
-fn errno_edge_failure(
+fn execution_failure(
     case: &FixtureCase,
     row: &ConformanceCaseRow,
     check: crate::verify::ErrnoCheck,
@@ -2723,6 +3187,18 @@ mod tests {
             .find(|row| row.symbol == "cos")
             .expect("cos obligation row");
         assert_eq!(cos_row.coverage_state, "covered");
+        assert_eq!(cos_row.requirement_state, "mapped_without_execution");
+        assert_eq!(report.summary.obligations_requiring_c_fixtures, 1);
+        assert_eq!(report.summary.obligations_with_verified_c_fixtures, 0);
+        assert_eq!(report.summary.covered_obligations, 0);
+        assert_eq!(report.summary.obligations_with_symbol_support, 1);
+        assert_eq!(cos_row.test_outcomes.len(), 2);
+        assert!(
+            cos_row
+                .test_outcomes
+                .values()
+                .all(|v| v == "mapped_without_execution")
+        );
         assert_eq!(cos_row.execution.total, 2);
         assert_eq!(cos_row.execution.pass, 2);
         assert!(
@@ -2815,6 +3291,7 @@ mod tests {
             .find(|row| row.symbol == "isalpha" && row.posix_ref.contains("<ctype.h>"))
             .expect("aggregate ctype obligation row");
         assert_eq!(aggregate_row.coverage_state, "covered");
+        assert_eq!(aggregate_row.requirement_state, "mapped_without_execution");
         assert_eq!(aggregate_row.execution.total, 2);
         assert_eq!(aggregate_row.execution.pass, 2);
         assert!(
@@ -2831,6 +3308,83 @@ mod tests {
             .expect("direct isalpha obligation row");
         assert_eq!(direct_row.coverage_state, "covered");
         assert_eq!(direct_row.execution.total, 2);
+    }
+
+    #[test]
+    fn posix_mapping_requires_a_standard_reference_outside_symbol_names() {
+        assert!(super::is_posix_ref("C99 _Exit / POSIX _exit"));
+        assert!(super::is_posix_ref("POSIX.1-2017 <spawn.h>"));
+        assert!(!super::is_posix_ref(
+            "GNU posix_spawn_file_actions_addchdir_np"
+        ));
+        assert!(!super::is_posix_ref("_POSIX_C_SOURCE"));
+        assert!(!super::is_posix_ref("nonposix"));
+        let report = PosixObligationMatrixReport::from_inputs(
+            r#"{"symbols":[]}"#,
+            &[],
+            &serde_json::to_string(&crate::conformance_matrix::build_conformance_matrix(
+                &[],
+                crate::conformance_matrix::MatrixMode::Both,
+                "explicit",
+            ))
+            .unwrap(),
+            r#"{"fixtures":[{
+                "id":"fixture_io","source":"tests/integration/fixture_io.c",
+                "covered_symbols":["read"],
+                "spec_traceability":{"posix":["<unistd.h> read()"]}
+            }]}"#,
+        )
+        .unwrap();
+        assert_eq!(report.summary.total_obligations, 1);
+        assert_eq!(report.summary.mapped_without_execution, 1);
+    }
+
+    #[test]
+    fn posix_obligation_rechecks_case_identity_and_observed_output() {
+        use crate::conformance_matrix::{MatrixMode, build_conformance_matrix};
+        let mut set = FixtureSet::from_json(include_str!(
+            "../../../tests/conformance/fixtures/allocator.json"
+        ))
+        .unwrap();
+        set.cases.retain(|c| c.name == "malloc_basic");
+        let fixtures = [set];
+        let original = build_conformance_matrix(&fixtures, MatrixMode::Strict, "identity");
+        assert_eq!(original.cases.len(), 1);
+        let report = |matrix: &ConformanceMatrixReport| {
+            PosixObligationMatrixReport::from_inputs(
+                r#"{"symbols":[{"symbol":"malloc","status":"Implemented","module":"malloc_abi"}]}"#,
+                &fixtures,
+                &serde_json::to_string(matrix).unwrap(),
+                r#"{"fixtures":[]}"#,
+            )
+        };
+        assert_eq!(report(&original).unwrap().summary.covered_obligations, 1);
+        for field in [
+            "family", "mode", "input", "trace", "spec", "errno", "output",
+        ] {
+            let mut changed = original.clone();
+            let row = &mut changed.cases[0];
+            match field {
+                "family" => row.family = "math".into(),
+                "mode" => row.mode = "hardened".into(),
+                "input" => row.input_hex.push_str("00"),
+                "trace" => row.trace_id.push_str("::unrelated"),
+                "spec" => row.spec_section.push_str(" elsewhere"),
+                "errno" => row.errno_check.as_mut().unwrap().expected = 12,
+                _ => row.actual_output = "NULL".into(),
+            }
+            let result = report(&changed).unwrap();
+            assert_eq!(result.summary.covered_obligations, 0, "{field}");
+            let expected = if field == "output" {
+                "execution_failures"
+            } else {
+                "mapped_without_execution"
+            };
+            assert_eq!(result.obligations[0].requirement_state, expected, "{field}");
+        }
+        let mut duplicate = original.clone();
+        duplicate.cases.push(original.cases[0].clone());
+        assert!(report(&duplicate).is_err());
     }
 
     #[test]

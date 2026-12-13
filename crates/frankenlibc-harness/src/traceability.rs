@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::report::PosixObligationMatrixReport;
+use crate::report::{CFixtureExecution, PosixObligationMatrixReport};
 
 /// A traceability entry mapping a test to spec requirements.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -35,6 +35,10 @@ pub struct TraceabilityEntry {
 pub struct TraceabilityMatrix {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fixture_counts: Option<crate::conformance_matrix::FixtureCounts>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    input_sha256: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    c_executions: std::collections::BTreeMap<String, CFixtureExecution>,
     entries: Vec<TraceabilityEntry>,
 }
 
@@ -56,6 +60,8 @@ impl TraceabilityMatrix {
     pub fn from_posix_obligation_report(report: &PosixObligationMatrixReport) -> Self {
         let mut matrix = Self {
             fixture_counts: report.fixture_counts,
+            input_sha256: report.input_sha256.clone(),
+            c_executions: report.c_executions.clone(),
             entries: Vec::new(),
         };
         for row in &report.obligations {
@@ -64,21 +70,25 @@ impl TraceabilityMatrix {
             }
 
             let category = row.obligation_kinds.join("+");
-            let description = format!(
-                "{} [{}] via {}",
-                row.symbol,
-                row.coverage_state,
-                row.test_refs.join(", ")
-            );
             for test_ref in &row.test_refs {
+                let state = row.test_outcomes.get(test_ref).map_or_else(
+                    || {
+                        if test_ref.starts_with("conformance_matrix::") {
+                            "related_symbol_execution"
+                        } else {
+                            "mapped_without_execution"
+                        }
+                    },
+                    String::as_str,
+                );
                 matrix.add(TraceabilityEntry {
                     test_id: test_ref.clone(),
                     symbol: row.symbol.clone(),
                     spec_section: row.posix_ref.clone(),
                     tsm_section: None,
                     category: category.clone(),
-                    description: description.clone(),
-                    coverage_state: row.coverage_state.clone(),
+                    description: format!("{} [{state}] via {test_ref}", row.symbol),
+                    coverage_state: state.to_owned(),
                     artifact_refs: row.artifact_refs.clone(),
                 });
             }
