@@ -6374,6 +6374,41 @@ mod tests {
         ConformanceCaseRow, ConformanceMatrixSummary, SymbolMatrixRow,
     };
 
+    #[test]
+    fn replay_reader_accepts_only_one_complete_utf8_record()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!(
+            "replay-reader-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let row = serde_json::json!({"observed_outputs": ["a"]});
+        for valid in [
+            row.to_string(),
+            format!("{row}\n"),
+            format!(" \n\t{row}\r\n\t"),
+        ] {
+            std::fs::write(&path, valid)?;
+            assert_eq!(read_replay_row(&path, "--observed")?, row);
+        }
+        for invalid in [
+            Vec::new(),
+            b" \n\t".to_vec(),
+            b"{".to_vec(),
+            format!("{row}\n{row}").into_bytes(),
+            format!("{row}\n{{}}").into_bytes(),
+            format!("{row}\n{{").into_bytes(),
+            [row.to_string().as_bytes(), b"\n\xff"].concat(),
+        ] {
+            std::fs::write(&path, invalid)?;
+            let err = read_replay_row(&path, "--observed").expect_err("invalid record");
+            assert!(err.contains("--observed"), "{err}");
+        }
+        Ok(())
+    }
+
     fn parse_cli_on_expanded_stack<const N: usize>(args: [&'static str; N]) -> Cli {
         // The derived clap graph is large enough to overflow the test harness
         // worker stack on some builders while the process main stack is fine.
