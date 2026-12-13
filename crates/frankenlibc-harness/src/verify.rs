@@ -97,6 +97,15 @@ impl ErrnoCheck {
                 | "fgetpwent_r"
                 | "fgetspent_r"
                 | "posix_spawn"
+                | "posix_spawn_file_actions_init"
+                | "posix_spawn_file_actions_destroy"
+                | "posix_spawn_file_actions_addchdir_np"
+                | "posix_spawn_file_actions_addclose"
+                | "posix_spawn_file_actions_adddup2"
+                | "posix_spawn_file_actions_addfchdir_np"
+                | "posix_spawn_file_actions_addopen"
+                | "posix_spawnattr_init"
+                | "posix_spawnattr_destroy"
                 | "strerror_r"
         );
         let input_key = match case.function.as_str() {

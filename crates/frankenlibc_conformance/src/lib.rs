@@ -32126,6 +32126,7 @@ fn process_spawn_with_file_actions(
     }
 
     let action_rc = add_action(actions_ptr);
+    record_direct_error(action_rc, ErrorProvider::FrankenlibcAbi);
     let destroy_rc =
         unsafe { frankenlibc_abi::process_abi::posix_spawn_file_actions_destroy(actions_ptr) };
     Ok(format!("{prefix}_RC_{action_rc}_DESTROY_RC_{destroy_rc}"))
@@ -32201,6 +32202,7 @@ fn process_spawn_file_actions_init_actual() -> Result<String, String> {
     let actions_ptr = actions.as_mut_ptr().cast::<c_void>();
     let init_rc =
         unsafe { frankenlibc_abi::process_abi::posix_spawn_file_actions_init(actions_ptr) };
+    record_direct_error(init_rc, ErrorProvider::FrankenlibcAbi);
     let destroy_rc = if init_rc == 0 {
         unsafe { frankenlibc_abi::process_abi::posix_spawn_file_actions_destroy(actions_ptr) }
     } else {
@@ -32223,6 +32225,7 @@ fn process_spawn_file_actions_destroy_actual() -> Result<String, String> {
     }
     let destroy_rc =
         unsafe { frankenlibc_abi::process_abi::posix_spawn_file_actions_destroy(actions_ptr) };
+    record_direct_error(destroy_rc, ErrorProvider::FrankenlibcAbi);
     Ok(format!("POSIX_SPAWN_FILE_ACTIONS_DESTROY_RC_{destroy_rc}"))
 }
 
@@ -32250,6 +32253,7 @@ fn process_spawn_attr_init_actual() -> Result<String, String> {
     let mut attr = std::mem::MaybeUninit::<libc::posix_spawnattr_t>::zeroed();
     let attr_ptr = attr.as_mut_ptr().cast::<c_void>();
     let init_rc = unsafe { frankenlibc_abi::process_abi::posix_spawnattr_init(attr_ptr) };
+    record_direct_error(init_rc, ErrorProvider::FrankenlibcAbi);
     let destroy_rc = if init_rc == 0 {
         unsafe { frankenlibc_abi::process_abi::posix_spawnattr_destroy(attr_ptr) }
     } else {
@@ -32268,6 +32272,7 @@ fn process_spawn_attr_destroy_actual() -> Result<String, String> {
         return Ok(format!("POSIX_SPAWNATTR_DESTROY_INIT_RC_{init_rc}"));
     }
     let destroy_rc = unsafe { frankenlibc_abi::process_abi::posix_spawnattr_destroy(attr_ptr) };
+    record_direct_error(destroy_rc, ErrorProvider::FrankenlibcAbi);
     Ok(format!("POSIX_SPAWNATTR_DESTROY_RC_{destroy_rc}"))
 }
 
@@ -32285,6 +32290,9 @@ fn process_spawn_spawnp_null_file_actual() -> Result<String, String> {
             envp.as_ptr(),
         )
     };
+    // The null-file fixture asserts EINVAL in the output, independently of
+    // its unspecified ambient errno. Retain the actual direct return as well.
+    record_direct_error(rc, ErrorProvider::FrankenlibcAbi);
     Ok(process_spawn_spawn_return_result(
         "POSIX_SPAWNP_NULL_FILE",
         rc,
@@ -35920,6 +35928,44 @@ mod tests {
                 case.name, case.mode, result.host_output, result.impl_output
             );
         }
+    }
+
+    #[test]
+    fn spawn_action_and_attribute_returns_are_independent_of_cleanup() {
+        let _guard = process_fixture_lock();
+        for symbol in [
+            "posix_spawn_file_actions_init",
+            "posix_spawn_file_actions_destroy",
+            "posix_spawn_file_actions_addchdir_np",
+            "posix_spawn_file_actions_addclose",
+            "posix_spawn_file_actions_adddup2",
+            "posix_spawn_file_actions_addfchdir_np",
+            "posix_spawn_file_actions_addopen",
+            "posix_spawnattr_init",
+            "posix_spawnattr_destroy",
+            "posix_spawnp",
+        ] {
+            let inputs = serde_json::json!({"symbol": symbol, "expected": "unrelated"});
+            let run = execute_observed_fixture_case(symbol, &inputs, "strict").unwrap();
+            let obs = run.observation.unwrap();
+            let expected = if symbol == "posix_spawnp" {
+                libc::EINVAL
+            } else {
+                0
+            };
+            assert_eq!(obs.channel, ErrorChannel::DirectReturn);
+            assert_eq!(obs.return_value, Some(i64::from(expected)), "{symbol}");
+        }
+        let _scope = CaptureScope::enter();
+        let _ = process_spawn_with_file_actions("CLOSE", |actions| {
+            // SAFETY: the actions object is live. A negative fd must fail.
+            unsafe { frankenlibc_abi::process_abi::posix_spawn_file_actions_addclose(actions, -1) }
+        })
+        .unwrap();
+        let Capture::Recorded(obs) = ERROR_CAPTURE.get() else {
+            panic!("missing failed action");
+        };
+        assert_eq!(obs.return_value, Some(i64::from(libc::EBADF)));
     }
 
     #[test]
