@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# check_aarch64_crosscompile.sh — cross-compile gate for the aarch64 branches
-# of frankenlibc-core/src/syscall/raw.rs and the cfg(target_arch = "aarch64")
-# code paths elsewhere. This is a Rust frontend check, not a linked-library
-# or runtime qualification. Run run_aarch64_smoke.sh with the actual release
-# artifact to qualify AArch64 interposition. (bd-j19j6, bd-rc0923-epic-eeuy4f.41)
+# check_aarch64_crosscompile.sh — cross-compile & link gate for the aarch64
+# branches of frankenlibc-core and frankenlibc-abi (interpose + standalone
+# replacement `.so`, with native ARMv8.0-A AdvSIMD/NEON enabled — no
+# CARGO_FEATURE_NO_NEON blindfold).
+# (bd-j19j6, bd-reality-202609-lx578q.6.18)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,46 +13,32 @@ REPORT="${OUT_DIR}/aarch64_crosscompile.report.json"
 LOG="${OUT_DIR}/aarch64_crosscompile.log"
 RUN_ID="aarch64-crosscompile-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 RUN_MODE="rch"
+LINK_MODE="link"
+TARGET_DIR="${AARCH64_CROSSCOMPILE_TARGET_DIR:-${ROOT}/target/aarch64_crosscompile}"
 
 usage() {
   cat <<'EOF'
-Usage: check_aarch64_crosscompile.sh [--rch|--local]
+Usage: check_aarch64_crosscompile.sh [--rch|--local] [--link|--check-only]
 
-Runs the aarch64 cross-compile cargo check gate and emits report/log artifacts.
-It does not link or run a release artifact; run_aarch64_smoke.sh does that
-artifact's runtime qualification after a separate release build.
-
-Modes:
-  --rch    Run cargo checks through remote rch execution (default).
-  --local  Run cargo checks directly. Use only inside an already-remote worker
-           or for deliberate local debugging.
+Runs the aarch64 cross-compile gate (native NEON enabled) and, by default,
+links interpose `libfrankenlibc_abi.so` + standalone `libfrankenlibc_replace.so`.
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --rch)
-      RUN_MODE="rch"
-      ;;
-    --local)
-      RUN_MODE="local"
-      ;;
-    -h | --help)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "FAIL: unknown argument: $1" >&2
-      usage >&2
-      exit 2
-      ;;
+    --rch) RUN_MODE="rch" ;;
+    --local) RUN_MODE="local" ;;
+    --link) LINK_MODE="link" ;;
+    --check-only) LINK_MODE="check-only" ;;
+    -h | --help) usage; exit 0 ;;
+    *) echo "FAIL: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
   shift
 done
 
-mkdir -p "${OUT_DIR}"
+mkdir -p "${OUT_DIR}" "${TARGET_DIR}"
 : >"${LOG}"
-
 now_iso_ms() { date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"; }
 
 log_event() {
@@ -61,36 +47,52 @@ log_event() {
     "$(now_iso_ms)" "${RUN_ID}" "${stage}" "${outcome}" "${msg}" >>"${LOG}"
 }
 
+run_cargo() {
+  if [[ "${RUN_MODE}" == "rch" ]]; then
+    RCH_REQUIRE_REMOTE=1 \
+      RCH_VISIBILITY="${RCH_VISIBILITY:-summary}" \
+      RCH_QUEUE_WHEN_BUSY="${RCH_QUEUE_WHEN_BUSY:-1}" \
+      RCH_ENV_ALLOWLIST="CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER,CC_aarch64_unknown_linux_gnu,AR_aarch64_unknown_linux_gnu,CARGO_PROFILE_RELEASE_PANIC,CARGO_TARGET_DIR" \
+      rch exec -- env \
+        CARGO_TARGET_DIR="${TARGET_DIR}" \
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+        CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+        AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+        "$@"
+  else
+    env \
+      CARGO_TARGET_DIR="${TARGET_DIR}" \
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+      CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+      AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+      "$@"
+  fi
+}
+
 cargo_check_command_for_log() {
   local package="$1"
-  # The gate type-checks Rust aarch64 paths; disabling blake3's NEON C build
-  # avoids requiring a worker-local aarch64 C cross-compiler for cargo check.
-  if [[ "${RUN_MODE}" == "rch" ]]; then
-    printf 'RCH_REQUIRE_REMOTE=1 RCH_VISIBILITY=%s rch exec -- env CARGO_FEATURE_NO_NEON=1 cargo check -Z build-std=std,panic_abort --target %s -p %s' \
-      "${RCH_VISIBILITY:-summary}" "${TARGET}" "${package}"
-  else
-    printf 'CARGO_FEATURE_NO_NEON=1 cargo check -Z build-std=std,panic_abort --target %s -p %s' "${TARGET}" "${package}"
-  fi
+  printf '%s cargo check --target %s -p %s -Z build-std=std,panic_abort' "${RUN_MODE}" "${TARGET}" "${package}"
 }
 
 run_core_cargo_check() {
-  if [[ "${RUN_MODE}" == "rch" ]]; then
-      RCH_REQUIRE_REMOTE=1 \
-      RCH_VISIBILITY="${RCH_VISIBILITY:-summary}" \
-      rch exec -- env CARGO_FEATURE_NO_NEON=1 cargo check -Z build-std=std,panic_abort --target "${TARGET}" -p frankenlibc-core
-  else
-    CARGO_FEATURE_NO_NEON=1 cargo check -Z build-std=std,panic_abort --target "${TARGET}" -p frankenlibc-core
-  fi
+  run_cargo cargo check --target "${TARGET}" -p frankenlibc-core -Z build-std=std,panic_abort
+}
+
+run_interpose_link() {
+  # Build release interpose cdylib (links via aarch64-linux-gnu-gcc).
+  run_cargo cargo build --release --target "${TARGET}" -p frankenlibc-abi --lib \
+    --config 'target.aarch64-unknown-linux-gnu.linker="aarch64-linux-gnu-gcc"'
 }
 
 run_abi_cargo_check() {
-  if [[ "${RUN_MODE}" == "rch" ]]; then
-      RCH_REQUIRE_REMOTE=1 \
-      RCH_VISIBILITY="${RCH_VISIBILITY:-summary}" \
-      rch exec -- env CARGO_FEATURE_NO_NEON=1 cargo check -Z build-std=std,panic_abort --target "${TARGET}" -p frankenlibc-abi
-  else
-    CARGO_FEATURE_NO_NEON=1 cargo check -Z build-std=std,panic_abort --target "${TARGET}" -p frankenlibc-abi
-  fi
+  run_cargo cargo check --target "${TARGET}" -p frankenlibc-abi -Z build-std=std,panic_abort
+}
+
+run_standalone_link() {
+  run_cargo env CARGO_PROFILE_RELEASE_PANIC=immediate-abort \
+    cargo build -Z build-std=std,panic_abort --release --target "${TARGET}" -p frankenlibc-abi --lib \
+    --features standalone,owned-unwind-stub,owned-tls-cache \
+    --config 'target.aarch64-unknown-linux-gnu.linker="aarch64-linux-gnu-gcc"'
 }
 
 if [[ "${RUN_MODE}" == "rch" ]] && ! command -v rch >/dev/null 2>&1; then
@@ -100,8 +102,6 @@ if [[ "${RUN_MODE}" == "rch" ]] && ! command -v rch >/dev/null 2>&1; then
 fi
 
 if [[ "${RUN_MODE}" == "local" ]]; then
-  # Ensure the aarch64 target is installed. `rustup target add` is idempotent
-  # and cheap when the target is already present.
   if ! rustup target list --installed 2>/dev/null | grep -q "^${TARGET}$"; then
     log_event "install_target" "in_progress" "adding ${TARGET}"
     rustup target add "${TARGET}" >>"${LOG}" 2>&1 || {
@@ -112,10 +112,6 @@ if [[ "${RUN_MODE}" == "local" ]]; then
   fi
 fi
 
-# Cross-compiling frankenlibc-core requires a sysroot (the aarch64 libstd).
-# We do NOT require a full cross-linker here because `cargo check` only
-# runs the front-end; linking is the consumer's job. If the host lacks
-# the aarch64 linker, `cargo build` would fail but `cargo check` succeeds.
 CORE_COMMAND="$(cargo_check_command_for_log frankenlibc-core)"
 log_event "check_core" "in_progress" "${CORE_COMMAND}"
 if run_core_cargo_check >>"${LOG}" 2>&1; then
@@ -136,21 +132,64 @@ else
   ABI_STATUS="fail"
 fi
 
+INTERPOSE_STATUS="skipped"
+STANDALONE_STATUS="skipped"
+INTERPOSE_SO="${TARGET_DIR}/interpose_libfrankenlibc_abi.so"
+STANDALONE_SO="${TARGET_DIR}/libfrankenlibc_replace.so"
+READELF="$(command -v aarch64-linux-gnu-readelf || command -v readelf || true)"
+
+if [[ "${LINK_MODE}" == "link" && "${CORE_STATUS}" == "pass" && "${ABI_STATUS}" == "pass" ]]; then
+  log_event "link_interpose" "in_progress" "building release interpose libfrankenlibc_abi.so"
+  if run_interpose_link >>"${LOG}" 2>&1 && [[ -f "${TARGET_DIR}/${TARGET}/release/libfrankenlibc_abi.so" ]]; then
+    cp "${TARGET_DIR}/${TARGET}/release/libfrankenlibc_abi.so" "${INTERPOSE_SO}"
+    if [[ -n "${READELF}" ]] && "${READELF}" -h "${INTERPOSE_SO}" | grep -q "Machine:.*AArch64"; then
+      log_event "link_interpose" "pass" "linked AArch64 interpose libfrankenlibc_abi.so"
+      INTERPOSE_STATUS="pass"
+    else
+      log_event "link_interpose" "fail" "linked interpose artifact is not AArch64 ELF64"
+      INTERPOSE_STATUS="fail"
+    fi
+  else
+    log_event "link_interpose" "fail" "interpose link failed"
+    INTERPOSE_STATUS="fail"
+  fi
+
+  log_event "link_standalone" "in_progress" "building release standalone libfrankenlibc_replace.so"
+  if run_standalone_link >>"${LOG}" 2>&1 && [[ -f "${TARGET_DIR}/${TARGET}/release/libfrankenlibc_abi.so" ]]; then
+    cp "${TARGET_DIR}/${TARGET}/release/libfrankenlibc_abi.so" "${STANDALONE_SO}"
+    if [[ -n "${READELF}" ]] && "${READELF}" -h "${STANDALONE_SO}" | grep -q "Machine:.*AArch64" \
+      && ! "${READELF}" -dW "${STANDALONE_SO}" | grep -q "(NEEDED)"; then
+      log_event "link_standalone" "pass" "linked zero-DT_NEEDED AArch64 libfrankenlibc_replace.so"
+      STANDALONE_STATUS="pass"
+    else
+      log_event "link_standalone" "fail" "standalone artifact failed AArch64/zero-DT_NEEDED check"
+      STANDALONE_STATUS="fail"
+    fi
+  else
+    log_event "link_standalone" "fail" "standalone link failed"
+    STANDALONE_STATUS="fail"
+  fi
+fi
+
 cat >"${REPORT}" <<JSON
 {
   "schema_version": "v1",
   "bead": "bd-j19j6",
-  "maintenance_bead": "bd-l2s8x",
+  "maintenance_bead": "bd-reality-202609-lx578q.6.18",
   "run_id": "${RUN_ID}",
   "target": "${TARGET}",
   "run_mode": "${RUN_MODE}",
+  "link_mode": "${LINK_MODE}",
+  "neon_disabled_blindfold": false,
   "commands": {
     "frankenlibc_core": "${CORE_COMMAND}",
     "frankenlibc_abi": "${ABI_COMMAND}"
   },
   "checks": {
     "frankenlibc_core": "${CORE_STATUS}",
-    "frankenlibc_abi": "${ABI_STATUS}"
+    "frankenlibc_abi": "${ABI_STATUS}",
+    "link_interpose": "${INTERPOSE_STATUS}",
+    "link_standalone": "${STANDALONE_STATUS}"
   },
   "artifacts": [
     "scripts/check_aarch64_crosscompile.sh",
@@ -160,10 +199,11 @@ cat >"${REPORT}" <<JSON
 }
 JSON
 
-if [[ "${CORE_STATUS}" == "pass" && "${ABI_STATUS}" == "pass" ]]; then
+if [[ "${CORE_STATUS}" == "pass" && "${ABI_STATUS}" == "pass" \
+   && ( "${LINK_MODE}" == "check-only" || ( "${INTERPOSE_STATUS}" == "pass" && "${STANDALONE_STATUS}" == "pass" ) ) ]]; then
   echo "check_aarch64_crosscompile: PASS"
   exit 0
 fi
 
-echo "FAIL: aarch64 cross-check reported one or more failures; see ${LOG}" >&2
+echo "FAIL: aarch64 cross-check/link reported one or more failures; see ${LOG}" >&2
 exit 1

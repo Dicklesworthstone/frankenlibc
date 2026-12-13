@@ -1677,6 +1677,13 @@ unsafe fn raw_memset_bytes(dst: *mut u8, value: u8, n: usize) {
         // self-recurse) — so no `volatile` is needed and wide vector/word stores are
         // used directly. Measured 1.7-2.4x over the volatile path, parity-to-win vs glibc
         // for n < 32 (the common small-fill range; memset is the hottest libc fn).
+        #[cfg(target_arch = "aarch64")]
+        {
+            if n >= 16 {
+                neon_kernels::memset_neon(dst, value, n);
+                return;
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         if (16..128).contains(&n) {
             use core::arch::x86_64::{__m128i, _mm_set1_epi8, _mm_storeu_si128};
@@ -2063,6 +2070,197 @@ unsafe fn raw_lane_memcmp_bytes(
 ///
 /// # Safety
 /// Caller guarantees `n >= 32` and both regions readable for `n` bytes; AVX2 present.
+/// Baseline ARMv8.0-A AdvSIMD/NEON string and memory kernels (`strlen`, `memchr`,
+/// `memcmp`, `memcpy`, `memset`). AdvSIMD is mandatory baseline on `aarch64`, so
+/// these require no runtime feature check. `memcpy_neon` and `memset_neon` use
+/// explicit `stp`/`ldp q` assembly so LLVM's loop-idiom pass can never emit
+/// self-recursive `@llvm.memcpy`/`@llvm.memset` calls inside `libc.so`.
+#[cfg(target_arch = "aarch64")]
+mod neon_kernels {
+    use core::arch::aarch64::{
+        vceqq_u8, vceqzq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmvnq_u8, vreinterpret_u64_u8,
+        vreinterpretq_u16_u8, vshrn_n_u16,
+    };
+    use std::ffi::c_int;
+
+    #[inline(always)]
+    unsafe fn neon_nibble_mask(cmp: core::arch::aarch64::uint8x16_t) -> u64 {
+        // Narrow 16x8-bit 0x00/0xFF lanes to 16x4-bit 0x0/0xF nibbles in a u64.
+        let narrowed = unsafe { vshrn_n_u16::<4>(vreinterpretq_u16_u8(cmp)) };
+        unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(narrowed)) }
+    }
+
+    /// Page-safe 16-byte aligned NEON `strlen`.
+    #[inline]
+    pub(super) unsafe fn strlen_neon(ptr: *const u8) -> usize {
+        let addr = ptr as usize;
+        let misalign = addr & 15;
+        let mut cur = (addr & !15) as *const u8;
+        // SAFETY: aligned 16-byte read cannot cross a 4 KiB page boundary.
+        let first_vec = unsafe { vld1q_u8(cur) };
+        let mut mask = unsafe { neon_nibble_mask(vceqzq_u8(first_vec)) };
+        mask >>= misalign * 4;
+        if mask != 0 {
+            return (mask.trailing_zeros() / 4) as usize;
+        }
+        cur = unsafe { cur.add(16) };
+        loop {
+            let v = unsafe { vld1q_u8(cur) };
+            let m = unsafe { neon_nibble_mask(vceqzq_u8(v)) };
+            if m != 0 {
+                return (cur as usize - addr) + (m.trailing_zeros() / 4) as usize;
+            }
+            cur = unsafe { cur.add(16) };
+        }
+    }
+
+    /// Bounds-exact NEON `memchr` (never reads past `ptr + n`).
+    #[inline]
+    pub(super) unsafe fn memchr_neon(ptr: *const u8, needle: u8, n: usize) -> Option<usize> {
+        let v_needle = unsafe { vdupq_n_u8(needle) };
+        let mut off = 0usize;
+        while off + 16 <= n {
+            let v = unsafe { vld1q_u8(ptr.add(off)) };
+            let m = unsafe { neon_nibble_mask(vceqq_u8(v, v_needle)) };
+            if m != 0 {
+                return Some(off + (m.trailing_zeros() / 4) as usize);
+            }
+            off += 16;
+        }
+        if off < n && n >= 16 {
+            let tail_off = n - 16;
+            let v = unsafe { vld1q_u8(ptr.add(tail_off)) };
+            let m = unsafe { neon_nibble_mask(vceqq_u8(v, v_needle)) };
+            if m != 0 {
+                return Some(tail_off + (m.trailing_zeros() / 4) as usize);
+            }
+            return None;
+        }
+        while off < n {
+            if unsafe { *ptr.add(off) } == needle {
+                return Some(off);
+            }
+            off += 1;
+        }
+        None
+    }
+
+    /// NEON `memcmp` for `n >= 16`.
+    #[inline]
+    pub(super) unsafe fn memcmp_neon(s1: *const u8, s2: *const u8, n: usize) -> c_int {
+        let mut off = 0usize;
+        while off + 16 <= n {
+            let a = unsafe { vld1q_u8(s1.add(off)) };
+            let b = unsafe { vld1q_u8(s2.add(off)) };
+            let diff = unsafe { vmvnq_u8(vceqq_u8(a, b)) };
+            let m = unsafe { neon_nibble_mask(diff) };
+            if m != 0 {
+                let idx = off + (m.trailing_zeros() / 4) as usize;
+                return c_int::from(unsafe { *s1.add(idx) }) - c_int::from(unsafe { *s2.add(idx) });
+            }
+            off += 16;
+        }
+        if off < n {
+            let tail_off = n - 16;
+            let a = unsafe { vld1q_u8(s1.add(tail_off)) };
+            let b = unsafe { vld1q_u8(s2.add(tail_off)) };
+            let diff = unsafe { vmvnq_u8(vceqq_u8(a, b)) };
+            let m = unsafe { neon_nibble_mask(diff) };
+            if m != 0 {
+                let idx = tail_off + (m.trailing_zeros() / 4) as usize;
+                return c_int::from(unsafe { *s1.add(idx) }) - c_int::from(unsafe { *s2.add(idx) });
+            }
+        }
+        0
+    }
+
+    /// Loop-idiom-proof NEON `memcpy` for non-overlapping `n >= 32`.
+    #[inline]
+    pub(super) unsafe fn memcpy_neon(dst: *mut u8, src: *const u8, n: usize) {
+        let mut d = dst;
+        let mut s = src;
+        let mut rem = n;
+        // SAFETY: caller guarantees non-overlapping valid `[src, src+n)` and `[dst, dst+n)`.
+        unsafe {
+            core::arch::asm!(
+                "cmp {rem}, #64",
+                "b.lo 2f",
+                "1:",
+                "ldp q0, q1, [{s}], #32",
+                "ldp q2, q3, [{s}], #32",
+                "stp q0, q1, [{d}], #32",
+                "stp q2, q3, [{d}], #32",
+                "sub {rem}, {rem}, #64",
+                "cmp {rem}, #64",
+                "b.hs 1b",
+                "2:",
+                "cmp {rem}, #32",
+                "b.lo 3f",
+                "ldp q0, q1, [{s}], #32",
+                "stp q0, q1, [{d}], #32",
+                "sub {rem}, {rem}, #32",
+                "3:",
+                "cbz {rem}, 4f",
+                // Overlapping final 32-byte tail (safe because total n >= 32).
+                "add {s}, {s}, {rem}",
+                "add {d}, {d}, {rem}",
+                "ldp q0, q1, [{s}, #-32]",
+                "stp q0, q1, [{d}, #-32]",
+                "4:",
+                d = inout(reg) d,
+                s = inout(reg) s,
+                rem = inout(reg) rem,
+                out("v0") _,
+                out("v1") _,
+                out("v2") _,
+                out("v3") _,
+                options(nostack),
+            );
+        }
+        let _ = (d, s, rem);
+    }
+
+    /// Loop-idiom-proof NEON `memset` for `n >= 16`.
+    #[inline]
+    pub(super) unsafe fn memset_neon(dst: *mut u8, val: u8, n: usize) {
+        let mut d = dst;
+        let mut rem = n;
+        let byte_u32 = u32::from(val);
+        // SAFETY: caller guarantees valid writable `[dst, dst+n)` with `n >= 16`.
+        unsafe {
+            core::arch::asm!(
+                "dup v0.16b, {b:w}",
+                "cmp {rem}, #64",
+                "b.lo 2f",
+                "1:",
+                "stp q0, q0, [{d}], #32",
+                "stp q0, q0, [{d}], #32",
+                "sub {rem}, {rem}, #64",
+                "cmp {rem}, #64",
+                "b.hs 1b",
+                "2:",
+                "cmp {rem}, #16",
+                "b.lo 3f",
+                "str q0, [{d}], #16",
+                "sub {rem}, {rem}, #16",
+                "b 2b",
+                "3:",
+                "cbz {rem}, 4f",
+                // Overlapping final 16-byte tail (safe because total n >= 16).
+                "add {d}, {d}, {rem}",
+                "stur q0, [{d}, #-16]",
+                "4:",
+                b = in(reg) byte_u32,
+                d = inout(reg) d,
+                rem = inout(reg) rem,
+                out("v0") _,
+                options(nostack),
+            );
+        }
+        let _ = (d, rem);
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn memcmp_avx2(s1: *const u8, s2: *const u8, n: usize) -> c_int {
@@ -2227,19 +2425,26 @@ unsafe fn raw_dispatch_memcmp_bytes(s1: *const u8, s2: *const u8, n: usize) -> c
             // Real AVX2 kernel for the bulk (n>=32) when the CPU has it: one
             // `vpcmpeqb` per 32B vs the scalar path's 4 serial `u128 ==` compares.
             // The 16<=n<32 sliver and no-AVX2 fallback keep the proven scalar path.
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(target_arch = "aarch64")]
             {
-                if n >= 32 {
-                    if string_simd_avx2_enabled() {
-                        return memcmp_avx2(s1, s2, n);
-                    }
-                } else {
-                    // 16 <= n < 32: two overlapping SSE2 `pcmpeqb` windows (SSE2 is
-                    // baseline on x86_64) beat the scalar path's serial `u128 ==`.
-                    return memcmp_sse16(s1, s2, n);
-                }
+                neon_kernels::memcmp_neon(s1, s2, n)
             }
-            raw_lane_memcmp_bytes(s1, s2, n, 32)
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if n >= 32 {
+                        if string_simd_avx2_enabled() {
+                            return memcmp_avx2(s1, s2, n);
+                        }
+                    } else {
+                        // 16 <= n < 32: two overlapping SSE2 `pcmpeqb` windows (SSE2 is
+                        // baseline on x86_64) beat the scalar path's serial `u128 ==`.
+                        return memcmp_sse16(s1, s2, n);
+                    }
+                }
+                raw_lane_memcmp_bytes(s1, s2, n, 32)
+            }
         } else if n >= 8 {
             let hx = u64::from_be(core::ptr::read_unaligned(s1.cast::<u64>()));
             let hy = u64::from_be(core::ptr::read_unaligned(s2.cast::<u64>()));
@@ -2707,6 +2912,12 @@ pub(crate) unsafe fn scan_c_string(ptr: *const c_char, bound: Option<usize>) -> 
         #[inline(always)]
         unsafe fn dispatch(ptr: *const c_char, bound: Option<usize>) -> (usize, bool)
             => scan_c_string_body;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if bound.is_none() {
+            return (unsafe { neon_kernels::strlen_neon(ptr.cast::<u8>()) }, true);
+        }
     }
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     {
@@ -4939,9 +5150,20 @@ pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) 
             return unsafe { memcpy_htm_forced(dst, src, n) };
         }
         if n < 128 {
+            #[cfg(target_arch = "aarch64")]
+            if n >= 32 {
+                unsafe { neon_kernels::memcpy_neon(dst.cast::<u8>(), src.cast::<u8>(), n) };
+                return dst;
+            }
             unsafe { raw_copy_under_128(dst.cast::<u8>(), src.cast::<u8>(), n) };
             return dst;
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            unsafe { neon_kernels::memcpy_neon(dst.cast::<u8>(), src.cast::<u8>(), n) };
+            return dst;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         return unsafe { raw_overlap_copy_returning_dst(dst, src, n) };
     }
 
@@ -6057,15 +6279,26 @@ unsafe extern "C" fn memchr_long_strict(s: *const c_void, c: c_int, n: usize) ->
     // One-page range (the common case): no later page to protect.
     // Overflow-safe subtraction avoids `(s & 4095) + usize::MAX` wraparound!
     let page_rem = MEMCHR_PAGE - (s as usize & (MEMCHR_PAGE - 1));
-    let found = if n <= page_rem {
-        // SAFETY: memchr's contract: `n` readable bytes at `s` (`n <= 4096`).
-        unsafe { core_memchr(s.cast::<u8>(), needle, n) }
-    } else {
-        unsafe { memchr_page_bounded(s.cast::<u8>(), needle, n) }
-    };
-    match found {
-        Some(idx) => (s as *mut u8).wrapping_add(idx).cast(),
-        None => std::ptr::null_mut(),
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = page_rem;
+        return match unsafe { neon_kernels::memchr_neon(s.cast::<u8>(), needle, n) } {
+            Some(idx) => (s as *mut u8).wrapping_add(idx).cast(),
+            None => std::ptr::null_mut(),
+        };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let found = if n <= page_rem {
+            // SAFETY: memchr's contract: `n` readable bytes at `s` (`n <= 4096`).
+            unsafe { core_memchr(s.cast::<u8>(), needle, n) }
+        } else {
+            unsafe { memchr_page_bounded(s.cast::<u8>(), needle, n) }
+        };
+        match found {
+            Some(idx) => (s as *mut u8).wrapping_add(idx).cast(),
+            None => std::ptr::null_mut(),
+        }
     }
 }
 

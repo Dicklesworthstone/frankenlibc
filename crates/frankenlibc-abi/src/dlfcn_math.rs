@@ -853,6 +853,303 @@ mod libmvec_avx {
     }
 }
 
+/// Baseline ARMv8.0-A AdvSIMD (`_ZGVnN2v_*`, `_ZGVnN4v_*`) 128-bit vector math
+/// wrappers matching glibc AArch64 `libmvec.so.1`'s Vector PCS (`v0`/`v1`, with
+/// full 128-bit `q8..q23` preserved across calls via `__frankenlibc_vpcs_common`).
+/// AdvSIMD/NEON is mandatory on baseline ARMv8.0-A (`aarch64`), so no runtime
+/// feature gate is required.
+#[cfg(target_arch = "aarch64")]
+#[allow(improper_ctypes_definitions)]
+mod libmvec_advsimd {
+    use core::arch::aarch64::{
+        float32x4_t, float64x2_t, vld1q_f32, vld1q_f64, vst1q_f32, vst1q_f64,
+    };
+
+    use crate::math_abi as math;
+
+    core::arch::global_asm!(
+        ".text",
+        ".p2align 4",
+        ".hidden __frankenlibc_vpcs_common",
+        ".type __frankenlibc_vpcs_common, %function",
+        "__frankenlibc_vpcs_common:",
+        "  .cfi_startproc",
+        "  sub sp, sp, #272",
+        "  .cfi_def_cfa_offset 272",
+        "  stp x29, x30, [sp, #0]",
+        "  .cfi_offset x29, -272",
+        "  .cfi_offset x30, -264",
+        "  mov x29, sp",
+        "  stp q8, q9, [sp, #16]",
+        "  stp q10, q11, [sp, #48]",
+        "  stp q12, q13, [sp, #80]",
+        "  stp q14, q15, [sp, #112]",
+        "  stp q16, q17, [sp, #144]",
+        "  stp q18, q19, [sp, #176]",
+        "  stp q20, q21, [sp, #208]",
+        "  stp q22, q23, [sp, #240]",
+        "  blr x16",
+        "  ldp q8, q9, [sp, #16]",
+        "  ldp q10, q11, [sp, #48]",
+        "  ldp q12, q13, [sp, #80]",
+        "  ldp q14, q15, [sp, #112]",
+        "  ldp q16, q17, [sp, #144]",
+        "  ldp q18, q19, [sp, #176]",
+        "  ldp q20, q21, [sp, #208]",
+        "  ldp q22, q23, [sp, #240]",
+        "  ldp x29, x30, [sp, #0]",
+        "  add sp, sp, #272",
+        "  .cfi_def_cfa sp, 0",
+        "  .cfi_restore x29",
+        "  .cfi_restore x30",
+        "  ret",
+        "  .cfi_endproc",
+        ".size __frankenlibc_vpcs_common, . - __frankenlibc_vpcs_common",
+    );
+
+    macro_rules! vpcs_trampolines {
+        ($($fn_name:ident),* $(,)?) => {
+            $(
+                #[unsafe(naked)]
+                unsafe extern "C" fn $fn_name() {
+                    core::arch::naked_asm!(
+                        "hint #34",
+                        "adrp x16, :got:{target}",
+                        "ldr x16, [x16, #:got_lo12:{target}]",
+                        "b __frankenlibc_vpcs_common",
+                        target = sym inner::$fn_name,
+                    );
+                }
+            )*
+        };
+    }
+
+    mod inner {
+        use super::{float32x4_t, float64x2_t, math, vld1q_f32, vld1q_f64, vst1q_f32, vst1q_f64};
+
+        macro_rules! f64x2_unary {
+            ($($fn_name:ident => $scalar:ident),* $(,)?) => {
+                $(
+                    pub(super) unsafe extern "C" fn $fn_name(x: float64x2_t) -> float64x2_t {
+                        let mut lanes = [0.0f64; 2];
+                        // SAFETY: AdvSIMD is mandatory baseline on aarch64; `lanes` is 16 bytes.
+                        unsafe {
+                            vst1q_f64(lanes.as_mut_ptr(), x);
+                            lanes[0] = math::$scalar(lanes[0]);
+                            lanes[1] = math::$scalar(lanes[1]);
+                            vld1q_f64(lanes.as_ptr())
+                        }
+                    }
+                )*
+            };
+        }
+
+        macro_rules! f32x4_unary {
+            ($($fn_name:ident => $scalar:ident),* $(,)?) => {
+                $(
+                    pub(super) unsafe extern "C" fn $fn_name(x: float32x4_t) -> float32x4_t {
+                        let mut lanes = [0.0f32; 4];
+                        // SAFETY: AdvSIMD is mandatory baseline on aarch64; `lanes` is 16 bytes.
+                        unsafe {
+                            vst1q_f32(lanes.as_mut_ptr(), x);
+                            lanes[0] = math::$scalar(lanes[0]);
+                            lanes[1] = math::$scalar(lanes[1]);
+                            lanes[2] = math::$scalar(lanes[2]);
+                            lanes[3] = math::$scalar(lanes[3]);
+                            vld1q_f32(lanes.as_ptr())
+                        }
+                    }
+                )*
+            };
+        }
+
+        macro_rules! f64x2_binary {
+            ($($fn_name:ident => $scalar:ident),* $(,)?) => {
+                $(
+                    pub(super) unsafe extern "C" fn $fn_name(
+                        x: float64x2_t,
+                        y: float64x2_t,
+                    ) -> float64x2_t {
+                        let mut lx = [0.0f64; 2];
+                        let mut ly = [0.0f64; 2];
+                        // SAFETY: AdvSIMD is mandatory baseline on aarch64; arrays are 16 bytes each.
+                        unsafe {
+                            vst1q_f64(lx.as_mut_ptr(), x);
+                            vst1q_f64(ly.as_mut_ptr(), y);
+                            lx[0] = math::$scalar(lx[0], ly[0]);
+                            lx[1] = math::$scalar(lx[1], ly[1]);
+                            vld1q_f64(lx.as_ptr())
+                        }
+                    }
+                )*
+            };
+        }
+
+        macro_rules! f32x4_binary {
+            ($($fn_name:ident => $scalar:ident),* $(,)?) => {
+                $(
+                    pub(super) unsafe extern "C" fn $fn_name(
+                        x: float32x4_t,
+                        y: float32x4_t,
+                    ) -> float32x4_t {
+                        let mut lx = [0.0f32; 4];
+                        let mut ly = [0.0f32; 4];
+                        // SAFETY: AdvSIMD is mandatory baseline on aarch64; arrays are 16 bytes each.
+                        unsafe {
+                            vst1q_f32(lx.as_mut_ptr(), x);
+                            vst1q_f32(ly.as_mut_ptr(), y);
+                            lx[0] = math::$scalar(lx[0], ly[0]);
+                            lx[1] = math::$scalar(lx[1], ly[1]);
+                            lx[2] = math::$scalar(lx[2], ly[2]);
+                            lx[3] = math::$scalar(lx[3], ly[3]);
+                            vld1q_f32(lx.as_ptr())
+                        }
+                    }
+                )*
+            };
+        }
+
+        f64x2_unary! {
+            v2_acos => acos,
+            v2_acosh => acosh,
+            v2_asin => asin,
+            v2_asinh => asinh,
+            v2_atan => atan,
+            v2_atanh => atanh,
+            v2_cbrt => cbrt,
+            v2_cos => cos,
+            v2_cosh => cosh,
+            v2_erf => erf,
+            v2_erfc => erfc,
+            v2_exp => exp,
+            v2_exp10 => exp10,
+            v2_exp2 => exp2,
+            v2_expm1 => expm1,
+            v2_log => log,
+            v2_log10 => log10,
+            v2_log1p => log1p,
+            v2_log2 => log2,
+            v2_sin => sin,
+            v2_sinh => sinh,
+            v2_tan => tan,
+            v2_tanh => tanh,
+        }
+
+        f64x2_binary! {
+            v2_atan2 => atan2,
+            v2_hypot => hypot,
+            v2_pow => pow,
+        }
+
+        f32x4_unary! {
+            v4_acosf => acosf,
+            v4_acoshf => acoshf,
+            v4_asinf => asinf,
+            v4_asinhf => asinhf,
+            v4_atanf => atanf,
+            v4_atanhf => atanhf,
+            v4_cbrtf => cbrtf,
+            v4_cosf => cosf,
+            v4_coshf => coshf,
+            v4_erff => erff,
+            v4_erfcf => erfcf,
+            v4_expf => expf,
+            v4_exp10f => exp10f,
+            v4_exp2f => exp2f,
+            v4_expm1f => expm1f,
+            v4_logf => logf,
+            v4_log10f => log10f,
+            v4_log1pf => log1pf,
+            v4_log2f => log2f,
+            v4_sinf => sinf,
+            v4_sinhf => sinhf,
+            v4_tanf => tanf,
+            v4_tanhf => tanhf,
+        }
+
+        f32x4_binary! {
+            v4_atan2f => atan2f,
+            v4_hypotf => hypotf,
+            v4_powf => powf,
+        }
+    }
+
+    vpcs_trampolines! {
+        v2_acos, v2_acosh, v2_asin, v2_asinh, v2_atan, v2_atanh, v2_cbrt,
+        v2_cos, v2_cosh, v2_erf, v2_erfc, v2_exp, v2_exp10, v2_exp2, v2_expm1,
+        v2_log, v2_log10, v2_log1p, v2_log2, v2_sin, v2_sinh, v2_tan, v2_tanh,
+        v2_atan2, v2_hypot, v2_pow,
+        v4_acosf, v4_acoshf, v4_asinf, v4_asinhf, v4_atanf, v4_atanhf, v4_cbrtf,
+        v4_cosf, v4_coshf, v4_erff, v4_erfcf, v4_expf, v4_exp10f, v4_exp2f, v4_expm1f,
+        v4_logf, v4_log10f, v4_log1pf, v4_log2f, v4_sinf, v4_sinhf, v4_tanf, v4_tanhf,
+        v4_atan2f, v4_hypotf, v4_powf,
+    }
+
+    pub(super) fn address(name: &str, version: Option<&str>) -> Option<Option<u64>> {
+        let suffix = name.strip_prefix("_ZGVnN")?;
+        let (node, func): (&str, *const ()) = match suffix {
+            "2v_cos" => ("GLIBC_2.38", v2_cos as *const ()),
+            "2v_exp" => ("GLIBC_2.38", v2_exp as *const ()),
+            "2v_log" => ("GLIBC_2.38", v2_log as *const ()),
+            "2v_sin" => ("GLIBC_2.38", v2_sin as *const ()),
+            "4v_cosf" => ("GLIBC_2.38", v4_cosf as *const ()),
+            "4v_expf" => ("GLIBC_2.38", v4_expf as *const ()),
+            "4v_logf" => ("GLIBC_2.38", v4_logf as *const ()),
+            "4v_sinf" => ("GLIBC_2.38", v4_sinf as *const ()),
+            "2v_acos" => ("GLIBC_2.39", v2_acos as *const ()),
+            "2v_asin" => ("GLIBC_2.39", v2_asin as *const ()),
+            "2v_atan" => ("GLIBC_2.39", v2_atan as *const ()),
+            "2v_exp10" => ("GLIBC_2.39", v2_exp10 as *const ()),
+            "2v_exp2" => ("GLIBC_2.39", v2_exp2 as *const ()),
+            "2v_expm1" => ("GLIBC_2.39", v2_expm1 as *const ()),
+            "2v_log10" => ("GLIBC_2.39", v2_log10 as *const ()),
+            "2v_log1p" => ("GLIBC_2.39", v2_log1p as *const ()),
+            "2v_log2" => ("GLIBC_2.39", v2_log2 as *const ()),
+            "2v_tan" => ("GLIBC_2.39", v2_tan as *const ()),
+            "2vv_atan2" => ("GLIBC_2.39", v2_atan2 as *const ()),
+            "4v_acosf" => ("GLIBC_2.39", v4_acosf as *const ()),
+            "4v_asinf" => ("GLIBC_2.39", v4_asinf as *const ()),
+            "4v_atanf" => ("GLIBC_2.39", v4_atanf as *const ()),
+            "4v_exp10f" => ("GLIBC_2.39", v4_exp10f as *const ()),
+            "4v_exp2f" => ("GLIBC_2.39", v4_exp2f as *const ()),
+            "4v_expm1f" => ("GLIBC_2.39", v4_expm1f as *const ()),
+            "4v_log10f" => ("GLIBC_2.39", v4_log10f as *const ()),
+            "4v_log1pf" => ("GLIBC_2.39", v4_log1pf as *const ()),
+            "4v_log2f" => ("GLIBC_2.39", v4_log2f as *const ()),
+            "4v_tanf" => ("GLIBC_2.39", v4_tanf as *const ()),
+            "4vv_atan2f" => ("GLIBC_2.39", v4_atan2f as *const ()),
+            "2v_acosh" => ("GLIBC_2.40", v2_acosh as *const ()),
+            "2v_asinh" => ("GLIBC_2.40", v2_asinh as *const ()),
+            "2v_atanh" => ("GLIBC_2.40", v2_atanh as *const ()),
+            "2v_cbrt" => ("GLIBC_2.40", v2_cbrt as *const ()),
+            "2v_cosh" => ("GLIBC_2.40", v2_cosh as *const ()),
+            "2v_erf" => ("GLIBC_2.40", v2_erf as *const ()),
+            "2v_erfc" => ("GLIBC_2.40", v2_erfc as *const ()),
+            "2v_sinh" => ("GLIBC_2.40", v2_sinh as *const ()),
+            "2v_tanh" => ("GLIBC_2.40", v2_tanh as *const ()),
+            "2vv_hypot" => ("GLIBC_2.40", v2_hypot as *const ()),
+            "2vv_pow" => ("GLIBC_2.40", v2_pow as *const ()),
+            "4v_acoshf" => ("GLIBC_2.40", v4_acoshf as *const ()),
+            "4v_asinhf" => ("GLIBC_2.40", v4_asinhf as *const ()),
+            "4v_atanhf" => ("GLIBC_2.40", v4_atanhf as *const ()),
+            "4v_cbrtf" => ("GLIBC_2.40", v4_cbrtf as *const ()),
+            "4v_coshf" => ("GLIBC_2.40", v4_coshf as *const ()),
+            "4v_erff" => ("GLIBC_2.40", v4_erff as *const ()),
+            "4v_erfcf" => ("GLIBC_2.40", v4_erfcf as *const ()),
+            "4v_sinhf" => ("GLIBC_2.40", v4_sinhf as *const ()),
+            "4v_tanhf" => ("GLIBC_2.40", v4_tanhf as *const ()),
+            "4vv_hypotf" => ("GLIBC_2.40", v4_hypotf as *const ()),
+            "4vv_powf" => ("GLIBC_2.40", v4_powf as *const ()),
+            _ => return None,
+        };
+        Some(
+            version
+                .is_none_or(|v| v == node)
+                .then_some(func as usize as u64),
+        )
+    }
+}
+
 pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     #[cfg(target_arch = "x86_64")]
     if let Some(resolved) = libmvec_sse2::address(name, version) {
@@ -860,6 +1157,10 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     }
     #[cfg(target_arch = "x86_64")]
     if let Some(resolved) = libmvec_avx::address(name, version) {
+        return resolved;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(resolved) = libmvec_advsimd::address(name, version) {
         return resolved;
     }
     #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
