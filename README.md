@@ -1332,8 +1332,8 @@ Each case collects baseline + preload stdout/stderr, a metadata bundle (mode, ex
 
 Each fixture supplies an expected result. A fixture pass establishes that result
 for the tested path. A claim of host parity also requires an independent,
-defined glibc observation. Missing, skipped and undefined host comparisons
-appear as `null` in the parity field.
+defined glibc observation. For missing, skipped or undefined comparisons,
+`conformance-matrix` reports `host_parity: null` and `verify` omits that field.
 
 The harness validates every JSON file before selecting a family or mode.
 An unreadable file, empty set, unknown mode or empty execution selection
