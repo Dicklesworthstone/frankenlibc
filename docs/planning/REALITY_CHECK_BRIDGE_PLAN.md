@@ -13,7 +13,7 @@
 
 ---
 
-## Current assessment — 2026-12-12
+## Current assessment — 2026-12-13
 
 **Keep the deployment boundary at experimental per-process interposition.**
 The implementation follow-up below supersedes the earlier fixture, healing
@@ -74,6 +74,46 @@ matrix lacks typed observations for 425 report rows and conflicts with
 16 fixture contracts. Generate the edge report from the same execution
 as the matrix. The historical comparison remains red. Keep VR.74 and
 VR.75 open for contract review and retained evidence.
+
+**Review at `4354f092b` (VR.51, VR.74, VR.75).** Harness
+`5887e07cbcfe9624…` and release `5776e3613041014b…` supersede the
+measurements above. The XSI null-buffer policy now returns EINVAL before
+checking capacity. A non-null buffer of size zero still returns ERANGE.
+Only the candidate received invalid inputs. Both isolated runners agreed
+on all 3,475 keys, with 3,461 passes, 14 errno disagreements and no
+execution errors. The four unknown `strerror`, two `dlinfo` and eight
+finite-alias cases in the table remain open. No fixture changed.
+
+All 357 nonzero expectations and 111 zero expectations have thread-bound
+measurements in the matrix and edge report. Of these, 454 matched. The
+remaining 3,007 zero-valued rows across 1,096 symbols have no enforced
+error assertion. This includes the null-file `posix_spawnp` cases that
+check EINVAL as output. The 2,492 missing host references remain.
+The historical matrix yields 490 failures across 3,350 edge rows.
+It lacks 199 direct returns and 269 errno observations, conflicts with
+16 current fixtures and reports six host parity failures. The live
+matrix yields 14 failures across those same 3,350 rows. Keep VR.74
+and VR.75 open. The 48 direct, isolated and report controls passed.
+
+The expanded x86-64 finite probe checks eight double and x87 aliases
+for result class, errno, FE_INVALID and FE_DIVBYZERO. The prior release
+missed 24 of 96 comparisons in each mode. The new one matched all 96
+in each mode. Nehalem and qemu64 each matched 28 native fixture runs.
+The smoke report `0474fb0e7fc8b627…` matched all 352 required output
+comparisons. It recorded 348 passes, four skips and 14 hardened timing
+failures, including signal reentry during allocation at 31.31× host
+time. The 2× limit still applies.
+
+**Healing replay (VR.51).** The old gate accepted an earlier report
+when the harness was replaced with a successful no-op. Each probe now
+echoes a fresh run ID. The gate checks the default, GLIBC_2.2.5 and
+nonexistent GLIBC_0.0 lookups for `cfree` on x86-64 before running the
+repairs. The gate and README command each passed the same 28 cases
+including all four `cfree` rows. All 12 negative controls failed as
+expected. The [retained case log](../../tests/conformance/closure_receipts/bd-reality-202609-lx578q.51/healing_oracle_gate.log.jsonl)
+records elapsed subprocess time including startup. The
+[negative controls](../../tests/conformance/closure_receipts/bd-reality-202609-lx578q.51/negative.jsonl)
+separate resolver failures from missing or inconsistent evidence.
 
 **What the source checks establish.** At `450996d92` the support check
 validated all 4,744 classifications, with 1,205 linked to a fixture and 303
