@@ -48,7 +48,10 @@ pub(super) fn tls_address(module_id: usize, offset: usize) -> *mut c_void {
     tls::module_address(module_id, offset)
 }
 
-#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(super) unsafe fn initialize_surplus_static_tls_for_new_thread(tp: usize) {
     unsafe { tls::initialize_surplus_static_tls_for_new_thread(tp) };
 }

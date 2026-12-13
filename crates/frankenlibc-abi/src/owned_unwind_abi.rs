@@ -46,6 +46,9 @@ const MAX_REGISTERED_EH_FRAME_RECORDS: usize = 256 * 1024;
 const MAX_LOADED_OBJECT_PHDRS: usize = 256;
 const PT_LOAD: u32 = 1;
 const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
+#[cfg(target_arch = "aarch64")]
+const MAX_UNWIND_GR: usize = 96;
+#[cfg(not(target_arch = "aarch64"))]
 const MAX_UNWIND_GR: usize = 32;
 const DW_EH_PE_OMIT: u8 = 0xff;
 const DW_EH_PE_ABSPTR: u8 = 0x00;
@@ -94,6 +97,27 @@ const X86_64_DWARF_R13: usize = 13;
 const X86_64_DWARF_R14: usize = 14;
 const X86_64_DWARF_R15: usize = 15;
 const X86_64_DWARF_RIP: usize = 16;
+const AARCH64_DWARF_X29: usize = 29;
+const AARCH64_DWARF_X30: usize = 30;
+const AARCH64_DWARF_SP: usize = 31;
+const AARCH64_DWARF_D8: usize = 72;
+const AARCH64_DWARF_D15: usize = 79;
+const DW_CFA_AARCH64_NEGATE_RA_STATE: u8 = 0x2d;
+#[cfg(target_arch = "aarch64")]
+const ARCH_DWARF_FP: usize = AARCH64_DWARF_X29;
+#[cfg(not(target_arch = "aarch64"))]
+const ARCH_DWARF_FP: usize = X86_64_DWARF_RBP;
+#[cfg(target_arch = "aarch64")]
+const ARCH_DWARF_SP: usize = AARCH64_DWARF_SP;
+#[cfg(not(target_arch = "aarch64"))]
+const ARCH_DWARF_SP: usize = X86_64_DWARF_RSP;
+#[cfg(target_arch = "aarch64")]
+const ARCH_DWARF_RA: usize = AARCH64_DWARF_X30;
+#[cfg(not(target_arch = "aarch64"))]
+const ARCH_DWARF_RA: usize = X86_64_DWARF_RIP;
+#[cfg(target_arch = "aarch64")]
+const MAX_TRACKED_DWARF_REGISTERS: usize = 96;
+#[cfg(not(target_arch = "aarch64"))]
 const MAX_TRACKED_DWARF_REGISTERS: usize = 32;
 const UNSET_DWARF_REGISTER: usize = usize::MAX;
 const MAX_DWARF_EXPRESSION_BYTES: usize = 256;
@@ -226,6 +250,7 @@ struct CfiEvaluationState {
     cfa_register: usize,
     cfa_offset: isize,
     gnu_args_size: usize,
+    ra_signed: bool,
     cfa_expression: Option<CfiExpression>,
     register_rules: [CfiRegisterRule; MAX_TRACKED_DWARF_REGISTERS],
 }
@@ -357,6 +382,7 @@ pub type UnwindStopFn = unsafe extern "C-unwind" fn(
 
 /// Exact layout written by the entry stubs before Rust can use callee-saved
 /// registers. `stack_pointer` is the caller's SP before its call to the stub.
+#[cfg(not(target_arch = "aarch64"))]
 #[repr(C)]
 struct CapturedUnwindCursor {
     rbx: usize,
@@ -369,6 +395,34 @@ struct CapturedUnwindCursor {
     ip: usize,
 }
 
+/// Exact AArch64 layout written by the entry stubs (176 bytes, 16-byte aligned).
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+struct CapturedUnwindCursor {
+    x19: usize,
+    x20: usize,
+    x21: usize,
+    x22: usize,
+    x23: usize,
+    x24: usize,
+    x25: usize,
+    x26: usize,
+    x27: usize,
+    x28: usize,
+    x29: usize,
+    x30: usize,
+    stack_pointer: usize,
+    ip: usize,
+    d8: usize,
+    d9: usize,
+    d10: usize,
+    d11: usize,
+    d12: usize,
+    d13: usize,
+    d14: usize,
+    d15: usize,
+}
+
 #[derive(Clone, Copy)]
 struct UnwindCursor {
     ip: usize,
@@ -379,14 +433,41 @@ struct UnwindCursor {
 impl UnwindCursor {
     fn captured(capture: &CapturedUnwindCursor) -> Self {
         let mut registers = empty_general_registers();
-        registers[3] = capture.rbx;
-        registers[X86_64_DWARF_RBP] = capture.rbp;
-        registers[12] = capture.r12;
-        registers[13] = capture.r13;
-        registers[14] = capture.r14;
-        registers[15] = capture.r15;
-        registers[X86_64_DWARF_RSP] = capture.stack_pointer;
-        registers[X86_64_DWARF_RIP] = capture.ip;
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            registers[3] = capture.rbx;
+            registers[X86_64_DWARF_RBP] = capture.rbp;
+            registers[12] = capture.r12;
+            registers[13] = capture.r13;
+            registers[14] = capture.r14;
+            registers[15] = capture.r15;
+            registers[X86_64_DWARF_RSP] = capture.stack_pointer;
+            registers[X86_64_DWARF_RIP] = capture.ip;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            registers[19] = capture.x19;
+            registers[20] = capture.x20;
+            registers[21] = capture.x21;
+            registers[22] = capture.x22;
+            registers[23] = capture.x23;
+            registers[24] = capture.x24;
+            registers[25] = capture.x25;
+            registers[26] = capture.x26;
+            registers[27] = capture.x27;
+            registers[28] = capture.x28;
+            registers[AARCH64_DWARF_X29] = capture.x29;
+            registers[AARCH64_DWARF_X30] = capture.x30;
+            registers[AARCH64_DWARF_SP] = capture.stack_pointer;
+            registers[AARCH64_DWARF_D8] = capture.d8;
+            registers[AARCH64_DWARF_D8 + 1] = capture.d9;
+            registers[AARCH64_DWARF_D8 + 2] = capture.d10;
+            registers[AARCH64_DWARF_D8 + 3] = capture.d11;
+            registers[AARCH64_DWARF_D8 + 4] = capture.d12;
+            registers[AARCH64_DWARF_D8 + 5] = capture.d13;
+            registers[AARCH64_DWARF_D8 + 6] = capture.d14;
+            registers[AARCH64_DWARF_D15] = capture.d15;
+        }
         Self {
             ip: capture.ip,
             ip_before_instruction: false,
@@ -395,7 +476,7 @@ impl UnwindCursor {
     }
 
     fn stack_pointer(self) -> usize {
-        self.registers[X86_64_DWARF_RSP]
+        self.registers[ARCH_DWARF_SP]
     }
 
     fn lookup_ip(self) -> usize {
@@ -406,7 +487,7 @@ impl UnwindCursor {
         X86PhysicalCursor {
             ip: self.ip,
             rsp: self.stack_pointer(),
-            rbp: self.registers[X86_64_DWARF_RBP],
+            rbp: self.registers[ARCH_DWARF_FP],
             rbx: self.registers[X86_64_DWARF_RBX],
             r12: self.registers[X86_64_DWARF_R12],
             r13: self.registers[X86_64_DWARF_R13],
@@ -420,7 +501,7 @@ impl UnwindCursor {
             ip: self.ip,
             ip_before_instruction: self.ip_before_instruction,
             frame_index,
-            frame_pointer: self.registers[X86_64_DWARF_RBP],
+            frame_pointer: self.registers[ARCH_DWARF_FP],
             stack_pointer: self.stack_pointer(),
             cfa: self.stack_pointer(),
             language_specific_data: fde.and_then(|fde| fde.language_specific_data).unwrap_or(0),
@@ -520,7 +601,7 @@ static FRAME_REGISTRY: Mutex<FrameRegistry> = Mutex::new(FrameRegistry {
 // mixing its forced-unwind entry with an owned Resume skips cleanup or aborts.
 // Private capture helpers remain available for native backtrace support.
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
 pub unsafe extern "C" fn _Unwind_Backtrace(
     trace: UnwindTraceFn,
@@ -618,34 +699,135 @@ fn backtrace_caller_without_metadata(
     cursor: UnwindCursor,
     bounds: &mut UnwindStackBounds,
 ) -> Result<Option<UnwindCursor>, OwnedUnwindDecodeError> {
-    let Some((next, signal_frame)) =
-        step_x86_64_cursor_with_mode(cursor.physical(), cursor.ip_before_instruction)?
-    else {
-        return Ok(None);
-    };
-    if next.rsp == 0
-        || !next.rsp.is_multiple_of(core::mem::align_of::<usize>())
-        || (!signal_frame && (next.rsp <= cursor.stack_pointer() || next.rsp > bounds.end))
+    #[cfg(target_arch = "aarch64")]
     {
-        return Err(OwnedUnwindDecodeError::InvalidStackAddress);
+        let sp = cursor.stack_pointer();
+        // Linux AArch64 `__kernel_rt_sigreturn` trampoline (`mov x8, #139; svc #0`).
+        if cursor.ip >= 4096 && sp >= 4096 && sp.is_multiple_of(8) {
+            const RT_SIGRETURN_AARCH64: [u32; 2] = [0xd280_1168, 0xd400_0001];
+            let mut insns = [0u32; 2];
+            if unsafe {
+                crate::io_abi::iov_snapshot::copy_user_bytes_raw(
+                    cursor.ip as *const u8,
+                    insns.as_mut_ptr().cast::<u8>(),
+                    core::mem::size_of_val(&insns),
+                )
+            }
+            .is_ok()
+                && insns == RT_SIGRETURN_AARCH64
+            {
+                // struct rt_sigframe { siginfo_t info (128B); ucontext_t uc; }
+                let uc_addr = sp
+                    .checked_add(core::mem::size_of::<libc::siginfo_t>())
+                    .ok_or(OwnedUnwindDecodeError::Overflow)?;
+                let mc_addr = uc_addr
+                    .checked_add(core::mem::offset_of!(libc::ucontext_t, uc_mcontext))
+                    .ok_or(OwnedUnwindDecodeError::Overflow)?;
+                let mut regs = [0u64; 31];
+                let mut saved_sp = 0u64;
+                let mut saved_pc = 0u64;
+                let ok_regs = unsafe {
+                    crate::io_abi::iov_snapshot::copy_user_bytes_raw(
+                        (mc_addr + 8) as *const u8,
+                        regs.as_mut_ptr().cast::<u8>(),
+                        core::mem::size_of_val(&regs),
+                    )
+                }
+                .is_ok();
+                let ok_sp = unsafe {
+                    crate::io_abi::iov_snapshot::copy_user_bytes_raw(
+                        (mc_addr + 256) as *const u8,
+                        (&raw mut saved_sp).cast::<u8>(),
+                        8,
+                    )
+                }
+                .is_ok();
+                let ok_pc = unsafe {
+                    crate::io_abi::iov_snapshot::copy_user_bytes_raw(
+                        (mc_addr + 264) as *const u8,
+                        (&raw mut saved_pc).cast::<u8>(),
+                        8,
+                    )
+                }
+                .is_ok();
+                if ok_regs && ok_sp && ok_pc && saved_pc != 0 {
+                    let mut caller = cursor;
+                    for (idx, val) in regs.iter().enumerate() {
+                        caller.registers[idx] = *val as usize;
+                    }
+                    caller.registers[AARCH64_DWARF_SP] = saved_sp as usize;
+                    caller.ip = saved_pc as usize;
+                    caller.ip_before_instruction = true;
+                    *bounds =
+                        UnwindStackBounds::new(caller).ok_or(OwnedUnwindDecodeError::Overflow)?;
+                    return Ok(Some(caller));
+                }
+            }
+        }
+        // Fault-safe AArch64 x29 frame-pointer fallback when an unannotated frame is hit.
+        let fp = cursor.registers[AARCH64_DWARF_X29];
+        if !valid_frame_pointer(fp, sp, bounds.end) {
+            return Ok(None);
+        }
+        let mut pair = [0usize; 2];
+        if unsafe {
+            crate::io_abi::iov_snapshot::copy_user_bytes_raw(
+                fp as *const u8,
+                pair.as_mut_ptr().cast::<u8>(),
+                core::mem::size_of::<[usize; 2]>(),
+            )
+        }
+        .is_err()
+        {
+            return Ok(None);
+        }
+        let next_fp = pair[0];
+        let next_ip = pair[1];
+        let Some(next_sp) = fp.checked_add(2 * core::mem::size_of::<usize>()) else {
+            return Ok(None);
+        };
+        if next_ip == 0 || next_sp <= sp || next_sp > bounds.end {
+            return Ok(None);
+        }
+        let mut caller = cursor;
+        caller.registers[AARCH64_DWARF_X29] = next_fp;
+        caller.registers[AARCH64_DWARF_X30] = next_ip;
+        caller.registers[AARCH64_DWARF_SP] = next_sp;
+        caller.ip = next_ip;
+        caller.ip_before_instruction = false;
+        return Ok(Some(caller));
     }
-    let mut caller = UnwindCursor::captured(&CapturedUnwindCursor {
-        rbx: next.rbx,
-        rbp: next.rbp,
-        r12: next.r12,
-        r13: next.r13,
-        r14: next.r14,
-        r15: next.r15,
-        stack_pointer: next.rsp,
-        ip: next.ip,
-    });
-    caller.ip_before_instruction = signal_frame;
-    if signal_frame {
-        // Only the recognized restorer may cross from an alternate signal
-        // stack back to the interrupted stack. Ordinary frames stay bounded.
-        *bounds = UnwindStackBounds::new(caller).ok_or(OwnedUnwindDecodeError::Overflow)?;
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let Some((next, signal_frame)) =
+            step_x86_64_cursor_with_mode(cursor.physical(), cursor.ip_before_instruction)?
+        else {
+            return Ok(None);
+        };
+        if next.rsp == 0
+            || !next.rsp.is_multiple_of(core::mem::align_of::<usize>())
+            || (!signal_frame && (next.rsp <= cursor.stack_pointer() || next.rsp > bounds.end))
+        {
+            return Err(OwnedUnwindDecodeError::InvalidStackAddress);
+        }
+        let mut caller = UnwindCursor::captured(&CapturedUnwindCursor {
+            rbx: next.rbx,
+            rbp: next.rbp,
+            r12: next.r12,
+            r13: next.r13,
+            r14: next.r14,
+            r15: next.r15,
+            stack_pointer: next.rsp,
+            ip: next.ip,
+        });
+        caller.ip_before_instruction = signal_frame;
+        if signal_frame {
+            // Only the recognized restorer may cross from an alternate signal
+            // stack back to the interrupted stack. Ordinary frames stay bounded.
+            *bounds = UnwindStackBounds::new(caller).ok_or(OwnedUnwindDecodeError::Overflow)?;
+        }
+        Ok(Some(caller))
     }
-    Ok(Some(caller))
 }
 
 #[repr(C)]
@@ -684,7 +866,7 @@ unsafe extern "C" fn backtrace_capture_trace(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 extern "C" fn __frankenlibc_capture_backtrace_from_cursor(
     buffer: *mut *mut c_void,
     max_frames: usize,
@@ -749,7 +931,38 @@ pub(crate) unsafe extern "C" fn capture_owned_backtrace(
     );
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn capture_owned_backtrace(
+    _buffer: *mut *mut c_void,
+    _max_frames: usize,
+) -> c_int {
+    std::arch::naked_asm!(
+        "hint #34",
+        "sub sp, sp, #192",
+        "stp x29, x30, [sp, #0]",
+        "stp x19, x20, [sp, #16]",
+        "stp x21, x22, [sp, #32]",
+        "stp x23, x24, [sp, #48]",
+        "stp x25, x26, [sp, #64]",
+        "stp x27, x28, [sp, #80]",
+        "stp x29, x30, [sp, #96]",
+        "add x9, sp, #192",
+        "stp x9, x30, [sp, #112]",
+        "stp d8, d9, [sp, #128]",
+        "stp d10, d11, [sp, #144]",
+        "stp d12, d13, [sp, #160]",
+        "stp d14, d15, [sp, #176]",
+        "add x2, sp, #16",
+        "bl {helper}",
+        "ldp x29, x30, [sp, #0]",
+        "add sp, sp, #192",
+        "ret",
+        helper = sym __frankenlibc_capture_backtrace_from_cursor,
+    );
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) unsafe extern "C" fn capture_owned_backtrace(
     buffer: *mut *mut c_void,
     max_frames: usize,
@@ -1049,7 +1262,95 @@ pub unsafe extern "C" fn _Unwind_Backtrace(
     core::arch::naked_asm!("jmp __frankenlibc_owned_backtrace_capture");
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".macro owned_unwind_entry_aarch64 name, target, cursor_reg",
+    ".global \\name",
+    ".hidden \\name",
+    ".type \\name, %function",
+    "\\name:",
+    "  .cfi_startproc",
+    "  hint #34",
+    "  sub sp, sp, #192",
+    "  .cfi_def_cfa_offset 192",
+    "  stp x29, x30, [sp, #0]",
+    "  .cfi_offset x29, -192",
+    "  .cfi_offset x30, -184",
+    "  stp x19, x20, [sp, #16]",
+    "  stp x21, x22, [sp, #32]",
+    "  stp x23, x24, [sp, #48]",
+    "  stp x25, x26, [sp, #64]",
+    "  stp x27, x28, [sp, #80]",
+    "  stp x29, x30, [sp, #96]",
+    "  add x9, sp, #192",
+    "  stp x9, x30, [sp, #112]",
+    "  stp d8, d9, [sp, #128]",
+    "  stp d10, d11, [sp, #144]",
+    "  stp d12, d13, [sp, #160]",
+    "  stp d14, d15, [sp, #176]",
+    "  add \\cursor_reg, sp, #16",
+    "  bl \\target",
+    "  ldp x29, x30, [sp, #0]",
+    "  add sp, sp, #192",
+    "  .cfi_def_cfa_offset 0",
+    "  ret",
+    "  .cfi_endproc",
+    ".size \\name, . - \\name",
+    ".endm",
+    "owned_unwind_entry_aarch64 __frankenlibc_owned_raise_capture, __frankenlibc_owned_raise_from_cursor, x1",
+    "owned_unwind_entry_aarch64 __frankenlibc_owned_resume_capture, __frankenlibc_owned_resume_from_cursor, x1",
+    "owned_unwind_entry_aarch64 __frankenlibc_owned_rethrow_capture, __frankenlibc_owned_rethrow_from_cursor, x1",
+    "owned_unwind_entry_aarch64 __frankenlibc_owned_forced_capture, __frankenlibc_owned_forced_from_cursor, x3",
+    "owned_unwind_entry_aarch64 __frankenlibc_owned_backtrace_capture, __frankenlibc_owned_backtrace_from_cursor, x2",
+);
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+#[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+pub unsafe extern "C-unwind" fn _Unwind_RaiseException(
+    _exception: *mut UnwindException,
+) -> UnwindReasonCode {
+    core::arch::naked_asm!("hint #34", "b __frankenlibc_owned_raise_capture");
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+#[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+pub unsafe extern "C-unwind" fn _Unwind_Resume(_exception: *mut UnwindException) -> ! {
+    core::arch::naked_asm!("hint #34", "b __frankenlibc_owned_resume_capture");
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+#[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+pub unsafe extern "C-unwind" fn _Unwind_Resume_or_Rethrow(
+    _exception: *mut UnwindException,
+) -> UnwindReasonCode {
+    core::arch::naked_asm!("hint #34", "b __frankenlibc_owned_rethrow_capture");
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+#[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+pub unsafe extern "C-unwind" fn _Unwind_ForcedUnwind(
+    _exception: *mut UnwindException,
+    _stop: Option<UnwindStopFn>,
+    _argument: *mut c_void,
+) -> UnwindReasonCode {
+    core::arch::naked_asm!("hint #34", "b __frankenlibc_owned_forced_capture");
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+#[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+pub unsafe extern "C" fn _Unwind_Backtrace(
+    _trace: UnwindTraceFn,
+    _argument: *mut c_void,
+) -> UnwindReasonCode {
+    core::arch::naked_asm!("hint #34", "b __frankenlibc_owned_backtrace_capture");
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn _Unwind_RaiseException(
     _exception: *mut UnwindException,
@@ -1100,7 +1401,17 @@ pub(crate) unsafe extern "C-unwind" fn owned_forced_unwind_entry(
     core::arch::naked_asm!("jmp __frankenlibc_owned_forced_capture");
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+pub(crate) unsafe extern "C-unwind" fn owned_forced_unwind_entry(
+    _exception: *mut UnwindException,
+    _stop: Option<UnwindStopFn>,
+    _stop_parameter: *mut c_void,
+) -> UnwindReasonCode {
+    core::arch::naked_asm!("hint #34", "b __frankenlibc_owned_forced_capture");
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) unsafe extern "C-unwind" fn owned_forced_unwind_entry(
     _exception: *mut UnwindException,
     _stop: Option<UnwindStopFn>,
@@ -1132,7 +1443,7 @@ extern "C-unwind" fn __frankenlibc_owned_forced_unwind_from_cursor(
     owned_forced_unwind_from_cursor(exception, stop_fn, stop_parameter, cursor)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn _Unwind_Resume(_exception: *mut UnwindException) -> ! {
     std::process::abort()
@@ -1158,7 +1469,7 @@ fn owned_resume(exception: *mut UnwindException, cursor: UnwindCursor) -> ! {
     std::process::abort()
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn _Unwind_Resume_or_Rethrow(
     _exception: *mut UnwindException,
@@ -1179,7 +1490,7 @@ unsafe extern "C" fn __frankenlibc_owned_rethrow_from_cursor(
     owned_raise_exception(exception, cursor)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn _Unwind_ForcedUnwind(
     _exception: *mut UnwindException,
@@ -2192,7 +2503,7 @@ fn unwind_caller_with_metadata(
     bounds: UnwindStackBounds,
     eh_frame: &[u8],
 ) -> Result<UnwindCursor, OwnedUnwindDecodeError> {
-    if fde.return_address_register != X86_64_DWARF_RIP {
+    if fde.return_address_register != ARCH_DWARF_RA {
         return Err(OwnedUnwindDecodeError::MalformedRecord);
     }
     let cfa = if let Some(expression) = state.cfa_expression {
@@ -2205,19 +2516,31 @@ fn unwind_caller_with_metadata(
             .ok_or(OwnedUnwindDecodeError::MalformedRecord)?;
         checked_add_signed_usize(base, state.cfa_offset).ok_or(OwnedUnwindDecodeError::Overflow)?
     };
+    #[cfg(not(target_arch = "aarch64"))]
+    let invalid_cfa_progress = cfa == cursor.stack_pointer();
+    #[cfg(target_arch = "aarch64")]
+    let invalid_cfa_progress = false;
     if cfa == 0
-        || cfa == cursor.stack_pointer()
+        || invalid_cfa_progress
         || (!fde.signal_frame && (cfa < cursor.stack_pointer() || cfa > bounds.end))
         || !cfa.is_multiple_of(core::mem::align_of::<usize>())
     {
         return Err(OwnedUnwindDecodeError::MalformedRecord);
     }
     let mut caller = cursor;
-    // Ordinary calls preserve the SysV nonvolatile registers. Signals save the
-    // entire interrupted machine context, including volatile GPRs and SP.
+    // Ordinary calls preserve architecture nonvolatile registers. Signals save
+    // the entire interrupted machine context, including volatile GPRs and SP.
     // Every rule reads the original cursor, not earlier loop assignments.
-    for register in 0..=X86_64_DWARF_RIP {
-        if !fde.signal_frame && !matches!(register, 3 | 6 | 12..=16) {
+    #[cfg(not(target_arch = "aarch64"))]
+    let max_reg = X86_64_DWARF_RIP;
+    #[cfg(target_arch = "aarch64")]
+    let max_reg = AARCH64_DWARF_D15;
+    for register in 0..=max_reg {
+        #[cfg(not(target_arch = "aarch64"))]
+        let tracked = fde.signal_frame || matches!(register, 3 | 6 | 12..=16);
+        #[cfg(target_arch = "aarch64")]
+        let tracked = fde.signal_frame || matches!(register, 19..=30 | 72..=79);
+        if !tracked {
             continue;
         }
         caller.registers[register] = match state.register_rule(register) {
@@ -2256,16 +2579,27 @@ fn unwind_caller_with_metadata(
     }
     if fde.signal_frame
         && !matches!(
-            state.register_rule(X86_64_DWARF_RSP),
+            state.register_rule(ARCH_DWARF_SP),
             CfiRegisterRule::SameValue | CfiRegisterRule::Undefined
         )
-        && caller.registers[X86_64_DWARF_RSP] != cfa
+        && caller.registers[ARCH_DWARF_SP] != cfa
     {
         return Err(OwnedUnwindDecodeError::MalformedRecord);
     }
-    caller.registers[X86_64_DWARF_RSP] = cfa;
-    caller.ip = caller.registers[X86_64_DWARF_RIP];
+    caller.registers[ARCH_DWARF_SP] = cfa;
+    let mut caller_ip = caller.registers[ARCH_DWARF_RA];
+    #[cfg(target_arch = "aarch64")]
+    if state.ra_signed && caller_ip != 0 {
+        // SAFETY: `strip_aarch64_pac_lr` executes `hint #7` (`xpaclri`) on `x30`,
+        // stripping PAC bits on ARMv8.3-PAuth and acting as a NOP on ARMv8.0-A.
+        caller_ip = unsafe { strip_aarch64_pac_lr(caller_ip) };
+        caller.registers[AARCH64_DWARF_X30] = caller_ip;
+    }
+    caller.ip = caller_ip;
     caller.ip_before_instruction = fde.signal_frame;
+    if !fde.signal_frame && cfa == cursor.stack_pointer() && caller.ip == cursor.ip {
+        return Err(OwnedUnwindDecodeError::MalformedRecord);
+    }
     Ok(caller)
 }
 
@@ -2383,7 +2717,7 @@ fn owned_phase2_cleanup(
                     let install = OwnedLandingPadInstall {
                         ip: context.ip,
                         stack_pointer,
-                        frame_pointer: context.general_registers[X86_64_DWARF_RBP],
+                        frame_pointer: context.general_registers[ARCH_DWARF_FP],
                         general_register_0: context.general_registers[0],
                         general_register_1: context.general_registers[1],
                     };
@@ -3550,6 +3884,55 @@ unsafe fn install_landing_pad_registers(regs: X86LandingPadRegisters) -> ! {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn strip_aarch64_pac_lr(_addr: usize) -> usize {
+    // SAFETY: `hint #7` (`xpaclri`) strips pointer authentication bits from `x30`
+    // on ARMv8.3-PAuth and executes as a guaranteed NOP on baseline ARMv8.0-A.
+    std::arch::naked_asm!(
+        "hint #34",
+        "mov x9, x30",
+        "mov x30, x0",
+        "hint #7",
+        "mov x0, x30",
+        "mov x30, x9",
+        "ret",
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn install_aarch64_landing_pad(
+    _registers: *const usize,
+    _sp: usize,
+    _ip: usize,
+    _r0: usize,
+    _r1: usize,
+) -> ! {
+    // SAFETY: caller validated target IP, SP, and recovered AArch64 callee-saved
+    // GPRs (`x19..=x30`) and FP regs (`d8..=d15`, DWARF 72..=79 -> byte offset 576).
+    // Uses `br x16` (IP0) for ARMv8.5-BTI landing-pad compatibility.
+    std::arch::naked_asm!(
+        "hint #34",
+        "ldp x19, x20, [x0, #152]",
+        "ldp x21, x22, [x0, #168]",
+        "ldp x23, x24, [x0, #184]",
+        "ldp x25, x26, [x0, #200]",
+        "ldp x27, x28, [x0, #216]",
+        "ldp x29, x30, [x0, #232]",
+        "add x9, x0, #576",
+        "ldp d8, d9, [x9, #0]",
+        "ldp d10, d11, [x9, #16]",
+        "ldp d12, d13, [x9, #32]",
+        "ldp d14, d15, [x9, #48]",
+        "mov sp, x1",
+        "mov x16, x2",
+        "mov x0, x3",
+        "mov x1, x4",
+        "br x16",
+    );
+}
+
 unsafe fn install_landing_pad_context(
     install: OwnedLandingPadInstall,
     registers: &[UnwindWord; MAX_UNWIND_GR],
@@ -3581,7 +3964,22 @@ unsafe fn install_landing_pad_context(
         }
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: validated AArch64 handler frame; restores x19..x30, d8..d15, SP,
+        // sets Itanium EH registers x0/x1, and branches to landing pad IP.
+        unsafe {
+            install_aarch64_landing_pad(
+                registers.as_ptr(),
+                install.stack_pointer,
+                install.ip,
+                install.general_register_0,
+                install.general_register_1,
+            )
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (install, registers);
         std::process::abort()
@@ -4055,9 +4453,9 @@ fn cfi_row_from_state(state: &CfiEvaluationState, fde: OwnedFdeRecord, ip: usize
         cfa_register: state.cfa_register,
         cfa_offset: state.cfa_offset,
         return_address_register: fde.return_address_register,
-        saved_rip_offset: cfi_rule_offset(state.register_rule(X86_64_DWARF_RIP)),
-        saved_rbp_offset: cfi_rule_offset(state.register_rule(X86_64_DWARF_RBP)),
-        saved_rsp_offset: cfi_rule_offset(state.register_rule(X86_64_DWARF_RSP)),
+        saved_rip_offset: cfi_rule_offset(state.register_rule(ARCH_DWARF_RA)),
+        saved_rbp_offset: cfi_rule_offset(state.register_rule(ARCH_DWARF_FP)),
+        saved_rsp_offset: cfi_rule_offset(state.register_rule(ARCH_DWARF_SP)),
     }
 }
 
@@ -4275,6 +4673,9 @@ fn apply_cfi_program(
                 cursor = after_offset;
                 let offset = scale_signed_cfi_offset(offset, fde.data_alignment_factor)?;
                 set_register_rule(state, register, CfiRegisterRule::ValOffset(offset));
+            }
+            DW_CFA_AARCH64_NEGATE_RA_STATE => {
+                state.ra_signed = !state.ra_signed;
             }
             0x2e => {
                 let (args_size, next) = decode_uleb128(input, cursor)?;
@@ -4696,15 +5097,21 @@ impl CfiEvaluationState {
     }
 
     fn new(pc: usize) -> Self {
-        // SysV nonvolatile registers not mentioned by a CIE/FDE retain their
-        // value. The return address must have an explicit recovery rule.
+        // Nonvolatile registers not mentioned by a CIE/FDE retain their value.
+        // On x86_64, RIP is not a GPR and requires an explicit recovery rule.
+        // On AArch64, x30 (LR) defaults to SameValue so leaf/pre-spill frames
+        // recover their caller directly from x30.
         let mut register_rules = [CfiRegisterRule::SameValue; MAX_TRACKED_DWARF_REGISTERS];
-        register_rules[X86_64_DWARF_RIP] = CfiRegisterRule::Undefined;
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            register_rules[X86_64_DWARF_RIP] = CfiRegisterRule::Undefined;
+        }
         Self {
             pc,
             cfa_register: UNSET_DWARF_REGISTER,
             cfa_offset: 0,
             gnu_args_size: 0,
+            ra_signed: false,
             cfa_expression: None,
             register_rules,
         }

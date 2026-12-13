@@ -26,6 +26,10 @@ const R_X86_64_TLSDESC: u32 = 36;
 const R_AARCH64_TLS_DTPMOD: u32 = 1028;
 #[cfg(target_arch = "aarch64")]
 const R_AARCH64_TLS_DTPREL: u32 = 1029;
+#[cfg(all(feature = "standalone", target_arch = "aarch64"))]
+const R_AARCH64_TLS_TPREL: u32 = 1030;
+#[cfg(target_arch = "aarch64")]
+const R_AARCH64_TLSDESC: u32 = 1031;
 
 #[cfg(target_arch = "aarch64")]
 fn is_dtpmod(relocation: &Elf64Rela) -> bool {
@@ -52,7 +56,12 @@ fn is_descriptor(relocation: &Elf64Rela) -> bool {
     relocation.reloc_type().to_u32() == R_X86_64_TLSDESC
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn is_descriptor(relocation: &Elf64Rela) -> bool {
+    relocation.reloc_type().to_u32() == R_AARCH64_TLSDESC
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn is_descriptor(_relocation: &Elf64Rela) -> bool {
     false
 }
@@ -65,7 +74,15 @@ fn is_tpoff(relocation: &Elf64Rela) -> bool {
     relocation.reloc_type().to_u32() == R_X86_64_TPOFF64
 }
 
-#[cfg(not(all(feature = "standalone", target_arch = "x86_64")))]
+#[cfg(all(feature = "standalone", target_arch = "aarch64"))]
+fn is_tpoff(relocation: &Elf64Rela) -> bool {
+    relocation.reloc_type().to_u32() == R_AARCH64_TLS_TPREL
+}
+
+#[cfg(not(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn is_tpoff(_relocation: &Elf64Rela) -> bool {
     false
 }
@@ -101,9 +118,14 @@ fn is_unsupported_tls_reloc_type(raw_type: u32) -> bool {
     matches!(raw_type, 18..=23 | 34 | 35)
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(feature = "standalone", target_arch = "aarch64"))]
+fn is_unsupported_tls_reloc_type(_raw_type: u32) -> bool {
+    false
+}
+
+#[cfg(all(not(feature = "standalone"), target_arch = "aarch64"))]
 fn is_unsupported_tls_reloc_type(raw_type: u32) -> bool {
-    matches!(raw_type, 1030 | 1031)
+    raw_type == 1030
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -414,7 +436,7 @@ pub(super) fn relocate(dso: &NativeDso, memory: &mut [u8], resolver: &Resolver<'
             .range(&dso.object, relocation.r_offset, width)?
             .start;
         if is_descriptor(relocation) {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 let (module, offset) = match definition {
                     Definition::Tls {
@@ -450,19 +472,25 @@ pub(super) fn relocate(dso: &NativeDso, memory: &mut [u8], resolver: &Resolver<'
                 );
                 target[8..].copy_from_slice(&argument.to_le_bytes());
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
                 return None;
             }
         } else if is_tpoff(relocation) {
-            #[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+            #[cfg(all(
+                feature = "standalone",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             {
                 let value = resolve_tpoff64_value(dso, resolver, definition, relocation.r_addend)?;
                 memory
                     .get_mut(start..start.checked_add(8)?)?
                     .copy_from_slice(&value.to_le_bytes());
             }
-            #[cfg(not(all(feature = "standalone", target_arch = "x86_64")))]
+            #[cfg(not(all(
+                feature = "standalone",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
             {
                 return None;
             }
@@ -538,12 +566,17 @@ core::arch::global_asm!(
     resolver = sym descriptor_address,
     options(att_syntax),
 );
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    include_str!("dlfcn_tlsdesc_aarch64.S"),
+    resolver = sym descriptor_address,
+);
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 unsafe extern "C" {
     fn frankenlibc_native_tlsdesc();
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 unsafe extern "C" fn descriptor_address(index: *const TlsIndex) -> *mut c_void {
     // SAFETY: the descriptor points to a stable, DSO-owned argument. The code
     // using the descriptor must, like any DSO code, retain the containing DSO.
@@ -768,7 +801,10 @@ pub(super) fn module_address(module_id: usize, offset: usize) -> *mut c_void {
                 .and_then(|dso| dso.tls.clone())
         })
     });
-    #[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "standalone",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     if let Some(addr) = surplus_static_tls_address(module_id, offset) {
         return addr;
     }
@@ -790,7 +826,10 @@ pub(super) fn resolver_address(version: Option<&str>) -> Option<u64> {
     Some(get_addr as *const () as usize as u64)
 }
 
-#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 struct SurplusStaticTlsSlot {
     module_id: usize,
     tp_offset: isize,
@@ -798,18 +837,27 @@ struct SurplusStaticTlsSlot {
     template: Vec<u8>,
 }
 
-#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 struct SurplusStaticTlsState {
     startup_tcb_offset: Option<usize>,
     used: usize,
     slots: Vec<SurplusStaticTlsSlot>,
 }
 
-#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 static SURPLUS_STATIC_TLS: std::sync::OnceLock<std::sync::Mutex<SurplusStaticTlsState>> =
     std::sync::OnceLock::new();
 
-#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn surplus_state() -> &'static std::sync::Mutex<SurplusStaticTlsState> {
     SURPLUS_STATIC_TLS.get_or_init(|| {
         std::sync::Mutex::new(SurplusStaticTlsState {
@@ -822,11 +870,22 @@ fn surplus_state() -> &'static std::sync::Mutex<SurplusStaticTlsState> {
 
 #[cfg(all(feature = "standalone", target_arch = "x86_64"))]
 #[inline]
-fn current_x86_64_tp() -> usize {
+fn current_thread_pointer() -> usize {
     let tp: usize;
     // SAFETY: reading `%fs:0` yields the calling thread's x86_64 TCB self-pointer.
     unsafe {
         core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, readonly, preserves_flags));
+    }
+    tp
+}
+
+#[cfg(all(feature = "standalone", target_arch = "aarch64"))]
+#[inline]
+fn current_thread_pointer() -> usize {
+    let tp: usize;
+    // SAFETY: reading `tpidr_el0` yields the calling thread's Variant I TCB pointer.
+    unsafe {
+        core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nostack, readonly, preserves_flags));
     }
     tp
 }
@@ -870,14 +929,53 @@ fn compute_startup_tcb_offset(tp: usize) -> Option<usize> {
     Some((max_neg + mask) & !mask)
 }
 
-#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+#[cfg(all(feature = "standalone", target_arch = "aarch64"))]
+fn compute_startup_tcb_offset(tp: usize) -> Option<usize> {
+    let head = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
+    if head.is_null() || tp == 0 {
+        return None;
+    }
+    let mut cur = head;
+    // Variant I TCB header occupies `[tp .. tp + 16)`.
+    let mut max_pos = 16usize;
+    for _ in 0..514 {
+        if cur.is_null() {
+            break;
+        }
+        // SAFETY: `ld-frankenlibc` publishes immutable process-lifetime `StartupMapObject` nodes.
+        let obj = unsafe { &*cur };
+        if obj.tls_modid != 0 {
+            let pair = [obj.tls_modid, 0usize];
+            let block = unsafe { crate::glibc_internal_abi::resolve_startup_tls(&pair) } as usize;
+            let mut memsz = 0usize;
+            if !obj.phdr.is_null() && obj.phnum > 0 {
+                let phdrs = unsafe { std::slice::from_raw_parts(obj.phdr, obj.phnum) };
+                for ph in phdrs {
+                    if ph.p_type == libc::PT_TLS {
+                        memsz = ph.p_memsz as usize;
+                    }
+                }
+            }
+            if block >= tp {
+                max_pos = max_pos.max((block - tp).saturating_add(memsz));
+            }
+        }
+        cur = obj.next;
+    }
+    Some((max_pos + 15) & !15)
+}
+
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn surplus_static_tls_address(module_id: usize, offset: usize) -> Option<*mut c_void> {
     let guard = surplus_state().lock().ok()?;
     let slot = guard.slots.iter().find(|s| s.module_id == module_id)?;
     if offset > slot.memsz {
         return None;
     }
-    let tp = current_x86_64_tp();
+    let tp = current_thread_pointer();
     if tp == 0 {
         return None;
     }
@@ -888,14 +986,17 @@ fn surplus_static_tls_address(module_id: usize, offset: usize) -> Option<*mut c_
     )
 }
 
-#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn resolve_tpoff64_value(
     dso: &NativeDso,
     resolver: &Resolver<'_>,
     definition: Definition,
     addend: i64,
 ) -> Option<u64> {
-    let tp = current_x86_64_tp();
+    let tp = current_thread_pointer();
     if tp == 0 || unsafe { crate::glibc_internal_abi::owned_startup_map_head() }.is_null() {
         return None;
     }
@@ -953,14 +1054,29 @@ fn resolve_tpoff64_value(
             {
                 existing.tp_offset
             } else {
-                let raw_end = state.used.checked_add(memsz)?.checked_add(first_byte)?;
-                let aligned_end = (raw_end.checked_add(align - 1)?) & !(align - 1);
-                let next_used = aligned_end.checked_sub(first_byte)?;
-                if next_used > frankenlibc_core::pthread::thread::STATIC_TLS_SURPLUS {
-                    return None;
-                }
-                let total_neg = base_offset.checked_add(next_used)?;
-                let tp_off = -(isize::try_from(total_neg).ok()?);
+                #[cfg(target_arch = "x86_64")]
+                let (next_used, tp_off) = {
+                    let raw_end = state.used.checked_add(memsz)?.checked_add(first_byte)?;
+                    let aligned_end = (raw_end.checked_add(align - 1)?) & !(align - 1);
+                    let next_used = aligned_end.checked_sub(first_byte)?;
+                    if next_used > frankenlibc_core::pthread::thread::STATIC_TLS_SURPLUS {
+                        return None;
+                    }
+                    let total_neg = base_offset.checked_add(next_used)?;
+                    (next_used, -(isize::try_from(total_neg).ok()?))
+                };
+                #[cfg(target_arch = "aarch64")]
+                let (next_used, tp_off) = {
+                    let cur = base_offset.checked_add(state.used)?;
+                    let pad = first_byte.wrapping_sub(cur) & (align - 1);
+                    let slot_off = cur.checked_add(pad)?;
+                    let slot_end = slot_off.checked_add(memsz)?;
+                    let next_used = slot_end.checked_sub(base_offset)?;
+                    if next_used > frankenlibc_core::pthread::thread::STATIC_TLS_SURPLUS {
+                        return None;
+                    }
+                    (next_used, isize::try_from(slot_off).ok()?)
+                };
                 let mut template = Vec::new();
                 if filesz > 0 {
                     let start = provider_dso
@@ -979,8 +1095,8 @@ fn resolve_tpoff64_value(
                 }
                 // Populate the current thread's surplus static TLS slot immediately.
                 let dst = (tp as isize).wrapping_add(tp_off) as *mut u8;
-                // SAFETY: `[tp - base_offset - STATIC_TLS_SURPLUS .. tp - base_offset)`
-                // was mapped RW by `ld-frankenlibc` / `allocate_standalone_thread_tls`.
+                // SAFETY: surplus static TLS region was mapped RW by `ld-frankenlibc` /
+                // `allocate_standalone_thread_tls`.
                 unsafe {
                     if !template.is_empty() {
                         std::ptr::copy_nonoverlapping(template.as_ptr(), dst, template.len());
@@ -1011,7 +1127,10 @@ fn resolve_tpoff64_value(
 
 /// Populate all dynamically loaded `DF_STATIC_TLS` surplus slots into a newly
 /// allocated standalone worker thread's TCB before `clone(CLONE_SETTLS)`.
-#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(super) unsafe fn initialize_surplus_static_tls_for_new_thread(tp: usize) {
     let Ok(state) = surplus_state().lock() else {
         return;

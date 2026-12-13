@@ -980,7 +980,10 @@ fn close_main_program_handle() -> c_int {
 #[path = "dlfcn_native.rs"]
 mod native;
 
-#[cfg(all(feature = "standalone", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "standalone",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(crate) unsafe fn initialize_surplus_static_tls_for_new_thread(tp: usize) {
     unsafe { native::initialize_surplus_static_tls_for_new_thread(tp) };
 }
@@ -4597,7 +4600,7 @@ const STANDALONE_OWNED_RUNTIME_SONAMES: &[&str] = &[
     "libc.so",
     "libc.so.6",
     "libm.so.6",
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     "libmvec.so.1",
     "libpthread.so.0",
     "libdl.so.2",
@@ -4695,11 +4698,11 @@ fn standalone_is_host_runtime_soname(name: &[u8]) -> bool {
         None => trimmed,
     };
     let is_libmvec = {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             base == b"libmvec.so.1" || (base.ends_with(b".so") && base.starts_with(b"libmvec-"))
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             false
         }

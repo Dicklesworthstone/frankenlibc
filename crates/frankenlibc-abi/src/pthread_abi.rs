@@ -3324,7 +3324,7 @@ mod native_settls {
                 pointer_guard,
             )
         };
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Ok(ref tls) = allocated {
             unsafe { crate::dlfcn_abi::initialize_surplus_static_tls_for_new_thread(tls.tp) };
         }
@@ -14473,8 +14473,8 @@ unsafe fn native_jump_buffer_stack_pointer(head: usize) -> usize {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: this matches the native __sigsetjmp context in setjmp_abi.
-        let saved = unsafe { (head as *const usize).add(12).read() };
+        // SAFETY: matches glibc AArch64 `__jmpbuf[13]` (byte 104) written by `__sigsetjmp`.
+        let saved = unsafe { (head as *const usize).add(13).read() };
         saved ^ crate::unistd_abi::__frankenlibc_pointer_guard.load(Ordering::Relaxed)
     }
 }

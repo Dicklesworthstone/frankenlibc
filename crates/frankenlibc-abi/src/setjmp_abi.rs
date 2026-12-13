@@ -403,59 +403,47 @@ pub unsafe extern "C" fn siglongjmp(_env: *mut c_void, _val: c_int) -> ! {
     std::arch::naked_asm!("jmp longjmp",);
 }
 
-// aarch64 jmp_buf layout:
-//   [0]:   x19/x20     (16 bytes)
-//   [16]:  x21/x22     (16 bytes)
-//   [32]:  x23/x24     (16 bytes)
-//   [48]:  x25/x26     (16 bytes)
-//   [64]:  x27/x28     (16 bytes)
-//   [80]:  x29/x30     (16 bytes, both mangled)
-//   [96]:  sp          (8 bytes, mangled)
-//   [104]: d8/d9       (16 bytes)
-//   [120]: d10/d11     (16 bytes)
-//   [136]: d12/d13     (16 bytes)
-//   [152]: d14/d15     (16 bytes)
-//   [168]: savemask    (4 bytes)
-//   [176]: saved_mask  (kernel sigset_t, 8 bytes)
+// glibc-ABI-compatible aarch64 jmp_buf / sigjmp_buf layout (312 bytes total):
+//   [0]:   x19/x20          (16 bytes)
+//   [16]:  x21/x22          (16 bytes)
+//   [32]:  x23/x24          (16 bytes)
+//   [48]:  x25/x26          (16 bytes)
+//   [64]:  x27/x28          (16 bytes)
+//   [80]:  x29              (8 bytes, plaintext — matches glibc AArch64 ABI)
+//   [88]:  x30              (8 bytes, mangled: x30 ^ pointer_guard)
+//   [96]:  reserved         (8 bytes, matches glibc __jmpbuf[12])
+//   [104]: sp               (8 bytes, mangled: sp ^ pointer_guard)
+//   [112]: d8/d9            (16 bytes)
+//   [128]: d10/d11          (16 bytes)
+//   [144]: d12/d13          (16 bytes)
+//   [160]: d14/d15          (16 bytes)
+//   [176]: __mask_was_saved (4 bytes, offsetof(struct __jmp_buf_tag, __mask_was_saved) == 176)
+//   [184]: __saved_mask     (kernel sigset_t, 8 bytes, offsetof(..., __saved_mask) == 184)
 //
-// The no-mask path writes through byte 171, which fits the glibc aarch64
-// jmp_buf footprint. sigsetjmp callers provide sigjmp_buf storage, so the
-// optional signal-mask slot is also in-bounds.
-//
-// The frame pointer (x29), the return address (x30) and the stack pointer
-// (sp) are stored mangled with the same strength as glibc's aarch64
-// PTR_MANGLE: `value ^ pointer_guard` (eor, no rotate — glibc rotates only on
-// x86_64; glibc leaves x29 in plaintext, this path mangles it too). Without
-// the guard an attacker who overwrites a jmp_buf controls x30 (the `br`
-// target) and sp directly.
-//
-// The guard is FrankenLibC's own per-process word, `__frankenlibc_pointer_guard`
-// (unistd_abi.rs), seeded from AT_RANDOM by the library's `.init_array`
-// constructor. aarch64 has no fixed TCB slot for it the way x86_64 has
-// `%fs:0x30`, and glibc's `__pointer_chk_guard` is a `GLIBC_PRIVATE` symbol
-// that an interposing library cannot rely on resolving, so FrankenLibC owns the
-// word itself. It is read through the GOT; the extra indirection is a few
-// instructions on a cold non-local-jump path, and the linked cdylib binds the
-// GOT slot to this object's own definition (an R_AARCH64_RELATIVE relocation).
+// Matches glibc's AArch64 `__jmp_buf` (`long[22]` = 176 bytes), keeping `x29`
+// plaintext and mangling `x30` and `sp` with `eor` against the per-process
+// pointer guard (`__frankenlibc_pointer_guard`, seeded from AT_RANDOM or
+// aligned with host `__pointer_chk_guard` when available in interpose mode).
+// Every assembly entrypoint opens with `hint #34` (`bti c`) for ARMv8.5-BTI.
 #[cfg(all(not(debug_assertions), target_arch = "aarch64"))]
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "C" fn setjmp(_env: *mut c_void) -> c_int {
-    std::arch::naked_asm!("mov w1, wzr", "b __sigsetjmp",);
+    std::arch::naked_asm!("hint #34", "mov w1, wzr", "b __sigsetjmp",);
 }
 
 #[cfg(all(not(debug_assertions), target_arch = "aarch64"))]
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "C" fn _setjmp(_env: *mut c_void) -> c_int {
-    std::arch::naked_asm!("mov w1, wzr", "b __sigsetjmp",);
+    std::arch::naked_asm!("hint #34", "mov w1, wzr", "b __sigsetjmp",);
 }
 
 #[cfg(all(not(debug_assertions), target_arch = "aarch64"))]
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "C" fn sigsetjmp(_env: *mut c_void, _savemask: c_int) -> c_int {
-    std::arch::naked_asm!("b __sigsetjmp",);
+    std::arch::naked_asm!("hint #34", "b __sigsetjmp",);
 }
 
 #[cfg(all(not(debug_assertions), target_arch = "aarch64"))]
@@ -463,6 +451,7 @@ pub unsafe extern "C" fn sigsetjmp(_env: *mut c_void, _savemask: c_int) -> c_int
 #[unsafe(naked)]
 pub unsafe extern "C" fn __sigsetjmp(_env: *mut c_void, _savemask: c_int) -> c_int {
     std::arch::naked_asm!(
+        "hint #34",
         "stp x19, x20, [x0, #0]",
         "stp x21, x22, [x0, #16]",
         "stp x23, x24, [x0, #32]",
@@ -473,22 +462,21 @@ pub unsafe extern "C" fn __sigsetjmp(_env: *mut c_void, _savemask: c_int) -> c_i
         "adrp x9, :got:__frankenlibc_pointer_guard",
         "ldr  x9, [x9, #:got_lo12:__frankenlibc_pointer_guard]",
         "ldr  x9, [x9]",
-        // Store the frame pointer (x29) and return address (x30) mangled.
-        "eor x10, x29, x9",
+        // Store plaintext frame pointer (x29) and mangled return address (x30).
         "eor x11, x30, x9",
-        "stp x10, x11, [x0, #80]",
-        // Store the caller's stack pointer mangled.
+        "stp x29, x11, [x0, #80]",
+        // Store reserved slot zero and mangled stack pointer at glibc offset 104.
         "mov x12, sp",
         "eor x12, x12, x9",
-        "str x12, [x0, #96]",
-        "stp d8, d9, [x0, #104]",
-        "stp d10, d11, [x0, #120]",
-        "stp d12, d13, [x0, #136]",
-        "stp d14, d15, [x0, #152]",
-        "str w1, [x0, #168]",
+        "stp xzr, x12, [x0, #96]",
+        "stp d8, d9, [x0, #112]",
+        "stp d10, d11, [x0, #128]",
+        "stp d12, d13, [x0, #144]",
+        "stp d14, d15, [x0, #160]",
+        "str w1, [x0, #176]",
         "cbz w1, 1f",
         "mov x4, x0",
-        "add x2, x0, #176",
+        "add x2, x0, #184",
         "mov x0, xzr",
         "mov x1, xzr",
         "mov x3, #8",
@@ -506,16 +494,17 @@ pub unsafe extern "C" fn __sigsetjmp(_env: *mut c_void, _savemask: c_int) -> c_i
 #[unsafe(naked)]
 pub unsafe extern "C" fn longjmp(_env: *mut c_void, _val: c_int) -> ! {
     std::arch::naked_asm!(
+        "hint #34",
         "mov w2, w1",
         "cbnz w2, 2f",
         "mov w2, #1",
         "2:",
-        "ldr w3, [x0, #168]",
+        "ldr w3, [x0, #176]",
         "cbz w3, 3f",
         "mov x4, x0",
         "mov w5, w2",
         "mov x0, #2",
-        "add x1, x4, #176",
+        "add x1, x4, #184",
         "mov x2, xzr",
         "mov x3, #8",
         "mov x8, #135",
@@ -523,7 +512,7 @@ pub unsafe extern "C" fn longjmp(_env: *mut c_void, _val: c_int) -> ! {
         "mov x0, x4",
         "mov w2, w5",
         "3:",
-        // Reload the same pointer guard used at capture to demangle x29/x30/sp.
+        // Reload the same pointer guard used at capture to demangle x30/sp.
         "adrp x9, :got:__frankenlibc_pointer_guard",
         "ldr  x9, [x9, #:got_lo12:__frankenlibc_pointer_guard]",
         "ldr  x9, [x9]",
@@ -532,17 +521,16 @@ pub unsafe extern "C" fn longjmp(_env: *mut c_void, _val: c_int) -> ! {
         "ldp x23, x24, [x0, #32]",
         "ldp x25, x26, [x0, #48]",
         "ldp x27, x28, [x0, #64]",
-        // Demangle the frame pointer (x29) and return address (x30).
-        "ldp x10, x11, [x0, #80]",
-        "eor x29, x10, x9",
+        // Restore plaintext x29 and demangle x30.
+        "ldp x29, x11, [x0, #80]",
         "eor x30, x11, x9",
-        // Demangle the stack pointer into scratch before switching stacks.
-        "ldr x12, [x0, #96]",
+        // Demangle the stack pointer from glibc offset 104 before switching stacks.
+        "ldr x12, [x0, #104]",
         "eor x12, x12, x9",
-        "ldp d8, d9, [x0, #104]",
-        "ldp d10, d11, [x0, #120]",
-        "ldp d12, d13, [x0, #136]",
-        "ldp d14, d15, [x0, #152]",
+        "ldp d8, d9, [x0, #112]",
+        "ldp d10, d11, [x0, #128]",
+        "ldp d12, d13, [x0, #144]",
+        "ldp d14, d15, [x0, #160]",
         "mov sp, x12",
         "mov w0, w2",
         "br x30",
@@ -556,14 +544,14 @@ pub use native_longjmp as longjmp;
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "C" fn _longjmp(_env: *mut c_void, _val: c_int) -> ! {
-    std::arch::naked_asm!("b longjmp");
+    std::arch::naked_asm!("hint #34", "b longjmp");
 }
 
 #[cfg(all(not(debug_assertions), target_arch = "aarch64"))]
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "C" fn siglongjmp(_env: *mut c_void, _val: c_int) -> ! {
-    std::arch::naked_asm!("b longjmp");
+    std::arch::naked_asm!("hint #34", "b longjmp");
 }
 
 // Debug-facing phase-1 entrypoints verify metadata without performing a

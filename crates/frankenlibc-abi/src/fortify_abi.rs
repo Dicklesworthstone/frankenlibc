@@ -2300,10 +2300,11 @@ unsafe fn longjmp_target_is_uninitialized_frame(env: *mut c_void) -> bool {
     // mangles sp with `eor` against this same word.
     let guard = crate::unistd_abi::__frankenlibc_pointer_guard
         .load(std::sync::atomic::Ordering::Relaxed) as u64;
-    // SAFETY: the caller passes a jmp_buf filled by our `__sigsetjmp`; word 12
-    // (byte 96) holds the saved sp mangled with `eor __frankenlibc_pointer_guard`.
+    // SAFETY: the caller passes a jmp_buf filled by our `__sigsetjmp`; word 13
+    // (byte 104, glibc AArch64 `__jmpbuf[13]`) holds the saved sp mangled with
+    // `eor __frankenlibc_pointer_guard`.
     let target_sp = unsafe {
-        let mangled = *env.cast::<u64>().add(12);
+        let mangled = *env.cast::<u64>().add(13);
         mangled ^ guard
     };
     let current_sp: u64;

@@ -32485,21 +32485,365 @@ pub unsafe extern "C" fn swapcontext(
     );
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+mod ucontext_layout_aarch64 {
+    use core::mem::offset_of;
+
+    pub const SIGMASK: usize = offset_of!(libc::ucontext_t, uc_sigmask);
+    pub const MCONTEXT: usize = offset_of!(libc::ucontext_t, uc_mcontext);
+    pub const REGS: usize = MCONTEXT + 8; // offsetof(mcontext_t, regs) == 8
+    pub const SP: usize = MCONTEXT + 256; // offsetof(mcontext_t, sp) == 256
+    pub const PC: usize = MCONTEXT + 264; // offsetof(mcontext_t, pc) == 264
+    pub const PSTATE: usize = MCONTEXT + 272; // offsetof(mcontext_t, pstate) == 272
+    pub const RESERVED: usize = MCONTEXT + 288; // offsetof(mcontext_t, __reserved) == 288
+    pub const FPSIMD_MAGIC: u32 = 0x4650_8001;
+    pub const FPSIMD_SIZE: u32 = 528;
+    pub const FPSIMD_VREGS_Q8_OFFSET: usize = 16 + 8 * 16; // 0x90
+
+    pub const fn reg(index: usize) -> usize {
+        REGS + index * 8
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" fn ucontext_error_aarch64(err: c_int) -> c_int {
+    unsafe { set_abi_errno(err) };
+    -1
+}
+
+/// `getcontext` — capture synchronous AArch64 context (Linux `ucontext_t` ABI).
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn getcontext(_ucp: *mut libc::ucontext_t) -> c_int {
+    core::arch::naked_asm!(
+        "hint #34",
+        "cbz x0, 8f",
+        // Resumed context returns 0 in x0.
+        "str xzr, [x0, #{r0}]",
+        "stp x18, x19, [x0, #{r18}]",
+        "stp x20, x21, [x0, #{r20}]",
+        "stp x22, x23, [x0, #{r22}]",
+        "stp x24, x25, [x0, #{r24}]",
+        "stp x26, x27, [x0, #{r26}]",
+        "stp x28, x29, [x0, #{r28}]",
+        "str x30, [x0, #{r30}]",
+        "mov x2, sp",
+        "str x2, [x0, #{sp_off}]",
+        "str x30, [x0, #{pc_off}]",
+        "str xzr, [x0, #{pstate_off}]",
+        // Populate FPSIMD_MAGIC extension record in uc_mcontext.__reserved.
+        "add x2, x0, #{reserved}",
+        "mov w3, #0x8001",
+        "movk w3, #0x4650, lsl #16",
+        "str w3, [x2, #0]",
+        "mov w3, #{fpsimd_size}",
+        "str w3, [x2, #4]",
+        "mrs x4, fpsr",
+        "str w4, [x2, #8]",
+        "mrs x4, fpcr",
+        "str w4, [x2, #12]",
+        "add x3, x2, #{q8_off}",
+        "stp q8, q9, [x3], #32",
+        "stp q10, q11, [x3], #32",
+        "stp q12, q13, [x3], #32",
+        "stp q14, q15, [x3], #32",
+        // Zero-length terminator record immediately after fpsimd_context.
+        "add x2, x2, #{fpsimd_size}",
+        "str wzr, [x2, #0]",
+        "str wzr, [x2, #4]",
+        // Capture uc_sigmask via rt_sigprocmask(SIG_BLOCK=0, NULL, &uc_sigmask, 8).
+        "add x2, x0, #{sigmask}",
+        "mov x0, xzr",
+        "mov x1, xzr",
+        "mov x3, #8",
+        "mov x8, #{sigprocmask}",
+        "svc #0",
+        "cmn x0, #4095",
+        "b.hs 9f",
+        "mov w0, wzr",
+        "ret",
+        "8:",
+        "mov w0, #{efault}",
+        "b {error}",
+        "9:",
+        "neg w0, w0",
+        "b {error}",
+        r0 = const ucontext_layout_aarch64::reg(0),
+        r18 = const ucontext_layout_aarch64::reg(18),
+        r20 = const ucontext_layout_aarch64::reg(20),
+        r22 = const ucontext_layout_aarch64::reg(22),
+        r24 = const ucontext_layout_aarch64::reg(24),
+        r26 = const ucontext_layout_aarch64::reg(26),
+        r28 = const ucontext_layout_aarch64::reg(28),
+        r30 = const ucontext_layout_aarch64::reg(30),
+        sp_off = const ucontext_layout_aarch64::SP,
+        pc_off = const ucontext_layout_aarch64::PC,
+        pstate_off = const ucontext_layout_aarch64::PSTATE,
+        reserved = const ucontext_layout_aarch64::RESERVED,
+        fpsimd_size = const ucontext_layout_aarch64::FPSIMD_SIZE,
+        q8_off = const ucontext_layout_aarch64::FPSIMD_VREGS_Q8_OFFSET,
+        sigmask = const ucontext_layout_aarch64::SIGMASK,
+        sigprocmask = const libc::SYS_rt_sigprocmask,
+        efault = const libc::EFAULT,
+        error = sym ucontext_error_aarch64,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn ucontext_restore_aarch64() -> ! {
+    // SAFETY: x9 holds the nonnull target ucontext_t after uc_sigmask has been
+    // installed. Uses x16 (IP0) for the final indirect branch for BTI compatibility.
+    core::arch::naked_asm!(
+        "hint #34",
+        // Restore FPSIMD state if FPSIMD_MAGIC record is present in __reserved.
+        "add x2, x9, #{reserved}",
+        "ldr w3, [x2, #0]",
+        "mov w4, #0x8001",
+        "movk w4, #0x4650, lsl #16",
+        "cmp w3, w4",
+        "b.ne 1f",
+        "ldr w4, [x2, #8]",
+        "msr fpsr, x4",
+        "ldr w4, [x2, #12]",
+        "msr fpcr, x4",
+        "add x3, x2, #{q8_off}",
+        "ldp q8, q9, [x3], #32",
+        "ldp q10, q11, [x3], #32",
+        "ldp q12, q13, [x3], #32",
+        "ldp q14, q15, [x3], #32",
+        "1:",
+        "ldp x18, x19, [x9, #{r18}]",
+        "ldp x20, x21, [x9, #{r20}]",
+        "ldp x22, x23, [x9, #{r22}]",
+        "ldp x24, x25, [x9, #{r24}]",
+        "ldp x26, x27, [x9, #{r26}]",
+        "ldp x28, x29, [x9, #{r28}]",
+        "ldr x30, [x9, #{r30}]",
+        "ldr x10, [x9, #{sp_off}]",
+        "mov sp, x10",
+        "ldr x16, [x9, #{pc_off}]",
+        "ldp x0, x1, [x9, #{r0}]",
+        "ldp x2, x3, [x9, #{r2}]",
+        "ldp x4, x5, [x9, #{r4}]",
+        "ldp x6, x7, [x9, #{r6}]",
+        "br x16",
+        reserved = const ucontext_layout_aarch64::RESERVED,
+        q8_off = const ucontext_layout_aarch64::FPSIMD_VREGS_Q8_OFFSET,
+        r0 = const ucontext_layout_aarch64::reg(0),
+        r2 = const ucontext_layout_aarch64::reg(2),
+        r4 = const ucontext_layout_aarch64::reg(4),
+        r6 = const ucontext_layout_aarch64::reg(6),
+        r18 = const ucontext_layout_aarch64::reg(18),
+        r20 = const ucontext_layout_aarch64::reg(20),
+        r22 = const ucontext_layout_aarch64::reg(22),
+        r24 = const ucontext_layout_aarch64::reg(24),
+        r26 = const ucontext_layout_aarch64::reg(26),
+        r28 = const ucontext_layout_aarch64::reg(28),
+        r30 = const ucontext_layout_aarch64::reg(30),
+        sp_off = const ucontext_layout_aarch64::SP,
+        pc_off = const ucontext_layout_aarch64::PC,
+    );
+}
+
+/// `setcontext` — restore synchronous AArch64 context without a Rust frame.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn setcontext(_ucp: *const libc::ucontext_t) -> c_int {
+    core::arch::naked_asm!(
+        "hint #34",
+        "cbz x0, 8f",
+        // Linux AArch64 svc preserves x9; keep ucp in x9 without clobbering callee-saved regs.
+        "mov x9, x0",
+        "add x1, x9, #{sigmask}",
+        "mov x0, #{setmask}",
+        "mov x2, xzr",
+        "mov x3, #8",
+        "mov x8, #{sigprocmask}",
+        "svc #0",
+        "cmn x0, #4095",
+        "b.hs 9f",
+        "b {restore}",
+        "8:",
+        "mov w0, #{efault}",
+        "b {error}",
+        "9:",
+        "neg w0, w0",
+        "b {error}",
+        sigmask = const ucontext_layout_aarch64::SIGMASK,
+        setmask = const libc::SIG_SETMASK,
+        sigprocmask = const libc::SYS_rt_sigprocmask,
+        efault = const libc::EFAULT,
+        restore = sym ucontext_restore_aarch64,
+        error = sym ucontext_error_aarch64,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn ucontext_trampoline_aarch64() -> ! {
+    // SAFETY: makecontext placed uc_link in callee-saved x19 and left sp 16-byte aligned.
+    core::arch::naked_asm!(
+        "hint #34",
+        "cbz x19, 2f",
+        "mov x0, x19",
+        "bl {restore}",
+        "bl {exit}",
+        "brk #0",
+        "2:",
+        "mov w0, wzr",
+        "bl {exit}",
+        "brk #0",
+        restore = sym setcontext,
+        exit = sym crate::stdlib_abi::exit,
+    );
+}
+
+/// `makecontext` — prepare a 16-byte-aligned AArch64 coroutine stack and arguments.
+/// First 8 words go into `x0..x7`; any additional words go onto the new stack.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn makecontext(
+    ucp: *mut libc::ucontext_t,
+    func: Option<unsafe extern "C" fn()>,
+    argc: c_int,
+    mut args: ...
+) {
+    if ucp.is_null() || func.is_none() || argc < 0 {
+        unsafe { set_abi_errno(libc::EINVAL) };
+        return;
+    }
+    // SAFETY: ucp denotes a caller-owned ucontext_t initialized by getcontext.
+    let ctx = unsafe { &mut *ucp };
+    let base = ctx.uc_stack.ss_sp as usize;
+    let stack_args = (argc as usize).saturating_sub(8);
+    let sp = base
+        .checked_add(ctx.uc_stack.ss_size)
+        .and_then(|end| {
+            stack_args
+                .checked_mul(8)
+                .and_then(|bytes| end.checked_sub(bytes))
+        })
+        .map(|end| end & !15usize);
+    let Some(sp) = sp.filter(|&sp| base != 0 && sp >= base) else {
+        unsafe { set_abi_errno(libc::ENOMEM) };
+        return;
+    };
+    for index in 0..argc as usize {
+        // SAFETY: GNU makecontext passes promoted integer/pointer words.
+        let value = unsafe { args.next_arg::<u64>() };
+        if index < 8 {
+            ctx.uc_mcontext.regs[index] = value;
+        } else {
+            unsafe { (sp as *mut u64).add(index - 8).write(value) };
+        }
+    }
+    ctx.uc_mcontext.regs[19] = ctx.uc_link as usize as u64;
+    ctx.uc_mcontext.regs[29] = 0;
+    ctx.uc_mcontext.regs[30] = ucontext_trampoline_aarch64 as *const () as usize as u64;
+    ctx.uc_mcontext.sp = sp as u64;
+    ctx.uc_mcontext.pc = func.map_or(0, |f| f as *const () as usize as u64);
+}
+
+/// `swapcontext` — atomically save current AArch64 context into `oucp` and resume `ucp`.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn swapcontext(
+    _oucp: *mut libc::ucontext_t,
+    _ucp: *const libc::ucontext_t,
+) -> c_int {
+    core::arch::naked_asm!(
+        "hint #34",
+        "cbz x0, 8f",
+        "cbz x1, 8f",
+        "mov x9, x1",
+        "str xzr, [x0, #{r0}]",
+        "stp x18, x19, [x0, #{r18}]",
+        "stp x20, x21, [x0, #{r20}]",
+        "stp x22, x23, [x0, #{r22}]",
+        "stp x24, x25, [x0, #{r24}]",
+        "stp x26, x27, [x0, #{r26}]",
+        "stp x28, x29, [x0, #{r28}]",
+        "str x30, [x0, #{r30}]",
+        "mov x2, sp",
+        "str x2, [x0, #{sp_off}]",
+        "str x30, [x0, #{pc_off}]",
+        "str xzr, [x0, #{pstate_off}]",
+        "add x2, x0, #{reserved}",
+        "mov w3, #0x8001",
+        "movk w3, #0x4650, lsl #16",
+        "str w3, [x2, #0]",
+        "mov w3, #{fpsimd_size}",
+        "str w3, [x2, #4]",
+        "mrs x4, fpsr",
+        "str w4, [x2, #8]",
+        "mrs x4, fpcr",
+        "str w4, [x2, #12]",
+        "add x3, x2, #{q8_off}",
+        "stp q8, q9, [x3], #32",
+        "stp q10, q11, [x3], #32",
+        "stp q12, q13, [x3], #32",
+        "stp q14, q15, [x3], #32",
+        "add x2, x2, #{fpsimd_size}",
+        "str wzr, [x2, #0]",
+        "str wzr, [x2, #4]",
+        // Swap signal mask: rt_sigprocmask(SIG_SETMASK=2, &ucp->uc_sigmask, &oucp->uc_sigmask, 8)
+        "add x2, x0, #{sigmask}",
+        "add x1, x9, #{sigmask}",
+        "mov x0, #{setmask}",
+        "mov x3, #8",
+        "mov x8, #{sigprocmask}",
+        "svc #0",
+        "cmn x0, #4095",
+        "b.hs 9f",
+        "b {restore}",
+        "8:",
+        "mov w0, #{efault}",
+        "b {error}",
+        "9:",
+        "neg w0, w0",
+        "b {error}",
+        r0 = const ucontext_layout_aarch64::reg(0),
+        r18 = const ucontext_layout_aarch64::reg(18),
+        r20 = const ucontext_layout_aarch64::reg(20),
+        r22 = const ucontext_layout_aarch64::reg(22),
+        r24 = const ucontext_layout_aarch64::reg(24),
+        r26 = const ucontext_layout_aarch64::reg(26),
+        r28 = const ucontext_layout_aarch64::reg(28),
+        r30 = const ucontext_layout_aarch64::reg(30),
+        sp_off = const ucontext_layout_aarch64::SP,
+        pc_off = const ucontext_layout_aarch64::PC,
+        pstate_off = const ucontext_layout_aarch64::PSTATE,
+        reserved = const ucontext_layout_aarch64::RESERVED,
+        fpsimd_size = const ucontext_layout_aarch64::FPSIMD_SIZE,
+        q8_off = const ucontext_layout_aarch64::FPSIMD_VREGS_Q8_OFFSET,
+        sigmask = const ucontext_layout_aarch64::SIGMASK,
+        setmask = const libc::SIG_SETMASK,
+        sigprocmask = const libc::SYS_rt_sigprocmask,
+        efault = const libc::EFAULT,
+        restore = sym ucontext_restore_aarch64,
+        error = sym ucontext_error_aarch64,
+    );
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn getcontext(_ucp: *mut libc::ucontext_t) -> c_int {
     unsafe { set_abi_errno(libc::ENOSYS) };
     -1
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn setcontext(_ucp: *const libc::ucontext_t) -> c_int {
     unsafe { set_abi_errno(libc::ENOSYS) };
     -1
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn makecontext(
     _ucp: *mut libc::ucontext_t,
@@ -32509,7 +32853,7 @@ pub unsafe extern "C" fn makecontext(
 ) {
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn swapcontext(
     _oucp: *mut libc::ucontext_t,
