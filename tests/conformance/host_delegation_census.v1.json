@@ -1514,29 +1514,29 @@
       "text": "crate::host_resolve::resolve_host_symbol_raw(\"_IO_file_close_it\")"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9948",
-      "line": 9948,
+      "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9954",
+      "line": 9954,
       "module": "unistd_abi",
       "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
       "text": "let dlopen_addr = crate::host_resolve::resolve_host_symbol_raw(\"dlopen\")?;"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9962",
-      "line": 9962,
+      "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9968",
+      "line": 9968,
       "module": "unistd_abi",
       "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
       "text": "let dlsym_addr = crate::host_resolve::resolve_host_symbol_raw(\"dlsym\")?;"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9965",
-      "line": 9965,
+      "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9971",
+      "line": 9971,
       "module": "unistd_abi",
       "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
       "text": "let host_dlsym: DlsymFn = unsafe { core::mem::transmute(dlsym_addr) }; // ubs:ignore \u2014 resolved host dlsym ABI"
     },
     {
-      "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9966",
-      "line": 9966,
+      "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9972",
+      "line": 9972,
       "module": "unistd_abi",
       "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
       "text": "let resolved = unsafe { host_dlsym(handle, symbol) };"
@@ -2575,7 +2575,7 @@
     "abi_source_dir": "crates/frankenlibc-abi/src",
     "function_identity": "<module>::<function>@<one-based-start-line>",
     "source_file_count": 142,
-    "source_tree_sha256": "3d8f2019e67dc67d580cc645b84db53c4bc6c2f4903958741c76634bb5fcebeb",
+    "source_tree_sha256": "3ffc1da056dc4694c02dcbca00af72123f088118bbe0fa8f9c61a5a469aaf20e",
     "version": 28
   },
   "module_census": [
@@ -19217,38 +19217,38 @@
         },
         {
           "delegation_kind": "resolve_host_symbol_raw_literal",
-          "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9948",
+          "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9954",
           "expression": "let dlopen_addr = crate::host_resolve::resolve_host_symbol_raw(\"dlopen\")?;",
-          "function_id": "unistd_abi::host_libcrypt_symbol@9942",
+          "function_id": "unistd_abi::host_libcrypt_symbol@9948",
           "host_symbol": "dlopen",
-          "line": 9948,
+          "line": 9954,
           "path": "crates/frankenlibc-abi/src/unistd_abi.rs"
         },
         {
           "delegation_kind": "resolve_host_symbol_raw_literal",
-          "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9962",
+          "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9968",
           "expression": "let dlsym_addr = crate::host_resolve::resolve_host_symbol_raw(\"dlsym\")?;",
-          "function_id": "unistd_abi::host_libcrypt_symbol@9942",
+          "function_id": "unistd_abi::host_libcrypt_symbol@9948",
           "host_symbol": "dlsym",
-          "line": 9962,
+          "line": 9968,
           "path": "crates/frankenlibc-abi/src/unistd_abi.rs"
         },
         {
           "delegation_kind": "host_dlsym_helper",
-          "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9965",
+          "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9971",
           "expression": "let host_dlsym: DlsymFn = unsafe { core::mem::transmute(dlsym_addr) };",
-          "function_id": "unistd_abi::host_libcrypt_symbol@9942",
+          "function_id": "unistd_abi::host_libcrypt_symbol@9948",
           "host_symbol": "dlsym",
-          "line": 9965,
+          "line": 9971,
           "path": "crates/frankenlibc-abi/src/unistd_abi.rs"
         },
         {
           "delegation_kind": "host_dlsym_helper",
-          "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9966",
+          "evidence": "crates/frankenlibc-abi/src/unistd_abi.rs:9972",
           "expression": "let resolved = unsafe { host_dlsym(handle, symbol) };",
-          "function_id": "unistd_abi::host_libcrypt_symbol@9942",
+          "function_id": "unistd_abi::host_libcrypt_symbol@9948",
           "host_symbol": "dlsym",
-          "line": 9966,
+          "line": 9972,
           "path": "crates/frankenlibc-abi/src/unistd_abi.rs"
         },
         {
@@ -20322,7 +20322,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/process_abi.rs",
-      "sha256": "cc3f8319db99f68336b2a35ac59c4e4ac4b003652084bfd8a3633722601c1124"
+      "sha256": "14b4ec11a202ed912b738b9a110bcf86acfb6d3450929f7b09a9df6c64b7a04d"
     },
     {
       "path": "crates/frankenlibc-abi/src/pthread_abi.rs",
@@ -20506,7 +20506,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
-      "sha256": "31d579bead5a459062c9cae33a99fde536f9b82ae26b1d5c8b1d878c69a4c7bd"
+      "sha256": "b6f3d752fd14be8fdff1a848b39808aced42c51434c66ed0e18224213db8b124"
     },
     {
       "path": "crates/frankenlibc-abi/src/util.rs",
