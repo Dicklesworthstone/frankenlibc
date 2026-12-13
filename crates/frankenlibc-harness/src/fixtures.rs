@@ -164,13 +164,41 @@ impl FixtureSet {
         let mut errors = Vec::new();
         for path in paths {
             match Self::from_file(&path) {
-                Ok(set) => sets.push((path, set)),
+                Ok(mut set) => {
+                    if set.cases.is_empty() {
+                        errors.push(format!("{}: empty fixture set", path.display()));
+                        continue;
+                    }
+                    // Normalize before *any* consumer expands or filters the modes.
+                    // Otherwise verify can run " BOTH " once while the matrix runs it twice.
+                    let mut valid = true;
+                    for case in &mut set.cases {
+                        if let Some(mode) =
+                            crate::conformance_matrix::MatrixMode::from_str_loose(&case.mode)
+                        {
+                            case.mode = mode.as_str().to_owned();
+                        } else {
+                            errors.push(format!(
+                                "{}: invalid fixture mode {:?} in {}",
+                                path.display(),
+                                case.mode,
+                                case.name
+                            ));
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid {
+                        sets.push((path, set));
+                    }
+                }
                 Err(err) => errors.push(format!("{}: {err}", path.display())),
             }
         }
         if !errors.is_empty() {
             return Err(format!(
-                "incomplete fixture input ({} parsed, {} rejected): {}",
+                "incomplete fixture input ({} input, {} parsed, {} rejected, 0 executed): {}",
+                sets.len() + errors.len(),
                 sets.len(),
                 errors.len(),
                 errors.join("; ")

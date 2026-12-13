@@ -368,10 +368,20 @@ fn cli_writes_markdown_json_and_suite_reports_for_passing_fixtures() -> TestResu
 
     let json_report = load_json(&report.with_extension("json"))?;
     validate_success_report(&json_report)?;
+    let counts = &json_report["fixture_counts"];
+    require(
+        *counts
+            == serde_json::json!({
+                "input_sets": 1, "parsed_sets": 1, "rejected_sets": 0, "input_cases": 1,
+                "selected": 2, "skipped": 0, "executed": 2, "failed": 0, "diagnostic_only": false
+            }),
+        format!("unexpected fixture counts {counts}"),
+    )?;
 
     #[cfg(feature = "asupersync-tooling")]
     {
         let suite = load_json(&report.with_extension("suite.json"))?;
+        require(suite["fixture_counts"] == *counts, "suite counts mismatch")?;
         require(
             json_u64(&suite, "total")? == 2,
             "suite report must include both mode executions",
@@ -397,6 +407,54 @@ fn cli_empty_fixture_dir_fails_closed() -> TestResult {
         stderr.contains("No fixture JSON files found in"),
         "stderr must preserve empty fixture diagnostic",
     )
+}
+
+#[test]
+fn cli_rejects_empty_sets_and_marks_diagnostic_runs() -> TestResult {
+    let bin = find_harness_binary()?;
+    let dir = unique_tmp_dir("counts")?;
+    let fixture = load_json(&write_fixture_set(&dir.join("control"), "99")?)?;
+    for (kind, diagnostic) in [
+        ("empty", Some("empty fixture set")),
+        ("typo", Some("invalid fixture mode")),
+        (" BOTH ", None),
+    ] {
+        let mut input = fixture.clone();
+        if kind == "empty" {
+            input["cases"] = serde_json::json!([]);
+        } else {
+            input["cases"][0]["mode"] = Value::from(kind);
+        }
+        let fixtures = dir.join(kind);
+        std::fs::create_dir(&fixtures).map_err(|e| e.to_string())?;
+        std::fs::write(fixtures.join("case.json"), input.to_string()).map_err(|e| e.to_string())?;
+        let report = dir.join(format!("{kind}.md"));
+        let run = Command::new(&bin)
+            .args(["verify", "--allow-failures", "--fixture"])
+            .arg(&fixtures)
+            .arg("--report")
+            .arg(&report)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if let Some(message) = diagnostic {
+            require(
+                !run.status.success() && String::from_utf8_lossy(&run.stderr).contains(message),
+                format!("expected {message}, got {run:?}"),
+            )?;
+            require(!report.exists(), "invalid inputs published a report")?;
+        } else {
+            require(run.status.success(), "diagnostic run should finish")?;
+            let json = load_json(&report.with_extension("json"))?;
+            let counts = &json["fixture_counts"];
+            require(
+                counts["diagnostic_only"] == true
+                    && counts["executed"] == 2
+                    && counts["failed"] == 2,
+                format!("diagnostic lost failures {counts}"),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[test]

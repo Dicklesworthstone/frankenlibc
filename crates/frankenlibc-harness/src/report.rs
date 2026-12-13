@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::conformance_matrix::{ConformanceCaseRow, ConformanceMatrixReport};
+use crate::conformance_matrix::{ConformanceCaseRow, ConformanceMatrixReport, FixtureCounts};
 use crate::verify::{VerificationResult, VerificationSummary};
 use crate::{FixtureCase, FixtureSet};
 
@@ -18,6 +18,9 @@ pub struct ConformanceReport {
     pub mode: String,
     /// Timestamp (UTC).
     pub timestamp: String,
+    /// Fixture inputs and executions, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_counts: Option<FixtureCounts>,
     /// Verification summary.
     pub summary: VerificationSummary,
 }
@@ -30,6 +33,9 @@ impl ConformanceReport {
         out.push_str(&format!("# {}\n\n", self.title));
         out.push_str(&format!("- Mode: {}\n", self.mode));
         out.push_str(&format!("- Timestamp: {}\n", self.timestamp));
+        if let Some(counts) = self.fixture_counts {
+            out.push_str(&counts.to_markdown());
+        }
         out.push_str(&format!("- Total: {}\n", self.summary.total));
         out.push_str(&format!("- Passed: {}\n", self.summary.passed));
         out.push_str(&format!("- Failed: {}\n\n", self.summary.failed));
@@ -425,6 +431,8 @@ pub struct PosixConformanceSummary {
 /// Machine-readable report for bd-18qq.7 POSIX conformance campaign.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PosixConformanceReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_counts: Option<FixtureCounts>,
     pub schema_version: String,
     pub bead: String,
     pub generated_at_utc: String,
@@ -643,6 +651,7 @@ impl PosixConformanceReport {
             .fold(0u64, |acc, row| acc.saturating_add(row.execution.total));
 
         Ok(Self {
+            fixture_counts: matrix.counts_for(fixture_sets),
             schema_version: "v1".to_string(),
             bead: "bd-18qq.7".to_string(),
             generated_at_utc,
@@ -717,6 +726,8 @@ pub struct PosixObligationGapRow {
 /// Machine-readable report for bd-2tq.4 POSIX obligation mapping.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PosixObligationMatrixReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_counts: Option<FixtureCounts>,
     pub schema_version: String,
     pub bead: String,
     pub generated_at_utc: String,
@@ -766,6 +777,8 @@ pub struct ErrnoEdgeCaseRow {
 /// Machine-readable report for bd-2tq.5 errno + edge-case conformance expansion.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ErrnoEdgeCaseReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_counts: Option<FixtureCounts>,
     pub schema_version: String,
     pub bead: String,
     pub generated_at_utc: String,
@@ -1357,6 +1370,7 @@ impl PosixObligationMatrixReport {
         .unwrap_or(0);
 
         Ok(Self {
+            fixture_counts: matrix.counts_for(fixture_catalog.iter().map(|entry| &entry.set)),
             schema_version: "v1".to_string(),
             bead: "bd-2tq.4".to_string(),
             generated_at_utc,
@@ -1675,6 +1689,7 @@ impl ErrnoEdgeCaseReport {
         .unwrap_or(0);
 
         Ok(Self {
+            fixture_counts: matrix.counts_for(fixture_catalog.iter().map(|entry| &entry.set)),
             schema_version: "v1".to_string(),
             bead: "bd-2tq.5".to_string(),
             generated_at_utc,

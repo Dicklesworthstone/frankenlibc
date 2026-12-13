@@ -7,7 +7,9 @@ use std::process::Command as ProcCommand;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use frankenlibc_harness::conformance_matrix::{CaseExecution, ConformanceMatrixReport};
+use frankenlibc_harness::conformance_matrix::{
+    CaseExecution, ConformanceMatrixReport, FixtureCounts, MatrixMode,
+};
 use frankenlibc_harness::healing_oracle::HealingOracleReport;
 use frankenlibc_harness::shadow_run::{ProcessShadowExecutor, ShadowRunConfig, ShadowRunManifest};
 use frankenlibc_harness::structured_log::{LogEmitter, LogEntry, LogLevel, Outcome, StreamKind};
@@ -1678,8 +1680,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut refreshed_total = 0usize;
             let mut skipped_total = 0usize;
             let mut warning_total = 0usize;
+            let mut failed_total = 0usize;
+            let selected_sets = captured.artifacts.len();
 
-            for artifact in captured {
+            for artifact in captured.artifacts {
                 let path = output.join(&artifact.file_name);
                 let body = artifact
                     .fixture_set
@@ -1689,6 +1693,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 refreshed_total += artifact.stats.refreshed_cases;
                 skipped_total += artifact.stats.skipped_cases;
+                failed_total += artifact.stats.failed_cases;
                 warning_total += artifact.stats.warnings.len();
 
                 eprintln!(
@@ -1706,6 +1711,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!(
                 "Capture complete: refreshed_cases={}, skipped_cases={}, warnings={}",
                 refreshed_total, skipped_total, warning_total
+            );
+            let executed = refreshed_total + skipped_total;
+            eprintln!(
+                "Capture inputs: {} input, {} parsed, 0 rejected, sets selected={selected_sets}, {} cases, {} filtered, {executed} executed, {failed_total} failed",
+                captured.input_sets,
+                captured.input_sets,
+                captured.input_cases,
+                captured.input_cases - executed
             );
         }
         Command::Verify {
@@ -1790,7 +1803,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
 
             let summary = frankenlibc_harness::verify::VerificationSummary::from_results(results);
+            let counts = FixtureCounts::from_inputs(
+                &fixture_sets,
+                MatrixMode::Both,
+                summary.total,
+                summary.failed,
+                allow_failures,
+            )?;
+            counts.check_execution()?;
             let report_doc = frankenlibc_harness::ConformanceReport {
+                fixture_counts: Some(counts),
                 title: String::from("frankenlibc Conformance Report"),
                 mode: String::from("strict+hardened"),
                 timestamp: timestamp
@@ -1811,8 +1833,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 #[cfg(feature = "asupersync-tooling")]
                 {
+                    #[derive(Serialize)]
+                    struct SuiteReport<T> {
+                        #[serde(flatten)]
+                        suite: T,
+                        fixture_counts: FixtureCounts,
+                    }
                     let suite_path = report_path.with_extension("suite.json");
-                    asupersync_conformance::write_json_report(&suite, &suite_path)?;
+                    let suite_report = SuiteReport {
+                        suite,
+                        fixture_counts: counts,
+                    };
+                    asupersync_conformance::write_json_report(&suite_report, &suite_path)?;
                     eprintln!("Wrote suite report to {}", suite_path.display());
                 }
             }
@@ -2706,7 +2738,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 format!("Unsupported mode '{mode}', expected strict|hardened|both")
             })?;
 
-            let matrix = if isolate {
+            let mut matrix = if isolate {
                 let exe = stable_conformance_case_runner(&std::env::current_exe()?, &output)?;
                 let timeout = Duration::from_millis(case_timeout_ms.max(1));
                 frankenlibc_harness::conformance_matrix::build_conformance_matrix_with_executor(
@@ -2733,6 +2765,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &campaign,
                 )
             };
+            let counts = FixtureCounts::from_inputs(
+                &fixture_sets,
+                mode,
+                matrix.cases.len(),
+                matrix.cases.iter().filter(|row| !row.passed).count(),
+                !fail_on_mismatch,
+            )?;
+            counts.check_execution()?;
+            matrix.fixture_counts = Some(counts);
             let body = serde_json::to_string_pretty(&matrix)?;
 
             if let Some(parent) = output.parent() {
@@ -6380,6 +6421,7 @@ mod tests {
             campaign: "test_campaign".to_string(),
             mode: "strict".to_string(),
             total_fixture_sets: 1,
+            fixture_counts: None,
             summary: ConformanceMatrixSummary {
                 total_cases: u64::try_from(cases.len()).unwrap_or(u64::MAX),
                 passed: u64::try_from(cases.iter().filter(|case| case.passed).count())

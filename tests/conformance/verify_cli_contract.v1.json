@@ -44,6 +44,8 @@
     "must_reject_malformed_fixture_json_with_diagnostic": true,
     "must_reject_empty_or_fully_invalid_fixture_directory": true,
     "must_run_mode_both_cases_under_strict_and_hardened": true,
+    "must_reject_empty_sets_and_invalid_case_modes": true,
+    "must_report_input_and_execution_counts_with_diagnostic_flag": true,
     "must_preserve_caller_timestamp": true,
     "must_write_markdown_report_when_report_flag_is_present": true,
     "must_write_paired_json_report_when_report_flag_is_present": true,

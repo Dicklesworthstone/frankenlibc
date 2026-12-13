@@ -70,6 +70,8 @@
     "must_register_conformance_matrix_subcommand": true,
     "must_require_fixture_directory": true,
     "must_reject_unknown_mode_before_writing_outputs": true,
+    "must_reject_unknown_fixture_modes_and_zero_selected_cases": true,
+    "must_report_mode_filtered_execution_counts": true,
     "must_write_report_and_log_paths": true,
     "must_preserve_campaign_and_mode_metadata": true,
     "must_emit_structured_conformance_log_rows": true,

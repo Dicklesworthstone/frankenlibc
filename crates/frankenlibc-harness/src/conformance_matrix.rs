@@ -51,6 +51,94 @@ impl MatrixMode {
     }
 }
 
+/// Counts for the entire input, before symbol or edge reporting filters.
+/// Each "both" case represents two executions. Only a mode filter may skip one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixtureCounts {
+    pub input_sets: usize,
+    pub parsed_sets: usize,
+    pub rejected_sets: usize,
+    pub input_cases: usize,
+    pub selected: usize,
+    pub skipped: usize,
+    pub executed: usize,
+    pub failed: usize,
+    pub diagnostic_only: bool,
+}
+
+impl FixtureCounts {
+    /// Count expected work from the input, separately from the result rows.
+    /// The directory reader rejects the entire run on even one unparsed set.
+    pub fn from_inputs<'a>(
+        sets: impl IntoIterator<Item = &'a FixtureSet>,
+        mode: MatrixMode,
+        executed: usize,
+        failed: usize,
+        diagnostic_only: bool,
+    ) -> Result<Self, String> {
+        let mut input_sets = 0;
+        let mut input_cases = 0;
+        let mut selected = 0;
+        let mut skipped = 0;
+        for set in sets {
+            input_sets += 1;
+            input_cases += set.cases.len();
+            for case in &set.cases {
+                // Expand from the declared mode, independently of the executor's
+                // filter. Directory inputs have already passed mode validation.
+                let declared = MatrixMode::from_str_loose(&case.mode).ok_or_else(|| {
+                    format!("invalid fixture mode {:?} in {}", case.mode, case.name)
+                })?;
+                for active in declared.active_modes() {
+                    if mode.active_modes().contains(active) {
+                        selected += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            input_sets,
+            parsed_sets: input_sets,
+            rejected_sets: 0,
+            input_cases,
+            selected,
+            skipped,
+            executed,
+            failed,
+            diagnostic_only,
+        })
+    }
+
+    /// Diagnostic flags may tolerate mismatches, never missing executions.
+    pub fn check_execution(&self) -> Result<(), String> {
+        if self.selected == 0 || self.executed != self.selected {
+            return Err(format!(
+                "incomplete fixture execution ({} selected, {} executed, {} skipped)",
+                self.selected, self.executed, self.skipped
+            ));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn to_markdown(&self) -> String {
+        format!(
+            "- Fixture sets: {} input, {} parsed, {} rejected\n- Fixture cases: {} before mode expansion\n- Executions: {} selected, {} skipped, {} executed, {} failed\n- Diagnostic only: {}\n",
+            self.input_sets,
+            self.parsed_sets,
+            self.rejected_sets,
+            self.input_cases,
+            self.selected,
+            self.skipped,
+            self.executed,
+            self.failed,
+            self.diagnostic_only
+        )
+    }
+}
+
 /// One execution row in the differential conformance matrix.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConformanceCaseRow {
@@ -105,6 +193,8 @@ pub struct ConformanceMatrixReport {
     pub campaign: String,
     pub mode: String,
     pub total_fixture_sets: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_counts: Option<FixtureCounts>,
     pub summary: ConformanceMatrixSummary,
     pub symbol_matrix: Vec<SymbolMatrixRow>,
     pub cases: Vec<ConformanceCaseRow>,
@@ -120,10 +210,31 @@ pub enum CaseExecution {
 }
 
 impl ConformanceMatrixReport {
-    /// Returns true when no failures/errors are present.
+    /// Recompute from the supplied inputs and rows, including for historical
+    /// matrices with no counters or a stale summary. This does not prove identity.
+    pub fn counts_for<'a>(
+        &self,
+        sets: impl IntoIterator<Item = &'a FixtureSet>,
+    ) -> Option<FixtureCounts> {
+        FixtureCounts::from_inputs(
+            sets,
+            MatrixMode::from_str_loose(&self.mode)?,
+            self.cases.len(),
+            self.cases.iter().filter(|row| !row.passed).count(),
+            self.fixture_counts
+                .is_none_or(|counts| counts.diagnostic_only),
+        )
+        .ok()
+    }
+
+    /// Requires a nonempty run with no failures or errors.
     #[must_use]
     pub const fn all_passed(&self) -> bool {
-        self.summary.failed == 0 && self.summary.errors == 0
+        !self.cases.is_empty()
+            && self.summary.total_cases > 0
+            && self.summary.passed == self.summary.total_cases
+            && self.summary.failed == 0
+            && self.summary.errors == 0
     }
 }
 
@@ -235,6 +346,7 @@ where
         campaign: campaign.to_string(),
         mode: mode.as_str().to_string(),
         total_fixture_sets: fixture_sets.len(),
+        fixture_counts: None,
         summary: ConformanceMatrixSummary {
             total_cases,
             passed,
@@ -505,13 +617,23 @@ mod tests {
             }"#,
         )?;
 
-        let report = build_conformance_matrix(&[fixture], MatrixMode::Strict, "unit");
+        let fixtures = [fixture];
+        let mut report = build_conformance_matrix(&fixtures, MatrixMode::Strict, "unit");
         assert_eq!(report.schema_version, "v1");
         assert_eq!(report.mode, "strict");
         assert_eq!(report.summary.total_cases, 1);
         assert_eq!(report.cases.len(), 1);
         assert_eq!(report.cases[0].symbol, "strlen");
         assert!(report.cases[0].duration_ms.is_some());
+        let counts = report.counts_for(&fixtures).ok_or("missing counts")?;
+        counts.check_execution()?;
+        report.cases.clear();
+        assert!(!report.all_passed());
+        let missing = report.counts_for(&fixtures).ok_or("missing counts")?;
+        assert_eq!((missing.selected, missing.executed), (1, 0));
+        assert!(missing.check_execution().is_err());
+        let empty = build_conformance_matrix(&fixtures, MatrixMode::Hardened, "empty");
+        assert!(!empty.all_passed());
         Ok(())
     }
 

@@ -378,6 +378,10 @@ fn cli_refreshes_strict_and_both_cases_while_preserving_hardened_only() -> TestR
         stderr.contains("Capture complete: refreshed_cases=2, skipped_cases=0, warnings=0"),
         "stderr must report aggregate capture stats",
     )?;
+    require(
+        stderr.contains("2 input, 2 parsed, 0 rejected, sets selected=1, 4 cases, 2 filtered, 2 executed, 0 failed"),
+        "family filtering and hardened-only cases must be counted",
+    )?;
 
     let output = output_dir.join("string_alpha.json");
     require(
@@ -502,6 +506,10 @@ fn cli_reports_unsupported_cases_as_skipped_warnings() -> TestResult {
     require(
         stderr.contains("Capture complete: refreshed_cases=0, skipped_cases=1, warnings=1"),
         "unsupported capture must aggregate warnings",
+    )?;
+    require(
+        stderr.contains("0 filtered, 1 executed, 1 failed"),
+        "capture errors must be counted separately from filtered cases",
     )?;
 
     let fixture = load_json(&output_dir.join("string_unsupported.json"))?;

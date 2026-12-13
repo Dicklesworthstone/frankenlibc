@@ -234,10 +234,10 @@ impl VerificationSummary {
         }
     }
 
-    /// Returns true if all cases passed.
+    /// Returns true if at least one case ran and every case passed.
     #[must_use]
     pub fn all_passed(&self) -> bool {
-        self.failed == 0
+        self.total > 0 && self.passed == self.total && self.failed == 0
     }
 
     /// Returns results for a specific symbol.
@@ -302,7 +302,7 @@ mod tests {
         assert_eq!(s.total, 0);
         assert_eq!(s.passed, 0);
         assert_eq!(s.failed, 0);
-        assert!(s.all_passed());
+        assert!(!s.all_passed());
     }
 
     #[test]

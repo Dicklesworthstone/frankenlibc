@@ -297,6 +297,16 @@ fn cli_writes_matrix_report_and_structured_log() -> TestResult {
         "report campaign",
     )?;
     require(json_string(&report, "mode")? == "strict", "report mode")?;
+    let counts = report
+        .get("fixture_counts")
+        .ok_or("missing fixture counts")?;
+    require(
+        json_u64(counts, "input_cases")? == 1
+            && json_u64(counts, "selected")? == 1
+            && json_u64(counts, "executed")? == 1
+            && json_u64(counts, "skipped")? == 1,
+        "strict filter must account for the unselected hardened execution",
+    )?;
     require(
         json_u64(&report, "total_fixture_sets")? == 1,
         "total_fixture_sets",
@@ -397,6 +407,41 @@ fn cli_rejects_unknown_mode_without_writing_outputs() -> TestResult {
     )?;
     require(!report_path.exists(), "unknown mode wrote report")?;
     require(!log_path.exists(), "unknown mode wrote log")
+}
+
+#[test]
+fn cli_rejects_empty_mode_selection_and_unknown_fixture_modes() -> TestResult {
+    let bin = find_harness_binary()?;
+    let control = unique_tmp_dir("control")?;
+    let fixture = load_json(&write_fixture(&control, "1")?)?;
+    for (mode, diagnostic) in [
+        ("strict", "0 selected, 0 executed, 1 skipped"),
+        ("strict_typo", "invalid fixture mode"),
+    ] {
+        let tmp = unique_tmp_dir(mode)?;
+        let mut input = fixture.clone();
+        input["cases"][0]["mode"] = Value::from(mode);
+        std::fs::write(tmp.join("case.json"), input.to_string()).map_err(|e| e.to_string())?;
+        for enforce in [false, true] {
+            let report = tmp.join("report.json");
+            let log = tmp.join("events.jsonl");
+            let run = run_conformance_matrix(
+                &bin,
+                &tmp,
+                &report,
+                &log,
+                "hardened",
+                "selection",
+                enforce,
+            )?;
+            require(
+                !run.status.success() && String::from_utf8_lossy(&run.stderr).contains(diagnostic),
+                format!("expected {diagnostic} for {mode}, got {run:?}"),
+            )?;
+            require(!report.exists() && !log.exists(), "published empty run")?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
