@@ -2300,9 +2300,9 @@ unsafe fn wcsrchr_validating(s: *const u32, c: u32) -> *mut u32 {
 // wcsstr
 // ---------------------------------------------------------------------------
 
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-/// FUSED wcsstr for a NUL-terminated wide haystack (2 <= needle_len <= 256): the
-/// wide analog of the byte `substr_fused` — search the haystack one page-bounded
+/// Fused wcsstr for a NUL-terminated wide haystack (2 <= needle_len <= 256).
+///
+/// Like the byte `substr_fused`, search the haystack one page-bounded
 /// chunk at a time (`wide_core::wcsstr` per window with a `needle_len-1` carry-over),
 /// returning at the first match, so an EARLY match never pre-scans the whole
 /// haystack. After `FUSED_EARLY_WINDOW` wchars with no match, finish the tail with a

@@ -19826,11 +19826,6 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut c_void {
 // freopen
 // ---------------------------------------------------------------------------
 
-/// POSIX `freopen` — reopen a stream with a new file.
-///
-/// Closes the existing stream and opens a new file with the given mode.
-/// If pathname is NULL, attempts to change the mode of the existing fd.
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 /// Write `n` in decimal into `buf`, returning the digit count. Used to build
 /// `/proc/self/fd/N` without allocating on a path that must not depend on the
 /// allocator being usable.
@@ -19853,6 +19848,11 @@ fn fd_decimal_into(n: u32, buf: &mut [u8]) -> usize {
     len
 }
 
+/// POSIX `freopen` — reopen a stream with a new file.
+///
+/// Closes the existing stream and opens a new file with the given mode.
+///
+/// If pathname is NULL, attempts to change the mode of the existing fd.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn freopen(
     pathname: *const c_char,

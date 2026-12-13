@@ -18540,7 +18540,7 @@ pub unsafe extern "C" fn clogf64(z: CDoubleComplex) -> CDoubleComplex {
 pub unsafe extern "C" fn clogf64x(z: CDoubleComplex) -> CDoubleComplex {
     unsafe { clog(z) }
 }
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+
 /// x²+y²-1 for binary128 in extended precision — port of glibc `__x2y2m1l`
 /// (compensated sum of the split products and -1). Same machinery as compoundn.
 #[allow(clippy::excessive_precision)]

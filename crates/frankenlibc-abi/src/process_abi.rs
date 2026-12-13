@@ -2124,8 +2124,6 @@ pub unsafe extern "C" fn posix_spawnp(
     }
 }
 
-/// POSIX `posix_spawn_file_actions_addclose` — add a close action.
-#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 /// glibc's file-descriptor validity test for the file-action adders.
 ///
 /// Every adder that takes an fd opens with, in effect,
@@ -2154,6 +2152,8 @@ fn spawn_valid_fd(fd: c_int) -> bool {
     open_max < 0 || (fd as i64) < open_max as i64
 }
 
+/// POSIX `posix_spawn_file_actions_addclose` — add a close action.
+/// Returns EBADF if the descriptor number lies outside the process limit.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn posix_spawn_file_actions_addclose(
     file_actions: *mut c_void,

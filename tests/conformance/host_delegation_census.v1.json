@@ -2575,7 +2575,7 @@
     "abi_source_dir": "crates/frankenlibc-abi/src",
     "function_identity": "<module>::<function>@<one-based-start-line>",
     "source_file_count": 142,
-    "source_tree_sha256": "b68d7567259a8e080b6a027e439835bcf5e4acd24f8bb87ddce839e606351f4a",
+    "source_tree_sha256": "9bd9de923e2cc43b22bc879932c8b917da907f1d24a7041d4e3abc44c7afa94d",
     "version": 28
   },
   "module_census": [
@@ -20262,7 +20262,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/math_abi.rs",
-      "sha256": "4f45d6bfaa9007858608d446febc022d449e18d422ea62d890c62dae4fcc5bc7"
+      "sha256": "db51035514cbb90c2e3c223b2d1ba4769e6f086b7d7128a7197bd430a0872f5f"
     },
     {
       "path": "crates/frankenlibc-abi/src/math_exports.rs",
@@ -20322,7 +20322,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/process_abi.rs",
-      "sha256": "14b4ec11a202ed912b738b9a110bcf86acfb6d3450929f7b09a9df6c64b7a04d"
+      "sha256": "89e37ff3d377ac9f1229d5a6ed4bd1d4fc9fc9f84c85b22c2ad61a5f0d461fa8"
     },
     {
       "path": "crates/frankenlibc-abi/src/pthread_abi.rs",
@@ -20482,7 +20482,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/stdio_abi.rs",
-      "sha256": "d82baa40c644cf0e12669583948b4db8e8413c3fba87c018eba44d1e88386d3b"
+      "sha256": "7b5883aeae7e1aa1206f933b4ef6664db99b4e0312874e44637ffbba8eb2d3a2"
     },
     {
       "path": "crates/frankenlibc-abi/src/stdlib_abi.rs",
@@ -20518,7 +20518,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/wchar_abi.rs",
-      "sha256": "803da30aa0aa8c5251a5c38f55e0dfb4805b6c6cda4fbc498aa4187eed97dd81"
+      "sha256": "24a79945f0f0c13c676ea7f0cd47682bf1a7d1fb6d854781606f31b2363c4fdf"
     }
   ],
   "summary": {
