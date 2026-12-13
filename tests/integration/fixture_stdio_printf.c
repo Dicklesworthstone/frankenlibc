@@ -2212,6 +2212,11 @@ int main(int argc, char **argv) {
         int rc = gnu_double_rounding();
         return rc ? rc : gnu_rounding_threads(1);
     }
+    const char *providers[] = {"snprintf", "sprintf", "fprintf", "printf", "dprintf",
+                               "asprintf", "vsnprintf", "vsprintf", "vdprintf", "vasprintf"};
+    for (size_t i = 0; i < sizeof(providers) / sizeof(*providers); i++) {
+        if (check_gnu_provider(providers[i])) return 2;
+    }
     int fails = 0;
     fails += test_snprintf_contracts();
     fails += test_sprintf_contracts();

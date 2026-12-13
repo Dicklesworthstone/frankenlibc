@@ -161,6 +161,10 @@ if [[ "${#matched_sources[@]}" -eq 0 ]]; then
   exit 2
 fi
 
+# Fail if an input changes between compilation and the final observation.
+sha256sum "${SPEC}" "${LIB_PATH}" "${BASH_SOURCE[0]}" "${matched_sources[@]}" \
+  "${FIXTURE_DIR}/allocator_provider.h" >> "${RUN_DIR}/inputs.sha256"
+
 for src in "${matched_sources[@]}"; do
   if [[ "$(basename "${src}")" != "fixture_hardened_first_heal.c" ]]; then
     continue
@@ -276,6 +280,7 @@ if [[ "${compile_fails}" -gt 0 ]]; then
 fi
 
 # Run each fixture under LD_PRELOAD for both modes
+sha256sum "${fixture_bins[@]}" >> "${RUN_DIR}/inputs.sha256"
 passes=0
 fails=0
 total=0
@@ -531,10 +536,12 @@ run_fixture() {
   local case_dir="${RUN_DIR}/${mode}/${name}"
   local runtime_log="${case_dir}/runtime.jsonl"
   local preload="${LIB_PATH}"
-  local allocator_env=()
+  local fixture_env=()
   if [[ "${name}" == fixture_malloc || "${name}" == fixture_malloc_stress ]]; then
-    allocator_env=("FRANKENLIBC_ALLOCATOR_PROVIDER=${LIB_PATH}"
-                   "FRANKENLIBC_ALLOCATOR_RECORD=${case_dir}/provider.tsv")
+    fixture_env=("FRANKENLIBC_ALLOCATOR_PROVIDER=${LIB_PATH}"
+                 "FRANKENLIBC_ALLOCATOR_RECORD=${case_dir}/provider.tsv")
+  elif [[ "${name}" == fixture_stdio_printf ]]; then
+    fixture_env=("FRANKENLIBC_TEST_LIBRARY=${LIB_PATH}")
   fi
   if [[ "${name}" == "fixture_hardened_first_heal" ]]; then
     preload="${LIB_PATH}:${BIN_DIR}/${name}_fork_signal_injector.so"
@@ -550,12 +557,12 @@ run_fixture() {
   set +e
   timeout "${TIMEOUT_SECONDS}" \
     env FRANKENLIBC_MODE="${mode}" FRANKENLIBC_LOG="${runtime_log}" \
-      LD_PRELOAD="${preload}" "${allocator_env[@]}" "${RUNNER_ARGV[@]}" "${bin}" \
+      LD_PRELOAD="${preload}" "${fixture_env[@]}" "${RUNNER_ARGV[@]}" "${bin}" \
     > "${case_dir}/stdout.txt" 2> "${case_dir}/stderr.txt"
   local rc=$?
   set -e
 
-  if [[ "${rc}" -eq 0 && ${#allocator_env[@]} -gt 0 ]] &&
+  if [[ "${rc}" -eq 0 && ( "${name}" == fixture_malloc || "${name}" == fixture_malloc_stress ) ]] &&
       ! cmp -s "${case_dir}/provider.tsv" <(printf '%s\t%s\n' "${mode}" "${LIB_PATH}"); then
     echo "Missing or mismatched allocator binding for ${mode} ${LIB_PATH}" >> "${case_dir}/runtime_log_validation.txt"
     rc=86
@@ -607,44 +614,76 @@ for mode in strict hardened; do
   echo ""
 done
 
-# Write structured results
-python3 -c "
-import json, os, glob
+# Keep the digests with the result they describe. Hash full byte streams, even
+# when the human-readable previews are truncated.
+sha256sum --quiet -c "${RUN_DIR}/inputs.sha256"
+python3 - "${ROOT}" "${RUN_DIR}" "${BEAD_ID}" "${LIB_PATH}" "${FIXTURE_RUNNER}" \
+  "${total}" "${passes}" "${fails}" "${matched_sources[@]}" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+root, run, bead, lib, runner = sys.argv[1:6]
+root, run = Path(root), Path(run)
+sources = {Path(p).stem: Path(p) for p in sys.argv[9:]}
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+traces = {}
+for line in (run / 'trace.jsonl').read_text().splitlines():
+    event = json.loads(line)
+    if event['event'] == 'fixture_result':
+        key = event['symbol'], event['mode']
+        if key in traces:
+            raise SystemExit(f"duplicate execution: {key}")
+        traces[key] = event
 
 results = {
-    'run_id': '${RUN_ID}',
-    'bead_id': '${BEAD_ID}',
-    'lib_path': '${LIB_PATH}',
-    'total': ${total},
-    'passes': ${passes},
-    'fails': ${fails},
-    'trace_log': '${TRACE_FILE#${ROOT}/}',
-    'artifact_index': '${ARTIFACT_INDEX#${ROOT}/}',
+    'run_id': run.name,
+    'bead_id': bead,
+    'lib_path': lib,
+    'lib_sha256': digest(Path(lib)),
+    'runner': runner,
+    'runner_sha256': digest(root / 'scripts/c_fixture_suite.sh'),
+    'spec_sha256': digest(root / 'tests/conformance/c_fixture_spec.json'),
+    'allocator_header_sha256': digest(root / 'tests/integration/allocator_provider.h'),
+    'total': int(sys.argv[6]),
+    'passes': int(sys.argv[7]),
+    'fails': int(sys.argv[8]),
+    'trace_log': str((run / 'trace.jsonl').relative_to(root)),
+    'artifact_index': str((run / 'artifact_index.json').relative_to(root)),
     'fixtures': []
 }
 
 for mode in ['strict', 'hardened']:
-    mode_dir = '${RUN_DIR}/' + mode
-    if not os.path.isdir(mode_dir):
-        continue
-    for name_dir in sorted(glob.glob(mode_dir + '/fixture_*')):
-        name = os.path.basename(name_dir)
-        exit_file = os.path.join(name_dir, 'exit_code')
-        rc = int(open(exit_file).read().strip()) if os.path.exists(exit_file) else -1
-        stdout = open(os.path.join(name_dir, 'stdout.txt')).read().strip() if os.path.exists(os.path.join(name_dir, 'stdout.txt')) else ''
-        stderr_txt = open(os.path.join(name_dir, 'stderr.txt')).read().strip() if os.path.exists(os.path.join(name_dir, 'stderr.txt')) else ''
+    for name, source in sorted(sources.items()):
+        name_dir = run / mode / name
+        rc = int((name_dir / 'exit_code').read_text())
+        event = traces.pop((name, mode))
         results['fixtures'].append({
             'name': name,
             'mode': mode,
+            'trace_id': event['trace_id'],
+            'duration_ns': event['latency_ns'],
+            'source_sha256': digest(source),
+            'binary_sha256': digest(run / 'bin' / name),
+            'stdout_sha256': digest(name_dir / 'stdout.txt'),
+            'stderr_sha256': digest(name_dir / 'stderr.txt'),
+            'runtime_sha256': digest(name_dir / 'runtime.jsonl'),
             'exit_code': rc,
             'pass': rc == 0,
-            'stdout': stdout[:500],
-            'stderr': stderr_txt[:500]
+            'stdout': (name_dir / 'stdout.txt').read_text(errors='replace').strip()[:500],
+            'stderr': (name_dir / 'stderr.txt').read_text(errors='replace').strip()[:500]
         })
 
-with open('${RUN_DIR}/results.json', 'w') as f:
+if traces or len(results['fixtures']) != results['total']:
+    raise SystemExit('fixture execution count mismatch')
+with (run / 'results.json').open('x') as f:
     json.dump(results, f, indent=2)
-"
+PY
 
 summary_refs="$(printf '["%s","%s"]' "${TRACE_FILE#${ROOT}/}" "${RUN_DIR#${ROOT}/}/results.json")"
 if [[ "${fails}" -eq 0 ]]; then
