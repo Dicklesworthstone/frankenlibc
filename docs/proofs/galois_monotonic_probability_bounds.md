@@ -82,6 +82,6 @@ This is the formal statement behind the project invariant that new evidence only
   `python3 scripts/gentoo/proof_binder_validator.py --dry-run --format json --no-hashes --output tests/conformance/proof_traceability_check.json`
 
 ## Current Status
-- Status: binder-wired for `bd-34s.3`.
-- Completed in this phase: added explicit proof-note coverage and binder ownership for the Galois, monotonic-safety, and probability-bound theorem bundle.
-- Remaining after bead closure: stronger mechanization beyond the checked Rust proof surface (for example, Lean/Coq/Kani) if and when the project chooses to raise the proof-language bar.
+- Status: binder-wired and real-solver discharged for `bd-34s.3` / `bd-reality-202609-lx578q.40` / `.41`.
+- Completed in this phase: `PO-09` (EBR grace period + live `loom` concurrency checks in `crates/frankenlibc-membrane/tests/loom_concurrency_proofs.rs`), `PO-22` (Galois connection `galois_connection.smt2`), `PO-23` (Monotonic safety lattice `lattice_monotonicity.smt2`), and `PO-24` (Dual-key canary non-leakage `dual_key_canary_nonleakage.smt2`) are executed against real `z3` (`unsat`-of-negation) via `scripts/check_proof_obligations.sh` alongside six additional solver-discharged obligations (`10/24` discharged, `14/24` explicitly `deferred` in `tests/conformance/proof_obligations_binder.v1.json`).
+- Remaining after bead closure: stronger full-codebase mechanization beyond the checked Z3/`loom`/Rust proof surface (for example, Lean/Coq/Kani over the remaining `14/24` deferred obligations tracked in `bd-reality-202609-lx578q.70`).

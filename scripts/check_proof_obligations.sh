@@ -15,13 +15,15 @@ VERIFIER="${ROOT}/docs/proofs/mechanized/verify_core_proofs.py"
 OUT_DIR="${ROOT}/target/conformance"
 REPORT="${OUT_DIR}/proof_obligations_execution.report.json"
 LOG="${OUT_DIR}/proof_obligations_execution.log.jsonl"
+SOLVER_LOG="${OUT_DIR}/mechanized_solver_proofs.log.jsonl"
 
 mkdir -p "${OUT_DIR}"
 
-python3 - "${ROOT}" "${BINDER}" "${VERIFIER}" "${REPORT}" "${LOG}" <<'PY'
+python3 - "${ROOT}" "${BINDER}" "${VERIFIER}" "${REPORT}" "${LOG}" "${SOLVER_LOG}" <<'PY'
 import datetime
 import hashlib
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -31,6 +33,7 @@ binder_path = pathlib.Path(sys.argv[2])
 verifier_path = pathlib.Path(sys.argv[3])
 report_path = pathlib.Path(sys.argv[4])
 log_path = pathlib.Path(sys.argv[5])
+solver_log_path = pathlib.Path(sys.argv[6])
 
 def sha256_file(p: pathlib.Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
@@ -48,8 +51,8 @@ if len(set(all_binder_ids)) != len(all_binder_ids) or any(not oid for oid in all
 discharged_rows = [o for o in obligations if o.get("status") == "discharged"]
 deferred_rows = [o for o in obligations if o.get("status") == "deferred"]
 
-if len(discharged_rows) < 4:
-    sys.exit(f"FAIL: expected >= 4 discharged core safety obligations, found {len(discharged_rows)}")
+if len(discharged_rows) < 10:
+    sys.exit(f"FAIL: expected >= 10 Z3-discharged obligations, found {len(discharged_rows)}")
 if len(discharged_rows) + len(deferred_rows) != len(obligations):
     sys.exit("FAIL: binder contains obligation with status outside {discharged, deferred}")
 
@@ -96,6 +99,18 @@ if cp.returncode != 0:
 exec_report = json.loads(report_path.read_text(encoding="utf-8"))
 if exec_report.get("status") != "pass":
     sys.exit(f"FAIL: verifier report status != pass: {exec_report.get('status')}")
+solver_name = str(exec_report.get("solver_name", ""))
+solver_version = str(exec_report.get("solver_version", ""))
+if solver_name != "z3" or "Z3" not in solver_version:
+    sys.exit(f"FAIL: external z3 solver execution required; got solver_name={solver_name!r}, solver_version={solver_version!r}")
+stdio_smt = exec_report.get("stdio_tables_smt")
+if (
+    not isinstance(stdio_smt, dict)
+    or stdio_smt.get("solver_name") != "z3"
+    or stdio_smt.get("solver_result") != "unsat"
+    or int(stdio_smt.get("check_sat_count", 0)) < 4
+):
+    sys.exit(f"FAIL: stdio_tables.smt2 unsat-of-negation verification failed: {stdio_smt}")
 
 exec_obligations = exec_report.get("obligations", [])
 verified_by_id = {o["obligation_id"]: o for o in exec_obligations}
@@ -200,9 +215,64 @@ with log_path.open("w", encoding="utf-8") as fh:
     for row in log_rows:
         fh.write(json.dumps(row, sort_keys=True) + "\n")
 
+git_rev = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(root), capture_output=True, text=True, check=False)
+source_commit = git_rev.stdout.strip() if git_rev.returncode == 0 else "unknown"
+loom_schedules = int(os.environ.get("FRANKENLIBC_LOOM_SCHEDULES_EXPLORED", "0"))
+solver_rows = []
+for o in discharged_rows:
+    oid = o["id"]
+    vres = verified_by_id[oid]
+    smt = vres["smt2_artifact"]
+    solver_rows.append({
+        "timestamp": now,
+        "trace_id": f"rc41-z3-{oid.lower()}",
+        "bead_id": "bd-reality-202609-lx578q.41",
+        "source_commit": source_commit,
+        "obligation_id": oid,
+        "solver_name": smt.get("solver_name", solver_name),
+        "solver_version": smt.get("solver_version", solver_version),
+        "query_sha256": smt["sha256"],
+        "solver_result": smt.get("solver_result", "unsat"),
+        "loom_schedules_explored": loom_schedules if oid == "PO-09" else 0,
+        "mutant_id": "none",
+        "status": "pass",
+    })
+solver_rows.append({
+    "timestamp": now,
+    "trace_id": "rc41-z3-stdio-tables",
+    "bead_id": "bd-reality-202609-lx578q.41",
+    "source_commit": source_commit,
+    "obligation_id": "STDIO-TABLES",
+    "solver_name": stdio_smt["solver_name"],
+    "solver_version": stdio_smt["solver_version"],
+    "query_sha256": stdio_smt["sha256"],
+    "solver_result": stdio_smt["solver_result"],
+    "loom_schedules_explored": 0,
+    "mutant_id": "none",
+    "status": "pass",
+})
+for m in mutants_doc["mutants"]:
+    solver_rows.append({
+        "timestamp": now,
+        "trace_id": f"rc41-mutant-{m['mutant_id']}",
+        "bead_id": "bd-reality-202609-lx578q.41",
+        "source_commit": source_commit,
+        "obligation_id": m["obligation_id"],
+        "solver_name": m.get("solver_name", solver_name),
+        "solver_version": solver_version,
+        "query_sha256": verifier_sha,
+        "solver_result": "sat_counterexample_rejected",
+        "loom_schedules_explored": loom_schedules if m["obligation_id"] == "PO-09" else 0,
+        "mutant_id": m["mutant_id"],
+        "status": "pass",
+    })
+with solver_log_path.open("w", encoding="utf-8") as fh:
+    for row in solver_rows:
+        fh.write(json.dumps(row, sort_keys=True) + "\n")
+
 print(
-    f"PASS: check_proof_obligations (discharged={len(discharged_rows)}/{len(obligations)}, "
+    f"PASS: check_proof_obligations (solver={solver_version}, discharged={len(discharged_rows)}/{len(obligations)}, "
     f"deferred={len(deferred_rows)}, assertions={exec_report['total_assertions']}, "
-    f"mutants_rejected={len(mutants_list)}/{len(mutants_list)}, log={log_path.relative_to(root)})"
+    f"mutants_rejected={len(mutants_list)}/{len(mutants_list)}, log={log_path.relative_to(root)}, solver_log={solver_log_path.relative_to(root)})"
 )
 PY

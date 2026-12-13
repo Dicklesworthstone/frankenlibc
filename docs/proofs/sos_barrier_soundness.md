@@ -95,6 +95,13 @@ Implication:
 - failure to find a certificate does not imply invariant is false
 - synthesis degree/basis choices determine certifiable subset
 
+## Mechanized Z3 Verification Status (PO-07)
+Under `bd-reality-202609-lx578q.40` / `.41`, `PO-07` (`Barrier Invariance Theorem`) is machine-checked in `QF_NRA` by real `z3` via `docs/proofs/mechanized/po07_sos_barrier_invariance.smt2` and enforced by `scripts/check_proof_obligations.sh`:
+- Strict positivity `B(f, q, p) >= 0.25` on the safe normalized arena region `f^2 + q^2 + p^2 <= 0.75`.
+- Strict negativity `B(f, q, p) <= -0.25` on the unsafe overflow region `f^2 + q^2 + p^2 >= 1.25`.
+- Forward invariance `B(x') >= B(x)` under admitted arena quarantine drain/reclaim contraction transitions.
+- Honest scope boundary: offline `artifacts/sos/*.task` synthesis remains PSD/Cholesky certificate checking (`PO-15` stays `deferred` among the 14/24 deferred binder obligations), while `PO-07` discharges the bounded normalized arena barrier invariance model with live `z3` `unsat`-of-negation proofs and anti-tautology mutants.
+
 ## Follow-on Work
 Remaining hardening items:
 - formalized completeness-bound examples tied to concrete FrankenLibC invariants

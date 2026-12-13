@@ -12,60 +12,71 @@ use loom::sync::Arc;
 use loom::sync::Mutex;
 use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use loom::thread;
+use std::sync::Arc as StdArc;
 use std::sync::atomic::{AtomicUsize as StdAtomicUsize, Ordering as StdOrdering};
 
 /// 1. EBR 3-epoch grace period protocol (`crates/frankenlibc-membrane/src/ebr.rs`):
-/// A reader pins `global_epoch` (Acquire) and publishes `slot_pinned = true` +
-/// `slot_epoch` (Release), then accesses a live object retired at epoch 0.
-/// A reclaimer advances `global_epoch` only when every pinned slot satisfies
-/// `slot_epoch >= current`, and reclaims bucket `(new_epoch - 3)` (never reclaiming
-/// an item retired at epoch `e` while any active reader has `slot_epoch <= e + 1`).
+/// Models `EbrCollector::pin` / `unpin` / `try_advance` verbatim: each thread's
+/// `(count, epoch)` (`EbrPinState`) is protected by `slot.pins: Mutex<...>`,
+/// `pin()` loads `global_epoch` (`SeqCst`) and increments `count` inside the
+/// slot lock, and `try_advance()` scans `slot.pins` + publishes `new_epoch`
+/// (`SeqCst`) before reclaiming bucket `(new_epoch - 3)` outside the lock.
 #[test]
 fn loom_ebr_three_epoch_grace_period_forbids_uaf() {
-    let schedules = StdAtomicUsize::new(0);
-    loom::model(|| {
-        schedules.fetch_add(1, StdOrdering::Relaxed);
+    let schedules = StdArc::new(StdAtomicUsize::new(0));
+    let schedules_cb = StdArc::clone(&schedules);
+    loom::model(move || {
+        schedules_cb.fetch_add(1, StdOrdering::Relaxed);
         let global_epoch = Arc::new(AtomicUsize::new(0));
-        let slot_pinned = Arc::new(AtomicBool::new(false));
-        let slot_epoch = Arc::new(AtomicUsize::new(0));
+        // Mirrors `EbrSlot::pins: Mutex<EbrPinState { count, epoch }>`.
+        let slot_pins = Arc::new(Mutex::new((0usize, 0usize)));
         // Tracks whether object retired at epoch 0 has been reclaimed.
         let reclaimed = Arc::new(AtomicBool::new(false));
-        // Reader acquires a pin before reading the object.
+
         let r_global = Arc::clone(&global_epoch);
-        let r_pinned = Arc::clone(&slot_pinned);
-        let r_epoch = Arc::clone(&slot_epoch);
+        let r_pins = Arc::clone(&slot_pins);
         let r_reclaimed = Arc::clone(&reclaimed);
 
         let reader = thread::spawn(move || {
-            let e = r_global.load(Ordering::Acquire);
-            r_epoch.store(e, Ordering::Release);
-            r_pinned.store(true, Ordering::SeqCst);
-            // Re-read global epoch after publishing pin (SeqCst fence equivalent
-            // to EbrCollector::pin holding slot mutex).
-            let observed = r_global.load(Ordering::SeqCst);
-            if observed == 0 {
+            // Mirrors `EbrCollector::pin`: sample `global_epoch` under `slot.pins`.
+            let pinned_epoch = {
+                let mut pins = r_pins.lock().unwrap();
+                if pins.0 == 0 {
+                    pins.1 = r_global.load(Ordering::SeqCst);
+                }
+                pins.0 += 1;
+                pins.1
+            };
+            if pinned_epoch == 0 {
                 // While pinned at epoch 0, an object retired at epoch 0 must NEVER be reclaimed.
                 assert!(
                     !r_reclaimed.load(Ordering::Acquire),
                     "UAF: object retired at epoch 0 reclaimed while reader pinned at epoch 0"
                 );
             }
-            r_pinned.store(false, Ordering::Release);
+            // Mirrors `EbrCollector::unpin`.
+            let mut pins = r_pins.lock().unwrap();
+            pins.0 -= 1;
         });
 
-        // Reclaimer attempts up to 3 advances (0 -> 1 -> 2 -> 3) honoring EBR rule:
-        // only advance current -> current + 1 if !slot_pinned || slot_epoch >= current;
-        // reclaim epoch-0 bucket only when new_epoch >= 3.
+        // Mirrors `EbrCollector::try_advance`: up to 3 advances (0 -> 1 -> 2 -> 3).
+        // Under the scan critical section, only advance if `count == 0 || epoch >= current`,
+        // detach bucket `(new_epoch - 3)` and publish `global_epoch = new_epoch` (SeqCst),
+        // then run deferred cleanup outside the lock.
         for _ in 0..3 {
-            let cur = global_epoch.load(Ordering::Acquire);
-            let pinned = slot_pinned.load(Ordering::SeqCst);
-            let pe = slot_epoch.load(Ordering::Acquire);
-            if !pinned || pe >= cur {
-                let next = cur + 1;
-                global_epoch.store(next, Ordering::SeqCst);
-                if next >= 3 {
-                    reclaimed.store(true, Ordering::Release);
+            let should_reclaim = {
+                let pins = slot_pins.lock().unwrap();
+                let cur = global_epoch.load(Ordering::Acquire);
+                if pins.0 == 0 || pins.1 >= cur {
+                    let next = cur + 1;
+                    global_epoch.store(next, Ordering::SeqCst);
+                    next >= 3
+                } else {
+                    false
                 }
+            };
+            if should_reclaim {
+                reclaimed.store(true, Ordering::Release);
             }
         }
 
@@ -85,9 +96,10 @@ fn loom_ebr_three_epoch_grace_period_forbids_uaf() {
 /// mismatch, and never observes torn `(a, b)` where `b != a * 2 + 1`.
 #[test]
 fn loom_seqlock_snapshot_no_torn_reads() {
-    let schedules = StdAtomicUsize::new(0);
-    loom::model(|| {
-        schedules.fetch_add(1, StdOrdering::Relaxed);
+    let schedules = StdArc::new(StdAtomicUsize::new(0));
+    let schedules_cb = StdArc::clone(&schedules);
+    loom::model(move || {
+        schedules_cb.fetch_add(1, StdOrdering::Relaxed);
         let version = Arc::new(AtomicUsize::new(0));
         let data = Arc::new(Mutex::new((1usize, 3usize)));
 
@@ -123,9 +135,10 @@ fn loom_seqlock_snapshot_no_torn_reads() {
 /// must NEVER observe uninitialized payload fields.
 #[test]
 fn loom_rcu_publish_never_observes_uninitialized_payload() {
-    let schedules = StdAtomicUsize::new(0);
-    loom::model(|| {
-        schedules.fetch_add(1, StdOrdering::Relaxed);
+    let schedules = StdArc::new(StdAtomicUsize::new(0));
+    let schedules_cb = StdArc::clone(&schedules);
+    loom::model(move || {
+        schedules_cb.fetch_add(1, StdOrdering::Relaxed);
         let active_idx = Arc::new(AtomicUsize::new(0));
         let slot0 = Arc::new(AtomicUsize::new(0x1111));
         let slot1 = Arc::new(AtomicUsize::new(0));
@@ -161,9 +174,10 @@ fn loom_rcu_publish_never_observes_uninitialized_payload() {
 /// the cache entry can never observe a Freed slot via a stale-generation hit.
 #[test]
 fn loom_tls_cache_epoch_invalidation_prevents_stale_hit() {
-    let schedules = StdAtomicUsize::new(0);
-    loom::model(|| {
-        schedules.fetch_add(1, StdOrdering::Relaxed);
+    let schedules = StdArc::new(StdAtomicUsize::new(0));
+    let schedules_cb = StdArc::clone(&schedules);
+    loom::model(move || {
+        schedules_cb.fetch_add(1, StdOrdering::Relaxed);
         let slot_freed = Arc::new(AtomicBool::new(false));
         let global_cache_epoch = Arc::new(AtomicUsize::new(1));
         let cached_entry_epoch = 1usize;

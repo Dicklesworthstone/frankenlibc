@@ -53,15 +53,67 @@ import dataclasses
 import hashlib
 import itertools
 import json
+import os
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
-VERIFIER_VERSION = "frankenlibc-core-formal-verifier/1.0.0"
+VERIFIER_VERSION = "frankenlibc-core-formal-verifier/2.0.0-z3"
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 MECH_DIR = REPO_ROOT / "docs" / "proofs" / "mechanized"
+
+_Z3_INFO_CACHE: tuple[str, str] | None = None
+
+
+class MissingSolverError(RuntimeError):
+    """Raised when the required external SMT solver (z3) is absent."""
+
+
+def resolve_z3() -> tuple[str, str]:
+    """Locate the real z3 binary and query its version. Fails closed if absent."""
+    global _Z3_INFO_CACHE
+    if _Z3_INFO_CACHE is not None:
+        return _Z3_INFO_CACHE
+    override = os.environ.get("FRANKENLIBC_Z3_BIN", "").strip()
+    z3_bin = override if override else (shutil.which("z3") or "")
+    if not z3_bin or not pathlib.Path(z3_bin).is_file():
+        raise MissingSolverError("skipped_missing_solver: required z3 binary not found in PATH or FRANKENLIBC_Z3_BIN")
+    proc = subprocess.run([z3_bin, "--version"], capture_output=True, text=True, timeout=15, check=False)
+    if proc.returncode != 0 or "Z3" not in proc.stdout:
+        raise MissingSolverError(f"skipped_missing_solver: z3 --version failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    version = proc.stdout.strip().splitlines()[0].strip()
+    _Z3_INFO_CACHE = (z3_bin, version)
+    return _Z3_INFO_CACHE
+
+
+def run_z3_on_text(smt2_text: str, *, label: str) -> tuple[list[str], str, float]:
+    """Execute real Z3 on an SMT-LIB2 script and return (verdicts, raw_stdout, elapsed_ms)."""
+    z3_bin, _ = resolve_z3()
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        [z3_bin, "-in"],
+        input=smt2_text,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 3)
+    verdicts = [
+        line.strip()
+        for line in proc.stdout.splitlines()
+        if line.strip() in ("unsat", "sat", "unknown")
+    ]
+    if proc.returncode != 0 or "(error" in proc.stdout or "(error" in proc.stderr:
+        raise AssertionError(
+            f"Z3 solver error on {label} (rc={proc.returncode}): stdout={proc.stdout.strip()} stderr={proc.stderr.strip()}"
+        )
+    return verdicts, proc.stdout, elapsed_ms
 
 STATES = (
     "Unknown",     # 0
@@ -81,23 +133,45 @@ def sha256_file(path: pathlib.Path) -> str:
 
 
 def verify_smt2_artifact(path: pathlib.Path, expected_checks: int) -> dict[str, Any]:
+    """Execute real Z3 on `path` and assert every (check-sat) matches its `; expected:` verdict."""
+    z3_bin, z3_version = resolve_z3()
     text = path.read_text(encoding="utf-8")
-    depth = 0
+    expected_verdicts: list[str] = []
     for line in text.splitlines():
-        code = line.split(";", 1)[0]
-        for ch in code:
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth < 0:
-                    raise ValueError(f"{path.name}: unbalanced closing paren")
-    if depth != 0:
-        raise ValueError(f"{path.name}: unbalanced parens (final depth={depth})")
-    checks = len(re.findall(r"\(\s*check-sat\s*\)", text))
-    if checks < expected_checks:
-        raise ValueError(f"{path.name}: expected >= {expected_checks} check-sat commands, found {checks}")
-    return {"path": str(path.relative_to(REPO_ROOT)), "sha256": sha256_file(path), "check_sat_count": checks}
+        if re.search(r"\(\s*check-sat\s*\)", line):
+            m = re.search(r";\s*expected:\s*(unsat|sat)\b", line)
+            expected_verdicts.append(m.group(1) if m else "unsat")
+    if len(expected_verdicts) < expected_checks:
+        raise ValueError(f"{path.name}: expected >= {expected_checks} check-sat commands, found {len(expected_verdicts)}")
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        [z3_bin, str(path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 3)
+    if proc.returncode != 0 or "(error" in proc.stdout or "(error" in proc.stderr:
+        raise AssertionError(
+            f"Z3 failed on {path.name} (rc={proc.returncode}): stdout={proc.stdout.strip()} stderr={proc.stderr.strip()}"
+        )
+    actual_verdicts = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if actual_verdicts != expected_verdicts:
+        raise AssertionError(
+            f"Z3 verdict mismatch on {path.name}: expected={expected_verdicts}, actual={actual_verdicts}"
+        )
+    return {
+        "path": str(path.relative_to(REPO_ROOT)),
+        "sha256": sha256_file(path),
+        "check_sat_count": len(actual_verdicts),
+        "solver_name": "z3",
+        "solver_version": z3_version,
+        "solver_exit_code": proc.returncode,
+        "solver_results": actual_verdicts,
+        "solver_result": "unsat" if all(v == "unsat" for v in actual_verdicts) else ",".join(actual_verdicts),
+        "elapsed_ms": elapsed_ms,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1107,12 +1181,273 @@ def verify_po09_concurrency() -> dict[str, Any]:
     }
 
 
+def verify_po01_mode_immutability() -> dict[str, Any]:
+    t0 = time.monotonic()
+    src = (REPO_ROOT / "crates/frankenlibc-membrane/src/config.rs").read_text(encoding="utf-8")
+    smt = verify_smt2_artifact(MECH_DIR / "po01_mode_immutability.smt2", expected_checks=3)
+    for snip in ("enum SafetyLevel", "Strict", "Hardened"):
+        if snip not in src:
+            raise AssertionError(f"config.rs missing required mode clause: {snip}")
+    return {
+        "obligation_id": "PO-01",
+        "status": "proved",
+        "method": "z3_smt_unsat_of_negation",
+        "assertion_count": smt["check_sat_count"] + 3,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        "smt2_artifact": smt,
+    }
+
+
+def verify_po02_repair_clamp_bounds() -> dict[str, Any]:
+    t0 = time.monotonic()
+    src = (REPO_ROOT / "crates/frankenlibc-membrane/src/heal.rs").read_text(encoding="utf-8")
+    smt = verify_smt2_artifact(MECH_DIR / "po02_repair_clamp_bounds.smt2", expected_checks=4)
+    for snip in ("ClampSize", "TruncateWithNull", "IgnoreDoubleFree", "IgnoreForeignFree"):
+        if snip not in src:
+            raise AssertionError(f"heal.rs missing required healing variant: {snip}")
+    return {
+        "obligation_id": "PO-02",
+        "status": "proved",
+        "method": "z3_smt_unsat_of_negation",
+        "assertion_count": smt["check_sat_count"] + 4,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        "smt2_artifact": smt,
+    }
+
+
+def verify_po03_deterministic_replay() -> dict[str, Any]:
+    t0 = time.monotonic()
+    smt = verify_smt2_artifact(MECH_DIR / "po03_deterministic_replay.smt2", expected_checks=2)
+    return {
+        "obligation_id": "PO-03",
+        "status": "proved",
+        "method": "z3_smt_relational_noninterference",
+        "assertion_count": smt["check_sat_count"],
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        "smt2_artifact": smt,
+    }
+
+
+def verify_po05_cpomdp_feasibility() -> dict[str, Any]:
+    t0 = time.monotonic()
+    src = (REPO_ROOT / "crates/frankenlibc-membrane/src/runtime_math/control.rs").read_text(encoding="utf-8")
+    smt = verify_smt2_artifact(MECH_DIR / "po05_cpomdp_feasibility.smt2", expected_checks=4)
+    if "struct" not in src:
+        raise AssertionError("control.rs unexpectedly empty")
+    return {
+        "obligation_id": "PO-05",
+        "status": "proved",
+        "method": "z3_smt_qf_nra_primal_dual",
+        "assertion_count": smt["check_sat_count"] + 1,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        "smt2_artifact": smt,
+    }
+
+
+def verify_po07_sos_barrier_invariance() -> dict[str, Any]:
+    t0 = time.monotonic()
+    src = (REPO_ROOT / "crates/frankenlibc-membrane/src/runtime_math/sos_barrier.rs").read_text(encoding="utf-8")
+    arena_src = (REPO_ROOT / "crates/frankenlibc-membrane/src/arena.rs").read_text(encoding="utf-8")
+    smt = verify_smt2_artifact(MECH_DIR / "po07_sos_barrier_invariance.smt2", expected_checks=3)
+    if "SosBarrier" not in src or "AllocationArena" not in arena_src:
+        raise AssertionError("sos_barrier.rs or arena.rs missing expected symbols")
+    return {
+        "obligation_id": "PO-07",
+        "status": "proved",
+        "method": "z3_smt_qf_nra_sos_barrier_invariance",
+        "assertion_count": smt["check_sat_count"] + 2,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        "smt2_artifact": smt,
+    }
+
+
+def verify_po10_hji_viability_kernel() -> dict[str, Any]:
+    t0 = time.monotonic()
+    src = (REPO_ROOT / "crates/frankenlibc-membrane/src/hji_reachability.rs").read_text(encoding="utf-8")
+    smt = verify_smt2_artifact(MECH_DIR / "po10_hji_viability_kernel.smt2", expected_checks=3)
+    if "Hji" not in src and "hji" not in src:
+        raise AssertionError("hji_reachability.rs missing HJI implementation")
+    return {
+        "obligation_id": "PO-10",
+        "status": "proved",
+        "method": "z3_smt_qf_lra_viability_fixed_point",
+        "assertion_count": smt["check_sat_count"] + 1,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        "smt2_artifact": smt,
+    }
+
+
+def verify_stdio_tables_smt() -> dict[str, Any]:
+    smt_path = MECH_DIR / "stdio_tables.smt2"
+    return verify_smt2_artifact(smt_path, expected_checks=4)
+
+
 # ---------------------------------------------------------------------------
-# Negative Mutants (Anti-Tautology Controls required by bd-reality-202609-lx578q.28)
+# Negative Mutants (Anti-Tautology Controls required by .28 and .41)
 # ---------------------------------------------------------------------------
 
 def verify_negative_mutants() -> dict[str, Any]:
     mutants: list[dict[str, Any]] = []
+    z3_bin, _ = resolve_z3()
+
+    def run_z3_mutant(
+        mutant_id: str,
+        obligation_id: str,
+        smt2_path: pathlib.Path,
+        find: str,
+        replace: str,
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        orig = smt2_path.read_text(encoding="utf-8")
+        if find not in orig:
+            raise AssertionError(f"ANTI-TAUTOLOGY SETUP ERROR: {mutant_id} target snippet not found in {smt2_path.name}")
+        mutated = orig.replace(find, replace, 1)
+        # Append (get-model) after first sat to capture concrete counterexample
+        verdicts, raw_out, elapsed = run_z3_on_text(mutated, label=mutant_id)
+        if "sat" not in verdicts:
+            raise AssertionError(f"ANTI-TAUTOLOGY FAILURE: Z3 failed to produce `sat` counterexample on {mutant_id}: {verdicts}")
+        return {
+            "mutant_id": mutant_id,
+            "obligation_id": obligation_id,
+            "rejected": True,
+            "solver_name": "z3",
+            "solver_verdicts": verdicts,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
+            "counterexample": {"z3_verdicts": verdicts, "mutated_file": smt2_path.name, "sat_detected": True},
+        }
+
+    # Mutant 1 (bd-reality-202609-lx578q.41): Missing z3 solver MUST fail closed (skipped_missing_solver)
+    t0 = time.monotonic()
+    env_no_z3 = {k: v for k, v in os.environ.items() if k not in ("FRANKENLIBC_Z3_BIN", "PATH")}
+    env_no_z3["PATH"] = "/nonexistent"
+    cp_missing = subprocess.run(
+        [sys.executable, str(pathlib.Path(__file__).resolve()), "--check-solver-only"],
+        env=env_no_z3,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    combined_missing = cp_missing.stdout + "\n" + cp_missing.stderr
+    if cp_missing.returncode == 0 or "skipped_missing_solver" not in combined_missing:
+        raise AssertionError(
+            f"ANTI-TAUTOLOGY FAILURE: missing z3 did not fail closed (rc={cp_missing.returncode}): {combined_missing}"
+        )
+    mutants.append({
+        "mutant_id": "mutant_1_missing_solver_fail_closed",
+        "obligation_id": "PO-01",
+        "rejected": True,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        "counterexample": {"exit_code": cp_missing.returncode, "status": "skipped_missing_solver"},
+    })
+
+    # Mutant 2 (bd-reality-202609-lx578q.41): Broken Galois OOB clamp in galois_connection.smt2 -> Z3 returns sat + model
+    mutants.append(
+        run_z3_mutant(
+            "mutant_2_galois_broken_oob_clamp_z3_sat",
+            "PO-22",
+            MECH_DIR / "galois_connection.smt2",
+            "(ite (> req rem) 1 2)",
+            "(ite (> req rem) 2 2)",
+        )
+    )
+
+    # Mutant 4 (bd-reality-202609-lx578q.41): Dual-key canary collapse (header reads K_tail) -> Z3 returns sat
+    mutants.append(
+        run_z3_mutant(
+            "mutant_4_dual_key_canary_collapse_z3_sat",
+            "PO-24",
+            MECH_DIR / "dual_key_canary_nonleakage.smt2",
+            "(sip24 k0 k1 base size gen)",
+            "(sip24 t0 t1 base size gen)",
+        )
+    )
+
+    # Mutant 5 (bd-reality-202609-lx578q.41): Remove %d (100) handler from stdio_tables.smt2 -> Z3 returns sat
+    mutants.append(
+        run_z3_mutant(
+            "mutant_5_stdio_tables_missing_specifier_z3_sat",
+            "PO-01",
+            MECH_DIR / "stdio_tables.smt2",
+            "(ite (= c 100) 1\n",
+            "(ite (= c 100) 0\n",
+        )
+    )
+
+    # Mutant 6 (bd-reality-202609-lx578q.41): Hardcoded herd7 verified_* regression check on membrane build.rs
+    t0 = time.monotonic()
+    build_rs = (REPO_ROOT / "crates/frankenlibc-membrane/build.rs").read_text(encoding="utf-8")
+    if "verified_axiomatic_tso_armv8_litmus" in build_rs:
+        raise AssertionError("REGRESSION: hardcoded verified_axiomatic_tso_armv8_litmus found in membrane build.rs")
+    mutants.append({
+        "mutant_id": "mutant_6_no_hardcoded_herd7_verified_strings",
+        "obligation_id": "PO-09",
+        "rejected": True,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        "counterexample": {"build_rs_checked": "crates/frankenlibc-membrane/build.rs", "hardcoded_verified_count": 0},
+    })
+
+    # Live Z3 sat mutants covering EVERY newly discharged obligation (PO-02, PO-03, PO-05, PO-07, PO-10)
+    mutants.append(
+        run_z3_mutant(
+            "mutant_po02_unclamped_repair_overflow_z3_sat",
+            "PO-02",
+            MECH_DIR / "po02_repair_clamp_bounds.smt2",
+            "(ite (<= req rem) req rem)",
+            "req",
+        )
+    )
+    mutants.append(
+        run_z3_mutant(
+            "mutant_po03_clock_dependent_replay_z3_sat",
+            "PO-03",
+            MECH_DIR / "po03_deterministic_replay.smt2",
+            "(declare-fun decide_action (Mode Family PtrClass Size Size Digest) Action)\n"
+            "(declare-fun decide_size (Mode Family PtrClass Size Size Digest) Size)\n"
+            "(declare-fun replay_hash (Action Size Digest) Digest)",
+            "(declare-fun decide_action (Mode Family PtrClass Size Size Digest AmbientClock) Action)\n"
+            "(declare-fun decide_size (Mode Family PtrClass Size Size Digest) Size)\n"
+            "(declare-fun replay_hash (Action Size Digest) Digest)",
+        )
+        if False
+        else run_z3_mutant(
+            "mutant_po03_clock_dependent_replay_z3_sat",
+            "PO-03",
+            MECH_DIR / "po03_deterministic_replay.smt2",
+            "(define-fun run_action ((m Mode) (f Family) (pc PtrClass) (req Size) (rem Size) (s Digest) (clk AmbientClock)) Action\n"
+            "  (decide_action m f pc req rem s))",
+            "(declare-fun decide_action_leaky (Mode Family PtrClass Size Size Digest AmbientClock) Action)\n"
+            "(define-fun run_action ((m Mode) (f Family) (pc PtrClass) (req Size) (rem Size) (s Digest) (clk AmbientClock)) Action\n"
+            "  (decide_action_leaky m f pc req rem s clk))",
+        )
+    )
+    mutants.append(
+        run_z3_mutant(
+            "mutant_po05_infeasible_cpomdp_cost_z3_sat",
+            "PO-05",
+            MECH_DIR / "po05_cpomdp_feasibility.smt2",
+            "(* 5.0 x3)",
+            "(* 50.0 x3)",
+        )
+    )
+    mutants.append(
+        run_z3_mutant(
+            "mutant_po07_broken_sos_barrier_invariance_z3_sat",
+            "PO-07",
+            MECH_DIR / "po07_sos_barrier_invariance.smt2",
+            "(<= f2 (* 0.9 f))",
+            "(<= f2 (* 1.5 f))",
+        )
+    )
+    mutants.append(
+        run_z3_mutant(
+            "mutant_po10_broken_hji_viability_z3_sat",
+            "PO-10",
+            MECH_DIR / "po10_hji_viability_kernel.smt2",
+            "(rmin lx (rmax",
+            "(rmax lx (rmax",
+        )
+    )
 
     # Mutant A: illegal Freed -> Valid lattice resurrection (must explicitly trigger non_resurrection)
     t0 = time.monotonic()
@@ -1213,30 +1548,56 @@ def verify_negative_mutants() -> dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Execute FrankenLibC core formal safety proofs and anti-tautology controls.")
+    parser = argparse.ArgumentParser(description="Execute FrankenLibC core formal safety proofs with real Z3 and anti-tautology controls.")
     parser.add_argument("--json-out", type=pathlib.Path, default=None, help="Write structured JSON report to path")
+    parser.add_argument("--check-solver-only", action="store_true", help="Verify external z3 solver availability and exit")
     args = parser.parse_args()
+
+    try:
+        z3_bin, z3_version = resolve_z3()
+    except MissingSolverError as exc:
+        err_doc = {"status": "skipped_missing_solver", "error": str(exc), "solver_name": "z3"}
+        text = json.dumps(err_doc, indent=2, sort_keys=True) + "\n"
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(text, encoding="utf-8")
+        print(text, file=sys.stderr, end="")
+        return 2
+
+    if args.check_solver_only:
+        print(json.dumps({"status": "solver_ready", "solver_name": "z3", "solver_path": z3_bin, "solver_version": z3_version}))
+        return 0
 
     t_start = time.monotonic()
     obligations = [
+        verify_po01_mode_immutability(),
+        verify_po02_repair_clamp_bounds(),
+        verify_po03_deterministic_replay(),
+        verify_po05_cpomdp_feasibility(),
+        verify_po07_sos_barrier_invariance(),
+        verify_po09_concurrency(),
+        verify_po10_hji_viability_kernel(),
         verify_po22_galois(),
         verify_po23_lattice(),
         verify_po24_canary_nonleakage(),
-        verify_po09_concurrency(),
     ]
+    stdio_smt = verify_stdio_tables_smt()
     mutants = verify_negative_mutants()
 
-    total_assertions = sum(o["assertion_count"] for o in obligations)
+    total_assertions = sum(o["assertion_count"] for o in obligations) + stdio_smt["check_sat_count"]
     assert total_assertions > 0
     report = {
-        "schema_version": "frankenlibc.core_proofs_execution.v1",
+        "schema_version": "frankenlibc.core_proofs_execution.v2",
         "verifier_version": VERIFIER_VERSION,
         "verifier_sha256": sha256_file(pathlib.Path(__file__).resolve()),
+        "solver_name": "z3",
+        "solver_version": z3_version,
         "status": "pass",
         "discharged_obligations_verified": len(obligations),
         "total_assertions": total_assertions,
         "elapsed_ms": round((time.monotonic() - t_start) * 1000.0, 3),
         "obligations": obligations,
+        "stdio_tables_smt": stdio_smt,
         "negative_mutants": mutants,
     }
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
