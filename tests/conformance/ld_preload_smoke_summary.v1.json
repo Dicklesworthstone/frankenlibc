@@ -2,12 +2,14 @@
   "schema_version": "v1",
   "bead": "bd-reality-202609-lx578q.34",
   "source_report_path": "target/ld_preload_smoke/20261211T232700Z-rc34/abi_compat_report.json",
+  "source_report_sha256": "dcef00727ac92780b7f9f6a3d303a84e90c2f7546c2f73091d19d670906987db",
   "run_id": "20261211T232700Z-rc34",
   "checked_at_utc": "2026-12-11T23:28:27Z",
   "checked_date_display": "December 11, 2026",
   "lib_path": "target/release/libfrankenlibc_abi.so",
   "timeout_seconds": 10,
   "stress_iters": 5,
+  "enforce_perf_modes": ["strict"],
   "summary": {
     "total_cases": 366,
     "passes": 362,
@@ -52,7 +54,7 @@
   "notes": [
     "This checked-in summary is the canonical source for README smoke-status claims; regenerate it only from an executed run (scripts/check_ld_preload_smoke_regeneration.sh).",
     "Since bd-rc0923-epic-eeuy4f.4 the battery includes a real-world corpus: GNU FILE-layout fixture (10 constructors), sed, grep, awk, find, tar gzip/xz round-trips, gzip, make, perl, git log/status/diff, a C++ runtime program, Python C extensions and subprocess, getent/NSS, iconv, argp, TZ formatting, named-locale formatting, pthread cancellation/robust/pshared/PI, dlopen/dlclose TLS, GNU custom printf registration/unwind, ELF VM-geometry (.bss/.tbss) + RLIMIT_DATA=10MB gates, and deployed-overhead macrobenchmarks.",
-    "Parity and startup latency gates are enforced in strict AND hardened mode. The four skips are the optional redis-cli/nginx probes. All 362 executed cases pass with zero xfails."
+    "This run required output parity on 177 strict and 175 hardened cases. Only the 177 strict cases required startup timing. All 362 executed cases passed the checks selected for this run with zero xfails. The four skips were optional redis-cli and nginx probes."
   ],
   "source_commit": "4dc2b366b2a59e873dd8c136c01a7d53a7e5b327",
   "lib_sha256": "b0240ce6168b4f979f63a66daeb8fe17f82d685e14f2a8eb9b6db3e41f469600"

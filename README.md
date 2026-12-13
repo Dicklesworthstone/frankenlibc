@@ -244,7 +244,9 @@ Canonical checked smoke artifact: `tests/conformance/ld_preload_smoke_summary.v1
 |---|---|
 | Coreutils | `/bin/ls -la /tmp`, `/bin/cat /etc/hosts`, `/bin/echo`, `/usr/bin/env`, `/bin/sort`, `/bin/wc` |
 
-The December 11 run used source commit `4dc2b366…`. Its raw case records require output parity for 177 strict and 175 hardened cases. They require the startup latency limit for **177 strict and zero hardened cases**. The summary note claiming startup timing coverage in both modes is incorrect. The separate hardened access benchmarks measure a different workload.
+The December 11 run used source commit `4dc2b366…`. Its raw case records require output parity for 177 strict and 175 hardened cases. They require the startup latency limit for **177 strict and zero hardened cases**. The separate hardened access benchmarks measure a different workload.
+
+**Current L1 qualification is blocked.** A December 13 follow-up (`20261213T063610Z-2993372`, library SHA-256 `5776e3613041014b…`) enforced timing in both modes. All 352 required output comparisons matched. Fourteen hardened cases exceeded the 2× limit, including allocation during signal delivery at 31.31× host time. The [bridge plan](docs/planning/REALITY_CHECK_BRIDGE_PLAN.md) records the scope of this run.
 
 The full smoke command now applies the same 2× startup limit in both modes by
 default. Confirmation runs also compare exit status, stdout and stderr. To
@@ -1530,7 +1532,7 @@ FrankenLibC is deliberately staged.
 | Stage | Meaning |
 |---|---|
 | **L0 — Interpose only** | Achieved baseline; `LD_PRELOAD` deployment with host glibc still in the process |
-| **L1 — Hardened interpose** | Current declared level; zero-stub, workload, and performance gates verified (`LD_PRELOAD` over host glibc) |
+| **L1 — Hardened interpose** | Current declared level for `LD_PRELOAD` over host glibc. Hardened startup timing blocks fresh qualification. |
 | **L2 — System-Ready** | All replacement-blocking gates green; ready to ship a non-preload artifact |
 | **L3 — Standalone** | Fully standalone `libfrankenlibc_replace.so`; no host-glibc deployment dependency |
 
@@ -4043,7 +4045,7 @@ Selected project health snapshot:
 | Classified ABI surface | 4,744 symbols; 4,480 native/direct-syscall rows (94.4%), 264 host-backed wrapper rows (5.6%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
 | Tracked Rust files in `crates/` | 2,954 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 302,781 lines |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 302,738 lines |
 | `crates/frankenlibc-membrane/src/` | 114 Rust files, 94,499 lines |
 | `crates/frankenlibc-core/src/` | 209 Rust files, 1,193,871 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
