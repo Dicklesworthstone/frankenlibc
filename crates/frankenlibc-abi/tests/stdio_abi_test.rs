@@ -1440,6 +1440,8 @@ fn setvbuf_readonly_fmemopen_keeps_caller_prefetch_extent_after_mode_change() {
         assert_eq!(storage[0], b'Z');
         assert_eq!(fclose(stream), 0);
     }
+    // Closing a read-only stream must leave the caller's edit intact.
+    assert_eq!(&source, b"0ABCDEFGHZJKL");
 }
 
 #[test]
@@ -2132,7 +2134,11 @@ fn fread_admits_tracked_destination_before_dispatch() {
         ("fread_unlocked", fread_unlocked),
         ("_IO_fread", _IO_fread),
     ];
-    assert_ne!(libc::fread as usize, fread as usize, "distinct GNU oracle");
+    assert_ne!(
+        libc::fread as *const (),
+        fread as *const (),
+        "distinct GNU oracle"
+    );
     let policy = frankenlibc_membrane::heal::global_healing_policy();
     let destination = unsafe { frankenlibc_abi::malloc_abi::malloc(13).cast::<u8>() };
     assert!(!destination.is_null());

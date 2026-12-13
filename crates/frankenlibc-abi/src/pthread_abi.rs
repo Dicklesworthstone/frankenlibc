@@ -10546,6 +10546,38 @@ fn current_window_stack_pointer() -> usize {
     }
 }
 
+/// Run a pinned socket's raw fallback in the native cancellation window.
+/// Keep the window machinery in the production ABI even when an integration
+/// target compiles the poll adapters separately. No C symbol is exported.
+///
+/// # Safety
+/// The caller must own the pin, restore its entry signal mask before this
+/// call, and release the pin before delivering cancellation. The operation
+/// must perform only the original blocking syscall with valid arguments.
+#[doc(hidden)]
+#[inline(never)]
+pub unsafe fn pinned_socket_fallback(
+    cancel: CancellationWait,
+    operation: impl FnOnce() -> Result<isize, c_int>,
+) -> Result<Option<isize>, c_int> {
+    // A permitted requester may install the process-wide handler even if
+    // this worker's sandbox denies local disposition setup.
+    let _ = crate::signal_abi::ensure_native_sigcancel_installed();
+    let mut window = NativeCancelWindowGuard::enter(cancel.tid());
+    if cancel.pending() {
+        return Ok(None);
+    }
+    window.arm(cancel.address(), current_window_stack_pointer());
+    let result = operation();
+    let interrupted = window.finish();
+    // A completed syscall remains committed when a request races its return.
+    if interrupted && cancel.pending() {
+        Ok(None)
+    } else {
+        result.map(Some)
+    }
+}
+
 /// The asynchronous-cancel window around one blocking syscall.
 ///
 /// Async-cancel safety: between switching to ASYNCHRONOUS and back, this

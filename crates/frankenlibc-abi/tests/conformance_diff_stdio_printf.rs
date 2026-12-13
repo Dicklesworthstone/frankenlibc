@@ -1,5 +1,4 @@
 #![cfg(target_os = "linux")]
-#![feature(c_variadic)]
 
 //! Differential conformance harness for `<stdio.h>` snprintf / sscanf.
 //!
@@ -1299,8 +1298,7 @@ mod redirected_stdout {
             let slot = if native {
                 &raw mut fl::stdout
             } else {
-                // SAFETY: take the address of the linked GNU stdout cell.
-                unsafe { &raw mut host::stdout }
+                &raw mut host::stdout
             };
             // SAFETY: the isolated child owns this provider's stdout cell.
             let saved = unsafe { slot.replace(stream) };
@@ -1500,8 +1498,8 @@ mod redirected_stdout {
         );
         assert_ne!(fl::fopencookie as *const (), host::fopencookie as *const ());
         assert_ne!(fl::fmemopen as *const (), host::fmemopen as *const ());
-        // SAFETY: compare the addresses without reading either FILE cell.
-        assert_ne!(&raw mut fl::stdout, unsafe { &raw mut host::stdout });
+        // Compare addresses without reading either FILE cell.
+        assert_ne!(&raw mut fl::stdout, &raw mut host::stdout);
 
         let mut compared = 0;
         for (variant, name) in ["printf", "vprintf", "__printf_chk", "__vprintf_chk"]
