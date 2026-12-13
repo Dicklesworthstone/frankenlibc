@@ -1,0 +1,15 @@
+
+running 10 tests
+test manifest_policy_pins_required_invariants ... ok
+test harness_source_registers_replay_classify_subcommand ... ok
+test manifest_anchors_to_tzx36_with_subcommand_name ... ok
+test cli_pass_when_observed_matches_expected_and_lab_available ... ok
+test cli_fails_closed_when_observed_missing_observed_outputs ... ok
+test cli_fails_closed_on_input_record_missing_required_field ... ok
+test cli_tool_failure_when_lab_unavailable ... ok
+test cli_code_failure_when_observed_diverges_and_lab_available ... ok
+test cli_rejects_mixed_rows_even_when_a_previous_pass_exists ... ok
+test cli_validates_both_entire_streams_before_classification ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+

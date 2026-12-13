@@ -1,0 +1,118 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-reality-202609-lx578q.86",
+  "contract": {
+    "behavior": "Compile the actual malloc stress fixture, verify its full three-test signature, force 1000 moves with two extension patterns and reject prefix corruption, allocation failure and dirty calloc bytes.",
+    "acceptance_sha256": "e9aad34d6d4caf7befdac4a3513f439a222aeb008f20e4687396f796ecb0485d",
+    "claim_class": "executed_unit",
+    "evidence_class": "executed_unit",
+    "behavior_paths": [
+      "tests/integration/fixture_malloc_stress.c",
+      "scripts/check_allocator_e2e.sh",
+      "scripts/check_baseline_isa.sh",
+      "tests/conformance/c_fixture_spec.json"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs"
+    ],
+    "source": {
+      "commit": "21ad0ecf920ffb72bac8f340407265947eb4b134",
+      "files": {
+        "tests/integration/fixture_malloc_stress.c": "c8b98a56b57cd355ffa9fed0554f2a6d20cfe6c280a2dd6b7e92815f5e9ff675",
+        "scripts/check_allocator_e2e.sh": "7afcd22241414c6ff794100699fe4af921d96f0811b64562a7e680e4cda21fab",
+        "scripts/check_baseline_isa.sh": "ae211b44a1edca725cc885ac9c05f399609a0924d5433de25a78c92a6430c7cd",
+        "tests/conformance/c_fixture_spec.json": "32b72483b7bcd27bc93ecd99ae42cc4c8f4c968553dfa0879ed2d75c2f9c9b02",
+        "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs": "a6b7943a05f98409d4affb8d08d316b6fa89551762a06a63e5463b0217008a3a"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": []
+    },
+    "not_before": "2026-12-13T03:47:41Z",
+    "gate": {
+      "command": [
+        "target/closure_bins/gentle-stress-21ad0ecf9",
+        "--exact",
+        "malloc_stress_checks_relocated_prefix_before_defining_growth"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "strip=symbols",
+        "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+        "-o",
+        "target/closure_bins/gentle-stress-21ad0ecf9"
+      ],
+      "artifacts": [
+        "target/closure_bins/gentle-stress-21ad0ecf9"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "malloc_stress_checks_relocated_prefix_before_defining_growth"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "rustc",
+      "--edition=2024",
+      "--test",
+      "-C",
+      "debuginfo=0",
+      "-C",
+      "strip=symbols",
+      "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+      "-o",
+      "target/closure_bins/gentle-stress-21ad0ecf9"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-13T03:49:32.145396+00:00",
+    "finished_at": "2026-12-13T03:49:32.819845+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "target/closure_bins/gentle-stress-21ad0ecf9",
+      "--exact",
+      "malloc_stress_checks_relocated_prefix_before_defining_growth"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-13T03:49:32.822128+00:00",
+    "finished_at": "2026-12-13T03:49:33.345883+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "776ca96dbe20dae95eed255db633520a62a632d32d37e0140af1317951416c65",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 1
+  },
+  "artifacts": {
+    "target/closure_bins/gentle-stress-21ad0ecf9": "853a34f150ee98c8e07c73d9a05fabffc8d57c70d2dcc5cc51f88cf310d2ebcd"
+  },
+  "artifact_files": {
+    "target/closure_bins/gentle-stress-21ad0ecf9": "artifact-0"
+  },
+  "source_files": {
+    "tests/integration/fixture_malloc_stress.c": "c8b98a56b57cd355ffa9fed0554f2a6d20cfe6c280a2dd6b7e92815f5e9ff675",
+    "scripts/check_allocator_e2e.sh": "7afcd22241414c6ff794100699fe4af921d96f0811b64562a7e680e4cda21fab",
+    "scripts/check_baseline_isa.sh": "ae211b44a1edca725cc885ac9c05f399609a0924d5433de25a78c92a6430c7cd",
+    "tests/conformance/c_fixture_spec.json": "32b72483b7bcd27bc93ecd99ae42cc4c8f4c968553dfa0879ed2d75c2f9c9b02",
+    "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs": "a6b7943a05f98409d4affb8d08d316b6fa89551762a06a63e5463b0217008a3a"
+  },
+  "executable_sha256": "853a34f150ee98c8e07c73d9a05fabffc8d57c70d2dcc5cc51f88cf310d2ebcd"
+}

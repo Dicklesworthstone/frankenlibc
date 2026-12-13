@@ -38908,6 +38908,884 @@
           }
         }
       }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.50",
+      "title": "[RC] Restore healing verification for version-only cfree and make the documented command runnable",
+      "priority": 1,
+      "labels": [
+        "reality-check-20261212"
+      ],
+      "assignee": "GentleJaguar",
+      "status": "closed",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "cargo test --no-fail-fast -p frankenlibc-harness --test healing_oracle_test"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "bash scripts/check_healing_oracle.sh --verify-only"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.50/receipt.json"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test --no-fail-fast -p frankenlibc-harness --test healing_oracle_test"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "bash scripts/check_healing_oracle.sh --verify-only"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.50/receipt.json"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 3,
+        "complete": 3,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.50",
+        "stream": "safety",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test --no-fail-fast -p frankenlibc-harness --test healing_oracle_test"
+        ],
+        "e2e_cmds": [
+          "bash scripts/check_healing_oracle.sh --verify-only"
+        ],
+        "expected_assertions": [
+          "Run the actual healing gate against a compiled C probe and release ABI and verify all strict and hardened actions."
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/Cargo.toml",
+          "crates/frankenlibc-harness/src/bin/harness.rs",
+          "crates/frankenlibc-harness/src/healing_oracle.rs",
+          "scripts/check_healing_oracle.sh",
+          "tests/integration/fixture_malloc.c",
+          "tests/conformance/healing_oracle_report.v1.json",
+          "crates/frankenlibc-harness/tests/healing_oracle_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.50/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "The test invoked the real healing gate with FRANKENLIBC_HEALING_LIBRARY set to release SHA-256 36e409b7276c0c0719177b1ff2ec004ffb65e664afb42493b177a8fc17b1ca7e and FRANKENLIBC_HEALING_PROBE set to probe SHA-256 d24d93e89ff8db990ad18425f952acbc489e41989c2aaa977ec4a1a88cc2f926. The script runs both modes.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.50/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Run the actual healing gate against a compiled C probe and release ABI and verify all strict and hardened actions.",
+          "acceptance_sha256": "60636a65391f5f48be06870fb19f329575e477bb1d77b2bcadea7f5d7a182b82",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+            "crates/frankenlibc-harness/Cargo.toml",
+            "crates/frankenlibc-harness/src/bin/harness.rs",
+            "crates/frankenlibc-harness/src/healing_oracle.rs",
+            "scripts/check_healing_oracle.sh",
+            "tests/integration/fixture_malloc.c",
+            "tests/conformance/healing_oracle_report.v1.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/healing_oracle_test.rs"
+          ],
+          "source": {
+            "commit": "21ad0ecf920ffb72bac8f340407265947eb4b134",
+            "files": {
+              "Cargo.toml": "ca068fdfa8a572d5e5e090ac7f126eca0846f3cfd937fe61b64020e4f38fef4a",
+              "Cargo.lock": "7947ccb5ad11051788711c52e5c09ea2974fceba37a56e666639992ecd59147c",
+              "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf",
+              ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+              "crates/frankenlibc-harness/Cargo.toml": "ddde7323e84ec1ed4eedb07fcb52f51adc50975feb45be24ccbc9e76f536cf78",
+              "crates/frankenlibc-harness/src/bin/harness.rs": "a5e71400666c0174e5cc9eafe76ac16b33257b1991d16a5243a41a07c3f4c45a",
+              "crates/frankenlibc-harness/src/healing_oracle.rs": "c0f0a21599554fde3e76a9213d5144b4f935ecc925707d93d45cf56bde7e9802",
+              "scripts/check_healing_oracle.sh": "6ce267a9d296aa366b5bcf541066aab88e609ed518043453e4ae8de71d536eb6",
+              "tests/integration/fixture_malloc.c": "6a08f81f208d460da4dbbe879924fece957a01938ee96759a1fc14791c706e35",
+              "tests/conformance/healing_oracle_report.v1.json": "cf88bf4398ce1b040a1ec29956b85111e5f5697c2ca3a8036b9c5f448670bc29",
+              "crates/frankenlibc-harness/tests/healing_oracle_test.rs": "7de3a323fbc8e47042bd810577887f7b271d5a33821ae34330956dcb71e37aaa"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": [
+              "default"
+            ]
+          },
+          "not_before": "2026-12-13T03:47:41Z",
+          "gate": {
+            "command": [
+              "/data/tmp/frankenlibc-gentle-50/debug/build/frankenlibc-harness/7340858e94b31e97/out/healing_oracle_test-7340858e94b31e97"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "cargo",
+              "test",
+              "-Zchecksum-freshness",
+              "--locked",
+              "--config",
+              "build.fingerprint=\"content\"",
+              "--config",
+              "profile.test.package.frankenlibc-harness.strip=\"symbols\"",
+              "--target-dir",
+              "/data/tmp/frankenlibc-gentle-50",
+              "-p",
+              "frankenlibc-harness",
+              "--test",
+              "healing_oracle_test",
+              "--no-run",
+              "--no-fail-fast",
+              "--message-format=json"
+            ],
+            "artifacts": [
+              "/data/tmp/frankenlibc-gentle-50/debug/build/frankenlibc-harness/7340858e94b31e97/out/healing_oracle_test-7340858e94b31e97"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "gate_script_passes_and_emits_artifacts",
+              "strict_and_hardened_rows_cover_all_conditions"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.54",
+      "title": "[RC] Make fixture verification account for every input and adjudicate seven disputed contracts",
+      "priority": 1,
+      "labels": [
+        "reality-check-20261212"
+      ],
+      "assignee": "GentleJaguar",
+      "status": "closed",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "cargo test --no-fail-fast -p frankenlibc-harness --test verify_cli_contract_test"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "harness verify --fixture tests/conformance/fixtures --isolate"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.54/receipt.json"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test --no-fail-fast -p frankenlibc-harness --test verify_cli_contract_test"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "harness verify --fixture tests/conformance/fixtures --isolate"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.54/receipt.json"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 3,
+        "complete": 3,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.54",
+        "stream": "conformance",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test --no-fail-fast -p frankenlibc-harness --test verify_cli_contract_test"
+        ],
+        "e2e_cmds": [
+          "harness verify --fixture tests/conformance/fixtures --isolate"
+        ],
+        "expected_assertions": [
+          "Reject empty and malformed inputs, including malformed siblings, and preserve failed and diagnostic report semantics."
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/Cargo.toml",
+          "crates/frankenlibc-harness/src/bin/harness.rs",
+          "crates/frankenlibc-harness/src/fixtures.rs",
+          "crates/frankenlibc-harness/src/verify.rs",
+          "crates/frankenlibc_conformance/src/lib.rs",
+          "tests/conformance/fixtures/stdio_libio_wave01.json",
+          "tests/conformance/fixtures/unistd_process_filesystem_wave07.json",
+          "tests/conformance/fixtures/wchar_locale_encoding_wave01.json",
+          "tests/conformance/fixtures/wchar_locale_encoding_wave02.json",
+          "crates/frankenlibc-harness/tests/verify_cli_contract_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.54/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "The receipt covers discovery, failure handling and reporting. Full isolated execution and the GNU and OpenSSL comparisons are separate evidence in the issue.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.54/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Reject empty and malformed inputs, including malformed siblings, and preserve failed and diagnostic report semantics.",
+          "acceptance_sha256": "12ae425abc63f185ac4a23f9d8f69c693491c6811746f85903adc3b48e20a6c7",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+            "crates/frankenlibc-harness/Cargo.toml",
+            "crates/frankenlibc-harness/src/bin/harness.rs",
+            "crates/frankenlibc-harness/src/fixtures.rs",
+            "crates/frankenlibc-harness/src/verify.rs",
+            "crates/frankenlibc_conformance/src/lib.rs",
+            "tests/conformance/fixtures/stdio_libio_wave01.json",
+            "tests/conformance/fixtures/unistd_process_filesystem_wave07.json",
+            "tests/conformance/fixtures/wchar_locale_encoding_wave01.json",
+            "tests/conformance/fixtures/wchar_locale_encoding_wave02.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/verify_cli_contract_test.rs"
+          ],
+          "source": {
+            "commit": "21ad0ecf920ffb72bac8f340407265947eb4b134",
+            "files": {
+              "Cargo.toml": "ca068fdfa8a572d5e5e090ac7f126eca0846f3cfd937fe61b64020e4f38fef4a",
+              "Cargo.lock": "7947ccb5ad11051788711c52e5c09ea2974fceba37a56e666639992ecd59147c",
+              "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf",
+              ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+              "crates/frankenlibc-harness/Cargo.toml": "ddde7323e84ec1ed4eedb07fcb52f51adc50975feb45be24ccbc9e76f536cf78",
+              "crates/frankenlibc-harness/src/bin/harness.rs": "a5e71400666c0174e5cc9eafe76ac16b33257b1991d16a5243a41a07c3f4c45a",
+              "crates/frankenlibc-harness/src/fixtures.rs": "5ff3a5f801833f955dd2b68619fd470451a305ed8ba918cf95729cc80be7650b",
+              "crates/frankenlibc-harness/src/verify.rs": "a42fd9e559cbdf77f7bbcfb30b33e6b5745c682d6ccd46c9c35c2082af847eca",
+              "crates/frankenlibc_conformance/src/lib.rs": "671ac9bd917ef2b37473eb8e455c3b1797979c56af5120cf5e3a8fb13c1064b3",
+              "tests/conformance/fixtures/stdio_libio_wave01.json": "8f1b2ca77c98b67044ba4f2d05a697ba18857d39a828ff0a9f015d5ae51b9c1e",
+              "tests/conformance/fixtures/unistd_process_filesystem_wave07.json": "cfad8e281a3431be9b840078ec9adaa64f488f8de59568a88ffdf502c7e25300",
+              "tests/conformance/fixtures/wchar_locale_encoding_wave01.json": "3e7a3efa0eb485237e9cd11a537f8ea8ab1573b72756e82bf9552e05057d67b1",
+              "tests/conformance/fixtures/wchar_locale_encoding_wave02.json": "49aa6932b93e118b7c5e6877ebcd38af3bcd11b0e9db02c7a3bbe6d4c1f30eb1",
+              "crates/frankenlibc-harness/tests/verify_cli_contract_test.rs": "a266147460b12e4f19b7e3a7e1572a779da2332b6df8368cb2b022807db0e374"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": [
+              "default"
+            ]
+          },
+          "not_before": "2026-12-13T03:47:41Z",
+          "gate": {
+            "command": [
+              "/data/tmp/frankenlibc-gentle-50/debug/build/frankenlibc-harness/e7063cecba45c1c3/out/verify_cli_contract_test-e7063cecba45c1c3"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "cargo",
+              "test",
+              "-Zchecksum-freshness",
+              "--locked",
+              "--config",
+              "build.fingerprint=\"content\"",
+              "--config",
+              "profile.test.package.frankenlibc-harness.strip=\"symbols\"",
+              "--target-dir",
+              "/data/tmp/frankenlibc-gentle-50",
+              "-p",
+              "frankenlibc-harness",
+              "--test",
+              "verify_cli_contract_test",
+              "--no-run",
+              "--no-fail-fast",
+              "--message-format=json"
+            ],
+            "artifacts": [
+              "/data/tmp/frankenlibc-gentle-50/debug/build/frankenlibc-harness/e7063cecba45c1c3/out/verify_cli_contract_test-e7063cecba45c1c3"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "cli_empty_fixture_dir_fails_closed",
+              "cli_malformed_sibling_cannot_earn_a_passing_report",
+              "cli_rejects_empty_sets_and_marks_diagnostic_runs"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.78",
+      "title": "[RC] Enforce replay-classify single-record inputs before classifying a result",
+      "priority": 1,
+      "labels": [
+        "reality-check-20261212"
+      ],
+      "assignee": "GentleJaguar",
+      "status": "closed",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "cargo test --no-fail-fast -p frankenlibc-harness --test replay_classify_cli_contract_test"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "cargo test --no-fail-fast -p frankenlibc-harness --test replay_classify_cli_contract_test cli_validates_both_entire_streams_before_classification"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.78/receipt.json"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test --no-fail-fast -p frankenlibc-harness --test replay_classify_cli_contract_test"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "cargo test --no-fail-fast -p frankenlibc-harness --test replay_classify_cli_contract_test cli_validates_both_entire_streams_before_classification"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.78/receipt.json"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 3,
+        "complete": 3,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.78",
+        "stream": "tooling",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test --no-fail-fast -p frankenlibc-harness --test replay_classify_cli_contract_test"
+        ],
+        "e2e_cmds": [
+          "cargo test --no-fail-fast -p frankenlibc-harness --test replay_classify_cli_contract_test cli_validates_both_entire_streams_before_classification"
+        ],
+        "expected_assertions": [
+          "Validate single-record inputs before classifying pass, code failure or tool failure."
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/Cargo.toml",
+          "crates/frankenlibc-harness/src/bin/harness.rs",
+          "crates/frankenlibc-harness/src/asupersync_lab_replay.rs",
+          "tests/conformance/replay_classify_cli_contract.v1.json",
+          "crates/frankenlibc-harness/tests/replay_classify_cli_contract_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.78/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Both input streams have a 16 MiB limit. Validation precedes outcome classification.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.78/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Validate single-record inputs before classifying pass, code failure or tool failure.",
+          "acceptance_sha256": "f4f40af34118689d7f72009925b6884b8d78b04617bb927cdea75ae4e4a6949f",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+            "crates/frankenlibc-harness/Cargo.toml",
+            "crates/frankenlibc-harness/src/bin/harness.rs",
+            "crates/frankenlibc-harness/src/asupersync_lab_replay.rs",
+            "tests/conformance/replay_classify_cli_contract.v1.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/replay_classify_cli_contract_test.rs"
+          ],
+          "source": {
+            "commit": "21ad0ecf920ffb72bac8f340407265947eb4b134",
+            "files": {
+              "Cargo.toml": "ca068fdfa8a572d5e5e090ac7f126eca0846f3cfd937fe61b64020e4f38fef4a",
+              "Cargo.lock": "7947ccb5ad11051788711c52e5c09ea2974fceba37a56e666639992ecd59147c",
+              "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf",
+              ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+              "crates/frankenlibc-harness/Cargo.toml": "ddde7323e84ec1ed4eedb07fcb52f51adc50975feb45be24ccbc9e76f536cf78",
+              "crates/frankenlibc-harness/src/bin/harness.rs": "a5e71400666c0174e5cc9eafe76ac16b33257b1991d16a5243a41a07c3f4c45a",
+              "crates/frankenlibc-harness/src/asupersync_lab_replay.rs": "2cf546444d727e71c87af74a36a261a9ab7aca26d9cfc80afc8b608e2dc9901f",
+              "tests/conformance/replay_classify_cli_contract.v1.json": "3205280c47901d936748da324b034d9d4b7e30bb5c5820a9b0727473d7289d9d",
+              "crates/frankenlibc-harness/tests/replay_classify_cli_contract_test.rs": "06341ff63f5bea16ba858042ef48137c780ffa29c534954c118624b06c221343"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": [
+              "default"
+            ]
+          },
+          "not_before": "2026-12-13T03:47:41Z",
+          "gate": {
+            "command": [
+              "/data/tmp/frankenlibc-gentle-50/debug/build/frankenlibc-harness/9d8d1679abd71745/out/replay_classify_cli_contract_test-9d8d1679abd71745"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "cargo",
+              "test",
+              "-Zchecksum-freshness",
+              "--locked",
+              "--config",
+              "build.fingerprint=\"content\"",
+              "--config",
+              "profile.test.package.frankenlibc-harness.strip=\"symbols\"",
+              "--target-dir",
+              "/data/tmp/frankenlibc-gentle-50",
+              "-p",
+              "frankenlibc-harness",
+              "--test",
+              "replay_classify_cli_contract_test",
+              "--no-run",
+              "--no-fail-fast",
+              "--message-format=json"
+            ],
+            "artifacts": [
+              "/data/tmp/frankenlibc-gentle-50/debug/build/frankenlibc-harness/9d8d1679abd71745/out/replay_classify_cli_contract_test-9d8d1679abd71745"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "cli_validates_both_entire_streams_before_classification",
+              "cli_pass_when_observed_matches_expected_and_lab_available",
+              "cli_tool_failure_when_lab_unavailable",
+              "cli_code_failure_when_observed_diverges_and_lab_available"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.79",
+      "title": "[RC tests] Verify replay JSONL cardinality under permutations and malformed tails",
+      "priority": 1,
+      "labels": [
+        "reality-check-20261212"
+      ],
+      "assignee": "GentleJaguar",
+      "status": "closed",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "cargo test --no-fail-fast -p frankenlibc-harness --test replay_classify_cli_contract_test"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "cargo test --no-fail-fast -p frankenlibc-harness --test replay_classify_cli_contract_test cli_rejects_mixed_rows_even_when_a_previous_pass_exists"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.79/receipt.json"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test --no-fail-fast -p frankenlibc-harness --test replay_classify_cli_contract_test"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "cargo test --no-fail-fast -p frankenlibc-harness --test replay_classify_cli_contract_test cli_rejects_mixed_rows_even_when_a_previous_pass_exists"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.79/receipt.json"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 3,
+        "complete": 3,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.79",
+        "stream": "tooling",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test --no-fail-fast -p frankenlibc-harness --test replay_classify_cli_contract_test"
+        ],
+        "e2e_cmds": [
+          "cargo test --no-fail-fast -p frankenlibc-harness --test replay_classify_cli_contract_test cli_rejects_mixed_rows_even_when_a_previous_pass_exists"
+        ],
+        "expected_assertions": [
+          "Reject permuted and broken rows on either stream, including when a previous successful result exists."
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/Cargo.toml",
+          "crates/frankenlibc-harness/src/bin/harness.rs",
+          "crates/frankenlibc-harness/src/asupersync_lab_replay.rs",
+          "tests/conformance/replay_classify_cli_contract.v1.json",
+          "crates/frankenlibc-harness/tests/replay_classify_cli_contract_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.79/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Success requires a zero exit and one current record. The separate 88-pair comparison and independent replay are recorded in the issue.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.79/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Reject permuted and broken rows on either stream, including when a previous successful result exists.",
+          "acceptance_sha256": "61ea5315d102e7360f62006a4751e53a36fcb0b81487ae8fd448b30ada74e3c0",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+            "crates/frankenlibc-harness/Cargo.toml",
+            "crates/frankenlibc-harness/src/bin/harness.rs",
+            "crates/frankenlibc-harness/src/asupersync_lab_replay.rs",
+            "tests/conformance/replay_classify_cli_contract.v1.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/replay_classify_cli_contract_test.rs"
+          ],
+          "source": {
+            "commit": "21ad0ecf920ffb72bac8f340407265947eb4b134",
+            "files": {
+              "Cargo.toml": "ca068fdfa8a572d5e5e090ac7f126eca0846f3cfd937fe61b64020e4f38fef4a",
+              "Cargo.lock": "7947ccb5ad11051788711c52e5c09ea2974fceba37a56e666639992ecd59147c",
+              "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf",
+              ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+              "crates/frankenlibc-harness/Cargo.toml": "ddde7323e84ec1ed4eedb07fcb52f51adc50975feb45be24ccbc9e76f536cf78",
+              "crates/frankenlibc-harness/src/bin/harness.rs": "a5e71400666c0174e5cc9eafe76ac16b33257b1991d16a5243a41a07c3f4c45a",
+              "crates/frankenlibc-harness/src/asupersync_lab_replay.rs": "2cf546444d727e71c87af74a36a261a9ab7aca26d9cfc80afc8b608e2dc9901f",
+              "tests/conformance/replay_classify_cli_contract.v1.json": "3205280c47901d936748da324b034d9d4b7e30bb5c5820a9b0727473d7289d9d",
+              "crates/frankenlibc-harness/tests/replay_classify_cli_contract_test.rs": "06341ff63f5bea16ba858042ef48137c780ffa29c534954c118624b06c221343"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": [
+              "default"
+            ]
+          },
+          "not_before": "2026-12-13T03:47:41Z",
+          "gate": {
+            "command": [
+              "/data/tmp/frankenlibc-gentle-50/debug/build/frankenlibc-harness/9d8d1679abd71745/out/replay_classify_cli_contract_test-9d8d1679abd71745"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "cargo",
+              "test",
+              "-Zchecksum-freshness",
+              "--locked",
+              "--config",
+              "build.fingerprint=\"content\"",
+              "--config",
+              "profile.test.package.frankenlibc-harness.strip=\"symbols\"",
+              "--target-dir",
+              "/data/tmp/frankenlibc-gentle-50",
+              "-p",
+              "frankenlibc-harness",
+              "--test",
+              "replay_classify_cli_contract_test",
+              "--no-run",
+              "--no-fail-fast",
+              "--message-format=json"
+            ],
+            "artifacts": [
+              "/data/tmp/frankenlibc-gentle-50/debug/build/frankenlibc-harness/9d8d1679abd71745/out/replay_classify_cli_contract_test-9d8d1679abd71745"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "cli_rejects_mixed_rows_even_when_a_previous_pass_exists",
+              "cli_validates_both_entire_streams_before_classification"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.86",
+      "title": "[RC] Make the allocation stress signature depend only on defined data and check its value",
+      "priority": 1,
+      "labels": [
+        "reality-check-20261212"
+      ],
+      "assignee": "GentleJaguar",
+      "status": "closed",
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "cargo test --no-fail-fast -p frankenlibc-harness --test malloc_mt_and_calloc_gate_test malloc_stress_checks_relocated_prefix_before_defining_growth"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "bash scripts/check_allocator_e2e.sh"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.86/receipt.json"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test --no-fail-fast -p frankenlibc-harness --test malloc_mt_and_calloc_gate_test malloc_stress_checks_relocated_prefix_before_defining_growth"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "bash scripts/check_allocator_e2e.sh"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.86/receipt.json"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 3,
+        "complete": 3,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.86",
+        "stream": "conformance",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test --no-fail-fast -p frankenlibc-harness --test malloc_mt_and_calloc_gate_test malloc_stress_checks_relocated_prefix_before_defining_growth"
+        ],
+        "e2e_cmds": [
+          "bash scripts/check_allocator_e2e.sh"
+        ],
+        "expected_assertions": [
+          "Compile the actual malloc stress fixture, verify its full three-test signature, force 1000 moves with two extension patterns and reject prefix corruption, allocation failure and dirty calloc bytes."
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "artifact_paths": [
+          "tests/integration/fixture_malloc_stress.c",
+          "scripts/check_allocator_e2e.sh",
+          "scripts/check_baseline_isa.sh",
+          "tests/conformance/c_fixture_spec.json",
+          "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.86/receipt.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "The test compiles the original C fixture and checks forced movement, poisoned extensions and three independent faults. Separate strict, hardened and emulated runs are recorded in the issue.",
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-reality-202609-lx578q.86/receipt.json"
+        ],
+        "closure_evidence": {
+          "behavior": "Compile the actual malloc stress fixture, verify its full three-test signature, force 1000 moves with two extension patterns and reject prefix corruption, allocation failure and dirty calloc bytes.",
+          "acceptance_sha256": "e9aad34d6d4caf7befdac4a3513f439a222aeb008f20e4687396f796ecb0485d",
+          "claim_class": "executed_unit",
+          "evidence_class": "executed_unit",
+          "behavior_paths": [
+            "tests/integration/fixture_malloc_stress.c",
+            "scripts/check_allocator_e2e.sh",
+            "scripts/check_baseline_isa.sh",
+            "tests/conformance/c_fixture_spec.json"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs"
+          ],
+          "source": {
+            "commit": "21ad0ecf920ffb72bac8f340407265947eb4b134",
+            "files": {
+              "tests/integration/fixture_malloc_stress.c": "c8b98a56b57cd355ffa9fed0554f2a6d20cfe6c280a2dd6b7e92815f5e9ff675",
+              "scripts/check_allocator_e2e.sh": "7afcd22241414c6ff794100699fe4af921d96f0811b64562a7e680e4cda21fab",
+              "scripts/check_baseline_isa.sh": "ae211b44a1edca725cc885ac9c05f399609a0924d5433de25a78c92a6430c7cd",
+              "tests/conformance/c_fixture_spec.json": "32b72483b7bcd27bc93ecd99ae42cc4c8f4c968553dfa0879ed2d75c2f9c9b02",
+              "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs": "a6b7943a05f98409d4affb8d08d316b6fa89551762a06a63e5463b0217008a3a"
+            }
+          },
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": []
+          },
+          "not_before": "2026-12-13T03:47:41Z",
+          "gate": {
+            "command": [
+              "target/closure_bins/gentle-stress-21ad0ecf9",
+              "--exact",
+              "malloc_stress_checks_relocated_prefix_before_defining_growth"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "rustc",
+              "--edition=2024",
+              "--test",
+              "-C",
+              "debuginfo=0",
+              "-C",
+              "strip=symbols",
+              "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+              "-o",
+              "target/closure_bins/gentle-stress-21ad0ecf9"
+            ],
+            "artifacts": [
+              "target/closure_bins/gentle-stress-21ad0ecf9"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "malloc_stress_checks_relocated_prefix_before_defining_growth"
+            ]
+          }
+        }
+      }
     }
   ],
   "result_receipts": {
@@ -38928,6 +39806,11 @@
     "bd-reality-202609-lx578q.38": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.38/receipt.json",
     "bd-reality-202609-lx578q.39": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.39/receipt.json",
     "bd-reality-202609-lx578q.44": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.44/receipt.json",
-    "bd-reality-202609-lx578q.45": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.45/receipt.json"
+    "bd-reality-202609-lx578q.45": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.45/receipt.json",
+    "bd-reality-202609-lx578q.50": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.50/receipt.json",
+    "bd-reality-202609-lx578q.54": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.54/receipt.json",
+    "bd-reality-202609-lx578q.78": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.78/receipt.json",
+    "bd-reality-202609-lx578q.79": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.79/receipt.json",
+    "bd-reality-202609-lx578q.86": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.86/receipt.json"
   }
 }
