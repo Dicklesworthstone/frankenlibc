@@ -45,10 +45,23 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-mkdir -p "${OUT_DIR}"
+if [[ "$RUN_MODE" == worker ]]; then
+  # RCH workers can share a checkout with results owned by another user.
+  # Claim a new directory atomically and fail on any replay of this run.
+  mkdir -p "$ROOT/target/conformance"
+  mkdir "$OUT_DIR"
+else
+  mkdir -p "$OUT_DIR"
+fi
 REPORT="${OUT_DIR}/aarch64_crosscompile.report.json"
 LOG="${OUT_DIR}/aarch64_crosscompile.log"
 PRODUCTS=(interpose_libfrankenlibc_abi.so libfrankenlibc_replace.so ld-frankenlibc-aarch64.so)
+for output in "$REPORT" "$LOG"; do
+  if [[ -L "$output" || ( -e "$output" && ( ! -f "$output" || "$(stat -c %h "$output")" != 1 ) ) ]]; then
+    echo "FAIL: unsafe crosscompile output: $output" >&2
+    exit 1
+  fi
+done
 
 # Only publish the requested, verified outputs. Never follow a consumer's
 # existing symlink back into another build or a retained reference library.
@@ -63,13 +76,24 @@ publish() {
     return 1
   fi
   for name in "${files[@]}"; do
-    [[ -s "$source/$name" && ! -L "$source/$name" && ! -L "$TARGET_DIR/$name" ]] || {
+    [[ -f "$source/$name" && -s "$source/$name" && ! -L "$source/$name" && ! -L "$TARGET_DIR/$name" ]] || {
       echo "FAIL: missing or symlinked AArch64 product: $name" >&2
       return 1
     }
   done
+  # Hash only the fixed filenames for this mode, never paths from the transfer.
+  if [[ "$RUN_MODE" == worker ]]; then
+    (cd "$source" && sha256sum -- "${files[@]}") >"$TARGET_DIR/products.sha256"
+  elif [[ "$RUN_MODE" == rch ]]; then
+    if [[ ! -f "$source/products.sha256" || -L "$source/products.sha256" ]] ||
+       ! (cd "$source" && sha256sum -- "${files[@]}" | cmp -s - products.sha256); then
+      echo "FAIL: transferred AArch64 products differ from the audited build" >&2
+      return 1
+    fi
+  fi
   for name in "${files[@]}"; do
     install -m 755 -T "$source/$name" "$TARGET_DIR/$name"
+    cmp -s "$source/$name" "$TARGET_DIR/$name"
   done
 }
 
@@ -77,24 +101,55 @@ publish() {
 # leave the caller inspecting a previous build under the same filename.
 if [[ "$RUN_MODE" == "rch" ]]; then
   result="target/conformance/$RUN_ID"
+  if [[ -e "$result" || -L "$result" ]]; then
+    echo "FAIL: AArch64 run directory already exists: $result" >&2
+    exit 1
+  fi
+  # A failed or interrupted transfer must not leave the previous run green.
+  printf '{"run_id":"%s","link_mode":"%s","status":"blocked"}\n' "$RUN_ID" "$LINK_MODE" >"$REPORT"
+  printf 'Awaiting AArch64 run %s\n' "$RUN_ID" >"$LOG"
   status=0
   RCH_QUEUE_WHEN_BUSY="${RCH_QUEUE_WHEN_BUSY:-1}" \
-    rch exec --require-remote --job --fresh-result-dirs --result-dir "$result" -- \
+    rch exec --require-remote --job --result-dir "$result" -- \
       bash scripts/check_aarch64_crosscompile.sh --worker "$RUN_ID" "--$LINK_MODE" || status=$?
-  if [[ -f "$result/${LOG##*/}" ]]; then cp "$result/${LOG##*/}" "$LOG"; fi
-  if [[ -f "$result/${REPORT##*/}" ]]; then cp "$result/${REPORT##*/}" "$REPORT"; fi
   if (( status != 0 )); then
-    echo "FAIL: AArch64 run $RUN_ID did not complete successfully" >&2
+    echo "FAIL: AArch64 run $RUN_ID did not complete successfully (results: $result)" >&2
     exit "$status"
   fi
-  [[ -s "$result/${REPORT##*/}" && -s "$result/${LOG##*/}" ]]
+  for output in "$result/${REPORT##*/}" "$result/${LOG##*/}"; do
+    [[ ! -L "$result" && -f "$output" && -s "$output" && ! -L "$output" ]] || {
+      echo "FAIL: missing or indirect crosscompile result: $output" >&2
+      exit 1
+    }
+  done
+  python3 -B - "$result/${REPORT##*/}" "$RUN_ID" "$LINK_MODE" <<'PY'
+import json, sys
+with open(sys.argv[1]) as handle:
+    report = json.load(handle)
+mode = sys.argv[3]
+expected = {"frankenlibc_core": "pass", "frankenlibc_abi": "pass",
+            "link_interpose": "skipped" if mode == "check-only" else "pass",
+            "link_loader": "pass" if mode == "link" else "skipped",
+            "link_standalone": "pass" if mode == "link" else "skipped"}
+if (report.get("schema_version") != "v1" or report.get("target") != "aarch64-unknown-linux-gnu"
+        or report.get("run_id") != sys.argv[2] or report.get("run_mode") != "worker"
+        or report.get("link_mode") != mode or report.get("checks") != expected):
+    sys.exit("FAIL: wrong or incomplete AArch64 build result")
+PY
   publish "$result"
+  install -m 644 -T "$result/${LOG##*/}" "$LOG"
+  install -m 644 -T "$result/${REPORT##*/}" "$REPORT"
   exit 0
 fi
 
 BUILD_DIR="${TARGET_DIR}/cargo"
 if [[ "$RUN_MODE" == "worker" ]]; then
   BUILD_DIR="${RCH_TARGET_BASE:-/data/tmp}/rch_target_frankenlibc_aarch64_crosscompile"
+  # Cargo releases its lock between commands. Another worker must not
+  # replace the shared release/libfrankenlibc_abi.so before we stage it.
+  mkdir -p "$BUILD_DIR"
+  exec 9<"$BUILD_DIR"
+  flock -n 9 || { echo "FAIL: shared AArch64 build already in progress" >&2; exit 1; }
 fi
 : >"${LOG}"
 now_iso_ms() { date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"; }

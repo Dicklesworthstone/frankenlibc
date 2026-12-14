@@ -1,7 +1,10 @@
 """Receipt and installed-provider controls. No synthetic input qualifies a release."""
 
+import hashlib
 import json
 import os
+import secrets
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -15,6 +18,8 @@ from ws8_build import (
     LOADER_COMMAND,
     REQUIRED_PROVIDERS,
     ROOT,
+    build_outputs,
+    check_build_outputs,
     corpus_summary,
     dependency_issues,
     digest,
@@ -22,6 +27,8 @@ from ws8_build import (
     installed_pair,
     mapping_issues,
     median_sample,
+    receive_build,
+    source_identity,
     valid_probe_elf,
     verify_pair,
     wrong_libm_rejected,
@@ -97,6 +104,120 @@ class StandalonePair(unittest.TestCase):
             path = self.root / f"bad-{index}.json"
             path.write_text(content)
             self.assertEqual(self.verify(path), (False, "receipt_invalid"))
+
+    def test_worker_verifies_source_without_a_git_checkout(self):
+        source = self.root / "source"
+        (source / "crates/sample/src").mkdir(parents=True)
+        (source / "Cargo.toml").write_bytes(b"[workspace]\n")
+        rust = source / "crates/sample/src/lib.rs"
+        expected = hashlib.sha256(b"Cargo.toml\0" + hashlib.sha256(b"[workspace]\n").digest()
+                                  + b"crates/sample/src/lib.rs\0" + hashlib.sha256(b"pub mod api;").digest())
+        request = dict(self.identity, source_hash=expected.hexdigest())
+        with self.assertRaisesRegex(ValueError, "worker_source_mismatch"):
+            source_identity(request, root=source)
+        rust.write_bytes(b"pub mod api;")
+        self.assertEqual(source_identity(request, root=source), request)
+        (source / "Cargo.lock").write_bytes(b"generated")
+        with self.assertRaisesRegex(ValueError, "worker_source_mismatch"):
+            source_identity(request, root=source)
+        self.assertEqual(source_identity(request, root=source, generated_lock=True), request)
+        rust.write_bytes(b"pub mod abi;")
+        with self.assertRaisesRegex(ValueError, "worker_source_mismatch"):
+            source_identity(request, root=source, generated_lock=True)
+        with self.assertRaisesRegex(ValueError, "invalid requested source identity"):
+            source_identity({}, root=source)
+
+    def test_bad_transfers_leave_the_installed_pair_and_probe_untouched(self):
+        destination = self.root / "installed"
+        outputs = build_outputs(destination)
+        outputs[0].parent.mkdir(parents=True)
+        for path in outputs:
+            path.write_bytes(path.name.encode())
+        before = [(digest(p), p.stat().st_mtime_ns) for p in outputs]
+        for error in ("stale_source_commit", "source_hash_mismatch", "artifact_sha256_mismatch",
+                      "ld_so_sha256_mismatch", "artifact_state_mismatch", "loader_command_mismatch",
+                      "missing or indirect worker output"):
+            with self.subTest(error=error):
+                transfer = self.root / error
+                library, loader, receipt, *_ = build_outputs(transfer)
+                library.parent.mkdir(parents=True)
+                library.write_bytes(self.library.read_bytes())
+                data = {**self.data, "artifact_state": {**self.data["artifact_state"], "path": str(library)}}
+                if error == "missing or indirect worker output":
+                    loader.symlink_to(self.loader)
+                else:
+                    loader.write_bytes(self.loader.read_bytes())
+                if error == "stale_source_commit":
+                    data["source_commit"] = "0" * 40
+                elif error == "source_hash_mismatch":
+                    data["source_hash"] = "0" * 64
+                elif error == "artifact_sha256_mismatch":
+                    library.write_bytes(b"other library")
+                elif error == "ld_so_sha256_mismatch":
+                    loader.write_bytes(b"other loader")
+                elif error == "artifact_state_mismatch":
+                    data["artifact_state"]["path"] = str(outputs[0])
+                elif error == "loader_command_mismatch":
+                    data["loader_command"] = ARM_LOADER_COMMAND
+                receipt.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, error):
+                    receive_build(destination, transfer, self.identity, "x86_64", None)
+                self.assertEqual(before, [(digest(p), p.stat().st_mtime_ns) for p in outputs])
+
+    def test_build_rejects_indirect_output_files_and_directories(self):
+        (self.root / "release").symlink_to(self.root, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symlinked release"):
+            check_build_outputs(self.root)
+        for index in range(len(build_outputs(self.root))):
+            with self.subTest(index=index):
+                destination = self.root / str(index)
+                path = check_build_outputs(destination)[index]
+                path.parent.mkdir(parents=True)
+                path.hardlink_to(self.library)
+                with self.assertRaisesRegex(ValueError, "unsafe build output"):
+                    check_build_outputs(destination)
+
+    def test_workers_reject_existing_run_directories_before_building(self):
+        base = ROOT / "target/conformance"
+        ws8 = "ws8-transfer-" + secrets.token_hex(16)
+        cross = f"aarch64-crosscompile-20260101T000000Z-{secrets.randbits(64)}"
+        for name, script, args in (
+            (ws8, "check_ws8_e2e_standalone_verification.sh", ["{}", "aarch64"]),
+            (cross, "check_aarch64_crosscompile.sh", [cross, "--check-only"]),
+        ):
+            with self.subTest(script=script):
+                directory = base / name
+                directory.mkdir(parents=True)
+                env = dict(os.environ, LC_ALL="C", WS8_E2E_OUT_DIR=str(directory.relative_to(ROOT)))
+                run = subprocess.run(["bash", str(ROOT / "scripts" / script), "--worker", *args],
+                                     env=env, text=True, capture_output=True, timeout=10, check=False)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("File exists", run.stderr)
+                self.assertEqual(list(directory.iterdir()), [])
+
+    @unittest.skipUnless(shutil.which("gcc") and os.uname().machine in ("x86_64", "aarch64"),
+                         "requires a native Linux ELF compiler")
+    def test_moving_a_probe_requires_relinking_its_interpreter(self):
+        # Inspect actual program headers. These minimal ELFs are never executed.
+        original, moved = self.root / "worker", self.root / "caller"
+        original.mkdir()
+        moved.mkdir()
+        old = original / self.loader.name
+        new = moved / self.loader.name
+        probe = moved / "probe"
+
+        def link(output, *flags):
+            subprocess.run(["gcc", "-nostdlib", "-fPIC", "-Wl,-e,entry", "-o", str(output),
+                            "-x", "c", "-", *flags], input="void entry(void) {}\n",
+                           text=True, timeout=20, check=True)
+
+        link(old, "-shared", "-Wl,-soname,ld-frankenlibc.so")
+        shutil.copy2(old, new)
+        for interpreter in (old, new):
+            link(probe, "-pie", f"-Wl,--dynamic-linker,{interpreter}", "-Wl,--no-as-needed", "-l:libm.so.6")
+            for candidate in (old, new):
+                self.assertEqual(valid_probe_elf(probe, os.uname().machine, candidate,
+                                                 dependencies=("libm.so.6",)), candidate == interpreter)
 
     def test_installed_pair_rejects_substitution_and_links_outside_prefix(self):
         for case in ("valid", "other-loader", "other-library", "external", "wrong-link", "missing"):
@@ -223,6 +344,29 @@ class StandalonePair(unittest.TestCase):
         for failed in ([], runs[:1], [dict(r, stdout="") for r in runs]):
             with self.assertRaises(ValueError):
                 median_sample(failed)
+
+    def test_missing_preflight_inputs_report_both_architectures_without_git(self):
+        script = ROOT / "scripts/check_ws8_e2e_standalone_verification.sh"
+        report = self.root / "report"
+        report.write_text('{"status":"pass"}')
+        env = dict(os.environ, GIT_DIR=str(self.root / "absent-git"), WS8_E2E_OUT_DIR=str(self.root),
+                   WS8_E2E_REPORT=str(report), WS8_E2E_LOG=str(self.root / "log"),
+                   WS8_E2E_X86_ARTIFACT=str(self.root / "absent-x86"),
+                   WS8_E2E_AARCH64_ARTIFACT=str(self.root / "absent-arm"),
+                   WS8_E2E_PACKAGE=str(self.root / "absent.deb"))
+        run = subprocess.run(["bash", str(script), "--preflight"], text=True, capture_output=True,
+                             env=env, timeout=15, check=False)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        try:
+            data = json.loads(report.read_text())
+            self.assertEqual(data, json.loads(run.stdout))
+        except ValueError as exc:
+            self.fail(f"invalid preflight report in {self.root}: {exc}")
+        self.assertEqual(data["status"], "blocked")
+        for arch in ("x86_64", "aarch64"):
+            self.assertEqual(data["architectures"][arch]["inspection"]["reason"], "artifact_missing_or_empty")
+        self.assertEqual(data["summary"]["workload_processes_executed"], 0)
+        self.assertEqual(data["summary"]["scenarios_passed"], 0)
 
     def test_preflight_guards_manifest_implicit_loader_and_probe_receipts(self):
         script = str(ROOT / "scripts/check_ws8_e2e_standalone_verification.sh")

@@ -18,10 +18,11 @@ if [[ "${MODE}" == "--help" || "${MODE}" == "-h" ]]; then
     echo "WS8_E2E_X86_INTERPRETER / WS8_E2E_AARCH64_INTERPRETER / WS8_E2E_INTERPRETER select ld-frankenlibc.so for -nostdlib standalone linking."
     echo "WS8_E2E_PACKAGE selects the Debian package to extract and execute."
     echo "WS8_E2E_PACKAGE_PROBE optionally selects a second source-bound x86 probe. The extracted loader runs it."
-    echo "WS8_E2E_QEMU_SYSROOT is required when executing a non-native architecture."
+    echo "Cross execution needs WS8_E2E_QEMU_SYSROOT (--build-aarch64 defaults to /usr/aarch64-linux-gnu)."
     echo "--preflight never builds or promotes; --check/--json execute probes and RCH companion tests."
-    echo "--build builds the native standalone library, interpreter and probe on RCH. The pair and receipt go in WS8_E2E_OUT_DIR/release (default target/conformance/ws8_e2e/release)."
-    echo "--build-aarch64 builds the AArch64 pair and provider probe on RCH under target/conformance/ws8_e2e_aarch64."
+    echo "--build builds the native standalone library and interpreter on RCH. The pair and receipt go in WS8_E2E_OUT_DIR/release (default target/conformance/ws8_e2e/release)."
+    echo "--build-aarch64 builds the AArch64 pair under target/conformance/ws8_e2e_aarch64."
+    echo "Both link and run a provider probe on the caller. Full qualification requires --check."
     echo "--real-workloads runs the full real-world standalone workload E2E suite (sqlite3, CLI, C++20/dlopen, .deb install, negative controls)."
     exit 0
 fi
@@ -29,25 +30,21 @@ if [[ "${MODE}" == "--real-workloads" ]]; then
     shift || true
     exec bash "${ROOT}/scripts/check_ws8_real_workloads_e2e.sh" "$@"
 fi
-if [[ "${MODE}" == "--build" || "${MODE}" == "--build-aarch64" ]]; then
-    export RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=1800
-    result_dir="$(realpath -m --relative-to="${ROOT}" "${OUT_DIR}")"
-    if [[ "${result_dir}" == . || "${result_dir}" == .. || "${result_dir}" == ../* ]]; then
-        echo "RCH --result-dir requires a subdirectory of the repository" >&2
-        exit 1
-    fi
-    requested_source="$(python3 -B "${ROOT}/scripts/ws8_build.py")"
-    exec rch exec --require-remote --job --fresh-result-dirs --result-dir "${result_dir}" -- \
-        env WS8_E2E_OUT_DIR="${result_dir}" WS8_E2E_QEMU_SYSROOT="${WS8_E2E_QEMU_SYSROOT:-/usr/aarch64-linux-gnu}" \
-        bash scripts/check_ws8_e2e_standalone_verification.sh --worker "${requested_source}" "${MODE}"
-fi
 if [[ "${MODE}" == "--worker" ]]; then
-    sbh check --need 20G
+    # Claim an unused transfer directory. Never reuse or rotate another
+    # worker's results, even if a caller repeats an old invocation.
+    [[ "$OUT_DIR" =~ ^target/conformance/ws8-transfer-[0-9a-f]{32}$ ]] || exit 2
+    cd "$ROOT" || exit 1
+    mkdir -p target/conformance
+    mkdir "$OUT_DIR"
+    sbh check --need 20G || exit 2
     export WS8_REQUESTED_SOURCE="${2:?missing caller source identity}"
 fi
-case "${MODE}" in --check|--json|--preflight|--worker) ;; *) echo "Unknown mode: ${MODE}" >&2; exit 1 ;; esac
+case "${MODE}" in --check|--json|--preflight|--worker|--build|--build-aarch64) ;; *) echo "Unknown mode: ${MODE}" >&2; exit 1 ;; esac
 
-mkdir -p "${OUT_DIR}" "$(dirname "${REPORT}")" "$(dirname "${LOG}")"
+if [[ "$MODE" != "--worker" ]]; then
+    mkdir -p "${OUT_DIR}" "$(dirname "${REPORT}")" "$(dirname "${LOG}")"
+fi
 
 python3 -B - "${ROOT}" "${MANIFEST}" "${OUT_DIR}" "${REPORT}" "${LOG}" "${MODE}" "${3:-}" <<'PY'
 from __future__ import annotations
@@ -56,6 +53,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import signal
 import shutil
 import subprocess
@@ -73,6 +71,7 @@ OUT_DIR = pathlib.Path(sys.argv[3]).resolve()
 REPORT_PATH = pathlib.Path(sys.argv[4]).resolve()
 LOG_PATH = pathlib.Path(sys.argv[5]).resolve()
 MODE = sys.argv[6]
+BUILD = MODE in ("--build", "--build-aarch64")
 
 trace_id = f"ws8-e2e-{int(time.time() * 1000)}"
 log_entries: list[dict[str, Any]] = []
@@ -124,16 +123,19 @@ def aggregate(rows: list[dict[str, Any]]) -> str:
     return "pass"
 
 
-def source_identity() -> dict[str, str]:
+def source_identity(*, generated_lock=False) -> dict[str, str]:
     requested = json.loads(os.environ["WS8_REQUESTED_SOURCE"]) if MODE == "--worker" else None
     if MODE == "--worker" and not isinstance(requested, dict):
         raise ValueError("invalid requested source identity")
-    return ws8_build.source_identity(requested)
+    return ws8_build.source_identity(requested, generated_lock=generated_lock)
 
 
 def inspect_artifact(path: pathlib.Path, arch: str) -> dict[str, Any]:
+    global identity
     if not path.is_file() or path.stat().st_size == 0:
         return {"status": "blocked", "reason": "artifact_missing_or_empty", "artifact": str(path)}
+    if identity is None:
+        identity = source_identity()
     receipt_path = pathlib.Path(str(path) + ".ws8-build.json")
     try:
         receipt = json.loads(receipt_path.read_text(), object_pairs_hook=ws8_build.unique_fields)
@@ -164,6 +166,8 @@ def inspect_artifact(path: pathlib.Path, arch: str) -> dict[str, Any]:
         return dict(row, status="fail", reason="required_exports_missing")
     if any(HOST_LIBRARY.match(name) for name in needed) or any("GLIBC" in line for line in undefined):
         return dict(row, status="blocked", reason="host_runtime_dependency", needed=needed, undefined=undefined)
+    if "(NEEDED)" in elf:
+        return dict(row, status="fail", reason="unexpected_runtime_dependency", needed=needed)
     return dict(row, status="pass", reason="inspection_only_not_boot_proof", needed=needed)
 
 
@@ -200,7 +204,7 @@ def run_architecture(arch: str, installed_prefix: pathlib.Path | None = None) ->
     artifact = pathlib.Path(selected).resolve()
     inspection = inspect_artifact(artifact, arch)
     row = {"status": inspection["status"], "inspection": inspection, "cases": {}}
-    if inspection["status"] != "pass" and inspection.get("reason") != "host_runtime_dependency":
+    if inspection["status"] != "pass":
         return row
     probe_name = os.environ.get(prefix + "_PROBE")
     if installed_prefix is not None:
@@ -314,6 +318,7 @@ def build_standalone(arch) -> dict[str, Any]:
     # Never issue a receipt for a cached output of some previous job. Use the
     # same freestanding std/panic configuration as the standalone artifact gate.
     base = pathlib.Path(os.environ.get("RCH_TARGET_BASE") or "/data/tmp")
+    generated_lock = not (ROOT / "Cargo.lock").exists()
     target = pathlib.Path(tempfile.mkdtemp(prefix="ws8-cargo-", dir=base))
     env = {"CARGO_TARGET_DIR": str(target)}
     library_command, loader_command = ws8_build.LIBRARY_COMMAND, ws8_build.LOADER_COMMAND
@@ -325,10 +330,13 @@ def build_standalone(arch) -> dict[str, Any]:
                     env={**env, "CARGO_PROFILE_RELEASE_PANIC": "immediate-abort"})
     if build["exit_code"] != 0 or build.get("timed_out"):
         return {"status": "blocked", "reason": "standalone_build_did_not_succeed", "execution": build}
+    space = run_cmd(["sbh", "check", "--need", "20G"])
+    if space["exit_code"] != 0:
+        return {"status": "blocked", "reason": "loader_disk_preflight_failed", "execution": space}
     loader_build = run_cmd(loader_command, timeout=1800, env=env)
     if loader_build["exit_code"] != 0 or loader_build.get("timed_out"):
         return {"status": "blocked", "reason": "loader_build_did_not_succeed", "execution": loader_build}
-    if source_identity() != identity:
+    if source_identity(generated_lock=generated_lock) != identity:
         return {"status": "fail", "reason": "source_changed_during_build"}
     # RCH retrieves the result directory, not the worker's Cargo target tree.
     release = OUT_DIR / "release"
@@ -354,7 +362,25 @@ def build_standalone(arch) -> dict[str, Any]:
                    build_provenance={"cargo_profile": "release", "build_command": build["command"],
                                      "panic_strategy": "immediate-abort"})
     pathlib.Path(str(artifact) + ".ws8-build.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    probe = OUT_DIR / "ws8_provider_probe"
+    return {"status": "pass", "reason": "worker_pair_built", "execution": build, "loader_build": loader_build}
+
+
+def build_and_probe(arch):
+    # PT_INTERP and RUNPATH are absolute. A probe linked on the worker
+    # would still name its filesystem after the caller retrieved it.
+    relative = f"target/conformance/ws8-transfer-{secrets.token_hex(16)}"
+    transfer = ROOT / relative
+    if transfer.exists() or transfer.is_symlink():
+        raise ValueError(f"transfer directory in use: {transfer}")
+    worker = run_cmd([
+        "rch", "exec", "--require-remote", "--job", "--result-dir", relative, "--",
+        "env", f"WS8_E2E_OUT_DIR={relative}", "bash", "scripts/check_ws8_e2e_standalone_verification.sh",
+        "--worker", json.dumps(identity), arch,
+    ], env={"RCH_REQUIRE_REMOTE": "1", "RCH_BUILD_TIMEOUT_SEC": "1800"}, timeout=3900)
+    if worker["exit_code"] != 0 or worker.get("timed_out"):
+        return {"status": "fail" if worker["exit_code"] == 1 else "blocked",
+                "reason": "remote_build_unsuccessful", "execution": worker}
+    artifact, loader, probe = ws8_build.receive_build(OUT_DIR, transfer, identity, arch, run_cmd)
     compile_probe = compile_provider_probe(artifact, loader, probe, arch)
     if compile_probe["status"] != "pass":
         return compile_probe
@@ -364,8 +390,9 @@ def build_standalone(arch) -> dict[str, Any]:
     os.environ[prefix + "_ARTIFACT"] = str(artifact)
     os.environ[prefix + "_INTERPRETER"] = str(loader)
     os.environ[prefix + "_PROBE"] = str(probe)
-    return {"status": "pass", "reason": "build_only_not_isolation", "execution": build,
-            "loader_build": loader_build, "probe_compilation": compile_probe}
+    if arch == "aarch64":
+        os.environ.setdefault("WS8_E2E_QEMU_SYSROOT", "/usr/aarch64-linux-gnu")
+    return run_architecture(arch)
 
 
 # Execution entrypoint. Unit tests load only the helpers above this boundary.
@@ -379,19 +406,20 @@ for prefix in ("WS8_E2E_X86", "WS8_E2E_AARCH64"):
             inputs.append(pathlib.Path(value).resolve())
             if suffix == "_ARTIFACT":
                 inputs.append(selected_loader(prefix, inputs[-1]))
-outputs = [REPORT_PATH, LOG_PATH]
-if MODE == "--worker":
-    outputs.append(OUT_DIR / "abi_audit.json")
-    inputs.extend([OUT_DIR / "release/libfrankenlibc_replace.so", OUT_DIR / "release/ld-frankenlibc.so",
-                   OUT_DIR / "ws8_provider_probe"])
+outputs = [] if MODE == "--worker" else [REPORT_PATH, LOG_PATH]
 try:
+    if BUILD or MODE == "--worker":
+        if OUT_DIR == ROOT or not OUT_DIR.is_relative_to(ROOT):
+            raise ValueError("build output must be a subdirectory of the repository")
+        outputs.extend(ws8_build.check_build_outputs(OUT_DIR))
     ws8_build.validate_outputs(outputs, inputs + [pathlib.Path(str(p) + ".ws8-build.json") for p in inputs])
 except (OSError, ValueError) as exc:
     sys.exit(f"FAIL: {exc}")
 
 # Invalidate prior promotion evidence before any potentially long-running child.
-REPORT_PATH.write_text(json.dumps({"status": "blocked", "phase": "running", "trace_id": trace_id}) + "\n")
-LOG_PATH.write_text(json.dumps({"status": "blocked", "event": "run_started", "trace_id": trace_id}) + "\n")
+if MODE != "--worker":
+    REPORT_PATH.write_text(json.dumps({"status": "blocked", "phase": "running", "trace_id": trace_id}) + "\n")
+    LOG_PATH.write_text(json.dumps({"status": "blocked", "event": "run_started", "trace_id": trace_id}) + "\n")
 manifest = {}
 scenarios = {}
 architectures = {}
@@ -399,12 +427,29 @@ try:
     manifest = json.loads(MANIFEST_PATH.read_text())
     if not isinstance(manifest, dict) or manifest.get("manifest_id") != "ws8-e2e-standalone-verification":
         raise ValueError("invalid WS8 manifest")
-    identity = source_identity()
+    # A missing-input preflight cannot execute anything. Defer the full
+    # source check until there is an actual receipt to inspect.
+    identity = None if MODE == "--preflight" else source_identity()
     if MODE == "--worker":
-        if sys.argv[7] == "--build-aarch64":
-            scenarios["aarch64_build"] = build_standalone("aarch64")
-        else:
-            scenarios["native_build"] = build_standalone(os.uname().machine)
+        build = build_standalone(sys.argv[7])
+        if build["status"] != "pass":
+            print(json.dumps(build), file=sys.stderr)
+        sys.exit({"pass": 0, "fail": 1, "blocked": 2}[build["status"]])
+    if BUILD:
+        arch = "aarch64" if MODE == "--build-aarch64" else os.uname().machine
+        if arch not in ("x86_64", "aarch64"):
+            raise ValueError(f"unsupported build architecture: {arch}")
+        result = build_and_probe(arch)
+        if source_identity() != identity:
+            result.update(status="fail", source_changed=True)
+        # A successful single-architecture build can be consumed by --check.
+        # It cannot issue an overall WS8 pass or inherit an earlier pass.
+        REPORT_PATH.write_text(json.dumps({"status": "blocked", "mode": MODE, "trace_id": trace_id, "source": identity,
+                                           "reason": "full_verification_required", "build": result}, indent=2) + "\n")
+        emit_log("build", arch, result["status"], result)
+        LOG_PATH.write_text(json.dumps(log_entries[-1]) + "\n")
+        print(f"WS-8 {arch} build and probe: {result['status'].upper()} (report: {REPORT_PATH})")
+        sys.exit({"pass": 0, "fail": 1, "blocked": 2}[result["status"]])
     architectures = {arch: run_architecture(arch) for arch in ("x86_64", "aarch64")}
     scenarios["standalone_boot_isolation"] = architectures["x86_64"]
     scenarios["aarch64_cross_smoke_execution"] = architectures["aarch64"]
@@ -416,15 +461,17 @@ try:
     if MODE == "--preflight":
         scenarios["companion_unit_tests_pass"] = {"status": "blocked", "reason": "preflight_does_not_execute", "passed_tests": 0}
     else:
-        command = ([] if MODE == "--worker" else ["rch", "exec", "--"]) + ["cargo", "test", "-Z", "checksum-freshness", "-p", "frankenlibc-harness", "--no-default-features", "--no-fail-fast"]
+        command = ["rch", "exec", "--require-remote", "--", "cargo", "test", "-Z", "checksum-freshness", "-p", "frankenlibc-harness", "--no-default-features", "--no-fail-fast"]
         for suite in SUITES:
             command.extend(["--test", suite])
         command.extend(["--", "--nocapture"])
         scenarios["companion_unit_tests_pass"] = companion_result(run_cmd(command, env={"RCH_REQUIRE_REMOTE": "1"}, timeout=1800), SUITES)
     # Reject edits during the run instead of publishing a mixed-revision receipt.
-    if source_identity() != identity:
+    if identity is not None and source_identity() != identity:
         scenarios["source_freshness"] = {"status": "fail", "reason": "source_changed_during_execution"}
 except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+    if MODE == "--worker":
+        sys.exit(f"FAIL: {exc}")
     scenarios["input_validation"] = {"status": "fail", "reason": str(exc)}
 
 overall = aggregate(list(scenarios.values()))
