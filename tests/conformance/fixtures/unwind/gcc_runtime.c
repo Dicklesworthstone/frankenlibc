@@ -1,10 +1,57 @@
-/* One x86-64 consumer for the host, standalone installation and unwind DSO.
-   The arithmetic expressions exercise compiler-generated calls. Explicit
-   references also pin the two generations of comparison helper bindings. */
+/* Use the same versioned imports as the installed compiler runtimes. */
 #include <stdint.h>
 #include <stdio.h>
 
 typedef unsigned __int128 u128;
+#ifdef __aarch64__
+/* libubsan.so.1 imports both GCC_3.0 conversions. Print the actual object
+   representation and FPSR so no other TFmode helper can mask an error. */
+_Static_assert(__LDBL_MANT_DIG__ == 113 && sizeof(long double) == 16, "binary128");
+extern long double widen_single(float);
+extern long double widen_double(double);
+__asm__(".symver widen_single,__extendsftf2@GCC_3.0\n"
+        ".symver widen_double,__extenddftf2@GCC_3.0");
+
+static void reset_flags(unsigned index) {
+    /* Alternate clear flags with a preexisting divide-by-zero flag. */
+    unsigned long flags = (index & 1u) << 1;
+    __asm__ volatile ("msr fpsr, %0" :: "r"(flags) : "memory");
+}
+
+static void report(const char *source, unsigned index, long double value) {
+    unsigned long flags;
+    __asm__ volatile ("mrs %0, fpsr" : "=r"(flags));
+    union { long double f; u128 bits; } out = { .f = value };
+    printf("%s %u %016llx%016llx %lx\n", source, index,
+           (unsigned long long)(out.bits >> 64), (unsigned long long)out.bits, flags);
+}
+
+int main(void) {
+    static const uint32_t single[] = {
+        0, 0x80000000, 1, 0x807fffff, 0x00800000, 0xbfc00000, 0x7f7fffff,
+        0x7f800000, 0xff800000, 0x7fc00123, 0xffc00345, 0x7f800001, 0xff800123
+    };
+    static const uint64_t twice[] = {
+        0, 0x8000000000000000, 1, 0x800fffffffffffff, 0x0010000000000000,
+        0xbff8000000000000, 0x7fefffffffffffff, 0x7ff0000000000000,
+        0xfff0000000000000, 0x7ff8000000000123, 0xfff8000000000345,
+        0x7ff0000000000001, 0xfff0000000000123
+    };
+    for (unsigned i = 0; i < sizeof single / sizeof *single; ++i) {
+        union { uint32_t bits; float f; } in = { .bits = single[i] };
+        reset_flags(i);
+        report("f32", i, widen_single(in.f));
+    }
+    for (unsigned i = 0; i < sizeof twice / sizeof *twice; ++i) {
+        union { uint64_t bits; double f; } in = { .bits = twice[i] };
+        reset_flags(i);
+        report("f64", i, widen_double(in.f));
+    }
+    return 0;
+}
+#else
+/* The x86-64 arithmetic expressions exercise compiler-generated calls.
+   Explicit references also pin both generations of comparison bindings. */
 typedef _Float128 quad;
 
 extern double finite_log(double);
@@ -64,3 +111,4 @@ int main(int argc, char **argv) {
     puts("finite=0,27,5 binary128=ordered,unordered,signed-zero,arithmetic uint128=divmod");
     return 0;
 }
+#endif

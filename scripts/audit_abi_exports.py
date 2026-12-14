@@ -363,7 +363,8 @@ def compiler_exports(arch: str) -> set[Export]:
         return result | {Export(name, "GCC_3.0") for name in X86_COMPAT_COMPARISONS}
     # AArch64 uses single @ to avoid hidden compiler_builtins copies.
     groups = {"GCC_3.0": "__udivti3 __udivmodti4 __umodti3 __eqtf2 __netf2 __getf2 "
-                         "__gttf2 __letf2 __lttf2 __addtf3 __subtf3 __multf3 __divtf3 __fixunstfdi",
+                         "__gttf2 __letf2 __lttf2 __addtf3 __subtf3 __multf3 __divtf3 __fixunstfdi "
+                         "__extendsftf2 __extenddftf2",
               "GCC_4.2.0": "__floatunditf", "GCC_4.5.0": "__unordtf2"}
     return {Export(name, node) for node, names in groups.items() for name in names.split()}
 

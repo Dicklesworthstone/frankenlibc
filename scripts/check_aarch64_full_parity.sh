@@ -1727,6 +1727,45 @@ def run_math_bindings():
 
 run_math_bindings()
 
+# The same object must resolve both GCC_3.0 imports dynamically against each
+# provider. Linking a compiler-supplied static implementation proves nothing.
+def run_binary128_widening():
+    src = root / "tests/conformance/fixtures/unwind/gcc_runtime.c"
+    obj = work_dir / "gcc_runtime.o"
+    host = work_dir / "gcc_runtime_gnu"
+    binary = work_dir / "gcc_runtime_standalone"
+    run_cmd([CC, "-O2", "-fPIE", "-Wall", "-Wextra", "-Werror",
+             "-c", str(src), "-o", str(obj)], check=True)
+    evidence = {"object_sha256": sha256_file(obj)}
+    try:
+        run_cmd([CC, "-pie", str(obj), "-lgcc_s", "-o", str(host)], check=True)
+        link_standalone_exe(binary, [obj])
+        for path in (host, binary):
+            syms = run_cmd([READELF, "-W", "--dyn-syms", str(path)], check=True).stdout
+            for name in ("__extendsftf2", "__extenddftf2"):
+                if not re.search(rf"\bUND\s+{name}@GCC_3\.0\b", syms):
+                    raise RuntimeError(f"{path.name} missing {name}@GCC_3.0 import")
+        reference = qemu_glibc(host)
+        rows = reference.stdout.splitlines()
+        expected = [(kind, str(i)) for kind in ("f32", "f64") for i in range(13)]
+        if (reference.returncode or [tuple(row.split()[:2]) for row in rows] != expected
+                or not all(re.fullmatch(r"f(32|64) \d+ [0-9a-f]{32} [0-9a-f]+", row) for row in rows)):
+            raise RuntimeError(f"invalid GNU widening reference: {reference.stderr[:400]}")
+    except RuntimeError as error:
+        record("binary128_widening", "setup", standalone_sha, 0, 1, 0, "fail",
+               {**evidence, "error": str(error)[:1200]})
+        return
+    for mode in ("strict", "hardened"):
+        result = qemu_standalone(binary, mode)
+        ok = result.returncode == 0 and result.stdout == reference.stdout
+        detail = {**evidence, "exit_code": result.returncode, "cases": len(rows)}
+        if not ok:
+            detail.update(expected=rows, actual=result.stdout[:1500], stderr=result.stderr[:400])
+        record("binary128_widening", f"standalone_{mode}", standalone_sha,
+               int(ok), int(not ok), 0, "pass" if ok else "fail", detail)
+
+run_binary128_widening()
+
 # ---------------------------------------------------------------------------
 # 8. Curated existing tests/integration/fixture_*.c preload corpus (strict + hardened)
 # ---------------------------------------------------------------------------

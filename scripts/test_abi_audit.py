@@ -408,6 +408,8 @@ Symbol table '.symtab' contains 3 entries:
                 self.assertIn(Export("fromfpf128"), interpose)
                 self.assertIn(Export("__eqtf2", "GCC_3.0"), replace)
                 self.assertIn(Export("__addtf3", "GCC_3.0"), replace)
+                self.assertIn(Export("__extendsftf2", "GCC_3.0"), replace)
+                self.assertIn(Export("__extenddftf2", "GCC_3.0"), replace)
                 self.assertIn(Export("__floatunditf", "GCC_4.2.0"), replace)
                 self.assertIn(Export("__unordtf2", "GCC_4.5.0"), replace)
 

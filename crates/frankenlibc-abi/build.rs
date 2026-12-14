@@ -1150,6 +1150,8 @@ fn main() {
                 "        __multf3;\n",
                 "        __divtf3;\n",
                 "        __fixunstfdi;\n",
+                "        __extendsftf2;\n",
+                "        __extenddftf2;\n",
                 "};"
             );
             let gcc42_old = "        _Unwind_GetIPInfo;\n} GCC_4.0.0;";

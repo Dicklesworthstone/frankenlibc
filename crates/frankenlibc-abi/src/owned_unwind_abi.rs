@@ -2137,6 +2137,40 @@ fn f128_bits_floatunditf(x: u64) -> u128 {
     (exp << 112) | (sig & FRAC_MASK)
 }
 
+/// Widen binary32 or binary64 to binary128, returning the bits and whether
+/// to raise FE_INVALID. A native cast here can call the very symbol we export.
+#[cfg(any(test, all(target_arch = "aarch64", feature = "owned-unwind-stub")))]
+#[inline]
+fn f128_widen(bits: u64, fraction_bits: u32, bias: u32) -> (u128, bool) {
+    let max_exp = 2 * bias + 1;
+    let field = (bits >> fraction_bits) as u32;
+    let sign = u128::from(field > max_exp) << 127;
+    let exp = field & max_exp;
+    let fraction = bits & ((1u64 << fraction_bits) - 1);
+    let payload = u128::from(fraction) << (112 - fraction_bits);
+    if exp == max_exp {
+        let infinity = sign | (0x7fff << 112);
+        if fraction == 0 {
+            return (infinity, false);
+        }
+        let quiet = 1u128 << 111;
+        return (infinity | quiet | payload, payload & quiet == 0);
+    }
+    if exp == 0 {
+        if fraction == 0 {
+            return (sign, false);
+        }
+        // Even the smallest source subnormal is normal in binary128.
+        // Shift its leading one into the implicit bit, then discard it.
+        let shift = fraction_bits - fraction.ilog2();
+        let exponent = 16383 + 1 - bias - shift;
+        let mantissa = (payload << shift) ^ (1u128 << 112);
+        return (sign | (u128::from(exponent) << 112) | mantissa, false);
+    }
+    let exponent = 16383 + exp - bias;
+    (sign | (u128::from(exponent) << 112) | payload, false)
+}
+
 // GCC passes TFmode operands in XMM registers and tests the entire signed
 // 64-bit result in RAX. Returning c_int would zero-extend a negative result.
 #[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
@@ -2331,6 +2365,30 @@ extern "C" fn owned_floatunditf(x: u64) -> core::arch::aarch64::uint8x16_t {
     unsafe {
         core::mem::transmute::<u128, core::arch::aarch64::uint8x16_t>(f128_bits_floatunditf(x))
     }
+}
+
+#[cfg(all(target_arch = "aarch64", feature = "owned-unwind-stub", not(test)))]
+fn widened_tf((bits, invalid): (u128, bool)) -> core::arch::aarch64::uint8x16_t {
+    if invalid {
+        // SAFETY: FE_INVALID is bit 0 of FPSR. The ABI routine preserves
+        // existing exception flags and does not dereference any pointers.
+        unsafe { crate::fenv_abi::feraiseexcept(1) };
+    }
+    // SAFETY: All bit patterns are valid in both types. The vector return
+    // places the result in q0 as required for AArch64 TFmode.
+    unsafe { core::mem::transmute::<u128, core::arch::aarch64::uint8x16_t>(bits) }
+}
+
+#[cfg(all(target_arch = "aarch64", feature = "owned-unwind-stub", not(test)))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_extendsftf2(value: f32) -> core::arch::aarch64::uint8x16_t {
+    widened_tf(f128_widen(u64::from(value.to_bits()), 23, 127))
+}
+
+#[cfg(all(target_arch = "aarch64", feature = "owned-unwind-stub", not(test)))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_extenddftf2(value: f64) -> core::arch::aarch64::uint8x16_t {
+    widened_tf(f128_widen(value.to_bits(), 52, 1023))
 }
 
 #[cfg(all(
@@ -2537,6 +2595,18 @@ core::arch::global_asm!(
     "__fl_owned_unordtf2:",
     "    b {unordtf2}",
     ".symver __fl_owned_unordtf2, __unordtf2@GCC_4.5.0, remove",
+    ".globl __fl_owned_extendsftf2",
+    ".type __fl_owned_extendsftf2, @function",
+    "__fl_owned_extendsftf2:",
+    "    b {extendsftf2}",
+    ".symver __fl_owned_extendsftf2, __extendsftf2@GCC_3.0, remove",
+    ".globl __fl_owned_extenddftf2",
+    ".type __fl_owned_extenddftf2, @function",
+    "__fl_owned_extenddftf2:",
+    "    b {extenddftf2}",
+    ".symver __fl_owned_extenddftf2, __extenddftf2@GCC_3.0, remove",
+    extendsftf2 = sym owned_extendsftf2,
+    extenddftf2 = sym owned_extenddftf2,
     udivti3 = sym owned_udivti3,
     umodti3 = sym owned_umodti3,
     udivmodti4 = sym owned_udivmodti4,
@@ -6180,6 +6250,37 @@ mod tests {
                 owned_unordtf2(a, b),
             ];
             assert_eq!(got, [le, ge, eq, unordered]);
+        }
+    }
+
+    #[test]
+    fn binary128_widening_covers_every_exponent_and_nan_payloads() {
+        // Casts use the compiler's independent oracle in the component test.
+        for (width, bias, sign_bit) in [(23, 127u32, 31), (52, 1023, 63)] {
+            let max_exp = 2 * bias + 1;
+            let quiet = 1u64 << (width - 1);
+            for sign in [0, 1u64 << sign_bit] {
+                for exp in 0..=max_exp {
+                    for fraction in [0, 1, quiet - 1, quiet, quiet + 1, 2 * quiet - 1] {
+                        let bits = sign | (u64::from(exp) << width) | fraction;
+                        let (result, invalid) = f128_widen(bits, width, bias);
+                        if exp == max_exp && fraction != 0 {
+                            let payload = u128::from(fraction | quiet) << (112 - width);
+                            let head = if sign == 0 { 0x7fffu128 } else { 0xffff };
+                            assert_eq!(result, (head << 112) | payload);
+                            assert_eq!(invalid, fraction < quiet);
+                        } else {
+                            let expected = if width == 23 {
+                                f32::from_bits(bits as u32) as f128
+                            } else {
+                                f64::from_bits(bits) as f128
+                            };
+                            assert_eq!(result, expected.to_bits(), "{width} {bits:#x}");
+                            assert!(!invalid);
+                        }
+                    }
+                }
+            }
         }
     }
 
