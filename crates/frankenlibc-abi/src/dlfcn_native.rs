@@ -320,6 +320,8 @@ struct NativeDso {
     global: bool,
     // Global visibility is ordered by promotion, not original mapping time.
     global_rank: usize,
+    // Rung 1.5 isolated adapters must never be promoted to global scope on reopen.
+    rung15_isolated: bool,
     symbolic: bool,
     // Original DT_NEEDED loader parent, never changed by later scope joins.
     // Non-owning ID: it may retire before this DSO and is never reused.
@@ -792,6 +794,7 @@ pub(in crate::dlfcn_abi) enum NativeLoadError {
     TlsRelocationFailed,
     InitFailed,
     LoaderBusy,
+    ClosureDenied,
 }
 
 impl NativeLoadError {
@@ -807,6 +810,7 @@ impl NativeLoadError {
             Self::TlsRelocationFailed => dlfcn_core::ERR_TLS_RELOCATION_FAILED,
             Self::InitFailed => dlfcn_core::ERR_INIT_FAILED,
             Self::LoaderBusy => dlfcn_core::ERR_LOADER_BUSY,
+            Self::ClosureDenied => b"closure qualification denied\0",
         }
     }
 }
@@ -1180,7 +1184,7 @@ fn reopen(dsos: &mut [NativeDso], index: usize, flags: c_int) -> Option<*mut c_v
     // Reopening a dependency gives it an independent local scope if its
     // original load-group root later retires. DEEPBIND cannot be added by reopen.
     lookup::attach_scope(dsos, id, false);
-    if flags & dlfcn_core::RTLD_GLOBAL != 0 {
+    if flags & dlfcn_core::RTLD_GLOBAL != 0 && !dsos[index].rung15_isolated {
         promote_global(dsos, id);
     }
     Some(handle(id))
@@ -1241,6 +1245,7 @@ fn map_object(
         initialize_first: prepared.flags & DF_1_INITFIRST != 0,
         global: false,
         global_rank: 0,
+        rung15_isolated: false,
         symbolic,
         loader: None,
         lookup_scopes: Vec::new(),
@@ -1375,12 +1380,13 @@ fn publish_group(
     group: &mut [PreparedDso],
     flags: c_int,
     namespace_id: libc::c_long,
+    rung15_isolated: bool,
 ) -> Result<*mut c_void, NativeLoadError> {
     // Rollback must release the registry mutex (scoped inside
     // `publish_group_inner`) before dropping pending registrations, whose
     // runtime may allocate/free its private unwind bookkeeping.
     let mut pending = Vec::new();
-    let result = publish_group_inner(group, flags, namespace_id, &mut pending);
+    let result = publish_group_inner(group, flags, namespace_id, rung15_isolated, &mut pending);
     #[cfg(not(feature = "standalone"))]
     if result.is_err()
         && !group.is_empty()
@@ -1398,6 +1404,7 @@ fn publish_group_inner(
     group: &mut [PreparedDso],
     flags: c_int,
     namespace_id: libc::c_long,
+    rung15_isolated: bool,
     pending: &mut Vec<NativeDso>,
 ) -> Result<*mut c_void, NativeLoadError> {
     let mut dsos = registry().lock().map_err(|_| NativeLoadError::LoaderBusy)?;
@@ -1471,16 +1478,16 @@ fn publish_group_inner(
             .map(|(name, dependency)| Some((name.clone(), dependency_id(*dependency)?)))
             .collect::<Option<Vec<_>>>()
             .ok_or(NativeLoadError::MissingDependency)?;
-        pending.push(
-            map_object(
-                &mut group[index],
-                ids[index].ok_or(NativeLoadError::InvalidElf)?,
-                namespace_id,
-                needed,
-                needed_by_name,
-            )
-            .ok_or(NativeLoadError::InvalidElf)?,
-        );
+        let mut mapped = map_object(
+            &mut group[index],
+            ids[index].ok_or(NativeLoadError::InvalidElf)?,
+            namespace_id,
+            needed,
+            needed_by_name,
+        )
+        .ok_or(NativeLoadError::InvalidElf)?;
+        mapped.rung15_isolated = rung15_isolated;
+        pending.push(mapped);
     }
     // Version requirements are a dependency contract, not merely a filter on
     // symbols that happen to be relocated. Validate against the named direct

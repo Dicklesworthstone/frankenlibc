@@ -507,6 +507,7 @@ mod sysnr {
     pub const MMAP: usize = 9;
     pub const MPROTECT: usize = 10;
     pub const MUNMAP: usize = 11;
+    pub const EXECVE: usize = 59;
     pub const ARCH_PRCTL: usize = 158;
     pub const EXIT_GROUP: usize = 231;
     pub const OPENAT: usize = 257;
@@ -523,6 +524,7 @@ mod sysnr {
     pub const WRITE: usize = 64;
     pub const READLINKAT: usize = 78;
     pub const EXIT_GROUP: usize = 94;
+    pub const EXECVE: usize = 221;
     pub const MMAP: usize = 222;
     pub const MPROTECT: usize = 226;
     pub const MUNMAP: usize = 215;
@@ -3317,6 +3319,10 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                 .map(|obj| obj.versions)
         });
     }
+    // UCR-33 (bd-fos-ucr-33-xb3): Qualify the startup DSO closure and detect
+    // exported allocator symbols STRICTLY BEFORE any TLS setup, relocation,
+    // IFUNC resolver, or DT_INIT/DT_INIT_ARRAY initializer executes.
+    qualify_startup_closure(&objs[..obj_count], argv, envp, secure);
     if invocation.as_ref().is_some_and(|args| args.list) {
         main_image::list(&objs[..obj_count]);
     }
@@ -3443,4 +3449,757 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
     }
 
     at_entry
+}
+
+// ---------------------------------------------------------------------------
+// Loader-Side Closure Qualification & Allocator Detection (bd-fos-ucr-33-xb3)
+// ---------------------------------------------------------------------------
+
+const O_WRONLY_CREAT_APPEND_CLOEXEC: usize = 1 | 0o100 | 0o2000 | 0o2000000;
+const EXIT_REEXEC_REQUEST: usize = 86;
+
+const ALLOCATOR_INTERPOSE_SYMBOLS: &[&[u8]] = &[
+    b"malloc",
+    b"free",
+    b"calloc",
+    b"realloc",
+    b"posix_memalign",
+    b"aligned_alloc",
+    b"memalign",
+    b"valloc",
+    b"pvalloc",
+    b"malloc_usable_size",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosureMode {
+    Off,
+    Strict,
+    Reachable,
+}
+
+impl ClosureMode {
+    const fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Off => b"off",
+            Self::Strict => b"strict",
+            Self::Reachable => b"reachable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AllocatorInterposePolicy {
+    Observe,
+    Deny,
+    Reexec,
+}
+
+impl AllocatorInterposePolicy {
+    const fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Observe => b"observe",
+            Self::Deny => b"deny",
+            Self::Reexec => b"reexec",
+        }
+    }
+}
+
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if first == b' ' || first == b'\t' || first == b'\r' || first == b'\n' {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if last == b' ' || last == b'\t' || last == b'\r' || last == b'\n' {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn path_basename(path: &[u8]) -> &[u8] {
+    let mut idx = path.len();
+    while idx > 0 {
+        idx -= 1;
+        if path[idx] == b'/' {
+            return &path[idx + 1..];
+        }
+    }
+    path
+}
+
+fn is_implicit_libc_basename(base: &[u8]) -> bool {
+    matches!(
+        base,
+        b"libfrankenlibc_replace.so" | b"libfrankenlibc_abi.so" | b"libc.so.6"
+    )
+}
+
+fn is_implicit_interp_basename(base: &[u8]) -> bool {
+    matches!(
+        base,
+        b"ld-frankenlibc.so" | b"ld-linux-x86-64.so.2" | b"ld-linux-aarch64.so.1"
+    )
+}
+
+fn is_implicit_vdso_basename(base: &[u8]) -> bool {
+    base == b"linux-vdso.so.1"
+}
+
+unsafe fn obj_loaded_path_basename(obj: &LoadedObj) -> Option<&[u8]> {
+    if !obj.debug_name.is_null() {
+        let full = core::slice::from_raw_parts(obj.debug_name, cstr_len(obj.debug_name));
+        if !full.is_empty() {
+            return Some(path_basename(full));
+        }
+    }
+    if !obj.needed_name.is_null() && obj.name_len != 0 {
+        let needed = core::slice::from_raw_parts(obj.needed_name, obj.name_len);
+        if !needed.is_empty() {
+            return Some(path_basename(needed));
+        }
+    }
+    None
+}
+
+unsafe fn env_value(envp: *const *const u8, prefix: &[u8]) -> Option<&'static [u8]> {
+    let mut cur = envp;
+    while !(*cur).is_null() {
+        let entry = core::slice::from_raw_parts(*cur, cstr_len(*cur));
+        if let Some(val) = entry.strip_prefix(prefix) {
+            return Some(val);
+        }
+        cur = cur.add(1);
+    }
+    None
+}
+
+unsafe fn obj_primary_name(obj: &LoadedObj) -> &[u8] {
+    if let Some(soname) = obj.dynamic_string(obj.soname_off)
+        && !soname.is_empty()
+    {
+        return soname;
+    }
+    if !obj.needed_name.is_null() && obj.name_len != 0 {
+        return core::slice::from_raw_parts(obj.needed_name, obj.name_len);
+    }
+    if !obj.debug_name.is_null() {
+        let full = core::slice::from_raw_parts(obj.debug_name, cstr_len(obj.debug_name));
+        if !full.is_empty() {
+            return full;
+        }
+    }
+    b"<unnamed>"
+}
+
+unsafe fn obj_matches_token(obj: &LoadedObj, token: &[u8]) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if obj.matches_name(token) {
+        return true;
+    }
+    let primary = obj_primary_name(obj);
+    if primary == token || path_basename(primary) == token {
+        return true;
+    }
+    if !obj.debug_name.is_null() {
+        let full = core::slice::from_raw_parts(obj.debug_name, cstr_len(obj.debug_name));
+        if full == token || path_basename(full) == token {
+            return true;
+        }
+    }
+    false
+}
+
+enum AllowlistLoad {
+    NotConfigured,
+    Unreadable,
+    TooLarge,
+    Loaded(*mut u8, usize, usize),
+}
+
+unsafe fn read_allowlist_bytes(path_bytes: &[u8]) -> AllowlistLoad {
+    if path_bytes.is_empty() || path_bytes.len() >= MAX_PATH_BUF {
+        return AllowlistLoad::Unreadable;
+    }
+    let mut nul_path = [0u8; MAX_PATH_BUF];
+    mem_copy(nul_path.as_mut_ptr(), path_bytes.as_ptr(), path_bytes.len());
+    nul_path[path_bytes.len()] = 0;
+    let fd = sys_openat(nul_path.as_ptr());
+    if fd < 0 {
+        return AllowlistLoad::Unreadable;
+    }
+    let cap: usize = 65536;
+    let buf = sys_mmap(
+        0,
+        cap,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if buf < 0 {
+        sys_close(fd);
+        return AllowlistLoad::Unreadable;
+    }
+    let ptr = buf as *mut u8;
+    let mut total = 0usize;
+    while total < cap {
+        let n = syscall3(
+            sysnr::READ,
+            fd as usize,
+            ptr.add(total) as usize,
+            cap - total,
+        );
+        if n <= 0 {
+            break;
+        }
+        total += n as usize;
+    }
+    let mut overflow = false;
+    if total == cap {
+        let mut probe = [0u8; 1];
+        let extra = syscall3(sysnr::READ, fd as usize, probe.as_mut_ptr() as usize, 1);
+        if extra > 0 {
+            overflow = true;
+        }
+    }
+    sys_close(fd);
+    if overflow {
+        let _ = syscall3(sysnr::MUNMAP, ptr as usize, cap, 0);
+        return AllowlistLoad::TooLarge;
+    }
+    AllowlistLoad::Loaded(ptr, total, cap)
+}
+
+unsafe fn append_bytes_to_path(path_bytes: &[u8], payload: &[u8]) {
+    if path_bytes.is_empty() || path_bytes.len() >= MAX_PATH_BUF || payload.is_empty() {
+        return;
+    }
+    let mut nul_path = [0u8; MAX_PATH_BUF];
+    mem_copy(nul_path.as_mut_ptr(), path_bytes.as_ptr(), path_bytes.len());
+    nul_path[path_bytes.len()] = 0;
+    let fd = syscall4(
+        sysnr::OPENAT,
+        AT_FDCWD as usize,
+        nul_path.as_ptr() as usize,
+        O_WRONLY_CREAT_APPEND_CLOEXEC,
+        0o644,
+    );
+    if fd >= 0 {
+        let _ = syscall3(
+            sysnr::WRITE,
+            fd as usize,
+            payload.as_ptr() as usize,
+            payload.len(),
+        );
+        sys_close(fd);
+    }
+}
+
+struct JsonLineBuf {
+    buf: [u8; 1024],
+    len: usize,
+}
+
+impl JsonLineBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; 1024],
+            len: 0,
+        }
+    }
+
+    fn push_raw(&mut self, bytes: &[u8]) {
+        let avail = self.buf.len().saturating_sub(self.len);
+        let n = bytes.len().min(avail);
+        if n > 0 {
+            unsafe {
+                mem_copy(self.buf.as_mut_ptr().add(self.len), bytes.as_ptr(), n);
+            }
+            self.len += n;
+        }
+    }
+
+    fn push_json_escaped_bounded(&mut self, bytes: &[u8], max_out: usize) {
+        let start = self.len;
+        let limit = start.saturating_add(max_out).min(self.buf.len());
+        for &b in bytes {
+            let need = match b {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' => 2,
+                _ => 1,
+            };
+            if self.len.saturating_add(need) > limit {
+                break;
+            }
+            match b {
+                b'"' => self.push_raw(b"\\\""),
+                b'\\' => self.push_raw(b"\\\\"),
+                b'\n' => self.push_raw(b"\\n"),
+                b'\r' => self.push_raw(b"\\r"),
+                b'\t' => self.push_raw(b"\\t"),
+                0x20..=0x7e => self.push_raw(&[b]),
+                _ => self.push_raw(b"?"),
+            }
+        }
+    }
+
+    fn push_json_str_array(&mut self, items: &[&[u8]]) {
+        self.push_raw(b"[");
+        for (idx, item) in items.iter().enumerate() {
+            if idx > 0 {
+                self.push_raw(b",");
+            }
+            self.push_raw(b"\"");
+            self.push_json_escaped_bounded(item, 48);
+            self.push_raw(b"\"");
+        }
+        self.push_raw(b"]");
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+unsafe fn allowlist_permits(
+    allowlist: &[u8],
+    obj: &LoadedObj,
+    mode: ClosureMode,
+    check_allocator_exemption: bool,
+) -> bool {
+    for raw_line in allowlist.split(|&b| b == b'\n') {
+        let line = trim_ascii_bytes(raw_line);
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        if check_allocator_exemption {
+            if let Some(target) = line.strip_prefix(b"allow_allocator_interpose:")
+                && obj_matches_token(obj, trim_ascii_bytes(target))
+            {
+                return true;
+            }
+            continue;
+        }
+        if line.starts_with(b"allow_allocator_interpose:") || line.starts_with(b"adapter:") {
+            continue;
+        }
+        if let Some(target) = line.strip_prefix(b"reachable:") {
+            if mode == ClosureMode::Reachable && obj_matches_token(obj, trim_ascii_bytes(target)) {
+                return true;
+            }
+            continue;
+        }
+        if let Some(target) = line.strip_prefix(b"strict:") {
+            if obj_matches_token(obj, trim_ascii_bytes(target)) {
+                return true;
+            }
+            continue;
+        }
+        if obj_matches_token(obj, line) {
+            return true;
+        }
+    }
+    false
+}
+
+const STB_GLOBAL: u8 = 1;
+
+unsafe fn detect_exported_allocator_symbols(
+    obj: &LoadedObj,
+    out: &mut [&'static [u8]; ALLOCATOR_INTERPOSE_SYMBOLS.len()],
+) -> usize {
+    let mut count = 0usize;
+    for &sym_name in ALLOCATOR_INTERPOSE_SYMBOLS {
+        if let Some(sym) = lookup_in_obj_raw(obj, sym_name, None) {
+            let bind = sym.st_info >> 4;
+            if sym.st_shndx != SHN_UNDEF && (bind == STB_GLOBAL || bind == STB_WEAK) {
+                out[count] = sym_name;
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+const REEXEC_ACTIVE_ENV: &[u8] = b"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE=1\0";
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn refuse_or_reexec_startup(
+    mode: ClosureMode,
+    dso_name: &[u8],
+    reason: &[u8],
+    allocator_syms: &[&[u8]],
+    deny_log_path: Option<&[u8]>,
+    reexec_req_path: Option<&[u8]>,
+    reexec_exec_path: Option<&[u8]>,
+    argv: *const *const u8,
+    envp: *const *const u8,
+    secure: bool,
+) -> ! {
+    let reexec_requested = reexec_req_path.is_some() || reexec_exec_path.is_some();
+    if let Some(log_path) = deny_log_path {
+        let mut line = JsonLineBuf::new();
+        line.push_raw(b"{\"event\":\"loader_closure_refused\",\"mode\":\"");
+        line.push_raw(mode.as_bytes());
+        line.push_raw(b"\",\"dso\":\"");
+        line.push_json_escaped_bounded(dso_name, 256);
+        line.push_raw(b"\",\"reason\":\"");
+        line.push_json_escaped_bounded(reason, 128);
+        line.push_raw(b"\"");
+        if let Some(&first_sym) = allocator_syms.first() {
+            line.push_raw(b",\"allocator_symbol\":\"");
+            line.push_json_escaped_bounded(first_sym, 48);
+            line.push_raw(b"\",\"exported_allocator_symbols\":");
+            line.push_json_str_array(allocator_syms);
+        }
+        line.push_raw(b",\"reexec_requested\":");
+        line.push_raw(if reexec_requested { b"true" } else { b"false" });
+        line.push_raw(b",\"resolvers_run\":0,\"initializers_run\":0}\n");
+        append_bytes_to_path(log_path, line.as_slice());
+    }
+
+    if let Some(req_path) = reexec_req_path {
+        let mut line = JsonLineBuf::new();
+        line.push_raw(b"{\"event\":\"loader_reexec_request\",\"mode\":\"");
+        line.push_raw(mode.as_bytes());
+        line.push_raw(b"\",\"dso\":\"");
+        line.push_json_escaped_bounded(dso_name, 256);
+        line.push_raw(b"\",\"reason\":\"");
+        line.push_json_escaped_bounded(reason, 128);
+        line.push_raw(b"\"");
+        if let Some(&first_sym) = allocator_syms.first() {
+            line.push_raw(b",\"allocator_symbol\":\"");
+            line.push_json_escaped_bounded(first_sym, 48);
+            line.push_raw(b"\",\"exported_allocator_symbols\":");
+            line.push_json_str_array(allocator_syms);
+        }
+        line.push_raw(b",\"resolvers_run\":0,\"initializers_run\":0}\n");
+        append_bytes_to_path(req_path, line.as_slice());
+    }
+
+    sys_write_stderr(b"ld-frankenlibc: closure qualification refused ");
+    sys_write_stderr(dso_name);
+    sys_write_stderr(b" (mode=");
+    sys_write_stderr(mode.as_bytes());
+    sys_write_stderr(b", reason=");
+    sys_write_stderr(reason);
+    if let Some(&first_sym) = allocator_syms.first() {
+        sys_write_stderr(b", allocator_symbol=");
+        sys_write_stderr(first_sym);
+    }
+    sys_write_stderr(b", resolvers_run=0, initializers_run=0)\n");
+
+    let already_reexecing = env_value(envp, b"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE=").is_some();
+    if !secure
+        && !already_reexecing
+        && let Some(exec_path) = reexec_exec_path
+        && !exec_path.is_empty()
+        && exec_path.len() < MAX_PATH_BUF
+    {
+        let mut nul_exec = [0u8; MAX_PATH_BUF];
+        mem_copy(nul_exec.as_mut_ptr(), exec_path.as_ptr(), exec_path.len());
+        nul_exec[exec_path.len()] = 0;
+
+        // Build bounded exec_argv = [exec_path, orig_argv[0], ...] and strip
+        // FRANKENLIBC_CLOSURE_REEXEC_EXEC from exec_envp while marking
+        // FRANKENLIBC_CLOSURE_REEXEC_ACTIVE=1 to prevent re-exec loops.
+        let mut exec_argv = [core::ptr::null::<u8>(); 64];
+        exec_argv[0] = nul_exec.as_ptr();
+        let mut arg_out = 1usize;
+        let mut arg_in = argv;
+        while !arg_in.is_null() && !(*arg_in).is_null() && arg_out + 1 < exec_argv.len() {
+            exec_argv[arg_out] = *arg_in;
+            arg_out += 1;
+            arg_in = arg_in.add(1);
+        }
+        exec_argv[arg_out] = core::ptr::null();
+
+        let mut exec_envp = [core::ptr::null::<u8>(); 256];
+        let mut env_out = 0usize;
+        let mut env_in = envp;
+        while !env_in.is_null() && !(*env_in).is_null() && env_out + 2 < exec_envp.len() {
+            let entry = core::slice::from_raw_parts(*env_in, cstr_len(*env_in));
+            if !entry.starts_with(b"FRANKENLIBC_CLOSURE_REEXEC_EXEC=") {
+                exec_envp[env_out] = *env_in;
+                env_out += 1;
+            }
+            env_in = env_in.add(1);
+        }
+        exec_envp[env_out] = REEXEC_ACTIVE_ENV.as_ptr();
+        exec_envp[env_out + 1] = core::ptr::null();
+
+        let _ = syscall3(
+            sysnr::EXECVE,
+            nul_exec.as_ptr() as usize,
+            exec_argv.as_ptr() as usize,
+            exec_envp.as_ptr() as usize,
+        );
+    }
+
+    sys_exit_group(if reexec_requested && !already_reexecing {
+        EXIT_REEXEC_REQUEST
+    } else {
+        127
+    })
+}
+
+unsafe fn qualify_startup_closure(
+    objs: &[LoadedObj],
+    argv: *const *const u8,
+    envp: *const *const u8,
+    secure: bool,
+) {
+    let mode = match env_value(envp, b"FRANKENLIBC_CLOSURE_MODE=") {
+        Some(b"strict") => ClosureMode::Strict,
+        Some(b"reachable") => ClosureMode::Reachable,
+        _ => ClosureMode::Off,
+    };
+    let alloc_policy = match env_value(envp, b"FRANKENLIBC_ALLOCATOR_INTERPOSE_POLICY=") {
+        Some(b"deny") => Some(AllocatorInterposePolicy::Deny),
+        Some(b"reexec") => Some(AllocatorInterposePolicy::Reexec),
+        Some(b"observe") | Some(b"warn") => Some(AllocatorInterposePolicy::Observe),
+        _ => None,
+    };
+    if mode == ClosureMode::Off && alloc_policy.is_none() {
+        return;
+    }
+
+    let deny_log_path = if secure {
+        None
+    } else {
+        env_value(envp, b"FRANKENLIBC_CLOSURE_DENY_LEARN_LOG=").filter(|p| !p.is_empty())
+    };
+    let reexec_req_path = if secure {
+        None
+    } else {
+        env_value(envp, b"FRANKENLIBC_CLOSURE_REEXEC_REQUEST=").filter(|p| !p.is_empty())
+    };
+    let reexec_exec_path = if secure {
+        None
+    } else {
+        env_value(envp, b"FRANKENLIBC_CLOSURE_REEXEC_EXEC=").filter(|p| !p.is_empty())
+    };
+    let allowlist_load = if secure {
+        AllowlistLoad::NotConfigured
+    } else {
+        match env_value(envp, b"FRANKENLIBC_CLOSURE_ALLOWLIST=").filter(|p| !p.is_empty()) {
+            Some(p) => read_allowlist_bytes(p),
+            None => AllowlistLoad::NotConfigured,
+        }
+    };
+    match allowlist_load {
+        AllowlistLoad::Unreadable => {
+            refuse_or_reexec_startup(
+                mode,
+                b"<allowlist>",
+                b"allowlist_missing_or_unreadable",
+                &[],
+                deny_log_path,
+                reexec_req_path,
+                reexec_exec_path,
+                argv,
+                envp,
+                secure,
+            );
+        }
+        AllowlistLoad::TooLarge => {
+            refuse_or_reexec_startup(
+                mode,
+                b"<allowlist>",
+                b"allowlist_exceeds_max_size",
+                &[],
+                deny_log_path,
+                reexec_req_path,
+                reexec_exec_path,
+                argv,
+                envp,
+                secure,
+            );
+        }
+        AllowlistLoad::NotConfigured | AllowlistLoad::Loaded(_, _, _) => {}
+    }
+    let allowlist_bytes: &[u8] = match allowlist_load {
+        AllowlistLoad::Loaded(ptr, len, _) => core::slice::from_raw_parts(ptr, len),
+        _ => &[],
+    };
+
+    let effective_alloc_policy = alloc_policy.unwrap_or(match mode {
+        ClosureMode::Strict => AllocatorInterposePolicy::Deny,
+        ClosureMode::Reachable | ClosureMode::Off => AllocatorInterposePolicy::Observe,
+    });
+
+    let mut seen_libc_runtime = false;
+    let mut seen_interp_runtime = false;
+    let mut seen_vdso_runtime = false;
+
+    for (idx, obj) in objs.iter().enumerate() {
+        let is_main = idx == 0;
+        let name = if is_main {
+            b"<main>"
+        } else {
+            obj_primary_name(obj)
+        };
+        if !is_main {
+            let primary_base = path_basename(name);
+            let loaded_base = obj_loaded_path_basename(obj);
+            if is_implicit_libc_basename(primary_base) {
+                // Only exempt the single genuine runtime libc whose loaded file
+                // basename is also a runtime libc basename; reject a second or
+                // path-spoofed DSO claiming DT_SONAME=libc.so.6 / libfrankenlibc_replace.so!
+                let path_is_genuine = loaded_base.is_some_and(is_implicit_libc_basename);
+                if path_is_genuine && !seen_libc_runtime {
+                    seen_libc_runtime = true;
+                    continue;
+                }
+                refuse_or_reexec_startup(
+                    mode,
+                    name,
+                    b"duplicate_or_spoofed_runtime_dso",
+                    &[],
+                    deny_log_path,
+                    reexec_req_path,
+                    reexec_exec_path,
+                    argv,
+                    envp,
+                    secure,
+                );
+            }
+            if is_implicit_interp_basename(primary_base) {
+                let path_is_genuine = loaded_base.is_none_or(is_implicit_interp_basename);
+                if path_is_genuine && !seen_interp_runtime {
+                    seen_interp_runtime = true;
+                    continue;
+                }
+                refuse_or_reexec_startup(
+                    mode,
+                    name,
+                    b"duplicate_or_spoofed_runtime_dso",
+                    &[],
+                    deny_log_path,
+                    reexec_req_path,
+                    reexec_exec_path,
+                    argv,
+                    envp,
+                    secure,
+                );
+            }
+            if is_implicit_vdso_basename(primary_base) {
+                let path_is_genuine = loaded_base.is_none_or(is_implicit_vdso_basename);
+                if path_is_genuine && !seen_vdso_runtime {
+                    seen_vdso_runtime = true;
+                    continue;
+                }
+                refuse_or_reexec_startup(
+                    mode,
+                    name,
+                    b"duplicate_or_spoofed_runtime_dso",
+                    &[],
+                    deny_log_path,
+                    reexec_req_path,
+                    reexec_exec_path,
+                    argv,
+                    envp,
+                    secure,
+                );
+            }
+        }
+
+        // 1. Detect exported allocator symbols on main executable AND any non-libc DSO before binding/init.
+        let mut found_syms = [b"".as_slice(); ALLOCATOR_INTERPOSE_SYMBOLS.len()];
+        let found_count = detect_exported_allocator_symbols(obj, &mut found_syms);
+        if found_count > 0 {
+            let alloc_syms = &found_syms[..found_count];
+            if let Some(log_path) = deny_log_path {
+                let mut line = JsonLineBuf::new();
+                line.push_raw(b"{\"event\":\"loader_allocator_interposition\",\"mode\":\"");
+                line.push_raw(mode.as_bytes());
+                line.push_raw(b"\",\"dso\":\"");
+                line.push_json_escaped_bounded(name, 256);
+                line.push_raw(b"\",\"symbol\":\"");
+                line.push_json_escaped_bounded(alloc_syms[0], 48);
+                line.push_raw(b"\",\"exported_allocator_symbols\":");
+                line.push_json_str_array(alloc_syms);
+                line.push_raw(b",\"policy\":\"");
+                line.push_raw(effective_alloc_policy.as_bytes());
+                line.push_raw(b"\",\"resolvers_run\":0,\"initializers_run\":0}\n");
+                append_bytes_to_path(log_path, line.as_slice());
+            }
+            let exempted = allowlist_permits(allowlist_bytes, obj, mode, true);
+            if !exempted {
+                match effective_alloc_policy {
+                    AllocatorInterposePolicy::Deny => {
+                        refuse_or_reexec_startup(
+                            mode,
+                            name,
+                            b"exported_allocator_symbol_denied",
+                            alloc_syms,
+                            deny_log_path,
+                            reexec_req_path,
+                            reexec_exec_path,
+                            argv,
+                            envp,
+                            secure,
+                        );
+                    }
+                    AllocatorInterposePolicy::Reexec => {
+                        refuse_or_reexec_startup(
+                            mode,
+                            name,
+                            b"exported_allocator_symbol_reexec",
+                            alloc_syms,
+                            deny_log_path,
+                            reexec_req_path.or(deny_log_path),
+                            reexec_exec_path,
+                            argv,
+                            envp,
+                            secure,
+                        );
+                    }
+                    AllocatorInterposePolicy::Observe => {
+                        sys_write_stderr(b"ld-frankenlibc: allocator_interposition detected in ");
+                        sys_write_stderr(name);
+                        sys_write_stderr(b": ");
+                        sys_write_stderr(alloc_syms[0]);
+                        sys_write_stderr(b"\n");
+                    }
+                }
+            }
+        }
+
+        // 2. Enforce strict whole-image vs profiled reachable closure allowlist on non-main DSOs.
+        if !is_main
+            && mode != ClosureMode::Off
+            && !allowlist_permits(allowlist_bytes, obj, mode, false)
+        {
+            let reason: &[u8] = match mode {
+                ClosureMode::Strict => b"unqualified_dso_in_strict_whole_image",
+                ClosureMode::Reachable => b"unqualified_dso_outside_reachable_closure",
+                ClosureMode::Off => b"off",
+            };
+            refuse_or_reexec_startup(
+                mode,
+                name,
+                reason,
+                &[],
+                deny_log_path,
+                reexec_req_path,
+                reexec_exec_path,
+                argv,
+                envp,
+                secure,
+            );
+        }
+    }
+
+    if let AllowlistLoad::Loaded(ptr, _, cap) = allowlist_load {
+        let _ = syscall3(sysnr::MUNMAP, ptr as usize, cap, 0);
+    }
 }

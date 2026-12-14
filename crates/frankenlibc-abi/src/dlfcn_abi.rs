@@ -151,6 +151,10 @@ unsafe fn dlopen_pathname(name: &[u8], filename: *const c_char, flags: c_int) ->
         }
         Err(err) => err,
     };
+    if matches!(load_err, native::NativeLoadError::ClosureDenied) {
+        set_dlerror(load_err.as_dlerror());
+        return std::ptr::null_mut();
+    }
     // Only host-coupled regular files (or paths that do not exist, which the
     // host reports precisely) go to the host: a FIFO or device would block or
     // have side effects, and a self-contained object the native loader

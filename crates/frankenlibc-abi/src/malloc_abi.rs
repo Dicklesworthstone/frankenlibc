@@ -10808,12 +10808,18 @@ unsafe fn free_membrane_path_and_record(reentry_guard: AllocatorReentryGuard, pt
         if let Some(reason) = corruption {
             record_retired_allocation_corruption(ptr as usize, &action, reason);
         }
-        global_healing_policy().record(
+        let policy = global_healing_policy();
+        policy.record(
             "allocator",
             "free",
             &action,
             RepairLogContext::new(0, Some(ptr as usize)),
         );
+        if policy.should_deny(&action) {
+            // SAFETY: operator configured fail-closed Deny policy for this
+            // allocator healing action (e.g. IgnoreDoubleFree=deny).
+            unsafe { crate::stdlib_abi::abort() };
+        }
     }
 }
 

@@ -425,6 +425,52 @@ pub(super) fn load_in_namespace(
         #[cfg(not(feature = "standalone"))]
         declined.as_mut().map(|d| &mut d.parsed),
     )?;
+    // UCR-33 (bd-fos-ucr-33-xb3): Qualify the prepared closure BEFORE publishing,
+    // binding relocations, invoking IFUNC resolvers, or running DT_INIT/DT_INIT_ARRAY.
+    let mut effective_flags = flags;
+    let mut effective_namespace_id = namespace_id;
+    let mut rung15_isolated = false;
+    match qualify_dlopen_group(&group, flags, namespace_id, true) {
+        ClosureVerdict::Admit => {}
+        ClosureVerdict::IsolateRung15 {
+            isolated_namespace_id,
+        } => {
+            effective_flags = (flags & !dlfcn_core::RTLD_GLOBAL) | dlfcn_core::RTLD_LOCAL;
+            effective_namespace_id = isolated_namespace_id;
+            rung15_isolated = true;
+            // If `prepare_group` pinned any resident dependencies from `namespace_id`
+            // and we are isolating into a distinct namespace, rebuild the group in
+            // `effective_namespace_id` so the isolated adapter gets its own closure
+            // with zero cross-namespace resident bindings, then re-verify qualification.
+            if effective_namespace_id != namespace_id
+                && group.iter().any(|dso| !dso.resident_pins.is_empty())
+            {
+                let mut root0 = group.swap_remove(0);
+                root0.needed.clear();
+                root0.needed_by_name.clear();
+                root0.resident_pins.clear();
+                drop(group);
+                group = prepare_group(
+                    root0,
+                    &context,
+                    effective_namespace_id,
+                    #[cfg(not(feature = "standalone"))]
+                    declined.as_mut().map(|d| &mut d.parsed),
+                )?;
+                if matches!(
+                    qualify_dlopen_group(&group, effective_flags, effective_namespace_id, false),
+                    ClosureVerdict::Deny
+                ) {
+                    *declined = None;
+                    return Err(NativeLoadError::ClosureDenied);
+                }
+            }
+        }
+        ClosureVerdict::Deny => {
+            *declined = None;
+            return Err(NativeLoadError::ClosureDenied);
+        }
+    }
     let _operation = OPERATIONS.lock();
     if process_exit::unloading() {
         #[cfg(not(feature = "standalone"))]
@@ -455,14 +501,19 @@ pub(super) fn load_in_namespace(
             return Err(NativeLoadError::LoaderBusy);
         };
         if dsos.iter().any(|dso| {
-            dso.namespace_id == namespace_id && dso.device == device && dso.inode == inode
+            dso.namespace_id == effective_namespace_id && dso.device == device && dso.inode == inode
         }) {
             // Another transaction may have published while file I/O ran.
             // Even if its reopen is rejected, it remains the sole owner.
             *declined = None;
         }
     }
-    let result = match publish_group(&mut group, flags, namespace_id) {
+    let result = match publish_group(
+        &mut group,
+        effective_flags,
+        effective_namespace_id,
+        rung15_isolated,
+    ) {
         Ok(result) => result,
         Err(err) => {
             #[cfg(not(feature = "standalone"))]
@@ -480,4 +531,552 @@ pub(super) fn load_in_namespace(
     let id = native_dso_id_from_handle(result).ok_or(NativeLoadError::InitFailed)?;
     initialize(id, &arguments).ok_or(NativeLoadError::InitFailed)?;
     Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// Pre-Binding dlopen Closure Qualification, Deny-and-Learn & Rung 1.5 Adapters
+// (UCR-33 / bd-fos-ucr-33-xb3)
+// ---------------------------------------------------------------------------
+
+const ALLOCATOR_INTERPOSE_SYMBOLS: &[&str] = &[
+    "malloc",
+    "free",
+    "calloc",
+    "realloc",
+    "posix_memalign",
+    "aligned_alloc",
+    "memalign",
+    "valloc",
+    "pvalloc",
+    "malloc_usable_size",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DlopenClosureMode {
+    Off,
+    Strict,
+    Reachable,
+}
+
+impl DlopenClosureMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Strict => "strict",
+            Self::Reachable => "reachable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DlopenAllocatorPolicy {
+    Observe,
+    Deny,
+    IsolateRung15,
+}
+
+impl DlopenAllocatorPolicy {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Observe => "observe",
+            Self::Deny => "deny",
+            Self::IsolateRung15 => "isolate_rung15",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DsoPolicyVerdict {
+    Admit,
+    RequireRung15Isolation,
+    Deny,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClosureVerdict {
+    Admit,
+    IsolateRung15 { isolated_namespace_id: libc::c_long },
+    Deny,
+}
+
+#[derive(Debug, Default)]
+struct ClosureAllowlist {
+    strict_entries: Vec<String>,
+    reachable_entries: Vec<String>,
+    adapter_entries: Vec<String>,
+    allocator_exempt: Vec<String>,
+}
+
+impl ClosureAllowlist {
+    fn parse(contents: &str) -> Self {
+        let mut list = Self::default();
+        for raw in contents.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("reachable:") {
+                let tok = rest.trim();
+                if !tok.is_empty() {
+                    list.reachable_entries.push(tok.to_string());
+                }
+            } else if let Some(rest) = line.strip_prefix("strict:") {
+                let tok = rest.trim();
+                if !tok.is_empty() {
+                    list.strict_entries.push(tok.to_string());
+                }
+            } else if let Some(rest) = line.strip_prefix("adapter:") {
+                let tok = rest.trim();
+                if !tok.is_empty() {
+                    list.adapter_entries.push(tok.to_string());
+                }
+            } else if let Some(rest) = line.strip_prefix("allow_allocator_interpose:") {
+                let tok = rest.trim();
+                if !tok.is_empty() {
+                    list.allocator_exempt.push(tok.to_string());
+                }
+            } else {
+                list.strict_entries.push(line.to_string());
+            }
+        }
+        list
+    }
+
+    fn matches_any(entries: &[String], path: &Path, soname: Option<&str>) -> bool {
+        let full = path.to_string_lossy();
+        let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        entries.iter().any(|tok| {
+            tok == base || tok == full.as_ref() || soname.is_some_and(|sn| sn == tok.as_str())
+        })
+    }
+
+    fn permits(&self, mode: DlopenClosureMode, path: &Path, soname: Option<&str>) -> bool {
+        if Self::matches_any(&self.strict_entries, path, soname) {
+            return true;
+        }
+        mode == DlopenClosureMode::Reachable
+            && Self::matches_any(&self.reachable_entries, path, soname)
+    }
+
+    fn permits_adapter(&self, path: &Path, soname: Option<&str>) -> bool {
+        Self::matches_any(&self.adapter_entries, path, soname)
+    }
+
+    fn exempts_allocator(&self, path: &Path, soname: Option<&str>) -> bool {
+        Self::matches_any(&self.allocator_exempt, path, soname)
+    }
+}
+
+fn detect_prepared_allocator_symbols(dso: &PreparedDso) -> Vec<&'static str> {
+    let Some(obj) = dso.object.as_ref() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for &sym_name in ALLOCATOR_INTERPOSE_SYMBOLS {
+        if let Some(sym) = obj.lookup_symbol(sym_name)
+            && sym.is_defined()
+            && !sym.is_local()
+        {
+            found.push(sym_name);
+        }
+    }
+    found
+}
+
+fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push('?'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn append_deny_learn_jsonl(
+    log_path: Option<&Path>,
+    event: &str,
+    mode: DlopenClosureMode,
+    dso_name: &str,
+    reason: &str,
+    allocator_symbols: &[&str],
+    adapter_mode: Option<&str>,
+) {
+    let Some(path) = log_path else {
+        return;
+    };
+    let syms_json = allocator_symbols
+        .iter()
+        .map(|s| format!("\"{}\"", json_escape(s)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let adapter_field = adapter_mode.map_or_else(
+        || String::from("null"),
+        |m| format!("\"{}\"", json_escape(m)),
+    );
+    let line = format!(
+        "{{\"event\":\"{}\",\"mode\":\"{}\",\"dso\":\"{}\",\"reason\":\"{}\",\"exported_allocator_symbols\":[{}],\"adapter_mode\":{},\"resolvers_run\":0,\"initializers_run\":0}}\n",
+        json_escape(event),
+        mode.as_str(),
+        json_escape(dso_name),
+        json_escape(reason),
+        syms_json,
+        adapter_field
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write as _;
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Pure per-DSO closure qualification decision (no namespace allocation side
+/// effects). Real runtime libc aliases are returned before `load_in_namespace`,
+/// so disk DSOs reaching this check cannot bypass qualification by spoofing
+/// `DT_SONAME = "libc.so.6"`.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_dlopen_policy(
+    mode: DlopenClosureMode,
+    alloc_policy: DlopenAllocatorPolicy,
+    allowlist: &ClosureAllowlist,
+    rung15_opt_in: bool,
+    path: &Path,
+    soname: Option<&str>,
+    exported_allocs: &[&str],
+    log_path: Option<&Path>,
+) -> DsoPolicyVerdict {
+    let dso_label = soname
+        .or_else(|| path.file_name().and_then(|n| n.to_str()))
+        .unwrap_or("<unnamed>");
+
+    let mut wants_rung15_isolation = false;
+
+    if !exported_allocs.is_empty() {
+        append_deny_learn_jsonl(
+            log_path,
+            "dlopen_allocator_interposition",
+            mode,
+            dso_label,
+            alloc_policy.as_str(),
+            exported_allocs,
+            None,
+        );
+        if !allowlist.exempts_allocator(path, soname) {
+            match alloc_policy {
+                DlopenAllocatorPolicy::Deny => {
+                    append_deny_learn_jsonl(
+                        log_path,
+                        "dlopen_closure_denied",
+                        mode,
+                        dso_label,
+                        "exported_allocator_symbol_denied",
+                        exported_allocs,
+                        None,
+                    );
+                    return DsoPolicyVerdict::Deny;
+                }
+                DlopenAllocatorPolicy::IsolateRung15 => {
+                    if mode == DlopenClosureMode::Strict || !rung15_opt_in {
+                        append_deny_learn_jsonl(
+                            log_path,
+                            "dlopen_closure_denied",
+                            mode,
+                            dso_label,
+                            "exported_allocator_symbol_requires_rung15",
+                            exported_allocs,
+                            None,
+                        );
+                        return DsoPolicyVerdict::Deny;
+                    }
+                    wants_rung15_isolation = true;
+                }
+                DlopenAllocatorPolicy::Observe => {}
+            }
+        }
+    }
+
+    if mode != DlopenClosureMode::Off && !allowlist.permits(mode, path, soname) {
+        let adapter_allowed = rung15_opt_in
+            && mode == DlopenClosureMode::Reachable
+            && (allowlist.permits_adapter(path, soname)
+                || std::env::var("FRANKENLIBC_RUNG15_ADAPTER_ALLOW_UNPROFILED")
+                    .ok()
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")));
+        if adapter_allowed {
+            wants_rung15_isolation = true;
+        } else {
+            let reason = match mode {
+                DlopenClosureMode::Strict => "unqualified_dlopen_in_strict_mode",
+                DlopenClosureMode::Reachable => "unqualified_dlopen_miss_deny_and_learn",
+                DlopenClosureMode::Off => "off",
+            };
+            append_deny_learn_jsonl(
+                log_path,
+                "dlopen_closure_denied",
+                mode,
+                dso_label,
+                reason,
+                exported_allocs,
+                None,
+            );
+            return DsoPolicyVerdict::Deny;
+        }
+    }
+
+    if wants_rung15_isolation {
+        return DsoPolicyVerdict::RequireRung15Isolation;
+    }
+
+    DsoPolicyVerdict::Admit
+}
+
+fn qualify_dlopen_group(
+    group: &[PreparedDso],
+    _flags: c_int,
+    namespace_id: libc::c_long,
+    allocate_isolated_namespace: bool,
+) -> ClosureVerdict {
+    let mode = match std::env::var("FRANKENLIBC_CLOSURE_MODE")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("strict") => DlopenClosureMode::Strict,
+        Some("reachable") => DlopenClosureMode::Reachable,
+        _ => DlopenClosureMode::Off,
+    };
+    let explicit_alloc_policy = match std::env::var("FRANKENLIBC_ALLOCATOR_INTERPOSE_POLICY")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("deny") => Some(DlopenAllocatorPolicy::Deny),
+        Some("isolate") | Some("rung15") | Some("adapt") => {
+            Some(DlopenAllocatorPolicy::IsolateRung15)
+        }
+        Some("observe") | Some("warn") => Some(DlopenAllocatorPolicy::Observe),
+        _ => None,
+    };
+    if mode == DlopenClosureMode::Off && explicit_alloc_policy.is_none() {
+        return ClosureVerdict::Admit;
+    }
+
+    let alloc_policy = explicit_alloc_policy.unwrap_or(match mode {
+        DlopenClosureMode::Strict => DlopenAllocatorPolicy::Deny,
+        DlopenClosureMode::Reachable | DlopenClosureMode::Off => DlopenAllocatorPolicy::Observe,
+    });
+    let rung15_opt_in = std::env::var("FRANKENLIBC_RUNG15_ADAPTER")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || std::env::var("FRANKENLIBC_CLOSURE_ADAPTER")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("rung15"));
+    let log_path = std::env::var_os("FRANKENLIBC_CLOSURE_DENY_LEARN_LOG")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let allowlist = match std::env::var("FRANKENLIBC_CLOSURE_ALLOWLIST") {
+        Ok(p) if !p.trim().is_empty() => match std::fs::read_to_string(&p) {
+            Ok(text) => ClosureAllowlist::parse(&text),
+            Err(_) => {
+                append_deny_learn_jsonl(
+                    log_path.as_deref(),
+                    "dlopen_closure_denied",
+                    mode,
+                    "<allowlist>",
+                    "allowlist_missing_or_unreadable",
+                    &[],
+                    None,
+                );
+                return ClosureVerdict::Deny;
+            }
+        },
+        _ => ClosureAllowlist::default(),
+    };
+
+    let mut isolated_dsos: Vec<(String, Vec<&'static str>)> = Vec::new();
+    for dso in group {
+        let soname = dso.object.as_ref().and_then(|o| o.soname.as_deref());
+        let exported_allocs = detect_prepared_allocator_symbols(dso);
+        match evaluate_dlopen_policy(
+            mode,
+            alloc_policy,
+            &allowlist,
+            rung15_opt_in,
+            &dso.path,
+            soname,
+            &exported_allocs,
+            log_path.as_deref(),
+        ) {
+            DsoPolicyVerdict::Admit => {}
+            DsoPolicyVerdict::Deny => return ClosureVerdict::Deny,
+            DsoPolicyVerdict::RequireRung15Isolation => {
+                let label = soname
+                    .or_else(|| dso.path.file_name().and_then(|n| n.to_str()))
+                    .unwrap_or("<unnamed>")
+                    .to_string();
+                isolated_dsos.push((label, exported_allocs));
+            }
+        }
+    }
+
+    if isolated_dsos.is_empty() {
+        return ClosureVerdict::Admit;
+    }
+
+    // Allocate AT MOST ONE isolated namespace only after every DSO in the load
+    // group has passed qualification; fail closed if the namespace pool is full.
+    #[cfg(feature = "standalone")]
+    let isolated_namespace_id = if allocate_isolated_namespace {
+        let Some(ns) = super::allocate_namespace_id() else {
+            append_deny_learn_jsonl(
+                log_path.as_deref(),
+                "dlopen_closure_denied",
+                mode,
+                &isolated_dsos[0].0,
+                "rung15_namespace_pool_exhausted",
+                &isolated_dsos[0].1,
+                None,
+            );
+            return ClosureVerdict::Deny;
+        };
+        ns
+    } else {
+        namespace_id
+    };
+    #[cfg(not(feature = "standalone"))]
+    let isolated_namespace_id = {
+        let _ = allocate_isolated_namespace;
+        namespace_id
+    };
+
+    if allocate_isolated_namespace {
+        for (label, allocs) in &isolated_dsos {
+            append_deny_learn_jsonl(
+                log_path.as_deref(),
+                "dlopen_rung15_isolated_adapter",
+                mode,
+                label,
+                "opt_in_rung15_isolated_adapter",
+                allocs,
+                Some("rung15_isolated"),
+            );
+        }
+    }
+    ClosureVerdict::IsolateRung15 {
+        isolated_namespace_id,
+    }
+}
+
+#[cfg(test)]
+mod closure_qualification_tests {
+    use super::*;
+
+    #[test]
+    fn strict_vs_reachable_allowlist_and_deny_learn_behavior() {
+        let allowlist = ClosureAllowlist::parse(
+            "# comment\nlibcore.so\nreachable:libplugin_profiled.so\nadapter:libplugin_adapted.so\n",
+        );
+        let log_path = std::env::temp_dir().join(format!(
+            "frankenlibc_ucr33_dlopen_qual_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_path);
+
+        // 1. Profiled reachable plugin passes in reachable mode, refused in strict mode
+        let reachable_verdict = evaluate_dlopen_policy(
+            DlopenClosureMode::Reachable,
+            DlopenAllocatorPolicy::Observe,
+            &allowlist,
+            false,
+            Path::new("/tmp/libplugin_profiled.so"),
+            Some("libplugin_profiled.so"),
+            &[],
+            Some(&log_path),
+        );
+        assert_eq!(reachable_verdict, DsoPolicyVerdict::Admit);
+
+        let strict_verdict = evaluate_dlopen_policy(
+            DlopenClosureMode::Strict,
+            DlopenAllocatorPolicy::Deny,
+            &allowlist,
+            false,
+            Path::new("/tmp/libplugin_profiled.so"),
+            Some("libplugin_profiled.so"),
+            &[],
+            Some(&log_path),
+        );
+        assert_eq!(strict_verdict, DsoPolicyVerdict::Deny);
+
+        // 2. Unqualified plugin denied and learned (even if spoofing DT_SONAME=libc.so.6!)
+        let miss_verdict = evaluate_dlopen_policy(
+            DlopenClosureMode::Reachable,
+            DlopenAllocatorPolicy::Observe,
+            &allowlist,
+            false,
+            Path::new("/tmp/librogue_unqualified.so"),
+            Some("librogue_unqualified.so"),
+            &[],
+            Some(&log_path),
+        );
+        assert_eq!(miss_verdict, DsoPolicyVerdict::Deny);
+
+        let spoof_verdict = evaluate_dlopen_policy(
+            DlopenClosureMode::Strict,
+            DlopenAllocatorPolicy::Deny,
+            &allowlist,
+            false,
+            Path::new("/tmp/libspoof.so"),
+            Some("libc.so.6"),
+            &[],
+            Some(&log_path),
+        );
+        assert_eq!(
+            spoof_verdict,
+            DsoPolicyVerdict::Deny,
+            "spoofing DT_SONAME=libc.so.6 must NOT bypass dlopen closure qualification"
+        );
+
+        // 3. Opt-in Rung 1.5 isolated adapter admits adapter-listed plugin in reachable mode
+        let adapter_verdict = evaluate_dlopen_policy(
+            DlopenClosureMode::Reachable,
+            DlopenAllocatorPolicy::Observe,
+            &allowlist,
+            true,
+            Path::new("/tmp/libplugin_adapted.so"),
+            Some("libplugin_adapted.so"),
+            &[],
+            Some(&log_path),
+        );
+        assert_eq!(adapter_verdict, DsoPolicyVerdict::RequireRung15Isolation);
+
+        // 4. Exported allocator interposer denied under Deny policy even if in allowlist
+        let alloc_verdict = evaluate_dlopen_policy(
+            DlopenClosureMode::Strict,
+            DlopenAllocatorPolicy::Deny,
+            &allowlist,
+            false,
+            Path::new("/tmp/libcore.so"),
+            Some("libcore.so"),
+            &["malloc", "free"],
+            Some(&log_path),
+        );
+        assert_eq!(alloc_verdict, DsoPolicyVerdict::Deny);
+
+        let log_body = std::fs::read_to_string(&log_path).expect("deny-and-learn log written");
+        assert!(log_body.contains("\"event\":\"dlopen_closure_denied\""));
+        assert!(log_body.contains("librogue_unqualified.so"));
+        assert!(log_body.contains("\"event\":\"dlopen_allocator_interposition\""));
+        assert!(log_body.contains("\"malloc\",\"free\""));
+        assert!(log_body.contains("\"initializers_run\":0"));
+        let _ = std::fs::remove_file(&log_path);
+    }
 }

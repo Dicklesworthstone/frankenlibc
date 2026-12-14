@@ -42,6 +42,136 @@ impl HealingAction {
     pub const fn is_heal(&self) -> bool {
         !matches!(self, Self::None)
     }
+
+    /// Map a concrete healing action onto its policy category.
+    #[must_use]
+    pub const fn kind(&self) -> Option<HealingActionKind> {
+        match self {
+            Self::ClampSize { .. } => Some(HealingActionKind::ClampSize),
+            Self::TruncateWithNull { .. } => Some(HealingActionKind::TruncateWithNull),
+            Self::IgnoreDoubleFree => Some(HealingActionKind::IgnoreDoubleFree),
+            Self::IgnoreForeignFree => Some(HealingActionKind::IgnoreForeignFree),
+            Self::ReallocAsMalloc { .. } => Some(HealingActionKind::ReallocAsMalloc),
+            Self::ReturnSafeDefault => Some(HealingActionKind::ReturnSafeDefault),
+            Self::UpgradeToSafeVariant => Some(HealingActionKind::UpgradeToSafeVariant),
+            Self::None => None,
+        }
+    }
+}
+
+/// Discriminant for per-action healing policy selection (UCR-33 / bd-fos-ucr-33-xb3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum HealingActionKind {
+    ClampSize = 0,
+    TruncateWithNull = 1,
+    IgnoreDoubleFree = 2,
+    IgnoreForeignFree = 3,
+    ReallocAsMalloc = 4,
+    ReturnSafeDefault = 5,
+    UpgradeToSafeVariant = 6,
+}
+
+impl HealingActionKind {
+    pub const COUNT: usize = 7;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::ClampSize,
+        Self::TruncateWithNull,
+        Self::IgnoreDoubleFree,
+        Self::IgnoreForeignFree,
+        Self::ReallocAsMalloc,
+        Self::ReturnSafeDefault,
+        Self::UpgradeToSafeVariant,
+    ];
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClampSize => "ClampSize",
+            Self::TruncateWithNull => "TruncateWithNull",
+            Self::IgnoreDoubleFree => "IgnoreDoubleFree",
+            Self::IgnoreForeignFree => "IgnoreForeignFree",
+            Self::ReallocAsMalloc => "ReallocAsMalloc",
+            Self::ReturnSafeDefault => "ReturnSafeDefault",
+            Self::UpgradeToSafeVariant => "UpgradeToSafeVariant",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "clampsize" | "clamp_size" => Some(Self::ClampSize),
+            "truncatewithnull" | "truncate_with_null" => Some(Self::TruncateWithNull),
+            "ignoredoublefree" | "ignore_double_free" | "double_free" => {
+                Some(Self::IgnoreDoubleFree)
+            }
+            "ignoreforeignfree" | "ignore_foreign_free" | "foreign_free" => {
+                Some(Self::IgnoreForeignFree)
+            }
+            "reallocasmalloc" | "realloc_as_malloc" => Some(Self::ReallocAsMalloc),
+            "returnsafedefault" | "return_safe_default" | "safe_default" => {
+                Some(Self::ReturnSafeDefault)
+            }
+            "upgradetosafevariant" | "upgrade_to_safe_variant" | "safe_variant" => {
+                Some(Self::UpgradeToSafeVariant)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Per-action disposition configured for a [`HealingActionKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ActionPolicy {
+    /// Apply deterministic repair and continue execution.
+    Heal = 1,
+    /// Refuse the operation (fail closed / deny instead of healing).
+    Deny = 2,
+    /// Record diagnostic evidence without applying a mutating repair.
+    LogOnly = 3,
+    /// Apply repair and force high-severity escalation evidence.
+    Escalate = 4,
+}
+
+impl ActionPolicy {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Heal => "heal",
+            Self::Deny => "deny",
+            Self::LogOnly => "log_only",
+            Self::Escalate => "escalate",
+        }
+    }
+
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Heal),
+            2 => Some(Self::Deny),
+            3 => Some(Self::LogOnly),
+            4 => Some(Self::Escalate),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "heal" | "repair" | "allow" => Some(Self::Heal),
+            "deny" | "refuse" | "fail_closed" | "abort" => Some(Self::Deny),
+            "log_only" | "logonly" | "observe" | "audit" => Some(Self::LogOnly),
+            "escalate" | "warn" | "heal_escalate" => Some(Self::Escalate),
+            _ => None,
+        }
+    }
 }
 
 /// Explicit provenance attached to a repair evidence row.
@@ -384,6 +514,10 @@ pub struct HealingPolicy {
     /// Structured healing logging: 0 = follow `FRANKENLIBC_HEAL_LOG`
     /// (resolved lazily), 1 = forced off, 2 = forced on.
     healing_logging: AtomicU8,
+    /// Lock-free per-action policy slots (0 = unset/default Heal, 1..=4 = [`ActionPolicy`]).
+    action_policies: [AtomicU8; HealingActionKind::COUNT],
+    /// Whether `FRANKENLIBC_HEALING_ACTION_POLICY` has been lazily parsed (0 = no, 1 = yes).
+    action_policies_env_loaded: AtomicU8,
     /// Monotone decision id for healing evidence rows.
     healing_log_decision_seq: AtomicU64,
     /// Bounded JSONL healing evidence ring buffer.
@@ -410,9 +544,153 @@ impl HealingPolicy {
             variant_upgrades: AtomicU64::new(0),
             healing_log_reentry_drops: AtomicU64::new(0),
             healing_logging: AtomicU8::new(0),
+            action_policies: [
+                AtomicU8::new(0),
+                AtomicU8::new(0),
+                AtomicU8::new(0),
+                AtomicU8::new(0),
+                AtomicU8::new(0),
+                AtomicU8::new(0),
+                AtomicU8::new(0),
+            ],
+            action_policies_env_loaded: AtomicU8::new(0),
             healing_log_decision_seq: AtomicU64::new(0),
             healing_logs: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Set the disposition for an individual [`HealingActionKind`].
+    pub fn set_action_policy(&self, kind: HealingActionKind, policy: ActionPolicy) {
+        self.action_policies[kind.index()].store(policy as u8, Ordering::Release);
+    }
+
+    /// Parse a comma/semicolon-separated per-action healing policy specification
+    /// into a staged table without mutating `self` unless every token is valid.
+    fn parse_action_policy_spec(
+        spec: &str,
+    ) -> Result<([Option<ActionPolicy>; HealingActionKind::COUNT], usize), &'static str> {
+        let mut staged = [None; HealingActionKind::COUNT];
+        let mut applied = 0usize;
+        for raw in spec.split([',', ';']) {
+            let token = raw.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let Some((lhs, rhs)) = token.split_once('=') else {
+                return Err("healing action policy token missing '='");
+            };
+            let Some(policy) = ActionPolicy::from_name(rhs) else {
+                return Err("unknown healing action disposition");
+            };
+            let key = lhs.trim();
+            if key.eq_ignore_ascii_case("default") || key == "*" {
+                for slot in &mut staged {
+                    *slot = Some(policy);
+                }
+                applied += HealingActionKind::COUNT;
+            } else {
+                let Some(kind) = HealingActionKind::from_name(key) else {
+                    return Err("unknown healing action kind");
+                };
+                staged[kind.index()] = Some(policy);
+                applied += 1;
+            }
+        }
+        Ok((staged, applied))
+    }
+
+    /// Parse and apply a comma-separated per-action healing policy specification
+    /// such as `"ClampSize=heal,IgnoreDoubleFree=deny,IgnoreForeignFree=escalate"`.
+    /// Supports `"default=<policy>"` to set all actions before more specific overrides.
+    /// Validation is atomic: an invalid token leaves existing slots unchanged.
+    pub fn apply_action_policy_spec(&self, spec: &str) -> Result<usize, &'static str> {
+        let (staged, applied) = Self::parse_action_policy_spec(spec)?;
+        for (idx, policy) in staged.into_iter().enumerate() {
+            if let Some(p) = policy {
+                self.action_policies[idx].store(p as u8, Ordering::Release);
+            }
+        }
+        self.action_policies_env_loaded.store(1, Ordering::Release);
+        Ok(applied)
+    }
+
+    /// Eagerly parse `FRANKENLIBC_HEALING_ACTION_POLICY` (intended for startup
+    /// before signal handlers run). Never overwrites programmatic overrides.
+    pub fn initialize_action_policy_from_env(&self) {
+        self.ensure_action_policy_env_loaded();
+    }
+
+    fn ensure_action_policy_env_loaded(&self) {
+        if self.action_policies_env_loaded.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        if runtime_signal_context().requires_signal_safe_path() {
+            return;
+        }
+        if self
+            .action_policies_env_loaded
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && let Ok(spec) = std::env::var("FRANKENLIBC_HEALING_ACTION_POLICY")
+            && let Ok((staged, _)) = Self::parse_action_policy_spec(&spec)
+        {
+            // Only populate unset slots (0) so programmatic overrides via
+            // `set_action_policy` are never clobbered by lazy env loading.
+            for (idx, policy) in staged.into_iter().enumerate() {
+                if let Some(p) = policy {
+                    let _ = self.action_policies[idx].compare_exchange(
+                        0,
+                        p as u8,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Query the active disposition for a [`HealingActionKind`].
+    #[must_use]
+    pub fn action_policy(&self, kind: HealingActionKind) -> ActionPolicy {
+        let raw = self.action_policies[kind.index()].load(Ordering::Acquire);
+        if let Some(policy) = ActionPolicy::from_u8(raw) {
+            return policy;
+        }
+        self.ensure_action_policy_env_loaded();
+        ActionPolicy::from_u8(self.action_policies[kind.index()].load(Ordering::Acquire))
+            .unwrap_or(ActionPolicy::Heal)
+    }
+
+    /// Query the effective disposition for a concrete [`HealingAction`].
+    #[must_use]
+    pub fn effective_policy_for(&self, action: &HealingAction) -> ActionPolicy {
+        match action.kind() {
+            Some(kind) => self.action_policy(kind),
+            None => ActionPolicy::Heal,
+        }
+    }
+
+    /// True if the action is configured to apply repair (`Heal` or `Escalate`).
+    #[must_use]
+    pub fn should_apply_heal(&self, action: &HealingAction) -> bool {
+        matches!(
+            self.effective_policy_for(action),
+            ActionPolicy::Heal | ActionPolicy::Escalate
+        )
+    }
+
+    /// True if the action is configured to fail closed (`Deny`).
+    #[must_use]
+    pub fn should_deny(&self, action: &HealingAction) -> bool {
+        matches!(self.effective_policy_for(action), ActionPolicy::Deny)
+    }
+
+    /// True if the action requires escalated reporting under either static
+    /// severity rules or a per-action `Escalate` override.
+    #[must_use]
+    pub fn is_escalated_action(&self, action: &HealingAction) -> bool {
+        matches!(self.effective_policy_for(action), ActionPolicy::Escalate)
+            || healing_action_escalated(action)
     }
 
     /// Enable or disable structured healing evidence logging.
@@ -576,10 +854,11 @@ impl HealingPolicy {
         };
 
         if requested > available {
-            HealingAction::ClampSize {
-                requested,
-                clamped: available,
-            }
+            let clamped = match self.action_policy(HealingActionKind::ClampSize) {
+                ActionPolicy::Deny => 0,
+                ActionPolicy::Heal | ActionPolicy::LogOnly | ActionPolicy::Escalate => available,
+            };
+            HealingAction::ClampSize { requested, clamped }
         } else {
             HealingAction::None
         }
@@ -598,10 +877,18 @@ impl HealingPolicy {
                 requested: src_len,
                 clamped: 0,
             },
-            Some(remaining) if src_len >= remaining => HealingAction::TruncateWithNull {
-                requested: src_len,
-                truncated: remaining.saturating_sub(1), // leave room for null
-            },
+            Some(remaining) if src_len >= remaining => {
+                let truncated = match self.action_policy(HealingActionKind::TruncateWithNull) {
+                    ActionPolicy::Deny => 0,
+                    ActionPolicy::Heal | ActionPolicy::LogOnly | ActionPolicy::Escalate => {
+                        remaining.saturating_sub(1) // leave room for null
+                    }
+                };
+                HealingAction::TruncateWithNull {
+                    requested: src_len,
+                    truncated,
+                }
+            }
             _ => HealingAction::None,
         }
     }
@@ -663,6 +950,16 @@ impl HealingPolicy {
         );
         let event_seq = next_runtime_log_sequence();
         let runtime_mode = runtime_mode_label();
+        let action_policy = if signal_safe_path {
+            action
+                .kind()
+                .and_then(|k| {
+                    ActionPolicy::from_u8(self.action_policies[k.index()].load(Ordering::Acquire))
+                })
+                .unwrap_or(ActionPolicy::Heal)
+        } else {
+            self.effective_policy_for(action)
+        };
         let mut line = RuntimeLogBuffer::new();
         if write_healing_log_line(
             &mut line,
@@ -672,6 +969,7 @@ impl HealingPolicy {
                 api_family,
                 symbol,
                 action,
+                action_policy,
                 context,
                 runtime_mode,
                 signal_context: signal_context.is_inside(),
@@ -798,9 +1096,10 @@ pub fn seed_runtime_log_if_unset(heal_log_enabled: bool, disable_log_fd: bool) {
 /// Resolve logging controls and open the runtime sink before user code can
 /// install a signal handler. Safe to call repeatedly.
 pub fn initialize_runtime_log() {
-    // Repair rows include runtime_mode; resolve its environment-backed cache
-    // here so signal-time formatting is an atomic read only.
+    // Repair rows include runtime_mode and per-action disposition; resolve
+    // environment-backed caches here so signal-time formatting is atomic only.
     let _ = crate::config::safety_level();
+    global_healing_policy().initialize_action_policy_from_env();
     let _ = heal_logging_env_enabled();
     let _ = initialize_runtime_log_fd();
 }
@@ -1016,6 +1315,7 @@ struct RepairLogRecord<'a> {
     api_family: &'static str,
     symbol: &'static str,
     action: &'a HealingAction,
+    action_policy: ActionPolicy,
     context: RepairLogContext,
     runtime_mode: &'static str,
     signal_context: bool,
@@ -1032,13 +1332,24 @@ fn write_healing_log_line(
         api_family,
         symbol,
         action,
+        action_policy,
         context,
         runtime_mode,
         signal_context,
         signal_context_known,
     } = record;
-    let level = healing_log_level(action);
-    let escalated = healing_action_escalated(action);
+    let escalated = matches!(action_policy, ActionPolicy::Escalate | ActionPolicy::Deny)
+        || healing_action_escalated(action);
+    let level = match action_policy {
+        ActionPolicy::Deny => "error",
+        ActionPolicy::Escalate => "warn",
+        ActionPolicy::Heal | ActionPolicy::LogOnly => healing_log_level(action),
+    };
+    let outcome = match action_policy {
+        ActionPolicy::Deny => "deny",
+        ActionPolicy::LogOnly => "observe",
+        ActionPolicy::Heal | ActionPolicy::Escalate => "repair",
+    };
     write!(
         output,
         "{{\"event\":\"repair\",\"seq\":{event_seq},\"trace_id\":\"membrane::heal::{:016x}\",\
@@ -1055,9 +1366,10 @@ fn write_healing_log_line(
     write_runtime_log_json_string(output, symbol)?;
     write!(
         output,
-        ",\"action\":\"Repair\",\"decision_path\":\"record\",\"outcome\":\"repair\",\
-\"healing_action\":\"{}\",\"escalated\":{escalated},\"errno\":{}",
+        ",\"action\":\"Repair\",\"decision_path\":\"record\",\"outcome\":\"{outcome}\",\
+\"healing_action\":\"{}\",\"action_policy\":\"{}\",\"escalated\":{escalated},\"errno\":{}",
         healing_action_name(action),
+        action_policy.as_str(),
         context.errno,
     )?;
     if runtime_mode == "hardened"
@@ -1171,6 +1483,7 @@ mod tests {
                 api_family: "string\nmemory",
                 symbol: "str\"len\\probe",
                 action: &HealingAction::ReturnSafeDefault,
+                action_policy: ActionPolicy::Heal,
                 context: RepairLogContext::new(0, Some(0xdead_beef)),
                 runtime_mode: "hardened",
                 signal_context: false,
@@ -1723,5 +2036,133 @@ mod tests {
         ] {
             assert!(value[field].as_u64().is_some(), "missing counter {field}");
         }
+    }
+
+    #[test]
+    fn per_action_healing_policy_overrides_independently() {
+        let policy = HealingPolicy::new();
+        // Default disposition for every action is Heal
+        for kind in HealingActionKind::ALL {
+            assert_eq!(policy.action_policy(kind), ActionPolicy::Heal);
+        }
+        policy.set_action_policy(HealingActionKind::IgnoreDoubleFree, ActionPolicy::Deny);
+        policy.set_action_policy(HealingActionKind::ClampSize, ActionPolicy::Escalate);
+        policy.set_action_policy(HealingActionKind::ReturnSafeDefault, ActionPolicy::LogOnly);
+
+        let df = HealingAction::IgnoreDoubleFree;
+        let clamp = HealingAction::ClampSize {
+            requested: 64,
+            clamped: 32,
+        };
+        let safe = HealingAction::ReturnSafeDefault;
+        let foreign = HealingAction::IgnoreForeignFree;
+
+        assert!(policy.should_deny(&df));
+        assert!(!policy.should_apply_heal(&df));
+        assert!(policy.should_apply_heal(&clamp));
+        assert!(policy.is_escalated_action(&clamp));
+        assert_eq!(policy.effective_policy_for(&safe), ActionPolicy::LogOnly);
+        assert!(!policy.should_apply_heal(&safe));
+        assert!(!policy.should_deny(&safe));
+        assert_eq!(policy.effective_policy_for(&foreign), ActionPolicy::Heal);
+    }
+
+    #[test]
+    fn per_action_healing_policy_parses_spec_and_rejects_invalid_tokens() {
+        let policy = HealingPolicy::new();
+        let count = policy
+            .apply_action_policy_spec(
+                "default=log_only,ClampSize=heal,double_free=deny,foreign_free=escalate",
+            )
+            .expect("valid spec");
+        assert_eq!(count, HealingActionKind::COUNT + 3);
+        assert_eq!(
+            policy.action_policy(HealingActionKind::ClampSize),
+            ActionPolicy::Heal
+        );
+        assert_eq!(
+            policy.action_policy(HealingActionKind::IgnoreDoubleFree),
+            ActionPolicy::Deny
+        );
+        assert_eq!(
+            policy.action_policy(HealingActionKind::IgnoreForeignFree),
+            ActionPolicy::Escalate
+        );
+        assert_eq!(
+            policy.action_policy(HealingActionKind::TruncateWithNull),
+            ActionPolicy::LogOnly
+        );
+
+        assert!(policy.apply_action_policy_spec("missing_equals").is_err());
+        assert!(policy.apply_action_policy_spec("ClampSize=bogus").is_err());
+        assert!(policy.apply_action_policy_spec("UnknownKind=deny").is_err());
+
+        // Atomic validation: malformed later token must NOT mutate earlier valid tokens.
+        let atomic_err = policy.apply_action_policy_spec("ClampSize=deny,UnknownKind=deny");
+        assert!(atomic_err.is_err());
+        assert_eq!(
+            policy.action_policy(HealingActionKind::ClampSize),
+            ActionPolicy::Heal,
+            "failed spec parse must not partially mutate earlier action slots"
+        );
+    }
+
+    #[test]
+    fn per_action_healing_policy_drives_bounds_and_structured_logs() {
+        let policy = HealingPolicy::new();
+        policy.set_healing_logging_enabled(true);
+        policy.clear_healing_logs();
+        policy.set_action_policy(HealingActionKind::ClampSize, ActionPolicy::Deny);
+        policy.set_action_policy(HealingActionKind::TruncateWithNull, ActionPolicy::Deny);
+        policy.set_action_policy(HealingActionKind::IgnoreDoubleFree, ActionPolicy::Escalate);
+        policy.set_action_policy(HealingActionKind::IgnoreForeignFree, ActionPolicy::LogOnly);
+
+        // Deny disposition clamps copy/string bounds to 0 (fail-closed)
+        assert_eq!(
+            policy.heal_copy_bounds(64, Some(32), Some(32)),
+            HealingAction::ClampSize {
+                requested: 64,
+                clamped: 0
+            }
+        );
+        assert_eq!(
+            policy.heal_string_bounds(64, Some(32)),
+            HealingAction::TruncateWithNull {
+                requested: 64,
+                truncated: 0
+            }
+        );
+
+        // Structured healing log reflects deny / escalate / log_only dispositions
+        record_test(
+            &policy,
+            &HealingAction::ClampSize {
+                requested: 64,
+                clamped: 0,
+            },
+        );
+        record_test(&policy, &HealingAction::IgnoreDoubleFree);
+        record_test(&policy, &HealingAction::IgnoreForeignFree);
+
+        let rows: Vec<Value> = policy
+            .export_healing_log_jsonl()
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid healing jsonl"))
+            .collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["action_policy"], "deny");
+        assert_eq!(rows[0]["outcome"], "deny");
+        assert_eq!(rows[0]["level"], "error");
+        assert_eq!(rows[0]["escalated"], true);
+
+        assert_eq!(rows[1]["action_policy"], "escalate");
+        assert_eq!(rows[1]["outcome"], "repair");
+        assert_eq!(rows[1]["level"], "warn");
+        assert_eq!(rows[1]["escalated"], true);
+
+        assert_eq!(rows[2]["action_policy"], "log_only");
+        assert_eq!(rows[2]["outcome"], "observe");
+        assert_eq!(rows[2]["level"], "info");
+        assert_eq!(rows[2]["escalated"], false);
     }
 }
