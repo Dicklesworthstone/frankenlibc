@@ -579,6 +579,36 @@ enum Command {
         #[arg(long)]
         seed_sample: bool,
     },
+    /// Interactively inspect joined parity, latency, and healing evidence (optional FrankentUI).
+    InspectDashboard {
+        /// One or more recorded harness JSONL inputs to join.
+        #[arg(long = "input", required = true, num_args = 1..)]
+        input: Vec<PathBuf>,
+        /// Output format: `auto` (default), `ftui`, `plain`, or `json`.
+        #[arg(long, default_value = "auto")]
+        format: String,
+        /// Optional scripted navigation/filter key sequence (e.g. `m,f,s,d,resize:60x16,q`).
+        #[arg(long)]
+        keys: Option<String>,
+        /// Run an interactive terminal/PTY session reading commands from stdin until `q` or EOF.
+        #[arg(long)]
+        interactive: bool,
+        /// Initial viewport width in columns (clamped to >= 40).
+        #[arg(long, default_value_t = 120)]
+        width: u16,
+        /// Initial viewport height in rows (clamped to >= 12).
+        #[arg(long, default_value_t = 36)]
+        height: u16,
+        /// Emit ANSI styling escapes (only honored when `frankentui-ui` is enabled and stdout is a TTY or `--format ftui` with `--ansi`).
+        #[arg(long)]
+        ansi: bool,
+        /// Optional path to write the rendered frame output instead of stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Optional path to write the canonical JSON projection of the final inspector state.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
     /// Execute manifest-driven shadow runs against host glibc vs FrankenLibC.
     ShadowRun {
         /// Shadow-run manifest JSON path.
@@ -2701,6 +2731,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 bundle.grafana_output.display(),
                 bundle.alerts_output.display()
             );
+        }
+        Command::InspectDashboard {
+            input,
+            format,
+            keys,
+            interactive,
+            width,
+            height,
+            ansi,
+            output,
+            json_out,
+        } => {
+            run_inspect_dashboard(
+                &input,
+                &format,
+                keys.as_deref(),
+                interactive,
+                width,
+                height,
+                ansi,
+                output.as_deref(),
+                json_out.as_deref(),
+            )?;
         }
         Command::ShadowRun {
             manifest,
@@ -6615,6 +6668,295 @@ fn load_fixture_sets(
 ) -> Result<Vec<frankenlibc_harness::FixtureSet>, Box<dyn std::error::Error>> {
     let entries = frankenlibc_harness::FixtureSet::from_directory(dir)?;
     Ok(entries.into_iter().map(|(_, set)| set).collect())
+}
+
+struct TerminalRestoreGuard {
+    saved_stty: Option<String>,
+    stdout_is_tty: bool,
+}
+
+impl TerminalRestoreGuard {
+    fn enter() -> Self {
+        use std::io::IsTerminal;
+        let stdin_is_tty = std::io::stdin().is_terminal();
+        let stdout_is_tty = std::io::stdout().is_terminal();
+        let saved_stty = if stdin_is_tty {
+            ProcCommand::new("stty")
+                .arg("-g")
+                .stdin(Stdio::inherit())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
+        if saved_stty.is_some() {
+            let _ = ProcCommand::new("stty")
+                .args(["-icanon", "-echo", "min", "1", "time", "0"])
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        Self {
+            saved_stty,
+            stdout_is_tty,
+        }
+    }
+}
+
+impl Drop for TerminalRestoreGuard {
+    fn drop(&mut self) {
+        if let Some(ref saved) = self.saved_stty {
+            let _ = ProcCommand::new("stty")
+                .arg(saved)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        if self.stdout_is_tty {
+            let mut stdout = std::io::stdout();
+            let _ = write!(stdout, "\x1b[0m\x1b[?25h");
+            let _ = stdout.flush();
+        }
+    }
+}
+
+fn query_tty_size() -> Option<(u16, u16)> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+    let out = ProcCommand::new("stty")
+        .arg("size")
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let mut parts = text.split_whitespace();
+    let rows = parts.next()?.parse::<u16>().ok()?;
+    let cols = parts.next()?.parse::<u16>().ok()?;
+    if cols > 0 && rows > 0 {
+        Some((cols, rows))
+    } else {
+        None
+    }
+}
+
+fn render_inspector_output(
+    state: &frankenlibc_harness::observability_dashboard::InspectorState,
+    format: &str,
+    ansi: bool,
+    stdout_is_tty: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    match format.to_ascii_lowercase().as_str() {
+        "json" => Ok(serde_json::to_string_pretty(&state.projection())?),
+        "plain" => Ok(frankenlibc_harness::observability_dashboard::render_inspector_plain(state)),
+        "ftui" => {
+            #[cfg(feature = "frankentui-ui")]
+            {
+                let emit_ansi = ansi && stdout_is_tty;
+                Ok(
+                    frankenlibc_harness::observability_dashboard::render_inspector_ftui(
+                        state, emit_ansi,
+                    ),
+                )
+            }
+            #[cfg(not(feature = "frankentui-ui"))]
+            {
+                let _ = (ansi, stdout_is_tty);
+                eprintln!("note: enable `frankentui-ui` feature for ftui rendering");
+                Ok(frankenlibc_harness::observability_dashboard::render_inspector_plain(state))
+            }
+        }
+        "auto" => {
+            #[cfg(feature = "frankentui-ui")]
+            {
+                if stdout_is_tty {
+                    Ok(
+                        frankenlibc_harness::observability_dashboard::render_inspector_ftui(
+                            state, ansi,
+                        ),
+                    )
+                } else {
+                    // Redirected stdout: never emit control escape sequences.
+                    Ok(frankenlibc_harness::observability_dashboard::render_inspector_plain(state))
+                }
+            }
+            #[cfg(not(feature = "frankentui-ui"))]
+            {
+                let _ = (ansi, stdout_is_tty);
+                Ok(frankenlibc_harness::observability_dashboard::render_inspector_plain(state))
+            }
+        }
+        other => Err(format!(
+            "Unsupported inspect-dashboard format '{other}', expected auto|ftui|plain|json"
+        )
+        .into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inspect_dashboard(
+    inputs: &[PathBuf],
+    format: &str,
+    keys: Option<&str>,
+    interactive: bool,
+    width: u16,
+    height: u16,
+    ansi: bool,
+    output: Option<&Path>,
+    json_out: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::IsTerminal;
+
+    let stdout_is_tty = std::io::stdout().is_terminal() && output.is_none();
+    let enter_interactive = interactive
+        || (keys.is_none()
+            && std::io::stdin().is_terminal()
+            && !format.eq_ignore_ascii_case("json")
+            && output.is_none());
+
+    // Enter terminal guard BEFORE loading inputs so even error paths restore TTY state cleanly.
+    let _guard = if enter_interactive {
+        Some(TerminalRestoreGuard::enter())
+    } else {
+        None
+    };
+
+    let dataset = frankenlibc_harness::observability_dashboard::load_inspector_dataset(inputs)
+        .map_err(std::io::Error::other)?;
+    let (init_w, init_h) = if enter_interactive {
+        query_tty_size().unwrap_or((width, height))
+    } else {
+        (width, height)
+    };
+    let mut state =
+        frankenlibc_harness::observability_dashboard::InspectorState::new(dataset, init_w, init_h);
+
+    if let Some(seq) = keys {
+        state.apply_key_sequence(seq);
+    }
+
+    if enter_interactive {
+        let mut stdin = std::io::stdin().lock();
+        let mut stdout = std::io::stdout();
+        let mut buf = [0u8; 32];
+
+        loop {
+            if let Some((cols, rows)) = query_tty_size()
+                && (cols != state.width || rows != state.height)
+            {
+                state.apply(
+                    frankenlibc_harness::observability_dashboard::InspectorCommand::Resize {
+                        width: cols,
+                        height: rows,
+                    },
+                );
+            }
+            let rendered = render_inspector_output(&state, format, ansi, stdout_is_tty)?;
+            writeln!(stdout, "{rendered}")?;
+            stdout.flush()?;
+
+            if state.quit_requested {
+                break;
+            }
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut idx = 0usize;
+                    while idx < n {
+                        let b = buf[idx];
+                        if b == 0x1b {
+                            // CSI arrow sequences (\x1b[A / \x1b[B) arrive together in one
+                            // terminal read; standalone Esc never blocks waiting for more bytes.
+                            if idx + 2 < n && buf[idx + 1] == b'[' {
+                                match buf[idx + 2] {
+                                    b'A' => state.apply(
+                                        frankenlibc_harness::observability_dashboard::InspectorCommand::MoveUp,
+                                    ),
+                                    b'B' => state.apply(
+                                        frankenlibc_harness::observability_dashboard::InspectorCommand::MoveDown,
+                                    ),
+                                    _ => {}
+                                }
+                                idx += 3;
+                            } else {
+                                idx += 1;
+                            }
+                        } else if b == b'w' || b == 0x0c {
+                            if let Some((cols, rows)) = query_tty_size() {
+                                state.apply(
+                                    frankenlibc_harness::observability_dashboard::InspectorCommand::Resize {
+                                        width: cols,
+                                        height: rows,
+                                    },
+                                );
+                            }
+                            idx += 1;
+                        } else {
+                            if let Some(cmd) =
+                                frankenlibc_harness::observability_dashboard::char_to_inspector_command(
+                                    char::from(b),
+                                )
+                            {
+                                state.apply(cmd);
+                            }
+                            idx += 1;
+                        }
+                        if state.quit_requested {
+                            break;
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                    // SIGWINCH commonly interrupts blocking read; re-check TTY size and redraw.
+                    if let Some((cols, rows)) = query_tty_size() {
+                        state.apply(
+                            frankenlibc_harness::observability_dashboard::InspectorCommand::Resize {
+                                width: cols,
+                                height: rows,
+                            },
+                        );
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    } else {
+        let rendered = render_inspector_output(&state, format, ansi, stdout_is_tty)?;
+        if let Some(out_path) = output {
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(out_path, rendered)?;
+        } else {
+            print!("{rendered}");
+        }
+    }
+
+    if let Some(proj_path) = json_out {
+        if let Some(parent) = proj_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let proj_json = serde_json::to_string_pretty(&state.projection())?;
+        std::fs::write(proj_path, proj_json)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
