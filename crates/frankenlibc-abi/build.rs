@@ -1185,6 +1185,15 @@ fn main() {
                 aarch64_map_path.display()
             );
         } else {
+            // Cargo tracks the linker path, but edits to the driver or its
+            // version inputs must also invalidate cached standalone links.
+            if target_arch == "x86_64" {
+                println!("cargo:rerun-if-changed={manifest_dir}/version_scripts/x86_64.json");
+                println!(
+                    "cargo:rerun-if-changed={}",
+                    repo_root.join("scripts/link_replacement.py").display()
+                );
+            }
             println!("cargo:rustc-cdylib-link-arg=-Wl,--version-script={version_script}");
         }
     }

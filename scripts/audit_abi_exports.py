@@ -480,6 +480,12 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
                     raise ValueError(f"invalid x86-64 function alias for {name}")
                 same_address[name, node] = next(v for v, default in versions if default)
                 versions.append((node, False))
+        for node, names in reference["version_only_functions"].items():
+            for name in names:
+                if (name in special or base_map.get(name) != ["GLIBC_2.2.5"]
+                        or groups[name]["declaration_kinds"] != ["function"]):
+                    raise ValueError(f"invalid x86-64 version-only function for {name}")
+                special[name] = [(node, False)]
     if arch == "x86_64" and not replacement:
         anchors = read(maps / "fromfp.map")
         for versions in special.values():
@@ -542,6 +548,14 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
         for key in compiler_exports(arch):
             expected[key] = {"module": "owned_unwind_abi", "role": "compiler_runtime",
                              "semantic_status": "unreviewed", "libc_map": base_map.get(key.name, [])}
+        if arch == "x86_64":
+            # These additional GCC names are assigned by .symver in the x86
+            # assembly. They do not appear in the shared map used by AArch64.
+            for name in ("__netf2", "__lttf2", "__gttf2"):
+                info = {"module": "owned_unwind_abi", "role": "compiler_runtime",
+                        "semantic_status": "unreviewed", "libc_map": []}
+                expected[Export(name, "GCC_4.3.0", True)] = info
+                expected[Export(name, "GCC_3.0")] = dict(info, alias_of="GCC_4.3.0")
 
     # Environment accesses are file-level evidence. They cannot establish
     # that an individual symbol reads the variable, or which mode was run.

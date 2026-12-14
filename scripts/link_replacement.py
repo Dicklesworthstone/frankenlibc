@@ -7,6 +7,7 @@ original link so each symbol gets exactly one assignment. Leave rustc's
 objects, CRT, TLS, allocator preemption options and argument order intact.
 """
 
+from collections import Counter
 import hashlib
 import json
 import os
@@ -29,7 +30,7 @@ def capture(directory):
     text = MAP.read_text()
     base = parse_version_script(text)
     explicit = x86_versions()
-    defaults, aliases, hashes = {}, {}, {}
+    defaults, aliases, version_only, hashes = {}, {}, {}, {}
     for lib in ("libc.so.6", "libm.so.6"):
         path = directory / lib
         hashes[lib] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -42,6 +43,7 @@ def capture(directory):
         if arch != "x86_64" or hashlib.sha256(path.read_bytes()).hexdigest() != hashes[lib]:
             raise ValueError(f"wrong target or unstable ABI reference: {path}")
         current = {s.name: s for s in symbols if s.default and s.version.startswith("GLIBC_2.")}
+        occurrences = Counter(s.name for s in symbols)
         for name, symbol in current.items():
             if name in explicit or base.get(name) != ["GLIBC_2.2.5"]:
                 continue
@@ -50,8 +52,17 @@ def capture(directory):
                     raise ValueError(f"conflicting default for {name}")
         for s in symbols:
             primary = current.get(s.name)
-            if (not primary or s.default or s.name in explicit or base.get(s.name) != ["GLIBC_2.2.5"]
-                    or not s.version.startswith("GLIBC_2.") or s.kind != "FUNC" or primary.kind != "FUNC"):
+            if (s.default or s.name in explicit or base.get(s.name) != ["GLIBC_2.2.5"]
+                    or not s.version.startswith("GLIBC_2.")):
+                continue
+            # A single historical entry (e.g. __log_finite) has no default.
+            # Its own Rust function supplies the ABI even if glibc dispatches
+            # via IFUNC. No address equivalence with a second entry is inferred.
+            if occurrences[s.name] == 1 and s.kind in {"FUNC", "IFUNC"}:
+                if version_only.setdefault(s.name, s.version) != s.version:
+                    raise ValueError(f"conflicting compatibility version for {s.name}")
+                continue
+            if not primary or s.kind != "FUNC" or primary.kind != "FUNC":
                 continue
             # A different entry point can have a different calling convention
             # or layout. Never infer an alias for one, or for data/TLS/IFUNCs.
@@ -63,6 +74,7 @@ def capture(directory):
                 for v in sorted(set().union(*bindings.values()))}
 
     return {"reference_sha256": hashes, "defaults": grouped({n: {v} for n, v in defaults.items()}),
+            "version_only_functions": grouped({n: {v} for n, v in version_only.items()}),
             "same_address_functions": grouped(aliases)}
 
 
@@ -87,6 +99,12 @@ def assignments(base, reference):
             if name not in primary or primary[name] == version or version in extra.get(name, []):
                 raise ValueError(f"invalid compatibility alias for {name}")
             extra.setdefault(name, []).append(version)
+    for version, names in reference["version_only_functions"].items():
+        for name in names:
+            if primary.get(name) != "GLIBC_2.2.5" or name in extra:
+                raise ValueError(f"conflicting version-only definition for {name}")
+            del primary[name]
+            extra[name] = [version]
     return primary, extra
 
 
@@ -109,7 +127,9 @@ def partition(anonymous, named, reference):
         raise ValueError("unexpected rustc export syntax")
     if not {"malloc", "free", "printf"} <= exports:
         raise ValueError("rustc export list is not for the replacement")
-    residual = sorted(exports - primary.keys())
+    # A version-only function must stay local under its plain name. LLD
+    # exports its single-@ definition through --defsym below.
+    residual = sorted(exports - base.keys())
     keep = "global: " + "; ".join(residual) + ";" if residual else ""
     visibility = f"{{ {keep} local: *; }};\n"
     sections = []

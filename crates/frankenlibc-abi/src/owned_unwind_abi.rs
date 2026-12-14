@@ -1767,13 +1767,18 @@ fn f128_bits_eqtf2(a: u128, b: u128) -> c_int {
     }
 }
 
+// x86-64 libgcc distinguishes unordered from either ordered inequality.
+#[cfg(any(test, feature = "owned-unwind-stub"))]
+const TF_UNORDERED: c_int = if cfg!(target_arch = "x86_64") { 2 } else { 1 };
+
 #[cfg(any(test, feature = "owned-unwind-stub"))]
 #[inline]
 fn f128_bits_getf2(a: u128, b: u128) -> c_int {
     match f128_bits_cmp(a, b) {
         Some(core::cmp::Ordering::Greater) => 1,
         Some(core::cmp::Ordering::Equal) => 0,
-        Some(core::cmp::Ordering::Less) | None => -1,
+        Some(core::cmp::Ordering::Less) => -1,
+        None => -TF_UNORDERED,
     }
 }
 
@@ -1783,7 +1788,8 @@ fn f128_bits_letf2(a: u128, b: u128) -> c_int {
     match f128_bits_cmp(a, b) {
         Some(core::cmp::Ordering::Less) => -1,
         Some(core::cmp::Ordering::Equal) => 0,
-        Some(core::cmp::Ordering::Greater) | None => 1,
+        Some(core::cmp::Ordering::Greater) => 1,
+        None => TF_UNORDERED,
     }
 }
 
@@ -2129,31 +2135,31 @@ fn f128_bits_floatunditf(x: u64) -> u128 {
     (exp << 112) | (sig & FRAC_MASK)
 }
 
+// GCC passes TFmode operands in XMM registers and tests the entire signed
+// 64-bit result in RAX. Returning c_int would zero-extend a negative result.
 #[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
-#[allow(improper_ctypes_definitions)]
-extern "C" fn owned_eqtf2(a: core::arch::x86_64::__m128i, b: core::arch::x86_64::__m128i) -> c_int {
-    f128_bits_eqtf2(
-        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(a) },
-        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(b) },
-    )
+#[inline]
+fn xmm_bits(value: core::arch::x86_64::__m128i) -> u128 {
+    // SAFETY: Both types are 128 bits and every bit pattern is a valid u128.
+    unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(value) }
 }
 
 #[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
 #[allow(improper_ctypes_definitions)]
-extern "C" fn owned_getf2(a: core::arch::x86_64::__m128i, b: core::arch::x86_64::__m128i) -> c_int {
-    f128_bits_getf2(
-        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(a) },
-        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(b) },
-    )
+extern "C" fn owned_eqtf2(a: core::arch::x86_64::__m128i, b: core::arch::x86_64::__m128i) -> i64 {
+    i64::from(f128_bits_eqtf2(xmm_bits(a), xmm_bits(b)))
 }
 
 #[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
 #[allow(improper_ctypes_definitions)]
-extern "C" fn owned_letf2(a: core::arch::x86_64::__m128i, b: core::arch::x86_64::__m128i) -> c_int {
-    f128_bits_letf2(
-        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(a) },
-        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(b) },
-    )
+extern "C" fn owned_getf2(a: core::arch::x86_64::__m128i, b: core::arch::x86_64::__m128i) -> i64 {
+    i64::from(f128_bits_getf2(xmm_bits(a), xmm_bits(b)))
+}
+
+#[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn owned_letf2(a: core::arch::x86_64::__m128i, b: core::arch::x86_64::__m128i) -> i64 {
+    i64::from(f128_bits_letf2(xmm_bits(a), xmm_bits(b)))
 }
 
 #[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
@@ -2161,11 +2167,8 @@ extern "C" fn owned_letf2(a: core::arch::x86_64::__m128i, b: core::arch::x86_64:
 extern "C" fn owned_unordtf2(
     a: core::arch::x86_64::__m128i,
     b: core::arch::x86_64::__m128i,
-) -> c_int {
-    f128_bits_unordtf2(
-        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(a) },
-        unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(b) },
-    )
+) -> i64 {
+    i64::from(f128_bits_unordtf2(xmm_bits(a), xmm_bits(b)))
 }
 
 #[cfg(all(target_arch = "aarch64", any(test, feature = "owned-unwind-stub")))]
@@ -2306,16 +2309,39 @@ core::arch::global_asm!(
     "__fl_owned_udivmodti4:",
     "    jmp {udivmodti4}",
     ".symver __fl_owned_udivmodti4, __udivmodti4@@GCC_3.0, remove",
+    // The branch predicates live in the caller. Each pair uses one comparison
+    // entry point, including the GCC_3.0 compatibility spellings.
+    ".globl __fl_owned_netf2, __fl_owned_netf2_compat",
+    ".type __fl_owned_netf2, @function",
+    ".type __fl_owned_netf2_compat, @function",
+    "__fl_owned_netf2:",
+    "__fl_owned_netf2_compat:",
+    ".symver __fl_owned_netf2, __netf2@@GCC_4.3.0, remove",
+    ".symver __fl_owned_netf2_compat, __netf2@GCC_3.0, remove",
     ".globl __fl_owned_eqtf2",
     ".type __fl_owned_eqtf2, @function",
     "__fl_owned_eqtf2:",
     "    jmp {eqtf2}",
     ".symver __fl_owned_eqtf2, __eqtf2@@GCC_4.3.0, remove",
+    ".globl __fl_owned_gttf2, __fl_owned_gttf2_compat",
+    ".type __fl_owned_gttf2, @function",
+    ".type __fl_owned_gttf2_compat, @function",
+    "__fl_owned_gttf2:",
+    "__fl_owned_gttf2_compat:",
+    ".symver __fl_owned_gttf2, __gttf2@@GCC_4.3.0, remove",
+    ".symver __fl_owned_gttf2_compat, __gttf2@GCC_3.0, remove",
     ".globl __fl_owned_getf2",
     ".type __fl_owned_getf2, @function",
     "__fl_owned_getf2:",
     "    jmp {getf2}",
     ".symver __fl_owned_getf2, __getf2@@GCC_4.3.0, remove",
+    ".globl __fl_owned_lttf2, __fl_owned_lttf2_compat",
+    ".type __fl_owned_lttf2, @function",
+    ".type __fl_owned_lttf2_compat, @function",
+    "__fl_owned_lttf2:",
+    "__fl_owned_lttf2_compat:",
+    ".symver __fl_owned_lttf2, __lttf2@@GCC_4.3.0, remove",
+    ".symver __fl_owned_lttf2_compat, __lttf2@GCC_3.0, remove",
     ".globl __fl_owned_letf2",
     ".type __fl_owned_letf2, @function",
     "__fl_owned_letf2:",
@@ -6061,6 +6087,39 @@ mod tests {
         )
         .expect("FDE program with 0x2f executes");
         assert_eq!(row.register_rule(6), CfiRegisterRule::Offset(16));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_tf_comparisons_return_signed_machine_words() {
+        use core::arch::x86_64::__m128i;
+
+        fn xmm(bits: u128) -> __m128i {
+            // SAFETY: __m128i accepts all 128-bit patterns, including NaN encodings.
+            unsafe { core::mem::transmute::<u128, __m128i>(bits) }
+        }
+
+        let one = 0x3fffu128 << 112;
+        let sign = 1u128 << 127;
+        let infinity = 0x7fffu128 << 112;
+        let nan = infinity | (1u128 << 111);
+        for (lhs, rhs, le, ge, eq, unordered) in [
+            (one | sign, one, -1, -1, 1, 0),
+            (0, sign, 0, 0, 0, 0),
+            (1, 0, 1, 1, 1, 0),
+            (infinity, one, 1, 1, 1, 0),
+            (nan, one, 2, -2, 1, 1),
+            (one, nan, 2, -2, 1, 1),
+        ] {
+            let (a, b) = (xmm(lhs), xmm(rhs));
+            let got: [i64; 4] = [
+                owned_letf2(a, b),
+                owned_getf2(a, b),
+                owned_eqtf2(a, b),
+                owned_unordtf2(a, b),
+            ];
+            assert_eq!(got, [le, ge, eq, unordered]);
+        }
     }
 
     #[test]

@@ -44,7 +44,7 @@ class AbiAudit(unittest.TestCase):
         visibility = work / "list"
         visibility.write_text("""{
           global:
-            malloc; free; printf; pthread_join; memcpy; __libc_single_threaded; extra;
+            malloc; free; printf; pthread_join; memcpy; __libc_single_threaded; extra; __log_finite;
           local: *;
         };
         """)
@@ -52,6 +52,7 @@ class AbiAudit(unittest.TestCase):
         source = """
         unsigned char __libc_single_threaded = 1;
         int extra, internal;
+        double __log_finite(double arg) { return arg; }
         __asm__(".globl malloc, free, printf, pthread_join, memcpy\\n"
                 ".type malloc,@function\\n malloc: ret\\n"
                 ".type free,@function\\n free: ret\\n"
@@ -77,6 +78,7 @@ class AbiAudit(unittest.TestCase):
                                          Export("extra", kind="OBJECT"))}
         expected.update({Export(name, "GLIBC_2.2.5", True): {} for name in ("printf", "malloc", "free")})
         expected[compat] = {"alias_of": current.version}
+        expected[Export("__log_finite", "GLIBC_2.15")] = {}
         self.assertEqual(compare(actual, nodes, expected, addresses=addresses), [])
         self.assertEqual(addresses[current], addresses[compat])
         self.assertEqual(actual[single], 1)
@@ -227,6 +229,14 @@ Symbol table '.symtab' contains 3 entries:
                 self.assertIn(Export("fromfpf128", "GLIBC_2.26"), interpose)
                 self.assertIn(Export("fromfpf128", "GLIBC_2.43", True), interpose)
                 self.assertIn(Export("__eqtf2", "GCC_4.3.0", True), replace)
+                for name in ("__netf2", "__lttf2", "__gttf2"):
+                    self.assertIn(Export(name, "GCC_4.3.0", True), replace)
+                    self.assertEqual(replace[Export(name, "GCC_3.0")]["alias_of"], "GCC_4.3.0")
+                    self.assertNotIn(Export(name, "GCC_4.3.0", True), interpose)
+                for name, node in (("__log_finite", "GLIBC_2.15"), ("__sqrtf128_finite", "GLIBC_2.26"),
+                                   ("xdr_u_quad_t", "GLIBC_2.3.4"), ("pthread_mutex_consistent_np", "GLIBC_2.4")):
+                    self.assertEqual([k for k in replace if k.name == name], [Export(name, node)])
+                    self.assertIn(Export(name), interpose)
             else:
                 self.assertIn(Export("fromfpf128"), interpose)
                 self.assertIn(Export("__eqtf2", "GCC_3.0"), replace)
