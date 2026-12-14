@@ -1721,6 +1721,8 @@ unsafe extern "C" fn owned_udivmodti4(
     let b = U128AbiPair { lo: b_lo, hi: b_hi }.into_u128();
     let (q, r) = u128_divmod_no_builtin(a, b);
     if !rem_out.is_null() {
+        // SAFETY: a non-null remainder slot points to the caller's writable
+        // 128-bit object. The ABI pair has the same little-endian layout.
         unsafe { rem_out.write(U128AbiPair::from_u128(r)) };
     }
     U128AbiPair::from_u128(q)
@@ -2144,6 +2146,46 @@ fn xmm_bits(value: core::arch::x86_64::__m128i) -> u128 {
     unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(value) }
 }
 
+// Keep TFmode operands in XMM registers. Native f128 arithmetic in these
+// entry points could call the very symbol being defined. The integer kernels
+// use round-to-nearest-even and do not implement floating-point traps.
+#[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
+#[allow(improper_ctypes_definitions)]
+mod x86_tf {
+    use super::*;
+    use core::arch::x86_64::__m128i;
+
+    #[inline]
+    pub(super) fn xmm(bits: u128) -> __m128i {
+        // SAFETY: __m128i accepts all 128-bit patterns, including NaN encodings.
+        unsafe { core::mem::transmute::<u128, __m128i>(bits) }
+    }
+
+    pub(super) extern "C" fn add(a: __m128i, b: __m128i) -> __m128i {
+        xmm(f128_bits_addtf3(xmm_bits(a), xmm_bits(b)))
+    }
+
+    pub(super) extern "C" fn sub(a: __m128i, b: __m128i) -> __m128i {
+        xmm(f128_bits_subtf3(xmm_bits(a), xmm_bits(b)))
+    }
+
+    pub(super) extern "C" fn mul(a: __m128i, b: __m128i) -> __m128i {
+        xmm(f128_bits_multf3(xmm_bits(a), xmm_bits(b)))
+    }
+
+    pub(super) extern "C" fn div(a: __m128i, b: __m128i) -> __m128i {
+        xmm(f128_bits_divtf3(xmm_bits(a), xmm_bits(b)))
+    }
+
+    pub(super) extern "C" fn to_u64(a: __m128i) -> u64 {
+        f128_bits_fixunstfdi(xmm_bits(a))
+    }
+
+    pub(super) extern "C" fn from_u64(a: u64) -> __m128i {
+        xmm(f128_bits_floatunditf(a))
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", any(test, feature = "owned-unwind-stub")))]
 #[allow(improper_ctypes_definitions)]
 extern "C" fn owned_eqtf2(a: core::arch::x86_64::__m128i, b: core::arch::x86_64::__m128i) -> i64 {
@@ -2309,6 +2351,11 @@ core::arch::global_asm!(
     "__fl_owned_udivmodti4:",
     "    jmp {udivmodti4}",
     ".symver __fl_owned_udivmodti4, __udivmodti4@@GCC_3.0, remove",
+    ".globl __fl_owned_umodti3",
+    ".type __fl_owned_umodti3, @function",
+    "__fl_owned_umodti3:",
+    "    jmp {umodti3}",
+    ".symver __fl_owned_umodti3, __umodti3@@GCC_3.0, remove",
     // The branch predicates live in the caller. Each pair uses one comparison
     // entry point, including the GCC_3.0 compatibility spellings.
     ".globl __fl_owned_netf2, __fl_owned_netf2_compat",
@@ -2352,8 +2399,45 @@ core::arch::global_asm!(
     "__fl_owned_unordtf2:",
     "    jmp {unordtf2}",
     ".symver __fl_owned_unordtf2, __unordtf2@@GCC_4.3.0, remove",
+    ".globl __fl_owned_addtf3",
+    ".type __fl_owned_addtf3, @function",
+    "__fl_owned_addtf3:",
+    "    jmp {addtf3}",
+    ".symver __fl_owned_addtf3, __addtf3@@GCC_4.3.0, remove",
+    ".globl __fl_owned_subtf3",
+    ".type __fl_owned_subtf3, @function",
+    "__fl_owned_subtf3:",
+    "    jmp {subtf3}",
+    ".symver __fl_owned_subtf3, __subtf3@@GCC_4.3.0, remove",
+    ".globl __fl_owned_multf3",
+    ".type __fl_owned_multf3, @function",
+    "__fl_owned_multf3:",
+    "    jmp {multf3}",
+    ".symver __fl_owned_multf3, __multf3@@GCC_4.3.0, remove",
+    ".globl __fl_owned_divtf3",
+    ".type __fl_owned_divtf3, @function",
+    "__fl_owned_divtf3:",
+    "    jmp {divtf3}",
+    ".symver __fl_owned_divtf3, __divtf3@@GCC_4.3.0, remove",
+    ".globl __fl_owned_fixunstfdi",
+    ".type __fl_owned_fixunstfdi, @function",
+    "__fl_owned_fixunstfdi:",
+    "    jmp {fixunstfdi}",
+    ".symver __fl_owned_fixunstfdi, __fixunstfdi@@GCC_4.3.0, remove",
+    ".globl __fl_owned_floatunditf",
+    ".type __fl_owned_floatunditf, @function",
+    "__fl_owned_floatunditf:",
+    "    jmp {floatunditf}",
+    ".symver __fl_owned_floatunditf, __floatunditf@@GCC_4.3.0, remove",
     udivti3 = sym owned_udivti3,
     udivmodti4 = sym owned_udivmodti4,
+    umodti3 = sym owned_umodti3,
+    addtf3 = sym x86_tf::add,
+    subtf3 = sym x86_tf::sub,
+    multf3 = sym x86_tf::mul,
+    divtf3 = sym x86_tf::div,
+    fixunstfdi = sym x86_tf::to_u64,
+    floatunditf = sym x86_tf::from_u64,
     eqtf2 = sym owned_eqtf2,
     getf2 = sym owned_getf2,
     letf2 = sym owned_letf2,
@@ -6074,12 +6158,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn x86_tf_comparisons_return_signed_machine_words() {
-        use core::arch::x86_64::__m128i;
-
-        fn xmm(bits: u128) -> __m128i {
-            // SAFETY: __m128i accepts all 128-bit patterns, including NaN encodings.
-            unsafe { core::mem::transmute::<u128, __m128i>(bits) }
-        }
+        use super::x86_tf::xmm;
 
         let one = 0x3fffu128 << 112;
         let sign = 1u128 << 127;
@@ -6173,6 +6252,11 @@ mod tests {
             let bits = f128_bits_floatunditf(v);
             assert_eq!(f128_bits_fixunstfdi(bits), v);
             assert_eq!(bits, (v as f128).to_bits());
+            #[cfg(target_arch = "x86_64")]
+            {
+                assert_eq!(xmm_bits(x86_tf::from_u64(v)), (v as f128).to_bits());
+                assert_eq!(x86_tf::to_u64(x86_tf::xmm(bits)), v);
+            }
         }
         assert_eq!(f128_bits_fixunstfdi(none), 0);
         assert_eq!(f128_bits_fixunstfdi(phalf), 0);
@@ -6219,6 +6303,16 @@ mod tests {
                 check(f128_bits_subtf3(a, b), fa - fb, "sub");
                 check(f128_bits_multf3(a, b), fa * fb, "mul");
                 check(f128_bits_divtf3(a, b), fa / fb, "div");
+                // In this test build the .symver definitions are disabled,
+                // so the native f128 oracle cannot resolve to our adapters.
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let (lhs, rhs) = (x86_tf::xmm(a), x86_tf::xmm(b));
+                    check(xmm_bits(x86_tf::add(lhs, rhs)), fa + fb, "XMM add");
+                    check(xmm_bits(x86_tf::sub(lhs, rhs)), fa - fb, "XMM sub");
+                    check(xmm_bits(x86_tf::mul(lhs, rhs)), fa * fb, "XMM mul");
+                    check(xmm_bits(x86_tf::div(lhs, rhs)), fa / fb, "XMM div");
+                }
             }
         }
         assert!(f128_bits_is_nan(f128_bits_addtf3(qnan, pone)));

@@ -16,6 +16,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const MAX_FLOAT_PRECISION: usize = 65_535;
+/// Hard ceiling on a single in-memory printf render buffer (64 MiB).
+/// Comfortably accommodates large glibc conformance fields (e.g. `%2000000d`
+/// and `%.10000000f`) while preventing attacker-controlled `INT_MAX` widths
+/// (e.g. `snprintf(buf, 64, "%*d", INT_MAX, 0)`) from materializing multi-GiB
+/// allocations and OOM-killing bounded processes.
+const MAX_RENDER_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Format spec types
@@ -2285,7 +2291,9 @@ fn format_float_huge_precision(value: f64, spec: &FormatSpec, precision: usize, 
         note_render_alloc_failure();
         return;
     };
-    if buf.try_reserve(reserve_len).is_err() {
+    if buf.len().saturating_add(reserve_len) > MAX_RENDER_BUFFER_BYTES
+        || buf.try_reserve(reserve_len).is_err()
+    {
         note_render_alloc_failure();
         return;
     }
@@ -3047,9 +3055,10 @@ pub fn take_render_failure() -> i32 {
 fn pad(buf: &mut Vec<u8>, byte: u8, count: usize) {
     // A field as wide as C asks for: glibc prints `%2000000d` in full, and the
     // old 1 MiB cap silently cut such fields short (and the return count with
-    // them). A field too large for the memory available is dropped rather than
-    // aborting the process on an infallible allocation, and the call fails.
-    if buf.try_reserve(count).is_err() {
+    // them). A field exceeding the in-memory render cap or available memory is
+    // dropped rather than OOM-killing the process, and the call fails with ENOMEM.
+    if buf.len().saturating_add(count) > MAX_RENDER_BUFFER_BYTES || buf.try_reserve(count).is_err()
+    {
         note_render_alloc_failure();
         return;
     }

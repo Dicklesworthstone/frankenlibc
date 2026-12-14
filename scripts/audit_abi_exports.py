@@ -343,18 +343,29 @@ def x86_versions() -> dict[str, list[tuple[str, bool]]]:
     return versions
 
 
+# Only this subset of the assembly exports is also listed in libc.map.
+MAPPED_COMPILER_EXPORTS = {
+    "GCC_3.0": "__udivti3 __udivmodti4",
+    "GCC_4.3.0": "__eqtf2 __getf2 __letf2 __unordtf2",
+}
+X86_COMPAT_COMPARISONS = ("__netf2", "__lttf2", "__gttf2")
+
+
 def compiler_exports(arch: str) -> set[Export]:
-    # owned_unwind_abi.rs provides these directly via assembly. AArch64
-    # deliberately uses a single @ to avoid hidden compiler_builtins copies.
+    # owned_unwind_abi.rs provides these directly via assembly.
     if arch == "x86_64":
-        groups = {"GCC_3.0": "__udivti3 __udivmodti4",
-                  "GCC_4.3.0": "__eqtf2 __getf2 __letf2 __unordtf2"}
-    else:
-        groups = {"GCC_3.0": "__udivti3 __udivmodti4 __umodti3 __eqtf2 __netf2 __getf2 "
-                             "__gttf2 __letf2 __lttf2 __addtf3 __subtf3 __multf3 __divtf3 __fixunstfdi",
-                  "GCC_4.2.0": "__floatunditf", "GCC_4.5.0": "__unordtf2"}
-    return {Export(name, node, arch == "x86_64") for node, names in groups.items()
-            for name in names.split()}
+        result = {Export(name, node, True) for node, names in MAPPED_COMPILER_EXPORTS.items()
+                  for name in names.split()}
+        result.add(Export("__umodti3", "GCC_3.0", True))
+        for name in ("__addtf3", "__subtf3", "__multf3", "__divtf3", "__fixunstfdi",
+                     "__floatunditf", *X86_COMPAT_COMPARISONS):
+            result.add(Export(name, "GCC_4.3.0", True))
+        return result | {Export(name, "GCC_3.0") for name in X86_COMPAT_COMPARISONS}
+    # AArch64 uses single @ to avoid hidden compiler_builtins copies.
+    groups = {"GCC_3.0": "__udivti3 __udivmodti4 __umodti3 __eqtf2 __netf2 __getf2 "
+                         "__gttf2 __letf2 __lttf2 __addtf3 __subtf3 __multf3 __divtf3 __fixunstfdi",
+              "GCC_4.2.0": "__floatunditf", "GCC_4.5.0": "__unordtf2"}
+    return {Export(name, node) for node, names in groups.items() for name in names.split()}
 
 
 def thread_db_objects() -> set[str]:
@@ -533,7 +544,7 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
             expected[Export(name, version, default, kind)] = entry
     # The shared libc.map contains the x86-64 compiler-runtime assignments.
     # build.rs transforms these nodes for AArch64 at link time.
-    assembly = {key.name: [key.version] for key in compiler_exports("x86_64")}
+    assembly = {name: [node] for node, names in MAPPED_COMPILER_EXPORTS.items() for name in names.split()}
     if set(groups) - {row["symbol"] for row in matrix["symbols"]} != assembly.keys():
         raise ValueError("review the semantic inventory names outside the matrix")
     for name, nodes in assembly.items():
@@ -548,14 +559,8 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
         for key in compiler_exports(arch):
             expected[key] = {"module": "owned_unwind_abi", "role": "compiler_runtime",
                              "semantic_status": "unreviewed", "libc_map": base_map.get(key.name, [])}
-        if arch == "x86_64":
-            # These additional GCC names are assigned by .symver in the x86
-            # assembly. They do not appear in the shared map used by AArch64.
-            for name in ("__netf2", "__lttf2", "__gttf2"):
-                info = {"module": "owned_unwind_abi", "role": "compiler_runtime",
-                        "semantic_status": "unreviewed", "libc_map": []}
-                expected[Export(name, "GCC_4.3.0", True)] = info
-                expected[Export(name, "GCC_3.0")] = dict(info, alias_of="GCC_4.3.0")
+            if arch == "x86_64" and key.name in X86_COMPAT_COMPARISONS and not key.default:
+                expected[key]["alias_of"] = "GCC_4.3.0"
 
     # Environment accesses are file-level evidence. They cannot establish
     # that an individual symbol reads the variable, or which mode was run.

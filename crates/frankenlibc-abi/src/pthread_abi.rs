@@ -192,6 +192,10 @@ const MUTEX_NO_OWNER: i32 = 0;
 const MANAGED_RWLOCK_MAGIC: u32 = 0x4752_5758; // "GRWX"
 /// Magic of a `PTHREAD_PROCESS_SHARED` rwlock (shared futexes).
 const MANAGED_RWLOCK_PSHARED_MAGIC: u32 = 0x4752_5753; // "GRWS"
+/// Sentinel written by `pthread_rwlock_destroy` so a destroyed rwlock is not
+/// mistaken for an all-zero `PTHREAD_RWLOCK_INITIALIZER` and re-adopted on
+/// stale `tryrdlock`/`trywrlock`/`rdlock`/`wrlock`/`destroy` calls.
+const DESTROYED_RWLOCK_MAGIC: u32 = 0x4452_5758; // "DRWX"
 const MUTEX_MAGIC_OFFSET: usize = std::mem::size_of::<AtomicI32>();
 const MUTEX_TYPE_OFFSET: usize = MUTEX_MAGIC_OFFSET + std::mem::size_of::<AtomicU32>();
 const MUTEX_OWNER_OFFSET: usize = MUTEX_TYPE_OFFSET + std::mem::size_of::<AtomicI32>();
@@ -1652,7 +1656,7 @@ fn clear_managed_rwlock(rwlock: *mut libc::pthread_rwlock_t) {
     if let Some(magic_ptr) = rwlock_magic_ptr(rwlock) {
         // SAFETY: alignment and non-null checked in `rwlock_magic_ptr`.
         let magic = unsafe { &*magic_ptr };
-        magic.store(0, Ordering::Release);
+        magic.store(DESTROYED_RWLOCK_MAGIC, Ordering::Release);
     }
 }
 
