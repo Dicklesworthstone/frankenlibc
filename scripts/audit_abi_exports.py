@@ -57,7 +57,7 @@ DEFINITION = re.compile(r'\s*pub (?:unsafe )?extern "C(?:-unwind)?" fn (\w+)\s*[
 RUST_FN = re.compile(
     r'\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:unsafe\s+)?(?:extern "Rust" )?fn (\w+)\s*[(<]'
 )
-EXPORT_ATTR = re.compile(r'\b(?:no_mangle\b|export_name\s*=)')
+EXPORT_ATTR = re.compile(r'[\[(,]\s*(?:no_mangle\b|export_name\s*=)')
 
 # Deliberately internal: bench drivers, test hooks, x87 asm-shim helpers, and
 # native-loader internal entrypoints that are `extern "C"` for call-shape
@@ -389,11 +389,20 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
         hashes[str(path.relative_to(ROOT))] = hashlib.sha256(data).hexdigest()
         return data.decode()
 
-    matrix = json.loads(read(ROOT / "support_matrix.json"))
+    def read_json(path):
+        try:
+            data = json.loads(read(path))
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{path}: {error}") from error
+        if not isinstance(data, dict):
+            raise ValueError(f"{path}: expected a JSON object")
+        return data
+
+    matrix = read_json(ROOT / "support_matrix.json")
     validate_matrix_rollups(matrix)
     conformance = ROOT / "tests" / "conformance"
-    surface = json.loads(read(conformance / "semantic_contract_inventory.v1.json"))["export_surface"]
-    environment = json.loads(read(conformance / "runtime_env_inventory.v1.json"))
+    surface = read_json(conformance / "semantic_contract_inventory.v1.json")["export_surface"]
+    environment = read_json(conformance / "runtime_env_inventory.v1.json")
     maps = SRC.parent / "version_scripts"
     base_map = parse_version_script(read(maps / "libc.map"))
     groups = {}
@@ -448,10 +457,14 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
                 "semantic_status": group["semantic_status"], "semantic_group": group["id"],
                 "libc_map": base_map.get(name, []),
             }
-    if set(groups) - {row["symbol"] for row in matrix["symbols"]} != {
-        key.name for key in compiler_exports("x86_64")
-    }:
+    # The shared libc.map contains the x86-64 compiler-runtime assignments.
+    # build.rs transforms these nodes for AArch64 at link time.
+    assembly = {key.name: [key.version] for key in compiler_exports("x86_64")}
+    if set(groups) - {row["symbol"] for row in matrix["symbols"]} != assembly.keys():
         raise ValueError("review the semantic inventory names outside the matrix")
+    for name, nodes in assembly.items():
+        if base_map.get(name) != nodes:
+            raise ValueError(f"review the compiler runtime assignment of {name} in libc.map")
     for name in thread_db_objects():
         expected[Export(name, kind="OBJECT")] = {
             "module": "glibc_internal_abi", "role": "thread_db_placeholder",
@@ -467,7 +480,7 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
     env_files = defaultdict(set)
     for item in environment["inventory"]:
         for site in item["accesses"]:
-            if site["scope"] == "abi":
+            if site["path"].startswith("crates/frankenlibc-abi/src/"):
                 env_files[site["path"]].add(item["env_key"])
     context = {
         "profile": profile_name, "features": sorted(profile.features),
@@ -489,18 +502,52 @@ def compare(actual: dict[Export, int], nodes: set[str], expected: dict[Export, d
     return errors
 
 
+def name_drift(actual: set[Export], expected: set[Export]) -> dict[str, list[str]]:
+    """Keep an ABI change such as foo -> foo@@V1 distinct from an absent function."""
+    present = {key.name for key in actual}
+    required = {key.name for key in expected}
+    changed = {key.name for key in actual ^ expected}
+    return {
+        "unexpected": sorted(present - required),
+        "missing": sorted(required - present),
+        "changed": sorted(changed & present & required),
+    }
+
+
+def non_exported_definitions(text: str, missing: list[str]) -> dict[str, list[dict]]:
+    """Diagnose missing names without treating .symtab as dynamic linkage."""
+    diagnostics = defaultdict(list)
+    if not missing:
+        return diagnostics
+    names = set(missing)
+    table = text.partition("Symbol table '.symtab' contains ")[2].split("\n\n", 1)[0]
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) != 8 or not fields[6].isdigit() or fields[7] not in names:
+            continue
+        _, _, _, kind, binding, visibility, section, name = fields
+        diagnostics[name].append({"kind": kind, "binding": binding,
+                                  "visibility": visibility, "section": section})
+    return diagnostics
+
+
 def audit_library(library: pathlib.Path, profile: str, json_only: bool) -> int:
     digest = hashlib.sha256(library.read_bytes()).hexdigest()
     result = subprocess.run(
-        ["readelf", "--wide", "--file-header", "--dyn-syms", "--version-info", "--", str(library)],
-        check=True, stdout=subprocess.PIPE, text=True, env={**os.environ, "LC_ALL": "C"},
+        ["readelf", "--wide", "--file-header", "--dyn-syms", "--syms",
+         "--version-info", "--", str(library)],
+        check=True, timeout=60, stdout=subprocess.PIPE, text=True, env={**os.environ, "LC_ALL": "C"},
     )
     if hashlib.sha256(library.read_bytes()).hexdigest() != digest:
         raise ValueError("library changed during inspection")
     arch, actual, nodes = parse_elf(result.stdout)
     expected, context = expected_exports(arch, profile)
     errors = compare(actual, nodes, expected)
-    rows = [{**key._asdict(), "size": actual[key], **expected.get(key, {})} for key in sorted(actual)]
+    drift = name_drift(set(actual), set(expected))
+    local = non_exported_definitions(result.stdout, drift["missing"])
+    owners = {key.name: data["module"] for key, data in expected.items()}
+    rows = [{**key._asdict(), "size": actual[key], "matched": key in expected,
+             "module": owners.get(key.name), **expected.get(key, {})} for key in sorted(actual)]
     report = {
         "schema_version": "abi_audit.v1", "arch": arch, **context, "library_sha256": digest,
         "version_definitions": sorted(nodes), "exports": rows,
@@ -508,7 +555,7 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool) -> int:
         "summary": {"entries": len(actual), "base_names": len({k.name for k in actual}),
                     "expected_entries": len(expected), "errors": len(errors),
                     "by_kind": dict(Counter(key.kind for key in actual))},
-        "errors": errors,
+        "name_drift": drift, "non_exported_definitions": local, "errors": errors,
     }
     target = ROOT / "target"
     target.mkdir(exist_ok=True)
@@ -521,6 +568,11 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool) -> int:
     else:
         print(f"{context['profile']} {library} sha256={digest}")
         print(f"{len(actual)} dynamic definitions, {len(expected)} expected, {len(errors)} errors")
+        for category, names in drift.items():
+            if names:
+                print(f"  {len(names)} {category} base names: {', '.join(names[:8])}")
+        if local:
+            print(f"  {len(local)} missing names have definitions in .symtab only")
         for error in errors[:20]:
             print(f"  {error}")
         print(f"Report: {output}")
@@ -542,7 +594,7 @@ def main() -> int:
         if args.json_only or args.deterministic or args.profile != "interpose":
             parser.error("ELF options require --library")
         return check_source()
-    except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
         print(f"abi_audit: {error}", file=sys.stderr)
         return 2
 

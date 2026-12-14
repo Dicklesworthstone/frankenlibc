@@ -2,7 +2,10 @@
 
 import unittest
 
-from audit_abi_exports import Export, compare, expected_exports, exports, parse_elf
+from audit_abi_exports import (
+    Export, compare, expected_exports, exports, name_drift, non_exported_definitions, parse_elf,
+)
+from generate_runtime_env_inventory import build_inventory
 
 
 HEADER = """ELF Header:
@@ -58,6 +61,36 @@ class AbiAudit(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_elf(text)
 
+    def test_alias_drift_does_not_double_count_names(self):
+        actual = {Export("convert"), Export("helper")}
+        expected = {Export("convert", "V1"), Export("convert", "V2", True), Export("sqrt")}
+        self.assertEqual(name_drift(actual, expected), {
+            "unexpected": ["helper"], "missing": ["sqrt"], "changed": ["convert"],
+        })
+
+    def test_hidden_function_is_diagnostic_only(self):
+        text = HEADER + """
+Symbol table '.symtab' contains 3 entries:
+ Num: Value Size Type Bind Vis Ndx Name
+   0: 0000 0 NOTYPE LOCAL DEFAULT UND
+   1: 1000 8 FUNC LOCAL HIDDEN 14 sqrt
+   2: 0000 0 FUNC GLOBAL DEFAULT UND fabs
+"""
+        _, actual, _ = parse_elf(text)
+        drift = name_drift(set(actual), {Export("sqrt"), Export("fabs")})
+        self.assertEqual(drift["missing"], ["fabs", "sqrt"])
+        self.assertEqual(non_exported_definitions(text, drift["missing"]), {
+            "sqrt": [{"kind": "FUNC", "binding": "LOCAL", "visibility": "HIDDEN", "section": "14"}],
+        })
+        self.assertFalse(non_exported_definitions(HEADER, drift["missing"]))
+
+    def test_unknown_abi_environment_key_is_reported(self):
+        key = "FRANKENLIBC_UNDOCUMENTED_PROBE"
+        site = {"path": "crates/frankenlibc-abi/src/example.rs", "line": 23,
+                "operation": "read", "snippet": f'const KEY_EQ: &[u8] = b"{key}=";'}
+        result = build_inventory({key: [site]})
+        self.assertEqual([row["env_key"] for row in result["unknown_or_ambiguous"]], [key])
+
     def test_profile_boundaries(self):
         for arch in ("x86_64", "aarch64"):
             interpose, _ = expected_exports(arch, "interpose")
@@ -90,6 +123,7 @@ class AbiAudit(unittest.TestCase):
         ]
         self.assertTrue(exports(lines, 5))
         self.assertFalse(exports(lines, 7))
+        self.assertFalse(exports(['#[doc = "no_mangle"]', 'fn helper() {}'], 1))
 
 
 if __name__ == "__main__":
