@@ -1091,7 +1091,7 @@ pub unsafe extern "C" fn _Unwind_GetDataRelBase(ctx: *mut UnwindContext) -> Unwi
     unsafe { (*ctx).data_rel_base }
 }
 
-#[cfg(any(debug_assertions, feature = "owned-unwind-stub"))]
+#[cfg(any(test, debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
 pub unsafe extern "C" fn _Unwind_GetGR(ctx: *mut UnwindContext, index: c_int) -> UnwindWord {
     let Ok(index) = usize::try_from(index) else {
@@ -1126,7 +1126,7 @@ pub unsafe extern "C" fn _Unwind_GetIP(ctx: *mut UnwindContext) -> UnwindWord {
     unsafe { (*ctx).ip }
 }
 
-#[cfg(any(debug_assertions, feature = "owned-unwind-stub"))]
+#[cfg(any(test, debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
 pub unsafe extern "C" fn _Unwind_GetIPInfo(
     ctx: *mut UnwindContext,
@@ -6056,36 +6056,18 @@ mod tests {
         eh.extend_from_slice(&fde_payload);
         eh.extend_from_slice(&0u32.to_le_bytes()); // terminator
 
-        let records = decode_eh_frame_records(&eh, 0x1000_0000, false)
+        let summary = summarize_eh_frame(&eh, 0x1000_0000, false)
             .expect("CIE v4 + zRS + 0x2f FDE should decode");
-        assert_eq!(records.len(), 1);
-        let fde = records[0];
+        assert_eq!(summary.fde_count, 1);
+        let fde = find_fde_for_ip(&eh, 0x1000_0000, 0x5000_0010, false)
+            .expect("valid FDE")
+            .expect("FDE covers test PC");
         assert!(fde.signal_frame, "zRS augmentation must mark signal_frame");
-        assert_eq!(fde.initial_location, 0x5000_0000);
-        assert_eq!(fde.address_range, 0x40);
+        assert_eq!((fde.pc_begin, fde.pc_end), (0x5000_0000, 0x5000_0040));
 
-        let mut init_state = CfiEvaluationState::new(fde.initial_location);
-        execute_cfi_program(
-            &eh,
-            fde.cie_instructions_start,
-            fde.cie_instructions_end,
-            &fde,
-            None,
-            &mut init_state,
-            &CfiEvaluationState::new(fde.initial_location),
-        )
-        .expect("CIE program executes");
-        let mut row = init_state;
-        execute_cfi_program(
-            &eh,
-            fde.fde_instructions_start,
-            fde.fde_instructions_end,
-            &fde,
-            Some(0x5000_0010),
-            &mut row,
-            &init_state,
-        )
-        .expect("FDE program with 0x2f executes");
+        let row = evaluate_cfi_state(&eh, fde, 0x5000_0010)
+            .expect("CIE and FDE programs with 0x2f execute");
+        assert_eq!((row.cfa_register, row.cfa_offset), (7, 8));
         assert_eq!(row.register_rule(6), CfiRegisterRule::Offset(16));
     }
 
@@ -6144,6 +6126,7 @@ mod tests {
             let a = U128AbiPair::from_u128(n);
             let b = U128AbiPair::from_u128(d);
             let mut rem = U128AbiPair { lo: 0, hi: 0 };
+            // SAFETY: rem is writable and each divisor in the table is nonzero.
             let q2 = unsafe { owned_udivmodti4(a.lo, a.hi, b.lo, b.hi, &mut rem) };
             assert_eq!(q2.into_u128(), n / d);
             assert_eq!(rem.into_u128(), n % d);

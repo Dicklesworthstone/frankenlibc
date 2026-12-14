@@ -16,6 +16,7 @@
 # For split metadata, supply FRANKENLIBC_UNWIND_LIBC_RMETA from the same Cargo
 # compiler-artifact message; a same-name sibling remains the local fallback.
 # Build that small dependency with `cargo build -p libc --release` if necessary.
+# Run the source tests separately with cargo test -p frankenlibc-abi --test owned_unwind_component.
 #
 # Exit 0 = PASS, nonzero = FAIL
 set -euo pipefail
@@ -158,67 +159,13 @@ if [[ -z "${LIB_PATH}" && "${FRANKENLIBC_UNWIND_COMPONENT:-0}" == 1 ]]; then
     LIBC_ARGS+=(--extern "libc=${LIBC_RMETA}" -L "dependency=$(dirname "${LIBC_RMETA}")")
   fi
   COMPONENT_SOURCE="${OUT_DIR}/owned_unwind_component.rs"
+  COMPONENT_TEST="${REPO_ROOT}/crates/frankenlibc-abi/tests/owned_unwind_component.rs"
   LIB_PATH="${OUT_DIR}/libowned_unwind_component.so"
   cat > "${COMPONENT_SOURCE}" <<EOF
-// Exact production unwinder with host boundaries for this component test.
-// Frame decoding, personalities, register recovery, and context installation
-// all execute the production module below. This does not build standalone libc.
-pub mod dlfcn_abi {
-    use std::ffi::{c_int, c_void};
-    unsafe extern "C-unwind" {
-        pub fn dl_iterate_phdr(
-            callback: Option<
-                unsafe extern "C-unwind" fn(*mut libc::dl_phdr_info, usize, *mut c_void) -> c_int,
-            >,
-            data: *mut c_void,
-        ) -> c_int;
-    }
-}
-pub mod pthread_abi {
-    pub fn address_is_inside_this_object(address: usize) -> bool {
-        // dladdr describes the actual loaded component, not a synthetic range.
-        unsafe {
-            let mut own: libc::Dl_info = std::mem::zeroed();
-            let mut target: libc::Dl_info = std::mem::zeroed();
-            libc::dladdr(address_is_inside_this_object as *const () as *const _, &mut own) != 0
-                && libc::dladdr(address as *const _, &mut target) != 0
-                && !own.dli_fbase.is_null()
-                && own.dli_fbase == target.dli_fbase
-        }
-    }
-}
-pub mod malloc_abi {
-    pub fn in_allocator_reentry_context() -> bool {
-        // This component uses the host allocator, which does not enter the
-        // full ABI crate's allocator reentry guard. No allocator is emulated.
-        false
-    }
-    pub fn known_remaining(_address: usize) -> Option<usize> {
-        // Host allocations have no entry in the standalone allocator's table.
-        // The unwinder calls copy_user_bytes_raw, which bypasses that table.
-        None
-    }
-}
-pub mod stdlib_abi {
-    pub unsafe fn native_getenv(name: &[u8]) -> *mut libc::c_char {
-        let Ok(name) = std::ffi::CString::new(name) else {
-            return std::ptr::null_mut();
-        };
-        unsafe { libc::getenv(name.as_ptr()) }
-    }
-}
-pub mod signal_abi {
-    // A real Linux restorer entry for this object's identity. Signals installed
-    // by the host fixture use their host restorer, recognized by the production
-    // unwinder's fault-checked instruction decoder.
-    #[unsafe(naked)]
-    unsafe extern "C" fn component_rt_sigreturn() -> ! {
-        std::arch::naked_asm!("mov rax, 15", "syscall");
-    }
-    pub fn signal_restorer_trampoline_addr() -> usize {
-        component_rt_sigreturn as *const () as usize
-    }
-}
+#[path = "${COMPONENT_TEST}"]
+mod component;
+pub use component::*;
+
 // Compile the actual production byte importer, including its bounded private
 // pipe fallback when a sandbox denies process_vm_readv. Its only core imports
 // here are Linux errno values and raw kernel calls; no copy behavior is stubbed.
@@ -253,23 +200,25 @@ pub mod syscall {
         unsafe { syscall6(nr, a1, a2, a3, 0, 0, 0) }
     }
 }
-pub mod io_abi {
-    #[allow(dead_code)]
-    #[path = "${REPO_ROOT}/crates/frankenlibc-abi/src/iov_snapshot.rs"]
-    pub mod iov_snapshot;
-}
-#[path = "${UNWIND_ABI}"]
-pub mod owned_unwind_abi;
 EOF
-  sha256sum "${UNWIND_ABI}" "${REPO_ROOT}/crates/frankenlibc-abi/src/iov_snapshot.rs" \
-    > "${OUT_DIR}/component-source-before.sha256"
+  # The release module uses .symver. Supply the same version nodes as build_elf.rs.
+  COMPONENT_MAP="${OUT_DIR}/owned_unwind_component.map"
+  cat > "${COMPONENT_MAP}" <<'EOF'
+GCC_3.0 {};
+GCC_3.3 {} GCC_3.0;
+GCC_4.2.0 {} GCC_3.3;
+GCC_4.3.0 {} GCC_4.2.0;
+EOF
+  COMPONENT_INPUTS=("${UNWIND_ABI}" "${REPO_ROOT}/crates/frankenlibc-abi/src/iov_snapshot.rs"
+                    "${COMPONENT_TEST}" "${COMPONENT_SOURCE}" "${COMPONENT_MAP}")
+  sha256sum "${COMPONENT_INPUTS[@]}" > "${OUT_DIR}/component-source-before.sha256"
   "${RUSTC:-rustc}" --edition=2024 --crate-name owned_unwind_component --crate-type=cdylib \
     -O -Zthreads=1 -Ccodegen-units=1 -Dwarnings -Cdebug-assertions=no -Cpanic=abort \
     -Cforce-unwind-tables=yes -Clink-arg=-Wl,--as-needed \
+    "-Clink-arg=-Wl,--version-script=${COMPONENT_MAP}" \
     --cfg 'feature="standalone"' --cfg 'feature="owned-unwind-stub"' \
     "${LIBC_ARGS[@]}" "${COMPONENT_SOURCE}" -o "${LIB_PATH}"
-  sha256sum "${UNWIND_ABI}" "${REPO_ROOT}/crates/frankenlibc-abi/src/iov_snapshot.rs" \
-    > "${OUT_DIR}/component-source-after.sha256"
+  sha256sum "${COMPONENT_INPUTS[@]}" > "${OUT_DIR}/component-source-after.sha256"
   cmp "${OUT_DIR}/component-source-before.sha256" "${OUT_DIR}/component-source-after.sha256"
   sha256sum "${LIB_PATH}" > "${OUT_DIR}/component-artifact.sha256"
 fi
