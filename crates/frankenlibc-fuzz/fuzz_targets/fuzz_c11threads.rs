@@ -49,7 +49,7 @@ const MAX_OPS: usize = 16;
 static C11LOCK: Mutex<()> = Mutex::new(());
 static FUZZ_CALL_ONCE_HITS: AtomicUsize = AtomicUsize::new(0);
 
-extern "C" fn fuzz_call_once_init() {
+extern "C-unwind" fn fuzz_call_once_init() {
     FUZZ_CALL_ONCE_HITS.fetch_add(1, Ordering::AcqRel);
 }
 

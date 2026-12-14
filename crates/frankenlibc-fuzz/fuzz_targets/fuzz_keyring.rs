@@ -189,7 +189,7 @@ fuzz_target!(|input: KeyringInput| {
         0 => {
             // add_key with bounded payload + guarded buffer.
             let payload_n = input.payload_bytes.len().min(PAYLOAD_CAP);
-            let mut buf = populate_guard_payload(&input.payload_bytes, PAYLOAD_CAP);
+            let buf = populate_guard_payload(&input.payload_bytes, PAYLOAD_CAP);
             let payload_ptr = unsafe { buf.as_ptr().add(GUARD_BYTES) as *const std::ffi::c_void };
             let rc = unsafe {
                 add_key(

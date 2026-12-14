@@ -52,7 +52,7 @@ static MISCLOCK: Mutex<()> = Mutex::new(());
 /// Hit counter for pthread_once init routine.
 static FUZZ_ONCE_HITS: AtomicUsize = AtomicUsize::new(0);
 
-unsafe extern "C" fn fuzz_once_init() {
+unsafe extern "C-unwind" fn fuzz_once_init() {
     FUZZ_ONCE_HITS.fetch_add(1, Ordering::AcqRel);
 }
 

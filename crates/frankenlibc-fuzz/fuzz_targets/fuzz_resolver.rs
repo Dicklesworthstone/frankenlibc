@@ -268,15 +268,15 @@ fn fuzz_dns_message_decode(input: &ResolverFuzzInput) {
 
     let qtypes = [1u16, 28]; // A and AAAA
     let qtype = qtypes[(input.qtype_sel as usize) % qtypes.len()];
-    let msg = DnsMessage::new_query(input.query_id, hostname, qtype);
-
-    let mut encode_buf = [0u8; 512];
-    if let Some(encoded_len) = msg.encode(&mut encode_buf) {
-        assert!(encoded_len <= 512);
-        // Decode our own encoding — should always succeed
-        let decoded = DnsMessage::decode(&encode_buf[..encoded_len]);
-        if let Some(d) = decoded {
-            assert_eq!(d.header.id, input.query_id);
+    if let Some(msg) = DnsMessage::new_query(input.query_id, hostname, qtype) {
+        let mut encode_buf = [0u8; 512];
+        if let Some(encoded_len) = msg.encode(&mut encode_buf) {
+            assert!(encoded_len <= 512);
+            // Decode our own encoding — should always succeed
+            let decoded = DnsMessage::decode(&encode_buf[..encoded_len]);
+            if let Some(d) = decoded {
+                assert_eq!(d.header.id, input.query_id);
+            }
         }
     }
 }
@@ -361,26 +361,26 @@ fn fuzz_domain_name_roundtrip(input: &ResolverFuzzInput) {
     let hostname = &input.hostname[..input.hostname.len().min(MAX_HOSTNAME)];
 
     // Encoding should never panic
-    let encoded = encode_domain_name(hostname);
-
-    // Encoded name should end with a zero-length label (0x00)
-    if !encoded.is_empty() {
-        assert_eq!(
-            encoded[encoded.len() - 1],
-            0,
-            "encoded domain name must end with null label"
-        );
-    }
-
-    // Each label should be <=63 bytes (DNS label length limit)
-    let mut pos = 0;
-    while pos < encoded.len() {
-        let label_len = encoded[pos] as usize;
-        if label_len == 0 {
-            break;
+    if let Some(encoded) = encode_domain_name(hostname) {
+        // Encoded name should end with a zero-length label (0x00)
+        if !encoded.is_empty() {
+            assert_eq!(
+                encoded[encoded.len() - 1],
+                0,
+                "encoded domain name must end with null label"
+            );
         }
-        assert!(label_len <= 63, "DNS label length must be <= 63");
-        pos += 1 + label_len;
+
+        // Each label should be <=63 bytes (DNS label length limit)
+        let mut pos = 0;
+        while pos < encoded.len() {
+            let label_len = encoded[pos] as usize;
+            if label_len == 0 {
+                break;
+            }
+            assert!(label_len <= 63, "DNS label length must be <= 63");
+            pos += 1 + label_len;
+        }
     }
 
     // Test with specific patterns

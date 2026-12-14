@@ -53,6 +53,9 @@ fuzz_target!(|input: StrftimeFuzzInput| {
         tm_wday: input.tm_wday,
         tm_yday: input.tm_yday,
         tm_isdst: input.tm_isdst,
+        tm_gmtoff: 0,
+        zone: [0u8; 16],
+        epoch_s: None,
     };
 
     let mut buf = vec![0u8; buf_size];
