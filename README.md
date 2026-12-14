@@ -1820,7 +1820,7 @@ Limitations of interposition:
 - `LD_PRELOAD` is ignored for setuid/setgid binaries (kernel security policy)
 - The interpose library must export symbols with the correct version tags
 
-The version script (`crates/frankenlibc-abi/version_scripts/libc.map`) defines the full `GLIBC_2.2.5`+ symbol-version hierarchy used when linking `libfrankenlibc_abi.a` or standalone replacement targets. Default `cargo build -p frankenlibc-abi --release` runs `crates/frankenlibc-abi/build_elf.rs`, which supplies `version_scripts/fromfp.map` for the C23 `fromfp` version nodes on Linux x86_64 interpose builds while specific symbols carry explicit `.symver` assembly bindings.
+The standalone replacement link requests symbol versions from `crates/frankenlibc-abi/version_scripts/libc.map`. The resulting shared library can still contain unversioned definitions. The static archive has no dynamic symbol table. Default `cargo build -p frankenlibc-abi --release` runs `crates/frankenlibc-abi/build_elf.rs`, which supplies `version_scripts/fromfp.map` for the C23 `fromfp` version nodes on Linux x86_64 interpose builds while specific symbols carry explicit `.symver` assembly bindings.
 
 ---
 
@@ -3311,41 +3311,41 @@ Wrong ordering here can surface only under heavy multi-thread load and resist re
 
 ## Versioned Symbol Linking
 
-Linux dynamic linking is *versioned*. A binary built against glibc-2.34 expects `__libc_start_main@@GLIBC_2.34`; a binary built against glibc-2.17 expects `__libc_start_main@@GLIBC_2.17`. The two have different argument conventions.
+An ELF caller can request a particular version of a function. For example, on x86-64, the older `fromfp@GLIBC_2.25` returns an integer and the C23 `fromfp@@GLIBC_2.43` returns a floating-point value. The double `@@` marks the default definition for a new unversioned reference. Calling the wrong one changes how the caller receives the result.
 
-FrankenLibC's GNU ld version script, `version_scripts/libc.map`, maps symbols to versions.
+The `versions!` macro in `crates/frankenlibc-abi/src/fromfp_abi.rs` emits explicit bindings for both implementations. For `fromfp` the assembly expands to
 
-```
-GLIBC_2.2.5 {
-  global:
-    __errno_location;
-    malloc;
-    free;
-    memcpy;
-    /* thousands of others */
-    ynl;
-
-  local:
-    *;
-};
-
-GLIBC_2.11 {
-  global:
-    __longjmp_chk;
-} GLIBC_2.2.5;
+```asm
+.symver fromfp,fromfp@GLIBC_2.25,remove
+.symver __frankenlibc_c23_fromfp,fromfp@@GLIBC_2.43,remove
 ```
 
-Almost the entire surface exports under `GLIBC_2.2.5`. The `GLIBC_2.11` block carries only one symbol (`__longjmp_chk`, used by `_FORTIFY_SOURCE` builds) and inherits from `GLIBC_2.2.5`. The trailing version on a block (`} GLIBC_2.2.5;`) creates a parent relationship: callers asking for the older parent version still resolve a child-version symbol. This is how a single `.so` file can export the same symbol at multiple versions simultaneously, and how host-glibc-versioned binaries find a compatible entry without us declaring every legacy version explicitly.
+The `remove` directive keeps the implementation names out of the public interface. The interposer link supplies the version nodes through `fromfp.map`. The standalone replacement link uses `libc.map`.
 
-In Rust, the version binding is done with assembly `.symver` directives emitted by the build system. For example, `fortify_abi.rs` contains:
+Inspect the shared object you plan to use. For the default x86-64 build, run
 
-```rust
-".symver __frankenlibc_longjmp_chk_impl,__longjmp_chk@@GLIBC_2.11, remove"
+```sh
+so="${CARGO_TARGET_DIR:-target}/release/libfrankenlibc_abi.so"
+readelf --dyn-syms --wide "$so" | grep -E ' (fromfp@|__longjmp_chk|printf$)'
+readelf --version-info --wide "$so"
+scripts/abi_audit.sh --library "$so"
 ```
 
-This makes the Rust function `__frankenlibc_longjmp_chk_impl` available to dynamic linking as `__longjmp_chk@@GLIBC_2.11`. The `, remove` directive cleans up the underlying Rust name from the exported set so only the versioned alias is visible.
+For a replacement built with `standalone,owned-tls-cache,owned-unwind-stub`, set `replacement_so` to the artifact path and select the corresponding profile.
 
-When `dlvsym_next` is called from `host_resolve.rs`, it walks the *host* glibc's version-name space looking for the requested `(symbol, version)` pair. Different subsystems pick different priority chains for the host-fallback case — `pthread_abi.rs` tries `GLIBC_2.34 → GLIBC_2.3.2 → GLIBC_2.2.5` for `pthread_create`, while `dlfcn_abi.rs` accepts any of `GLIBC_2.2.5`, `GLIBC_2.17`, or `GLIBC_2.34` from a caller's request. This lets a subsystem try the newest host API first and fall back to older variants for compatibility with older host-glibc installs.
+```sh
+scripts/abi_audit.sh --profile standalone-replace --library "$replacement_so"
+```
+
+The audit writes a separate JSON report under `target/abi-audit-*/` and exits with status 3 on drift. It distinguishes missing names from changes to versions, default flags, symbol types, bindings and visibility. A parent relationship between version nodes does not create additional symbol aliases.
+
+Set `report` to the printed JSON path to see the differences by name and any hidden definitions in the regular symbol table.
+
+```sh
+jq '{name_drift, non_exported_definitions}' "$report"
+```
+
+For example, `libc.map` requests `__longjmp_chk` at `GLIBC_2.11`. The x86-64 replacement built from `ca498f4ab` exported plain `__longjmp_chk` and the host loader's versioned lookup failed. In a preload process, FrankenLibC's own `dlvsym` can satisfy the same request through `dlfcn_fortify.rs`. Check the provider with `dladdr` as well as the dynamic symbol table when diagnosing a lookup.
 
 ---
 
