@@ -497,3 +497,168 @@ fuzz_target!(|data: &[u8]| { let _ = directed_input(data); });
     assert_eq!(good["corpus_file_count"].as_u64(), Some(1));
     assert_eq!(good["local_hash_file_count"].as_u64(), Some(1));
 }
+
+#[test]
+fn checker_execute_seeds_verifies_pass_crash_zero_runs_blocked_and_staged_isolation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = repo_root();
+    let temp = temp_dir("fuzz-corpus-quality-exec-seeds");
+    let fuzz_dir = temp.join("crates/frankenlibc-fuzz");
+    let targets_dir = fuzz_dir.join("fuzz_targets");
+    let corpus_dir = fuzz_dir.join("corpus");
+    let bin_dir = temp.join("bins");
+    fs::create_dir_all(&targets_dir).unwrap();
+    fs::create_dir_all(&corpus_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    fs::write(
+        fuzz_dir.join("Cargo.toml"),
+        r#"[package]
+name = "frankenlibc-fuzz"
+version = "0.0.0"
+
+[[bin]]
+name = "fuzz_ok"
+path = "fuzz_targets/fuzz_ok.rs"
+
+[[bin]]
+name = "fuzz_crash"
+path = "fuzz_targets/fuzz_crash.rs"
+
+[[bin]]
+name = "fuzz_zero"
+path = "fuzz_targets/fuzz_zero.rs"
+
+[[bin]]
+name = "fuzz_confined"
+path = "fuzz_targets/fuzz_confined.rs"
+"#,
+    )
+    .unwrap();
+
+    for name in ["fuzz_ok", "fuzz_crash", "fuzz_zero", "fuzz_confined"] {
+        fs::write(
+            targets_dir.join(format!("{name}.rs")),
+            "fuzz_target!(|data: &[u8]| { let _ = data.len(); });\n",
+        )
+        .unwrap();
+        let cdir = corpus_dir.join(name);
+        fs::create_dir_all(&cdir).unwrap();
+        fs::write(cdir.join("seed_directed_valid"), b"hello").unwrap();
+        // Local hash file MUST NOT be copied into the staged execution corpus!
+        fs::write(
+            cdir.join("0123456789abcdef0123456789abcdef01234567"),
+            b"local_contamination",
+        )
+        .unwrap();
+    }
+
+    // Executable fuzz_ok verifies ONLY tracked non-hash seed is present in staged dir
+    let ok_bin = bin_dir.join("fuzz_ok");
+    fs::write(
+        &ok_bin,
+        "#!/usr/bin/env bash\nset -euo pipefail\ncorpus=\"${@: -1}\"\nif [ -e \"$corpus/0123456789abcdef0123456789abcdef01234567\" ]; then echo CONTAMINATED >&2; exit 99; fi\nif [ ! -f \"$corpus/seed_directed_valid\" ]; then echo MISSING_SEED >&2; exit 98; fi\necho 'Done 16 runs in 0 second(s)' >&2\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let crash_bin = bin_dir.join("fuzz_crash");
+    fs::write(
+        &crash_bin,
+        "#!/usr/bin/env bash\necho 'ERROR: libFuzzer: deadly signal' >&2\nexit 77\n",
+    )
+    .unwrap();
+    fs::set_permissions(&crash_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let zero_bin = bin_dir.join("fuzz_zero");
+    fs::write(
+        &zero_bin,
+        "#!/usr/bin/env bash\necho 'Done 0 runs in 0 second(s)' >&2\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&zero_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let manifest = json!({
+        "schema_version": "fuzz_corpus_quality.v1",
+        "bead": "bd-n0apt.2",
+        "policy": {
+            "min_corpus_files": 1,
+            "min_readable_seed_files_all_targets": 1,
+            "reject_hash_only_corpus": true,
+            "reject_empty_seeds": true,
+            "require_cargo_bin_join": true,
+            "required_targets": ["fuzz_ok"],
+            "required_directed_targets": {},
+            "declared_targets": {
+                "fuzz_ok": { "family": "test", "parser_kind": "raw_bytes_structured", "execution_env": "standard", "known_regression_seeds": [] },
+                "fuzz_crash": { "family": "test", "parser_kind": "raw_bytes_structured", "execution_env": "standard", "known_regression_seeds": [] },
+                "fuzz_zero": { "family": "test", "parser_kind": "raw_bytes_structured", "execution_env": "standard", "known_regression_seeds": [] },
+                "fuzz_confined": { "family": "test", "parser_kind": "raw_bytes_structured", "execution_env": "unprivileged_sandbox_confined_eperm_or_enosys", "known_regression_seeds": [] }
+            }
+        }
+    });
+    let manifest_path = temp.join("manifest.json");
+    let report_path = temp.join("exec_report.json");
+    let log_path = temp.join("exec_log.jsonl");
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let out = Command::new("bash")
+        .arg(root.join("scripts/check_fuzz_corpus_quality.sh"))
+        .args(["--repo-root", temp.to_str().unwrap()])
+        .args(["--manifest", manifest_path.to_str().unwrap()])
+        .args(["--report", report_path.to_str().unwrap()])
+        .args(["--log", log_path.to_str().unwrap()])
+        .args([
+            "--execute-seeds",
+            "--target-dir",
+            bin_dir.to_str().unwrap(),
+            "--runs",
+            "16",
+            "--timeout",
+            "10",
+            "--sanitizer",
+            "none",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("run --execute-seeds checker");
+    assert!(!out.status.success(), "crash + zero-runs must fail");
+
+    let report = load_json(&report_path);
+    assert_eq!(report["summary"]["executed_passed"].as_u64(), Some(1));
+    assert_eq!(report["summary"]["executed_failed"].as_u64(), Some(2));
+    assert_eq!(report["summary"]["executed_blocked"].as_u64(), Some(1));
+
+    let targets = report["target_assessments"].as_array().unwrap();
+    let ok_rec = targets
+        .iter()
+        .find(|t| t["target"].as_str() == Some("fuzz_ok"))
+        .unwrap();
+    assert_eq!(ok_rec["execution_status"].as_str(), Some("pass"));
+    assert_eq!(ok_rec["execution_count"].as_u64(), Some(16));
+
+    let conf_rec = targets
+        .iter()
+        .find(|t| t["target"].as_str() == Some("fuzz_confined"))
+        .unwrap();
+    assert_eq!(conf_rec["execution_status"].as_str(), Some("blocked"));
+    assert_eq!(
+        conf_rec["blocked_reason"].as_str(),
+        Some("unprivileged_sandbox_confined_eperm_or_enosys")
+    );
+
+    let errors = report["findings"]["errors"].as_array().unwrap();
+    assert!(errors.iter().any(|e| {
+        e["target"].as_str() == Some("fuzz_crash")
+            && e["code"].as_str() == Some("fuzz_execution_crash_exit_77")
+    }));
+    assert!(errors.iter().any(|e| {
+        e["target"].as_str() == Some("fuzz_zero")
+            && e["code"].as_str() == Some("fuzz_execution_zero_runs")
+    }));
+}

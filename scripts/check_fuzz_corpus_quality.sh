@@ -11,6 +11,12 @@ MANIFEST="$REPO_ROOT/tests/conformance/fuzz_corpus_quality.v1.json"
 REPORT="$REPO_ROOT/target/conformance/fuzz_corpus_quality.report.json"
 LOG="$REPO_ROOT/target/conformance/fuzz_corpus_quality.log.jsonl"
 TRACKED_ONLY=0
+EXECUTE_SEEDS=0
+TARGET_BIN_DIR=""
+FUZZ_RUNS=16
+FUZZ_TIMEOUT=20
+FUZZ_SANITIZER="none"
+FUZZ_ONLY=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -34,8 +40,32 @@ while [ "$#" -gt 0 ]; do
             TRACKED_ONLY=1
             shift 1
             ;;
+        --execute-seeds)
+            EXECUTE_SEEDS=1
+            shift 1
+            ;;
+        --target-dir)
+            TARGET_BIN_DIR="$2"
+            shift 2
+            ;;
+        --runs)
+            FUZZ_RUNS="$2"
+            shift 2
+            ;;
+        --timeout)
+            FUZZ_TIMEOUT="$2"
+            shift 2
+            ;;
+        --sanitizer)
+            FUZZ_SANITIZER="$2"
+            shift 2
+            ;;
+        --only)
+            FUZZ_ONLY="$2"
+            shift 2
+            ;;
         -h|--help)
-            echo "usage: $0 [--manifest path] [--report path] [--log path] [--repo-root path] [--tracked-only]"
+            echo "usage: $0 [--manifest path] [--report path] [--log path] [--repo-root path] [--tracked-only] [--execute-seeds --target-dir dir --runs N --timeout S --sanitizer label --only csv]"
             exit 0
             ;;
         *)
@@ -69,14 +99,17 @@ if [ "$TRACKED_ONLY" -eq 1 ]; then
     AUDIT_ROOT="$STAGED_DIR"
 fi
 
-python3 - "$AUDIT_ROOT" "$REPO_ROOT" "$MANIFEST" "$REPORT" "$LOG" "$TRACKED_ONLY" <<'PY'
+python3 - "$AUDIT_ROOT" "$REPO_ROOT" "$MANIFEST" "$REPORT" "$LOG" "$TRACKED_ONLY" "$EXECUTE_SEEDS" "$TARGET_BIN_DIR" "$FUZZ_RUNS" "$FUZZ_TIMEOUT" "$FUZZ_SANITIZER" "$FUZZ_ONLY" <<'PY'
 import hashlib
 import json
+import os
 import pathlib
 import platform
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 
@@ -86,6 +119,12 @@ manifest_path = pathlib.Path(sys.argv[3]).resolve()
 report_path = pathlib.Path(sys.argv[4]).resolve()
 log_path = pathlib.Path(sys.argv[5]).resolve()
 tracked_only = sys.argv[6] == "1"
+execute_seeds = sys.argv[7] == "1"
+target_bin_dir = pathlib.Path(sys.argv[8]).resolve() if sys.argv[8] else None
+fuzz_runs = int(sys.argv[9])
+fuzz_timeout = int(sys.argv[10])
+fuzz_sanitizer = sys.argv[11]
+fuzz_only = {t.strip() for t in sys.argv[12].split(",") if t.strip()} if sys.argv[12] else set()
 
 with manifest_path.open(encoding="utf-8") as fh:
     manifest = json.load(fh)
@@ -114,6 +153,27 @@ try:
     ).strip()
 except Exception:
     source_commit = "isolated_archive"
+
+try:
+    toolchain_version = subprocess.check_output(
+        ["rustc", "--version"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    ).strip()
+except Exception:
+    toolchain_version = "unknown"
+
+RUN_COUNT_RE = re.compile(r"(?:Done\s+(\d+)\s+runs|Executed\s+(\d+)|FRANKENLIBC_FUZZ_RUNS=(\d+))")
+
+def parse_execution_count(output: str) -> int:
+    matches = RUN_COUNT_RE.findall(output)
+    if not matches:
+        return 0
+    for groups in reversed(matches):
+        for g in groups:
+            if g:
+                return int(g)
+    return 0
 
 HEX_HASH_RE = re.compile(r"^[0-9a-f]{16,}$")
 
@@ -228,11 +288,28 @@ env_info = {
     "python": platform.python_version(),
     "machine": platform.machine(),
     "system": platform.system(),
+    "toolchain": toolchain_version,
+    "sanitizer": fuzz_sanitizer,
     "mode": "tracked_only_archive" if tracked_only else "clean_non_hash_audit",
+    "execute_seeds": execute_seeds,
 }
-invocation = "bash scripts/check_fuzz_corpus_quality.sh" + (" --tracked-only" if tracked_only else "")
+invocation = "bash scripts/check_fuzz_corpus_quality.sh" + (" --tracked-only" if tracked_only else "") + (f" --execute-seeds --runs {fuzz_runs} --timeout {fuzz_timeout}" if execute_seeds else "")
 
-for target_path in target_files:
+if execute_seeds and fuzz_runs < 2:
+    errors.append({
+        "target": "frankenlibc-fuzz",
+        "severity": "error",
+        "code": "insufficient_iterations_min_2",
+        "message": f"--runs must be >= 2 for bounded seed execution (got {fuzz_runs})",
+    })
+
+exec_stage_root = pathlib.Path(tempfile.mkdtemp(prefix="frankenlibc-fuzz-exec-")) if execute_seeds else None
+exec_passed_count = 0
+exec_failed_count = 0
+exec_blocked_count = 0
+
+try:
+ for target_path in target_files:
     t0 = time.monotonic()
     target = target_path.stem
     corpus_dir = corpus_root / target
@@ -311,6 +388,77 @@ for target_path in target_files:
         if reg not in clean_names:
             target_errors.append(f"missing_known_regression_seed:{reg}")
 
+    exec_status = "not_requested"
+    exec_count = None
+    exec_exit = None
+    exec_blocked_reason = None
+    exec_artifact_location = None
+    parser_outcome = "dead_parser" if dead_parser else ("directive_verified" if has_directive_parser else "raw_bytes_accepted")
+
+    if execute_seeds:
+        if target_errors:
+            exec_status = "fail"
+            exec_failed_count += 1
+        elif fuzz_only and target not in fuzz_only:
+            exec_status = "blocked"
+            exec_blocked_reason = "filtered_out_not_executed"
+            exec_blocked_count += 1
+        elif execution_env != "standard":
+            exec_status = "blocked"
+            exec_blocked_reason = execution_env
+            exec_blocked_count += 1
+        else:
+            bin_path = (target_bin_dir / target) if target_bin_dir else None
+            if bin_path is None or not bin_path.is_file() or not os.access(bin_path, os.X_OK):
+                exec_status = "blocked"
+                exec_blocked_reason = "missing_compiled_fuzz_binary"
+                exec_blocked_count += 1
+            else:
+                exec_artifact_location = str(bin_path)
+                staged_corpus = exec_stage_root / target / "corpus"
+                staged_artifacts = exec_stage_root / target / "artifacts"
+                staged_corpus.mkdir(parents=True, exist_ok=True)
+                staged_artifacts.mkdir(parents=True, exist_ok=True)
+                # Stage ONLY clean non-hash tracked seeds (zero local hash contamination)
+                for cf in clean_files:
+                    shutil.copy2(cf, staged_corpus / cf.name)
+                run_cmd = [
+                    str(bin_path),
+                    f"-runs={fuzz_runs}",
+                    f"-max_total_time={fuzz_timeout}",
+                    f"-artifact_prefix={staged_artifacts}/",
+                    str(staged_corpus),
+                ]
+                try:
+                    proc = subprocess.run(
+                        run_cmd,
+                        cwd=str(exec_stage_root / target),
+                        capture_output=True,
+                        text=True,
+                        timeout=fuzz_timeout + 5,
+                        check=False,
+                    )
+                    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                    exec_exit = proc.returncode
+                    exec_count = parse_execution_count(combined)
+                    if proc.returncode != 0:
+                        target_errors.append(f"fuzz_execution_crash_exit_{proc.returncode}")
+                        exec_status = "fail"
+                        exec_failed_count += 1
+                    elif exec_count <= 0:
+                        target_errors.append("fuzz_execution_zero_runs")
+                        exec_status = "fail"
+                        exec_failed_count += 1
+                    else:
+                        exec_status = "pass"
+                        exec_passed_count += 1
+                except subprocess.TimeoutExpired:
+                    exec_exit = 124
+                    exec_count = 0
+                    target_errors.append("fuzz_execution_timeout")
+                    exec_status = "fail"
+                    exec_failed_count += 1
+
     for code in target_errors:
         errors.append({
             "target": target,
@@ -327,11 +475,19 @@ for target_path in target_files:
         })
 
     duration_ms = round((time.monotonic() - t0) * 1000.0, 3)
+    record_status = "fail" if target_errors else ("blocked" if exec_status == "blocked" else "pass")
     assessments.append({
         "target": target,
         "family": family,
         "parser_kind": parser_kind,
+        "parser_outcome": parser_outcome,
         "execution_env": execution_env,
+        "execution_status": exec_status,
+        "execution_count": exec_count,
+        "execution_exit_code": exec_exit,
+        "execution_timeout_s": fuzz_timeout if execute_seeds else None,
+        "blocked_reason": exec_blocked_reason,
+        "artifact_location": exec_artifact_location,
         "cargo_bin_registered": target in cargo_bins if cargo_bins else None,
         "source_path": str(target_path.relative_to(audit_root)),
         "corpus_path": str(corpus_dir.relative_to(audit_root)),
@@ -350,11 +506,18 @@ for target_path in target_files:
 
     jsonl_records.append({
         "trace_id": f"rc60-61::{target}",
-        "issue_id": "bd-reality-202609-lx578q.60",
+        "issue_id": "bd-reality-202609-lx578q.61" if execute_seeds else "bd-reality-202609-lx578q.60",
         "target": target,
         "family": family,
+        "toolchain": toolchain_version,
+        "sanitizer": fuzz_sanitizer,
         "parser_kind": parser_kind,
+        "parser_outcome": parser_outcome,
         "execution_env": execution_env,
+        "execution_count": exec_count,
+        "timeout_s": fuzz_timeout if execute_seeds else None,
+        "artifact_location": exec_artifact_location,
+        "blocked_reason": exec_blocked_reason,
         "invocation": invocation,
         "source_commit": source_commit,
         "environment": env_info,
@@ -364,16 +527,23 @@ for target_path in target_files:
         "seed_digests": seed_digests,
         "known_regression_seeds": regressions_present,
         "expected": "pass",
-        "actual": "pass" if not target_errors else "fail",
-        "exit_code": 0 if not target_errors else 1,
+        "actual": record_status,
+        "exit_code": exec_exit if execute_seeds else (0 if not target_errors else 1),
         "duration_ms": duration_ms,
         "first_failing_field": target_errors[0] if target_errors else None,
-        "status": "pass" if not target_errors else "fail",
+        "status": record_status,
     })
+finally:
+    if exec_stage_root is not None:
+        shutil.rmtree(exec_stage_root, ignore_errors=True)
 
 summary = {
     "status": "pass" if not errors else "fail",
     "audit_mode": "tracked_only_archive" if tracked_only else "clean_non_hash_audit",
+    "execute_seeds": execute_seeds,
+    "executed_passed": exec_passed_count,
+    "executed_failed": exec_failed_count,
+    "executed_blocked": exec_blocked_count,
     "total_targets": len(assessments),
     "cargo_bins_registered": len(cargo_bins),
     "targets_with_corpus": sum(1 for item in assessments if item["corpus_dir_exists"] and item["corpus_file_count"] > 0),
@@ -458,6 +628,8 @@ print(f"Targets with corpus:     {summary['targets_with_corpus']}")
 print(f"Targets with readable:   {summary['targets_with_readable_seeds']}")
 print(f"Directive parser signal: {summary['targets_with_directive_parser_signal']}")
 print(f"Confined/env-restricted: {len(summary['targets_confined_or_env_restricted'])}")
+if execute_seeds:
+    print(f"Executed passed/fail/blk:{summary['executed_passed']}/{summary['executed_failed']}/{summary['executed_blocked']}")
 print(f"Local hash files ignored:{summary['local_hash_files_ignored_for_verdict']}")
 print(f"Warnings:                {summary['warning_count']}")
 print(f"Errors:                  {summary['error_count']}")
