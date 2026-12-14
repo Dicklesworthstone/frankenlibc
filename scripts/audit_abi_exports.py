@@ -293,7 +293,7 @@ class Export(NamedTuple):
         return f"{self.name}{suffix} {self.kind} {self.binding} {self.visibility}"
 
 
-def parse_elf(text: str) -> tuple[str, dict[Export, int], set[str]]:
+def parse_elf(text: str, *, addresses=None) -> tuple[str, dict[Export, int], set[str]]:
     """Parse GNU readelf -hW --dyn-syms --version-info, ignoring imports."""
     machines = {"Advanced Micro Devices X86-64": "x86_64", "AArch64": "aarch64"}
     machine = re.search(r"^\s*Machine:\s+(.+)$", text, re.M)
@@ -311,7 +311,7 @@ def parse_elf(text: str) -> tuple[str, dict[Export, int], set[str]]:
         fields = row.split()
         if len(fields) < 7 or fields[0] != f"{index}:":
             raise ValueError(f"invalid dynsym row: {row}")
-        _, _, size, kind, binding, visibility, section, *names = fields
+        _, address, size, kind, binding, visibility, section, *names = fields
         if section in {"UND", "ABS"} or binding == "LOCAL":
             continue
         name = re.fullmatch(r"(\w+)(?:(@@?)([\w.]+))?", " ".join(names))
@@ -321,6 +321,8 @@ def parse_elf(text: str) -> tuple[str, dict[Export, int], set[str]]:
         if key in result:
             raise ValueError(f"duplicate dynamic definition: {key.label()}")
         result[key] = int(size, 0)
+        if addresses is not None:
+            addresses[key] = int(address, 16)
     # A version needed from another DSO cannot satisfy a definition here.
     definitions = text.partition("Version definition section")[2].split("Version needs section")[0]
     nodes = set(re.findall(r"Flags:\s+none\s+Index:.*?Name:\s+(\S+)", definitions))
@@ -461,6 +463,23 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
         raise ValueError("libc.map has names outside the semantic inventory")
     replacement = mode == "standalone-replace"
     special = x86_versions() if arch == "x86_64" else {}
+    same_address = {}
+    if arch == "x86_64" and replacement:
+        # Read the reference separately from the linker. The resulting ELF
+        # must retain the default bit and every reviewed compatibility alias.
+        reference = read_json(maps / "x86_64.json")
+        for node, names in reference["defaults"].items():
+            for name in names:
+                if name in special or base_map.get(name) != ["GLIBC_2.2.5"]:
+                    raise ValueError(f"conflicting x86-64 assignment for {name}")
+                special[name] = [(node, True)]
+        for node, names in reference["same_address_functions"].items():
+            for name in names:
+                versions = special.setdefault(name, [(base_map[name][0], True)])
+                if any(ver == node for ver, _ in versions) or groups[name]["declaration_kinds"] != ["function"]:
+                    raise ValueError(f"invalid x86-64 function alias for {name}")
+                same_address[name, node] = next(v for v, default in versions if default)
+                versions.append((node, False))
     if arch == "x86_64" and not replacement:
         anchors = read(maps / "fromfp.map")
         for versions in special.values():
@@ -498,11 +517,14 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
         if not versions:
             versions = [(v, True) for v in base_map.get(name, [])] if replacement else []
         for version, default in versions or [("", False)]:
-            expected[Export(name, version, default, kind)] = {
+            entry = {
                 "module": row["module"], "status": row["status"],
                 "semantic_status": group["semantic_status"], "semantic_group": group["id"],
                 "libc_map": base_map.get(name, []),
             }
+            if (name, version) in same_address:
+                entry["alias_of"] = same_address[name, version]
+            expected[Export(name, version, default, kind)] = entry
     # The shared libc.map contains the x86-64 compiler-runtime assignments.
     # build.rs transforms these nodes for AArch64 at link time.
     assembly = {key.name: [key.version] for key in compiler_exports("x86_64")}
@@ -538,7 +560,7 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
     return expected, context
 
 
-def compare(actual: dict[Export, int], nodes: set[str], expected: dict[Export, dict]) -> list[str]:
+def compare(actual: dict[Export, int], nodes: set[str], expected: dict[Export, dict], *, addresses=None) -> list[str]:
     errors = [f"unexpected {key.label()}" for key in sorted(actual.keys() - expected.keys())]
     errors.extend(f"missing {key.label()}" for key in sorted(expected.keys() - actual.keys()))
     for node in sorted({key.version for key in actual if key.version} - nodes):
@@ -546,6 +568,12 @@ def compare(actual: dict[Export, int], nodes: set[str], expected: dict[Export, d
     for key in sorted(actual.keys() & expected.keys()):
         if expected[key].get("role") == "thread_db_placeholder" and actual[key] != 8:
             errors.append(f"wrong size for {key.name}: expected sizeof(size_t), got {actual[key]}")
+        if key.name == "__libc_single_threaded" and actual[key] != 1:
+            errors.append(f"wrong size for {key.name}: expected 1 byte, got {actual[key]}")
+        if default := expected[key].get("alias_of"):
+            target = key._replace(version=default, default=True)
+            if not addresses or key not in addresses or addresses[key] != addresses.get(target):
+                errors.append(f"wrong alias address for {key.label()}: expected {target.label()}")
     return errors
 
 
@@ -587,9 +615,10 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool) -> int:
     )
     if hashlib.sha256(library.read_bytes()).hexdigest() != digest:
         raise ValueError("library changed during inspection")
-    arch, actual, nodes = parse_elf(result.stdout)
+    addresses = {}
+    arch, actual, nodes = parse_elf(result.stdout, addresses=addresses)
     expected, context = expected_exports(arch, profile)
-    errors = context["inventory_errors"] + compare(actual, nodes, expected)
+    errors = context["inventory_errors"] + compare(actual, nodes, expected, addresses=addresses)
     drift = name_drift(set(actual), set(expected))
     local = non_exported_definitions(result.stdout, drift["missing"])
     owners = {key.name: data["module"] for key, data in expected.items()}

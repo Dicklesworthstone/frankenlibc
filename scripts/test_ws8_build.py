@@ -22,6 +22,7 @@ from ws8_build import (
     median_sample,
     valid_probe_elf,
     verify_pair,
+    wrong_libm_rejected,
 )
 
 
@@ -163,6 +164,29 @@ class StandalonePair(unittest.TestCase):
                     libc_line + f"libexample.so => {self.library}"):
             with self.subTest(listing=bad):
                 self.assertTrue(issues(bad))
+
+    def test_wrong_libm_requires_exact_providers_and_successful_recovery(self):
+        host = self.root / "host-libm"
+        host.write_bytes(b"host")
+        libc_line = f"libc.so.6 => {self.library}\n"
+        math_line = f"libm.so.6 => {host}\n"
+        listing = dict(exit_code=0, stdout=libc_line + math_line)
+        failure = dict(exit_code=127, stdout="", stderr="ld-frankenlibc: unresolved TLS symbol\n")
+        recovery = dict(exit_code=0, stdout="4.0\n")
+
+        def accepted(paths=listing, bad=failure, good=recovery):
+            return wrong_libm_rejected(paths, self.root, self.root, host, bad, good)
+
+        self.assertTrue(accepted())
+        self.assertTrue(accepted(bad=dict(failure, stderr="ld-frankenlibc: unresolved symbol: _rtld_global_ro\n")))
+        for paths in (math_line, libc_line, math_line * 2, libc_line + math_line * 2,
+                      libc_line + f"libm.so.6 => {self.loader}\n", f"libc.so.6 => {host}\n" + math_line):
+            self.assertFalse(accepted(paths=dict(listing, stdout=paths)))
+        self.assertFalse(accepted(paths=dict(listing, exit_code=1)))
+        self.assertFalse(accepted(bad=dict(failure, stderr="unrelated failure")))
+        self.assertFalse(accepted(bad=dict(failure, exit_code=0)))
+        self.assertFalse(accepted(good=dict(recovery, stdout="")))
+        self.assertFalse(accepted(good=dict(recovery, exit_code=127)))
 
     def test_corpus_summary_sorts_across_repetitions_and_hashes_newlines(self):
         chunk = "z MATCH_TARGET\nnoise\na MATCH_TARGET\n"

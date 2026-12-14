@@ -7,7 +7,7 @@
 # isolated prefix, and executes real standalone workloads directly from that
 # installed prefix in BOTH strict and hardened modes with ZERO host glibc,
 # libgcc_s.so.1, or ld-linux mappings in /proc/self/maps:
-#   1. fixture_malloc --ws8-case (5 cases: strict + hardened, zero host maps)
+#   1. fixture_malloc --ws8-case (4 cases in both modes, error handling in hardened)
 #   2. Real SQLite3 (libsqlite3.so.0 -nostdlib -pie + unmodified /usr/bin/sqlite3,
 #      byte-exact parity vs host /usr/bin/sqlite3)
 #   3. Real POSIX CLI pipeline (unmodified /usr/bin/grep + -nostdlib -pie sort/wc
@@ -15,7 +15,7 @@
 #   4. Real C++20/dlopen runtime stress (unmodified libstdc++.so.6 fixture_cxx_runtime
 #      + -nostdlib -pie DF_STATIC_TLS dlopen, dlmopen(LM_ID_NEWLM), AVX2 libmvec,
 #      yescrypt, rseq sched_getcpu, pthread_cancel, fork()/waitpid(), 10k RSS bound)
-#   5. Fail-closed negative controls (host LD_PRELOAD injection & stale source_commit)
+#   5. Negative controls for host injection, stale builds, wrong libm and executable identity
 #
 # Emits structured JSONL to target/conformance/ws8_real_workloads_e2e.log.jsonl
 # and summary JSON to target/conformance/ws8_real_workloads_e2e.report.json.
@@ -49,7 +49,7 @@ ROOT = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(ROOT / "scripts"))
 from ws8_build import (
     PACKAGED_SONAMES, corpus_summary, dependency_issues, evaluate_probe, installed_pair, mapping_issues, median_sample,
-    probe_command, runtime_mappings, source_identity, valid_probe_elf, validate_outputs, verify_pair,
+    probe_command, runtime_mappings, source_identity, valid_probe_elf, validate_outputs, verify_pair, wrong_libm_rejected,
 )
 REPLACE_SO = pathlib.Path(sys.argv[2]).resolve()
 LD_SO = pathlib.Path(sys.argv[3]).resolve()
@@ -458,7 +458,7 @@ int main(int argc, char **argv) {
             "-O2",
             "-nostdlib",
             "-pie",
-            "-Wl,-e,_start,-z,now,--no-as-needed,--allow-shlib-undefined,--disable-new-dtags",
+            "-Wl,-e,_start,-z,now,--no-as-needed,--no-allow-shlib-undefined,--disable-new-dtags",
             f"-Wl,--dynamic-linker={inst_ld}",
             f"-L{inst_dir}",
             f"-L{app_lib}",
@@ -469,6 +469,9 @@ int main(int argc, char **argv) {
             str(sqlite_bin),
         ]
     )
+    if cc_sql["exit_code"] != 0 or not valid_probe_elf(
+            sqlite_bin, "x86_64", inst_ld, dependencies=("libsqlite3.so.0", "libc.so.6")):
+        raise ValueError(f"failed to link or verify standalone SQLite PIE: {cc_sql['stderr']}")
     for fl_mode in ("strict", "hardened"):
         maps_file = run_dir / f"sqlite_{fl_mode}.maps"
         res = run_cmd(
@@ -798,11 +801,11 @@ int main(int argc, char **argv) {
         if glibc_cxx["exit_code"] != 0 or not valid:
             raise ValueError(f"{fixture} host reference failed: {output} {glibc_cxx['stderr']}")
         run_cxx(f"cxx20_libstdcxx_{check}", cxx_bin, [*loader_args, str(cxx_bin)], glibc_cxx)
-        # As in the SQLite lane, resolve the application DSO's imports at runtime.
-        # This exercises the installed loader. The separate ABI audit checks symbol versions.
+        # Require the installed providers to satisfy the DSO's versioned
+        # imports at link time as well as running the resulting executable.
         pie_build = run_cmd([
             *cxx, "-fPIE", str(crt_obj), source, "-nostdlib", "-pie",
-            "-Wl,-e,_start,-z,now,--no-as-needed,--allow-shlib-undefined,--disable-new-dtags",
+            "-Wl,-e,_start,-z,now,--no-as-needed,--no-allow-shlib-undefined,--disable-new-dtags",
             "-Xlinker", "--dynamic-linker", "-Xlinker", str(inst_ld),
             f"-L{inst_dir}", f"-L{app_lib}", "-Xlinker", "-rpath", "-Xlinker", iso_lib_path,
             "-l:libstdc++.so.6", "-l:libc.so.6", "-o", str(cxx_pie),
@@ -1096,19 +1099,22 @@ int main(int argc, char **argv) {
         detail={"stale_reason": stale_reason, "soak_freshness_rc": stale_fresh_res["exit_code"]},
     )
 
-    # Control C: Wrong-libm negative control (missing replacement libm falls back to host libm -> _rtld_global_ro exit 127)
+    # Control C: Verify the fallback and vary only the libm symlink between runs.
     wrong_libm_dir = run_dir / "wrong_libm_only_libc"
     wrong_libm_dir.mkdir(parents=True, exist_ok=True)
     os.symlink(inst_libc, wrong_libm_dir / "libc.so.6")
     for p in iso_lib.iterdir():
         if p.name not in ("libc.so.6", "libm.so.6") and not (wrong_libm_dir / p.name).exists():
             os.symlink(p.resolve(), wrong_libm_dir / p.name)
-    wrong_libm_res = run_cmd(
-        [str(inst_ld), "--library-path", str(wrong_libm_dir), "/usr/bin/sqlite3", ":memory:", "SELECT sqrt(16);"],
-        env=clean_env({"FRANKENLIBC_MODE": "strict", "LC_ALL": "C"}),
-    )
-    neg_c_ok = (wrong_libm_res["exit_code"] == 127
-                and "ld-frankenlibc: unresolved symbol: _rtld_global_ro" in wrong_libm_res["stderr"])
+    control_loader = [str(inst_ld), "--library-path", str(wrong_libm_dir)]
+    control_sql = [*control_loader, "/usr/bin/sqlite3", ":memory:", "SELECT sqrt(16);"]
+    control_env = clean_env({"FRANKENLIBC_MODE": "strict", "LC_ALL": "C"})
+    control_list = run_cmd([*control_loader, "--list", "/usr/bin/sqlite3"], env=control_env)
+    wrong_libm_res = run_cmd(control_sql, env=control_env)
+    (wrong_libm_dir / "libm.so.6").symlink_to(inst_libc)
+    restored = run_cmd(control_sql, env=control_env)
+    neg_c_ok = wrong_libm_rejected(control_list, inst_dir, app_lib, pathlib.Path("/lib/x86_64-linux-gnu/libm.so.6"),
+                                   wrong_libm_res, restored)
     record(
         "negative_control_wrong_libm_rejected",
         "negative_control",
@@ -1116,7 +1122,9 @@ int main(int argc, char **argv) {
         glibc_ms=None,
         standalone_ms=wrong_libm_res["elapsed_ms"],
         status="pass" if neg_c_ok else "fail",
-        detail={"exit_code": wrong_libm_res["exit_code"], "stderr": wrong_libm_res["stderr"][:300]},
+        detail={"exit_code": wrong_libm_res["exit_code"], "stderr": wrong_libm_res["stderr"][:300],
+                "dependencies": control_list["stdout"], "restored_exit_code": restored["exit_code"],
+                "restored_stdout": restored["stdout"][:100]},
     )
 
     # Control D: Executable identity negative control (system uutils multicall /usr/bin/echo under explicit loader)

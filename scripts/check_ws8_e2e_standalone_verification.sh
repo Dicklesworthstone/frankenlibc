@@ -326,12 +326,17 @@ def build_native() -> dict[str, Any]:
     loader = release / "ld-frankenlibc.so"
     shutil.copy2(target / "release/libfrankenlibc_abi.so", artifact)
     shutil.copy2(target / "release/libld_frankenlibc.so", loader)
-    receipt = dict(identity, artifact_sha256=digest(artifact), architecture=arch, features=FEATURES,
+    library_sha = digest(artifact)
+    if arch == "x86_64":
+        audit = ws8_build.audit_staged_library(artifact, library_sha, arch, OUT_DIR, run_cmd)
+        if audit["status"] != "pass":
+            return audit
+    receipt = dict(identity, artifact_sha256=library_sha, architecture=arch, features=FEATURES,
                    profile="release", command=build["command"], exit_code=build["exit_code"],
                    ld_so_sha256=digest(loader), loader_command=loader_build["command"],
                    loader_exit_code=loader_build["exit_code"],
                    timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                   artifact_state={"path": os.path.relpath(artifact, ROOT), "sha256": digest(artifact),
+                   artifact_state={"path": os.path.relpath(artifact, ROOT), "sha256": library_sha,
                                    "status": "current"},
                    build_provenance={"cargo_profile": "release", "build_command": build["command"],
                                      "panic_strategy": "immediate-abort"})
@@ -361,11 +366,13 @@ for prefix in ("WS8_E2E_X86", "WS8_E2E_AARCH64"):
             inputs.append(pathlib.Path(value).resolve())
             if suffix == "_ARTIFACT":
                 inputs.append(selected_loader(prefix, inputs[-1]))
+outputs = [REPORT_PATH, LOG_PATH]
 if MODE == "--worker":
+    outputs.append(OUT_DIR / "abi_audit.json")
     inputs.extend([OUT_DIR / "release/libfrankenlibc_replace.so", OUT_DIR / "release/ld-frankenlibc.so",
                    OUT_DIR / "ws8_provider_probe"])
 try:
-    ws8_build.validate_outputs((REPORT_PATH, LOG_PATH), inputs + [pathlib.Path(str(p) + ".ws8-build.json") for p in inputs])
+    ws8_build.validate_outputs(outputs, inputs + [pathlib.Path(str(p) + ".ws8-build.json") for p in inputs])
 except (OSError, ValueError) as exc:
     sys.exit(f"FAIL: {exc}")
 

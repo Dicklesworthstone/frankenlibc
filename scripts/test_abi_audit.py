@@ -2,6 +2,9 @@
 
 import hashlib
 import json
+import os
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -10,6 +13,7 @@ from audit_abi_exports import (
     non_exported_definitions, parse_elf,
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
+from link_replacement import MAP, partition, read_reference
 
 
 HEADER = """ELF Header:
@@ -34,6 +38,65 @@ Version needs section '.gnu.version_r' contains 1 entry:
 
 
 class AbiAudit(unittest.TestCase):
+    @unittest.skipUnless(os.uname().machine == "x86_64", "x86-64 replacement linker")
+    def test_real_link_keeps_unmapped_exports_and_assigns_versions_once(self):
+        work = Path(tempfile.mkdtemp(prefix="abi-versions-"))
+        visibility = work / "list"
+        visibility.write_text("""{
+          global:
+            malloc; free; printf; pthread_join; memcpy; __libc_single_threaded; extra;
+          local: *;
+        };
+        """)
+        # Minimal ELF input to the real linker, including one hidden symbol.
+        source = """
+        unsigned char __libc_single_threaded = 1;
+        int extra, internal;
+        __asm__(".globl malloc, free, printf, pthread_join, memcpy\\n"
+                ".type malloc,@function\\n malloc: ret\\n"
+                ".type free,@function\\n free: ret\\n"
+                ".type printf,@function\\n printf: ret\\n"
+                ".type pthread_join,@function\\n pthread_join: ret\\n"
+                ".type memcpy,@function\\n memcpy: ret\\n");
+        """
+        binary = work / "probe.so"
+        subprocess.run(
+            [str(Path(__file__).with_name("link_replacement.py").resolve()), "-shared", "-nostdlib", "-fPIC",
+             f"-Wl,--version-script={visibility}", "-Wl,--no-undefined-version",
+             f"-Wl,--version-script={MAP}", "-Wl,--undefined-version", "-x", "c", "-", "-o", str(binary)],
+            text=True, input=source, check=True, timeout=30,
+        )
+        table = subprocess.check_output(["readelf", "-Wh", "--dyn-syms", "--version-info", str(binary)],
+                                        text=True, env={**os.environ, "LC_ALL": "C"}, timeout=30)
+        addresses = {}
+        _, actual, nodes = parse_elf(table, addresses=addresses)
+        current = Export("pthread_join", "GLIBC_2.34", True)
+        compat = Export("pthread_join", "GLIBC_2.2.5")
+        single = Export("__libc_single_threaded", "GLIBC_2.32", True, "OBJECT")
+        expected = {key: {} for key in (current, single, Export("memcpy", "GLIBC_2.14", True),
+                                         Export("extra", kind="OBJECT"))}
+        expected.update({Export(name, "GLIBC_2.2.5", True): {} for name in ("printf", "malloc", "free")})
+        expected[compat] = {"alias_of": current.version}
+        self.assertEqual(compare(actual, nodes, expected, addresses=addresses), [])
+        self.assertEqual(addresses[current], addresses[compat])
+        self.assertEqual(actual[single], 1)
+        addresses[compat] += 1
+        self.assertIn("wrong alias address", compare(actual, nodes, expected, addresses=addresses)[0])
+        actual[single] = 0
+        self.assertEqual(len(compare(actual, nodes, expected, addresses=addresses)), 2)
+
+    def test_version_partition_rejects_bad_rustc_list_and_unknown_node(self):
+        reference = read_reference()
+        text = MAP.read_text()
+        script = "{ global: malloc; free; printf; local: *; }"
+        self.assertEqual(partition(script, text, reference), partition(script + ";", text, reference))
+        for invalid in ("", "{ global: malloc; local: *; };", "{ global: free; malloc; printf; *; local: *; };"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                partition(invalid, text, reference)
+        reference["defaults"]["GLIBC_9.9"] = ["printf"]
+        with self.assertRaisesRegex(ValueError, "unrecognized version nodes"):
+            partition("{ global: malloc; free; printf; local: *; };", text, reference)
+
     def test_dynamic_definitions_and_aliases(self):
         arch, actual, nodes = parse_elf(HEADER)
         self.assertEqual(arch, "x86_64")
@@ -154,6 +217,13 @@ Symbol table '.symtab' contains 3 entries:
             self.assertTrue(compare({key: 4}, set(), {key: interpose[key]}))
             self.assertEqual(compare({key: 8}, set(), {key: interpose[key]}), [])
             if arch == "x86_64":
+                self.assertIn(Export("memcpy", "GLIBC_2.14", True), replace)
+                self.assertIn(Export("pthread_join", "GLIBC_2.34", True), replace)
+                self.assertEqual(replace[Export("pthread_join", "GLIBC_2.2.5")]["alias_of"], "GLIBC_2.34")
+                self.assertIn(Export("__libc_single_threaded", "GLIBC_2.32", True, "OBJECT"), replace)
+                self.assertNotIn(Export("pthread_cond_init", "GLIBC_2.2.5"), replace)
+                self.assertIn(Export("pthread_cond_init", "GLIBC_2.3.2", True), replace)
+                self.assertIn(Export("memcpy"), interpose)
                 self.assertIn(Export("fromfpf128", "GLIBC_2.26"), interpose)
                 self.assertIn(Export("fromfpf128", "GLIBC_2.43", True), interpose)
                 self.assertIn(Export("__eqtf2", "GCC_4.3.0", True), replace)

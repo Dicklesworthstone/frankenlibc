@@ -285,21 +285,21 @@ In the resulting `abi_compat_report.json`, count `perf_required` and `perf_pass`
                                             ▼
               ┌────────────────────────────────────────────────────────┐
               │ glibc-shaped extern "C" ABI                            │
-              │ crates/frankenlibc-abi  (142 Rust files, ~303 kLOC)    │
+              │ crates/frankenlibc-abi  (142 Rust files, ~306 kLOC)    │
               │ libc.map version script  (4,968 lines, GLIBC_2.2.5)    │
               └────────────────────────────────────────────────────────┘
                                             │
                                             ▼
               ┌────────────────────────────────────────────────────────┐
-              │ runtime_policy::decide()  (~91 kLOC, single chokepoint) │
-              │  family, ptr, size, is_startup, is_null_likely, flags  │
-              │   → (RuntimeKernelSnapshot, RuntimeDecision)           │
+              │ runtime_policy::decide() on participating paths        │
+              │  family, address, size, write, Bloom, contention       │
+              │   → (SafetyLevel, RuntimeDecision)                     │
               └────────────────────────────────────────────────────────┘
                                             │
                                             ▼
               ┌────────────────────────────────────────────────────────┐
               │ Transparent Safety Membrane                            │
-              │ crates/frankenlibc-membrane  (114 Rust files, ~91 kLOC)│
+              │ crates/frankenlibc-membrane  (114 Rust files, ~96 kLOC)│
               │                                                        │
               │ null → tls_cache → bloom → arena → fingerprint         │
               │      → canary → bounds → policy → decision             │
@@ -339,8 +339,8 @@ In the resulting `abi_compat_report.json`, count `perf_required` and `perf_pass`
 
 | Crate | Purpose | Approx size |
 |---|---|---:|
-| `frankenlibc-abi` | `extern "C"` boundary, interpose `cdylib`, version script | 142 Rust source files, ~303 kLOC |
-| `frankenlibc-membrane` | TSM pipeline, healing, runtime math, concurrency primitives, evidence ledger | 114 Rust source files, ~91 kLOC |
+| `frankenlibc-abi` | `extern "C"` boundary, interpose `cdylib`, version script | 142 Rust source files, ~306 kLOC |
+| `frankenlibc-membrane` | TSM pipeline, healing, runtime math, concurrency primitives, evidence ledger | 114 Rust source files, ~96 kLOC |
 | `frankenlibc-core` | Safe-Rust semantic kernels (`#![deny(unsafe_code)]` except for explicitly-marked SIMD/arena modules) | 209 Rust source files, ~1.19 MLOC including generated codec tables |
 | `frankenlibc-harness` | Conformance CLI, fixture capture/verify, reports, evidence tooling | 44 files, ~34 kLOC |
 | `frankenlibc-bench` | Criterion benches | 1 module, ~25 kLOC |
@@ -1417,7 +1417,7 @@ The `conformance_diff_swscanf` wide-I/O tests require GNU `C.UTF-8` and ISO-8859
 
 ### C Integration Fixtures
 
-`tests/integration/` contains 156 C source fixtures at this snapshot. The following older core set is representative, not exhaustive:
+`tests/integration/` contains 165 C source fixtures at this snapshot. The table shows a selection of the original fixtures.
 
 | Fixture | What it exercises |
 |---|---|
@@ -1492,7 +1492,7 @@ These catch failures that escape direct fixture comparison because the metamorph
 
 ### Build-Time SOS-Task Consistency Checks
 
-`crates/frankenlibc-membrane/build.rs` (1,723 lines at this snapshot) parses three pre-supplied task files and checks their exact algebraic consistency:
+`crates/frankenlibc-membrane/build.rs` (1,726 lines at this snapshot) parses three supplied task files and checks their exact algebraic consistency.
 
 | Task label | What the build actually checks |
 |---|---|
@@ -1987,11 +1987,11 @@ When an entrypoint invokes full pointer validation, each membrane stage has a sp
 
 ### Stage 0 — Runtime Policy Decision
 
-`runtime_policy::decide()` is the single funnel. It returns `(RuntimeKernelSnapshot, RuntimeDecision)`. The snapshot freezes a coherent view of every relevant runtime-math controller (risk, bandit, control, barrier, pareto, design, …) at the moment of the call. The decision contains:
+`runtime_policy::decide()` returns `(SafetyLevel, RuntimeDecision)` on ABI paths that consult it. Startup, strict mode and selected families can take a passthrough path. The caller uses the following fields to decide what to validate and what evidence to record.
 
-- `MembraneAction` ∈ `{ Allow, Check, Deny, Heal(action) }`
+- `MembraneAction` ∈ `{ Allow, FullValidate, Deny, Repair(action) }`
 - `ValidationProfile` ∈ `{ Fast, Full }`
-- Optional family-specific hints
+- Policy ID, risk upper bound in parts per million and evidence sequence number (zero for unsampled decisions)
 
 `ApiFamily` enumerates 20 call-site contexts as declared in `crates/frankenlibc-membrane/src/runtime_math/mod.rs`: `PointerValidation`, `Allocator`, `StringMemory`, `Stdio`, `Threading`, `Resolver`, `MathFenv`, `Loader`, `Stdlib`, `Ctype`, `Time`, `Signal`, `IoFd`, `Socket`, `Locale`, `Termios`, `Inet`, `Process`, `VirtualMemory`, `Poll`. The policy may choose different validation depths per family, since the cost-of-error and cost-of-overhead trade off differently for, say, `Allocator` vs `Time`.
 
@@ -2361,7 +2361,7 @@ Tests in this repo come in four distinct *kinds*. They are not interchangeable.
 | **Metamorphic** | An algebraic relation holds between two related calls (round-trip, monotonicity, commutativity) even when the absolute output is hard to enumerate | `tests/conformance/*_metamorphic_*.v1.json` |
 | **Property-based** | A randomized invariant holds across thousands of generated inputs | `proptest` harnesses under each crate's tests |
 | **Fuzz (coverage-guided)** | The implementation does not crash, hang, or violate memory safety on adversarial input | `crates/frankenlibc-fuzz/fuzz_targets/` (66 targets) |
-| **Integration (C)** | A real C program linked against the produced `.so` works correctly | `tests/integration/**/*.c` (156 source fixtures at this snapshot) |
+| **Integration (C)** | A real C program linked against the produced `.so` works correctly | `tests/integration/**/*.c` (165 source fixtures at this snapshot) |
 | **Smoke (`LD_PRELOAD`)** | A real binary runs under interposition with output and latency parity | `scripts/ld_preload_smoke.sh` |
 | **Healing-oracle** | Hardened mode applies the prescribed healing action for each unsafe condition | `verify-membrane` harness CLI |
 | **Snapshot / golden** | A generated artifact (runtime-math kernel output, fixture pack, evidence ledger) hasn't drifted | `tests/runtime_math/golden/` + `scripts/snapshot_gate.sh` |
@@ -2475,7 +2475,7 @@ Additional gates routinely run:
 | Gate | What it checks |
 |---|---|
 | `check_support_matrix_maintenance.sh` | Symbol classification drift between source and the maintenance report |
-| `check_c_fixture_suite.sh` | C integration-fixture compilation/execution gate (156 `.c` files exist at this snapshot) |
+| `check_c_fixture_suite.sh` | C integration-fixture compilation/execution gate (165 `.c` files exist at this snapshot) |
 | `check_conformance_fixture_pipeline.sh` | Fixture capture, replay, and verification round-trip |
 | `ld_preload_smoke.sh` | Real-program interposition in both modes |
 | `check_allocator_e2e.sh` | Concurrent alloc/free with glibc parity diff |
@@ -3087,7 +3087,7 @@ Each runtime decision can emit a structured evidence record. The on-disk format 
 
 ## The Membrane Build Script: A Closer Look
 
-`crates/frankenlibc-membrane/build.rs` is 1,723 lines at this snapshot. It performs three jobs at compile time:
+`crates/frankenlibc-membrane/build.rs` is 1,726 lines at this snapshot. It performs three jobs at compile time.
 
 ### Job 1: Supplied SOS-Task Consistency
 
@@ -3252,47 +3252,47 @@ A few design choices in this trace are worth pointing out:
 
 ## Inside `runtime_policy::decide()`
 
-The single chokepoint is ~87 KB of code that integrates all the runtime-math controllers into one decision. Conceptually:
+The ABI passes six arguments to [the policy entry point](crates/frankenlibc-abi/src/runtime_policy.rs). The following sketch shows how it chooses a route. An ABI function can also bypass this entry point.
 
 ```
 inputs:
   family            ∈ ApiFamily  (Allocator, Stdio, Threading, …)
-  ptr               *const c_void
-  size              usize
-  is_startup        bool
-  is_null_likely    bool
-  context_flags     u32
+  addr_hint         usize
+  requested_bytes   usize
+  is_write          bool
+  bloom_negative    bool
+  contention_hint   u16
 
-step 1: resolve mode (cached after first call)
-  mode ← STRICT | HARDENED | OFF
+Startup
+  Before runtime initialization, return the current mode and passthrough.
 
-step 2: snapshot all runtime-math controllers atomically
-  snapshot ← (risk_score(family), bandit_choice(family),
-              control_threshold, barrier_admissibility(family),
-              pareto_frontier_point, design_probe_state,
-              consistency_overlap, eprocess_alarm,
-              cvar_tail_state, hji_safety, mean_field_pressure)
+Strict mode
+  Skip kernel startup for ordinary strict calls.
+  Selected families can report observations to an initialized kernel.
+  The caller still receives a passthrough decision.
 
-step 3: combine into a decision
-  if !barrier_admissibility(family):
-    return Deny  ← runtime guard says this family is currently inadmissible
-  if eprocess_alarm:
-    return Check{profile: Full}  ← forced full validation under alarm
-  if risk_score > threshold:
-    return Check{profile: Full}
-  if bandit_choice == Fast:
-    return Allow{profile: Fast}
-  return Allow{profile: Full}
+Hardened mode
+  A passthrough family can return early.
+  With runtime math disabled, return Allow with the Full profile.
+  An applicable FFI-PCC certificate can supply a decision.
+  A policy override or family escalation can prevent that shortcut.
 
-step 4: in hardened mode, classify suspicious patterns
-  if hardened && pattern_matches_unsafe(family, ptr, size, ...):
-    healing ← lookup_healing(family, pattern)
-    return Heal{action: healing}
+Cached decisions
+  Eligible high-frequency families can reuse a cached decision.
+  A policy override bypasses this cache.
+  A cached Deny requires a fresh decision for the actual request.
 
-step 5: return RuntimeDecision
+Kernel path
+  Guard against reentry and preserve errno.
+  On reentry or an unavailable kernel, return passthrough.
+  Otherwise consult the kernel using the mode and request context.
+  Refresh the family cache or escalation state in hardened mode.
+  Record the decision for diagnostics.
+
+Return (SafetyLevel, RuntimeDecision)
 ```
 
-The reason to layer this much machinery isn't theoretical elegance; it's *adaptivity*. The bandit learns the routing for *this* workload; the e-process raises an alarm when *this* workload starts producing anomalies; the CVaR controller protects against tail latency that hand-picked thresholds would miss; the HJI safety controller refuses decisions that could land in the unsafe set under the worst attacker model.
+The action and validation profile have distinct roles. For example, disabling runtime math in hardened mode skips the adaptive decision while retaining the full validation profile. Independent bounds, canary and quarantine checks still depend on the calling path.
 
 `observe()` runs after a routed call completes, feeding `(family, profile, latency_ns, denied)` back into the controller state. The e-process component uses likelihood-ratio-style updates, but its production log value is clamped to `[-20, 50]`; neither that bounded process nor the controller combination is claimed here to retain a formal anytime-valid guarantee (`runtime_math/eprocess.rs`).
 
@@ -3342,15 +3342,15 @@ readelf --version-info --wide "$so"
 scripts/abi_audit.sh --library "$so"
 ```
 
-For a replacement built with `standalone,owned-tls-cache,owned-unwind-stub`, set `replacement_so` to the artifact path and select the corresponding profile.
+On x86-64 Linux, `scripts/check_ws8_e2e_standalone_verification.sh --build` selects `scripts/link_replacement.py` for the standalone library and checks the ELF before issuing the build receipt. For a manual build with `standalone,owned-tls-cache,owned-unwind-stub`, use a fresh target directory and add `--config 'target.x86_64-unknown-linux-gnu.linker="scripts/link_replacement.py"'` to the Cargo build from the repository root. Set `replacement_so` to the resulting library path.
+
+The driver uses `cc` and LLD. It separates rustc's unversioned exports from the names assigned by `libc.map`. The x86-64 overrides in `crates/frankenlibc-abi/version_scripts/x86_64.json` come from the public dynamic symbol tables of glibc 2.43's `libc.so.6` and `libm.so.6`. Linking uses the checked-in data. To compare it with another reference, run `scripts/link_replacement.py --capture DIR NEW_FILE` with both libraries in `DIR`. Only functions sharing an address with their default definition in the reference qualify for automatic compatibility aliases. Older versions with distinct entry points still need individual implementations and tests.
 
 ```sh
 scripts/abi_audit.sh --profile standalone-replace --library "$replacement_so"
 ```
 
-The audit writes a separate JSON report under `target/abi-audit-*/` and exits with status 3 on drift. It distinguishes missing names from changes to versions, default flags, symbol types, bindings and visibility. A parent relationship between version nodes does not create additional symbol aliases.
-
-Set `report` to the printed JSON path to see the differences by name and any hidden definitions in the regular symbol table.
+The audit writes a JSON report under `target/abi-audit-*/` and exits with status 3 on drift. It checks names, versions, default flags, types, bindings, visibility and the addresses of compatibility aliases. A parent relationship between version nodes does not create symbol aliases. Set `report` to the printed path to see differences by name and hidden definitions in the regular symbol table.
 
 ```sh
 jq '{name_drift, non_exported_definitions}' "$report"
@@ -4088,21 +4088,21 @@ Selected project health snapshot:
 | Snapshot basis | Counts below are derived from the current working tree; historical smoke/perf rows retain their artifact dates |
 | Classified ABI surface | 4,744 symbols including 4,482 native/direct-syscall rows (94.5%), 262 host-backed wrapper rows (5.5%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
-| Tracked Rust files in `crates/` | 2,954 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 302,737 lines |
-| `crates/frankenlibc-membrane/src/` | 114 Rust files, 94,499 lines |
-| `crates/frankenlibc-core/src/` | 209 Rust files, 1,193,871 lines including generated codec tables |
+| Tracked Rust files in `crates/` | 2,955 |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 305,546 lines |
+| `crates/frankenlibc-membrane/src/` | 114 Rust files, 96,207 lines |
+| `crates/frankenlibc-core/src/` | 209 Rust files, 1,193,961 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
 | `cargo-fuzz` targets | 66 |
 | Conformance fixtures | 132 JSON files; 94 distinct non-empty `family` values |
-| C integration fixtures | 156 |
+| C integration fixtures | 165 |
 | Completion contracts | 282 (267 checker scripts: 147 `executes`, 120 `receipt`) |
 | CLI contracts | 69 |
 | CLI meta-gates per contract | ~50 |
 | Proof notes / obligations | 9 (not yet machine-checked) |
-| Top-level shell/scripts files | 744 files under `scripts/` |
+| Top-level shell/scripts files | 755 files under `scripts/` |
 | GNU ld version script | 4,968 lines, `GLIBC_2.2.5` |
-| Membrane `build.rs` | 1,723 lines (exact rational SOS polynomial verification + atomic-site inventory) |
+| Membrane `build.rs` | 1,726 lines (exact rational SOS polynomial verification + atomic-site inventory) |
 | Historical `LD_PRELOAD` snapshot | 362 pass / 0 fail / 4 optional skips across strict and hardened modes, plus 0 xfail (`run 20261211T232700Z-rc34`, source `4dc2b366…`). The historical timing check covered strict mode only. |
 | December 12 retest with timing required in both modes | 350 passed, 12 hardened timing failures and 4 optional skips. All 352 required output comparisons matched. Release library SHA-256 prefix `36e409b7276c0c07`. |
 

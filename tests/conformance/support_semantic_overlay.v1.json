@@ -6,9 +6,9 @@
     "artifact": "support_matrix.json",
     "total_exported": 4744,
     "status_counts": {
-      "Implemented": 4071,
+      "Implemented": 4073,
       "RawSyscall": 409,
-      "WrapsHostLibc": 264,
+      "WrapsHostLibc": 262,
       "GlibcCallThrough": 0,
       "Stub": 0
     }

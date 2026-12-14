@@ -1,12 +1,12 @@
 # FrankenLibC Parity Coverage Report
 
-**Reconciled:** 2026-11-21. The symbol-presence comparison and session history below originate from 2026-05-25; they are not a fresh workload or parity run.
+The classification counts reflect the 2026-12-14 support matrix. The symbol-presence comparison and session history below date to 2026-05-25.
 
 ## Current Scope
 
-The declared replacement level is **L1 hardened interposition over host glibc**. The committed `support_matrix.json` classifies 4,744 exports as 4,071 `Implemented`, 409 `RawSyscall`, 264 `WrapsHostLibc`, zero `GlibcCallThrough`, and zero `Stub`. The 4,480 native/direct-syscall classifications (94.4%) measure ownership, not complete semantics or a standalone process.
+The declared replacement level is **L1 hardened interposition over host glibc**. The committed `support_matrix.json` classifies 4,744 exports as 4,073 `Implemented`, 409 `RawSyscall`, 262 `WrapsHostLibc`, zero `GlibcCallThrough`, and zero `Stub`. The 4,482 native and direct-syscall classifications (94.5%) measure implementation ownership.
 
-The committed support-maintenance report validates 4,744/4,744 classifications (0 status-invalid rows) while conservatively retaining unproven native wrapper rows under `WrapsHostLibc` until fixture/promotion-proof evidence is attached. Fixture linkage covers 1,205/4,744 rows (25.4%); linkage is not an executed pass rate. The 36-entry semantic overlay (`tests/conformance/support_semantic_overlay.v1.json`) is representative, not exhaustive.
+The support-maintenance report validates 4,744/4,744 classifications (0 status-invalid rows). Wrappers without sufficient evidence remain under `WrapsHostLibc`. Fixture linkage covers 1,205/4,744 rows (25.4%). Linkage alone does not establish that the fixtures passed. The semantic overlay (`tests/conformance/support_semantic_overlay.v1.json`) reviews 10 representative entries.
 
 The December 11 committed preload summary (`tests/conformance/ld_preload_smoke_summary.v1.json`, run `20261211T232700Z-rc34` at source commit `4dc2b366…`) records 362 passes, zero failures, four optional skips and zero xfails (`179` strict passes and `183` hardened passes) for its identified artifact, backing integrated L1 graduation (`bd-rc0923-epic-eeuy4f.47`, resolved). See [the bridge plan](REALITY_CHECK_BRIDGE_PLAN.md) and [compatibility guide](COMPATIBILITY.md) for evidence boundaries and active tasks.
 
@@ -46,15 +46,15 @@ The full POSIX/GNU objective remains. Historical exclusions must not silently re
 
 | Status | Count | Description |
 |--------|-------|-------------|
-| Implemented | 4071 | Classified native Rust behavior |
+| Implemented | 4073 | Classified native Rust behavior |
 | RawSyscall | 409 | Classified direct syscall path |
-| WrapsHostLibc | 264 | Explicit host-backed subset |
+| WrapsHostLibc | 262 | Explicit host-backed subset |
 | GlibcCallThrough | 0 | Opaque call-through subset |
 | Stub | 0 | Explicit unsupported contracts |
 
-**Native-classified:** 4,480 symbols (`Implemented + RawSyscall`). This is not a standalone-capable process claim.
+**Native-classified:** 4,482 symbols (`Implemented + RawSyscall`). Standalone execution requires separate evidence.
 
-**Host-backed:** 264 symbols (`WrapsHostLibc`). Conservative promotion-evidence boundaries are described above.
+**Host-backed:** 262 symbols (`WrapsHostLibc`). The criteria for reclassification appear above.
 
 ## Behavioral Parity Verification
 

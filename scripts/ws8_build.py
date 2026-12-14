@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 from typing import Any
 
@@ -25,6 +26,7 @@ REQUIRED_CHECKS = {
 FEATURES = ["owned-tls-cache", "owned-unwind-stub", "standalone"]
 LIBRARY_COMMAND = [
     "cargo", "build", "-Z", "checksum-freshness", "-Z", "build-std=std,panic_abort",
+    "--config", 'target.x86_64-unknown-linux-gnu.linker="scripts/link_replacement.py"',
     "-p", "frankenlibc-abi", "--lib", "--release", "--features", ",".join(FEATURES),
 ]
 LOADER_COMMAND = [
@@ -39,6 +41,8 @@ INPUTS = [
     "scripts/generate_host_delegation_census.py", "scripts/check_distribution_packaging_contract.sh",
     "scripts/check_soak_artifact_freshness.sh", "scripts/check_ws8_e2e_standalone_verification.sh",
     "scripts/check_ws8_real_workloads_e2e.sh", "scripts/ws8_build.py", "scripts/link_standalone.py",
+    "scripts/link_replacement.py", "scripts/audit_abi_exports.py",
+    "scripts/generate_runtime_env_inventory.py", "scripts/generate_support_matrix_maintenance.py",
 ]
 
 
@@ -83,6 +87,32 @@ def unique_fields(pairs):
     if len(fields) != len(pairs):
         raise ValueError("duplicate JSON field")
     return fields
+
+
+def audit_staged_library(artifact, library_sha, arch, directory, run_cmd):
+    """Audit the staged bytes and return the full inventory to the caller even on drift."""
+    audit = run_cmd(["python3", "-B", "scripts/audit_abi_exports.py", "--profile", "standalone-replace",
+                     "--library", str(artifact), "--json-only"], timeout=120)
+    if audit["exit_code"] not in (0, 3) or audit.get("timed_out"):
+        return {"status": "fail", "reason": "standalone_version_audit_failed", "execution": audit}
+    inventory = directory / "abi_audit.json"
+    try:
+        shutil.copy2(audit["stdout"].strip(), inventory)
+        with inventory.open() as handle:
+            report = json.load(handle, object_pairs_hook=unique_fields)
+        if (report["schema_version"] != "abi_audit.v1"
+                or report["profile"] != f"standalone-replace-release-linux-{arch}"
+                or not matches_digest(report["library_sha256"], library_sha)
+                or report["arch"] != arch or not matches_digest(digest(artifact), library_sha)):
+            return {"status": "fail", "reason": "standalone_audit_identity_mismatch"}
+        errors = report["summary"]["errors"]
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return {"status": "fail", "reason": "invalid_standalone_audit", "detail": str(exc)}
+    if type(errors) is not int:
+        return {"status": "fail", "reason": "invalid_standalone_audit"}
+    if audit["exit_code"] or errors:
+        return {"status": "fail", "reason": "standalone_version_audit_failed", "summary": report["summary"]}
+    return {"status": "pass", "summary": report["summary"]}
 
 
 def verify_pair(library, loader, receipt_path, identity, architecture="x86_64"):
@@ -210,6 +240,25 @@ def dependency_issues(result, directory, app_lib):
     if not seen.intersection(PACKAGED_SONAMES):
         issues.append("no_runtime_dependency_resolved")
     return issues
+
+
+def wrong_libm_rejected(listing, directory, app_lib, host_libm, rejected, restored):
+    """Only libm may come from the host. Require a working paired control."""
+    issues = dependency_issues(listing, directory, app_lib)
+    if len(issues) != 1 or not host_libm.is_file():
+        return False
+    name, _, resolved = issues[0].strip().partition(" => ")
+    if (name != "libm.so.6" or not pathlib.Path(resolved).is_absolute()
+            or pathlib.Path(resolved).resolve() != host_libm.resolve()
+            or host_libm.resolve() == (directory / "libfrankenlibc_replace.so").resolve()
+            or not any(line.strip().startswith("libc.so.6 => ") for line in listing["stdout"].splitlines())):
+        return False
+    # Host libm references both errno@GLIBC_PRIVATE and _rtld_global_ro.
+    # A versioned public errno can reject the TLS relocation first.
+    return (rejected["exit_code"] == 127 and not rejected["stdout"] and rejected["stderr"].strip() in {
+        "ld-frankenlibc: unresolved symbol: _rtld_global_ro",
+        "ld-frankenlibc: unresolved TLS symbol",
+    } and restored["exit_code"] == 0 and restored["stdout"] == "4.0\n")
 
 
 def runtime_mappings(maps, artifact, loader):
