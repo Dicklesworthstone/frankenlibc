@@ -31,7 +31,7 @@ done
 
 mkdir -p "$(dirname "$REPORT")" "$(dirname "$LOG")"
 
-python3 - "$REPO_ROOT" "$INTERP" "$LIBC" "$REPORT" "$LOG" "$FEATURES" <<'PY'
+python3 - "$REPO_ROOT" "$INTERP" "$LIBC" "$REPORT" "$LOG" "$FEATURES" "$0" <<'PY'
 from __future__ import annotations
 
 import hashlib
@@ -53,6 +53,7 @@ libc_path = pathlib.Path(sys.argv[3]).resolve()
 report_path = pathlib.Path(sys.argv[4]).resolve()
 log_path = pathlib.Path(sys.argv[5]).resolve()
 features = sys.argv[6]
+script_path = pathlib.Path(sys.argv[7]).resolve()
 
 include_dir = repo_root / "include"
 link_driver = repo_root / "scripts" / "link_standalone.py"
@@ -167,7 +168,7 @@ static void touch_sentinel(void) {{
 
 interp_sha = sha256_file(interp_path)
 libc_sha = sha256_file(libc_path)
-script_sha = sha256_file(pathlib.Path(__file__).resolve())
+script_sha = sha256_file(script_path)
 
 work = pathlib.Path(tempfile.mkdtemp(prefix="frankenlibc-ucr33-"))
 try:
@@ -523,7 +524,7 @@ int main(int argc, char **argv) {
         """
 #include <frankenlibc/standalone.h>
 int main(void) {
-    char *p = (char *)malloc(64);
+    char *volatile p = (char *)malloc(64);
     if (!p) return 2;
     p[0] = 'x';
     free(p);
@@ -535,7 +536,7 @@ int main(void) {
 """,
         encoding="utf-8",
     )
-    must_build([cc, "-std=gnu11", "-O2", "-fPIE", "-nostdinc", "-I", str(include_dir), "-isystem", gcc_inc, "-c", str(heal_c), "-o", str(heal_o)], "heal_o")
+    must_build([cc, "-std=gnu11", "-O0", "-fno-builtin", "-fPIE", "-nostdinc", "-I", str(include_dir), "-isystem", gcc_inc, "-c", str(heal_c), "-o", str(heal_o)], "heal_o")
     must_build(["python3", str(link_driver), "--interpreter", str(interp_path), "--libc", str(libc_path), "-o", str(heal_bin), "--", str(heal_o)], "heal_bin")
 
     heal_log_heal = work / "heal_default.jsonl"
