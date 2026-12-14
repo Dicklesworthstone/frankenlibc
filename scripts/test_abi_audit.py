@@ -404,14 +404,14 @@ Symbol table '.symtab' contains 3 entries:
             baseline = "GLIBC_2.2.5" if arch == "x86_64" else "GLIBC_2.17"
             for name in ("cfgetispeed", "cfgetospeed", "cfsetispeed", "cfsetospeed", "cfsetspeed"):
                 old, new = Export(name, baseline), Export(name, "GLIBC_2.42", True)
-                self.assertEqual({k for k in replace if k.name == name}, {old, new})
-                self.assertEqual({k for k in interpose if k.name == name}, {Export(name)})
-                pair = {old: replace[old], new: replace[new]}
-                actual = {old: 16, new: 16}
-                nodes = {baseline, "GLIBC_2.42"}
-                self.assertEqual(compare(actual, nodes, pair, addresses={old: 1, new: 2}), [])
-                for bad in (None, {new: 1}, {old: 1, new: 1}):
-                    self.assertIn("missing distinct implementation", compare(actual, nodes, pair, addresses=bad)[0])
+                for profile in (replace, interpose):
+                    self.assertEqual({k for k in profile if k.name == name}, {old, new})
+                    pair = {old: profile[old], new: profile[new]}
+                    actual = {old: 16, new: 16}
+                    nodes = {baseline, "GLIBC_2.42"}
+                    self.assertEqual(compare(actual, nodes, pair, addresses={old: 1, new: 2}), [])
+                    for bad in (None, {new: 1}, {old: 1, new: 1}):
+                        self.assertIn("missing distinct implementation", compare(actual, nodes, pair, addresses=bad)[0])
             errno_node = "GLIBC_2.2.5" if arch == "x86_64" else "GLIBC_PRIVATE"
             self.assertIn(Export("errno", errno_node, True, "TLS"), replace)
             self.assertFalse(any(key.name in {"errno", "__tls_get_addr", "_Unwind_GetIPInfo"}

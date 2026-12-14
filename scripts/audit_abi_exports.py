@@ -475,13 +475,13 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
         raise ValueError("libc.map has names outside the semantic inventory")
     replacement = mode == "standalone-replace"
     special = x86_versions() if arch == "x86_64" else {}
+    baseline = "GLIBC_2.17" if arch == "aarch64" else "GLIBC_2.2.5"
     same_address = {}
     distinct_address = {}
     if replacement:
         # Read the reference separately from the linker. The resulting ELF
         # must retain the default bit and every reviewed compatibility alias.
         reference = read_json(maps / f"{arch}.json")
-        baseline = "GLIBC_2.17" if arch == "aarch64" else "GLIBC_2.2.5"
         for node, names in reference["defaults"].items():
             for name in names:
                 if name in special or base_map.get(name) != ["GLIBC_2.2.5"] or node == baseline:
@@ -501,11 +501,6 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
                         or groups[name]["declaration_kinds"] != ["function"]):
                     raise ValueError(f"invalid {arch} version-only function for {name}")
                 special[name] = [(node, False)]
-        for name in ("cfgetispeed", "cfgetospeed", "cfsetispeed", "cfsetospeed", "cfsetspeed"):
-            if special.get(name) != [("GLIBC_2.42", True)]:
-                raise ValueError(f"expected a distinct numeric termios ABI for {name}")
-            distinct_address[name, baseline] = "GLIBC_2.42"
-            special[name].append((baseline, False))
         if arch == "aarch64":
             # The shared script also contains pre-AArch64 x86-64 version nodes.
             for name, nodes in base_map.items():
@@ -513,6 +508,13 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
                     special.setdefault(name, [("GLIBC_2.17", True)])
             for name in ("errno", "__h_errno", "__resp", "__libc_dlerror_result"):
                 special[name] = [("GLIBC_PRIVATE", True)]
+    for name in ("cfgetispeed", "cfgetospeed", "cfsetispeed", "cfsetospeed", "cfsetspeed"):
+        if not replacement:
+            special[name] = [("GLIBC_2.42", True)]
+        if special.get(name) != [("GLIBC_2.42", True)]:
+            raise ValueError(f"expected a distinct numeric termios ABI for {name}")
+        distinct_address[name, baseline] = "GLIBC_2.42"
+        special[name].append((baseline, False))
     if arch == "x86_64" and not replacement:
         anchors = read(maps / "fromfp.map")
         for versions in special.values():
