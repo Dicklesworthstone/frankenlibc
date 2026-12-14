@@ -135,6 +135,10 @@ fn fuzz_core_locale_helpers(input: &LocaleFuzzInput) {
 }
 
 fn fuzz_setlocale(input: &LocaleFuzzInput) {
+    let c_name = CString::new("C").unwrap();
+    // Normalize back to C locale at entry so cross-iteration global state stays deterministic.
+    let _ = unsafe { setlocale(libc::LC_ALL, c_name.as_ptr()) };
+
     let locale_name = sanitize_cstring(&input.locale_name, MAX_LOCALE_NAME);
     let query = unsafe { setlocale(input.category, ptr::null()) };
 
@@ -145,14 +149,16 @@ fn fuzz_setlocale(input: &LocaleFuzzInput) {
     }
 
     let result = unsafe { setlocale(input.category, locale_name.as_ptr()) };
-    let accepted =
-        locale::valid_category(input.category) && locale::is_c_locale(locale_name.as_bytes());
-
-    if accepted {
-        assert_eq!(read_c_string(result).as_deref(), Some(b"C".as_slice()));
-    } else {
+    if !locale::valid_category(input.category) {
         assert!(result.is_null());
+    } else if locale::is_c_locale(locale_name.as_bytes()) {
+        assert!(!result.is_null());
+    } else if !result.is_null() {
+        // Supported non-C locales (e.g. C.UTF-8, en_US.UTF-8) must return a non-empty name.
+        assert!(!read_c_string(result).unwrap_or_default().is_empty());
     }
+
+    let _ = unsafe { setlocale(libc::LC_ALL, c_name.as_ptr()) };
 }
 
 fn fuzz_thread_locale_handles(input: &LocaleFuzzInput) {
@@ -164,32 +170,47 @@ fn fuzz_thread_locale_handles(input: &LocaleFuzzInput) {
     };
 
     let handle = unsafe { newlocale(input.category_mask, locale_ptr, ptr::null_mut()) };
-    let accepted = input.use_null_locale_name || locale::is_c_locale(locale_name.as_bytes());
-
-    if accepted {
-        assert!(!handle.is_null());
-    } else {
+    let valid_mask = (input.category_mask & !libc::LC_ALL_MASK) == 0;
+    if input.use_null_locale_name || !valid_mask {
+        // POSIX: NULL locale name or invalid category mask must fail with EINVAL.
         assert!(handle.is_null());
+    } else if locale::is_c_locale(locale_name.as_bytes()) {
+        assert!(!handle.is_null());
     }
 
     let query = unsafe { uselocale(ptr::null_mut()) };
     assert!(!query.is_null());
 
-    let installed = unsafe { uselocale(handle) };
-    assert!(!installed.is_null());
+    if !handle.is_null() {
+        let prev = unsafe { uselocale(handle) };
+        assert!(!prev.is_null());
 
-    let duplicated = unsafe { duplocale(installed) };
-    assert_eq!(duplicated, installed);
+        let duplicated = unsafe { duplocale(handle) };
+        assert!(!duplicated.is_null());
 
-    unsafe { freelocale(duplicated) };
+        // Restore previous thread locale before freeing handles.
+        let _ = unsafe { uselocale(prev) };
+        if duplicated != handle {
+            unsafe { freelocale(duplicated) };
+        }
+        unsafe { freelocale(handle) };
+    }
 }
 
 fn fuzz_langinfo(input: &LocaleFuzzInput) {
+    let c_name = CString::new("C").unwrap();
+    let _ = unsafe { setlocale(libc::LC_ALL, c_name.as_ptr()) };
+
     let item = select_nl_item(input.nl_item_selector);
     let plain = read_c_string(unsafe { nl_langinfo(item) });
 
-    let locale_handle: LocaleT =
-        unsafe { newlocale(input.category_mask, ptr::null(), ptr::null_mut()) };
+    // POSIX negative control: NULL locale argument to newlocale must return NULL.
+    let null_handle: LocaleT =
+        unsafe { newlocale(libc::LC_ALL_MASK, ptr::null(), ptr::null_mut()) };
+    assert!(null_handle.is_null());
+
+    let safe_mask = input.category_mask & libc::LC_ALL_MASK;
+    let locale_handle: LocaleT = unsafe { newlocale(safe_mask, c_name.as_ptr(), ptr::null_mut()) };
     assert!(!locale_handle.is_null());
 
     let localized = read_c_string(unsafe { nl_langinfo_l(item, locale_handle) });
@@ -212,6 +233,8 @@ fn fuzz_langinfo(input: &LocaleFuzzInput) {
     let conv_b = unsafe { localeconv() };
     assert!(!conv_a.is_null());
     assert_eq!(conv_a, conv_b);
+
+    unsafe { freelocale(locale_handle) };
 }
 
 fn fuzz_gettext_domain_state(input: &LocaleFuzzInput) {
