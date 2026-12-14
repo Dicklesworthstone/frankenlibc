@@ -74,7 +74,11 @@ echo "=== Support Matrix Drift Check (bd-3rf) ==="
 echo ""
 
 echo "--- Step 1: canonical reality report matches harness output ---"
-generated_json="$(cargo run --quiet -p frankenlibc-harness --bin harness -- reality-report --support-matrix "$MATRIX")"
+if [[ -n "${SUPPORT_REALITY_GENERATOR_BIN:-}" ]]; then
+    generated_json="$("$SUPPORT_REALITY_GENERATOR_BIN" reality-report --support-matrix "$MATRIX")"
+else
+    generated_json="$(cargo run --quiet -p frankenlibc-harness --bin harness -- reality-report --support-matrix "$MATRIX")"
+fi
 
 python3 - "$REPORT" "$generated_json" <<'PY'
 import json
@@ -123,10 +127,8 @@ counts = report["counts"]
 generated_at = report["generated_at_utc"]
 stubs = report["stubs"]
 
-def pct(count: int, denom: int) -> int:
-    if denom <= 0:
-        return 0
-    return int(round((count * 100.0) / denom))
+def pct(count: int, denom: int) -> str:
+    return f"{count * 100 / denom:.1f}".removesuffix(".0")
 
 errors = []
 
@@ -138,8 +140,11 @@ status_map = [
     ("Stub", "stub"),
 ]
 
-readme_source = f"Source of truth: `tests/conformance/reality_report.v1.json` (generated `{generated_at}`)."
-if readme_source not in readme:
+source = (
+    f"`tests/conformance/reality_report.v1.json` records the support matrix "
+    f"at `{report['source_commit'][:9]}` (generated `{generated_at}`)."
+)
+if source not in readme:
     errors.append("README missing exact source-of-truth line for canonical reality report")
 
 readme_snapshot = (
@@ -150,7 +155,7 @@ readme_snapshot = (
 if readme_snapshot not in readme:
     errors.append("README missing exact reality snapshot line")
 
-if f"Total currently classified exports: **{total}**." not in readme:
+if f"Total exports in the checked taxonomy snapshot: **{total}**." not in readme:
     errors.append("README total classified export count does not match report")
 
 for status, key in status_map:
@@ -165,14 +170,12 @@ for stub in stubs:
     if bullet not in readme:
         errors.append(f"README missing stub bullet: {bullet}")
 
-parity_source = (
-    f"Source of truth for implementation parity is `tests/conformance/reality_report.v1.json` "
-    f"(generated `{generated_at}`)."
-)
-if parity_source not in parity:
+if source not in parity:
     errors.append("FEATURE_PARITY missing exact source-of-truth line for canonical reality report")
 
-if f"Current exported ABI surface is **{total} symbols**, classified as:" not in parity:
+if readme_snapshot not in parity:
+    errors.append("FEATURE_PARITY missing exact reality snapshot line")
+if f"The current support matrix contains **{total} symbols**, classified as:" not in parity:
     errors.append("FEATURE_PARITY total exported ABI surface does not match report")
 
 for status, key in status_map:

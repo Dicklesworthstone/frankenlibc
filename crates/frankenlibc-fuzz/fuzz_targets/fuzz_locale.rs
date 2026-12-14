@@ -16,7 +16,7 @@ use std::{
     sync::Once,
 };
 
-use arbitrary::Arbitrary;
+use arbitrary::{Arbitrary, Unstructured};
 use frankenlibc_abi::{
     errno_abi::__errno_location,
     locale_abi::{
@@ -328,7 +328,82 @@ fn fuzz_message_catalog_backend(input: &LocaleFuzzInput) {
     assert_eq!(unsafe { *errno_ptr }, libc::EBADF);
 }
 
-fuzz_target!(|input: LocaleFuzzInput| {
+fn directed_input(data: &[u8]) -> Option<LocaleFuzzInput> {
+    let scenario = data.strip_prefix(b"locale:")?;
+    let scenario = std::str::from_utf8(scenario).ok()?.trim();
+    let input = match scenario {
+        "valid-c-utf8-setlocale" => LocaleFuzzInput {
+            locale_name: b"C.UTF-8".to_vec(),
+            domain_name: b"messages".to_vec(),
+            directory_name: b"/usr/share/locale".to_vec(),
+            msgid: b"hello".to_vec(),
+            plural_msgid: b"hellos".to_vec(),
+            category: libc::LC_ALL,
+            category_mask: libc::LC_ALL_MASK,
+            nl_item_selector: 0,
+            count: 1,
+            op: 1,
+            use_null_locale_name: false,
+            use_null_domain_name: false,
+            use_null_directory_name: false,
+        },
+        "boundary-null-query-langinfo" => LocaleFuzzInput {
+            locale_name: b"POSIX".to_vec(),
+            domain_name: Vec::new(),
+            directory_name: Vec::new(),
+            msgid: b"item".to_vec(),
+            plural_msgid: b"items".to_vec(),
+            category: libc::LC_CTYPE,
+            category_mask: libc::LC_CTYPE_MASK,
+            nl_item_selector: 15,
+            count: 0,
+            op: 3,
+            use_null_locale_name: true,
+            use_null_domain_name: true,
+            use_null_directory_name: true,
+        },
+        "boundary-thread-locale-handles" => LocaleFuzzInput {
+            locale_name: b"C".to_vec(),
+            domain_name: b"frankenlibc".to_vec(),
+            directory_name: b"/nonexistent".to_vec(),
+            msgid: b"msg".to_vec(),
+            plural_msgid: b"msgs".to_vec(),
+            category: libc::LC_NUMERIC,
+            category_mask: libc::LC_NUMERIC_MASK | libc::LC_TIME_MASK,
+            nl_item_selector: 1,
+            count: 2,
+            op: 2,
+            use_null_locale_name: false,
+            use_null_domain_name: false,
+            use_null_directory_name: false,
+        },
+        "error-invalid-category-and-missing-catalog" => LocaleFuzzInput {
+            locale_name: b"xx_INVALID.BOGUS-999".to_vec(),
+            domain_name: b"missing_catalog".to_vec(),
+            directory_name: b"/nonexistent/locale/dir".to_vec(),
+            msgid: b"fallback_default".to_vec(),
+            plural_msgid: b"fallback_plural".to_vec(),
+            category: -999,
+            category_mask: -1,
+            nl_item_selector: 250,
+            count: 255,
+            op: 5,
+            use_null_locale_name: false,
+            use_null_domain_name: false,
+            use_null_directory_name: false,
+        },
+        _ => return None,
+    };
+    Some(input)
+}
+
+fuzz_target!(|data: &[u8]| {
+    let Some(input) = directed_input(data).or_else(|| {
+        let mut u = Unstructured::new(data);
+        LocaleFuzzInput::arbitrary(&mut u).ok()
+    }) else {
+        return;
+    };
     init_strict_locale_mode();
 
     match input.op % 6 {

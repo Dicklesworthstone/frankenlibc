@@ -39,7 +39,7 @@ use std::ffi::c_int;
 use std::mem::MaybeUninit;
 use std::sync::{Mutex, Once};
 
-use arbitrary::Arbitrary;
+use arbitrary::{Arbitrary, Unstructured};
 use frankenlibc_abi::pthread_abi::{
     pthread_mutex_consistent, pthread_mutex_destroy, pthread_mutex_init, pthread_mutex_lock,
     pthread_mutex_timedlock, pthread_mutex_trylock, pthread_mutex_unlock,
@@ -430,7 +430,75 @@ fn cleanup(table: &mut Vec<MutexSlot>) {
     }
 }
 
-fuzz_target!(|input: PthreadMutexFuzzInput| {
+fn directed_input(data: &[u8]) -> Option<PthreadMutexFuzzInput> {
+    let scenario = data.strip_prefix(b"pthread_mutex:")?;
+    let scenario = std::str::from_utf8(scenario).ok()?.trim();
+    let ops = match scenario {
+        "valid-attr-lock" => vec![
+            Op::AttrRoundTripType { type_sel: 0 },
+            Op::AttrRoundTripProtocol { proto_sel: 0 },
+            Op::AttrRoundTripPshared { pshared: false },
+            Op::AttrRoundTripRobust { robust: false },
+            Op::InitDefault,
+            Op::Lock { slot: 0 },
+            Op::Unlock { slot: 0 },
+            Op::Destroy { slot: 0 },
+        ],
+        "boundary-recursive-timed" => vec![
+            Op::AttrRoundTripType { type_sel: 2 },
+            Op::AttrRoundTripRobust { robust: true },
+            Op::InitWithAttr {
+                type_sel: 2,
+                robust: true,
+            },
+            Op::Lock { slot: 0 },
+            Op::Trylock { slot: 0 },
+            Op::TimedlockShort { slot: 0 },
+            Op::Unlock { slot: 0 },
+            Op::Unlock { slot: 0 },
+            Op::Unlock { slot: 0 },
+        ],
+        "error-stale-and-consistent" => vec![
+            Op::InitDefault,
+            Op::MarkStale { slot: 0 },
+            Op::Lock { slot: 0 },
+            Op::Trylock { slot: 0 },
+            Op::Unlock { slot: 0 },
+            Op::Consistent { slot: 0 },
+            Op::Destroy { slot: 0 },
+        ],
+        "all-paths" => vec![
+            Op::AttrRoundTripType { type_sel: 1 },
+            Op::AttrRoundTripProtocol { proto_sel: 1 },
+            Op::AttrRoundTripPshared { pshared: true },
+            Op::AttrRoundTripRobust { robust: true },
+            Op::InitDefault,
+            Op::InitWithAttr {
+                type_sel: 2,
+                robust: false,
+            },
+            Op::Lock { slot: 1 },
+            Op::Trylock { slot: 1 },
+            Op::Unlock { slot: 1 },
+            Op::Unlock { slot: 1 },
+            Op::TimedlockShort { slot: 0 },
+            Op::Unlock { slot: 0 },
+            Op::MarkStale { slot: 0 },
+            Op::Consistent { slot: 0 },
+            Op::Destroy { slot: 1 },
+        ],
+        _ => return None,
+    };
+    Some(PthreadMutexFuzzInput { ops })
+}
+
+fuzz_target!(|data: &[u8]| {
+    let Some(input) = directed_input(data).or_else(|| {
+        let mut u = Unstructured::new(data);
+        PthreadMutexFuzzInput::arbitrary(&mut u).ok()
+    }) else {
+        return;
+    };
     if input.ops.len() > MAX_OPS {
         return;
     }

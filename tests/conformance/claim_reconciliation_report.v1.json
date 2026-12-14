@@ -14,11 +14,11 @@
   ],
   "ground_truth": {
     "source": "support_matrix.json",
-    "generated_at": "2026-12-13T08:38:30Z",
+    "generated_at": "2026-12-13T23:54:51Z",
     "total": 4744,
-    "Implemented": 4071,
+    "Implemented": 4073,
     "RawSyscall": 409,
-    "WrapsHostLibc": 264,
+    "WrapsHostLibc": 262,
     "GlibcCallThrough": 0,
     "Stub": 0
   },

@@ -44,7 +44,7 @@ use std::ffi::c_int;
 use std::mem::MaybeUninit;
 use std::sync::{Mutex, Once};
 
-use arbitrary::Arbitrary;
+use arbitrary::{Arbitrary, Unstructured};
 use frankenlibc_abi::signal_abi::{
     kill, killpg, pthread_sigmask, raise, sigaction, sigaddset, sigaltstack, sigdelset,
     sigemptyset, sigfillset, sigismember, sigpending, sigprocmask, sigsuspend,
@@ -317,7 +317,92 @@ fn apply_op(op: &Op) {
     }
 }
 
-fuzz_target!(|input: SignalFuzzInput| {
+fn directed_input(data: &[u8]) -> Option<SignalFuzzInput> {
+    let scenario = data.strip_prefix(b"signal:")?;
+    let scenario = std::str::from_utf8(scenario).ok()?.trim();
+    let ops = match scenario {
+        "valid-set-and-mask-roundtrip" => vec![
+            Op::EmptySet,
+            Op::AddSet {
+                sig_sel: 1,
+                out_of_range: false,
+            },
+            Op::IsMember { sig_sel: 1 },
+            Op::DelSet { sig_sel: 1 },
+            Op::MaskRoundTrip {
+                how_sel: 0,
+                fill: false,
+            },
+            Op::PthreadMaskRoundTrip {
+                how_sel: 1,
+                fill: false,
+            },
+            Op::Pending,
+        ],
+        "boundary-action-altstack-raise" => vec![
+            Op::FillSet,
+            Op::ActionRoundTrip {
+                sig_sel: 1,
+                want_ign: true,
+            },
+            Op::AltStackQuery,
+            Op::Raise { sig_sel: 1 },
+            Op::Kill { sig_sel: 0 },
+            Op::SuspendShort,
+        ],
+        "error-out-of-range-and-killpg" => vec![
+            Op::EmptySet,
+            Op::AddSet {
+                sig_sel: 2,
+                out_of_range: true,
+            },
+            Op::IsMember { sig_sel: 255 },
+            Op::DelSet { sig_sel: 0 },
+            Op::KillPg { sig_sel: 0 },
+        ],
+        "all-paths" => vec![
+            Op::EmptySet,
+            Op::FillSet,
+            Op::AddSet {
+                sig_sel: 1,
+                out_of_range: false,
+            },
+            Op::AddSet {
+                sig_sel: 1,
+                out_of_range: true,
+            },
+            Op::DelSet { sig_sel: 1 },
+            Op::IsMember { sig_sel: 2 },
+            Op::MaskRoundTrip {
+                how_sel: 2,
+                fill: true,
+            },
+            Op::PthreadMaskRoundTrip {
+                how_sel: 0,
+                fill: false,
+            },
+            Op::Pending,
+            Op::ActionRoundTrip {
+                sig_sel: 2,
+                want_ign: false,
+            },
+            Op::AltStackQuery,
+            Op::Raise { sig_sel: 2 },
+            Op::Kill { sig_sel: 1 },
+            Op::KillPg { sig_sel: 0 },
+        ],
+        _ => return None,
+    };
+    Some(SignalFuzzInput { ops })
+}
+
+fuzz_target!(|data: &[u8]| {
+    let Some(input) = directed_input(data).or_else(|| {
+        let mut u = Unstructured::new(data);
+        SignalFuzzInput::arbitrary(&mut u).ok()
+    }) else {
+        return;
+    };
     if input.ops.len() > MAX_OPS {
         return;
     }

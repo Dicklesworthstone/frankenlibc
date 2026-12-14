@@ -39,7 +39,7 @@
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::sync::{Mutex, Once};
 
-use arbitrary::Arbitrary;
+use arbitrary::{Arbitrary, Unstructured};
 use frankenlibc_abi::dlfcn_abi::{dladdr, dlclose, dlerror, dlopen, dlsym};
 use libfuzzer_sys::fuzz_target;
 
@@ -250,7 +250,96 @@ fn cleanup(table: &mut Vec<Handle>) {
     }
 }
 
-fuzz_target!(|input: DlfcnFuzzInput| {
+fn directed_input(data: &[u8]) -> Option<DlfcnFuzzInput> {
+    let scenario = data.strip_prefix(b"dlfcn:")?;
+    let scenario = std::str::from_utf8(scenario).ok()?.trim();
+    let ops = match scenario {
+        "valid-allowlist-sym" => vec![
+            Op::OpenAllowlist {
+                name_sel: 0,
+                flags_sel: 0,
+            },
+            Op::Sym {
+                slot: 0,
+                sym_sel: 0,
+            },
+            Op::Addr {
+                slot: 0,
+                sym_sel: 0,
+            },
+            Op::Error,
+            Op::Close { slot: 0 },
+        ],
+        "boundary-null-handle" => vec![
+            Op::OpenNull { flags_sel: 1 },
+            Op::Sym {
+                slot: 0,
+                sym_sel: 3,
+            },
+            Op::SymFuzz {
+                slot: 0,
+                symbol: b"strlen".to_vec(),
+            },
+            Op::Close { slot: 0 },
+        ],
+        "error-nonexistent-and-stale-close" => vec![
+            Op::OpenAllowlist {
+                name_sel: 1,
+                flags_sel: 3,
+            },
+            Op::Sym {
+                slot: 0,
+                sym_sel: 5,
+            },
+            Op::Error,
+            Op::SymFuzz {
+                slot: 0,
+                symbol: b"bad\0interior_nul".to_vec(),
+            },
+            Op::Error,
+            Op::Close { slot: 0 },
+            Op::Close { slot: 0 },
+        ],
+        "all-paths" => vec![
+            Op::OpenNull { flags_sel: 0 },
+            Op::OpenAllowlist {
+                name_sel: 0,
+                flags_sel: 1,
+            },
+            Op::Sym {
+                slot: 0,
+                sym_sel: 0,
+            },
+            Op::Sym {
+                slot: 1,
+                sym_sel: 5,
+            },
+            Op::Error,
+            Op::Addr {
+                slot: 0,
+                sym_sel: 0,
+            },
+            Op::SymFuzz {
+                slot: 1,
+                symbol: b"__missing_directed_sym".to_vec(),
+            },
+            Op::Error,
+            Op::Close { slot: 0 },
+            Op::Close { slot: 1 },
+            Op::Close { slot: 1 },
+        ],
+        _ => return None,
+    };
+    Some(DlfcnFuzzInput { ops })
+}
+
+fuzz_target!(|data: &[u8]| {
+    let Some(input) = directed_input(data).or_else(|| {
+        let mut u = Unstructured::new(data);
+        DlfcnFuzzInput::arbitrary(&mut u).ok()
+    }) else {
+        return;
+    };
     if input.ops.len() > MAX_OPS {
         return;
     }

@@ -3,8 +3,8 @@
 ## Current Reality
 
 Source of truth for support-taxonomy classification is `support_matrix.json`.
-The base taxonomy snapshot in `tests/conformance/reality_report.v1.json` uses the same source commit as `support_matrix.json` (`c9aa9ddb2`). Its `generated_at_utc` is 2026-12-13 at 09:44:51 UTC.
-Reality snapshot: total_exported=4744, implemented=4071, raw_syscall=409, wraps_host_libc=264, glibc_call_through=0, stub=0.
+`tests/conformance/reality_report.v1.json` records the support matrix at `68d0993dd` (generated `2026-12-13T23:54:51Z`).
+Reality snapshot: total_exported=4744, implemented=4073, raw_syscall=409, wraps_host_libc=262, glibc_call_through=0, stub=0.
 Counts below reflect recorded support matrix labels validated against live source, host-delegation census, and strict+hardened differential promotion receipts (`status_invalid = 0`; unproven native wrapper bodies and `hard_parts_truth_table.v1.json` NSS/resolver boundaries remain conservatively classified under `WrapsHostLibc` until fixture or promotion-proof evidence is attached). Semantic contract coverage is tracked separately in `tests/conformance/support_semantic_overlay.v1.json`; these labels do not establish complete unsupported or implemented behavior.
 Regenerate deterministically with:
 
@@ -15,9 +15,9 @@ cargo run -p frankenlibc-harness --bin harness -- reality-report \
 ```
 
 The current support matrix contains **4744 symbols**, classified as:
-- `Implemented`: 4071
+- `Implemented`: 4073
 - `RawSyscall`: 409
-- `WrapsHostLibc`: 264
+- `WrapsHostLibc`: 262
 - `GlibcCallThrough`: 0
 - `Stub`: 0
 

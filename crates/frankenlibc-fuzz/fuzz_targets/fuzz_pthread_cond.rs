@@ -27,7 +27,7 @@ use std::ffi::c_int;
 use std::mem::MaybeUninit;
 use std::sync::{Mutex, Once};
 
-use arbitrary::Arbitrary;
+use arbitrary::{Arbitrary, Unstructured};
 use frankenlibc_abi::pthread_abi::{
     pthread_cond_broadcast, pthread_cond_destroy, pthread_cond_init, pthread_cond_signal,
     pthread_cond_timedwait, pthread_condattr_destroy, pthread_condattr_getclock,
@@ -310,7 +310,73 @@ fn cleanup(table: &mut Vec<CondSlot>) {
     }
 }
 
-fuzz_target!(|input: PthreadCondFuzzInput| {
+fn directed_input(data: &[u8]) -> Option<PthreadCondFuzzInput> {
+    let scenario = data.strip_prefix(b"pthread_cond:")?;
+    let scenario = std::str::from_utf8(scenario).ok()?.trim();
+    let ops = match scenario {
+        "valid-attr-signal" => vec![
+            Op::AttrRoundTripClock { clock_sel: 0 },
+            Op::AttrRoundTripPshared { pshared: false },
+            Op::InitDefault,
+            Op::Signal { slot: 0 },
+            Op::Broadcast { slot: 0 },
+            Op::Destroy { slot: 0 },
+        ],
+        "boundary-monotonic-timedwait" => vec![
+            Op::AttrRoundTripClock { clock_sel: 1 },
+            Op::AttrRoundTripPshared { pshared: true },
+            Op::InitWithAttr {
+                clock_sel: 1,
+                pshared: false,
+            },
+            Op::TimedwaitShortTimeout {
+                slot: 0,
+                nsec_offset: 1_000,
+            },
+            Op::Destroy { slot: 0 },
+        ],
+        "error-stale-handle" => vec![
+            Op::InitDefault,
+            Op::MarkStale { slot: 0 },
+            Op::Signal { slot: 0 },
+            Op::Broadcast { slot: 0 },
+            Op::TimedwaitShortTimeout {
+                slot: 0,
+                nsec_offset: 0,
+            },
+            Op::Destroy { slot: 0 },
+        ],
+        "all-paths" => vec![
+            Op::AttrRoundTripClock { clock_sel: 0 },
+            Op::AttrRoundTripClock { clock_sel: 1 },
+            Op::AttrRoundTripPshared { pshared: true },
+            Op::InitDefault,
+            Op::InitWithAttr {
+                clock_sel: 1,
+                pshared: false,
+            },
+            Op::Signal { slot: 0 },
+            Op::Broadcast { slot: 1 },
+            Op::TimedwaitShortTimeout {
+                slot: 1,
+                nsec_offset: 500,
+            },
+            Op::MarkStale { slot: 0 },
+            Op::Destroy { slot: 0 },
+            Op::Destroy { slot: 1 },
+        ],
+        _ => return None,
+    };
+    Some(PthreadCondFuzzInput { ops })
+}
+
+fuzz_target!(|data: &[u8]| {
+    let Some(input) = directed_input(data).or_else(|| {
+        let mut u = Unstructured::new(data);
+        PthreadCondFuzzInput::arbitrary(&mut u).ok()
+    }) else {
+        return;
+    };
     if input.ops.len() > MAX_OPS {
         return;
     }

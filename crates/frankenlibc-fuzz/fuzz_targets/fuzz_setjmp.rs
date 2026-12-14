@@ -30,7 +30,7 @@
 use std::ffi::c_int;
 use std::sync::Once;
 
-use arbitrary::Arbitrary;
+use arbitrary::{Arbitrary, Unstructured};
 use frankenlibc_abi::setjmp_abi::{_longjmp, _setjmp, longjmp, setjmp, siglongjmp, sigsetjmp};
 use libfuzzer_sys::fuzz_target;
 
@@ -137,7 +137,61 @@ fn apply_sigsetjmp_rt(val: i32, savemask: bool, use_siglongjmp: bool) {
     drop(buf);
 }
 
-fuzz_target!(|input: SetjmpFuzzInput| {
+fn directed_input(data: &[u8]) -> Option<SetjmpFuzzInput> {
+    let scenario = data.strip_prefix(b"setjmp:")?;
+    let scenario = std::str::from_utf8(scenario).ok()?.trim();
+    let ops = match scenario {
+        "valid-roundtrip" => vec![
+            Op::SetjmpRoundTrip {
+                val: 1,
+                use_underscore: false,
+            },
+            Op::SetjmpRoundTrip {
+                val: 42,
+                use_underscore: true,
+            },
+        ],
+        "boundary-zero-remap-and-extremes" => vec![
+            Op::SetjmpRoundTrip {
+                val: 0,
+                use_underscore: false,
+            },
+            Op::SetjmpRoundTrip {
+                val: 0,
+                use_underscore: true,
+            },
+            Op::SetjmpRoundTrip {
+                val: i32::MIN,
+                use_underscore: false,
+            },
+            Op::SetjmpRoundTrip {
+                val: i32::MAX,
+                use_underscore: true,
+            },
+        ],
+        "sigsetjmp-savemask-matrix" => vec![
+            Op::SigsetjmpRoundTrip {
+                val: 0,
+                savemask: false,
+                use_siglongjmp: true,
+            },
+            Op::SigsetjmpRoundTrip {
+                val: 7,
+                savemask: true,
+                use_siglongjmp: true,
+            },
+            Op::SigsetjmpRoundTrip {
+                val: -1,
+                savemask: false,
+                use_siglongjmp: false,
+            },
+        ],
+        _ => return None,
+    };
+    Some(SetjmpFuzzInput { ops })
+}
+
+fuzz_target!(|data: &[u8]| {
     // cargo-fuzz compiles the target with --release but with
     // `-Cdebug-assertions` for ASan. Under `debug_assertions=true`
     // frankenlibc's setjmp ABI takes the deferred-transfer path
@@ -152,6 +206,12 @@ fuzz_target!(|input: SetjmpFuzzInput| {
         return;
     }
 
+    let Some(input) = directed_input(data).or_else(|| {
+        let mut u = Unstructured::new(data);
+        SetjmpFuzzInput::arbitrary(&mut u).ok()
+    }) else {
+        return;
+    };
     if input.ops.len() > 16 {
         return;
     }

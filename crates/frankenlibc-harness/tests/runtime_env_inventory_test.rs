@@ -97,6 +97,12 @@ fn each_entry_has_semantic_metadata_and_accesses() {
 
         for access in accesses {
             assert!(access["path"].is_string(), "{key}: access.path missing");
+            let path = access["path"].as_str().unwrap();
+            assert!(
+                !path.starts_with("tests/conformance/closure_receipts/")
+                    || !path.contains("/source/"),
+                "{key}: historical source counted as a live access at {path}"
+            );
             assert!(access["line"].is_u64(), "{key}: access.line missing");
             assert!(access["scope"].is_string(), "{key}: access.scope missing");
             assert!(
@@ -122,21 +128,35 @@ fn expected_key_set_matches_inventory() {
         .collect();
 
     let expected: HashSet<&str> = [
+        "FRANKENLIBC_AARCH64_ARTIFACT",
+        "FRANKENLIBC_ALIASES_PATH",
         "FRANKENLIBC_BENCH_PIN",
         "FRANKENLIBC_CLOSURE_CONTRACT_PATH",
         "FRANKENLIBC_CLOSURE_LEVEL",
         "FRANKENLIBC_CLOSURE_LOG",
+        "FRANKENLIBC_DNS_PORT",
         "FRANKENLIBC_E2E_SEED",
         "FRANKENLIBC_E2E_STRESS_ITERS",
         "FRANKENLIBC_EXTENDED_GATES",
+        "FRANKENLIBC_GROUP_PATH",
+        "FRANKENLIBC_GSHADOW_PATH",
+        "FRANKENLIBC_HEAL_LOG",
         "FRANKENLIBC_HOOKS_LOADED",
+        "FRANKENLIBC_HOSTS_PATH",
         "FRANKENLIBC_LIB",
         "FRANKENLIBC_LOG",
         "FRANKENLIBC_LOG_FILE",
         "FRANKENLIBC_LOG_DIR",
         "FRANKENLIBC_MODE",
+        "FRANKENLIBC_NATIVE_TEARDOWN_STRESS_ITERS",
+        "FRANKENLIBC_NETWORKS_PATH",
+        "FRANKENLIBC_NSSWITCH_CONF",
+        "FRANKENLIBC_OVERHEAD_HARNESS_OUT_DIR",
+        "FRANKENLIBC_OWNED_UNWIND_JSONL",
+        "FRANKENLIBC_OWNED_UNWIND_TRACE",
         "FRANKENLIBC_PACKAGE",
         "FRANKENLIBC_PACKAGE_BLOCKLIST",
+        "FRANKENLIBC_PASSWD_PATH",
         "FRANKENLIBC_PERF_ALLOW_TARGET_VIOLATION",
         "FRANKENLIBC_PERF_ENABLE_KERNEL_SUITE",
         "FRANKENLIBC_PERF_MAX_LOAD_FACTOR",
@@ -145,11 +165,26 @@ fn expected_key_set_matches_inventory() {
         "FRANKENLIBC_PHASE",
         "FRANKENLIBC_PHASE_ACTIVE",
         "FRANKENLIBC_PHASE_ALLOWLIST",
+        "FRANKENLIBC_POLICY_TABLE",
         "FRANKENLIBC_PORTAGE_ENABLE",
         "FRANKENLIBC_PORTAGE_LOG",
+        "FRANKENLIBC_PROC_NET_IF_INET6_PATH",
+        "FRANKENLIBC_PROC_NET_ROUTE_PATH",
+        "FRANKENLIBC_PROTOCOLS_PATH",
         "FRANKENLIBC_RELEASE_SIMULATE_FAIL_GATE",
+        "FRANKENLIBC_RESOLV_CONF",
+        "FRANKENLIBC_RUNTIME_MATH",
+        "FRANKENLIBC_SERVICES_PATH",
+        "FRANKENLIBC_SHADOW_PATH",
         "FRANKENLIBC_SKIP_STATIC",
+        "FRANKENLIBC_SMOKE_LIB_PATH",
+        "FRANKENLIBC_STARTUP_DELEGATE",
         "FRANKENLIBC_STARTUP_PHASE0",
+        "FRANKENLIBC_TEST_LIBRARY",
+        "FRANKENLIBC_TEST_LOCALE_PATH",
+        "FRANKENLIBC_THREAD_DELEGATE",
+        "FRANKENLIBC_THREAD_NATIVE",
+        "FRANKENLIBC_THREAD_STACK_SIZE",
         "FRANKENLIBC_TMPDIR",
     ]
     .into_iter()
@@ -159,6 +194,33 @@ fn expected_key_set_matches_inventory() {
         actual, expected,
         "runtime env key set drift detected; regenerate inventory and update test expectations"
     );
+}
+
+#[test]
+fn startup_prefix_lookups_are_reads() {
+    let payload = load_inventory();
+    let entries = payload["inventory"].as_array().unwrap();
+    for key in [
+        "FRANKENLIBC_MODE",
+        "FRANKENLIBC_RUNTIME_MATH",
+        "FRANKENLIBC_THREAD_NATIVE",
+        "FRANKENLIBC_THREAD_DELEGATE",
+        "FRANKENLIBC_STARTUP_DELEGATE",
+    ] {
+        let entry = entries.iter().find(|row| row["env_key"] == key).unwrap();
+        let prefix = format!("b\"{key}=\"");
+        assert!(
+            entry["accesses"].as_array().unwrap().iter().any(|site| {
+                site["operation"] == "read"
+                    && site["path"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("crates/frankenlibc-abi/src/")
+                    && site["snippet"].as_str().unwrap().contains(&prefix)
+            }),
+            "{key}: missing startup environment read"
+        );
+    }
 }
 
 #[test]

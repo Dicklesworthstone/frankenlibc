@@ -35,7 +35,7 @@ use std::ffi::c_int;
 use std::mem::MaybeUninit;
 use std::sync::{Mutex, Once};
 
-use arbitrary::Arbitrary;
+use arbitrary::{Arbitrary, Unstructured};
 use frankenlibc_abi::pthread_abi::{
     pthread_rwlock_destroy, pthread_rwlock_init, pthread_rwlock_rdlock, pthread_rwlock_timedrdlock,
     pthread_rwlock_timedwrlock, pthread_rwlock_tryrdlock, pthread_rwlock_trywrlock,
@@ -421,7 +421,63 @@ fn cleanup(table: &mut Vec<RwlockSlot>) {
     }
 }
 
-fuzz_target!(|input: PthreadRwlockFuzzInput| {
+fn directed_input(data: &[u8]) -> Option<PthreadRwlockFuzzInput> {
+    let scenario = data.strip_prefix(b"pthread_rwlock:")?;
+    let scenario = std::str::from_utf8(scenario).ok()?.trim();
+    let ops = match scenario {
+        "valid-rd-wr-roundtrip" => vec![
+            Op::AttrRoundTripPshared { pshared: false },
+            Op::InitDefault,
+            Op::Rdlock { slot: 0 },
+            Op::Unlock { slot: 0 },
+            Op::Wrlock { slot: 0 },
+            Op::Unlock { slot: 0 },
+            Op::Destroy { slot: 0 },
+        ],
+        "boundary-compat-exclusion-timed" => vec![
+            Op::AttrRoundTripPshared { pshared: true },
+            Op::InitWithAttr { pshared: false },
+            Op::ReaderReaderCompat { slot: 0 },
+            Op::WriterWriterExclusion { slot: 0 },
+            Op::TimedrdlockShort { slot: 0 },
+            Op::Unlock { slot: 0 },
+            Op::TimedwrlockShort { slot: 0 },
+            Op::Unlock { slot: 0 },
+        ],
+        "error-stale-handle" => vec![
+            Op::InitDefault,
+            Op::MarkStale { slot: 0 },
+            Op::Tryrdlock { slot: 0 },
+            Op::Trywrlock { slot: 0 },
+            Op::Unlock { slot: 0 },
+            Op::Destroy { slot: 0 },
+        ],
+        "all-paths" => vec![
+            Op::AttrRoundTripPshared { pshared: false },
+            Op::InitDefault,
+            Op::InitWithAttr { pshared: true },
+            Op::ReaderReaderCompat { slot: 0 },
+            Op::WriterWriterExclusion { slot: 0 },
+            Op::TimedrdlockShort { slot: 1 },
+            Op::Unlock { slot: 1 },
+            Op::TimedwrlockShort { slot: 1 },
+            Op::Unlock { slot: 1 },
+            Op::MarkStale { slot: 0 },
+            Op::Destroy { slot: 0 },
+            Op::Destroy { slot: 1 },
+        ],
+        _ => return None,
+    };
+    Some(PthreadRwlockFuzzInput { ops })
+}
+
+fuzz_target!(|data: &[u8]| {
+    let Some(input) = directed_input(data).or_else(|| {
+        let mut u = Unstructured::new(data);
+        PthreadRwlockFuzzInput::arbitrary(&mut u).ok()
+    }) else {
+        return;
+    };
     if input.ops.len() > MAX_OPS {
         return;
     }

@@ -307,9 +307,9 @@ SEMANTICS: dict[str, dict[str, Any]] = {
     "FRANKENLIBC_THREAD_DELEGATE": {
         "default_value": "0",
         "allowed_values": ["0", "1", "unset", "other"],
-        "parse_rule": "native threading is default; exact value \"1\" opts pthread lifecycle calls back to host fallbacks",
+        "parse_rule": "exact value 1 overrides THREAD_NATIVE during preload startup. Standalone always selects native threads.",
         "mutability": "process-startup-time prewarm policy",
-        "mode_impact": "opts out of native pthread lifecycle implementation for compatibility debugging",
+        "mode_impact": "selects the default host pthread lifecycle in preload mode",
         "owner": "abi/pthread_abi",
         "safety_impact": "high",
     },
@@ -322,6 +322,136 @@ SEMANTICS: dict[str, dict[str, Any]] = {
         "owner": "scripts/release_dry_run",
         "safety_impact": "low",
     },
+}
+
+
+# Documented verification controls are distinct from process startup inputs.
+for key, owner, default, kind, effect in (
+    ("FRANKENLIBC_AARCH64_ARTIFACT", "scripts/run_aarch64_smoke.sh",
+     "target/aarch64-unknown-linux-gnu/release/libfrankenlibc_abi.so",
+     "library path", "selects the AArch64 library for linked smoke checks"),
+    ("FRANKENLIBC_NATIVE_TEARDOWN_STRESS_ITERS", "abi/tests/dlfcn_native_thread_exit_test",
+     "2", "positive integer", "sets the native thread teardown loop count"),
+    ("FRANKENLIBC_OVERHEAD_HARNESS_OUT_DIR", "bench/strict_hardened_overhead_harness",
+     "target/conformance/bd-wpr1n/<lane>", "directory", "sets the overhead report directory"),
+    ("FRANKENLIBC_SMOKE_LIB_PATH", "scripts/ld_preload_smoke.sh", "release artifact search",
+     "library path", "selects the library under test for preload smoke checks"),
+    ("FRANKENLIBC_TEST_LIBRARY", "scripts/c_fixture_suite.sh", "unset",
+     "library path", "identifies the expected symbol provider to C fixtures"),
+    ("FRANKENLIBC_TEST_LOCALE_PATH", "abi/tests", "test-specific locale search",
+     "absolute directory", "selects locale data for differential tests"),
+):
+    SEMANTICS[key] = {
+        "default_value": default,
+        "allowed_values": [kind],
+        "parse_rule": f"read a {kind} for the verification run",
+        "mutability": "per test invocation",
+        "mode_impact": effect,
+        "owner": owner,
+        "safety_impact": "low",
+    }
+
+# These paths feed the files and resolver backends through secure_var_os.
+BACKEND_PATHS = {
+    "FRANKENLIBC_ALIASES_PATH": ("aliases_abi", "/etc/aliases"),
+    "FRANKENLIBC_GROUP_PATH": ("grp_abi", "/etc/group"),
+    "FRANKENLIBC_GSHADOW_PATH": ("pwd_abi", "/etc/gshadow"),
+    "FRANKENLIBC_HOSTS_PATH": ("resolv_abi", "/etc/hosts"),
+    "FRANKENLIBC_NETWORKS_PATH": ("unistd_abi", "/etc/networks"),
+    "FRANKENLIBC_NSSWITCH_CONF": ("nss_module", "/etc/nsswitch.conf"),
+    "FRANKENLIBC_PASSWD_PATH": ("pwd_abi", "/etc/passwd"),
+    "FRANKENLIBC_PROC_NET_IF_INET6_PATH": ("resolv_abi", "/proc/net/if_inet6"),
+    "FRANKENLIBC_PROC_NET_ROUTE_PATH": ("resolv_abi", "/proc/net/route"),
+    "FRANKENLIBC_PROTOCOLS_PATH": ("resolv_abi", "/etc/protocols"),
+    "FRANKENLIBC_RESOLV_CONF": ("resolv_abi", "/etc/resolv.conf"),
+    "FRANKENLIBC_SERVICES_PATH": ("resolv_abi", "/etc/services"),
+    "FRANKENLIBC_SHADOW_PATH": ("pwd_abi", "/etc/shadow"),
+}
+for key, (module, default) in BACKEND_PATHS.items():
+    SEMANTICS[key] = {
+        "default_value": default,
+        "allowed_values": ["nonempty filesystem path"],
+        "parse_rule": "use the override only when startup permits environment access",
+        "mutability": "backend path selection, subject to provider caching",
+        "mode_impact": f"selects the input file used in place of {default}",
+        "owner": f"abi/{module}",
+        "safety_impact": "high",
+    }
+
+SEMANTICS.update({
+    "FRANKENLIBC_DNS_PORT": {
+        "default_value": "configured server port",
+        "allowed_values": ["1..65535"],
+        "parse_rule": "use a nonzero u16 when secure_var_os permits the override",
+        "mutability": "per hostent query",
+        "mode_impact": "overrides the destination port for hostent DNS transport",
+        "owner": "abi/resolv_abi",
+        "safety_impact": "high",
+    },
+    "FRANKENLIBC_HEAL_LOG": {
+        "default_value": "enabled",
+        "allowed_values": ["0", "false", "off", "no", "other"],
+        "parse_rule": "disable for the four false values, ignoring ASCII case",
+        "mutability": "cached during log initialization",
+        "mode_impact": "controls healing event logging",
+        "owner": "abi/runtime_policy",
+        "safety_impact": "medium",
+    },
+    "FRANKENLIBC_POLICY_TABLE": {
+        "default_value": "unset",
+        "allowed_values": ["nonempty filesystem path"],
+        "parse_rule": "load a validated policy table when environment access is allowed",
+        "mutability": "runtime kernel initialization",
+        "mode_impact": "supplies decision policy overrides",
+        "owner": "abi/runtime_policy",
+        "safety_impact": "high",
+    },
+    "FRANKENLIBC_OWNED_UNWIND_TRACE": {
+        "default_value": "unset",
+        "allowed_values": ["any value"],
+        "parse_rule": "presence enables tracing when environment access is allowed",
+        "mutability": "cached on first eligible use",
+        "mode_impact": "writes owned unwinder diagnostics to stderr",
+        "owner": "abi/owned_unwind_abi",
+        "safety_impact": "medium",
+    },
+    "FRANKENLIBC_OWNED_UNWIND_JSONL": {
+        "default_value": "unset",
+        "allowed_values": ["nonempty filesystem path"],
+        "parse_rule": "require environment access and a nonempty output path",
+        "mutability": "cached on first eligible use",
+        "mode_impact": "writes owned unwinder events to the selected file",
+        "owner": "abi/owned_unwind_abi",
+        "safety_impact": "high",
+    },
+    "FRANKENLIBC_THREAD_NATIVE": {
+        "default_value": "0",
+        "allowed_values": ["0", "1", "unset", "other"],
+        "parse_rule": "exact value 1 selects native threads unless THREAD_DELEGATE is also 1",
+        "mutability": "process-startup-time prewarm policy",
+        "mode_impact": "opts into native pthread lifecycle in preload mode. Standalone uses native threads.",
+        "owner": "abi/pthread_abi",
+        "safety_impact": "high",
+    },
+    "FRANKENLIBC_THREAD_STACK_SIZE": {
+        "default_value": "derived from RLIMIT_STACK or the built-in default",
+        "allowed_values": ["integer bytes >= 16384"],
+        "parse_rule": "parse as usize and fall back for undersized or invalid values",
+        "mutability": "cached on first eligible lookup",
+        "mode_impact": "sets the default pthread attribute stack size",
+        "owner": "abi/pthread_abi",
+        "safety_impact": "high",
+    },
+})
+
+# Quoted keys in the ABI source require review even when the metadata table
+# has never seen them. These exact test probes have no release entrypoint.
+TEST_PROBES = {
+    ("owned_tls_cache.rs", "FRANKENLIBC_OPTIONAL_CACHE_EXHAUSTION_CHILD"),
+    ("runtime_policy.rs", "FRANKENLIBC_MOD"),  # deliberately truncated prefix
+    ("runtime_policy.rs", "FRANKENLIBC_NATIVE_POLICY_TLS_CHILD"),
+    ("startup_abi.rs", "FRANKENLIBC_STARTUP_RETURN_FOR_TESTS"),
+    ("startup_helpers.rs", "FRANKENLIBC_STATIC_PIE_PROBE"),
 }
 
 
@@ -359,7 +489,15 @@ def strip_comments(line: str, suffix: str) -> str:
 
 
 def classify_operation(snippet: str, key: str) -> str:
+    # The allocation-free startup parser matches an environment prefix.
+    # The '=' in that literal is part of the lookup, not an assignment.
+    if f'b"{key}="' in snippet and any(marker in snippet for marker in (
+        "const ", "startup_env_var_equals_one(", "cstr_has_byte_prefix(",
+    )):
+        return "read"
     read_markers = (
+        f'secure_var_os("{key}"',
+        f'native_getenv(b"{key}"',
         "std::env::var(",
         "env::var(",
         "std::env::var_os(",
@@ -370,6 +508,8 @@ def classify_operation(snippet: str, key: str) -> str:
         "${" + key,
     )
     write_markers = (
+        f'env::set_var("{key}"',
+        f'env::remove_var("{key}"',
         f'export {key}=',
         f'{key}=',
         f'.env("{key}"',
@@ -377,13 +517,11 @@ def classify_operation(snippet: str, key: str) -> str:
         f"-e '{key}=",
     )
 
-    has_read = any(marker in snippet for marker in read_markers)
+    has_read = any(marker in snippet for marker in read_markers) or (
+        "configured_backend_path(" in snippet and f'"{key}"' in snippet
+    )
 
-    has_write = False
-    for marker in write_markers:
-        if marker in snippet:
-            has_write = True
-            break
+    has_write = any(marker in snippet for marker in write_markers)
 
     if has_read and has_write:
         return "read_write"
@@ -406,6 +544,10 @@ def scan_sources(root: Path) -> dict[str, list[dict[str, Any]]]:
             if path.suffix not in SCAN_EXTS:
                 continue
             rel = path.relative_to(root).as_posix()
+            # Closure evidence embeds historical copies of source code.
+            # Keep live tests, including the closure gate itself, in scope.
+            if re.match(r"tests/conformance/closure_receipts/[^/]+/source/", rel):
+                continue
             if rel.startswith("target/") or rel.startswith(".git/"):
                 continue
             if any(skip in rel for skip in SKIP_PATH_SUBSTRINGS):
@@ -440,11 +582,15 @@ def build_inventory(findings: dict[str, list[dict[str, Any]]]) -> dict[str, Any]
     inventory: list[dict[str, Any]] = []
     unknown_or_ambiguous: list[dict[str, Any]] = []
 
-    # This inventory is the canonical set of documented runtime/tooling env knobs.
-    # Test-only probes and ad hoc gate-local overrides are intentionally excluded
-    # unless they are promoted into the documented semantics table.
+    # Include documented tooling controls and literal keys from ABI sources.
+    # Exclude gate-local overrides, build symbols and debug-only test probes.
     for key in sorted(findings):
-        if key not in SEMANTICS:
+        if key not in SEMANTICS and not any(
+            row["path"].startswith("crates/frankenlibc-abi/src/")
+            and (Path(row["path"]).name, key) not in TEST_PROBES
+            and re.search(rf'"{key}=?"', row["snippet"])
+            for row in findings[key]
+        ):
             continue
         accesses = sorted(findings[key], key=lambda row: (row["path"], row["line"]))
         counts = {"read": 0, "write": 0, "read_write": 0, "reference": 0}

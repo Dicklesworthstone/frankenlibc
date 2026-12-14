@@ -126,7 +126,7 @@
       "stub_generator_macros": [],
       "host_census": {
         "path": "/data/projects/frankenlibc/tests/conformance/host_delegation_census.v1.json",
-        "artifact_sha256": "6394dfe37212724b248ac4d3777fc4ab0df5a4acdd07e8556cf67adc5fe19f86",
+        "artifact_sha256": "ab8ad73b5f82530fe44fdfd5cb6d79c979e668a1ff3b971a781d9b41e1156265",
         "schema_version": "host_delegation_census.v1",
         "detector_version": 28,
         "source_tree_sha256": "9bd9de923e2cc43b22bc879932c8b917da907f1d24a7041d4e3abc44c7afa94d"

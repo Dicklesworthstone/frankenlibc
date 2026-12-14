@@ -36,7 +36,7 @@ use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
 
-use arbitrary::Arbitrary;
+use arbitrary::{Arbitrary, Unstructured};
 use frankenlibc_abi::pthread_abi::{
     pthread_barrier_destroy, pthread_barrier_init, pthread_barrier_wait,
     pthread_barrierattr_destroy, pthread_barrierattr_getpshared, pthread_barrierattr_init,
@@ -203,7 +203,44 @@ fn apply_op(op: &Op) {
     }
 }
 
-fuzz_target!(|input: PthreadMiscFuzzInput| {
+fn directed_input(data: &[u8]) -> Option<PthreadMiscFuzzInput> {
+    let scenario = data.strip_prefix(b"pthread_sync_misc:")?;
+    let scenario = std::str::from_utf8(scenario).ok()?.trim();
+    let ops = match scenario {
+        "valid-barrier-spin-once" => vec![
+            Op::BarrierAttrRoundTripPshared { pshared: false },
+            Op::BarrierSingleThreadCount1,
+            Op::SpinlockTryTwice { pshared: false },
+            Op::PthreadOnceSingle,
+        ],
+        "boundary-once-repeated-and-pshared" => vec![
+            Op::BarrierAttrRoundTripPshared { pshared: true },
+            Op::SpinlockTryTwice { pshared: true },
+            Op::PthreadOnceRepeated { times: 0 },
+            Op::PthreadOnceRepeated { times: 8 },
+            Op::PthreadOnceRepeated { times: u8::MAX },
+        ],
+        "all-paths" => vec![
+            Op::BarrierAttrRoundTripPshared { pshared: false },
+            Op::BarrierAttrRoundTripPshared { pshared: true },
+            Op::BarrierSingleThreadCount1,
+            Op::SpinlockTryTwice { pshared: false },
+            Op::SpinlockTryTwice { pshared: true },
+            Op::PthreadOnceSingle,
+            Op::PthreadOnceRepeated { times: 4 },
+        ],
+        _ => return None,
+    };
+    Some(PthreadMiscFuzzInput { ops })
+}
+
+fuzz_target!(|data: &[u8]| {
+    let Some(input) = directed_input(data).or_else(|| {
+        let mut u = Unstructured::new(data);
+        PthreadMiscFuzzInput::arbitrary(&mut u).ok()
+    }) else {
+        return;
+    };
     if input.ops.len() > MAX_OPS {
         return;
     }
