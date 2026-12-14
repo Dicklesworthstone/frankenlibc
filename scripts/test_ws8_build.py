@@ -1,5 +1,6 @@
 """Receipt and installed-provider controls. No synthetic input qualifies a release."""
 
+import ctypes
 import hashlib
 import json
 import os
@@ -213,11 +214,21 @@ class StandalonePair(unittest.TestCase):
 
         link(old, "-shared", "-Wl,-soname,ld-frankenlibc.so")
         shutil.copy2(old, new)
+        arch = os.uname().machine
         for interpreter in (old, new):
-            link(probe, "-pie", f"-Wl,--dynamic-linker,{interpreter}", "-Wl,--no-as-needed", "-l:libm.so.6")
+            link(probe, "-pie", f"-Wl,--dynamic-linker,{interpreter}", "-Xlinker", "-rpath",
+                 "-Xlinker", str(interpreter.parent), "-Wl,--no-as-needed", "-l:libm.so.6")
             for candidate in (old, new):
-                self.assertEqual(valid_probe_elf(probe, os.uname().machine, candidate,
-                                                 dependencies=("libm.so.6",)), candidate == interpreter)
+                self.assertEqual(valid_probe_elf(probe, arch, candidate, dependencies=("libm.so.6",)),
+                                 candidate == interpreter)
+
+        # A rebuilt PT_INTERP can still hide a stale RUNPATH behind LD_LIBRARY_PATH.
+        for search in (None, str(original), f"{moved}:", f"{original}:{moved}", f"{moved}:{original}"):
+            flags = [] if search is None else ["-Xlinker", "-rpath", "-Xlinker", search]
+            link(probe, "-pie", f"-Wl,--dynamic-linker,{new}", *flags, "-Wl,--no-as-needed", "-l:libm.so.6")
+            self.assertFalse(valid_probe_elf(probe, arch, new, dependencies=("libm.so.6",)))
+            self.assertEqual(valid_probe_elf(probe, arch, new, dependencies=("libm.so.6",),
+                                             library_dirs=(moved, original)), search == f"{moved}:{original}")
 
     def test_installed_pair_rejects_substitution_and_links_outside_prefix(self):
         for case in ("valid", "other-loader", "other-library", "external", "wrong-link", "missing"):
@@ -241,43 +252,95 @@ class StandalonePair(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         installed_pair(*args)
 
-    def test_installed_probe_requires_both_mappings_and_each_requested_observation(self):
-        names = ["runtime_ready", "child_maps_complete", "format_exact", "format_truncation"]
-        checks = [{"name": name, "passed": True} for name in names]
-        providers = [{"symbol": symbol, "address": "0x1100"} for symbol in sorted(REQUIRED_PROVIDERS)]
-        library = f"1000-2000 r-xp 00000000 00:00 0 {self.library}\n"
-        loader = f"3000-4000 r-xp 00000000 00:00 0 {self.loader}\n"
-        observation = dict(case_id="format_stdio", mode="strict", status="pass", executed=len(checks),
-                           checks=checks, providers=providers, maps=library + loader)
+    @staticmethod
+    def mapping(bounds, path):
+        info = path.stat()
+        device = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}"
+        return f"{bounds} r-xp 00000000 {device} {info.st_ino} {path}\n"
 
-        def evaluate(**fields):
-            run = dict(executed=True, exit_code=0, stdout=json.dumps({**observation, **fields}))
-            return evaluate_probe(run, "format_stdio", "strict", self.library, self.loader)
-
-        self.assertEqual(evaluate()["status"], "pass")
+    def test_mapping_issues_checks_every_required_file(self):
+        library = self.mapping("1000-2000", self.library)
+        loader = self.mapping("3000-4000", self.loader)
         self.assertEqual(mapping_issues(library + loader, self.root), [])
         cxx = self.root / "libstdc++.so.6"
-        cxx_map = f"5000-6000 r-xp 00000000 00:00 0 {cxx}\n"
-        for extra in ("", cxx_map.replace("r-xp", "r--p"), cxx_map.replace(str(cxx), "/lib/libstdc++.so.6")):
+        cxx.touch()
+        cxx_map = self.mapping("5000-6000", cxx)
+        for extra in ("", cxx_map.replace("r-xp", "r--p")):
             with self.subTest(extra=extra):
                 self.assertEqual(mapping_issues(library + loader + extra, self.root, additional=(cxx,)),
                                  ["missing_mapping:libstdc++.so.6"])
         self.assertEqual(mapping_issues(library + loader + cxx_map, self.root, additional=(cxx,)), [])
-        for invalid in ("", "no maps", library, loader, library.replace("r-xp", "r--p") + loader):
+        for name in ("/lib/libstdc++.so.6", "/lib/libstdc++.so.6.0.35"):
+            foreign = f"7000-8000 r-xp 00000000 00:00 0 {name}\n"
+            self.assertEqual(mapping_issues(library + loader + foreign, self.root, additional=(cxx,)),
+                             [name, "missing_mapping:libstdc++.so.6"])
+            self.assertEqual(mapping_issues(library + loader + cxx_map + foreign, self.root, additional=(cxx,)),
+                             [name])
+        stale = cxx_map.replace(f" {cxx.stat().st_ino} ", " 0 ")
+        self.assertTrue(mapping_issues(library + loader + stale, self.root, additional=(cxx,)))
+        for invalid in ("", "no maps", library, loader, library.replace("r-xp", "r--p") + loader,
+                        library + loader + loader, library + loader.replace("3000-", "1800-")):
             with self.subTest(maps=invalid):
                 self.assertTrue(mapping_issues(invalid, self.root))
+        host = "5000-6000 r-xp 00000000 00:00 0 /lib/libc.so.6\n"
+        self.assertEqual(mapping_issues(library + loader + host, self.root), ["/lib/libc.so.6"])
+
+    def test_installed_probe_requires_both_mappings_and_each_requested_observation(self):
+        # A real ELF and the system loader provide independent addresses. These
+        # test markers are never called or submitted as runtime evidence.
+        path = self.root / "markers.so"
+        versions = self.root / "markers.map"
+        versions.write_text("OLD {}; NEW {} OLD;\n")
+        source = "".join(f"void {s}(void) {{}}\n" for s in sorted(REQUIRED_PROVIDERS - {"malloc"}))
+        source += """
+            void compat(void) {}
+            void current(void) {}
+            __asm__(".symver compat,malloc@OLD");
+            __asm__(".symver current,malloc@@NEW");
+        """
+        subprocess.run(["cc", "-nostdlib", "-fPIC", "-fno-builtin", "-shared", "-x", "c", "-",
+                        f"-Wl,--version-script={versions}", "-o", str(path)], input=source, text=True,
+                       check=True, timeout=30)
+        handle = ctypes.CDLL(str(path))
+
+        def address(symbol):
+            return hex(ctypes.cast(getattr(handle, symbol), ctypes.c_void_p).value)
+
+        names = ["runtime_ready", "child_maps_complete", "format_exact", "format_truncation"]
+        checks = [{"name": name, "passed": True} for name in names]
+        providers = [{"symbol": s, "address": address(s)} for s in sorted(REQUIRED_PROVIDERS)]
+        library = "".join(row + "\n" for row in Path("/proc/self/maps").read_text().splitlines()
+                          if row.endswith(str(path)))
+        loader = self.mapping("3000-4000", self.loader)
+        observation = dict(case_id="format_stdio", mode="strict", status="pass", executed=len(checks),
+                           checks=checks, providers=providers, maps=loader + library)
+
+        def evaluate(**fields):
+            run = dict(executed=True, exit_code=0, stdout=json.dumps({**observation, **fields}))
+            return evaluate_probe(run, "format_stdio", "strict", path, self.loader)
+
+        self.assertEqual(evaluate()["status"], "pass")
         self.assertEqual(evaluate(maps=library)["reason"], "installed_loader_not_mapped")
         host = "5000-6000 r-xp 00000000 00:00 0 /lib/libc.so.6\n"
-        self.assertEqual(evaluate(maps=library + host)["reason"], "installed_loader_not_mapped")
-        self.assertEqual(evaluate(maps=library + loader + host)["status"], "blocked")
-        self.assertEqual(mapping_issues(library + loader + host, self.root), ["/lib/libc.so.6"])
+        self.assertEqual(evaluate(maps=host + library)["reason"], "installed_loader_not_mapped")
+        self.assertEqual(evaluate(maps=loader + host + library)["status"], "blocked")
+        for wrong in (address("free"), address("compat"), hex(int(address("malloc"), 16) + 1)):
+            changed = [dict(p, address=wrong) if p["symbol"] == "malloc" else p for p in providers]
+            row = evaluate(providers=changed)
+            self.assertEqual(row["reason"], "wrong_runtime_provider")
+            self.assertIn("malloc", row["detail"])
+        code = next(line for line in library.splitlines() if "r-xp" in line)
+        for field in (2, 3, 4):
+            words = code.split(maxsplit=5)
+            words[field] = "00:00" if field == 3 else "1"
+            self.assertEqual(evaluate(maps=loader + library.replace(code, " ".join(words)))["status"], "fail")
         for mutation in (
             dict(mode="hardened"), dict(case_id="edge_boundary"), dict(executed=0, checks=[]),
             dict(executed=len(checks) - 1, checks=checks[:-1]), dict(checks=checks + checks[:1], executed=5),
             dict(providers=providers + providers[:1]), dict(providers=providers[:-1]),
             dict(providers=[dict(providers[0], address="0x2000"), *providers[1:]]),
-            dict(maps=library.replace("r-xp", "r--p") + loader),
-            dict(maps=library + loader.replace("r-xp", "r--p")),
+            dict(maps=loader + library.replace("r-xp", "r--p")),
+            dict(maps=loader.replace("r-xp", "r--p") + library),
         ):
             with self.subTest(mutation=mutation):
                 self.assertEqual(evaluate(**mutation)["status"], "fail")

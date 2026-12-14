@@ -303,7 +303,7 @@ def main() -> int:
                 standalone_ms=res["elapsed_ms"],
                 status="pass" if ok else "fail",
                 detail={"exit_code": res["exit_code"], "stderr": res["stderr"][:300],
-                        "reason": checked.get("reason"), "observed": checked.get("observed")},
+                        "reason": checked.get("reason"), "detail": checked.get("detail"), "observed": checked.get("observed")},
             )
 
     # =========================================================================
@@ -435,15 +435,16 @@ int main(int argc, char **argv) {
         sqlite3_free(err);
         return 11;
     }
-    sqlite3_close(db);
+    if (sqlite3_close(db) != 0) return 12;
     FILE *m = fopen("/proc/self/maps", "r");
     FILE *out = fopen(argv[2], "w");
     if (!m || !out) return 12;
     char buf[4096];
     size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), m)) > 0) fwrite(buf, 1, n, out);
-    fclose(m);
-    fclose(out);
+    while ((n = fread(buf, 1, sizeof(buf), m)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) return 13;
+    }
+    if (ferror(m) || !feof(m) || fclose(m) || fclose(out)) return 14;
     return 0;
 }
 """,
@@ -471,7 +472,7 @@ int main(int argc, char **argv) {
         ]
     )
     if cc_sql["exit_code"] != 0 or not valid_probe_elf(
-            sqlite_bin, "x86_64", inst_ld, dependencies=("libsqlite3.so.0", "libc.so.6")):
+            sqlite_bin, "x86_64", inst_ld, dependencies=("libsqlite3.so.0", "libc.so.6"), library_dirs=(inst_dir, app_lib)):
         raise ValueError(f"failed to link or verify standalone SQLite PIE: {cc_sql['stderr']}")
     for fl_mode in ("strict", "hardened"):
         maps_file = run_dir / f"sqlite_{fl_mode}.maps"
@@ -479,7 +480,8 @@ int main(int argc, char **argv) {
             [str(sqlite_bin), sql_script, str(maps_file)],
             env=clean_env({"FRANKENLIBC_MODE": fl_mode}),
         )
-        host_hits = mapping_issues(maps_file.read_text(encoding="utf-8"), inst_dir) if maps_file.is_file() else ["maps_missing"]
+        host_hits = mapping_issues(maps_file.read_text(encoding="utf-8") if maps_file.is_file() else "",
+                                   inst_dir, additional=(app_lib / "libsqlite3.so.0",))
         parity = res["exit_code"] == 0 and res["stdout"] == expected_sql_out and len(expected_sql_out.splitlines()) == 7
         record(
             "sqlite3_nostdlib_libsqlite3",
@@ -662,8 +664,10 @@ int main(int argc, char **argv) {
     )
     cli_glibc = run_dir / "posix_cli_glibc"
     cli_standalone = run_dir / "posix_cli_standalone"
-    run_cmd(["cc", "-O2", str(cli_c), "-o", str(cli_glibc)])
-    run_cmd(
+    cli_reference = run_cmd(["cc", "-O2", str(cli_c), "-o", str(cli_glibc)])
+    if cli_reference["exit_code"] != 0:
+        raise ValueError(f"failed to build CLI reference: {cli_reference['stderr']}")
+    cli_build = run_cmd(
         [
             "python3",
             str(ROOT / "scripts/link_standalone.py"),
@@ -678,6 +682,9 @@ int main(int argc, char **argv) {
             "-O2",
         ]
     )
+    if cli_build["exit_code"] != 0 or not valid_probe_elf(cli_standalone, "x86_64", inst_ld):
+        raise ValueError(f"failed to link or verify standalone CLI PIE: {cli_build['stderr']}")
+
     # Warmup + median of 3 runs for stable same-invocation ratio
     def bench_median(cmd: list[str], env: dict[str, str]) -> tuple[dict[str, Any], float]:
         warmup = run_cmd(cmd, env=env)
@@ -812,7 +819,7 @@ int main(int argc, char **argv) {
             "-l:libstdc++.so.6", "-l:libc.so.6", "-o", str(cxx_pie),
         ])
         if pie_build["exit_code"] != 0 or not valid_probe_elf(
-                cxx_pie, "x86_64", inst_ld, dependencies=("libstdc++.so.6", "libc.so.6")):
+                cxx_pie, "x86_64", inst_ld, dependencies=("libstdc++.so.6", "libc.so.6"), library_dirs=(inst_dir, app_lib)):
             raise ValueError(f"failed to link or verify {fixture} standalone PIE: {pie_build['stderr']}")
         run_cxx(f"cxx20_nostdlib_{check}", cxx_pie, [str(cxx_pie)], glibc_cxx)
 
@@ -825,7 +832,9 @@ int main(int argc, char **argv) {
         encoding="utf-8",
     )
     ie_so = run_dir / "libie_tls.so"
-    run_cmd(["cc", "-shared", "-fPIC", "-ftls-model=initial-exec", "-nostdlib", "-o", str(ie_so), str(ie_c)])
+    ie_build = run_cmd(["cc", "-shared", "-fPIC", "-ftls-model=initial-exec", "-nostdlib", "-o", str(ie_so), str(ie_c)])
+    if ie_build["exit_code"] != 0:
+        raise ValueError(f"failed to build initial-exec TLS DSO: {ie_build['stderr']}")
 
     ns_c = run_dir / "ns_dso.c"
     ns_c.write_text(
@@ -833,7 +842,9 @@ int main(int argc, char **argv) {
         encoding="utf-8",
     )
     ns_so = run_dir / "libns_dso.so"
-    run_cmd(["cc", "-shared", "-fPIC", "-nostdlib", "-o", str(ns_so), str(ns_c)])
+    ns_build = run_cmd(["cc", "-shared", "-fPIC", "-nostdlib", "-o", str(ns_so), str(ns_c)])
+    if ns_build["exit_code"] != 0:
+        raise ValueError(f"failed to build namespace DSO: {ns_build['stderr']}")
 
     stress_c = run_dir / "standalone_runtime_stress.c"
     stress_c.write_text(
@@ -852,6 +863,7 @@ int main(int argc, char **argv) {
 #include <sys/wait.h>
 #include <crypt.h>
 #include <immintrin.h>
+#include <errno.h>
 
 static long (*g_ie_get)(void);
 static void (*g_ie_set)(long);
@@ -877,37 +889,38 @@ static long read_rss_kb(void) {
     char line[256];
     long rss = -1;
     while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "VmRSS:", 6) == 0) { rss = strtol(line + 6, NULL, 10); break; }
+        if (strncmp(line, "VmRSS:", 6) == 0) {
+            char *end;
+            errno = 0;
+            long value = strtol(line + 6, &end, 10);
+            if (!errno && value > 0 && strcmp(end, " kB\n") == 0) rss = value;
+            break;
+        }
     }
-    fclose(f);
-    return rss;
+    return fclose(f) == 0 ? rss : -1;
 }
-static char g_maps_out_path[512];
+static const char *g_maps_out_path;
 static void append_maps_phase(const char *phase) {
-    if (!g_maps_out_path[0]) return;
+    /* A failed final snapshot must also fail the process during atexit. */
     FILE *out = fopen(g_maps_out_path, "a");
-    if (!out) return;
-    fprintf(out, "=== PHASE %s ===\n", phase);
     FILE *m = fopen("/proc/self/maps", "r");
-    if (m) {
-        char buf[4096];
-        size_t k;
-        while ((k = fread(buf, 1, sizeof(buf), m)) > 0) fwrite(buf, 1, k, out);
-        fclose(m);
+    if (!out || !m || fprintf(out, "=== PHASE %s ===\n", phase) < 0) _exit(71);
+    char buf[4096];
+    size_t k;
+    while ((k = fread(buf, 1, sizeof(buf), m)) > 0) {
+        if (fwrite(buf, 1, k, out) != k) _exit(71);
     }
-    fclose(out);
+    if (ferror(m) || !feof(m) || fclose(m) || fclose(out)) _exit(71);
 }
 static void shutdown_maps_trace(void) {
     append_maps_phase("atexit_shutdown");
 }
 int main(int argc, char **argv) {
     if (argc < 4) return 2;
-    const char *ie_path = argv[1], *ns_path = argv[2], *maps_out = argv[3];
-    snprintf(g_maps_out_path, sizeof(g_maps_out_path), "%s", maps_out);
+    const char *ie_path = argv[1], *ns_path = argv[2];
+    g_maps_out_path = argv[3];
     FILE *trunc = fopen(g_maps_out_path, "w");
-    if (!trunc) return 70;
-    fclose(trunc);
-    atexit(shutdown_maps_trace);
+    if (!trunc || fclose(trunc) || atexit(shutdown_maps_trace)) return 70;
     append_maps_phase("startup");
 
     void *h_ie = dlopen(ie_path, RTLD_NOW | RTLD_LOCAL);
@@ -919,8 +932,11 @@ int main(int argc, char **argv) {
     g_ie_set(0xAABBCCDD11223344L);
     pthread_t th[4];
     for (int i = 0; i < 4; i++) if (pthread_create(&th[i], NULL, ie_worker, (void *)(intptr_t)(0x7000 + i)) != 0) return 13;
-    for (int i = 0; i < 4; i++) { void *r = NULL; pthread_join(th[i], &r); if (r) return 14; }
-    if (g_ie_get() != 0xAABBCCDD11223344L) return 15;
+    for (int i = 0; i < 4; i++) {
+        void *r = NULL;
+        if (pthread_join(th[i], &r) != 0 || r) return 14;
+    }
+    if ((unsigned long)g_ie_get() != 0xAABBCCDD11223344UL) return 15;
 
     void *h_ns1 = dlmopen(LM_ID_NEWLM, ns_path, RTLD_NOW | RTLD_LOCAL);
     void *h_ns2 = dlmopen(LM_ID_NEWLM, ns_path, RTLD_NOW | RTLD_LOCAL);
@@ -931,9 +947,10 @@ int main(int argc, char **argv) {
     if (id1 <= 0 || id2 <= 0 || id1 == id2) return 22;
     int (*g1)(void) = dlsym(h_ns1, "ns_get"); void (*s1)(int) = dlsym(h_ns1, "ns_set");
     int (*g2)(void) = dlsym(h_ns2, "ns_get"); void (*s2)(int) = dlsym(h_ns2, "ns_set");
+    if (!g1 || !s1 || !g2 || !s2) return 23;
     s1(777); s2(888);
     if (g1() != 777 || g2() != 888) return 23;
-    dlclose(h_ns1); dlclose(h_ns2);
+    if (dlclose(h_ns1) || dlclose(h_ns2)) return 24;
     append_maps_phase("post_dlclose");
 
     __m256d (*vcos)(__m256d) = dlsym(RTLD_DEFAULT, "_ZGVdN4v_cos");
@@ -943,10 +960,12 @@ int main(int argc, char **argv) {
     double in_d[4] = {0.0, 0.5, 1.25, -2.5}, rc[4], rs[4];
     _mm256_storeu_pd(rc, vcos(_mm256_loadu_pd(in_d)));
     _mm256_storeu_pd(rs, vsin(_mm256_loadu_pd(in_d)));
-    for (int i = 0; i < 4; i++) if (fabs(rc[i] - cos(in_d[i])) > 1e-12 || fabs(rs[i] - sin(in_d[i])) > 1e-12) return 30;
+    for (int i = 0; i < 4; i++) {
+        if (!(fabs(rc[i] - cos(in_d[i])) <= 1e-12 && fabs(rs[i] - sin(in_d[i])) <= 1e-12)) return 30;
+    }
     float in_f[8] = {-3.0f, -1.5f, -0.5f, 0.0f, 0.25f, 0.75f, 1.5f, 3.0f}, rsf[8];
     _mm256_storeu_ps(rsf, vsinf(_mm256_loadu_ps(in_f)));
-    for (int i = 0; i < 8; i++) if (fabsf(rsf[i] - sinf(in_f[i])) > 1e-6f) return 31;
+    for (int i = 0; i < 8; i++) if (!(fabsf(rsf[i] - sinf(in_f[i])) <= 1e-6f)) return 31;
 
     char *hashed = crypt("correct-horse-battery", "$y$j9T$saltsalt");
     if (!hashed || strncmp(hashed, "$y$j9T$saltsalt$", 16) != 0) return 40;
@@ -957,8 +976,7 @@ int main(int argc, char **argv) {
     usleep(5000);
     if (pthread_cancel(cth) != 0) return 51;
     void *cres = NULL;
-    pthread_join(cth, &cres);
-    if (cres != PTHREAD_CANCELED || !g_cancel_cleaned) return 52;
+    if (pthread_join(cth, &cres) != 0 || cres != PTHREAD_CANCELED || !g_cancel_cleaned) return 52;
 
     pid_t pid = fork();
     if (pid < 0) return 53;
@@ -967,14 +985,18 @@ int main(int argc, char **argv) {
     if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 42) return 54;
 
     long rss_before = read_rss_kb();
+    if (rss_before < 0) return 62;
     for (int i = 0; i < 10000; i++) {
         size_t sz = 64 + (size_t)(i % 4096);
-        char *p = (char *)malloc(sz);
+        volatile unsigned char *p = malloc(sz);
         if (!p) return 60;
-        p[0] = (char)i; p[sz - 1] = (char)(i ^ 0x5A);
-        free(p);
+        p[0] = (unsigned char)i;
+        p[sz - 1] = (unsigned char)(i ^ 0x5A);
+        free((void *)p);
     }
-    long delta_kb = read_rss_kb() - rss_before;
+    long rss_after = read_rss_kb();
+    if (rss_after < 0) return 62;
+    long delta_kb = rss_after - rss_before;
     if (delta_kb > 32768) return 61;
 
     append_maps_phase("steady_state");
@@ -985,7 +1007,7 @@ int main(int argc, char **argv) {
         encoding="utf-8",
     )
     stress_bin = run_dir / "standalone_runtime_stress"
-    run_cmd(
+    stress_build = run_cmd(
         [
             "cc",
             "-fPIE",
@@ -1005,6 +1027,9 @@ int main(int argc, char **argv) {
             str(stress_bin),
         ]
     )
+    if stress_build["exit_code"] != 0 or not valid_probe_elf(
+            stress_bin, "x86_64", inst_ld, dependencies=("libc.so.6",), library_dirs=(inst_dir, app_lib)):
+        raise ValueError(f"failed to link or verify standalone stress PIE: {stress_build['stderr']}")
     for fl_mode in ("strict", "hardened"):
         maps_file = run_dir / f"stress_{fl_mode}.maps"
         res = run_cmd(
@@ -1020,7 +1045,7 @@ int main(int argc, char **argv) {
                      for hit in mapping_issues(maps, inst_dir)]
         ok = (
             res["exit_code"] == 0
-            and "standalone_stress_ok" in res["stdout"]
+            and re.fullmatch(r"standalone_stress_ok delta_kb=-?\d+\n", res["stdout"])
             and not host_hits
             and not phases[0] and phases_seen == required
         )
@@ -1093,7 +1118,9 @@ int main(int argc, char **argv) {
         encoding="utf-8",
     )
     neg_host_bin = run_dir / "neg_host_bin"
-    run_cmd(["cc", "-O2", str(neg_maps_c), "-o", str(neg_host_bin)])
+    neg_build = run_cmd(["cc", "-O2", str(neg_maps_c), "-o", str(neg_host_bin)])
+    if neg_build["exit_code"] != 0:
+        raise ValueError(f"failed to build host mapping control: {neg_build['stderr']}")
     neg_host_run = run_cmd([str(neg_host_bin)])
     _, neg_host_hits = runtime_mappings(neg_host_run["stdout"], inst_libc, inst_ld)
     # Also test LD_PRELOAD=/lib/x86_64-linux-gnu/libc.so.6 against our standalone probe

@@ -75,7 +75,7 @@ fixtures_dir = Path(sys.argv[9]).resolve()
 capture_fixtures = bool(int(sys.argv[10]))
 sys.path.insert(0, str(root / "scripts"))
 from link_standalone import check_arm_loader
-from ws8_build import runtime_mappings, validate_outputs
+from ws8_build import check_provider_addresses, runtime_mappings, validate_outputs
 
 CC = shutil.which("aarch64-linux-gnu-gcc")
 CXX = shutil.which("aarch64-linux-gnu-g++")
@@ -1683,6 +1683,10 @@ run_conformance_26_suite()
 def run_math_bindings():
     src = root / "tests/integration/fixture_math.c"
     obj = work_dir / "math_bindings.o"
+    families = ("ceil floor fabs round roundeven rint sqrt trunc copysign fdim fmin fmax "
+                "fminimum fmaximum fminimum_num fmaximum_num fmod fma").split()
+    expected = {name + suffix for name in families for suffix in ("", "f", "f128")} | {"cbrt", "cbrtf"}
+    count = len(expected)
     run_cmd([CC, "-O2", "-fPIE", "-fno-builtin", "-DTEST_AARCH64_MATH_EXPORTS",
              "-c", str(src), "-o", str(obj)], check=True)
     for label, library, digest, execute in (
@@ -1704,13 +1708,26 @@ def run_math_bindings():
             result = execute(binary, mode, env={"FRANKENLIBC_TEST_LIBRARY": str(library)})
             lines = result.stdout.splitlines()
             issues = []
-            if (result.returncode or len(lines) < 3 or lines[0] != "AArch64 math bindings checked: 56"
+            if (result.returncode or len(lines) < count + 3 or lines[count] != f"AArch64 math bindings checked: {count}"
                     or lines[-1] != "fixture_math: PASS (3 tests)"):
                 issues.append("unexpected fixture result")
             hosts = []
+            verified = 0
             if not issues:
                 try:
-                    executable, foreign = runtime_mappings("\n".join(lines[1:-1]), library, st_ld)
+                    providers = {}
+                    for line in lines[:count]:
+                        match = re.fullmatch(r"provider (\w+) (0x[0-9a-fA-F]+)", line)
+                        if not match:
+                            raise ValueError(f"invalid math provider row: {line[:128]}")
+                        providers[match[1]] = int(match[2], 16)
+                    if set(providers) != expected:
+                        raise ValueError(f"missing math providers: {sorted(expected - providers.keys())}")
+                    segments = []
+                    executable, foreign = runtime_mappings("\n".join(lines[count + 1:-1]), library, st_ld,
+                                                            provider_maps=segments)
+                    check_provider_addresses(library, segments, providers)
+                    verified = len(providers)
                     mapped = {path for _, _, path in executable}
                     if library not in mapped:
                         issues.append("missing executable library mapping")
@@ -1718,12 +1735,13 @@ def run_math_bindings():
                         hosts = foreign
                         if st_ld not in mapped:
                             issues.append("missing standalone interpreter mapping")
-                except ValueError as error:
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                     issues.append(str(error))
             ok = not issues and not hosts
             record("math_bindings", f"{label}_{mode}", digest, int(ok), int(not ok), len(hosts),
                    "pass" if ok else "fail", {"exit_code": result.returncode, "issues": issues,
-                   "host_hits": hosts, "stderr": result.stderr[:400], "object_sha256": sha256_file(obj)})
+                   "host_hits": hosts, "verified_addresses": verified,
+                   "stderr": result.stderr[:400], "object_sha256": sha256_file(obj)})
 
 run_math_bindings()
 

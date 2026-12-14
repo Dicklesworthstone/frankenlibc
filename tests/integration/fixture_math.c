@@ -47,6 +47,7 @@ static int check_arm_math(const struct stat *wanted) {
         fprintf(stderr, "FAIL: %s%s\n", #name, #suffix); \
         return 1; \
     } \
+    if (printf("provider %s %p\n", #name #suffix, (void *)fn) < 0) return 1; \
     ++calls; \
 } while (0)
 #define CHECK_TYPE(s, t) \

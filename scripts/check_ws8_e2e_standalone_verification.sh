@@ -243,7 +243,7 @@ def run_architecture(arch: str, installed_prefix: pathlib.Path | None = None) ->
             or receipt.get("library_sha256") != build["artifact_sha256"]
             or receipt.get("ld_so_sha256") != build["ld_so_sha256"]):
         return dict(row, status="fail", reason="wrong_probe_build_inputs")
-    if not ws8_build.valid_probe_elf(probe, arch, loader):
+    if not ws8_build.valid_probe_elf(probe, arch, loader, library_dirs=(artifact.parent,)):
         return dict(row, status="fail", reason="wrong_probe_elf")
     if installed_prefix is not None:
         artifact, loader = ws8_build.installed_pair(installed_prefix, build["artifact_sha256"], build["ld_so_sha256"])
@@ -255,10 +255,10 @@ def run_architecture(arch: str, installed_prefix: pathlib.Path | None = None) ->
         for mode in modes:
             cmd = ws8_build.probe_invocation(probe, case, artifact, loader, installed=installed_prefix is not None)
             if runner:
-                cmd = runner + ["-E", f"FRANKENLIBC_MODE={mode}", "-E", f"LD_LIBRARY_PATH={artifact.parent}", *cmd]
+                cmd = runner + ["-E", f"FRANKENLIBC_MODE={mode}", *cmd]
                 env = None
             else:
-                env = {"FRANKENLIBC_MODE": mode, "LD_LIBRARY_PATH": str(artifact.parent)}
+                env = {"FRANKENLIBC_MODE": mode}
             execution = run_cmd(cmd, env=env)
             row["cases"][case + ":" + mode] = evaluate_probe(execution, case, mode, artifact, loader)
     row.update(status=aggregate([inspection] + list(row["cases"].values())), probe_sha256=digest(probe), probe_build=receipt)
@@ -301,7 +301,7 @@ def compile_provider_probe(artifact, loader, probe, arch):
     compilation = run_cmd(command, timeout=120, env={"CC": "aarch64-linux-gnu-gcc"} if arch == "aarch64" else None)
     if compilation["exit_code"] != 0 or compilation.get("timed_out"):
         return {"status": "fail", "reason": "probe_compilation_failed", "execution": compilation}
-    if not ws8_build.valid_probe_elf(probe, arch, loader):
+    if not ws8_build.valid_probe_elf(probe, arch, loader, library_dirs=(artifact.parent,)):
         return {"status": "fail", "reason": "wrong_probe_elf"}
     if source_identity() != identity:
         return {"status": "fail", "reason": "source_changed_during_build"}

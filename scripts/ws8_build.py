@@ -8,8 +8,9 @@ import pathlib
 import re
 import shutil
 import subprocess
-from typing import Any
+from typing import Any, NamedTuple
 
+from audit_abi_exports import parse_elf
 from link_standalone import executable_entry, inspect, inspect_interpreter
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -321,9 +322,13 @@ def probe_command(probe, library, loader):
     ]
 
 
-def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replace.so",)):
-    """Check PT_INTERP before execution. Mapping the right library alone is insufficient."""
+def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replace.so",), library_dirs=None):
+    """Check PT_INTERP, library search order and dependencies before execution."""
     machine = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}[arch]
+    directories = (loader.parent,) if library_dirs is None else library_dirs
+    if not directories or any(not directory.is_absolute() or ":" in str(directory) for directory in directories):
+        return False
+    search_path = ":".join(map(str, directories))
     env = {key: value for key, value in os.environ.items()
            if key not in {"LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT"}}
     for is_probe, path in ((True, probe), (False, loader)):
@@ -340,7 +345,8 @@ def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replac
             return False
         needed = re.findall(r"\(NEEDED\).*?\[(.*?)\]", run.stdout)
         if is_probe:
-            if interpreters != [str(loader)] or needed != list(dependencies):
+            paths = re.findall(r"\((?:RUNPATH|RPATH)\).*?\[(.*)\]$", run.stdout, re.M)
+            if interpreters != [str(loader)] or needed != list(dependencies) or paths != [search_path]:
                 return False
         elif interpreters or needed or re.findall(r"\(SONAME\).*?\[(.*?)\]", run.stdout) != ["ld-frankenlibc.so"]:
             return False
@@ -400,37 +406,110 @@ def wrong_libm_rejected(listing, directory, app_lib, host_libm, rejected, restor
     } and restored["exit_code"] == 0 and restored["stdout"] == "4.0\n")
 
 
-def runtime_mappings(maps, artifact, loader):
+class FileMapping(NamedTuple):
+    low: int
+    high: int
+    offset: int
+    executable: bool
+
+
+def runtime_mappings(maps, artifact, loader, *, provider_maps=None, additional=()):
     executable = set()
     host = set()
+    required_names = tuple(p.name for p in additional)
+    previous_end = 0
     for line in maps.splitlines():
         fields = line.split(maxsplit=5)
-        if len(fields) < 5 or not re.fullmatch(r"[r-][w-][x-][ps]", fields[1]):
+        if (len(fields) < 5 or not re.fullmatch(r"[r-][w-][x-][ps]", fields[1])
+                or not re.fullmatch(r"[0-9a-fA-F]+-[0-9a-fA-F]+", fields[0])
+                or not re.fullmatch(r"[0-9a-fA-F]+", fields[2])
+                or not re.fullmatch(r"[0-9a-fA-F]+:[0-9a-fA-F]+", fields[3])
+                or not fields[4].isdecimal()):
             raise ValueError("malformed maps row")
         low, high = (int(n, 16) for n in fields[0].split("-"))
-        if low >= high:
+        if low < previous_end or low >= high:
             raise ValueError("invalid mapping bounds")
+        previous_end = high
         if len(fields) < 6 or not fields[5].startswith("/"):
             continue
         mapped = pathlib.Path(fields[5])
         path = mapped.resolve()
+        if loader is not None and path in (artifact, loader, *additional):
+            # A pathname can be reused after a build or a package upgrade.
+            info = path.stat()
+            device = tuple(int(part, 16) for part in fields[3].split(":"))
+            if device != (os.major(info.st_dev), os.minor(info.st_dev)) or int(fields[4]) != info.st_ino:
+                raise ValueError(f"mapped file identity mismatch: {path}")
+            if path == artifact and provider_maps is not None:
+                provider_maps.append(FileMapping(low, high, int(fields[2], 16), fields[1][2] == "x"))
         if (HOST_LIBRARY.match(mapped.name) or mapped.name in {"libfrankenlibc_replace.so", "ld-frankenlibc.so"}) \
                 and path not in (artifact, loader):
+            host.add(str(mapped))
+        if path not in additional and any(mapped.name == name or mapped.name.startswith(name + ".")
+                                          for name in required_names):
             host.add(str(mapped))
         if fields[1][2] == "x":
             executable.add((low, high, path))
     return executable, sorted(host)
 
 
+def check_provider_addresses(library, mappings, providers):
+    """Match dlsym's default definitions to both virtual addresses and on-disk bytes."""
+    if not providers:
+        raise ValueError("no function addresses to verify")
+    elf = inspect(["readelf"], "-hlW", "--dyn-syms", library)
+    addresses = {}
+    parse_elf(elf, addresses=addresses)
+    executable = []
+    headers = []
+    for line in elf.splitlines():
+        fields = line.split()
+        if fields[:1] != ["LOAD"]:
+            continue
+        if len(fields) < 8:
+            raise ValueError("truncated PT_LOAD")
+        offset, vaddr, _, filesz, memsz = (int(field, 16) for field in fields[1:6])
+        length = min(filesz, memsz)
+        if offset == 0 and length >= 64:
+            headers.append(vaddr)
+        if "E" in "".join(fields[6:-1]):
+            executable.append((vaddr, vaddr + length, offset))
+
+    bases = [row.low for row in mappings if row.offset == 0]
+    if len(headers) != 1 or len(bases) != 1:
+        raise ValueError("missing or ambiguous ELF header mapping")
+    bias = bases[0] - headers[0]
+    exports = {}
+    for symbol, value in addresses.items():
+        if symbol.name not in providers or (symbol.version and not symbol.default):
+            continue  # dlsym does not request a compatibility alias.
+        if (symbol.name in exports or symbol.kind != "FUNC" or symbol.binding not in ("GLOBAL", "WEAK")
+                or symbol.visibility not in ("DEFAULT", "PROTECTED")):
+            raise ValueError(f"ambiguous or unsupported provider: {symbol.name}")
+        exports[symbol.name] = value
+    for name, address in providers.items():
+        value = exports.get(name)
+        if value is None or value + bias != address:
+            raise ValueError(f"wrong dynamic symbol address: {name}")
+        # ELF p_offset and p_vaddr can differ, especially on AArch64. Avoid
+        # assumptions about either the kernel page size or the linker's alignment.
+        offsets = [offset + value - start for start, end, offset in executable if start <= value < end]
+        actual = [row.offset + address - row.low for row in mappings
+                  if row.executable and row.low <= address < row.high]
+        if len(offsets) != 1 or actual != offsets:
+            raise ValueError(f"wrong executable file offset: {name}")
+
+
 def mapping_issues(maps, directory, *, additional=()):
-    library = (directory / "libfrankenlibc_replace.so").resolve()
-    loader = (directory / "ld-frankenlibc.so").resolve()
     try:
-        executable, host = runtime_mappings(maps, library, loader)
-    except (ValueError, OSError):
+        library = (directory / "libfrankenlibc_replace.so").resolve()
+        loader = (directory / "ld-frankenlibc.so").resolve()
+        required = tuple(p.resolve() for p in additional)
+        executable, host = runtime_mappings(maps, library, loader, additional=required)
+    except (ValueError, OSError, RuntimeError):
         return ["malformed_maps"]
     paths = {path for _, _, path in executable}
-    return host + [f"missing_mapping:{p.name}" for p in (library, loader, *additional) if p.resolve() not in paths]
+    return host + [f"missing_mapping:{p.name}" for p in (library, loader, *required) if p not in paths]
 
 
 def corpus_summary(chunk: str, repetitions: int) -> str:
@@ -480,18 +559,25 @@ def evaluate_probe(run: dict[str, Any], case: str, mode: str, artifact: pathlib.
                 or len(providers) != len(REQUIRED_PROVIDERS)):
             return dict(result, reason="missing_or_duplicate_workload_evidence", observed=observed)
         provider_path = artifact.resolve()
-        executable, host = runtime_mappings(maps, provider_path, loader.resolve() if loader else None)
-        for provider in providers:
-            address = int(provider["address"], 16)
+        provider_maps = []
+        executable, host = runtime_mappings(maps, provider_path, loader.resolve() if loader else None,
+                                            provider_maps=provider_maps)
+        addresses = {p["symbol"]: int(p["address"], 16) for p in providers}
+        for address in addresses.values():
             if not any(low <= address < high and path == provider_path for low, high, path in executable):
                 return dict(result, reason="wrong_runtime_provider", observed=observed)
-        if loader is not None and loader.resolve() not in {path for _, _, path in executable}:
-            return dict(result, reason="installed_loader_not_mapped", observed=observed)
+        if loader is not None:
+            if loader.resolve() not in {path for _, _, path in executable}:
+                return dict(result, reason="installed_loader_not_mapped", observed=observed)
+            try:
+                check_provider_addresses(provider_path, provider_maps, addresses)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                return dict(result, reason="wrong_runtime_provider", detail=str(exc), observed=observed)
         if host:
             return dict(result, status="blocked", reason="host_runtime_mapped", observed=observed,
                         host_mappings=host, supported_abi_execution=True)
         return dict(result, status="pass", observed=observed, supported_abi_execution=True)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         return dict(result, reason="malformed_probe_evidence", detail=str(exc))
 
 
