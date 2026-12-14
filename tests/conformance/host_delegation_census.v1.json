@@ -2575,7 +2575,7 @@
     "abi_source_dir": "crates/frankenlibc-abi/src",
     "function_identity": "<module>::<function>@<one-based-start-line>",
     "source_file_count": 142,
-    "source_tree_sha256": "5a1d8aeccfdb77359d3bf4bfbca42544ca3ab12a6397b390ac08a6f74b36cb7b",
+    "source_tree_sha256": "3510b74454f7743c8bcd55446958916e01660b7b0aebb2751ba9bdb8117215d7",
     "version": 28
   },
   "module_census": [
@@ -20494,7 +20494,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/termios_abi.rs",
-      "sha256": "22cb878653c59855a2ce8a4dc807f96c072dcca35a7cfe030606ef084aa9de79"
+      "sha256": "2e7de855e7fee20bcf106b9155e27f971ba583773f97b5afcefd4340df10449b"
     },
     {
       "path": "crates/frankenlibc-abi/src/time_abi.rs",

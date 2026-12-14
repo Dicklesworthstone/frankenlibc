@@ -16,6 +16,7 @@ from audit_abi_exports import (
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
 from link_replacement import MAP, arm_objcopy, partition, read_reference
 from link_standalone import check_arm_loader, executable_entry
+from ws8_build import verify_termios_imports
 
 
 HEADER = """ELF Header:
@@ -67,7 +68,7 @@ class AbiAudit(unittest.TestCase):
         visibility = work / "list"
         visibility.write_text("""{
           global:
-            malloc; free; printf; pthread_join; memcpy; __libc_single_threaded; extra; __log_finite;
+            malloc; free; printf; pthread_join; memcpy; __libc_single_threaded; extra; __log_finite; cfgetispeed;
           local: *;
         };
         """)
@@ -76,6 +77,11 @@ class AbiAudit(unittest.TestCase):
         unsigned char __libc_single_threaded = 1;
         int extra, internal;
         double __log_finite(double arg) { return arg; }
+        static __attribute__((used)) unsigned legacy(const unsigned *p) { return *p >> 16; }
+        unsigned cfgetispeed(const unsigned *p) { return *p; }
+        __asm__(".globl old_cfgetispeed_compat\\n"
+                ".set old_cfgetispeed_compat, legacy\\n"
+                ".symver old_cfgetispeed_compat, cfgetispeed@GLIBC_2.2.5, remove");
         __asm__(".globl malloc, free, printf, pthread_join, memcpy\\n"
                 ".type malloc,@function\\n malloc: ret\\n"
                 ".type free,@function\\n free: ret\\n"
@@ -101,6 +107,8 @@ class AbiAudit(unittest.TestCase):
                                          Export("extra", kind="OBJECT"))}
         expected.update({Export(name, "GLIBC_2.2.5", True): {} for name in ("printf", "malloc", "free")})
         expected[compat] = {"alias_of": current.version}
+        expected[Export("cfgetispeed", "GLIBC_2.42", True)] = {}
+        expected[Export("cfgetispeed", "GLIBC_2.2.5")] = {"distinct_from": "GLIBC_2.42"}
         expected[Export("__log_finite", "GLIBC_2.15")] = {}
         self.assertEqual(compare(actual, nodes, expected, addresses=addresses), [])
         self.assertEqual(addresses[current], addresses[compat])
@@ -173,7 +181,7 @@ class AbiAudit(unittest.TestCase):
         archive = work / "libcompiler_builtins-abc123.rlib"
         visibility, named = work / "list", work / "libc_aarch64.map"
         visibility.write_text("{ global: malloc; free; printf; sqrt; pthread_join; __log_finite;"
-                              " __stack_chk_guard; optind; local: *; };")
+                              " __stack_chk_guard; optind; cfgetispeed; local: *; };")
         named.write_bytes(MAP.read_bytes())
         # A second function pulls the weak definition into the link. LLD then
         # applies its hidden visibility to the strong definition as well.
@@ -189,6 +197,11 @@ class AbiAudit(unittest.TestCase):
                 double sqrt(double x) { return adjust(__builtin_sqrt(x)); }
                 int pthread_join(unsigned long thread, void **out) { return 0; }
                 double __log_finite(double x) { return x; }
+                static __attribute__((used)) unsigned legacy(const unsigned *p) { return *p >> 16; }
+                unsigned cfgetispeed(const unsigned *p) { return *p; }
+                __asm__(".globl old_cfgetispeed_compat\\n"
+                        ".set old_cfgetispeed_compat, legacy\\n"
+                        ".symver old_cfgetispeed_compat, cfgetispeed@GLIBC_2.17, remove");
             """),
             (weak, """
                 __attribute__((visibility("hidden"))) double adjust(double x) { return x; }
@@ -221,10 +234,13 @@ class AbiAudit(unittest.TestCase):
         self.assertEqual(original, archive.read_bytes())
         actual, addresses = symbols(binary)
         join, old_join = Export("pthread_join", "GLIBC_2.34", True), Export("pthread_join", "GLIBC_2.17")
+        speed = Export("cfgetispeed", "GLIBC_2.42", True)
+        old_speed = Export("cfgetispeed", "GLIBC_2.17")
         self.assertEqual(set(actual), {Export("sqrt", "GLIBC_2.17", True),
                                        Export("__stack_chk_guard", "GLIBC_2.17", True, "OBJECT"),
                                        Export("optind", "GLIBC_2.17", True, "OBJECT"),
-                                       Export("__log_finite", "GLIBC_2.17"), join, old_join})
+                                       Export("__log_finite", "GLIBC_2.17"), join, old_join, speed, old_speed})
+        self.assertNotEqual(addresses[speed], addresses[old_speed])
         self.assertEqual(addresses[join], addresses[old_join])
         old_relocations = subprocess.check_output(["readelf", "-Wrd", old], text=True, timeout=30)
         self.assertTrue(arm_binding_errors(old_relocations))
@@ -355,6 +371,25 @@ Symbol table '.symtab' contains 3 entries:
         tooling = {**site, "path": "scripts/tool.sh"}
         self.assertEqual(issues(recorded={"inventory": [{**row, "accesses": [tooling, site]}]}), [])
 
+    def test_termios_baseline_and_numeric_consumers(self):
+        arch = os.uname().machine
+        if arch not in {"x86_64", "aarch64"}:
+            self.skipTest("requires a supported glibc ABI")
+        # Older glibc installations cannot supply the numeric ABI. They can
+        # still run the replacement checks, which link with -nostdlib.
+        glibc = os.confstr("CS_GNU_LIBC_VERSION")
+        if not glibc or tuple(map(int, glibc.split()[-1].split("."))) < (2, 42):
+            self.skipTest("GNU reference requires glibc 2.42")
+        source = MAP.parents[3] / "tests/integration/fixture_termios_versions.c"
+        binary = Path(tempfile.mkdtemp(prefix="abi-termios-")) / "termios"
+        subprocess.run(["cc", "-O2", "-fno-builtin", "-Wall", "-Wextra", "-Werror", source, "-o", binary],
+                       check=True, timeout=30)
+        expected = verify_termios_imports(binary, arch)
+        env = {k: v for k, v in os.environ.items() if k not in {"LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"}}
+        self.assertEqual(subprocess.check_output([binary], text=True, timeout=30, env=env), expected)
+        with self.assertRaisesRegex(ValueError, "missing termios imports"):
+            verify_termios_imports(binary, "aarch64" if arch == "x86_64" else "x86_64")
+
     def test_profile_boundaries(self):
         for arch in ("x86_64", "aarch64"):
             interpose, _ = expected_exports(arch, "interpose")
@@ -366,6 +401,17 @@ Symbol table '.symtab' contains 3 entries:
             for name in ("wcsstr", "freopen", "posix_spawn_file_actions_addclose"):
                 self.assertIn(Export(name), interpose)
             self.assertIn(Export("_Unwind_GetIPInfo", "GCC_4.2.0", True), replace)
+            baseline = "GLIBC_2.2.5" if arch == "x86_64" else "GLIBC_2.17"
+            for name in ("cfgetispeed", "cfgetospeed", "cfsetispeed", "cfsetospeed", "cfsetspeed"):
+                old, new = Export(name, baseline), Export(name, "GLIBC_2.42", True)
+                self.assertEqual({k for k in replace if k.name == name}, {old, new})
+                self.assertEqual({k for k in interpose if k.name == name}, {Export(name)})
+                pair = {old: replace[old], new: replace[new]}
+                actual = {old: 16, new: 16}
+                nodes = {baseline, "GLIBC_2.42"}
+                self.assertEqual(compare(actual, nodes, pair, addresses={old: 1, new: 2}), [])
+                for bad in (None, {new: 1}, {old: 1, new: 1}):
+                    self.assertIn("missing distinct implementation", compare(actual, nodes, pair, addresses=bad)[0])
             errno_node = "GLIBC_2.2.5" if arch == "x86_64" else "GLIBC_PRIVATE"
             self.assertIn(Export("errno", errno_node, True, "TLS"), replace)
             self.assertFalse(any(key.name in {"errno", "__tls_get_addr", "_Unwind_GetIPInfo"}

@@ -476,6 +476,7 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
     replacement = mode == "standalone-replace"
     special = x86_versions() if arch == "x86_64" else {}
     same_address = {}
+    distinct_address = {}
     if replacement:
         # Read the reference separately from the linker. The resulting ELF
         # must retain the default bit and every reviewed compatibility alias.
@@ -500,6 +501,11 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
                         or groups[name]["declaration_kinds"] != ["function"]):
                     raise ValueError(f"invalid {arch} version-only function for {name}")
                 special[name] = [(node, False)]
+        for name in ("cfgetispeed", "cfgetospeed", "cfsetispeed", "cfsetospeed", "cfsetspeed"):
+            if special.get(name) != [("GLIBC_2.42", True)]:
+                raise ValueError(f"expected a distinct numeric termios ABI for {name}")
+            distinct_address[name, baseline] = "GLIBC_2.42"
+            special[name].append((baseline, False))
         if arch == "aarch64":
             # The shared script also contains pre-AArch64 x86-64 version nodes.
             for name, nodes in base_map.items():
@@ -551,6 +557,8 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
             }
             if (name, version) in same_address:
                 entry["alias_of"] = same_address[name, version]
+            if (name, version) in distinct_address:
+                entry["distinct_from"] = distinct_address[name, version]
             expected[Export(name, version, default, kind)] = entry
     # The shared libc.map contains the x86-64 compiler-runtime assignments.
     # build.rs transforms these nodes for AArch64 at link time.
@@ -603,6 +611,10 @@ def compare(actual: dict[Export, int], nodes: set[str], expected: dict[Export, d
             target = key._replace(version=default, default=True)
             if not addresses or key not in addresses or addresses[key] != addresses.get(target):
                 errors.append(f"wrong alias address for {key.label()}: expected {target.label()}")
+        if default := expected[key].get("distinct_from"):
+            target = key._replace(version=default, default=True)
+            if not addresses or key not in addresses or target not in addresses or addresses[key] == addresses[target]:
+                errors.append(f"missing distinct implementation for {key.label()}")
     return errors
 
 

@@ -196,6 +196,36 @@ def selected_loader(prefix, artifact):
     return (pathlib.Path(override) if override else artifact.parent / "ld-frankenlibc.so").resolve()
 
 
+def run_in_mode(command, mode, runner):
+    if runner:
+        return run_cmd([*runner, "-E", f"FRANKENLIBC_MODE={mode}", *command])
+    return run_cmd(command, env={"FRANKENLIBC_MODE": mode})
+
+
+def run_termios_versions(arch, artifact, loader, runner):
+    # Relink against the exact installed pair. Even a successful link against
+    # an unversioned DSO would not prove the actual relocation requirements.
+    work = pathlib.Path(tempfile.mkdtemp(prefix="termios-", dir=OUT_DIR))
+    binary = work / "termios"
+    command = ["python3", str(ROOT / "scripts/link_standalone.py"), "--interpreter", str(loader),
+               "--libc", str(artifact), "-o", str(binary), "--",
+               "tests/integration/fixture_termios_versions.c", "-O2", "-fno-builtin"]
+    cc = f"{arch}-linux-gnu-gcc" if runner else "cc"
+    build = run_cmd(command, env={"CC": cc}, timeout=120)
+    if build["exit_code"] or build.get("timed_out") or not build["executed"]:
+        return {"status": "fail", "reason": "termios_link_failed", "execution": build}
+    try:
+        if not ws8_build.valid_probe_elf(binary, arch, loader, library_dirs=(artifact.parent,)):
+            raise ValueError("wrong termios ELF providers")
+        expected = ws8_build.verify_termios_imports(binary, arch)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return {"status": "fail", "reason": "termios_imports_failed", "detail": str(error)}
+    executions = {mode: run_in_mode([str(binary)], mode, runner) for mode in ("strict", "hardened")}
+    ok = all(r["executed"] and r["exit_code"] == 0 and not r.get("timed_out") and r["stdout"] == expected
+             for r in executions.values())
+    return {"status": "pass" if ok else "fail", "executions": executions, "probe_sha256": digest(binary)}
+
+
 def run_architecture(arch: str, installed_prefix: pathlib.Path | None = None) -> dict[str, Any]:
     prefix = "WS8_E2E_X86" if arch == "x86_64" else "WS8_E2E_AARCH64"
     selected = os.environ.get(prefix + "_ARTIFACT")
@@ -254,14 +284,11 @@ def run_architecture(arch: str, installed_prefix: pathlib.Path | None = None) ->
         modes = ["hardened"] if case == "error_handling" else ["strict", "hardened"]
         for mode in modes:
             cmd = ws8_build.probe_invocation(probe, case, artifact, loader, installed=installed_prefix is not None)
-            if runner:
-                cmd = runner + ["-E", f"FRANKENLIBC_MODE={mode}", *cmd]
-                env = None
-            else:
-                env = {"FRANKENLIBC_MODE": mode}
-            execution = run_cmd(cmd, env=env)
+            execution = run_in_mode(cmd, mode, runner)
             row["cases"][case + ":" + mode] = evaluate_probe(execution, case, mode, artifact, loader)
-    row.update(status=aggregate([inspection] + list(row["cases"].values())), probe_sha256=digest(probe), probe_build=receipt)
+    row["termios_versions"] = run_termios_versions(arch, artifact, loader, runner)
+    row.update(status=aggregate([inspection, row["termios_versions"], *row["cases"].values()]),
+               probe_sha256=digest(probe), probe_build=receipt)
     if (digest(probe) != receipt["artifact_sha256"] or probe_receipt.read_bytes() != probe_receipt_bytes
             or digest(artifact) != inspection["artifact_sha256"] or digest(loader) != build["ld_so_sha256"]
             or json.loads(pair_receipt.read_bytes(), object_pairs_hook=ws8_build.unique_fields) != build

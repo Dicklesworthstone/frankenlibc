@@ -644,14 +644,14 @@
       "access_count": 4,
       "accesses": [
         {
-          "line": 321,
+          "line": 337,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
           "snippet": "active = \"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE\""
         },
         {
-          "line": 362,
+          "line": 397,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
@@ -6772,18 +6772,18 @@
           "snippet": "ALLOWED_ENV_KEYS = {\"LD_PRELOAD\", \"FRANKENLIBC_MODE\"}"
         },
         {
-          "line": 258,
+          "line": 201,
           "operation": "write",
           "path": "scripts/check_ws8_e2e_standalone_verification.sh",
           "scope": "scripts",
-          "snippet": "cmd = runner + [\"-E\", f\"FRANKENLIBC_MODE={mode}\", *cmd]"
+          "snippet": "return run_cmd([*runner, \"-E\", f\"FRANKENLIBC_MODE={mode}\", *command])"
         },
         {
-          "line": 261,
+          "line": 202,
           "operation": "reference",
           "path": "scripts/check_ws8_e2e_standalone_verification.sh",
           "scope": "scripts",
-          "snippet": "env = {\"FRANKENLIBC_MODE\": mode}"
+          "snippet": "return run_cmd(command, env={\"FRANKENLIBC_MODE\": mode})"
         },
         {
           "line": 293,

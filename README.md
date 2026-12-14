@@ -3348,7 +3348,9 @@ The driver uses `cc` and LLD. It separates rustc's unversioned exports from the 
 
 For AArch64, `packaging/build-aarch64.sh --standalone` and the cross-compile gate select the same driver with `aarch64-linux-gnu-gcc`, LLD and `rust-objcopy` or `llvm-objcopy` supporting `--set-symbol-visibility`. The driver uses `version_scripts/aarch64.json` and a GLIBC_2.17 baseline. To compare versions, run `scripts/link_replacement.py --capture-aarch64 /usr/aarch64-linux-gnu/lib NEW_FILE`. When hidden weak compiler fallbacks collide with public Rust functions, the driver adjusts only those bindings in a temporary archive copy. The stack guard initializer binds locally so it cannot overwrite the host loader's read-only guard. Run `python3 scripts/test_abi_audit.py -v` with the cross tools and QEMU installed to exercise the linker and a small AArch64 consumer.
 
-`bash scripts/check_ws8_e2e_standalone_verification.sh --build-aarch64` requests the AArch64 library and loader from an RCH worker with the cross tools and Rust sources for the pinned nightly. The caller verifies the pair under `target/conformance/ws8_e2e_aarch64` and uses `aarch64-linux-gnu-gcc` to link a probe with the installed loader path. Cross execution needs `qemu-aarch64` and a sysroot (default `/usr/aarch64-linux-gnu` for this build). Both build modes run nine cases using the probe’s embedded library search path and record the result in `build.status`. Each case checks the loaded files’ device and inode numbers and matches 11 function addresses to the library’s default ELF definitions and executable file offsets. The overall status stays blocked until a separate `--check` run verifies both architectures, the distribution package and the companion tests. See `--help` for the required paths.
+`bash scripts/check_ws8_e2e_standalone_verification.sh --build-aarch64` requests the AArch64 library and loader from an RCH worker with the cross tools and Rust sources for the pinned nightly. The caller verifies the pair under `target/conformance/ws8_e2e_aarch64` and uses `aarch64-linux-gnu-gcc` to link a probe with the installed loader path. Cross execution needs `qemu-aarch64` and a sysroot (default `/usr/aarch64-linux-gnu` for this build).
+
+Both build modes run nine cases using the probe’s embedded library search path. Each case checks the loaded files’ device and inode numbers and matches 11 function addresses to the library’s default ELF definitions and executable file offsets. A second probe calls all five `cf*speed` functions with both the baseline speed codes and the numeric baud rates introduced in GLIBC_2.42. Both probes contribute to `build.status`. The overall status stays blocked until a separate `--check` run verifies both architectures, the distribution package and the companion tests. See `--help` for the required paths.
 
 ```sh
 scripts/abi_audit.sh --profile standalone-replace --library "$replacement_so"
@@ -4097,7 +4099,7 @@ Selected project health snapshot:
 | Classified ABI surface | 4,744 symbols including 4,482 native/direct-syscall rows (94.5%), 262 host-backed wrapper rows (5.5%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
 | Tracked Rust files in `crates/` | 2,956 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 305,787 lines |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 305,830 lines |
 | `crates/frankenlibc-membrane/src/` | 114 Rust files, 96,207 lines |
 | `crates/frankenlibc-core/src/` | 209 Rust files, 1,193,970 lines including generated codec tables |
 | Runtime math controllers | 72 modules |

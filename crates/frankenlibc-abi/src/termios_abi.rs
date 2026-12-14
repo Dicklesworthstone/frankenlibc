@@ -1172,23 +1172,63 @@ fn legacy_b_const_to_baud(speed: libc::speed_t) -> Option<u32> {
     }
 }
 
-/// Pre-glibc-2.42 `cfgetospeed@GLIBC_2.2.5` (`B*` bitmask from `c_cflag & CBAUD`).
+// The replacement's default GLIBC_2.42 definitions take numeric baud rates.
+// Bind baseline relocations to the same code-based functions as dlvsym in
+// dlfcn_io. The assembler removes each temporary alias from the symbol table.
+#[cfg(all(
+    feature = "standalone",
+    feature = "owned-unwind-stub",
+    not(debug_assertions),
+    not(test),
+    target_os = "linux"
+))]
+mod legacy_speed_exports {
+    macro_rules! bind_speed {
+        ($name:ident, $body:ident, $version:literal) => {
+            core::arch::global_asm!(
+                concat!(".globl ", stringify!($body)),
+                concat!(".set ", stringify!($body), ", {implementation}"),
+                concat!(".symver ", stringify!($body), ", ", stringify!($name), "@", $version, ", remove"),
+                implementation = sym super::$body,
+            );
+        };
+    }
+
+    macro_rules! bind_all {
+        ($version:literal) => {
+            bind_speed!(cfgetispeed, old_cfgetispeed_compat, $version);
+            bind_speed!(cfgetospeed, old_cfgetospeed_compat, $version);
+            bind_speed!(cfsetispeed, old_cfsetispeed_compat, $version);
+            bind_speed!(cfsetospeed, old_cfsetospeed_compat, $version);
+            bind_speed!(cfsetspeed, old_cfsetspeed_compat, $version);
+        };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    bind_all!("GLIBC_2.2.5");
+    #[cfg(target_arch = "aarch64")]
+    bind_all!("GLIBC_2.17");
+}
+
+/// Pre-glibc-2.42 output speed code from `c_cflag & CBAUD`.
 pub(crate) unsafe extern "C" fn old_cfgetospeed_compat(termios_p: *const libc::termios) -> u32 {
     if termios_p.is_null() || !tracked_object_fits(termios_p) {
         return 0;
     }
+    // SAFETY: the caller supplies a readable termios and tracked bounds fit.
     unsafe { (*termios_p).c_cflag & (libc::CBAUD as libc::tcflag_t) }
 }
 
-/// Pre-glibc-2.42 `cfgetispeed@GLIBC_2.2.5` (`B*` bitmask from `(c_cflag & CIBAUD) >> 16`).
+/// Pre-glibc-2.42 input speed code from `(c_cflag & CIBAUD) >> 16`.
 pub(crate) unsafe extern "C" fn old_cfgetispeed_compat(termios_p: *const libc::termios) -> u32 {
     if termios_p.is_null() || !tracked_object_fits(termios_p) {
         return 0;
     }
+    // SAFETY: the caller supplies a readable termios and tracked bounds fit.
     unsafe { ((*termios_p).c_cflag >> 16) & (libc::CBAUD as libc::tcflag_t) }
 }
 
-/// Pre-glibc-2.42 `cfsetospeed@GLIBC_2.2.5` (validates `B*` constant, updates `c_cflag` + `c_ospeed`).
+/// Pre-glibc-2.42 output speed setter accepting a legacy `B*` code.
 pub(crate) unsafe extern "C" fn old_cfsetospeed_compat(
     termios_p: *mut libc::termios,
     speed: u32,
@@ -1205,6 +1245,7 @@ pub(crate) unsafe extern "C" fn old_cfsetospeed_compat(
         unsafe { set_abi_errno(errno::EINVAL) };
         return -1;
     };
+    // SAFETY: the caller supplies a writable termios and tracked bounds fit.
     unsafe {
         (*termios_p).c_ospeed = baud;
         (*termios_p).c_cflag = ((*termios_p).c_cflag & !(libc::CBAUD as libc::tcflag_t)) | speed;
@@ -1212,7 +1253,7 @@ pub(crate) unsafe extern "C" fn old_cfsetospeed_compat(
     0
 }
 
-/// Pre-glibc-2.42 `cfsetispeed@GLIBC_2.2.5` (validates `B*` constant, updates `c_cflag` + `c_ispeed`).
+/// Pre-glibc-2.42 input speed setter accepting a legacy `B*` code.
 pub(crate) unsafe extern "C" fn old_cfsetispeed_compat(
     termios_p: *mut libc::termios,
     speed: u32,
@@ -1229,6 +1270,7 @@ pub(crate) unsafe extern "C" fn old_cfsetispeed_compat(
         unsafe { set_abi_errno(errno::EINVAL) };
         return -1;
     };
+    // SAFETY: the caller supplies a writable termios and tracked bounds fit.
     unsafe {
         (*termios_p).c_ispeed = baud;
         (*termios_p).c_cflag =
@@ -1237,7 +1279,7 @@ pub(crate) unsafe extern "C" fn old_cfsetispeed_compat(
     0
 }
 
-/// Pre-glibc-2.42 `cfsetspeed@GLIBC_2.2.5` (validates `B*` constant, updates both speeds + `c_cflag`).
+/// Pre-glibc-2.42 combined speed setter accepting a legacy `B*` code.
 pub(crate) unsafe extern "C" fn old_cfsetspeed_compat(
     termios_p: *mut libc::termios,
     speed: u32,
@@ -1254,6 +1296,7 @@ pub(crate) unsafe extern "C" fn old_cfsetspeed_compat(
         unsafe { set_abi_errno(errno::EINVAL) };
         return -1;
     };
+    // SAFETY: the caller supplies a writable termios and tracked bounds fit.
     unsafe {
         (*termios_p).c_ispeed = baud;
         (*termios_p).c_ospeed = baud;

@@ -50,7 +50,8 @@ ARM_LOADER_COMMAND = [
 INPUTS = [
     "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml", "support_matrix.json",
     "packaging_spec.json", ".cargo", "crates", "tools", "tests/conformance",
-    "tests/integration/fixture_malloc.c", "tests/integration/fixture_cxx_runtime.cpp",
+    "tests/integration/fixture_malloc.c", "tests/integration/fixture_termios_versions.c",
+    "tests/integration/fixture_cxx_runtime.cpp",
     "tests/integration/fixture_cancel_forced_unwind.cpp", "tests/integration/ws8_maps.hpp",
     "scripts/generate_host_delegation_census.py", "scripts/check_distribution_packaging_contract.sh",
     "scripts/check_soak_artifact_freshness.sh", "scripts/check_ws8_e2e_standalone_verification.sh",
@@ -360,6 +361,19 @@ def probe_invocation(probe, case, library, loader, *, installed=False):
     if installed:
         return [str(loader), "--library-path", str(library.parent), *command]
     return command
+
+
+def verify_termios_imports(probe, arch):
+    """Require actual versioned relocations for both generations of the speed ABI."""
+    baseline = {"x86_64": "GLIBC_2.2.5", "aarch64": "GLIBC_2.17"}[arch]
+    required = {f"{name}@{version}"
+                for name in ("cfgetispeed", "cfgetospeed", "cfsetispeed", "cfsetospeed", "cfsetspeed")
+                for version in (baseline, "GLIBC_2.42")}
+    symbols = inspect(["readelf"], "-W", "--dyn-syms", probe)
+    imports = set(re.findall(r"\bGLOBAL\s+DEFAULT\s+UND\s+(\S+)", symbols))
+    if required - imports:
+        raise ValueError(f"missing termios imports: {sorted(required - imports)}")
+    return f"termios {baseline} and GLIBC_2.42 passed\n"
 
 
 def dependency_issues(result, directory, app_lib):
