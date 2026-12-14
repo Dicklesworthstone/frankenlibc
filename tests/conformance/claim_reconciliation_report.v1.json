@@ -14,7 +14,7 @@
   ],
   "ground_truth": {
     "source": "support_matrix.json",
-    "generated_at": "2026-12-13T23:54:51Z",
+    "generated_at": "2026-12-14T00:20:08Z",
     "total": 4744,
     "Implemented": 4073,
     "RawSyscall": 409,

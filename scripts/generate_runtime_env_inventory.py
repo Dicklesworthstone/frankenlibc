@@ -532,9 +532,9 @@ def classify_operation(snippet: str, key: str) -> str:
     return "reference"
 
 
-def scan_sources(root: Path) -> dict[str, list[dict[str, Any]]]:
+def scan_sources(root: Path, roots: tuple[str, ...] = SCAN_ROOTS) -> dict[str, list[dict[str, Any]]]:
     findings: dict[str, list[dict[str, Any]]] = {}
-    for scan_root in SCAN_ROOTS:
+    for scan_root in roots:
         base = root / scan_root
         if not base.exists():
             continue

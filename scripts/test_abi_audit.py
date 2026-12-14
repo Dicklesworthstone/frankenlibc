@@ -1,9 +1,12 @@
 """Regression controls for the release ABI drift gate."""
 
+import hashlib
+import json
 import unittest
 
 from audit_abi_exports import (
-    Export, compare, expected_exports, exports, name_drift, non_exported_definitions, parse_elf,
+    Export, compare, expected_exports, exports, inventory_errors, name_drift,
+    non_exported_definitions, parse_elf,
 )
 from generate_runtime_env_inventory import build_inventory
 
@@ -90,6 +93,33 @@ Symbol table '.symtab' contains 3 entries:
                 "operation": "read", "snippet": f'const KEY_EQ: &[u8] = b"{key}=";'}
         result = build_inventory({key: [site]})
         self.assertEqual([row["env_key"] for row in result["unknown_or_ambiguous"]], [key])
+
+    def test_inventory_must_describe_the_reviewed_inputs(self):
+        reality = {"source_commit": "a" * 40, "generated_at_utc": "2026-01-01T00:00:00Z"}
+        matrix = {**reality, "symbols": [{"symbol": "printf"}]}
+        surface = {
+            "source_tree_sha256": "b" * 64, "version_script_sha256": "c" * 64,
+            "support_rows_sha256": hashlib.sha256(json.dumps(matrix["symbols"]).encode()).hexdigest(),
+        }
+        site = {"path": "crates/frankenlibc-abi/src/test.rs", "line": 7, "operation": "read"}
+        row = {"env_key": "KEY", "accesses": [site], "metadata": {"default_value": "strict"}}
+        live = {"inventory": [row], "unknown_or_ambiguous": []}
+
+        def issues(*, reviewed=matrix, semantic=surface, recorded=live):
+            return inventory_errors(reviewed, reality, semantic, recorded, live, "b" * 64, "c" * 64)
+
+        self.assertEqual(issues(), [])
+        self.assertIn("source_commit", issues(reviewed={**matrix, "source_commit": "d" * 40})[0])
+        for field in surface:
+            with self.subTest(field=field):
+                self.assertEqual(issues(semantic={**surface, field: "e" * 64}),
+                                 [f"stale semantic inventory {field}"])
+        for rows in ([], [{**row, "metadata": {"default_value": "hardened"}}],
+                     [{**row, "accesses": [{**site, "line": 8}]}]):
+            self.assertEqual(issues(recorded={"inventory": rows}),
+                             ["stale ABI environment inventory for KEY"])
+        tooling = {**site, "path": "scripts/tool.sh"}
+        self.assertEqual(issues(recorded={"inventory": [{**row, "accesses": [tooling, site]}]}), [])
 
     def test_profile_boundaries(self):
         for arch in ("x86_64", "aarch64"):

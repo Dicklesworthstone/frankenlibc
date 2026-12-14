@@ -366,10 +366,48 @@ def thread_db_objects() -> set[str]:
     return set(names)
 
 
+def abi_environment(inventory: dict) -> dict:
+    """Compare only ABI access sites. Tooling references have their own gate."""
+    result = {}
+    for row in inventory["inventory"]:
+        key = row["env_key"]
+        sites = [site for site in row["accesses"]
+                 if site["path"].startswith("crates/frankenlibc-abi/src/")]
+        if sites:
+            if key in result:
+                raise ValueError(f"duplicate ABI environment key {key}")
+            result[key] = {"metadata": row["metadata"], "accesses": sites}
+    return result
+
+
+def inventory_errors(matrix: dict, reality: dict, surface: dict, environment: dict,
+                     live_environment: dict, source_digest: str, map_digest: str) -> list[str]:
+    """Keep provenance failures distinct from discrepancies in the inspected ELF."""
+    errors = []
+    commit = matrix["source_commit"]
+    if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", commit) or commit != reality["source_commit"]:
+        errors.append("support_matrix.json source_commit disagrees with reality_report.v1.json")
+    if matrix["generated_at_utc"] != reality["generated_at_utc"]:
+        errors.append("support_matrix.json generated_at_utc disagrees with reality_report.v1.json")
+    rows_digest = hashlib.sha256(json.dumps(matrix["symbols"], sort_keys=True).encode()).hexdigest()
+    for field, digest in (("source_tree_sha256", source_digest), ("version_script_sha256", map_digest),
+                          ("support_rows_sha256", rows_digest)):
+        if surface[field] != digest:
+            errors.append(f"stale semantic inventory {field}")
+    recorded, live = abi_environment(environment), abi_environment(live_environment)
+    for key in sorted(recorded.keys() | live.keys()):
+        if recorded.get(key) != live.get(key):
+            errors.append(f"stale ABI environment inventory for {key}")
+    for row in live_environment["unknown_or_ambiguous"]:
+        errors.append(f"undocumented ABI environment key {row['env_key']}")
+    return errors
+
+
 def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
     from generate_host_delegation_census import (
-        CFG_PROFILES, parse_version_script, support_matrix_row_active_for_profile,
+        CFG_PROFILES, parse_version_script, source_tree_sha256, support_matrix_row_active_for_profile,
     )
+    from generate_runtime_env_inventory import build_inventory, scan_sources
     from generate_support_matrix_maintenance import validate_matrix_rollups
 
     profile_name = f"{mode}-release-linux-{arch}"
@@ -401,10 +439,15 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
     matrix = read_json(ROOT / "support_matrix.json")
     validate_matrix_rollups(matrix)
     conformance = ROOT / "tests" / "conformance"
+    reality = read_json(conformance / "reality_report.v1.json")
     surface = read_json(conformance / "semantic_contract_inventory.v1.json")["export_surface"]
     environment = read_json(conformance / "runtime_env_inventory.v1.json")
     maps = SRC.parent / "version_scripts"
     base_map = parse_version_script(read(maps / "libc.map"))
+    source_digest = source_tree_sha256(sorted(SRC.rglob("*.rs")), ROOT)
+    live_environment = build_inventory(scan_sources(ROOT, (SRC.relative_to(ROOT).as_posix(),)))
+    issues = inventory_errors(matrix, reality, surface, environment, live_environment, source_digest,
+                              hashes[str((maps / "libc.map").relative_to(ROOT))])
     groups = {}
     for group in surface["groups"]:
         for name in group["symbols"]:
@@ -484,6 +527,8 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
                 env_files[site["path"]].add(item["env_key"])
     context = {
         "profile": profile_name, "features": sorted(profile.features),
+        "matrix_source_commit": matrix["source_commit"], "abi_source_tree_sha256": source_digest,
+        "inventory_errors": issues,
         "source_profile_available": profile_name in profiles,
         "input_sha256": hashes, "excluded_matrix_names": excluded,
         "abi_environment_references": {path: sorted(keys) for path, keys in env_files.items()},
@@ -542,7 +587,7 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool) -> int:
         raise ValueError("library changed during inspection")
     arch, actual, nodes = parse_elf(result.stdout)
     expected, context = expected_exports(arch, profile)
-    errors = compare(actual, nodes, expected)
+    errors = context["inventory_errors"] + compare(actual, nodes, expected)
     drift = name_drift(set(actual), set(expected))
     local = non_exported_definitions(result.stdout, drift["missing"])
     owners = {key.name: data["module"] for key, data in expected.items()}
