@@ -245,8 +245,8 @@ for variant in frame_pointer omit_frame_pointer; do
   OWNED_SO="${OUT_DIR}/minimal_throw_catch_${variant}.so"
   HOST_BIN="${OUT_DIR}/minimal_throw_catch_host_${variant}"
   FIXTURE_FLAGS=(-std=c++17 -O2 -fPIC "${FRAME_FLAG}" -DFRANKENLIBC_WRAP_CXA_THROW
-                 -DFRANKENLIBC_WRAP_PERSONALITY -Wl,--wrap=__cxa_throw
-                 -Wl,--wrap=__gxx_personality_v0)
+                 -DFRANKENLIBC_WRAP_PERSONALITY "-Wl,--wrap=__cxa_throw"
+                 "-Wl,--wrap=__gxx_personality_v0")
   g++ "${FIXTURE_FLAGS[@]}" -static-libstdc++ "${FIXTURE_SRC}" -o "${HOST_BIN}"
   g++ "${FIXTURE_FLAGS[@]}" -shared -nodefaultlibs \
     -o "${OWNED_SO}" "${FIXTURE_SRC}" \

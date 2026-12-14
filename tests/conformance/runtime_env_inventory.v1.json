@@ -94,14 +94,14 @@
           "snippet": "let explicit_alloc_policy = match std::env::var(\"FRANKENLIBC_ALLOCATOR_INTERPOSE_POLICY\")"
         },
         {
-          "line": 370,
+          "line": 371,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_ALLOCATOR_INTERPOSE_POLICY\": \"deny\","
         },
         {
-          "line": 383,
+          "line": 384,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
@@ -224,56 +224,56 @@
           "snippet": "let allowlist = match std::env::var(\"FRANKENLIBC_CLOSURE_ALLOWLIST\") {"
         },
         {
-          "line": 287,
+          "line": 288,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
         },
         {
-          "line": 320,
+          "line": 321,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
         },
         {
-          "line": 340,
+          "line": 341,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
         },
         {
-          "line": 348,
+          "line": 349,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
         },
         {
-          "line": 369,
+          "line": 370,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
         },
         {
-          "line": 382,
+          "line": 383,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
         },
         {
-          "line": 493,
+          "line": 494,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
         },
         {
-          "line": 587,
+          "line": 588,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
@@ -369,35 +369,35 @@
           "snippet": "let log_path = std::env::var_os(\"FRANKENLIBC_CLOSURE_DENY_LEARN_LOG\")"
         },
         {
-          "line": 288,
+          "line": 289,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_DENY_LEARN_LOG\": str(deny_log_1),"
         },
         {
-          "line": 371,
+          "line": 372,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_DENY_LEARN_LOG\": str(alloc_log),"
         },
         {
-          "line": 384,
+          "line": 385,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_DENY_LEARN_LOG\": str(alloc_log),"
         },
         {
-          "line": 494,
+          "line": 495,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_DENY_LEARN_LOG\": str(dl_log),"
         },
         {
-          "line": 588,
+          "line": 589,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
@@ -559,56 +559,56 @@
           "snippet": "let mode = match std::env::var(\"FRANKENLIBC_CLOSURE_MODE\")"
         },
         {
-          "line": 286,
+          "line": 287,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"reachable\","
         },
         {
-          "line": 319,
+          "line": 320,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"strict\","
         },
         {
-          "line": 339,
+          "line": 340,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"strict\","
         },
         {
-          "line": 347,
+          "line": 348,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"reachable\","
         },
         {
-          "line": 368,
+          "line": 369,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"strict\","
         },
         {
-          "line": 381,
+          "line": 382,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"strict\","
         },
         {
-          "line": 492,
+          "line": 493,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"reachable\","
         },
         {
-          "line": 586,
+          "line": 587,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
@@ -644,14 +644,14 @@
       "access_count": 4,
       "accesses": [
         {
-          "line": 165,
+          "line": 167,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
           "snippet": "active = \"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE\""
         },
         {
-          "line": 206,
+          "line": 208,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
@@ -692,7 +692,7 @@
       "access_count": 3,
       "accesses": [
         {
-          "line": 321,
+          "line": 322,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
@@ -733,7 +733,7 @@
       "access_count": 2,
       "accesses": [
         {
-          "line": 289,
+          "line": 290,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
@@ -1483,14 +1483,14 @@
           "snippet": "&& let Ok(spec) = std::env::var(\"FRANKENLIBC_HEALING_ACTION_POLICY\")"
         },
         {
-          "line": 548,
+          "line": 549,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_HEALING_ACTION_POLICY\": \"IgnoreDoubleFree=escalate\","
         },
         {
-          "line": 556,
+          "line": 557,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
@@ -1897,14 +1897,14 @@
           "snippet": "if ! FRANKENLIBC_LIB=\"${LIB}\" FIXTURE_RUNNER=\"${runner}\" TIMEOUT_SECONDS=\"${TIMEOUT_SECONDS}\" \\"
         },
         {
-          "line": 140,
+          "line": 141,
           "operation": "read",
           "path": "scripts/check_owned_unwinder_e2e.sh",
           "scope": "scripts",
           "snippet": "LIB_PATH=\"${FRANKENLIBC_LIB:-}\""
         },
         {
-          "line": 285,
+          "line": 234,
           "operation": "reference",
           "path": "scripts/check_owned_unwinder_e2e.sh",
           "scope": "scripts",
@@ -2295,14 +2295,14 @@
           "snippet": "env.pop(\"FRANKENLIBC_LOG\", None)"
         },
         {
-          "line": 547,
+          "line": 548,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_LOG\": str(heal_log_heal),"
         },
         {
-          "line": 555,
+          "line": 556,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
@@ -2849,7 +2849,7 @@
       "write_count": 11
     },
     {
-      "access_count": 698,
+      "access_count": 699,
       "accesses": [
         {
           "line": 195,
@@ -6751,14 +6751,14 @@
           "snippet": "env={\"FRANKENLIBC_MODE\": mode},"
         },
         {
-          "line": 546,
+          "line": 547,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_MODE\": \"hardened\","
         },
         {
-          "line": 554,
+          "line": 555,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
@@ -6786,119 +6786,126 @@
           "snippet": "env = {\"FRANKENLIBC_MODE\": mode, \"LD_LIBRARY_PATH\": str(artifact.parent)}"
         },
         {
-          "line": 292,
+          "line": 293,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 325,
+          "line": 326,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 364,
+          "line": 365,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 479,
+          "line": 480,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 494,
+          "line": 495,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 511,
+          "line": 512,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 516,
+          "line": 517,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 527,
+          "line": 528,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 695,
+          "line": 696,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 699,
+          "line": 700,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 720,
+          "line": 721,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 743,
+          "line": 744,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 768,
+          "line": 769,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "st_cxx = run_cmd([*command, \"--maps\", str(maps)], env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}))"
         },
         {
-          "line": 1011,
+          "line": 1012,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 1058,
+          "line": 1110,
+          "operation": "reference",
+          "path": "scripts/check_ws8_real_workloads_e2e.sh",
+          "scope": "scripts",
+          "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}))"
+        },
+        {
+          "line": 1134,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": \"strict\", \"LD_PRELOAD\": \"/lib/x86_64-linux-gnu/libc.so.6\"}),"
         },
         {
-          "line": 1111,
+          "line": 1187,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "control_env = clean_env({\"FRANKENLIBC_MODE\": \"strict\", \"LC_ALL\": \"C\"})"
         },
         {
-          "line": 1134,
+          "line": 1210,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
@@ -7757,7 +7764,7 @@
         "safety_impact": "high"
       },
       "read_count": 54,
-      "reference_count": 226,
+      "reference_count": 227,
       "write_count": 423
     },
     {
@@ -8278,14 +8285,14 @@
       "access_count": 6,
       "accesses": [
         {
-          "line": 3454,
+          "line": 3480,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/owned_unwind_abi.rs",
           "scope": "abi",
           "snippet": "let raw = unsafe { crate::stdlib_abi::native_getenv(b\"FRANKENLIBC_OWNED_UNWIND_JSONL\") };"
         },
         {
-          "line": 3464,
+          "line": 3490,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/owned_unwind_abi.rs",
           "scope": "abi",
@@ -8340,7 +8347,7 @@
       "access_count": 3,
       "accesses": [
         {
-          "line": 3421,
+          "line": 3447,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/owned_unwind_abi.rs",
           "scope": "abi",
@@ -9656,7 +9663,7 @@
           "snippet": "let rung15_opt_in = std::env::var(\"FRANKENLIBC_RUNG15_ADAPTER\")"
         },
         {
-          "line": 495,
+          "line": 496,
           "operation": "reference",
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",

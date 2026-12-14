@@ -883,7 +883,7 @@ Recent module additions in `crates/frankenlibc-abi/src/`:
 | Module | Size | Purpose |
 |---|---:|---|
 | `htm_fast_path.rs` | ~19 KB | Hardware-transactional-memory fast path for alien_cs primitives |
-| `owned_unwind_abi.rs` | ~164 KB | Owned stack unwinder for the future standalone replacement artifact |
+| `owned_unwind_abi.rs` | ~214 KB | Standalone stack unwinder and compiler runtime helpers, including x86-64 binary128 comparisons |
 | `nlist_abi.rs` | ~4 KB | ELF symbol-table parsing surface |
 | `efun_abi.rs` | ~12 KB | Extern "C" lock/poison recovery helpers |
 
@@ -3344,7 +3344,7 @@ scripts/abi_audit.sh --library "$so"
 
 On x86-64 Linux, `scripts/check_ws8_e2e_standalone_verification.sh --build` selects `scripts/link_replacement.py` for the standalone library and checks the ELF before issuing the build receipt. For a manual build with `standalone,owned-tls-cache,owned-unwind-stub`, use a fresh target directory and add `--config 'target.x86_64-unknown-linux-gnu.linker="scripts/link_replacement.py"'` to the Cargo build from the repository root. Set `replacement_so` to the resulting library path.
 
-The driver uses `cc` and LLD. It separates rustc's unversioned exports from the names assigned by `libc.map`. The x86-64 overrides in `crates/frankenlibc-abi/version_scripts/x86_64.json` come from the public dynamic symbol tables of glibc 2.43's `libc.so.6` and `libm.so.6`. Linking uses the checked-in data. To compare it with another reference, run `scripts/link_replacement.py --capture DIR NEW_FILE` with both libraries in `DIR`. Only functions sharing an address with their default definition in the reference qualify for automatic compatibility aliases. Older versions with distinct entry points still need individual implementations and tests.
+The driver uses `cc` and LLD. It separates rustc's unversioned exports from the names assigned by `libc.map`. The x86-64 overrides in `crates/frankenlibc-abi/version_scripts/x86_64.json` come from the public dynamic symbol tables of glibc 2.43's `libc.so.6` and `libm.so.6`. Linking uses the checked-in data. To compare it with another reference, run `scripts/link_replacement.py --capture DIR NEW_FILE` with both libraries in `DIR`. Functions with a single historical version and no default, such as `__log_finite@GLIBC_2.15`, retain that binding. For names with a default, the driver adds compatibility aliases only for functions sharing the default's address in the reference. Older versions with distinct entry points still need individual implementations and tests.
 
 ```sh
 scripts/abi_audit.sh --profile standalone-replace --library "$replacement_so"
@@ -4088,8 +4088,8 @@ Selected project health snapshot:
 | Snapshot basis | Counts below are derived from the current working tree; historical smoke/perf rows retain their artifact dates |
 | Classified ABI surface | 4,744 symbols including 4,482 native/direct-syscall rows (94.5%), 262 host-backed wrapper rows (5.5%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
-| Tracked Rust files in `crates/` | 2,955 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 305,546 lines |
+| Tracked Rust files in `crates/` | 2,956 |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 305,588 lines |
 | `crates/frankenlibc-membrane/src/` | 114 Rust files, 96,207 lines |
 | `crates/frankenlibc-core/src/` | 209 Rust files, 1,193,961 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
