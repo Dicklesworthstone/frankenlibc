@@ -2429,7 +2429,7 @@ You have a production Linux fleet and want to experiment with safety or observab
 
 ### For security researchers
 
-The hardened-mode healing oracle (`verify-membrane`) is the right starting point. It deliberately triggers each unsafe condition and emits structured per-case JSON. You can write new oracle cases by adding fixtures to `tests/conformance/fixtures/`. The fuzz targets in `crates/frankenlibc-fuzz/fuzz_targets/` exercise 66 surfaces with directed corpora; each target is `cargo +nightly fuzz run <name>` away from a long-running campaign.
+The hardened-mode healing oracle (`verify-membrane`) is the right starting point. It deliberately triggers each unsafe condition and emits structured per-case JSON. You can write new oracle cases by adding fixtures to `tests/conformance/fixtures/`. The fuzz targets in `crates/frankenlibc-fuzz/fuzz_targets/` exercise 66 surfaces with tracked directed seed corpora under `crates/frankenlibc-fuzz/corpus/<target>/seed_directed_*` (generated hex-hash corpus entries stay gitignored); reproduce any target from the separate fuzz sub-workspace via `cargo +nightly fuzz run --fuzz-dir crates/frankenlibc-fuzz <name>` or `cargo run --manifest-path crates/frankenlibc-fuzz/Cargo.toml --bin <name> -- -runs=16 crates/frankenlibc-fuzz/corpus/<name>` (note `fuzz_setjmp` requires a release build without `debug_assertions`, and privileged/kernel-feature syscall targets confine or return `EPERM`/`ENOSYS` in unprivileged sandboxes).
 
 ### For libc/Rust developers
 
