@@ -148,7 +148,24 @@ echo "PASS"
 echo ""
 
 echo "--- cargo build -p frankenlibc-abi --release ---"
-run_remote_cargo build -p frankenlibc-abi --release
+if [[ "${FRANKENLIBC_EXTENDED_GATES:-0}" == "1" ]]; then
+    # Fetch exactly this build. A local target/release can be absent or stale
+    # after run_remote_cargo succeeds against a worker's target directory.
+    abi_result="target/abi-release-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    rch exec --require-remote --job --result-dir "$abi_result" -- bash -c '
+        set -euo pipefail
+        sbh check --need 20G
+        export CARGO_TARGET_DIR="${1:-${RCH_TARGET_BASE:-/data/tmp}/rch_target_frankenlibc_ci}"
+        cargo build -p frankenlibc-abi --release
+        mkdir -p target
+        mkdir "$2"
+        cp "$CARGO_TARGET_DIR/release/libfrankenlibc_abi.so" "$2/"
+    ' abi-release "${FRANKENLIBC_CI_RCH_TARGET_DIR:-}" "$abi_result"
+    echo "--- ABI symbol taxonomy drift check ---"
+    scripts/abi_audit.sh --library "$abi_result/libfrankenlibc_abi.so"
+else
+    run_remote_cargo build -p frankenlibc-abi --release
+fi
 echo "PASS"
 echo ""
 
@@ -234,11 +251,6 @@ if [[ "${FRANKENLIBC_EXTENDED_GATES:-0}" == "1" ]]; then
 
     echo "--- elimination backoff gate ---"
     scripts/check_elimination_backoff.sh
-    echo "PASS"
-    echo ""
-
-    echo "--- ABI symbol taxonomy drift check ---"
-    scripts/abi_audit.sh
     echo "PASS"
     echo ""
 

@@ -7,6 +7,7 @@
 #   3. Every extern "C" fn in ABI source has a matrix entry.
 #   4. No duplicate symbols in the matrix.
 #   5. Status distribution sanity check.
+#   6. Check C and C-unwind exports and catch misplaced Rust export attributes.
 #
 # Exit codes:
 #   0 — no drift detected
@@ -197,45 +198,35 @@ echo ""
 # ---------------------------------------------------------------------------
 echo "--- Check 5: Status distribution ---"
 
-python3 -c "
-import json
+if ! python3 -B - "$ROOT/scripts" <<'PY'
+import sys
+from collections import Counter
 
-with open('${MATRIX}') as f:
-    matrix = json.load(f)
+sys.path.insert(0, sys.argv[1])
+from generate_support_matrix_maintenance import load_matrix
 
-symbols = matrix.get('symbols', [])
-by_status = {}
-by_module = {}
-for entry in symbols:
-    status = entry.get('status', 'unknown')
-    module = entry.get('module', 'unknown')
-    by_status[status] = by_status.get(status, 0) + 1
-    by_module[module] = by_module.get(module, 0) + 1
-
-valid_statuses = {
-    'Implemented',
-    'RawSyscall',
-    'WrapsHostLibc',
-    'GlibcCallThrough',
-    'Stub',
-}
-
-print(f'Total symbols: {len(symbols)}')
-print('By status:')
-for status in sorted(by_status.keys()):
-    marker = '' if status in valid_statuses else ' [INVALID]'
-    print(f'  {status}: {by_status[status]}{marker}')
-
-print(f'Modules: {len(by_module)}')
-
-# Check for invalid statuses
-invalid = [s for s in by_status if s not in valid_statuses]
-if invalid:
-    print(f'INVALID_STATUSES={len(invalid)}')
-else:
-    print('INVALID_STATUSES=0')
-"
+symbols = load_matrix()["symbols"]
+print(f"Total symbols: {len(symbols)}")
+print("By status:")
+for status, count in sorted(Counter(row["status"] for row in symbols).items()):
+    print(f"  {status}: {count}")
+print("Modules:", len({row["module"] for row in symbols}))
+print("INVALID_STATUSES=0")
+PY
+then
+    failures=$((failures + 1))
+fi
 echo ""
+
+# ---------------------------------------------------------------------------
+# Export attributes
+# ---------------------------------------------------------------------------
+if ! python3 -B "$ROOT/scripts/audit_abi_exports.py"; then
+    failures=$((failures + 1))
+fi
+if ! python3 -B "$ROOT/scripts/test_abi_audit.py"; then
+    failures=$((failures + 1))
+fi
 
 # ---------------------------------------------------------------------------
 # Summary

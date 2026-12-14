@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Gate: every C-ABI function FrankenLibC implements must actually be exported.
+"""Audit source export attributes or, with --library, a release ELF.
+
+The ELF audit reads the reviewed support matrix. It never regenerates it.
+Reports distinguish declared names, actual dynamic bindings, and semantic
+review status. A successful export check alone says nothing about behavior.
 
 WHY THIS EXISTS. Thirteen libc functions were implemented in frankenlibc-abi and
 never exported from the cdylib, because the definition lacked
@@ -34,13 +38,26 @@ attribute walk below stays deliberately conservative.
 
 from __future__ import annotations
 
-import re
-import sys
+import argparse
+import hashlib
+import json
+import os
 import pathlib
-from collections import defaultdict
+import re
+import subprocess
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from dataclasses import replace
+from typing import NamedTuple
 
-SRC = pathlib.Path(__file__).resolve().parent.parent / "crates" / "frankenlibc-abi" / "src"
-DEFINITION = re.compile(r'\s*pub (?:unsafe )?extern "C" fn (\w+)\s*[(<]')
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SRC = ROOT / "crates" / "frankenlibc-abi" / "src"
+DEFINITION = re.compile(r'\s*pub (?:unsafe )?extern "C(?:-unwind)?" fn (\w+)\s*[(<]')
+RUST_FN = re.compile(
+    r'\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:unsafe\s+)?(?:extern "Rust" )?fn (\w+)\s*[(<]'
+)
+EXPORT_ATTR = re.compile(r'\b(?:no_mangle\b|export_name\s*=)')
 
 # Deliberately internal: bench drivers, test hooks, x87 asm-shim helpers, and
 # native-loader internal entrypoints that are `extern "C"` for call-shape
@@ -101,13 +118,13 @@ def exports(lines: list[str], index: int) -> bool:
     in_attr = False
     attr_buf: list[str] = []
     while j >= 0:
-        line = lines[j].strip()
+        line = lines[j].split("//", 1)[0].strip()
         if not in_attr:
             if not line or line.startswith("//"):
                 j -= 1
                 continue
             if line.startswith("#["):
-                if "no_mangle" in line or "export_name" in line:
+                if EXPORT_ATTR.search(line):
                     return True
                 j -= 1
                 continue
@@ -123,7 +140,7 @@ def exports(lines: list[str], index: int) -> bool:
             attr_buf.append(line)
             if line.startswith("#["):
                 full_attr = " ".join(reversed(attr_buf))
-                if "no_mangle" in full_attr or "export_name" in full_attr:
+                if EXPORT_ATTR.search(full_attr):
                     return True
                 in_attr = False
                 attr_buf = []
@@ -176,25 +193,31 @@ def asm_declared_globals(path: pathlib.Path) -> list[tuple[str, int]]:
     return found
 
 
-def scan() -> dict[str, list[tuple[str, int]]]:
+def scan() -> tuple[dict[str, list[tuple[str, int]]], list[str]]:
     definitions: dict[str, list[tuple[str, int, bool]]] = defaultdict(list)
+    rust_exports = []
     for path in sorted(SRC.rglob("*.rs")):
         lines = path.read_text().splitlines()
         for index, line in enumerate(lines):
             match = DEFINITION.match(line)
             if match:
+                # Dispatch helpers for the public sem_timedwait / sem_clockwait.
+                if path == SRC / "semaphore_wait.rs" and match[1] in {"timedwait", "clockwait"}:
+                    continue
                 definitions[match.group(1)].append(
                     (str(path), index + 1, exports(lines, index))
                 )
+            elif (rust_fn := RUST_FN.match(line)) and exports(lines, index):
+                rust_exports.append(f"{rust_fn[1]} at {path.relative_to(SRC)}:{index + 1}")
     return {
         name: [(path, line) for path, line, _ in sites]
         for name, sites in definitions.items()
         if not any(exported for _, _, exported in sites)
-    }
+    }, rust_exports
 
 
-def main() -> int:
-    at_risk = scan()
+def check_source() -> int:
+    at_risk, rust_exports = scan()
 
     # Names that exist ONLY as an asm `.global` are unexported for a different
     # reason and need a different fix, so they are reported separately rather
@@ -209,8 +232,10 @@ def main() -> int:
 
     print(
         f"ABI_EXPORT_AUDIT names_at_risk={len(at_risk)} unexpected={len(unexpected)} "
-        f"asm_only={len(asm_only)}"
+        f"asm_only={len(asm_only)} rust_exports={len(rust_exports)}"
     )
+    for site in rust_exports:
+        print(f"  RUST_ABI_EXPORT {site}")
 
     for name in sorted(unexpected):
         for path, line in unexpected[name]:
@@ -238,6 +263,8 @@ def main() -> int:
         # should leave the list too, or the set rots into a lie.
         print(f"  FIXED (drop from KNOWN_UNEXPORTED): {', '.join(healed)}")
 
+    if rust_exports:
+        print("FAIL: Rust-ABI helpers carry export attributes. Check the adjacent C entrypoint.")
     if unexpected or unexpected_asm:
         print(
             "FAIL: implemented C-ABI functions with no exporting definition. "
@@ -245,10 +272,279 @@ def main() -> int:
             "the name to INTERNAL with a reason. See bd-6xstqa."
         )
         return 1
+    if rust_exports:
+        return 1
 
     print("OK: every implemented C-ABI name has an exporting definition "
           "(or is tracked debt).")
     return 0
+
+
+class Export(NamedTuple):
+    name: str
+    version: str = ""
+    default: bool = False
+    kind: str = "FUNC"
+    binding: str = "GLOBAL"
+    visibility: str = "DEFAULT"
+
+    def label(self) -> str:
+        suffix = ("@@" if self.default else "@") + self.version if self.version else ""
+        return f"{self.name}{suffix} {self.kind} {self.binding} {self.visibility}"
+
+
+def parse_elf(text: str) -> tuple[str, dict[Export, int], set[str]]:
+    """Parse GNU readelf -hW --dyn-syms --version-info, ignoring imports."""
+    machines = {"Advanced Micro Devices X86-64": "x86_64", "AArch64": "aarch64"}
+    machine = re.search(r"^\s*Machine:\s+(.+)$", text, re.M)
+    if not (machine and machine[1] in machines and re.search(r"Class:\s+ELF64\b", text)
+            and re.search(r"Type:\s+DYN\b", text)):
+        raise ValueError("expected an x86-64 or AArch64 ELF64 shared object")
+    table = re.search(r"Symbol table '\.dynsym' contains (\d+) entries:\n[^\n]*\n", text)
+    if not table:
+        raise ValueError("no dynamic symbol table")
+    rows = text[table.end():].split("\n\n", 1)[0].splitlines()
+    if len(rows) != int(table[1]):
+        raise ValueError("incomplete dynamic symbol table")
+    result = {}
+    for index, row in enumerate(rows):
+        fields = row.split()
+        if len(fields) < 7 or fields[0] != f"{index}:":
+            raise ValueError(f"invalid dynsym row: {row}")
+        _, _, size, kind, binding, visibility, section, *names = fields
+        if section in {"UND", "ABS"} or binding == "LOCAL":
+            continue
+        name = re.fullmatch(r"(\w+)(?:(@@?)([\w.]+))?", " ".join(names))
+        if not name or not section.isdecimal():
+            raise ValueError(f"unrecognized dynamic definition: {row}")
+        key = Export(name[1], name[3] or "", name[2] == "@@", kind, binding, visibility)
+        if key in result:
+            raise ValueError(f"duplicate dynamic definition: {key.label()}")
+        result[key] = int(size, 0)
+    # A version needed from another DSO cannot satisfy a definition here.
+    definitions = text.partition("Version definition section")[2].split("Version needs section")[0]
+    nodes = set(re.findall(r"Flags:\s+none\s+Index:.*?Name:\s+(\S+)", definitions))
+    if not result:
+        raise ValueError("no defined dynamic exports")
+    return machines[machine[1]], result, nodes
+
+
+def x86_versions() -> dict[str, list[tuple[str, bool]]]:
+    # .symver overrides the shared map for these aliases on x86-64.
+    versions = {"__isnanf128": [("GLIBC_2.26", False), ("GLIBC_2.34", True)]}
+    for name in ("environ", "_environ", "_IO_2_1_stdin_", "_IO_2_1_stdout_", "_IO_2_1_stderr_"):
+        versions[name] = [("GLIBC_2.2.5", True)]
+    for family in ("fromfp", "ufromfp", "fromfpx", "ufromfpx"):
+        for suffix in ("", "f", "l", "f128", "f32", "f64", "f32x", "f64x"):
+            old = "2.25" if suffix in ("", "f", "l") else "2.26" if suffix == "f128" else "2.27"
+            versions[family + suffix] = [(f"GLIBC_{old}", False), ("GLIBC_2.43", True)]
+    return versions
+
+
+def compiler_exports(arch: str) -> set[Export]:
+    # owned_unwind_abi.rs provides these directly via assembly. AArch64
+    # deliberately uses a single @ to avoid hidden compiler_builtins copies.
+    if arch == "x86_64":
+        groups = {"GCC_3.0": "__udivti3 __udivmodti4",
+                  "GCC_4.3.0": "__eqtf2 __getf2 __letf2 __unordtf2"}
+    else:
+        groups = {"GCC_3.0": "__udivti3 __udivmodti4 __umodti3 __eqtf2 __netf2 __getf2 "
+                             "__gttf2 __letf2 __lttf2 __addtf3 __subtf3 __multf3 __divtf3 __fixunstfdi",
+                  "GCC_4.2.0": "__floatunditf", "GCC_4.5.0": "__unordtf2"}
+    return {Export(name, node, arch == "x86_64") for node, names in groups.items()
+            for name in names.split()}
+
+
+def thread_db_objects() -> set[str]:
+    # Only the actual zero-valued size_t placeholders in td_const! qualify.
+    source = (SRC / "glibc_internal_abi.rs").read_text()
+    blocks = re.findall(r"^td_const!\(([^)]*)\);", source, re.M)
+    names = [name.strip() for block in blocks for name in block.split(",") if name.strip()]
+    if (len(names) != 50 or len(set(names)) != len(names)
+            or any(not re.fullmatch(r"_thread_db_\w+", name) for name in names)):
+        raise ValueError("review the changed td_const! debugger metadata declarations")
+    return set(names)
+
+
+def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
+    from generate_host_delegation_census import (
+        CFG_PROFILES, parse_version_script, support_matrix_row_active_for_profile,
+    )
+    from generate_support_matrix_maintenance import validate_matrix_rollups
+
+    profile_name = f"{mode}-release-linux-{arch}"
+    profiles = {p.name: p for p in CFG_PROFILES}
+    profile = profiles.get(profile_name)
+    if profile is None:
+        # AArch64 has only a replacement profile in the source census. Derive
+        # the interposer predicates from the same target without its features.
+        if arch != "aarch64" or mode != "interpose":
+            raise ValueError(f"unsupported profile: {profile_name}")
+        profile = replace(profiles["standalone-replace-release-linux-aarch64"],
+                          name=profile_name, features=frozenset())
+    hashes = {}
+
+    def read(path):
+        data = path.read_bytes()
+        hashes[str(path.relative_to(ROOT))] = hashlib.sha256(data).hexdigest()
+        return data.decode()
+
+    matrix = json.loads(read(ROOT / "support_matrix.json"))
+    validate_matrix_rollups(matrix)
+    conformance = ROOT / "tests" / "conformance"
+    surface = json.loads(read(conformance / "semantic_contract_inventory.v1.json"))["export_surface"]
+    environment = json.loads(read(conformance / "runtime_env_inventory.v1.json"))
+    maps = SRC.parent / "version_scripts"
+    base_map = parse_version_script(read(maps / "libc.map"))
+    groups = {}
+    for group in surface["groups"]:
+        for name in group["symbols"]:
+            if name in groups or group["version_nodes"] != base_map.get(name, []):
+                raise ValueError(f"duplicate or stale version declaration for {name}")
+            groups[name] = group
+    if base_map.keys() - groups.keys():
+        raise ValueError("libc.map has names outside the semantic inventory")
+    replacement = mode == "standalone-replace"
+    special = x86_versions() if arch == "x86_64" else {}
+    if arch == "x86_64" and not replacement:
+        anchors = read(maps / "fromfp.map")
+        for versions in special.values():
+            for node, _ in versions:
+                if not re.search(rf"^{re.escape(node)}\s*\{{", anchors, re.M):
+                    raise ValueError(f"missing interposer version node {node}")
+
+    expected = {}
+    excluded = {}
+    tls = {"errno", "__h_errno", "__libc_dlerror_result", "__resp"}
+    for row in matrix["symbols"]:
+        name = row["symbol"]
+        group = groups[name]
+        # Some reviewed rows describe the fallback in prose (e.g. "Aborts").
+        # The old scanner used boolean true for its unclassified defaults.
+        if row.get("default_stub") is True or row["status"] != group["support_status"]:
+            raise ValueError(f"unreviewed or inconsistent taxonomy for {name}")
+        active = support_matrix_row_active_for_profile(row, profile)
+        if profile_name in profiles and active != (profile_name in group["profiles"]):
+            raise ValueError(f"matrix and source disagree about {name} in {profile_name}")
+        if not active:
+            excluded[name] = {"module": row["module"], "requires_features": row.get("requires_features"),
+                              "requires_target_arch": row.get("requires_target_arch")}
+            continue
+        kinds = group["declaration_kinds"]
+        if kinds == ["data"]:
+            kind = "TLS" if name in tls else "OBJECT"
+        elif kinds == ["function"] and name not in tls:
+            kind = "FUNC"
+        else:
+            raise ValueError(f"ambiguous declaration kind for {name}: {kinds}")
+        # Only the replacement linker invocation applies libc.map. Retain
+        # its declarations for comparison even for plain interposer symbols.
+        versions = special.get(name)
+        if not versions:
+            versions = [(v, True) for v in base_map.get(name, [])] if replacement else []
+        for version, default in versions or [("", False)]:
+            expected[Export(name, version, default, kind)] = {
+                "module": row["module"], "status": row["status"],
+                "semantic_status": group["semantic_status"], "semantic_group": group["id"],
+                "libc_map": base_map.get(name, []),
+            }
+    if set(groups) - {row["symbol"] for row in matrix["symbols"]} != {
+        key.name for key in compiler_exports("x86_64")
+    }:
+        raise ValueError("review the semantic inventory names outside the matrix")
+    for name in thread_db_objects():
+        expected[Export(name, kind="OBJECT")] = {
+            "module": "glibc_internal_abi", "role": "thread_db_placeholder",
+            "semantic_status": "unsupported_thread_introspection",
+        }
+    if replacement:
+        for key in compiler_exports(arch):
+            expected[key] = {"module": "owned_unwind_abi", "role": "compiler_runtime",
+                             "semantic_status": "unreviewed", "libc_map": base_map.get(key.name, [])}
+
+    # Environment accesses are file-level evidence. They cannot establish
+    # that an individual symbol reads the variable, or which mode was run.
+    env_files = defaultdict(set)
+    for item in environment["inventory"]:
+        for site in item["accesses"]:
+            if site["scope"] == "abi":
+                env_files[site["path"]].add(item["env_key"])
+    context = {
+        "profile": profile_name, "features": sorted(profile.features),
+        "source_profile_available": profile_name in profiles,
+        "input_sha256": hashes, "excluded_matrix_names": excluded,
+        "abi_environment_references": {path: sorted(keys) for path, keys in env_files.items()},
+    }
+    return expected, context
+
+
+def compare(actual: dict[Export, int], nodes: set[str], expected: dict[Export, dict]) -> list[str]:
+    errors = [f"unexpected {key.label()}" for key in sorted(actual.keys() - expected.keys())]
+    errors.extend(f"missing {key.label()}" for key in sorted(expected.keys() - actual.keys()))
+    for node in sorted({key.version for key in actual if key.version} - nodes):
+        errors.append(f"missing ELF version definition {node}")
+    for key in sorted(actual.keys() & expected.keys()):
+        if expected[key].get("role") == "thread_db_placeholder" and actual[key] != 8:
+            errors.append(f"wrong size for {key.name}: expected sizeof(size_t), got {actual[key]}")
+    return errors
+
+
+def audit_library(library: pathlib.Path, profile: str, json_only: bool) -> int:
+    digest = hashlib.sha256(library.read_bytes()).hexdigest()
+    result = subprocess.run(
+        ["readelf", "--wide", "--file-header", "--dyn-syms", "--version-info", "--", str(library)],
+        check=True, stdout=subprocess.PIPE, text=True, env={**os.environ, "LC_ALL": "C"},
+    )
+    if hashlib.sha256(library.read_bytes()).hexdigest() != digest:
+        raise ValueError("library changed during inspection")
+    arch, actual, nodes = parse_elf(result.stdout)
+    expected, context = expected_exports(arch, profile)
+    errors = compare(actual, nodes, expected)
+    rows = [{**key._asdict(), "size": actual[key], **expected.get(key, {})} for key in sorted(actual)]
+    report = {
+        "schema_version": "abi_audit.v1", "arch": arch, **context, "library_sha256": digest,
+        "version_definitions": sorted(nodes), "exports": rows,
+        "missing": [{**key._asdict(), **expected[key]} for key in sorted(expected.keys() - actual.keys())],
+        "summary": {"entries": len(actual), "base_names": len({k.name for k in actual}),
+                    "expected_entries": len(expected), "errors": len(errors),
+                    "by_kind": dict(Counter(key.kind for key in actual))},
+        "errors": errors,
+    }
+    target = ROOT / "target"
+    target.mkdir(exist_ok=True)
+    output = pathlib.Path(tempfile.mkdtemp(dir=target, prefix="abi-audit-")) / "abi_audit.json"
+    with output.open("x") as handle:
+        json.dump(report, handle, sort_keys=True, indent=2)
+        handle.write("\n")
+    if json_only:
+        print(output)
+    else:
+        print(f"{context['profile']} {library} sha256={digest}")
+        print(f"{len(actual)} dynamic definitions, {len(expected)} expected, {len(errors)} errors")
+        for error in errors[:20]:
+            print(f"  {error}")
+        print(f"Report: {output}")
+        print("abi_audit: FAILED" if errors else "abi_audit: PASS")
+    return 3 if errors else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--library", type=pathlib.Path, help="release shared object to inspect")
+    parser.add_argument("--profile", choices=["interpose", "standalone", "standalone-replace"],
+                        default="interpose")
+    parser.add_argument("--json-only", action="store_true", help="print only the new report path")
+    parser.add_argument("--deterministic", action="store_true", help="reports always omit timestamps")
+    args = parser.parse_args()
+    try:
+        if args.library:
+            return audit_library(args.library.resolve(strict=True), args.profile, args.json_only)
+        if args.json_only or args.deterministic or args.profile != "interpose":
+            parser.error("ELF options require --library")
+        return check_source()
+    except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"abi_audit: {error}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
