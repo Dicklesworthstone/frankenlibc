@@ -3,13 +3,16 @@
 import hashlib
 import hmac
 import json
+import os
 import pathlib
 import re
 import subprocess
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-HOST_LIBRARY = re.compile(r"^(?:libc[.-]|libpthread[.-]|libdl[.-]|libm[.-]|librt[.-]|libgcc_s[.-]|ld-linux|ld-musl)")
+HOST_LIBRARY = re.compile(r"^(?:lib(?:c|pthread|dl|m|rt|gcc_s|crypt|mvec)[.-]|ld-linux|ld-musl)")
+PACKAGED_SONAMES = ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
+                    "libgcc_s.so.1", "libcrypt.so.1", "libmvec.so.1")
 REQUIRED_PROVIDERS = {"malloc", "free", "calloc", "realloc", "strlen", "memcpy", "memmove", "strcmp", "snprintf",
                       "__frankenlibc_healing_action_count", "__frankenlibc_is_runtime_ready"}
 REQUIRED_CHECKS = {
@@ -31,7 +34,10 @@ LOADER_COMMAND = [
 INPUTS = [
     "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml", "support_matrix.json",
     "packaging_spec.json", ".cargo", "crates", "tools", "tests/conformance",
-    "tests/integration/fixture_malloc.c", "scripts/check_ws8_e2e_standalone_verification.sh",
+    "tests/integration/fixture_malloc.c", "tests/integration/fixture_cxx_runtime.cpp",
+    "tests/integration/fixture_cancel_forced_unwind.cpp", "tests/integration/ws8_maps.hpp",
+    "scripts/generate_host_delegation_census.py", "scripts/check_distribution_packaging_contract.sh",
+    "scripts/check_soak_artifact_freshness.sh", "scripts/check_ws8_e2e_standalone_verification.sh",
     "scripts/check_ws8_real_workloads_e2e.sh", "scripts/ws8_build.py", "scripts/link_standalone.py",
 ]
 
@@ -75,11 +81,11 @@ def matches_digest(value, expected):
 def unique_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):
-        raise ValueError("duplicate receipt field")
+        raise ValueError("duplicate JSON field")
     return fields
 
 
-def verify_pair(library, loader, receipt_path, identity):
+def verify_pair(library, loader, receipt_path, identity, architecture="x86_64"):
     """Only a successful build of these two specific outputs can authorize packaging."""
     if not receipt_path.is_file():
         return False, "receipt_missing"
@@ -95,7 +101,7 @@ def verify_pair(library, loader, receipt_path, identity):
             or not library.stat().st_size or not loader.stat().st_size):
         return False, "invalid_artifact_pair"
     expected = {
-        "source_hash": identity["source_hash"], "architecture": "x86_64", "profile": "release",
+        "source_hash": identity["source_hash"], "architecture": architecture, "profile": "release",
         "features": FEATURES, "command": LIBRARY_COMMAND, "loader_command": LOADER_COMMAND,
         "artifact_sha256": digest(library), "ld_so_sha256": digest(loader),
         "build_provenance": {"cargo_profile": "release", "build_command": LIBRARY_COMMAND,
@@ -116,7 +122,7 @@ def verify_pair(library, loader, receipt_path, identity):
     return True, "ok"
 
 
-def installed_pair(prefix, library_sha, loader_sha, sonames):
+def installed_pair(prefix, library_sha, loader_sha, sonames=PACKAGED_SONAMES):
     """Resolve the actual installed providers before handing them to the probes."""
     directory = prefix / "usr/lib/frankenlibc"
     library = (directory / "libfrankenlibc_replace.so").resolve()
@@ -128,6 +134,140 @@ def installed_pair(prefix, library_sha, loader_sha, sonames):
     if wrong:
         raise ValueError(f"missing or incorrect packaged SONAME links: {wrong}")
     return library, loader
+
+
+def validate_outputs(outputs, inputs):
+    """Reject symlink and hardlink collisions before invalidating an old run."""
+    seen = []
+    for output in outputs:
+        for path in (*inputs, *seen):
+            if output.resolve() == path.resolve() or (output.exists() and path.exists() and output.samefile(path)):
+                if path in seen:
+                    raise ValueError("report and log must be distinct")
+                raise ValueError(f"output aliases a build input: {output}")
+        seen.append(output)
+
+
+def probe_command(probe, library, loader):
+    return [
+        "python3", str(ROOT / "scripts/link_standalone.py"), "--interpreter", str(loader),
+        "--libc", str(library), "-o", str(probe), "--", "tests/integration/fixture_malloc.c",
+        "-O0", "-fno-builtin", "-Wall", "-Wextra",
+    ]
+
+
+def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replace.so",)):
+    """Check PT_INTERP before execution. Mapping the right library alone is insufficient."""
+    machine = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}[arch]
+    env = {key: value for key, value in os.environ.items()
+           if key not in {"LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT"}}
+    for path in (probe, loader):
+        run = subprocess.run(["readelf", "-hldW", str(path)], text=True, capture_output=True,
+                             env={**env, "LC_ALL": "C"}, timeout=30, check=False)
+        if (run.returncode or not re.search(rf"^\s*Machine:\s+{machine}\s*$", run.stdout, re.M)
+                or not re.search(r"^\s*Type:\s+DYN\b", run.stdout, re.M)
+                or not re.search(r"^\s*Entry point address:\s+0x[1-9a-fA-F]", run.stdout, re.M)):
+            return False
+        interpreters = re.findall(r"\[Requesting program interpreter: (.*?)\]", run.stdout)
+        needed = re.findall(r"\(NEEDED\).*?\[(.*?)\]", run.stdout)
+        if path == probe:
+            if interpreters != [str(loader)] or needed != list(dependencies):
+                return False
+        elif interpreters or needed:
+            return False
+    return True
+
+
+def probe_invocation(probe, case, library, loader, *, installed=False):
+    # A probe linked before extraction has a different absolute PT_INTERP.
+    # Exercise kernel boot in the native lane and the extracted loader here.
+    command = [str(probe), "--ws8-case", case, str(library)]
+    if installed:
+        return [str(loader), "--library-path", str(library.parent), *command]
+    return command
+
+
+def dependency_issues(result, directory, app_lib):
+    """Check direct loader resolutions, including the in-process ld-linux alias."""
+    if result["exit_code"] != 0:
+        return ["loader_list_failed"]
+    issues = []
+    seen = set()
+    runtime = (directory / "libfrankenlibc_replace.so").resolve()
+    for line in result["stdout"].splitlines():
+        name, sep, resolved = line.strip().partition(" => ")
+        if not sep or not name or "/" in name or name in seen:
+            issues.append(line or "empty_resolution")
+            continue
+        seen.add(name)
+        if name.startswith("ld-linux") and resolved == "ld-frankenlibc.so":
+            continue
+        path = pathlib.Path(resolved)
+        expected = runtime if name in PACKAGED_SONAMES else app_lib / name
+        if (not path.is_absolute() or not path.is_file() or path.resolve() != expected
+                or (name not in PACKAGED_SONAMES and HOST_LIBRARY.match(name))):
+            issues.append(line)
+    if not seen.intersection(PACKAGED_SONAMES):
+        issues.append("no_runtime_dependency_resolved")
+    return issues
+
+
+def runtime_mappings(maps, artifact, loader):
+    executable = set()
+    host = set()
+    for line in maps.splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) < 5 or not re.fullmatch(r"[r-][w-][x-][ps]", fields[1]):
+            raise ValueError("malformed maps row")
+        low, high = (int(n, 16) for n in fields[0].split("-"))
+        if low >= high:
+            raise ValueError("invalid mapping bounds")
+        if len(fields) < 6 or not fields[5].startswith("/"):
+            continue
+        mapped = pathlib.Path(fields[5])
+        path = mapped.resolve()
+        if (HOST_LIBRARY.match(mapped.name) or mapped.name in {"libfrankenlibc_replace.so", "ld-frankenlibc.so"}) \
+                and path not in (artifact, loader):
+            host.add(str(mapped))
+        if fields[1][2] == "x":
+            executable.add((low, high, path))
+    return executable, sorted(host)
+
+
+def mapping_issues(maps, directory, *, additional=()):
+    library = (directory / "libfrankenlibc_replace.so").resolve()
+    loader = (directory / "ld-frankenlibc.so").resolve()
+    try:
+        executable, host = runtime_mappings(maps, library, loader)
+    except (ValueError, OSError):
+        return ["malformed_maps"]
+    paths = {path for _, _, path in executable}
+    return host + [f"missing_mapping:{p.name}" for p in (library, loader, *additional) if p.resolve() not in paths]
+
+
+def corpus_summary(chunk: str, repetitions: int) -> str:
+    """Independent wc, fixed-string grep, byte sort and FNV-1a for the generated ASCII corpus."""
+    data = chunk.encode("ascii")
+    if not data.endswith(b"\n") or repetitions < 1:
+        raise ValueError("expected complete, repeated corpus lines")
+    lines = data.splitlines(keepends=True)
+    matches = sorted(line for line in lines if b"MATCH_TARGET" in line)
+    checksum = 0xcbf29ce484222325
+    # Each sorted row occurs once per copy. Only materialize one row at a time.
+    for line in matches:
+        for byte in line * repetitions:
+            checksum = ((checksum ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+    return (f"total_lines={len(lines) * repetitions} total_words={len(data.split()) * repetitions} "
+            f"total_bytes={len(data) * repetitions} matched={len(matches) * repetitions} fnv={checksum:016x}\n")
+
+
+def median_sample(samples):
+    """Do not let a failed or divergent sample disappear behind the median."""
+    if (len(samples) != 3 or any(s["exit_code"] != 0 or s["elapsed_ms"] <= 0 for s in samples)
+            or len({s["stdout"] for s in samples}) != 1 or not samples[0]["stdout"].strip()):
+        raise ValueError("failed, empty or inconsistent benchmark samples")
+    median = sorted(samples, key=lambda s: s["elapsed_ms"])[1]
+    return median, median["elapsed_ms"]
 
 
 def evaluate_probe(run: dict[str, Any], case: str, mode: str, artifact: pathlib.Path,
@@ -151,30 +291,17 @@ def evaluate_probe(run: dict[str, Any], case: str, mode: str, artifact: pathlib.
                 or {p["symbol"] for p in providers} != REQUIRED_PROVIDERS
                 or len(providers) != len(REQUIRED_PROVIDERS)):
             return dict(result, reason="missing_or_duplicate_workload_evidence", observed=observed)
-        mappings = []
-        executable = set()
-        for line in maps.splitlines():
-            fields = line.split(maxsplit=5)
-            if len(fields) < 5:
-                raise ValueError("malformed maps row")
-            low, high = (int(n, 16) for n in fields[0].split("-"))
-            if low >= high:
-                raise ValueError("invalid mapping bounds")
-            name = fields[5] if len(fields) == 6 else ""
-            mappings.append(name)
-            if "x" in fields[1] and name.startswith("/"):
-                executable.add((low, high, pathlib.Path(name).resolve()))
         provider_path = artifact.resolve()
+        executable, host = runtime_mappings(maps, provider_path, loader.resolve() if loader else None)
         for provider in providers:
             address = int(provider["address"], 16)
             if not any(low <= address < high and path == provider_path for low, high, path in executable):
                 return dict(result, reason="wrong_runtime_provider", observed=observed)
-        host = [name for name in mappings if HOST_LIBRARY.match(pathlib.Path(name).name)]
-        if host:
-            return dict(result, status="blocked", reason="host_runtime_mapped", observed=observed,
-                        host_mappings=sorted(set(host)), supported_abi_execution=True)
         if loader is not None and loader.resolve() not in {path for _, _, path in executable}:
             return dict(result, reason="installed_loader_not_mapped", observed=observed)
+        if host:
+            return dict(result, status="blocked", reason="host_runtime_mapped", observed=observed,
+                        host_mappings=host, supported_abi_execution=True)
         return dict(result, status="pass", observed=observed, supported_abi_execution=True)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return dict(result, reason="malformed_probe_evidence", detail=str(exc))

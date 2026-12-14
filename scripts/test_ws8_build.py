@@ -13,9 +13,14 @@ from ws8_build import (
     LOADER_COMMAND,
     REQUIRED_PROVIDERS,
     ROOT,
+    corpus_summary,
+    dependency_issues,
     digest,
     evaluate_probe,
     installed_pair,
+    mapping_issues,
+    median_sample,
+    valid_probe_elf,
     verify_pair,
 )
 
@@ -63,6 +68,10 @@ class StandalonePair(unittest.TestCase):
         other.write_bytes(b"other loader")
         self.assertEqual(verify_pair(self.library, other, self.receipt, self.identity),
                          (False, "ld_so_sha256_mismatch"))
+        arm = self.root / "arm.json"
+        arm.write_text(json.dumps({**self.data, "architecture": "aarch64"}))
+        self.assertEqual(verify_pair(self.library, self.loader, arm, self.identity, "aarch64"), (True, "ok"))
+        self.assertEqual(self.verify(arm), (False, "architecture_mismatch"))
 
     def test_bad_receipts_cannot_fall_back_to_file_timestamps(self):
         self.assertEqual(self.verify(self.receipt), (False, "receipt_missing"))
@@ -107,9 +116,22 @@ class StandalonePair(unittest.TestCase):
             return evaluate_probe(run, "format_stdio", "strict", self.library, self.loader)
 
         self.assertEqual(evaluate()["status"], "pass")
+        self.assertEqual(mapping_issues(library + loader, self.root), [])
+        cxx = self.root / "libstdc++.so.6"
+        cxx_map = f"5000-6000 r-xp 00000000 00:00 0 {cxx}\n"
+        for extra in ("", cxx_map.replace("r-xp", "r--p"), cxx_map.replace(str(cxx), "/lib/libstdc++.so.6")):
+            with self.subTest(extra=extra):
+                self.assertEqual(mapping_issues(library + loader + extra, self.root, additional=(cxx,)),
+                                 ["missing_mapping:libstdc++.so.6"])
+        self.assertEqual(mapping_issues(library + loader + cxx_map, self.root, additional=(cxx,)), [])
+        for invalid in ("", "no maps", library, loader, library.replace("r-xp", "r--p") + loader):
+            with self.subTest(maps=invalid):
+                self.assertTrue(mapping_issues(invalid, self.root))
         self.assertEqual(evaluate(maps=library)["reason"], "installed_loader_not_mapped")
         host = "5000-6000 r-xp 00000000 00:00 0 /lib/libc.so.6\n"
+        self.assertEqual(evaluate(maps=library + host)["reason"], "installed_loader_not_mapped")
         self.assertEqual(evaluate(maps=library + loader + host)["status"], "blocked")
+        self.assertEqual(mapping_issues(library + loader + host, self.root), ["/lib/libc.so.6"])
         for mutation in (
             dict(mode="hardened"), dict(case_id="edge_boundary"), dict(executed=0, checks=[]),
             dict(executed=len(checks) - 1, checks=checks[:-1]), dict(checks=checks + checks[:1], executed=5),
@@ -120,6 +142,72 @@ class StandalonePair(unittest.TestCase):
         ):
             with self.subTest(mutation=mutation):
                 self.assertEqual(evaluate(**mutation)["status"], "fail")
+
+    def test_dependency_listing_requires_success_and_exact_installed_providers(self):
+        app = self.root / "app"
+        app.mkdir()
+        plugin = app / "libexample.so"
+        plugin.write_bytes(b"synthetic")
+        alias = self.root / "libc.so.6"
+        alias.symlink_to(self.library.name)
+        libc_line = f"libc.so.6 => {alias}\n"
+        valid = f"{libc_line}libexample.so => {plugin}\nld-linux-x86-64.so.2 => ld-frankenlibc.so\n"
+
+        def issues(stdout, code=0):
+            return dependency_issues(dict(stdout=stdout, exit_code=code), self.root, app)
+
+        self.assertEqual(issues(valid), [])
+        self.assertTrue(issues(valid, 1))
+        for bad in ("", valid + libc_line, f"libexample.so => {plugin}", f"libc.so.6 => {plugin}",
+                    libc_line + "missing", libc_line + "libm.so.6 => not found",
+                    libc_line + f"libexample.so => {self.library}"):
+            with self.subTest(listing=bad):
+                self.assertTrue(issues(bad))
+
+    def test_corpus_summary_sorts_across_repetitions_and_hashes_newlines(self):
+        chunk = "z MATCH_TARGET\nnoise\na MATCH_TARGET\n"
+        self.assertEqual(corpus_summary(chunk, 2),
+                         "total_lines=6 total_words=10 total_bytes=72 matched=4 fnv=86b323be7d047a7b\n")
+        self.assertEqual(corpus_summary("no matches\n", 1),
+                         "total_lines=1 total_words=2 total_bytes=11 matched=0 fnv=cbf29ce484222325\n")
+        with self.assertRaises(ValueError):
+            corpus_summary(chunk.rstrip(), 2)
+
+    def test_failed_or_divergent_measurement_cannot_hide_behind_median(self):
+        runs = [dict(exit_code=0, elapsed_ms=t, stdout="42\n") for t in (3, 1, 2)]
+        self.assertEqual(median_sample(runs), (runs[2], 2))
+        for change in (dict(exit_code=1), dict(stdout="wrong"), dict(elapsed_ms=0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                median_sample([dict(runs[0], **change), *runs[1:]])
+        for failed in ([], runs[:1], [dict(r, stdout="") for r in runs]):
+            with self.assertRaises(ValueError):
+                median_sample(failed)
+
+    def test_preflight_guards_manifest_implicit_loader_and_probe_receipts(self):
+        script = str(ROOT / "scripts/check_ws8_e2e_standalone_verification.sh")
+        probe = self.root / "probe"
+        manifest = self.root / "manifest"
+        log = self.root / "log"
+        probe_receipt = Path(str(probe) + ".ws8-build.json")
+        for path in (manifest, self.receipt, probe_receipt, probe):
+            path.write_text("{}")
+        env = dict(os.environ, WS8_E2E_X86_ARTIFACT=str(self.library), WS8_E2E_X86_PROBE=str(probe),
+                   WS8_E2E_MANIFEST=str(manifest), WS8_E2E_OUT_DIR=str(self.root), WS8_E2E_LOG=str(log))
+        env.pop("WS8_E2E_INTERPRETER", None)
+        env.pop("WS8_E2E_X86_INTERPRETER", None)
+        for target in (manifest, self.library, self.loader, self.receipt, probe, probe_receipt, log):
+            with self.subTest(target=target):
+                alias = self.root / (target.name + ".alias")
+                if target == log:
+                    log.write_text("prior log")
+                alias.hardlink_to(target)
+                before = target.read_bytes()
+                run = subprocess.run(["bash", script, "--preflight"], text=True, capture_output=True,
+                                     env={**env, "WS8_E2E_REPORT": str(alias)}, timeout=15, check=False)
+                self.assertEqual(run.returncode, 1)
+                self.assertIn("must be distinct" if target == log else "output aliases a build input", run.stderr)
+                self.assertEqual(target.read_bytes(), before)
+        self.assertFalse(valid_probe_elf(Path("/usr/bin/true"), "x86_64", self.loader))
 
     def test_workload_cli_preserves_stale_inputs_and_invalidates_old_pass(self):
         report = self.root / "report.json"

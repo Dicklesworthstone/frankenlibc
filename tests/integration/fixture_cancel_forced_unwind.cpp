@@ -25,6 +25,7 @@
 #include <ctime>
 #include <cstdint>
 #include <new>
+#include "ws8_maps.hpp"
 
 static int pipefd[2];
 
@@ -86,18 +87,19 @@ static void *cancelled_inside_qsort(void *) {
   return nullptr;
 }
 
-static void run(const char *name, void *(*fn)(void *)) {
+static bool run(const char *name, void *(*fn)(void *)) {
   std::printf("%s:\n", name);
   std::fflush(stdout);
   pthread_t t;
-  pthread_create(&t, nullptr, fn, nullptr);
+  if (pthread_create(&t, nullptr, fn, nullptr) != 0) return false;
   std::timespec settle = {0, 100000000};
   nanosleep(&settle, nullptr);
-  pthread_cancel(t);
+  if (pthread_cancel(t) != 0) return false;
   void *ret = nullptr;
-  pthread_join(t, &ret);
+  if (pthread_join(t, &ret) != 0) return false;
   std::printf("  joined: %s\n", ret == PTHREAD_CANCELED ? "PTHREAD_CANCELED" : "returned");
   std::fflush(stdout);
+  return ret == PTHREAD_CANCELED;
 }
 
 /* The optional native-state modes use explicit exit or a cooperatively
@@ -654,11 +656,13 @@ int main(int argc, char **argv) {
   if (argc == 3 && !std::strncmp(argv[1], "native-", 7)) {
     return native_probe(argv[1], argv[2]);
   }
+  if (argc != 1 && (argc != 3 || std::strcmp(argv[1], "--maps") != 0)) return 2;
   if (pipe(pipefd) != 0) {
     return 1;
   }
-  run("read with abi::__forced_unwind handler", catches_forced_unwind);
-  run("nanosleep with catch (...)", catch_all_rethrows);
-  run("read inside a qsort comparator", cancelled_inside_qsort);
+  if (!run("read with abi::__forced_unwind handler", catches_forced_unwind) ||
+      !run("nanosleep with catch (...)", catch_all_rethrows) ||
+      !run("read inside a qsort comparator", cancelled_inside_qsort)) return 1;
+  if (argc == 3 && !save_ws8_maps(argv[2])) return 3;
   return 0;
 }

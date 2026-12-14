@@ -8,6 +8,7 @@
 // noticing, because no fixture was C++.
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <istream>
 #include <locale>
 #include <map>
@@ -17,6 +18,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "ws8_maps.hpp"
 
 static int failures = 0;
 #define CHECK(cond, what)                                              \
@@ -34,7 +36,8 @@ static int thrower(int depth) {
     return thrower(depth - 1) + 1;
 }
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc != 1 && (argc != 3 || std::strcmp(argv[1], "--maps") != 0)) return 2;
     // 1. iostream + classic locale formatting (static init already ran).
     std::ostringstream os;
     os.imbue(std::locale::classic());
@@ -89,6 +92,7 @@ int main() {
     for (int i = 0; i < 2000; ++i) m[i] = std::to_string(i * 3);
     CHECK(m[1999] == "5997" && m.size() == 2000, "map<int,string> churn");
 
+    if (argc == 3 && !save_ws8_maps(argv[2])) return 3;
     std::printf("fixture_cxx_runtime: %s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
 }

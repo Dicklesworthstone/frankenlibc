@@ -47,7 +47,10 @@ from typing import Any
 
 ROOT = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(ROOT / "scripts"))
-from ws8_build import HOST_LIBRARY, evaluate_probe, installed_pair, source_identity, verify_pair
+from ws8_build import (
+    PACKAGED_SONAMES, corpus_summary, dependency_issues, evaluate_probe, installed_pair, mapping_issues, median_sample,
+    probe_command, runtime_mappings, source_identity, valid_probe_elf, validate_outputs, verify_pair,
+)
 REPLACE_SO = pathlib.Path(sys.argv[2]).resolve()
 LD_SO = pathlib.Path(sys.argv[3]).resolve()
 OUT_DIR = pathlib.Path(sys.argv[4]).resolve()
@@ -102,43 +105,6 @@ def run_cmd(
     }
 
 
-def scan_list_host_hits(list_stdout: str) -> list[str]:
-    """Check only the RESOLVED right-hand side of `needed => resolved` lines from ld-frankenlibc --list.
-    (e.g. `ld-linux-x86-64.so.2 => ld-frankenlibc.so` is an in-process interpreter alias with zero host mapping.)"""
-    hits: list[str] = []
-    for raw in list_stdout.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        resolved = line.split("=>", 1)[1].strip() if "=>" in line else line
-        if (
-            "/lib/x86_64-linux-gnu/" in resolved
-            or "/usr/lib/x86_64-linux-gnu/" in resolved
-            or "ld-linux" in resolved
-            or "not found" in resolved
-        ):
-            hits.append(line)
-    return hits
-
-
-def scan_host_mappings(maps_text: str, allowed_prefix: pathlib.Path) -> list[str]:
-    hits: set[str] = set()
-    allowed_resolved = str(allowed_prefix.resolve())
-    for line in maps_text.splitlines():
-        fields = line.split(maxsplit=5)
-        if len(fields) < 6:
-            continue
-        mapped = fields[5].strip()
-        if not mapped.startswith("/"):
-            continue
-        base = pathlib.Path(mapped).name
-        if HOST_LIBRARY.match(base):
-            resolved = str(pathlib.Path(mapped).resolve()) if os.path.exists(mapped) else mapped
-            if not resolved.startswith(allowed_resolved) or "libfrankenlibc_replace.so" not in resolved:
-                hits.add(mapped)
-    return sorted(hits)
-
-
 RECEIPT = pathlib.Path(str(REPLACE_SO) + ".ws8-build.json")
 
 
@@ -148,15 +114,6 @@ def incomplete_report(reason: str) -> None:
            "total_workloads": 0, "records": [], "receipt": str(RECEIPT)}
     REPORT_PATH.write_text(json.dumps(row) + "\n", encoding="utf-8")
     LOG_PATH.write_text(json.dumps(row) + "\n", encoding="utf-8")
-
-
-def validate_outputs() -> None:
-    inputs = (REPLACE_SO, LD_SO, RECEIPT, ROOT / "target/conformance/standalone_replacement_artifact.report.json")
-    if LOG_PATH == REPORT_PATH or (LOG_PATH.exists() and REPORT_PATH.exists() and LOG_PATH.samefile(REPORT_PATH)):
-        raise ValueError("report and log must be distinct")
-    for output in (LOG_PATH, REPORT_PATH):
-        if any(output == p.resolve() or (output.exists() and p.exists() and output.samefile(p)) for p in inputs):
-            raise ValueError(f"output aliases a build input: {output}")
 
 
 def main() -> int:
@@ -213,7 +170,7 @@ def main() -> int:
         raise ValueError("inconsistent standalone freshness result")
 
     run_dir = OUT_DIR / f"run-{source_commit[:12]}-{os.getpid()}-{int(time.time())}"
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=False)
     os.environ["TMPDIR"] = str(run_dir)
 
     # 1. Package libfrankenlibc_replace.so + ld-frankenlibc.so into a .deb and extract
@@ -250,22 +207,12 @@ def main() -> int:
 
     inst_dir = extracted / "usr/lib/frankenlibc"
     # Verify packaged SONAME symlinks live directly in the extracted .deb prefix
-    packaged_sonames = (
-        "libc.so.6",
-        "libm.so.6",
-        "libpthread.so.0",
-        "libdl.so.2",
-        "librt.so.1",
-        "libgcc_s.so.1",
-        "libcrypt.so.1",
-        "libmvec.so.1",
-    )
-    inst_libc, inst_ld = installed_pair(extracted, replace_sha, ld_sha, packaged_sonames)
+    inst_libc, inst_ld = installed_pair(extracted, replace_sha, ld_sha)
 
     # Third-party non-libc app libraries (libsqlite3, libpcre2, libstdc++, libz, libreadline, libtinfo)
     app_lib = run_dir / "app_lib"
     app_lib.mkdir(parents=True, exist_ok=True)
-    skip_libc = set(packaged_sonames)
+    skip_libc = set(PACKAGED_SONAMES)
     for probe_bin in ("/usr/bin/sqlite3", "/usr/bin/grep"):
         if os.path.exists(probe_bin):
             ldd_out = run_cmd(["ldd", probe_bin])["stdout"]
@@ -334,46 +281,29 @@ def main() -> int:
     # Workload 1: fixture_malloc --ws8-case from installed .deb prefix
     # =========================================================================
     ws8_probe = run_dir / "ws8_fixture_malloc_probe"
-    link_probe = run_cmd(
-        [
-            "python3",
-            str(ROOT / "scripts/link_standalone.py"),
-            "--interpreter",
-            str(inst_ld),
-            "--libc",
-            str(inst_libc),
-            "-o",
-            str(ws8_probe),
-            "--",
-            str(ROOT / "tests/integration/fixture_malloc.c"),
-            "-O0",
-            "-fno-builtin",
-        ],
-        timeout=120,
-    )
-    if link_probe["exit_code"] != 0:
-        record("fixture_malloc_ws8", "build", host_mappings_count=-1, glibc_ms=None, standalone_ms=None, status="fail", detail={"stderr": link_probe["stderr"]})
-    else:
-        for case in ("string_pipeline", "memory_lifecycle", "format_stdio", "edge_boundary", "error_handling"):
-            modes = ("hardened",) if case == "error_handling" else ("strict", "hardened")
-            for fl_mode in modes:
-                res = run_cmd(
-                    [str(ws8_probe), "--ws8-case", case, str(inst_libc)],
-                    env=clean_env({"FRANKENLIBC_MODE": fl_mode}),
-                )
-                checked = evaluate_probe(res, case, fl_mode, inst_libc, inst_ld)
-                ok = checked["status"] == "pass"
-                host_cnt = len(checked.get("host_mappings", [])) if checked.get("supported_abi_execution") else -1
-                record(
-                    f"fixture_malloc_ws8:{case}",
-                    fl_mode,
-                    host_mappings_count=host_cnt,
-                    glibc_ms=None,
-                    standalone_ms=res["elapsed_ms"],
-                    status="pass" if ok else "fail",
-                    detail={"exit_code": res["exit_code"], "stderr": res["stderr"][:300],
-                            "reason": checked.get("reason"), "observed": checked.get("observed")},
-                )
+    link_probe = run_cmd(probe_command(ws8_probe, inst_libc, inst_ld), timeout=120)
+    if link_probe["exit_code"] != 0 or not valid_probe_elf(ws8_probe, "x86_64", inst_ld):
+        raise ValueError(f"failed to link or verify installed malloc probe: {link_probe['stderr']}")
+    for case in ("string_pipeline", "memory_lifecycle", "format_stdio", "edge_boundary", "error_handling"):
+        modes = ("hardened",) if case == "error_handling" else ("strict", "hardened")
+        for fl_mode in modes:
+            res = run_cmd(
+                [str(ws8_probe), "--ws8-case", case, str(inst_libc)],
+                env=clean_env({"FRANKENLIBC_MODE": fl_mode}),
+            )
+            checked = evaluate_probe(res, case, fl_mode, inst_libc, inst_ld)
+            ok = checked["status"] == "pass"
+            host_cnt = len(checked.get("host_mappings", [])) if checked.get("supported_abi_execution") else -1
+            record(
+                f"fixture_malloc_ws8:{case}",
+                fl_mode,
+                host_mappings_count=host_cnt,
+                glibc_ms=None,
+                standalone_ms=res["elapsed_ms"],
+                status="pass" if ok else "fail",
+                detail={"exit_code": res["exit_code"], "stderr": res["stderr"][:300],
+                        "reason": checked.get("reason"), "observed": checked.get("observed")},
+            )
 
     # =========================================================================
     # Workload 1b: Real /bin/dash arithmetic (42) + executable maps + GNU utilities
@@ -389,12 +319,13 @@ def main() -> int:
                     iso_lib_path,
                     "/bin/dash",
                     "-c",
-                    f"while IFS= read -r l; do printf '%s\\n' \"$l\"; done < /proc/self/maps > {dash_self_maps}; echo $((6 * 7))",
+                    "while IFS= read -r l; do printf '%s\\n' \"$l\"; done < /proc/self/maps > \"$1\" && echo $((6 * 7))",
+                    "dash", str(dash_self_maps),
                 ],
                 env=clean_env({"FRANKENLIBC_MODE": fl_mode, "LC_ALL": "C"}),
             )
             host_hits = (
-                scan_host_mappings(dash_self_maps.read_text(encoding="utf-8"), inst_dir)
+                mapping_issues(dash_self_maps.read_text(encoding="utf-8"), inst_dir)
                 if dash_self_maps.is_file()
                 else ["maps_missing"]
             )
@@ -433,8 +364,9 @@ def main() -> int:
                 env=clean_env({"FRANKENLIBC_MODE": fl_mode, "LC_ALL": "C"}),
             )
             u_list = run_cmd([str(inst_ld), "--library-path", iso_lib_path, "--list", argv[0]])
-            u_host_hits = scan_list_host_hits(u_list["stdout"])
-            u_ok = st_u["exit_code"] == 0 and st_u["stdout"] == want and not u_host_hits
+            u_host_hits = dependency_issues(u_list, inst_dir, app_lib)
+            u_ok = (host_ref["exit_code"] == st_u["exit_code"] == 0
+                    and host_ref["stdout"] == st_u["stdout"] == want and not u_host_hits)
             record(
                 f"gnu_coreutils_{util_name}",
                 fl_mode,
@@ -471,6 +403,8 @@ def main() -> int:
     )
     host_sqlite = run_cmd(["/usr/bin/sqlite3", ":memory:", sql_script])
     expected_sql_out = host_sqlite["stdout"]
+    if host_sqlite["exit_code"] != 0 or len(expected_sql_out.splitlines()) != 7:
+        raise ValueError(f"invalid SQLite reference run: {host_sqlite['stderr']}")
 
     sqlite_c = run_dir / "standalone_sqlite.c"
     sqlite_c.write_text(
@@ -541,7 +475,7 @@ int main(int argc, char **argv) {
             [str(sqlite_bin), sql_script, str(maps_file)],
             env=clean_env({"FRANKENLIBC_MODE": fl_mode}),
         )
-        host_hits = scan_host_mappings(maps_file.read_text(encoding="utf-8"), inst_dir) if maps_file.is_file() else ["maps_missing"]
+        host_hits = mapping_issues(maps_file.read_text(encoding="utf-8"), inst_dir) if maps_file.is_file() else ["maps_missing"]
         parity = res["exit_code"] == 0 and res["stdout"] == expected_sql_out and len(expected_sql_out.splitlines()) == 7
         record(
             "sqlite3_nostdlib_libsqlite3",
@@ -557,7 +491,7 @@ int main(int argc, char **argv) {
             env=clean_env({"FRANKENLIBC_MODE": fl_mode}),
         )
         cli_list = run_cmd([str(inst_ld), "--library-path", iso_lib_path, "--list", "/usr/bin/sqlite3"])
-        cli_host_hits = scan_list_host_hits(cli_list["stdout"])
+        cli_host_hits = dependency_issues(cli_list, inst_dir, app_lib)
         cli_ok = cli_res["exit_code"] == 0 and cli_res["stdout"] == expected_sql_out and not cli_host_hits
         record(
             "sqlite3_unmodified_cli",
@@ -574,8 +508,6 @@ int main(int argc, char **argv) {
             env=clean_env({"FRANKENLIBC_MODE": fl_mode, "LC_ALL": "C"}),
         )
         persist_db = run_dir / f"persist_{fl_mode}.db"
-        if persist_db.exists():
-            persist_db.unlink()
         cli_persist_w = run_cmd(
             [str(inst_ld), "--library-path", iso_lib_path, "/usr/bin/sqlite3", str(persist_db), sql_math_script],
             env=clean_env({"FRANKENLIBC_MODE": fl_mode, "LC_ALL": "C"}),
@@ -623,7 +555,9 @@ int main(int argc, char **argv) {
         f"rec_{i:06d} cat_{(i * 13) % 97:02d} {'MATCH_TARGET' if (i % 100 == 0) else 'noise_value'} payload_{(i * 29) % 997}\n"
         for i in range(10000)
     )
-    corpus_file.write_text(corpus_chunk * 50, encoding="utf-8")
+    repetitions = 50
+    corpus_file.write_text(corpus_chunk * repetitions, encoding="utf-8")
+    expected_cli = corpus_summary(corpus_chunk, repetitions)
 
     # 3a. -nostdlib -pie streaming POSIX wc+grep+sort pipeline binary (compiled both for host glibc and standalone)
     cli_c = run_dir / "posix_cli_pipeline.c"
@@ -657,14 +591,15 @@ int main(int argc, char **argv) {
     char linebuf[512];
     size_t lpos = 0;
     size_t got;
+    int in_w = 0;
     while ((got = fread(chunk, 1, sizeof(chunk), f)) > 0) {
         total_bytes += got;
-        int in_w = 0;
         for (size_t i = 0; i < got; i++) {
             char ch = chunk[i];
             if (ch == ' ' || ch == '\n' || ch == '\t') in_w = 0;
             else if (!in_w) { in_w = 1; total_words++; }
-            if (lpos + 1 < sizeof(linebuf)) linebuf[lpos++] = ch;
+            if (lpos + 1 >= sizeof(linebuf)) return 7;
+            linebuf[lpos++] = ch;
             if (ch == '\n') {
                 total_lines++;
                 linebuf[lpos] = '\0';
@@ -689,10 +624,11 @@ int main(int argc, char **argv) {
             }
         }
     }
+    if (ferror(f) || lpos != 0) return 8;
     fclose(f);
     g_slab = slab;
     qsort(lines, n, sizeof(LineRef), cmp_ref);
-    unsigned long h = 1469598103934665603ULL;
+    unsigned long h = 14695981039346656037ULL;
     for (size_t i = 0; i < n; i++) {
         const unsigned char *s = (const unsigned char *)(slab + lines[i].off);
         for (size_t j = 0; j < lines[i].len; j++) {
@@ -710,9 +646,10 @@ int main(int argc, char **argv) {
         if (!m || !out) return 9;
         char mb[4096];
         size_t k;
-        while ((k = fread(mb, 1, sizeof(mb), m)) > 0) fwrite(mb, 1, k, out);
-        fclose(m);
-        fclose(out);
+        while ((k = fread(mb, 1, sizeof(mb), m)) > 0) {
+            if (fwrite(mb, 1, k, out) != k) return 10;
+        }
+        if (ferror(m) || fclose(m) || fclose(out)) return 11;
     }
     return 0;
 }
@@ -739,24 +676,27 @@ int main(int argc, char **argv) {
     )
     # Warmup + median of 3 runs for stable same-invocation ratio
     def bench_median(cmd: list[str], env: dict[str, str]) -> tuple[dict[str, Any], float]:
-        run_cmd(cmd, env=env)
+        warmup = run_cmd(cmd, env=env)
         samples = [run_cmd(cmd, env=env) for _ in range(3)]
-        samples.sort(key=lambda r: r["elapsed_ms"])
-        return samples[1], samples[1]["elapsed_ms"]
+        if warmup["exit_code"] != 0 or warmup["stdout"] != samples[0]["stdout"]:
+            raise ValueError(f"failed or divergent benchmark warmup for {cmd[0]}")
+        return median_sample(samples)
 
     glibc_cli_res, glibc_cli_ms = bench_median([str(cli_glibc), str(corpus_file), "-"], clean_env())
+    if glibc_cli_res["stdout"] != expected_cli:
+        raise ValueError(f"POSIX CLI reference mismatch: expected {expected_cli!r}, got {glibc_cli_res['stdout']!r}")
     for fl_mode in ("strict", "hardened"):
         maps_file = run_dir / f"cli_{fl_mode}.maps"
         st_res, st_ms = bench_median(
             [str(cli_standalone), str(corpus_file), "-"],
             clean_env({"FRANKENLIBC_MODE": fl_mode}),
         )
-        run_cmd(
+        mapped = run_cmd(
             [str(cli_standalone), str(corpus_file), str(maps_file)],
             env=clean_env({"FRANKENLIBC_MODE": fl_mode}),
         )
-        host_hits = scan_host_mappings(maps_file.read_text(encoding="utf-8"), inst_dir) if maps_file.is_file() else ["maps_missing"]
-        parity = st_res["exit_code"] == 0 and st_res["stdout"] == glibc_cli_res["stdout"]
+        host_hits = mapping_issues(maps_file.read_text(encoding="utf-8"), inst_dir) if maps_file.is_file() else ["maps_missing"]
+        parity = mapped["exit_code"] == 0 and mapped["stdout"] == st_res["stdout"] == glibc_cli_res["stdout"]
         ratio = st_ms / max(glibc_cli_ms, 0.001)
         bound_ok = (ratio <= 2.5) if fl_mode == "hardened" else True
         record(
@@ -777,7 +717,7 @@ int main(int argc, char **argv) {
             clean_env({"FRANKENLIBC_MODE": fl_mode, "LC_ALL": "C"}),
         )
         wc_list = run_cmd([str(inst_ld), "--library-path", iso_lib_path, "--list", "/usr/bin/gnuwc"])
-        wc_host_hits = scan_list_host_hits(wc_list["stdout"])
+        wc_host_hits = dependency_issues(wc_list, inst_dir, app_lib)
         parity = st_wc["exit_code"] == 0 and st_wc["stdout"] == glibc_wc_res["stdout"]
         ratio = st_wc_ms / max(glibc_wc_ms, 0.001)
         bound_ok = (ratio <= 2.5) if fl_mode == "hardened" else True
@@ -800,7 +740,7 @@ int main(int argc, char **argv) {
             clean_env({"FRANKENLIBC_MODE": fl_mode, "LC_ALL": "C"}),
         )
         grep_list = run_cmd([str(inst_ld), "--library-path", iso_lib_path, "--list", "/usr/bin/grep"])
-        grep_host_hits = scan_list_host_hits(grep_list["stdout"])
+        grep_host_hits = dependency_issues(grep_list, inst_dir, app_lib)
         parity = st_grep["exit_code"] == 0 and st_grep["stdout"] == glibc_grep_res["stdout"]
         record(
             "posix_cli_unmodified_grep",
@@ -815,31 +755,62 @@ int main(int argc, char **argv) {
     # =========================================================================
     # Workload 4: C++20 runtime (libstdc++.so.6) + dlopen(DF_STATIC_TLS)/dlmopen/AVX2/yescrypt/rseq/cancel/fork/RSS
     # =========================================================================
-    cxx_bin = run_dir / "fixture_cxx_runtime_bin"
-    run_cmd(["g++", "-O2", "-std=c++20", str(ROOT / "tests/integration/fixture_cxx_runtime.cpp"), "-o", str(cxx_bin), "-pthread"])
-    glibc_cxx = run_cmd([str(cxx_bin)])
-    cxx_list = run_cmd([str(inst_ld), "--library-path", iso_lib_path, "--list", str(cxx_bin)])
-    cxx_host_hits = scan_list_host_hits(cxx_list["stdout"])
-    for fl_mode in ("strict", "hardened"):
-        st_cxx = run_cmd(
-            [str(inst_ld), "--library-path", iso_lib_path, str(cxx_bin)],
-            env=clean_env({"FRANKENLIBC_MODE": fl_mode}),
-        )
-        ok = (
-            st_cxx["exit_code"] == 0
-            and st_cxx["stdout"] == glibc_cxx["stdout"]
-            and "fixture_cxx_runtime: PASS" in st_cxx["stdout"]
-            and not cxx_host_hits
-        )
-        record(
-            "cxx20_libstdcxx_exceptions_threads",
-            fl_mode,
-            host_mappings_count=len(cxx_host_hits),
-            glibc_ms=glibc_cxx["elapsed_ms"],
-            standalone_ms=st_cxx["elapsed_ms"],
-            status="pass" if ok else "fail",
-            detail={"exit_code": st_cxx["exit_code"], "cxx_host_hits": cxx_host_hits},
-        )
+    loader_args = [str(inst_ld), "--library-path", iso_lib_path]
+
+    def run_cxx(workload, binary, command, glibc_cxx):
+        listing = run_cmd([*loader_args, "--list", str(binary)])
+        dependencies = dependency_issues(listing, inst_dir, app_lib)
+        for fl_mode in ("strict", "hardened"):
+            maps = run_dir / f"{workload}_{fl_mode}.maps"
+            st_cxx = run_cmd([*command, "--maps", str(maps)], env=clean_env({"FRANKENLIBC_MODE": fl_mode}))
+            issues = mapping_issues(maps.read_text() if maps.is_file() else "", inst_dir,
+                                    additional=(app_lib / "libstdc++.so.6",))
+            ok = (st_cxx["exit_code"] == 0 and st_cxx["stdout"] == glibc_cxx["stdout"]
+                  and not issues and not dependencies)
+            record(
+                workload, fl_mode,
+                host_mappings_count=len(issues),
+                glibc_ms=glibc_cxx["elapsed_ms"],
+                standalone_ms=st_cxx["elapsed_ms"],
+                status="pass" if ok else "fail",
+                detail={"exit_code": st_cxx["exit_code"], "cxx_host_hits": issues,
+                        "dependency_issues": dependencies, "maps": str(maps), "stderr": st_cxx["stderr"][:300]},
+            )
+
+    cxx = ["g++", "-O2", "-std=c++20", "-pthread"]
+    for fixture, check in (("fixture_cxx_runtime", "exceptions_threads"),
+                           ("fixture_cancel_forced_unwind", "cancel_unwind")):
+        source = str(ROOT / "tests/integration" / f"{fixture}.cpp")
+        cxx_bin = run_dir / f"{fixture}_bin"
+        cxx_pie = run_dir / f"{fixture}_pie"
+        host_build = run_cmd([*cxx, source, "-o", str(cxx_bin)])
+        if host_build["exit_code"] != 0:
+            raise ValueError(f"{fixture} host build failed: {host_build['stderr']}")
+        glibc_cxx = run_cmd([str(cxx_bin), "--maps", str(run_dir / f"{fixture}_host.maps")])
+        output = glibc_cxx["stdout"]
+        if check == "cancel_unwind":
+            frames = re.findall(r"^  ~Noisy\((.+)\)$", output, re.M)
+            valid = (frames == ["inner frame", "outer frame", "catch-all frame", "comparator frame", "qsort caller frame"]
+                     and output.count("joined: PTHREAD_CANCELED\n") == 3
+                     and output.count("rethrowing\n") == 2)
+        else:
+            valid = "fixture_cxx_runtime: PASS" in output and output.count("ok: ") == 9
+        if glibc_cxx["exit_code"] != 0 or not valid:
+            raise ValueError(f"{fixture} host reference failed: {output} {glibc_cxx['stderr']}")
+        run_cxx(f"cxx20_libstdcxx_{check}", cxx_bin, [*loader_args, str(cxx_bin)], glibc_cxx)
+        # As in the SQLite lane, resolve the application DSO's imports at runtime.
+        # This exercises the installed loader. The separate ABI audit checks symbol versions.
+        pie_build = run_cmd([
+            *cxx, "-fPIE", str(crt_obj), source, "-nostdlib", "-pie",
+            "-Wl,-e,_start,-z,now,--no-as-needed,--allow-shlib-undefined,--disable-new-dtags",
+            "-Xlinker", "--dynamic-linker", "-Xlinker", str(inst_ld),
+            f"-L{inst_dir}", f"-L{app_lib}", "-Xlinker", "-rpath", "-Xlinker", iso_lib_path,
+            "-l:libstdc++.so.6", "-l:libc.so.6", "-o", str(cxx_pie),
+        ])
+        if pie_build["exit_code"] != 0 or not valid_probe_elf(
+                cxx_pie, "x86_64", inst_ld, dependencies=("libstdc++.so.6", "libc.so.6")):
+            raise ValueError(f"failed to link or verify {fixture} standalone PIE: {pie_build['stderr']}")
+        run_cxx(f"cxx20_nostdlib_{check}", cxx_pie, [str(cxx_pie)], glibc_cxx)
 
     # 4b. -nostdlib -pie DF_STATIC_TLS + dlmopen + AVX2 libmvec + yescrypt + rseq + cancel + fork + 10k RSS
     ie_c = run_dir / "ie_tls_dso.c"
@@ -1038,17 +1009,16 @@ int main(int argc, char **argv) {
             timeout=30,
         )
         maps_text = maps_file.read_text(encoding="utf-8") if maps_file.is_file() else ""
-        host_hits = scan_host_mappings(maps_text, inst_dir) if maps_text else ["maps_missing"]
-        phases_seen = [
-            p
-            for p in ("startup", "post_dlopen_ie", "post_dlmopen", "post_dlclose", "steady_state", "atexit_shutdown")
-            if f"=== PHASE {p} ===" in maps_text
-        ]
+        phases = re.split(r"^=== PHASE (\w+) ===\n", maps_text, flags=re.M)
+        phases_seen = phases[1::2]
+        required = ["startup", "post_dlopen_ie", "post_dlmopen", "post_dlclose", "steady_state", "atexit_shutdown"]
+        host_hits = [f"{phase}: {hit}" for phase, maps in zip(phases_seen, phases[2::2], strict=True)
+                     for hit in mapping_issues(maps, inst_dir)]
         ok = (
             res["exit_code"] == 0
             and "standalone_stress_ok" in res["stdout"]
             and not host_hits
-            and len(phases_seen) == 6
+            and not phases[0] and phases_seen == required
         )
         record(
             "runtime_dlopen_static_tls_dlmopen_avx2_fork_rss",
@@ -1078,20 +1048,20 @@ int main(int argc, char **argv) {
     neg_host_bin = run_dir / "neg_host_bin"
     run_cmd(["cc", "-O2", str(neg_maps_c), "-o", str(neg_host_bin)])
     neg_host_run = run_cmd([str(neg_host_bin)])
-    neg_host_hits = scan_host_mappings(neg_host_run["stdout"], inst_dir)
+    _, neg_host_hits = runtime_mappings(neg_host_run["stdout"], inst_libc, inst_ld)
     # Also test LD_PRELOAD=/lib/x86_64-linux-gnu/libc.so.6 against our standalone probe
     neg_preload_run = run_cmd(
         [str(ws8_probe), "--ws8-case", "string_pipeline", str(inst_libc)],
         env=clean_env({"FRANKENLIBC_MODE": "strict", "LD_PRELOAD": "/lib/x86_64-linux-gnu/libc.so.6"}),
     )
-    preload_rejected = neg_preload_run["exit_code"] != 0
-    if not preload_rejected:
-        try:
-            preload_obs = json.loads(neg_preload_run["stdout"])
-            preload_rejected = len(scan_host_mappings(preload_obs.get("maps", ""), inst_dir)) > 0
-        except Exception:
-            preload_rejected = True
-    neg_a_ok = len(neg_host_hits) > 0 and preload_rejected
+    preload_rejected = (
+        neg_preload_run["exit_code"] == 127
+        and "ld-frankenlibc: unresolved symbol: _dl_argv" in neg_preload_run["stderr"]
+    )
+    if neg_preload_run["exit_code"] == 0:
+        observed = evaluate_probe(neg_preload_run, "string_pipeline", "strict", inst_libc, inst_ld)
+        preload_rejected = observed.get("reason") == "host_runtime_mapped"
+    neg_a_ok = neg_host_run["exit_code"] == 0 and bool(neg_host_hits) and preload_rejected
     record(
         "negative_control_host_glibc_injection_rejected",
         "negative_control",
@@ -1099,7 +1069,8 @@ int main(int argc, char **argv) {
         glibc_ms=None,
         standalone_ms=neg_host_run["elapsed_ms"],
         status="pass" if neg_a_ok else "fail",
-        detail={"host_bin_hits": neg_host_hits, "ld_preload_rejected": preload_rejected, "ld_preload_rc": neg_preload_run["exit_code"]},
+        detail={"host_bin_hits": neg_host_hits, "ld_preload_rejected": preload_rejected,
+                "ld_preload_rc": neg_preload_run["exit_code"], "stderr": neg_preload_run["stderr"][:300]},
     )
 
     # Control B: Stale source_commit receipt MUST fail closed
@@ -1136,7 +1107,8 @@ int main(int argc, char **argv) {
         [str(inst_ld), "--library-path", str(wrong_libm_dir), "/usr/bin/sqlite3", ":memory:", "SELECT sqrt(16);"],
         env=clean_env({"FRANKENLIBC_MODE": "strict", "LC_ALL": "C"}),
     )
-    neg_c_ok = wrong_libm_res["exit_code"] != 0
+    neg_c_ok = (wrong_libm_res["exit_code"] == 127
+                and "ld-frankenlibc: unresolved symbol: _rtld_global_ro" in wrong_libm_res["stderr"])
     record(
         "negative_control_wrong_libm_rejected",
         "negative_control",
@@ -1153,7 +1125,9 @@ int main(int argc, char **argv) {
             [str(inst_ld), "--library-path", iso_lib_path, "/usr/bin/echo", "identity-check"],
             env=clean_env({"FRANKENLIBC_MODE": "strict", "LC_ALL": "C"}),
         )
-        neg_d_ok = ident_res["exit_code"] != 0
+        neg_d_ok = (ident_res["exit_code"] == 1
+                    and "Requested utility `echo` does not match executable name" in ident_res["stderr"]
+                    and str(inst_ld) in ident_res["stderr"])
         record(
             "negative_control_multicall_executable_identity_preserved",
             "negative_control",
@@ -1166,7 +1140,7 @@ int main(int argc, char **argv) {
 
     if (source_identity() != identity or sha256_file(RECEIPT) != receipt_sha or sha256_file(deb_path) != deb_sha
             or sha256_file(REPLACE_SO) != replace_sha or sha256_file(LD_SO) != ld_sha
-            or installed_pair(extracted, replace_sha, ld_sha, packaged_sonames) != (inst_libc, inst_ld)):
+            or installed_pair(extracted, replace_sha, ld_sha) != (inst_libc, inst_ld)):
         raise ValueError("source, receipt or binaries changed during the workload run")
     LOG_PATH.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
     summary = {
@@ -1205,7 +1179,9 @@ int main(int argc, char **argv) {
 
 if __name__ == "__main__":
     try:
-        validate_outputs()
+        validate_outputs((LOG_PATH, REPORT_PATH), (
+            REPLACE_SO, LD_SO, RECEIPT, ROOT / "target/conformance/standalone_replacement_artifact.report.json",
+        ))
         try:
             raise SystemExit(main())
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:

@@ -15,7 +15,7 @@ if [[ "${MODE}" == "--help" || "${MODE}" == "-h" ]]; then
     echo "WS8_E2E_X86_PROBE / WS8_E2E_AARCH64_PROBE select provider-aware fixture_malloc executables."
     echo "WS8_E2E_X86_INTERPRETER / WS8_E2E_AARCH64_INTERPRETER / WS8_E2E_INTERPRETER select ld-frankenlibc.so for -nostdlib standalone linking."
     echo "WS8_E2E_PACKAGE selects the Debian package to extract and execute."
-    echo "WS8_E2E_PACKAGE_PROBE supplies a prebuilt, source-bound installed-artifact probe outside --build."
+    echo "WS8_E2E_PACKAGE_PROBE optionally selects a second source-bound x86 probe. The extracted loader runs it."
     echo "WS8_E2E_QEMU_SYSROOT is required when executing a non-native architecture."
     echo "--preflight never builds or promotes; --check/--json execute probes and RCH companion tests."
     echo "--build builds the native standalone library, interpreter and probe on RCH. The pair and receipt go in WS8_E2E_OUT_DIR/release (default target/conformance/ws8_e2e/release)."
@@ -88,6 +88,8 @@ def run_cmd(args: list[str], cwd: pathlib.Path | None = None, env: dict[str, str
     cmd_env = os.environ.copy()
     cmd_env.pop("LD_PRELOAD", None)
     cmd_env.pop("LD_AUDIT", None)
+    cmd_env.pop("LD_LIBRARY_PATH", None)
+    cmd_env["LC_ALL"] = "C"
     if env:
         cmd_env.update(env)
     started = time.monotonic()
@@ -124,16 +126,17 @@ def source_identity() -> dict[str, str]:
     return ws8_build.source_identity(requested)
 
 
-def inspect_artifact(path: pathlib.Path, arch: str, receipt_path: pathlib.Path | None = None) -> dict[str, Any]:
+def inspect_artifact(path: pathlib.Path, arch: str) -> dict[str, Any]:
     if not path.is_file() or path.stat().st_size == 0:
         return {"status": "blocked", "reason": "artifact_missing_or_empty", "artifact": str(path)}
-    receipt_path = receipt_path or pathlib.Path(str(path) + ".ws8-build.json")
+    receipt_path = pathlib.Path(str(path) + ".ws8-build.json")
     try:
-        receipt = json.loads(receipt_path.read_text())
+        receipt = json.loads(receipt_path.read_text(), object_pairs_hook=ws8_build.unique_fields)
         if (not isinstance(receipt, dict) or any(receipt.get(k) != v for k, v in identity.items())
                 or receipt.get("artifact_sha256") != digest(path)
                 or receipt.get("features") != FEATURES or receipt.get("profile") != "release"
-                or receipt.get("architecture") != arch or receipt.get("exit_code") != 0
+                or receipt.get("architecture") != arch or type(receipt.get("exit_code")) is not int
+                or receipt["exit_code"] != 0
                 or not isinstance(receipt.get("command"), list) or not receipt["command"]):
             return {"status": "fail", "reason": "stale_or_wrong_configuration_receipt", "artifact": str(path)}
     except (OSError, ValueError, TypeError) as exc:
@@ -179,28 +182,36 @@ SUITES = ["standalone_replacement_artifact_test", "aarch64_toolchain_test", "aar
           "hardened_mode_2x_bound_contract_test"]
 
 
-def run_architecture(arch: str, artifact: pathlib.Path | None = None, artifact_receipt: pathlib.Path | None = None,
-                     probe_override: pathlib.Path | None = None) -> dict[str, Any]:
+def selected_loader(prefix, artifact):
+    override = os.environ.get(prefix + "_INTERPRETER") or os.environ.get("WS8_E2E_INTERPRETER")
+    return (pathlib.Path(override) if override else artifact.parent / "ld-frankenlibc.so").resolve()
+
+
+def run_architecture(arch: str, installed_prefix: pathlib.Path | None = None) -> dict[str, Any]:
     prefix = "WS8_E2E_X86" if arch == "x86_64" else "WS8_E2E_AARCH64"
     selected = os.environ.get(prefix + "_ARTIFACT")
-    if artifact is None and not selected:
+    if not selected:
         return {"status": "blocked", "reason": "explicit_artifact_required", "cases": {}}
-    artifact = artifact or pathlib.Path(selected).resolve()
-    inspection = inspect_artifact(artifact, arch, artifact_receipt)
+    artifact = pathlib.Path(selected).resolve()
+    inspection = inspect_artifact(artifact, arch)
     row = {"status": inspection["status"], "inspection": inspection, "cases": {}}
     if inspection["status"] != "pass" and inspection.get("reason") != "host_runtime_dependency":
         return row
-    probe_name = str(probe_override) if probe_override else os.environ.get(prefix + "_PROBE")
+    probe_name = os.environ.get(prefix + "_PROBE")
+    if installed_prefix is not None:
+        probe_name = os.environ.get("WS8_E2E_PACKAGE_PROBE") or probe_name
     if not probe_name or not pathlib.Path(probe_name).is_file():
         return dict(row, status="blocked", reason="provider_probe_missing")
     probe = pathlib.Path(probe_name).resolve()
     # Receipts bind the executable too; an old probe cannot certify current work.
     try:
-        receipt = json.loads(pathlib.Path(str(probe) + ".ws8-build.json").read_text())
-        if (any(receipt.get(k) != v for k, v in identity.items())
+        probe_receipt = pathlib.Path(str(probe) + ".ws8-build.json")
+        probe_receipt_bytes = probe_receipt.read_bytes()
+        receipt = json.loads(probe_receipt_bytes, object_pairs_hook=ws8_build.unique_fields)
+        if (not isinstance(receipt, dict) or any(receipt.get(k) != v for k, v in identity.items())
                 or receipt.get("artifact_sha256") != digest(probe)
-                or receipt.get("architecture") != arch or receipt.get("exit_code") != 0
-                or not receipt.get("command")):
+                or receipt.get("architecture") != arch or type(receipt.get("exit_code")) is not int
+                or receipt["exit_code"] != 0 or not isinstance(receipt.get("command"), list) or not receipt["command"]):
             return dict(row, status="fail", reason="stale_or_wrong_probe_receipt")
     except (OSError, ValueError, AttributeError) as exc:
         return dict(row, status="blocked", reason="probe_receipt_missing_or_invalid", detail=str(exc))
@@ -213,21 +224,40 @@ def run_architecture(arch: str, artifact: pathlib.Path | None = None, artifact_r
         # A runner is only transport. The child still has to report its own
         # mappings and provider addresses, and they must independently agree.
         runner = [executable, "-L", str(pathlib.Path(sysroot).resolve())]
+    loader = selected_loader(prefix, artifact)
+    pair_receipt = pathlib.Path(str(artifact) + ".ws8-build.json")
+    valid, reason = ws8_build.verify_pair(artifact, loader, pair_receipt, identity, arch)
+    if not valid:
+        return dict(row, status="fail", reason=reason)
+    build = inspection["build"]
+    if (receipt["command"] != ws8_build.probe_command(probe, artifact, loader)
+            or receipt.get("library_sha256") != build["artifact_sha256"]
+            or receipt.get("ld_so_sha256") != build["ld_so_sha256"]):
+        return dict(row, status="fail", reason="wrong_probe_build_inputs")
+    if not ws8_build.valid_probe_elf(probe, arch, loader):
+        return dict(row, status="fail", reason="wrong_probe_elf")
+    if installed_prefix is not None:
+        artifact, loader = ws8_build.installed_pair(installed_prefix, build["artifact_sha256"], build["ld_so_sha256"])
+    row.update(library=str(artifact), interpreter=str(loader), interpreter_sha256=build["ld_so_sha256"])
     if MODE == "--preflight":
         return dict(row, status="blocked", reason="preflight_does_not_execute")
     for case in CASES:
         modes = ["hardened"] if case == "error_handling" else ["strict", "hardened"]
         for mode in modes:
+            cmd = ws8_build.probe_invocation(probe, case, artifact, loader, installed=installed_prefix is not None)
             if runner:
-                cmd = runner + ["-E", f"FRANKENLIBC_MODE={mode}", "-E", f"LD_LIBRARY_PATH={artifact.parent}", str(probe), "--ws8-case", case, str(artifact)]
+                cmd = runner + ["-E", f"FRANKENLIBC_MODE={mode}", "-E", f"LD_LIBRARY_PATH={artifact.parent}", *cmd]
                 env = None
             else:
-                cmd = [str(probe), "--ws8-case", case, str(artifact)]
                 env = {"FRANKENLIBC_MODE": mode, "LD_LIBRARY_PATH": str(artifact.parent)}
             execution = run_cmd(cmd, env=env)
-            row["cases"][case + ":" + mode] = evaluate_probe(execution, case, mode, artifact)
+            row["cases"][case + ":" + mode] = evaluate_probe(execution, case, mode, artifact, loader)
     row.update(status=aggregate([inspection] + list(row["cases"].values())), probe_sha256=digest(probe), probe_build=receipt)
-    if digest(probe) != receipt["artifact_sha256"] or digest(artifact) != inspection["artifact_sha256"]:
+    if (digest(probe) != receipt["artifact_sha256"] or probe_receipt.read_bytes() != probe_receipt_bytes
+            or digest(artifact) != inspection["artifact_sha256"] or digest(loader) != build["ld_so_sha256"]
+            or json.loads(pair_receipt.read_bytes(), object_pairs_hook=ws8_build.unique_fields) != build
+            or (installed_prefix is not None and ws8_build.installed_pair(
+                installed_prefix, build["artifact_sha256"], build["ld_so_sha256"]) != (artifact, loader))):
         row.update(status="fail", reason="artifact_changed_during_execution")
     return row
 
@@ -238,71 +268,34 @@ def package_result() -> dict[str, Any]:
         return {"status": "blocked", "reason": "package_missing"}
     if MODE == "--preflight":
         return {"status": "blocked", "reason": "preflight_does_not_execute"}
+    package_hash = digest(pathlib.Path(package))
     prefix = pathlib.Path(tempfile.mkdtemp(prefix="package-", dir=OUT_DIR))
     extract = run_cmd(["dpkg-deb", "--extract", str(pathlib.Path(package).resolve()), str(prefix)])
-    if extract["exit_code"] != 0:
+    if extract["exit_code"] != 0 or extract.get("timed_out"):
         return {"status": "fail", "reason": "package_extraction_failed", "execution": extract}
-    candidates = list(prefix.rglob("libfrankenlibc_replace.so"))
-    if len(candidates) != 1 or not candidates[0].resolve().is_relative_to(prefix):
-        return {"status": "fail", "reason": "package_artifact_missing_ambiguous_or_external", "prefix": str(prefix)}
-    installed = candidates[0].resolve()
-    canonical = os.environ.get("WS8_E2E_X86_ARTIFACT")
-    if not canonical:
-        return {"status": "blocked", "reason": "package_source_artifact_required", "extraction": extract}
-    receipt_path = pathlib.Path(canonical + ".ws8-build.json")
-    # The existing package need not duplicate metadata. Compare installed bytes
-    # against the source-bound build receipt supplied for its canonical artifact.
-    inspection = inspect_artifact(installed, "x86_64", receipt_path)
-    if inspection["status"] != "pass":
-        return inspection
-    if MODE == "--worker":
-        probe = prefix / "installed_provider_probe"
-        compilation = compile_provider_probe(installed, probe, "x86_64")
-        if compilation["status"] != "pass":
-            return compilation
-    else:
-        selected_probe = os.environ.get("WS8_E2E_PACKAGE_PROBE")
-        if not selected_probe:
-            return {"status": "blocked", "reason": "package_probe_missing_use_build_or_explicit_probe", "inspection": inspection}
-        probe = pathlib.Path(selected_probe).resolve()
-    execution = run_architecture("x86_64", installed, receipt_path, probe)
-    return {"status": execution["status"], "package_sha256": digest(pathlib.Path(package)),
+    for name in ("libfrankenlibc_replace.so", "ld-frankenlibc.so"):
+        candidates = list(prefix.rglob(name))
+        if len(candidates) != 1 or not candidates[0].resolve().is_relative_to(prefix):
+            return {"status": "fail", "reason": "package_artifact_missing_ambiguous_or_external", "prefix": str(prefix)}
+    try:
+        execution = run_architecture("x86_64", installed_prefix=prefix)
+    except (OSError, ValueError) as exc:
+        return {"status": "fail", "reason": str(exc), "prefix": str(prefix)}
+    if digest(pathlib.Path(package)) != package_hash:
+        return {"status": "fail", "reason": "package_changed_during_execution"}
+    return {"status": execution["status"], "package_sha256": package_hash,
             "prefix": str(prefix), "extraction": extract, "installed_execution": execution}
 
 
-def compile_provider_probe(artifact: pathlib.Path, probe: pathlib.Path, arch: str) -> dict[str, Any]:
-    prefix = "WS8_E2E_X86" if arch == "x86_64" else "WS8_E2E_AARCH64"
-    interpreter = os.environ.get(prefix + "_INTERPRETER") or os.environ.get("WS8_E2E_INTERPRETER")
-    if not interpreter:
-        sibling = artifact.parent / "ld-frankenlibc.so"
-        if sibling.is_file():
-            interpreter = str(sibling)
-    if interpreter and pathlib.Path(interpreter).is_file():
-        command = [
-            "python3",
-            str(ROOT / "scripts/link_standalone.py"),
-            "--interpreter",
-            str(pathlib.Path(interpreter).resolve()),
-            "--libc",
-            str(artifact.resolve()),
-            "-o",
-            str(probe),
-            "--",
-            "tests/integration/fixture_malloc.c",
-            "-O0",
-            "-fno-builtin",
-            "-Wall",
-            "-Wextra",
-        ]
-    else:
-        command = ["cc", "-O0", "-fno-builtin", "-Wall", "-Wextra", "tests/integration/fixture_malloc.c",
-                   "-Wl,--no-as-needed", str(artifact), "-Wl,-rpath," + str(artifact.parent), "-ldl", "-o", str(probe)]
+def compile_provider_probe(artifact, loader, probe, arch):
+    command = ws8_build.probe_command(probe, artifact, loader)
     compilation = run_cmd(command, timeout=120)
     if compilation["exit_code"] != 0 or compilation.get("timed_out"):
         return {"status": "fail", "reason": "probe_compilation_failed", "execution": compilation}
     if source_identity() != identity:
         return {"status": "fail", "reason": "source_changed_during_build"}
     receipt = dict(identity, artifact_sha256=digest(probe), architecture=arch,
+                   library_sha256=digest(artifact), ld_so_sha256=digest(loader),
                    command=compilation["command"], exit_code=compilation["exit_code"])
     pathlib.Path(str(probe) + ".ws8-build.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return {"status": "pass", "execution": compilation}
@@ -344,19 +337,38 @@ def build_native() -> dict[str, Any]:
                                      "panic_strategy": "immediate-abort"})
     pathlib.Path(str(artifact) + ".ws8-build.json").write_text(json.dumps(receipt, indent=2) + "\n")
     probe = OUT_DIR / "ws8_provider_probe"
-    compile_probe = compile_provider_probe(artifact, probe, arch)
+    compile_probe = compile_provider_probe(artifact, loader, probe, arch)
     if compile_probe["status"] != "pass":
         return compile_probe
     if source_identity() != identity:
         return {"status": "fail", "reason": "source_changed_during_build"}
     prefix = "WS8_E2E_X86" if arch == "x86_64" else "WS8_E2E_AARCH64"
     os.environ[prefix + "_ARTIFACT"] = str(artifact)
+    os.environ[prefix + "_INTERPRETER"] = str(loader)
     os.environ[prefix + "_PROBE"] = str(probe)
     return {"status": "pass", "reason": "build_only_not_isolation", "execution": build,
             "loader_build": loader_build, "probe_compilation": compile_probe}
 
 
 # Execution entrypoint. Unit tests load only the helpers above this boundary.
+inputs = [MANIFEST_PATH, ROOT / "target/conformance/standalone_replacement_artifact.report.json"]
+for key in ("WS8_E2E_PACKAGE", "WS8_E2E_PACKAGE_PROBE", "WS8_E2E_INTERPRETER"):
+    if os.environ.get(key):
+        inputs.append(pathlib.Path(os.environ[key]).resolve())
+for prefix in ("WS8_E2E_X86", "WS8_E2E_AARCH64"):
+    for suffix in ("_ARTIFACT", "_PROBE", "_INTERPRETER"):
+        if value := os.environ.get(prefix + suffix):
+            inputs.append(pathlib.Path(value).resolve())
+            if suffix == "_ARTIFACT":
+                inputs.append(selected_loader(prefix, inputs[-1]))
+if MODE == "--worker":
+    inputs.extend([OUT_DIR / "release/libfrankenlibc_replace.so", OUT_DIR / "release/ld-frankenlibc.so",
+                   OUT_DIR / "ws8_provider_probe"])
+try:
+    ws8_build.validate_outputs((REPORT_PATH, LOG_PATH), inputs + [pathlib.Path(str(p) + ".ws8-build.json") for p in inputs])
+except (OSError, ValueError) as exc:
+    sys.exit(f"FAIL: {exc}")
+
 # Invalidate prior promotion evidence before any potentially long-running child.
 REPORT_PATH.write_text(json.dumps({"status": "blocked", "phase": "running", "trace_id": trace_id}) + "\n")
 LOG_PATH.write_text(json.dumps({"status": "blocked", "event": "run_started", "trace_id": trace_id}) + "\n")
@@ -389,7 +401,7 @@ try:
     # Reject edits during the run instead of publishing a mixed-revision receipt.
     if source_identity() != identity:
         scenarios["source_freshness"] = {"status": "fail", "reason": "source_changed_during_execution"}
-except (OSError, ValueError, TypeError, KeyError) as exc:
+except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
     scenarios["input_validation"] = {"status": "fail", "reason": str(exc)}
 
 overall = aggregate(list(scenarios.values()))
