@@ -5508,6 +5508,42 @@ pub mod conformance_testing {
         crate::nss_module::with_module_cache_locked_for_conformance(callback)
     }
 
+    /// Actual native private NSS entrypoints, also used by standalone exports
+    /// and owned ELF imports. These keep action arrays in the native provider
+    /// even when the conformance executable runs under the host libc.
+    #[cfg(not(test))]
+    pub struct NativeNssApi {
+        pub database_get: unsafe extern "C" fn(i32, *mut *mut std::ffi::c_void) -> bool,
+        pub lookup_function: unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            *const std::ffi::c_char,
+        ) -> *mut std::ffi::c_void,
+        pub lookup: unsafe extern "C" fn(
+            *mut *mut std::ffi::c_void,
+            *const std::ffi::c_char,
+            *const std::ffi::c_char,
+            *mut *mut std::ffi::c_void,
+        ) -> i32,
+        pub next: unsafe extern "C" fn(
+            *mut *mut std::ffi::c_void,
+            *const std::ffi::c_char,
+            *const std::ffi::c_char,
+            *mut *mut std::ffi::c_void,
+            i32,
+            i32,
+        ) -> i32,
+    }
+
+    #[cfg(not(test))]
+    pub fn native_nss_api() -> NativeNssApi {
+        NativeNssApi {
+            database_get: crate::nss_host_compat::database_get_native,
+            lookup_function: crate::nss_host_compat::lookup_function_native,
+            lookup: crate::nss_host_compat::lookup_native,
+            next: crate::nss_host_compat::next_native,
+        }
+    }
+
     /// Observe actual unsuccessful fork-preparation acquisition: bit 0 is
     /// CONFIG and bit 1 is MODULES. Reset only before an isolated test case.
     #[cfg(not(test))]

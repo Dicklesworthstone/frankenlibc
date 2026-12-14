@@ -137,9 +137,9 @@
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "limited_bootstrap",
       "contract_kind": "native_files_bootstrap",
-      "current_behavior": "__nss_configure_lookup is live-differentially verified in strict+hardened modes (diff_burndown_blockers_and_metamorphic.c); private service_user traversal helpers (__nss_next, __nss_next2, __nss_lookup_function) remain blocked.",
-      "user_risk": "GNU database names outside the eight live dispatchers, broader service-token syntax, private traversal and standalone module loading remain incomplete.",
-      "required_followup": "Run the owned-TLS feature matrix and extend positive runtime provider coverage to publickey/netgroup. Qualify remaining GNU database names, service-token syntax, private traversal and standalone module loading under bd-reality-202609-lx578q.7; this mixed family remains semantically incomplete.",
+      "current_behavior": "__nss_configure_lookup changes live source policy. Modern private action-list lookup and traversal use the provider that owns the array: GNU in the interpose bridge and retained native snapshots for standalone and owned ELF imports. Native snapshots cover all 17 database indices and preserve service actions across configuration replacement. Legacy __nss_next retains its compatibility failure behavior.",
+      "user_risk": "Native private traversal does not establish complete NSS semantics or standalone foreign-module qualification. Broader service-token syntax, positive provider coverage and the owned-TLS feature matrix remain incomplete.",
+      "required_followup": "Qualify real standalone module callers, the owned-TLS feature matrix, and positive publickey/netgroup providers under bd-reality-202609-lx578q.7. Retain limited_bootstrap for this mixed family until those gates pass.",
       "evidence_artifacts": [
         "tests/conformance/support_semantic_overlay.v1.json",
         "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
@@ -677,12 +677,14 @@
       "support_matrix_status": "Implemented",
       "semantic_class": "limited_bootstrap",
       "contract_kind": "nss_internal_lookup_fallback",
-      "current_behavior": "Private glibc NSS dispatch helpers (__nss_*_lookup, __nss_files_data_*, __nss_disable_nscd) return deterministic fallback statuses rather than full glibc dynamic NSS plugin loading.",
-      "user_risk": "Binaries reaching private glibc NSS dispatch internals cannot dynamically load third-party libnss_*.so modules.",
-      "required_followup": "Either connect private __nss_*_lookup helpers to full dynamic NSS backend resolution or retain explicit limited_bootstrap classification.",
+      "current_behavior": "Modern __nss_lookup and __nss_hosts_lookup2 select callbacks through the owning provider. Native action arrays resolve built-in files/DNS callbacks directly, apply configured status actions and fallback callback names, and use the existing selected module loader for other services. Legacy lookup and files-data helpers in this mixed family retain compatibility fallbacks.",
+      "user_risk": "The modern private action-array path is implemented, but complete private GNU behavior and real standalone third-party module loading remain unqualified. Callers of the remaining fallback helpers still receive their limited behavior.",
+      "required_followup": "Qualify production standalone module callers and remaining files-data contracts; retain explicit limited_bootstrap classification until those independent gates pass.",
       "evidence_artifacts": [
         "crates/frankenlibc-abi/src/glibc_internal_abi.rs",
-        "crates/frankenlibc-abi/src/unistd_abi.rs"
+        "crates/frankenlibc-abi/src/unistd_abi.rs",
+        "crates/frankenlibc-abi/src/nss_host_compat.rs",
+        "crates/frankenlibc-abi/tests/nss_module_test.rs"
       ],
       "review_status": "source_observed_semantics_unqualified"
     },

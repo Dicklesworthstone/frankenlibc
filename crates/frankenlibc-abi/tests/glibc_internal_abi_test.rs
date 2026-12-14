@@ -8201,22 +8201,24 @@ fn nss_lookup_function_returns_null() {
 }
 
 #[test]
-fn nss_hosts_lookup2_returns_unavail() {
-    let name = std::ffi::CString::new("localhost").unwrap();
+fn nss_hosts_lookup2_selects_a_callback() {
     let mut nip: *mut std::ffi::c_void = std::ptr::null_mut();
-    let mut errnop: c_int = 0;
-    let mut h_errnop: c_int = 0;
+    let mut callback = std::ptr::null_mut();
     let rc = unsafe {
         __nss_hosts_lookup2(
             &mut nip,
-            name.as_ptr(),
-            libc::AF_INET,
-            std::ptr::null_mut(),
-            &mut errnop,
-            &mut h_errnop,
+            c"gethostbyname2_r".as_ptr(),
+            std::ptr::null(),
+            &mut callback,
         )
     };
-    assert_eq!(rc, -1);
+    assert_eq!(rc, 0);
+    assert!(!nip.is_null());
+    assert!(!callback.is_null());
+    assert_eq!(
+        unsafe { __nss_lookup_function(nip, c"gethostbyname2_r".as_ptr()) },
+        callback,
+    );
 }
 
 #[test]
@@ -8225,17 +8227,7 @@ fn nss_next2_returns_unavail() {
     let fct2 = std::ffi::CString::new("_nss_compat_getpwnam_r").unwrap();
     let mut ni: *mut std::ffi::c_void = std::ptr::null_mut();
     let mut fctp: *mut std::ffi::c_void = std::ptr::null_mut();
-    let mut status: c_int = 0;
-    let rc = unsafe {
-        __nss_next2(
-            &mut ni,
-            fct.as_ptr(),
-            fct2.as_ptr(),
-            &mut fctp,
-            &mut status,
-            0,
-        )
-    };
+    let rc = unsafe { __nss_next2(&mut ni, fct.as_ptr(), fct2.as_ptr(), &mut fctp, 0, 0) };
     assert_eq!(rc, -1);
 }
 

@@ -500,3 +500,38 @@ descriptor-backed byte-output path that uses the shared buffering result,
 including `fwrite`, string output, and formatted output. Regression controls
 must interrupt both a blocked first write and a write after partial progress,
 then flush from a surviving thread and check ordering without duplicated bytes.
+
+## 23. Native Private NSS Action Arrays
+
+Modern private NSS helpers operate on an array of service actions, not a
+single service token. Each record contains an opaque module pointer and two
+action bits for each NSS status, followed by a null-module terminator. The
+database enumeration includes `group_compat`, `passwd_compat`, and
+`shadow_compat`; preserve all 17 indices so private callers select the same
+database as public NSS dispatch. Build arrays from the shared configuration
+engine and retain old immutable generations when an override changes policy,
+because module callers can keep raw cursors across those changes.
+
+`__nss_lookup` selects the named callback, tries an optional fallback name,
+and skips unavailable callbacks according to the current service's action.
+It returns zero when a callback is found, one when the list is exhausted,
+and minus one when policy stops traversal while another service remains.
+`__nss_next2` takes the result status by value, applies return/continue/merge
+and `all_values` rules, and reports exhaustion as minus one. Modern per-database
+`lookup2` helpers all take four arguments and initialize the action cursor;
+they do not perform an account, hostname, or service query themselves.
+
+Preserve object ownership at the ABI boundary. Interpose callers retain
+GNU-owned action arrays; standalone exports and imports resolved by the owned
+ELF loader receive native arrays and native traversal functions. Built-in
+files and DNS callbacks resolve without loading compatibility DSOs. Other
+providers use the existing loader selected for the runtime profile. Do not
+hold the action registry across configuration I/O, module loading, or provider
+callbacks, and include its mutex in fork stabilization. Validate cursor
+membership and alignment before reading native records.
+
+Regression checks must execute actual native functions, inspect all database
+indices and array terminators, invoke a selected files callback, and cover
+fallback names, status actions, exhaustion, retained generations, and fork.
+Those checks do not establish complete standalone third-party module loading
+or qualify the remaining legacy files-data and lookup compatibility helpers.

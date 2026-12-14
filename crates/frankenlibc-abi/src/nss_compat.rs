@@ -1358,7 +1358,7 @@ pub(crate) unsafe extern "C" fn initgroups_dyn(
 
 /// No exported function-item address enters this table: ELF preemption of a
 /// public _nss_compat_* veneer cannot redirect the owned provider to GNU.
-pub(crate) fn function(name: &'static str) -> Option<usize> {
+pub(crate) fn function(name: &str) -> Option<usize> {
     let function = match name {
         "setpwent" => setpwent as *const (),
         "endpwent" => endpwent as *const (),

@@ -15006,17 +15006,16 @@ pub unsafe extern "C" fn __nss_hash(name: *const c_void, len: usize) -> u32 {
     h
 }
 
-/// `__nss_lookup(*ni, fct_name, *fct, **resp) -> int` — resolve an
-/// NSS function name within a configured module list. Stub returns
-/// -1 (no module / function found).
+/// Resolve a callback in a configured list, honoring UNAVAIL actions and
+/// trying the optional fallback name before advancing to the next source.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __nss_lookup(
-    _ni: *mut *mut c_void,
-    _fct_name: *const c_char,
-    _fct: *const c_char,
-    _resp: *mut *mut c_void,
+    ni: *mut *mut c_void,
+    fct_name: *const c_char,
+    fct: *const c_char,
+    resp: *mut *mut c_void,
 ) -> c_int {
-    -1
+    unsafe { crate::nss_host_compat::lookup(ni, fct_name, fct, resp) }
 }
 
 /// `__nss_files_data_open(*kind) -> *FILE` — open the shared
@@ -15062,45 +15061,64 @@ pub unsafe extern "C" fn __nss_files_fopen(path: *const c_char) -> *mut c_void {
     }
 }
 
-/// `__nss_group_lookup2(*ni, name, *result, *errnop) -> int` —
-/// typed group lookup helper. Stub returns -1 with errnop=ENOENT.
+/// Initialize a configured group action list and select a callback.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __nss_group_lookup2(
-    _ni: *mut *mut c_void,
-    _name: *const c_char,
-    _result: *mut c_void,
-    errnop: *mut c_int,
+    ni: *mut *mut c_void,
+    name: *const c_char,
+    fallback: *const c_char,
+    callback: *mut *mut c_void,
 ) -> c_int {
-    unsafe { nss_set_errnop_enoent(errnop) };
-    -1
+    unsafe {
+        crate::nss_host_compat::database_lookup(
+            "__nss_group_lookup2",
+            2,
+            ni,
+            name,
+            fallback,
+            callback,
+        )
+    }
 }
 
-/// `__nss_passwd_lookup2(*ni, name, *result, *errnop) -> int` —
-/// typed passwd lookup helper. Stub returns -1 with errnop=ENOENT.
+/// Initialize a configured passwd action list and select a callback.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __nss_passwd_lookup2(
-    _ni: *mut *mut c_void,
-    _name: *const c_char,
-    _result: *mut c_void,
-    errnop: *mut c_int,
+    ni: *mut *mut c_void,
+    name: *const c_char,
+    fallback: *const c_char,
+    callback: *mut *mut c_void,
 ) -> c_int {
-    unsafe { nss_set_errnop_enoent(errnop) };
-    -1
+    unsafe {
+        crate::nss_host_compat::database_lookup(
+            "__nss_passwd_lookup2",
+            9,
+            ni,
+            name,
+            fallback,
+            callback,
+        )
+    }
 }
 
-/// `__nss_services_lookup2(*ni, name, *proto, *result, *errnop)
-/// -> int` — typed services lookup helper. Stub returns -1 with
-/// errnop=ENOENT.
+/// Initialize a configured services action list and select a callback.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __nss_services_lookup2(
-    _ni: *mut *mut c_void,
-    _name: *const c_char,
-    _proto: *const c_char,
-    _result: *mut c_void,
-    errnop: *mut c_int,
+    ni: *mut *mut c_void,
+    name: *const c_char,
+    fallback: *const c_char,
+    callback: *mut *mut c_void,
 ) -> c_int {
-    unsafe { nss_set_errnop_enoent(errnop) };
-    -1
+    unsafe {
+        crate::nss_host_compat::database_lookup(
+            "__nss_services_lookup2",
+            14,
+            ni,
+            name,
+            fallback,
+            callback,
+        )
+    }
 }
 
 /// Restore the physical record after a files parser or line buffer ran out

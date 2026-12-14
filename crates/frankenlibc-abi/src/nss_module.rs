@@ -359,7 +359,7 @@ struct LoadedModule {
     /// Selected loader's handle; 0 when the module could not be loaded.
     handle: usize,
     /// Resolved entry points (function name, address; 0 = absent).
-    symbols: Vec<(&'static str, usize)>,
+    symbols: Vec<(String, usize)>,
 }
 
 static MODULES: Mutex<Vec<LoadedModule>> = Mutex::new(Vec::new());
@@ -414,7 +414,7 @@ fn valid_service_name(service: &[u8]) -> bool {
 ///
 /// The table lock is never held across `dlopen`/`dlsym`: a module's
 /// constructor may itself use the name service.
-pub(crate) fn module_function(service: &[u8], function: &'static str) -> Option<usize> {
+pub(crate) fn module_function(service: &[u8], function: &str) -> Option<usize> {
     // The compatibility provider owns its local files and remote policy.
     // Bind hidden bodies, never preemptible exported function-item addresses.
     if service == b"compat" {
@@ -468,7 +468,7 @@ pub(crate) fn module_function(service: &[u8], function: &'static str) -> Option<
     if let Some(module) = modules.iter_mut().find(|m| m.service == service)
         && !module.symbols.iter().any(|(n, _)| *n == function)
     {
-        module.symbols.push((function, addr));
+        module.symbols.push((function.to_owned(), addr));
     }
     (addr != 0).then_some(addr)
 }
@@ -2821,6 +2821,7 @@ pub(crate) struct AccountForkGuard {
     _group: crate::grp_abi::GroupFilesForkGuard,
     _config: std::sync::MutexGuard<'static, ConfigCache>,
     _modules: std::sync::MutexGuard<'static, Vec<LoadedModule>>,
+    _private_actions: crate::nss_host_compat::NativeActionsForkGuard,
     compat: crate::nss_compat::CompatForkGuard,
     parent_tid: c_int,
 }
@@ -2873,6 +2874,7 @@ pub(crate) fn account_fork_prepare() -> AccountForkGuard {
                 _group: crate::grp_abi::try_lock_group_files_for_fork()?,
                 _config: try_lock_registry_for_fork(&CONFIG, 1)?,
                 _modules: try_lock_registry_for_fork(&MODULES, 2)?,
+                _private_actions: crate::nss_host_compat::try_lock_native_actions_for_fork()?,
                 compat: crate::nss_compat::try_lock_for_fork(parent_tid)?,
                 parent_tid,
             })

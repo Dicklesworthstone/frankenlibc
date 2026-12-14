@@ -1997,36 +1997,39 @@ pub unsafe extern "C" fn __nss_lookup_function(
     unsafe { crate::nss_host_compat::lookup_function(ni, fct_name) }
 }
 
-// __nss_hosts_lookup2: newer "v2" hosts lookup variant taking an
-// explicit address-family `type` and returning extended status via
-// `errnop`/`h_errnop`. Stubbed UNAVAIL for the same reason as
-// __nss_hosts_lookup.
+/// Select a configured hosts callback, with an optional fallback name.
+/// Like the other lookup2 helpers, this initializes an action-list cursor;
+/// it does not itself perform a hostname lookup.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __nss_hosts_lookup2(
-    _nip: *mut *mut c_void,
-    _name: *const c_char,
-    _type: c_int,
-    _result: *mut c_void,
-    _errnop: *mut c_int,
-    _h_errnop: *mut c_int,
+    nip: *mut *mut c_void,
+    name: *const c_char,
+    fallback: *const c_char,
+    callback: *mut *mut c_void,
 ) -> c_int {
-    -1
+    unsafe {
+        crate::nss_host_compat::database_lookup(
+            "__nss_hosts_lookup2",
+            5,
+            nip,
+            name,
+            fallback,
+            callback,
+        )
+    }
 }
 
-// __nss_next2: advance to next NSS service. Same UNAVAIL stub as
-// __nss_next, but with the additional `fct2_name` selector glibc
-// added for fallback-name resolution. We have no module chain so
-// the answer is always "no more services".
+/// Advance according to the current service's action for the value status.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn __nss_next2(
-    _ni: *mut *mut c_void,
-    _fct_name: *const c_char,
-    _fct2_name: *const c_char,
-    _fctp: *mut *mut c_void,
-    _status: *mut c_int,
-    _all_values: c_int,
+    ni: *mut *mut c_void,
+    fct_name: *const c_char,
+    fct2_name: *const c_char,
+    fctp: *mut *mut c_void,
+    status: c_int,
+    all_values: c_int,
 ) -> c_int {
-    -1
+    unsafe { crate::nss_host_compat::next(ni, fct_name, fct2_name, fctp, status, all_values) }
 }
 
 // ==========================================================================

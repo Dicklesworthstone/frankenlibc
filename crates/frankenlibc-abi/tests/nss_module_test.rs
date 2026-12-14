@@ -1789,6 +1789,288 @@ fn child_test_command(test_name: &str) -> Command {
     command
 }
 
+/// Exercise the actual native private helpers, including their action-array
+/// ABI, while the Rust test executable keeps the host allocator/runtime.
+/// This validates native traversal and built-ins, not a no-host executable.
+#[cfg(feature = "conformance-testing")]
+#[test]
+fn native_private_nss_actions_select_and_advance_real_callbacks() {
+    use frankenlibc_abi::conformance_testing::native_nss_api;
+    use frankenlibc_abi::glibc_internal_abi::__nss_configure_lookup;
+
+    const TEST: &str = "native_private_nss_actions_select_and_advance_real_callbacks";
+    const CHILD: &str = "FRANKENLIBC_PRIVATE_NSS_ACTION_CHILD";
+    const MARKER: &str = "native NSS arrays, callbacks, actions and retained snapshots checked";
+    if std::env::var_os(CHILD).is_none() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "frankenlibc-private-nss-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("passwd"),
+            "private_nss_fixture:x:61234:61235:Private NSS:/fixture:/bin/sh\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("nsswitch.conf"), "passwd: files\n").unwrap();
+        for mode in ["strict", "hardened"] {
+            let mut command = child_test_command(TEST);
+            command
+                .env(CHILD, "1")
+                .env("FRANKENLIBC_MODE", mode)
+                .env("FRANKENLIBC_PASSWD_PATH", dir.join("passwd"))
+                .env("FRANKENLIBC_NSSWITCH_CONF", dir.join("nsswitch.conf"));
+            let output = run_child(command, &format!("native private NSS {mode}"));
+            assert!(String::from_utf8_lossy(&output.stdout).contains(MARKER));
+        }
+        return;
+    }
+
+    #[repr(C)]
+    struct ActionRecord {
+        module: *mut c_void,
+        action_bits: u32,
+    }
+    let api = native_nss_api();
+    let configure = |database: &CStr, line: &str| {
+        let line = CString::new(line).unwrap();
+        assert_eq!(
+            unsafe { __nss_configure_lookup(database.as_ptr(), line.as_ptr()) },
+            0
+        );
+    };
+    let get = |database| {
+        let mut cursor = std::ptr::null_mut();
+        assert!(unsafe { (api.database_get)(database, &mut cursor) });
+        assert!(!cursor.is_null());
+        cursor
+    };
+    let lookup = |cursor: &mut *mut c_void, name: &CStr, fallback: Option<&CStr>| {
+        let mut callback = std::ptr::null_mut();
+        let result = unsafe {
+            (api.lookup)(
+                cursor,
+                name.as_ptr(),
+                fallback.map_or(std::ptr::null(), CStr::as_ptr),
+                &mut callback,
+            )
+        };
+        (result, callback)
+    };
+    // A stalled provider or an inherited locked registry must fail this test
+    // rather than leave the test runner blocked indefinitely.
+    unsafe { libc::alarm(30) };
+    assert_eq!(
+        std::mem::size_of::<ActionRecord>(),
+        2 * std::mem::size_of::<usize>()
+    );
+    let names = [
+        c"aliases",
+        c"ethers",
+        c"group",
+        c"group_compat",
+        c"gshadow",
+        c"hosts",
+        c"initgroups",
+        c"netgroup",
+        c"networks",
+        c"passwd",
+        c"passwd_compat",
+        c"protocols",
+        c"publickey",
+        c"rpc",
+        c"services",
+        c"shadow",
+        c"shadow_compat",
+    ];
+    // Each independently configured database has a distinct source count;
+    // a missing compatibility enum entry shifts the count and fails here.
+    for (index, name) in names.iter().enumerate() {
+        configure(name, &"files ".repeat(index + 1));
+    }
+    for (index, name) in names.iter().enumerate() {
+        let cursor = get(index as c_int).cast::<ActionRecord>();
+        for source in 0..=index {
+            assert!(
+                !unsafe { (*cursor.add(source)).module }.is_null(),
+                "{name:?} source {source}"
+            );
+        }
+        assert!(
+            unsafe { (*cursor.add(index + 1)).module }.is_null(),
+            "{name:?} terminator"
+        );
+    }
+    let mut untouched = 0x1230usize as *mut c_void;
+    for invalid in [-1, 17, c_int::MAX] {
+        assert!(!unsafe { (api.database_get)(invalid, &mut untouched) });
+        assert_eq!(untouched as usize, 0x1230);
+    }
+
+    configure(c"passwd", "flprivate_doesnotexist files");
+    let first = get(9);
+    let mut cursor = first;
+    let (status, callback) = lookup(
+        &mut cursor,
+        c"missing_primary_callback",
+        Some(c"getpwnam_r"),
+    );
+    assert_eq!(status, 0);
+    assert_eq!(
+        cursor as usize - first as usize,
+        std::mem::size_of::<ActionRecord>()
+    );
+    assert_eq!(
+        unsafe { (api.lookup_function)(cursor, c"getpwnam_r".as_ptr()) },
+        callback
+    );
+    assert_eq!(
+        unsafe { (*cursor.cast::<ActionRecord>()).action_bits } >> 6 & 3,
+        1,
+        "SUCCESS=return bits"
+    );
+    assert_eq!(
+        unsafe { (*cursor.cast::<ActionRecord>()).action_bits } >> 2 & 3,
+        0,
+        "UNAVAIL=continue bits"
+    );
+    type PasswdCallback = unsafe extern "C" fn(
+        *const c_char,
+        *mut libc::passwd,
+        *mut c_char,
+        usize,
+        *mut c_int,
+    ) -> c_int;
+    // SAFETY: getpwnam_r is selected by its exact public module ABI name;
+    // all result fields point into the supplied caller-owned scratch buffer.
+    let callback: PasswdCallback = unsafe { std::mem::transmute(callback) };
+    let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buffer = [0u8; 1024];
+    let mut error = 0;
+    assert_eq!(
+        unsafe {
+            callback(
+                c"private_nss_fixture".as_ptr(),
+                &mut passwd,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut error,
+            )
+        },
+        1
+    );
+    assert_eq!(passwd.pw_uid, 61234);
+    assert_eq!(
+        unsafe { CStr::from_ptr(passwd.pw_name) },
+        c"private_nss_fixture"
+    );
+
+    // Return preserves the selected cursor/function; Continue and Merge
+    // reach the next service. all_values ignores an individual return but
+    // stops when every ordinary status has an explicit return action.
+    for (line, status, all_values, expected) in [
+        ("files files", 1, 0, 1),
+        ("files files", 0, 0, 0),
+        ("files files", -1, 0, 0),
+        ("files files", -2, 0, 0),
+        ("files files", 2, 0, 1),
+        ("files [!SUCCESS=continue] files", 2, 0, 0),
+        ("files [SUCCESS=merge] files", 1, 0, 0),
+        ("files [!SUCCESS=return] files", 0, 0, 1),
+        ("files [!SUCCESS=return] files", 1, 1, 1),
+        ("files files", 1, 1, 0),
+        ("files [NOTFOUND=return] files", 0, 0, 1),
+        ("files", 0, 0, -1),
+    ] {
+        configure(c"passwd", line);
+        let start = get(9);
+        let mut cursor = start;
+        let (found, mut function) = lookup(&mut cursor, c"getpwnam_r", None);
+        assert_eq!(found, 0, "{line}");
+        let original_function = function;
+        let result = unsafe {
+            (api.next)(
+                &mut cursor,
+                c"getpwnam_r".as_ptr(),
+                std::ptr::null(),
+                &mut function,
+                status,
+                all_values,
+            )
+        };
+        assert_eq!(
+            result, expected,
+            "{line}, status={status}, all={all_values}"
+        );
+        let expected_offset = if expected == 0 {
+            std::mem::size_of::<ActionRecord>()
+        } else {
+            0
+        };
+        assert_eq!(cursor as usize - start as usize, expected_offset, "{line}");
+        assert_eq!(
+            function, original_function,
+            "same built-in callback at either source"
+        );
+    }
+    configure(c"passwd", "flprivate_doesnotexist [UNAVAIL=return] files");
+    let start = get(9);
+    let mut cursor = start;
+    let (status, callback) = lookup(&mut cursor, c"getpwnam_r", None);
+    assert_eq!(status, -1);
+    assert_eq!(cursor, start);
+    assert!(callback.is_null());
+    configure(c"passwd", "flprivate_doesnotexist [UNAVAIL=return]");
+    let mut cursor = get(9);
+    let (status, callback) = lookup(&mut cursor, c"getpwnam_r", None);
+    assert_eq!(
+        status, 1,
+        "exhaustion wins when there is no following source"
+    );
+    assert!(callback.is_null());
+    configure(c"passwd", "files files");
+    let old = get(9);
+    let mut cursor = old;
+    let (status, callback) = lookup(&mut cursor, c"missing_callback", None);
+    assert_eq!(status, 1);
+    assert!(callback.is_null());
+    assert_eq!(
+        cursor as usize - old as usize,
+        std::mem::size_of::<ActionRecord>()
+    );
+
+    configure(c"passwd", "dns");
+    let new = get(9);
+    assert_ne!(old, new);
+    assert!(!unsafe { (api.lookup_function)(old, c"getpwnam_r".as_ptr()) }.is_null());
+    assert!(unsafe { (api.lookup_function)(new, c"getpwnam_r".as_ptr()) }.is_null());
+    assert!(!unsafe { (api.lookup_function)(new, c"gethostbyname2_r".as_ptr()) }.is_null());
+    assert_eq!(new, get(9), "unchanged policy reuses its stable snapshot");
+    assert!(
+        unsafe { (api.lookup_function)((old as usize + 1) as *mut c_void, c"getpwnam_r".as_ptr()) }
+            .is_null()
+    );
+
+    // The fork path includes the same registry mutex used by these calls.
+    let pid = unsafe { frankenlibc_abi::process_abi::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        let mut actions = std::ptr::null_mut();
+        let ok = unsafe { (api.database_get)(9, &mut actions) }
+            && !unsafe { (api.lookup_function)(old, c"getpwnam_r".as_ptr()) }.is_null();
+        unsafe { libc::_exit(if ok { 0 } else { 91 }) };
+    }
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    unsafe { libc::alarm(0) };
+    println!("{MARKER}");
+}
+
 /// Exercise real provider ERANGE callbacks under an address-space limit. The
 /// C probe restores the limit before the test framework can allocate/report.
 #[test]

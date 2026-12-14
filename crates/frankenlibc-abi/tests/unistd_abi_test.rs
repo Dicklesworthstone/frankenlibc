@@ -16402,42 +16402,36 @@ fn nss_host_files_fopen_returns_a_usable_gnu_owned_stream() {
 }
 
 #[test]
-fn nss_typed_lookup2_helpers_return_minus_one_with_errnop_enoent() {
+fn nss_typed_lookup2_helpers_select_callbacks_with_the_private_abi() {
     use frankenlibc_abi::unistd_abi::{
         __nss_group_lookup2, __nss_passwd_lookup2, __nss_services_lookup2,
     };
-    let name = CString::new("alice").unwrap();
-    let proto = CString::new("tcp").unwrap();
-    let mut ni: *mut c_void = std::ptr::null_mut();
-    let mut errnop: c_int = 0;
-
-    assert_eq!(
-        unsafe { __nss_group_lookup2(&mut ni, name.as_ptr(), std::ptr::null_mut(), &mut errnop) },
-        -1
-    );
-    assert_eq!(errnop, libc::ENOENT);
-    errnop = 0;
-
-    assert_eq!(
-        unsafe { __nss_passwd_lookup2(&mut ni, name.as_ptr(), std::ptr::null_mut(), &mut errnop) },
-        -1
-    );
-    assert_eq!(errnop, libc::ENOENT);
-    errnop = 0;
-
-    assert_eq!(
-        unsafe {
-            __nss_services_lookup2(
-                &mut ni,
-                name.as_ptr(),
-                proto.as_ptr(),
-                std::ptr::null_mut(),
-                &mut errnop,
-            )
-        },
-        -1
-    );
-    assert_eq!(errnop, libc::ENOENT);
+    type Lookup = unsafe extern "C" fn(
+        *mut *mut c_void,
+        *const c_char,
+        *const c_char,
+        *mut *mut c_void,
+    ) -> c_int;
+    for (lookup, name) in [
+        (__nss_group_lookup2 as Lookup, c"getgrnam_r"),
+        (__nss_passwd_lookup2 as Lookup, c"getpwnam_r"),
+        (__nss_services_lookup2 as Lookup, c"getservbyname_r"),
+    ] {
+        let mut ni = std::ptr::null_mut();
+        let mut callback = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { lookup(&mut ni, name.as_ptr(), std::ptr::null(), &mut callback) },
+            0
+        );
+        assert!(!ni.is_null());
+        assert!(!callback.is_null());
+        assert_eq!(
+            unsafe {
+                frankenlibc_abi::glibc_internal_abi::__nss_lookup_function(ni, name.as_ptr())
+            },
+            callback,
+        );
+    }
 }
 
 #[test]
