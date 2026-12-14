@@ -392,3 +392,33 @@ if status != "pass":
     sys.exit(1)
 print(f"runtime evidence replay gate passed: {report_path}")
 PY
+
+# Optional live 3-process capture -> fresh sibling replay -> independent comparator
+# check (bd-reality-202609-lx578q.56 / .57). Runs when --live-replay <harness-bin>
+# is passed; preserves fast zero-cargo static check by default.
+if [[ "${1:-}" == "--live-replay" ]]; then
+    HARNESS_BIN="${2:-}"
+    if [[ -z "${HARNESS_BIN}" || ! -x "${HARNESS_BIN}" ]]; then
+        echo "FAIL: --live-replay requires an executable harness binary path" >&2
+        exit 2
+    fi
+    LIVE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/frankenlibc-live-replay-XXXXXX")"
+    trap 'rm -rf "${LIVE_DIR}"' EXIT
+    LIVE_LOG="${OUT_DIR}/runtime_decision_live_replay.log.jsonl"
+    : > "${LIVE_LOG}"
+
+    for regime in benign_steady_state burst_spatial_overflow sustained_uaf_double_free multithread_contention_spike sudden_workload_drift runtime_math_off; do
+        for mode in strict hardened; do
+            inp="${LIVE_DIR}/${regime}_${mode}.inputs.json"
+            exp="${LIVE_DIR}/${regime}_${mode}.expected.json"
+            act="${LIVE_DIR}/${regime}_${mode}.actual.json"
+            rep="${LIVE_DIR}/${regime}_${mode}.report.json"
+            lg="${LIVE_DIR}/${regime}_${mode}.log.jsonl"
+            "${HARNESS_BIN}" capture-runtime-decisions --regime "${regime}" --mode "${mode}" --seed 6188641 --steps 512 --inputs-out "${inp}" --expected-out "${exp}" >/dev/null
+            "${HARNESS_BIN}" replay-runtime-decisions --inputs "${inp}" --output "${act}" >/dev/null
+            "${HARNESS_BIN}" compare-runtime-decisions --inputs "${inp}" --expected "${exp}" --actual "${act}" --report "${rep}" --log "${lg}" >/dev/null
+            cat "${lg}" >> "${LIVE_LOG}"
+        done
+    done
+    echo "live sibling-process decision replay passed (12 regime/mode pairs): ${LIVE_LOG}"
+fi

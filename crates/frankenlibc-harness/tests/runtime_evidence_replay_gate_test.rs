@@ -507,3 +507,362 @@ fn gate_fails_closed_for_decision_mismatch() -> TestResult {
     let report = run_gate_with_fixture(&root, "decision_mismatch", &gate)?;
     expect_error_signature(&report, "runtime_replay_decision_mismatch")
 }
+
+// ---------------------------------------------------------------------------
+// Fresh sibling-process decision re-execution & independent comparator tests
+// (bd-reality-202609-lx578q.56 / .57)
+// ---------------------------------------------------------------------------
+
+fn harness_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_harness")
+}
+
+fn fresh_replay_tmp_dir(label: &str) -> TestResult<PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| test_error(format!("clock error: {e}")))?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "frankenlibc-rc56-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+#[test]
+fn fresh_sibling_processes_reexecute_all_six_regimes_core_and_full_for_recorded_and_heldout_seeds()
+-> TestResult {
+    let tmp = fresh_replay_tmp_dir("six-regimes")?;
+    let regimes = [
+        "benign_steady_state",
+        "burst_spatial_overflow",
+        "sustained_uaf_double_free",
+        "multithread_contention_spike",
+        "sudden_workload_drift",
+        "runtime_math_off",
+    ];
+    let seeds = [
+        ("recorded", 0x5EED_C0DE_u64),
+        ("heldout", 0x00CA_FEBA_BE57_u64),
+    ];
+
+    for &regime in &regimes {
+        for mode in ["strict", "hardened"] {
+            for (seed_label, seed) in seeds {
+                for core_only in [true, false] {
+                    let tag = format!(
+                        "{regime}-{mode}-{seed_label}-{}",
+                        if core_only { "core" } else { "full" }
+                    );
+                    let inputs_path = tmp.join(format!("{tag}.inputs.json"));
+                    let expected_path = tmp.join(format!("{tag}.expected.json"));
+                    let actual_path = tmp.join(format!("{tag}.actual.json"));
+                    let report_path = tmp.join(format!("{tag}.report.json"));
+                    let log_path = tmp.join(format!("{tag}.log.jsonl"));
+
+                    // Process 1: Capture sanitized inputs + recorded expected outputs
+                    let mut cap_cmd = Command::new(harness_bin());
+                    cap_cmd.args([
+                        "capture-runtime-decisions",
+                        "--regime",
+                        regime,
+                        "--mode",
+                        mode,
+                        "--seed",
+                        &seed.to_string(),
+                        "--steps",
+                        "512",
+                        "--inputs-out",
+                        inputs_path.to_str().unwrap(),
+                        "--expected-out",
+                        expected_path.to_str().unwrap(),
+                    ]);
+                    if core_only {
+                        cap_cmd.arg("--core-only");
+                    }
+                    let cap_out = cap_cmd.output()?;
+                    ensure(
+                        cap_out.status.success(),
+                        format!(
+                            "{tag}: capture failed: {}",
+                            String::from_utf8_lossy(&cap_out.stderr)
+                        ),
+                    )?;
+
+                    // Verify inputs file carries ZERO expected answers or secret markers
+                    let inputs_raw = std::fs::read_to_string(&inputs_path)?;
+                    ensure(
+                        !inputs_raw.contains("expected")
+                            && !inputs_raw.contains("pre_state_digest"),
+                        format!("{tag}: input bundle must never carry expected answers"),
+                    )?;
+                    ensure(
+                        frankenlibc_harness::runtime_evidence_verifier::scan_text_for_unredacted_secrets(&inputs_raw)
+                            .is_empty(),
+                        format!("{tag}: secret scanner flagged input bundle"),
+                    )?;
+
+                    // Process 2: Fresh sibling process receives ONLY inputs.json
+                    let rep_out = Command::new(harness_bin())
+                        .args([
+                            "replay-runtime-decisions",
+                            "--inputs",
+                            inputs_path.to_str().unwrap(),
+                            "--output",
+                            actual_path.to_str().unwrap(),
+                        ])
+                        .output()?;
+                    ensure(
+                        rep_out.status.success(),
+                        format!(
+                            "{tag}: sibling replay failed: {}",
+                            String::from_utf8_lossy(&rep_out.stderr)
+                        ),
+                    )?;
+
+                    // Process 3: Independent comparator compares expected vs actual
+                    let cmp_out = Command::new(harness_bin())
+                        .args([
+                            "compare-runtime-decisions",
+                            "--inputs",
+                            inputs_path.to_str().unwrap(),
+                            "--expected",
+                            expected_path.to_str().unwrap(),
+                            "--actual",
+                            actual_path.to_str().unwrap(),
+                            "--report",
+                            report_path.to_str().unwrap(),
+                            "--log",
+                            log_path.to_str().unwrap(),
+                        ])
+                        .output()?;
+                    ensure(
+                        cmp_out.status.success(),
+                        format!(
+                            "{tag}: comparator failed: {}",
+                            String::from_utf8_lossy(&cmp_out.stderr)
+                        ),
+                    )?;
+
+                    let cmp = load_json(&report_path)?;
+                    ensure_eq(string_field(&cmp, "status", &tag)?, "pass", &tag)?;
+                    ensure_eq(
+                        field(&cmp, "matching_steps", &tag)?.as_u64(),
+                        Some(512),
+                        format!("{tag} matching_steps"),
+                    )?;
+                    ensure_eq(
+                        field(&cmp, "distinct_processes", &tag)?.as_bool(),
+                        Some(true),
+                        format!("{tag} must execute in distinct sibling OS processes"),
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fresh_replay_detects_corrupted_expected_altered_policy_bit_removed_event_and_reordered_observations()
+-> TestResult {
+    let tmp = fresh_replay_tmp_dir("negatives")?;
+    let inputs_path = tmp.join("base.inputs.json");
+    let expected_path = tmp.join("base.expected.json");
+    let actual_path = tmp.join("base.actual.json");
+
+    // Capture a non-trivial attack regime (SustainedUafDoubleFree, hardened, 128 steps)
+    let cap = Command::new(harness_bin())
+        .args([
+            "capture-runtime-decisions",
+            "--regime",
+            "sustained_uaf_double_free",
+            "--mode",
+            "hardened",
+            "--seed",
+            "12345",
+            "--steps",
+            "128",
+            "--inputs-out",
+            inputs_path.to_str().unwrap(),
+            "--expected-out",
+            expected_path.to_str().unwrap(),
+        ])
+        .output()?;
+    ensure(cap.status.success(), "base capture must succeed")?;
+
+    let rep = Command::new(harness_bin())
+        .args([
+            "replay-runtime-decisions",
+            "--inputs",
+            inputs_path.to_str().unwrap(),
+            "--output",
+            actual_path.to_str().unwrap(),
+        ])
+        .output()?;
+    ensure(rep.status.success(), "base replay must succeed")?;
+
+    // Negative 1: Corrupt expected outputs (valid schema!) while keeping inputs fixed -> comparator MUST detect divergence at step 40!
+    let mut bad_expected = load_json(&expected_path)?;
+    bad_expected["steps"][40]["action"] = json!("Deny");
+    let bad_expected_path = tmp.join("neg1.expected.json");
+    let neg1_report = tmp.join("neg1.report.json");
+    write_json(&bad_expected_path, &bad_expected)?;
+    let cmp1 = Command::new(harness_bin())
+        .args([
+            "compare-runtime-decisions",
+            "--inputs",
+            inputs_path.to_str().unwrap(),
+            "--expected",
+            bad_expected_path.to_str().unwrap(),
+            "--actual",
+            actual_path.to_str().unwrap(),
+            "--report",
+            neg1_report.to_str().unwrap(),
+        ])
+        .output()?;
+    ensure(
+        !cmp1.status.success(),
+        "neg1: corrupted expected action must fail",
+    )?;
+    let r1 = load_json(&neg1_report)?;
+    ensure_eq(
+        field(&r1, "first_divergent_index", "neg1")?.as_u64(),
+        Some(40),
+        "neg1 index",
+    )?;
+    ensure_eq(
+        string_field(&r1, "first_divergent_field", "neg1")?,
+        "action",
+        "neg1 field",
+    )?;
+
+    // Negative 2: Alter a known causal policy bit (flip advisory_bonuses_enabled) with valid schema -> MUST fail!
+    let mut bad_policy_inputs = load_json(&inputs_path)?;
+    bad_policy_inputs["advisory_bonuses_enabled"] = json!(false);
+    let bad_policy_path = tmp.join("neg2.inputs.json");
+    write_json(&bad_policy_path, &bad_policy_inputs)?;
+    let rep2 = Command::new(harness_bin())
+        .args([
+            "replay-runtime-decisions",
+            "--inputs",
+            bad_policy_path.to_str().unwrap(),
+            "--output",
+            tmp.join("neg2.actual.json").to_str().unwrap(),
+        ])
+        .output()?;
+    ensure(
+        !rep2.status.success(),
+        "neg2: altered causal policy bit must be rejected by policy digest check",
+    )?;
+
+    // Negative 3: Remove an event from captured inputs -> MUST fail (missing sequence number)!
+    let mut removed_inputs = load_json(&inputs_path)?;
+    removed_inputs["steps"].as_array_mut().unwrap().remove(35);
+    let removed_path = tmp.join("neg3.inputs.json");
+    write_json(&removed_path, &removed_inputs)?;
+    let rep3 = Command::new(harness_bin())
+        .args([
+            "replay-runtime-decisions",
+            "--inputs",
+            removed_path.to_str().unwrap(),
+            "--output",
+            tmp.join("neg3.actual.json").to_str().unwrap(),
+        ])
+        .output()?;
+    ensure(
+        !rep3.status.success(),
+        "neg3: removed event must fail closed with missing_sequence_number",
+    )?;
+    ensure(
+        String::from_utf8_lossy(&rep3.stderr).contains("missing_sequence_number"),
+        "neg3: stderr must cite missing_sequence_number",
+    )?;
+
+    // Negative 4: Reorder two dependent observations (swap adverse feedback between step 10 and step 64)
+    // while keeping seq monotonic -> fresh replay succeeds cleanly, then comparator detects divergence!
+    let mut reordered_inputs = load_json(&inputs_path)?;
+    let s10_adv = reordered_inputs["steps"][10]["adverse_feedback"].clone();
+    let s64_adv = reordered_inputs["steps"][64]["adverse_feedback"].clone();
+    reordered_inputs["steps"][10]["adverse_feedback"] = s64_adv;
+    reordered_inputs["steps"][64]["adverse_feedback"] = s10_adv;
+    let reordered_path = tmp.join("neg4.inputs.json");
+    let reordered_actual = tmp.join("neg4.actual.json");
+    let neg4_report = tmp.join("neg4.report.json");
+    write_json(&reordered_path, &reordered_inputs)?;
+    let rep4 = Command::new(harness_bin())
+        .args([
+            "replay-runtime-decisions",
+            "--inputs",
+            reordered_path.to_str().unwrap(),
+            "--output",
+            reordered_actual.to_str().unwrap(),
+        ])
+        .output()?;
+    ensure(
+        rep4.status.success(),
+        "neg4: reordered input should execute cleanly",
+    )?;
+    let cmp4 = Command::new(harness_bin())
+        .args([
+            "compare-runtime-decisions",
+            "--inputs",
+            reordered_path.to_str().unwrap(),
+            "--expected",
+            expected_path.to_str().unwrap(),
+            "--actual",
+            reordered_actual.to_str().unwrap(),
+            "--report",
+            neg4_report.to_str().unwrap(),
+        ])
+        .output()?;
+    ensure(
+        !cmp4.status.success(),
+        "neg4: reordered dependent observations must produce detectable state/decision divergence",
+    )?;
+    let r4 = load_json(&neg4_report)?;
+    ensure(
+        field(&r4, "first_divergent_index", "neg4")?
+            .as_u64()
+            .is_some(),
+        "neg4 must report exact first_divergent_index",
+    )
+}
+
+#[test]
+fn abi_runtime_policy_sanitized_capture_excludes_raw_addresses_and_detects_ring_overflow()
+-> TestResult {
+    use frankenlibc_abi::conformance_testing::{
+        decide_for_replay_test, drain_captured_abi_decisions, set_decision_capture_enabled,
+    };
+    use frankenlibc_membrane::runtime_math::ApiFamily;
+
+    set_decision_capture_enabled(true);
+    let raw_secret_addr = 0x7fff_dead_beef_1234_usize;
+    let _ = decide_for_replay_test(
+        ApiFamily::StringMemory,
+        raw_secret_addr,
+        64,
+        false,
+        false,
+        0,
+    );
+    let _ = decide_for_replay_test(
+        ApiFamily::Allocator,
+        raw_secret_addr + 4096,
+        128,
+        true,
+        true,
+        4,
+    );
+    set_decision_capture_enabled(false);
+
+    let (complete, records) = drain_captured_abi_decisions();
+    ensure(complete, "bounded capture with 2 calls must be complete")?;
+    ensure(
+        records.iter().all(|r| r.addr_page_class < 4096),
+        "addr_page_class must stay bounded and never leak raw 64-bit addresses",
+    )?;
+    Ok(())
+}

@@ -973,6 +973,62 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Capture sanitized input-only decision steps and recorded expected outputs
+    /// for a canonical runtime_math regime (bd-reality-202609-lx578q.56 / .57).
+    CaptureRuntimeDecisions {
+        /// Canonical regime id (benign_steady_state, burst_spatial_overflow,
+        /// sustained_uaf_double_free, multithread_contention_spike,
+        /// sudden_workload_drift, runtime_math_off).
+        #[arg(long)]
+        regime: String,
+        /// Safety mode: strict or hardened.
+        #[arg(long)]
+        mode: String,
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 0x5EED_C0DE)]
+        seed: u64,
+        /// Number of bounded steps to execute.
+        #[arg(long, default_value_t = 512)]
+        steps: u32,
+        /// Run core-causal-only arm (advisory optional observers disabled).
+        #[arg(long, default_value_t = false)]
+        core_only: bool,
+        /// Output JSON path for sanitized inputs ONLY (zero expected answers).
+        #[arg(long)]
+        inputs_out: PathBuf,
+        /// Output JSON path for recorded expected decisions & state digests.
+        #[arg(long)]
+        expected_out: PathBuf,
+    },
+    /// Re-execute a sanitized input-only decision bundle in a fresh hermetic process
+    /// without receiving any expected answers (bd-reality-202609-lx578q.56 / .57).
+    ReplayRuntimeDecisions {
+        /// Sanitized input-only JSON path.
+        #[arg(long)]
+        inputs: PathBuf,
+        /// Output JSON path for freshly re-executed decisions & state digests.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Independently compare expected (recorder process) vs actual (replayer process)
+    /// runtime decision bundles and emit a redacted report + optional JSONL log.
+    CompareRuntimeDecisions {
+        /// Sanitized input-only JSON path.
+        #[arg(long)]
+        inputs: PathBuf,
+        /// Expected decisions JSON path (from recorder process).
+        #[arg(long)]
+        expected: PathBuf,
+        /// Actual decisions JSON path (from fresh replay process).
+        #[arg(long)]
+        actual: PathBuf,
+        /// Comparison report JSON output path.
+        #[arg(long)]
+        report: PathBuf,
+        /// Optional redacted JSONL log output path.
+        #[arg(long)]
+        log: Option<PathBuf>,
+    },
     /// Look up the design-kernel cost in nanoseconds for a named runtime
     /// probe via `frankenlibc_membrane::runtime_math::design::probe_cost_ns`.
     /// Probe enum has 17 members (spectral..coupling).
@@ -3893,6 +3949,157 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!(
                 "validate-runtime-evidence-rows: total={total} valid={valid_count} invalid={invalid_count}"
             );
+        }
+        Command::CaptureRuntimeDecisions {
+            regime,
+            mode,
+            seed,
+            steps,
+            core_only,
+            inputs_out,
+            expected_out,
+        } => {
+            use frankenlibc_harness::kernel_snapshot::CanonicalRegime;
+            use frankenlibc_harness::runtime_evidence_verifier::{
+                capture_canonical_regime_bundle, parse_safety_mode,
+            };
+
+            let canonical_regime = CanonicalRegime::ALL
+                .iter()
+                .copied()
+                .find(|r| r.id() == regime.as_str())
+                .ok_or_else(|| format!("unknown canonical regime: {regime}"))?;
+            let safety_mode = parse_safety_mode(&mode)
+                .ok_or_else(|| format!("invalid mode (expected strict|hardened): {mode}"))?;
+            let routing_enabled = !matches!(canonical_regime, CanonicalRegime::RuntimeMathOff);
+            let advisory_enabled = !core_only;
+
+            let (inputs, expected) = capture_canonical_regime_bundle(
+                canonical_regime,
+                seed,
+                steps,
+                safety_mode,
+                routing_enabled,
+                advisory_enabled,
+            );
+            for path in [&inputs_out, &expected_out] {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(
+                &inputs_out,
+                format!("{}\n", serde_json::to_string_pretty(&inputs)?),
+            )?;
+            std::fs::write(
+                &expected_out,
+                format!("{}\n", serde_json::to_string_pretty(&expected)?),
+            )?;
+            eprintln!(
+                "capture-runtime-decisions: regime={} mode={} steps={} core_only={} pid={}",
+                regime, mode, steps, core_only, expected.process_id
+            );
+        }
+        Command::ReplayRuntimeDecisions { inputs, output } => {
+            use frankenlibc_harness::runtime_evidence_verifier::{
+                CapturedDecisionInputBundleV1, execute_captured_decision_inputs,
+            };
+
+            let raw = std::fs::read_to_string(&inputs)
+                .map_err(|e| format!("read {}: {e}", inputs.display()))?;
+            let bundle: CapturedDecisionInputBundleV1 = serde_json::from_str(&raw)
+                .map_err(|e| format!("parse {}: {e}", inputs.display()))?;
+            let replayed = execute_captured_decision_inputs(&bundle)
+                .map_err(|e| format!("replay rejected input bundle: {e}"))?;
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(
+                &output,
+                format!("{}\n", serde_json::to_string_pretty(&replayed)?),
+            )?;
+            eprintln!(
+                "replay-runtime-decisions: regime={} mode={} reproduced={} pid={}",
+                replayed.regime_id, replayed.mode, replayed.reproduced_count, replayed.process_id
+            );
+        }
+        Command::CompareRuntimeDecisions {
+            inputs,
+            expected,
+            actual,
+            report,
+            log,
+        } => {
+            use frankenlibc_harness::runtime_evidence_verifier::{
+                CapturedDecisionInputBundleV1, ReplayedDecisionBundleV1, compare_decision_bundles,
+            };
+
+            let inputs_bundle: CapturedDecisionInputBundleV1 = serde_json::from_str(
+                &std::fs::read_to_string(&inputs)
+                    .map_err(|e| format!("read {}: {e}", inputs.display()))?,
+            )?;
+            let expected_bundle: ReplayedDecisionBundleV1 = serde_json::from_str(
+                &std::fs::read_to_string(&expected)
+                    .map_err(|e| format!("read {}: {e}", expected.display()))?,
+            )?;
+            let actual_bundle: ReplayedDecisionBundleV1 = serde_json::from_str(
+                &std::fs::read_to_string(&actual)
+                    .map_err(|e| format!("read {}: {e}", actual.display()))?,
+            )?;
+            let cmp = compare_decision_bundles(&inputs_bundle, &expected_bundle, &actual_bundle);
+            if let Some(parent) = report.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(
+                &report,
+                format!("{}\n", serde_json::to_string_pretty(&cmp)?),
+            )?;
+            if let Some(log_path) = log {
+                if let Some(parent) = log_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let row = serde_json::json!({
+                    "trace_id": format!("rc56-57::{}::{}::{}", cmp.regime_id, cmp.mode, cmp.seed),
+                    "issue_id": "bd-reality-202609-lx578q.56",
+                    "regime_id": cmp.regime_id,
+                    "mode": cmp.mode,
+                    "seed": cmp.seed,
+                    "route": if cmp.advisory_bonuses_enabled { "full_observers" } else { "core_causal_only" },
+                    "policy_digest": cmp.policy_digest,
+                    "build_digest": cmp.build_digest,
+                    "recorder_pid": cmp.recorder_pid,
+                    "replayer_pid": cmp.replayer_pid,
+                    "distinct_processes": cmp.distinct_processes,
+                    "input_count": cmp.input_count,
+                    "expected_output_count": cmp.expected_output_count,
+                    "actual_output_count": cmp.actual_output_count,
+                    "matching_steps": cmp.matching_steps,
+                    "first_divergent_index": cmp.first_divergent_index,
+                    "first_divergent_field": cmp.first_divergent_field,
+                    "unusable_input_reason": cmp.unusable_input_reason,
+                    "status": cmp.status,
+                });
+                std::fs::write(&log_path, format!("{row}\n"))?;
+            }
+            eprintln!(
+                "compare-runtime-decisions: status={} matching={}/{} first_div={:?} field={:?}",
+                cmp.status,
+                cmp.matching_steps,
+                cmp.input_count,
+                cmp.first_divergent_index,
+                cmp.first_divergent_field
+            );
+            if cmp.status != "pass" {
+                std::process::exit(1);
+            }
         }
         Command::ProbeCostNs { probe, output } => {
             use frankenlibc_membrane::runtime_math::design::{Probe, probe_cost_ns};

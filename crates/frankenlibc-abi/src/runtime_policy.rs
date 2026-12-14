@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Mutex;
 use std::sync::atomic::{
-    AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering as AtomicOrdering,
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering as AtomicOrdering,
 };
 
 #[cfg(not(feature = "owned-tls-cache"))]
@@ -3078,12 +3078,106 @@ fn apply_decision_contract(
     ))
 }
 
+static DECISION_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+static DECISION_CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+static DECISION_CAPTURE_RING: Mutex<DecisionCaptureRing> = Mutex::new(DecisionCaptureRing::new());
+
+const DECISION_CAPTURE_CAPACITY: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SanitizedAbiDecisionCapture {
+    pub seq: u64,
+    pub family: ApiFamily,
+    /// Page-aligned non-secret bucket (`(addr_hint >> 12) & 0xfff`); raw addresses are never stored.
+    pub addr_page_class: u32,
+    pub requested_bytes: usize,
+    pub is_write: bool,
+    pub bloom_negative: bool,
+    pub contention_hint: u16,
+    pub mode: SafetyLevel,
+    pub action: MembraneAction,
+    pub profile: ValidationProfile,
+    pub policy_id: u32,
+    pub risk_upper_bound_ppm: u32,
+    pub decision_gate: &'static str,
+}
+
+struct DecisionCaptureRing {
+    len: usize,
+    overflowed: bool,
+    entries: [Option<SanitizedAbiDecisionCapture>; DECISION_CAPTURE_CAPACITY],
+}
+
+impl DecisionCaptureRing {
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            overflowed: false,
+            entries: [None; DECISION_CAPTURE_CAPACITY],
+        }
+    }
+
+    fn push(&mut self, entry: SanitizedAbiDecisionCapture) {
+        if self.len < DECISION_CAPTURE_CAPACITY {
+            self.entries[self.len] = Some(entry);
+            self.len += 1;
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    fn drain(&mut self) -> (bool, Vec<SanitizedAbiDecisionCapture>) {
+        let complete = !self.overflowed;
+        let mut out = Vec::with_capacity(self.len);
+        for slot in self.entries.iter_mut().take(self.len) {
+            if let Some(item) = slot.take() {
+                out.push(item);
+            }
+        }
+        self.len = 0;
+        self.overflowed = false;
+        (complete, out)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_sanitized_decision_capture(
+    mode: SafetyLevel,
+    ctx: RuntimeContext,
+    decision: RuntimeDecision,
+    decision_gate: &'static str,
+) {
+    let seq = DECISION_CAPTURE_SEQ.fetch_add(1, AtomicOrdering::AcqRel);
+    let entry = SanitizedAbiDecisionCapture {
+        seq,
+        family: ctx.family,
+        addr_page_class: ((ctx.addr_hint >> 12) as u32) & 0x0fff,
+        requested_bytes: ctx.requested_bytes,
+        is_write: ctx.is_write,
+        bloom_negative: ctx.bloom_negative,
+        contention_hint: ctx.contention_hint,
+        mode,
+        action: decision.action,
+        profile: decision.profile,
+        policy_id: decision.policy_id,
+        risk_upper_bound_ppm: decision.risk_upper_bound_ppm,
+        decision_gate,
+    };
+    if let Ok(mut ring) = DECISION_CAPTURE_RING.lock() {
+        ring.push(entry);
+    }
+}
+
 fn record_last_explainability(
     mode: SafetyLevel,
     ctx: RuntimeContext,
     decision: RuntimeDecision,
     decision_gate: &'static str,
 ) {
+    if DECISION_CAPTURE_ENABLED.load(AtomicOrdering::Relaxed) {
+        record_sanitized_decision_capture(mode, ctx, decision, decision_gate);
+    }
     // Fast path: skip explainability recording in strict passthrough mode.
     // The data is only useful for debugging/hardened mode analysis and creating
     // it on every libc call is a significant perf cost (~300x overhead for python3).
@@ -5577,6 +5671,48 @@ pub mod conformance_testing {
 
     pub fn active_policy_guard_count() -> u32 {
         super::ACTIVE_POLICY_REENTRY_CONTEXTS.load(AtomicOrdering::Acquire)
+    }
+
+    pub use super::SanitizedAbiDecisionCapture;
+
+    /// Toggle opt-in sanitized ABI decision capture (off by default on the hot path).
+    pub fn set_decision_capture_enabled(enabled: bool) {
+        if enabled {
+            super::DECISION_CAPTURE_SEQ.store(0, AtomicOrdering::Release);
+            if let Ok(mut ring) = super::DECISION_CAPTURE_RING.lock() {
+                let _ = ring.drain();
+            }
+        }
+        super::DECISION_CAPTURE_ENABLED.store(enabled, AtomicOrdering::Release);
+    }
+
+    /// Drain sanitized captured ABI decisions; returns `(ring_complete, records)`.
+    #[must_use]
+    pub fn drain_captured_abi_decisions() -> (bool, Vec<SanitizedAbiDecisionCapture>) {
+        super::DECISION_CAPTURE_RING
+            .lock()
+            .map(|mut ring| ring.drain())
+            .unwrap_or((false, Vec::new()))
+    }
+
+    /// Invoke the real `runtime_policy::decide` ABI bridge for replay verification.
+    #[must_use]
+    pub fn decide_for_replay_test(
+        family: super::ApiFamily,
+        addr_hint: usize,
+        requested_bytes: usize,
+        is_write: bool,
+        bloom_negative: bool,
+        contention_hint: u16,
+    ) -> (super::SafetyLevel, super::RuntimeDecision) {
+        super::decide(
+            family,
+            addr_hint,
+            requested_bytes,
+            is_write,
+            bloom_negative,
+            contention_hint,
+        )
     }
 }
 
