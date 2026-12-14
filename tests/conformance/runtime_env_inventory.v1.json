@@ -19,7 +19,7 @@
           "snippet": ".env(\"FRANKENLIBC_AARCH64_ARTIFACT\", root.join(\"Cargo.toml\"))"
         },
         {
-          "line": 308,
+          "line": 328,
           "operation": "reference",
           "path": "scripts/check_aarch64_full_parity.sh",
           "scope": "scripts",
@@ -644,14 +644,14 @@
       "access_count": 4,
       "accesses": [
         {
-          "line": 279,
+          "line": 321,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
           "snippet": "active = \"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE\""
         },
         {
-          "line": 320,
+          "line": 362,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
@@ -4854,21 +4854,21 @@
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_LOG=\"${runtime_log}\" \\"
         },
         {
-          "line": 159,
+          "line": 167,
           "operation": "reference",
           "path": "scripts/check_aarch64_full_parity.sh",
           "scope": "scripts",
           "snippet": "e = {\"LD_PRELOAD\": str(interpose_so), \"FRANKENLIBC_MODE\": mode}"
         },
         {
-          "line": 166,
+          "line": 174,
           "operation": "reference",
           "path": "scripts/check_aarch64_full_parity.sh",
           "scope": "scripts",
           "snippet": "e = {\"FRANKENLIBC_MODE\": mode}"
         },
         {
-          "line": 999,
+          "line": 1019,
           "operation": "write",
           "path": "scripts/check_aarch64_full_parity.sh",
           "scope": "scripts",
@@ -6772,14 +6772,14 @@
           "snippet": "ALLOWED_ENV_KEYS = {\"LD_PRELOAD\", \"FRANKENLIBC_MODE\"}"
         },
         {
-          "line": 249,
+          "line": 254,
           "operation": "write",
           "path": "scripts/check_ws8_e2e_standalone_verification.sh",
           "scope": "scripts",
           "snippet": "cmd = runner + [\"-E\", f\"FRANKENLIBC_MODE={mode}\", \"-E\", f\"LD_LIBRARY_PATH={artifact.parent}\", *cmd]"
         },
         {
-          "line": 252,
+          "line": 257,
           "operation": "reference",
           "path": "scripts/check_ws8_e2e_standalone_verification.sh",
           "scope": "scripts",
@@ -10853,7 +10853,7 @@
           "snippet": "fixture_env=(\"FRANKENLIBC_TEST_LIBRARY=${LIB_PATH}\")"
         },
         {
-          "line": 1664,
+          "line": 1704,
           "operation": "reference",
           "path": "scripts/check_aarch64_full_parity.sh",
           "scope": "scripts",

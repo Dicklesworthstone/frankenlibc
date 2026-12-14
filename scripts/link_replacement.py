@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -165,6 +166,23 @@ def definitions(path):
             yield fields[7], fields[3], fields[4], fields[5]
 
 
+def arm_objcopy():
+    # Rust ships LLVM's objcopy even on workers without system LLVM. Locate
+    # the active toolchain independently of the linker's -B search paths.
+    tool = shutil.which("rust-objcopy")
+    if not tool and shutil.which("rustup"):
+        compiler = subprocess.run(["rustup", "which", "rustc"], text=True, capture_output=True, timeout=15)
+        if compiler.returncode == 0 and Path(compiler.stdout.strip()).is_absolute():
+            sysroot = Path(compiler.stdout.strip()).parent.parent
+            tools = list(sysroot.glob("lib/rustlib/*/bin/rust-objcopy"))
+            if len(tools) == 1 and os.access(tools[0], os.X_OK):
+                tool = str(tools[0])
+    tool = tool or shutil.which("llvm-objcopy")
+    if not tool:
+        raise ValueError("AArch64 requires rust-objcopy or llvm-objcopy with --set-symbol-visibility")
+    return tool
+
+
 def prepare_arm_inputs(args, directory, named):
     """Keep AArch64 compiler fallbacks and loader data from capturing ABI definitions."""
     from generate_host_delegation_census import parse_version_script
@@ -193,8 +211,8 @@ def prepare_arm_inputs(args, directory, named):
     collisions = functions & hidden & parse_version_script(named).keys()
     if collisions:
         output = directory / archive.name
-        subprocess.run(["llvm-objcopy", *(f"--set-symbol-visibility={name}=default"
-                                          for name in sorted(collisions)), archive, output],
+        subprocess.run([arm_objcopy(), *(f"--set-symbol-visibility={name}=default"
+                                         for name in sorted(collisions)), archive, output],
                        check=True, timeout=60)
         args[index] = str(output)
 

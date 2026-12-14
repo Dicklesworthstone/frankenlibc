@@ -10,8 +10,6 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}" || exit 1
 TARGET="aarch64-unknown-linux-gnu"
 OUT_DIR="${ROOT}/target/conformance"
-REPORT="${OUT_DIR}/aarch64_crosscompile.report.json"
-LOG="${OUT_DIR}/aarch64_crosscompile.log"
 RUN_ID="aarch64-crosscompile-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 RUN_MODE="rch"
 LINK_MODE="link"
@@ -19,10 +17,11 @@ TARGET_DIR="${AARCH64_CROSSCOMPILE_TARGET_DIR:-${ROOT}/target/aarch64_crosscompi
 
 usage() {
   cat <<'EOF'
-Usage: check_aarch64_crosscompile.sh [--rch|--local] [--link|--check-only]
+Usage: check_aarch64_crosscompile.sh [--rch|--local] [--link|--interpose-only|--check-only]
 
 Runs the aarch64 cross-compile gate (native NEON enabled) and, by default,
-links interpose `libfrankenlibc_abi.so` + standalone `libfrankenlibc_replace.so`.
+links the interposer, standalone replacement and ld-frankenlibc-aarch64.so.
+--interpose-only skips the replacement and loader. --check-only skips linking.
 EOF
 }
 
@@ -30,7 +29,15 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --rch) RUN_MODE="rch" ;;
     --local) RUN_MODE="local" ;;
+    --worker)
+      RUN_MODE="worker"
+      RUN_ID="${2:?missing run ID}"
+      [[ "$RUN_ID" =~ ^aarch64-crosscompile-[0-9]+T[0-9]+Z-[0-9]+$ ]] || exit 2
+      OUT_DIR="${ROOT}/target/conformance/${RUN_ID}"
+      TARGET_DIR="$OUT_DIR"
+      shift ;;
     --link) LINK_MODE="link" ;;
+    --interpose-only) LINK_MODE="interpose-only" ;;
     --check-only) LINK_MODE="check-only" ;;
     -h | --help) usage; exit 0 ;;
     *) echo "FAIL: unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -38,7 +45,57 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-mkdir -p "${OUT_DIR}" "${TARGET_DIR}"
+mkdir -p "${OUT_DIR}"
+REPORT="${OUT_DIR}/aarch64_crosscompile.report.json"
+LOG="${OUT_DIR}/aarch64_crosscompile.log"
+PRODUCTS=(interpose_libfrankenlibc_abi.so libfrankenlibc_replace.so ld-frankenlibc-aarch64.so)
+
+# Only publish the requested, verified outputs. Never follow a consumer's
+# existing symlink back into another build or a retained reference library.
+publish() {
+  local source="$1" name
+  [[ "$LINK_MODE" != "check-only" ]] || return 0
+  mkdir -p "$TARGET_DIR"
+  local files=("${PRODUCTS[0]}")
+  if [[ "$LINK_MODE" == "link" ]]; then files=("${PRODUCTS[@]}"); fi
+  if [[ "$LINK_MODE" == interpose-only && ( -e "$TARGET_DIR/${PRODUCTS[1]}" || -e "$TARGET_DIR/${PRODUCTS[2]}" ) ]]; then
+    echo "FAIL: use --link to refresh a complete build or choose an empty interposer directory" >&2
+    return 1
+  fi
+  for name in "${files[@]}"; do
+    [[ -s "$source/$name" && ! -L "$source/$name" && ! -L "$TARGET_DIR/$name" ]] || {
+      echo "FAIL: missing or symlinked AArch64 product: $name" >&2
+      return 1
+    }
+  done
+  for name in "${files[@]}"; do
+    install -m 755 -T "$source/$name" "$TARGET_DIR/$name"
+  done
+}
+
+# Keep cargo's entire target cache on one worker. Per-command offload can
+# leave the caller inspecting a previous build under the same filename.
+if [[ "$RUN_MODE" == "rch" ]]; then
+  result="target/conformance/$RUN_ID"
+  status=0
+  RCH_QUEUE_WHEN_BUSY="${RCH_QUEUE_WHEN_BUSY:-1}" \
+    rch exec --require-remote --job --fresh-result-dirs --result-dir "$result" -- \
+      bash scripts/check_aarch64_crosscompile.sh --worker "$RUN_ID" "--$LINK_MODE" || status=$?
+  if [[ -f "$result/${LOG##*/}" ]]; then cp "$result/${LOG##*/}" "$LOG"; fi
+  if [[ -f "$result/${REPORT##*/}" ]]; then cp "$result/${REPORT##*/}" "$REPORT"; fi
+  if (( status != 0 )); then
+    echo "FAIL: AArch64 run $RUN_ID did not complete successfully" >&2
+    exit "$status"
+  fi
+  [[ -s "$result/${REPORT##*/}" && -s "$result/${LOG##*/}" ]]
+  publish "$result"
+  exit 0
+fi
+
+BUILD_DIR="${TARGET_DIR}/cargo"
+if [[ "$RUN_MODE" == "worker" ]]; then
+  BUILD_DIR="${RCH_TARGET_BASE:-/data/tmp}/rch_target_frankenlibc_aarch64_crosscompile"
+fi
 : >"${LOG}"
 now_iso_ms() { date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"; }
 
@@ -51,34 +108,22 @@ log_event() {
 run_cargo() {
   local linker="$1"
   shift
-  if [[ "${RUN_MODE}" == "rch" ]]; then
-    RCH_REQUIRE_REMOTE=1 \
-      RCH_VISIBILITY="${RCH_VISIBILITY:-summary}" \
-      RCH_QUEUE_WHEN_BUSY="${RCH_QUEUE_WHEN_BUSY:-1}" \
-      RCH_ENV_ALLOWLIST="CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER,CC_aarch64_unknown_linux_gnu,AR_aarch64_unknown_linux_gnu,CARGO_PROFILE_RELEASE_PANIC,CARGO_TARGET_DIR" \
-      rch exec -- env \
-        CARGO_TARGET_DIR="${TARGET_DIR}" \
-        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="${linker}" \
-        CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
-        AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
-        "$@"
-  else
-    env \
-      CARGO_TARGET_DIR="${TARGET_DIR}" \
+  sbh check --need 20G || return 1
+  env \
+      CARGO_TARGET_DIR="${BUILD_DIR}" \
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="${linker}" \
       CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
       AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
       "$@"
-  fi
 }
 
 cargo_check_command_for_log() {
   local package="$1"
-  printf '%s cargo check --target %s -p %s -Z build-std=std,panic_abort' "${RUN_MODE}" "${TARGET}" "${package}"
+  printf '%s cargo check --target %s -p %s --keep-going -Z build-std=std,panic_abort' "${RUN_MODE}" "${TARGET}" "${package}"
 }
 
 run_core_cargo_check() {
-  run_cargo aarch64-linux-gnu-gcc cargo check --target "${TARGET}" -p frankenlibc-core -Z build-std=std,panic_abort
+  run_cargo aarch64-linux-gnu-gcc cargo check --target "${TARGET}" -p frankenlibc-core --keep-going -Z build-std=std,panic_abort
 }
 
 run_interpose_link() {
@@ -87,23 +132,30 @@ run_interpose_link() {
 }
 
 run_abi_cargo_check() {
-  run_cargo aarch64-linux-gnu-gcc cargo check --target "${TARGET}" -p frankenlibc-abi -Z build-std=std,panic_abort
+  run_cargo aarch64-linux-gnu-gcc cargo check --target "${TARGET}" -p frankenlibc-abi --keep-going -Z build-std=std,panic_abort
 }
 
 run_standalone_link() {
-  run_cargo scripts/link_replacement.py env CARGO_PROFILE_RELEASE_PANIC=immediate-abort \
-    cargo build -Z build-std=std,panic_abort --release --target "${TARGET}" -p frankenlibc-abi --lib \
-    --features standalone,owned-unwind-stub,owned-tls-cache \
-    --config 'target.aarch64-unknown-linux-gnu.rustflags=["-Z","threads=4","-Cllvm-args=-enable-tlsdesc","-Z","unstable-options","-C","linker-features=+lld","-Clink-arg=--frankenlibc-aarch64"]'
+  # Use the same target, feature set and linker options as WS8 receipts.
+  local -a args
+  mapfile -t args < <(PYTHONPATH=scripts python3 -B -c 'from ws8_build import ARM_LIBRARY_COMMAND; print(*ARM_LIBRARY_COMMAND, sep="\n")')
+  [[ "${args[0]:-}" == cargo ]] || return 1
+  run_cargo "${ROOT}/scripts/link_replacement.py" env CARGO_PROFILE_RELEASE_PANIC=immediate-abort \
+    "${args[@]}"
 }
 
-if [[ "${RUN_MODE}" == "rch" ]] && ! command -v rch >/dev/null 2>&1; then
-  log_event "rch_available" "fail" "rch not found in PATH"
-  echo "FAIL: rch is required by default; rerun with --local only for manual fallback" >&2
-  exit 2
-fi
+run_loader_link() {
+  local -a args
+  mapfile -t args < <(PYTHONPATH=scripts python3 -B -c 'from ws8_build import ARM_LOADER_COMMAND; print(*ARM_LOADER_COMMAND, sep="\n")')
+  [[ "${args[0]:-}" == cargo ]] || return 1
+  run_cargo aarch64-linux-gnu-gcc "${args[@]}"
+}
 
-if [[ "${RUN_MODE}" == "local" ]]; then
+if [[ "${RUN_MODE}" == "local" || "${RUN_MODE}" == "worker" ]]; then
+  sbh check --need 20G >>"${LOG}" || { echo "FAIL: worker disk preflight failed" >&2; exit 1; }
+  if ! rustup component list --installed | grep -Fx rust-src >/dev/null; then
+    rustup component add rust-src >>"${LOG}" 2>&1 || { echo "FAIL: build-std requires rust-src" >&2; exit 1; }
+  fi
   if ! rustup target list --installed 2>/dev/null | grep -q "^${TARGET}$"; then
     log_event "install_target" "in_progress" "adding ${TARGET}"
     rustup target add "${TARGET}" >>"${LOG}" 2>&1 || {
@@ -136,14 +188,19 @@ fi
 
 INTERPOSE_STATUS="skipped"
 STANDALONE_STATUS="skipped"
-INTERPOSE_SO="${TARGET_DIR}/interpose_libfrankenlibc_abi.so"
-STANDALONE_SO="${TARGET_DIR}/libfrankenlibc_replace.so"
+LOADER_STATUS="skipped"
+RELEASE="${BUILD_DIR}/${TARGET}/release"
+STAGE="${BUILD_DIR}/${RUN_ID}"
+mkdir -p "$STAGE"
+INTERPOSE_SO="${STAGE}/${PRODUCTS[0]}"
+STANDALONE_SO="${STAGE}/${PRODUCTS[1]}"
+LOADER_SO="${STAGE}/${PRODUCTS[2]}"
 READELF="$(command -v aarch64-linux-gnu-readelf || command -v readelf || true)"
 
-if [[ "${LINK_MODE}" == "link" && "${CORE_STATUS}" == "pass" && "${ABI_STATUS}" == "pass" ]]; then
+if [[ "${LINK_MODE}" != "check-only" && "${CORE_STATUS}" == "pass" && "${ABI_STATUS}" == "pass" ]]; then
   log_event "link_interpose" "in_progress" "building release interpose libfrankenlibc_abi.so"
-  if run_interpose_link >>"${LOG}" 2>&1 && [[ -f "${TARGET_DIR}/${TARGET}/release/libfrankenlibc_abi.so" ]]; then
-    cp "${TARGET_DIR}/${TARGET}/release/libfrankenlibc_abi.so" "${INTERPOSE_SO}"
+  if run_interpose_link >>"${LOG}" 2>&1 && [[ -f "${RELEASE}/libfrankenlibc_abi.so" ]]; then
+    cp "${RELEASE}/libfrankenlibc_abi.so" "${INTERPOSE_SO}"
     if [[ -n "${READELF}" ]] && "${READELF}" -h "${INTERPOSE_SO}" | grep "Machine:.*AArch64" >>"${LOG}" \
       && python3 -B scripts/audit_abi_exports.py --profile interpose --library "${INTERPOSE_SO}" >>"${LOG}" 2>&1; then
       log_event "link_interpose" "pass" "linked AArch64 interpose libfrankenlibc_abi.so"
@@ -156,10 +213,23 @@ if [[ "${LINK_MODE}" == "link" && "${CORE_STATUS}" == "pass" && "${ABI_STATUS}" 
     log_event "link_interpose" "fail" "interpose link failed"
     INTERPOSE_STATUS="fail"
   fi
+fi
+
+if [[ "${LINK_MODE}" == "link" && "${CORE_STATUS}" == "pass" && "${ABI_STATUS}" == "pass" ]]; then
+  log_event "link_loader" "in_progress" "building release ld-frankenlibc-aarch64.so"
+  if run_loader_link >>"${LOG}" 2>&1 && cp "${RELEASE}/libld_frankenlibc.so" "${LOADER_SO}" \
+    && PYTHONPATH=scripts python3 -B -c 'import sys; from link_standalone import check_arm_loader; check_arm_loader([sys.argv[1]], sys.argv[2])' \
+      "${READELF}" "${LOADER_SO}" >>"${LOG}" 2>&1; then
+    log_event "link_loader" "pass" "linked freestanding AArch64 ld-frankenlibc.so"
+    LOADER_STATUS="pass"
+  else
+    log_event "link_loader" "fail" "loader build or ELF validation failed"
+    LOADER_STATUS="fail"
+  fi
 
   log_event "link_standalone" "in_progress" "building release standalone libfrankenlibc_replace.so"
-  if run_standalone_link >>"${LOG}" 2>&1 && [[ -f "${TARGET_DIR}/${TARGET}/release/libfrankenlibc_abi.so" ]]; then
-    cp "${TARGET_DIR}/${TARGET}/release/libfrankenlibc_abi.so" "${STANDALONE_SO}"
+  if run_standalone_link >>"${LOG}" 2>&1 && [[ -f "${RELEASE}/libfrankenlibc_abi.so" ]]; then
+    cp "${RELEASE}/libfrankenlibc_abi.so" "${STANDALONE_SO}"
     if [[ -n "${READELF}" ]] && "${READELF}" -h "${STANDALONE_SO}" | grep "Machine:.*AArch64" >>"${LOG}" \
       && dynamic="$("${READELF}" -dW "${STANDALONE_SO}")" && [[ "${dynamic}" != *"(NEEDED)"* ]] \
       && python3 -B scripts/audit_abi_exports.py --profile standalone-replace --library "${STANDALONE_SO}" >>"${LOG}" 2>&1; then
@@ -193,6 +263,7 @@ cat >"${REPORT}" <<JSON
     "frankenlibc_core": "${CORE_STATUS}",
     "frankenlibc_abi": "${ABI_STATUS}",
     "link_interpose": "${INTERPOSE_STATUS}",
+    "link_loader": "${LOADER_STATUS}",
     "link_standalone": "${STANDALONE_STATUS}"
   },
   "artifacts": [
@@ -204,7 +275,9 @@ cat >"${REPORT}" <<JSON
 JSON
 
 if [[ "${CORE_STATUS}" == "pass" && "${ABI_STATUS}" == "pass" \
-   && ( "${LINK_MODE}" == "check-only" || ( "${INTERPOSE_STATUS}" == "pass" && "${STANDALONE_STATUS}" == "pass" ) ) ]]; then
+   && ( "${LINK_MODE}" == "check-only" || "${INTERPOSE_STATUS}" == "pass" ) \
+   && ( "${LINK_MODE}" != "link" || ( "${STANDALONE_STATUS}" == "pass" && "${LOADER_STATUS}" == "pass" ) ) ]]; then
+  publish "$STAGE"
   echo "check_aarch64_crosscompile: PASS"
   exit 0
 fi

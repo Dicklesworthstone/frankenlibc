@@ -24,26 +24,21 @@ if [[ "${1:-}" == "--capture-fixtures" ]]; then
   shift
 fi
 
-# Prefer outputs of the cross gate as a pair. A partial build or a missing
-# explicit path must fail instead of silently substituting an older library.
+if (( $# )); then echo "Usage: $0 [--capture-fixtures]" >&2; exit 2; fi
+
+# Select all three products together. An incomplete build must never borrow
+# a previously retained loader or a separately packaged interposer.
 cd "${ROOT}" || exit 1
 CROSS_DIR="${AARCH64_CROSSCOMPILE_TARGET_DIR:-${ROOT}/target/aarch64_crosscompile}"
-RELEASE="${ROOT}/target/aarch64-unknown-linux-gnu/release"
 PACKAGED="${ROOT}/target/aarch64-standalone/aarch64-unknown-linux-gnu/release"
-RETAINED="${ROOT}/target/aarch64_rc7"
-if [[ -n "${AARCH64_CROSSCOMPILE_TARGET_DIR:-}" || -f "$CROSS_DIR/interpose_libfrankenlibc_abi.so" || -f "$CROSS_DIR/libfrankenlibc_replace.so" ]]; then
-  INTERPOSE_SO="${AARCH64_INTERPOSE_SO:-$CROSS_DIR/interpose_libfrankenlibc_abi.so}"
-  STANDALONE_SO="${AARCH64_STANDALONE_SO:-$CROSS_DIR/libfrankenlibc_replace.so}"
-elif [[ -f "$PACKAGED/libfrankenlibc_abi.so" ]]; then
-  INTERPOSE_SO="${AARCH64_INTERPOSE_SO:-$RELEASE/libfrankenlibc_abi.so}"
-  STANDALONE_SO="${AARCH64_STANDALONE_SO:-$PACKAGED/libfrankenlibc_abi.so}"
-else
-  if [[ ! -f "$RETAINED/libfrankenlibc_replace.so" ]]; then RETAINED="$RELEASE"; fi
-  INTERPOSE_SO="${AARCH64_INTERPOSE_SO:-$RETAINED/libfrankenlibc_abi.so}"
-  STANDALONE_SO="${AARCH64_STANDALONE_SO:-$RETAINED/libfrankenlibc_replace.so}"
+replacement=libfrankenlibc_replace.so
+if [[ -z "${AARCH64_CROSSCOMPILE_TARGET_DIR:-}" && ! -e "$CROSS_DIR" && -f "$PACKAGED/libfrankenlibc_abi.so" ]]; then
+  CROSS_DIR="$PACKAGED"
+  replacement=libfrankenlibc_abi.so
 fi
-LD_SO="${AARCH64_LD_SO:-$RETAINED/ld-frankenlibc-aarch64.so}"
-if [[ -z "${AARCH64_LD_SO:-}" && ! -f "$LD_SO" ]]; then LD_SO="$RELEASE/ld-frankenlibc-aarch64.so"; fi
+INTERPOSE_SO="${AARCH64_INTERPOSE_SO:-$CROSS_DIR/interpose_libfrankenlibc_abi.so}"
+STANDALONE_SO="${AARCH64_STANDALONE_SO:-$CROSS_DIR/$replacement}"
+LD_SO="${AARCH64_LD_SO:-$CROSS_DIR/ld-frankenlibc-aarch64.so}"
 
 SYSROOT="${QEMU_SYSROOT:-/usr/aarch64-linux-gnu}"
 OUT_DIR="${ROOT}/target/conformance"
@@ -52,9 +47,9 @@ LOG_PATH="${AARCH64_PARITY_LOG:-${OUT_DIR}/aarch64_full_parity_verification.log.
 REPORT_PATH="${AARCH64_PARITY_REPORT:-${OUT_DIR}/aarch64_full_parity_verification.report.json}"
 FIXTURES_DIR="${ROOT}/tests/conformance/fixtures/aarch64"
 
-mkdir -p "${OUT_DIR}" "${WORK_DIR}" "${FIXTURES_DIR}"
+mkdir -p "${OUT_DIR}" "${WORK_DIR}"
 
-exec python3 - "${ROOT}" "${INTERPOSE_SO}" "${STANDALONE_SO}" "${LD_SO}" "${SYSROOT}" "${WORK_DIR}" "${LOG_PATH}" "${REPORT_PATH}" "${FIXTURES_DIR}" "${CAPTURE_FIXTURES}" <<'PY'
+exec python3 -B - "${ROOT}" "${INTERPOSE_SO}" "${STANDALONE_SO}" "${LD_SO}" "${SYSROOT}" "${WORK_DIR}" "${LOG_PATH}" "${REPORT_PATH}" "${FIXTURES_DIR}" "${CAPTURE_FIXTURES}" <<'PY'
 import hashlib
 import json
 import math
@@ -64,6 +59,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -77,6 +73,9 @@ log_path = Path(sys.argv[7]).resolve()
 report_path = Path(sys.argv[8]).resolve()
 fixtures_dir = Path(sys.argv[9]).resolve()
 capture_fixtures = bool(int(sys.argv[10]))
+sys.path.insert(0, str(root / "scripts"))
+from link_standalone import check_arm_loader
+from ws8_build import runtime_mappings, validate_outputs
 
 CC = shutil.which("aarch64-linux-gnu-gcc")
 CXX = shutil.which("aarch64-linux-gnu-g++")
@@ -92,6 +91,15 @@ for label, p in [("interpose_so", interpose_so), ("standalone_so", standalone_so
     if not p.is_file():
         print(f"FAIL: required AArch64 artifact missing ({label}): {p}", file=sys.stderr)
         sys.exit(2)
+
+try:
+    check_arm_loader([READELF], ld_so)
+    if interpose_so.samefile(standalone_so) or any(ld_so.samefile(p) for p in (interpose_so, standalone_so)):
+        raise ValueError("the three AArch64 products must be distinct")
+    validate_outputs([log_path, report_path], [interpose_so, standalone_so, ld_so, *fixtures_dir.glob("*.json")])
+except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    sys.exit(f"FAIL: invalid AArch64 inputs: {error}")
+work_dir = Path(tempfile.mkdtemp(prefix="run-", dir=work_dir))
 
 source_commit = subprocess.check_output(
     ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
@@ -238,7 +246,7 @@ def check_elf_identity():
         else:
             p += 1
     # Standalone libc must have ZERO GLIBC UND symbols
-    syms = run_cmd([READELF, "--dyn-syms", "-W", str(path := standalone_so)], check=True).stdout
+    syms = run_cmd([READELF, "--dyn-syms", "-W", str(standalone_so)], check=True).stdout
     glibc_und = [
         line.strip() for line in syms.splitlines()
         if " UND " in line and "@GLIBC_" in line
@@ -250,6 +258,18 @@ def check_elf_identity():
         p += 1
     record("elf_artifact_integrity", "all", standalone_sha, p, f, 0, "pass" if f == 0 else "fail",
            {"details": details, "interpose_sha": interpose_sha, "standalone_sha": standalone_sha, "ld_sha": ld_sha})
+    if f:
+        sys.exit(f"FAIL: invalid AArch64 ELF: {details}")
+
+    # Keep runtime diagnostics for older products but do not qualify them
+    # against today's sources on the strength of the exercised subset.
+    for profile, path, digest in (("interpose", interpose_so, interpose_sha),
+                                  ("standalone-replace", standalone_so, standalone_sha)):
+        audit = run_cmd([sys.executable, "-B", str(root / "scripts/audit_abi_exports.py"),
+                         "--profile", profile, "--library", str(path)])
+        ok = audit.returncode == 0
+        record("abi_exports", profile, digest, int(ok), int(not ok), 0, "pass" if ok else "fail",
+               {"exit_code": audit.returncode, "output": audit.stdout[-1600:], "stderr": audit.stderr[-400:]})
 
 check_elf_identity()
 
@@ -1540,9 +1560,25 @@ int main(int argc, char **argv) {
 }
 '''
 
+def index_cases(families):
+    """Keep the 26 families and all 28 cases, including both ctype and string pairs."""
+    indexed = {}
+    for family, cases in families.items():
+        if not re.fullmatch(r"[a-z0-9_]+", family) or not isinstance(cases, list) or not cases:
+            raise ValueError(f"invalid or empty family: {family!r}")
+        for case in cases:
+            key = (family, case["name"])
+            if (not key[1] or key in indexed or case["mode"] != "both"
+                    or not isinstance(case["expected_output"], str) or type(case["expected_errno"]) is not int):
+                raise ValueError(f"duplicate or invalid case: {key}")
+            indexed[key] = (case["function"], case["expected_output"], case["expected_errno"])
+    if len(families) != 26 or len(indexed) != 28:
+        raise ValueError(f"expected 26 families / 28 cases, got {len(families)} / {len(indexed)}")
+    return indexed
+
 def parse_conformance_output(stdout: str):
     families = {}
-    host_maps = 0
+    host_maps = None
     for line in stdout.splitlines():
         if line.startswith("CASE|"):
             _, fam, name, fn, rest = line.split("|", 4)
@@ -1555,8 +1591,24 @@ def parse_conformance_output(stdout: str):
                 "mode": "both",
             })
         elif line.startswith("HOST_MAPS|"):
+            if host_maps is not None:
+                raise ValueError("duplicate HOST_MAPS")
             host_maps = int(line.split("|", 1)[1])
+        elif line:
+            raise ValueError(f"unexpected conformance output: {line[:120]}")
+    if host_maps is None or host_maps < 0:
+        raise ValueError("missing or negative HOST_MAPS")
     return families, host_maps
+
+def load_fixtures():
+    families = {}
+    for jf in sorted(fixtures_dir.glob("*.json")):
+        doc = json.loads(jf.read_text())
+        if (doc["family"] != jf.stem or doc["arch"] != "aarch64" or doc["version"] != "v1"
+                or doc["execution_environment"] != "qemu_aarch64_tcg" or doc["weak_memory_hardware_verified"] is not False):
+            raise ValueError(f"invalid AArch64 fixture: {jf}")
+        families[jf.stem] = doc["cases"]
+    return index_cases(families)
 
 def run_conformance_26_suite():
     src = work_dir / "test_conformance_26.c"
@@ -1568,15 +1620,17 @@ def run_conformance_26_suite():
              str(src), "-ldl", "-lm", "-o", str(bin_pre)], check=True)
     link_standalone_exe(bin_st, [str(src), "-O2", "-fno-builtin", "-Wall", "-Wextra"])
 
-    # Capture fixtures from live AArch64 glibc if requested or if directory has < 25 files
-    existing_jsons = sorted(fixtures_dir.glob("*.json"))
-    if capture_fixtures or len(existing_jsons) < 25:
+    # A missing reference must fail verification. Only an explicit capture
+    # may write fixtures, and only after checking the complete host output.
+    if capture_fixtures:
         ref = qemu_glibc(bin_pre, args=["--glibc", str(desc_so)])
         if ref.returncode != 0:
             record("conformance_26_families_corpus", "capture_glibc", interpose_sha, 0, 1, 0, "fail",
                    {"rc": ref.returncode, "stderr": ref.stderr[-400:]})
             return
         ref_fams, _ = parse_conformance_output(ref.stdout)
+        index_cases(ref_fams)
+        fixtures_dir.mkdir(parents=True, exist_ok=True)
         ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         for fam, cases in sorted(ref_fams.items()):
             payload = {
@@ -1590,18 +1644,11 @@ def run_conformance_26_suite():
                 "cases": cases,
             }
             (fixtures_dir / f"{fam}.json").write_text(json.dumps(payload, indent=2) + "\n")
-        existing_jsons = sorted(fixtures_dir.glob("*.json"))
-
-    # Load golden AArch64 fixtures from disk
-    golden = {}
-    for jf in existing_jsons:
-        doc = json.loads(jf.read_text())
-        fam = doc["family"]
-        golden[fam] = {c["name"]: (c["expected_output"], c["expected_errno"]) for c in doc["cases"]}
-
-    if len(golden) < 25:
-        record("conformance_26_families_corpus", "fixture_count", interpose_sha, 0, 1, 0, "fail",
-               {"family_count": len(golden)})
+    try:
+        golden = load_fixtures()
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        record("conformance_26_families_corpus", "fixtures", interpose_sha, 0, 1, 0, "fail",
+               {"error": str(error)})
         return
 
     def verify_against_golden(mode_label, proc, so_sha, is_standalone):
@@ -1609,24 +1656,20 @@ def run_conformance_26_suite():
             record("conformance_26_families_corpus", mode_label, so_sha, 0, 1, 0, "fail",
                    {"rc": proc.returncode, "stderr": proc.stderr[-400:]})
             return
-        got_fams, hm = parse_conformance_output(proc.stdout)
-        p = 0
-        f = 0
-        diffs = []
-        for fam, expected_map in sorted(golden.items()):
-            got_map = {c["name"]: (c["expected_output"], c["expected_errno"]) for c in got_fams.get(fam, [])}
-            for cname, exp in expected_map.items():
-                got = got_map.get(cname)
-                if got == exp:
-                    p += 1
-                else:
-                    f += 1
-                    diffs.append(f"{fam}.{cname}: exp={exp} got={got}")
-        if is_standalone and hm != 0:
-            f += 1
+        try:
+            got_fams, hm = parse_conformance_output(proc.stdout)
+            actual = index_cases(got_fams)
+        except ValueError as error:
+            record("conformance_26_families_corpus", mode_label, so_sha, 0, 1, 0, "fail",
+                   {"error": str(error)})
+            return
+        diffs = [f"{key}: exp={golden.get(key)} got={actual.get(key)}"
+                 for key in sorted(golden.keys() | actual.keys()) if golden.get(key) != actual.get(key)]
+        p = sum(actual.get(key) == value for key, value in golden.items())
+        f = len(diffs) + int(is_standalone and hm != 0)
         record("conformance_26_families_corpus", mode_label, so_sha, p, f, hm,
                "pass" if f == 0 else "fail",
-               {"families_verified": len(golden), "diffs": diffs[:5]})
+               {"families_verified": len(got_fams), "diffs": diffs[:5]})
 
     for mode in ("strict", "hardened"):
         verify_against_golden(f"preload_{mode}", qemu_preload(bin_pre, mode, args=["--preload", str(desc_so)]), interpose_sha, False)
@@ -1638,9 +1681,6 @@ run_conformance_26_suite()
 # The same object must link against the installed math exports, even when
 # compiler_builtins also supplies hidden weak definitions of these functions.
 def run_math_bindings():
-    sys.path.insert(0, str(root / "scripts"))
-    from ws8_build import runtime_mappings
-
     src = root / "tests/integration/fixture_math.c"
     obj = work_dir / "math_bindings.o"
     run_cmd([CC, "-O2", "-fPIE", "-fno-builtin", "-DTEST_AARCH64_MATH_EXPORTS",
@@ -1728,6 +1768,10 @@ def run_curated_integration_corpus():
 run_curated_integration_corpus()
 
 # Write structured JSONL & report
+for role, path, digest in (("interpose", interpose_so, interpose_sha), ("standalone", standalone_so, standalone_sha),
+                           ("loader", ld_so, ld_sha), ("staged_loader", st_ld, ld_sha), ("staged_libc", st_libc, standalone_sha)):
+    if sha256_file(path) != digest:
+        record("artifact_changed", role, digest, 0, 1, 0, "fail", {"path": str(path)})
 log_path.write_text("".join(json.dumps(r) + "\n" for r in records))
 total_passed = sum(r["passed"] for r in records)
 total_failed = sum(r["failed"] for r in records)
@@ -1736,6 +1780,7 @@ report = {
     "schema_version": "v1",
     "bead_ids": ["bd-reality-202609-lx578q.6.18", "bd-reality-202609-lx578q.6.19"],
     "run_id": run_id,
+    "work_dir": str(work_dir),
     "source_commit": source_commit,
     "arch": "aarch64",
     "execution_environment": "qemu_aarch64_tcg",

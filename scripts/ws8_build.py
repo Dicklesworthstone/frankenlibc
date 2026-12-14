@@ -10,6 +10,8 @@ import shutil
 import subprocess
 from typing import Any
 
+from link_standalone import executable_entry
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HOST_LIBRARY = re.compile(r"^(?:lib(?:c|pthread|dl|m|rt|gcc_s|crypt|mvec)[.-]|ld-linux|ld-musl)")
 PACKAGED_SONAMES = ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
@@ -32,6 +34,17 @@ LIBRARY_COMMAND = [
 LOADER_COMMAND = [
     "cargo", "build", "-Z", "checksum-freshness", "--release", "--manifest-path",
     "tools/ld_frankenlibc/Cargo.toml",
+]
+ARM_TARGET = "aarch64-unknown-linux-gnu"
+ARM_LIBRARY_COMMAND = [
+    "cargo", "build", "-Z", "checksum-freshness", "-Z", "build-std=std,panic_abort",
+    "--target", ARM_TARGET, "--config", f'target.{ARM_TARGET}.linker="scripts/link_replacement.py"',
+    "--config", f'target.{ARM_TARGET}.rustflags=["-Z","threads=4","-Cllvm-args=-enable-tlsdesc",'
+    '"-Z","unstable-options","-C","linker-features=+lld","-Clink-arg=--frankenlibc-aarch64"]',
+    "-p", "frankenlibc-abi", "--lib", "--release", "--features", ",".join(FEATURES),
+]
+ARM_LOADER_COMMAND = [
+    *LOADER_COMMAND, "--target", ARM_TARGET, "--config", f'target.{ARM_TARGET}.linker="aarch64-linux-gnu-gcc"',
 ]
 INPUTS = [
     "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml", "support_matrix.json",
@@ -130,11 +143,15 @@ def verify_pair(library, loader, receipt_path, identity, architecture="x86_64"):
     if (not library.is_file() or not loader.is_file() or library.samefile(loader)
             or not library.stat().st_size or not loader.stat().st_size):
         return False, "invalid_artifact_pair"
+    if architecture not in ("x86_64", "aarch64"):
+        return False, "unsupported_architecture"
+    command, ld_command = ((ARM_LIBRARY_COMMAND, ARM_LOADER_COMMAND) if architecture == "aarch64"
+                           else (LIBRARY_COMMAND, LOADER_COMMAND))
     expected = {
         "source_hash": identity["source_hash"], "architecture": architecture, "profile": "release",
-        "features": FEATURES, "command": LIBRARY_COMMAND, "loader_command": LOADER_COMMAND,
+        "features": FEATURES, "command": command, "loader_command": ld_command,
         "artifact_sha256": digest(library), "ld_so_sha256": digest(loader),
-        "build_provenance": {"cargo_profile": "release", "build_command": LIBRARY_COMMAND,
+        "build_provenance": {"cargo_profile": "release", "build_command": command,
                              "panic_strategy": "immediate-abort"},
     }
     for key, value in expected.items():
@@ -191,19 +208,20 @@ def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replac
     machine = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}[arch]
     env = {key: value for key, value in os.environ.items()
            if key not in {"LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT"}}
-    for path in (probe, loader):
+    for is_probe, path in ((True, probe), (False, loader)):
         run = subprocess.run(["readelf", "-hldW", str(path)], text=True, capture_output=True,
                              env={**env, "LC_ALL": "C"}, timeout=30, check=False)
         if (run.returncode or not re.search(rf"^\s*Machine:\s+{machine}\s*$", run.stdout, re.M)
                 or not re.search(r"^\s*Type:\s+DYN\b", run.stdout, re.M)
-                or not re.search(r"^\s*Entry point address:\s+0x[1-9a-fA-F]", run.stdout, re.M)):
+                or not re.search(r"^\s*Class:\s+ELF64\b", run.stdout, re.M)
+                or not executable_entry(run.stdout)):
             return False
         interpreters = re.findall(r"\[Requesting program interpreter: (.*?)\]", run.stdout)
         needed = re.findall(r"\(NEEDED\).*?\[(.*?)\]", run.stdout)
-        if path == probe:
+        if is_probe:
             if interpreters != [str(loader)] or needed != list(dependencies):
                 return False
-        elif interpreters or needed:
+        elif interpreters or needed or re.findall(r"\(SONAME\).*?\[(.*?)\]", run.stdout) != ["ld-frankenlibc.so"]:
             return False
     return True
 

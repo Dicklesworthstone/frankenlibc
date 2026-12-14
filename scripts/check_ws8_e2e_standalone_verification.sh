@@ -3,14 +3,16 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+MODE="${1:---check}"
+default_dir="${ROOT}/target/conformance/ws8_e2e"
+if [[ "$MODE" == --build-aarch64 ]]; then default_dir+="_aarch64"; fi
 MANIFEST="${WS8_E2E_MANIFEST:-${ROOT}/tests/conformance/ws8_e2e_standalone_verification.v1.json}"
-OUT_DIR="${WS8_E2E_OUT_DIR:-${ROOT}/target/conformance/ws8_e2e}"
+OUT_DIR="${WS8_E2E_OUT_DIR:-${default_dir}}"
 REPORT="${WS8_E2E_REPORT:-${OUT_DIR}/ws8_e2e_standalone_verification.report.json}"
 LOG="${WS8_E2E_LOG:-${OUT_DIR}/ws8_e2e_standalone_verification.log.jsonl}"
-MODE="${1:---check}"
 
 if [[ "${MODE}" == "--help" || "${MODE}" == "-h" ]]; then
-    echo "Usage: $0 [--build|--check|--json|--preflight|--real-workloads|--help]"
+    echo "Usage: $0 [--build|--build-aarch64|--check|--json|--preflight|--real-workloads|--help]"
     echo "Requires explicit WS8_E2E_X86_ARTIFACT, WS8_E2E_AARCH64_ARTIFACT and matching .ws8-build.json receipts."
     echo "WS8_E2E_X86_PROBE / WS8_E2E_AARCH64_PROBE select provider-aware fixture_malloc executables."
     echo "WS8_E2E_X86_INTERPRETER / WS8_E2E_AARCH64_INTERPRETER / WS8_E2E_INTERPRETER select ld-frankenlibc.so for -nostdlib standalone linking."
@@ -19,6 +21,7 @@ if [[ "${MODE}" == "--help" || "${MODE}" == "-h" ]]; then
     echo "WS8_E2E_QEMU_SYSROOT is required when executing a non-native architecture."
     echo "--preflight never builds or promotes; --check/--json execute probes and RCH companion tests."
     echo "--build builds the native standalone library, interpreter and probe on RCH. The pair and receipt go in WS8_E2E_OUT_DIR/release (default target/conformance/ws8_e2e/release)."
+    echo "--build-aarch64 builds the AArch64 pair and provider probe on RCH under target/conformance/ws8_e2e_aarch64."
     echo "--real-workloads runs the full real-world standalone workload E2E suite (sqlite3, CLI, C++20/dlopen, .deb install, negative controls)."
     exit 0
 fi
@@ -26,7 +29,7 @@ if [[ "${MODE}" == "--real-workloads" ]]; then
     shift || true
     exec bash "${ROOT}/scripts/check_ws8_real_workloads_e2e.sh" "$@"
 fi
-if [[ "${MODE}" == "--build" ]]; then
+if [[ "${MODE}" == "--build" || "${MODE}" == "--build-aarch64" ]]; then
     export RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=1800
     result_dir="$(realpath -m --relative-to="${ROOT}" "${OUT_DIR}")"
     if [[ "${result_dir}" == . || "${result_dir}" == .. || "${result_dir}" == ../* ]]; then
@@ -34,7 +37,9 @@ if [[ "${MODE}" == "--build" ]]; then
         exit 1
     fi
     requested_source="$(python3 -B "${ROOT}/scripts/ws8_build.py")"
-    exec rch exec --require-remote --job --fresh-result-dirs --result-dir "${result_dir}" -- env WS8_E2E_OUT_DIR="${result_dir}" bash scripts/check_ws8_e2e_standalone_verification.sh --worker "${requested_source}"
+    exec rch exec --require-remote --job --fresh-result-dirs --result-dir "${result_dir}" -- \
+        env WS8_E2E_OUT_DIR="${result_dir}" WS8_E2E_QEMU_SYSROOT="${WS8_E2E_QEMU_SYSROOT:-/usr/aarch64-linux-gnu}" \
+        bash scripts/check_ws8_e2e_standalone_verification.sh --worker "${requested_source}" "${MODE}"
 fi
 if [[ "${MODE}" == "--worker" ]]; then
     sbh check --need 20G
@@ -44,7 +49,7 @@ case "${MODE}" in --check|--json|--preflight|--worker) ;; *) echo "Unknown mode:
 
 mkdir -p "${OUT_DIR}" "$(dirname "${REPORT}")" "$(dirname "${LOG}")"
 
-python3 -B - "${ROOT}" "${MANIFEST}" "${OUT_DIR}" "${REPORT}" "${LOG}" "${MODE}" <<'PY'
+python3 -B - "${ROOT}" "${MANIFEST}" "${OUT_DIR}" "${REPORT}" "${LOG}" "${MODE}" "${3:-}" <<'PY'
 from __future__ import annotations
 
 import json
@@ -289,9 +294,11 @@ def package_result() -> dict[str, Any]:
 
 def compile_provider_probe(artifact, loader, probe, arch):
     command = ws8_build.probe_command(probe, artifact, loader)
-    compilation = run_cmd(command, timeout=120)
+    compilation = run_cmd(command, timeout=120, env={"CC": "aarch64-linux-gnu-gcc"} if arch == "aarch64" else None)
     if compilation["exit_code"] != 0 or compilation.get("timed_out"):
         return {"status": "fail", "reason": "probe_compilation_failed", "execution": compilation}
+    if not ws8_build.valid_probe_elf(probe, arch, loader):
+        return {"status": "fail", "reason": "wrong_probe_elf"}
     if source_identity() != identity:
         return {"status": "fail", "reason": "source_changed_during_build"}
     receipt = dict(identity, artifact_sha256=digest(probe), architecture=arch,
@@ -301,8 +308,7 @@ def compile_provider_probe(artifact, loader, probe, arch):
     return {"status": "pass", "execution": compilation}
 
 
-def build_native() -> dict[str, Any]:
-    arch = os.uname().machine
+def build_standalone(arch) -> dict[str, Any]:
     if arch not in ("x86_64", "aarch64"):
         return {"status": "blocked", "reason": "unsupported_build_architecture"}
     # Never issue a receipt for a cached output of some previous job. Use the
@@ -310,11 +316,16 @@ def build_native() -> dict[str, Any]:
     base = pathlib.Path(os.environ.get("RCH_TARGET_BASE") or "/data/tmp")
     target = pathlib.Path(tempfile.mkdtemp(prefix="ws8-cargo-", dir=base))
     env = {"CARGO_TARGET_DIR": str(target)}
-    build = run_cmd(ws8_build.LIBRARY_COMMAND, timeout=1800,
+    library_command, loader_command = ws8_build.LIBRARY_COMMAND, ws8_build.LOADER_COMMAND
+    if arch == "aarch64":
+        library_command, loader_command = ws8_build.ARM_LIBRARY_COMMAND, ws8_build.ARM_LOADER_COMMAND
+        env.update(CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc", AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar")
+        target = target / ws8_build.ARM_TARGET
+    build = run_cmd(library_command, timeout=1800,
                     env={**env, "CARGO_PROFILE_RELEASE_PANIC": "immediate-abort"})
     if build["exit_code"] != 0 or build.get("timed_out"):
         return {"status": "blocked", "reason": "standalone_build_did_not_succeed", "execution": build}
-    loader_build = run_cmd(ws8_build.LOADER_COMMAND, timeout=1800, env=env)
+    loader_build = run_cmd(loader_command, timeout=1800, env=env)
     if loader_build["exit_code"] != 0 or loader_build.get("timed_out"):
         return {"status": "blocked", "reason": "loader_build_did_not_succeed", "execution": loader_build}
     if source_identity() != identity:
@@ -327,10 +338,12 @@ def build_native() -> dict[str, Any]:
     shutil.copy2(target / "release/libfrankenlibc_abi.so", artifact)
     shutil.copy2(target / "release/libld_frankenlibc.so", loader)
     library_sha = digest(artifact)
-    if arch == "x86_64":
-        audit = ws8_build.audit_staged_library(artifact, library_sha, arch, OUT_DIR, run_cmd)
-        if audit["status"] != "pass":
-            return audit
+    if arch == "aarch64":
+        from link_standalone import check_arm_loader
+        check_arm_loader(["readelf"], loader)
+    audit = ws8_build.audit_staged_library(artifact, library_sha, arch, OUT_DIR, run_cmd)
+    if audit["status"] != "pass":
+        return audit
     receipt = dict(identity, artifact_sha256=library_sha, architecture=arch, features=FEATURES,
                    profile="release", command=build["command"], exit_code=build["exit_code"],
                    ld_so_sha256=digest(loader), loader_command=loader_build["command"],
@@ -388,7 +401,10 @@ try:
         raise ValueError("invalid WS8 manifest")
     identity = source_identity()
     if MODE == "--worker":
-        scenarios["native_build"] = build_native()
+        if sys.argv[7] == "--build-aarch64":
+            scenarios["aarch64_build"] = build_standalone("aarch64")
+        else:
+            scenarios["native_build"] = build_standalone(os.uname().machine)
     architectures = {arch: run_architecture(arch) for arch in ("x86_64", "aarch64")}
     scenarios["standalone_boot_isolation"] = architectures["x86_64"]
     scenarios["aarch64_cross_smoke_execution"] = architectures["aarch64"]

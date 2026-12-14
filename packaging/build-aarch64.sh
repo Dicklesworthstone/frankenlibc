@@ -6,62 +6,34 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 echo "Building frankenlibc for aarch64-unknown-linux-gnu..."
 
-# Check for cross-compiler
-if ! command -v aarch64-linux-gnu-gcc &>/dev/null; then
-    echo "ERROR: aarch64-linux-gnu-gcc not found"
-    echo "Install with: sudo apt install gcc-aarch64-linux-gnu"
-    exit 1
-fi
-
-# Set up cross-compilation environment
-export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
-export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-
 cd "$PROJECT_ROOT" || exit 1
-
-# Build for aarch64
-BUILD_FEATURES=()
+case "${1:-}" in
+    ""|--standalone) ;;
+    *) echo "Usage: $0 [--standalone]" >&2; exit 2 ;;
+esac
+if (( $# > 1 )); then echo "Usage: $0 [--standalone]" >&2; exit 2; fi
 TARGET_DIR=target
 profile=interpose
+mode=--interpose-only
+product=interpose_libfrankenlibc_abi.so
 if [[ "${STANDALONE:-0}" == "1" || "${1:-}" == "--standalone" ]]; then
     echo "Building standalone artifact..."
     # Cargo gives both profiles the same filename. Keep the interposer intact.
     TARGET_DIR=target/aarch64-standalone
     profile=standalone-replace
-    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=scripts/link_replacement.py
-    export CARGO_PROFILE_RELEASE_PANIC=immediate-abort
-    BUILD_FEATURES=(
-        -Z "build-std=std,panic_abort"
-        --features "standalone,owned-unwind-stub,owned-tls-cache"
-        --config 'target.aarch64-unknown-linux-gnu.rustflags=["-Z","threads=4","-Cllvm-args=-enable-tlsdesc","-Z","unstable-options","-C","linker-features=+lld","-Clink-arg=--frankenlibc-aarch64"]'
-    )
-else
-    echo "Building aarch64 artifact..."
+    mode=--link
+    product=libfrankenlibc_replace.so
 fi
 
-if command -v rch &>/dev/null; then
-    rch exec --require-remote -- env \
-        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER}" \
-        ${CARGO_PROFILE_RELEASE_PANIC:+CARGO_PROFILE_RELEASE_PANIC="${CARGO_PROFILE_RELEASE_PANIC}"} \
-        CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
-        AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
-        cargo build \
-        --target aarch64-unknown-linux-gnu \
-        --release \
-        ${BUILD_FEATURES[@]+"${BUILD_FEATURES[@]}"} \
-        --manifest-path crates/frankenlibc-abi/Cargo.toml \
-        --target-dir "$TARGET_DIR"
-else
-    cargo build \
-        --target aarch64-unknown-linux-gnu \
-        --release \
-        ${BUILD_FEATURES[@]+"${BUILD_FEATURES[@]}"} \
-        --manifest-path crates/frankenlibc-abi/Cargo.toml \
-        --target-dir "$TARGET_DIR"
-fi
+# Use the cross gate's audited RCH outputs, including its matching interpreter.
+# Packaging must never pick up Cargo's last shared profile under release/.
+RELEASE="$PROJECT_ROOT/$TARGET_DIR/aarch64-unknown-linux-gnu/release"
+mkdir -p "$RELEASE"
+stage="$(mktemp -d "$RELEASE/build-XXXXXXXX")"
+AARCH64_CROSSCOMPILE_TARGET_DIR="$stage" bash scripts/check_aarch64_crosscompile.sh --rch "$mode"
+ARTIFACT="$RELEASE/libfrankenlibc_abi.so"
+install -m 755 -T "$stage/$product" "$ARTIFACT"
 
-ARTIFACT="$PROJECT_ROOT/$TARGET_DIR/aarch64-unknown-linux-gnu/release/libfrankenlibc_abi.so"
 if [[ ! -f "$ARTIFACT" ]]; then
     echo "ERROR: aarch64 artifact not built"
     exit 1
@@ -73,6 +45,8 @@ if [[ "$FILE_TYPE" != *"ARM aarch64"* ]]; then
     exit 1
 fi
 if [[ "$profile" == standalone-replace ]]; then
+    install -m 755 -T "$stage/ld-frankenlibc-aarch64.so" "$RELEASE/ld-frankenlibc-aarch64.so"
+    install -m 755 -T "$stage/interpose_libfrankenlibc_abi.so" "$RELEASE/interpose_libfrankenlibc_abi.so"
     dynamic=$(readelf -dW "$ARTIFACT")
     if [[ "$dynamic" == *"(NEEDED)"* ]]; then
         echo "ERROR: standalone library has external dependencies" >&2
@@ -86,5 +60,10 @@ echo "  Artifact: $ARTIFACT"
 echo "  Size: $(du -h "$ARTIFACT" | cut -f1)"
 
 echo ""
-echo "To run smoke tests on aarch64 hardware or qemu-aarch64:"
-echo "  qemu-aarch64 -L /usr/aarch64-linux-gnu ./test_binary"
+if [[ "$profile" == standalone-replace ]]; then
+    echo "  Loader: $RELEASE/ld-frankenlibc-aarch64.so"
+    echo "  Interposer from the same run: $stage/interpose_libfrankenlibc_abi.so"
+    echo "  Run: AARCH64_CROSSCOMPILE_TARGET_DIR=$stage bash scripts/check_aarch64_full_parity.sh"
+else
+    echo "  Run: FRANKENLIBC_AARCH64_ARTIFACT=$ARTIFACT bash scripts/run_aarch64_smoke.sh"
+fi

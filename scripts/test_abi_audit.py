@@ -14,7 +14,8 @@ from audit_abi_exports import (
     non_exported_definitions, parse_elf,
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
-from link_replacement import MAP, partition, read_reference
+from link_replacement import MAP, arm_objcopy, partition, read_reference
+from link_standalone import check_arm_loader, executable_entry
 
 
 HEADER = """ELF Header:
@@ -121,8 +122,48 @@ class AbiAudit(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unrecognized version nodes"):
             partition("{ global: malloc; free; printf; local: *; };", text, reference)
 
+    def test_arm_entry_requires_one_complete_aligned_instruction(self):
+        headers = ("Machine: AArch64\nEntry point address: {entry}\n"
+                   " LOAD 0x0 0x1000 0x1000 0x0a 0x14 R E 0x1000\n"
+                   " LOAD 0x20 0x2000 0x2000 0x10 0x10 RW 0x1000\n")
+        for entry in ("0x1000", "0x1004"):
+            self.assertTrue(executable_entry(headers.format(entry=entry)))
+        for entry in ("0x0", "0xffc", "0x1001", "0x1008", "0x100c", "0x2000"):
+            self.assertFalse(executable_entry(headers.format(entry=entry)), entry)
+
+    @unittest.skipUnless(shutil.which("aarch64-linux-gnu-gcc"), "AArch64 cross compiler")
+    def test_interpreter_must_be_an_executable_freestanding_loader(self):
+        work = Path(tempfile.mkdtemp(prefix="abi-loader-"))
+        loader = work / "ld-frankenlibc.so"
+        for path, entry, name, reason in (
+            (loader, "_start", loader.name, None),
+            (work / "no-entry.so", "0", loader.name, "entry"),
+            (work / "data.so", "guard", loader.name, "entry"),
+            (work / "other.so", "_start", "other.so", "SONAME"),
+        ):
+            subprocess.run(["aarch64-linux-gnu-gcc", "-nostdlib", "-shared", "-fPIC",
+                            f"-Wl,-e,{entry},-soname,{name}", "-x", "c", "-", "-o", path],
+                           text=True, input="int guard = 1; void _start(void) {}", check=True, timeout=30)
+            if reason:
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, reason):
+                    check_arm_loader(["readelf"], path)
+            else:
+                check_arm_loader(["readelf"], path)
+        # A symlinked output must not replace any input, even on a failed link.
+        original = loader.read_bytes()
+        alias = work / "output"
+        alias.symlink_to(loader)
+        result = subprocess.run(["python3", str(Path(__file__).with_name("link_standalone.py")),
+                                 "--interpreter", loader, "--libc", work / "other.so", "-o", alias,
+                                 "--", "tests/integration/fixture_ctype.c"],
+                                check=False, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("output aliases a link input", result.stderr)
+        self.assertTrue(alias.is_symlink())
+        self.assertEqual(original, loader.read_bytes())
+
     @unittest.skipUnless(all(shutil.which(tool) for tool in (
-        "aarch64-linux-gnu-gcc", "aarch64-linux-gnu-ar", "ld.lld", "llvm-objcopy",
+        "aarch64-linux-gnu-gcc", "aarch64-linux-gnu-ar", "ld.lld",
     )), "AArch64 cross linker")
     def test_arm_hidden_builtin_cannot_hide_the_strong_definition(self):
         work = Path(tempfile.mkdtemp(prefix="abi-arm-"))
@@ -175,6 +216,7 @@ class AbiAudit(unittest.TestCase):
         subprocess.run([cc, "-fuse-ld=lld", *flags, "-o", old], check=True, timeout=30, capture_output=True)
         self.assertNotIn("sqrt", {key.name for key in symbols(old)[0]})
         driver = Path(__file__).with_name("link_replacement.py").resolve()
+        self.assertIn(Path(arm_objcopy()).name, {"rust-objcopy", "llvm-objcopy"})
         subprocess.run([driver, "--frankenlibc-aarch64", *flags, "-o", binary], check=True, timeout=30)
         self.assertEqual(original, archive.read_bytes())
         actual, addresses = symbols(binary)

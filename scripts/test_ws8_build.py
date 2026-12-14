@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 
 from ws8_build import (
+    ARM_LIBRARY_COMMAND,
+    ARM_LOADER_COMMAND,
     FEATURES,
     LIBRARY_COMMAND,
     LOADER_COMMAND,
@@ -71,8 +73,23 @@ class StandalonePair(unittest.TestCase):
                          (False, "ld_so_sha256_mismatch"))
         arm = self.root / "arm.json"
         arm.write_text(json.dumps({**self.data, "architecture": "aarch64"}))
-        self.assertEqual(verify_pair(self.library, self.loader, arm, self.identity, "aarch64"), (True, "ok"))
+        self.assertEqual(verify_pair(self.library, self.loader, arm, self.identity, "aarch64"),
+                         (False, "command_mismatch"))
         self.assertEqual(self.verify(arm), (False, "architecture_mismatch"))
+
+    def test_arm_requires_target_driver_and_cross_loader(self):
+        data = {**self.data, "architecture": "aarch64", "command": ARM_LIBRARY_COMMAND,
+                "loader_command": ARM_LOADER_COMMAND,
+                "build_provenance": {**self.data["build_provenance"], "build_command": ARM_LIBRARY_COMMAND}}
+        for cmd in (ARM_LIBRARY_COMMAND, ARM_LOADER_COMMAND):
+            self.assertEqual(cmd[cmd.index("--target") + 1], "aarch64-unknown-linux-gnu")
+        self.assertIn('target.aarch64-unknown-linux-gnu.linker="scripts/link_replacement.py"', ARM_LIBRARY_COMMAND)
+        self.assertIn("-Clink-arg=--frankenlibc-aarch64", " ".join(ARM_LIBRARY_COMMAND))
+        for field in (None, "command", "loader_command", "build_provenance"):
+            path = self.root / f"arm-{field}.json"
+            path.write_text(json.dumps({**data, **({field: self.data[field]} if field else {})}))
+            self.assertEqual(verify_pair(self.library, self.loader, path, self.identity, "aarch64"),
+                             (False, f"{field}_mismatch") if field else (True, "ok"))
 
     def test_bad_receipts_cannot_fall_back_to_file_timestamps(self):
         self.assertEqual(self.verify(self.receipt), (False, "receipt_missing"))
