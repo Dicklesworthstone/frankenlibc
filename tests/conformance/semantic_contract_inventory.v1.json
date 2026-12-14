@@ -58,7 +58,7 @@
       ],
       "module": "frankenlibc-abi::pthread_abi",
       "source_path": "crates/frankenlibc-abi/src/pthread_abi.rs",
-      "source_line": 14593,
+      "source_line": 14597,
       "line_marker": "pub unsafe extern \"C-unwind\" fn __pthread_register_cancel(",
       "support_matrix_status": "mixed_or_not_listed_by_exact_name",
       "semantic_class": "proof_gap",
@@ -1009,10 +1009,10 @@
         }
       }
     },
-    "source_tree_sha256": "cb9a1669a1d7cc309013a4de0e0164982d2c526cf2cf1a85141ef976e7522cf1",
+    "source_tree_sha256": "9b1db762ca340bf196518163bc11fc4d80179c60500880de1135c1f9d69d11e0",
     "version_script_sha256": "25db58d9641de62797793c58efc40bf9175128498aee1e744f5af57611d200d3",
     "support_rows_sha256": "1613941b937d27f472b31dab92144548cd5cf22fd35cd3fee22da4c2beefa6c5",
-    "contract_rows_sha256": "36e5389d8b65091900c3d8e17f9695658cc50340deed3e0814343661037b630b",
+    "contract_rows_sha256": "5cb8ce48e6baec7fcfd820a3d2ff33597fbbec9b916601caa38b7df77aa2b5da",
     "summary": {
       "declared_symbol_count": 4750,
       "raw_source_symbol_count": 4744,

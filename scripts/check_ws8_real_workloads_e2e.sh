@@ -15,7 +15,7 @@
 #   4. Real C++20/dlopen runtime stress (unmodified libstdc++.so.6 fixture_cxx_runtime
 #      + -nostdlib -pie DF_STATIC_TLS dlopen, dlmopen(LM_ID_NEWLM), AVX2 libmvec,
 #      yescrypt, rseq sched_getcpu, pthread_cancel, fork()/waitpid(), 10k RSS bound)
-#   5. Historical libm imports and x86-64 binary128 comparisons with both GCC ABIs
+#   5. Historical libm imports, binary128 arithmetic and comparisons, 128-bit divmod
 #   6. Negative controls for host injection, stale builds, wrong libm and executable identity
 #
 # Emits structured JSONL to target/conformance/ws8_real_workloads_e2e.log.jsonl
@@ -1044,43 +1044,7 @@ int main(int argc, char **argv) {
     # Workload 5: GCC reads signed comparison results from the full RAX register.
     # Compile one object and bind it separately to the host and installed providers.
     # =========================================================================
-    quad_src = run_dir / "binary128_versions.c"
-    quad_src.write_text(r"""
-#include <stdio.h>
-extern double finite_log(double);
-extern double finite_pow(double, double);
-extern _Float128 finite_sqrt(_Float128);
-extern long old_lt(_Float128, _Float128), old_gt(_Float128, _Float128), old_ne(_Float128, _Float128);
-extern long __letf2(_Float128, _Float128), __getf2(_Float128, _Float128);
-__asm__(".symver finite_log,__log_finite@GLIBC_2.15\n"
-        ".symver finite_pow,__pow_finite@GLIBC_2.15\n"
-        ".symver finite_sqrt,__sqrtf128_finite@GLIBC_2.26\n"
-        ".symver old_lt,__lttf2@GCC_3.0\n"
-        ".symver old_gt,__gttf2@GCC_3.0\n"
-        ".symver old_ne,__netf2@GCC_3.0");
-int main(int argc, char **argv) {
-    volatile _Float128 one = 1.0F128, two = 2.0F128, nan = __builtin_nanf128("");
-    if (finite_log(1.0) != 0.0 || finite_pow(3.0, 3.0) != 27.0 ||
-        finite_sqrt(25.0F128) != 5.0F128) return 11;
-    if (!(one < two) || one > two || one >= two || !(one <= two) ||
-        one == two || !(one != two) || nan < one || nan >= one) return 12;
-    if (__letf2(one, two) != -1 || __getf2(one, two) != -1 ||
-        __letf2(nan, one) != 2 || __getf2(nan, one) != -2) return 13;
-    if (old_lt(one, two) != -1 || old_gt(two, one) != 1 ||
-        old_ne(0, -0.0F128) != 0 || !old_ne(nan, nan)) return 14;
-    if (argc == 2) {
-        FILE *in = fopen("/proc/self/maps", "r"), *out = fopen(argv[1], "w");
-        if (!in || !out) return 15;
-        char buf[4096];
-        size_t n;
-        while ((n = fread(buf, 1, sizeof buf, in)) != 0)
-            if (fwrite(buf, 1, n, out) != n) return 16;
-        if (ferror(in) || fclose(in) || fclose(out)) return 17;
-    }
-    puts("finite=0,27,5 binary128=ordered,unordered,signed-zero");
-    return 0;
-}
-""", encoding="utf-8")
+    quad_src = ROOT / "tests/conformance/fixtures/unwind/gcc_runtime.c"
     quad_obj, quad_host, quad_pie = (run_dir / name for name in ("quad.o", "quad_host", "quad_pie"))
     for command in (
         ["gcc", "-O2", "-fPIE", "-fno-builtin", "-c", str(quad_src), "-o", str(quad_obj)],
@@ -1095,7 +1059,11 @@ int main(int argc, char **argv) {
         raise ValueError("binary128 probe has incorrect ELF providers")
     required = {"__log_finite@GLIBC_2.15", "__pow_finite@GLIBC_2.15", "__sqrtf128_finite@GLIBC_2.26"}
     required.update(f"__{op}tf2@GCC_{version}" for op in ("lt", "gt", "ne") for version in ("3.0", "4.3.0"))
-    required.update({"__letf2@GCC_4.3.0", "__getf2@GCC_4.3.0"})
+    required.update(f"__{op}@GCC_4.3.0" for op in (
+        "letf2", "getf2", "eqtf2", "unordtf2", "addtf3", "subtf3",
+        "multf3", "divtf3", "floatunditf", "fixunstfdi",
+    ))
+    required.update(f"__{op}@GCC_3.0" for op in ("udivti3", "umodti3", "udivmodti4"))
     for binary in (quad_host, quad_pie):
         imports = run_cmd(["nm", "-D", "--undefined-only", str(binary)])
         missing = required.difference(imports["stdout"].split())

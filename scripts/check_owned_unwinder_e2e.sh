@@ -9,7 +9,7 @@
 # 4. The same fixture assertions pass against the host unwinder
 #
 # The owned unwinder requires the `standalone` + `owned-unwind-stub` feature flags.
-# FRANKENLIBC_UNWIND_COMPONENT=1 labels an exact-source component library test;
+# FRANKENLIBC_UNWIND_COMPONENT=1 selects a component library test;
 # this does not establish that the complete standalone product builds or passes.
 # With no FRANKENLIBC_LIB, this mode builds the production module using RUSTC
 # (default rustc) and FRANKENLIBC_UNWIND_LIBC_RLIB from the repository toolchain.
@@ -130,16 +130,21 @@ echo ""
 
 OUT_DIR="${FRANKENLIBC_UNWIND_OUT_DIR:-${REPO_ROOT}/target/owned_unwinder_e2e}"
 mkdir -p "${OUT_DIR}"
+LIB_PATH="${FRANKENLIBC_LIB:-}"
+GCC_RUNTIME_RESULT="not_run_supplied_library"
 if [[ "${FRANKENLIBC_UNWIND_COMPONENT:-0}" == 1 ]]; then
-  VALIDATION_SCOPE="exact_source_component"
+  if [[ -n "${LIB_PATH}" ]]; then
+    VALIDATION_SCOPE="supplied_component"
+  else
+    VALIDATION_SCOPE="exact_source_component"
+  fi
 else
   VALIDATION_SCOPE="supplied_standalone_artifact"
 fi
 
 # Test 6: Build and run a shared C++ fixture whose _Unwind symbols resolve to FrankenLibC.
 echo "--- Test 6: Physical C++ unwinding (${VALIDATION_SCOPE}) ---"
-LIB_PATH="${FRANKENLIBC_LIB:-}"
-if [[ -z "${LIB_PATH}" && "${FRANKENLIBC_UNWIND_COMPONENT:-0}" == 1 ]]; then
+if [[ "${VALIDATION_SCOPE}" == exact_source_component ]]; then
   LIBC_RLIB="${FRANKENLIBC_UNWIND_LIBC_RLIB:-}"
   if [[ -z "${LIBC_RLIB}" || ! -f "${LIBC_RLIB}" ]]; then
     echo "FAIL: component build requires FRANKENLIBC_UNWIND_LIBC_RLIB from the pinned repository toolchain"
@@ -221,6 +226,31 @@ EOF
   sha256sum "${COMPONENT_INPUTS[@]}" > "${OUT_DIR}/component-source-after.sha256"
   cmp "${OUT_DIR}/component-source-before.sha256" "${OUT_DIR}/component-source-after.sha256"
   sha256sum "${LIB_PATH}" > "${OUT_DIR}/component-artifact.sha256"
+
+  # Use the same caller as the installed WS8 workload. Only this component
+  # build can share a process with the host libc. Omit GCC's automatic
+  # fallback archives so a missing helper fails at the link.
+  GCC_PROBE="${OUT_DIR}/gcc_runtime"
+  gcc -O2 -fno-builtin -fPIE -c "${REPO_ROOT}/tests/conformance/fixtures/unwind/gcc_runtime.c" \
+    -o "${GCC_PROBE}.o"
+  gcc "${GCC_PROBE}.o" -lm -lgcc_s -o "${GCC_PROBE}_host"
+  gcc -pie -nodefaultlibs -Wl,-z,now "${GCC_PROBE}.o" "${LIB_PATH}" -lm -lc -o "${GCC_PROBE}"
+  env -u LD_PRELOAD -u LD_AUDIT -u LD_LIBRARY_PATH "${GCC_PROBE}_host" > "${GCC_PROBE}_host.log"
+  env -u LD_PRELOAD -u LD_AUDIT -u LD_LIBRARY_PATH "${GCC_PROBE}" "${GCC_PROBE}.maps" > "${GCC_PROBE}.log"
+  test -s "${GCC_PROBE}_host.log"
+  cmp "${GCC_PROBE}_host.log" "${GCC_PROBE}.log"
+  python3 - "${LIB_PATH}" "${GCC_PROBE}.maps" <<'PY'
+from pathlib import Path
+import sys
+
+library, maps = map(Path, sys.argv[1:])
+paths = {Path(fields[5]) for line in maps.read_text().splitlines()
+         if len(fields := line.split(maxsplit=5)) == 6 and fields[5].startswith("/")}
+if library.resolve() not in paths or any(p.name.startswith(("libgcc_s.", "libunwind.")) for p in paths):
+    raise SystemExit(f"unexpected compiler-runtime providers: {paths}")
+PY
+  GCC_RUNTIME_RESULT="pass"
+  echo "PASS: GCC binary128 and divmod consumer uses the owned component"
 fi
 if [[ -z "${LIB_PATH}" ]]; then
   if [[ -n "${CARGO_TARGET_DIR:-}" && -f "${CARGO_TARGET_DIR}/release/libfrankenlibc_abi.so" ]]; then
@@ -278,17 +308,20 @@ else:
     raise SystemExit("FAIL: stack_argument_frame has no nonzero DW_CFA_GNU_args_size")
 PY
 
-  if ldd "${OWNED_SO}" | grep -E 'libgcc_s|libunwind'; then
+  dependencies="$(ldd "${OWNED_SO}")"
+  if grep -E 'libgcc_s|libunwind' <<<"${dependencies}"; then
     echo "FAIL: owned shared fixture must not load libgcc_s or libunwind"
     exit 1
   fi
+  imports="$(nm -D --undefined-only "${OWNED_SO}")"
   for sym in _Unwind_RaiseException _Unwind_Resume _Unwind_ForcedUnwind _Unwind_GetCFA; do
-    if ! nm -D "${OWNED_SO}" | grep -q " U ${sym}$"; then
+    if ! grep -q " U ${sym}$" <<<"${imports}"; then
       echo "FAIL: owned shared fixture must leave ${sym} unresolved for the owned library"
       exit 1
     fi
   done
-  if nm --defined-only "${OWNED_SO}" | grep -E ' [Tt] _Unwind_'; then
+  definitions="$(nm --defined-only "${OWNED_SO}")"
+  if grep -E ' [Tt] _Unwind_' <<<"${definitions}"; then
     echo "FAIL: owned shared fixture defines an unwinder locally"
     exit 1
   fi
@@ -403,6 +436,7 @@ echo ""
 
 # Write summary JSON
 SUMMARY_FILE="${OUT_DIR}/owned_unwinder_e2e.v1.json"
+LIB_PATH_JSON="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "${LIB_PATH}")"
 cat > "${SUMMARY_FILE}" <<EOF
 {
   "schema_version": "owned_unwinder_e2e.v1",
@@ -443,8 +477,9 @@ cat > "${SUMMARY_FILE}" <<EOF
   "implementation_status": {
     "source_file": "crates/frankenlibc-abi/src/owned_unwind_abi.rs",
     "feature_flags": ["standalone", "owned-unwind-stub"],
+    "gcc_runtime_consumer": "${GCC_RUNTIME_RESULT}",
     "owned_throw_catch_fixture": {
-      "library": "${LIB_PATH}",
+      "library": ${LIB_PATH_JSON},
       "variants": ["frame_pointer", "omit_frame_pointer"],
       "dependency_policy": "no libgcc_s or libunwind dependencies or runtime mappings; every used _Unwind symbol resolves inside the supplied library",
       "loaded_object_catalog_policy": "no manual __register_frame call; discover the fixture PT_GNU_EH_FRAME through the supplied library's loader catalog"

@@ -21,13 +21,13 @@
       "id": "support_matrix",
       "kind": "canonical_support_matrix",
       "path": "support_matrix.json",
-      "sha256": "552ad26406784f2ad5e9da7e40e2ca27362c30c8519f0f4eb196ed8b1e1a9d5a"
+      "sha256": "fd603719aa189b336aca09774fc5039c10b1f3f8d75dde37c702c3f03832d54d"
     },
     {
       "id": "reality_report",
       "kind": "canonical_reality_report",
       "path": "tests/conformance/reality_report.v1.json",
-      "sha256": "52038554445d89ddd08cdedc437e7f5c1e8fde1c8fe04928fae337ce62ccecff"
+      "sha256": "d629888a33ca0e89cf3d4d30679238ec3c9c34483102a3bc2c3fa4b7f551fd0c"
     }
   ],
   "mode": "validate_only",
@@ -41,13 +41,13 @@
       "id": "support_matrix",
       "kind": "canonical_support_matrix",
       "path": "support_matrix.json",
-      "sha256": "552ad26406784f2ad5e9da7e40e2ca27362c30c8519f0f4eb196ed8b1e1a9d5a"
+      "sha256": "fd603719aa189b336aca09774fc5039c10b1f3f8d75dde37c702c3f03832d54d"
     },
     {
       "id": "reality_report",
       "kind": "canonical_reality_report",
       "path": "tests/conformance/reality_report.v1.json",
-      "sha256": "52038554445d89ddd08cdedc437e7f5c1e8fde1c8fe04928fae337ce62ccecff"
+      "sha256": "d629888a33ca0e89cf3d4d30679238ec3c9c34483102a3bc2c3fa4b7f551fd0c"
     }
   ],
   "paired_update_policy": {
@@ -66,7 +66,7 @@
     "report_json": "target/conformance/support_reality_regeneration.report.json"
   },
   "schema_version": "support_reality_regeneration.v1",
-  "source_commit": "e2dbc121478ac71c51b024241d117e02e163a966",
+  "source_commit": "a4e4b460b0810d8ef37a25dc93aedfb62982d86c",
   "source_commit_policy": {
     "checker_records_git_head": true,
     "committed_contract_token": "full_git_oid",

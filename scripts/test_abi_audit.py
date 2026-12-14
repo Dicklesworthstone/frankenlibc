@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from audit_abi_exports import (
-    Export, abi_environment, compare, expected_exports, exports, inventory_errors, name_drift,
+    Export, abi_environment, compare, compiler_exports, expected_exports, exports, inventory_errors, name_drift,
     non_exported_definitions, parse_elf,
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
@@ -38,6 +38,27 @@ Version needs section '.gnu.version_r' contains 1 entry:
 
 
 class AbiAudit(unittest.TestCase):
+    @unittest.skipUnless(os.uname().machine == "x86_64", "x86-64 libgcc symbol versions")
+    def test_gcc_consumer_exercises_every_owned_helper_against_host(self):
+        work = Path(tempfile.mkdtemp(prefix="gcc-runtime-"))
+        source = Path(__file__).resolve().parents[1] / "tests/conformance/fixtures/unwind/gcc_runtime.c"
+        binary = work / "host"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("LD_")}
+        env["LC_ALL"] = "C"
+        subprocess.run(["gcc", "-O2", "-fPIE", "-fno-builtin", "-Wall", "-Wextra", "-Werror",
+                        str(source), "-lm", "-lgcc_s", "-o", str(binary)], check=True, env=env, timeout=30)
+        imports = subprocess.check_output(["nm", "-D", "--undefined-only", str(binary)],
+                                          env=env, text=True, timeout=30).split()
+        # A compiler change that folds away an operation must not silently
+        # remove that helper from the installed-library workload.
+        required = {f"{key.name}@{key.version}" for key in compiler_exports("x86_64")}
+        required.update({"__log_finite@GLIBC_2.15", "__pow_finite@GLIBC_2.15", "__sqrtf128_finite@GLIBC_2.26"})
+        self.assertEqual(required.difference(imports), set())
+        maps = work / "host.maps"
+        result = subprocess.check_output([str(binary), str(maps)], env=env, text=True, timeout=30)
+        self.assertIn("uint128=divmod", result)
+        self.assertIn("libgcc_s.so.1", maps.read_text())
+
     @unittest.skipUnless(os.uname().machine == "x86_64", "x86-64 replacement linker")
     def test_real_link_keeps_unmapped_exports_and_assigns_versions_once(self):
         work = Path(tempfile.mkdtemp(prefix="abi-versions-"))
@@ -229,6 +250,11 @@ Symbol table '.symtab' contains 3 entries:
                 self.assertIn(Export("fromfpf128", "GLIBC_2.26"), interpose)
                 self.assertIn(Export("fromfpf128", "GLIBC_2.43", True), interpose)
                 self.assertIn(Export("__eqtf2", "GCC_4.3.0", True), replace)
+                for name in ("__umodti3", "__addtf3", "__subtf3", "__multf3", "__divtf3",
+                             "__fixunstfdi", "__floatunditf"):
+                    version = "GCC_3.0" if name == "__umodti3" else "GCC_4.3.0"
+                    self.assertEqual([k for k in replace if k.name == name], [Export(name, version, True)])
+                    self.assertFalse(any(k.name == name for k in interpose))
                 for name in ("__netf2", "__lttf2", "__gttf2"):
                     self.assertIn(Export(name, "GCC_4.3.0", True), replace)
                     self.assertEqual(replace[Export(name, "GCC_3.0")]["alias_of"], "GCC_4.3.0")
@@ -240,6 +266,8 @@ Symbol table '.symtab' contains 3 entries:
             else:
                 self.assertIn(Export("fromfpf128"), interpose)
                 self.assertIn(Export("__eqtf2", "GCC_3.0"), replace)
+                self.assertIn(Export("__addtf3", "GCC_3.0"), replace)
+                self.assertIn(Export("__floatunditf", "GCC_4.2.0"), replace)
                 self.assertIn(Export("__unordtf2", "GCC_4.5.0"), replace)
 
     def test_attribute_cannot_cross_function_body(self):

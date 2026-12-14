@@ -883,7 +883,7 @@ Recent module additions in `crates/frankenlibc-abi/src/`:
 | Module | Size | Purpose |
 |---|---:|---|
 | `htm_fast_path.rs` | ~19 KB | Hardware-transactional-memory fast path for alien_cs primitives |
-| `owned_unwind_abi.rs` | ~214 KB | Standalone stack unwinder and compiler runtime helpers, including x86-64 binary128 comparisons |
+| `owned_unwind_abi.rs` | ~217 KB | Standalone stack unwinder and compiler runtime helpers, including x86-64 binary128 arithmetic and comparisons |
 | `nlist_abi.rs` | ~4 KB | ELF symbol-table parsing surface |
 | `efun_abi.rs` | ~12 KB | Extern "C" lock/poison recovery helpers |
 
@@ -3350,6 +3350,8 @@ The driver uses `cc` and LLD. It separates rustc's unversioned exports from the 
 scripts/abi_audit.sh --profile standalone-replace --library "$replacement_so"
 ```
 
+On x86-64, `tests/conformance/fixtures/unwind/gcc_runtime.c` exercises both generations of the GCC comparison helpers, binary128 arithmetic, unsigned 64-bit conversions and 128-bit division with remainder. The arithmetic kernels use round-to-nearest, ties-to-even. The fixture does not establish support for other rounding modes, exception flags or traps. `python3 scripts/test_abi_audit.py` checks the host program and its imports. Run the WS8 `--real-workloads` gate to exercise the installed replacement in both modes.
+
 The audit writes a JSON report under `target/abi-audit-*/` and exits with status 3 on drift. It checks names, versions, default flags, types, bindings, visibility and the addresses of compatibility aliases. A parent relationship between version nodes does not create symbol aliases. Set `report` to the printed path to see differences by name and hidden definitions in the regular symbol table.
 
 ```sh
@@ -4089,9 +4091,9 @@ Selected project health snapshot:
 | Classified ABI surface | 4,744 symbols including 4,482 native/direct-syscall rows (94.5%), 262 host-backed wrapper rows (5.5%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
 | Tracked Rust files in `crates/` | 2,956 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 305,588 lines |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 305,686 lines |
 | `crates/frankenlibc-membrane/src/` | 114 Rust files, 96,207 lines |
-| `crates/frankenlibc-core/src/` | 209 Rust files, 1,193,961 lines including generated codec tables |
+| `crates/frankenlibc-core/src/` | 209 Rust files, 1,193,970 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
 | `cargo-fuzz` targets | 66 |
 | Conformance fixtures | 132 JSON files; 94 distinct non-empty `family` values |
