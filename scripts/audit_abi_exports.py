@@ -475,28 +475,37 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
     replacement = mode == "standalone-replace"
     special = x86_versions() if arch == "x86_64" else {}
     same_address = {}
-    if arch == "x86_64" and replacement:
+    if replacement:
         # Read the reference separately from the linker. The resulting ELF
         # must retain the default bit and every reviewed compatibility alias.
-        reference = read_json(maps / "x86_64.json")
+        reference = read_json(maps / f"{arch}.json")
+        baseline = "GLIBC_2.17" if arch == "aarch64" else "GLIBC_2.2.5"
         for node, names in reference["defaults"].items():
             for name in names:
-                if name in special or base_map.get(name) != ["GLIBC_2.2.5"]:
-                    raise ValueError(f"conflicting x86-64 assignment for {name}")
+                if name in special or base_map.get(name) != ["GLIBC_2.2.5"] or node == baseline:
+                    raise ValueError(f"conflicting {arch} assignment for {name}")
                 special[name] = [(node, True)]
         for node, names in reference["same_address_functions"].items():
             for name in names:
-                versions = special.setdefault(name, [(base_map[name][0], True)])
-                if any(ver == node for ver, _ in versions) or groups[name]["declaration_kinds"] != ["function"]:
-                    raise ValueError(f"invalid x86-64 function alias for {name}")
+                versions = special.setdefault(name, [(baseline, True)])
+                if (base_map.get(name) != ["GLIBC_2.2.5"] or any(ver == node for ver, _ in versions)
+                        or groups[name]["declaration_kinds"] != ["function"]):
+                    raise ValueError(f"invalid {arch} function alias for {name}")
                 same_address[name, node] = next(v for v, default in versions if default)
                 versions.append((node, False))
         for node, names in reference["version_only_functions"].items():
             for name in names:
                 if (name in special or base_map.get(name) != ["GLIBC_2.2.5"]
                         or groups[name]["declaration_kinds"] != ["function"]):
-                    raise ValueError(f"invalid x86-64 version-only function for {name}")
+                    raise ValueError(f"invalid {arch} version-only function for {name}")
                 special[name] = [(node, False)]
+        if arch == "aarch64":
+            # The shared script also contains pre-AArch64 x86-64 version nodes.
+            for name, nodes in base_map.items():
+                if nodes[0] in {"GLIBC_2.2.5", "GLIBC_2.3", "GLIBC_2.3.2", "GLIBC_2.9", "GLIBC_2.11"}:
+                    special.setdefault(name, [("GLIBC_2.17", True)])
+            for name in ("errno", "__h_errno", "__resp", "__libc_dlerror_result"):
+                special[name] = [("GLIBC_PRIVATE", True)]
     if arch == "x86_64" and not replacement:
         anchors = read(maps / "fromfp.map")
         for versions in special.values():
@@ -625,11 +634,21 @@ def non_exported_definitions(text: str, missing: list[str]) -> dict[str, list[di
     return diagnostics
 
 
+def arm_binding_errors(table: str) -> list[str]:
+    """A matching dynsym entry alone cannot establish the constructor's binding."""
+    errors = []
+    if re.search(r"R_AARCH64_\w+\s+[0-9a-fA-F]+\s+__stack_chk_guard(?:@|\s|$)", table, re.M):
+        errors.append("AArch64 stack guard can resolve to the loader's read-only word")
+    if re.search(r"\(SYMBOLIC\)|\(FLAGS\).*\bSYMBOLIC\b", table):
+        errors.append("DF_SYMBOLIC overrides AArch64 data and allocator preemption")
+    return errors
+
+
 def audit_library(library: pathlib.Path, profile: str, json_only: bool) -> int:
     digest = hashlib.sha256(library.read_bytes()).hexdigest()
     result = subprocess.run(
         ["readelf", "--wide", "--file-header", "--dyn-syms", "--syms",
-         "--version-info", "--", str(library)],
+         "--version-info", "--dynamic", "--relocs", "--", str(library)],
         check=True, timeout=60, stdout=subprocess.PIPE, text=True, env={**os.environ, "LC_ALL": "C"},
     )
     if hashlib.sha256(library.read_bytes()).hexdigest() != digest:
@@ -638,6 +657,8 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool) -> int:
     arch, actual, nodes = parse_elf(result.stdout, addresses=addresses)
     expected, context = expected_exports(arch, profile)
     errors = context["inventory_errors"] + compare(actual, nodes, expected, addresses=addresses)
+    if arch == "aarch64" and profile == "standalone-replace":
+        errors.extend(arm_binding_errors(result.stdout))
     drift = name_drift(set(actual), set(expected))
     local = non_exported_definitions(result.stdout, drift["missing"])
     owners = {key.name: data["module"] for key, data in expected.items()}

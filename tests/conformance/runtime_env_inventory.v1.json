@@ -19,7 +19,7 @@
           "snippet": ".env(\"FRANKENLIBC_AARCH64_ARTIFACT\", root.join(\"Cargo.toml\"))"
         },
         {
-          "line": 304,
+          "line": 308,
           "operation": "reference",
           "path": "scripts/check_aarch64_full_parity.sh",
           "scope": "scripts",
@@ -644,14 +644,14 @@
       "access_count": 4,
       "accesses": [
         {
-          "line": 188,
+          "line": 279,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
           "snippet": "active = \"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE\""
         },
         {
-          "line": 229,
+          "line": 320,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
@@ -4854,21 +4854,21 @@
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_LOG=\"${runtime_log}\" \\"
         },
         {
-          "line": 153,
+          "line": 159,
           "operation": "reference",
           "path": "scripts/check_aarch64_full_parity.sh",
           "scope": "scripts",
           "snippet": "e = {\"LD_PRELOAD\": str(interpose_so), \"FRANKENLIBC_MODE\": mode}"
         },
         {
-          "line": 160,
+          "line": 166,
           "operation": "reference",
           "path": "scripts/check_aarch64_full_parity.sh",
           "scope": "scripts",
           "snippet": "e = {\"FRANKENLIBC_MODE\": mode}"
         },
         {
-          "line": 995,
+          "line": 999,
           "operation": "write",
           "path": "scripts/check_aarch64_full_parity.sh",
           "scope": "scripts",
@@ -10829,7 +10829,7 @@
       "write_count": 2
     },
     {
-      "access_count": 80,
+      "access_count": 81,
       "accesses": [
         {
           "line": 93,
@@ -10851,6 +10851,13 @@
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",
           "snippet": "fixture_env=(\"FRANKENLIBC_TEST_LIBRARY=${LIB_PATH}\")"
+        },
+        {
+          "line": 1664,
+          "operation": "reference",
+          "path": "scripts/check_aarch64_full_parity.sh",
+          "scope": "scripts",
+          "snippet": "result = execute(binary, mode, env={\"FRANKENLIBC_TEST_LIBRARY\": str(library)})"
         },
         {
           "line": 41,
@@ -11405,7 +11412,7 @@
         "safety_impact": "low"
       },
       "read_count": 8,
-      "reference_count": 27,
+      "reference_count": 28,
       "write_count": 45
     },
     {

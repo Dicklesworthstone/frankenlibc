@@ -6,6 +6,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 
 /* With constant arguments the optimizer used to reduce this entire
@@ -18,9 +19,81 @@ static double (*volatile direct_floor)(double) = floor;
 static double (*volatile direct_ceil)(double) = ceil;
 static double (*volatile direct_fmod)(double, double) = fmod;
 
+static int check_provider(const struct stat *wanted, const char *name, void *address) {
+    Dl_info info;
+    struct stat actual;
+    if (!dladdr(address, &info) || !info.dli_fname ||
+        stat(info.dli_fname, &actual) || actual.st_dev != wanted->st_dev ||
+        actual.st_ino != wanted->st_ino) {
+        fprintf(stderr, "FAIL: wrong provider for %s\n", name);
+        return 1;
+    }
+    return 0;
+}
+
+#ifdef TEST_AARCH64_MATH_EXPORTS
+/* These are also weak hidden compiler_builtins functions. Exercise the
+ * actual relocations, including the binary128 ABI, with exact inputs.
+ * Comparing bytes avoids importing a compiler's own TFmode comparisons. */
+static int check_arm_math(const struct stat *wanted) {
+    _Static_assert(__LDBL_MANT_DIG__ == 113 && sizeof(long double) == 16, "binary128");
+    int calls = 0;
+#define CALL(name, suffix, type, params, args, expected) do { \
+    extern type arm_##name##suffix params __asm__(#name #suffix); \
+    type (*volatile fn) params = arm_##name##suffix; \
+    if (check_provider(wanted, #name #suffix, (void *)fn)) return 1; \
+    type got = fn args, want = (expected); \
+    if (memcmp(&got, &want, sizeof got)) { \
+        fprintf(stderr, "FAIL: %s%s\n", #name, #suffix); \
+        return 1; \
+    } \
+    ++calls; \
+} while (0)
+#define CHECK_TYPE(s, t) \
+    CALL(ceil, s, t, (t), (1.25), 2); \
+    CALL(floor, s, t, (t), (-1.25), -2); \
+    CALL(fabs, s, t, (t), (-4), 4); \
+    CALL(round, s, t, (t), (2.5), 3); \
+    CALL(roundeven, s, t, (t), (2.5), 2); \
+    CALL(rint, s, t, (t), (2.5), 2); \
+    CALL(sqrt, s, t, (t), (81), 9); \
+    CALL(trunc, s, t, (t), (-1.25), -1); \
+    CALL(copysign, s, t, (t, t), (4, -1), -4); \
+    CALL(fdim, s, t, (t, t), (5, 3), 2); \
+    CALL(fmin, s, t, (t, t), (2, 3), 2); \
+    CALL(fmax, s, t, (t, t), (2, 3), 3); \
+    CALL(fminimum, s, t, (t, t), (2, 3), 2); \
+    CALL(fmaximum, s, t, (t, t), (2, 3), 3); \
+    CALL(fminimum_num, s, t, (t, t), (2, 3), 2); \
+    CALL(fmaximum_num, s, t, (t, t), (2, 3), 3); \
+    CALL(fmod, s, t, (t, t), (11, 3), 2); \
+    CALL(fma, s, t, (t, t, t), (3, 4, 5), 17)
+    CHECK_TYPE(, double);
+    CHECK_TYPE(f, float);
+    CHECK_TYPE(f128, long double);
+    CALL(cbrt, , double, (double), (8), 2);
+    CALL(cbrt, f, float, (float), (8), 2);
+#undef CHECK_TYPE
+#undef CALL
+    printf("AArch64 math bindings checked: %d\n", calls);
+    if (calls != 56) return 1;
+    FILE *maps = fopen("/proc/self/maps", "r");
+    if (!maps) return 1;
+    char line[4096];
+    while (fgets(line, sizeof line, maps))
+        if (fputs(line, stdout) == EOF) return 1;
+    int failed = ferror(maps);
+    return fclose(maps) != 0 || failed;
+}
+#endif
+
 static int check_providers(void) {
     const char *path = getenv("FRANKENLIBC_TEST_LIBRARY");
+#ifdef TEST_AARCH64_MATH_EXPORTS
+    if (!path) return 1;
+#else
     if (!path) return 0;
+#endif
     struct stat wanted;
     if (stat(path, &wanted)) return 1;
     const struct { const char *name; void *address; } bindings[] = {
@@ -30,16 +103,13 @@ static int check_providers(void) {
         {"fmod", (void *)direct_fmod}
     };
     for (size_t i = 0; i < sizeof bindings / sizeof bindings[0]; ++i) {
-        Dl_info info;
-        struct stat actual;
-        if (!dladdr(bindings[i].address, &info) || !info.dli_fname ||
-            stat(info.dli_fname, &actual) || actual.st_dev != wanted.st_dev ||
-            actual.st_ino != wanted.st_ino) {
-            fprintf(stderr, "FAIL: wrong provider for %s\n", bindings[i].name);
-            return 1;
-        }
+        if (check_provider(&wanted, bindings[i].name, bindings[i].address)) return 1;
     }
+#ifdef TEST_AARCH64_MATH_EXPORTS
+    return check_arm_math(&wanted);
+#else
     return 0;
+#endif
 }
 
 static int approx(double a, double b, double tol) {

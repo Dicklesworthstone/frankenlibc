@@ -3,13 +3,14 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from audit_abi_exports import (
-    Export, abi_environment, compare, compiler_exports, expected_exports, exports, inventory_errors, name_drift,
+    Export, abi_environment, arm_binding_errors, compare, compiler_exports, expected_exports, exports, inventory_errors, name_drift,
     non_exported_definitions, parse_elf,
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
@@ -119,6 +120,96 @@ class AbiAudit(unittest.TestCase):
         reference["defaults"]["GLIBC_9.9"] = ["printf"]
         with self.assertRaisesRegex(ValueError, "unrecognized version nodes"):
             partition("{ global: malloc; free; printf; local: *; };", text, reference)
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in (
+        "aarch64-linux-gnu-gcc", "aarch64-linux-gnu-ar", "ld.lld", "llvm-objcopy",
+    )), "AArch64 cross linker")
+    def test_arm_hidden_builtin_cannot_hide_the_strong_definition(self):
+        work = Path(tempfile.mkdtemp(prefix="abi-arm-"))
+        cc = "aarch64-linux-gnu-gcc"
+        obj = work / "frankenlibc_abi.test.rcgu.o"
+        weak = work / "fallback.o"
+        archive = work / "libcompiler_builtins-abc123.rlib"
+        visibility, named = work / "list", work / "libc_aarch64.map"
+        visibility.write_text("{ global: malloc; free; printf; sqrt; pthread_join; __log_finite;"
+                              " __stack_chk_guard; optind; local: *; };")
+        named.write_bytes(MAP.read_bytes())
+        # A second function pulls the weak definition into the link. LLD then
+        # applies its hidden visibility to the strong definition as well.
+        for path, source in (
+            (obj, """
+                extern double adjust(double);
+                unsigned long __stack_chk_guard;
+                int optind;
+                __attribute__((constructor)) static void init(void) {
+                    __stack_chk_guard = 0x123400;
+                    optind = 4;
+                }
+                double sqrt(double x) { return adjust(__builtin_sqrt(x)); }
+                int pthread_join(unsigned long thread, void **out) { return 0; }
+                double __log_finite(double x) { return x; }
+            """),
+            (weak, """
+                __attribute__((visibility("hidden"))) double adjust(double x) { return x; }
+                __attribute__((weak,visibility("hidden"))) double sqrt(double x) { return -1; }
+                __attribute__((weak,visibility("hidden"))) double floor(double x) { return -2; }
+            """),
+        ):
+            subprocess.run([cc, "-O2", "-fPIC", "-fno-builtin", "-fno-math-errno", "-x", "c",
+                            "-c", "-", "-o", path], input=source, text=True, check=True, timeout=30)
+        subprocess.run(["aarch64-linux-gnu-ar", "crs", archive, weak], check=True, timeout=30)
+        original = archive.read_bytes()
+        binary = work / "probe.so"
+        flags = ["-nostdlib", "-shared", "-Wl,-Bsymbolic-functions", obj, archive, f"-Wl,--version-script={visibility}",
+                 f"-Wl,--version-script={named}", "-Wl,--undefined-version"]
+
+        def symbols(path):
+            output = subprocess.check_output(["readelf", "-Wh", "--dyn-syms", "--version-info", path],
+                                             text=True, env={**os.environ, "LC_ALL": "C"}, timeout=30)
+            addresses = {}
+            arch, table, _ = parse_elf(output, addresses=addresses)
+            self.assertEqual(arch, "aarch64")
+            return table, addresses
+
+        old = work / "unpartitioned.so"
+        subprocess.run([cc, "-fuse-ld=lld", *flags, "-o", old], check=True, timeout=30, capture_output=True)
+        self.assertNotIn("sqrt", {key.name for key in symbols(old)[0]})
+        driver = Path(__file__).with_name("link_replacement.py").resolve()
+        subprocess.run([driver, "--frankenlibc-aarch64", *flags, "-o", binary], check=True, timeout=30)
+        self.assertEqual(original, archive.read_bytes())
+        actual, addresses = symbols(binary)
+        join, old_join = Export("pthread_join", "GLIBC_2.34", True), Export("pthread_join", "GLIBC_2.17")
+        self.assertEqual(set(actual), {Export("sqrt", "GLIBC_2.17", True),
+                                       Export("__stack_chk_guard", "GLIBC_2.17", True, "OBJECT"),
+                                       Export("optind", "GLIBC_2.17", True, "OBJECT"),
+                                       Export("__log_finite", "GLIBC_2.17"), join, old_join})
+        self.assertEqual(addresses[join], addresses[old_join])
+        old_relocations = subprocess.check_output(["readelf", "-Wrd", old], text=True, timeout=30)
+        self.assertTrue(arm_binding_errors(old_relocations))
+        relocations = subprocess.check_output(["readelf", "-Wrd", binary], text=True, timeout=30)
+        self.assertEqual(arm_binding_errors(relocations), [])
+        self.assertTrue(arm_binding_errors("0x1e (FLAGS) SYMBOLIC BIND_NOW"))
+        self.assertIn("optind", relocations)
+        sysroot = Path("/usr/aarch64-linux-gnu")
+        if shutil.which("qemu-aarch64") and (sysroot / "lib/ld-linux-aarch64.so.1").is_file():
+            consumer = work / "consumer"
+            subprocess.run([cc, "-x", "c", "-", "-ldl", "-o", consumer], text=True, check=True,
+                           timeout=30, input="""
+                #define _GNU_SOURCE
+                #include <dlfcn.h>
+                #include <unistd.h>
+                int main(int argc, char **argv) {
+                    optind = 1;
+                    void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+                    if (!lib) return 1;
+                    unsigned long *guard = dlvsym(lib, "__stack_chk_guard", "GLIBC_2.17");
+                    if (!guard || *guard != 0x123400 || optind != 4) return 3;
+                    double (*root)(double) = dlvsym(lib, "sqrt", "GLIBC_2.17");
+                    if (!root || root(81.0) != 9.0) return 2;
+                    return dlsym(lib, "sqrt") != (void *)root;
+                }
+            """)
+            subprocess.run(["qemu-aarch64", "-L", sysroot, consumer, binary], check=True, timeout=30)
 
     def test_dynamic_definitions_and_aliases(self):
         arch, actual, nodes = parse_elf(HEADER)
@@ -233,7 +324,8 @@ Symbol table '.symtab' contains 3 entries:
             for name in ("wcsstr", "freopen", "posix_spawn_file_actions_addclose"):
                 self.assertIn(Export(name), interpose)
             self.assertIn(Export("_Unwind_GetIPInfo", "GCC_4.2.0", True), replace)
-            self.assertIn(Export("errno", "GLIBC_2.2.5", True, "TLS"), replace)
+            errno_node = "GLIBC_2.2.5" if arch == "x86_64" else "GLIBC_PRIVATE"
+            self.assertIn(Export("errno", errno_node, True, "TLS"), replace)
             self.assertFalse(any(key.name in {"errno", "__tls_get_addr", "_Unwind_GetIPInfo"}
                                  for key in interpose))
             key = Export("_thread_db___nptl_nthreads", kind="OBJECT")
@@ -264,6 +356,13 @@ Symbol table '.symtab' contains 3 entries:
                     self.assertEqual([k for k in replace if k.name == name], [Export(name, node)])
                     self.assertIn(Export(name), interpose)
             else:
+                for name in ("sqrt", "malloc", "__tls_get_addr", "__longjmp_chk"):
+                    self.assertIn(Export(name, "GLIBC_2.17", True), replace)
+                self.assertIn(Export("sqrtf128", "GLIBC_2.27", True), replace)
+                self.assertIn(Export("fmaximum_num", "GLIBC_2.35", True), replace)
+                self.assertIn(Export("__log_finite", "GLIBC_2.17"), replace)
+                self.assertEqual(replace[Export("pthread_join", "GLIBC_2.17")]["alias_of"], "GLIBC_2.34")
+                self.assertFalse(any(key.version == "GLIBC_2.2.5" for key in replace))
                 self.assertIn(Export("fromfpf128"), interpose)
                 self.assertIn(Export("__eqtf2", "GCC_3.0"), replace)
                 self.assertIn(Export("__addtf3", "GCC_3.0"), replace)

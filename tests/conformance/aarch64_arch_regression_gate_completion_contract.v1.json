@@ -28,19 +28,19 @@
       {
         "id": "aarch64-crosscompile-target",
         "path": "scripts/check_aarch64_crosscompile.sh",
-        "line": 10,
+        "line": 11,
         "required_text": "TARGET=\"aarch64-unknown-linux-gnu\""
       },
       {
         "id": "aarch64-core-crosscheck",
         "path": "scripts/check_aarch64_crosscompile.sh",
-        "line": 78,
+        "line": 81,
         "required_text": "cargo check --target \"${TARGET}\" -p frankenlibc-core"
       },
       {
         "id": "aarch64-abi-crosscheck",
         "path": "scripts/check_aarch64_crosscompile.sh",
-        "line": 88,
+        "line": 90,
         "required_text": "cargo check --target \"${TARGET}\" -p frankenlibc-abi"
       },
       {

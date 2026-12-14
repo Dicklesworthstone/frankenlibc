@@ -24,20 +24,26 @@ if [[ "${1:-}" == "--capture-fixtures" ]]; then
   shift
 fi
 
-INTERPOSE_SO="${AARCH64_INTERPOSE_SO:-${ROOT}/target/aarch64_rc7/libfrankenlibc_abi.so}"
-if [[ ! -f "${INTERPOSE_SO}" && -f "${ROOT}/target/aarch64-unknown-linux-gnu/release/libfrankenlibc_abi.so" ]]; then
-  INTERPOSE_SO="${ROOT}/target/aarch64-unknown-linux-gnu/release/libfrankenlibc_abi.so"
+# Prefer outputs of the cross gate as a pair. A partial build or a missing
+# explicit path must fail instead of silently substituting an older library.
+cd "${ROOT}" || exit 1
+CROSS_DIR="${AARCH64_CROSSCOMPILE_TARGET_DIR:-${ROOT}/target/aarch64_crosscompile}"
+RELEASE="${ROOT}/target/aarch64-unknown-linux-gnu/release"
+PACKAGED="${ROOT}/target/aarch64-standalone/aarch64-unknown-linux-gnu/release"
+RETAINED="${ROOT}/target/aarch64_rc7"
+if [[ -n "${AARCH64_CROSSCOMPILE_TARGET_DIR:-}" || -f "$CROSS_DIR/interpose_libfrankenlibc_abi.so" || -f "$CROSS_DIR/libfrankenlibc_replace.so" ]]; then
+  INTERPOSE_SO="${AARCH64_INTERPOSE_SO:-$CROSS_DIR/interpose_libfrankenlibc_abi.so}"
+  STANDALONE_SO="${AARCH64_STANDALONE_SO:-$CROSS_DIR/libfrankenlibc_replace.so}"
+elif [[ -f "$PACKAGED/libfrankenlibc_abi.so" ]]; then
+  INTERPOSE_SO="${AARCH64_INTERPOSE_SO:-$RELEASE/libfrankenlibc_abi.so}"
+  STANDALONE_SO="${AARCH64_STANDALONE_SO:-$PACKAGED/libfrankenlibc_abi.so}"
+else
+  if [[ ! -f "$RETAINED/libfrankenlibc_replace.so" ]]; then RETAINED="$RELEASE"; fi
+  INTERPOSE_SO="${AARCH64_INTERPOSE_SO:-$RETAINED/libfrankenlibc_abi.so}"
+  STANDALONE_SO="${AARCH64_STANDALONE_SO:-$RETAINED/libfrankenlibc_replace.so}"
 fi
-
-STANDALONE_SO="${AARCH64_STANDALONE_SO:-${ROOT}/target/aarch64_rc7/libfrankenlibc_replace.so}"
-if [[ ! -f "${STANDALONE_SO}" && -f "${ROOT}/target/aarch64-unknown-linux-gnu/release/libfrankenlibc_replace.so" ]]; then
-  STANDALONE_SO="${ROOT}/target/aarch64-unknown-linux-gnu/release/libfrankenlibc_replace.so"
-fi
-
-LD_SO="${AARCH64_LD_SO:-${ROOT}/target/aarch64_rc7/ld-frankenlibc-aarch64.so}"
-if [[ ! -f "${LD_SO}" && -f "${ROOT}/target/aarch64-unknown-linux-gnu/release/ld-frankenlibc-aarch64.so" ]]; then
-  LD_SO="${ROOT}/target/aarch64-unknown-linux-gnu/release/ld-frankenlibc-aarch64.so"
-fi
+LD_SO="${AARCH64_LD_SO:-$RETAINED/ld-frankenlibc-aarch64.so}"
+if [[ -z "${AARCH64_LD_SO:-}" && ! -f "$LD_SO" ]]; then LD_SO="$RELEASE/ld-frankenlibc-aarch64.so"; fi
 
 SYSROOT="${QEMU_SYSROOT:-/usr/aarch64-linux-gnu}"
 OUT_DIR="${ROOT}/target/conformance"
@@ -189,13 +195,11 @@ for soname in (
     "libmvec.so.1",
 ):
     link = st_lib / soname
-    if link.exists() or link.is_symlink():
-        link.unlink()
-    link.symlink_to("libfrankenlibc_replace.so")
+    if not link.is_symlink() or link.readlink() != Path("libfrankenlibc_replace.so"):
+        link.symlink_to("libfrankenlibc_replace.so")
 ld_alias = st_lib / "ld-linux-aarch64.so.1"
-if ld_alias.exists() or ld_alias.is_symlink():
-    ld_alias.unlink()
-ld_alias.symlink_to("ld-frankenlibc.so")
+if not ld_alias.is_symlink() or ld_alias.readlink() != Path("ld-frankenlibc.so"):
+    ld_alias.symlink_to("ld-frankenlibc.so")
 
 # Copy unmodified AArch64 libstdc++.so.6 into standalone_lib for C++20 tests
 host_libstdcxx = (sysroot / "lib/libstdc++.so.6").resolve()
@@ -1631,6 +1635,58 @@ def run_conformance_26_suite():
 
 run_conformance_26_suite()
 
+# The same object must link against the installed math exports, even when
+# compiler_builtins also supplies hidden weak definitions of these functions.
+def run_math_bindings():
+    sys.path.insert(0, str(root / "scripts"))
+    from ws8_build import runtime_mappings
+
+    src = root / "tests/integration/fixture_math.c"
+    obj = work_dir / "math_bindings.o"
+    run_cmd([CC, "-O2", "-fPIE", "-fno-builtin", "-DTEST_AARCH64_MATH_EXPORTS",
+             "-c", str(src), "-o", str(obj)], check=True)
+    for label, library, digest, execute in (
+        ("preload", interpose_so, interpose_sha, qemu_preload),
+        ("standalone", st_libc, standalone_sha, qemu_standalone),
+    ):
+        binary = work_dir / f"math_bindings_{label}"
+        try:
+            if label == "preload":
+                run_cmd([CC, "-pie", str(obj), "-lm", "-ldl", "-o", str(binary)], check=True)
+            else:
+                link_standalone_exe(binary, [obj])
+        except RuntimeError as error:
+            missing = sorted(set(re.findall(r"undefined reference to [`'](\w+)'", str(error))))
+            record("math_bindings", label, digest, 0, 1, 0, "fail",
+                   {"link_error": str(error)[:1200], "undefined": missing, "object_sha256": sha256_file(obj)})
+            continue
+        for mode in ("strict", "hardened"):
+            result = execute(binary, mode, env={"FRANKENLIBC_TEST_LIBRARY": str(library)})
+            lines = result.stdout.splitlines()
+            issues = []
+            if (result.returncode or len(lines) < 3 or lines[0] != "AArch64 math bindings checked: 56"
+                    or lines[-1] != "fixture_math: PASS (3 tests)"):
+                issues.append("unexpected fixture result")
+            hosts = []
+            if not issues:
+                try:
+                    executable, foreign = runtime_mappings("\n".join(lines[1:-1]), library, st_ld)
+                    mapped = {path for _, _, path in executable}
+                    if library not in mapped:
+                        issues.append("missing executable library mapping")
+                    if label == "standalone":
+                        hosts = foreign
+                        if st_ld not in mapped:
+                            issues.append("missing standalone interpreter mapping")
+                except ValueError as error:
+                    issues.append(str(error))
+            ok = not issues and not hosts
+            record("math_bindings", f"{label}_{mode}", digest, int(ok), int(not ok), len(hosts),
+                   "pass" if ok else "fail", {"exit_code": result.returncode, "issues": issues,
+                   "host_hits": hosts, "stderr": result.stderr[:400], "object_sha256": sha256_file(obj)})
+
+run_math_bindings()
+
 # ---------------------------------------------------------------------------
 # 8. Curated existing tests/integration/fixture_*.c preload corpus (strict + hardened)
 # ---------------------------------------------------------------------------
@@ -1645,19 +1701,21 @@ def run_curated_integration_corpus():
         ("fixture_setjmp_nested.c", []),
         ("fixture_setjmp_edges.c", []),
     ]
+    binaries = []
+    compile_errors = []
+    for fname, flags in curated:
+        src = root / "tests/integration" / fname
+        out_bin = work_dir / f"integ_{src.stem}"
+        cproc = run_cmd([CC, "-O2", "-fno-builtin", "-fPIE", "-pie", str(src), *flags, "-o", str(out_bin)])
+        if cproc.returncode != 0:
+            compile_errors.append(f"compile {fname}: {cproc.stderr[:200]}")
+        else:
+            binaries.append((fname, out_bin))
     for mode in ("strict", "hardened"):
         p = 0
-        f = 0
-        errs = []
-        for fname, flags in curated:
-            src = root / "tests/integration" / fname
-            out_bin = work_dir / f"integ_{src.stem}"
-            if not out_bin.exists():
-                cproc = run_cmd([CC, "-O2", "-fno-builtin", "-fPIE", "-pie", str(src), *flags, "-o", str(out_bin)])
-                if cproc.returncode != 0:
-                    f += 1
-                    errs.append(f"compile {fname}: {cproc.stderr[:200]}")
-                    continue
+        f = len(compile_errors)
+        errs = list(compile_errors)
+        for fname, out_bin in binaries:
             rproc = qemu_preload(out_bin, mode, timeout=60)
             if rproc.returncode == 0:
                 p += 1

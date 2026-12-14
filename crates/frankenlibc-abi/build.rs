@@ -1123,6 +1123,15 @@ fn main() {
         && std::path::Path::new(&version_script).exists()
     {
         let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+        // Cargo tracks the linker path, but edits to the driver or its
+        // version inputs must also invalidate cached standalone links.
+        if matches!(target_arch.as_str(), "x86_64" | "aarch64") {
+            println!("cargo:rerun-if-changed={manifest_dir}/version_scripts/{target_arch}.json");
+            println!(
+                "cargo:rerun-if-changed={}",
+                repo_root.join("scripts/link_replacement.py").display()
+            );
+        }
         if target_arch == "aarch64" {
             let base_map = fs::read_to_string(&version_script)
                 .unwrap_or_else(|err| panic!("failed to read {version_script}: {err}"));
@@ -1185,15 +1194,6 @@ fn main() {
                 aarch64_map_path.display()
             );
         } else {
-            // Cargo tracks the linker path, but edits to the driver or its
-            // version inputs must also invalidate cached standalone links.
-            if target_arch == "x86_64" {
-                println!("cargo:rerun-if-changed={manifest_dir}/version_scripts/x86_64.json");
-                println!(
-                    "cargo:rerun-if-changed={}",
-                    repo_root.join("scripts/link_replacement.py").display()
-                );
-            }
             println!("cargo:rustc-cdylib-link-arg=-Wl,--version-script={version_script}");
         }
     }
