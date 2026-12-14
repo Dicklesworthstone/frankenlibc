@@ -1,15 +1,24 @@
 {
   "schema_version": "fuzz_corpus_quality.v1",
   "bead": "bd-n0apt.2",
-  "description": "Inventory fuzz target corpus quality, readable directed seed coverage, directive-parser evidence, and remote rch smoke commands.",
+  "rc_beads": [
+    "bd-reality-202609-lx578q.60",
+    "bd-reality-202609-lx578q.61"
+  ],
+  "description": "Inventory fuzz target corpus quality, tracked directed seed reproducibility across all 66 targets, Cargo/source/manifest joins, execution-environment boundaries, and remote rch smoke commands.",
   "artifacts": {
     "checker": "scripts/check_fuzz_corpus_quality.sh",
     "report": "target/conformance/fuzz_corpus_quality.report.json",
+    "log": "target/conformance/fuzz_corpus_quality.log.jsonl",
     "harness_test": "crates/frankenlibc-harness/tests/fuzz_corpus_quality_test.rs"
   },
   "policy": {
-    "min_corpus_files": 1,
+    "min_corpus_files": 3,
+    "min_readable_seed_files_all_targets": 3,
     "advisory_min_corpus_files": 15,
+    "reject_hash_only_corpus": true,
+    "reject_empty_seeds": true,
+    "require_cargo_bin_join": true,
     "required_targets": [
       "fuzz_ctype",
       "fuzz_regex",
@@ -17,12 +26,550 @@
       "fuzz_resolver",
       "fuzz_resolv",
       "fuzz_etc_db",
-      "fuzz_printf_adversarial"
+      "fuzz_printf_adversarial",
+      "fuzz_pthread_mutex",
+      "fuzz_pthread_cond",
+      "fuzz_pthread_rwlock",
+      "fuzz_pthread_sync_misc",
+      "fuzz_dlfcn",
+      "fuzz_setjmp",
+      "fuzz_locale",
+      "fuzz_signal"
     ],
     "required_directed_targets": {
       "fuzz_ctype": {
         "min_readable_seed_files": 7,
-        "required_prefixes": ["ctype:"]
+        "required_prefixes": [
+          "ctype:"
+        ]
+      },
+      "fuzz_c11threads": {
+        "min_readable_seed_files": 7,
+        "required_prefixes": [
+          "c11threads:"
+        ]
+      },
+      "fuzz_pthread_mutex": {
+        "min_readable_seed_files": 4,
+        "required_prefixes": [
+          "pthread_mutex:"
+        ]
+      },
+      "fuzz_pthread_cond": {
+        "min_readable_seed_files": 4,
+        "required_prefixes": [
+          "pthread_cond:"
+        ]
+      },
+      "fuzz_pthread_rwlock": {
+        "min_readable_seed_files": 4,
+        "required_prefixes": [
+          "pthread_rwlock:"
+        ]
+      },
+      "fuzz_pthread_sync_misc": {
+        "min_readable_seed_files": 3,
+        "required_prefixes": [
+          "pthread_sync_misc:"
+        ]
+      },
+      "fuzz_dlfcn": {
+        "min_readable_seed_files": 4,
+        "required_prefixes": [
+          "dlfcn:"
+        ]
+      },
+      "fuzz_setjmp": {
+        "min_readable_seed_files": 3,
+        "required_prefixes": [
+          "setjmp:"
+        ]
+      },
+      "fuzz_locale": {
+        "min_readable_seed_files": 4,
+        "required_prefixes": [
+          "locale:"
+        ]
+      },
+      "fuzz_signal": {
+        "min_readable_seed_files": 4,
+        "required_prefixes": [
+          "signal:"
+        ]
+      },
+      "fuzz_wchar": {
+        "min_readable_seed_files": 3,
+        "required_prefixes": [
+          "WCHAR|"
+        ]
+      }
+    },
+    "declared_targets": {
+      "fuzz_argz": {
+        "family": "string",
+        "parser_kind": "raw_bytes_structured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_asprintf": {
+        "family": "stdio",
+        "parser_kind": "raw_bytes_structured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_b64": {
+        "family": "string",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_c11threads": {
+        "family": "threads",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 7,
+        "known_regression_seeds": []
+      },
+      "fuzz_ctype": {
+        "family": "locale_ctype",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 7,
+        "known_regression_seeds": []
+      },
+      "fuzz_dirent": {
+        "family": "fs_parser",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_dlfcn": {
+        "family": "loader",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 4,
+        "known_regression_seeds": []
+      },
+      "fuzz_elf_loader": {
+        "family": "loader",
+        "parser_kind": "raw_bytes_structured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_env": {
+        "family": "stdlib",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_errno_precedence": {
+        "family": "syscall_errno",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_etc_db": {
+        "family": "nss_db",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_fcntl": {
+        "family": "io_syscall",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_fnmatch": {
+        "family": "pattern",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_fortify": {
+        "family": "fortify",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_getsubopt": {
+        "family": "stdlib",
+        "parser_kind": "raw_bytes_structured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_iconv": {
+        "family": "locale",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_inet": {
+        "family": "network",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_io_uring": {
+        "family": "async_io_syscall",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "unprivileged_sandbox_confined_eperm_or_enosys",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_ioctl": {
+        "family": "io_syscall",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_keyring": {
+        "family": "security_syscall",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "unprivileged_sandbox_confined_eperm_or_enosys",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_loc_codec": {
+        "family": "locale",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_locale": {
+        "family": "locale",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 4,
+        "known_regression_seeds": []
+      },
+      "fuzz_malloc": {
+        "family": "allocator",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": [
+          "leak-fda3fea5664e1bcade667a36be834ed30b83bc54.regression"
+        ]
+      },
+      "fuzz_math": {
+        "family": "math",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_membrane": {
+        "family": "membrane",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_mmap": {
+        "family": "vm_syscall",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_mntent": {
+        "family": "fs_parser",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_mount": {
+        "family": "fs_syscall",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "unprivileged_sandbox_confined_eperm_or_enosys",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_open_syscalls": {
+        "family": "fs_syscall",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_pathname": {
+        "family": "fs_parser",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": [
+          "leak-f413061db6eee949e03cba98bbb1b4526ec3525c.regression"
+        ]
+      },
+      "fuzz_pattern_match": {
+        "family": "pattern",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_pidfd_timer": {
+        "family": "process_timer",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_printf": {
+        "family": "stdio",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_printf_adversarial": {
+        "family": "stdio",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_pthread_cond": {
+        "family": "threads",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 4,
+        "known_regression_seeds": []
+      },
+      "fuzz_pthread_keys": {
+        "family": "threads",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_pthread_mutex": {
+        "family": "threads",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 4,
+        "known_regression_seeds": []
+      },
+      "fuzz_pthread_rwlock": {
+        "family": "threads",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 4,
+        "known_regression_seeds": []
+      },
+      "fuzz_pthread_sync_misc": {
+        "family": "threads",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_ptrace": {
+        "family": "security_syscall",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "unprivileged_sandbox_confined_eperm_or_enosys",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_punycode": {
+        "family": "string",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_pwd_grp": {
+        "family": "nss_db",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_read_write": {
+        "family": "io_syscall",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_regex": {
+        "family": "pattern",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_resolv": {
+        "family": "network_resolver",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_resolver": {
+        "family": "network_resolver",
+        "parser_kind": "raw_bytes_structured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_runtime_math": {
+        "family": "runtime_math",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_scanf": {
+        "family": "stdio",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_sched": {
+        "family": "process_sched",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_security_syscalls": {
+        "family": "security_syscall",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "unprivileged_sandbox_confined_eperm_or_enosys",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_setjmp": {
+        "family": "loader_cfi",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "release_without_debug_assertions_required",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_signal": {
+        "family": "signal",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 4,
+        "known_regression_seeds": []
+      },
+      "fuzz_socket": {
+        "family": "network",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_splice": {
+        "family": "io_syscall",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_statx": {
+        "family": "fs_syscall",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_stdlib": {
+        "family": "stdlib",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_strftime": {
+        "family": "time",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_string": {
+        "family": "string",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_strptime": {
+        "family": "time",
+        "parser_kind": "raw_bytes_structured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_sysv_ipc": {
+        "family": "ipc_syscall",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_time": {
+        "family": "time",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_vector_io": {
+        "family": "io_syscall",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_vis": {
+        "family": "string",
+        "parser_kind": "raw_bytes_structured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_wchar": {
+        "family": "string_wide",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_wordexp": {
+        "family": "pattern",
+        "parser_kind": "directive_prefix_with_fallback",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
+      },
+      "fuzz_xdr": {
+        "family": "rpc",
+        "parser_kind": "arbitrary_unstructured",
+        "execution_env": "standard",
+        "min_directed_seeds": 3,
+        "known_regression_seeds": []
       }
     }
   },
@@ -31,6 +578,7 @@
       "jq empty tests/conformance/fuzz_corpus_quality.v1.json",
       "bash -n scripts/check_fuzz_corpus_quality.sh",
       "bash scripts/check_fuzz_corpus_quality.sh",
+      "bash scripts/check_fuzz_corpus_quality.sh --tracked-only",
       "rustfmt --edition 2024 --check crates/frankenlibc-harness/tests/fuzz_corpus_quality_test.rs",
       "RCH_FORCE_REMOTE=true rch exec -- env CARGO_TARGET_DIR=<target> cargo test -p frankenlibc-harness --test fuzz_corpus_quality_test -- --nocapture",
       "RCH_FORCE_REMOTE=true rch exec -- env CARGO_TARGET_DIR=<target> cargo clippy -p frankenlibc-harness --test fuzz_corpus_quality_test -- -D warnings"

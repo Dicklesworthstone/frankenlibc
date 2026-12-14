@@ -180,3 +180,320 @@ fn checker_rejects_required_directed_seed_shortfall() {
             && error["code"].as_str() == Some("below_required_readable_seed_files")
     }));
 }
+
+fn run_checker_with_args(
+    repo_root_override: &Path,
+    manifest: &Path,
+    report: &Path,
+    log: &Path,
+) -> std::process::Output {
+    let root = repo_root();
+    Command::new("bash")
+        .arg(root.join("scripts/check_fuzz_corpus_quality.sh"))
+        .args(["--repo-root", repo_root_override.to_str().unwrap()])
+        .args(["--manifest", manifest.to_str().unwrap()])
+        .args(["--report", report.to_str().unwrap()])
+        .args(["--log", log.to_str().unwrap()])
+        .current_dir(&root)
+        .output()
+        .expect("run fuzz corpus quality checker with args")
+}
+
+#[test]
+fn checker_validates_all_66_targets_directed_seeds_regressions_and_jsonl() {
+    let root = repo_root();
+    let temp = temp_dir("fuzz-corpus-quality-66-full");
+    let report = temp.join("report.json");
+    let log = temp.join("log.jsonl");
+    let output = run_checker_with_args(
+        &root,
+        &root.join("tests/conformance/fuzz_corpus_quality.v1.json"),
+        &report,
+        &log,
+    );
+    assert!(
+        output.status.success(),
+        "checker must pass all 66 targets\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let report_json = load_json(&report);
+    let summary = &report_json["summary"];
+    assert_eq!(summary["total_targets"].as_u64(), Some(66));
+    assert_eq!(summary["cargo_bins_registered"].as_u64(), Some(66));
+    assert_eq!(summary["targets_with_corpus"].as_u64(), Some(66));
+    assert_eq!(summary["targets_with_readable_seeds"].as_u64(), Some(66));
+    assert!(
+        summary["targets_with_directive_parser_signal"]
+            .as_u64()
+            .unwrap()
+            >= 27
+    );
+    assert_eq!(summary["error_count"].as_u64(), Some(0));
+
+    let targets = report_json["target_assessments"].as_array().unwrap();
+    for priority_target in [
+        "fuzz_pthread_mutex",
+        "fuzz_pthread_cond",
+        "fuzz_pthread_rwlock",
+        "fuzz_pthread_sync_misc",
+        "fuzz_dlfcn",
+        "fuzz_setjmp",
+        "fuzz_locale",
+        "fuzz_signal",
+        "fuzz_c11threads",
+        "fuzz_ctype",
+        "fuzz_wchar",
+    ] {
+        let entry = targets
+            .iter()
+            .find(|t| t["target"].as_str() == Some(priority_target))
+            .unwrap_or_else(|| panic!("missing assessment for {priority_target}"));
+        assert!(
+            entry["readable_seed_file_count"].as_u64().unwrap() >= 3,
+            "{priority_target} must have >= 3 directed seeds"
+        );
+        assert!(
+            entry["source_has_directive_parser_signal"]
+                .as_bool()
+                .unwrap(),
+            "{priority_target} must have directive parser signal"
+        );
+        assert!(
+            !entry["readable_seed_digests"]
+                .as_object()
+                .unwrap()
+                .is_empty(),
+            "{priority_target} must record per-seed sha256 digests"
+        );
+    }
+
+    // Known regression seeds preserved on fuzz_malloc and fuzz_pathname
+    let malloc_entry = targets
+        .iter()
+        .find(|t| t["target"].as_str() == Some("fuzz_malloc"))
+        .unwrap();
+    assert!(
+        malloc_entry["known_regression_seeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("leak-fda3fea5664e1bcade667a36be834ed30b83bc54.regression"))
+    );
+    let setjmp_entry = targets
+        .iter()
+        .find(|t| t["target"].as_str() == Some("fuzz_setjmp"))
+        .unwrap();
+    assert_eq!(
+        setjmp_entry["execution_env"].as_str(),
+        Some("release_without_debug_assertions_required")
+    );
+
+    // Structured JSONL log has 66 per-target records + 1 before_after_admitted_sets record
+    let log_text = fs::read_to_string(&log).expect("read jsonl log");
+    let lines: Vec<serde_json::Value> = log_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid jsonl line"))
+        .collect();
+    assert_eq!(lines.len(), 67);
+    assert!(lines.iter().all(|r| r["status"].as_str() == Some("pass")));
+    assert!(
+        lines
+            .iter()
+            .any(|r| r["trace_id"].as_str() == Some("rc60-61::before_after_admitted_sets"))
+    );
+}
+
+#[test]
+fn checker_rejects_hash_only_corpus_orphaned_bins_invalid_directives_empty_seeds_and_dead_parser() {
+    let temp = temp_dir("fuzz-corpus-quality-negatives");
+    let fuzz_dir = temp.join("crates/frankenlibc-fuzz");
+    let targets_dir = fuzz_dir.join("fuzz_targets");
+    let corpus_dir = fuzz_dir.join("corpus");
+    fs::create_dir_all(&targets_dir).unwrap();
+    fs::create_dir_all(&corpus_dir).unwrap();
+
+    // Cargo.toml has fuzz_good, fuzz_hash_only, fuzz_bad_dir, fuzz_dead, and orphaned fuzz_ghost
+    fs::write(
+        fuzz_dir.join("Cargo.toml"),
+        r#"[package]
+name = "frankenlibc-fuzz"
+version = "0.0.0"
+
+[[bin]]
+name = "fuzz_good"
+path = "fuzz_targets/fuzz_good.rs"
+
+[[bin]]
+name = "fuzz_hash_only"
+path = "fuzz_targets/fuzz_hash_only.rs"
+
+[[bin]]
+name = "fuzz_bad_dir"
+path = "fuzz_targets/fuzz_bad_dir.rs"
+
+[[bin]]
+name = "fuzz_dead"
+path = "fuzz_targets/fuzz_dead.rs"
+
+[[bin]]
+name = "fuzz_ghost"
+path = "fuzz_targets/fuzz_ghost.rs"
+"#,
+    )
+    .unwrap();
+
+    // 1. fuzz_good: valid directive parser + 1 valid directed seed + 1 invented hash file (must be ignored!)
+    fs::write(
+        targets_dir.join("fuzz_good.rs"),
+        r#"fn directed_input(d: &[u8]) -> Option<&[u8]> { d.strip_prefix(b"good:") }
+fuzz_target!(|data: &[u8]| { let _ = directed_input(data); });
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(corpus_dir.join("fuzz_good")).unwrap();
+    fs::write(
+        corpus_dir.join("fuzz_good/seed_directed_ok"),
+        b"good:valid\n",
+    )
+    .unwrap();
+    // Invented local hash-named file MUST NOT count toward corpus_file_count
+    fs::write(
+        corpus_dir.join("fuzz_good/0123456789abcdef0123456789abcdef01234567"),
+        b"junk_local_hash",
+    )
+    .unwrap();
+
+    // 2. fuzz_hash_only: ONLY a hex-hash file, zero tracked seed_* files
+    fs::write(
+        targets_dir.join("fuzz_hash_only.rs"),
+        "fuzz_target!(|data: &[u8]| { let _ = data.len(); });\n",
+    )
+    .unwrap();
+    fs::create_dir_all(corpus_dir.join("fuzz_hash_only")).unwrap();
+    fs::write(
+        corpus_dir.join("fuzz_hash_only/deadbeef0123456789abcdef0123456789abcdef"),
+        b"only_hash",
+    )
+    .unwrap();
+
+    // 3. fuzz_bad_dir: invalid directive prefix + empty seed file
+    fs::write(
+        targets_dir.join("fuzz_bad_dir.rs"),
+        r#"fn directed_input(d: &[u8]) -> Option<&[u8]> { d.strip_prefix(b"bad:") }
+fuzz_target!(|data: &[u8]| { let _ = directed_input(data); });
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(corpus_dir.join("fuzz_bad_dir")).unwrap();
+    fs::write(
+        corpus_dir.join("fuzz_bad_dir/seed_directed_wrong_prefix"),
+        b"wrong_prefix:abc\n",
+    )
+    .unwrap();
+    fs::write(corpus_dir.join("fuzz_bad_dir/seed_directed_empty"), b"").unwrap();
+
+    // 4. fuzz_dead: dead parser that accepts no input
+    fs::write(
+        targets_dir.join("fuzz_dead.rs"),
+        "fuzz_target!(|_data: &[u8]| {});\n",
+    )
+    .unwrap();
+    fs::create_dir_all(corpus_dir.join("fuzz_dead")).unwrap();
+    fs::write(corpus_dir.join("fuzz_dead/seed_directed_one"), b"abc").unwrap();
+
+    // 5. fuzz_unregistered: source exists but missing from Cargo.toml and declared_targets
+    fs::write(
+        targets_dir.join("fuzz_unregistered.rs"),
+        "fuzz_target!(|data: &[u8]| { let _ = data.len(); });\n",
+    )
+    .unwrap();
+    fs::create_dir_all(corpus_dir.join("fuzz_unregistered")).unwrap();
+    fs::write(
+        corpus_dir.join("fuzz_unregistered/seed_directed_one"),
+        b"abc",
+    )
+    .unwrap();
+
+    let manifest = json!({
+        "schema_version": "fuzz_corpus_quality.v1",
+        "bead": "bd-n0apt.2",
+        "policy": {
+            "min_corpus_files": 1,
+            "min_readable_seed_files_all_targets": 1,
+            "reject_hash_only_corpus": true,
+            "reject_empty_seeds": true,
+            "require_cargo_bin_join": true,
+            "required_targets": ["fuzz_good"],
+            "required_directed_targets": {
+                "fuzz_good": { "min_readable_seed_files": 1, "required_prefixes": ["good:"] },
+                "fuzz_bad_dir": { "min_readable_seed_files": 1, "required_prefixes": ["bad:"] }
+            },
+            "declared_targets": {
+                "fuzz_good": { "family": "test", "parser_kind": "directive_prefix_with_fallback", "execution_env": "standard", "known_regression_seeds": ["missing.regression"] },
+                "fuzz_hash_only": { "family": "test", "parser_kind": "raw_bytes_structured", "execution_env": "standard", "known_regression_seeds": [] },
+                "fuzz_bad_dir": { "family": "test", "parser_kind": "directive_prefix_with_fallback", "execution_env": "standard", "known_regression_seeds": [] },
+                "fuzz_dead": { "family": "test", "parser_kind": "raw_bytes_structured", "execution_env": "standard", "known_regression_seeds": [] },
+                "fuzz_manifest_orphan": { "family": "test", "parser_kind": "raw_bytes_structured", "execution_env": "standard", "known_regression_seeds": [] }
+            }
+        }
+    });
+    let manifest_path = temp.join("manifest.json");
+    let report_path = temp.join("report.json");
+    let log_path = temp.join("log.jsonl");
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let output = run_checker_with_args(&temp, &manifest_path, &report_path, &log_path);
+    assert!(
+        !output.status.success(),
+        "negative control suite must fail with non-zero exit"
+    );
+    let report = load_json(&report_path);
+    let errors = report["findings"]["errors"].as_array().unwrap();
+    let has_err = |target: &str, code_prefix: &str| {
+        errors.iter().any(|e| {
+            e["target"].as_str() == Some(target)
+                && e["code"]
+                    .as_str()
+                    .is_some_and(|c| c.starts_with(code_prefix))
+        })
+    };
+
+    assert!(has_err("fuzz_ghost", "orphaned_cargo_bin"));
+    assert!(has_err("fuzz_unregistered", "unregistered_fuzz_target"));
+    assert!(has_err("fuzz_unregistered", "undeclared_fuzz_target"));
+    assert!(has_err("fuzz_manifest_orphan", "orphaned_manifest_target"));
+    assert!(has_err(
+        "fuzz_hash_only",
+        "hash_only_corpus_no_tracked_seeds"
+    ));
+    assert!(has_err(
+        "fuzz_bad_dir",
+        "empty_seed_file:seed_directed_empty"
+    ));
+    assert!(has_err(
+        "fuzz_bad_dir",
+        "invalid_directive_seed:seed_directed_wrong_prefix"
+    ));
+    assert!(has_err("fuzz_dead", "dead_parser_accepts_no_input"));
+    assert!(has_err(
+        "fuzz_good",
+        "missing_known_regression_seed:missing.regression"
+    ));
+
+    // Confirm invented local hash file in fuzz_good did NOT inflate corpus_file_count (remains 1, local_hash_file_count == 1)
+    let good = report["target_assessments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["target"].as_str() == Some("fuzz_good"))
+        .unwrap();
+    assert_eq!(good["corpus_file_count"].as_u64(), Some(1));
+    assert_eq!(good["local_hash_file_count"].as_u64(), Some(1));
+}
