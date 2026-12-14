@@ -450,6 +450,19 @@ impl StreamBuffer {
         self.write_len -= consumed;
     }
 
+    /// Restore output accepted before an interrupted overflowing write.
+    ///
+    /// `previous` must be the preexisting prefix returned in this buffer's
+    /// latest `WriteResult`, and its storage must not have been replaced since
+    /// that write. It already fitted in the materialized buffer, so recovery
+    /// never allocates. Speculative new tail bytes from the interrupted call
+    /// are discarded; bytes acknowledged by the sink must not be replayed.
+    pub fn restore_interrupted_write(&mut self, previous: &[u8], acknowledged: usize) {
+        let retained = &previous[acknowledged.min(previous.len())..];
+        self.data[..retained.len()].copy_from_slice(retained);
+        self.write_len = retained.len();
+    }
+
     /// The write buffer as `(base address, bytes staged, capacity)` for a
     /// Full-buffered buffer whose storage exists: what glibc exposes as
     /// `_IO_write_base`, `_IO_write_ptr - _IO_write_base` and
@@ -955,6 +968,32 @@ mod tests {
         let r = b.write(&[b'y'; 50]).unwrap();
         assert_eq!(r.flush_data.len(), 60);
         assert_eq!(r.buffered, 0);
+    }
+
+    #[test]
+    fn interrupted_overflow_retains_only_unsent_prior_bytes_in_user_storage() {
+        for acknowledged in [0, 9, 32, 40] {
+            let (storage, address, released) = user_buffer(128);
+            let mut buffer = StreamBuffer::new(BufMode::Full, 128);
+            buffer.use_borrowed_storage(storage);
+            let previous = [b'P'; 32];
+            assert!(!buffer.write(&previous).unwrap().flush_needed);
+            let next = [b'N'; 200];
+            let result = buffer.write(&next).unwrap();
+            assert_eq!(result.buffered, 104);
+            assert_eq!(buffer.pending_write_data(), &[b'N'; 104]);
+
+            buffer.restore_interrupted_write(
+                &result.flush_data[..result.flushed_from_buffer],
+                acknowledged,
+            );
+            assert_eq!(
+                buffer.pending_write_data(),
+                &previous[acknowledged.min(32)..]
+            );
+            assert_eq!(buffer.borrowed_storage_window(), Some((address, 128)));
+            assert_eq!(released.load(std::sync::atomic::Ordering::Relaxed), 0);
+        }
     }
 
     fn property_proptest_config(default_cases: u32) -> ProptestConfig {

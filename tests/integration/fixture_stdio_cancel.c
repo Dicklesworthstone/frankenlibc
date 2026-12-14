@@ -68,6 +68,10 @@ struct read_case {
   int recursive;
   int committed_prefix;
   size_t pending_after_cancel;
+  int overflow;
+  size_t prior_size;
+  char *borrowed_buffer;
+  size_t borrowed_capacity;
   char syscall_path[128];
 };
 
@@ -352,7 +356,7 @@ static void cleanup(void *argument) {
   /* Both functions need the stream's normal state/lock after the interrupted
    * Rust frame has unwound. A successful ftrylockfile alone would check only
    * the separately managed explicit FILE lock. */
-  if (strcmp(test->phase, "partial-flush") == 0) {
+  if (strcmp(test->phase, "partial-flush") == 0 || test->overflow) {
     /* Keep the pending output intact: purging here would hide replay of bytes
      * that the native send adapter already reported as accepted. The parent
      * drains that prefix and completes the remaining flush after the join. */
@@ -673,6 +677,68 @@ static void verify_partial_flush(const struct read_case *test, int peer) {
       fail("stdio cancellation: resumed flush changed byte order", 112);
 }
 
+static void verify_overflow_recovery(const struct read_case *test, int peer) {
+  uintptr_t base = (uintptr_t)test->stream->_IO_write_base;
+  uintptr_t cursor = (uintptr_t)test->stream->_IO_write_ptr;
+  if (base != (uintptr_t)test->borrowed_buffer || cursor < base ||
+      cursor - base != test->pending_after_cancel ||
+      test->pending_after_cancel > test->borrowed_capacity ||
+      __fpending(test->stream) != test->pending_after_cancel)
+    fail("stdio cancellation: recovered borrowed buffer header disagreed", 113);
+
+  int partial = strcmp(test->phase, "partial-overflow") == 0;
+  if (partial && !test->expect_native) {
+    /* A GNU blocking write may have sent bytes without returning its partial
+     * count before cancellation. Record that state; the no-progress cases
+     * independently check its prior-byte guarantee. Native socket writes
+     * expose each accepted count and support the stronger no-replay check. */
+    printf("GNU partial overflow: committed=%d pending=%zu\n",
+           test->committed_prefix, test->pending_after_cancel);
+    __fpurge(test->stream);
+    drain_socket(peer);
+    return;
+  }
+
+  size_t committed = partial ? (size_t)test->committed_prefix : 0;
+  size_t retained = test->prior_size - committed;
+  if (test->pending_after_cancel < retained ||
+      (partial && test->pending_after_cancel != retained))
+    fail("stdio cancellation: prior accepted overflow bytes were lost or replayed", 113);
+  for (size_t i = 0; i < retained; i++)
+    if (test->borrowed_buffer[i] != (char)('!' + (committed + i) % 90))
+      fail("stdio cancellation: prior overflow suffix changed", 113);
+
+  if (!partial)
+    drain_socket(peer);
+  char bytes[32768];
+  size_t total = 0;
+  for (int pass = 0; pass < 2; pass++) {
+    for (;;) {
+      ssize_t count = syscall(SYS_recvfrom, peer, bytes + total, sizeof(bytes) - total,
+                              MSG_DONTWAIT, NULL, NULL);
+      if (count < 0 && errno == EAGAIN) break;
+      if (count <= 0 || (size_t)count >= sizeof(bytes) - total)
+        fail("stdio cancellation: overflow recovery drain failed", 113);
+      total += (size_t)count;
+    }
+    if (pass == 0) {
+      if (total != committed)
+        fail("stdio cancellation: committed overflow prefix changed", 113);
+      int capacity = 65536;
+      clearerr(test->stream);
+      if (setsockopt(test->fd, SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity)) != 0 ||
+          fflush(test->stream) != 0)
+        fail("stdio cancellation: recovered overflow could not be flushed", 113);
+    }
+  }
+  if (total != committed + test->pending_after_cancel ||
+      __fpending(test->stream) != 0 || ferror(test->stream))
+    fail("stdio cancellation: recovered overflow flush lost or duplicated bytes", 113);
+  for (size_t i = 0; i < test->prior_size; i++)
+    if (bytes[i] != (char)('!' + i % 90))
+      fail("stdio cancellation: recovered prior output changed byte order", 113);
+}
+
 int main(int argc, char **argv) {
   if (argc != 4 && argc != 6)
     fail("usage: fixture SYMBOL PHASE PATH [socket host|native]", 2);
@@ -683,6 +749,8 @@ int main(int argc, char **argv) {
   test.path = argv[3];
   test.output = named_in(test.name, output_cases);
   test.wide = named_in(test.name, wide_cases);
+  test.overflow = strcmp(test.phase, "overflow") == 0 ||
+                  strcmp(test.phase, "partial-overflow") == 0;
   if (argc == 6) {
     if (strcmp(argv[4], "socket") || (strcmp(argv[5], "host") && strcmp(argv[5], "native")))
       fail("stdio cancellation: unknown transport or backend", 2);
@@ -697,7 +765,8 @@ int main(int argc, char **argv) {
     fail("stdio cancellation: UTF-8 locale unavailable", 2);
   if (strcmp(test.phase, "blocked") && strcmp(test.phase, "pending") &&
       strcmp(test.phase, "disabled") && strcmp(test.phase, "buffered") &&
-      strcmp(test.phase, "partial") && strcmp(test.phase, "partial-flush"))
+      strcmp(test.phase, "partial") && strcmp(test.phase, "partial-flush") &&
+      !test.overflow)
     fail("stdio cancellation: unknown phase", 2);
   if (strcmp(test.path, "cold") && strcmp(test.path, "warm") &&
       strcmp(test.path, "unbuffered") && strcmp(test.path, "line") &&
@@ -713,6 +782,12 @@ int main(int argc, char **argv) {
   if (strcmp(test.phase, "partial-flush") == 0 &&
       (!test.socket_io || !is_case(&test, "fflush")))
     fail("stdio cancellation: partial flush requires socket fflush", 2);
+  if (test.overflow && (!test.socket_io || !test.output || test.wide ||
+      (strcmp(test.path, "warm") && strcmp(test.path, "line"))))
+    fail("stdio cancellation: overflow requires buffered byte socket output", 2);
+  if (strcmp(test.phase, "partial-overflow") == 0 &&
+      (!is_case(&test, "fwrite-large") || strcmp(test.path, "warm")))
+    fail("stdio cancellation: partial overflow requires warm fwrite-large", 2);
 
   const char *lookup_name = test.name;
   if (is_case(&test, "fread-large"))
@@ -735,7 +810,8 @@ int main(int argc, char **argv) {
     const char *const providers[] = {"pthread_join", "pthread_timedjoin_np", "pthread_cancel",
         "pthread_self", "pthread_setcancelstate", "__pthread_register_cancel",
         "__pthread_unregister_cancel", "__pthread_unwind_next", "flockfile", "funlockfile",
-        "ftrylockfile", "__fpurge", "__errno_location", NULL};
+        "ftrylockfile", "__fpurge", "__fpending", "clearerr", "fflush", "setvbuf",
+        "__errno_location", NULL};
     for (size_t i = 0; providers[i]; i++) verify_provider(dlsym(RTLD_DEFAULT, providers[i]));
     /* A line read must not discover an allocator hazard instead of testing I/O
      * cancellation: provide its caller-owned space before creating the worker. */
@@ -750,7 +826,8 @@ int main(int argc, char **argv) {
     fail("stdio cancellation: transport creation failed", 97);
   test.fd = descriptors[test.output ? 1 : 0];
   int partial_transfer = strcmp(test.phase, "partial") == 0 ||
-                         strcmp(test.phase, "partial-flush") == 0;
+                         strcmp(test.phase, "partial-flush") == 0 ||
+                         strcmp(test.phase, "partial-overflow") == 0;
   if (partial_transfer) {
     int size = 4096;
     if (setsockopt(test.fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) != 0)
@@ -769,12 +846,23 @@ int main(int argc, char **argv) {
                  is_case(&test, "_IO_fclose");
   int buffering = strcmp(test.path, "line") == 0 ? _IOLBF :
       (strcmp(test.path, "unbuffered") == 0 ||
-       (test.output && strcmp(test.phase, "buffered") != 0 && !flushing)
+       (test.output && strcmp(test.phase, "buffered") != 0 && !flushing && !test.overflow)
            ? _IONBF : _IOFBF);
   char flush_buffer[32768];
+  char *provided_buffer = NULL;
+  size_t provided_capacity = 8192;
+  if (strcmp(test.phase, "partial-flush") == 0) {
+    provided_buffer = flush_buffer;
+    provided_capacity = sizeof(flush_buffer);
+  } else if (test.overflow) {
+    provided_buffer = flush_buffer;
+    provided_capacity = partial_transfer ? 16384 : 128;
+    test.borrowed_buffer = provided_buffer;
+    test.borrowed_capacity = provided_capacity;
+    test.prior_size = strcmp(test.path, "line") == 0 ? 32 : provided_capacity;
+  }
   if (strcmp(test.path, "memory") != 0 &&
-      setvbuf(test.stream, strcmp(test.phase, "partial-flush") == 0 ? flush_buffer : NULL, buffering,
-              strcmp(test.phase, "partial-flush") == 0 ? 32768 : 8192) != 0)
+      setvbuf(test.stream, provided_buffer, buffering, provided_capacity) != 0)
     fail("stdio cancellation: setvbuf failed", 97);
   FILE *saved_stdin = stdin;
   FILE *saved_stdout = stdout;
@@ -789,7 +877,15 @@ int main(int argc, char **argv) {
       if (test.socket_io) fill_socket(descriptors[1]);
       else fill_pipe(descriptors[1]);
     }
-    if (strcmp(test.phase, "partial-flush") == 0) {
+    if (test.overflow) {
+      /* Individual accepted writes fill the buffer without GNU's direct-write
+       * shortcut for a fresh stream. None may reach the already full socket. */
+      for (size_t i = 0; i < test.prior_size; i++)
+        if (fputc((int)('!' + i % 90), test.stream) == EOF)
+          fail("stdio cancellation: prior output setup failed", 113);
+      if (__fpending(test.stream) != test.prior_size)
+        fail("stdio cancellation: prior output was not buffered", 113);
+    } else if (strcmp(test.phase, "partial-flush") == 0) {
       char bytes[16384];
       for (size_t i = 0; i < sizeof(bytes); i++) bytes[i] = (char)('!' + i % 90);
       if (fwrite(bytes, 1, sizeof(bytes), test.stream) != sizeof(bytes) ||
@@ -812,7 +908,7 @@ int main(int argc, char **argv) {
     fail("stdio cancellation: thread creation failed", 99);
   void *result = NULL;
   if (strcmp(test.phase, "blocked") == 0 || strcmp(test.phase, "disabled") == 0 ||
-      partial_transfer) {
+      partial_transfer || test.overflow) {
     wait_for_read(&test);
     if (partial_transfer &&
         (syscall(SYS_ioctl, descriptors[0], FIONREAD, &test.committed_prefix) != 0 ||
@@ -846,7 +942,7 @@ int main(int argc, char **argv) {
     fail("stdio cancellation: join did not complete", 103);
   int expected_cancel = strcmp(test.phase, "pending") == 0 ||
                         strcmp(test.phase, "blocked") == 0 ||
-                        partial_transfer;
+                        partial_transfer || test.overflow;
   if (expected_cancel) {
     if (result != PTHREAD_CANCELED || test.cleaned != 1 || test.reused != 1)
       fail("stdio cancellation: cancellation or stream cleanup was lost", 104);
@@ -865,6 +961,8 @@ int main(int argc, char **argv) {
     verify_partial_output(&test, descriptors[0]);
   else if (strcmp(test.phase, "partial-flush") == 0)
     verify_partial_flush(&test, descriptors[0]);
+  else if (test.overflow)
+    verify_overflow_recovery(&test, descriptors[0]);
   else if (test.output && strcmp(test.path, "memory") != 0) {
     if (test.socket_io) drain_socket(descriptors[0]);
     else drain_pipe(descriptors[0]);

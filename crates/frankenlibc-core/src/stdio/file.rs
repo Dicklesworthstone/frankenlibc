@@ -1695,6 +1695,17 @@ impl StdioStream {
         self.buffer.consume_flushed_prefix(count);
     }
 
+    /// Recover the prior accepted output after cancellation while flushing a
+    /// `buffer_write` result. The caller retains the stream lock and the
+    /// detached result, and must not replace buffering before this recovery.
+    /// No new storage is needed. The logical position already counts the old
+    /// prefix; only acknowledged bytes from the interrupted call advance it.
+    pub fn restore_interrupted_write(&mut self, previous: &[u8], acknowledged: usize) {
+        self.buffer
+            .restore_interrupted_write(previous, acknowledged);
+        self.advance_offset(acknowledged.saturating_sub(previous.len()));
+    }
+
     // -----------------------------------------------------------------------
     // Read operations
     // -----------------------------------------------------------------------
@@ -3329,6 +3340,36 @@ mod tests {
         assert_eq!(stream.offset(), 18);
         assert!(!stream.buffer_write(b"fresh").unwrap().flush_needed);
         assert_eq!(stream.pending_flush(), b"fresh");
+    }
+
+    #[test]
+    fn interrupted_overflow_accounts_acknowledged_new_bytes_once() {
+        let flags = OpenFlags {
+            writable: true,
+            ..Default::default()
+        };
+        for (acknowledged, expected_pending, expected_offset) in
+            [(0, &b"prior"[..], 5), (2, &b"ior"[..], 5), (8, &b""[..], 8)]
+        {
+            let mut stream = StdioStream::new(3, flags);
+            assert!(stream.set_buffering(BufMode::Full, 128));
+            assert!(!stream.buffer_write(b"prior").unwrap().flush_needed);
+            stream.set_offset(5);
+            let next = [b'N'; 200];
+            let result = stream.buffer_write(&next).unwrap();
+            assert!(result.flush_needed);
+            assert_eq!(result.buffered, 77);
+
+            stream.restore_interrupted_write(
+                &result.flush_data[..result.flushed_from_buffer],
+                acknowledged,
+            );
+            assert_eq!(stream.pending_flush(), expected_pending);
+            assert_eq!(stream.offset(), expected_offset);
+            stream.consume_flushed_prefix(expected_pending.len());
+            assert!(stream.pending_flush().is_empty());
+            assert_eq!(stream.offset(), expected_offset);
+        }
     }
 
     #[test]

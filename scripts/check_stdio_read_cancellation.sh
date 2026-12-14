@@ -2,8 +2,8 @@
 # Exercise real native stdio cancellation, GNU behavior, and unwind cleanup.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-if [[ $# -lt 1 || $# -gt 2 || ! -f $1 || ( $# -eq 2 && $2 != --native-sockets ) ]]; then
-  echo "usage: $0 /absolute/path/to/libfrankenlibc_abi.so [--native-sockets]" >&2
+if [[ $# -lt 1 || $# -gt 2 || ! -f $1 || ( $# -eq 2 && $2 != --native-sockets && $2 != --buffered-overflow ) ]]; then
+  echo "usage: $0 /absolute/path/to/libfrankenlibc_abi.so [--native-sockets|--buffered-overflow]" >&2
   exit 2
 fi
 library=$(realpath -e -- "$1")
@@ -16,7 +16,7 @@ mkdir -p -- "$out"
 sha256sum "$library" "$root/tests/integration/fixture_stdio_cancel.c" \
   "$out/fixture-c" "$out/fixture-cpp" > "$out/input-sha256.txt"
 
-if [[ ${2:-} == --native-sockets ]]; then
+if [[ ${2:-} == --native-sockets || ${2:-} == --buffered-overflow ]]; then
   host_library=$(env -u LD_PRELOAD ldd "$out/fixture-c" |
     awk '$1 == "libc.so.6" && $2 == "=>" { print $3 }')
   if [[ -z $host_library || ! -f $host_library ]]; then
@@ -54,6 +54,43 @@ if [[ ${2:-} == --native-sockets ]]; then
     done
     socket_count=$((socket_count + 1))
   }
+
+  if [[ ${2:-} == --buffered-overflow ]]; then
+    printf 'PASS fwrite-large partial-overflow warm\n' > "$out/socket-partial-overflow-expected.out"
+    for language in c cpp; do
+      # Every detached descriptor flush family, borrowed FILE header macros,
+      # and both full-buffer and newline-triggered flushing retain old output.
+      for symbol in fputc macro-putc_unlocked fputs fputs_unlocked fwrite fwrite_unlocked \
+        fprintf printf vfprintf vprintf puts __overflow; do
+        run_socket_case "$language" "$symbol" overflow warm
+        run_socket_case "$language" "$symbol" overflow line
+      done
+      env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_THREAD_NATIVE \
+        FRANKENLIBC_TEST_LIBRARY="$host_library" \
+        timeout --kill-after=2s 8s "$out/fixture-$language" fwrite-large partial-overflow warm socket host \
+        > "$out/socket-partial-overflow-$language-host.out" 2> "$out/socket-partial-overflow-$language-host.err"
+      grep -Eq '^GNU partial overflow: committed=[1-9][0-9]* pending=[0-9]+$' \
+        "$out/socket-partial-overflow-$language-host.out"
+      grep -qx 'PASS fwrite-large partial-overflow warm' "$out/socket-partial-overflow-$language-host.out"
+      test ! -s "$out/socket-partial-overflow-$language-host.err"
+      for mode in strict hardened; do
+        if ! timeout --kill-after=2s 8s env LD_PRELOAD="$library" \
+          FRANKENLIBC_MODE="$mode" FRANKENLIBC_THREAD_NATIVE=1 FRANKENLIBC_TEST_LIBRARY="$library" \
+          "$out/fixture-$language" fwrite-large partial-overflow warm socket native \
+          > "$out/socket-partial-overflow-$language-$mode.out" 2> "$out/socket-partial-overflow-$language-$mode.err"; then
+          cat "$out/socket-partial-overflow-$language-$mode.err" >&2
+          echo "FAIL socket/$language/fwrite-large/partial-overflow/warm/$mode/native" >&2
+          exit 1
+        fi
+        cmp "$out/socket-partial-overflow-expected.out" "$out/socket-partial-overflow-$language-$mode.out"
+        test ! -s "$out/socket-partial-overflow-$language-$mode.err"
+        echo "PASS socket/$language/fwrite-large/partial-overflow/warm/$mode/native"
+      done
+    done
+    test "$socket_count" -eq 48
+    echo "Buffered FILE cancellation: $socket_count GNU prior-byte oracle cases, $((socket_count * 4)) hosted/native candidate cases, 4 native partial-overflow cases (2 separate GNU observations) passed"
+    exit 0
+  fi
 
   printf 'PASS fflush partial-flush warm\n' > "$out/socket-partial-flush-expected.out"
   for language in c cpp; do

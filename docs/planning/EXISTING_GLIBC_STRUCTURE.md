@@ -478,3 +478,25 @@ behavior. `AI_IDN` remains the explicit locale-aware input conversion path,
 with its existing encoding errors. Regression controls must distinguish
 raw keys, aliases, canonical output, missing names, numeric-only rejection,
 and byte-preserving interface lookup.
+
+## 22. Buffered Output Interrupted by Cancellation
+
+A byte-output call that overflows a native stream's full or line buffer must
+not destroy output accepted by an earlier successful call when its descriptor
+write is cancelled. Until the write completes, retain enough owned state to
+restore the unacknowledged pre-call prefix without allocating during unwind.
+Record each acknowledged write before the next cancellation point, so cleanup
+or a later `fflush` cannot replay bytes already sent. Discard the interrupted
+call's speculative buffered tail rather than letting it overtake older output.
+Keep the logical offset and published pending-byte count consistent with the
+retained prefix and any new bytes that actually reached the descriptor.
+
+This is a recovery guarantee for previously accepted output, including storage
+provided by `setvbuf`. It does not require retaining every byte from the
+interrupted call: GNU can retain a larger partially filled buffer in that
+case. Ordinary write-error returns retain their existing GNU-compatible
+discard and short-count rules. Apply the cancellation recovery to every
+descriptor-backed byte-output path that uses the shared buffering result,
+including `fwrite`, string output, and formatted output. Regression controls
+must interrupt both a blocked first write and a write after partial progress,
+then flush from a surviving thread and check ordering without duplicated bytes.

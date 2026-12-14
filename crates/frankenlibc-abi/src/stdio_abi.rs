@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use frankenlibc_core::errno;
+use frankenlibc_core::stdio::buffer::WriteResult;
 use frankenlibc_core::stdio::{
     BufMode, OpenFlags, ReadUntil, StdioStream, flags_to_oflags, parse_mode,
 };
@@ -5043,6 +5044,72 @@ fn write_memstream_chunk(stream: &mut StdioStream, bytes: &[u8]) -> usize {
     }
 }
 
+/// An overflowing write detaches the old buffer and may stage a new tail
+/// before entering a descriptor cancellation point. Keep its previous output
+/// recoverable until the sink returns normally. The detached result outlives
+/// this guard and the stream remains locked, so unwinding can restore the
+/// unacknowledged prefix into the existing storage without allocation.
+struct BufferedWriteRecovery<'stream, 'data> {
+    stream: &'stream mut StdioStream,
+    previous: &'data [u8],
+    acknowledged: usize,
+    armed: bool,
+}
+
+impl Drop for BufferedWriteRecovery<'_, '_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.stream
+                .restore_interrupted_write(self.previous, self.acknowledged);
+        }
+    }
+}
+
+/// Flush a detached byte-write result while retaining previously accepted
+/// output across cancellation. A normal error leaves GNU discard/accounting
+/// semantics to the caller; cancellation retains only pre-call pending bytes,
+/// never the speculative new tail. Every acknowledged prefix is recorded
+/// before the next write can unwind, so a later cleanup flush cannot replay it.
+unsafe fn flush_buffered_write(
+    stream: &mut StdioStream,
+    result: &WriteResult<'_>,
+    caller: usize,
+) -> (usize, bool) {
+    let fd = stream.fd();
+    let caller = stream_io_caller(stream, caller);
+    let mut recovery = BufferedWriteRecovery {
+        stream,
+        previous: &result.flush_data[..result.flushed_from_buffer],
+        acknowledged: 0,
+        armed: true,
+    };
+    let mut success = true;
+    while recovery.acknowledged < result.flush_data.len() {
+        let pending = &result.flush_data[recovery.acknowledged..];
+        // SAFETY: the detached result owns or borrows this readable span for
+        // the entire call, and the FILE's guard retains exclusive stream state.
+        let rc = unsafe { stream_write_fd(caller, fd, pending.as_ptr().cast(), pending.len()) };
+        let errno_val = if rc < 0 {
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        } else {
+            0
+        };
+        match stream_policy_action(StreamPolicyState::Write, rc, errno_val) {
+            StreamPolicyAction::Retry => continue,
+            StreamPolicyAction::Yield | StreamPolicyAction::Escalate => {
+                // EINTR remains an ordinary observable failure. Restarting
+                // it could block after a non-restarting handler returned.
+                success = false;
+                break;
+            }
+            StreamPolicyAction::Flush | StreamPolicyAction::Buffer => {}
+        }
+        recovery.acknowledged += rc as usize;
+    }
+    recovery.armed = false;
+    (recovery.acknowledged, success)
+}
+
 // Callers either hold the public FILE lock for the complete operation or
 // deliberately implement an unlocked entrypoint. The host sink must preserve
 // that choice on the strict/bootstrap path as well as the membrane path.
@@ -5154,38 +5221,9 @@ unsafe fn write_bytes_with_cookie_writer(
     };
     let flushed_from_buffer = write_result.flushed_from_buffer;
     let total_written = if write_result.flush_needed {
-        let fd = stream_obj.fd();
-        let caller = stream_io_caller(stream_obj, caller);
-        let mut written = 0usize;
-        let mut success = true;
-        while written < write_result.flush_data.len() {
-            let rc = unsafe {
-                stream_write_fd(
-                    caller,
-                    fd,
-                    write_result.flush_data[written..].as_ptr().cast(),
-                    write_result.flush_data.len() - written,
-                )
-            };
-            let errno_val = if rc < 0 {
-                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-            } else {
-                0
-            };
-            match stream_policy_action(StreamPolicyState::Write, rc, errno_val) {
-                StreamPolicyAction::Retry => continue,
-                StreamPolicyAction::Yield | StreamPolicyAction::Escalate => {
-                    success = false;
-                    break;
-                }
-                StreamPolicyAction::Flush | StreamPolicyAction::Buffer => {}
-            }
-            if rc == 0 {
-                success = false;
-                break;
-            }
-            written += rc as usize;
-        }
+        // SAFETY: this descriptor stream stays locked and the detached result
+        // remains live until the flush or cancellation recovery completes.
+        let (written, success) = unsafe { flush_buffered_write(stream_obj, &write_result, caller) };
 
         if success {
             let flushed_new = write_result
@@ -7387,30 +7425,9 @@ pub(crate) unsafe fn fputc_unlocked_for_caller(
 
     let flushed_from_buffer = write_result.flushed_from_buffer;
     let total_written = if write_result.flush_needed {
-        let fd = s.fd();
-        let caller = stream_io_caller(s, caller);
-        let mut written = 0usize;
-        let mut success = true;
-        while written < write_result.flush_data.len() {
-            let rc = unsafe {
-                stream_write_fd(
-                    caller,
-                    fd,
-                    write_result.flush_data[written..].as_ptr().cast(),
-                    write_result.flush_data.len() - written,
-                )
-            };
-            if rc < 0 {
-                // EINTR is an observable write failure, just as in strict mode.
-                // Retrying can block after a non-restarting signal handler returned.
-                success = false;
-                break;
-            } else if rc == 0 {
-                success = false;
-                break;
-            }
-            written += rc as usize;
-        }
+        // SAFETY: this descriptor stream stays locked and the detached result
+        // remains live until the flush or cancellation recovery completes.
+        let (written, success) = unsafe { flush_buffered_write(s, &write_result, caller) };
         if success {
             let flushed_new = write_result
                 .flush_data
@@ -8165,30 +8182,9 @@ pub(crate) unsafe fn fputs_unlocked_for_caller(
     };
     let flushed_from_buffer = write_result.flushed_from_buffer;
     let total_written = if write_result.flush_needed {
-        let fd = stream_obj.fd();
-        let caller = stream_io_caller(stream_obj, caller);
-        let mut written = 0usize;
-        let mut success = true;
-        while written < write_result.flush_data.len() {
-            let rc = unsafe {
-                stream_write_fd(
-                    caller,
-                    fd,
-                    write_result.flush_data[written..].as_ptr().cast(),
-                    write_result.flush_data.len() - written,
-                )
-            };
-            if rc < 0 {
-                // EINTR is an observable write failure, just as in strict mode.
-                // Retrying can block after a non-restarting signal handler returned.
-                success = false;
-                break;
-            } else if rc == 0 {
-                success = false;
-                break;
-            }
-            written += rc as usize;
-        }
+        // SAFETY: this descriptor stream stays locked and the detached result
+        // remains live until the flush or cancellation recovery completes.
+        let (written, success) = unsafe { flush_buffered_write(stream_obj, &write_result, caller) };
         if success {
             let flushed_new = write_result
                 .flush_data
@@ -8806,38 +8802,9 @@ pub(crate) unsafe fn fwrite_unlocked_for_caller(
 
     let flushed_from_buffer = write_result.flushed_from_buffer;
     let total_written = if write_result.flush_needed {
-        let fd = s.fd();
-        let caller = stream_io_caller(s, caller);
-        let mut written = 0usize;
-        let mut success = true;
-        while written < write_result.flush_data.len() {
-            let rc = unsafe {
-                stream_write_fd(
-                    caller,
-                    fd,
-                    write_result.flush_data[written..].as_ptr().cast(),
-                    write_result.flush_data.len() - written,
-                )
-            };
-            let errno_val = if rc < 0 {
-                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-            } else {
-                0
-            };
-            match stream_policy_action(StreamPolicyState::Write, rc, errno_val) {
-                StreamPolicyAction::Retry => continue,
-                StreamPolicyAction::Yield | StreamPolicyAction::Escalate => {
-                    success = false;
-                    break;
-                }
-                StreamPolicyAction::Flush | StreamPolicyAction::Buffer => {}
-            }
-            if rc == 0 {
-                success = false;
-                break;
-            }
-            written += rc as usize;
-        }
+        // SAFETY: this descriptor stream stays locked and the detached result
+        // remains live until the flush or cancellation recovery completes.
+        let (written, success) = unsafe { flush_buffered_write(s, &write_result, caller) };
         if success {
             let flushed_new = write_result
                 .flush_data
@@ -16324,38 +16291,9 @@ pub unsafe extern "C-unwind" fn fprintf(
         };
         let flushed_from_buffer = write_result.flushed_from_buffer;
         if write_result.flush_needed {
-            let fd = s.fd();
-            let caller = stream_io_caller(s, caller);
-            let mut written = 0usize;
-            let mut success = true;
-            while written < write_result.flush_data.len() {
-                let rc = unsafe {
-                    stream_write_fd(
-                        caller,
-                        fd,
-                        write_result.flush_data[written..].as_ptr().cast(),
-                        write_result.flush_data.len() - written,
-                    )
-                };
-                let errno_val = if rc < 0 {
-                    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-                } else {
-                    0
-                };
-                match stream_policy_action(StreamPolicyState::Write, rc, errno_val) {
-                    StreamPolicyAction::Retry => continue,
-                    StreamPolicyAction::Yield | StreamPolicyAction::Escalate => {
-                        success = false;
-                        break;
-                    }
-                    StreamPolicyAction::Flush | StreamPolicyAction::Buffer => {}
-                }
-                if rc == 0 {
-                    success = false;
-                    break;
-                }
-                written += rc as usize;
-            }
+            // SAFETY: this descriptor stream stays locked and the detached
+            // result remains live throughout flush and cancellation recovery.
+            let (written, success) = unsafe { flush_buffered_write(s, &write_result, caller) };
             if success {
                 let flushed_new = write_result
                     .flush_data
@@ -16620,38 +16558,9 @@ pub unsafe extern "C-unwind" fn printf(format: *const c_char, mut args: ...) -> 
         };
         let flushed_from_buffer = write_result.flushed_from_buffer;
         if write_result.flush_needed {
-            let fd = s.fd();
-            let caller = stream_io_caller(s, caller);
-            let mut written = 0usize;
-            let mut success = true;
-            while written < write_result.flush_data.len() {
-                let rc = unsafe {
-                    stream_write_fd(
-                        caller,
-                        fd,
-                        write_result.flush_data[written..].as_ptr().cast(),
-                        write_result.flush_data.len() - written,
-                    )
-                };
-                let errno_val = if rc < 0 {
-                    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-                } else {
-                    0
-                };
-                match stream_policy_action(StreamPolicyState::Write, rc, errno_val) {
-                    StreamPolicyAction::Retry => continue,
-                    StreamPolicyAction::Yield | StreamPolicyAction::Escalate => {
-                        success = false;
-                        break;
-                    }
-                    StreamPolicyAction::Flush | StreamPolicyAction::Buffer => {}
-                }
-                if rc == 0 {
-                    success = false;
-                    break;
-                }
-                written += rc as usize;
-            }
+            // SAFETY: this descriptor stream stays locked and the detached
+            // result remains live throughout flush and cancellation recovery.
+            let (written, success) = unsafe { flush_buffered_write(s, &write_result, caller) };
             if !success {
                 s.set_error();
                 s.mark_flushed();
@@ -17904,38 +17813,9 @@ pub(crate) unsafe fn vfprintf_for_caller(
         };
         let flushed_from_buffer = write_result.flushed_from_buffer;
         if write_result.flush_needed {
-            let fd = s.fd();
-            let caller = stream_io_caller(s, caller);
-            let mut written = 0usize;
-            let mut success = true;
-            while written < write_result.flush_data.len() {
-                let rc = unsafe {
-                    stream_write_fd(
-                        caller,
-                        fd,
-                        write_result.flush_data[written..].as_ptr().cast(),
-                        write_result.flush_data.len() - written,
-                    )
-                };
-                let errno_val = if rc < 0 {
-                    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-                } else {
-                    0
-                };
-                match stream_policy_action(StreamPolicyState::Write, rc, errno_val) {
-                    StreamPolicyAction::Retry => continue,
-                    StreamPolicyAction::Yield | StreamPolicyAction::Escalate => {
-                        success = false;
-                        break;
-                    }
-                    StreamPolicyAction::Flush | StreamPolicyAction::Buffer => {}
-                }
-                if rc == 0 {
-                    success = false;
-                    break;
-                }
-                written += rc as usize;
-            }
+            // SAFETY: this descriptor stream stays locked and the detached
+            // result remains live throughout flush and cancellation recovery.
+            let (written, success) = unsafe { flush_buffered_write(s, &write_result, caller) };
             if !success {
                 s.set_error();
                 s.mark_flushed();
@@ -18156,38 +18036,9 @@ pub(crate) unsafe fn vprintf_for_caller(
         };
         let flushed_from_buffer = write_result.flushed_from_buffer;
         if write_result.flush_needed {
-            let fd = s.fd();
-            let caller = stream_io_caller(s, caller);
-            let mut written = 0usize;
-            let mut success = true;
-            while written < write_result.flush_data.len() {
-                let rc = unsafe {
-                    stream_write_fd(
-                        caller,
-                        fd,
-                        write_result.flush_data[written..].as_ptr().cast(),
-                        write_result.flush_data.len() - written,
-                    )
-                };
-                let errno_val = if rc < 0 {
-                    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-                } else {
-                    0
-                };
-                match stream_policy_action(StreamPolicyState::Write, rc, errno_val) {
-                    StreamPolicyAction::Retry => continue,
-                    StreamPolicyAction::Yield | StreamPolicyAction::Escalate => {
-                        success = false;
-                        break;
-                    }
-                    StreamPolicyAction::Flush | StreamPolicyAction::Buffer => {}
-                }
-                if rc == 0 {
-                    success = false;
-                    break;
-                }
-                written += rc as usize;
-            }
+            // SAFETY: this descriptor stream stays locked and the detached
+            // result remains live throughout flush and cancellation recovery.
+            let (written, success) = unsafe { flush_buffered_write(s, &write_result, caller) };
             if !success {
                 s.set_error();
                 s.mark_flushed();
