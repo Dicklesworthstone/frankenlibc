@@ -419,6 +419,11 @@ if [[ "${FRANKENLIBC_EXTENDED_GATES:-0}" == "1" ]]; then
     echo "PASS"
     echo ""
 
+    echo "--- standalone library and loader receipt checks ---"
+    python3 -B scripts/test_ws8_build.py
+    echo "PASS"
+    echo ""
+
     echo "--- replacement guard (interpose policy) ---"
     bash scripts/check_replacement_guard.sh interpose
     echo "PASS"

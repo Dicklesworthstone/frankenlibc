@@ -18,7 +18,7 @@ if [[ "${MODE}" == "--help" || "${MODE}" == "-h" ]]; then
     echo "WS8_E2E_PACKAGE_PROBE supplies a prebuilt, source-bound installed-artifact probe outside --build."
     echo "WS8_E2E_QEMU_SYSROOT is required when executing a non-native architecture."
     echo "--preflight never builds or promotes; --check/--json execute probes and RCH companion tests."
-    echo "--build builds the native standalone library/probe on RCH and writes source-bound receipts after success."
+    echo "--build builds the native standalone library, interpreter and probe on RCH. The pair and receipt go in WS8_E2E_OUT_DIR/release (default target/conformance/ws8_e2e/release)."
     echo "--real-workloads runs the full real-world standalone workload E2E suite (sqlite3, CLI, C++20/dlopen, .deb install, negative controls)."
     exit 0
 fi
@@ -28,17 +28,26 @@ if [[ "${MODE}" == "--real-workloads" ]]; then
 fi
 if [[ "${MODE}" == "--build" ]]; then
     export RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=1800
-    exec rch exec --job --result-dir target/conformance/ws8_e2e -- bash scripts/check_ws8_e2e_standalone_verification.sh --worker
+    result_dir="$(realpath -m --relative-to="${ROOT}" "${OUT_DIR}")"
+    if [[ "${result_dir}" == . || "${result_dir}" == .. || "${result_dir}" == ../* ]]; then
+        echo "RCH --result-dir requires a subdirectory of the repository" >&2
+        exit 1
+    fi
+    requested_source="$(python3 -B "${ROOT}/scripts/ws8_build.py")"
+    exec rch exec --require-remote --job --fresh-result-dirs --result-dir "${result_dir}" -- env WS8_E2E_OUT_DIR="${result_dir}" bash scripts/check_ws8_e2e_standalone_verification.sh --worker "${requested_source}"
+fi
+if [[ "${MODE}" == "--worker" ]]; then
+    sbh check --need 20G
+    export WS8_REQUESTED_SOURCE="${2:?missing caller source identity}"
 fi
 case "${MODE}" in --check|--json|--preflight|--worker) ;; *) echo "Unknown mode: ${MODE}" >&2; exit 1 ;; esac
 
 mkdir -p "${OUT_DIR}" "$(dirname "${REPORT}")" "$(dirname "${LOG}")"
 
-python3 - "${ROOT}" "${MANIFEST}" "${OUT_DIR}" "${REPORT}" "${LOG}" "${MODE}" <<'PY'
+python3 -B - "${ROOT}" "${MANIFEST}" "${OUT_DIR}" "${REPORT}" "${LOG}" "${MODE}" <<'PY'
 from __future__ import annotations
 
 import json
-import hashlib
 import os
 import pathlib
 import re
@@ -51,6 +60,9 @@ import time
 from typing import Any
 
 ROOT = pathlib.Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(ROOT / "scripts"))
+import ws8_build
+from ws8_build import FEATURES, HOST_LIBRARY, REQUIRED_CHECKS, REQUIRED_PROVIDERS, digest, evaluate_probe
 MANIFEST_PATH = pathlib.Path(sys.argv[2]).resolve()
 OUT_DIR = pathlib.Path(sys.argv[3]).resolve()
 REPORT_PATH = pathlib.Path(sys.argv[4]).resolve()
@@ -105,33 +117,11 @@ def aggregate(rows: list[dict[str, Any]]) -> str:
     return "pass"
 
 
-def digest(path: pathlib.Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def source_identity() -> dict[str, str]:
-    revision = run_cmd(["git", "rev-parse", "HEAD"])
-    files = run_cmd(["git", "ls-files", "-z", "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml", "support_matrix.json", "packaging_spec.json", ".cargo", "crates", "tools", "tests/conformance", "tests/integration/fixture_malloc.c", "scripts/check_ws8_e2e_standalone_verification.sh"])
-    if revision["exit_code"] != 0 or files["exit_code"] != 0 or not files["stdout"]:
-        raise ValueError(f"source_identity_unavailable: {revision} {files}")
-    hasher = hashlib.sha256()
-    for name in sorted(filter(None, files["stdout"].split("\0"))):
-        path = ROOT / name
-        hasher.update(name.encode() + b"\0" + path.read_bytes() + b"\0")
-    return {"source_commit": revision["stdout"].strip(), "source_hash": hasher.hexdigest()}
-
-
-FEATURES = ["owned-tls-cache", "owned-unwind-stub", "standalone"]
-HOST_LIBRARY = re.compile(r"^(?:libc[.-]|libpthread[.-]|libdl[.-]|libm[.-]|librt[.-]|libgcc_s[.-]|ld-linux|ld-musl)")
-REQUIRED_PROVIDERS = {"malloc", "free", "calloc", "realloc", "strlen", "memcpy", "memmove", "strcmp", "snprintf",
-                      "__frankenlibc_healing_action_count", "__frankenlibc_is_runtime_ready"}
-REQUIRED_CHECKS = {
-    "string_pipeline": {"copy_exact", "length_exact", "overlap_move"},
-    "memory_lifecycle": {"calloc_zeroed", "realloc_grow_preserves", "realloc_shrink_preserves"},
-    "format_stdio": {"format_exact", "format_truncation"},
-    "edge_boundary": {"format_zero_capacity", "empty_format", "empty_string", "zero_allocation_then_live_allocation"},
-    "error_handling": {"null_strlen_healed", "foreign_free_healed", "double_free_allocation", "double_free_healed"},
-}
+    requested = json.loads(os.environ["WS8_REQUESTED_SOURCE"]) if MODE == "--worker" else None
+    if MODE == "--worker" and not isinstance(requested, dict):
+        raise ValueError("invalid requested source identity")
+    return ws8_build.source_identity(requested)
 
 
 def inspect_artifact(path: pathlib.Path, arch: str, receipt_path: pathlib.Path | None = None) -> dict[str, Any]:
@@ -167,47 +157,6 @@ def inspect_artifact(path: pathlib.Path, arch: str, receipt_path: pathlib.Path |
     if any(HOST_LIBRARY.match(name) for name in needed) or any("GLIBC" in line for line in undefined):
         return dict(row, status="blocked", reason="host_runtime_dependency", needed=needed, undefined=undefined)
     return dict(row, status="pass", reason="inspection_only_not_boot_proof", needed=needed)
-
-
-def evaluate_probe(run: dict[str, Any], case: str, mode: str, artifact: pathlib.Path) -> dict[str, Any]:
-    result = {"execution": run, "status": "fail", "case_id": case, "mode": mode}
-    if run["exit_code"] != 0 or not run["executed"] or run.get("timed_out"):
-        return dict(result, reason="probe_execution_failed")
-    try:
-        observed = json.loads(run["stdout"])
-        checks = observed["checks"]
-        providers = observed["providers"]
-        maps = observed["maps"]
-        if (observed["case_id"] != case or observed["mode"] != mode or observed["status"] != "pass"
-                or not isinstance(checks, list) or not checks
-                or observed["executed"] != len(checks)
-                or not all(isinstance(c, dict) and c.get("passed") is True and c.get("name") for c in checks)
-                or not isinstance(providers, list) or not providers or not isinstance(maps, str) or not maps):
-            return dict(result, reason="invalid_or_failed_probe_observations", observed=observed)
-        expected = REQUIRED_CHECKS[case] | {"runtime_ready", "child_maps_complete"}
-        if (set(c["name"] for c in checks) != expected or len(checks) != len(expected)
-                or {p["symbol"] for p in providers} != REQUIRED_PROVIDERS
-                or len(providers) != len(REQUIRED_PROVIDERS)):
-            return dict(result, reason="missing_or_duplicate_workload_evidence", observed=observed)
-        mappings = []
-        for line in maps.splitlines():
-            fields = line.split(maxsplit=5)
-            if len(fields) < 5:
-                raise ValueError("malformed maps row")
-            low, high = (int(n, 16) for n in fields[0].split("-"))
-            mappings.append((low, high, fields[1], fields[5] if len(fields) == 6 else ""))
-        for provider in providers:
-            address = int(provider["address"], 16)
-            if not any(low <= address < high and "x" in perms and pathlib.Path(name).resolve() == artifact.resolve()
-                       for low, high, perms, name in mappings if name.startswith("/")):
-                return dict(result, reason="wrong_runtime_provider", observed=observed)
-        host = [name for _, _, _, name in mappings if HOST_LIBRARY.match(pathlib.Path(name).name)]
-        if host:
-            return dict(result, status="blocked", reason="host_runtime_mapped", observed=observed,
-                        host_mappings=sorted(set(host)), supported_abi_execution=True)
-        return dict(result, status="pass", observed=observed, supported_abi_execution=True)
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        return dict(result, reason="malformed_probe_evidence", detail=str(exc))
 
 
 def companion_result(run: dict[str, Any], suites: list[str]) -> dict[str, Any]:
@@ -363,29 +312,48 @@ def build_native() -> dict[str, Any]:
     arch = os.uname().machine
     if arch not in ("x86_64", "aarch64"):
         return {"status": "blocked", "reason": "unsupported_build_architecture"}
-    target = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", str(ROOT / "target"))).resolve()
-    # RCH preserves source mtimes. A changed file can predate the last worker
-    # build, so timestamp freshness alone can certify an obsolete artifact.
-    command = ["cargo", "build", "-Z", "checksum-freshness", "-p", "frankenlibc-abi", "--release", "--features", ",".join(FEATURES), "--target-dir", str(target)]
-    build = run_cmd(command, timeout=1800)
+    # Never issue a receipt for a cached output of some previous job. Use the
+    # same freestanding std/panic configuration as the standalone artifact gate.
+    base = pathlib.Path(os.environ.get("RCH_TARGET_BASE") or "/data/tmp")
+    target = pathlib.Path(tempfile.mkdtemp(prefix="ws8-cargo-", dir=base))
+    env = {"CARGO_TARGET_DIR": str(target)}
+    build = run_cmd(ws8_build.LIBRARY_COMMAND, timeout=1800,
+                    env={**env, "CARGO_PROFILE_RELEASE_PANIC": "immediate-abort"})
     if build["exit_code"] != 0 or build.get("timed_out"):
         return {"status": "blocked", "reason": "standalone_build_did_not_succeed", "execution": build}
-    artifact = target / "release/libfrankenlibc_abi.so"
+    loader_build = run_cmd(ws8_build.LOADER_COMMAND, timeout=1800, env=env)
+    if loader_build["exit_code"] != 0 or loader_build.get("timed_out"):
+        return {"status": "blocked", "reason": "loader_build_did_not_succeed", "execution": loader_build}
+    if source_identity() != identity:
+        return {"status": "fail", "reason": "source_changed_during_build"}
+    # RCH retrieves the result directory, not the worker's Cargo target tree.
+    release = OUT_DIR / "release"
+    release.mkdir(exist_ok=True)
+    artifact = release / "libfrankenlibc_replace.so"
+    loader = release / "ld-frankenlibc.so"
+    shutil.copy2(target / "release/libfrankenlibc_abi.so", artifact)
+    shutil.copy2(target / "release/libld_frankenlibc.so", loader)
+    receipt = dict(identity, artifact_sha256=digest(artifact), architecture=arch, features=FEATURES,
+                   profile="release", command=build["command"], exit_code=build["exit_code"],
+                   ld_so_sha256=digest(loader), loader_command=loader_build["command"],
+                   loader_exit_code=loader_build["exit_code"],
+                   timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                   artifact_state={"path": os.path.relpath(artifact, ROOT), "sha256": digest(artifact),
+                                   "status": "current"},
+                   build_provenance={"cargo_profile": "release", "build_command": build["command"],
+                                     "panic_strategy": "immediate-abort"})
+    pathlib.Path(str(artifact) + ".ws8-build.json").write_text(json.dumps(receipt, indent=2) + "\n")
     probe = OUT_DIR / "ws8_provider_probe"
     compile_probe = compile_provider_probe(artifact, probe, arch)
     if compile_probe["status"] != "pass":
         return compile_probe
     if source_identity() != identity:
         return {"status": "fail", "reason": "source_changed_during_build"}
-    for path, invocation in ((artifact, build),):
-        receipt = dict(identity, artifact_sha256=digest(path), architecture=arch, features=FEATURES,
-                       profile="release", command=invocation["command"], exit_code=invocation["exit_code"],
-                       timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-        pathlib.Path(str(path) + ".ws8-build.json").write_text(json.dumps(receipt, indent=2) + "\n")
     prefix = "WS8_E2E_X86" if arch == "x86_64" else "WS8_E2E_AARCH64"
     os.environ[prefix + "_ARTIFACT"] = str(artifact)
     os.environ[prefix + "_PROBE"] = str(probe)
-    return {"status": "pass", "reason": "build_only_not_isolation", "execution": build, "probe_compilation": compile_probe}
+    return {"status": "pass", "reason": "build_only_not_isolation", "execution": build,
+            "loader_build": loader_build, "probe_compilation": compile_probe}
 
 
 # Execution entrypoint. Unit tests load only the helpers above this boundary.

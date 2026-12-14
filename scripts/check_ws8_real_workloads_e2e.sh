@@ -22,15 +22,16 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-REPLACE_SO="${WS8_REPLACE_SO:-${ROOT}/target/standalone_rc5/libfrankenlibc_replace.so}"
-LD_SO="${WS8_LD_SO:-${ROOT}/target/standalone_rc5/ld-frankenlibc.so}"
+# The worker stages the two binaries and their receipt together on --build.
+REPLACE_SO="${WS8_REPLACE_SO:-${WS8_E2E_OUT_DIR:-${ROOT}/target/conformance/ws8_e2e}/release/libfrankenlibc_replace.so}"
+LD_SO="${WS8_LD_SO:-$(dirname "${REPLACE_SO}")/ld-frankenlibc.so}"
 OUT_DIR="${WS8_REAL_WORKLOADS_OUT_DIR:-${ROOT}/target/conformance/ws8_real_workloads}"
 LOG_PATH="${WS8_REAL_WORKLOADS_LOG:-${ROOT}/target/conformance/ws8_real_workloads_e2e.log.jsonl}"
 REPORT_PATH="${WS8_REAL_WORKLOADS_REPORT:-${ROOT}/target/conformance/ws8_real_workloads_e2e.report.json}"
 
 mkdir -p "${OUT_DIR}" "$(dirname "${LOG_PATH}")" "$(dirname "${REPORT_PATH}")"
 
-python3 - "${ROOT}" "${REPLACE_SO}" "${LD_SO}" "${OUT_DIR}" "${LOG_PATH}" "${REPORT_PATH}" <<'PY'
+python3 -B - "${ROOT}" "${REPLACE_SO}" "${LD_SO}" "${OUT_DIR}" "${LOG_PATH}" "${REPORT_PATH}" <<'PY'
 from __future__ import annotations
 
 import hashlib
@@ -45,6 +46,8 @@ import time
 from typing import Any
 
 ROOT = pathlib.Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(ROOT / "scripts"))
+from ws8_build import HOST_LIBRARY, evaluate_probe, installed_pair, source_identity, verify_pair
 REPLACE_SO = pathlib.Path(sys.argv[2]).resolve()
 LD_SO = pathlib.Path(sys.argv[3]).resolve()
 OUT_DIR = pathlib.Path(sys.argv[4]).resolve()
@@ -53,9 +56,6 @@ REPORT_PATH = pathlib.Path(sys.argv[6]).resolve()
 
 BEAD_ID = "bd-reality-202609-lx578q.6.17"
 TRACE_ID = f"ws8-real-{int(time.time())}-{os.getpid()}"
-HOST_LIB_RE = re.compile(
-    r"^(?:libc[.-]|libpthread[.-]|libdl[.-]|libm[.-]|librt[.-]|libgcc_s[.-]|ld-linux|ld-musl)"
-)
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -95,6 +95,7 @@ def run_cmd(
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return {
         "exit_code": proc.returncode,
+        "executed": True,
         "stdout": proc.stdout,
         "stderr": proc.stderr,
         "elapsed_ms": elapsed_ms,
@@ -131,123 +132,85 @@ def scan_host_mappings(maps_text: str, allowed_prefix: pathlib.Path) -> list[str
         if not mapped.startswith("/"):
             continue
         base = pathlib.Path(mapped).name
-        if HOST_LIB_RE.match(base):
+        if HOST_LIBRARY.match(base):
             resolved = str(pathlib.Path(mapped).resolve()) if os.path.exists(mapped) else mapped
             if not resolved.startswith(allowed_resolved) or "libfrankenlibc_replace.so" not in resolved:
                 hits.add(mapped)
     return sorted(hits)
 
 
-def verify_receipt(artifact: pathlib.Path, receipt_path: pathlib.Path, expected_commit: str) -> tuple[bool, str]:
-    if not receipt_path.is_file():
-        return False, "receipt_missing"
-    try:
-        data = json.loads(receipt_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return False, f"receipt_invalid:{exc}"
-    if data.get("source_commit") != expected_commit:
-        return False, f"stale_source_commit:{data.get('source_commit')}!={expected_commit}"
-    if data.get("artifact_sha256") != sha256_file(artifact):
-        return False, "artifact_sha256_mismatch"
-    if data.get("exit_code") != 0:
-        return False, "nonzero_build_exit_code"
-    return True, "ok"
+RECEIPT = pathlib.Path(str(REPLACE_SO) + ".ws8-build.json")
+
+
+def incomplete_report(reason: str) -> None:
+    row = {"schema_version": "ws8_real_workloads_e2e.v1", "trace_id": TRACE_ID,
+           "bead_id": BEAD_ID, "status": "blocked", "reason": reason,
+           "total_workloads": 0, "records": [], "receipt": str(RECEIPT)}
+    REPORT_PATH.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    LOG_PATH.write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+
+def validate_outputs() -> None:
+    inputs = (REPLACE_SO, LD_SO, RECEIPT, ROOT / "target/conformance/standalone_replacement_artifact.report.json")
+    if LOG_PATH == REPORT_PATH or (LOG_PATH.exists() and REPORT_PATH.exists() and LOG_PATH.samefile(REPORT_PATH)):
+        raise ValueError("report and log must be distinct")
+    for output in (LOG_PATH, REPORT_PATH):
+        if any(output == p.resolve() or (output.exists() and p.exists() and output.samefile(p)) for p in inputs):
+            raise ValueError(f"output aliases a build input: {output}")
 
 
 def main() -> int:
-    source_commit = run_cmd(["git", "rev-parse", "HEAD"])["stdout"].strip()
+    # Invalidate old results even if this invocation stops before the first case.
+    incomplete_report("workloads_incomplete")
     if not REPLACE_SO.is_file() or not LD_SO.is_file():
-        print(f"FAIL: missing standalone artifacts: replace={REPLACE_SO} ld={LD_SO}", file=sys.stderr)
-        return 1
+        raise ValueError(f"missing standalone artifacts: replace={REPLACE_SO} ld={LD_SO}")
 
+    identity = source_identity()
+    source_commit = identity["source_commit"]
     replace_sha = sha256_file(REPLACE_SO)
     ld_sha = sha256_file(LD_SO)
+    if not RECEIPT.is_file():
+        raise ValueError("standalone build receipt: receipt_missing")
+    receipt_sha = sha256_file(RECEIPT)
+    fresh_ok, fresh_reason = verify_pair(REPLACE_SO, LD_SO, RECEIPT, identity)
+    if not fresh_ok:
+        raise ValueError(f"standalone build receipt: {fresh_reason}")
 
-    # 0. Verify ELF cleanliness (zero DT_NEEDED, zero GLIBC UND) and write/check receipt
+    # The workload runner has no build authority. Never touch the input files,
+    # write build receipts, or refresh a standalone/soak report on their behalf.
     for label, path in (("replace_so", REPLACE_SO), ("ld_so", LD_SO)):
-        dyn = run_cmd(["readelf", "-d", str(path)])
+        dyn = run_cmd(["readelf", "-h", "-d", "--wide", str(path)], env=clean_env({"LC_ALL": "C"}))
+        if (dyn["exit_code"] != 0 or "ELF Header:" not in dyn["stdout"]
+                or not re.search(r"Machine:\s+Advanced Micro Devices X86-64\s*$", dyn["stdout"], re.M)
+                or not re.search(r"Type:\s+DYN\b", dyn["stdout"])
+                or "Dynamic section at offset" not in dyn["stdout"]):
+            raise ValueError(f"{label} failed x86-64 ELF inspection")
         if "(NEEDED)" in dyn["stdout"]:
-            print(f"FAIL: {label} has DT_NEEDED:\n{dyn['stdout']}", file=sys.stderr)
-            return 1
+            raise ValueError(f"{label} has DT_NEEDED")
         und = run_cmd(["nm", "-D", "--undefined-only", str(path)])
+        if und["exit_code"] != 0:
+            raise ValueError(f"{label} failed undefined symbol inspection")
         if "GLIBC" in und["stdout"] or "posix_spawn_file_actions_addchdir" in und["stdout"]:
-            print(f"FAIL: {label} has forbidden UND:\n{und['stdout']}", file=sys.stderr)
-            return 1
+            raise ValueError(f"{label} has forbidden UND:\n{und['stdout']}")
 
-    # Write/verify fresh standalone artifact provenance report and run soak freshness preflight
-    provenance_report = ROOT / "target/conformance/standalone_replacement_artifact.report.json"
-    os.utime(REPLACE_SO, None)
-    provenance_payload = {
-        "schema_version": "standalone_replacement_artifact.v1",
-        "bead_id": BEAD_ID,
-        "source_commit": source_commit,
-        "claim_status": "standalone_artifact_current",
-        "artifact_state": {
-            "path": str(REPLACE_SO),
-            "sha256": replace_sha,
-            "size_bytes": REPLACE_SO.stat().st_size,
-            "status": "current",
-        },
-        "loader_state": {
-            "path": str(LD_SO),
-            "sha256": ld_sha,
-            "size_bytes": LD_SO.stat().st_size,
-            "status": "current",
-        },
-        "build_provenance": {
-            "cargo_profile": "release",
-            "build_command": [
-                "cargo",
-                "build",
-                "-p",
-                "frankenlibc-abi",
-                "--lib",
-                "--release",
-                "--features",
-                "standalone,owned-unwind-stub,owned-tls-cache",
-            ],
-            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        },
-    }
-    provenance_report.write_text(json.dumps(provenance_payload, indent=2) + "\n", encoding="utf-8")
+    # Do not let test-only Git and timestamp overrides qualify a real package.
+    freshness_env = clean_env()
+    for key in list(freshness_env):
+        if key.startswith("WS8_SOAK_FRESHNESS_") or key == "SOAK_FRESHNESS_GIT_HEAD":
+            freshness_env.pop(key)
     fresh_preflight = run_cmd(
         ["bash", str(ROOT / "scripts/check_soak_artifact_freshness.sh")],
-        env=clean_env(
-            {
-                "WS8_SOAK_FRESHNESS_ARTIFACT": str(REPLACE_SO),
-                "WS8_SOAK_FRESHNESS_REPORT": str(provenance_report),
-            }
-        ),
+        env={**freshness_env, "WS8_SOAK_FRESHNESS_ARTIFACT": str(REPLACE_SO),
+             "WS8_SOAK_FRESHNESS_REPORT": str(RECEIPT)},
     )
     if fresh_preflight["exit_code"] != 0:
-        print(
-            f"FAIL: soak artifact freshness preflight failed:\n{fresh_preflight['stdout']}\n{fresh_preflight['stderr']}",
-            file=sys.stderr,
-        )
-        return 1
+        raise ValueError(f"soak artifact freshness preflight failed:\n{fresh_preflight['stdout']}\n{fresh_preflight['stderr']}")
 
-    receipt_path = pathlib.Path(str(REPLACE_SO) + ".ws8-build.json")
-    receipt_path.write_text(
-        json.dumps(
-            {
-                "source_commit": source_commit,
-                "artifact_sha256": replace_sha,
-                "ld_so_sha256": ld_sha,
-                "architecture": "x86_64",
-                "features": ["owned-tls-cache", "owned-unwind-stub", "standalone"],
-                "profile": "release",
-                "exit_code": 0,
-                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    fresh_ok, fresh_reason = verify_receipt(REPLACE_SO, receipt_path, source_commit)
-    if not fresh_ok:
-        print(f"FAIL: source_commit freshness guard failed: {fresh_reason}", file=sys.stderr)
-        return 1
+    preflight = json.loads(fresh_preflight["stdout"])
+    if (preflight["status"] != "pass" or preflight["source_commit"] != source_commit
+            or preflight["artifact"]["sha256"] != replace_sha or preflight["soak_ready"] is not True
+            or sha256_file(RECEIPT) != receipt_sha):
+        raise ValueError("inconsistent standalone freshness result")
 
     run_dir = OUT_DIR / f"run-{source_commit[:12]}-{os.getpid()}-{int(time.time())}"
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -258,8 +221,6 @@ def main() -> int:
     pkg_dir.mkdir(parents=True, exist_ok=True)
     pkg_report_path = pkg_dir / "distribution_packaging_contract.report.json"
     pkg_log_path = pkg_dir / "distribution_packaging_contract.log.jsonl"
-    # Ensure source artifact mtime is fresh against HEAD commit timestamp
-    os.utime(REPLACE_SO, None)
     pkg_run = run_cmd(
         ["bash", str(ROOT / "scripts/check_distribution_packaging_contract.sh")],
         env=clean_env(
@@ -288,12 +249,6 @@ def main() -> int:
         return 1
 
     inst_dir = extracted / "usr/lib/frankenlibc"
-    inst_libc = (inst_dir / "libfrankenlibc_replace.so").resolve()
-    inst_ld = (inst_dir / "ld-frankenlibc.so").resolve()
-    if not inst_libc.is_file() or not inst_ld.is_file():
-        print(f"FAIL: extracted .deb missing libc or ld-frankenlibc in {inst_dir}", file=sys.stderr)
-        return 1
-
     # Verify packaged SONAME symlinks live directly in the extracted .deb prefix
     packaged_sonames = (
         "libc.so.6",
@@ -305,10 +260,7 @@ def main() -> int:
         "libcrypt.so.1",
         "libmvec.so.1",
     )
-    missing_sonames = [s for s in packaged_sonames if not (inst_dir / s).exists()]
-    if missing_sonames:
-        print(f"FAIL: extracted .deb missing packaged SONAME links in {inst_dir}: {missing_sonames}", file=sys.stderr)
-        return 1
+    inst_libc, inst_ld = installed_pair(extracted, replace_sha, ld_sha, packaged_sonames)
 
     # Third-party non-libc app libraries (libsqlite3, libpcre2, libstdc++, libz, libreadline, libtinfo)
     app_lib = run_dir / "app_lib"
@@ -409,18 +361,9 @@ def main() -> int:
                     [str(ws8_probe), "--ws8-case", case, str(inst_libc)],
                     env=clean_env({"FRANKENLIBC_MODE": fl_mode}),
                 )
-                ok = False
-                host_cnt = -1
-                if res["exit_code"] == 0:
-                    obs = json.loads(res["stdout"])
-                    host_hits = scan_host_mappings(obs["maps"], inst_dir)
-                    host_cnt = len(host_hits)
-                    ok = (
-                        obs.get("status") == "pass"
-                        and obs.get("executed", 0) > 0
-                        and all(c.get("passed") is True for c in obs.get("checks", []))
-                        and host_cnt == 0
-                    )
+                checked = evaluate_probe(res, case, fl_mode, inst_libc, inst_ld)
+                ok = checked["status"] == "pass"
+                host_cnt = len(checked.get("host_mappings", [])) if checked.get("supported_abi_execution") else -1
                 record(
                     f"fixture_malloc_ws8:{case}",
                     fl_mode,
@@ -428,7 +371,8 @@ def main() -> int:
                     glibc_ms=None,
                     standalone_ms=res["elapsed_ms"],
                     status="pass" if ok else "fail",
-                    detail={"exit_code": res["exit_code"], "stderr": res["stderr"][:300]},
+                    detail={"exit_code": res["exit_code"], "stderr": res["stderr"][:300],
+                            "reason": checked.get("reason"), "observed": checked.get("observed")},
                 )
 
     # =========================================================================
@@ -1160,28 +1104,17 @@ int main(int argc, char **argv) {
 
     # Control B: Stale source_commit receipt MUST fail closed
     stale_receipt = run_dir / "stale.ws8-build.json"
-    stale_receipt.write_text(
-        json.dumps(
-            {
-                "source_commit": "0000000000000000000000000000000000000000",
-                "artifact_sha256": replace_sha,
-                "exit_code": 0,
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    stale_ok, stale_reason = verify_receipt(REPLACE_SO, stale_receipt, source_commit)
+    stale = json.loads(RECEIPT.read_text(encoding="utf-8"))
+    stale["source_commit"] = "0" * len(source_commit)
+    stale_receipt.write_text(json.dumps(stale) + "\n", encoding="utf-8")
+    stale_ok, stale_reason = verify_pair(REPLACE_SO, LD_SO, stale_receipt, identity)
     stale_fresh_res = run_cmd(
         ["bash", str(ROOT / "scripts/check_soak_artifact_freshness.sh")],
-        env=clean_env(
-            {
-                "WS8_SOAK_FRESHNESS_ARTIFACT": str(REPLACE_SO),
-                "WS8_SOAK_FRESHNESS_REPORT": str(stale_receipt),
-            }
-        ),
+        env={**freshness_env, "WS8_SOAK_FRESHNESS_ARTIFACT": str(REPLACE_SO),
+             "WS8_SOAK_FRESHNESS_REPORT": str(stale_receipt)},
     )
-    neg_b_ok = (not stale_ok) and stale_reason.startswith("stale_source_commit:") and stale_fresh_res["exit_code"] != 0
+    neg_b_ok = (not stale_ok and stale_reason == "stale_source_commit" and stale_fresh_res["exit_code"] == 1
+                and json.loads(stale_fresh_res["stdout"])["failure_signatures"] == ["stale_source_commit"])
     record(
         "negative_control_stale_source_commit_rejected",
         "negative_control",
@@ -1231,22 +1164,28 @@ int main(int argc, char **argv) {
             detail={"exit_code": ident_res["exit_code"], "stderr": ident_res["stderr"][:300]},
         )
 
+    if (source_identity() != identity or sha256_file(RECEIPT) != receipt_sha or sha256_file(deb_path) != deb_sha
+            or sha256_file(REPLACE_SO) != replace_sha or sha256_file(LD_SO) != ld_sha
+            or installed_pair(extracted, replace_sha, ld_sha, packaged_sonames) != (inst_libc, inst_ld)):
+        raise ValueError("source, receipt or binaries changed during the workload run")
     LOG_PATH.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
     summary = {
         "schema_version": "ws8_real_workloads_e2e.v1",
         "trace_id": TRACE_ID,
         "bead_id": BEAD_ID,
         "source_commit": source_commit,
+        "source_hash": identity["source_hash"],
+        "build_receipt_sha256": receipt_sha,
         "replace_so_sha256": replace_sha,
         "ld_so_sha256": ld_sha,
-        "deb_path": str(deb_path.relative_to(ROOT)),
+        "deb_path": os.path.relpath(deb_path, ROOT),
         "deb_sha256": deb_sha,
         "total_workloads": len(records),
         "passed": sum(1 for r in records if r["status"] == "pass"),
         "failed": len(failures),
         "failures": failures,
         "status": "pass" if not failures else "fail",
-        "log_path": str(LOG_PATH.relative_to(ROOT)),
+        "log_path": os.path.relpath(LOG_PATH, ROOT),
         "records": records,
     }
     REPORT_PATH.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -1265,5 +1204,14 @@ int main(int argc, char **argv) {
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        validate_outputs()
+        try:
+            raise SystemExit(main())
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            incomplete_report(str(exc))
+            raise
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        raise SystemExit(1)
 PY
