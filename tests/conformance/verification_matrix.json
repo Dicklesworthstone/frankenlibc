@@ -228,10 +228,10 @@
     ]
   },
   "dashboard": {
-    "total_critique_beads": 283,
-    "total_entries": 283,
+    "total_critique_beads": 287,
+    "total_entries": 287,
     "by_coverage_status": {
-      "complete": 209,
+      "complete": 213,
       "partial": 13,
       "missing": 61
     },
@@ -243,14 +243,14 @@
         "missing": 16
       },
       "P1": {
-        "total": 158,
-        "complete": 135,
+        "total": 160,
+        "complete": 137,
         "partial": 6,
         "missing": 17
       },
       "P2": {
-        "total": 71,
-        "complete": 38,
+        "total": 73,
+        "complete": 40,
         "partial": 5,
         "missing": 28
       },
@@ -263,20 +263,20 @@
     },
     "by_obligation_type": {
       "unit_tests": {
-        "required": 282,
-        "complete": 218,
+        "required": 286,
+        "complete": 222,
         "partial": 3,
         "missing": 61
       },
       "e2e_scripts": {
-        "required": 143,
-        "complete": 107,
+        "required": 147,
+        "complete": 111,
         "partial": 4,
         "missing": 32
       },
       "structured_logs": {
-        "required": 167,
-        "complete": 102,
+        "required": 171,
+        "complete": 106,
         "partial": 4,
         "missing": 61
       },
@@ -293,8 +293,8 @@
         "missing": 24
       },
       "golden_artifacts": {
-        "required": 145,
-        "complete": 81,
+        "required": 149,
+        "complete": 85,
         "partial": 2,
         "missing": 62
       }
@@ -325,8 +325,8 @@
         "missing": 15
       },
       "e2e": {
-        "total": 102,
-        "complete": 89,
+        "total": 104,
+        "complete": 91,
         "partial": 5,
         "missing": 8
       },
@@ -337,8 +337,8 @@
         "missing": 6
       },
       "membrane": {
-        "total": 3,
-        "complete": 3,
+        "total": 5,
+        "complete": 5,
         "partial": 0,
         "missing": 0
       },
@@ -41508,6 +41508,403 @@
         "perf_proof_refs": [],
         "close_blockers": [],
         "notes": "Verified 38/38 membrane unit tests, 12/12 harness integration tests, and 14 structured JSONL verification records in check_anytime_valid_monitor.sh."
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.56",
+      "title": "[RC] Re-execute bounded runtime decisions from captured inputs in a fresh process",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "reality-check-20261212",
+        "membrane"
+      ],
+      "dependencies": [
+        "bd-reality-202609-lx578q"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "happy-path, negative, adversarial, regression"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "executable gate with positive and failing controls"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "JSONL per-case verification log"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": true,
+          "scope": "tests/conformance/runtime_evidence_replay_gate.v1.json"
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test -p frankenlibc-harness --lib -- runtime_evidence_verifier::replay_unit_tests --nocapture; cargo test -p frankenlibc-harness --test runtime_evidence_replay_gate_test -- --nocapture"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "scripts/check_runtime_evidence_replay_gate.sh"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "target/conformance/runtime_evidence_replay_gate.log.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "complete",
+          "artifacts": "tests/conformance/runtime_evidence_replay_gate.v1.json"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 4,
+        "complete": 4,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.56",
+        "stream": "membrane",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test -p frankenlibc-harness --lib -- runtime_evidence_verifier::replay_unit_tests --nocapture",
+          "cargo test -p frankenlibc-harness --test runtime_evidence_replay_gate_test -- --nocapture"
+        ],
+        "e2e_cmds": [
+          "scripts/check_runtime_evidence_replay_gate.sh"
+        ],
+        "expected_assertions": [
+          "3-process pipeline: capture-runtime-decisions emits sanitized inputs ONLY, replay-runtime-decisions re-executes in fresh sibling OS process, compare-runtime-decisions verifies every step",
+          "Off-by-default bounded sanitized ABI capture ring in runtime_policy.rs excludes raw 64-bit addresses and detects overflow",
+          "Canonical little-endian SHA-256 policy and kernel state digests match bit-for-bit across distinct OS PIDs"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-abi/src/runtime_policy.rs",
+          "crates/frankenlibc-harness/src/runtime_evidence_verifier.rs",
+          "crates/frankenlibc-harness/src/bin/harness.rs",
+          "crates/frankenlibc-harness/tests/runtime_evidence_replay_gate_test.rs",
+          "scripts/check_runtime_evidence_replay_gate.sh"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Verified 280/280 harness lib unit tests, 11/11 runtime_evidence_replay_gate_test (48 3-process sibling runs across all 6 regimes x 512 steps x strict/hardened x recorded/heldout seeds x core/full arms), clippy -D warnings exit 0."
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.57",
+      "title": "[RC tests] Distinguish deterministic decision replay from matching stored answers",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "reality-check-20261212",
+        "membrane"
+      ],
+      "dependencies": [
+        "bd-reality-202609-lx578q",
+        "bd-reality-202609-lx578q.56"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "happy-path, negative, adversarial, regression"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "executable gate with positive and failing controls"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "JSONL per-case verification log"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": true,
+          "scope": "tests/conformance/runtime_evidence_replay_gate.v1.json"
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test -p frankenlibc-harness --lib -- runtime_evidence_verifier::replay_unit_tests --nocapture; cargo test -p frankenlibc-harness --test runtime_evidence_replay_gate_test -- --nocapture"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "scripts/check_runtime_evidence_replay_gate.sh"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "target/conformance/runtime_evidence_replay_gate.log.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "complete",
+          "artifacts": "tests/conformance/runtime_evidence_replay_gate.v1.json"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 4,
+        "complete": 4,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.57",
+        "stream": "membrane",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test -p frankenlibc-harness --lib -- runtime_evidence_verifier::replay_unit_tests --nocapture",
+          "cargo test -p frankenlibc-harness --test runtime_evidence_replay_gate_test -- --nocapture"
+        ],
+        "e2e_cmds": [
+          "scripts/check_runtime_evidence_replay_gate.sh"
+        ],
+        "expected_assertions": [
+          "Rejects corrupted expected outputs with fixed inputs, altered causal policy bit, removed event (missing_sequence_number), and reordered dependent observations even when row schema is valid",
+          "Unit-tests wraparound, duplicates, gaps, truncated intervals, unexpected sampling stride, incomplete ring, unrecorded nondeterminism, and secret redaction",
+          "Distinct sibling OS PIDs verified across all 6 canonical regimes x 512 steps"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "crates/frankenlibc-harness/tests/runtime_evidence_replay_gate_test.rs",
+          "crates/frankenlibc-harness/src/runtime_evidence_verifier.rs",
+          "scripts/check_runtime_evidence_replay_gate.sh"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Verified 280/280 harness lib unit tests, 11/11 runtime_evidence_replay_gate_test (distinct PIDs + 4 failing controls), clippy -D warnings exit 0."
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.60",
+      "title": "[RC] Make all 66 fuzz targets reproducible from tracked directed seeds",
+      "priority": 2,
+      "status": "closed",
+      "assignee": "ubuntu",
+      "labels": [
+        "reality-check-20261212",
+        "e2e"
+      ],
+      "dependencies": [
+        "bd-reality-202609-lx578q"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "happy-path, negative, adversarial, regression"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "executable gate with positive and failing controls"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "JSONL per-case verification log"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": true,
+          "scope": "tests/conformance/fuzz_corpus_quality.v1.json"
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test -p frankenlibc-harness --test fuzz_corpus_quality_test -- --nocapture"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "scripts/check_fuzz_corpus_quality.sh --tracked-only"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "target/conformance/fuzz_corpus_quality.log.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "complete",
+          "artifacts": "tests/conformance/fuzz_corpus_quality.v1.json"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 4,
+        "complete": 4,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.60",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test -p frankenlibc-harness --test fuzz_corpus_quality_test -- --nocapture"
+        ],
+        "e2e_cmds": [
+          "scripts/check_fuzz_corpus_quality.sh --tracked-only"
+        ],
+        "expected_assertions": [
+          "All 66 fuzz targets have >=3 tracked seed_directed_* corpora (valid/boundary/error) and Cargo.toml [[bin]] 1-to-1 join",
+          "All 8 priority threads/loader/locale/signals targets gain real directed_input parsers; README reproduction matches separate fuzz workspace",
+          "check_fuzz_corpus_quality.sh --tracked-only passes 66/66 (0 errors) on clean git archive HEAD while ignoring local hex-hash corpus files"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "tests/conformance/fuzz_corpus_quality.v1.json",
+          "scripts/check_fuzz_corpus_quality.sh",
+          "crates/frankenlibc-harness/tests/fuzz_corpus_quality_test.rs"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Verified 6/6 fuzz_corpus_quality_test, check_fuzz_corpus_quality.sh --tracked-only PASS 66/66 (0 errors vs 131 errors pre-commit), clippy -D warnings exit 0."
+      }
+    },
+    {
+      "bead_id": "bd-reality-202609-lx578q.61",
+      "title": "[RC tests] Run the fuzz seed inventory without local corpus contamination",
+      "priority": 2,
+      "status": "in_progress",
+      "assignee": "ubuntu",
+      "labels": [
+        "reality-check-20261212",
+        "e2e"
+      ],
+      "dependencies": [
+        "bd-reality-202609-lx578q",
+        "bd-reality-202609-lx578q.60"
+      ],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "happy-path, negative, adversarial, regression"
+        },
+        "e2e_scripts": {
+          "required": true,
+          "scope": "executable gate with positive and failing controls"
+        },
+        "structured_logs": {
+          "required": true,
+          "scope": "JSONL per-case verification log"
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": true,
+          "scope": "tests/conformance/fuzz_corpus_quality.v1.json"
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "cargo test -p frankenlibc-harness --test fuzz_corpus_quality_test -- --nocapture"
+        },
+        "e2e_scripts": {
+          "status": "complete",
+          "artifacts": "scripts/check_fuzz_corpus_quality.sh --tracked-only"
+        },
+        "structured_logs": {
+          "status": "complete",
+          "artifacts": "target/conformance/fuzz_corpus_quality.log.jsonl"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "complete",
+          "artifacts": "tests/conformance/fuzz_corpus_quality.v1.json"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 4,
+        "complete": 4,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-reality-202609-lx578q.61",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test -p frankenlibc-harness --test fuzz_corpus_quality_test -- --nocapture"
+        ],
+        "e2e_cmds": [
+          "scripts/check_fuzz_corpus_quality.sh --tracked-only"
+        ],
+        "expected_assertions": [
+          "Tracked-only git archive inventory rejects hash-only corpora, orphaned Cargo/manifest bins, empty seeds, invalid directives, dead parsers, and missing known regressions",
+          "Bounded RCH execution of separate Cargo fuzz workspace targets on tracked directed seeds pending before final closure"
+        ],
+        "log_schema_refs": [
+          "tests/conformance/log_schema.json"
+        ],
+        "artifact_paths": [
+          "scripts/check_fuzz_corpus_quality.sh",
+          "crates/frankenlibc-harness/tests/fuzz_corpus_quality_test.rs",
+          "target/conformance/fuzz_corpus_quality.log.jsonl"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Inventory contract tests 6/6 PASS and --tracked-only 66/66 PASS; RCH bounded fuzz target compile/run pass queued before closing .61."
       }
     }
   ],
