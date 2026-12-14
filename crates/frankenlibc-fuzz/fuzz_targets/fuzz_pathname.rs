@@ -342,7 +342,7 @@ fn adv_realpath(input: &PathnameFuzzInput) {
     if !ret.is_null() {
         let resolved = unsafe { cstr_to_vec(ret) };
         assert_canonical_path(&resolved, "realpath");
-        unsafe { libc::free(ret as *mut std::ffi::c_void) };
+        unsafe { frankenlibc_abi::malloc_abi::free(ret as *mut std::ffi::c_void) };
     }
     // Second variant: caller-supplied output buffer. POSIX says the
     // buffer must be at least PATH_MAX bytes; we give a larger buffer
@@ -372,7 +372,7 @@ fn adv_canonicalize_file_name(input: &PathnameFuzzInput) {
     if !ret.is_null() {
         let resolved = unsafe { cstr_to_vec(ret) };
         assert_canonical_path(&resolved, "canonicalize_file_name");
-        unsafe { libc::free(ret as *mut std::ffi::c_void) };
+        unsafe { frankenlibc_abi::malloc_abi::free(ret as *mut std::ffi::c_void) };
     }
 }
 

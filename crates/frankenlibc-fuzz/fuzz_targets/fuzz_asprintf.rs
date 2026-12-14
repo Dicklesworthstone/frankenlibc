@@ -20,6 +20,7 @@
 
 use std::ffi::{CString, c_char, c_int};
 
+use frankenlibc_abi::malloc_abi::free as abi_free;
 use frankenlibc_abi::stdio_abi::asprintf;
 use libfuzzer_sys::fuzz_target;
 
@@ -243,6 +244,6 @@ fn fuzz_format(input: &[u8], args: FuzzArgs) {
         );
     }
     if !p.is_null() {
-        unsafe { libc::free(p as *mut libc::c_void) };
+        unsafe { abi_free(p as *mut libc::c_void) };
     }
 }

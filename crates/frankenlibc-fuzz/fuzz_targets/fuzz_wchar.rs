@@ -323,7 +323,7 @@ fn apply_wcsdup(s: &[u8]) {
     // the per-iteration leak; libFuzzer resets state between
     // corpus entries.
     unsafe {
-        libc::free(ret.cast::<std::ffi::c_void>());
+        frankenlibc_abi::malloc_abi::free(ret.cast::<std::ffi::c_void>());
     }
 }
 

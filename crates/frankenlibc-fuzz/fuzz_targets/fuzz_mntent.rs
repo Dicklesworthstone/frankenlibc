@@ -21,6 +21,7 @@
 use arbitrary::{Arbitrary, Unstructured};
 use frankenlibc_core::mntent::{
     MntFields, format_mntent_line, has_mnt_opt, parse_mntent_freq_passno, parse_mntent_line,
+    unescape_mntent_field,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -152,34 +153,73 @@ fn fuzz_parse_line(line: &[u8]) {
     );
 
     if let Some(fields) = parsed {
+        // glibc getmntent_r accepts 1..4-field lines, filling absent string
+        // fields with "" (only fsname is required on non-blank, non-comment lines).
         assert!(
-            !fields.fsname.is_empty()
-                && !fields.dir.is_empty()
-                && !fields.mtype.is_empty()
-                && !fields.opts.is_empty(),
-            "parsed mntent rows must carry the four required fields"
+            !fields.fsname.is_empty(),
+            "parsed mntent rows must carry a non-empty fsname field"
         );
-        assert_format_roundtrip(fields);
+        if !fields.dir.is_empty() && !fields.mtype.is_empty() && !fields.opts.is_empty() {
+            assert_format_roundtrip(fields);
+        } else {
+            let mut out = Vec::new();
+            format_mntent_line(&fields, &mut out);
+            let _ = parse_mntent_line(&out);
+        }
         fuzz_option_lookup(fields.opts, b"rw");
         fuzz_option_lookup(fields.opts, b"ro");
     }
 }
 
+fn unescape_to_vec(src: &[u8]) -> Vec<u8> {
+    let mut dst = vec![0u8; src.len()];
+    let n = unescape_mntent_field(src, &mut dst);
+    dst.truncate(n);
+    dst
+}
+
 fn assert_format_roundtrip(fields: MntFields<'_>) {
+    // parse_mntent_line returns raw escaped slices, whereas format_mntent_line
+    // expects unescaped field values and escapes spaces/tabs/newlines/backslashes.
+    let unescaped_fsname = unescape_to_vec(fields.fsname);
+    let unescaped_dir = unescape_to_vec(fields.dir);
+    let unescaped_mtype = unescape_to_vec(fields.mtype);
+    let unescaped_opts = unescape_to_vec(fields.opts);
+    let logical = MntFields {
+        fsname: &unescaped_fsname,
+        dir: &unescaped_dir,
+        mtype: &unescaped_mtype,
+        opts: &unescaped_opts,
+        freq: fields.freq,
+        passno: fields.passno,
+    };
     let mut out = Vec::new();
-    format_mntent_line(&fields, &mut out);
+    format_mntent_line(&logical, &mut out);
     let reparsed = parse_mntent_line(&out);
     assert!(reparsed.is_some(), "formatted mntent row must parse");
     let Some(reparsed) = reparsed else {
         return;
     };
     assert_eq!(
-        reparsed.fsname, fields.fsname,
+        unescape_to_vec(reparsed.fsname),
+        unescaped_fsname,
         "fsname changed after format"
     );
-    assert_eq!(reparsed.dir, fields.dir, "dir changed after format");
-    assert_eq!(reparsed.mtype, fields.mtype, "mtype changed after format");
-    assert_eq!(reparsed.opts, fields.opts, "opts changed after format");
+    assert_eq!(
+        unescape_to_vec(reparsed.dir),
+        unescaped_dir,
+        "dir changed after format"
+    );
+    assert_eq!(
+        unescape_to_vec(reparsed.mtype),
+        unescaped_mtype,
+        "mtype changed after format"
+    );
+    assert_eq!(
+        unescape_to_vec(reparsed.opts),
+        unescaped_opts,
+        "opts changed after format"
+    );
     assert_eq!(reparsed.freq, fields.freq, "freq changed after format");
     assert_eq!(
         reparsed.passno, fields.passno,
@@ -226,29 +266,39 @@ fn fuzz_option_lookup(opts: &[u8], needle: &[u8]) {
                 return;
             };
             assert!(
-                is_option_separator(*next),
-                "reported option match is not end/comma bounded"
+                is_option_terminator(*next),
+                "reported option match is not end/comma/equals bounded"
             );
         }
     }
 }
 
 fn reference_option_offset(opts: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
+    if needle.is_empty() || needle.len() > opts.len() {
         return None;
     }
-    let mut offset = 0usize;
-    for token in opts.split(|&byte| is_option_separator(byte)) {
-        if public_bytes_equal(token, needle) {
+    let last_start = opts.len() - needle.len();
+    for offset in 0..=last_start {
+        if offset > 0 && !is_option_separator(opts[offset - 1]) {
+            continue;
+        }
+        let end = offset + needle.len();
+        if end < opts.len() && !is_option_terminator(opts[end]) {
+            continue;
+        }
+        if public_bytes_equal(&opts[offset..end], needle) {
             return Some(offset);
         }
-        offset += token.len() + 1;
     }
     None
 }
 
 fn is_option_separator(byte: u8) -> bool {
     byte.cmp(&b',').is_eq()
+}
+
+fn is_option_terminator(byte: u8) -> bool {
+    byte.cmp(&b',').is_eq() || byte.cmp(&b'=').is_eq()
 }
 
 fn public_bytes_equal(left: &[u8], right: &[u8]) -> bool {

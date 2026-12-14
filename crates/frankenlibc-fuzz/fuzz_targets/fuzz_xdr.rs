@@ -33,6 +33,7 @@
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
 use arbitrary::Arbitrary;
+use frankenlibc_abi::malloc_abi::free as abi_free;
 use frankenlibc_abi::rpc_abi::{
     xdr_array, xdr_bool, xdr_bytes, xdr_double, xdr_float, xdr_int, xdr_long, xdr_opaque,
     xdr_short, xdr_string, xdr_u_char, xdr_u_int, xdr_u_long, xdr_u_short, xdr_wrapstring,
@@ -215,7 +216,7 @@ fn run(scen: Scenario) {
                     // XDR_FREE-on-same-slot round trip: parser allocated, we free.
                     // Re-use the handle with XDR_FREE by calling libc::free
                     // since our xdr_bytes allocation contract is mem_alloc/mem_free.
-                    unsafe { libc::free(p as *mut c_void) };
+                    unsafe { abi_free(p as *mut c_void) };
                 }
             }
             Op::StringEncode { s, maxsize } => {
@@ -256,7 +257,7 @@ fn run(scen: Scenario) {
                         terminated,
                         "xdr_string decoded buffer not NUL-terminated within maxsize+1"
                     );
-                    unsafe { libc::free(p as *mut c_void) };
+                    unsafe { abi_free(p as *mut c_void) };
                 }
             }
             Op::WrapstringEncode { s } => {
@@ -281,7 +282,7 @@ fn run(scen: Scenario) {
                 let mut p: *mut c_char = std::ptr::null_mut();
                 let ok = unsafe { xdr_wrapstring(xp, &mut p) };
                 if ok == 1 && !p.is_null() {
-                    unsafe { libc::free(p as *mut c_void) };
+                    unsafe { abi_free(p as *mut c_void) };
                 }
             }
             Op::ArrayIntEncode { count, maxsize } => {
@@ -336,7 +337,7 @@ fn run(scen: Scenario) {
                     )
                 };
                 if ok == 1 && !arrp.is_null() {
-                    unsafe { libc::free(arrp as *mut c_void) };
+                    unsafe { abi_free(arrp as *mut c_void) };
                 }
             }
         }

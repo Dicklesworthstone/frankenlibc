@@ -223,8 +223,11 @@ fn fuzz_langinfo(input: &LocaleFuzzInput) {
         libc::RADIXCHAR => {
             assert_eq!(plain.as_deref(), Some(b".".as_slice()));
         }
-        libc::THOUSEP | libc::CRNCYSTR => {
+        libc::THOUSEP => {
             assert_eq!(plain.as_deref(), Some(b"".as_slice()));
+        }
+        libc::CRNCYSTR => {
+            assert_eq!(plain.as_deref(), Some(b"-".as_slice()));
         }
         _ => {}
     }

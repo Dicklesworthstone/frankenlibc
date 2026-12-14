@@ -12,7 +12,8 @@
 //! byte-split structure-aware mode.
 
 use frankenlibc_core::stdio::vis::{
-    DecodeStep, UnvisDecoder, UnvisOutcome, VIS_CSTYLE, VIS_NL, VIS_OCTAL, VIS_SP, VIS_TAB,
+    DecodeStep, UnvisDecoder, UnvisOutcome, VIS_CSTYLE, VIS_DQ, VIS_GLOB, VIS_HTTPSTYLE,
+    VIS_MIMESTYLE, VIS_NL, VIS_NOSLASH, VIS_OCTAL, VIS_SAFE, VIS_SHELL, VIS_SP, VIS_TAB,
     decode_one, parse_vis_options, strunvis_to_vec, strvis_to_vec, strvis_to_vec_with_extra,
 };
 use libfuzzer_sys::fuzz_target;
@@ -21,7 +22,18 @@ const MAX_INPUT: usize = 512;
 const MAX_PAYLOAD: usize = 160;
 const MAX_EXTRA: usize = 48;
 const MAX_ENCODED: usize = 240;
-const KNOWN_FLAGS: u32 = VIS_OCTAL | VIS_SP | VIS_TAB | VIS_NL | VIS_CSTYLE;
+const KNOWN_FLAGS: u32 = VIS_OCTAL
+    | VIS_SP
+    | VIS_TAB
+    | VIS_NL
+    | VIS_CSTYLE
+    | VIS_SAFE
+    | VIS_NOSLASH
+    | VIS_HTTPSTYLE
+    | VIS_MIMESTYLE
+    | VIS_DQ
+    | VIS_GLOB
+    | VIS_SHELL;
 const DIRECTED_PREFIX: &[u8] = b"vis:";
 
 struct VisCase<'a> {
