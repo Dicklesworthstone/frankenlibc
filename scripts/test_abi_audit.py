@@ -3,12 +3,13 @@
 import hashlib
 import json
 import unittest
+from pathlib import Path
 
 from audit_abi_exports import (
-    Export, compare, expected_exports, exports, inventory_errors, name_drift,
+    Export, abi_environment, compare, expected_exports, exports, inventory_errors, name_drift,
     non_exported_definitions, parse_elf,
 )
-from generate_runtime_env_inventory import build_inventory
+from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
 
 
 HEADER = """ELF Header:
@@ -94,6 +95,20 @@ Symbol table '.symtab' contains 3 entries:
         result = build_inventory({key: [site]})
         self.assertEqual([row["env_key"] for row in result["unknown_or_ambiguous"]], [key])
 
+    def test_startup_loader_reads_are_in_the_runtime_inventory(self):
+        source = "tools/ld_frankenlibc/src"
+        self.assertIn(source, SCAN_ROOTS)
+        sites = scan_sources(Path(__file__).resolve().parents[1], (source,))
+        active = "FRANKENLIBC_CLOSURE_REEXEC_ACTIVE"
+        rows = abi_environment(build_inventory(sites))[active]["accesses"]
+        self.assertTrue(any(r["operation"] == "read" and "env_value(" in r["snippet"] for r in rows))
+        self.assertTrue(any(r["operation"] == "write" and "=1" in r["snippet"] for r in rows))
+        key = "FRANKENLIBC_UNREVIEWED_LOADER_KEY"
+        site = {"path": f"{source}/lib.rs", "line": 7, "operation": "read",
+                "snippet": f'env_value(envp, b"{key}=")'}
+        result = build_inventory({key: [site]})
+        self.assertEqual([row["env_key"] for row in result["unknown_or_ambiguous"]], [key])
+
     def test_inventory_must_describe_the_reviewed_inputs(self):
         reality = {"source_commit": "a" * 40, "generated_at_utc": "2026-01-01T00:00:00Z"}
         matrix = {**reality, "symbols": [{"symbol": "printf"}]}
@@ -124,7 +139,9 @@ Symbol table '.symtab' contains 3 entries:
     def test_profile_boundaries(self):
         for arch in ("x86_64", "aarch64"):
             interpose, _ = expected_exports(arch, "interpose")
-            replace, _ = expected_exports(arch, "standalone-replace")
+            replace, context = expected_exports(arch, "standalone-replace")
+            self.assertIn("FRANKENLIBC_CLOSURE_REEXEC_ACTIVE",
+                          context["abi_environment_references"]["tools/ld_frankenlibc/src/lib.rs"])
             for name in ("spawn_valid_fd", "wcsstr_fused", "fd_decimal_into", "x2y2m1_f128"):
                 self.assertNotIn(Export(name), interpose)
             for name in ("wcsstr", "freopen", "posix_spawn_file_actions_addclose"):

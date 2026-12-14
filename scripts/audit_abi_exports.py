@@ -367,12 +367,15 @@ def thread_db_objects() -> set[str]:
 
 
 def abi_environment(inventory: dict) -> dict:
-    """Compare only ABI access sites. Tooling references have their own gate."""
+    """Compare runtime ABI and interpreter sites. Exclude tooling references."""
+    from generate_runtime_env_inventory import ABI_ENV_ROOTS
+
+    prefixes = tuple(root + "/" for root in ABI_ENV_ROOTS)
     result = {}
     for row in inventory["inventory"]:
         key = row["env_key"]
         sites = [site for site in row["accesses"]
-                 if site["path"].startswith("crates/frankenlibc-abi/src/")]
+                 if site["path"].startswith(prefixes)]
         if sites:
             if key in result:
                 raise ValueError(f"duplicate ABI environment key {key}")
@@ -407,7 +410,7 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
     from generate_host_delegation_census import (
         CFG_PROFILES, parse_version_script, source_tree_sha256, support_matrix_row_active_for_profile,
     )
-    from generate_runtime_env_inventory import build_inventory, scan_sources
+    from generate_runtime_env_inventory import ABI_ENV_ROOTS, build_inventory, scan_sources
     from generate_support_matrix_maintenance import validate_matrix_rollups
 
     profile_name = f"{mode}-release-linux-{arch}"
@@ -445,7 +448,7 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
     maps = SRC.parent / "version_scripts"
     base_map = parse_version_script(read(maps / "libc.map"))
     source_digest = source_tree_sha256(sorted(SRC.rglob("*.rs")), ROOT)
-    live_environment = build_inventory(scan_sources(ROOT, (SRC.relative_to(ROOT).as_posix(),)))
+    live_environment = build_inventory(scan_sources(ROOT, ABI_ENV_ROOTS))
     issues = inventory_errors(matrix, reality, surface, environment, live_environment, source_digest,
                               hashes[str((maps / "libc.map").relative_to(ROOT))])
     groups = {}
@@ -521,10 +524,9 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
     # Environment accesses are file-level evidence. They cannot establish
     # that an individual symbol reads the variable, or which mode was run.
     env_files = defaultdict(set)
-    for item in environment["inventory"]:
+    for key, item in abi_environment(live_environment).items():
         for site in item["accesses"]:
-            if site["path"].startswith("crates/frankenlibc-abi/src/"):
-                env_files[site["path"]].add(item["env_key"])
+            env_files[site["path"]].add(key)
     context = {
         "profile": profile_name, "features": sorted(profile.features),
         "matrix_source_commit": matrix["source_commit"], "abi_source_tree_sha256": source_digest,

@@ -12,7 +12,9 @@ from typing import Any
 
 KEY_RE = re.compile(r"\b(FRANKENLIBC_[A-Z0-9_]+)\b")
 
-SCAN_ROOTS = ("crates", "scripts", "tests")
+LOADER_SRC = "tools/ld_frankenlibc/src"
+ABI_ENV_ROOTS = ("crates/frankenlibc-abi/src", LOADER_SRC)
+SCAN_ROOTS = ("crates", "scripts", "tests", LOADER_SRC)
 SCAN_EXTS = {".rs", ".sh", ".py"}
 SKIP_PATH_SUBSTRINGS = (
     "runtime_env_inventory.v1.json",
@@ -442,6 +444,105 @@ SEMANTICS.update({
         "owner": "abi/pthread_abi",
         "safety_impact": "high",
     },
+    "FRANKENLIBC_HEALING_ACTION_POLICY": {
+        "default_value": "unset (all actions default to heal)",
+        "allowed_values": ["comma/semicolon-separated <ActionKind|default>=<heal|deny|log_only|escalate>"],
+        "parse_rule": "reject the entire specification on an unknown key or disposition, preserving existing policies",
+        "mutability": "cached on first eligible lookup or explicit initialize_runtime_log()",
+        "mode_impact": "sets per-action healing disposition independently across ClampSize, TruncateWithNull, IgnoreDoubleFree, IgnoreForeignFree, ReallocAsMalloc, ReturnSafeDefault, UpgradeToSafeVariant",
+        "owner": "membrane/heal",
+        "safety_impact": "high",
+    },
+    "FRANKENLIBC_CLOSURE_MODE": {
+        "default_value": "off",
+        "allowed_values": ["off", "strict", "reachable"],
+        "parse_rule": "exact lowercase match at startup, trimmed match for native dlopen, otherwise off",
+        "mutability": "read at startup qualification and per dlopen closure check",
+        "mode_impact": "enables pre-binding loader and dlopen closure qualification (strict whole-image vs profiled reachable closure)",
+        "owner": "abi/dlfcn_open,tools/ld_frankenlibc",
+        "safety_impact": "high",
+    },
+    "FRANKENLIBC_CLOSURE_ALLOWLIST": {
+        "default_value": "unset (empty allowlist when qualification is enabled)",
+        "allowed_values": ["nonempty filesystem path"],
+        "parse_rule": "read one entry per line and reject unreadable files. Startup also limits file size and ignores this path under AT_SECURE",
+        "mutability": "read at startup qualification and per dlopen closure check",
+        "mode_impact": "supplies authorized DSO closure profile and opt-in Rung 1.5 adapter list",
+        "owner": "abi/dlfcn_open,tools/ld_frankenlibc",
+        "safety_impact": "high",
+    },
+    "FRANKENLIBC_CLOSURE_DENY_LEARN_LOG": {
+        "default_value": "unset",
+        "allowed_values": ["nonempty filesystem path"],
+        "parse_rule": "append JSONL for nonempty paths. The startup loader ignores this path under AT_SECURE",
+        "mutability": "read at startup qualification and per dlopen closure check",
+        "mode_impact": "records pre-binding refusal, allocator interposition, and Rung 1.5 isolation telemetry",
+        "owner": "abi/dlfcn_open,tools/ld_frankenlibc",
+        "safety_impact": "medium",
+    },
+    "FRANKENLIBC_CLOSURE_ADAPTER": {
+        "default_value": "unset",
+        "allowed_values": ["rung15"],
+        "parse_rule": "enable the adapter for an ASCII case-insensitive match of rung15",
+        "mutability": "per dlopen closure check",
+        "mode_impact": "alternative opt-in switch for Rung 1.5 isolated adapter loading of allowlisted adapters",
+        "owner": "abi/dlfcn_open",
+        "safety_impact": "high",
+    },
+    "FRANKENLIBC_ALLOCATOR_INTERPOSE_POLICY": {
+        "default_value": "deny in strict closure mode, observe in reachable, inactive in off",
+        "allowed_values": ["observe", "warn", "deny", "reexec", "isolate", "rung15", "adapt"],
+        "parse_rule": "startup accepts observe, warn, deny or reexec. Native dlopen trims the value and accepts observe, warn, deny, isolate, rung15 or adapt",
+        "mutability": "read at startup qualification and per dlopen closure check",
+        "mode_impact": "governs detected exported allocator symbols before binding or initialization",
+        "owner": "abi/dlfcn_open,tools/ld_frankenlibc",
+        "safety_impact": "high",
+    },
+    "FRANKENLIBC_RUNG15_ADAPTER": {
+        "default_value": "0",
+        "allowed_values": ["0", "1", "true", "false"],
+        "parse_rule": "enabled when value is \"1\" or ASCII case-insensitive \"true\"",
+        "mutability": "per dlopen closure check",
+        "mode_impact": "requests RTLD_LOCAL for eligible dlopen groups and a separate namespace in standalone builds",
+        "owner": "abi/dlfcn_open",
+        "safety_impact": "high",
+    },
+    "FRANKENLIBC_RUNG15_ADAPTER_ALLOW_UNPROFILED": {
+        "default_value": "0",
+        "allowed_values": ["0", "1", "true", "false"],
+        "parse_rule": "requires either adapter opt-in and a value of 1 or ASCII case-insensitive true",
+        "mutability": "per dlopen closure check",
+        "mode_impact": "allows reachable mode to adapt unlisted objects",
+        "owner": "abi/dlfcn_open",
+        "safety_impact": "high",
+    },
+    "FRANKENLIBC_CLOSURE_REEXEC_REQUEST": {
+        "default_value": "unset",
+        "allowed_values": ["nonempty filesystem path"],
+        "parse_rule": "ignored under AT_SECURE. On refusal append loader_reexec_request JSONL and request handoff unless already active",
+        "mutability": "startup qualification",
+        "mode_impact": "requests supervisor re-execution under an alternate runtime closure",
+        "owner": "tools/ld_frankenlibc",
+        "safety_impact": "high",
+    },
+    "FRANKENLIBC_CLOSURE_REEXEC_EXEC": {
+        "default_value": "unset",
+        "allowed_values": ["executable filesystem path"],
+        "parse_rule": "attempt execve on refusal unless AT_SECURE or the loop guard prevents handoff",
+        "mutability": "startup qualification",
+        "mode_impact": "direct pre-binding re-execution handoff to an alternate supervisor/runtime binary",
+        "owner": "tools/ld_frankenlibc",
+        "safety_impact": "high",
+    },
+    "FRANKENLIBC_CLOSURE_REEXEC_ACTIVE": {
+        "default_value": "unset",
+        "allowed_values": ["any value"],
+        "parse_rule": "the loader sets 1 before handoff and checks for presence to prevent recursion",
+        "mutability": "startup qualification",
+        "mode_impact": "re-execution loop guard in ld-frankenlibc",
+        "owner": "tools/ld_frankenlibc",
+        "safety_impact": "medium",
+    },
 })
 
 # Quoted keys in the ABI source require review even when the metadata table
@@ -456,6 +557,8 @@ TEST_PROBES = {
 
 
 def classify_scope(path: str) -> str:
+    if path.startswith(LOADER_SRC + "/"):
+        return "loader"
     if path.startswith("crates/frankenlibc-membrane/"):
         return "membrane"
     if path.startswith("crates/frankenlibc-abi/"):
@@ -492,7 +595,7 @@ def classify_operation(snippet: str, key: str) -> str:
     # The allocation-free startup parser matches an environment prefix.
     # The '=' in that literal is part of the lookup, not an assignment.
     if f'b"{key}="' in snippet and any(marker in snippet for marker in (
-        "const ", "startup_env_var_equals_one(", "cstr_has_byte_prefix(",
+        "const ", "startup_env_var_equals_one(", "cstr_has_byte_prefix(", "env_value(envp, ",
     )):
         return "read"
     read_markers = (
@@ -582,11 +685,11 @@ def build_inventory(findings: dict[str, list[dict[str, Any]]]) -> dict[str, Any]
     inventory: list[dict[str, Any]] = []
     unknown_or_ambiguous: list[dict[str, Any]] = []
 
-    # Include documented tooling controls and literal keys from ABI sources.
+    # Include documented tooling controls and literal keys from ABI and loader sources.
     # Exclude gate-local overrides, build symbols and debug-only test probes.
     for key in sorted(findings):
         if key not in SEMANTICS and not any(
-            row["path"].startswith("crates/frankenlibc-abi/src/")
+            row["path"].startswith(tuple(root + "/" for root in ABI_ENV_ROOTS))
             and (Path(row["path"]).name, key) not in TEST_PROBES
             and re.search(rf'"{key}=?"', row["snippet"])
             for row in findings[key]

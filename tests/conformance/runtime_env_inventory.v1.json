@@ -87,6 +87,60 @@
       "access_count": 4,
       "accesses": [
         {
+          "line": 857,
+          "operation": "read",
+          "path": "crates/frankenlibc-abi/src/dlfcn_open.rs",
+          "scope": "abi",
+          "snippet": "let explicit_alloc_policy = match std::env::var(\"FRANKENLIBC_ALLOCATOR_INTERPOSE_POLICY\")"
+        },
+        {
+          "line": 370,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_ALLOCATOR_INTERPOSE_POLICY\": \"deny\","
+        },
+        {
+          "line": 383,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_ALLOCATOR_INTERPOSE_POLICY\": \"observe\","
+        },
+        {
+          "line": 3965,
+          "operation": "read",
+          "path": "tools/ld_frankenlibc/src/lib.rs",
+          "scope": "loader",
+          "snippet": "let alloc_policy = match env_value(envp, b\"FRANKENLIBC_ALLOCATOR_INTERPOSE_POLICY=\") {"
+        }
+      ],
+      "env_key": "FRANKENLIBC_ALLOCATOR_INTERPOSE_POLICY",
+      "metadata": {
+        "allowed_values": [
+          "observe",
+          "warn",
+          "deny",
+          "reexec",
+          "isolate",
+          "rung15",
+          "adapt"
+        ],
+        "default_value": "deny in strict closure mode, observe in reachable, inactive in off",
+        "mode_impact": "governs detected exported allocator symbols before binding or initialization",
+        "mutability": "read at startup qualification and per dlopen closure check",
+        "owner": "abi/dlfcn_open,tools/ld_frankenlibc",
+        "parse_rule": "startup accepts observe, warn, deny or reexec. Native dlopen trims the value and accepts observe, warn, deny, isolate, rung15 or adapt",
+        "safety_impact": "high"
+      },
+      "read_count": 2,
+      "reference_count": 2,
+      "write_count": 0
+    },
+    {
+      "access_count": 4,
+      "accesses": [
+        {
           "line": 78,
           "operation": "read",
           "path": "crates/frankenlibc-bench/benches/membrane_bench.rs",
@@ -131,6 +185,123 @@
       "read_count": 3,
       "reference_count": 0,
       "write_count": 1
+    },
+    {
+      "access_count": 1,
+      "accesses": [
+        {
+          "line": 880,
+          "operation": "read",
+          "path": "crates/frankenlibc-abi/src/dlfcn_open.rs",
+          "scope": "abi",
+          "snippet": "|| std::env::var(\"FRANKENLIBC_CLOSURE_ADAPTER\")"
+        }
+      ],
+      "env_key": "FRANKENLIBC_CLOSURE_ADAPTER",
+      "metadata": {
+        "allowed_values": [
+          "rung15"
+        ],
+        "default_value": "unset",
+        "mode_impact": "alternative opt-in switch for Rung 1.5 isolated adapter loading of allowlisted adapters",
+        "mutability": "per dlopen closure check",
+        "owner": "abi/dlfcn_open",
+        "parse_rule": "enable the adapter for an ASCII case-insensitive match of rung15",
+        "safety_impact": "high"
+      },
+      "read_count": 1,
+      "reference_count": 0,
+      "write_count": 0
+    },
+    {
+      "access_count": 10,
+      "accesses": [
+        {
+          "line": 886,
+          "operation": "read",
+          "path": "crates/frankenlibc-abi/src/dlfcn_open.rs",
+          "scope": "abi",
+          "snippet": "let allowlist = match std::env::var(\"FRANKENLIBC_CLOSURE_ALLOWLIST\") {"
+        },
+        {
+          "line": 287,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
+        },
+        {
+          "line": 320,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
+        },
+        {
+          "line": 340,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
+        },
+        {
+          "line": 348,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
+        },
+        {
+          "line": 369,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
+        },
+        {
+          "line": 382,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
+        },
+        {
+          "line": 493,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
+        },
+        {
+          "line": 587,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
+        },
+        {
+          "line": 3993,
+          "operation": "read",
+          "path": "tools/ld_frankenlibc/src/lib.rs",
+          "scope": "loader",
+          "snippet": "match env_value(envp, b\"FRANKENLIBC_CLOSURE_ALLOWLIST=\").filter(|p| !p.is_empty()) {"
+        }
+      ],
+      "env_key": "FRANKENLIBC_CLOSURE_ALLOWLIST",
+      "metadata": {
+        "allowed_values": [
+          "nonempty filesystem path"
+        ],
+        "default_value": "unset (empty allowlist when qualification is enabled)",
+        "mode_impact": "supplies authorized DSO closure profile and opt-in Rung 1.5 adapter list",
+        "mutability": "read at startup qualification and per dlopen closure check",
+        "owner": "abi/dlfcn_open,tools/ld_frankenlibc",
+        "parse_rule": "read one entry per line and reject unreadable files. Startup also limits file size and ignores this path under AT_SECURE",
+        "safety_impact": "high"
+      },
+      "read_count": 2,
+      "reference_count": 8,
+      "write_count": 0
     },
     {
       "access_count": 5,
@@ -186,6 +357,75 @@
       "read_count": 1,
       "reference_count": 0,
       "write_count": 4
+    },
+    {
+      "access_count": 7,
+      "accesses": [
+        {
+          "line": 883,
+          "operation": "read",
+          "path": "crates/frankenlibc-abi/src/dlfcn_open.rs",
+          "scope": "abi",
+          "snippet": "let log_path = std::env::var_os(\"FRANKENLIBC_CLOSURE_DENY_LEARN_LOG\")"
+        },
+        {
+          "line": 288,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_DENY_LEARN_LOG\": str(deny_log_1),"
+        },
+        {
+          "line": 371,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_DENY_LEARN_LOG\": str(alloc_log),"
+        },
+        {
+          "line": 384,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_DENY_LEARN_LOG\": str(alloc_log),"
+        },
+        {
+          "line": 494,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_DENY_LEARN_LOG\": str(dl_log),"
+        },
+        {
+          "line": 588,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_DENY_LEARN_LOG\": str(spoof_log),"
+        },
+        {
+          "line": 3978,
+          "operation": "read",
+          "path": "tools/ld_frankenlibc/src/lib.rs",
+          "scope": "loader",
+          "snippet": "env_value(envp, b\"FRANKENLIBC_CLOSURE_DENY_LEARN_LOG=\").filter(|p| !p.is_empty())"
+        }
+      ],
+      "env_key": "FRANKENLIBC_CLOSURE_DENY_LEARN_LOG",
+      "metadata": {
+        "allowed_values": [
+          "nonempty filesystem path"
+        ],
+        "default_value": "unset",
+        "mode_impact": "records pre-binding refusal, allocator interposition, and Rung 1.5 isolation telemetry",
+        "mutability": "read at startup qualification and per dlopen closure check",
+        "owner": "abi/dlfcn_open,tools/ld_frankenlibc",
+        "parse_rule": "append JSONL for nonempty paths. The startup loader ignores this path under AT_SECURE",
+        "safety_impact": "medium"
+      },
+      "read_count": 2,
+      "reference_count": 5,
+      "write_count": 0
     },
     {
       "access_count": 4,
@@ -307,6 +547,221 @@
       "read_count": 1,
       "reference_count": 2,
       "write_count": 4
+    },
+    {
+      "access_count": 10,
+      "accesses": [
+        {
+          "line": 848,
+          "operation": "read",
+          "path": "crates/frankenlibc-abi/src/dlfcn_open.rs",
+          "scope": "abi",
+          "snippet": "let mode = match std::env::var(\"FRANKENLIBC_CLOSURE_MODE\")"
+        },
+        {
+          "line": 286,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"reachable\","
+        },
+        {
+          "line": 319,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"strict\","
+        },
+        {
+          "line": 339,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"strict\","
+        },
+        {
+          "line": 347,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"reachable\","
+        },
+        {
+          "line": 368,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"strict\","
+        },
+        {
+          "line": 381,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"strict\","
+        },
+        {
+          "line": 492,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"reachable\","
+        },
+        {
+          "line": 586,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"strict\","
+        },
+        {
+          "line": 3960,
+          "operation": "read",
+          "path": "tools/ld_frankenlibc/src/lib.rs",
+          "scope": "loader",
+          "snippet": "let mode = match env_value(envp, b\"FRANKENLIBC_CLOSURE_MODE=\") {"
+        }
+      ],
+      "env_key": "FRANKENLIBC_CLOSURE_MODE",
+      "metadata": {
+        "allowed_values": [
+          "off",
+          "strict",
+          "reachable"
+        ],
+        "default_value": "off",
+        "mode_impact": "enables pre-binding loader and dlopen closure qualification (strict whole-image vs profiled reachable closure)",
+        "mutability": "read at startup qualification and per dlopen closure check",
+        "owner": "abi/dlfcn_open,tools/ld_frankenlibc",
+        "parse_rule": "exact lowercase match at startup, trimmed match for native dlopen, otherwise off",
+        "safety_impact": "high"
+      },
+      "read_count": 2,
+      "reference_count": 8,
+      "write_count": 0
+    },
+    {
+      "access_count": 4,
+      "accesses": [
+        {
+          "line": 102,
+          "operation": "reference",
+          "path": "scripts/test_abi_audit.py",
+          "scope": "scripts",
+          "snippet": "active = \"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE\""
+        },
+        {
+          "line": 143,
+          "operation": "reference",
+          "path": "scripts/test_abi_audit.py",
+          "scope": "scripts",
+          "snippet": "self.assertIn(\"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE\","
+        },
+        {
+          "line": 3832,
+          "operation": "write",
+          "path": "tools/ld_frankenlibc/src/lib.rs",
+          "scope": "loader",
+          "snippet": "const REEXEC_ACTIVE_ENV: &[u8] = b\"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE=1\\0\";"
+        },
+        {
+          "line": 3900,
+          "operation": "read",
+          "path": "tools/ld_frankenlibc/src/lib.rs",
+          "scope": "loader",
+          "snippet": "let already_reexecing = env_value(envp, b\"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE=\").is_some();"
+        }
+      ],
+      "env_key": "FRANKENLIBC_CLOSURE_REEXEC_ACTIVE",
+      "metadata": {
+        "allowed_values": [
+          "any value"
+        ],
+        "default_value": "unset",
+        "mode_impact": "re-execution loop guard in ld-frankenlibc",
+        "mutability": "startup qualification",
+        "owner": "tools/ld_frankenlibc",
+        "parse_rule": "the loader sets 1 before handoff and checks for presence to prevent recursion",
+        "safety_impact": "medium"
+      },
+      "read_count": 1,
+      "reference_count": 2,
+      "write_count": 1
+    },
+    {
+      "access_count": 3,
+      "accesses": [
+        {
+          "line": 321,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_REEXEC_EXEC\": str(reexec_handler),"
+        },
+        {
+          "line": 3930,
+          "operation": "write",
+          "path": "tools/ld_frankenlibc/src/lib.rs",
+          "scope": "loader",
+          "snippet": "if !entry.starts_with(b\"FRANKENLIBC_CLOSURE_REEXEC_EXEC=\") {"
+        },
+        {
+          "line": 3988,
+          "operation": "read",
+          "path": "tools/ld_frankenlibc/src/lib.rs",
+          "scope": "loader",
+          "snippet": "env_value(envp, b\"FRANKENLIBC_CLOSURE_REEXEC_EXEC=\").filter(|p| !p.is_empty())"
+        }
+      ],
+      "env_key": "FRANKENLIBC_CLOSURE_REEXEC_EXEC",
+      "metadata": {
+        "allowed_values": [
+          "executable filesystem path"
+        ],
+        "default_value": "unset",
+        "mode_impact": "direct pre-binding re-execution handoff to an alternate supervisor/runtime binary",
+        "mutability": "startup qualification",
+        "owner": "tools/ld_frankenlibc",
+        "parse_rule": "attempt execve on refusal unless AT_SECURE or the loop guard prevents handoff",
+        "safety_impact": "high"
+      },
+      "read_count": 1,
+      "reference_count": 1,
+      "write_count": 1
+    },
+    {
+      "access_count": 2,
+      "accesses": [
+        {
+          "line": 289,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_CLOSURE_REEXEC_REQUEST\": str(reexec_req_1),"
+        },
+        {
+          "line": 3983,
+          "operation": "read",
+          "path": "tools/ld_frankenlibc/src/lib.rs",
+          "scope": "loader",
+          "snippet": "env_value(envp, b\"FRANKENLIBC_CLOSURE_REEXEC_REQUEST=\").filter(|p| !p.is_empty())"
+        }
+      ],
+      "env_key": "FRANKENLIBC_CLOSURE_REEXEC_REQUEST",
+      "metadata": {
+        "allowed_values": [
+          "nonempty filesystem path"
+        ],
+        "default_value": "unset",
+        "mode_impact": "requests supervisor re-execution under an alternate runtime closure",
+        "mutability": "startup qualification",
+        "owner": "tools/ld_frankenlibc",
+        "parse_rule": "ignored under AT_SECURE. On refusal append loader_reexec_request JSONL and request handoff unless already active",
+        "safety_impact": "high"
+      },
+      "read_count": 1,
+      "reference_count": 1,
+      "write_count": 0
     },
     {
       "access_count": 13,
@@ -757,7 +1212,7 @@
           "snippet": "if [[ \"${FRANKENLIBC_EXTENDED_GATES:-0}\" == \"1\" ]]; then"
         },
         {
-          "line": 671,
+          "line": 676,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
@@ -1018,6 +1473,47 @@
       "write_count": 6
     },
     {
+      "access_count": 3,
+      "accesses": [
+        {
+          "line": 634,
+          "operation": "read",
+          "path": "crates/frankenlibc-membrane/src/heal.rs",
+          "scope": "membrane",
+          "snippet": "&& let Ok(spec) = std::env::var(\"FRANKENLIBC_HEALING_ACTION_POLICY\")"
+        },
+        {
+          "line": 548,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_HEALING_ACTION_POLICY\": \"IgnoreDoubleFree=escalate\","
+        },
+        {
+          "line": 556,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_HEALING_ACTION_POLICY\": \"IgnoreDoubleFree=deny\","
+        }
+      ],
+      "env_key": "FRANKENLIBC_HEALING_ACTION_POLICY",
+      "metadata": {
+        "allowed_values": [
+          "comma/semicolon-separated <ActionKind|default>=<heal|deny|log_only|escalate>"
+        ],
+        "default_value": "unset (all actions default to heal)",
+        "mode_impact": "sets per-action healing disposition independently across ClampSize, TruncateWithNull, IgnoreDoubleFree, IgnoreForeignFree, ReallocAsMalloc, ReturnSafeDefault, UpgradeToSafeVariant",
+        "mutability": "cached on first eligible lookup or explicit initialize_runtime_log()",
+        "owner": "membrane/heal",
+        "parse_rule": "reject the entire specification on an unknown key or disposition, preserving existing policies",
+        "safety_impact": "high"
+      },
+      "read_count": 1,
+      "reference_count": 2,
+      "write_count": 0
+    },
+    {
       "access_count": 13,
       "accesses": [
         {
@@ -1028,7 +1524,7 @@
           "snippet": "const HEAL_LOG_KEY: &[u8] = b\"FRANKENLIBC_HEAL_LOG=\";"
         },
         {
-          "line": 758,
+          "line": 1056,
           "operation": "read",
           "path": "crates/frankenlibc-membrane/src/heal.rs",
           "scope": "membrane",
@@ -1628,7 +2124,7 @@
       "write_count": 10
     },
     {
-      "access_count": 50,
+      "access_count": 52,
       "accesses": [
         {
           "line": 279,
@@ -1708,14 +2204,14 @@
           "snippet": "assert!(gentoo_md.contains(\"FRANKENLIBC_LOG=/results/frankenlibc.jsonl\"));"
         },
         {
-          "line": 825,
+          "line": 1124,
           "operation": "read",
           "path": "crates/frankenlibc-membrane/src/heal.rs",
           "scope": "membrane",
           "snippet": "let fd = std::env::var_os(\"FRANKENLIBC_LOG\")"
         },
         {
-          "line": 923,
+          "line": 1222,
           "operation": "read",
           "path": "crates/frankenlibc-membrane/src/heal.rs",
           "scope": "membrane",
@@ -1797,6 +2293,20 @@
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "env.pop(\"FRANKENLIBC_LOG\", None)"
+        },
+        {
+          "line": 547,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_LOG\": str(heal_log_heal),"
+        },
+        {
+          "line": 555,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_LOG\": str(heal_log_deny),"
         },
         {
           "line": 87,
@@ -1994,7 +2504,7 @@
         "safety_impact": "medium"
       },
       "read_count": 7,
-      "reference_count": 30,
+      "reference_count": 32,
       "write_count": 14
     },
     {
@@ -2339,7 +2849,7 @@
       "write_count": 11
     },
     {
-      "access_count": 695,
+      "access_count": 698,
       "accesses": [
         {
           "line": 195,
@@ -3819,42 +4329,42 @@
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"hardened\");"
         },
         {
-          "line": 2917,
+          "line": 2970,
           "operation": "read",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
           "snippet": "let startup_frankenlibc_mode = std::env::var(\"FRANKENLIBC_MODE\").ok();"
         },
         {
-          "line": 5905,
+          "line": 5958,
           "operation": "write",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 5947,
+          "line": 6000,
           "operation": "write",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
           "snippet": "\"runtime_mode_startup_mismatch: expected FRANKENLIBC_MODE={mode}, child observed {observed_mode}\""
         },
         {
-          "line": 5989,
+          "line": 6042,
           "operation": "write",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 6244,
+          "line": 6297,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
           "snippet": "\"env_key\": \"FRANKENLIBC_MODE\","
         },
         {
-          "line": 6255,
+          "line": 6308,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
@@ -6234,6 +6744,27 @@
           "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=hardened \"$EXEC_TMP_BIN\" >/dev/null"
         },
         {
+          "line": 297,
+          "operation": "reference",
+          "path": "scripts/check_ucr10_standalone_abi_loader.sh",
+          "scope": "scripts",
+          "snippet": "env={\"FRANKENLIBC_MODE\": mode},"
+        },
+        {
+          "line": 546,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_MODE\": \"hardened\","
+        },
+        {
+          "line": 554,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_MODE\": \"hardened\","
+        },
+        {
           "line": 68,
           "operation": "reference",
           "path": "scripts/check_user_workload_replay_manifest.sh",
@@ -6241,133 +6772,133 @@
           "snippet": "ALLOWED_ENV_KEYS = {\"LD_PRELOAD\", \"FRANKENLIBC_MODE\"}"
         },
         {
-          "line": 273,
+          "line": 222,
           "operation": "write",
           "path": "scripts/check_ws8_e2e_standalone_verification.sh",
           "scope": "scripts",
           "snippet": "cmd = runner + [\"-E\", f\"FRANKENLIBC_MODE={mode}\", \"-E\", f\"LD_LIBRARY_PATH={artifact.parent}\", str(probe), \"--ws8-case\", case, str(artifact)]"
         },
         {
-          "line": 277,
+          "line": 226,
           "operation": "reference",
           "path": "scripts/check_ws8_e2e_standalone_verification.sh",
           "scope": "scripts",
           "snippet": "env = {\"FRANKENLIBC_MODE\": mode, \"LD_LIBRARY_PATH\": str(artifact.parent)}"
         },
         {
-          "line": 410,
+          "line": 362,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 450,
+          "line": 394,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 489,
+          "line": 433,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 598,
+          "line": 542,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 613,
+          "line": 557,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 630,
+          "line": 574,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 637,
+          "line": 581,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 648,
+          "line": 592,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 808,
+          "line": 752,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 812,
+          "line": 756,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 833,
+          "line": 777,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 856,
+          "line": 800,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 882,
+          "line": 826,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 1093,
+          "line": 1037,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 1141,
+          "line": 1085,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": \"strict\", \"LD_PRELOAD\": \"/lib/x86_64-linux-gnu/libc.so.6\"}),"
         },
         {
-          "line": 1204,
+          "line": 1137,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": \"strict\", \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 1221,
+          "line": 1154,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
@@ -7226,7 +7757,7 @@
         "safety_impact": "high"
       },
       "read_count": 54,
-      "reference_count": 223,
+      "reference_count": 226,
       "write_count": 423
     },
     {
@@ -9113,6 +9644,73 @@
       "read_count": 2,
       "reference_count": 0,
       "write_count": 14
+    },
+    {
+      "access_count": 2,
+      "accesses": [
+        {
+          "line": 877,
+          "operation": "read",
+          "path": "crates/frankenlibc-abi/src/dlfcn_open.rs",
+          "scope": "abi",
+          "snippet": "let rung15_opt_in = std::env::var(\"FRANKENLIBC_RUNG15_ADAPTER\")"
+        },
+        {
+          "line": 495,
+          "operation": "reference",
+          "path": "scripts/check_ucr33_loader_closure_qualification.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_RUNG15_ADAPTER\": \"1\","
+        }
+      ],
+      "env_key": "FRANKENLIBC_RUNG15_ADAPTER",
+      "metadata": {
+        "allowed_values": [
+          "0",
+          "1",
+          "true",
+          "false"
+        ],
+        "default_value": "0",
+        "mode_impact": "requests RTLD_LOCAL for eligible dlopen groups and a separate namespace in standalone builds",
+        "mutability": "per dlopen closure check",
+        "owner": "abi/dlfcn_open",
+        "parse_rule": "enabled when value is \"1\" or ASCII case-insensitive \"true\"",
+        "safety_impact": "high"
+      },
+      "read_count": 1,
+      "reference_count": 1,
+      "write_count": 0
+    },
+    {
+      "access_count": 1,
+      "accesses": [
+        {
+          "line": 811,
+          "operation": "read",
+          "path": "crates/frankenlibc-abi/src/dlfcn_open.rs",
+          "scope": "abi",
+          "snippet": "|| std::env::var(\"FRANKENLIBC_RUNG15_ADAPTER_ALLOW_UNPROFILED\")"
+        }
+      ],
+      "env_key": "FRANKENLIBC_RUNG15_ADAPTER_ALLOW_UNPROFILED",
+      "metadata": {
+        "allowed_values": [
+          "0",
+          "1",
+          "true",
+          "false"
+        ],
+        "default_value": "0",
+        "mode_impact": "allows reachable mode to adapt unlisted objects",
+        "mutability": "per dlopen closure check",
+        "owner": "abi/dlfcn_open",
+        "parse_rule": "requires either adapter opt-in and a value of 1 or ASCII case-insensitive true",
+        "safety_impact": "high"
+      },
+      "read_count": 1,
+      "reference_count": 0,
+      "write_count": 0
     },
     {
       "access_count": 69,
@@ -11654,8 +12252,8 @@
   ],
   "schema_version": "v1",
   "summary": {
-    "keys_with_reads": 50,
-    "keys_with_writes": 46,
+    "keys_with_reads": 61,
+    "keys_with_writes": 48,
     "scanned_extensions": [
       ".py",
       ".rs",
@@ -11664,9 +12262,10 @@
     "scanned_roots": [
       "crates",
       "scripts",
-      "tests"
+      "tests",
+      "tools/ld_frankenlibc/src"
     ],
-    "total_keys": 58,
+    "total_keys": 69,
     "unknown_or_ambiguous_count": 0
   },
   "unknown_or_ambiguous": []

@@ -1135,8 +1135,19 @@ LD_PRELOAD="$FRANKENLIBC_LIB" /bin/echo configured
 | `FRANKENLIBC_THREAD_STACK_SIZE` | derived from the process stack limit | Default pthread stack size in bytes. Values below 16384 or invalid numbers use the fallback |
 | `FRANKENLIBC_POLICY_TABLE` | unset | Path to a runtime policy table, validated during kernel initialization |
 | `FRANKENLIBC_HEAL_LOG` | enabled | Disable healing event logging with `0`, `false`, `off`, or `no` |
+| `FRANKENLIBC_HEALING_ACTION_POLICY` | unset (all actions default to `heal`) | Comma/semicolon-separated `<ActionKind\|default>=<heal\|deny\|log_only\|escalate>` per-action healing policy overrides (`ClampSize`, `TruncateWithNull`, `IgnoreDoubleFree`, `IgnoreForeignFree`, `ReallocAsMalloc`, `ReturnSafeDefault`, `UpgradeToSafeVariant`). Parsed atomically; invalid tokens leave slots unchanged |
 | `FRANKENLIBC_OWNED_UNWIND_TRACE` | unset | Presence requests owned unwinder diagnostics on stderr |
 | `FRANKENLIBC_OWNED_UNWIND_JSONL` | unset | Nonempty file path for owned unwinder events |
+| `FRANKENLIBC_CLOSURE_MODE` | `off` | Checks the startup dependency group and newly prepared native `dlopen` groups before binding. `strict` requires strict entries. `reachable` also accepts reachable entries and eligible `dlopen` adapters. This setting is independent of the membrane mode. |
+| `FRANKENLIBC_CLOSURE_ALLOWLIST` | empty list | UTF-8 file with one path, basename or SONAME per line. Bare entries and `strict:` entries apply in both active modes. Other prefixes are `reachable:`, `adapter:` (native `dlopen` only) and `allow_allocator_interpose:`. An unreadable configured file blocks qualification. |
+| `FRANKENLIBC_ALLOCATOR_INTERPOSE_POLICY` | `deny` in strict closure mode, `observe` in reachable, inactive in off | Both paths accept `deny` and `observe` (alias `warn`). Startup also accepts `reexec`. Native `dlopen` also accepts `isolate` (aliases `rung15`, `adapt`), which requires adapter opt-in and is unavailable in strict closure mode. |
+| `FRANKENLIBC_RUNG15_ADAPTER` | disabled | `1` or `true` enables local binding for eligible adapters. Only standalone builds allocate a separate namespace. |
+| `FRANKENLIBC_CLOSURE_ADAPTER` | unset | `rung15` also enables the adapter. |
+| `FRANKENLIBC_RUNG15_ADAPTER_ALLOW_UNPROFILED` | disabled | `1` or `true` permits unlisted objects to use an enabled adapter in reachable mode. |
+| `FRANKENLIBC_CLOSURE_DENY_LEARN_LOG` | unset | File for best-effort JSONL records of denials, allocator exports and adapter decisions. |
+| `FRANKENLIBC_CLOSURE_REEXEC_ACTIVE` | unset | Internal loop guard. The loader sets it to `1` during handoff. Its presence prevents a second handoff. |
+| `FRANKENLIBC_CLOSURE_REEXEC_REQUEST` | unset | On startup refusal, append a `loader_reexec_request` record. The first request exits with code `86` unless the handoff succeeds. Ignored under `AT_SECURE`. |
+| `FRANKENLIBC_CLOSURE_REEXEC_EXEC` | unset | On startup refusal, attempt to run this executable before resolvers or initializers. The loader skips handoff under `AT_SECURE` or if the loop guard is present. |
 | `FRANKENLIBC_LOG` | unset | JSONL file (append-only) receiving one record per heal (`healing_action`, details) and per membrane deny, plus one `exit_summary` record per process with the heal/deny counters. Allowed calls are not logged |
 | `FRANKENLIBC_LIB` | unset | Tooling override for the built interpose library |
 | `FRANKENLIBC_EXTENDED_GATES` | `0` | Enables heavier CI / perf / snapshot gates |
