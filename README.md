@@ -185,7 +185,7 @@ The repair actions are deterministic for the validated input and state. Hardened
 ## Checked Taxonomy State
 
 **Source of truth: `support_matrix.json`** for the checked taxonomy. Replacement levels are declared in `tests/conformance/replacement_levels.json`.
-`tests/conformance/reality_report.v1.json` records the support matrix at `d68484702` (generated `2026-12-14T00:20:08Z`).
+`tests/conformance/reality_report.v1.json` records the support matrix at `388336a51` (generated `2026-12-14T06:43:42Z`).
 The matrix includes conditional host-backed cancellation and identity helpers, plus installed NSS modules that use the host dynamic loader. All 4,744 classifications passed source and host-delegation checks (`status_invalid = 0`). Only 1,205 have a linked fixture. Semantic parity still requires separate testing. The semantic inventory also tracks six conditional GCC version declarations outside the matrix as unqualified.
 Reality snapshot: total_exported=4744, implemented=4073, raw_syscall=409, wraps_host_libc=262, glibc_call_through=0, stub=0.
 
@@ -883,7 +883,7 @@ Recent module additions in `crates/frankenlibc-abi/src/`:
 | Module | Size | Purpose |
 |---|---:|---|
 | `htm_fast_path.rs` | ~19 KB | Hardware-transactional-memory fast path for alien_cs primitives |
-| `owned_unwind_abi.rs` | ~217 KB | Standalone stack unwinder and compiler runtime helpers, including x86-64 binary128 arithmetic and comparisons |
+| `owned_unwind_abi.rs` | ~222 KB | Standalone stack unwinder and compiler runtime helpers, including x86-64 binary128 arithmetic and AArch64 widening |
 | `nlist_abi.rs` | ~4 KB | ELF symbol-table parsing surface |
 | `efun_abi.rs` | ~12 KB | Extern "C" lock/poison recovery helpers |
 
@@ -3356,6 +3356,8 @@ scripts/abi_audit.sh --profile standalone-replace --library "$replacement_so"
 
 On x86-64, `tests/conformance/fixtures/unwind/gcc_runtime.c` exercises both generations of the GCC comparison helpers, binary128 arithmetic, unsigned 64-bit conversions and 128-bit division with remainder. The arithmetic kernels use round-to-nearest, ties-to-even. The fixture does not establish support for other rounding modes, exception flags or traps. `python3 scripts/test_abi_audit.py` checks the host program and its imports. Run the WS8 `--real-workloads` gate to exercise the installed replacement in both modes.
 
+On AArch64, `scripts/check_aarch64_full_parity.sh` links the same fixture object against GNU libgcc and the standalone replacement. It checks the `GCC_3.0` imports for `__extendsftf2` and `__extenddftf2`, then compares all 128 result bits and the floating-point status flags in both modes. Cases include subnormals, signed zeros, infinities and signaling NaNs.
+
 The audit writes a JSON report under `target/abi-audit-*/` and exits with status 3 on drift. It checks names, versions, default flags, types, bindings, visibility and the addresses of compatibility aliases. A parent relationship between version nodes does not create symbol aliases. Set `report` to the printed path to see differences by name and hidden definitions in the regular symbol table.
 
 ```sh
@@ -4095,7 +4097,7 @@ Selected project health snapshot:
 | Classified ABI surface | 4,744 symbols including 4,482 native/direct-syscall rows (94.5%), 262 host-backed wrapper rows (5.5%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
 | Tracked Rust files in `crates/` | 2,956 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 305,686 lines |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 305,787 lines |
 | `crates/frankenlibc-membrane/src/` | 114 Rust files, 96,207 lines |
 | `crates/frankenlibc-core/src/` | 209 Rust files, 1,193,970 lines including generated codec tables |
 | Runtime math controllers | 72 modules |

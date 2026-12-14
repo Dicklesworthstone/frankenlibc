@@ -8285,14 +8285,14 @@
       "access_count": 6,
       "accesses": [
         {
-          "line": 3564,
+          "line": 3634,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/owned_unwind_abi.rs",
           "scope": "abi",
           "snippet": "let raw = unsafe { crate::stdlib_abi::native_getenv(b\"FRANKENLIBC_OWNED_UNWIND_JSONL\") };"
         },
         {
-          "line": 3574,
+          "line": 3644,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/owned_unwind_abi.rs",
           "scope": "abi",
@@ -8347,7 +8347,7 @@
       "access_count": 3,
       "accesses": [
         {
-          "line": 3531,
+          "line": 3601,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/owned_unwind_abi.rs",
           "scope": "abi",
