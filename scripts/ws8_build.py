@@ -7,6 +7,7 @@ import math
 import os
 import pathlib
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -67,6 +68,11 @@ INPUTS = [
 
 MIN_RAM_MIB = 12 * 1024
 MIN_DISK_GIB = 20
+# The Linux workers' sbh check rejects volumes below 14% even when many
+# GiB remain. The root filesystem and Cargo build volume can differ.
+MIN_DISK_RATIO = 0.14
+MAX_RELEASE_RSS_KIB = 6 * 1024 * 1024
+INTERPOSE_LIB = "libfrankenlibc_abi.so"
 
 
 def release_workers(daemon, db, now, requested):
@@ -79,11 +85,15 @@ def release_workers(daemon, db, now, requested):
         if requested and name not in requested:
             continue
         disk = worker.get("pressure_build_disk_free_gb")
-        ratio = worker.get("pressure_disk_free_ratio")
-        if type(ratio) not in (int, float) or not 0 <= ratio <= 1:
-            ratio = None
+        total = worker.get("pressure_build_disk_total_gb")
         if type(disk) not in (float, int) or not math.isfinite(disk):
             disk = None
+        ratio = worker.get("pressure_disk_free_ratio")
+        if total is not None:
+            ratio = (disk / total if disk is not None and type(total) in (float, int)
+                     and math.isfinite(total) and total > 0 else None)
+        if type(ratio) not in (int, float) or not 0 <= ratio <= 1:
+            ratio = None
         sample = db.execute(
             "SELECT timestamp, memory_available_mb FROM telemetry_snapshots "
             "WHERE worker_id = ? ORDER BY timestamp DESC, id DESC LIMIT 1", (name,)
@@ -97,6 +107,10 @@ def release_workers(daemon, db, now, requested):
             reason = "stale_or_missing_telemetry"
         elif disk is None or disk < MIN_DISK_GIB:
             reason = "insufficient_build_disk"
+        elif ratio is None:
+            reason = "missing_build_disk_ratio"
+        elif ratio < MIN_DISK_RATIO:
+            reason = "build_disk_pressure"
         elif type(ram) is not int or ram < MIN_RAM_MIB:
             reason = "insufficient_ram"
         elif worker.get("pressure_state") != "healthy":
@@ -109,8 +123,7 @@ def release_workers(daemon, db, now, requested):
 
 
 def select_release_worker(rows):
-    # sbh also guards a percentage floor. A bigger volume can have more
-    # free bytes yet be closer to that floor. The worker rechecks it live.
+    # Prefer the largest percentage margin above the worker's sbh floor.
     return max((row for row in rows if row["reason"] == "eligible"), default=None,
                key=lambda row: (row["disk_free_ratio"] or 0, row["disk_free_gib"],
                                 row["available_mib"], row["worker_id"]))
@@ -143,7 +156,8 @@ def release_preflight(arch, trace, commit):
     row = {"trace_id": trace, "bead_id": "bd-reality-202609-lx578q.88", "source_commit": commit,
            "profile": "release", "target": f"{arch}-unknown-linux-gnu", "worker_id": None,
            "event": "preflight", "timestamp": int(time.time()), "status": "blocked",
-           "min_available_mib": MIN_RAM_MIB, "min_build_disk_gib": MIN_DISK_GIB}
+           "min_available_mib": MIN_RAM_MIB, "min_build_disk_gib": MIN_DISK_GIB,
+           "min_build_disk_ratio": MIN_DISK_RATIO}
     try:
         status = json.loads(subprocess.check_output(
             ["rch", "--json", "status", "--workers"], timeout=15, text=True))
@@ -167,6 +181,131 @@ def release_preflight(arch, trace, commit):
     log.parent.mkdir(exist_ok=True, parents=True)
     with log.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(row, sort_keys=True) + "\n")
+    return row
+
+
+def interpose_command(capacity, units):
+    """Measure Cargo and its children on the worker, excluding the RCH transfer."""
+    if units not in (1, 4, 8, 16):
+        raise ValueError("unsupported_codegen_units")
+    if capacity["status"] != "pass" or capacity["target"] != "x86_64-unknown-linux-gnu":
+        raise ValueError("interpose_requires_x86_64_capacity")
+    # Keep --format and its value in one argument so RCH recognizes Cargo.
+    command = [
+        "rch", "exec", "--require-remote", "--worker", capacity["worker_id"],
+        "--base", capacity["source_commit"], "--clean-overlay", "--overlay-path", "Cargo.lock",
+        "--source-content-receipt", "--", "/usr/bin/time",
+        f"--format=FLC_RELEASE:{capacity['trace_id']}:%M:%e:%x",
+        "cargo", "build", "-j", "1", "--release", "--lib", "--locked",
+        "-Z", "checksum-freshness", "-p", "frankenlibc-abi", "--message-format=json-render-diagnostics",
+    ]
+    if units != 1:
+        command.extend(["--config", f"profile.release.package.frankenlibc-abi.codegen-units={units}"])
+    return command
+
+
+def interpose_measurements(log, trace):
+    # GNU time on Linux reports the maximum RSS of the largest process in
+    # the command tree, not the sum of all Cargo processes. Keep failures too.
+    pattern = re.compile(rf"FLC_RELEASE:{re.escape(trace)}:(\d+):(\d+)\.(\d{{2}}):(\d+)")
+    samples = [found.groups() for line in log.splitlines() if (found := pattern.fullmatch(line))]
+    if len(samples) != 1:
+        raise ValueError("missing_or_ambiguous_worker_measurement")
+    rss, seconds, hundredths, code = map(int, samples[0])
+    return {"peak_rss_kib": rss, "wall_ms": seconds * 1000 + hundredths * 10,
+            "compiler_exit_code": code}
+
+
+def verify_interpose_output(log, row, library):
+    """Join the RCH source proof to one freshly compiled Cargo cdylib and its retrieved ELF."""
+    if row["exit_code"] != 0 or row["compiler_exit_code"] != 0 or "[RCH] local" in log:
+        raise ValueError("remote_build_failed")
+    marker = "[RCH] source content receipt: "
+    receipts = []
+    outputs = []
+    for line in log.splitlines():
+        if line.startswith(marker):
+            receipts.append(json.loads(line[len(marker):], object_pairs_hook=unique_fields))
+        elif line.startswith("{"):
+            event = json.loads(line, object_pairs_hook=unique_fields)
+            if event.get("reason") == "compiler-artifact" and event["target"]["name"] == "frankenlibc_abi":
+                outputs.append(event)
+    if len(receipts) != 1 or len(outputs) != 1:
+        raise ValueError("missing_or_ambiguous_build_evidence")
+    proof, output = receipts[0], outputs[0]
+    if (proof["schema"] != "rch.source_content_receipt.v1" or proof["worker_id"] != row["worker_id"]
+            or type(proof["command_exit_code"]) is not int or proof["command_exit_code"] != 0
+            or proof["root_count"] != 1 or len(proof["roots"]) != 1):
+        raise ValueError("wrong_worker_or_source_proof")
+    root = proof["roots"][0]
+    overlay = root["filter_policy"]["clean_overlay"]
+    locks = [entry for entry in root["files"] if entry["path"] == "Cargo.lock"]
+    if (root["is_primary"] is not True or overlay["base_commit"] != row["source_commit"]
+            or overlay["tree_object"] != row["git_tree_sha"] or overlay["overlay_paths"] != ["Cargo.lock"]
+            or overlay.get("overlay_deletions") or len(locks) != 1
+            or not matches_digest(locks[0]["sha256"], row["cargo_lock_sha256"])):
+        raise ValueError("wrong_build_inputs")
+    if (output["fresh"] is not False or output["profile"]["opt_level"] != "3"
+            or output["profile"]["test"] is not False or output["features"] not in ([], ["default"])
+            or "cdylib" not in output["target"]["crate_types"]
+            or not any(pathlib.Path(f).parts[-2:] == ("release", INTERPOSE_LIB)
+                       for f in output["filenames"])):
+        raise ValueError("cached_or_wrong_abi_build")
+    if library.is_symlink() or not library.is_file():
+        raise ValueError("missing_interpose_library")
+    with library.open("rb") as stream:
+        header = stream.read(64)
+    if (len(header) != 64 or not header.startswith(b"\x7fELF\x02\x01")
+            or header[16:20] != b"\x03\x00\x3e\x00"):
+        raise ValueError("invalid_x86_64_shared_object")
+    return {"rch_build_id": proof["build_id"], "source_content_root": root["content_root"],
+            "artifact_sha256": digest(library), "artifact_bytes": library.stat().st_size}
+
+
+def build_interpose(directory, units=1):
+    """Build the committed source and one explicit lockfile in a new RCH target."""
+    directory = directory.resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / "cargo-target"
+    target.mkdir()  # A previous invocation must never supply this invocation's ELF.
+    library = target / "release" / INTERPOSE_LIB
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    tree = subprocess.check_output(["git", "rev-parse", commit + "^{tree}"], cwd=ROOT, text=True).strip()
+    capacity = release_preflight("x86_64", secrets.token_hex(16), commit)
+    row = {key: capacity[key] for key in ("trace_id", "bead_id", "source_commit", "worker_id",
+                                         "profile", "target", "status", "reason")}
+    row.update(event="interpose_build", git_head_sha=commit, git_tree_sha=tree,
+               cargo_profile="release", target_triple=capacity["target"], standalone=False,
+               codegen_units=units, features=[], target_dir=str(target), exit_code=None,
+               artifact_sha256=None, peak_rss_kib=None, wall_ms=None)
+    log_path = directory / "rch_build.log"
+    with (directory / "library_build.jsonl").open("x") as telemetry:
+        try:
+            if capacity["status"] != "pass":
+                return row
+            lock = ROOT / "Cargo.lock"
+            if not lock.is_file() or lock.is_symlink():
+                raise ValueError("missing_or_indirect_lockfile")
+            row["cargo_lock_sha256"] = digest(lock)
+            command = interpose_command(capacity, units)
+            row["command"] = command
+            env = dict(os.environ, RCH_REQUIRE_REMOTE="1", CARGO_TARGET_DIR=str(target), LC_ALL="C")
+            with log_path.open("xb") as stream:
+                row["exit_code"] = subprocess.run(command, cwd=ROOT, env=env, stdout=stream,
+                                                  stderr=subprocess.STDOUT).returncode
+            row["log_sha256"] = digest(log_path)
+            log = log_path.read_text(errors="replace")
+            row.update(interpose_measurements(log, row["trace_id"]))
+            row.update(verify_interpose_output(log, row, library))
+            if not 0 < row["peak_rss_kib"] <= MAX_RELEASE_RSS_KIB or row["wall_ms"] <= 0:
+                raise ValueError("invalid_or_over_budget_release_measurement")
+            row.update(status="pass", reason="measured_interpose_build", elf_sha256=row["artifact_sha256"])
+            with (directory / "binary_build_manifest.json").open("x") as manifest:
+                manifest.write(json.dumps(row, indent=2, sort_keys=True) + "\n")
+        except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+            row.update(status="blocked", reason=str(exc))
+        finally:
+            telemetry.write(json.dumps(row, sort_keys=True) + "\n")
     return row
 
 

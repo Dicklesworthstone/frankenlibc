@@ -88,32 +88,25 @@ if [[ "${MODE}" == "run" ]]; then
   if [[ -n "${FRANKENLIBC_RCH_WORKER:-}" ]]; then
     rch workers probe "${FRANKENLIBC_RCH_WORKER}" >/dev/null 2>&1 || true
   fi
-  # Keep a caller's worker restriction through both selection and dispatch.
-  if ! capacity="$(RCH_WORKER="${FRANKENLIBC_RCH_WORKER:-${RCH_WORKER:-}}" \
-      "${ROOT}/scripts/rch_build_preflight.sh" "$(uname -m)")"; then
-    echo "check_ld_preload_smoke_regeneration: release preflight blocked: ${capacity}" >&2
+  # Smoke must exercise the measured ELF built from the committed tree.
+  # A build-only experiment can still use the pinned tree during peer edits.
+  if ! build="$(RCH_WORKER="${FRANKENLIBC_RCH_WORKER:-${RCH_WORKER:-}}" \
+      "${ROOT}/scripts/rch_build_preflight.sh" --build-interpose "${RUN_DIR}")"; then
+    echo "check_ld_preload_smoke_regeneration: release build blocked: ${build}; see ${BUILD_LOG}" >&2
     exit 2
   fi
-  worker="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["worker_id"])' <<<"$capacity")"
-  echo "check_ld_preload_smoke_regeneration: building frankenlibc-abi on ${worker} through rch"
-  set +e
-  rch exec --worker "$worker" -- cargo build -p frankenlibc-abi --release > "${BUILD_LOG}" 2>&1
-  build_rc=$?
-  set -e
-  if grep -q '\[RCH\] local' "${BUILD_LOG}"; then
-    echo "check_ld_preload_smoke_regeneration: refusing local rch fallback; see ${BUILD_LOG}" >&2
-    exit 1
-  fi
-  if [[ "${build_rc}" -ne 0 ]]; then
-    echo "check_ld_preload_smoke_regeneration: rch build failed; see ${BUILD_LOG}" >&2
-    exit "${build_rc}"
-  fi
-
+  echo "check_ld_preload_smoke_regeneration: ${build}"
   fresh_lib="${CARGO_TARGET_DIR}/release/libfrankenlibc_abi.so"
-  if [[ ! -f "${fresh_lib}" ]]; then
-    echo "check_ld_preload_smoke_regeneration: missing fresh lib ${fresh_lib}" >&2
-    exit 1
-  fi
+  build_commit="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["source_commit"])' <<<"$build")"
+  build_hash="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["elf_sha256"])' <<<"$build")"
+  verify_build() {
+    if [[ "$(git -C "$ROOT" rev-parse HEAD)" != "$build_commit" || ! -f "$fresh_lib" ||
+          "$(sha256sum "$fresh_lib" | cut -d' ' -f1)" != "$build_hash" ]]; then
+      echo "check_ld_preload_smoke_regeneration: source revision or ELF changed" >&2
+      exit 1
+    fi
+  }
+  verify_build
 
   echo "check_ld_preload_smoke_regeneration: running LD_PRELOAD smoke battery"
   set +e
@@ -123,6 +116,7 @@ if [[ "${MODE}" == "run" ]]; then
     "${ROOT}/scripts/ld_preload_smoke.sh" > "${SMOKE_LOG}" 2>&1
   smoke_rc=$?
   set -e
+  verify_build
   SMOKE_REPORT="$(awk -F': ' '/^Report: / {print $2}' "${SMOKE_LOG}" | tail -n 1)"
   if [[ -z "${SMOKE_REPORT}" || ! -f "${SMOKE_REPORT}" ]]; then
     echo "check_ld_preload_smoke_regeneration: could not locate smoke report from ${SMOKE_LOG}" >&2

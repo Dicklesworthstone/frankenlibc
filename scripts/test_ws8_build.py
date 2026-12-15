@@ -47,7 +47,8 @@ class ReleasePreflight(unittest.TestCase):
                         "(id INTEGER PRIMARY KEY, worker_id TEXT, timestamp INTEGER, memory_available_mb INTEGER)")
         self.worker = {"id": "builder", "status": "healthy", "circuit_state": "closed",
                        "used_slots": 1, "total_slots": 2, "pressure_state": "healthy",
-                       "pressure_telemetry_fresh": True, "pressure_build_disk_free_gb": 20}
+                       "pressure_telemetry_fresh": True, "pressure_build_disk_free_gb": 20,
+                       "pressure_disk_free_ratio": 0.20}
         self.daemon = {"admission": {"admission_closed": False}, "workers": [self.worker]}
 
     def sample(self, stamp, ram):
@@ -93,8 +94,23 @@ class ReleasePreflight(unittest.TestCase):
                                                 pressure_disk_free_ratio=ratio))
             self.db.execute("INSERT INTO telemetry_snapshots VALUES (NULL, ?, 200, 20480)", (name,))
         rows = release_workers(self.daemon, self.db, 200, set())
+        self.assertEqual(rows[0]["reason"], "build_disk_pressure")
         self.assertEqual(select_release_worker(rows)["worker_id"], "roomier")
         self.assertIsNone(select_release_worker(rows[2:]))
+
+    def test_build_volume_wins_over_root_and_respects_sbh_boundary(self):
+        self.sample(200, 32768)
+        self.worker.update(pressure_disk_free_ratio=0.8, pressure_build_disk_total_gb=800,
+                           pressure_build_disk_free_gb=107)
+        self.assertEqual(self.reason(), "build_disk_pressure")
+        self.worker.update(pressure_disk_free_ratio=0.03, pressure_build_disk_free_gb=112)
+        self.assertEqual(self.reason(), "eligible")
+        for total in (False, 0, "800", 100, float("inf"), float("nan")):
+            with self.subTest(total=total):
+                self.worker["pressure_build_disk_total_gb"] = total
+                self.assertEqual(self.reason(), "missing_build_disk_ratio")
+        del self.worker["pressure_build_disk_total_gb"], self.worker["pressure_disk_free_ratio"]
+        self.assertEqual(self.reason(), "missing_build_disk_ratio")
 
 
 class StandalonePair(unittest.TestCase):

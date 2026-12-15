@@ -1471,9 +1471,7 @@ impl TlsValidationCache {
 
         let map_epoch = crate::page_oracle::arena_mapping_epoch();
         let lhs_page = lhs & !4095usize;
-        let lhs_maybe_owned = if lhs_rem.is_known_bound() {
-            false
-        } else if lhs == 0 {
+        let lhs_maybe_owned = if lhs_rem.is_known_bound() || lhs == 0 {
             false
         } else if (self.foreign_pages[0].0 == lhs_page && self.foreign_pages[0].1 == map_epoch)
             || (self.foreign_pages[1].0 == lhs_page && self.foreign_pages[1].1 == map_epoch)
@@ -1491,9 +1489,7 @@ impl TlsValidationCache {
         };
 
         let rhs_page = rhs & !4095usize;
-        let rhs_maybe_owned = if rhs_rem.is_known_bound() {
-            false
-        } else if rhs == 0 {
+        let rhs_maybe_owned = if rhs_rem.is_known_bound() || rhs == 0 {
             false
         } else if (!lhs_maybe_owned && lhs_rem == CachedRemaining::UNKNOWN && rhs_page == lhs_page)
             || (self.foreign_pages[0].0 == rhs_page && self.foreign_pages[0].1 == map_epoch)

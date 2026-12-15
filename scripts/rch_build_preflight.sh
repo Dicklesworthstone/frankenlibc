@@ -1,6 +1,28 @@
 #!/usr/bin/env bash
-# Check capacity for a standalone release without dispatching a build.
+# Check release capacity. Only --build-interpose dispatches a measured build.
 set -euo pipefail
+if [[ "${1:-}" == --build-interpose ]]; then
+    [[ $# -ge 2 && $# -le 3 && -n "$2" ]] || {
+        echo "usage: $0 --build-interpose NEW_RUN_DIR [1|4|8|16]" >&2
+        exit 2
+    }
+    python3 -B - "$(dirname "${BASH_SOURCE[0]}")" "$2" "${3:-1}" <<'PY'
+import json
+import pathlib
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from ws8_build import build_interpose
+
+try:
+    result = build_interpose(pathlib.Path(sys.argv[2]), int(sys.argv[3]))
+except (OSError, ValueError) as exc:
+    result = {"status": "blocked", "reason": str(exc)}
+print(json.dumps(result, sort_keys=True))
+sys.exit(0 if result["status"] == "pass" else 2)
+PY
+    exit 0
+fi
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 case "${1:-x86_64}" in
     x86_64|aarch64) ;;
