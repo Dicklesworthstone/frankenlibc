@@ -347,7 +347,7 @@ def build_standalone(arch) -> dict[str, Any]:
     # same freestanding std/panic configuration as the standalone artifact gate.
     base = pathlib.Path(os.environ.get("RCH_TARGET_BASE") or "/data/tmp")
     available = ws8_build.worker_available_kib()
-    if available < ws8_build.MIN_RAM_MIB * 1024 or shutil.disk_usage(base).free < ws8_build.MIN_DISK_GIB * 2**30:
+    if not ws8_build.worker_capacity_ok(base, available):
         return {"status": "blocked", "reason": "worker_capacity_changed", "available_kib": available}
     generated_lock = not (ROOT / "Cargo.lock").exists()
     target = pathlib.Path(tempfile.mkdtemp(prefix=f"ws8-{arch}-", dir=base))
@@ -370,12 +370,17 @@ def build_standalone(arch) -> dict[str, Any]:
         "target": f"{arch}-unknown-linux-gnu", "features": FEATURES, "target_dir": env["CARGO_TARGET_DIR"],
         "peak_rss_kib": peak, "wall_ms": round(build["elapsed_seconds"] * 1000),
         "artifact_sha256": digest(compiled) if success else None, "exit_code": build["exit_code"],
+        "artifact_bytes": compiled.stat().st_size if success else None,
         "status": "built" if success else "failed",
     }
+    if success and not ws8_build.release_measurement_ok(peak, metrics["wall_ms"]):
+        metrics.update(status="blocked", reason="invalid_or_over_budget_release_measurement")
     with (OUT_DIR / "library_build.jsonl").open("x") as stream:
         stream.write(json.dumps(metrics, sort_keys=True) + "\n")
     if not success:
         return {"status": "blocked", "reason": "standalone_build_did_not_succeed", "execution": build}
+    if metrics["status"] != "built":
+        return metrics
     space = run_cmd(["sbh", "check", "--need", "20G"])
     if space["exit_code"] != 0:
         return {"status": "blocked", "reason": "loader_disk_preflight_failed", "execution": space}
@@ -401,6 +406,8 @@ def build_standalone(arch) -> dict[str, Any]:
     if audit["status"] != "pass":
         return audit
     receipt = dict(identity, artifact_sha256=library_sha, architecture=arch, features=FEATURES,
+                   trace_id=metrics["trace_id"], worker_id=metrics["worker_id"],
+                   peak_rss_kib=peak, wall_ms=metrics["wall_ms"], artifact_bytes=metrics["artifact_bytes"],
                    profile="release", command=build["command"], exit_code=build["exit_code"],
                    ld_so_sha256=digest(loader), loader_command=loader_build["command"],
                    loader_exit_code=loader_build["exit_code"],
@@ -432,7 +439,8 @@ def build_and_probe(arch):
     if worker["exit_code"] != 0 or worker.get("timed_out"):
         return {"status": "fail" if worker["exit_code"] == 1 else "blocked",
                 "reason": "remote_build_unsuccessful", "execution": worker}
-    artifact, loader, probe = ws8_build.receive_build(OUT_DIR, transfer, identity, arch, run_cmd)
+    artifact, loader, probe = ws8_build.receive_build(
+        OUT_DIR, transfer, identity, arch, run_cmd, worker_id=worker_id, trace_id=trace_id)
     compile_probe = compile_provider_probe(artifact, loader, probe, arch)
     if compile_probe["status"] != "pass":
         return compile_probe

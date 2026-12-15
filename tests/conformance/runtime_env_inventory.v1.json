@@ -2134,7 +2134,7 @@
           "snippet": "const LOG_PATH_KEY: &[u8] = b\"FRANKENLIBC_LOG=\";"
         },
         {
-          "line": 6589,
+          "line": 6603,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -2849,7 +2849,7 @@
       "write_count": 11
     },
     {
-      "access_count": 702,
+      "access_count": 689,
       "accesses": [
         {
           "line": 196,
@@ -2859,32 +2859,18 @@
           "snippet": "const KEY_EQ: &[u8] = b\"FRANKENLIBC_MODE=\";"
         },
         {
-          "line": 6006,
+          "line": 6020,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "let previous = std::env::var_os(\"FRANKENLIBC_MODE\");"
         },
         {
-          "line": 6010,
-          "operation": "write",
-          "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
-          "scope": "abi",
-          "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", v);"
-        },
-        {
-          "line": 6012,
-          "operation": "write",
-          "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
-          "scope": "abi",
-          "snippet": "std::env::remove_var(\"FRANKENLIBC_MODE\");"
-        },
-        {
           "line": 6024,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
-          "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", previous);"
+          "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", v);"
         },
         {
           "line": 6026,
@@ -2894,77 +2880,91 @@
           "snippet": "std::env::remove_var(\"FRANKENLIBC_MODE\");"
         },
         {
-          "line": 6287,
+          "line": 6038,
+          "operation": "write",
+          "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
+          "scope": "abi",
+          "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", previous);"
+        },
+        {
+          "line": 6040,
+          "operation": "write",
+          "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
+          "scope": "abi",
+          "snippet": "std::env::remove_var(\"FRANKENLIBC_MODE\");"
+        },
+        {
+          "line": 6301,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"strict\");"
         },
         {
-          "line": 6307,
+          "line": 6321,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"strict\");"
         },
         {
-          "line": 6369,
+          "line": 6383,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"strict\");"
         },
         {
-          "line": 6416,
+          "line": 6430,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "let exact_key = CString::new(\"FRANKENLIBC_MODE=\").expect(\"exact key row\");"
         },
         {
-          "line": 6420,
+          "line": 6434,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "assert!(!cstr_has_byte_prefix(empty.as_ptr(), b\"FRANKENLIBC_MODE=\"));"
         },
         {
-          "line": 6423,
+          "line": 6437,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "b\"FRANKENLIBC_MODE=\""
         },
         {
-          "line": 6427,
+          "line": 6441,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "b\"FRANKENLIBC_MODE=\""
         },
         {
-          "line": 6431,
+          "line": 6445,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "b\"FRANKENLIBC_MODE=\""
         },
         {
-          "line": 6439,
+          "line": 6453,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "envp.push(c\"FRANKENLIBC_MODE=hardened\".as_ptr().cast_mut());"
         },
         {
-          "line": 6455,
+          "line": 6469,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"bogus\");"
         },
         {
-          "line": 6587,
+          "line": 6601,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -6352,27 +6352,6 @@
           "snippet": "return {\"LD_PRELOAD\": str(library), \"FRANKENLIBC_MODE\": mode,"
         },
         {
-          "line": 242,
-          "operation": "reference",
-          "path": "scripts/check_semantic_parity_burndown.sh",
-          "scope": "scripts",
-          "snippet": "(\"strict\", {\"LD_PRELOAD\": str(lib_so), \"FRANKENLIBC_MODE\": \"strict\"}),"
-        },
-        {
-          "line": 243,
-          "operation": "reference",
-          "path": "scripts/check_semantic_parity_burndown.sh",
-          "scope": "scripts",
-          "snippet": "(\"hardened\", {\"LD_PRELOAD\": str(lib_so), \"FRANKENLIBC_MODE\": \"hardened\"}),"
-        },
-        {
-          "line": 247,
-          "operation": "reference",
-          "path": "scripts/check_semantic_parity_burndown.sh",
-          "scope": "scripts",
-          "snippet": "env.pop(\"FRANKENLIBC_MODE\", None)"
-        },
-        {
           "line": 14,
           "operation": "write",
           "path": "scripts/check_semaphore_interop.sh",
@@ -7283,116 +7262,25 @@
           "snippet": "values = {\"FRANKENLIBC_MODE\": mode, \"FRANKENLIBC_EXPECT_LIBRARY\": str(ARTIFACT)}"
         },
         {
-          "line": 7,
-          "operation": "write",
-          "path": "scripts/run_live_differential_promotion.py",
-          "scope": "scripts",
-          "snippet": "- LD_PRELOAD=target/release/libfrankenlibc_abi.so FRANKENLIBC_MODE=strict"
-        },
-        {
-          "line": 8,
-          "operation": "write",
-          "path": "scripts/run_live_differential_promotion.py",
-          "scope": "scripts",
-          "snippet": "- LD_PRELOAD=target/release/libfrankenlibc_abi.so FRANKENLIBC_MODE=hardened"
-        },
-        {
-          "line": 95,
+          "line": 83,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
-          "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
+          "snippet": "host.pop(\"FRANKENLIBC_MODE\", None)"
         },
         {
-          "line": 115,
-          "operation": "reference",
+          "line": 86,
+          "operation": "write",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
-          "snippet": "(\"strict\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"strict\"}),"
+          "snippet": "yield mode, dict(host, LD_PRELOAD=str(candidate), FRANKENLIBC_MODE=mode)"
         },
         {
           "line": 116,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
-          "snippet": "(\"hardened\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"hardened\"}),"
-        },
-        {
-          "line": 120,
-          "operation": "reference",
-          "path": "scripts/run_live_differential_promotion.py",
-          "scope": "scripts",
-          "snippet": "env.pop(\"FRANKENLIBC_MODE\", None)"
-        },
-        {
-          "line": 371,
-          "operation": "reference",
-          "path": "scripts/run_live_differential_promotion.py",
-          "scope": "scripts",
-          "snippet": "(\"strict\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"strict\"}),"
-        },
-        {
-          "line": 372,
-          "operation": "reference",
-          "path": "scripts/run_live_differential_promotion.py",
-          "scope": "scripts",
-          "snippet": "(\"hardened\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"hardened\"}),"
-        },
-        {
-          "line": 376,
-          "operation": "reference",
-          "path": "scripts/run_live_differential_promotion.py",
-          "scope": "scripts",
-          "snippet": "env.pop(\"FRANKENLIBC_MODE\", None)"
-        },
-        {
-          "line": 455,
-          "operation": "reference",
-          "path": "scripts/run_live_differential_promotion.py",
-          "scope": "scripts",
-          "snippet": "(\"strict\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"strict\"}),"
-        },
-        {
-          "line": 456,
-          "operation": "reference",
-          "path": "scripts/run_live_differential_promotion.py",
-          "scope": "scripts",
-          "snippet": "(\"hardened\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"hardened\"}),"
-        },
-        {
-          "line": 460,
-          "operation": "reference",
-          "path": "scripts/run_live_differential_promotion.py",
-          "scope": "scripts",
-          "snippet": "env.pop(\"FRANKENLIBC_MODE\", None)"
-        },
-        {
-          "line": 517,
-          "operation": "reference",
-          "path": "scripts/run_live_differential_promotion.py",
-          "scope": "scripts",
-          "snippet": "(\"strict\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"strict\"}),"
-        },
-        {
-          "line": 518,
-          "operation": "reference",
-          "path": "scripts/run_live_differential_promotion.py",
-          "scope": "scripts",
-          "snippet": "(\"hardened\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"hardened\"}),"
-        },
-        {
-          "line": 593,
-          "operation": "reference",
-          "path": "scripts/run_live_differential_promotion.py",
-          "scope": "scripts",
-          "snippet": "(\"strict\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"strict\"}),"
-        },
-        {
-          "line": 594,
-          "operation": "reference",
-          "path": "scripts/run_live_differential_promotion.py",
-          "scope": "scripts",
-          "snippet": "(\"hardened\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"hardened\"}),"
+          "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
           "line": 178,
@@ -7400,6 +7288,27 @@
           "path": "scripts/run_user_workload_replay_traces.sh",
           "scope": "scripts",
           "snippet": "for key in [\"FRANKENLIBC_MODE\", \"LD_PRELOAD\", \"PATH\", \"TMPDIR\"]:"
+        },
+        {
+          "line": 73,
+          "operation": "reference",
+          "path": "scripts/test_provenance_dag.py",
+          "scope": "scripts",
+          "snippet": "monkeypatch.setenv(\"FRANKENLIBC_MODE\", \"hardened\")"
+        },
+        {
+          "line": 76,
+          "operation": "reference",
+          "path": "scripts/test_provenance_dag.py",
+          "scope": "scripts",
+          "snippet": "assert \"FRANKENLIBC_MODE\" not in modes[\"glibc\"]"
+        },
+        {
+          "line": 79,
+          "operation": "reference",
+          "path": "scripts/test_provenance_dag.py",
+          "scope": "scripts",
+          "snippet": "assert modes[mode][\"FRANKENLIBC_MODE\"] == mode"
         },
         {
           "line": 11,
@@ -7785,8 +7694,8 @@
         "safety_impact": "high"
       },
       "read_count": 54,
-      "reference_count": 228,
-      "write_count": 425
+      "reference_count": 216,
+      "write_count": 424
     },
     {
       "access_count": 3,
@@ -7833,7 +7742,7 @@
       "access_count": 7,
       "accesses": [
         {
-          "line": 24424,
+          "line": 24428,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
           "scope": "abi",
@@ -9102,7 +9011,7 @@
       "access_count": 1,
       "accesses": [
         {
-          "line": 3455,
+          "line": 3469,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -9765,7 +9674,7 @@
           "snippet": "const KEY_EQ: &[u8] = b\"FRANKENLIBC_RUNTIME_MATH=\";"
         },
         {
-          "line": 6588,
+          "line": 6602,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -10273,7 +10182,7 @@
           "snippet": "const SERVICES_PATH_ENV: &str = \"FRANKENLIBC_SERVICES_PATH\";"
         },
         {
-          "line": 23556,
+          "line": 23560,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
           "scope": "abi",
@@ -10530,7 +10439,7 @@
           "snippet": "\"${FRANKENLIBC_SMOKE_LIB_PATH:-}\""
         },
         {
-          "line": 122,
+          "line": 115,
           "operation": "write",
           "path": "scripts/check_ld_preload_smoke_regeneration.sh",
           "scope": "scripts",
@@ -10669,7 +10578,7 @@
       "access_count": 15,
       "accesses": [
         {
-          "line": 5471,
+          "line": 5485,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -11637,7 +11546,7 @@
           "snippet": "if crate::startup_abi::startup_env_var_equals_one(b\"FRANKENLIBC_THREAD_NATIVE=\") {"
         },
         {
-          "line": 5472,
+          "line": 5486,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -12269,7 +12178,7 @@
       "access_count": 1,
       "accesses": [
         {
-          "line": 7784,
+          "line": 7793,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/pthread_abi.rs",
           "scope": "abi",

@@ -91,6 +91,25 @@ def check_build(root, doc, env):
         require(env["loader_sha256"] != env["elf_sha256"], "loader aliases libc")
     for field in fields:
         require(manifest.get(field) == env[field], f"build manifest {field} mismatch")
+    if manifest.get("event") == "interpose_build" or (not standalone and "codegen_units" in manifest):
+        from ws8_build import matches_digest, release_measurement_ok
+
+        require(not standalone and manifest.get("event") == "interpose_build"
+                and manifest.get("status") == "pass" and manifest.get("source_commit") == head
+                and manifest.get("profile") == env["cargo_profile"]
+                and manifest.get("target") == env["target_triple"] == "x86_64-unknown-linux-gnu"
+                and manifest.get("features") == [] and type(manifest.get("codegen_units")) is int
+                and manifest["codegen_units"] == 1 and type(manifest.get("compiler_exit_code")) is int
+                and manifest["compiler_exit_code"] == 0, "experimental or invalid interpose build")
+        require(release_measurement_ok(manifest.get("peak_rss_kib"), manifest.get("wall_ms"))
+                and manifest.get("artifact_sha256") == env["elf_sha256"]
+                and manifest.get("artifact_bytes") == artifact(root, env, "elf").stat().st_size,
+                "interpose measurement mismatch")
+        # Cargo.lock is ignored by Git, so the clean source check above cannot
+        # detect a local dependency resolution change.
+        for key, path in (("cargo_lock_sha256", "Cargo.lock"), ("wrapper_sha256", "scripts/rch_build_preflight.sh")):
+            require((root / path).is_file() and matches_digest(manifest.get(key), digest(root / path)),
+                    f"interpose {path} mismatch")
     for key in (("elf", "loader") if standalone else ("elf",)):
         with artifact(root, env, key).open("rb") as stream:
             header = stream.read(64)

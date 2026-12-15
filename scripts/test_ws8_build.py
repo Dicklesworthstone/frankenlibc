@@ -16,10 +16,13 @@ from ws8_build import (
     ARM_LIBRARY_COMMAND,
     ARM_LOADER_COMMAND,
     FEATURES,
+    INTERPOSE_LIB,
     LIBRARY_COMMAND,
     LOADER_COMMAND,
+    MAX_RELEASE_RSS_KIB,
     REQUIRED_PROVIDERS,
     ROOT,
+    RUSTC_WRAPPER,
     build_outputs,
     check_build_outputs,
     corpus_summary,
@@ -27,13 +30,17 @@ from ws8_build import (
     digest,
     evaluate_probe,
     installed_pair,
+    interpose_args,
+    interpose_measurements,
     mapping_issues,
     median_sample,
     receive_build,
+    release_measurement_ok,
     release_workers,
     select_release_worker,
     source_identity,
     valid_probe_elf,
+    verify_interpose_output,
     verify_pair,
     wrong_libm_rejected,
 )
@@ -113,6 +120,89 @@ class ReleasePreflight(unittest.TestCase):
         self.assertEqual(self.reason(), "missing_build_disk_ratio")
 
 
+class MeasuredInterpose(unittest.TestCase):
+    def setUp(self):
+        self.row = dict(status="pass", trace_id="a" * 32, worker_id="builder", source_commit="b" * 40,
+                        target="x86_64-unknown-linux-gnu", git_tree_sha="c" * 40, cargo_lock_sha256="d" * 64,
+                        wrapper_sha256="e" * 64, compiler_exit_code=0, exit_code=0)
+        self.overlay = dict(base_commit=self.row["source_commit"], tree_object=self.row["git_tree_sha"],
+                            overlay_paths=["Cargo.lock", RUSTC_WRAPPER])
+        self.root = dict(is_primary=True, content_root="f" * 64, filter_policy=dict(clean_overlay=self.overlay),
+                         files=[dict(path="Cargo.lock", sha256=self.row["cargo_lock_sha256"]),
+                                dict(path=RUSTC_WRAPPER, sha256=self.row["wrapper_sha256"])])
+        self.proof = dict(schema="rch.source_content_receipt.v1", worker_id="builder", build_id=123,
+                          command_exit_code=0, root_count=1, roots=[self.root])
+        self.output = dict(reason="compiler-artifact", target=dict(name="frankenlibc_abi", crate_types=["cdylib"]),
+                           fresh=False, profile=dict(opt_level="3", test=False), features=["default"],
+                           filenames=[f"/worker/target/release/{INTERPOSE_LIB}"])
+        self.library = Path(tempfile.mkdtemp(prefix="interpose-")) / INTERPOSE_LIB
+        self.library.write_bytes(b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\x3e\x00" + bytes(44))
+
+    def log(self):
+        return (f"FLC_ELF:{self.row['trace_id']}:{digest(self.library)}\n" + json.dumps(self.output)
+                + "\n[RCH] source content receipt: " + json.dumps(self.proof) + "\n")
+
+    def test_worker_command_keeps_cargo_visible_and_limits_experiments(self):
+        for units in (1, 4, 8, 16):
+            cmd = interpose_args(self.row, units)
+            self.assertEqual(cmd[:4], ["exec", "--require-remote", "--worker", "builder"])
+            self.assertEqual(cmd[cmd.index("--") + 1], "cargo")
+            self.assertIn("--locked", cmd)
+            self.assertIn("--source-content-receipt", cmd)
+            self.assertIn(f"profile.release.package.frankenlibc-abi.codegen-units={units}", cmd)
+            self.assertEqual('profile.release.lto="thin"' in cmd, units != 1)
+        for units in (True, 0, 3, 32):
+            with self.assertRaises(ValueError):
+                interpose_args(self.row, units)
+        for change in (dict(status="blocked"), dict(target="aarch64-unknown-linux-gnu"),
+                       dict(worker_id="--local"), dict(trace_id="invalid"), dict(source_commit="main")):
+            with self.assertRaises(ValueError):
+                interpose_args({**self.row, **change}, 1)
+
+    def test_worker_time_is_per_run_and_counts_hundredths(self):
+        trace = self.row["trace_id"]
+        sample = f"FLC_RELEASE:{trace}:123456:7.03:0\n"
+        self.assertEqual(interpose_measurements("other output\n" + sample, trace),
+                         dict(peak_rss_kib=123456, wall_ms=7030, compiler_exit_code=0))
+        for invalid in ("", sample + sample, sample.replace(trace, "other"), sample.replace("7.03", "nan")):
+            with self.assertRaisesRegex(ValueError, "worker_measurement"):
+                interpose_measurements(invalid, trace)
+        self.assertTrue(release_measurement_ok(MAX_RELEASE_RSS_KIB, 1))
+        for rss, wall in ((MAX_RELEASE_RSS_KIB + 1, 1), (0, 1), (True, 1), (1, False), (1, 0), (1, None)):
+            self.assertFalse(release_measurement_ok(rss, wall))
+
+    def test_measured_elf_requires_matching_worker_and_inputs(self):
+        log = self.log()
+        result = verify_interpose_output(log, self.row, self.library)
+        self.assertEqual(result["artifact_sha256"], digest(self.library))
+        self.assertEqual(result["artifact_bytes"], 64)
+        for field in ("worker_id", "source_commit", "git_tree_sha", "cargo_lock_sha256", "wrapper_sha256",
+                      "exit_code", "compiler_exit_code"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_interpose_output(log, {**self.row, field: "different"}, self.library)
+        for invalid in ("", log + log, "[RCH] local\n" + log, json.dumps(self.output)):
+            with self.assertRaises(ValueError):
+                verify_interpose_output(invalid, self.row, self.library)
+        with self.assertRaisesRegex(ValueError, "worker_elf_mismatch"):
+            verify_interpose_output(log.replace(digest(self.library), "a" * 64), self.row, self.library)
+        self.overlay["overlay_paths"].append("Cargo.toml")
+        with self.assertRaisesRegex(ValueError, "wrong_build_inputs"):
+            verify_interpose_output(self.log(), self.row, self.library)
+
+    def test_rejects_cached_or_wrong_profile_and_non_elf(self):
+        for change in (dict(fresh=True), dict(profile=dict(opt_level="1", test=False)),
+                       dict(features=["standalone"]), dict(filenames=["debug/" + INTERPOSE_LIB])):
+            old = self.output
+            self.output = {**old, **change}
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "wrong_abi_build"):
+                verify_interpose_output(self.log(), self.row, self.library)
+            self.output = old
+        bad = self.library.with_suffix(".bad")
+        bad.write_bytes(b"not an ELF")
+        with self.assertRaisesRegex(ValueError, "invalid_x86_64"):
+            verify_interpose_output(self.log(), self.row, bad)
+
+
 class StandalonePair(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="ws8-pair-")).resolve()
@@ -124,6 +214,8 @@ class StandalonePair(unittest.TestCase):
         self.data = {
             **self.identity, "architecture": "x86_64", "features": FEATURES, "profile": "release",
             "exit_code": 0, "loader_exit_code": 0, "artifact_sha256": digest(self.library),
+            "worker_id": "builder", "trace_id": "run", "peak_rss_kib": MAX_RELEASE_RSS_KIB,
+            "wall_ms": 1234, "artifact_bytes": self.library.stat().st_size,
             "ld_so_sha256": digest(self.loader), "command": LIBRARY_COMMAND, "loader_command": LOADER_COMMAND,
             "artifact_state": {"path": str(self.library), "status": "current", "sha256": digest(self.library)},
             "build_provenance": {"cargo_profile": "release", "build_command": LIBRARY_COMMAND,
@@ -133,6 +225,14 @@ class StandalonePair(unittest.TestCase):
 
     def verify(self, path):
         return verify_pair(self.library, self.loader, path, self.identity)
+
+    def test_pair_requires_release_budget_and_observed_size(self):
+        for field, value in (("trace_id", ""), ("worker_id", None), ("wall_ms", 0), ("artifact_bytes", 10),
+                             ("peak_rss_kib", MAX_RELEASE_RSS_KIB + 1), ("peak_rss_kib", True)):
+            with self.subTest(field=field):
+                path = self.root / f"{field}-{value}.json"
+                path.write_text(json.dumps({**self.data, field: value}))
+                self.assertEqual(self.verify(path), (False, "invalid_release_measurement"))
 
     def test_receipt_requires_both_successful_commands_and_exact_bytes(self):
         self.receipt.write_text(json.dumps(self.data))
@@ -214,7 +314,8 @@ class StandalonePair(unittest.TestCase):
         before = [(digest(p), p.stat().st_mtime_ns) for p in outputs]
         for error in ("stale_source_commit", "source_hash_mismatch", "artifact_sha256_mismatch",
                       "ld_so_sha256_mismatch", "artifact_state_mismatch", "loader_command_mismatch",
-                      "missing or indirect worker output"):
+                      "missing or indirect worker output", "wrong_worker_or_trace",
+                      "missing_worker_measurement", "worker_measurement_mismatch"):
             with self.subTest(error=error):
                 transfer = self.root / error
                 library, loader, receipt, *_ = build_outputs(transfer)
@@ -237,9 +338,16 @@ class StandalonePair(unittest.TestCase):
                     data["artifact_state"]["path"] = str(outputs[0])
                 elif error == "loader_command_mismatch":
                     data["loader_command"] = ARM_LOADER_COMMAND
+                elif error == "wrong_worker_or_trace":
+                    data["trace_id"] = "previous-run"
+                elif error == "worker_measurement_mismatch":
+                    metrics = dict(data, status="built", event="library_build", target="x86_64-unknown-linux-gnu",
+                                   peak_rss_kib=MAX_RELEASE_RSS_KIB + 1)
+                    (transfer / "library_build.jsonl").write_text(json.dumps(metrics) + "\n")
                 receipt.write_text(json.dumps(data))
                 with self.assertRaisesRegex(ValueError, error):
-                    receive_build(destination, transfer, self.identity, "x86_64", None)
+                    receive_build(destination, transfer, self.identity, "x86_64", None,
+                                  worker_id="builder", trace_id="run")
                 self.assertEqual(before, [(digest(p), p.stat().st_mtime_ns) for p in outputs])
 
     def test_build_rejects_indirect_output_files_and_directories(self):

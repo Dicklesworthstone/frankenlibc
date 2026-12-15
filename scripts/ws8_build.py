@@ -73,6 +73,8 @@ MIN_DISK_GIB = 20
 MIN_DISK_RATIO = 0.14
 MAX_RELEASE_RSS_KIB = 6 * 1024 * 1024
 INTERPOSE_LIB = "libfrankenlibc_abi.so"
+RUSTC_WRAPPER = "scripts/rch_build_preflight.sh"
+CODEGEN_UNITS = (1, 4, 8, 16)
 
 
 def release_workers(daemon, db, now, requested):
@@ -184,23 +186,38 @@ def release_preflight(arch, trace, commit):
     return row
 
 
-def interpose_command(capacity, units):
-    """Measure Cargo and its children on the worker, excluding the RCH transfer."""
-    if units not in (1, 4, 8, 16):
+def release_measurement_ok(rss, wall):
+    return type(rss) is int and 0 < rss <= MAX_RELEASE_RSS_KIB and type(wall) is int and wall > 0
+
+
+def worker_capacity_ok(base, available_kib):
+    space = shutil.disk_usage(base)
+    return (available_kib >= MIN_RAM_MIB * 1024 and space.free >= MIN_DISK_GIB * 2**30
+            and space.total > 0 and space.free / space.total >= MIN_DISK_RATIO)
+
+
+def interpose_args(capacity, units):
+    """Measure the ABI compiler on the worker, excluding dependency builds and transfer."""
+    if type(units) is not int or units not in CODEGEN_UNITS:
         raise ValueError("unsupported_codegen_units")
     if capacity["status"] != "pass" or capacity["target"] != "x86_64-unknown-linux-gnu":
         raise ValueError("interpose_requires_x86_64_capacity")
-    # Keep --format and its value in one argument so RCH recognizes Cargo.
+    if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", capacity["worker_id"])
+            or not re.fullmatch(r"[0-9a-f]{40}", capacity["source_commit"])
+            or not re.fullmatch(r"[0-9a-f]{32}", capacity["trace_id"])):
+        raise ValueError("invalid_dispatch_identity")
     command = [
-        "rch", "exec", "--require-remote", "--worker", capacity["worker_id"],
+        "exec", "--require-remote", "--worker", capacity["worker_id"],
         "--base", capacity["source_commit"], "--clean-overlay", "--overlay-path", "Cargo.lock",
-        "--source-content-receipt", "--", "/usr/bin/time",
-        f"--format=FLC_RELEASE:{capacity['trace_id']}:%M:%e:%x",
+        "--overlay-path", RUSTC_WRAPPER, "--source-content-receipt", "--",
         "cargo", "build", "-j", "1", "--release", "--lib", "--locked",
         "-Z", "checksum-freshness", "-p", "frankenlibc-abi", "--message-format=json-render-diagnostics",
+        "--config", f'build.rustc-wrapper="./{RUSTC_WRAPPER}"',
+        "--config", f'env.FLC_RELEASE_TRACE="{capacity["trace_id"]}"',
+        "--config", f"profile.release.package.frankenlibc-abi.codegen-units={units}",
     ]
     if units != 1:
-        command.extend(["--config", f"profile.release.package.frankenlibc-abi.codegen-units={units}"])
+        command.extend(["--config", 'profile.release.lto="thin"'])
     return command
 
 
@@ -221,29 +238,35 @@ def verify_interpose_output(log, row, library):
     if row["exit_code"] != 0 or row["compiler_exit_code"] != 0 or "[RCH] local" in log:
         raise ValueError("remote_build_failed")
     marker = "[RCH] source content receipt: "
+    fingerprint = f"FLC_ELF:{row['trace_id']}:"
+    hashes = []
     receipts = []
     outputs = []
     for line in log.splitlines():
         if line.startswith(marker):
             receipts.append(json.loads(line[len(marker):], object_pairs_hook=unique_fields))
-        elif line.startswith("{"):
+        elif line.startswith(fingerprint):
+            hashes.append(line[len(fingerprint):])
+        elif line.startswith('{"reason":'):
             event = json.loads(line, object_pairs_hook=unique_fields)
             if event.get("reason") == "compiler-artifact" and event["target"]["name"] == "frankenlibc_abi":
                 outputs.append(event)
     if len(receipts) != 1 or len(outputs) != 1:
         raise ValueError("missing_or_ambiguous_build_evidence")
     proof, output = receipts[0], outputs[0]
-    if (proof["schema"] != "rch.source_content_receipt.v1" or proof["worker_id"] != row["worker_id"]
+    if (not isinstance(proof, dict) or proof["schema"] != "rch.source_content_receipt.v1"
+            or proof["worker_id"] != row["worker_id"]
             or type(proof["command_exit_code"]) is not int or proof["command_exit_code"] != 0
             or proof["root_count"] != 1 or len(proof["roots"]) != 1):
         raise ValueError("wrong_worker_or_source_proof")
     root = proof["roots"][0]
     overlay = root["filter_policy"]["clean_overlay"]
-    locks = [entry for entry in root["files"] if entry["path"] == "Cargo.lock"]
+    inputs = {"Cargo.lock": row["cargo_lock_sha256"], RUSTC_WRAPPER: row["wrapper_sha256"]}
+    overlays = [entry for entry in root["files"] if entry["path"] in inputs]
     if (root["is_primary"] is not True or overlay["base_commit"] != row["source_commit"]
-            or overlay["tree_object"] != row["git_tree_sha"] or overlay["overlay_paths"] != ["Cargo.lock"]
-            or overlay.get("overlay_deletions") or len(locks) != 1
-            or not matches_digest(locks[0]["sha256"], row["cargo_lock_sha256"])):
+            or overlay["tree_object"] != row["git_tree_sha"] or sorted(overlay["overlay_paths"]) != sorted(inputs)
+            or overlay.get("overlay_deletions") or len(overlays) != len(inputs)
+            or {entry["path"]: entry["sha256"] for entry in overlays} != inputs):
         raise ValueError("wrong_build_inputs")
     if (output["fresh"] is not False or output["profile"]["opt_level"] != "3"
             or output["profile"]["test"] is not False or output["features"] not in ([], ["default"])
@@ -258,14 +281,21 @@ def verify_interpose_output(log, row, library):
     if (len(header) != 64 or not header.startswith(b"\x7fELF\x02\x01")
             or header[16:20] != b"\x03\x00\x3e\x00"):
         raise ValueError("invalid_x86_64_shared_object")
+    sha = digest(library)
+    if len(hashes) != 1 or not matches_digest(hashes[0], sha):
+        raise ValueError("worker_elf_mismatch")
     return {"rch_build_id": proof["build_id"], "source_content_root": root["content_root"],
-            "artifact_sha256": digest(library), "artifact_bytes": library.stat().st_size}
+            "artifact_sha256": sha, "artifact_bytes": library.stat().st_size}
 
 
 def build_interpose(directory, units=1):
-    """Build the committed source and one explicit lockfile in a new RCH target."""
+    """Build the committed source with an explicit lockfile and measuring wrapper."""
+    if type(units) is not int or units not in CODEGEN_UNITS:
+        raise ValueError("unsupported_codegen_units")
     directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
+    if any(directory.iterdir()):
+        raise ValueError("interpose_run_directory_not_empty")
     target = directory / "cargo-target"
     target.mkdir()  # A previous invocation must never supply this invocation's ELF.
     library = target / "release" / INTERPOSE_LIB
@@ -286,18 +316,28 @@ def build_interpose(directory, units=1):
             lock = ROOT / "Cargo.lock"
             if not lock.is_file() or lock.is_symlink():
                 raise ValueError("missing_or_indirect_lockfile")
-            row["cargo_lock_sha256"] = digest(lock)
-            command = interpose_command(capacity, units)
-            row["command"] = command
+            row.update(cargo_lock_sha256=digest(lock), wrapper_sha256=digest(ROOT / RUSTC_WRAPPER))
+            args = interpose_args(capacity, units)
+            row["command"] = ["rch", *args]
             env = dict(os.environ, RCH_REQUIRE_REMOTE="1", CARGO_TARGET_DIR=str(target), LC_ALL="C")
+            allowlist = env.get("RCH_ENV_ALLOWLIST", "").split(",")
+            if "CARGO_TARGET_DIR" not in allowlist:
+                env["RCH_ENV_ALLOWLIST"] = ",".join(filter(None, [*allowlist, "CARGO_TARGET_DIR"]))
             with log_path.open("xb") as stream:
-                row["exit_code"] = subprocess.run(command, cwd=ROOT, env=env, stdout=stream,
-                                                  stderr=subprocess.STDOUT).returncode
+                row["exit_code"] = subprocess.run(["rch", *args], cwd=ROOT, env=env, stdout=stream,
+                                                  stderr=subprocess.STDOUT, timeout=3900).returncode
             row["log_sha256"] = digest(log_path)
             log = log_path.read_text(errors="replace")
-            row.update(interpose_measurements(log, row["trace_id"]))
+            try:
+                row.update(interpose_measurements(log, row["trace_id"]))
+            except ValueError:
+                if row["exit_code"] == 0:
+                    raise
+            if row["exit_code"] != 0:
+                codes = sorted(set(re.findall(r"RCH-[EI]\d{3}", log)))
+                raise ValueError(f"remote_build_failed: exit {row['exit_code']} {' '.join(codes)}".strip())
             row.update(verify_interpose_output(log, row, library))
-            if not 0 < row["peak_rss_kib"] <= MAX_RELEASE_RSS_KIB or row["wall_ms"] <= 0:
+            if not release_measurement_ok(row["peak_rss_kib"], row["wall_ms"]):
                 raise ValueError("invalid_or_over_budget_release_measurement")
             row.update(status="pass", reason="measured_interpose_build", elf_sha256=row["artifact_sha256"])
             with (directory / "binary_build_manifest.json").open("x") as manifest:
@@ -467,6 +507,12 @@ def verify_pair_data(library, loader, receipt, identity, architecture):
             or not isinstance(state.get("path"), str)
             or (ROOT / state["path"]).resolve() != library.resolve()):
         return False, "artifact_state_mismatch"
+    if (not release_measurement_ok(receipt.get("peak_rss_kib"), receipt.get("wall_ms"))
+            or type(receipt.get("artifact_bytes")) is not int
+            or receipt["artifact_bytes"] != library.stat().st_size
+            or any(not isinstance(receipt.get(k), str) or not receipt[k].strip()
+                   for k in ("trace_id", "worker_id"))):
+        return False, "invalid_release_measurement"
     return True, "ok"
 
 
@@ -514,7 +560,7 @@ def check_build_outputs(directory):
     return outputs
 
 
-def receive_build(directory, transfer, identity, arch, run_cmd):
+def receive_build(directory, transfer, identity, arch, run_cmd, *, worker_id, trace_id):
     """Validate the transferred pair before publishing it. Link PT_INTERP on the caller."""
     library, loader, receipt, probe, *_ = check_build_outputs(directory)
     src, ld, stamp, *_ = build_outputs(transfer)
@@ -530,6 +576,19 @@ def receive_build(directory, transfer, identity, arch, run_cmd):
     valid, reason = verify_pair_data(src, ld, build, identity, arch)
     if not valid:
         raise ValueError(reason)
+    if build["worker_id"] != worker_id or build["trace_id"] != trace_id:
+        raise ValueError("wrong_worker_or_trace")
+    metrics_path = transfer / "library_build.jsonl"
+    if metrics_path.is_symlink() or not metrics_path.is_file():
+        raise ValueError("missing_worker_measurement")
+    metrics = json.loads(metrics_path.read_bytes(), object_pairs_hook=unique_fields)
+    expected = {key: build[key] for key in ("worker_id", "trace_id", "source_commit", "source_hash",
+                                           "profile", "features", "peak_rss_kib", "wall_ms",
+                                           "artifact_sha256", "artifact_bytes", "exit_code")}
+    expected.update(event="library_build", target=f"{arch}-unknown-linux-gnu", status="built")
+    if not isinstance(metrics, dict) or any(type(metrics.get(k)) is not type(v) or metrics[k] != v
+                                            for k, v in expected.items()):
+        raise ValueError("worker_measurement_mismatch")
     machine = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}[arch]
     _, sonames = inspect_interpreter(["readelf"], ld, machine=machine)
     if sonames != ["ld-frankenlibc.so"]:

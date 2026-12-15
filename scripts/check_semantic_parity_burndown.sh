@@ -37,13 +37,13 @@ work_dir = Path(sys.argv[5]).resolve()
 
 now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 source_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-lib_so = root / "target/release/libfrankenlibc_abi.so"
-if not lib_so.is_file():
-    raise SystemExit(f"FAIL: missing candidate library {lib_so}")
+sys.path.insert(0, str(root / "scripts"))
+from run_live_differential_promotion import interpose_candidate, suite_environments
 
 inv = json.loads((root / "tests/conformance/semantic_contract_inventory.v1.json").read_text(encoding="utf-8"))
 sm = json.loads((root / "support_matrix.json").read_text(encoding="utf-8"))
 rec_doc = json.loads((root / "tests/conformance/semantic_promotion_receipts.v1.json").read_text(encoding="utf-8"))
+lib_so = interpose_candidate(root, rec_doc["build_provenance"], rec_doc["source_commit"])
 census = json.loads((root / "tests/conformance/host_delegation_census.v1.json").read_text(encoding="utf-8"))
 hp_doc = json.loads((root / "tests/conformance/hard_parts_truth_table.v1.json").read_text(encoding="utf-8"))
 debt_doc = json.loads((root / "tests/conformance/stub_todo_debt_census.v1.json").read_text(encoding="utf-8"))
@@ -237,16 +237,8 @@ subprocess.run(
 )
 b_runs = {}
 b_metas = {}
-for lbl, extra in [
-    ("glibc", {}),
-    ("strict", {"LD_PRELOAD": str(lib_so), "FRANKENLIBC_MODE": "strict"}),
-    ("hardened", {"LD_PRELOAD": str(lib_so), "FRANKENLIBC_MODE": "hardened"}),
-]:
-    env = os.environ.copy()
-    env.pop("LD_PRELOAD", None)
-    env.pop("FRANKENLIBC_MODE", None)
+for lbl, env in suite_environments(lib_so):
     env["FLC_WAVE_TMP"] = str(work_dir)
-    env.update(extra)
     r = subprocess.run([str(blocker_bin)], env=env, capture_output=True, text=True, timeout=60, check=True)
     syms_d, meta_d = {}, {}
     for ln in r.stdout.splitlines():

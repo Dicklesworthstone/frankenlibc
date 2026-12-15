@@ -4,8 +4,7 @@ promotion & receipt generator (bd-reality-202609-lx578q.29 / .30).
 
 Executes real C differential suites against:
   - Stock host glibc (libc.so.6 + libm.so.6)
-  - LD_PRELOAD=target/release/libfrankenlibc_abi.so FRANKENLIBC_MODE=strict
-  - LD_PRELOAD=target/release/libfrankenlibc_abi.so FRANKENLIBC_MODE=hardened
+  - The verified interpose ELF in strict and hardened modes
 
 Verifies dladdr == libfrankenlibc_abi.so in both candidate modes, rejects any
 symbol that diverges or fails, and emits:
@@ -31,7 +30,7 @@ from pathlib import Path
 import check_provenance_dag as provenance
 
 ROOT = Path(__file__).resolve().parent.parent
-LIB_PATH = ROOT / "target/release/libfrankenlibc_abi.so"
+LIB_NAME = "libfrankenlibc_abi.so"
 SUPPORT_MATRIX_PATH = ROOT / "support_matrix.json"
 HOST_CENSUS_PATH = ROOT / "tests/conformance/host_delegation_census.v1.json"
 SEMANTIC_INVENTORY_PATH = ROOT / "tests/conformance/semantic_contract_inventory.v1.json"
@@ -65,7 +64,29 @@ def is_x87_or_f64mapped_math(sym: str) -> bool:
     return bool(re.search(r"l(?:_r|_finite|_r_finite)?$", sym))
 
 
-def verify_symbols_dladdr(work_dir: Path, symbols: list[str], link_flags: list[str]) -> set[str]:
+def interpose_candidate(root: Path, envelope: dict, commit: str) -> Path:
+    candidate = provenance.artifact(root, envelope, "elf")
+    if envelope["standalone"] or candidate.name != LIB_NAME or re.search(r"[:\s$]", str(candidate)):
+        raise ValueError("expected one interpose library suitable for LD_PRELOAD")
+    provenance.check_build(root, {
+        "source_commit": commit,
+        "candidate_libc_path": str(candidate.relative_to(root)),
+        "candidate_libc_sha256": sha256_file(candidate),
+    }, envelope)
+    return candidate
+
+
+def suite_environments(candidate: Path):
+    # Keep an inherited preload or mode out of the host oracle in every suite.
+    host = os.environ.copy()
+    host.pop("LD_PRELOAD", None)
+    host.pop("FRANKENLIBC_MODE", None)
+    yield "glibc", host.copy()
+    for mode in ("strict", "hardened"):
+        yield mode, dict(host, LD_PRELOAD=str(candidate), FRANKENLIBC_MODE=mode)
+
+
+def verify_symbols_dladdr(work_dir: Path, candidate: Path, symbols: list[str], link_flags: list[str]) -> set[str]:
     """Verify via live dladdr() that each symbol resolves to libfrankenlibc_abi.so in both modes."""
     probe_c = work_dir / "dladdr_probe.c"
     probe_bin = work_dir / "dladdr_probe"
@@ -91,41 +112,34 @@ def verify_symbols_dladdr(work_dir: Path, symbols: list[str], link_flags: list[s
     ok_sets: list[set[str]] = []
     for mode in ("strict", "hardened"):
         env = os.environ.copy()
-        env["LD_PRELOAD"] = str(LIB_PATH)
+        env["LD_PRELOAD"] = str(candidate)
         env["FRANKENLIBC_MODE"] = mode
         r = subprocess.run([str(probe_bin)], env=env, capture_output=True, text=True, timeout=30, check=True)
         mode_ok = set()
         for line in r.stdout.splitlines():
             if line.startswith("PROV "):
                 _, sym, fname = line.split(" ", 2)
-                if Path(fname).is_file() and LIB_PATH.samefile(fname):
+                if Path(fname).is_file() and candidate.samefile(fname):
                     mode_ok.add(sym)
         ok_sets.append(mode_ok)
     return ok_sets[0] & ok_sets[1]
 
 
 def run_exact_stdout_suite(
-    work_dir: Path, name: str, src: Path, extra_args: list[str], extra_env: dict[str, str], symbols: list[str]
+    work_dir: Path, candidate: Path, name: str, src: Path, extra_args: list[str],
+    extra_env: dict[str, str], symbols: list[str]
 ) -> dict:
     bin_path = work_dir / f"suite_{name}"
     subprocess.run(["cc", "-O2", "-o", str(bin_path), str(src)], check=True)
     outs = {}
-    for label, env_add in [
-        ("glibc", {}),
-        ("strict", {"LD_PRELOAD": str(LIB_PATH), "FRANKENLIBC_MODE": "strict"}),
-        ("hardened", {"LD_PRELOAD": str(LIB_PATH), "FRANKENLIBC_MODE": "hardened"}),
-    ]:
-        env = os.environ.copy()
-        env.pop("LD_PRELOAD", None)
-        env.pop("FRANKENLIBC_MODE", None)
+    for label, env in suite_environments(candidate):
         env["FLC_WAVE_TMP"] = str(work_dir)
         env.update(extra_env)
-        env.update(env_add)
         res = subprocess.run([str(bin_path), *extra_args], env=env, capture_output=True, text=True, timeout=60, check=True)
         outs[label] = res.stdout
     if outs["strict"] != outs["glibc"] or outs["hardened"] != outs["glibc"]:
         raise RuntimeError(f"Exact-stdout differential mismatch in suite {name}")
-    dladdr_ok_syms = verify_symbols_dladdr(work_dir, symbols, [])
+    dladdr_ok_syms = verify_symbols_dladdr(work_dir, candidate, symbols, [])
     missing_prov = sorted(set(symbols) - dladdr_ok_syms)
     if missing_prov:
         raise RuntimeError(f"Suite {name} provider verification failed for: {missing_prov}")
@@ -346,11 +360,12 @@ def compare_math_token(a: str, b: str, max_ulp_override: int | None = None) -> t
 def providers_match(host: str, strict: str, hardened: str) -> bool:
     # These probes emit dladdr basenames. File digests are checked separately
     # against the retained provider log before publishing the promotions.
-    return host in {"libc.so.6", "libm.so.6"} and strict == hardened == LIB_PATH.name
+    return host in {"libc.so.6", "libm.so.6"} and strict == hardened == LIB_NAME
 
 
 def run_sym_table_suite(
     work_dir: Path,
+    candidate: Path,
     name: str,
     src: Path,
     link_flags: list[str],
@@ -366,16 +381,8 @@ def run_sym_table_suite(
     )
     runs = {}
     meta_runs = {}
-    for label, extra in [
-        ("glibc", {}),
-        ("strict", {"LD_PRELOAD": str(LIB_PATH), "FRANKENLIBC_MODE": "strict"}),
-        ("hardened", {"LD_PRELOAD": str(LIB_PATH), "FRANKENLIBC_MODE": "hardened"}),
-    ]:
-        env = os.environ.copy()
-        env.pop("LD_PRELOAD", None)
-        env.pop("FRANKENLIBC_MODE", None)
+    for label, env in suite_environments(candidate):
         env["FLC_WAVE_TMP"] = str(work_dir)
-        env.update(extra)
         r = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, timeout=60, check=True)
         parsed = {}
         metas = {}
@@ -428,7 +435,7 @@ def run_sym_table_suite(
     return passed, diverged
 
 
-def run_x87_math_burndown_suite(work_dir: Path) -> tuple[list[tuple[str, int, int]], list[dict]]:
+def run_x87_math_burndown_suite(work_dir: Path, candidate: Path) -> tuple[list[tuple[str, int, int]], list[dict]]:
     src_path = ROOT / "tests/integration/diff_burndown_x87_math.c"
     if not src_path.is_file():
         raise RuntimeError(f"Expected committed x87 math burndown source at {src_path}")
@@ -450,15 +457,7 @@ def run_x87_math_burndown_suite(work_dir: Path) -> tuple[list[tuple[str, int, in
         check=True,
     )
     runs = {}
-    for label, extra in [
-        ("glibc", {}),
-        ("strict", {"LD_PRELOAD": str(LIB_PATH), "FRANKENLIBC_MODE": "strict"}),
-        ("hardened", {"LD_PRELOAD": str(LIB_PATH), "FRANKENLIBC_MODE": "hardened"}),
-    ]:
-        env = os.environ.copy()
-        env.pop("LD_PRELOAD", None)
-        env.pop("FRANKENLIBC_MODE", None)
-        env.update(extra)
+    for label, env in suite_environments(candidate):
         r = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, timeout=60, check=True)
         parsed = {}
         for line in r.stdout.splitlines():
@@ -502,7 +501,7 @@ def run_x87_math_burndown_suite(work_dir: Path) -> tuple[list[tuple[str, int, in
     return passed, diverged
 
 
-def run_math_live_suite(work_dir: Path) -> tuple[list[tuple[str, int, int]], list[dict]]:
+def run_math_live_suite(work_dir: Path, candidate: Path) -> tuple[list[tuple[str, int, int]], list[dict]]:
     src_path = ROOT / "tests/integration/diff_math_live.c"
     if not src_path.is_file():
         raise RuntimeError(f"Expected committed math live source at {src_path}")
@@ -512,13 +511,7 @@ def run_math_live_suite(work_dir: Path) -> tuple[list[tuple[str, int, int]], lis
         check=True,
     )
     runs = {}
-    for label, extra in [
-        ("glibc", {}),
-        ("strict", {"LD_PRELOAD": str(LIB_PATH), "FRANKENLIBC_MODE": "strict"}),
-        ("hardened", {"LD_PRELOAD": str(LIB_PATH), "FRANKENLIBC_MODE": "hardened"}),
-    ]:
-        env = os.environ.copy()
-        env.update(extra)
+    for label, env in suite_environments(candidate):
         r = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, timeout=60, check=True)
         parsed = {}
         for line in r.stdout.splitlines():
@@ -564,7 +557,7 @@ def run_math_live_suite(work_dir: Path) -> tuple[list[tuple[str, int, int]], lis
     return passed, diverged
 
 
-def run_wave3_live_suite(work_dir: Path) -> tuple[list[tuple[str, int, int]], list[dict]]:
+def run_wave3_live_suite(work_dir: Path, candidate: Path) -> tuple[list[tuple[str, int, int]], list[dict]]:
     src_path = ROOT / "tests/integration/diff_wraps_burndown_wave3.c"
     if not src_path.is_file():
         raise RuntimeError(f"Expected committed wave3 live source at {src_path}")
@@ -588,13 +581,7 @@ def run_wave3_live_suite(work_dir: Path) -> tuple[list[tuple[str, int, int]], li
         check=True,
     )
     runs = {}
-    for label, extra in [
-        ("glibc", {}),
-        ("strict", {"LD_PRELOAD": str(LIB_PATH), "FRANKENLIBC_MODE": "strict"}),
-        ("hardened", {"LD_PRELOAD": str(LIB_PATH), "FRANKENLIBC_MODE": "hardened"}),
-    ]:
-        env = os.environ.copy()
-        env.update(extra)
+    for label, env in suite_environments(candidate):
         r = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, timeout=60, check=True)
         parsed = {}
         for line in r.stdout.splitlines():
@@ -662,13 +649,7 @@ def main() -> int:
     parser.add_argument("--trace-id", required=True, help="run identity shared by both logs")
     args = parser.parse_args()
     envelope = provenance.parse(args.provenance.read_bytes())
-    provenance.check_build(ROOT, {
-        "source_commit": git_head(),
-        "candidate_libc_path": str(LIB_PATH.relative_to(ROOT)),
-        "candidate_libc_sha256": sha256_file(LIB_PATH),
-    }, envelope)
-    if envelope["standalone"]:
-        parser.error("LD_PRELOAD promotion requires an interpose build")
+    candidate = interpose_candidate(ROOT, envelope, git_head())
     LOG_OUT.parent.mkdir(parents=True, exist_ok=True)
     base_tmp = ROOT / "target/conformance/live_diff_work"
     base_tmp.mkdir(parents=True, exist_ok=True)
@@ -677,12 +658,12 @@ def main() -> int:
         locale_dir = Path(tmp_s) / "locales"
         work_dir.mkdir(parents=True, exist_ok=True)
         ensure_nonutf8_locales(locale_dir)
-        return _run_with_dirs(work_dir, locale_dir, envelope, args.trace_id)
+        return _run_with_dirs(work_dir, locale_dir, candidate, envelope, args.trace_id)
 
 
-def _run_with_dirs(work_dir: Path, locale_dir: Path, envelope: dict, trace_id: str) -> int:
+def _run_with_dirs(work_dir: Path, locale_dir: Path, candidate: Path, envelope: dict, trace_id: str) -> int:
     source_commit = git_head()
-    libc_sha = sha256_file(LIB_PATH)
+    libc_sha = sha256_file(candidate)
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     matrix = json.loads(SUPPORT_MATRIX_PATH.read_text(encoding="utf-8"))
@@ -692,7 +673,7 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path, envelope: dict, trace_id: s
 
     # 1. Execute all live differential suites
     s_nonutf8 = run_exact_stdout_suite(
-        work_dir,
+        work_dir, candidate,
         "nonutf8_ctype_multibyte",
         ROOT / "tests/integration/fixture_nonutf8_ctype_multibyte.c",
         [],
@@ -706,7 +687,7 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path, envelope: dict, trace_id: s
         ],
     )
     s_argp_parse = run_exact_stdout_suite(
-        work_dir,
+        work_dir, candidate,
         "argp_parse",
         ROOT / "tests/integration/fixture_argp.c",
         [],
@@ -714,7 +695,7 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path, envelope: dict, trace_id: s
         ["argp_parse"],
     )
     s_argp_help = run_exact_stdout_suite(
-        work_dir,
+        work_dir, candidate,
         "argp_help",
         ROOT / "tests/integration/fixture_argp.c",
         ["help"],
@@ -722,7 +703,7 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path, envelope: dict, trace_id: s
         ["argp_help", "argp_parse"],
     )
     s_argp_exit = run_exact_stdout_suite(
-        work_dir,
+        work_dir, candidate,
         "argp_exit_and_filters",
         ROOT / "tests/integration/fixture_argp_exit_and_filters.c",
         [],
@@ -730,27 +711,27 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path, envelope: dict, trace_id: s
         ["argp_parse", "argp_help", "argp_state_help", "argp_usage", "argp_error", "argp_failure"],
     )
     s_libio = run_exact_stdout_suite(
-        work_dir,
+        work_dir, candidate,
         "libio_vtable_helpers",
         ROOT / "tests/integration/fixture_libio_vtable_helpers.c",
         [],
         {},
         ["__overflow", "__uflow", "__underflow", "__woverflow", "__wuflow", "__wunderflow"],
     )
-    math_passed, math_diverged = run_math_live_suite(work_dir)
+    math_passed, math_diverged = run_math_live_suite(work_dir, candidate)
     w1_passed, w1_diverged = run_sym_table_suite(
-        work_dir,
+        work_dir, candidate,
         "wraps_burndown_wave1",
         ROOT / "tests/integration/diff_wraps_burndown_live.c",
         ["-lm", "-lpthread", "-ldl", "-lrt", "-lresolv"],
     )
     w2_passed, w2_diverged = run_sym_table_suite(
-        work_dir,
+        work_dir, candidate,
         "wraps_burndown_wave2",
         ROOT / "tests/integration/diff_wraps_burndown_wave2.c",
         ["-lm", "-lpthread", "-ldl", "-lrt", "-lresolv"],
     )
-    w3_passed, w3_diverged = run_wave3_live_suite(work_dir)
+    w3_passed, w3_diverged = run_wave3_live_suite(work_dir, candidate)
 
     burndown_cflags = [
         "-U_FORTIFY_SOURCE",
@@ -775,7 +756,7 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path, envelope: dict, trace_id: s
         ),
     ]:
         wp, wd = run_sym_table_suite(
-            work_dir,
+            work_dir, candidate,
             wave_id,
             ROOT / rel_src,
             burndown_lflags,
@@ -783,7 +764,7 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path, envelope: dict, trace_id: s
             require_metamorphic=req_meta,
         )
         burndown_waves.append((wave_id, rel_src, wp, wd))
-    w8a_passed, w8a_diverged = run_x87_math_burndown_suite(work_dir)
+    w8a_passed, w8a_diverged = run_x87_math_burndown_suite(work_dir, candidate)
 
     # Fail closed if hard_parts_truth_table.v1.json is missing.
     hp_path = ROOT / "tests/conformance/hard_parts_truth_table.v1.json"
@@ -971,7 +952,7 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path, envelope: dict, trace_id: s
         "companion_test_bead": "bd-reality-202609-lx578q.30",
         "generated_at_utc": now_utc,
         "source_commit": source_commit,
-        "candidate_libc_path": "target/release/libfrankenlibc_abi.so",
+        "candidate_libc_path": str(candidate.relative_to(ROOT)),
         "candidate_libc_sha256": libc_sha,
         "build_provenance": envelope,
         "policy": {

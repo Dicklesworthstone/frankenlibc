@@ -6,7 +6,8 @@ import subprocess
 import pytest
 
 import check_provenance_dag as dag
-from run_live_differential_promotion import providers_match
+from run_live_differential_promotion import interpose_candidate, providers_match, suite_environments
+from ws8_build import MAX_RELEASE_RSS_KIB
 
 
 def retain(root, env, key, data):
@@ -58,6 +59,67 @@ def test_complete_bundle_and_dirty_source(tmp_path, bundle):
     assert list(dag.validate(tmp_path, bundle)) == ["strlen"]
     (tmp_path / "Cargo.toml").write_text("[package]\n")
     with pytest.raises(ValueError, match="untracked build inputs"):
+        dag.validate(tmp_path, bundle)
+
+
+def test_isolated_interpose_path_and_clean_oracle(tmp_path, bundle, monkeypatch):
+    env = bundle["build_provenance"]
+    library = tmp_path / "target/run-123/cargo-target/release/libfrankenlibc_abi.so"
+    library.parent.mkdir(parents=True)
+    library.write_bytes((tmp_path / "elf").read_bytes())
+    env["elf_path"] = str(library.relative_to(tmp_path))
+    assert interpose_candidate(tmp_path, env, bundle["source_commit"]) == library
+    monkeypatch.setenv("LD_PRELOAD", "/stale/candidate.so")
+    monkeypatch.setenv("FRANKENLIBC_MODE", "hardened")
+    modes = dict(suite_environments(library))
+    assert "LD_PRELOAD" not in modes["glibc"]
+    assert "FRANKENLIBC_MODE" not in modes["glibc"]
+    for mode in ("strict", "hardened"):
+        assert modes[mode]["LD_PRELOAD"] == str(library)
+        assert modes[mode]["FRANKENLIBC_MODE"] == mode
+    with library.open("ab") as stream:
+        stream.write(b"changed")
+    with pytest.raises(ValueError, match="elf digest"):
+        interpose_candidate(tmp_path, env, bundle["source_commit"])
+
+
+@pytest.mark.parametrize("name", ["stale.so", "a:b/libfrankenlibc_abi.so",
+                                  "a b/libfrankenlibc_abi.so", "$ORIGIN/libfrankenlibc_abi.so"])
+def test_ambiguous_preload_names(tmp_path, bundle, name):
+    env = bundle["build_provenance"]
+    (tmp_path / name).parent.mkdir(exist_ok=True)
+    (tmp_path / name).write_bytes((tmp_path / "elf").read_bytes())
+    env["elf_path"] = name
+    with pytest.raises(ValueError, match="LD_PRELOAD"):
+        interpose_candidate(tmp_path, env, bundle["source_commit"])
+
+
+def test_measured_manifest_rejects_rehashed_experiments_and_lock_drift(tmp_path, bundle):
+    env = bundle["build_provenance"]
+    lock = tmp_path / "Cargo.lock"
+    with (tmp_path / ".git/info/exclude").open("a") as stream:
+        stream.write("\n/Cargo.lock\n")
+    lock.write_bytes(b"resolution")
+    wrapper = tmp_path / "scripts/rch_build_preflight.sh"
+    wrapper.parent.mkdir()
+    wrapper.write_bytes(b"measurement wrapper fixture")
+    key = "binary_build_manifest"
+    manifest = dict(dag.parse((tmp_path / key).read_bytes()), event="interpose_build", status="pass",
+                    profile="release", source_commit=env["git_head_sha"], target=env["target_triple"],
+                    artifact_sha256=env["elf_sha256"], artifact_bytes=64, features=[], compiler_exit_code=0,
+                    codegen_units=1, peak_rss_kib=MAX_RELEASE_RSS_KIB, wall_ms=10,
+                    wrapper_sha256=dag.digest(wrapper), cargo_lock_sha256=dag.digest(lock))
+    for change in (dict(peak_rss_kib=MAX_RELEASE_RSS_KIB + 1), dict(wall_ms=False), dict(codegen_units=4),
+                   dict(artifact_bytes=65), dict(features=["standalone"]), dict(compiler_exit_code=1),
+                   dict(source_commit="1" * 40), dict(status="blocked"), dict(wrapper_sha256="a" * 64)):
+        retain(tmp_path, env, key, json.dumps({**manifest, **change}).encode())
+        with pytest.raises(ValueError, match="interpose"):
+            dag.validate(tmp_path, bundle)
+    retain(tmp_path, env, key, json.dumps(manifest).encode())
+    assert list(dag.validate(tmp_path, bundle)) == ["strlen"]
+    with lock.open("ab") as stream:
+        stream.write(b"changed")
+    with pytest.raises(ValueError, match="Cargo.lock"):
         dag.validate(tmp_path, bundle)
 
 
