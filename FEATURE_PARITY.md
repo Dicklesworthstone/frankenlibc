@@ -2,8 +2,8 @@
 
 ## Current Reality
 
-**Source of truth for implementation parity** is the per-operation conformance evidence. The counts below use the same classifications as `support_matrix.json` (`b9cdba711`). The snapshot date from `generated_at_utc` is 2026-12-15.
-`tests/conformance/reality_report.v1.json` records the support matrix at `b9cdba711` (generated `2026-12-15T02:21:07Z`).
+**Source of truth for implementation parity** is the per-operation conformance evidence. The counts below use the same classifications as `support_matrix.json` (`54027b466`). The snapshot date from `generated_at_utc` is 2026-12-15.
+`tests/conformance/reality_report.v1.json` records the support matrix at `54027b466` (generated `2026-12-15T02:33:57Z`).
 Reality snapshot: total_exported=4744, implemented=4073, raw_syscall=409, wraps_host_libc=262, glibc_call_through=0, stub=0.
 Counts below reflect recorded support matrix labels validated against live source, host-delegation census, and strict+hardened differential promotion receipts (`status_invalid = 0`; unproven native wrapper bodies and `hard_parts_truth_table.v1.json` NSS/resolver boundaries remain conservatively classified under `WrapsHostLibc` until fixture or promotion-proof evidence is attached). Semantic contract coverage is tracked separately in `tests/conformance/support_semantic_overlay.v1.json`; these labels do not establish complete unsupported or implemented behavior.
 Regenerate deterministically with:

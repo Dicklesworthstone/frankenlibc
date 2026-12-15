@@ -1517,7 +1517,7 @@
       "access_count": 13,
       "accesses": [
         {
-          "line": 278,
+          "line": 279,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -2127,14 +2127,14 @@
       "access_count": 52,
       "accesses": [
         {
-          "line": 279,
+          "line": 280,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "const LOG_PATH_KEY: &[u8] = b\"FRANKENLIBC_LOG=\";"
         },
         {
-          "line": 6588,
+          "line": 6589,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -2852,119 +2852,119 @@
       "access_count": 702,
       "accesses": [
         {
-          "line": 195,
+          "line": 196,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "const KEY_EQ: &[u8] = b\"FRANKENLIBC_MODE=\";"
         },
         {
-          "line": 6005,
+          "line": 6006,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "let previous = std::env::var_os(\"FRANKENLIBC_MODE\");"
         },
         {
-          "line": 6009,
+          "line": 6010,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", v);"
         },
         {
-          "line": 6011,
+          "line": 6012,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::remove_var(\"FRANKENLIBC_MODE\");"
         },
         {
-          "line": 6023,
+          "line": 6024,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", previous);"
         },
         {
-          "line": 6025,
+          "line": 6026,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::remove_var(\"FRANKENLIBC_MODE\");"
         },
         {
-          "line": 6286,
+          "line": 6287,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"strict\");"
         },
         {
-          "line": 6306,
+          "line": 6307,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"strict\");"
         },
         {
-          "line": 6368,
+          "line": 6369,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"strict\");"
         },
         {
-          "line": 6415,
+          "line": 6416,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "let exact_key = CString::new(\"FRANKENLIBC_MODE=\").expect(\"exact key row\");"
         },
         {
-          "line": 6419,
+          "line": 6420,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "assert!(!cstr_has_byte_prefix(empty.as_ptr(), b\"FRANKENLIBC_MODE=\"));"
         },
         {
-          "line": 6422,
+          "line": 6423,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "b\"FRANKENLIBC_MODE=\""
         },
         {
-          "line": 6426,
+          "line": 6427,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "b\"FRANKENLIBC_MODE=\""
         },
         {
-          "line": 6430,
+          "line": 6431,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "b\"FRANKENLIBC_MODE=\""
         },
         {
-          "line": 6438,
+          "line": 6439,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "envp.push(c\"FRANKENLIBC_MODE=hardened\".as_ptr().cast_mut());"
         },
         {
-          "line": 6454,
+          "line": 6455,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"bogus\");"
         },
         {
-          "line": 6586,
+          "line": 6587,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -7833,7 +7833,7 @@
       "access_count": 7,
       "accesses": [
         {
-          "line": 24419,
+          "line": 24424,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
           "scope": "abi",
@@ -9102,7 +9102,7 @@
       "access_count": 1,
       "accesses": [
         {
-          "line": 3454,
+          "line": 3455,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -9758,14 +9758,14 @@
       "access_count": 69,
       "accesses": [
         {
-          "line": 336,
+          "line": 337,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "const KEY_EQ: &[u8] = b\"FRANKENLIBC_RUNTIME_MATH=\";"
         },
         {
-          "line": 6587,
+          "line": 6588,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -10273,7 +10273,7 @@
           "snippet": "const SERVICES_PATH_ENV: &str = \"FRANKENLIBC_SERVICES_PATH\";"
         },
         {
-          "line": 23551,
+          "line": 23556,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
           "scope": "abi",
@@ -10669,7 +10669,7 @@
       "access_count": 15,
       "accesses": [
         {
-          "line": 5470,
+          "line": 5471,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -11637,7 +11637,7 @@
           "snippet": "if crate::startup_abi::startup_env_var_equals_one(b\"FRANKENLIBC_THREAD_NATIVE=\") {"
         },
         {
-          "line": 5471,
+          "line": 5472,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
