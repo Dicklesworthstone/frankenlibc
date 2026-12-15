@@ -48,12 +48,13 @@ class TrackerHealth(unittest.TestCase):
 
     def test_review_historical_claims_without_closing_any_issue(self):
         comments = [{"id": 8, "text": "Verified at HEAD abcdef"},
-                    {"id": 9, "text": "Do not close until the next test."}]
+                    {"id": 9, "text": "Do not close until the next test."},
+                    {"id": 11, "text": "Refreshed and qualified upstream v1.2.3 at fresh HEAD abcdef"}]
         rows = [issue("bd-aaa", comments=comments), issue("bd-bbb", "closed", comments=comments),
-                issue("bd-ccc", comments=[{"id": 10, "text": "Not verified at this time."}])]
+                issue("bd-ccc", comments=[{"id": 10, "text": "Not verified at HEAD."}])]
         result = check(rows, ["bd-aaa"])
         self.assertEqual(result["errors"], ["open_with_verification_comment"])
-        self.assertEqual([item["comment_id"] for item in result["open_with_verification_comment"]], [8])
+        self.assertEqual([item["comment_id"] for item in result["open_with_verification_comment"]], [8, 11])
         self.assertEqual(rows[0]["status"], "open")
 
     def test_rejects_empty_duplicate_and_mismatched_tracker_views(self):
@@ -62,16 +63,13 @@ class TrackerHealth(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 check(rows, ready)
 
-    def test_starvation_in_real_br_jsonl_read(self):
+    def run_tracker(self, rows):
         # Keep the tiny fixture and report available for inspection.
         out = ROOT / "target/conformance"
         out.mkdir(parents=True, exist_ok=True)
         root = Path(tempfile.mkdtemp(prefix="tracker-test-", dir=out))
         source = root / ".beads/issues.jsonl"
         source.parent.mkdir()
-        dependency = {"issue_id": "bd-aaa", "depends_on_id": "bd-bbb", "type": "blocks",
-                      "created_by": "test", "created_at": NOW.isoformat()}
-        rows = [issue("bd-aaa", dependencies=[dependency]), issue("bd-bbb", "in_progress")]
         raw = "".join(json.dumps(row) + "\n" for row in rows)
         source.write_text(raw, encoding="utf-8")
         result = subprocess.run(
@@ -80,9 +78,26 @@ class TrackerHealth(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         report = json.loads((root / "target/conformance/tracker_health.report.json").read_text())
+        self.assertEqual(source.read_text(), raw)
+        return report
+
+    def test_starvation_in_real_br_jsonl_read(self):
+        dependency = {"issue_id": "bd-aaa", "depends_on_id": "bd-bbb", "type": "blocks",
+                      "created_by": "test", "created_at": NOW.isoformat()}
+        report = self.run_tracker([issue("bd-aaa", dependencies=[dependency]), issue("bd-bbb", "in_progress")])
         self.assertIn("queue_starvation_deadlock", report["errors"])
         self.assertEqual(report["ready_count"], 0)
-        self.assertEqual(source.read_text(), raw)
+
+    def test_real_br_reports_cycle_with_nonzero_exit(self):
+        rows = []
+        for bid, dep in (("bd-aaa", "bd-bbb"), ("bd-bbb", "bd-aaa")):
+            edge = {"issue_id": bid, "depends_on_id": dep, "type": "blocks",
+                    "created_by": "test", "created_at": NOW.isoformat()}
+            rows.append(issue(bid, dependencies=[edge]))
+        report = self.run_tracker(rows)
+        self.assertIn("dependency_cycle", report["errors"])
+        self.assertEqual(report["cycle_count"], 1)
+        self.assertEqual(set(report["cycles"][0]), {"bd-aaa", "bd-bbb"})
 
 
 if __name__ == "__main__":

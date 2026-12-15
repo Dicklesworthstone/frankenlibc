@@ -19,8 +19,8 @@ EXEMPT = {"standing_warning", "external_blocker"}
 # prose as a result or a reason to change a bead's status.
 CLAIM = re.compile(
     r"^(?:verified|closed|completed(?!/)|ready (?:for closure|to close))\b"
-    r"|\b(?:implementation verified|verified at (?:head|commit)|pending close"
-    r"|qualified [^.!?\n]{1,200} at (?:fresh )?head"
+    r"|\b(?:implementation verified|(?<!not )verified at (?:head|commit)|pending close"
+    r"|qualified [^\n]{1,200} at (?:fresh )?head"
     r"|all checks passed|test result: ok\. [1-9]\d* passed)\b",
     re.IGNORECASE,
 )
@@ -34,6 +34,12 @@ def br(root, *args):
         ["br", "--no-db", "--no-auto-flush", *args, "--json"],
         cwd=root, env=env, text=True, capture_output=True, timeout=120, check=False,
     )
+    # br returns the full cycle list with exit 5 when it finds a cycle.
+    # A missing or empty result on that exit code remains a tool failure.
+    if result.returncode == 5 and args == ("dep", "cycles"):
+        data = json.loads(result.stdout)
+        if data.get("cycles"):
+            return data
     if result.returncode:
         raise ValueError(f"br {' '.join(args)} exited {result.returncode} {result.stderr[:500]}")
     return json.loads(result.stdout)
