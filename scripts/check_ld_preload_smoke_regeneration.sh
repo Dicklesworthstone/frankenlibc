@@ -85,14 +85,19 @@ if [[ "${MODE}" == "run" ]]; then
       ;;
   esac
   export RCH_REQUIRE_REMOTE=1
-  echo "check_ld_preload_smoke_regeneration: building frankenlibc-abi through rch"
-  RCH_SMOKE_WORKER_ARGS=()
   if [[ -n "${FRANKENLIBC_RCH_WORKER:-}" ]]; then
     rch workers probe "${FRANKENLIBC_RCH_WORKER}" >/dev/null 2>&1 || true
-    RCH_SMOKE_WORKER_ARGS=(--worker "${FRANKENLIBC_RCH_WORKER}")
   fi
+  # Keep a caller's worker restriction through both selection and dispatch.
+  if ! capacity="$(RCH_WORKER="${FRANKENLIBC_RCH_WORKER:-${RCH_WORKER:-}}" \
+      "${ROOT}/scripts/rch_build_preflight.sh" "$(uname -m)")"; then
+    echo "check_ld_preload_smoke_regeneration: release preflight blocked: ${capacity}" >&2
+    exit 2
+  fi
+  worker="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["worker_id"])' <<<"$capacity")"
+  echo "check_ld_preload_smoke_regeneration: building frankenlibc-abi on ${worker} through rch"
   set +e
-  rch exec "${RCH_SMOKE_WORKER_ARGS[@]}" -- cargo build -p frankenlibc-abi --release > "${BUILD_LOG}" 2>&1
+  rch exec --worker "$worker" -- cargo build -p frankenlibc-abi --release > "${BUILD_LOG}" 2>&1
   build_rc=$?
   set -e
   if grep -q '\[RCH\] local' "${BUILD_LOG}"; then
