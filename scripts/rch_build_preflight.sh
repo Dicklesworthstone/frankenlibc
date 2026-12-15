@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Check capacity for a standalone release without dispatching a build.
 set -euo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 case "${1:-x86_64}" in
     x86_64|aarch64) ;;
     *) echo "usage: $0 [x86_64|aarch64]" >&2; exit 2 ;;
 esac
-python3 -B - "${1:-x86_64}" "$(git rev-parse HEAD)" <<'PY'
+commit="$(git rev-parse HEAD)"
+python3 -B - "${1:-x86_64}" "$commit" <<'PY'
 import json
 import secrets
 import sys
