@@ -31,6 +31,7 @@ from ws8_build import (
     median_sample,
     receive_build,
     release_workers,
+    select_release_worker,
     source_identity,
     valid_probe_elf,
     verify_pair,
@@ -83,6 +84,17 @@ class ReleasePreflight(unittest.TestCase):
         self.daemon["admission"]["admission_closed"] = True
         with self.assertRaisesRegex(ValueError, "rch_admission_closed"):
             self.reason()
+
+    def test_selects_more_free_space_proportionally_after_absolute_minimum(self):
+        self.worker.update(pressure_build_disk_free_gb=105, pressure_disk_free_ratio=0.136)
+        self.sample(200, 40960)
+        for name, disk, ratio in (("roomier", 63, 0.163), ("too-small", 19, 0.95)):
+            self.daemon["workers"].append(dict(self.worker, id=name, pressure_build_disk_free_gb=disk,
+                                                pressure_disk_free_ratio=ratio))
+            self.db.execute("INSERT INTO telemetry_snapshots VALUES (NULL, ?, 200, 20480)", (name,))
+        rows = release_workers(self.daemon, self.db, 200, set())
+        self.assertEqual(select_release_worker(rows)["worker_id"], "roomier")
+        self.assertIsNone(select_release_worker(rows[2:]))
 
 
 class StandalonePair(unittest.TestCase):

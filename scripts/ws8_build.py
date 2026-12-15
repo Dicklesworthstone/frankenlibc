@@ -79,6 +79,11 @@ def release_workers(daemon, db, now, requested):
         if requested and name not in requested:
             continue
         disk = worker.get("pressure_build_disk_free_gb")
+        ratio = worker.get("pressure_disk_free_ratio")
+        if type(ratio) not in (int, float) or not 0 <= ratio <= 1:
+            ratio = None
+        if type(disk) not in (float, int) or not math.isfinite(disk):
+            disk = None
         sample = db.execute(
             "SELECT timestamp, memory_available_mb FROM telemetry_snapshots "
             "WHERE worker_id = ? ORDER BY timestamp DESC, id DESC LIMIT 1", (name,)
@@ -90,7 +95,7 @@ def release_workers(daemon, db, now, requested):
             reason = "busy"
         elif worker.get("pressure_telemetry_fresh") is not True or type(stamp) is not int or not 0 <= now - stamp <= 120:
             reason = "stale_or_missing_telemetry"
-        elif type(disk) not in (float, int) or not math.isfinite(disk) or disk < MIN_DISK_GIB:
+        elif disk is None or disk < MIN_DISK_GIB:
             reason = "insufficient_build_disk"
         elif type(ram) is not int or ram < MIN_RAM_MIB:
             reason = "insufficient_ram"
@@ -99,8 +104,16 @@ def release_workers(daemon, db, now, requested):
         else:
             reason = "eligible"
         rows.append({"worker_id": name, "reason": reason, "available_mib": ram,
-                     "disk_free_gib": disk, "sample_time": stamp})
+                     "disk_free_gib": disk, "disk_free_ratio": ratio, "sample_time": stamp})
     return rows
+
+
+def select_release_worker(rows):
+    # sbh also guards a percentage floor. A bigger volume can have more
+    # free bytes yet be closer to that floor. The worker rechecks it live.
+    return max((row for row in rows if row["reason"] == "eligible"), default=None,
+               key=lambda row: (row["disk_free_ratio"] or 0, row["disk_free_gib"],
+                                row["available_mib"], row["worker_id"]))
 
 
 def worker_available_kib():
@@ -145,9 +158,8 @@ def release_preflight(arch, trace, commit):
             rows = release_workers(status["data"]["daemon"], db, int(time.time()),
                                    {name.strip() for name in requested.split(",") if name.strip()})
         row.update(candidates=rows, reason="no_eligible_worker")
-        eligible = [r for r in rows if r["reason"] == "eligible"]
-        if eligible:
-            best = max(eligible, key=lambda r: (r["disk_free_gib"], r["available_mib"], r["worker_id"]))
+        best = select_release_worker(rows)
+        if best:
             row.update(status="pass", reason="eligible", worker_id=best["worker_id"])
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         row["reason"] = f"rch_telemetry_unavailable: {exc}"
