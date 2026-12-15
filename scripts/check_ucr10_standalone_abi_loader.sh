@@ -113,7 +113,7 @@ first_divergence: str | None = None
 
 def add_case(case_id: str, expected: str, observed: str, status: str, exit_code: int | None, duration_ms: int, details: dict) -> None:
     global first_divergence
-    if status == "fail" and first_divergence is None:
+    if status != "pass" and first_divergence is None:
         first_divergence = f"{case_id}: expected={expected} observed={observed}"
     records.append({
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -296,8 +296,8 @@ UCR10_V2 { global: ucr10_op; local: *; } UCR10_V1;
             [str(consumer_bin), str(plugin_so), str(stdio_tmp)],
             env={"FRANKENLIBC_MODE": mode},
         )
-        expected_line = "UCR10_STANDALONE_PASS maps=clean threads=912 v1=105 v2=205 def=205"
-        ok_run = r_run["exit_code"] == 0 and expected_line in r_run["stdout"]
+        expected_line = "UCR10_STANDALONE_PASS maps=clean threads=912 v1=105 v2=205 def=205 wrong_err=present"
+        ok_run = r_run["exit_code"] == 0 and r_run["stdout"].splitlines() == [expected_line]
         add_case(
             f"run_standalone_consumer_{mode}",
             f"exit_0_and_{expected_line}",
@@ -313,73 +313,61 @@ UCR10_V2 { global: ucr10_op; local: *; } UCR10_V1;
     wrong_dir = work / "ver_wrong"
     good_dir.mkdir()
     wrong_dir.mkdir()
-    sentinel = work / "wrong_version_invoked.sentinel"
-
-    # Good provider exports target_fn@VER_GOOD; wrong provider exports target_fn@@VER_BAD + ctor writing sentinel
-    (good_dir / "prov.c").write_text(
+    # Keep both providers identical apart from their version script. Write
+    # directly to the captured pipe so even a premature constructor before
+    # libc initialization leaves a trace. The matching run proves all three
+    # markers work with this loader, binary and execution environment.
+    provider = work / "prov.c"
+    provider.write_text(
         """
-int target_fn_impl(void) { return 77; }
-__asm__(".symver target_fn_impl,target_fn@@VER_GOOD");
-""",
-        encoding="utf-8",
-    )
-    (good_dir / "prov.map").write_text("VER_GOOD { global: target_fn; local: *; };\n", encoding="utf-8")
-    r_good_so = run_cmd([
-        cc, "-std=gnu11", "-O2", "-fPIC", "-shared", "-nostdlib",
-        str(good_dir / "prov.c"), f"-Wl,-soname,libucr10_ver.so,--version-script,{good_dir / 'prov.map'}",
-        "-o", str(good_dir / "libucr10_ver.so"),
-    ])
-
-    # Wrong provider has an observable constructor syscall writing sentinel if loader mistakenly ran it!
-    (wrong_dir / "prov.c").write_text(
-        f"""
-static void write_sentinel(void) {{
-    const char *p = "{sentinel}";
+static void mark(const char *p) {
 #if defined(__x86_64__)
-    long fd;
-    __asm__ volatile("syscall" : "=a"(fd) : "a"(257L), "D"(-100L), "S"(p), "d"(0101L), "r"((long)0644) : "rcx", "r11", "memory");
+    long result;
+    __asm__ volatile("syscall" : "=a"(result) : "a"(1L), "D"(1L), "S"(p), "d"(1L) : "rcx", "r11", "memory");
 #elif defined(__aarch64__)
-    register long n __asm__("x8") = 56;
-    register long a0 __asm__("x0") = -100;
+    register long n __asm__("x8") = 64;
+    register long a0 __asm__("x0") = 1;
     register const char *a1 __asm__("x1") = p;
-    register long a2 __asm__("x2") = 0101;
-    register long a3 __asm__("x3") = 0644;
-    __asm__ volatile("svc 0" : "+r"(a0) : "r"(n), "r"(a1), "r"(a2), "r"(a3) : "memory");
+    register long a2 __asm__("x2") = 1;
+    __asm__ volatile("svc 0" : "+r"(a0) : "r"(n), "r"(a1), "r"(a2) : "memory");
+#else
+#error Unsupported standalone ABI
 #endif
-}}
-__attribute__((constructor)) static void bad_ctor(void) {{ write_sentinel(); }}
-int target_fn_impl(void) {{ write_sentinel(); return 99; }}
-__asm__(".symver target_fn_impl,target_fn@@VER_BAD");
+}
+__attribute__((constructor)) static void init(void) { mark("C"); }
+int target_fn(void) { mark("T"); return 77; }
 """,
         encoding="utf-8",
     )
-    (wrong_dir / "prov.map").write_text("VER_BAD { global: target_fn; local: *; };\n", encoding="utf-8")
-    r_wrong_so = run_cmd([
-        cc, "-std=gnu11", "-O2", "-fPIC", "-shared", "-nostdlib",
-        str(wrong_dir / "prov.c"), f"-Wl,-soname,libucr10_ver.so,--version-script,{wrong_dir / 'prov.map'}",
-        "-o", str(wrong_dir / "libucr10_ver.so"),
-    ])
+    builds = {}
+    for directory, version in ((good_dir, "VER_GOOD"), (wrong_dir, "VER_BAD")):
+        version_map = directory / "prov.map"
+        version_map.write_text(version + " { global: target_fn; local: *; };\n", encoding="utf-8")
+        builds[version] = run_cmd([
+            cc, "-std=gnu11", "-O2", "-fPIC", "-shared", "-nostdlib",
+            str(provider), f"-Wl,-soname,libucr10_ver.so,--version-script,{version_map}",
+            "-o", str(directory / "libucr10_ver.so"),
+        ])
 
     ver_consumer_c = work / "ver_consumer.c"
     ver_consumer_bin = work / "ver_consumer"
     ver_consumer_c.write_text(
-        f"""
+        """
 #include <frankenlibc/standalone.h>
 extern int target_fn(void);
-int main(void) {{
-    int fd = open("{sentinel}", O_CREAT | O_WRONLY, 0644);
-    if (fd >= 0) close(fd);
+int main(void) {
+    if (write(STDOUT_FILENO, "M", 1) != 1) return 2;
     return target_fn() == 77 ? 0 : 1;
-}}
+}
 """,
         encoding="utf-8",
     )
     ver_consumer_obj = work / "ver_consumer.o"
-    r_vcc = run_cmd([
+    builds["compile"] = run_cmd([
         cc, "-std=gnu11", "-O2", "-fPIE", "-nostdinc", "-isystem", gcc_inc,
         "-I", str(include_dir), "-c", str(ver_consumer_c), "-o", str(ver_consumer_obj),
     ])
-    r_vlink = run_cmd([
+    builds["link"] = run_cmd([
         "python3", str(link_driver),
         "--interpreter", str(interp_path),
         "--libc", str(libc_path),
@@ -387,27 +375,30 @@ int main(void) {{
         "-o", str(ver_consumer_bin),
         "--", str(ver_consumer_obj),
     ])
-    # Swap good provider for wrong-version provider via loader --library-path (overrides search)
-    r_wrong = run_cmd([
-        str(interp_path), "--library-path", f"{wrong_dir}:{libc_path.parent}", str(ver_consumer_bin),
-    ])
-    sentinel_created = sentinel.exists()
-    build_helpers_ok = (
-        r_good_so["exit_code"] == 0
-        and r_wrong_so["exit_code"] == 0
-        and r_vcc["exit_code"] == 0
-        and r_vlink["exit_code"] == 0
-    )
-    ok_wrong = build_helpers_ok and (r_wrong["exit_code"] != 0) and (not sentinel_created)
-    add_case(
-        "negative_wrong_symbol_version_fails_before_invocation",
-        "exit_nonzero_and_sentinel_not_created",
-        f"exit={r_wrong['exit_code']},sentinel_created={sentinel_created}",
-        "pass" if ok_wrong else "fail",
-        r_wrong["exit_code"],
-        r_wrong["duration_ms"],
-        {"stderr_tail": r_wrong["stderr"][-400:], "sentinel_created": sentinel_created},
-    )
+    errors = {name: result["stderr"][-400:] for name, result in builds.items() if result["exit_code"]}
+    add_case("build_version_controls", "both providers and consumer linked",
+             f"failed_steps={list(errors)}", "fail" if errors else "pass",
+             next((r["exit_code"] for r in builds.values() if r["exit_code"]), 0),
+             sum(r["duration_ms"] for r in builds.values()), errors)
+
+    diagnostic = "ld-frankenlibc: missing version VER_GOOD in libucr10_ver.so\n"
+    for case, directory, code, markers, stderr in (
+        ("matching_symbol_version_invokes_constructor_main_target", good_dir, 0, "CMT", ""),
+        ("negative_wrong_symbol_version_fails_before_invocation", wrong_dir, 127, "", diagnostic),
+    ):
+        expected = f"exit={code} markers={markers!r} stderr={stderr!r}"
+        if errors:
+            add_case(case, expected, "version control build failed", "unrun", None, 0,
+                     {"blocked_by": "build_version_controls"})
+            continue
+        result = run_cmd([
+            str(interp_path), "--library-path", f"{directory}:{libc_path.parent}", str(ver_consumer_bin),
+        ])
+        observed = f"exit={result['exit_code']} markers={result['stdout']!r} stderr={result['stderr']!r}"
+        ok = (result["exit_code"], result["stdout"], result["stderr"]) == (code, markers, stderr)
+        add_case(case, expected, observed, "pass" if ok else "fail", result["exit_code"],
+                 result["duration_ms"], {"provider_sha256": sha256_file(directory / "libucr10_ver.so"),
+                                         "consumer_sha256": sha256_file(ver_consumer_bin)})
 finally:
     shutil.rmtree(work, ignore_errors=True)
 
@@ -456,7 +447,7 @@ print(
     f"UCR-10 standalone ABI & versioned loader gate: "
     f"passed={passed} failed={failed} unrun={unrun} status={report['status']}"
 )
-if failed > 0:
+if failed or unrun:
     print(f"FIRST_DIVERGENCE: {first_divergence}", file=sys.stderr)
     for rec in records:
         if rec["status"] != "pass":

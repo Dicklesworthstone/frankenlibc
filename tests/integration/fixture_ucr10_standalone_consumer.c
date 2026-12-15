@@ -171,7 +171,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "FAIL: fopen read failed errno=%d\n", errno);
         return 42;
     }
-    char readback[128];
+    char readback[128] = {0};
     if (!fgets(readback, (int)sizeof(readback), in) ||
         strstr(readback, "ucr10:abi=1:") == NULL ||
         strstr(readback, ":threads=912") == NULL) {
@@ -199,7 +199,7 @@ int main(int argc, char **argv) {
     ucr10_op_fn fn_v1 = (ucr10_op_fn)dlvsym(handle, "ucr10_op", "UCR10_V1");
     ucr10_op_fn fn_v2 = (ucr10_op_fn)dlvsym(handle, "ucr10_op", "UCR10_V2");
     ucr10_op_fn fn_def = (ucr10_op_fn)dlsym(handle, "ucr10_op");
-    if (!fn_v1 || !fn_v2 || !fn_def) {
+    if (!fn_v1 || !fn_v2 || fn_v1 == fn_v2 || fn_def != fn_v2) {
         fprintf(stderr, "FAIL: versioned symbol resolution failed (v1=%p v2=%p def=%p)\n",
                 (void *)fn_v1, (void *)fn_v2, (void *)fn_def);
         dlclose(handle);
@@ -219,10 +219,12 @@ int main(int argc, char **argv) {
     (void)dlerror();
     void *fn_wrong = dlvsym(handle, "ucr10_op", "UCR10_WRONG");
     const char *wrong_err = dlerror();
+    int reported_once = wrong_err && *wrong_err && dlerror() == NULL;
     int calls_after_wrong = get_calls();
-    if (fn_wrong != NULL || calls_after_wrong != calls_before_wrong) {
-        fprintf(stderr, "FAIL: wrong symbol version resolved or invoked (ptr=%p before=%d after=%d)\n",
-                fn_wrong, calls_before_wrong, calls_after_wrong);
+    if (fn_wrong != NULL || !reported_once || calls_before_wrong != 3 ||
+        calls_after_wrong != calls_before_wrong) {
+        fprintf(stderr, "FAIL: wrong version (ptr=%p error_once=%d before=%d after=%d)\n",
+                fn_wrong, reported_once, calls_before_wrong, calls_after_wrong);
         dlclose(handle);
         return 54;
     }
@@ -232,8 +234,8 @@ int main(int argc, char **argv) {
         return 55;
     }
 
-    printf("UCR10_STANDALONE_PASS maps=clean threads=%d v1=%d v2=%d def=%d wrong_err=%s\n",
-           shared_sum, r_v1, r_v2, r_def, wrong_err ? "present" : "null_ptr_rejected");
+    printf("UCR10_STANDALONE_PASS maps=clean threads=%d v1=%d v2=%d def=%d wrong_err=present\n",
+           shared_sum, r_v1, r_v2, r_def);
     fflush(stdout);
     return 0;
 }

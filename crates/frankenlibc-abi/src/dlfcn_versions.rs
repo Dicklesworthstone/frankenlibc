@@ -580,6 +580,8 @@ mod tests {
         bytes.extend_from_slice(b"VER_A\0");
         let off_ver_b = bytes.len() as u32;
         bytes.extend_from_slice(b"VER_B\0");
+        let off_op = bytes.len() as u32;
+        bytes.extend_from_slice(b"op\0");
         let strtab_sz = bytes.len() as u64 - strtab_off;
         while bytes.len() % 8 != 0 {
             bytes.push(0);
@@ -644,9 +646,11 @@ mod tests {
         push_u32(&mut bytes, off_ver_b);
         push_u32(&mut bytes, 0);
 
-        // VERSYM for 1 null symbol
+        // Null symbol, op@VDEF_A (non-default), op@@VDEF_B (default).
         let versym_off = bytes.len() as u64;
         push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 0x8002);
+        push_u16(&mut bytes, 3);
         while bytes.len() % 8 != 0 {
             bytes.push(0);
         }
@@ -664,6 +668,14 @@ mod tests {
         let dyn_sz = bytes.len() as u64 - dyn_off;
 
         let total = bytes.len() as u64;
+        let op = |st_value| Elf64Symbol {
+            st_name: off_op,
+            st_info: 0x12, // STB_GLOBAL | STT_FUNC
+            st_other: 0,
+            st_shndx: 1,
+            st_value,
+            st_size: 4,
+        };
         let object = LoadedObject {
             base: 0,
             entry: None,
@@ -690,14 +702,18 @@ mod tests {
                 },
             ],
             section_headers: Vec::new(),
-            dynsym: vec![Elf64Symbol {
-                st_name: 0,
-                st_info: 0,
-                st_other: 0,
-                st_shndx: 0,
-                st_value: 0,
-                st_size: 0,
-            }],
+            dynsym: vec![
+                Elf64Symbol {
+                    st_name: 0,
+                    st_info: 0,
+                    st_other: 0,
+                    st_shndx: 0,
+                    st_value: 0,
+                    st_size: 0,
+                },
+                op(0x10),
+                op(0x20),
+            ],
             dynstr: bytes[..strtab_sz as usize].to_vec(),
             gnu_hash: None,
             elf_hash: None,
@@ -716,6 +732,23 @@ mod tests {
             tls_segment: None,
         };
         (bytes, object, vn0_aux_pos)
+    }
+
+    #[test]
+    fn public_lookup_distinguishes_old_default_and_absent_versions() {
+        let (bytes, object, _) = build_packed_version_fixture();
+        let table = Table::parse(&bytes, &object).expect("valid version tables");
+        let lookup = |version| {
+            table
+                .lookup(&object, "op", version, Lookup::Public)
+                .map(|symbol| symbol.st_value)
+        };
+        assert_eq!(lookup(Some("VDEF_A")), Some(0x10));
+        assert_eq!(lookup(Some("VDEF_B")), Some(0x20));
+        assert_eq!(lookup(None), Some(0x20));
+        assert_eq!(lookup(Some("VDEF_C")), None);
+        // An imported version name in the same object is not an export.
+        assert_eq!(lookup(Some("VER_A")), None);
     }
 
     #[test]
