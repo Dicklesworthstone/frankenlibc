@@ -7,8 +7,51 @@
 # 3. Dry-run produces valid JSON with correct schema
 # 4. All three gate levels checked in dry-run
 # 5. Python unit tests pass
+# 6. FEATURE_PARITY claims are backed by execution or an open bug
+# 7. Every required repository check succeeds, including both ABI profiles
 #
 # Exit 0 on PASS, 1 on FAIL.
+
+# Run all checks so one failure cannot hide independent release blockers.
+# Use a subshell to keep the two replacement reports separate and avoid
+# leaking their paths into any subsequent invocation.
+check_repository_release() (
+  local root="$1" gate option rc
+  local -a failures=()
+  cd "$root" || return 1
+  while read -r gate option; do
+    echo "=== $gate ${option} ==="
+    if [[ "$gate" == check_replacement_guard.sh ]]; then
+      export FRANKENLIBC_REPLACEMENT_GUARD_REPORT="$PWD/target/conformance/replacement_guard.$option.report.json"
+      export FRANKENLIBC_REPLACEMENT_GUARD_LOG="$PWD/target/conformance/replacement_guard.$option.log.jsonl"
+    fi
+    if bash "scripts/$gate" ${option:+"$option"} </dev/null; then
+      echo "PASS: $gate ${option}"
+    else
+      rc=$?
+      failures+=("$gate${option:+ $option} (exit $rc)")
+    fi
+  done <<'GATES'
+check_closure_gate.sh
+check_evidence_ledger.sh
+check_packaging.sh
+check_docs_semantic_claims.sh
+check_host_delegation_census.sh
+check_support_matrix_maintenance.sh --strict
+check_stub_todo_debt_census.sh
+check_runtime_env_inventory.sh
+check_semantic_contract_drift.sh
+check_replacement_guard.sh interpose
+check_replacement_guard.sh replacement
+GATES
+  if (( ${#failures[@]} )); then
+    printf 'FAIL: required release check %s\n' "${failures[@]}" >&2
+    return 1
+  fi
+)
+
+# Allow the orchestration tests to exercise the same function in isolation.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -80,10 +123,9 @@ if 'top100' not in levels: sys.exit(1)
 echo "PASS: all three gate levels checked"
 
 # 5. Python tests pass
-if [[ -f "${TEST_FILE}" ]] && command -v python3 >/dev/null 2>&1; then
-  python3 -m pytest "${TEST_FILE}" -q --tb=short 2>&1 | tail -5
-  echo "PASS: test_release_gate.py tests passed"
-fi
+[[ -f "${TEST_FILE}" ]] || fail "test_release_gate.py not found"
+python3 -m pytest "${TEST_FILE}" -q --tb=short 2>&1 | tail -5
+echo "PASS: test_release_gate.py tests passed"
 
 # 6. Fail-closed FEATURE_PARITY.md execution-receipt check (bd-reality-202609-lx578q.22)
 FEATURE_PARITY_PATH="${FLC_RELEASE_GATE_FEATURE_PARITY:-${ROOT}/FEATURE_PARITY.md}"
@@ -151,6 +193,8 @@ if violations:
 
 print("PASS: FEATURE_PARITY.md execution-receipt check (0 unexecuted candidate disclaimers)")
 PY
+
+check_repository_release "$ROOT" || fail "repository release requirements did not pass"
 
 echo ""
 echo "PASS: Release Qualification gate (bd-2icq.17 + bd-reality-202609-lx578q.22) all checks passed"

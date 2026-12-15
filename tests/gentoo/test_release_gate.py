@@ -40,6 +40,67 @@ generate_dry_run_results = rg_mod.generate_dry_run_results
 run_gate_check = rg_mod.run_gate_check
 
 
+class TestRepositoryRelease(unittest.TestCase):
+    checks = [
+        "check_closure_gate.sh",
+        "check_evidence_ledger.sh",
+        "check_packaging.sh",
+        "check_docs_semantic_claims.sh",
+        "check_host_delegation_census.sh",
+        "check_support_matrix_maintenance.sh --strict",
+        "check_stub_todo_debt_census.sh",
+        "check_runtime_env_inventory.sh",
+        "check_semantic_contract_drift.sh",
+        "check_replacement_guard.sh interpose",
+        "check_replacement_guard.sh replacement",
+    ]
+
+    def run_checks(self, *failures):
+        # Inject child exit codes without recursively running this test suite.
+        return subprocess.run(
+            ["bash", "-euc", r"""
+                source scripts/check_release_gate.sh
+                rejected=("$@")
+                bash() {
+                    local check="${1#scripts/}${2:+ $2}" failed
+                    echo "called $check"
+                    if [[ "$1" == scripts/check_replacement_guard.sh ]]; then
+                        echo "report $FRANKENLIBC_REPLACEMENT_GUARD_REPORT"
+                        echo "log $FRANKENLIBC_REPLACEMENT_GUARD_LOG"
+                    fi
+                    for failed in "${rejected[@]}"; do
+                        if [[ "$check" == "$failed" ]]; then return 77; fi
+                    done
+                    return 0
+                }
+                check_repository_release "$PWD"
+            """, "release-test", *failures],
+            cwd=REPO_ROOT, capture_output=True, text=True, check=False, timeout=15,
+        )
+
+    def test_requires_both_profiles_and_strict_maintenance(self):
+        result = self.run_checks()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [s[7:] for s in result.stdout.splitlines() if s.startswith("called ")]
+        self.assertCountEqual(calls, self.checks)
+        for mode in ("interpose", "replacement"):
+            self.assertIn(f"replacement_guard.{mode}.report.json", result.stdout)
+            self.assertIn(f"replacement_guard.{mode}.log.jsonl", result.stdout)
+
+    def test_each_nonzero_child_blocks_release_even_for_skip(self):
+        for check in self.checks:
+            with self.subTest(check=check):
+                result = self.run_checks(check)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f"{check} (exit 77)", result.stderr)
+
+    def test_reports_all_failures_together(self):
+        result = self.run_checks(self.checks[0], self.checks[-1])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(self.checks[0], result.stderr)
+        self.assertIn(self.checks[-1], result.stderr)
+
+
 class TestGateThresholds(unittest.TestCase):
     def test_defaults(self) -> None:
         t = GateThresholds()
