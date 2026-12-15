@@ -6352,21 +6352,21 @@
           "snippet": "return {\"LD_PRELOAD\": str(library), \"FRANKENLIBC_MODE\": mode,"
         },
         {
-          "line": 239,
+          "line": 242,
           "operation": "reference",
           "path": "scripts/check_semantic_parity_burndown.sh",
           "scope": "scripts",
           "snippet": "(\"strict\", {\"LD_PRELOAD\": str(lib_so), \"FRANKENLIBC_MODE\": \"strict\"}),"
         },
         {
-          "line": 240,
+          "line": 243,
           "operation": "reference",
           "path": "scripts/check_semantic_parity_burndown.sh",
           "scope": "scripts",
           "snippet": "(\"hardened\", {\"LD_PRELOAD\": str(lib_so), \"FRANKENLIBC_MODE\": \"hardened\"}),"
         },
         {
-          "line": 244,
+          "line": 247,
           "operation": "reference",
           "path": "scripts/check_semantic_parity_burndown.sh",
           "scope": "scripts",
@@ -7297,98 +7297,98 @@
           "snippet": "- LD_PRELOAD=target/release/libfrankenlibc_abi.so FRANKENLIBC_MODE=hardened"
         },
         {
-          "line": 93,
+          "line": 95,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 113,
+          "line": 115,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
           "snippet": "(\"strict\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"strict\"}),"
         },
         {
-          "line": 114,
+          "line": 116,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
           "snippet": "(\"hardened\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"hardened\"}),"
         },
         {
-          "line": 118,
+          "line": 120,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
           "snippet": "env.pop(\"FRANKENLIBC_MODE\", None)"
         },
         {
-          "line": 363,
+          "line": 371,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
           "snippet": "(\"strict\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"strict\"}),"
         },
         {
-          "line": 364,
+          "line": 372,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
           "snippet": "(\"hardened\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"hardened\"}),"
         },
         {
-          "line": 368,
+          "line": 376,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
           "snippet": "env.pop(\"FRANKENLIBC_MODE\", None)"
         },
         {
-          "line": 447,
+          "line": 455,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
           "snippet": "(\"strict\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"strict\"}),"
         },
         {
-          "line": 448,
+          "line": 456,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
           "snippet": "(\"hardened\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"hardened\"}),"
         },
         {
-          "line": 452,
+          "line": 460,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
           "snippet": "env.pop(\"FRANKENLIBC_MODE\", None)"
         },
         {
-          "line": 509,
+          "line": 517,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
           "snippet": "(\"strict\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"strict\"}),"
         },
         {
-          "line": 510,
+          "line": 518,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
           "snippet": "(\"hardened\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"hardened\"}),"
         },
         {
-          "line": 585,
+          "line": 593,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
           "snippet": "(\"strict\", {\"LD_PRELOAD\": str(LIB_PATH), \"FRANKENLIBC_MODE\": \"strict\"}),"
         },
         {
-          "line": 586,
+          "line": 594,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
